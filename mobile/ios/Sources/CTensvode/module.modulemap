@@ -1,0 +1,5 @@
+module TensvodeFFI {
+    umbrella header "tensvode_ffi.h"
+    export *
+    link "tensvode_engine_ios"
+}
