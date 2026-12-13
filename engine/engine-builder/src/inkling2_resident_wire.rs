@@ -212,6 +212,7 @@ struct ResidentInkling2Inner {
     adaptive_guard: AdaptiveSpecGuard,
     cached_tokens: Vec<u32>,
     last_first_token: Option<u32>,
+    max_seq_len: usize,
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -534,6 +535,7 @@ impl ResidentInkling2Driver {
                 adaptive_guard: AdaptiveSpecGuard::new(force_draft),
                 cached_tokens: Vec::new(),
                 last_first_token: None,
+                max_seq_len,
             }),
             has_dspark,
         }))
@@ -629,6 +631,14 @@ impl ResidentInkling2Driver {
             reason: "Inkling2 resident Metal mutex poisoned",
         })?;
         Ok(guard.session.seq_pos())
+    }
+
+    pub(crate) fn remaining_ctx_tokens(&self) -> CoreResult<usize> {
+        let guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        Ok(guard.max_seq_len.saturating_sub(guard.session.seq_pos()))
     }
 
     pub(crate) fn prefill_tokens(&self, tokens: &[u32]) -> CoreResult<()> {
@@ -826,6 +836,7 @@ impl ResidentInkling2Driver {
             adaptive_guard,
             cached_tokens,
             last_first_token,
+            ..
         } = &mut *guard;
         *last_first_token = None;
         let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) else {
@@ -1061,6 +1072,10 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn seq_pos(&self) -> CoreResult<usize> {
+        Ok(0)
+    }
+
+    pub(crate) fn remaining_ctx_tokens(&self) -> CoreResult<usize> {
         Ok(0)
     }
 

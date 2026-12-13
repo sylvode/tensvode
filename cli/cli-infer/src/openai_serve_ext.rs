@@ -444,9 +444,9 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
                 let _ = stream.flush();
             }
             Err(e) if !write_failed => {
-                let mut err_sse = String::from("data: {\"error\":");
+                let mut err_sse = String::from("data: {\"error\":{\"message\":");
                 write_json_string(&mut err_sse, &e.to_string());
-                err_sse.push_str("}\n\ndata: [DONE]\n\n");
+                err_sse.push_str(",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
                 let _ = stream.write_all(err_sse.as_bytes());
                 let _ = stream.flush();
             }

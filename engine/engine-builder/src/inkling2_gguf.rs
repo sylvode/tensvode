@@ -1498,7 +1498,8 @@ impl Inkling2GgufEngine {
 
         if let Some(gpu) = &self.resident_gpu {
             let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
-            let (restored_prefix, cached_first) = if session.pos == 0 {
+            let full_prompt_mode = session.pos == 0;
+            let (restored_prefix, cached_first) = if full_prompt_mode {
                 gpu.prepare_prefill_with_prefix_cache(&prompt_u32)?
             } else {
                 let prev = gpu.seq_pos()?;
@@ -1506,6 +1507,11 @@ impl Inkling2GgufEngine {
                     gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
                 }
                 (prev, None)
+            };
+            let total_prompt_tokens = if full_prompt_mode {
+                prompt_len
+            } else {
+                restored_prefix + prompt_len
             };
             let mut next_tok = match cached_first {
                 Some(tok) => tok,
@@ -1545,6 +1551,9 @@ impl Inkling2GgufEngine {
             let t_decode = Instant::now();
             let mut decode_steps = 0_usize;
             while finish_reason == "length" && generated.len() < max_new_tokens {
+                if gpu.remaining_ctx_tokens()? <= 8 {
+                    break;
+                }
                 if !stop_sequences.is_empty()
                     && stop_sequences
                         .iter()
@@ -1618,7 +1627,7 @@ impl Inkling2GgufEngine {
                 }
             }
             return Ok(Qwen4GenerateReport {
-                prompt_tokens: restored_prefix + prompt_len,
+                prompt_tokens: total_prompt_tokens,
                 generated_token_count: generated.len(),
                 generated_tokens: generated,
                 text,
