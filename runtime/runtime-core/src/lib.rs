@@ -260,7 +260,7 @@ impl InferenceRuntime {
         let slot_guard = ScheduledSlotGuard::new(self, seq_id);
 
         // 2. Allocate staging page and check tenant-isolated Radix prefix match.
-        let (staging_page, restored_len, restored_rec) = {
+        let (staging_page, matched_len, restored_rec) = {
             let mut kv = self
                 .kv_scheduler
                 .lock()
@@ -291,9 +291,13 @@ impl InferenceRuntime {
         self.metrics.record_admitted();
 
         let restored_state = None::<MaterializedModelState>;
-        let _ = restored_rec; // Verified boundary snapshot token length tracked via restored_len
+        let _ = restored_rec;
+        // Without a verified materialized state, do not claim restored tokens or bypass resident fast-path (`TV-02`).
+        let verified_restored_len = restored_state
+            .as_ref()
+            .map_or(0, |s| s.materialized_len.min(matched_len));
 
-        // 3. Initial prefill step-boundary scheduling tick.
+        // 3. Initial prefill step-boundary scheduling tick (decoupled from text-delta callbacks, `TV-04`).
         if let Err(e) = self.tick_scheduler_step() {
             self.release_unpublished_staging_page(staging_page);
             return Err(e);
@@ -305,22 +309,30 @@ impl InferenceRuntime {
                     "request cancelled during streaming generation",
                 ));
             }
-            self.tick_scheduler_step()?;
             on_delta(delta)
         };
 
         let exec_res = self.execute_generate_inner(
             req,
             &encoded.tokens,
-            restored_len,
+            verified_restored_len,
             restored_state,
             cancel,
             &mut step_delta,
         );
 
         match exec_res {
-            Ok((mut resp, final_mat, eligibility)) => {
-                resp.restored_prefix_tokens = restored_len;
+            Ok((resp, final_mat, eligibility)) => {
+                let actual_restored = resp.restored_prefix_tokens;
+                let cold_prefill_cap = encoded.tokens.len().saturating_sub(1);
+                let matched_capped = matched_len.min(cold_prefill_cap);
+                let recomputed = matched_capped.saturating_sub(actual_restored);
+                self.metrics.record_prefix_accounting(
+                    matched_capped as u64,
+                    actual_restored as u64,
+                    actual_restored as u64,
+                    recomputed as u64,
+                );
                 let was_cancelled =
                     cancel.is_cancelled() || resp.finish_reason == FinishReason::Cancelled;
 
@@ -448,7 +460,7 @@ impl InferenceRuntime {
                 self.tokenizer.as_ref(),
                 self.backend.as_ref(),
                 req,
-                0,
+                restored_len,
                 restored_state,
                 || cancel.check(),
                 on_delta,
@@ -462,7 +474,7 @@ impl InferenceRuntime {
                     self.tokenizer.as_ref(),
                     backend.as_ref(),
                     req,
-                    0,
+                    restored_len,
                     restored_state,
                     || cancel.check(),
                     on_delta,
@@ -974,6 +986,35 @@ mod tests {
         assert_eq!(goodput.rejected_overload, 1);
         assert_eq!(goodput.completed_within_slo, 1);
 
+        let _ = runtime.shutdown_workers();
+    }
+
+    #[test]
+    fn t03_prefix_index_hit_without_materialized_state_reports_zero_restored_and_tracks_recompute()
+    {
+        let runtime = build_test_runtime();
+        let prompt = b"shared security prefix prompt body for audit t03";
+        let req1 = sample_generate_request(501, prompt, 2);
+        let cancel1 = CancellationToken::new();
+        let r1 = runtime
+            .generate_streaming(&req1, &cancel1, |_| Ok(()))
+            .unwrap();
+        assert_eq!(r1.restored_prefix_tokens, 0);
+
+        // Second request hits the Radix index, but without a materialized KV/recurrent snapshot
+        // it must fall back cleanly to cold prefill and report restored_prefix_tokens == 0.
+        let req2 = sample_generate_request(502, prompt, 2);
+        let cancel2 = CancellationToken::new();
+        let r2 = runtime
+            .generate_streaming(&req2, &cancel2, |_| Ok(()))
+            .unwrap();
+        assert_eq!(r2.restored_prefix_tokens, 0);
+        assert_eq!(r1.text, r2.text);
+
+        let pcache = runtime.metrics().snapshot_prefix_cache();
+        assert_eq!(pcache.restored_tokens, 0);
+        assert_eq!(pcache.skipped_prefill_tokens, 0);
+        assert_eq!(pcache.recomputed_tokens, pcache.matched_tokens);
         let _ = runtime.shutdown_workers();
     }
 }

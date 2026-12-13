@@ -13,6 +13,19 @@ pub struct RuntimeMetrics {
     pub last_ttft_us: AtomicU64,
     pub last_tpot_us: AtomicU64,
     pub max_cancel_reclaim_ns: AtomicU64,
+    pub prefix_matched_tokens_total: AtomicU64,
+    pub prefix_restored_tokens_total: AtomicU64,
+    pub prefix_skipped_prefill_tokens_total: AtomicU64,
+    pub prefix_recomputed_tokens_total: AtomicU64,
+}
+
+/// Verified prefix-cache accounting snapshot distinguishing index matches from actual compute saved (`TV-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PrefixCacheMetricsSnapshot {
+    pub matched_tokens: u64,
+    pub restored_tokens: u64,
+    pub skipped_prefill_tokens: u64,
+    pub recomputed_tokens: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -59,6 +72,35 @@ impl RuntimeMetrics {
         let _ = self
             .max_cancel_reclaim_ns
             .fetch_max(elapsed_ns, Ordering::Relaxed);
+    }
+
+    pub fn record_prefix_accounting(
+        &self,
+        matched_tokens: u64,
+        restored_tokens: u64,
+        skipped_prefill_tokens: u64,
+        recomputed_tokens: u64,
+    ) {
+        self.prefix_matched_tokens_total
+            .fetch_add(matched_tokens, Ordering::Relaxed);
+        self.prefix_restored_tokens_total
+            .fetch_add(restored_tokens, Ordering::Relaxed);
+        self.prefix_skipped_prefill_tokens_total
+            .fetch_add(skipped_prefill_tokens, Ordering::Relaxed);
+        self.prefix_recomputed_tokens_total
+            .fetch_add(recomputed_tokens, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn snapshot_prefix_cache(&self) -> PrefixCacheMetricsSnapshot {
+        PrefixCacheMetricsSnapshot {
+            matched_tokens: self.prefix_matched_tokens_total.load(Ordering::Relaxed),
+            restored_tokens: self.prefix_restored_tokens_total.load(Ordering::Relaxed),
+            skipped_prefill_tokens: self
+                .prefix_skipped_prefill_tokens_total
+                .load(Ordering::Relaxed),
+            recomputed_tokens: self.prefix_recomputed_tokens_total.load(Ordering::Relaxed),
+        }
     }
 
     #[must_use]

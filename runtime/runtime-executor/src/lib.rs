@@ -405,14 +405,35 @@ impl RuntimeExecutor {
         } else {
             restored_len.min(prompt_slice.len().saturating_sub(1))
         };
+        let expected_kv_floats = effective_restored
+            .saturating_mul(model.config.num_kv_heads)
+            .saturating_mul(model.config.head_dim);
+        let state_valid = |s: &MaterializedModelState| -> bool {
+            !truncation.truncated
+                && s.materialized_len == effective_restored
+                && s.gqa_k.len() == model.gqa_blocks.len()
+                && s.gqa_v.len() == model.gqa_blocks.len()
+                && s.recurrent_h.len() == model.recurrent_blocks.len()
+                && s.gqa_k
+                    .iter()
+                    .all(|k| k.len() == expected_kv_floats && k.iter().all(|x| x.is_finite()))
+                && s.gqa_v
+                    .iter()
+                    .all(|v| v.len() == expected_kv_floats && v.iter().all(|x| x.is_finite()))
+                && s.recurrent_h
+                    .iter()
+                    .all(|h| h.len() == model.config.hidden_dim && h.iter().all(|x| x.is_finite()))
+        };
         let init_state = match restored_state {
-            Some(s) if !truncation.truncated && s.materialized_len == effective_restored => s,
+            Some(s) if state_valid(&s) => s,
             _ => MaterializedModelState::empty(
                 model.gqa_blocks.len(),
                 model.recurrent_blocks.len(),
                 model.config.hidden_dim,
             ),
         };
+        // Only report tokens actually installed and skipped in prefill (`TV-02`).
+        let actual_restored = init_state.materialized_len;
 
         let (mut frontier, mut mat_state) =
             prefill_to_frontier(model, prompt_slice, init_state, 32, backend)?;
@@ -569,7 +590,7 @@ impl RuntimeExecutor {
                 text: accumulated_text,
                 generated_token_count: generated_count,
                 finish_reason,
-                restored_prefix_tokens: effective_restored,
+                restored_prefix_tokens: actual_restored,
                 truncation,
             },
             mat_state,
