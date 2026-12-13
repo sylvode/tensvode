@@ -95,7 +95,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          cat *.sha256 > SHA256SUMS.txt
+          LC_ALL=C sort -u *.sha256 > SHA256SUMS.txt
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
@@ -103,4 +103,5 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.tar.gz.sha256
             dist/SHA256SUMS.txt

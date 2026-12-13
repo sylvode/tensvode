@@ -86,25 +86,78 @@ resolve_version() {
     fi
 }
 
-verify_sha256() {
+compute_sha256() {
     archive="$1"
-    checksum_file="$2"
-    expected="$(awk '{print $1}' "$checksum_file")"
-    if [ -z "$expected" ]; then
-        err "empty SHA-256 checksum file"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$archive" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$archive" | awk '{print $1}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$archive" | awk '{print $NF}'
+    else
+        err "cannot verify SHA-256: none of sha256sum, shasum, or openssl is available; refusing to unpack"
+    fi
+}
+
+lookup_manifest_sha256() {
+    sums_file="$1"
+    archive_name="$2"
+    awk -v target="$archive_name" '
+        {
+            sub(/\r$/, "")
+            if ($0 ~ /^[[:space:]]*$/ || $0 ~ /^[[:space:]]*#/) next
+            digest = $1
+            if (length(digest) == 64 && digest ~ /^[0-9A-Fa-f]+$/) {
+                rest = $0
+                sub(/^[[:space:]]*[^[:space:]]+[[:space:]]+/, "", rest)
+                sub(/^\*/, "", rest)
+                sub(/^\.\//, "", rest)
+                if (rest == target) {
+                    count++
+                    matched = digest
+                }
+            }
+        }
+        END {
+            if (count == 1) {
+                print matched
+            } else if (count > 1) {
+                print "DUPLICATE"
+            }
+        }
+    ' "$sums_file"
+}
+
+verify_sha256_manifest() {
+    archive="$1"
+    archive_name="$2"
+    sums_file="$3"
+
+    if [ ! -s "$sums_file" ]; then
+        err "SHA256SUMS.txt is missing or empty; refusing to unpack ${archive_name}"
     fi
 
-    if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$archive" | awk '{print $1}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$archive" | awk '{print $1}')"
-    else
-        log "warning: neither sha256sum nor shasum found; skipping checksum verification"
-        return 0
+    expected="$(lookup_manifest_sha256 "$sums_file" "$archive_name")"
+    if [ -z "$expected" ]; then
+        err "no SHA-256 entry found for ${archive_name} in SHA256SUMS.txt; refusing to unpack"
     fi
+    if [ "$expected" = "DUPLICATE" ]; then
+        err "multiple SHA-256 entries found for ${archive_name} in SHA256SUMS.txt; refusing to unpack"
+    fi
+
+    expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
+    actual="$(compute_sha256 "$archive" | tr 'A-F' 'a-f')"
+
+    case "$actual" in
+        [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+            ;;
+        *)
+            err "failed to compute valid SHA-256 digest for ${archive_name}; refusing to unpack"
+            ;;
+    esac
 
     if [ "$expected" != "$actual" ]; then
-        err "SHA-256 mismatch (expected $expected, got $actual)"
+        err "SHA-256 mismatch for ${archive_name} (expected ${expected}, got ${actual}); refusing to unpack"
     fi
 }
 
@@ -143,20 +196,24 @@ install_prebuilt() {
     version="$2"
 
     archive_name="tensvode-${version}-${target}.tar.gz"
-    base_url="https://github.com/${REPO}/releases/download/${version}"
+    base_url="${TV_RELEASE_BASE_URL:-https://github.com/${REPO}/releases/download/${version}}"
 
     tmpdir="$(mktemp -d)"
     trap 'rm -rf "$tmpdir"' EXIT INT TERM
 
     log "downloading ${archive_name}..."
     if ! curl -fsSL "${base_url}/${archive_name}" -o "${tmpdir}/${archive_name}"; then
+        rm -rf "$tmpdir"
         return 1
     fi
 
-    if curl -fsSL "${base_url}/${archive_name}.sha256" -o "${tmpdir}/${archive_name}.sha256" 2>/dev/null; then
-        verify_sha256 "${tmpdir}/${archive_name}" "${tmpdir}/${archive_name}.sha256"
-        log "checksum verified"
+    log "downloading SHA256SUMS.txt..."
+    if ! curl -fsSL "${base_url}/SHA256SUMS.txt" -o "${tmpdir}/SHA256SUMS.txt"; then
+        err "failed to download SHA256SUMS.txt for ${version}; refusing to unpack unverified archive"
     fi
+
+    verify_sha256_manifest "${tmpdir}/${archive_name}" "${archive_name}" "${tmpdir}/SHA256SUMS.txt"
+    log "checksum verified (${archive_name})"
 
     tar -xzf "${tmpdir}/${archive_name}" -C "${tmpdir}"
     stage="${tmpdir}/tensvode-${version}-${target}"
