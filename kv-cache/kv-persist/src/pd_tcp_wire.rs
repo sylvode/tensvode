@@ -280,4 +280,67 @@ mod tests {
         assert_eq!(received, bundle);
         assert!(matches!(srv_bad, Err(CoreError::ArtifactCorrupted(_))));
     }
+
+    #[test]
+    #[ignore = "live two-host Apple Silicon / cluster P/D KV+DeltaNet TCP handoff benchmark"]
+    fn live_cross_host_pd_wire_bench() {
+        let role = std::env::var("TV_PD_ROLE").unwrap();
+        let addr = std::env::var("TV_PD_ADDR").unwrap();
+        let kv_mb: usize = std::env::var("TV_PD_KV_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(16);
+        let rec_mb: usize = std::env::var("TV_PD_REC_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let iters: usize = std::env::var("TV_PD_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(3);
+
+        if role == "server" {
+            let server = PdTcpWireServer::bind(&addr, Duration::from_secs(30)).unwrap();
+            println!("PD_WIRE_SERVER_READY addr={}", server.local_addr().unwrap());
+            for i in 0..iters {
+                let b = server.accept_one().unwrap();
+                println!(
+                    "PD_WIRE_SERVER_RX iter={i} req={} kv_bytes={} rec_bytes={} sha256_ok=true",
+                    b.request_id,
+                    b.kv_payload.len(),
+                    b.recurrent_payload.len()
+                );
+            }
+        } else {
+            let kv_bytes = kv_mb * 1024 * 1024;
+            let rec_bytes = rec_mb * 1024 * 1024;
+            let bundle = PdWireStateBundle {
+                request_id: 1001,
+                model_fingerprint: 0x5456_5134_3335_4201,
+                layer_count: 40,
+                seq_len: 2048,
+                kv_payload: (0..kv_bytes).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect(),
+                recurrent_payload: (0..rec_bytes)
+                    .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+                    .collect(),
+            };
+            let target: SocketAddr = addr.parse().unwrap();
+            let mut total_ms = 0.0_f64;
+            for i in 0..iters {
+                let r =
+                    PdTcpWireClient::send_bundle(target, &bundle, Duration::from_secs(30)).unwrap();
+                total_ms += r.elapsed_ms;
+                println!(
+                    "PD_WIRE_CLIENT_TX iter={i} bytes={} elapsed_ms={:.2} throughput_mb_s={:.2} sha256_ok=true",
+                    r.total_payload_bytes, r.elapsed_ms, r.throughput_mb_s
+                );
+            }
+            let avg_ms = total_ms / iters as f64;
+            let total_mb = (kv_bytes + rec_bytes) as f64 / (1024.0 * 1024.0);
+            println!(
+                "PD_WIRE_LIVE_SUMMARY total_mb={total_mb:.1} iters={iters} avg_ms={avg_ms:.2} avg_mb_s={:.2}",
+                total_mb / (avg_ms / 1000.0)
+            );
+        }
+    }
 }

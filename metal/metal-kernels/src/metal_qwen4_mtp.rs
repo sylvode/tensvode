@@ -948,6 +948,9 @@ pub(crate) mod metal_imp {
         /// Verification scratch and snapshot buffers are allocated lazily on first
         /// batched verification or prefill call.
         pub fn attach_mtp(&mut self, upload: Qwen4MtpUpload) -> Result<(), String> {
+            if self.kv_mode != crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Fp16 {
+                return Err("MTP speculative verify requires FP16 KV mode".to_string());
+            }
             validate_mtp_upload(&upload, &self.config)?;
             if self.mtp.is_none() {
                 self.mtp = Some(MtpResidentGpuState::new_lazy(&self.device)?);
@@ -973,7 +976,10 @@ pub(crate) mod metal_imp {
                 k_norm: upload_f32_vec(&self.device, fa.k_norm)?,
                 k_cache: alloc_zeroed_buf(&self.device, kv_cache_bytes)?,
                 v_cache: alloc_zeroed_buf(&self.device, kv_cache_bytes)?,
+                k_scales: None,
+                v_scales: None,
                 kv_cache_bytes,
+                kv_scales_bytes: 0,
                 fused_q_gate,
             };
 

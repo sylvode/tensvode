@@ -60,6 +60,12 @@ pub use qwen4_expert_pool::{
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
 pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
+pub use tensvode_kv_persist::{
+    PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,
+};
+pub use tensvode_loader_safetensors::{
+    MlxAffineMatrix, MlxQuantConfig, SafetensorsDirProbe, probe_safetensors_dir,
+};
 pub use vision_gguf::{EncodedVisionTokens, MmprojGgufVisionEncoder, discover_sibling_mmproj};
 pub use vision_image::DecodedRgbImage;
 

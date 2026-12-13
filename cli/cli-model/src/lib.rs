@@ -9,7 +9,9 @@ pub use registry::{
 
 use std::path::Path;
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_engine_sdk::create_tier0_engine;
+use tensvode_engine_sdk::{
+    RequestedMobileBackend, create_tier0_engine, probe_local_model, probe_safetensors_dir,
+};
 use tensvode_loader_safetensors::ParsedSafeTensors;
 
 #[must_use]
@@ -40,8 +42,50 @@ pub fn verify_safetensors_bytes_cli(raw: &[u8]) -> CoreResult<String> {
 }
 
 pub fn verify_safetensors_file_cli(path: &Path) -> CoreResult<String> {
+    if path.is_dir() {
+        let probe = probe_safetensors_dir(path)?;
+        return Ok(format!(
+            "safetensors_dir_ok=true shards={} total_bytes={} has_config={} mlx_quantized={} model_type={}",
+            probe.shard_count,
+            probe.total_disk_bytes,
+            probe.has_config_json,
+            probe.is_mlx_quantized,
+            probe.detected_model_type
+        ));
+    }
     let bytes = std::fs::read(path).map_err(|e| CoreError::IoError(e.to_string()))?;
     verify_safetensors_bytes_cli(&bytes)
+}
+
+/// Probes any local GGUF file, sharded GGUF directory, HuggingFace directory, or native MLX
+/// 4-bit/8-bit Safetensors directory without materializing weight tensors.
+pub fn probe_model_dir_cli(path: &Path) -> CoreResult<String> {
+    if path.is_dir() {
+        if let Ok(st) = probe_safetensors_dir(path) {
+            if st.shard_count > 0 {
+                return Ok(format!(
+                    "format=safetensors mlx_quantized={} model_type={} shards={} disk_bytes={} has_config={}",
+                    st.is_mlx_quantized,
+                    st.detected_model_type,
+                    st.shard_count,
+                    st.total_disk_bytes,
+                    st.has_config_json
+                ));
+            }
+        }
+    }
+    let report = probe_local_model(path, RequestedMobileBackend::Auto, 0)?;
+    Ok(format!(
+        "format=gguf family={} arch={} shards={} tensor_bytes={} vocab={} layers={} experts={} active_backend={}",
+        report.model_family.as_str(),
+        report.architecture,
+        report.shard_count,
+        report.total_tensor_bytes,
+        report.vocab_size,
+        report.layer_count,
+        report.expert_count,
+        report.effective_backend.as_str()
+    ))
 }
 
 #[cfg(test)]
@@ -62,5 +106,25 @@ mod tests {
         st.extend_from_slice(&2.0_f32.to_le_bytes());
         let res = verify_safetensors_bytes_cli(&st).unwrap();
         assert!(res.contains("tensors=1"));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tv_cli_mlx_probe_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"model_type":"qwen4","quantization":{"group_size":64,"bits":4}}"#,
+        )
+        .unwrap();
+        std::fs::write(tmp.join("model.safetensors"), &st).unwrap();
+        let probe_out = probe_model_dir_cli(&tmp).unwrap();
+        assert!(probe_out.contains("format=safetensors"));
+        assert!(probe_out.contains("mlx_quantized=true"));
+        assert!(probe_out.contains("model_type=qwen4"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

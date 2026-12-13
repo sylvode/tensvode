@@ -45,7 +45,10 @@ impl MetalResidentQwen4Session {
             }
         }
 
-        if n_tokens >= 16 && std::env::var("TV_QWEN4_PREFILL64").as_deref() != Ok("0") {
+        if self.kv_mode == KvStorageMode::Fp16
+            && n_tokens >= 16
+            && std::env::var("TV_QWEN4_PREFILL64").as_deref() != Ok("0")
+        {
             let n16 = n_tokens & !15;
             self.prefill_tokens_tile16(&token_embds[..n16], &ple_embs[..n16], start_pos)?;
             if n16 == n_tokens {
@@ -57,7 +60,7 @@ impl MetalResidentQwen4Session {
                 start_pos + n16,
             );
         }
-        if n_tokens >= 2 {
+        if self.kv_mode == KvStorageMode::Fp16 && n_tokens >= 2 {
             let even = n_tokens & !1;
             self.prefill_tokens_pair_batch(&token_embds[..even], &ple_embs[..even], start_pos)?;
             if even == n_tokens {

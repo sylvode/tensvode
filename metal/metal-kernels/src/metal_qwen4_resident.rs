@@ -22,6 +22,8 @@ pub(crate) mod imp {
         read_shared_output_buffer, read_shared_u32_scalar,
     };
     use crate::metal_qwen4_2tok_msl::MSL_QWEN4_2TOK_KERNELS;
+    use crate::metal_qwen4_kv_quant_msl::MSL_QWEN4_KV_QUANT_AND_FUSED_SOURCE;
+    use crate::metal_qwen4_kv_sparse_wire::KvStorageMode;
     use crate::metal_qwen4_mtp::metal_imp::Q4mGqaMTokParams;
     use crate::metal_qwen4_q4_msl::MSL_QWEN4_Q4_KERNELS;
     use crate::metal_qwen4_resident_msl::{MSL_QWEN4_ARCH_KERNELS, MSL_QWEN4_QUANT_KERNELS};
@@ -188,6 +190,11 @@ pub(crate) mod imp {
         pub(crate) state_bytes: usize,
     }
 
+    pub(crate) struct ResidentQuantKvPsos {
+        pub(crate) store_kv: MtlPso,
+        pub(crate) decode_attn: MtlPso,
+    }
+
     pub(crate) struct GpuFullAttnLayer {
         pub(crate) wq: GpuQuantMatrix,
         pub(crate) wk: GpuQuantMatrix,
@@ -197,7 +204,10 @@ pub(crate) mod imp {
         pub(crate) k_norm: MtlBuf,
         pub(crate) k_cache: MtlBuf,
         pub(crate) v_cache: MtlBuf,
+        pub(crate) k_scales: Option<MtlBuf>,
+        pub(crate) v_scales: Option<MtlBuf>,
         pub(crate) kv_cache_bytes: usize,
+        pub(crate) kv_scales_bytes: usize,
         pub(crate) fused_q_gate: bool,
     }
 
@@ -454,6 +464,8 @@ pub(crate) mod imp {
         pub(crate) config: Qwen4ResidentConfig,
         pub(crate) ple_in_dim: usize,
         pub(crate) psos: Qwen4Pipelines,
+        pub(crate) kv_mode: KvStorageMode,
+        pub(crate) quant_kv_psos: Option<ResidentQuantKvPsos>,
         pub(crate) layers: Vec<GpuLayer>,
         pub(crate) output_hc: GpuHcWeights,
         pub(crate) output_weight: GpuQuantMatrix,
@@ -483,9 +495,25 @@ pub(crate) mod imp {
     impl MetalResidentQwen4Session {
         /// Uploads all Qwen4 weights to Apple Silicon unified memory, compiles the embedded
         /// MSL shaders once, and pre-allocates all GPU-resident states and scratch buffers.
+        /// Selects KV storage precision from `TV_QWEN4_KV_MODE` (`fp16` default, or `fp8`/`int8`/`int4`).
         pub fn new(upload: Qwen4ModelUpload) -> Result<Self, String> {
+            Self::new_with_kv_mode(upload, KvStorageMode::from_env())
+        }
+
+        /// Same as [`Self::new`] with an explicit [`KvStorageMode`] (`Fp16`, `Fp8E4m3`, `Int8`, `Int4`).
+        pub fn new_with_kv_mode(
+            upload: Qwen4ModelUpload,
+            requested_kv_mode: KvStorageMode,
+        ) -> Result<Self, String> {
             let ple_in_dim = validate_upload(&upload)?;
             let config = upload.config;
+            let kv_mode = if requested_kv_mode == KvStorageMode::Int4
+                && config.full_attn_head_dim % 32 != 0
+            {
+                KvStorageMode::Fp8E4m3
+            } else {
+                requested_kv_mode
+            };
 
             let device = MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string())?;
@@ -559,6 +587,34 @@ pub(crate) mod imp {
                 argmax_stage1: p_arch("tv_q4r_argmax_stage1")?,
                 argmax_stage2: p_arch("tv_q4r_argmax_stage2")?,
             };
+            let quant_kv_psos = match kv_mode {
+                KvStorageMode::Fp16 => None,
+                KvStorageMode::Fp8E4m3 | KvStorageMode::Int8 | KvStorageMode::Int4 => {
+                    let qkv_lib = compile_library(&device, MSL_QWEN4_KV_QUANT_AND_FUSED_SOURCE)
+                        .map_err(|e| format!("compile Qwen4 quant KV MSL: {e}"))?;
+                    let (store_name, attn_name) = match kv_mode {
+                        KvStorageMode::Fp8E4m3 => (
+                            "tv_q4r_gqa_qknorm_rope_kv_store_fp8",
+                            "tv_q4r_gqa_decode_attn_fp8_gated",
+                        ),
+                        KvStorageMode::Int8 => (
+                            "tv_q4r_gqa_qknorm_rope_kv_store_int8",
+                            "tv_q4r_gqa_decode_attn_int8_gated",
+                        ),
+                        KvStorageMode::Int4 => (
+                            "tv_q4r_gqa_qknorm_rope_kv_store_int4",
+                            "tv_q4r_gqa_decode_attn_int4_gated",
+                        ),
+                        KvStorageMode::Fp16 => unreachable!(),
+                    };
+                    Some(ResidentQuantKvPsos {
+                        store_kv: pipeline_from_library(&device, &qkv_lib, store_name)
+                            .map_err(|e| format!("compile PSO {store_name}: {e}"))?,
+                        decode_attn: pipeline_from_library(&device, &qkv_lib, attn_name)
+                            .map_err(|e| format!("compile PSO {attn_name}: {e}"))?,
+                    })
+                }
+            };
 
             let mut layers = Vec::with_capacity(config.num_layers);
             for layer in upload.layers {
@@ -595,10 +651,32 @@ pub(crate) mod imp {
                     Qwen4AttnUpload::FullAttn(fa) => {
                         let q_total = config.full_attn_heads * config.full_attn_head_dim;
                         let fused_q_gate = fa.wq.rows == 2 * q_total;
-                        let kv_cache_bytes = config.full_attn_kv_heads
-                            * config.max_seq_len
-                            * config.full_attn_head_dim
-                            * core::mem::size_of::<u16>();
+                        let kv_rows = config.full_attn_kv_heads * config.max_seq_len;
+                        let (kv_cache_bytes, kv_scales_bytes) = match kv_mode {
+                            KvStorageMode::Fp16 => (
+                                kv_rows * config.full_attn_head_dim * core::mem::size_of::<u16>(),
+                                0,
+                            ),
+                            KvStorageMode::Fp8E4m3 | KvStorageMode::Int8 => (
+                                kv_rows * config.full_attn_head_dim,
+                                kv_rows * core::mem::size_of::<u16>(),
+                            ),
+                            KvStorageMode::Int4 => {
+                                let groups = config.full_attn_head_dim / 32;
+                                (
+                                    kv_rows * groups * 16,
+                                    kv_rows * groups * core::mem::size_of::<u16>(),
+                                )
+                            }
+                        };
+                        let (k_scales, v_scales) = if kv_scales_bytes > 0 {
+                            (
+                                Some(alloc_zeroed_buf(&device, kv_scales_bytes)?),
+                                Some(alloc_zeroed_buf(&device, kv_scales_bytes)?),
+                            )
+                        } else {
+                            (None, None)
+                        };
                         GpuAttnLayer::FullAttn(GpuFullAttnLayer {
                             wq: upload_matrix(&device, fa.wq)?,
                             wk: upload_matrix(&device, fa.wk)?,
@@ -608,7 +686,10 @@ pub(crate) mod imp {
                             k_norm: upload_f32_vec(&device, fa.k_norm)?,
                             k_cache: alloc_zeroed_buf(&device, kv_cache_bytes)?,
                             v_cache: alloc_zeroed_buf(&device, kv_cache_bytes)?,
+                            k_scales,
+                            v_scales,
                             kv_cache_bytes,
+                            kv_scales_bytes,
                             fused_q_gate,
                         })
                     }
@@ -714,6 +795,8 @@ pub(crate) mod imp {
                 config,
                 ple_in_dim,
                 psos,
+                kv_mode,
+                quant_kv_psos,
                 layers,
                 output_hc,
                 output_weight,
@@ -724,6 +807,25 @@ pub(crate) mod imp {
                 mtp: None,
                 prefill16: None,
             })
+        }
+
+        /// Returns the active GPU KV cache storage mode (`Fp16`, `Fp8E4m3`, `Int8`, or `Int4`).
+        #[must_use]
+        pub const fn kv_storage_mode(&self) -> KvStorageMode {
+            self.kv_mode
+        }
+
+        /// Returns the total allocated GPU KV cache footprint in bytes across all FullAttn layers
+        /// (K + V payloads plus scale buffers when quantized).
+        #[must_use]
+        pub fn total_kv_cache_bytes(&self) -> usize {
+            self.layers
+                .iter()
+                .map(|layer| match &layer.attn {
+                    GpuAttnLayer::FullAttn(fa) => 2 * (fa.kv_cache_bytes + fa.kv_scales_bytes),
+                    GpuAttnLayer::DeltaNet(_) => 0,
+                })
+                .sum()
         }
 
         /// Resets all GPU-resident recurrent states (DeltaNet state + conv1d history,
@@ -741,6 +843,12 @@ pub(crate) mod imp {
                     GpuAttnLayer::FullAttn(fa) => {
                         zero_shared_buffer(&fa.k_cache, fa.kv_cache_bytes);
                         zero_shared_buffer(&fa.v_cache, fa.kv_cache_bytes);
+                        if let Some(ks) = &fa.k_scales {
+                            zero_shared_buffer(ks, fa.kv_scales_bytes);
+                        }
+                        if let Some(vs) = &fa.v_scales {
+                            zero_shared_buffer(vs, fa.kv_scales_bytes);
+                        }
                     }
                 }
             }
@@ -1303,105 +1411,157 @@ pub(crate) mod imp {
                 _pad2: 0,
             };
             let qk_tg = c.full_attn_head_dim.next_power_of_two().clamp(32, 256);
-            encode_dispatch(
-                encoder,
-                &self.psos.gqa_qknorm_rope_kv,
-                &[
-                    &self.scratch.gqa_q_full,
-                    &self.scratch.gqa_k_cur,
-                    &self.scratch.gqa_v_cur,
-                    &fa.q_norm,
-                    &fa.k_norm,
-                    &self.scratch.gqa_q_rot,
-                    &self.scratch.gqa_q_gate,
-                    &fa.k_cache,
-                    &fa.v_cache,
-                ],
-                Some((
-                    core::ptr::from_ref(&gqa_params).cast::<c_void>(),
-                    core::mem::size_of::<Q4aGqaParams>(),
-                    9,
-                )),
-                mtl_sz(c.full_attn_heads + c.full_attn_kv_heads, 1),
-                mtl_sz(qk_tg, 1),
-            );
-            memory_barrier(encoder);
-
-            if pos >= 256 {
-                let q_total = c.full_attn_heads * c.full_attn_head_dim;
-                let sp_p = Q4mGqaMTokParams {
-                    num_q_heads: c.full_attn_heads as u32,
-                    num_kv_heads: c.full_attn_kv_heads as u32,
-                    head_dim: c.full_attn_head_dim as u32,
-                    rotary_dim: c.partial_rotary_dim as u32,
-                    pos0: pos as u32,
-                    max_seq_len: c.max_seq_len as u32,
-                    fused_q_gate: u32::from(fa.fused_q_gate),
-                    eps: c.rms_eps,
-                    rope_theta: c.rope_theta,
-                    q_full_stride_elems: fa.wq.rows as u32,
-                    kv_stride_elems: (c.full_attn_kv_heads * c.full_attn_head_dim) as u32,
-                    q_stride_elems: q_total as u32,
-                    m_tokens: 1,
-                    _pad0: 0,
-                    _pad1: 0,
-                    _pad2: 0,
-                };
-                let sp_ptr = core::ptr::from_ref(&sp_p).cast::<c_void>();
-                let sp_sz = core::mem::size_of::<Q4mGqaMTokParams>();
+            if let (Some(qkv), Some(k_scales), Some(v_scales)) = (
+                self.quant_kv_psos.as_ref(),
+                fa.k_scales.as_ref(),
+                fa.v_scales.as_ref(),
+            ) {
                 encode_dispatch(
                     encoder,
-                    &self.psos.gqa_splitkv_stage1,
+                    &qkv.store_kv,
                     &[
+                        &self.scratch.gqa_q_full,
+                        &self.scratch.gqa_k_cur,
+                        &self.scratch.gqa_v_cur,
+                        &fa.q_norm,
+                        &fa.k_norm,
                         &self.scratch.gqa_q_rot,
+                        &self.scratch.gqa_q_gate,
                         &fa.k_cache,
+                        k_scales,
                         &fa.v_cache,
-                        &self.scratch.gqa_split_m,
-                        &self.scratch.gqa_split_l,
-                        &self.scratch.gqa_split_o,
+                        v_scales,
                     ],
-                    Some((sp_ptr, sp_sz, 6)),
-                    MtlSize {
-                        width: c.full_attn_heads,
-                        height: 16,
-                        depth: 1,
-                    },
-                    mtl_sz(128, 1),
+                    Some((
+                        core::ptr::from_ref(&gqa_params).cast::<c_void>(),
+                        core::mem::size_of::<Q4aGqaParams>(),
+                        11,
+                    )),
+                    mtl_sz(c.full_attn_heads + c.full_attn_kv_heads, 1),
+                    mtl_sz(qk_tg, 1),
                 );
                 memory_barrier(encoder);
                 encode_dispatch(
                     encoder,
-                    &self.psos.gqa_splitkv_reduce,
+                    &qkv.decode_attn,
                     &[
-                        &self.scratch.gqa_split_m,
-                        &self.scratch.gqa_split_l,
-                        &self.scratch.gqa_split_o,
+                        &self.scratch.gqa_q_rot,
                         &self.scratch.gqa_q_gate,
+                        &fa.k_cache,
+                        k_scales,
+                        &fa.v_cache,
+                        v_scales,
                         &self.scratch.gqa_ctx,
                     ],
-                    Some((sp_ptr, sp_sz, 5)),
+                    Some((
+                        core::ptr::from_ref(&gqa_params).cast::<c_void>(),
+                        core::mem::size_of::<Q4aGqaParams>(),
+                        7,
+                    )),
                     mtl_sz(c.full_attn_heads, 1),
                     mtl_sz(128, 1),
                 );
             } else {
                 encode_dispatch(
                     encoder,
-                    &self.psos.gqa_decode_attn,
+                    &self.psos.gqa_qknorm_rope_kv,
                     &[
+                        &self.scratch.gqa_q_full,
+                        &self.scratch.gqa_k_cur,
+                        &self.scratch.gqa_v_cur,
+                        &fa.q_norm,
+                        &fa.k_norm,
                         &self.scratch.gqa_q_rot,
                         &self.scratch.gqa_q_gate,
                         &fa.k_cache,
                         &fa.v_cache,
-                        &self.scratch.gqa_ctx,
                     ],
                     Some((
                         core::ptr::from_ref(&gqa_params).cast::<c_void>(),
                         core::mem::size_of::<Q4aGqaParams>(),
-                        5,
+                        9,
                     )),
-                    mtl_sz(c.full_attn_heads, 1),
-                    mtl_sz(128, 1),
+                    mtl_sz(c.full_attn_heads + c.full_attn_kv_heads, 1),
+                    mtl_sz(qk_tg, 1),
                 );
+                memory_barrier(encoder);
+
+                if pos >= 256 {
+                    let q_total = c.full_attn_heads * c.full_attn_head_dim;
+                    let sp_p = Q4mGqaMTokParams {
+                        num_q_heads: c.full_attn_heads as u32,
+                        num_kv_heads: c.full_attn_kv_heads as u32,
+                        head_dim: c.full_attn_head_dim as u32,
+                        rotary_dim: c.partial_rotary_dim as u32,
+                        pos0: pos as u32,
+                        max_seq_len: c.max_seq_len as u32,
+                        fused_q_gate: u32::from(fa.fused_q_gate),
+                        eps: c.rms_eps,
+                        rope_theta: c.rope_theta,
+                        q_full_stride_elems: fa.wq.rows as u32,
+                        kv_stride_elems: (c.full_attn_kv_heads * c.full_attn_head_dim) as u32,
+                        q_stride_elems: q_total as u32,
+                        m_tokens: 1,
+                        _pad0: 0,
+                        _pad1: 0,
+                        _pad2: 0,
+                    };
+                    let sp_ptr = core::ptr::from_ref(&sp_p).cast::<c_void>();
+                    let sp_sz = core::mem::size_of::<Q4mGqaMTokParams>();
+                    encode_dispatch(
+                        encoder,
+                        &self.psos.gqa_splitkv_stage1,
+                        &[
+                            &self.scratch.gqa_q_rot,
+                            &fa.k_cache,
+                            &fa.v_cache,
+                            &self.scratch.gqa_split_m,
+                            &self.scratch.gqa_split_l,
+                            &self.scratch.gqa_split_o,
+                        ],
+                        Some((sp_ptr, sp_sz, 6)),
+                        MtlSize {
+                            width: c.full_attn_heads,
+                            height: 16,
+                            depth: 1,
+                        },
+                        mtl_sz(128, 1),
+                    );
+                    memory_barrier(encoder);
+                    encode_dispatch(
+                        encoder,
+                        &self.psos.gqa_splitkv_reduce,
+                        &[
+                            &self.scratch.gqa_split_m,
+                            &self.scratch.gqa_split_l,
+                            &self.scratch.gqa_split_o,
+                            &self.scratch.gqa_q_gate,
+                            &self.scratch.gqa_ctx,
+                        ],
+                        Some((sp_ptr, sp_sz, 5)),
+                        mtl_sz(c.full_attn_heads, 1),
+                        mtl_sz(128, 1),
+                    );
+                } else {
+                    encode_dispatch(
+                        encoder,
+                        &self.psos.gqa_decode_attn,
+                        &[
+                            &self.scratch.gqa_q_rot,
+                            &self.scratch.gqa_q_gate,
+                            &fa.k_cache,
+                            &fa.v_cache,
+                            &self.scratch.gqa_ctx,
+                        ],
+                        Some((
+                            core::ptr::from_ref(&gqa_params).cast::<c_void>(),
+                            core::mem::size_of::<Q4aGqaParams>(),
+                            5,
+                        )),
+                        mtl_sz(c.full_attn_heads, 1),
+                        mtl_sz(128, 1),
+                    );
+                }
             }
             memory_barrier(encoder);
 
@@ -1716,6 +1876,7 @@ pub(crate) mod imp {
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 mod imp {
     use super::{Qwen4ModelUpload, validate_upload};
+    use crate::metal_qwen4_kv_sparse_wire::KvStorageMode;
 
     /// Stub for non-macOS or non-`metal`-feature builds.
     #[derive(Debug)]
@@ -1723,8 +1884,25 @@ mod imp {
 
     impl MetalResidentQwen4Session {
         pub fn new(upload: Qwen4ModelUpload) -> Result<Self, String> {
+            Self::new_with_kv_mode(upload, KvStorageMode::from_env())
+        }
+
+        pub fn new_with_kv_mode(
+            upload: Qwen4ModelUpload,
+            _kv_mode: KvStorageMode,
+        ) -> Result<Self, String> {
             let _ = validate_upload(&upload)?;
             Err("Metal resident Qwen4 requires macOS with metal feature".to_string())
+        }
+
+        #[must_use]
+        pub const fn kv_storage_mode(&self) -> KvStorageMode {
+            KvStorageMode::Fp16
+        }
+
+        #[must_use]
+        pub fn total_kv_cache_bytes(&self) -> usize {
+            0
         }
 
         pub fn reset_state(&mut self) {}

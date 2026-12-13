@@ -3,6 +3,9 @@
 
 impl MetalResidentQwen4Session {
         fn ensure_verify_m_state(&mut self, needed_snap_slots: usize) -> Result<(), String> {
+            if self.kv_mode != crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Fp16 {
+                return Err("multi-token verify/batch decode requires FP16 KV mode".to_string());
+            }
             if self.mtp.is_none() {
                 self.mtp = Some(MtpResidentGpuState::new_lazy(&self.device)?);
             }

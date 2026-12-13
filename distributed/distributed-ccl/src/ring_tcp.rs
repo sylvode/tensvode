@@ -106,8 +106,12 @@ impl RingAllReduceTcp {
             });
 
             let mut conn = None;
-            for _ in 0..40 {
-                match TcpStream::connect_timeout(&next_rank_addr, timeout) {
+            let connect_deadline = std::time::Instant::now() + timeout;
+            loop {
+                match TcpStream::connect_timeout(
+                    &next_rank_addr,
+                    Duration::from_millis(500).min(timeout),
+                ) {
                     Ok(st) => {
                         let _ = st.set_nodelay(true);
                         let _ = st.set_read_timeout(Some(timeout));
@@ -115,7 +119,10 @@ impl RingAllReduceTcp {
                         conn = Some(st);
                         break;
                     }
-                    Err(_) => std::thread::sleep(Duration::from_millis(5)),
+                    Err(_) if std::time::Instant::now() < connect_deadline => {
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => break,
                 }
             }
             let tx_stream = conn.ok_or_else(|| {
@@ -281,5 +288,60 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    #[ignore = "live two-host Apple Silicon / cluster RingAllReduceTcp benchmark"]
+    fn live_cross_host_ring_allreduce_bench() {
+        let rank: usize = std::env::var("TV_RING_RANK").unwrap().parse().unwrap();
+        let world_size: usize = std::env::var("TV_RING_WORLD")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2);
+        let listen = std::env::var("TV_RING_LISTEN").unwrap();
+        let next_addr: SocketAddr = std::env::var("TV_RING_NEXT").unwrap().parse().unwrap();
+        let elems: usize = std::env::var("TV_RING_ELEMS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4 * 1024 * 1024); // 16 MiB f32 tensor
+        let iters: usize = std::env::var("TV_RING_ITERS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+
+        let listener = TcpListener::bind(&listen).unwrap();
+        let comm = RingAllReduceTcp::connect_ring_node(
+            rank,
+            world_size,
+            listener,
+            next_addr,
+            Duration::from_secs(30),
+        )
+        .unwrap();
+
+        let input: Vec<f32> = (0..elems)
+            .map(|i| ((rank + 1) as f32) + ((i % 17) as f32) * 0.125)
+            .collect();
+        // Warmup + timed runs
+        let warm = comm.all_reduce_sum_f32(&input).unwrap();
+        let expected_sum_ranks: f32 = (1..=world_size).map(|r| r as f32).sum();
+        for (i, &v) in warm.iter().take(64).enumerate() {
+            let exp = expected_sum_ranks + (world_size as f32) * ((i % 17) as f32) * 0.125;
+            assert!((v - exp).abs() < 1e-3, "idx {i}: got {v} != {exp}");
+        }
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let out = comm.all_reduce_sum_f32(&input).unwrap();
+            assert_eq!(out.len(), elems);
+        }
+        let elapsed_s = t0.elapsed().as_secs_f64();
+        let avg_ms = (elapsed_s / iters as f64) * 1000.0;
+        let tensor_mb = (elems * 4) as f64 / (1024.0 * 1024.0);
+        let alg_bw_mb_s = tensor_mb / (elapsed_s / iters as f64);
+        let bus_bw_mb_s = alg_bw_mb_s * (2.0 * (world_size - 1) as f64 / world_size as f64);
+        println!(
+            "RING_ALLREDUCE_LIVE rank={rank}/{world_size} elems={elems} ({tensor_mb:.1} MiB) iters={iters} avg_ms={avg_ms:.2} alg_bw={alg_bw_mb_s:.2} MiB/s bus_bw={bus_bw_mb_s:.2} MiB/s"
+        );
     }
 }

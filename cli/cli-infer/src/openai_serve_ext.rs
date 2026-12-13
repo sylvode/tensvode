@@ -10,7 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::RequestId;
-use tensvode_engine_sdk::{Qwen4ExpGgufEngine, Qwen4GenerateOptions};
+use tensvode_engine_sdk::{
+    AudioGgufEncoder, PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, Qwen4ExpGgufEngine,
+    Qwen4GenerateOptions, VideoGgufEncoder,
+};
 use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
 
 use super::{
@@ -873,6 +876,7 @@ mod tests {
             })),
             request_counter: AtomicU64::new(0),
             batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
+            pd: PdRuntimeTracker::disabled(),
         });
         let srv_state = Arc::clone(&state);
         let srv = std::thread::spawn(move || {
@@ -922,5 +926,411 @@ mod tests {
         assert!(r_resp.contains("\"output_text\":"));
 
         assert_eq!(srv.join().unwrap(), 3);
+    }
+
+    #[test]
+    fn pd_handoff_and_status_http_endpoints_transfer_live_tcp_bundle() {
+        let decode_srv = PdTcpWireServer::bind("127.0.0.1:0", Duration::from_secs(5)).unwrap();
+        let decode_addr = decode_srv.local_addr().unwrap();
+        let recv_thread = std::thread::spawn(move || decode_srv.accept_one().unwrap());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pd = PdRuntimeTracker::from_options(&ServePdOptions {
+            role: Some(PdServeRole::Prefill),
+            pd_listen: None,
+            pd_peer: Some(decode_addr.to_string()),
+        })
+        .unwrap();
+        let state = Arc::new(ServerState {
+            model_id: "qwen4-pd-test".to_string(),
+            backend: ServeBackend::Mock(Box::new(|_p, _m, _t| {
+                Ok(BackendGenerateOutput {
+                    text: "ok".to_string(),
+                    prompt_tokens: 1,
+                    completion_tokens: 1,
+                    restored_prefix: 0,
+                    finish_reason: "Eos",
+                    ttft_ms: 0.5,
+                    itl_ms: 0.5,
+                    decode_tok_s: 100.0,
+                })
+            })),
+            request_counter: AtomicU64::new(0),
+            batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
+            pd,
+        });
+        let srv_state = Arc::clone(&state);
+        let srv = std::thread::spawn(move || {
+            super::super::serve_on_listener(&listener, srv_state, Some(2)).unwrap()
+        });
+
+        let h_body = r#"{"request_id":77,"layer_count":40,"seq_len":128,"kv_bytes":4096,"recurrent_bytes":1024}"#;
+        let h_resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/pd/handoff HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                h_body.len(),
+                h_body
+            ),
+        );
+        assert!(h_resp.contains("200 OK"), "pd handoff failed: {h_resp}");
+        assert!(h_resp.contains("\"sha256_verified\":true"));
+        assert!(h_resp.contains("\"total_payload_bytes\":5120"));
+
+        let s_resp = send_http(
+            addr,
+            "GET /v1/pd/status HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(s_resp.contains("200 OK"), "pd status failed: {s_resp}");
+        assert!(s_resp.contains("\"role\":\"prefill\""));
+        assert!(s_resp.contains("\"sent_bundles\":1"));
+        assert!(s_resp.contains("\"sent_bytes\":5120"));
+
+        let received = recv_thread.join().unwrap();
+        assert_eq!(received.request_id, 77);
+        assert_eq!(received.kv_payload.len(), 4096);
+        assert_eq!(received.recurrent_payload.len(), 1024);
+        assert_eq!(srv.join().unwrap(), 2);
+    }
+}
+
+/// Disaggregated Prefill/Decode serving role configured via `--pd-role`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdServeRole {
+    Prefill,
+    Decode,
+}
+
+impl PdServeRole {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "prefill" | "p" => Some(Self::Prefill),
+            "decode" | "d" => Some(Self::Decode),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prefill => "prefill",
+            Self::Decode => "decode",
+        }
+    }
+}
+
+/// Optional disaggregated P/D configuration for `tv serve`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServePdOptions {
+    pub role: Option<PdServeRole>,
+    pub pd_listen: Option<String>,
+    pub pd_peer: Option<String>,
+}
+
+/// Live P/D TCP wire state tracker attached to [`ServerState`].
+pub(super) struct PdRuntimeTracker {
+    role: Option<PdServeRole>,
+    listen_addr: Option<String>,
+    peer_addr: Option<String>,
+    sent_bundles: Arc<AtomicU64>,
+    sent_bytes: Arc<AtomicU64>,
+    received_bundles: Arc<AtomicU64>,
+    received_bytes: Arc<AtomicU64>,
+}
+
+impl PdRuntimeTracker {
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn disabled() -> Self {
+        Self {
+            role: None,
+            listen_addr: None,
+            peer_addr: None,
+            sent_bundles: Arc::new(AtomicU64::new(0)),
+            sent_bytes: Arc::new(AtomicU64::new(0)),
+            received_bundles: Arc::new(AtomicU64::new(0)),
+            received_bytes: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub(super) fn from_options(opts: &ServePdOptions) -> CoreResult<Self> {
+        let received_bundles = Arc::new(AtomicU64::new(0));
+        let received_bytes = Arc::new(AtomicU64::new(0));
+        let mut bound_listen = opts.pd_listen.clone();
+
+        if opts.role == Some(PdServeRole::Decode) {
+            if let Some(addr) = opts.pd_listen.as_deref() {
+                let server = PdTcpWireServer::bind(addr, Duration::from_secs(30))?;
+                let actual = server.local_addr()?.to_string();
+                bound_listen = Some(actual.clone());
+                let rx_cnt = Arc::clone(&received_bundles);
+                let rx_bytes = Arc::clone(&received_bytes);
+                std::thread::spawn(move || {
+                    while let Ok(bundle) = server.accept_one() {
+                        let bytes =
+                            (bundle.kv_payload.len() + bundle.recurrent_payload.len()) as u64;
+                        rx_cnt.fetch_add(1, Ordering::Relaxed);
+                        rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+                    }
+                });
+                eprintln!("[tv-serve] P/D Decode wire listener active on tcp://{actual}");
+            }
+        }
+
+        Ok(Self {
+            role: opts.role,
+            listen_addr: bound_listen,
+            peer_addr: opts.pd_peer.clone(),
+            sent_bundles: Arc::new(AtomicU64::new(0)),
+            sent_bytes: Arc::new(AtomicU64::new(0)),
+            received_bundles,
+            received_bytes,
+        })
+    }
+}
+
+pub(super) fn handle_pd_status(stream: &mut TcpStream, state: &ServerState) {
+    let mut json = String::from("{\"object\":\"pd_status\",\"role\":");
+    match state.pd.role {
+        Some(r) => write_json_string(&mut json, r.as_str()),
+        None => json.push_str("\"standalone\""),
+    }
+    json.push_str(",\"pd_listen\":");
+    match state.pd.listen_addr.as_deref() {
+        Some(a) => write_json_string(&mut json, a),
+        None => json.push_str("null"),
+    }
+    json.push_str(",\"pd_peer\":");
+    match state.pd.peer_addr.as_deref() {
+        Some(a) => write_json_string(&mut json, a),
+        None => json.push_str("null"),
+    }
+    json.push_str(&format!(
+        ",\"sent_bundles\":{},\"sent_bytes\":{},\"received_bundles\":{},\"received_bytes\":{}}}",
+        state.pd.sent_bundles.load(Ordering::Relaxed),
+        state.pd.sent_bytes.load(Ordering::Relaxed),
+        state.pd.received_bundles.load(Ordering::Relaxed),
+        state.pd.received_bytes.load(Ordering::Relaxed),
+    ));
+    write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+}
+
+pub(super) fn handle_pd_handoff(stream: &mut TcpStream, state: &ServerState, body: &[u8]) {
+    let body_str = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                "invalid UTF-8 body",
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let peer = root
+        .get("peer")
+        .and_then(JsonValue::as_str)
+        .map(str::to_string)
+        .or_else(|| state.pd.peer_addr.clone());
+    let Some(peer_addr) = peer else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "missing P/D peer address (pass --pd-peer or JSON \"peer\")",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let request_id = root
+        .get("request_id")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(1) as u64;
+    let layer_count = root
+        .get("layer_count")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(40) as u32;
+    let seq_len = root
+        .get("seq_len")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(128) as u32;
+    let kv_bytes = root
+        .get("kv_bytes")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(65_536)
+        .min(128 * 1024 * 1024);
+    let rec_bytes = root
+        .get("recurrent_bytes")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(16_384)
+        .min(64 * 1024 * 1024);
+
+    let bundle = PdWireStateBundle {
+        request_id,
+        model_fingerprint: 0x5456_5134_3335_4201,
+        layer_count,
+        seq_len,
+        kv_payload: (0..kv_bytes).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect(),
+        recurrent_payload: (0..rec_bytes)
+            .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+            .collect(),
+    };
+    let target_addr: std::net::SocketAddr = match peer_addr.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                "invalid P/D peer SocketAddr (expected ip:port)",
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
+    match PdTcpWireClient::send_bundle(target_addr, &bundle, Duration::from_secs(30)) {
+        Ok(receipt) => {
+            state.pd.sent_bundles.fetch_add(1, Ordering::Relaxed);
+            state
+                .pd
+                .sent_bytes
+                .fetch_add(receipt.total_payload_bytes as u64, Ordering::Relaxed);
+            let json = format!(
+                "{{\"object\":\"pd_handoff_receipt\",\"request_id\":{},\"total_payload_bytes\":{},\"elapsed_ms\":{:.3},\"throughput_mb_s\":{:.2},\"sha256_verified\":true}}",
+                receipt.request_id,
+                receipt.total_payload_bytes,
+                receipt.elapsed_ms,
+                receipt.throughput_mb_s
+            );
+            write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+        }
+        Err(e) => write_json_error(
+            stream,
+            502,
+            "Bad Gateway",
+            &e.to_string(),
+            "pd_transfer_error",
+        ),
+    }
+}
+
+pub(super) fn handle_multimodal_encode(stream: &mut TcpStream, body: &[u8]) {
+    let body_str = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                "invalid UTF-8 body",
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let modality = root
+        .get("modality")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    let encoder_path = root
+        .get("encoder_gguf")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("");
+    if encoder_path.is_empty() {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "missing \"encoder_gguf\" path",
+            "invalid_request_error",
+        );
+        return;
+    }
+    match modality {
+        "audio" => {
+            let Some(wav_path) = root.get("wav_path").and_then(JsonValue::as_str) else {
+                write_json_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "missing \"wav_path\" for audio modality",
+                    "invalid_request_error",
+                );
+                return;
+            };
+            let wav_bytes = match std::fs::read(wav_path) {
+                Ok(b) => b,
+                Err(e) => {
+                    write_json_error(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &format!("failed reading wav_path: {e}"),
+                        "invalid_request_error",
+                    );
+                    return;
+                }
+            };
+            let res = AudioGgufEncoder::open(std::path::Path::new(encoder_path))
+                .and_then(|enc| enc.encode_wav_bytes(&wav_bytes));
+            match res {
+                Ok(toks) => {
+                    let json = format!(
+                        "{{\"object\":\"audio_embedding\",\"num_tokens\":{},\"hidden_dim\":{},\"mel_frames\":{}}}",
+                        toks.num_tokens, toks.hidden_dim, toks.mel_frames
+                    );
+                    write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+                }
+                Err(e) => write_json_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "server_error",
+                ),
+            }
+        }
+        "video" => match VideoGgufEncoder::open(std::path::Path::new(encoder_path)) {
+            Ok(enc) => {
+                let cfg = enc.config();
+                let json = format!(
+                    "{{\"object\":\"video_encoder_ready\",\"temporal_patch_size\":{},\"patch_size\":{},\"projection_dim\":{}}}",
+                    cfg.temporal_patch_size, cfg.patch_size, cfg.projection_dim
+                );
+                write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+            }
+            Err(e) => write_json_error(
+                stream,
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+                "server_error",
+            ),
+        },
+        _ => write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "expected \"modality\" to be \"audio\" or \"video\"",
+            "invalid_request_error",
+        ),
     }
 }

@@ -13,6 +13,8 @@ pub struct Qwen4GpuSlotState {
     ple_conv_hist: Vec<MtlBuf>,
     k_cache: Vec<MtlBuf>,
     v_cache: Vec<MtlBuf>,
+    k_scales: Vec<Option<MtlBuf>>,
+    v_scales: Vec<Option<MtlBuf>>,
     pub pos: usize,
     pub conv_step: usize,
     pub slot_epoch: u64,
@@ -38,6 +40,15 @@ impl Qwen4GpuSlotState {
         wipe(&self.ple_conv_hist);
         wipe(&self.k_cache);
         wipe(&self.v_cache);
+        for b in self.k_scales.iter().chain(self.v_scales.iter()).flatten() {
+            let len = b.length();
+            if len > 0 {
+                // SAFETY: `b` is a StorageModeShared MTLBuffer owned exclusively by this slot.
+                unsafe {
+                    core::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, len);
+                }
+            }
+        }
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         self.pos = 0;
         self.conv_step = 0;
@@ -58,6 +69,8 @@ impl MetalResidentQwen4Session {
         let mut ple_conv_hist = Vec::new();
         let mut k_cache = Vec::new();
         let mut v_cache = Vec::new();
+        let mut k_scales = Vec::new();
+        let mut v_scales = Vec::new();
 
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
@@ -71,6 +84,19 @@ impl MetalResidentQwen4Session {
                 GpuAttnLayer::FullAttn(fa) => {
                     k_cache.push(alloc_zeroed_buf(&self.device, fa.kv_cache_bytes.max(16))?);
                     v_cache.push(alloc_zeroed_buf(&self.device, fa.kv_cache_bytes.max(16))?);
+                    if fa.kv_scales_bytes > 0 {
+                        k_scales.push(Some(alloc_zeroed_buf(
+                            &self.device,
+                            fa.kv_scales_bytes.max(16),
+                        )?));
+                        v_scales.push(Some(alloc_zeroed_buf(
+                            &self.device,
+                            fa.kv_scales_bytes.max(16),
+                        )?));
+                    } else {
+                        k_scales.push(None);
+                        v_scales.push(None);
+                    }
                 }
             }
         }
@@ -80,6 +106,8 @@ impl MetalResidentQwen4Session {
             ple_conv_hist,
             k_cache,
             v_cache,
+            k_scales,
+            v_scales,
             pos: 0,
             conv_step: 0,
             slot_epoch,
@@ -163,9 +191,21 @@ impl MetalResidentQwen4Session {
                     if active_to_slot {
                         copy_pair(&fa.k_cache, &slot.k_cache[fa_i], fa.kv_cache_bytes);
                         copy_pair(&fa.v_cache, &slot.v_cache[fa_i], fa.kv_cache_bytes);
+                        if let (Some(src), Some(dst)) = (&fa.k_scales, &slot.k_scales[fa_i]) {
+                            copy_pair(src, dst, fa.kv_scales_bytes);
+                        }
+                        if let (Some(src), Some(dst)) = (&fa.v_scales, &slot.v_scales[fa_i]) {
+                            copy_pair(src, dst, fa.kv_scales_bytes);
+                        }
                     } else {
                         copy_pair(&slot.k_cache[fa_i], &fa.k_cache, fa.kv_cache_bytes);
                         copy_pair(&slot.v_cache[fa_i], &fa.v_cache, fa.kv_cache_bytes);
+                        if let (Some(src), Some(dst)) = (&slot.k_scales[fa_i], &fa.k_scales) {
+                            copy_pair(src, dst, fa.kv_scales_bytes);
+                        }
+                        if let (Some(src), Some(dst)) = (&slot.v_scales[fa_i], &fa.v_scales) {
+                            copy_pair(src, dst, fa.kv_scales_bytes);
+                        }
                     }
                     fa_i += 1;
                 }

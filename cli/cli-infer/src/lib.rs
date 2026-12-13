@@ -4,7 +4,9 @@
 pub mod chat_repl;
 pub mod openai_serve;
 pub use chat_repl::run_cli_chat;
-pub use openai_serve::run_cli_serve_with_options;
+pub use openai_serve::{
+    PdServeRole, ServePdOptions, run_cli_serve_with_options, run_cli_serve_with_pd,
+};
 
 use std::path::Path;
 use std::time::Instant;

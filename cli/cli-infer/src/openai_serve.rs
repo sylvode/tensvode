@@ -1413,6 +1413,7 @@ struct ServerState {
     backend: ServeBackend,
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
+    pd: ext::PdRuntimeTracker,
 }
 
 impl ServerState {
@@ -1780,6 +1781,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         ("POST", "/v1/completions") => ext::handle_completions(&mut stream, state, &req.body),
         ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, state, &req.body),
         ("POST", "/v1/responses") => ext::handle_responses(&mut stream, state, &req.body),
+        ("GET", "/v1/pd/status") => ext::handle_pd_status(&mut stream, state),
+        ("POST", "/v1/pd/handoff") => ext::handle_pd_handoff(&mut stream, state, &req.body),
+        ("POST", "/v1/multimodal/encode") => ext::handle_multimodal_encode(&mut stream, &req.body),
         _ => write_json_error(
             &mut stream,
             404,
@@ -1840,12 +1844,24 @@ fn serve_on_listener(
     Ok(served)
 }
 
+pub use ext::{PdServeRole, ServePdOptions};
+
 /// Starts the OpenAI-compatible HTTP/1.1 server on `http://{host}:{port}` with one resident
 /// model engine across all requests for automatic multi-turn prefix cache reuse.
 pub fn run_cli_serve_with_options(
     model_dir: Option<&Path>,
     host: &str,
     port: u16,
+) -> CoreResult<String> {
+    run_cli_serve_with_pd(model_dir, host, port, ServePdOptions::default())
+}
+
+/// Same as [`run_cli_serve_with_options`] with optional disaggregated P/D TCP wire options.
+pub fn run_cli_serve_with_pd(
+    model_dir: Option<&Path>,
+    host: &str,
+    port: u16,
+    pd_opts: ServePdOptions,
 ) -> CoreResult<String> {
     if host.trim().is_empty() {
         return Err(CoreError::Config("expected non-empty --host value"));
@@ -1895,11 +1911,13 @@ pub fn run_cli_serve_with_options(
         "tensvode OpenAI server listening on http://{local_addr} | model={model_id} | load_ms={load_ms:.1}"
     );
 
+    let pd = ext::PdRuntimeTracker::from_options(&pd_opts)?;
     let state = Arc::new(ServerState {
         model_id,
         backend,
         request_counter: AtomicU64::new(0),
         batcher: ext::Qwen4ServeBatcher::from_env(),
+        pd,
     });
     let served = serve_on_listener(&listener, state, None)?;
     Ok(format!("served_requests={served}"))

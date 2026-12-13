@@ -8,14 +8,14 @@ use tensvode_cli_bench::{
     run_prefill_benchmark,
 };
 use tensvode_cli_infer::{
-    run_cli_chat, run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_images,
-    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
-    run_cli_serve_with_options,
+    PdServeRole, ServePdOptions, run_cli_chat, run_cli_classify_with_model,
+    run_cli_embed_with_model, run_cli_infer_with_images, run_cli_infer_with_options,
+    run_cli_redact_with_model, run_cli_rerank_with_model, run_cli_serve_with_pd,
 };
 use tensvode_cli_inspect::run_cli_inspect;
 use tensvode_cli_model::{
-    resolve_model_path, run_cli_list, run_cli_model_info, run_cli_pull, run_cli_rm,
-    verify_safetensors_file_cli,
+    probe_model_dir_cli, resolve_model_path, run_cli_list, run_cli_model_info, run_cli_pull,
+    run_cli_rm, verify_safetensors_file_cli,
 };
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
@@ -37,6 +37,9 @@ struct SubcommandOptions {
     effort: Option<String>,
     think_budget: Option<usize>,
     with_extras: bool,
+    pd_role: Option<PdServeRole>,
+    pd_listen: Option<String>,
+    pd_peer: Option<String>,
     positionals: Vec<String>,
 }
 
@@ -310,6 +313,69 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             i += 1;
             continue;
         }
+        if arg == "--pd-role" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected prefill|decode after --pd-role"))?;
+            opts.pd_role = Some(PdServeRole::parse(val).ok_or(CoreError::Config(
+                "invalid --pd-role value; expected `prefill` or `decode`",
+            ))?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--pd-role=") {
+            opts.pd_role = Some(PdServeRole::parse(val).ok_or(CoreError::Config(
+                "invalid --pd-role value; expected `prefill` or `decode`",
+            ))?);
+            i += 1;
+            continue;
+        }
+        if arg == "--pd-listen" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected host:port after --pd-listen"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty address after --pd-listen",
+                ));
+            }
+            opts.pd_listen = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--pd-listen=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty address after --pd-listen=",
+                ));
+            }
+            opts.pd_listen = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--pd-peer" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected host:port after --pd-peer"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty address after --pd-peer",
+                ));
+            }
+            opts.pd_peer = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--pd-peer=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty address after --pd-peer=",
+                ));
+            }
+            opts.pd_peer = Some(val.to_string());
+            i += 1;
+            continue;
+        }
         opts.positionals.push(arg.clone());
         i += 1;
     }
@@ -560,6 +626,16 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             Ok(run_cli_model_info())
         }
         "inspect" => Ok(run_cli_inspect()),
+        "probe" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let target = opts
+                .model_dir
+                .or_else(|| opts.positionals.first().map(|s| resolve_model_path(s)))
+                .ok_or(CoreError::Config(
+                    "expected model path or alias after `tv probe`",
+                ))?;
+            probe_model_dir_cli(&target)
+        }
         "bench" => {
             if args.get(2).map(String::as_str) == Some("kv") {
                 let num_blocks = match args.get(3) {
@@ -638,12 +714,17 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let host = opts.host.as_deref().unwrap_or("127.0.0.1");
             let port = opts.port.unwrap_or(8080);
-            run_cli_serve_with_options(opts.model_dir.as_deref(), host, port)
+            let pd = ServePdOptions {
+                role: opts.pd_role,
+                pd_listen: opts.pd_listen,
+                pd_peer: opts.pd_peer,
+            };
+            run_cli_serve_with_pd(opts.model_dir.as_deref(), host, port, pd)
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: infer | chat | serve | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>]"
+            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),

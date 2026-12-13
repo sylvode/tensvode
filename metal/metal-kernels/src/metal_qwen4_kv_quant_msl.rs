@@ -326,6 +326,549 @@ kernel void tv_msl_fused_residual_rmsnorm_swiglu(
         SwiGluOut[i] = silu_g * UpIn[i];
     }
 }
+
+// ============================================================================
+// Resident Qwen4 FullAttn Quantized KV Kernels (FP8 E4M3 / INT8 / INT4 g32)
+// ============================================================================
+struct Q4rQuantGqaParams {
+    uint num_q_heads;
+    uint num_kv_heads;
+    uint head_dim;
+    uint rotary_dim;
+    uint pos;
+    uint max_seq_len;
+    uint fused_q_gate;
+    float eps;
+    float rope_theta;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+inline float q4r_kv_sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-x));
+}
+
+// 6) Resident QKNorm + Partial RoPE + QGate + FP8 E4M3 KV store at `pos`.
+kernel void tv_q4r_gqa_qknorm_rope_kv_store_fp8(
+    device const float* QFull [[buffer(0)]],
+    device const float* KCur [[buffer(1)]],
+    device const float* VCur [[buffer(2)]],
+    device const float* QNorm [[buffer(3)]],
+    device const float* KNorm [[buffer(4)]],
+    device float* QRot [[buffer(5)]],
+    device float* QGate [[buffer(6)]],
+    device uchar* KCache [[buffer(7)]],
+    device half* KScales [[buffer(8)]],
+    device uchar* VCache [[buffer(9)]],
+    device half* VScales [[buffer(10)]],
+    constant Q4rQuantGqaParams& p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float tg_vec[256];
+    threadgroup float tg_red[256];
+    uint hd = p.head_dim;
+    if (tgid < p.num_q_heads) {
+        uint h = tgid, src_stride = (p.fused_q_gate != 0u) ? (2u * hd) : hd;
+        float sq = 0.0f;
+        if (tid < hd) {
+            float v = QFull[h * src_stride + tid];
+            tg_vec[tid] = v; sq = v * v;
+            if (p.fused_q_gate != 0u) { QGate[h * hd + tid] = QFull[h * src_stride + hd + tid]; }
+        }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * QNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < hd) {
+            float out_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                out_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+            QRot[h * hd + tid] = out_val;
+        }
+    } else if (tgid < p.num_q_heads + p.num_kv_heads) {
+        uint kvh = tgid - p.num_q_heads;
+        float sq = 0.0f;
+        if (tid < hd) { float v = KCur[kvh * hd + tid]; tg_vec[tid] = v; sq = v * v; }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * KNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_val = 0.0f;
+        if (tid < hd) {
+            k_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                k_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+        }
+        tg_red[tid] = fabs(k_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] = fmax(tg_red[tid], tg_red[tid + s]); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float ks = fmax(tg_red[0] / 448.0f, 1e-6f);
+        ulong row_idx = ulong(kvh) * ulong(p.max_seq_len) + ulong(p.pos);
+        if (tid == 0u) { KScales[row_idx] = half(ks); }
+        if (tid < hd) { KCache[row_idx * ulong(hd) + ulong(tid)] = float_to_fp8_e4m3(k_val / ks); }
+
+        float v_val = (tid < hd) ? VCur[kvh * hd + tid] : 0.0f;
+        tg_red[tid] = fabs(v_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] = fmax(tg_red[tid], tg_red[tid + s]); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float vs = fmax(tg_red[0] / 448.0f, 1e-6f);
+        if (tid == 0u) { VScales[row_idx] = half(vs); }
+        if (tid < hd) { VCache[row_idx * ulong(hd) + ulong(tid)] = float_to_fp8_e4m3(v_val / vs); }
+    }
+}
+
+// 7) Resident QKNorm + Partial RoPE + QGate + symmetric INT8 KV store at `pos`.
+kernel void tv_q4r_gqa_qknorm_rope_kv_store_int8(
+    device const float* QFull [[buffer(0)]],
+    device const float* KCur [[buffer(1)]],
+    device const float* VCur [[buffer(2)]],
+    device const float* QNorm [[buffer(3)]],
+    device const float* KNorm [[buffer(4)]],
+    device float* QRot [[buffer(5)]],
+    device float* QGate [[buffer(6)]],
+    device char* KCache [[buffer(7)]],
+    device half* KScales [[buffer(8)]],
+    device char* VCache [[buffer(9)]],
+    device half* VScales [[buffer(10)]],
+    constant Q4rQuantGqaParams& p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float tg_vec[256];
+    threadgroup float tg_red[256];
+    uint hd = p.head_dim;
+    if (tgid < p.num_q_heads) {
+        uint h = tgid, src_stride = (p.fused_q_gate != 0u) ? (2u * hd) : hd;
+        float sq = 0.0f;
+        if (tid < hd) {
+            float v = QFull[h * src_stride + tid];
+            tg_vec[tid] = v; sq = v * v;
+            if (p.fused_q_gate != 0u) { QGate[h * hd + tid] = QFull[h * src_stride + hd + tid]; }
+        }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * QNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < hd) {
+            float out_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                out_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+            QRot[h * hd + tid] = out_val;
+        }
+    } else if (tgid < p.num_q_heads + p.num_kv_heads) {
+        uint kvh = tgid - p.num_q_heads;
+        float sq = 0.0f;
+        if (tid < hd) { float v = KCur[kvh * hd + tid]; tg_vec[tid] = v; sq = v * v; }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * KNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float k_val = 0.0f;
+        if (tid < hd) {
+            k_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                k_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+        }
+        tg_red[tid] = fabs(k_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] = fmax(tg_red[tid], tg_red[tid + s]); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float ks = fmax(tg_red[0] / 127.0f, 1e-6f);
+        ulong row_idx = ulong(kvh) * ulong(p.max_seq_len) + ulong(p.pos);
+        if (tid == 0u) { KScales[row_idx] = half(ks); }
+        if (tid < hd) { KCache[row_idx * ulong(hd) + ulong(tid)] = char(clamp(int(rint(k_val / ks)), -127, 127)); }
+
+        float v_val = (tid < hd) ? VCur[kvh * hd + tid] : 0.0f;
+        tg_red[tid] = fabs(v_val);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] = fmax(tg_red[tid], tg_red[tid + s]); }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float vs = fmax(tg_red[0] / 127.0f, 1e-6f);
+        if (tid == 0u) { VScales[row_idx] = half(vs); }
+        if (tid < hd) { VCache[row_idx * ulong(hd) + ulong(tid)] = char(clamp(int(rint(v_val / vs)), -127, 127)); }
+    }
+}
+
+// 8) Resident QKNorm + Partial RoPE + QGate + g32 packed INT4 KV store at `pos` (hd % 32 == 0).
+kernel void tv_q4r_gqa_qknorm_rope_kv_store_int4(
+    device const float* QFull [[buffer(0)]],
+    device const float* KCur [[buffer(1)]],
+    device const float* VCur [[buffer(2)]],
+    device const float* QNorm [[buffer(3)]],
+    device const float* KNorm [[buffer(4)]],
+    device float* QRot [[buffer(5)]],
+    device float* QGate [[buffer(6)]],
+    device uchar* KCache [[buffer(7)]],
+    device half* KScales [[buffer(8)]],
+    device uchar* VCache [[buffer(9)]],
+    device half* VScales [[buffer(10)]],
+    constant Q4rQuantGqaParams& p [[buffer(11)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]])
+{
+    threadgroup float tg_vec[256];
+    threadgroup float tg_red[256];
+    uint hd = p.head_dim;
+    if (tgid < p.num_q_heads) {
+        uint h = tgid, src_stride = (p.fused_q_gate != 0u) ? (2u * hd) : hd;
+        float sq = 0.0f;
+        if (tid < hd) {
+            float v = QFull[h * src_stride + tid];
+            tg_vec[tid] = v; sq = v * v;
+            if (p.fused_q_gate != 0u) { QGate[h * hd + tid] = QFull[h * src_stride + hd + tid]; }
+        }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * QNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < hd) {
+            float out_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                out_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+            QRot[h * hd + tid] = out_val;
+        }
+    } else if (tgid < p.num_q_heads + p.num_kv_heads) {
+        uint kvh = tgid - p.num_q_heads;
+        float sq = 0.0f;
+        if (tid < hd) { float v = KCur[kvh * hd + tid]; tg_vec[tid] = v; sq = v * v; }
+        tg_red[tid] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+        if (tid < hd) { tg_vec[tid] = tg_vec[tid] * inv_rms * KNorm[tid]; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < hd) {
+            float k_val = tg_vec[tid];
+            if (tid < p.rotary_dim) {
+                uint pair = tid & ~1u;
+                float angle = float(p.pos) * pow(p.rope_theta, -float(pair) / float(p.rotary_dim));
+                float cs = cos(angle), sn = sin(angle), x0 = tg_vec[pair], x1 = tg_vec[pair + 1u];
+                k_val = ((tid & 1u) == 0u) ? (x0 * cs - x1 * sn) : (x1 * cs + x0 * sn);
+            }
+            uint g = tid >> 5u;
+            uint lane = tid & 31u;
+            uint groups = hd >> 5u;
+            ulong row_idx = ulong(kvh) * ulong(p.max_seq_len) + ulong(p.pos);
+            ulong g_idx = row_idx * ulong(groups) + ulong(g);
+
+            float kmax = simd_max(fabs(k_val));
+            float ks = fmax(kmax / 7.0f, 1e-6f);
+            if (lane == 0u) { KScales[g_idx] = half(ks); }
+            int qk = clamp(int(rint(k_val / ks)), -7, 7) + 8;
+            int qk_hi = simd_shuffle_down(qk, 16u);
+            if (lane < 16u) {
+                KCache[g_idx * 16ul + ulong(lane)] = uchar((qk & 0xF) | ((qk_hi & 0xF) << 4));
+            }
+
+            float v_val = VCur[kvh * hd + tid];
+            float vmax = simd_max(fabs(v_val));
+            float vs = fmax(vmax / 7.0f, 1e-6f);
+            if (lane == 0u) { VScales[g_idx] = half(vs); }
+            int qv = clamp(int(rint(v_val / vs)), -7, 7) + 8;
+            int qv_hi = simd_shuffle_down(qv, 16u);
+            if (lane < 16u) {
+                VCache[g_idx * 16ul + ulong(lane)] = uchar((qv & 0xF) | ((qv_hi & 0xF) << 4));
+            }
+        }
+    }
+}
+
+// 9) 4-SIMD-group online-softmax GQA decode reading FP8 E4M3 K/V + QGate sigmoid.
+kernel void tv_q4r_gqa_decode_attn_fp8_gated(
+    device const float* QRot [[buffer(0)]],
+    device const float* QGate [[buffer(1)]],
+    device const uchar* KCache [[buffer(2)]],
+    device const half* KScales [[buffer(3)]],
+    device const uchar* VCache [[buffer(4)]],
+    device const half* VScales [[buffer(5)]],
+    device float* AttnCtx [[buffer(6)]],
+    constant Q4rQuantGqaParams& p [[buffer(7)]],
+    uint qh [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (qh >= p.num_q_heads) { return; }
+    uint hd = p.head_dim;
+    uint kvh = min(qh / max(p.num_q_heads / p.num_kv_heads, 1u), p.num_kv_heads - 1u);
+    uint seq_len = p.pos + 1u;
+    float scale = rsqrt(float(hd));
+    threadgroup float tg_q[256], tg_m[4], tg_l[4], tg_o[4 * 256];
+    for (uint d = tid; d < hd; d += 128u) { tg_q[d] = QRot[qh * hd + d]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg = tid >> 5u, lane = tid & 31u, ob = sg * 256u;
+    uint chunks = (hd + 31u) >> 5u;
+    float q_reg[8], o_sg[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        uint d = lane + c * 32u;
+        q_reg[c] = (d < hd) ? tg_q[d] : 0.0f;
+        o_sg[c] = 0.0f;
+    }
+    float m_sg = -INFINITY, l_sg = 0.0f;
+    ulong kvh_row_base = ulong(kvh) * ulong(p.max_seq_len);
+    for (uint t = sg; t < seq_len; t += 4u) {
+        ulong row_idx = kvh_row_base + ulong(t);
+        ulong row_off = row_idx * ulong(hd);
+        float ks = float(KScales[row_idx]);
+        float vs = float(VScales[row_idx]);
+        float dot = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            uint d = lane + c * 32u;
+            if (d < hd) { dot = fma(q_reg[c], fp8_e4m3_to_float(KCache[row_off + ulong(d)]) * ks, dot); }
+        }
+        float score = simd_sum(dot) * scale;
+        float m_new = max(m_sg, score);
+        float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+        float beta = exp(score - m_new);
+        l_sg = l_sg * alpha + beta;
+        for (uint c = 0u; c < chunks; ++c) {
+            uint d = lane + c * 32u;
+            if (d < hd) {
+                float vf = fp8_e4m3_to_float(VCache[row_off + ulong(d)]) * vs;
+                o_sg[c] = fma(beta, vf, o_sg[c] * alpha);
+            }
+        }
+        m_sg = m_new;
+    }
+    if (lane == 0u) { tg_m[sg] = m_sg; tg_l[sg] = l_sg; }
+    for (uint c = 0u; c < chunks; ++c) {
+        uint d = lane + c * 32u;
+        if (d < hd) { tg_o[ob + d] = o_sg[c]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m_global = -INFINITY;
+    for (uint s = 0u; s < 4u; ++s) { if (tg_l[s] > 0.0f) { m_global = max(m_global, tg_m[s]); } }
+    float denom = 0.0f, w_s[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        if (tg_l[s] > 0.0f) { w_s[s] = exp(tg_m[s] - m_global); denom += w_s[s] * tg_l[s]; }
+        else { w_s[s] = 0.0f; }
+    }
+    float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (uint d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) { acc = fma(w_s[s], tg_o[s * 256u + d], acc); }
+        float val = acc * inv_denom;
+        if (p.fused_q_gate != 0u) { val *= q4r_kv_sigmoid(QGate[qh * hd + d]); }
+        AttnCtx[qh * hd + d] = val;
+    }
+}
+
+// 10) 4-SIMD-group online-softmax GQA decode reading symmetric INT8 K/V + QGate sigmoid.
+kernel void tv_q4r_gqa_decode_attn_int8_gated(
+    device const float* QRot [[buffer(0)]],
+    device const float* QGate [[buffer(1)]],
+    device const char* KCache [[buffer(2)]],
+    device const half* KScales [[buffer(3)]],
+    device const char* VCache [[buffer(4)]],
+    device const half* VScales [[buffer(5)]],
+    device float* AttnCtx [[buffer(6)]],
+    constant Q4rQuantGqaParams& p [[buffer(7)]],
+    uint qh [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (qh >= p.num_q_heads) { return; }
+    uint hd = p.head_dim;
+    uint kvh = min(qh / max(p.num_q_heads / p.num_kv_heads, 1u), p.num_kv_heads - 1u);
+    uint seq_len = p.pos + 1u;
+    float scale = rsqrt(float(hd));
+    threadgroup float tg_q[256], tg_m[4], tg_l[4], tg_o[4 * 256];
+    for (uint d = tid; d < hd; d += 128u) { tg_q[d] = QRot[qh * hd + d]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg = tid >> 5u, lane = tid & 31u, ob = sg * 256u;
+    uint chunks = (hd + 31u) >> 5u;
+    float q_reg[8], o_sg[8];
+    for (uint c = 0u; c < 8u; ++c) {
+        uint d = lane + c * 32u;
+        q_reg[c] = (d < hd) ? tg_q[d] : 0.0f;
+        o_sg[c] = 0.0f;
+    }
+    float m_sg = -INFINITY, l_sg = 0.0f;
+    ulong kvh_row_base = ulong(kvh) * ulong(p.max_seq_len);
+    for (uint t = sg; t < seq_len; t += 4u) {
+        ulong row_idx = kvh_row_base + ulong(t);
+        ulong row_off = row_idx * ulong(hd);
+        float ks = float(KScales[row_idx]);
+        float vs = float(VScales[row_idx]);
+        float dot = 0.0f;
+        for (uint c = 0u; c < chunks; ++c) {
+            uint d = lane + c * 32u;
+            if (d < hd) { dot = fma(q_reg[c], float(KCache[row_off + ulong(d)]) * ks, dot); }
+        }
+        float score = simd_sum(dot) * scale;
+        float m_new = max(m_sg, score);
+        float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+        float beta = exp(score - m_new);
+        l_sg = l_sg * alpha + beta;
+        for (uint c = 0u; c < chunks; ++c) {
+            uint d = lane + c * 32u;
+            if (d < hd) {
+                float vf = float(VCache[row_off + ulong(d)]) * vs;
+                o_sg[c] = fma(beta, vf, o_sg[c] * alpha);
+            }
+        }
+        m_sg = m_new;
+    }
+    if (lane == 0u) { tg_m[sg] = m_sg; tg_l[sg] = l_sg; }
+    for (uint c = 0u; c < chunks; ++c) {
+        uint d = lane + c * 32u;
+        if (d < hd) { tg_o[ob + d] = o_sg[c]; }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m_global = -INFINITY;
+    for (uint s = 0u; s < 4u; ++s) { if (tg_l[s] > 0.0f) { m_global = max(m_global, tg_m[s]); } }
+    float denom = 0.0f, w_s[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        if (tg_l[s] > 0.0f) { w_s[s] = exp(tg_m[s] - m_global); denom += w_s[s] * tg_l[s]; }
+        else { w_s[s] = 0.0f; }
+    }
+    float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (uint d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) { acc = fma(w_s[s], tg_o[s * 256u + d], acc); }
+        float val = acc * inv_denom;
+        if (p.fused_q_gate != 0u) { val *= q4r_kv_sigmoid(QGate[qh * hd + d]); }
+        AttnCtx[qh * hd + d] = val;
+    }
+}
+
+// 11) 4-SIMD-group online-softmax GQA decode reading packed g32 INT4 K/V + QGate sigmoid.
+kernel void tv_q4r_gqa_decode_attn_int4_gated(
+    device const float* QRot [[buffer(0)]],
+    device const float* QGate [[buffer(1)]],
+    device const uchar* KCache [[buffer(2)]],
+    device const half* KScales [[buffer(3)]],
+    device const uchar* VCache [[buffer(4)]],
+    device const half* VScales [[buffer(5)]],
+    device float* AttnCtx [[buffer(6)]],
+    constant Q4rQuantGqaParams& p [[buffer(7)]],
+    uint qh [[threadgroup_position_in_grid]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    if (qh >= p.num_q_heads) { return; }
+    uint hd = p.head_dim;
+    uint groups = hd >> 5u;
+    uint kvh = min(qh / max(p.num_q_heads / p.num_kv_heads, 1u), p.num_kv_heads - 1u);
+    uint seq_len = p.pos + 1u;
+    float scale = rsqrt(float(hd));
+    threadgroup float tg_q[256], tg_m[4], tg_l[4], tg_o[4 * 256];
+    for (uint d = tid; d < hd; d += 128u) { tg_q[d] = QRot[qh * hd + d]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint sg = tid >> 5u, lane = tid & 31u, ob = sg * 256u;
+    uint lane_half = lane & 15u;
+    bool is_hi = (lane >= 16u);
+    float q_reg[8], o_sg[8];
+    for (uint g = 0u; g < groups; ++g) {
+        q_reg[g] = tg_q[g * 32u + lane];
+        o_sg[g] = 0.0f;
+    }
+    float m_sg = -INFINITY, l_sg = 0.0f;
+    ulong kvh_row_base = ulong(kvh) * ulong(p.max_seq_len);
+    for (uint t = sg; t < seq_len; t += 4u) {
+        ulong g_base = (kvh_row_base + ulong(t)) * ulong(groups);
+        float dot = 0.0f;
+        for (uint g = 0u; g < groups; ++g) {
+            ulong gi = g_base + ulong(g);
+            float ks = float(KScales[gi]);
+            uchar packed = KCache[gi * 16ul + ulong(lane_half)];
+            int qk = int(is_hi ? (packed >> 4u) : (packed & 0xFu)) - 8;
+            dot = fma(q_reg[g], float(qk) * ks, dot);
+        }
+        float score = simd_sum(dot) * scale;
+        float m_new = max(m_sg, score);
+        float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+        float beta = exp(score - m_new);
+        l_sg = l_sg * alpha + beta;
+        for (uint g = 0u; g < groups; ++g) {
+            ulong gi = g_base + ulong(g);
+            float vs = float(VScales[gi]);
+            uchar packed = VCache[gi * 16ul + ulong(lane_half)];
+            int qv = int(is_hi ? (packed >> 4u) : (packed & 0xFu)) - 8;
+            o_sg[g] = fma(beta, float(qv) * vs, o_sg[g] * alpha);
+        }
+        m_sg = m_new;
+    }
+    if (lane == 0u) { tg_m[sg] = m_sg; tg_l[sg] = l_sg; }
+    for (uint g = 0u; g < groups; ++g) {
+        tg_o[ob + g * 32u + lane] = o_sg[g];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float m_global = -INFINITY;
+    for (uint s = 0u; s < 4u; ++s) { if (tg_l[s] > 0.0f) { m_global = max(m_global, tg_m[s]); } }
+    float denom = 0.0f, w_s[4];
+    for (uint s = 0u; s < 4u; ++s) {
+        if (tg_l[s] > 0.0f) { w_s[s] = exp(tg_m[s] - m_global); denom += w_s[s] * tg_l[s]; }
+        else { w_s[s] = 0.0f; }
+    }
+    float inv_denom = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+    for (uint d = tid; d < hd; d += 128u) {
+        float acc = 0.0f;
+        for (uint s = 0u; s < 4u; ++s) { acc = fma(w_s[s], tg_o[s * 256u + d], acc); }
+        float val = acc * inv_denom;
+        if (p.fused_q_gate != 0u) { val *= q4r_kv_sigmoid(QGate[qh * hd + d]); }
+        AttnCtx[qh * hd + d] = val;
+    }
+}
 "#;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -999,5 +1542,226 @@ mod gpu_tests {
             assert!((f64::from(norm_out[i]) - exp_norm).abs() < 1e-4);
             assert!((f64::from(swi_out[i]) - exp_swi).abs() < 1e-4);
         }
+    }
+
+    fn build_hd64_resident_upload() -> crate::metal_qwen4_resident::Qwen4ModelUpload {
+        use crate::metal_qwen4_resident::{
+            Qwen4AttnUpload, Qwen4DeltaNetUpload, Qwen4ExpertTensorSpec, Qwen4FullAttnUpload,
+            Qwen4HcUpload, Qwen4LayerUpload, Qwen4MoEUpload, Qwen4ModelUpload, Qwen4QuantKind,
+            Qwen4QuantMatrixSpec, Qwen4ResidentConfig,
+        };
+        let det_vec = |n: usize, seed: u64, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| {
+                    let x = (i as u64)
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(seed.wrapping_mul(1442695040888963407));
+                    let u = ((x >> 33) as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let f32_mat = |rows: usize, cols: usize, seed: u64, scale: f32| -> Qwen4QuantMatrixSpec {
+            let vals = det_vec(rows * cols, seed, scale);
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Qwen4QuantMatrixSpec {
+                rows,
+                cols,
+                kind: Qwen4QuantKind::F32,
+                raw_bytes: raw,
+            }
+        };
+        let f32_exps = |n_e: usize, rows: usize, cols: usize, seed: u64, scale: f32| {
+            let vals = det_vec(n_e * rows * cols, seed, scale);
+            let mut raw = Vec::with_capacity(vals.len() * 4);
+            for v in vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            Qwen4ExpertTensorSpec {
+                num_experts: n_e,
+                rows,
+                cols,
+                kind: Qwen4QuantKind::F32,
+                raw_bytes: raw,
+            }
+        };
+        let cfg = Qwen4ResidentConfig {
+            num_layers: 2,
+            hidden_size: 64,
+            hc_count: 4,
+            hc_low_rank: 16,
+            vocab_size: 128,
+            max_seq_len: 32,
+            rms_eps: 1e-6,
+            rope_theta: 10_000_000.0,
+            partial_rotary_dim: 16,
+            full_attn_heads: 4,
+            full_attn_kv_heads: 2,
+            full_attn_head_dim: 64,
+            deltanet_num_k_heads: 2,
+            deltanet_num_v_heads: 4,
+            deltanet_k_dim: 16,
+            deltanet_v_dim: 16,
+            deltanet_conv_kernel: 4,
+            num_experts: 8,
+            expert_top_k: 2,
+            expert_ffn_dim: 32,
+            shared_ffn_dim: 32,
+            ple_layer_idx: None,
+            ple_conv_kernel: 0,
+            ple_conv_dilation: 1,
+        };
+        let hc_dim = cfg.hc_count * cfg.hidden_size;
+        let make_hc = |seed: u64, inject_rows: usize| Qwen4HcUpload {
+            norm: vec![1.0_f32; hc_dim],
+            down_inject: f32_mat(cfg.hc_low_rank + inject_rows, hc_dim, seed, 0.08),
+            up: f32_mat(hc_dim, cfg.hc_low_rank, seed + 1, 0.08),
+        };
+        let make_moe = |seed: u64| Qwen4MoEUpload {
+            router_w: det_vec(cfg.num_experts * cfg.hidden_size, seed, 0.1),
+            shexp_gate_inp: det_vec(cfg.hidden_size, seed + 1, 0.1),
+            gate_exps: f32_exps(
+                cfg.num_experts,
+                cfg.expert_ffn_dim,
+                cfg.hidden_size,
+                seed + 2,
+                0.08,
+            ),
+            up_exps: f32_exps(
+                cfg.num_experts,
+                cfg.expert_ffn_dim,
+                cfg.hidden_size,
+                seed + 3,
+                0.08,
+            ),
+            down_exps: f32_exps(
+                cfg.num_experts,
+                cfg.hidden_size,
+                cfg.expert_ffn_dim,
+                seed + 4,
+                0.08,
+            ),
+            shexp_gate: f32_mat(cfg.shared_ffn_dim, cfg.hidden_size, seed + 5, 0.08),
+            shexp_up: f32_mat(cfg.shared_ffn_dim, cfg.hidden_size, seed + 6, 0.08),
+            shexp_down: f32_mat(cfg.hidden_size, cfg.shared_ffn_dim, seed + 7, 0.08),
+        };
+        let k_total = cfg.deltanet_num_k_heads * cfg.deltanet_k_dim;
+        let v_total = cfg.deltanet_num_v_heads * cfg.deltanet_v_dim;
+        let conv_ch = 2 * k_total + v_total;
+        let layer0 = Qwen4LayerUpload {
+            hc_attn: make_hc(10, cfg.hc_count),
+            ple: None,
+            attn: Qwen4AttnUpload::DeltaNet(Qwen4DeltaNetUpload {
+                qkv_gate: f32_mat(conv_ch + v_total, cfg.hidden_size, 20, 0.08),
+                beta_alpha: f32_mat(2 * cfg.deltanet_num_v_heads, cfg.hidden_size, 21, 0.08),
+                conv1d: det_vec(conv_ch * cfg.deltanet_conv_kernel, 22, 0.1),
+                ssm_a: vec![-0.5_f32; cfg.deltanet_num_v_heads],
+                dt_bias: vec![0.1_f32; cfg.deltanet_num_v_heads],
+                ssm_norm: vec![1.0_f32; cfg.deltanet_v_dim],
+                ssm_out: f32_mat(cfg.hidden_size, v_total, 23, 0.08),
+            }),
+            hc_ffn: make_hc(30, cfg.hc_count),
+            moe: make_moe(40),
+        };
+        let q_total = cfg.full_attn_heads * cfg.full_attn_head_dim;
+        let kv_total = cfg.full_attn_kv_heads * cfg.full_attn_head_dim;
+        let layer1 = Qwen4LayerUpload {
+            hc_attn: make_hc(50, cfg.hc_count),
+            ple: None,
+            attn: Qwen4AttnUpload::FullAttn(Qwen4FullAttnUpload {
+                wq: f32_mat(2 * q_total, cfg.hidden_size, 70, 0.08),
+                wk: f32_mat(kv_total, cfg.hidden_size, 71, 0.08),
+                wv: f32_mat(kv_total, cfg.hidden_size, 72, 0.08),
+                wo: f32_mat(cfg.hidden_size, q_total, 73, 0.08),
+                q_norm: vec![1.0_f32; cfg.full_attn_head_dim],
+                k_norm: vec![1.0_f32; cfg.full_attn_head_dim],
+            }),
+            hc_ffn: make_hc(80, cfg.hc_count),
+            moe: make_moe(90),
+        };
+        Qwen4ModelUpload {
+            config: cfg.clone(),
+            layers: vec![layer0, layer1],
+            output_hc: make_hc(100, 0),
+            output_weight: f32_mat(cfg.vocab_size, cfg.hidden_size, 110, 0.15),
+        }
+    }
+
+    #[test]
+    fn live_apple_gpu_resident_session_fp16_fp8_int8_int4_kv_parity_and_vram_savings() {
+        use crate::metal_qwen4_kv_sparse_wire::KvStorageMode;
+        use crate::metal_qwen4_resident::MetalResidentQwen4Session;
+
+        let upload = build_hd64_resident_upload();
+        let hidden = upload.config.hidden_size;
+        let prompt_embs: Vec<Vec<f32>> = (0..6)
+            .map(|t| {
+                (0..hidden)
+                    .map(|d| (((t * 17 + d) as f32) * 0.21).sin() * 0.6)
+                    .collect()
+            })
+            .collect();
+        let prompt_refs: Vec<&[f32]> = prompt_embs.iter().map(Vec::as_slice).collect();
+        let ples: Vec<Option<&[f32]>> = vec![None; prompt_refs.len()];
+        let decode_emb: Vec<f32> = (0..hidden)
+            .map(|d| (((d + 9) as f32) * 0.17).cos() * 0.5)
+            .collect();
+
+        let run_mode = |mode: KvStorageMode| -> (usize, Vec<f32>, u32) {
+            let mut sess =
+                MetalResidentQwen4Session::new_with_kv_mode(upload.clone(), mode).unwrap();
+            assert_eq!(sess.kv_storage_mode(), mode);
+            let kv_bytes = sess.total_kv_cache_bytes();
+            sess.prefill_tokens_batch(&prompt_refs, &ples, 0).unwrap();
+            let logits = sess
+                .step_token_logits(&decode_emb, None, prompt_refs.len())
+                .unwrap();
+            let tok = sess
+                .step_token_argmax(&decode_emb, None, prompt_refs.len() + 1)
+                .unwrap();
+            (kv_bytes, logits, tok)
+        };
+
+        let (fp16_bytes, fp16_logits, fp16_tok) = run_mode(KvStorageMode::Fp16);
+        let (fp8_bytes, fp8_logits, fp8_tok) = run_mode(KvStorageMode::Fp8E4m3);
+        let (int8_bytes, int8_logits, int8_tok) = run_mode(KvStorageMode::Int8);
+        let (int4_bytes, int4_logits, int4_tok) = run_mode(KvStorageMode::Int4);
+
+        // Exact VRAM checks: FP8/INT8 ~51.5% of FP16 at hd=64; INT4 = 18/64 = 28.125% (3.55x savings)
+        assert_eq!(fp8_bytes, int8_bytes);
+        assert!(
+            fp8_bytes * 100 <= fp16_bytes * 53,
+            "FP8 KV ({fp8_bytes}) should save ~48-50% vs FP16 ({fp16_bytes})"
+        );
+        assert_eq!(
+            int4_bytes * 64,
+            fp16_bytes * 18,
+            "INT4 g32 KV ({int4_bytes}) should be exact 18/64 (3.556x smaller) vs FP16 ({fp16_bytes})"
+        );
+
+        let max_diff = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f32, f32::max)
+        };
+        let fp8_diff = max_diff(&fp16_logits, &fp8_logits);
+        let int8_diff = max_diff(&fp16_logits, &int8_logits);
+        let int4_diff = max_diff(&fp16_logits, &int4_logits);
+        assert!(fp8_diff < 5e-2, "FP8 resident logits diverged: {fp8_diff}");
+        assert!(
+            int8_diff < 5e-2,
+            "INT8 resident logits diverged: {int8_diff}"
+        );
+        assert!(
+            int4_diff < 1.5e-1,
+            "INT4 resident logits diverged: {int4_diff}"
+        );
+        assert_eq!(fp8_tok, fp16_tok, "FP8 argmax diverged from FP16");
+        assert_eq!(int8_tok, fp16_tok, "INT8 argmax diverged from FP16");
+        assert_eq!(int4_tok, fp16_tok, "INT4 argmax diverged from FP16");
     }
 }
