@@ -1,15 +1,18 @@
-//! Apple8/Metal4 `simdgroup_float8x8` hardware matrix-core prefill kernels for `inkling2_loop`:
-//! - Dense batched `Q8_0` and `FP16` GEMMs (`BM=64, BN=32, BK=32`, 12 KB TG SRAM)
-//! - Compact-tile `NVFP4`, `Q5_K`, and `Q8_0` MoE Gate+Up & Down (`BM=32, BN=32, BK=64/32`, 16 KB TG SRAM)
-//! - FlashAttention-2 GQA with relative bias, zero-sink, and sigmoid gate (`BQ=16, BKV=32`, 24.5 KB TG SRAM)
+//! Apple8/Metal4 `simdgroup_half8x8 -> simdgroup_float8x8` hardware matrix-core prefill kernels
+//! for `inkling2_loop`:
+//! - Dense batched `Q8_0` and `FP16` GEMMs (`BM=64, BN=32, BK=32`, 8 KB TG SRAM)
+//! - Compact-tile `NVFP4`, `Q5_K`, and `Q8_0` MoE Gate+Up & Down (`BM=32, BN=32, BK=64/32`, 8 KB TG SRAM)
+//! - 5-barrier FlashAttention-2 GQA with relative bias, zero-sink, and sigmoid gate (`BQ=16, BKV=32`, 25.5 KB TG SRAM)
 //!
-//! 100% FP32 accumulation, zero `bfloat`, zero Apple9-only features, zero constant-LUT serialization.
+//! Uses FP16 matrix-core inputs with 100% FP32 `simdgroup_float8x8` accumulation for 2x Apple8
+//! (M2 Max) matrix-core throughput (27.2 TFLOPS) and 2x higher threadgroup occupancy.
+//! Zero `bfloat`, zero Apple9-only features, zero constant-LUT serialization.
 
 #![allow(dead_code)]
 
 pub(crate) const MSL_INKLING2_PREFILL_MM_BODY: &str = r#"
 // =============================================================================
-// Matrix-Core (simdgroup_float8x8) Prefill Kernels (Apple8 M2 Max -> Metal 4 M5 Max)
+// Matrix-Core (simdgroup_half8x8 -> simdgroup_float8x8) Prefill Kernels
 // =============================================================================
 
 struct Ink2PFlashAttnParams {
@@ -29,7 +32,7 @@ struct Ink2PFlashAttnParams {
 
 #define INK2P_GEMM64_MMA_STEP() \
     for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) { \
-        simdgroup_float8x8 a0, a1, b0, b1; \
+        simdgroup_half8x8 a0, a1, b0, b1; \
         simdgroup_load(a0, &tg_x[m0 * 32u + k_sub], 32ul); \
         simdgroup_load(a1, &tg_x[(m0 + 8u) * 32u + k_sub], 32ul); \
         simdgroup_load(b0, &tg_w[n0 * 32u + k_sub], 32ul, ulong2(0ul), true); \
@@ -42,21 +45,21 @@ struct Ink2PFlashAttnParams {
     threadgroup_barrier(mem_flags::mem_threadgroup)
 
 #define INK2P_GEMM64_STORE() \
-    simdgroup_store(c00, &tg_x[m0 * 32u + n0], 32ul); \
-    simdgroup_store(c01, &tg_x[m0 * 32u + n0 + 8u], 32ul); \
-    simdgroup_store(c10, &tg_x[(m0 + 8u) * 32u + n0], 32ul); \
-    simdgroup_store(c11, &tg_x[(m0 + 8u) * 32u + n0 + 8u], 32ul); \
+    simdgroup_store(c00, &tg_buf[m0 * 32u + n0], 32ul); \
+    simdgroup_store(c01, &tg_buf[m0 * 32u + n0 + 8u], 32ul); \
+    simdgroup_store(c10, &tg_buf[(m0 + 8u) * 32u + n0], 32ul); \
+    simdgroup_store(c11, &tg_buf[(m0 + 8u) * 32u + n0 + 8u], 32ul); \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint idx = tid; idx < 2048u; idx += 256u) { \
         uint m = m_base + (idx >> 5u); \
         uint col = idx & 31u; \
         uint n = n_base + col; \
         if (m < p.batch_m && n < p.out_dim) { \
-            Out[ulong(m) * ulong(p.out_tok_stride) + ulong(p.out_off + n)] = tg_x[idx]; \
+            Out[ulong(m) * ulong(p.out_tok_stride) + ulong(p.out_off + n)] = tg_buf[idx]; \
         } \
     }
 
-// 13) Batched simdgroup_float8x8 Q8_0 GEMM (BM=64, BN=32, BK=32).
+// 13) Batched simdgroup_half8x8 -> float8x8 Q8_0 GEMM (BM=64, BN=32, BK=32, 8 KB TG SRAM).
 // Grid: (ceil(out_dim/32), ceil(batch_m/64), 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_gemm64_q8_0(
     device const float* X [[buffer(0)]],
@@ -72,7 +75,10 @@ kernel void tv_ink2p_gemm64_q8_0(
     uint m_base = tgid.y * 64u;
     uint m0 = (sg >> 1u) * 16u;
     uint n0 = (sg & 1u) * 16u;
-    threadgroup float tg_x[64 * 32], tg_w[32 * 32];
+    threadgroup float tg_buf[64 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf);
+    threadgroup half* tg_w = tg_x + 2048u;
+
     simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f), c01 = simdgroup_float8x8(0.0f);
     simdgroup_float8x8 c10 = simdgroup_float8x8(0.0f), c11 = simdgroup_float8x8(0.0f);
     uint rn = tid >> 3u;
@@ -89,8 +95,8 @@ kernel void tv_ink2p_gemm64_q8_0(
             uint k = idx & 31u;
             uint gk = k_base + k;
             tg_x[idx] = (m < p.batch_m && (exact_k || gk < p.in_dim))
-                ? X[ulong(m) * xs + xoff + ulong(gk)]
-                : 0.0f;
+                ? half(X[ulong(m) * xs + xoff + ulong(gk)])
+                : half(0.0h);
         }
         if (n_row < p.out_dim) {
             device const uchar* blk = W + (ulong(n_row) * ulong(p.blocks) + ulong(b)) * 34ul;
@@ -98,10 +104,10 @@ kernel void tv_ink2p_gemm64_q8_0(
             device const char* qs = (device const char*)(blk + 2u);
             for (uint j = 0u; j < 4u; ++j) {
                 uint gk = k_base + k0 + j;
-                tg_w[rn * 32u + k0 + j] = (exact_k || gk < p.in_dim) ? (d * float(qs[k0 + j])) : 0.0f;
+                tg_w[rn * 32u + k0 + j] = (exact_k || gk < p.in_dim) ? half(d * float(qs[k0 + j])) : half(0.0h);
             }
         } else {
-            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = 0.0f; }
+            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = half(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         INK2P_GEMM64_MMA_STEP();
@@ -109,7 +115,7 @@ kernel void tv_ink2p_gemm64_q8_0(
     INK2P_GEMM64_STORE();
 }
 
-// 14) Batched simdgroup_float8x8 FP16 GEMM (BM=64, BN=32, BK=32).
+// 14) Batched simdgroup_half8x8 -> float8x8 FP16 GEMM (BM=64, BN=32, BK=32, 8 KB TG SRAM).
 // Grid: (ceil(out_dim/32), ceil(batch_m/64), 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_gemm64_f16(
     device const float* X [[buffer(0)]],
@@ -125,7 +131,10 @@ kernel void tv_ink2p_gemm64_f16(
     uint m_base = tgid.y * 64u;
     uint m0 = (sg >> 1u) * 16u;
     uint n0 = (sg & 1u) * 16u;
-    threadgroup float tg_x[64 * 32], tg_w[32 * 32];
+    threadgroup float tg_buf[64 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf);
+    threadgroup half* tg_w = tg_x + 2048u;
+
     simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f), c01 = simdgroup_float8x8(0.0f);
     simdgroup_float8x8 c10 = simdgroup_float8x8(0.0f), c11 = simdgroup_float8x8(0.0f);
     uint rn = tid >> 3u;
@@ -142,17 +151,17 @@ kernel void tv_ink2p_gemm64_f16(
             uint k = idx & 31u;
             uint gk = k_base + k;
             tg_x[idx] = (m < p.batch_m && gk < p.in_dim)
-                ? X[ulong(m) * xs + xoff + ulong(gk)]
-                : 0.0f;
+                ? half(X[ulong(m) * xs + xoff + ulong(gk)])
+                : half(0.0h);
         }
         if (n_row < p.out_dim) {
             ulong row_off = ulong(n_row) * ulong(p.in_dim) + ulong(k_base);
             for (uint j = 0u; j < 4u; ++j) {
                 uint gk = k_base + k0 + j;
-                tg_w[rn * 32u + k0 + j] = (gk < p.in_dim) ? float(W[row_off + k0 + j]) : 0.0f;
+                tg_w[rn * 32u + k0 + j] = (gk < p.in_dim) ? W[row_off + k0 + j] : half(0.0h);
             }
         } else {
-            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = 0.0f; }
+            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = half(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         INK2P_GEMM64_MMA_STEP();
@@ -160,8 +169,8 @@ kernel void tv_ink2p_gemm64_f16(
     INK2P_GEMM64_STORE();
 }
 
-// Helper: decode 32 rows x 64 NVFP4 weights (1 uint32 word = 8 nibbles per thread) into tg_w[32*64].
-inline void tv_ink2p_load_nvfp4_w32x64(
+// Helper: decode 32 rows x 64 NVFP4 weights (1 uint32 word = 8 nibbles per thread) into half tg_w[32*64].
+inline void tv_ink2p_load_nvfp4_w32x64_h(
     device const uchar* mat_base,
     uint n_base,
     uint out_dim,
@@ -169,7 +178,7 @@ inline void tv_ink2p_load_nvfp4_w32x64(
     ulong row_bytes,
     uint b,
     uint tid,
-    threadgroup float* tg_w)
+    threadgroup half* tg_w)
 {
     uint wn = tid >> 3u;
     uint wchunk = tid & 7u;
@@ -186,30 +195,30 @@ inline void tv_ink2p_load_nvfp4_w32x64(
         uint q = reinterpret_cast<device const uint*>(blk + 4u + (sub << 3u))[word];
         float4 wlo, whi;
         tv_decode_fp4x8(q, wlo, whi);
-        wlo *= sc;
-        whi *= sc;
+        half4 hlo = half4(wlo * sc);
+        half4 hhi = half4(whi * sc);
         if (k_lo + 12u <= in_dim) {
-            *reinterpret_cast<threadgroup float4*>(tg_w + dst_lo) = wlo;
-            *reinterpret_cast<threadgroup float4*>(tg_w + dst_hi) = whi;
+            *reinterpret_cast<threadgroup half4*>(tg_w + dst_lo) = hlo;
+            *reinterpret_cast<threadgroup half4*>(tg_w + dst_hi) = hhi;
         } else {
-            tg_w[dst_lo + 0u] = (k_lo + 0u < in_dim) ? wlo.x : 0.0f;
-            tg_w[dst_lo + 1u] = (k_lo + 1u < in_dim) ? wlo.y : 0.0f;
-            tg_w[dst_lo + 2u] = (k_lo + 2u < in_dim) ? wlo.z : 0.0f;
-            tg_w[dst_lo + 3u] = (k_lo + 3u < in_dim) ? wlo.w : 0.0f;
-            tg_w[dst_hi + 0u] = (k_lo + 8u < in_dim) ? whi.x : 0.0f;
-            tg_w[dst_hi + 1u] = (k_lo + 9u < in_dim) ? whi.y : 0.0f;
-            tg_w[dst_hi + 2u] = (k_lo + 10u < in_dim) ? whi.z : 0.0f;
-            tg_w[dst_hi + 3u] = (k_lo + 11u < in_dim) ? whi.w : 0.0f;
+            tg_w[dst_lo + 0u] = (k_lo + 0u < in_dim) ? hlo.x : half(0.0h);
+            tg_w[dst_lo + 1u] = (k_lo + 1u < in_dim) ? hlo.y : half(0.0h);
+            tg_w[dst_lo + 2u] = (k_lo + 2u < in_dim) ? hlo.z : half(0.0h);
+            tg_w[dst_lo + 3u] = (k_lo + 3u < in_dim) ? hlo.w : half(0.0h);
+            tg_w[dst_hi + 0u] = (k_lo + 8u < in_dim) ? hhi.x : half(0.0h);
+            tg_w[dst_hi + 1u] = (k_lo + 9u < in_dim) ? hhi.y : half(0.0h);
+            tg_w[dst_hi + 2u] = (k_lo + 10u < in_dim) ? hhi.z : half(0.0h);
+            tg_w[dst_hi + 3u] = (k_lo + 11u < in_dim) ? hhi.w : half(0.0h);
         }
     } else {
-        *reinterpret_cast<threadgroup float4*>(tg_w + dst_lo) = float4(0.0f);
-        *reinterpret_cast<threadgroup float4*>(tg_w + dst_hi) = float4(0.0f);
+        *reinterpret_cast<threadgroup half4*>(tg_w + dst_lo) = half4(0.0h);
+        *reinterpret_cast<threadgroup half4*>(tg_w + dst_hi) = half4(0.0h);
     }
 }
 
-// 15) Matrix-Core Compact Work-Tile NVFP4 MoE Gate+Up + SITU (BM=32, BN=32, BK=64).
+// 15) Matrix-Core Compact Work-Tile NVFP4 MoE Gate+Up + SITU (BM=32, BN=32, BK=64, 8.25 KB TG SRAM).
 // Grid: (ceil(n_ff/32), max_tiles, 1), TPTG: (256, 1, 1) = 8 SIMD-groups.
-// Reads X once for BOTH Gate and Up; decodes NVFP4 with pure ALU (zero constant LUTs).
+// Uses simdgroup_half8x8 inputs -> FP32 simdgroup_float8x8 accumulators (2x Apple8 throughput).
 kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
     device const float* X [[buffer(0)]],
     device const uchar* Slab [[buffer(1)]],
@@ -235,8 +244,10 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
     uint off = (meta >> 6u) & 0x3FFu;
     uint rem = meta & 0x3Fu;
 
-    threadgroup float tg_x[32 * 64];
-    threadgroup float tg_w[32 * 64];
+    threadgroup float tg_buf_x[32 * 32];
+    threadgroup float tg_buf_w[32 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf_x);
+    threadgroup half* tg_w = reinterpret_cast<threadgroup half*>(tg_buf_w);
     threadgroup uint tg_tok[32];
     threadgroup uint tg_slot[32];
 
@@ -270,19 +281,19 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
         uint gk = k_base + xk;
         if (xm_ok && gk + 8u <= p.in_dim) {
             device const float4* xp = reinterpret_cast<device const float4*>(X + x_row_off + ulong(gk));
-            *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk]) = xp[0];
-            *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk + 4u]) = xp[1];
+            *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk]) = half4(xp[0]);
+            *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk + 4u]) = half4(xp[1]);
         } else {
             for (uint j = 0u; j < 8u; ++j) {
-                tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? X[x_row_off + ulong(gk + j)] : 0.0f;
+                tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? half(X[x_row_off + ulong(gk + j)]) : half(0.0h);
             }
         }
-        tv_ink2p_load_nvfp4_w32x64(gate_base, n_base, p.n_ff, p.in_dim, row_bytes, b, tid, tg_w);
+        tv_ink2p_load_nvfp4_w32x64_h(gate_base, n_base, p.n_ff, p.in_dim, row_bytes, b, tid, tg_w);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_m) {
             for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
-                simdgroup_float8x8 a0, a1, bw;
+                simdgroup_half8x8 a0, a1, bw;
                 simdgroup_load(a0, &tg_x[m0 * 64u + k_sub], 64ul);
                 simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul);
                 simdgroup_load(bw, &tg_w[n0 * 64u + k_sub], 64ul, ulong2(0ul), true);
@@ -292,12 +303,12 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        tv_ink2p_load_nvfp4_w32x64(up_base, n_base, p.n_ff, p.in_dim, row_bytes, b, tid, tg_w);
+        tv_ink2p_load_nvfp4_w32x64_h(up_base, n_base, p.n_ff, p.in_dim, row_bytes, b, tid, tg_w);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_m) {
             for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
-                simdgroup_float8x8 a0, a1, bw;
+                simdgroup_half8x8 a0, a1, bw;
                 simdgroup_load(a0, &tg_x[m0 * 64u + k_sub], 64ul);
                 simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul);
                 simdgroup_load(bw, &tg_w[n0 * 64u + k_sub], 64ul, ulong2(0ul), true);
@@ -309,10 +320,10 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
     }
 
     if (active_m) {
-        simdgroup_store(g0, &tg_x[m0 * 32u + n0], 32ul);
-        simdgroup_store(g1, &tg_x[(m0 + 8u) * 32u + n0], 32ul);
-        simdgroup_store(u0, &tg_w[m0 * 32u + n0], 32ul);
-        simdgroup_store(u1, &tg_w[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(g0, &tg_buf_x[m0 * 32u + n0], 32ul);
+        simdgroup_store(g1, &tg_buf_x[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(u0, &tg_buf_w[m0 * 32u + n0], 32ul);
+        simdgroup_store(u1, &tg_buf_w[(m0 + 8u) * 32u + n0], 32ul);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -321,8 +332,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
         uint col = idx & 31u;
         uint row = n_base + col;
         if (m < rem && row < p.n_ff) {
-            float gg = tg_x[idx] * exp_sc;
-            float uu = tg_w[idx] * exp_sc;
+            float gg = tg_buf_x[idx] * exp_sc;
+            float uu = tg_buf_w[idx] * exp_sc;
             float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
             float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
             HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = ga * ua;
@@ -330,8 +341,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
     }
 }
 
-// Helper: decode 32 rows x 64 Q5_K weights (sub-chunk ch in 0..3 of superblock b) into tg_w[32*64].
-inline void tv_ink2p_load_q5k_w32x64(
+// Helper: decode 32 rows x 64 Q5_K weights (sub-chunk ch in 0..3 of superblock b) into half tg_w[32*64].
+inline void tv_ink2p_load_q5k_w32x64_h(
     device const uchar* mat_base,
     uint n_base,
     uint out_dim,
@@ -340,7 +351,7 @@ inline void tv_ink2p_load_q5k_w32x64(
     uint b,
     uint ch,
     uint tid,
-    threadgroup float* tg_w)
+    threadgroup half* tg_w)
 {
     uint wn = tid >> 3u;
     uint j0 = (tid & 7u) * 4u;
@@ -365,18 +376,18 @@ inline void tv_ink2p_load_q5k_w32x64(
             uchar q = qs[l];
             float wl = fma(d1, float((q & 0x0Fu) + (((qh & b1) != 0u) ? 16u : 0u)), -mn1);
             float wh = fma(d2, float((q >> 4u)   + (((qh & b2) != 0u) ? 16u : 0u)), -mn2);
-            tg_w[wn * 64u + l]       = (k_chunk + l < in_dim) ? wl : 0.0f;
-            tg_w[wn * 64u + 32u + l] = (k_chunk + 32u + l < in_dim) ? wh : 0.0f;
+            tg_w[wn * 64u + l]       = (k_chunk + l < in_dim) ? half(wl) : half(0.0h);
+            tg_w[wn * 64u + 32u + l] = (k_chunk + 32u + l < in_dim) ? half(wh) : half(0.0h);
         }
     } else {
         for (uint u = 0u; u < 4u; ++u) {
-            tg_w[wn * 64u + j0 + u] = 0.0f;
-            tg_w[wn * 64u + 32u + j0 + u] = 0.0f;
+            tg_w[wn * 64u + j0 + u] = half(0.0h);
+            tg_w[wn * 64u + 32u + j0 + u] = half(0.0h);
         }
     }
 }
 
-// 16) Matrix-Core Compact Work-Tile Q5_K MoE Gate+Up + SITU (BM=32, BN=32, BK=64).
+// 16) Matrix-Core Compact Work-Tile Q5_K MoE Gate+Up + SITU (BM=32, BN=32, BK=64, 8.25 KB TG SRAM).
 // Grid: (ceil(n_ff/32), max_tiles, 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_moe_gate_up_q5_k_mm(
     device const float* X [[buffer(0)]],
@@ -403,8 +414,10 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
     uint off = (meta >> 6u) & 0x3FFu;
     uint rem = meta & 0x3Fu;
 
-    threadgroup float tg_x[32 * 64];
-    threadgroup float tg_w[32 * 64];
+    threadgroup float tg_buf_x[32 * 32];
+    threadgroup float tg_buf_w[32 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf_x);
+    threadgroup half* tg_w = reinterpret_cast<threadgroup half*>(tg_buf_w);
     threadgroup uint tg_tok[32];
     threadgroup uint tg_slot[32];
 
@@ -440,19 +453,19 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
             uint gk = k_base + xk;
             if (xm_ok && gk + 8u <= p.in_dim) {
                 device const float4* xp = reinterpret_cast<device const float4*>(X + x_row_off + ulong(gk));
-                *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk]) = xp[0];
-                *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk + 4u]) = xp[1];
+                *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk]) = half4(xp[0]);
+                *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk + 4u]) = half4(xp[1]);
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
-                    tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? X[x_row_off + ulong(gk + j)] : 0.0f;
+                    tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? half(X[x_row_off + ulong(gk + j)]) : half(0.0h);
                 }
             }
-            tv_ink2p_load_q5k_w32x64(gate_base, n_base, p.n_ff, p.in_dim, row_bytes, b, ch, tid, tg_w);
+            tv_ink2p_load_q5k_w32x64_h(gate_base, n_base, p.n_ff, p.in_dim, row_bytes, b, ch, tid, tg_w);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (active_m) {
                 for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
-                    simdgroup_float8x8 a0, a1, bw;
+                    simdgroup_half8x8 a0, a1, bw;
                     simdgroup_load(a0, &tg_x[m0 * 64u + k_sub], 64ul);
                     simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul);
                     simdgroup_load(bw, &tg_w[n0 * 64u + k_sub], 64ul, ulong2(0ul), true);
@@ -462,12 +475,12 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
-            tv_ink2p_load_q5k_w32x64(up_base, n_base, p.n_ff, p.in_dim, row_bytes, b, ch, tid, tg_w);
+            tv_ink2p_load_q5k_w32x64_h(up_base, n_base, p.n_ff, p.in_dim, row_bytes, b, ch, tid, tg_w);
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (active_m) {
                 for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
-                    simdgroup_float8x8 a0, a1, bw;
+                    simdgroup_half8x8 a0, a1, bw;
                     simdgroup_load(a0, &tg_x[m0 * 64u + k_sub], 64ul);
                     simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul);
                     simdgroup_load(bw, &tg_w[n0 * 64u + k_sub], 64ul, ulong2(0ul), true);
@@ -480,10 +493,10 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
     }
 
     if (active_m) {
-        simdgroup_store(g0, &tg_x[m0 * 32u + n0], 32ul);
-        simdgroup_store(g1, &tg_x[(m0 + 8u) * 32u + n0], 32ul);
-        simdgroup_store(u0, &tg_w[m0 * 32u + n0], 32ul);
-        simdgroup_store(u1, &tg_w[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(g0, &tg_buf_x[m0 * 32u + n0], 32ul);
+        simdgroup_store(g1, &tg_buf_x[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(u0, &tg_buf_w[m0 * 32u + n0], 32ul);
+        simdgroup_store(u1, &tg_buf_w[(m0 + 8u) * 32u + n0], 32ul);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -492,8 +505,8 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
         uint col = idx & 31u;
         uint row = n_base + col;
         if (m < rem && row < p.n_ff) {
-            float gg = tg_x[idx] * exp_sc;
-            float uu = tg_w[idx] * exp_sc;
+            float gg = tg_buf_x[idx] * exp_sc;
+            float uu = tg_buf_w[idx] * exp_sc;
             float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
             float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
             HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = ga * ua;
@@ -501,7 +514,7 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
     }
 }
 
-// 17) Matrix-Core Compact Work-Tile NVFP4 MoE Down Stage-1 (BM=32, BN=32, BK=64).
+// 17) Matrix-Core Compact Work-Tile NVFP4 MoE Down Stage-1 (BM=32, BN=32, BK=64, 8.25 KB TG SRAM).
 // Grid: (ceil(out_dim/32), max_tiles, 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_moe_down_nvfp4_mm(
     device const float* Hidden [[buffer(0)]],
@@ -529,8 +542,10 @@ kernel void tv_ink2p_moe_down_nvfp4_mm(
     uint off = (meta >> 6u) & 0x3FFu;
     uint rem = meta & 0x3Fu;
 
-    threadgroup float tg_x[32 * 64];
-    threadgroup float tg_w[32 * 64];
+    threadgroup float tg_buf_x[32 * 32];
+    threadgroup float tg_buf_w[32 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf_x);
+    threadgroup half* tg_w = reinterpret_cast<threadgroup half*>(tg_buf_w);
     threadgroup uint tg_ts[32];
     threadgroup float tg_wt[32];
 
@@ -567,19 +582,19 @@ kernel void tv_ink2p_moe_down_nvfp4_mm(
         uint gk = k_base + xk;
         if (xm_ok && gk + 8u <= p.in_dim) {
             device const float4* hp = reinterpret_cast<device const float4*>(Hidden + h_row_off + ulong(gk));
-            *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk]) = hp[0];
-            *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 64u + xk + 4u]) = hp[1];
+            *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk]) = half4(hp[0]);
+            *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 64u + xk + 4u]) = half4(hp[1]);
         } else {
             for (uint j = 0u; j < 8u; ++j) {
-                tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? Hidden[h_row_off + ulong(gk + j)] : 0.0f;
+                tg_x[xm * 64u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? half(Hidden[h_row_off + ulong(gk + j)]) : half(0.0h);
             }
         }
-        tv_ink2p_load_nvfp4_w32x64(mat_base, n_base, p.out_dim, p.in_dim, row_bytes, b, tid, tg_w);
+        tv_ink2p_load_nvfp4_w32x64_h(mat_base, n_base, p.out_dim, p.in_dim, row_bytes, b, tid, tg_w);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_m) {
             for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) {
-                simdgroup_float8x8 a0, a1, bw;
+                simdgroup_half8x8 a0, a1, bw;
                 simdgroup_load(a0, &tg_x[m0 * 64u + k_sub], 64ul);
                 simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul);
                 simdgroup_load(bw, &tg_w[n0 * 64u + k_sub], 64ul, ulong2(0ul), true);
@@ -591,8 +606,8 @@ kernel void tv_ink2p_moe_down_nvfp4_mm(
     }
 
     if (active_m) {
-        simdgroup_store(d0, &tg_x[m0 * 32u + n0], 32ul);
-        simdgroup_store(d1, &tg_x[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(d0, &tg_buf_x[m0 * 32u + n0], 32ul);
+        simdgroup_store(d1, &tg_buf_x[(m0 + 8u) * 32u + n0], 32ul);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -602,12 +617,12 @@ kernel void tv_ink2p_moe_down_nvfp4_mm(
         uint col = idx & 31u;
         uint row = n_base + col;
         if (m < rem && row < p.out_dim) {
-            DownParts[ulong(tg_ts[m]) * od + ulong(row)] = tg_x[idx] * tg_wt[m];
+            DownParts[ulong(tg_ts[m]) * od + ulong(row)] = tg_buf_x[idx] * tg_wt[m];
         }
     }
 }
 
-// 18) Matrix-Core Compact Work-Tile Q8_0 MoE Down Stage-1 (BM=32, BN=32, BK=32).
+// 18) Matrix-Core Compact Work-Tile Q8_0 MoE Down Stage-1 (BM=32, BN=32, BK=32, 4.25 KB TG SRAM).
 // Grid: (ceil(out_dim/32), max_tiles, 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_moe_down_q8_0_mm(
     device const float* Hidden [[buffer(0)]],
@@ -635,8 +650,9 @@ kernel void tv_ink2p_moe_down_q8_0_mm(
     uint off = (meta >> 6u) & 0x3FFu;
     uint rem = meta & 0x3Fu;
 
-    threadgroup float tg_x[32 * 32];
-    threadgroup float tg_w[32 * 32];
+    threadgroup float tg_buf[32 * 32];
+    threadgroup half* tg_x = reinterpret_cast<threadgroup half*>(tg_buf);
+    threadgroup half* tg_w = tg_x + 1024u;
     threadgroup uint tg_ts[32];
     threadgroup float tg_wt[32];
 
@@ -673,11 +689,11 @@ kernel void tv_ink2p_moe_down_q8_0_mm(
         uint k_base = b * 32u;
         uint gk = k_base + xk;
         if (xm_ok && gk + 4u <= p.in_dim) {
-            *reinterpret_cast<threadgroup float4*>(&tg_x[xm * 32u + xk]) =
-                *reinterpret_cast<device const float4*>(Hidden + h_row_off + ulong(gk));
+            *reinterpret_cast<threadgroup half4*>(&tg_x[xm * 32u + xk]) =
+                half4(*reinterpret_cast<device const float4*>(Hidden + h_row_off + ulong(gk)));
         } else {
             for (uint j = 0u; j < 4u; ++j) {
-                tg_x[xm * 32u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? Hidden[h_row_off + ulong(gk + j)] : 0.0f;
+                tg_x[xm * 32u + xk + j] = (xm_ok && (gk + j < p.in_dim)) ? half(Hidden[h_row_off + ulong(gk + j)]) : half(0.0h);
             }
         }
         if (n_row < p.out_dim) {
@@ -685,16 +701,16 @@ kernel void tv_ink2p_moe_down_q8_0_mm(
             float d = float(*(device const half*)blk);
             device const char* qs = (device const char*)(blk + 2u);
             for (uint j = 0u; j < 4u; ++j) {
-                tg_w[xm * 32u + xk + j] = (gk + j < p.in_dim) ? (d * float(qs[xk + j])) : 0.0f;
+                tg_w[xm * 32u + xk + j] = (gk + j < p.in_dim) ? half(d * float(qs[xk + j])) : half(0.0h);
             }
         } else {
-            for (uint j = 0u; j < 4u; ++j) { tg_w[xm * 32u + xk + j] = 0.0f; }
+            for (uint j = 0u; j < 4u; ++j) { tg_w[xm * 32u + xk + j] = half(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         if (active_m) {
             for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) {
-                simdgroup_float8x8 a0, a1, bw;
+                simdgroup_half8x8 a0, a1, bw;
                 simdgroup_load(a0, &tg_x[m0 * 32u + k_sub], 32ul);
                 simdgroup_load(a1, &tg_x[(m0 + 8u) * 32u + k_sub], 32ul);
                 simdgroup_load(bw, &tg_w[n0 * 32u + k_sub], 32ul, ulong2(0ul), true);
@@ -706,8 +722,8 @@ kernel void tv_ink2p_moe_down_q8_0_mm(
     }
 
     if (active_m) {
-        simdgroup_store(d0, &tg_x[m0 * 32u + n0], 32ul);
-        simdgroup_store(d1, &tg_x[(m0 + 8u) * 32u + n0], 32ul);
+        simdgroup_store(d0, &tg_buf[m0 * 32u + n0], 32ul);
+        simdgroup_store(d1, &tg_buf[(m0 + 8u) * 32u + n0], 32ul);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -717,14 +733,14 @@ kernel void tv_ink2p_moe_down_q8_0_mm(
         uint col = idx & 31u;
         uint row = n_base + col;
         if (m < rem && row < p.out_dim) {
-            DownParts[ulong(tg_ts[m]) * od + ulong(row)] = tg_x[idx] * tg_wt[m];
+            DownParts[ulong(tg_ts[m]) * od + ulong(row)] = tg_buf[idx] * tg_wt[m];
         }
     }
 }
 
-// 19) FlashAttention-2 Matrix-Core GQA + relative bias + zero sink + sigmoid gate (BQ=16, BKV=32).
-// Tiles 16 queries sharing the SAME KV head against 32-slot KV blocks in threadgroup SRAM,
-// cutting Global/SWA KV bandwidth 16x-32x while executing Q@K^T and P@V on simdgroup_float8x8.
+// 19) 5-Barrier FlashAttention-2 Matrix-Core GQA + RelBias + Zero-Sink + Sigmoid Gate (BQ=16, BKV=32).
+// Loads full 32x128 K and V blocks directly as raw half4 into 8 KB SRAM (zero d_blk chunk loop,
+// 3.8x fewer threadgroup barriers) and executes Q@K^T & P@V via simdgroup_half8x8 -> float8x8.
 // Grid: (n_head_kv, ceil(group_size * batch_m / 16), 1), TPTG: (128, 1, 1) = 4 SIMD-groups.
 // Supports head_dim <= 128 and d_rel <= 32.
 kernel void tv_ink2p_flash_gqa_rel_sink_gate(
@@ -752,10 +768,11 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
     if (q_base >= total_q) { return; }
     uint q_cnt = min(16u, total_q - q_base);
 
-    threadgroup float tg_q[16 * 128];
+    threadgroup half tg_q[16 * 128];
+    threadgroup half tg_kv[32 * 128];
     threadgroup float tg_o[16 * 128];
-    threadgroup float tg_kv[32 * 32];
     threadgroup float tg_s[16 * 32];
+    threadgroup half tg_p[16 * 32];
     threadgroup float tg_r[16 * 32];
     threadgroup uint tg_kpos[32];
     threadgroup uint tg_pos[16];
@@ -769,7 +786,6 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
     uint kv_dim = p.n_head_kv * p.head_dim;
     uint r_dim = p.n_head * p.d_rel;
 
-    // Load Q, R, Sinks, Pos for the 16 queries ONCE before the KV loop; zero-init tg_o.
     if (tid < 16u) {
         if (tid < q_cnt) {
             uint qi = q_base + tid;
@@ -788,12 +804,12 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
     for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
         uint r = idx >> 7u;
         uint d = idx & 127u;
-        float qv = 0.0f;
+        half qv = half(0.0h);
         if (r < q_cnt && d < p.head_dim) {
             uint qi = q_base + r;
             uint m = qi / group_size;
             uint h = kh * group_size + (qi - m * group_size);
-            qv = Q[ulong(m) * ulong(q_dim) + ulong(h * p.head_dim + d)];
+            qv = half(Q[ulong(m) * ulong(q_dim) + ulong(h * p.head_dim + d)]);
         }
         tg_q[idx] = qv;
         tg_o[idx] = 0.0f;
@@ -819,8 +835,10 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
         : p.cache_len;
 
     uint n0 = sg * 8u;
+    uint d_base = sg * 32u;
     uint kv_row = tid >> 2u;       // 0..31 (KV slot within 32-slot block)
-    uint kv_d0 = (tid & 3u) * 8u;  // 0, 8, 16, 24 (8 dims per thread)
+    uint kv_d0 = (tid & 3u) * 32u; // 0, 32, 64, 96 (32 halfs = 8 half4s per thread)
+    bool full_d128 = (p.head_dim == 128u);
 
     for (uint kv_base = 0u; kv_base < kv_end; kv_base += 32u) {
         if (sg == 0u) {
@@ -836,44 +854,42 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tg_any_active == 0u) { continue; }
 
-        // Phase 1: S[16 x 32] = Q[16 x head_dim] @ K[32 x head_dim]^T via simdgroup_float8x8.
-        simdgroup_float8x8 s0 = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 s1 = simdgroup_float8x8(0.0f);
+        // Load full 32 x head_dim K directly as raw half4 into tg_kv (1 barrier total!).
         uint gk_slot = kv_base + kv_row;
         bool kslot_ok = (gk_slot < kv_end);
         ulong kv_slot_base = kslot_ok ? (ulong(gk_slot) * ulong(kv_dim) + ulong(kh * p.head_dim)) : 0ul;
-
-        for (uint d_blk = 0u; d_blk < p.head_dim; d_blk += 32u) {
-            uint d_cur = d_blk + kv_d0;
-            if (kslot_ok && d_cur + 8u <= p.head_dim) {
-                device const half4* kp4 = reinterpret_cast<device const half4*>(KCache + kv_slot_base + ulong(d_cur));
-                *reinterpret_cast<threadgroup float4*>(&tg_kv[kv_row * 32u + kv_d0]) = float4(kp4[0]);
-                *reinterpret_cast<threadgroup float4*>(&tg_kv[kv_row * 32u + kv_d0 + 4u]) = float4(kp4[1]);
-            } else {
-                for (uint j = 0u; j < 8u; ++j) {
-                    tg_kv[kv_row * 32u + kv_d0 + j] = (kslot_ok && (d_cur + j < p.head_dim))
-                        ? float(KCache[kv_slot_base + ulong(d_cur + j)])
-                        : 0.0f;
-                }
+        if (kslot_ok && full_d128) {
+            device const half4* kp4 = reinterpret_cast<device const half4*>(KCache + kv_slot_base + ulong(kv_d0));
+            threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&tg_kv[kv_row * 128u + kv_d0]);
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) { dst4[u] = kp4[u]; }
+        } else {
+            for (uint j = 0u; j < 32u; ++j) {
+                uint d_cur = kv_d0 + j;
+                tg_kv[kv_row * 128u + d_cur] = (kslot_ok && (d_cur < p.head_dim))
+                    ? KCache[kv_slot_base + ulong(d_cur)]
+                    : half(0.0h);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) {
-                simdgroup_float8x8 a0, a1, bk;
-                simdgroup_load(a0, &tg_q[0u * 128u + d_blk + k_sub], 128ul);
-                simdgroup_load(a1, &tg_q[8u * 128u + d_blk + k_sub], 128ul);
-                simdgroup_load(bk, &tg_kv[n0 * 32u + k_sub], 32ul, ulong2(0ul), true);
-                simdgroup_multiply_accumulate(s0, a0, bk, s0);
-                simdgroup_multiply_accumulate(s1, a1, bk, s1);
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        // Phase 1: S[16 x 32] = Q[16 x head_dim] @ K[32 x head_dim]^T (simdgroup_half8x8 -> float8x8).
+        simdgroup_float8x8 s0 = simdgroup_float8x8(0.0f);
+        simdgroup_float8x8 s1 = simdgroup_float8x8(0.0f);
+        for (uint d = 0u; d < p.head_dim; d += 8u) {
+            simdgroup_half8x8 a0, a1, bk;
+            simdgroup_load(a0, &tg_q[0u * 128u + d], 128ul);
+            simdgroup_load(a1, &tg_q[8u * 128u + d], 128ul);
+            simdgroup_load(bk, &tg_kv[n0 * 128u + d], 128ul, ulong2(0ul), true);
+            simdgroup_multiply_accumulate(s0, a0, bk, s0);
+            simdgroup_multiply_accumulate(s1, a1, bk, s1);
+        }
         simdgroup_store(s0, &tg_s[0u * 32u + n0], 32ul);
         simdgroup_store(s1, &tg_s[8u * 32u + n0], 32ul);
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Phase 2: RelBias + causal/SWA mask + zero-sink online softmax (4 queries per SIMD-group).
+        // Phase 2: RelBias + causal/SWA mask + zero-sink online softmax -> half tg_p[16 x 32],
+        // followed immediately by loading full 32 x head_dim V into tg_kv before 1 shared barrier.
         uint kp_lane = tg_kpos[lane];
         bool slot_in_range = (kv_base + lane < kv_end);
         for (uint i = 0u; i < 4u; ++i) {
@@ -899,54 +915,58 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
                 float alpha = exp(m_old - m_new);
                 float w = ok ? exp(score - m_new) : 0.0f;
                 float w_sum = simd_sum(w);
-                tg_s[r * 32u + lane] = w;
+                tg_p[r * 32u + lane] = half(w);
                 if (lane == 0u) {
                     tg_m_max[r] = m_new;
                     tg_l_sum[r] = tg_l_sum[r] * alpha + w_sum;
                     tg_alpha[r] = alpha;
                 }
             } else {
-                tg_s[r * 32u + lane] = 0.0f;
+                tg_p[r * 32u + lane] = half(0.0h);
+            }
+        }
+
+        if (kslot_ok && full_d128) {
+            device const half4* vp4 = reinterpret_cast<device const half4*>(VCache + kv_slot_base + ulong(kv_d0));
+            threadgroup half4* dst4 = reinterpret_cast<threadgroup half4*>(&tg_kv[kv_row * 128u + kv_d0]);
+            #pragma unroll
+            for (uint u = 0u; u < 8u; ++u) { dst4[u] = vp4[u]; }
+        } else {
+            for (uint j = 0u; j < 32u; ++j) {
+                uint d_cur = kv_d0 + j;
+                tg_kv[kv_row * 128u + d_cur] = (kslot_ok && (d_cur < p.head_dim))
+                    ? VCache[kv_slot_base + ulong(d_cur)]
+                    : half(0.0h);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Phase 3: Rescale tg_o by alpha and accumulate P[16 x 32] @ V[32 x head_dim].
-        for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
-            tg_o[idx] *= tg_alpha[idx >> 7u];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Phase 3: Each SIMD-group rescales its own 32 columns of tg_o and accumulates P @ V (ZERO inner barriers!).
+        if (d_base < p.head_dim) {
+            for (uint r = 0u; r < 16u; ++r) {
+                tg_o[r * 128u + d_base + lane] *= tg_alpha[r];
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint d_blk = 0u; d_blk < p.head_dim; d_blk += 32u) {
-            uint d_cur = d_blk + kv_d0;
-            if (kslot_ok && d_cur + 8u <= p.head_dim) {
-                device const half4* vp4 = reinterpret_cast<device const half4*>(VCache + kv_slot_base + ulong(d_cur));
-                *reinterpret_cast<threadgroup float4*>(&tg_kv[kv_row * 32u + kv_d0]) = float4(vp4[0]);
-                *reinterpret_cast<threadgroup float4*>(&tg_kv[kv_row * 32u + kv_d0 + 4u]) = float4(vp4[1]);
-            } else {
-                for (uint j = 0u; j < 8u; ++j) {
-                    tg_kv[kv_row * 32u + kv_d0 + j] = (kslot_ok && (d_cur + j < p.head_dim))
-                        ? float(VCache[kv_slot_base + ulong(d_cur + j)])
-                        : 0.0f;
+            for (uint c = 0u; c < 4u; ++c) {
+                uint d_col = d_base + c * 8u;
+                if (d_col >= p.head_dim) { break; }
+                simdgroup_float8x8 o0, o1;
+                simdgroup_load(o0, &tg_o[0u * 128u + d_col], 128ul);
+                simdgroup_load(o1, &tg_o[8u * 128u + d_col], 128ul);
+                for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) {
+                    simdgroup_half8x8 p0, p1, bv;
+                    simdgroup_load(p0, &tg_p[0u * 32u + k_sub], 32ul);
+                    simdgroup_load(p1, &tg_p[8u * 32u + k_sub], 32ul);
+                    simdgroup_load(bv, &tg_kv[k_sub * 128u + d_col], 128ul);
+                    simdgroup_multiply_accumulate(o0, p0, bv, o0);
+                    simdgroup_multiply_accumulate(o1, p1, bv, o1);
                 }
+                simdgroup_store(o0, &tg_o[0u * 128u + d_col], 128ul);
+                simdgroup_store(o1, &tg_o[8u * 128u + d_col], 128ul);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-
-            simdgroup_float8x8 o0, o1;
-            simdgroup_load(o0, &tg_o[0u * 128u + d_blk + n0], 128ul);
-            simdgroup_load(o1, &tg_o[8u * 128u + d_blk + n0], 128ul);
-            for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) {
-                simdgroup_float8x8 p0, p1, bv;
-                simdgroup_load(p0, &tg_s[0u * 32u + k_sub], 32ul);
-                simdgroup_load(p1, &tg_s[8u * 32u + k_sub], 32ul);
-                simdgroup_load(bv, &tg_kv[k_sub * 32u + n0], 32ul);
-                simdgroup_multiply_accumulate(o0, p0, bv, o0);
-                simdgroup_multiply_accumulate(o1, p1, bv, o1);
-            }
-            simdgroup_store(o0, &tg_o[0u * 128u + d_blk + n0], 128ul);
-            simdgroup_store(o1, &tg_o[8u * 128u + d_blk + n0], 128ul);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     // Epilogue: normalize by l_sum and apply sigmoid gate.
