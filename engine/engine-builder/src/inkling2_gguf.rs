@@ -29,6 +29,7 @@ use tensvode_loader_gguf::{
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_loader_gguf::{GGML_TYPE_Q5_K, GGML_TYPE_Q8_0};
 
+use crate::inkling2_resident_wire::ResidentInkling2Driver;
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4GenerateReport, matvec_quantized,
 };
@@ -311,11 +312,12 @@ pub struct Inkling2GgufEngine {
     token_embd_ggml_type: u32,
     token_embd_row_bytes: usize,
     token_embd_norm: Vec<f32>,
-    output_weight: QuantizedGgmlMatrix,
+    output_weight: Option<QuantizedGgmlMatrix>,
     output_norm: Vec<f32>,
     output_res_query: Vec<f32>,
     layers: Vec<Inkling2LayerWeights>,
     loop_layers: Vec<LoopLayerWeights>,
+    resident_gpu: Option<ResidentInkling2Driver>,
 }
 
 impl Inkling2GgufEngine {
@@ -349,6 +351,26 @@ impl Inkling2GgufEngine {
         let token_embd_ggml_type = embd_loc.ggml_type;
         let token_embd_row_bytes =
             ggml_tensor_byte_len(token_embd_ggml_type, meta.embedding_length)?;
+
+        if let Some(gpu) = ResidentInkling2Driver::try_open(&reader, &meta)? {
+            return Ok(Self {
+                engine_id: NEXT_INKLING2_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+                reader,
+                meta,
+                tokenizer,
+                eos_token_id,
+                token_embd_ggml_type,
+                token_embd_row_bytes,
+                token_embd_norm: Vec::new(),
+                output_weight: None,
+                output_norm: Vec::new(),
+                output_res_query: Vec::new(),
+                layers: Vec::new(),
+                loop_layers: Vec::new(),
+                resident_gpu: Some(gpu),
+            });
+        }
+
         let token_embd_norm = read_f32_tensor(&reader, "token_embd_norm.weight")?;
 
         // Slice output.weight to vocab_size_unpadded rows so padded vocabulary rows are never computed.
@@ -516,11 +538,12 @@ impl Inkling2GgufEngine {
             token_embd_ggml_type,
             token_embd_row_bytes,
             token_embd_norm,
-            output_weight,
+            output_weight: Some(output_weight),
             output_norm,
             output_res_query,
             layers,
             loop_layers,
+            resident_gpu: None,
         })
     }
 
@@ -536,6 +559,9 @@ impl Inkling2GgufEngine {
     }
 
     fn alloc_slot_states(&self) -> Vec<SlotKvConvState> {
+        if self.resident_gpu.is_some() {
+            return Vec::new();
+        }
         let n_slots = self.effective_layer_count();
         let n_phys = self.meta.block_count;
         let core_len = self.meta.loop_end - self.meta.loop_start;
@@ -667,7 +693,11 @@ impl Inkling2GgufEngine {
 
         let mixed = mix_depth(&blocks_norm, &cur, &self.output_res_query, 1, n_embd);
         let normed = rms_norm_with_weight(&mixed[0], &self.output_norm, self.meta.rms_norm_eps);
-        let mut logits = matvec_quantized(&self.output_weight, &normed)?;
+        let output_weight = self
+            .output_weight
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("host output_weight unavailable"))?;
+        let mut logits = matvec_quantized(output_weight, &normed)?;
         let cap = self.meta.final_logit_softcapping;
         if cap > 0.0_f32 {
             let inv_cap = 1.0_f32 / cap;
@@ -1220,8 +1250,113 @@ impl Inkling2GgufEngine {
             return Err(CoreError::Config("prompt encoded to zero tokens"));
         }
 
-        let restored_prefix = session.pos;
         let prompt_len = encoded.tokens.len();
+
+        if let Some(gpu) = &self.resident_gpu {
+            if session.pos == 0 {
+                gpu.reset_state()?;
+            }
+            let restored_prefix = gpu.seq_pos()?;
+            let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
+            if prompt_u32.len() > 1 {
+                gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
+            }
+            let mut next_tok = gpu.step_argmax(prompt_u32[prompt_u32.len() - 1])?;
+            let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+
+            let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
+            let mut finish_reason = "length";
+            let mut emitted_text = String::new();
+
+            let emit_delta = |generated: &[TokenId],
+                              emitted_text: &mut String,
+                              on_delta: &mut dyn FnMut(&str)|
+             -> CoreResult<()> {
+                let full = self.tokenizer.decode_batch_lossy(generated)?;
+                if full.len() > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
+                    let delta = &full[emitted_text.len()..];
+                    if !delta.is_empty() {
+                        on_delta(delta);
+                    }
+                    *emitted_text = full;
+                }
+                Ok(())
+            };
+
+            if next_tok == self.eos_token_id {
+                finish_reason = "eos";
+            } else {
+                generated.push(TokenId(next_tok));
+                emit_delta(&generated, &mut emitted_text, on_delta)?;
+            }
+
+            let t_decode = Instant::now();
+            let mut decode_steps = 0_usize;
+            while finish_reason == "length" && generated.len() < max_new_tokens {
+                if !stop_sequences.is_empty()
+                    && stop_sequences
+                        .iter()
+                        .any(|s| !s.is_empty() && emitted_text.contains(s.as_str()))
+                {
+                    finish_reason = "stop";
+                    break;
+                }
+                next_tok = gpu.step_argmax(next_tok)?;
+                decode_steps += 1;
+                if next_tok == self.eos_token_id {
+                    finish_reason = "eos";
+                    break;
+                }
+                generated.push(TokenId(next_tok));
+                emit_delta(&generated, &mut emitted_text, on_delta)?;
+            }
+
+            if finish_reason == "eos" {
+                let _ = gpu.prefill_tokens(&[self.eos_token_id]);
+            }
+            session.pos = gpu.seq_pos()?;
+
+            let decode_secs = t_decode.elapsed().as_secs_f64();
+            let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
+            let decode_tok_s = if decode_steps > 0 && decode_secs > 0.0 {
+                (decode_steps as f64) / decode_secs
+            } else {
+                0.0
+            };
+            let itl_ms = if decode_steps > 0 {
+                (decode_secs * 1000.0) / (decode_steps as f64)
+            } else {
+                0.0
+            };
+            let mut text = if emitted_text.is_empty() && !generated.is_empty() {
+                self.tokenizer.decode_batch_lossy(&generated)?
+            } else {
+                emitted_text
+            };
+            if finish_reason == "stop" {
+                for s in stop_sequences {
+                    if let Some(pos) = text.find(s.as_str()) {
+                        text.truncate(pos);
+                        break;
+                    }
+                }
+            }
+            return Ok(Qwen4GenerateReport {
+                prompt_tokens: restored_prefix + prompt_len,
+                generated_token_count: generated.len(),
+                generated_tokens: generated,
+                text,
+                finish_reason,
+                restored_prefix,
+                load_ms: 0.0,
+                ttft_ms,
+                itl_ms,
+                decode_tok_s,
+                total_ms,
+            });
+        }
+
+        let restored_prefix = session.pos;
         let mut last_logits = Vec::new();
 
         for (i, &tok) in encoded.tokens.iter().enumerate() {

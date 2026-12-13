@@ -3,6 +3,9 @@
 
 mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;
+pub mod metal_inkling2_resident;
+mod metal_inkling2_resident_msl;
+pub mod metal_inkling2_resident_types;
 pub mod metal_iq4_gpu;
 pub mod metal_kquant_gpu;
 mod metal_loop_nvfp4_msl;

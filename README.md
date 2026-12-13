@@ -163,7 +163,7 @@ All measurements recorded directly on local Apple M5 Max hardware (Metal 4, 614 
 | **`Qwen4-35B-A3B`** (32K Multi-Turn Agent) | GPU Blit Prefix Cache (27 turns) | **`99.8%` prefix hit** | `617 ms` TTFT at 32,063 tokens |
 | **`Qwen4-35B-A3B`** (Cross-Restart SSD KV) | NVMe Extent (`TV_QWEN4_SSD_ENCRYPT=0`) | **`7.60 GB/s` W · `10.02 GB/s` R** | `281.5 ms` cold-restart TTFT (`9.10x` speedup) |
 | **`Qwen4-35B-A3B`** (Encrypted SSD KV) | 8-Core ChaCha20-Poly1305 (`ENCRYPT=1`) | **`2.63 GB/s` W · `3.08 GB/s` R** | `309.2 ms` cold-restart TTFT (`8.28x` speedup) |
-| **`Inkling-2-Mini`** (48 Eff. Layers, 3-Pass Loop) | Native `GGML_TYPE_NVFP4` + `Q8_0` Metal | **`6.07 tok/s`** | `939.6 ms` load (16.61 GB single GGUF) |
+| **`Inkling-2-Mini`** (48 Eff. Layers, 3-Pass Loop) | Single-CmdBuf Resident `NVFP4` + `Q8_0` Metal | **`53.42 tok/s`** | `429–671 ms` TTFT (16.61 GB, fits 32 GB Mac) |
 | **`Qwen2.5-0.5B-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
 | **`SmolLM2-135M-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
 

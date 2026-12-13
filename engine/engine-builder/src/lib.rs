@@ -2,6 +2,7 @@
 
 pub mod hw_autotune;
 pub mod inkling2_gguf;
+pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
 pub(crate) mod qwen4_agent_cache;
 pub mod qwen4_gguf;
