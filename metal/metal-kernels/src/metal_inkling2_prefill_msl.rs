@@ -9,11 +9,12 @@
 #![allow(dead_code)]
 
 /// Maximum prefill tile batch size supported by the tiled Metal prefill engine.
-pub const MAX_INK2_PREFILL_BATCH: usize = 256;
+pub const MAX_INK2_PREFILL_BATCH: usize = 512;
 
-/// Default prefill tile size (`256` maximizes MoE expert batching at `256*8/128 = 16` tokens/expert
-/// for hardware `simdgroup_float8x8` matrix cores; tunable via `TV_INKLING2_PREFILL_TILE`).
-pub const DEFAULT_INK2_PREFILL_TILE: usize = 256;
+/// Default prefill tile size (`512` maximizes MoE expert batching at `512*8/128 = 32` tokens/expert,
+/// saturating all 8 SIMD-groups of `BM=32` `simdgroup_half8x8->float8x8` tiles; tunable via
+/// `TV_INKLING2_PREFILL_TILE`).
+pub const DEFAULT_INK2_PREFILL_TILE: usize = 512;
 
 /// Builds the complete MSL source by composing shared Metal primitives with tiled prefill kernels.
 pub fn build_inkling2_prefill_msl_source() -> String {

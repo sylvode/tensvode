@@ -340,6 +340,17 @@ impl<W: Write> LiveSseEmitter<'_, W> {
         if delta.is_empty() {
             return Ok(());
         }
+        static DELTA_LOG_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        if let Some(path) = DELTA_LOG_PATH
+            .get_or_init(|| std::env::var("TV_SERVE_DELTA_LOG").ok().filter(|v| !v.is_empty()))
+            .as_deref()
+        {
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(delta.as_bytes()));
+        }
         self.stop_heartbeat();
         self.pending.push_str(delta);
         loop {

@@ -1762,6 +1762,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     parsed.tool_calls.len(),
                     parsed.finish_reason,
                 );
+                if parsed.finish_reason == "length"
+                    && std::env::var("TV_INKLING2_PROFILE")
+                        .ok()
+                        .is_some_and(|v| !v.is_empty() && v != "0")
+                {
+                    let tail_start = metrics
+                        .text
+                        .char_indices()
+                        .rev()
+                        .nth(240)
+                        .map_or(0, |(idx, _)| idx);
+                    eprintln!(
+                        "[tv-serve] req={req_seq} length_tail={:?}",
+                        &metrics.text[tail_start..]
+                    );
+                }
                 emitter.finish(&parsed, &metrics);
             } else {
                 let metrics = match state.generate_batched_or_single(

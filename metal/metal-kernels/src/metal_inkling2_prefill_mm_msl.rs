@@ -903,8 +903,19 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
                     float rel_b = 0.0f;
                     if (dist < p.rel_extent) {
                         device const float* rb = RelBias + ulong(dist) * ulong(p.d_rel);
-                        for (uint j = 0u; j < p.d_rel; ++j) {
-                            rel_b = fma(tg_r[r * 32u + j], rb[j], rel_b);
+                        if ((p.d_rel & 3u) == 0u) {
+                            device const float4* rb4 = reinterpret_cast<device const float4*>(rb);
+                            threadgroup const float4* tr4 = reinterpret_cast<threadgroup const float4*>(&tg_r[r * 32u]);
+                            float4 acc_r = float4(0.0f);
+                            uint d4_cnt = p.d_rel >> 2u;
+                            for (uint j4 = 0u; j4 < d4_cnt; ++j4) {
+                                acc_r = fma(tr4[j4], rb4[j4], acc_r);
+                            }
+                            rel_b = (acc_r.x + acc_r.y) + (acc_r.z + acc_r.w);
+                        } else {
+                            for (uint j = 0u; j < p.d_rel; ++j) {
+                                rel_b = fma(tg_r[r * 32u + j], rb[j], rel_b);
+                            }
                         }
                     }
                     score = tg_s[r * 32u + lane] * p.qk_scale + rel_b - tg_sink[r];
@@ -944,7 +955,10 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
         // Phase 3: Each SIMD-group rescales its own 32 columns of tg_o and accumulates P @ V (ZERO inner barriers!).
         if (d_base < p.head_dim) {
             for (uint r = 0u; r < 16u; ++r) {
-                tg_o[r * 128u + d_base + lane] *= tg_alpha[r];
+                float a = tg_alpha[r];
+                if (a != 1.0f) {
+                    tg_o[r * 128u + d_base + lane] *= a;
+                }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);
 
