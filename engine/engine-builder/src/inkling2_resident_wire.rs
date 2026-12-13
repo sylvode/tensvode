@@ -254,7 +254,7 @@ impl ResidentInkling2Driver {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(16384);
+            .unwrap_or(32768);
 
         let token_embd_q8 = reader.read_tensor_raw_bytes("token_embd.weight")?;
         let token_embd_norm = read_f32_vec(reader, "token_embd_norm.weight")?;
