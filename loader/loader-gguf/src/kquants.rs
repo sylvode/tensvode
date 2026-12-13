@@ -7,6 +7,9 @@ use tensvode_core_error::{CoreError, CoreResult};
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
 pub const GGML_TYPE_Q4_0: u32 = 2;
+pub const GGML_TYPE_Q4_1: u32 = 3;
+pub const GGML_TYPE_Q5_0: u32 = 6;
+pub const GGML_TYPE_Q5_1: u32 = 7;
 pub const GGML_TYPE_Q8_0: u32 = 8;
 pub const GGML_TYPE_Q2_K: u32 = 10;
 pub const GGML_TYPE_Q3_K: u32 = 11;
@@ -66,6 +69,9 @@ pub fn ggml_type_block_spec(ggml_type: u32) -> CoreResult<(usize, usize)> {
         GGML_TYPE_F32 => Ok((1, 4)),
         GGML_TYPE_F16 => Ok((1, 2)),
         GGML_TYPE_Q4_0 => Ok((32, 18)),
+        GGML_TYPE_Q4_1 => Ok((32, 20)),
+        GGML_TYPE_Q5_0 => Ok((32, 22)),
+        GGML_TYPE_Q5_1 => Ok((32, 24)),
         GGML_TYPE_Q8_0 => Ok((32, 34)),
         GGML_TYPE_Q2_K => Ok((256, 84)),
         GGML_TYPE_Q3_K => Ok((256, 110)),
@@ -600,6 +606,100 @@ pub fn dot_nvfp4_f32(raw_row: &[u8], x: &[f32]) -> CoreResult<f32> {
     Ok(acc)
 }
 
+/// Decodes GGML `Q4_1` blocks (`20` bytes per `32` elements: `d: f16`, `m: f16`, `qs: [u8; 16]`).
+pub fn decode_q4_1_blocks(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
+    if num_elements % 32 != 0 {
+        return Err(CoreError::ArtifactCorrupted(
+            "Q4_1 element count must be divisible by 32",
+        ));
+    }
+    let expected = (num_elements / 32)
+        .checked_mul(20)
+        .ok_or(CoreError::ArtifactCorrupted("Q4_1 byte count overflow"))?;
+    if raw.len() != expected {
+        return Err(CoreError::ArtifactCorrupted(
+            "GGUF Q4_1 tensor byte length mismatch",
+        ));
+    }
+    let mut out = vec![0.0_f32; num_elements];
+    for (b, blk) in raw.chunks_exact(20).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let qs = &blk[4..20];
+        let base = b * 32;
+        for j in 0..16 {
+            out[base + j] = f32::from(qs[j] & 0x0f) * d + m;
+            out[base + j + 16] = f32::from(qs[j] >> 4) * d + m;
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes GGML `Q5_0` blocks (`22` bytes per `32` elements: `d: f16`, `qh: u32`, `qs: [u8; 16]`).
+pub fn decode_q5_0_blocks(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
+    if num_elements % 32 != 0 {
+        return Err(CoreError::ArtifactCorrupted(
+            "Q5_0 element count must be divisible by 32",
+        ));
+    }
+    let expected = (num_elements / 32)
+        .checked_mul(22)
+        .ok_or(CoreError::ArtifactCorrupted("Q5_0 byte count overflow"))?;
+    if raw.len() != expected {
+        return Err(CoreError::ArtifactCorrupted(
+            "GGUF Q5_0 tensor byte length mismatch",
+        ));
+    }
+    let mut out = vec![0.0_f32; num_elements];
+    for (b, blk) in raw.chunks_exact(22).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let qs = &blk[6..22];
+        let base = b * 32;
+        for j in 0..16 {
+            let xh0 = ((qh >> j) & 1) << 4;
+            let xh1 = ((qh >> (j + 16)) & 1) << 4;
+            let x0 = (i32::from(qs[j] & 0x0f) | (xh0 as i32)) - 16;
+            let x1 = (i32::from(qs[j] >> 4) | (xh1 as i32)) - 16;
+            out[base + j] = (x0 as f32) * d;
+            out[base + j + 16] = (x1 as f32) * d;
+        }
+    }
+    Ok(out)
+}
+
+/// Decodes GGML `Q5_1` blocks (`24` bytes per `32` elements: `d: f16`, `m: f16`, `qh: u32`, `qs: [u8; 16]`).
+pub fn decode_q5_1_blocks(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
+    if num_elements % 32 != 0 {
+        return Err(CoreError::ArtifactCorrupted(
+            "Q5_1 element count must be divisible by 32",
+        ));
+    }
+    let expected = (num_elements / 32)
+        .checked_mul(24)
+        .ok_or(CoreError::ArtifactCorrupted("Q5_1 byte count overflow"))?;
+    if raw.len() != expected {
+        return Err(CoreError::ArtifactCorrupted(
+            "GGUF Q5_1 tensor byte length mismatch",
+        ));
+    }
+    let mut out = vec![0.0_f32; num_elements];
+    for (b, blk) in raw.chunks_exact(24).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let m = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let qs = &blk[8..24];
+        let base = b * 32;
+        for j in 0..16 {
+            let xh0 = (((qh >> j) & 1) as u8) << 4;
+            let xh1 = (((qh >> (j + 16)) & 1) as u8) << 4;
+            out[base + j] = f32::from((qs[j] & 0x0f) | xh0) * d + m;
+            out[base + j + 16] = f32::from((qs[j] >> 4) | xh1) * d + m;
+        }
+    }
+    Ok(out)
+}
+
 /// Decodes raw GGML bytes for any supported dense, legacy-quant, K-quant, IQ4, or NVFP4
 /// tensor type into finite `f32` values.
 pub fn decode_ggml_bytes_to_f32(
@@ -628,6 +728,9 @@ pub fn decode_ggml_bytes_to_f32(
             "GGUF BF16 tensor byte length not even",
         ))?,
         GGML_TYPE_Q4_0 => crate::decode_q4_0_bytes(raw, num_elements)?,
+        GGML_TYPE_Q4_1 => decode_q4_1_blocks(raw, num_elements)?,
+        GGML_TYPE_Q5_0 => decode_q5_0_blocks(raw, num_elements)?,
+        GGML_TYPE_Q5_1 => decode_q5_1_blocks(raw, num_elements)?,
         GGML_TYPE_Q8_0 => crate::decode_q8_0_bytes(raw, num_elements)?,
         GGML_TYPE_Q2_K => decode_q2_k_blocks(raw, num_elements)?,
         GGML_TYPE_Q3_K => decode_q3_k_blocks(raw, num_elements)?,
@@ -687,6 +790,9 @@ mod tests {
         assert_eq!(ggml_type_block_spec(GGML_TYPE_F32).unwrap(), (1, 4));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_F16).unwrap(), (1, 2));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q4_0).unwrap(), (32, 18));
+        assert_eq!(ggml_type_block_spec(GGML_TYPE_Q4_1).unwrap(), (32, 20));
+        assert_eq!(ggml_type_block_spec(GGML_TYPE_Q5_0).unwrap(), (32, 22));
+        assert_eq!(ggml_type_block_spec(GGML_TYPE_Q5_1).unwrap(), (32, 24));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q8_0).unwrap(), (32, 34));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q2_K).unwrap(), (256, 84));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q3_K).unwrap(), (256, 110));
@@ -699,6 +805,35 @@ mod tests {
         assert_eq!(ggml_type_block_spec(GGML_TYPE_NVFP4).unwrap(), (64, 36));
         assert_eq!(ggml_type_block_size(GGML_TYPE_NVFP4).unwrap(), (64, 36));
         assert!(ggml_type_block_spec(999).is_err());
+
+        // Verify Q4_1 / Q5_0 / Q5_1 exact block decoding on 32-element reference blocks.
+        let d_bits = f32_to_f16(0.5).to_le_bytes();
+        let m_bits = f32_to_f16(-1.0).to_le_bytes();
+        let mut q5_0 = [0_u8; 22];
+        q5_0[0..2].copy_from_slice(&d_bits);
+        q5_0[2..6].copy_from_slice(&(1_u32 | (1_u32 << 16)).to_le_bytes());
+        q5_0[6] = 0x32; // lo=2 (+16 -> 18 - 16 = +2 -> +1.0), hi=3 (+16 -> 19 - 16 = +3 -> +1.5)
+        let dec50 = decode_ggml_bytes_to_f32(GGML_TYPE_Q5_0, &q5_0, 32).unwrap();
+        assert!((dec50[0] - 1.0).abs() < 1e-6);
+        assert!((dec50[16] - 1.5).abs() < 1e-6);
+        assert!((dec50[1] - (-8.0)).abs() < 1e-6);
+
+        let mut q4_1 = [0_u8; 20];
+        q4_1[0..2].copy_from_slice(&d_bits);
+        q4_1[2..4].copy_from_slice(&m_bits);
+        q4_1[4] = 0x42; // lo=2 -> 0.0, hi=4 -> 1.0
+        let dec41 = decode_ggml_bytes_to_f32(GGML_TYPE_Q4_1, &q4_1, 32).unwrap();
+        assert!((dec41[0] - 0.0).abs() < 1e-6);
+        assert!((dec41[16] - 1.0).abs() < 1e-6);
+
+        let mut q5_1 = [0_u8; 24];
+        q5_1[0..2].copy_from_slice(&d_bits);
+        q5_1[2..4].copy_from_slice(&m_bits);
+        q5_1[4..8].copy_from_slice(&(1_u32 << 16).to_le_bytes());
+        q5_1[8] = 0x22; // lo=2 -> 0.0, hi=2+16=18 -> 8.0
+        let dec51 = decode_ggml_bytes_to_f32(GGML_TYPE_Q5_1, &q5_1, 32).unwrap();
+        assert!((dec51[0] - 0.0).abs() < 1e-6);
+        assert!((dec51[16] - 8.0).abs() < 1e-6);
     }
 
     #[test]

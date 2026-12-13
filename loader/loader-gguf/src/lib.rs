@@ -14,11 +14,12 @@ pub mod tokenizer;
 
 pub use kquants::{
     BLOCK_NVFP4_BYTES, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I8, GGML_TYPE_I32,
-    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K,
-    GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, KVALUES_FP4, KVALUES_IQ4NL, QK_K, QK_NVFP4,
-    QK_NVFP4_SUB, decode_ggml_bytes_to_f32, decode_iq4_nl_blocks, decode_iq4_xs_blocks,
-    decode_nvfp4_blocks, decode_q4_k_blocks, decode_q5_k_blocks, decode_q6_k_blocks,
-    dequantize_nvfp4_row, dequantize_row_ggml, dot_nvfp4_f32, get_scale_min_k4,
+    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
+    GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    KVALUES_FP4, KVALUES_IQ4NL, QK_K, QK_NVFP4, QK_NVFP4_SUB, decode_ggml_bytes_to_f32,
+    decode_iq4_nl_blocks, decode_iq4_xs_blocks, decode_nvfp4_blocks, decode_q4_1_blocks,
+    decode_q4_k_blocks, decode_q5_0_blocks, decode_q5_1_blocks, decode_q5_k_blocks,
+    decode_q6_k_blocks, dequantize_nvfp4_row, dequantize_row_ggml, dot_nvfp4_f32, get_scale_min_k4,
     ggml_tensor_byte_len, ggml_type_block_size, ggml_type_block_spec, ue4m3_to_f32,
 };
 pub use sharded::{
