@@ -3,6 +3,7 @@
 //! for `MetalResidentInkling2Session`.
 
 use core::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use objc2::msg_send;
@@ -16,6 +17,8 @@ use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
 use super::imp::{GpuInk2LoopLayer, MetalResidentInkling2Session, MtlBuf, memory_barrier};
 
+#[path = "metal_inkling2_verify_profile.rs"]
+mod verify_profile;
 #[path = "metal_inkling2_verify_types.rs"]
 mod verify_types;
 
@@ -97,6 +100,15 @@ impl MetalResidentInkling2Session {
                     "[ink2-verify] M={m} pos={} total={total_ms:.2}ms gpu_hw={gpu_ms:.2}ms",
                     self.seq_pos
                 );
+            }
+        }
+        if m >= 4
+            && compute_argmax
+            && std::env::var("TV_INKLING2_STAGE_PROFILE").ok().as_deref() == Some("1")
+        {
+            static ONCE: AtomicBool = AtomicBool::new(false);
+            if !ONCE.swap(true, Ordering::Relaxed) {
+                self.print_cold_stage_profile(m);
             }
         }
 
@@ -468,7 +480,7 @@ impl MetalResidentInkling2Session {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_v_gemm_q8(
+    pub(super) fn encode_v_gemm_q8(
         &self,
         encoder: &AnyObject,
         x: &MtlBuf,

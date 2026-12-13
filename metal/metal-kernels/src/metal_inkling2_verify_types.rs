@@ -2,7 +2,7 @@
 //! batched `M=1..8` `MetalResidentInkling2Session` verification.
 
 use objc2::runtime::ProtocolObject;
-use objc2_metal::MTLDevice;
+use objc2_metal::{MTLComputePipelineState, MTLDevice};
 
 use crate::metal_gpu_exec::imp::{compile_library, pipeline_from_library};
 use crate::metal_inkling2_resident_types::MAX_INK2_RES_BLOCKS;
@@ -342,6 +342,26 @@ pub(in super::super) fn init_verify_state(
         argmax_stage2: pso("tv_ink2v_argmax_stage2")?,
         commit_conv_ring: pso("tv_ink2v_commit_conv_ring")?,
     };
+    if std::env::var("TV_INKLING2_STAGE_PROFILE").ok().as_deref() == Some("1") {
+        let items: [(&str, &MtlPso); 10] = [
+            ("gemm_q8_0", &psos.gemm_q8_0),
+            ("wo_q8_post", &psos.wo_q8_postconv_res),
+            ("gemm_f16", &psos.gemm_f16),
+            ("loop_ctrl", &psos.loop_ctrl_apply_f16),
+            ("gqa_rel", &psos.gqa_rel_sink_gate),
+            ("router", &psos.router_topk_dedup_plan),
+            ("gu_nvfp4", &psos.moe_gate_up_dedup_nvfp4),
+            ("gu_q5_k", &psos.moe_gate_up_dedup_q5_k),
+            ("dn_nvfp4", &psos.moe_down_stage1_nvfp4),
+            ("lmhead_q8", &psos.lmhead_q8_argmax1),
+        ];
+        let mut msg = String::from("[ink2v-pso maxTPTG]");
+        for (name, p) in items {
+            let max_t = p.maxTotalThreadsPerThreadgroup();
+            msg.push_str(&format!(" {name}={max_t}"));
+        }
+        eprintln!("{msg}");
+    }
 
     let m = MAX_INK2_VERIFY_BATCH;
     let q_dim = cfg.n_head * cfg.head_dim;
