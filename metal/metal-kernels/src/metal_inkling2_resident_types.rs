@@ -107,6 +107,85 @@ pub struct Inkling2LoopLayerUpload {
     pub ctrl_forget: [Vec<f32>; 4],
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use objc2::rc::Retained;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use objc2::runtime::ProtocolObject;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use objc2_metal::MTLBuffer;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub(crate) type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub(crate) struct GpuInk2Layer {
+    pub(crate) is_swa: bool,
+    pub(crate) attn_res_query: Option<MtlBuf>,
+    pub(crate) attn_norm_swa: Option<MtlBuf>,
+    /// Concatenated `[q_inp_norm, k_inp_norm, v_inp_norm]` (`3 * n_embd` floats) for global layers.
+    pub(crate) attn_qkv_inp_norm: Option<MtlBuf>,
+    pub(crate) attn_k_conv_proj_f16: Option<MtlBuf>,
+    pub(crate) attn_v_conv_proj_f16: Option<MtlBuf>,
+    pub(crate) wq: MtlBuf,
+    pub(crate) wk: MtlBuf,
+    pub(crate) wv: MtlBuf,
+    pub(crate) wo: MtlBuf,
+    pub(crate) wqkv_gate: MtlBuf,
+    pub(crate) attn_rel: MtlBuf,
+    pub(crate) attn_sink_proj_f16: MtlBuf,
+    pub(crate) attn_q_clip: MtlBuf,
+    pub(crate) attn_rel_clip: MtlBuf,
+    pub(crate) attn_rel_bias: MtlBuf,
+    pub(crate) attn_k_conv: MtlBuf,
+    pub(crate) attn_v_conv: MtlBuf,
+    pub(crate) attn_post_conv: MtlBuf,
+    pub(crate) ffn_res_query: MtlBuf,
+    pub(crate) ffn_norm: MtlBuf,
+    pub(crate) ffn_gate_inp_f16: MtlBuf,
+    pub(crate) exp_probs_b: Option<MtlBuf>,
+    pub(crate) ffn_gate_up_kind: Ink2MoeQuantKind,
+    pub(crate) ffn_gate_up: MtlBuf,
+    pub(crate) ffn_gate_up_scales: MtlBuf,
+    pub(crate) ffn_down_kind: Ink2MoeQuantKind,
+    pub(crate) ffn_down: MtlBuf,
+    pub(crate) ffn_down_scales: MtlBuf,
+    pub(crate) ffn_post_conv: MtlBuf,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub(crate) struct GpuInk2LoopLayer {
+    pub(crate) msg_query: MtlBuf,
+    pub(crate) ctrl_down_f16: [MtlBuf; 4],
+    pub(crate) ctrl_gain_f16: [MtlBuf; 4],
+    pub(crate) ctrl_forget_f16: [MtlBuf; 4],
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub(crate) struct GpuInk2SlotState {
+    pub(crate) is_swa: bool,
+    pub(crate) capacity: usize,
+    pub(crate) k_cache: MtlBuf,
+    pub(crate) v_cache: MtlBuf,
+    pub(crate) pos_cache: MtlBuf,
+    pub(crate) k_conv_hist: MtlBuf,
+    pub(crate) v_conv_hist: MtlBuf,
+    pub(crate) attn_post_hist: MtlBuf,
+    pub(crate) ffn_post_hist: MtlBuf,
+}
+
+/// Non-layer host upload descriptor for streaming layer-by-layer Metal upload
+/// (avoids holding all 24 quantized MoE layers simultaneously in host RAM).
+#[derive(Clone, Debug)]
+pub struct Inkling2HeaderUpload {
+    pub config: Inkling2ResidentConfig,
+    pub token_embd_q8: Vec<u8>,
+    pub token_embd_norm: Vec<f32>,
+    pub output_weight_q8: Vec<u8>,
+    pub output_norm: Vec<f32>,
+    pub output_res_query: Vec<f32>,
+    pub loop_layers: Vec<Inkling2LoopLayerUpload>,
+}
+
 /// Full host upload descriptor for `MetalResidentInkling2Session`.
 #[derive(Clone, Debug)]
 pub struct Inkling2ModelUpload {
@@ -120,8 +199,10 @@ pub struct Inkling2ModelUpload {
     pub loop_layers: Vec<Inkling2LoopLayerUpload>,
 }
 
-pub(crate) fn validate_upload(u: &Inkling2ModelUpload) -> Result<(), String> {
-    let c = &u.config;
+pub(crate) fn validate_header(
+    c: &Inkling2ResidentConfig,
+    loop_layers_len: usize,
+) -> Result<(), String> {
     if c.block_count == 0
         || c.loop_start >= c.loop_end
         || c.loop_end > c.block_count
@@ -136,11 +217,16 @@ pub(crate) fn validate_upload(u: &Inkling2ModelUpload) -> Result<(), String> {
     {
         return Err("invalid Inkling2ResidentConfig dimensions or loop bounds".to_string());
     }
-    if u.layers.len() != c.block_count {
-        return Err("Inkling2ModelUpload layers.len() != block_count".to_string());
-    }
-    if u.loop_layers.len() != c.loop_end - c.loop_start {
+    if loop_layers_len != c.loop_end - c.loop_start {
         return Err("Inkling2ModelUpload loop_layers.len() != loop_end - loop_start".to_string());
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_upload(u: &Inkling2ModelUpload) -> Result<(), String> {
+    validate_header(&u.config, u.loop_layers.len())?;
+    if u.layers.len() != u.config.block_count {
+        return Err("Inkling2ModelUpload layers.len() != block_count".to_string());
     }
     Ok(())
 }

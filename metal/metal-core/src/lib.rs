@@ -15,8 +15,8 @@ pub use tensvode_metal_kernels::metal_inkling2_dspark::{
     DsparkConfig, DsparkLayerUpload, DsparkModelUpload, MetalInkling2DsparkDrafter,
 };
 pub use tensvode_metal_kernels::metal_inkling2_resident::{
-    Ink2MoeQuantKind, Inkling2LayerUpload, Inkling2LoopLayerUpload, Inkling2ModelUpload,
-    Inkling2ResidentConfig, MetalResidentInkling2Session,
+    Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2LoopLayerUpload,
+    Inkling2ModelUpload, Inkling2ResidentConfig, MetalResidentInkling2Session,
 };
 pub use tensvode_metal_kernels::metal_nvfp4_gpu::MetalGpuNvfp4Executor;
 pub use tensvode_metal_kernels::metal_qwen4_indexer::*;

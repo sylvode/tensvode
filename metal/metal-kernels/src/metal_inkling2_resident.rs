@@ -3,11 +3,11 @@
 
 #![allow(dead_code)]
 
-use crate::metal_inkling2_resident_types::validate_upload;
 pub use crate::metal_inkling2_resident_types::{
-    Ink2MoeQuantKind, Inkling2LayerUpload, Inkling2LoopLayerUpload, Inkling2ModelUpload,
-    Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
+    Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2LoopLayerUpload,
+    Inkling2ModelUpload, Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
 };
+use crate::metal_inkling2_resident_types::{validate_header, validate_upload};
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
@@ -28,6 +28,9 @@ mod imp {
         create_shared_f32_buffer, create_shared_u8_buffer, pipeline_from_library,
     };
     use crate::metal_inkling2_resident_msl::MSL_INKLING2_RESIDENT_SOURCE;
+    pub(crate) use crate::metal_inkling2_resident_types::{
+        GpuInk2Layer, GpuInk2LoopLayer, GpuInk2SlotState, MtlBuf,
+    };
     use crate::metal_inkling2_resident_types::{
         Ink2AttnParams, Ink2CopyParams, Ink2EmbdParams, Ink2GemvParams, Ink2LmHeadParams,
         Ink2LoopApplyParams, Ink2LoopPairBatchParams, Ink2MixDepthNormParams, Ink2MixDepthParams,
@@ -38,11 +41,10 @@ mod imp {
     use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
     use super::{
-        Ink2MoeQuantKind, Inkling2ModelUpload, Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
-        validate_upload, verify,
+        Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload,
+        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, validate_header, validate_upload, verify,
     };
 
-    pub(crate) type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
     pub(super) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
     pub(super) struct Ink2Pipelines {
@@ -67,59 +69,6 @@ mod imp {
         moe_down_post_q8_0: MtlPso,
         lmhead_q8_argmax1: MtlPso,
         argmax_stage2: MtlPso,
-    }
-
-    pub(super) struct GpuInk2Layer {
-        pub(super) is_swa: bool,
-        pub(super) attn_res_query: Option<MtlBuf>,
-        pub(super) attn_norm_swa: Option<MtlBuf>,
-        /// Concatenated `[q_inp_norm, k_inp_norm, v_inp_norm]` (`3 * n_embd` floats) for global layers.
-        pub(super) attn_qkv_inp_norm: Option<MtlBuf>,
-        pub(super) attn_k_conv_proj_f16: Option<MtlBuf>,
-        pub(super) attn_v_conv_proj_f16: Option<MtlBuf>,
-        pub(super) wq: MtlBuf,
-        pub(super) wk: MtlBuf,
-        pub(super) wv: MtlBuf,
-        pub(super) wo: MtlBuf,
-        pub(super) wqkv_gate: MtlBuf,
-        pub(super) attn_rel: MtlBuf,
-        pub(super) attn_sink_proj_f16: MtlBuf,
-        pub(super) attn_q_clip: MtlBuf,
-        pub(super) attn_rel_clip: MtlBuf,
-        pub(super) attn_rel_bias: MtlBuf,
-        pub(super) attn_k_conv: MtlBuf,
-        pub(super) attn_v_conv: MtlBuf,
-        pub(super) attn_post_conv: MtlBuf,
-        pub(super) ffn_res_query: MtlBuf,
-        pub(super) ffn_norm: MtlBuf,
-        pub(super) ffn_gate_inp_f16: MtlBuf,
-        pub(super) exp_probs_b: Option<MtlBuf>,
-        pub(super) ffn_gate_up_kind: Ink2MoeQuantKind,
-        pub(super) ffn_gate_up: MtlBuf,
-        pub(super) ffn_gate_up_scales: MtlBuf,
-        pub(super) ffn_down_kind: Ink2MoeQuantKind,
-        pub(super) ffn_down: MtlBuf,
-        pub(super) ffn_down_scales: MtlBuf,
-        pub(super) ffn_post_conv: MtlBuf,
-    }
-
-    pub(super) struct GpuInk2LoopLayer {
-        pub(super) msg_query: MtlBuf,
-        pub(super) ctrl_down_f16: [MtlBuf; 4],
-        pub(super) ctrl_gain_f16: [MtlBuf; 4],
-        pub(super) ctrl_forget_f16: [MtlBuf; 4],
-    }
-
-    pub(super) struct GpuInk2SlotState {
-        pub(super) is_swa: bool,
-        pub(super) capacity: usize,
-        pub(super) k_cache: MtlBuf,
-        pub(super) v_cache: MtlBuf,
-        pub(super) pos_cache: MtlBuf,
-        pub(super) k_conv_hist: MtlBuf,
-        pub(super) v_conv_hist: MtlBuf,
-        pub(super) attn_post_hist: MtlBuf,
-        pub(super) ffn_post_hist: MtlBuf,
     }
 
     pub(super) struct GpuInk2Scratch {
@@ -257,7 +206,34 @@ mod imp {
         /// Uploads all 24 physical layer weights and allocates 48-slot GPU KV/conv state.
         pub fn new(upload: Inkling2ModelUpload) -> Result<Self, String> {
             validate_upload(&upload)?;
-            let cfg = upload.config;
+            let mut layer_iter = upload.layers.into_iter();
+            let header = Inkling2HeaderUpload {
+                config: upload.config,
+                token_embd_q8: upload.token_embd_q8,
+                token_embd_norm: upload.token_embd_norm,
+                output_weight_q8: upload.output_weight_q8,
+                output_norm: upload.output_norm,
+                output_res_query: upload.output_res_query,
+                loop_layers: upload.loop_layers,
+            };
+            Self::new_streaming(header, |_| {
+                layer_iter
+                    .next()
+                    .ok_or_else(|| "missing Inkling2 layer in upload".to_string())
+            })
+        }
+
+        /// Streaming layer-by-layer upload: drops each layer's host buffers immediately after
+        /// Metal upload so 32 GB Macs avoid 2x host+GPU peak memory footprint during loading.
+        pub fn new_streaming<F>(
+            header: Inkling2HeaderUpload,
+            mut load_layer: F,
+        ) -> Result<Self, String>
+        where
+            F: FnMut(usize) -> Result<Inkling2LayerUpload, String>,
+        {
+            validate_header(&header.config, header.loop_layers.len())?;
+            let cfg = header.config;
             let device = MTLCreateSystemDefaultDevice()
                 .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_string())?;
             let queue = device
@@ -294,14 +270,18 @@ mod imp {
                 argmax_stage2: pso("tv_ink2_argmax_stage2")?,
             };
 
-            let token_embd = upload_u8(&device, &upload.token_embd_q8)?;
-            let token_embd_norm = upload_f32(&device, &upload.token_embd_norm)?;
-            let output_weight = upload_u8(&device, &upload.output_weight_q8)?;
-            let output_norm = upload_f32(&device, &upload.output_norm)?;
-            let output_res_query = upload_f32(&device, &upload.output_res_query)?;
+            let token_embd = upload_u8(&device, &header.token_embd_q8)?;
+            let token_embd_norm = upload_f32(&device, &header.token_embd_norm)?;
+            let output_weight = upload_u8(&device, &header.output_weight_q8)?;
+            let output_norm = upload_f32(&device, &header.output_norm)?;
+            let output_res_query = upload_f32(&device, &header.output_res_query)?;
+            let loop_uploads = header.loop_layers;
+            drop(header.token_embd_q8);
+            drop(header.output_weight_q8);
 
-            let mut layers = Vec::with_capacity(upload.layers.len());
-            for l in upload.layers {
+            let mut layers = Vec::with_capacity(cfg.block_count);
+            for i in 0..cfg.block_count {
+                let l = load_layer(i)?;
                 let attn_qkv_inp_norm = if l.is_swa {
                     None
                 } else {
@@ -364,8 +344,8 @@ mod imp {
                 });
             }
 
-            let mut loop_layers = Vec::with_capacity(upload.loop_layers.len());
-            for ll in upload.loop_layers {
+            let mut loop_layers = Vec::with_capacity(loop_uploads.len());
+            for ll in loop_uploads {
                 let mut cd = Vec::with_capacity(4);
                 let mut cg = Vec::with_capacity(4);
                 let mut cf = Vec::with_capacity(4);
@@ -1923,7 +1903,10 @@ mod imp {
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 mod imp {
-    use super::{Inkling2ModelUpload, validate_upload};
+    use super::{
+        Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload, validate_header,
+        validate_upload,
+    };
 
     /// Stub for non-macOS or non-`metal`-feature builds.
     pub struct MetalResidentInkling2Session;
@@ -1935,6 +1918,16 @@ mod imp {
                 "MetalResidentInkling2Session requires macOS/iOS with feature = \"metal\""
                     .to_string(),
             )
+        }
+        pub fn new_streaming<F>(
+            header: Inkling2HeaderUpload,
+            _load_layer: F,
+        ) -> Result<Self, String>
+        where
+            F: FnMut(usize) -> Result<Inkling2LayerUpload, String>,
+        {
+            validate_header(&header.config, header.loop_layers.len())?;
+            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
         }
         pub fn reset_state(&mut self) {}
         #[must_use]
