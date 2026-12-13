@@ -278,13 +278,13 @@ mod imp {
             let rep_pen = opts.effective_repetition_penalty();
             let has_stops = !opts.stop_sequences.is_empty();
             let mut emitted_bytes = 0_usize;
+            let t_start = Instant::now();
             let mut st = self.state.lock().map_err(|_| {
                 CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
             })?;
             crate::qwen4_mtp_wire::try_attach_mtp_from_reader(&mut st, ctx.reader);
             crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(&mut st, ctx.reader);
 
-            let t_start = Instant::now();
             let Some(&last_prompt) = prompt_ids.last() else {
                 return Err(CoreError::Config("prompt_ids must be non-empty"));
             };

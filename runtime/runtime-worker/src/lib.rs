@@ -1,4 +1,12 @@
-//! `tensvode-runtime-worker` — Joinable background worker pool with deterministic shutdown drain.
+//! `tensvode-runtime-worker` — Joinable background worker pool with deterministic shutdown drain
+//! and single-owner continuous batching worker with epoch-verified submission receipts.
+
+pub mod batch_worker;
+pub use batch_worker::{
+    BatchCompletion, BatchExecutionTrace, BatchRowOutcome, BatchStepExecutor, BatchWorkerConfig,
+    BatchWorkerRequest, ContinuousBatchWorker, MockBatchExecutor, RequestOutputState,
+    RowAttribution, SubmissionReceipt,
+};
 
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};

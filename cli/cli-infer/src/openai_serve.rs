@@ -1290,35 +1290,23 @@ impl ServeBackend {
             Self::Inkling2(engine) => {
                 let r = match on_delta {
                     Some(cb) => {
-                        let mut cb_err: Option<CoreError> = None;
-                        let mut adapter = |delta: &str| {
-                            if cb_err.is_none() {
-                                if let Err(e) = cb(delta) {
-                                    cb_err = Some(e);
-                                }
-                            }
-                        };
-                        let report = if images.is_empty() {
-                            engine.generate_with_callback(
+                        if images.is_empty() {
+                            engine.generate_with_fallible_callback(
                                 prompt,
                                 opts.max_tokens.max(1),
                                 &opts.stop_sequences,
-                                &mut adapter,
+                                cb,
                             )?
                         } else {
-                            engine.generate_with_images_and_callback(
+                            engine.generate_with_images_fallible(
                                 prompt,
                                 images,
                                 None,
                                 opts.max_tokens.max(1),
                                 &opts.stop_sequences,
-                                &mut adapter,
+                                cb,
                             )?
-                        };
-                        if let Some(e) = cb_err {
-                            return Err(e);
                         }
-                        report
                     }
                     None => {
                         if images.is_empty() {
@@ -1586,6 +1574,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/chat/completions") => {
+            let request_arrival = Instant::now();
             let Ok(body_str) = std::str::from_utf8(&req.body) else {
                 write_json_error(
                     &mut stream,
@@ -1671,11 +1660,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     hb_stop,
                     hb_handle,
                     last_keepalive: Instant::now(),
+                    request_arrival,
+                    first_content_ms: None,
+                    write_failed: false,
                 };
-                let mut on_delta = |delta: &str| -> CoreResult<()> {
-                    emitter.push_delta(delta);
-                    Ok(())
-                };
+                let mut on_delta = |delta: &str| -> CoreResult<()> { emitter.push_delta(delta) };
                 let gen_res = state.backend.generate_with_callback(
                     &prompt,
                     &chat_req.image_urls,
@@ -1687,11 +1676,13 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     Ok(out) => out,
                     Err(e) => {
                         emitter.stop_heartbeat();
-                        let mut err_sse = String::from("data: {\"error\":");
-                        write_json_string(&mut err_sse, &e.to_string());
-                        err_sse.push_str("}\n\ndata: [DONE]\n\n");
-                        let _ = emitter.stream.write_all(err_sse.as_bytes());
-                        let _ = emitter.stream.flush();
+                        if !emitter.write_failed {
+                            let mut err_sse = String::from("data: {\"error\":");
+                            write_json_string(&mut err_sse, &e.to_string());
+                            err_sse.push_str("}\n\ndata: [DONE]\n\n");
+                            let _ = emitter.stream.write_all(err_sse.as_bytes());
+                            let _ = emitter.stream.flush();
+                        }
                         return;
                     }
                 };
@@ -1702,11 +1693,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     metrics.finish_reason,
                 );
                 eprintln!(
-                    "[tv-serve] req={req_seq} done stream=true prompt={} cached={} gen={} ttft_ms={:.1} tok_s={:.2} tool_calls={} finish={}",
+                    "[tv-serve] req={req_seq} done stream=true prompt={} cached={} gen={} ttft_ms={:.1} first_content_ms={:.1} tok_s={:.2} tool_calls={} finish={}",
                     metrics.prompt_tokens,
                     metrics.restored_prefix,
                     metrics.completion_tokens,
                     metrics.ttft_ms,
+                    emitter.first_content_ms.unwrap_or(metrics.ttft_ms),
                     metrics.decode_tok_s,
                     parsed.tool_calls.len(),
                     parsed.finish_reason,

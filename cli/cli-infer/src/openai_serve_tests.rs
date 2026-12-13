@@ -359,6 +359,9 @@ fn incremental_tool_call_streaming_emits_live_header_and_argument_deltas() {
         hb_stop: Arc::new(AtomicBool::new(true)),
         hb_handle: None,
         last_keepalive: Instant::now(),
+        request_arrival: Instant::now(),
+        first_content_ms: None,
+        write_failed: false,
     };
     let tokens = [
         "<tool_call>\n{\"na",
@@ -370,7 +373,7 @@ fn incremental_tool_call_streaming_emits_live_header_and_argument_deltas() {
     ];
     let full_text: String = tokens.iter().copied().collect();
     for tok in tokens {
-        emitter.push_delta(tok);
+        emitter.push_delta(tok).unwrap();
     }
     let live = String::from_utf8(emitter.stream.clone()).unwrap();
     assert!(live.contains("\"name\":\"write_file\",\"arguments\":\"\""));
@@ -425,4 +428,96 @@ fn incremental_tool_call_streaming_emits_live_header_and_argument_deltas() {
         args.get("content").and_then(JsonValue::as_str),
         Some("fn main() { let s = \"}\"; }")
     );
+}
+
+#[test]
+fn t04_t10_sse_disconnect_aborts_immediately_and_first_content_excludes_role_and_heartbeat() {
+    struct FailAfterNBytes {
+        written: usize,
+        limit: usize,
+    }
+    impl Write for FailAfterNBytes {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.written >= self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ));
+            }
+            self.written += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.written > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    // 1. T04: Sending only role chunk does NOT set first_content_ms; real text content DOES.
+    let mut buf = Vec::new();
+    let mut emitter = LiveSseEmitter {
+        stream: &mut buf,
+        completion_id: "chatcmpl-t04",
+        created: 1_700_000_000,
+        model_id: "inkling2-mini",
+        has_tools: false,
+        role_sent: false,
+        mode: SseStreamMode::Start,
+        tool_phase: ToolStreamPhase::SeekingName,
+        streamed_tool_calls: 0,
+        pending: String::new(),
+        hb_stop: Arc::new(AtomicBool::new(true)),
+        hb_handle: None,
+        last_keepalive: Instant::now(),
+        request_arrival: Instant::now(),
+        first_content_ms: None,
+        write_failed: false,
+    };
+    emitter
+        .write_chunk("{\"role\":\"assistant\"}", None, None)
+        .unwrap();
+    emitter.role_sent = true;
+    assert!(emitter.first_content_ms.is_none());
+    emitter.push_delta("Hello world!").unwrap();
+    assert!(emitter.first_content_ms.is_some());
+
+    // 2. T10: BrokenPipe immediately returns Err(CoreError::Cancelled) so GPU generation stops.
+    let mut broken = FailAfterNBytes {
+        written: 0,
+        limit: 0,
+    };
+    let mut broken_emitter = LiveSseEmitter {
+        stream: &mut broken,
+        completion_id: "chatcmpl-t10",
+        created: 1_700_000_000,
+        model_id: "inkling2-mini",
+        has_tools: false,
+        role_sent: false,
+        mode: SseStreamMode::Start,
+        tool_phase: ToolStreamPhase::SeekingName,
+        streamed_tool_calls: 0,
+        pending: String::new(),
+        hb_stop: Arc::new(AtomicBool::new(true)),
+        hb_handle: None,
+        last_keepalive: Instant::now(),
+        request_arrival: Instant::now(),
+        first_content_ms: None,
+        write_failed: false,
+    };
+    let err = broken_emitter.push_delta("first token").unwrap_err();
+    assert!(matches!(err, CoreError::Cancelled(_)));
+    assert!(broken_emitter.write_failed);
+
+    // 3. OpenAI multipart image_url parsing extracts URLs and text cleanly.
+    let req = parse_chat_completion_request(
+        r#"{"model":"inkling2-mini","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}},{"type":"text","text":"Describe this."}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(req.image_urls, vec!["data:image/png;base64,AA=="]);
+    assert_eq!(req.messages[0].content, "Describe this.");
 }

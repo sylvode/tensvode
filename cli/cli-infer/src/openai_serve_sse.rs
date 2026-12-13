@@ -89,6 +89,9 @@ struct LiveSseEmitter<'a, W: Write = TcpStream> {
     hb_stop: Arc<AtomicBool>,
     hb_handle: Option<std::thread::JoinHandle<()>>,
     last_keepalive: Instant,
+    request_arrival: Instant,
+    first_content_ms: Option<f64>,
+    write_failed: bool,
 }
 
 impl<W: Write> LiveSseEmitter<'_, W> {
@@ -104,7 +107,10 @@ impl<W: Write> LiveSseEmitter<'_, W> {
         delta_json: &str,
         finish_reason: Option<&str>,
         metrics: Option<&BackendGenerateOutput>,
-    ) {
+    ) -> CoreResult<()> {
+        if self.write_failed {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         self.stop_heartbeat();
         let mut buf = String::with_capacity(256);
         push_sse_chunk(
@@ -116,28 +122,39 @@ impl<W: Write> LiveSseEmitter<'_, W> {
             finish_reason,
             metrics,
         );
-        let _ = self.stream.write_all(buf.as_bytes());
-        let _ = self.stream.flush();
+        if self.stream.write_all(buf.as_bytes()).is_err() || self.stream.flush().is_err() {
+            self.write_failed = true;
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         self.last_keepalive = Instant::now();
+        Ok(())
     }
 
-    fn emit_field(&mut self, field: &str, text: &str) {
+    fn mark_first_content(&mut self) {
+        if self.first_content_ms.is_none() {
+            self.first_content_ms = Some(self.request_arrival.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+
+    fn emit_field(&mut self, field: &str, text: &str) -> CoreResult<()> {
         if text.is_empty() {
-            return;
+            return Ok(());
         }
         if !self.role_sent {
-            self.write_chunk("{\"role\":\"assistant\"}", None, None);
+            self.write_chunk("{\"role\":\"assistant\"}", None, None)?;
             self.role_sent = true;
         }
         let mut delta = format!("{{\"{field}\":");
         write_json_string(&mut delta, text);
         delta.push('}');
-        self.write_chunk(&delta, None, None);
+        self.write_chunk(&delta, None, None)?;
+        self.mark_first_content();
+        Ok(())
     }
 
-    fn emit_tool_header(&mut self, index: usize, fn_name: &str) {
+    fn emit_tool_header(&mut self, index: usize, fn_name: &str) -> CoreResult<()> {
         if !self.role_sent {
-            self.write_chunk("{\"role\":\"assistant\"}", None, None);
+            self.write_chunk("{\"role\":\"assistant\"}", None, None)?;
             self.role_sent = true;
         }
         let mut delta = format!(
@@ -145,21 +162,25 @@ impl<W: Write> LiveSseEmitter<'_, W> {
         );
         write_json_string(&mut delta, fn_name);
         delta.push_str(",\"arguments\":\"\"}}]}");
-        self.write_chunk(&delta, None, None);
+        self.write_chunk(&delta, None, None)?;
+        self.mark_first_content();
+        Ok(())
     }
 
-    fn emit_tool_args_delta(&mut self, index: usize, args_delta: &str) {
+    fn emit_tool_args_delta(&mut self, index: usize, args_delta: &str) -> CoreResult<()> {
         if args_delta.is_empty() {
-            return;
+            return Ok(());
         }
         let mut delta =
             format!("{{\"tool_calls\":[{{\"index\":{index},\"function\":{{\"arguments\":");
         write_json_string(&mut delta, args_delta);
         delta.push_str("}}]}");
-        self.write_chunk(&delta, None, None);
+        self.write_chunk(&delta, None, None)?;
+        self.mark_first_content();
+        Ok(())
     }
 
-    fn pump_tool_call(&mut self) {
+    fn pump_tool_call(&mut self) -> CoreResult<()> {
         loop {
             match self.tool_phase {
                 ToolStreamPhase::SeekingName => {
@@ -213,14 +234,14 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         break;
                     };
                     self.pending.drain(..=end_q);
-                    self.emit_tool_header(0, &fn_name);
+                    self.emit_tool_header(0, &fn_name)?;
                     self.streamed_tool_calls = 1;
                     self.tool_phase = ToolStreamPhase::SeekingArgs;
                 }
                 ToolStreamPhase::SeekingArgs => {
                     let p = skip_ascii_ws(self.pending.as_bytes(), 0);
                     if self.pending.as_bytes().get(p) == Some(&b'}') {
-                        self.emit_tool_args_delta(0, "{}");
+                        self.emit_tool_args_delta(0, "{}")?;
                         self.pending.clear();
                         self.tool_phase = ToolStreamPhase::Done;
                         break;
@@ -279,12 +300,12 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                     }
                     if let Some(end) = close_at {
                         let chunk: String = self.pending.drain(..=end).collect();
-                        self.emit_tool_args_delta(0, &chunk);
+                        self.emit_tool_args_delta(0, &chunk)?;
                         self.pending.clear();
                         self.tool_phase = ToolStreamPhase::Done;
                     } else {
                         let chunk = std::mem::take(&mut self.pending);
-                        self.emit_tool_args_delta(0, &chunk);
+                        self.emit_tool_args_delta(0, &chunk)?;
                         self.tool_phase = ToolStreamPhase::StreamingArgs {
                             depth,
                             in_string,
@@ -299,21 +320,26 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                 }
             }
         }
+        Ok(())
     }
 
-    fn push_delta(&mut self, delta: &str) {
+    fn push_delta(&mut self, delta: &str) -> CoreResult<()> {
         if delta.is_empty() {
-            return;
+            return Ok(());
         }
         self.stop_heartbeat();
         self.pending.push_str(delta);
         loop {
             match self.mode {
                 SseStreamMode::BufferingTool => {
-                    self.pump_tool_call();
+                    self.pump_tool_call()?;
                     if self.last_keepalive.elapsed() >= Duration::from_secs(4) {
-                        let _ = self.stream.write_all(b": keep-alive\n\n");
-                        let _ = self.stream.flush();
+                        if self.stream.write_all(b": keep-alive\n\n").is_err()
+                            || self.stream.flush().is_err()
+                        {
+                            self.write_failed = true;
+                            return Err(CoreError::Cancelled("SSE client disconnected"));
+                        }
                         self.last_keepalive = Instant::now();
                     }
                     break;
@@ -341,14 +367,14 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                     if let Some(end) = self.pending.find("</think>") {
                         let chunk: String = self.pending.drain(..end).collect();
                         self.pending.drain(..8);
-                        self.emit_field("reasoning_content", &chunk);
+                        self.emit_field("reasoning_content", &chunk)?;
                         self.mode = SseStreamMode::Start;
                     } else {
                         let safe =
                             self.pending.len() - partial_tag_suffix(&self.pending, &["</think>"]);
                         if safe > 0 {
                             let c: String = self.pending.drain(..safe).collect();
-                            self.emit_field("reasoning_content", &c);
+                            self.emit_field("reasoning_content", &c)?;
                         }
                         break;
                     }
@@ -366,12 +392,12 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                     let think_pos = self.pending.find("<think>");
                     if let Some(idx) = tool_pos.filter(|&i| think_pos.is_none_or(|t| i < t)) {
                         let chunk: String = self.pending.drain(..idx).collect();
-                        self.emit_field("content", &chunk);
+                        self.emit_field("content", &chunk)?;
                         self.mode = SseStreamMode::BufferingTool;
                     } else if let Some(idx) = think_pos {
                         let chunk: String = self.pending.drain(..idx).collect();
                         self.pending.drain(..7);
-                        self.emit_field("content", &chunk);
+                        self.emit_field("content", &chunk)?;
                         self.mode = SseStreamMode::Thinking;
                     } else {
                         let tags: &[&str] = if self.has_tools {
@@ -382,36 +408,42 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         let safe = self.pending.len() - partial_tag_suffix(&self.pending, tags);
                         if safe > 0 {
                             let c: String = self.pending.drain(..safe).collect();
-                            self.emit_field("content", &c);
+                            self.emit_field("content", &c)?;
                         }
                         break;
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn finish(&mut self, parsed: &ParsedAssistantOutput, metrics: &BackendGenerateOutput) {
         self.stop_heartbeat();
+        if self.write_failed {
+            return;
+        }
         if !self.role_sent {
-            self.write_chunk("{\"role\":\"assistant\"}", None, None);
+            if self.write_chunk("{\"role\":\"assistant\"}", None, None).is_err() {
+                return;
+            }
             self.role_sent = true;
         }
         if self.mode == SseStreamMode::Thinking && !self.pending.is_empty() {
             let rem = std::mem::take(&mut self.pending);
-            self.emit_field("reasoning_content", &rem);
+            let _ = self.emit_field("reasoning_content", &rem);
         } else if self.mode != SseStreamMode::BufferingTool
             && !self.pending.is_empty()
             && parsed.tool_calls.is_empty()
         {
             let rem = std::mem::take(&mut self.pending);
-            self.emit_field("content", &rem);
+            let _ = self.emit_field("content", &rem);
         } else if self.mode == SseStreamMode::BufferingTool
             && parsed.tool_calls.is_empty()
             && !parsed.content.is_empty()
             && !self.role_sent
         {
-            self.emit_field("content", &parsed.content);
+            let _ = self.emit_field("content", &parsed.content);
         }
         for (idx, tc) in parsed
             .tool_calls
@@ -422,9 +454,11 @@ impl<W: Write> LiveSseEmitter<'_, W> {
             let mut delta = String::from("{\"tool_calls\":[");
             write_tool_call_object(&mut delta, Some(idx), tc);
             delta.push_str("]}");
-            self.write_chunk(&delta, None, None);
+            if self.write_chunk(&delta, None, None).is_err() {
+                return;
+            }
         }
-        self.write_chunk("{}", Some(parsed.finish_reason), Some(metrics));
+        let _ = self.write_chunk("{}", Some(parsed.finish_reason), Some(metrics));
         let _ = self.stream.write_all(b"data: [DONE]\n\n");
         let _ = self.stream.flush();
     }
