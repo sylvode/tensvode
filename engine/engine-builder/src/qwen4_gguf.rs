@@ -9,8 +9,8 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::TokenId;
 use tensvode_loader_gguf::{
-    GGML_TYPE_F32, GGML_TYPE_IQ4_NL, GgufModelHyperparams, GgufValue, ShardedGgufReader,
-    decode_ggml_bytes_to_f32, ggml_tensor_byte_len,
+    GGML_TYPE_IQ4_NL, GgufModelHyperparams, GgufValue, ShardedGgufReader, decode_ggml_bytes_to_f32,
+    ggml_tensor_byte_len,
 };
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_loader_gguf::{
@@ -222,35 +222,16 @@ pub fn matvec_quantized(mat: &QuantizedGgmlMatrix, x: &[f32]) -> CoreResult<Vec<
 }
 
 fn matvec_quantized_cpu(mat: &QuantizedGgmlMatrix, x: &[f32]) -> CoreResult<Vec<f32>> {
-    let row_bytes = ggml_tensor_byte_len(mat.ggml_type, mat.in_dim)?;
-    let expected = row_bytes
-        .checked_mul(mat.out_dim)
-        .ok_or(CoreError::InvalidLayout("matrix byte size overflow"))?;
-    if mat.raw_bytes.len() != expected {
-        return Err(CoreError::ArtifactCorrupted(
-            "QuantizedGgmlMatrix payload length mismatch",
-        ));
-    }
-
     let mut out = vec![0.0_f32; mat.out_dim];
-    if mat.ggml_type == GGML_TYPE_F32 {
-        for (row_idx, slot) in out.iter_mut().enumerate() {
-            let row = &mat.raw_bytes[row_idx * row_bytes..(row_idx + 1) * row_bytes];
-            let mut acc = 0.0_f32;
-            for (chunk, &xv) in row.chunks_exact(4).zip(x.iter()) {
-                let w = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                acc = w.mul_add(xv, acc);
-            }
-            *slot = acc;
-        }
-        return Ok(out);
-    }
-
-    for (row_idx, slot) in out.iter_mut().enumerate() {
-        let row = &mat.raw_bytes[row_idx * row_bytes..(row_idx + 1) * row_bytes];
-        let decoded = decode_ggml_bytes_to_f32(mat.ggml_type, row, mat.in_dim)?;
-        *slot = dot_f32(&decoded, x);
-    }
+    tensvode_loader_gguf::gemv_ggml_parallel_into(
+        mat.ggml_type,
+        &mat.raw_bytes,
+        mat.in_dim,
+        mat.out_dim,
+        x,
+        1.0_f32,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -373,17 +354,24 @@ fn moe_top_k_matvec_cpu(
     }
 
     let mut out = vec![0.0_f32; slab.out_dim];
+    let mut part = vec![0.0_f32; slab.out_dim];
     for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
         if weight == 0.0 {
             continue;
         }
         let e_start = (eid as usize) * expert_bytes;
         let e_slice = &slab.raw_bytes[e_start..e_start + expert_bytes];
-        for (row_idx, slot) in out.iter_mut().enumerate() {
-            let row_slice = &e_slice[row_idx * row_bytes..(row_idx + 1) * row_bytes];
-            let decoded = decode_ggml_bytes_to_f32(slab.ggml_type, row_slice, slab.in_dim)?;
-            let dot = dot_f32(&decoded, x);
-            *slot = weight.mul_add(dot, *slot);
+        tensvode_loader_gguf::gemv_ggml_parallel_into(
+            slab.ggml_type,
+            e_slice,
+            slab.in_dim,
+            slab.out_dim,
+            x,
+            weight,
+            &mut part,
+        )?;
+        for (slot, &p) in out.iter_mut().zip(part.iter()) {
+            *slot += p;
         }
     }
     Ok(out)

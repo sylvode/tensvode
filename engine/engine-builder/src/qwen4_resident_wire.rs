@@ -323,7 +323,9 @@ mod imp {
                         t_start,
                     )?
                 } else {
-                    let mut validator = use_json.then(StreamingToolJsonValidator::new);
+                    let mut validator = use_json.then(|| {
+                        StreamingToolJsonValidator::for_schema(opts.json_schema.as_deref())
+                    });
                     let mut generated = Vec::with_capacity(max_tokens);
                     let mut reason = "Length";
                     let mut cur_tok = last_prompt;

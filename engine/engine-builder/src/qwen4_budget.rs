@@ -7,7 +7,7 @@ use tensvode_loader_gguf::{
     GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
     GGML_TYPE_Q6_K,
 };
-use tensvode_loader_gguf::{ShardedGgufReader, decode_ggml_bytes_to_f32, ggml_tensor_byte_len};
+use tensvode_loader_gguf::{ShardedGgufReader, ggml_tensor_byte_len};
 
 use crate::qwen4_expert_les::{
     ExpertScheduler, LookaheadMode, NextLayerLookahead, StreamingLayerSlabs,
@@ -234,11 +234,9 @@ pub(crate) fn moe_single_expert_matvec_into(
         }
     }
 
-    for (row_idx, slot) in out.iter_mut().enumerate() {
-        let row_slice = &expert_raw[row_idx * row_bytes..(row_idx + 1) * row_bytes];
-        let decoded = decode_ggml_bytes_to_f32(ggml_type, row_slice, in_dim)?;
-        *slot = weight * dot_f32(&decoded, x);
-    }
+    tensvode_loader_gguf::gemv_ggml_parallel_into(
+        ggml_type, expert_raw, in_dim, out_dim, x, weight, out,
+    )?;
     Ok(false)
 }
 
@@ -683,5 +681,48 @@ impl super::Qwen4ExpGgufEngine {
             .lock()
             .ok()
             .is_some_and(|g| g.is_some())
+    }
+
+    /// Returns `true` when the resident Metal GPU driver is active and ready for multi-slot
+    /// shared-weight concurrent decode (`generate_concurrent_batch_greedy`).
+    #[must_use]
+    pub fn is_metal_multislot_ready(&self) -> bool {
+        self.is_resident_gpu_active()
+    }
+
+    /// Computes a deterministic L2-normalized mean-pooled token embedding vector directly from
+    /// `token_embd.weight` (zero weight expansion, works in both Resident and Streaming modes).
+    pub fn embed_text(&self, text: &str) -> CoreResult<(Vec<f32>, usize)> {
+        let encoded = self.tokenizer.encode_bytes(text.as_bytes(), Some(text))?;
+        let token_ids = encoded.tokens;
+        let dim = self.token_embd.row_elems;
+        if dim == 0 {
+            return Err(CoreError::InvalidLayout(
+                "token_embd row_elems must be non-zero for embeddings",
+            ));
+        }
+        if token_ids.is_empty() {
+            return Ok((vec![0.0_f32; dim], 0));
+        }
+        let mut pooled = vec![0.0_f32; dim];
+        for &tok in &token_ids {
+            let row = self.token_embd.lookup_row(&self.reader, tok.0)?;
+            for (dst, &val) in pooled.iter_mut().zip(row.iter()) {
+                *dst += val;
+            }
+        }
+        let inv_n = 1.0_f32 / (token_ids.len() as f32);
+        let mut norm_sq = 0.0_f64;
+        for v in &mut pooled {
+            *v *= inv_n;
+            norm_sq += f64::from(*v) * f64::from(*v);
+        }
+        if norm_sq > 1e-12 {
+            let inv_norm = (1.0_f64 / norm_sq.sqrt()) as f32;
+            for v in &mut pooled {
+                *v *= inv_norm;
+            }
+        }
+        Ok((pooled, token_ids.len()))
     }
 }

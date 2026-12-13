@@ -754,6 +754,22 @@ impl ExpertPool {
         self.policy.on_step_tick();
     }
 
+    /// Returns `true` if `key` is already resident (`Ready` or `InUse`) in the pool.
+    #[must_use]
+    pub fn contains_ready(&self, key: ExpertKey) -> bool {
+        if key.model_fingerprint != self.model_fingerprint {
+            return false;
+        }
+        let Some(&slot_idx) = self.key_index.get(&key) else {
+            return false;
+        };
+        let Some(slot) = self.slots.get(slot_idx) else {
+            return false;
+        };
+        matches!(slot.state, ExpertSlotState::Ready | ExpertSlotState::InUse)
+            && slot.key == Some(key)
+    }
+
     /// Tries to acquire an existing `Ready`/`InUse` slot for `key`.
     pub fn try_acquire_ready(
         &mut self,

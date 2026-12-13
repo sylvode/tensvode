@@ -7,6 +7,7 @@ pub mod inkling2_varloop;
 pub mod mobile_probe;
 pub mod multimodal_av;
 pub(crate) mod qwen4_agent_cache;
+pub mod qwen4_expert_async_io;
 pub mod qwen4_expert_les;
 pub mod qwen4_expert_pool;
 pub mod qwen4_gguf;

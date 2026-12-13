@@ -55,6 +55,7 @@ pub struct Qwen4GenerateOptions {
     pub stop_sequences: Vec<String>,
     pub repetition_penalty: f32,
     pub json_grammar: bool,
+    pub json_schema: Option<String>,
     pub think_budget_tokens: Option<usize>,
 }
 
@@ -78,6 +79,7 @@ impl Qwen4GenerateOptions {
             stop_sequences: Vec::new(),
             repetition_penalty: 1.0,
             json_grammar: false,
+            json_schema: None,
             think_budget_tokens: None,
         }
     }
@@ -96,10 +98,10 @@ impl Qwen4GenerateOptions {
         }
     }
 
-    /// Returns `true` when JSON grammar decoding is requested via options or env var.
+    /// Returns `true` when JSON grammar decoding is requested via options, schema, or env var.
     #[must_use]
     pub fn effective_json_grammar(&self) -> bool {
-        self.json_grammar || json_grammar_enabled()
+        self.json_grammar || self.json_schema.is_some() || json_grammar_enabled()
     }
 
     /// Returns the effective thinking token budget, falling back to `TV_QWEN4_THINK_BUDGET`.
@@ -629,6 +631,10 @@ pub(crate) struct StreamingToolJsonValidator {
     wrapped: bool,
     stack: Vec<Ctx>,
     mode: Mode,
+    allowed_top_keys: Option<Vec<String>>,
+    required_top_keys: Vec<String>,
+    seen_top_keys: Vec<String>,
+    cur_key_buf: Vec<u8>,
 }
 
 #[allow(dead_code)]
@@ -640,7 +646,26 @@ impl StreamingToolJsonValidator {
             wrapped: false,
             stack: Vec::with_capacity(8),
             mode: Mode::Step,
+            allowed_top_keys: None,
+            required_top_keys: Vec::new(),
+            seen_top_keys: Vec::new(),
+            cur_key_buf: Vec::new(),
         }
+    }
+
+    /// Creates a streaming JSON validator optionally constrained by top-level `"properties"` and
+    /// `"required"` keys parsed from an OpenAI `response_format.json_schema.schema` JSON string.
+    #[must_use]
+    pub(crate) fn for_schema(schema_json: Option<&str>) -> Self {
+        let mut v = Self::new();
+        if let Some(raw) = schema_json {
+            let (props, req) = extract_top_level_schema_keys(raw);
+            if !props.is_empty() {
+                v.allowed_top_keys = Some(props);
+            }
+            v.required_top_keys = req;
+        }
+        v
     }
 
     #[must_use]
@@ -726,6 +751,16 @@ impl StreamingToolJsonValidator {
     }
 
     fn close_ctx(&mut self) -> bool {
+        if self.stack.len() == 1
+            && matches!(self.stack.first(), Some(Ctx::Obj(_)))
+            && !self.required_top_keys.is_empty()
+            && !self
+                .required_top_keys
+                .iter()
+                .all(|req| self.seen_top_keys.iter().any(|seen| seen == req))
+        {
+            return false;
+        }
         if self.stack.pop().is_none() {
             return false;
         }
@@ -792,6 +827,7 @@ impl StreamingToolJsonValidator {
                 match top {
                     Ctx::Obj(Obj::KeyOrClose) if Self::is_ws(b) => true,
                     Ctx::Obj(Obj::KeyOrClose) if b == b'"' => {
+                        self.cur_key_buf.clear();
                         self.mode = Mode::Str {
                             key: true,
                             esc: Esc::None,
@@ -801,6 +837,7 @@ impl StreamingToolJsonValidator {
                     Ctx::Obj(Obj::KeyOrClose) if b == b'}' => self.close_ctx(),
                     Ctx::Obj(Obj::Key) if Self::is_ws(b) => true,
                     Ctx::Obj(Obj::Key) if b == b'"' => {
+                        self.cur_key_buf.clear();
                         self.mode = Mode::Str {
                             key: true,
                             esc: Esc::None,
@@ -842,6 +879,22 @@ impl StreamingToolJsonValidator {
             Mode::Str { key, esc } => match esc {
                 Esc::None if b == b'"' => {
                     if key {
+                        if self.stack.len() == 1 {
+                            if let Some(allowed) = &self.allowed_top_keys {
+                                if !allowed
+                                    .iter()
+                                    .any(|k| k.as_bytes() == self.cur_key_buf.as_slice())
+                                {
+                                    return false;
+                                }
+                            }
+                            if let Ok(key_str) = std::str::from_utf8(&self.cur_key_buf) {
+                                if !self.seen_top_keys.iter().any(|s| s == key_str) {
+                                    self.seen_top_keys.push(key_str.to_string());
+                                }
+                            }
+                            self.cur_key_buf.clear();
+                        }
                         if let Some(Ctx::Obj(e)) = self.stack.last_mut() {
                             *e = Obj::Colon;
                         }
@@ -859,7 +912,20 @@ impl StreamingToolJsonValidator {
                     true
                 }
                 Esc::None if b < 0x20 => false,
-                Esc::None => true,
+                Esc::None => {
+                    if key && self.stack.len() == 1 {
+                        self.cur_key_buf.push(b);
+                        if let Some(allowed) = &self.allowed_top_keys {
+                            if !allowed
+                                .iter()
+                                .any(|k| k.as_bytes().starts_with(&self.cur_key_buf))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                }
                 Esc::Slash
                     if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') =>
                 {
@@ -935,6 +1001,152 @@ impl StreamingToolJsonValidator {
             }
         }
     }
+}
+
+/// Lightweight zero-dependency extractor pulling top-level `"properties"` keys and `"required"`
+/// keys from an OpenAI `response_format.json_schema.schema` JSON object.
+fn extract_top_level_schema_keys(raw: &str) -> (Vec<String>, Vec<String>) {
+    fn skip_ws(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    }
+    fn read_str(b: &[u8], i: &mut usize) -> Option<String> {
+        skip_ws(b, i);
+        if *i >= b.len() || b[*i] != b'"' {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        while *i < b.len() {
+            let c = b[*i];
+            *i += 1;
+            if c == b'"' {
+                return Some(out);
+            }
+            if c == b'\\' && *i < b.len() {
+                let esc = b[*i];
+                *i += 1;
+                out.push(esc as char);
+            } else {
+                out.push(c as char);
+            }
+        }
+        None
+    }
+    fn skip_value(b: &[u8], i: &mut usize) {
+        skip_ws(b, i);
+        if *i >= b.len() {
+            return;
+        }
+        match b[*i] {
+            b'"' => {
+                let _ = read_str(b, i);
+            }
+            b'{' | b'[' => {
+                let mut depth = 0_usize;
+                while *i < b.len() {
+                    match b[*i] {
+                        b'"' => {
+                            let _ = read_str(b, i);
+                        }
+                        b'{' | b'[' => {
+                            depth += 1;
+                            *i += 1;
+                        }
+                        b'}' | b']' => {
+                            depth = depth.saturating_sub(1);
+                            *i += 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => *i += 1,
+                    }
+                }
+            }
+            _ => {
+                while *i < b.len()
+                    && !matches!(b[*i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t')
+                {
+                    *i += 1;
+                }
+            }
+        }
+    }
+
+    let b = raw.as_bytes();
+    let mut i = 0_usize;
+    let mut props = Vec::new();
+    let mut required = Vec::new();
+    skip_ws(b, &mut i);
+    if i >= b.len() || b[i] != b'{' {
+        return (props, required);
+    }
+    i += 1;
+    while i < b.len() {
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] == b'}' {
+            break;
+        }
+        let Some(k) = read_str(b, &mut i) else {
+            break;
+        };
+        skip_ws(b, &mut i);
+        if i >= b.len() || b[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(b, &mut i);
+        if k == "properties" && i < b.len() && b[i] == b'{' {
+            i += 1;
+            while i < b.len() {
+                skip_ws(b, &mut i);
+                if i >= b.len() || b[i] == b'}' {
+                    i += 1;
+                    break;
+                }
+                let Some(pk) = read_str(b, &mut i) else {
+                    break;
+                };
+                props.push(pk);
+                skip_ws(b, &mut i);
+                if i < b.len() && b[i] == b':' {
+                    i += 1;
+                    skip_value(b, &mut i);
+                }
+                skip_ws(b, &mut i);
+                if i < b.len() && b[i] == b',' {
+                    i += 1;
+                }
+            }
+        } else if k == "required" && i < b.len() && b[i] == b'[' {
+            i += 1;
+            while i < b.len() {
+                skip_ws(b, &mut i);
+                if i >= b.len() || b[i] == b']' {
+                    i += 1;
+                    break;
+                }
+                if let Some(rk) = read_str(b, &mut i) {
+                    required.push(rk);
+                } else {
+                    skip_value(b, &mut i);
+                }
+                skip_ws(b, &mut i);
+                if i < b.len() && b[i] == b',' {
+                    i += 1;
+                }
+            }
+        } else {
+            skip_value(b, &mut i);
+        }
+        skip_ws(b, &mut i);
+        if i < b.len() && b[i] == b',' {
+            i += 1;
+        }
+    }
+    (props, required)
 }
 
 /// Selects the highest-logit token allowed by `validator`, checking top-64 candidates
@@ -1197,7 +1409,8 @@ pub(crate) mod metal_hooks {
         eos: TokenId,
         t_start: Instant,
     ) -> CoreResult<(Vec<TokenId>, &'static str, f64)> {
-        let mut validator = use_json.then(StreamingToolJsonValidator::new);
+        let mut validator =
+            use_json.then(|| StreamingToolJsonValidator::for_schema(opts.json_schema.as_deref()));
         let mut rng_state = start_pos as u64;
         let mut generated_tokens = Vec::with_capacity(max_tokens);
         let mut finish_reason = "Length";
@@ -1367,6 +1580,14 @@ mod tests {
         assert!(!v_partial.can_accept_bytes(b" invalid"));
         assert!(v_partial.push_bytes(b"}"));
         assert!(v_partial.is_complete());
+
+        // Schema-constrained validation: allows only `"city"` & `"temp"`, requires `"city"`.
+        let schema = r#"{"type":"object","properties":{"city":{"type":"string"},"temp":{"type":"number"}},"required":["city"]}"#;
+        let mut v_schema = StreamingToolJsonValidator::for_schema(Some(schema));
+        assert!(!v_schema.can_accept_bytes(br#"{"unknown": 1}"#));
+        assert!(!v_schema.can_accept_bytes(br#"{"temp": 22}"#));
+        assert!(v_schema.push_bytes(br#"{"city":"Tokyo","temp":22}"#));
+        assert!(v_schema.is_complete());
     }
 
     #[test]
