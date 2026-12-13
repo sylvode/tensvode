@@ -6,12 +6,17 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+crate-type = ["staticlib", "rlib"]
+
 [lints]
 workspace = true
 
 [features]
 default = []
-ios = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+cpu = ["tensvode-engine-ffi/cpu"]
+metal = ["tensvode-engine-ffi/metal"]
+ios = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal", "metal"]
 
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = { workspace = true, optional = true }

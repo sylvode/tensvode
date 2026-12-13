@@ -14,9 +14,9 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::{
-    ExecutionBackendKind, Inkling2GgufEngine, LookaheadMode, MobileModelFamily, Qwen4ExpGgufEngine,
-    Qwen4GenerateOptions, Qwen4MemoryMode, ReclaimOutcome, RequestedMobileBackend,
-    create_tier0_engine, probe_local_model, resolve_mobile_backend,
+    ExecutionBackendKind, Inkling2GgufEngine, LookaheadMode, MobileModelFamily, MobilePlanError,
+    Qwen4ExpGgufEngine, Qwen4GenerateOptions, Qwen4MemoryMode, ReclaimOutcome,
+    RequestedMobileBackend, create_tier0_engine, plan_mobile_execution, probe_local_model,
 };
 use tensvode_runtime_cancel::CancellationToken;
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
@@ -138,11 +138,13 @@ pub struct TvSessionMetrics {
 pub(crate) struct Qwen4MobileSession {
     pub engine: Qwen4ExpGgufEngine,
     pub fallback_reason: Option<String>,
+    pub max_context_tokens: usize,
 }
 
 pub(crate) struct Inkling2MobileSession {
     pub engine: Inkling2GgufEngine,
     pub fallback_reason: Option<String>,
+    pub max_context_tokens: usize,
 }
 
 fn backend_kind_to_u32(kind: ExecutionBackendKind) -> u32 {
@@ -284,6 +286,50 @@ pub unsafe extern "C" fn tv_session_open(
         };
 
         let payload = if path_str == "tier0://builtin" {
+            let synthetic_probe = tensvode_engine_sdk::ModelProbeReport {
+                model_family: MobileModelFamily::Tier0Builtin,
+                architecture: "tier0".to_string(),
+                shard_count: 1,
+                total_tensor_bytes: 0,
+                context_length: 32_768,
+                head_count_kv: 1,
+                head_dim: 64,
+                vocab_size: 256,
+                layer_count: 1,
+                hidden_dim: 64,
+                expert_count: 0,
+                expert_used_count: 0,
+                estimated_fixed_resident_bytes: 0,
+                estimated_streamed_expert_bytes: 0,
+                single_expert_bytes: 0,
+                quant_types: Vec::new(),
+                quant_names: Vec::new(),
+                requested_backend: RequestedMobileBackend::from_u32(cfg.requested_backend),
+                effective_backend: ExecutionBackendKind::CpuFullResident,
+                fallback_reason: None,
+                recommended_mode: Qwen4MemoryMode::FullResident,
+                can_run_in_budget: true,
+                budget_plan: None,
+                budget_error: None,
+            };
+            if let Err(err) = plan_mobile_execution(
+                &synthetic_probe,
+                cfg.memory_mode,
+                cfg.requested_backend,
+                usize::try_from(cfg.app_budget_bytes).unwrap_or(usize::MAX),
+                cfg.max_context_tokens as usize,
+                cfg.enable_draft != 0,
+                cfg.expert_pool_slots as usize,
+                usize::try_from(cfg.expert_pool_bytes).unwrap_or(usize::MAX),
+            ) {
+                set_last_error(&err.to_string());
+                return match err {
+                    MobilePlanError::BudgetExhausted(_) => TV_ERR_RESOURCE_EXHAUSTED,
+                    MobilePlanError::InvalidConfig(_) | MobilePlanError::UnsupportedBackend(_) => {
+                        TV_ERR_RUNTIME
+                    }
+                };
+            }
             SessionPayload::Tier0(create_tier0_engine())
         } else {
             let req_backend = RequestedMobileBackend::from_u32(cfg.requested_backend);
@@ -295,23 +341,29 @@ pub unsafe extern "C" fn tv_session_open(
                     return TV_ERR_RUNTIME;
                 }
             };
-            if cfg.app_budget_bytes > 0 && !probe.can_run_in_budget {
-                set_last_error(
-                    probe
-                        .budget_error
-                        .as_deref()
-                        .unwrap_or("model exceeds mobile memory budget"),
-                );
-                return TV_ERR_RESOURCE_EXHAUSTED;
-            }
+            let exec_plan = match plan_mobile_execution(
+                &probe,
+                cfg.memory_mode,
+                cfg.requested_backend,
+                budget,
+                cfg.max_context_tokens as usize,
+                cfg.enable_draft != 0,
+                cfg.expert_pool_slots as usize,
+                usize::try_from(cfg.expert_pool_bytes).unwrap_or(usize::MAX),
+            ) {
+                Ok(plan) => plan,
+                Err(err) => {
+                    set_last_error(&err.to_string());
+                    return match err {
+                        MobilePlanError::BudgetExhausted(_) => TV_ERR_RESOURCE_EXHAUSTED,
+                        MobilePlanError::InvalidConfig(_)
+                        | MobilePlanError::UnsupportedBackend(_) => TV_ERR_RUNTIME,
+                    };
+                }
+            };
             match probe.model_family {
                 MobileModelFamily::Qwen4Exp => {
-                    let mode = match cfg.memory_mode {
-                        TV_MEMORY_MODE_FULL_RESIDENT => Qwen4MemoryMode::FullResident,
-                        TV_MEMORY_MODE_STREAMING_EXPERTS => Qwen4MemoryMode::StreamingExperts32Gb,
-                        _ => probe.recommended_mode,
-                    };
-                    let (_, fallback_reason) = resolve_mobile_backend(req_backend, mode);
+                    let mode = exec_plan.memory_mode;
                     let engine = match Qwen4ExpGgufEngine::open_with_mode(Path::new(path_str), mode)
                     {
                         Ok(e) => e,
@@ -322,35 +374,24 @@ pub unsafe extern "C" fn tv_session_open(
                     };
                     let les = lookahead_from_u32(cfg.lookahead_mode);
                     if mode == Qwen4MemoryMode::StreamingExperts32Gb {
-                        if cfg.expert_pool_slots > 0 && cfg.expert_pool_bytes > 0 {
-                            let bytes =
-                                usize::try_from(cfg.expert_pool_bytes).unwrap_or(usize::MAX);
-                            if let Err(e) = engine.configure_expert_pool(
-                                cfg.expert_pool_slots as usize,
-                                bytes,
-                                les,
-                            ) {
+                        if let (Some(slots), Some(bytes)) =
+                            (exec_plan.expert_pool_slots, exec_plan.expert_pool_bytes)
+                        {
+                            if let Err(e) = engine.configure_expert_pool(slots, bytes, les) {
                                 set_last_error(&e.to_string());
                                 return TV_ERR_RESOURCE_EXHAUSTED;
                             }
-                        } else if let Some(plan) = probe.budget_plan {
-                            let _ = engine.configure_expert_pool(
-                                plan.expert_cache_slots,
-                                plan.expert_cache_available_bytes,
-                                les,
-                            );
                         } else {
                             engine.set_lookahead_mode(les);
                         }
                     }
                     SessionPayload::Qwen4(Arc::new(Qwen4MobileSession {
                         engine,
-                        fallback_reason,
+                        fallback_reason: exec_plan.fallback_reason,
+                        max_context_tokens: exec_plan.max_context_tokens,
                     }))
                 }
                 MobileModelFamily::Inkling2Loop => {
-                    let (_, fallback_reason) =
-                        resolve_mobile_backend(req_backend, Qwen4MemoryMode::FullResident);
                     let engine = match Inkling2GgufEngine::open(Path::new(path_str)) {
                         Ok(e) => e,
                         Err(e) => {
@@ -360,7 +401,8 @@ pub unsafe extern "C" fn tv_session_open(
                     };
                     SessionPayload::Inkling2(Arc::new(Inkling2MobileSession {
                         engine,
-                        fallback_reason,
+                        fallback_reason: exec_plan.fallback_reason,
+                        max_context_tokens: exec_plan.max_context_tokens,
                     }))
                 }
                 _ => {
@@ -434,8 +476,9 @@ pub unsafe extern "C" fn tv_session_generate_stream(
                 run_tier0_stream(eng, prompt_bytes, max_toks, &cancel, emit)
             }
             SessionPayload::Qwen4(sess) => {
+                let capped = max_toks.min(sess.max_context_tokens.max(1));
                 let opts = Qwen4GenerateOptions {
-                    max_tokens: max_toks,
+                    max_tokens: capped,
                     ..Qwen4GenerateOptions::default()
                 };
                 sess.engine
@@ -443,9 +486,10 @@ pub unsafe extern "C" fn tv_session_generate_stream(
                     .map(|_| ())
             }
             SessionPayload::Inkling2(sess) => {
+                let capped = max_toks.min(sess.max_context_tokens.max(1));
                 let mut cb = emit;
                 sess.engine
-                    .generate_with_fallible_callback(&prompt_str, max_toks, &[], &mut cb)
+                    .generate_with_fallible_callback(&prompt_str, capped, &[], &mut cb)
                     .map(|_| ())
             }
         };
@@ -650,7 +694,7 @@ pub unsafe extern "C" fn tv_session_get_metrics(
             }
             SessionPayload::Inkling2(sess) => {
                 metrics.model_family = TV_MODEL_FAMILY_INKLING2;
-                metrics.effective_backend = TV_EFFECTIVE_CPU_FULL_RESIDENT;
+                metrics.effective_backend = backend_kind_to_u32(sess.engine.effective_backend());
                 copy_cstr_fixed(
                     &mut metrics.fallback_reason,
                     sess.fallback_reason.as_deref(),
@@ -806,5 +850,144 @@ mod tests {
 
         assert_eq!(tv_handle_close(h), TV_OK);
         assert_eq!(tv_handle_drain(h), TV_OK);
+    }
+
+    #[test]
+    fn mobile_execution_plan_rejects_forced_full_resident_pool_overflow_bad_ctx_and_bad_backend() {
+        // Synthetic MoE probe resembling a 20 GB model (3 GB fixed + 17 GB experts, 32 MB/expert)
+        // under a 6 GB app budget where probe recommends StreamingExperts32Gb.
+        let moe_probe = tensvode_engine_sdk::ModelProbeReport {
+            model_family: MobileModelFamily::Qwen4Exp,
+            architecture: "qwen4exp".to_string(),
+            shard_count: 1,
+            total_tensor_bytes: 20 * 1024 * 1024 * 1024,
+            context_length: 32_768,
+            head_count_kv: 4,
+            head_dim: 128,
+            vocab_size: 151_936,
+            layer_count: 24,
+            hidden_dim: 2048,
+            expert_count: 64,
+            expert_used_count: 4,
+            estimated_fixed_resident_bytes: 3 * 1024 * 1024 * 1024,
+            estimated_streamed_expert_bytes: 17 * 1024 * 1024 * 1024,
+            single_expert_bytes: 32 * 1024 * 1024,
+            quant_types: vec![12],
+            quant_names: vec!["Q4_K"],
+            requested_backend: RequestedMobileBackend::Auto,
+            effective_backend: ExecutionBackendKind::CpuQuantStreaming,
+            fallback_reason: None,
+            recommended_mode: Qwen4MemoryMode::StreamingExperts32Gb,
+            can_run_in_budget: true,
+            budget_plan: None,
+            budget_error: None,
+        };
+        let budget_6gb = 6 * 1024 * 1024 * 1024;
+
+        // 1) Recommended StreamingExperts32Gb forced to FullResident over 6 GB budget -> REJECTED!
+        let forced_full = plan_mobile_execution(
+            &moe_probe,
+            TV_MEMORY_MODE_FULL_RESIDENT,
+            TV_BACKEND_AUTO,
+            budget_6gb,
+            2048,
+            false,
+            0,
+            0,
+        );
+        assert!(
+            matches!(forced_full, Err(MobilePlanError::BudgetExhausted(_))),
+            "forcing full-resident above app_budget_bytes must be rejected: {forced_full:?}"
+        );
+
+        // 2) Explicit expert_pool_bytes exceeding remaining cache budget under 6 GB -> REJECTED!
+        let pool_over = plan_mobile_execution(
+            &moe_probe,
+            TV_MEMORY_MODE_STREAMING_EXPERTS,
+            TV_BACKEND_AUTO,
+            budget_6gb,
+            2048,
+            false,
+            16,
+            4 * 1024 * 1024 * 1024,
+        );
+        assert!(
+            matches!(pool_over, Err(MobilePlanError::BudgetExhausted(_))),
+            "explicit expert_pool_bytes above remaining streaming budget must be rejected: {pool_over:?}"
+        );
+
+        // 3) Out-of-bounds max_context_tokens (> model context_length 32768) -> REJECTED!
+        let bad_ctx = plan_mobile_execution(
+            &moe_probe,
+            TV_MEMORY_MODE_AUTO,
+            TV_BACKEND_AUTO,
+            budget_6gb,
+            100_000,
+            false,
+            0,
+            0,
+        );
+        assert!(
+            matches!(bad_ctx, Err(MobilePlanError::InvalidConfig(_))),
+            "out-of-bounds max_context_tokens must be rejected: {bad_ctx:?}"
+        );
+
+        // 4) Unsupported explicit backend (Vulkan) -> REJECTED!
+        let bad_backend = plan_mobile_execution(
+            &moe_probe,
+            TV_MEMORY_MODE_AUTO,
+            TV_BACKEND_VULKAN,
+            budget_6gb,
+            2048,
+            false,
+            0,
+            0,
+        );
+        assert!(
+            matches!(bad_backend, Err(MobilePlanError::UnsupportedBackend(_))),
+            "explicit unsupported Vulkan backend must be rejected: {bad_backend:?}"
+        );
+
+        // Also test via C ABI `tv_session_open` on tier0://builtin for bad backend & bad context!
+        let builtin = CString::new("tier0://builtin").unwrap();
+        let mut h: TvHandle = 0;
+        let vulkan_cfg = TvSessionConfig {
+            requested_backend: TV_BACKEND_VULKAN,
+            ..TvSessionConfig::default()
+        };
+        assert_eq!(
+            unsafe { tv_session_open(builtin.as_ptr(), &vulkan_cfg, &mut h) },
+            TV_ERR_RUNTIME
+        );
+        assert_eq!(h, 0);
+
+        let oob_ctx_cfg = TvSessionConfig {
+            max_context_tokens: 1_000_000,
+            ..TvSessionConfig::default()
+        };
+        assert_eq!(
+            unsafe { tv_session_open(builtin.as_ptr(), &oob_ctx_cfg, &mut h) },
+            TV_ERR_RUNTIME
+        );
+        assert_eq!(h, 0);
+
+        // Valid streaming plan within 6 GB budget succeeds!
+        let valid_plan = plan_mobile_execution(
+            &moe_probe,
+            TV_MEMORY_MODE_AUTO,
+            TV_BACKEND_CPU,
+            budget_6gb,
+            2048,
+            false,
+            16,
+            512 * 1024 * 1024,
+        )
+        .unwrap();
+        assert_eq!(
+            valid_plan.memory_mode,
+            Qwen4MemoryMode::StreamingExperts32Gb
+        );
+        assert_eq!(valid_plan.expert_pool_slots, Some(16));
+        assert_eq!(valid_plan.expert_pool_bytes, Some(512 * 1024 * 1024));
     }
 }

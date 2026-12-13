@@ -568,6 +568,16 @@ impl Inkling2GgufEngine {
             .unwrap_or(500_000)
     }
 
+    /// Returns the active execution backend for this Inkling2 session.
+    #[must_use]
+    pub fn effective_backend(&self) -> crate::qwen4_expert_pool::ExecutionBackendKind {
+        if self.resident_gpu.is_some() {
+            crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal
+        } else {
+            crate::qwen4_expert_pool::ExecutionBackendKind::CpuFullResident
+        }
+    }
+
     #[must_use]
     pub fn effective_layer_count(&self) -> usize {
         self.meta.block_count

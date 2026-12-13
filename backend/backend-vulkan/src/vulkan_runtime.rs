@@ -17,13 +17,39 @@ use tensvode_core_types::{ByteSize, DeviceId};
 use crate::VulkanExtensionContract;
 use crate::spirv_kernels::{VulkanKernelSpec, build_vulkan_kernel_catalog};
 
+/// Honest five-stage Vulkan GPU readiness state.
+///
+/// Discovering an ICD shared library on disk only satisfies `driver_discovered`;
+/// `gpu_compute_ready()` remains `false` until device creation, SPIR-V pipeline creation,
+/// real Vulkan command-buffer queue submission, and GPU result verification all succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanReadinessStages {
+    pub driver_discovered: bool,
+    pub device_available: bool,
+    pub pipeline_created: bool,
+    pub queue_submitted: bool,
+    pub result_verified: bool,
+}
+
+impl VulkanReadinessStages {
+    #[must_use]
+    pub const fn gpu_compute_ready(&self) -> bool {
+        self.driver_discovered
+            && self.device_available
+            && self.pipeline_created
+            && self.queue_submitted
+            && self.result_verified
+    }
+}
+
 /// Execution mode selected by [`VulkanComputeBackend`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VulkanExecutionMode {
-    /// Hardware Vulkan 1.3 ICD library discovered on host.
-    HardwareIcd,
-    /// Deterministic software-verified SPIR-V pipeline execution (headless/CI/no-ICD host).
-    SoftwareVerifiedPipeline,
+    /// Vulkan loader/ICD file discovered on host, but GPU device/pipeline/queue dispatch is not active;
+    /// kernels run on the deterministic host CPU reference path.
+    HostReferenceWithIcdPresent,
+    /// No Vulkan ICD library found on host; kernels run on the deterministic host CPU reference path.
+    HostReferenceOnly,
 }
 
 /// Result of probing platform-standard Vulkan loader / ICD shared library paths.
@@ -32,6 +58,7 @@ pub struct VulkanIcdProbe {
     pub loader_found: bool,
     pub detected_path: Option<PathBuf>,
     pub mode: VulkanExecutionMode,
+    pub stages: VulkanReadinessStages,
     pub reason: String,
 }
 
@@ -45,8 +72,15 @@ pub fn probe_vulkan_icd() -> VulkanIcdProbe {
                 return VulkanIcdProbe {
                     loader_found: true,
                     detected_path: Some(p),
-                    mode: VulkanExecutionMode::HardwareIcd,
-                    reason: "detected Vulkan ICD from VK_ICD_FILENAMES".to_string(),
+                    mode: VulkanExecutionMode::HostReferenceWithIcdPresent,
+                    stages: VulkanReadinessStages {
+                        driver_discovered: true,
+                        device_available: false,
+                        pipeline_created: false,
+                        queue_submitted: false,
+                        result_verified: false,
+                    },
+                    reason: "discovered Vulkan ICD from VK_ICD_FILENAMES (GPU device/queue submission not yet wired; host reference active)".to_string(),
                 };
             }
         }
@@ -81,8 +115,17 @@ pub fn probe_vulkan_icd() -> VulkanIcdProbe {
             return VulkanIcdProbe {
                 loader_found: true,
                 detected_path: Some(PathBuf::from(cand)),
-                mode: VulkanExecutionMode::HardwareIcd,
-                reason: format!("detected Vulkan loader/ICD at {cand}"),
+                mode: VulkanExecutionMode::HostReferenceWithIcdPresent,
+                stages: VulkanReadinessStages {
+                    driver_discovered: true,
+                    device_available: false,
+                    pipeline_created: false,
+                    queue_submitted: false,
+                    result_verified: false,
+                },
+                reason: format!(
+                    "discovered Vulkan loader/ICD at {cand} (GPU device/queue submission not yet wired; host reference active)"
+                ),
             };
         }
     }
@@ -90,8 +133,15 @@ pub fn probe_vulkan_icd() -> VulkanIcdProbe {
     VulkanIcdProbe {
         loader_found: false,
         detected_path: None,
-        mode: VulkanExecutionMode::SoftwareVerifiedPipeline,
-        reason: "no Vulkan ICD library found; using verified SPIR-V software pipeline".to_string(),
+        mode: VulkanExecutionMode::HostReferenceOnly,
+        stages: VulkanReadinessStages {
+            driver_discovered: false,
+            device_available: false,
+            pipeline_created: false,
+            queue_submitted: false,
+            result_verified: false,
+        },
+        reason: "no Vulkan ICD library found; host CPU reference kernels active".to_string(),
     }
 }
 
@@ -354,32 +404,38 @@ impl VulkanDeviceExpertMap {
     }
 }
 
-/// Real Vulkan 1.3 Compute backend with validated SPIR-V 1.6 kernels, dispatch grid planning,
-/// quantized `Q4_K`/`Q2_K` GEMV, MoE Top-K, and online-softmax GQA decode attention.
+/// Vulkan 1.3 SPIR-V catalog & host-reference compute backend with honest five-stage GPU readiness
+/// tracking (`driver_discovered`, `device_available`, `pipeline_created`, `queue_submitted`,
+/// `result_verified`) and strict separation between `host_reference_ops` and `gpu_queue_submissions`.
 pub struct VulkanComputeBackend {
     desc: DeviceDescriptor,
     axes: OrthogonalCapabilityAxes,
     extensions: VulkanExtensionContract,
     probe: VulkanIcdProbe,
+    stages: VulkanReadinessStages,
     kernels: Vec<VulkanKernelSpec>,
-    dispatches_executed: AtomicU64,
+    host_reference_ops: AtomicU64,
+    gpu_queue_submissions: AtomicU64,
 }
 
 impl VulkanComputeBackend {
-    /// Initializes a Vulkan 1.3 compute backend, validating all embedded SPIR-V 1.6 modules
-    /// and probing the host OS for an active Vulkan ICD driver.
+    /// Initializes a Vulkan 1.3 backend, validating embedded SPIR-V 1.6 modules and probing the
+    /// host OS for a Vulkan loader/ICD without falsely claiming GPU device/queue readiness.
     pub fn new(id: DeviceId) -> CoreResult<Self> {
         let probe = probe_vulkan_icd();
+        let stages = probe.stages;
         let kernels = build_vulkan_kernel_catalog()?;
-        let hw_ready = probe.mode == VulkanExecutionMode::HardwareIcd;
+        let gpu_ready = stages.gpu_compute_ready();
         let desc = DeviceDescriptor {
             id,
             generation: 1,
             kind: BackendKind::Vulkan,
-            name: if hw_ready {
-                "Vulkan 1.3 SPIR-V Compute Backend (Hardware ICD)".to_string()
+            name: if gpu_ready {
+                "Vulkan 1.3 SPIR-V Compute Backend (GPU Queue Verified)".to_string()
+            } else if stages.driver_discovered {
+                "Vulkan 1.3 SPIR-V Backend (ICD Discovered; Host Reference Active)".to_string()
             } else {
-                "Vulkan 1.3 SPIR-V Compute Backend (Verified Pipeline)".to_string()
+                "Vulkan 1.3 SPIR-V Backend (Host Reference Only)".to_string()
             },
             arch_tag: "spirv-1.6-subgroup32".to_string(),
             unified_memory: cfg!(any(target_os = "android", target_os = "macos")),
@@ -389,23 +445,39 @@ impl VulkanComputeBackend {
         };
         let axes = OrthogonalCapabilityAxes {
             compile_feature_enabled: true,
-            runtime_driver_ready: hw_ready,
-            calibration_cache_valid: true,
-            maturity_tier: CapabilityMaturityTier::CorrectnessVerified,
+            runtime_driver_ready: gpu_ready,
+            calibration_cache_valid: gpu_ready,
+            maturity_tier: if gpu_ready {
+                CapabilityMaturityTier::CorrectnessVerified
+            } else {
+                CapabilityMaturityTier::Compilable
+            },
         };
         Ok(Self {
             desc,
             axes,
             extensions: VulkanExtensionContract::required_baseline(),
             probe,
+            stages,
             kernels,
-            dispatches_executed: AtomicU64::new(0),
+            host_reference_ops: AtomicU64::new(0),
+            gpu_queue_submissions: AtomicU64::new(0),
         })
     }
 
     #[must_use]
     pub const fn capability_axes(&self) -> &OrthogonalCapabilityAxes {
         &self.axes
+    }
+
+    #[must_use]
+    pub const fn readiness_stages(&self) -> VulkanReadinessStages {
+        self.stages
+    }
+
+    #[must_use]
+    pub const fn gpu_compute_ready(&self) -> bool {
+        self.stages.gpu_compute_ready()
     }
 
     #[must_use]
@@ -423,12 +495,19 @@ impl VulkanComputeBackend {
         &self.kernels
     }
 
+    /// Number of operations executed via the deterministic Rust host-CPU reference path.
     #[must_use]
-    pub fn dispatches_executed(&self) -> u64 {
-        self.dispatches_executed.load(Ordering::Relaxed)
+    pub fn host_reference_ops(&self) -> u64 {
+        self.host_reference_ops.load(Ordering::Relaxed)
     }
 
-    /// Executes GGML `Q4_K` (144 B / 256 weights) GEMV through the Vulkan compute pipeline.
+    /// Number of genuine Vulkan GPU command-buffer queue submissions (`0` on host reference path).
+    #[must_use]
+    pub fn gpu_queue_submissions(&self) -> u64 {
+        self.gpu_queue_submissions.load(Ordering::Relaxed)
+    }
+
+    /// Executes GGML `Q4_K` (144 B / 256 weights) GEMV on the host reference path with planned grid.
     pub fn gemv_q4_k(
         &self,
         q4k_bytes: &[u8],
@@ -438,11 +517,11 @@ impl VulkanComputeBackend {
     ) -> CoreResult<(Vec<f32>, VulkanDispatchGrid)> {
         let grid = VulkanDispatchGrid::for_rows(out_dim, 4, 32);
         let out = vk_gemv_quant(12, q4k_bytes, in_dim, out_dim, x)?;
-        self.dispatches_executed.fetch_add(1, Ordering::Relaxed);
+        self.host_reference_ops.fetch_add(1, Ordering::Relaxed);
         Ok((out, grid))
     }
 
-    /// Executes GGML `Q2_K` (84 B / 256 weights) GEMV through the Vulkan compute pipeline.
+    /// Executes GGML `Q2_K` (84 B / 256 weights) GEMV on the host reference path with planned grid.
     pub fn gemv_q2_k(
         &self,
         q2k_bytes: &[u8],
@@ -452,7 +531,7 @@ impl VulkanComputeBackend {
     ) -> CoreResult<(Vec<f32>, VulkanDispatchGrid)> {
         let grid = VulkanDispatchGrid::for_rows(out_dim, 4, 32);
         let out = vk_gemv_quant(10, q2k_bytes, in_dim, out_dim, x)?;
-        self.dispatches_executed.fetch_add(1, Ordering::Relaxed);
+        self.host_reference_ops.fetch_add(1, Ordering::Relaxed);
         Ok((out, grid))
     }
 
@@ -519,7 +598,7 @@ impl VulkanComputeBackend {
                 }
             }
         }
-        self.dispatches_executed.fetch_add(1, Ordering::Relaxed);
+        self.host_reference_ops.fetch_add(1, Ordering::Relaxed);
         Ok((out, VulkanDispatchGrid::for_rows(n_heads, 1, 32)))
     }
 }
@@ -564,7 +643,7 @@ impl ComputeBackend for VulkanComputeBackend {
                 out[i * n + j] = acc;
             }
         }
-        self.dispatches_executed.fetch_add(1, Ordering::Relaxed);
+        self.host_reference_ops.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
 
@@ -595,7 +674,7 @@ impl ComputeBackend for VulkanComputeBackend {
                 dst[i] = row[i] * inv_rms * w[i];
             }
         }
-        self.dispatches_executed.fetch_add(1, Ordering::Relaxed);
+        self.host_reference_ops.fetch_add(1, Ordering::Relaxed);
         Ok(out)
     }
 }

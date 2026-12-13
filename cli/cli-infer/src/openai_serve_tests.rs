@@ -525,3 +525,32 @@ fn t04_t10_sse_disconnect_aborts_immediately_and_first_content_excludes_role_and
     assert_eq!(req.image_urls, vec!["data:image/png;base64,AA=="]);
     assert_eq!(req.messages[0].content, "Describe this.");
 }
+
+#[test]
+fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(ServerState {
+        model_id: "tier0-test".to_string(),
+        backend: ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+        request_counter: AtomicU64::new(0),
+        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
+        pd: ext::PdRuntimeTracker::disabled(),
+    });
+    let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(1)).unwrap());
+    let resp = send_http(addr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    srv.join().unwrap();
+
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "unexpected resp: {resp}"
+    );
+    assert!(
+        resp.contains("\"context_length\":32768"),
+        "expected real backend context_length 32768, got: {resp}"
+    );
+    assert!(
+        !resp.contains("\"context_length\":500000"),
+        "must not report hardcoded 500000 for 32K backend: {resp}"
+    );
+}

@@ -13,6 +13,33 @@ use tensvode_loader_gguf::{GgufModelHyperparams, ShardedGgufReader};
 use crate::qwen4_gguf::{Qwen4MemoryMode, StreamingEmbeddingSpec};
 use crate::qwen4_math::PleConfig;
 
+/// Default maximum sequence length for Qwen4 resident sessions when no `TV_QWEN4_MAX_SEQ_LEN` override is set.
+pub(crate) const DEFAULT_QWEN4_MAX_SEQ_LEN: usize = 500_000;
+
+/// Resolves effective Qwen4 context ceiling from GGUF `context_length` and optional `TV_QWEN4_MAX_SEQ_LEN`.
+#[must_use]
+pub(crate) fn resolve_effective_max_seq_len_with_override(
+    context_length: usize,
+    env_override: Option<&str>,
+) -> usize {
+    let model_cap = context_length.max(1);
+    if let Some(raw) = env_override {
+        if let Ok(parsed) = raw.trim().parse::<usize>() {
+            if parsed > 0 {
+                return parsed.min(model_cap);
+            }
+        }
+    }
+    model_cap.min(DEFAULT_QWEN4_MAX_SEQ_LEN)
+}
+
+/// Resolves effective Qwen4 context ceiling from GGUF `context_length` and `TV_QWEN4_MAX_SEQ_LEN`.
+#[must_use]
+pub(crate) fn resolve_effective_max_seq_len(context_length: usize) -> usize {
+    let env_raw = std::env::var("TV_QWEN4_MAX_SEQ_LEN").ok();
+    resolve_effective_max_seq_len_with_override(context_length, env_raw.as_deref())
+}
+
 /// Parameters passed from `Qwen4ExpGgufEngine::open_with_mode` when attempting to construct
 /// a GPU-resident `MetalResidentQwen4Session`.
 #[allow(dead_code)]
@@ -137,7 +164,6 @@ mod imp {
 
     use super::{ResidentBuildParams, ResidentRunContext};
 
-    const DEFAULT_RESIDENT_MAX_SEQ_LEN: usize = 500_000;
     const TOKEN_EMBD_TENSOR_NAME: &str = "token_embd.weight";
     const PLE_EMBD_TENSOR_NAME: &str = "per_layer_token_embd.weight";
     const TOKEN_EMBD_CACHE_CAP: usize = 16_384;
@@ -175,12 +201,14 @@ mod imp {
     pub(crate) struct ResidentQwen4MetalDriver {
         state: Mutex<ResidentQwen4State>,
         resident_bytes: usize,
+        max_seq_len: usize,
     }
 
     impl std::fmt::Debug for ResidentQwen4MetalDriver {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("ResidentQwen4MetalDriver")
                 .field("resident_bytes", &self.resident_bytes)
+                .field("max_seq_len", &self.max_seq_len)
                 .finish()
         }
     }
@@ -190,6 +218,12 @@ mod imp {
         #[must_use]
         pub(crate) fn resident_bytes(&self) -> usize {
             self.resident_bytes
+        }
+
+        /// Returns the effective maximum sequence length allocated for this resident session.
+        #[must_use]
+        pub(crate) fn max_seq_len(&self) -> usize {
+            self.max_seq_len
         }
 
         pub(crate) fn lock_state(
@@ -809,6 +843,7 @@ mod imp {
             _ => 0,
         };
 
+        let max_seq_len = config.max_seq_len;
         Ok(Some(ResidentQwen4MetalDriver {
             state: Mutex::new(ResidentQwen4State {
                 session,
@@ -829,6 +864,7 @@ mod imp {
                 ple_scratch: Vec::with_capacity(ple_scratch_cap),
             }),
             resident_bytes,
+            max_seq_len,
         }))
     }
 
@@ -912,15 +948,7 @@ mod imp {
     }
 
     fn resolve_max_seq_len(context_length: usize) -> usize {
-        let model_cap = context_length.max(1);
-        if let Ok(raw) = std::env::var("TV_QWEN4_MAX_SEQ_LEN") {
-            if let Ok(parsed) = raw.trim().parse::<usize>() {
-                if parsed > 0 {
-                    return parsed.min(model_cap);
-                }
-            }
-        }
-        model_cap.min(DEFAULT_RESIDENT_MAX_SEQ_LEN)
+        super::resolve_effective_max_seq_len(context_length)
     }
 
     fn check_resident_eligibility(
@@ -1784,6 +1812,11 @@ mod imp {
     impl ResidentQwen4MetalDriver {
         #[must_use]
         pub(crate) fn resident_bytes(&self) -> usize {
+            0
+        }
+
+        #[must_use]
+        pub(crate) fn max_seq_len(&self) -> usize {
             0
         }
 

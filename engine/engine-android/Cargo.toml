@@ -6,11 +6,15 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 
+[lib]
+crate-type = ["cdylib", "rlib"]
+
 [lints]
 workspace = true
 
 [features]
 default = []
+cpu = ["tensvode-engine-ffi/cpu"]
 android = ["dep:jni-sys"]
 
 [target.'cfg(target_os = "android")'.dependencies]

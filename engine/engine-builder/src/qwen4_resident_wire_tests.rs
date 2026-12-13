@@ -706,3 +706,29 @@ fn t09_live_qwen4_metal_multislot_batch_parity_and_throughput() {
         slot_m1_b.outputs[0].generated_tokens
     );
 }
+
+#[test]
+fn qwen4_effective_max_seq_len_honors_env_override_and_model_ceiling() {
+    use super::resolve_effective_max_seq_len_with_override;
+
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(262_144, Some("32768")),
+        32_768
+    );
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(262_144, None),
+        262_144
+    );
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(1_000_000, None),
+        500_000
+    );
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(32_768, Some("500000")),
+        32_768
+    );
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(65_536, Some("not-a-number")),
+        65_536
+    );
+}

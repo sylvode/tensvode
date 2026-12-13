@@ -12,6 +12,13 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [lints]
 workspace = true
 
+[features]
+default = []
+cpu = ["tensvode-engine-sdk/cpu"]
+metal = ["tensvode-engine-sdk/metal"]
+cuda = ["tensvode-engine-sdk/cuda"]
+cann = ["tensvode-engine-sdk/cann"]
+
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true

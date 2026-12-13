@@ -39,8 +39,8 @@ pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
 };
 pub use mobile_probe::{
-    MobileModelFamily, ModelProbeReport, RequestedMobileBackend, probe_local_model,
-    resolve_mobile_backend,
+    MobileExecutionPlan, MobileModelFamily, MobilePlanError, ModelProbeReport,
+    RequestedMobileBackend, plan_mobile_execution, probe_local_model, resolve_mobile_backend,
 };
 pub use multimodal_av_encoder::{
     AudioEncoderConfig, AudioGgufEncoder, EncodedAudioTokens, EncodedVideoTokens,

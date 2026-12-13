@@ -13,13 +13,15 @@ use tensvode_core_types::TokenId;
 use crate::qwen4_resident_wire::{ResidentQwen4MetalDriver, ResidentRunContext};
 
 /// Per-request output produced by `Qwen4ExpGgufEngine::generate_concurrent_batch_greedy`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4SlotOutput {
     pub request_idx: usize,
+    pub prompt_tokens: usize,
     pub text: String,
     pub generated_tokens: Vec<TokenId>,
     pub cancelled: bool,
     pub finish_reason: &'static str,
+    pub decode_ms: f64,
 }
 
 /// Telemetry & outputs from a true cross-request shared-weight batched decode run (`T09`).
@@ -35,11 +37,11 @@ pub struct Qwen4MultiSlotBatchReport {
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-pub(crate) fn run_qwen4_multislot_batch_metal(
+pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
     driver: &ResidentQwen4MetalDriver,
     ctx: &ResidentRunContext<'_>,
     prompt_id_lists: &[Vec<TokenId>],
-    max_new_tokens: usize,
+    per_slot_max_tokens: &[usize],
     cancel_slot_at_step: Option<(usize, usize)>,
 ) -> CoreResult<Qwen4MultiSlotBatchReport> {
     use tensvode_metal_core::Qwen4GpuSlotState;
@@ -49,13 +51,19 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
             "Qwen4 multi-slot Metal batch supports 1..=4 concurrent requests",
         ));
     }
-    let max_new = max_new_tokens.max(1);
+    if per_slot_max_tokens.len() != prompt_id_lists.len() {
+        return Err(CoreError::Config(
+            "per_slot_max_tokens length must match prompt_id_lists length",
+        ));
+    }
     let eos = ctx.tokenizer.eos_token();
 
     let mut st = driver.lock_state()?;
 
     struct LiveGpuSlot {
         request_idx: usize,
+        prompt_tokens: usize,
+        max_new: usize,
         gpu_slot: Qwen4GpuSlotState,
         prev_tokens: Vec<u32>,
         cur_tok: TokenId,
@@ -63,6 +71,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
         finished: bool,
         cancelled: bool,
         finish_reason: &'static str,
+        decode_ms: f64,
     }
 
     let mut live_slots: Vec<LiveGpuSlot> = Vec::with_capacity(prompt_id_lists.len());
@@ -70,6 +79,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
         let Some(&last_prompt) = prompt_ids.last() else {
             return Err(CoreError::Config("prompt_ids must not be empty"));
         };
+        let slot_max = per_slot_max_tokens[idx].max(1);
         let mut gpu_slot = st
             .session
             .alloc_gpu_slot((idx + 1) as u64)
@@ -98,13 +108,16 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
         let slot_prev_tokens = st.prev_tokens.clone();
         live_slots.push(LiveGpuSlot {
             request_idx: idx,
+            prompt_tokens: prompt_ids.len(),
+            max_new: slot_max,
             gpu_slot,
             prev_tokens: slot_prev_tokens,
             cur_tok: last_prompt,
-            generated: Vec::with_capacity(max_new),
+            generated: Vec::with_capacity(slot_max),
             finished: false,
             cancelled: false,
             finish_reason: "Length",
+            decode_ms: 0.0,
         });
     }
 
@@ -123,6 +136,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
                         s.cancelled = true;
                         s.finished = true;
                         s.finish_reason = "Cancelled";
+                        s.decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
                         s.gpu_slot.zeroize_all();
                     }
                 }
@@ -175,20 +189,23 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
             weight_reads_saved += m - 1;
         }
 
+        let step_elapsed_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         for (&idx, &tok_u32) in active_indices.iter().zip(next_raw.iter()) {
             let tok = TokenId(tok_u32);
             let slot = &mut live_slots[idx];
             if tok == eos {
                 slot.finished = true;
                 slot.finish_reason = "Eos";
+                slot.decode_ms = step_elapsed_ms;
                 slot.gpu_slot.zeroize_all();
             } else {
                 slot.generated.push(tok);
                 total_emitted_tokens += 1;
                 slot.cur_tok = tok;
-                if slot.generated.len() >= max_new {
+                if slot.generated.len() >= slot.max_new {
                     slot.finished = true;
                     slot.finish_reason = "Length";
+                    slot.decode_ms = step_elapsed_ms;
                     slot.gpu_slot.zeroize_all();
                 }
             }
@@ -207,12 +224,19 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
     let mut outputs = Vec::with_capacity(live_slots.len());
     for s in live_slots {
         let text = ctx.tokenizer.decode_batch_lossy(&s.generated)?;
+        let slot_ms = if s.decode_ms > 0.0 {
+            s.decode_ms
+        } else {
+            decode_ms
+        };
         outputs.push(Qwen4SlotOutput {
             request_idx: s.request_idx,
+            prompt_tokens: s.prompt_tokens,
             text,
             generated_tokens: s.generated,
             cancelled: s.cancelled,
             finish_reason: s.finish_reason,
+            decode_ms: slot_ms,
         });
     }
 
@@ -228,11 +252,11 @@ pub(crate) fn run_qwen4_multislot_batch_metal(
 }
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
-pub(crate) fn run_qwen4_multislot_batch_metal(
+pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
     _driver: &ResidentQwen4MetalDriver,
     _ctx: &ResidentRunContext<'_>,
     _prompt_id_lists: &[Vec<TokenId>],
-    _max_new_tokens: usize,
+    _per_slot_max_tokens: &[usize],
     _cancel_slot_at_step: Option<(usize, usize)>,
 ) -> CoreResult<Qwen4MultiSlotBatchReport> {
     let _ = Instant::now();

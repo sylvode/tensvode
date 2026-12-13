@@ -14,7 +14,7 @@ pub use spirv_kernels::{
 };
 pub use vulkan_runtime::{
     VulkanComputeBackend, VulkanDeviceExpertMap, VulkanDispatchGrid, VulkanExecutionMode,
-    VulkanExpertKey, VulkanIcdProbe, VulkanSlotBinding, probe_vulkan_icd,
+    VulkanExpertKey, VulkanIcdProbe, VulkanReadinessStages, VulkanSlotBinding, probe_vulkan_icd,
 };
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
@@ -255,6 +255,21 @@ mod tests {
         for (a, b) in grouped.iter().zip(y2.iter()) {
             assert!((a - b).abs() < 1e-4, "grouped mismatch: {a} vs {b}");
         }
-        assert!(vk.dispatches_executed() >= 5);
+        assert!(vk.host_reference_ops() >= 5);
+        assert_eq!(
+            vk.gpu_queue_submissions(),
+            0,
+            "host reference ops must never increment GPU queue submission counters"
+        );
+        assert!(
+            !vk.gpu_compute_ready(),
+            "Vulkan GPU compute readiness must stay false until device, pipeline, queue submit, and verify succeed"
+        );
+        assert!(!vk.capability_axes().runtime_driver_ready);
+        let stages = vk.readiness_stages();
+        assert!(!stages.device_available);
+        assert!(!stages.pipeline_created);
+        assert!(!stages.queue_submitted);
+        assert!(!stages.result_verified);
     }
 }

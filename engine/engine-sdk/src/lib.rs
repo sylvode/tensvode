@@ -9,14 +9,15 @@ pub use tensvode_engine_builder::{
     EncodedVideoTokens, EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler,
     ExpertStreamingMetrics, Gemma3AttentionConfig, Inkling2ChatSession, Inkling2GgufEngine,
     Llama4IropeConfig, LookaheadMode, MlaCompressedKvCache, MlxAffineMatrix, MlxQuantConfig,
-    MmprojGgufVisionEncoder, MobileMemoryBudgetInput, MobileMemoryBudgetPlan, MobileModelFamily,
-    ModelProbeReport, MultimodalEmbeddingSplicer, MultimodalSpan, PdTcpWireClient, PdTcpWireServer,
-    PdWireStateBundle, PdWireTransferReceipt, QuantBackendSupportRow, Qwen4ExpGgufEngine,
-    Qwen4GenerateReport, Qwen4MemoryMode, Qwen4MultiSlotBatchReport, Qwen4SlotOutput,
-    ReclaimOutcome, RequestedMobileBackend, SafetensorsDirProbe, SplicedMultimodalSequence,
-    VideoEncoderConfig, VideoGgufEncoder, discover_sibling_mmproj, format_inkling2_turn_prompt,
-    gemma3_gqa_decode_step, ggml_type_name, is_inkling2_loop_gguf, is_qwen4exp_gguf,
-    probe_local_model, probe_safetensors_dir, quant_backend_support_matrix, resolve_mobile_backend,
+    MmprojGgufVisionEncoder, MobileExecutionPlan, MobileMemoryBudgetInput, MobileMemoryBudgetPlan,
+    MobileModelFamily, MobilePlanError, ModelProbeReport, MultimodalEmbeddingSplicer,
+    MultimodalSpan, PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,
+    QuantBackendSupportRow, Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode,
+    Qwen4MultiSlotBatchReport, Qwen4SlotOutput, ReclaimOutcome, RequestedMobileBackend,
+    SafetensorsDirProbe, SplicedMultimodalSequence, VideoEncoderConfig, VideoGgufEncoder,
+    discover_sibling_mmproj, format_inkling2_turn_prompt, gemma3_gqa_decode_step, ggml_type_name,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, plan_mobile_execution, probe_local_model,
+    probe_safetensors_dir, quant_backend_support_matrix, resolve_mobile_backend,
 };
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};

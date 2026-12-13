@@ -91,6 +91,9 @@ pub struct ModelProbeReport {
     pub architecture: String,
     pub shard_count: usize,
     pub total_tensor_bytes: usize,
+    pub context_length: usize,
+    pub head_count_kv: usize,
+    pub head_dim: usize,
     pub vocab_size: usize,
     pub layer_count: usize,
     pub hidden_dim: usize,
@@ -108,6 +111,241 @@ pub struct ModelProbeReport {
     pub can_run_in_budget: bool,
     pub budget_plan: Option<MobileMemoryBudgetPlan>,
     pub budget_error: Option<String>,
+}
+
+/// Unified mobile session execution plan resolved prior to budget validation and engine open.
+#[derive(Clone, Debug)]
+pub struct MobileExecutionPlan {
+    pub memory_mode: Qwen4MemoryMode,
+    pub requested_backend: RequestedMobileBackend,
+    pub effective_backend: ExecutionBackendKind,
+    pub fallback_reason: Option<String>,
+    pub max_context_tokens: usize,
+    pub expert_pool_slots: Option<usize>,
+    pub expert_pool_bytes: Option<usize>,
+    pub budget_plan: Option<MobileMemoryBudgetPlan>,
+}
+
+/// Structured rejection error from [`plan_mobile_execution`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobilePlanError {
+    InvalidConfig(String),
+    UnsupportedBackend(String),
+    BudgetExhausted(String),
+}
+
+impl core::fmt::Display for MobilePlanError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidConfig(m) | Self::UnsupportedBackend(m) | Self::BudgetExhausted(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+impl ModelProbeReport {
+    /// Computes the streaming expert cache budget plan for a specific app memory budget and context length.
+    pub fn plan_streaming_budget(
+        &self,
+        app_budget_bytes: usize,
+        context_tokens: usize,
+    ) -> Result<MobileMemoryBudgetPlan, String> {
+        let kv_tokens = context_tokens.clamp(512, 32_768);
+        let kv_est = self
+            .layer_count
+            .saturating_mul(self.head_count_kv.max(1))
+            .saturating_mul(self.head_dim.max(1))
+            .saturating_mul(kv_tokens);
+        let scratch_est = self.single_expert_bytes.saturating_mul(2);
+        let safety = app_budget_bytes / 16;
+        let inp = MobileMemoryBudgetInput {
+            app_budget_bytes,
+            fixed_resident_bytes: self.estimated_fixed_resident_bytes,
+            kv_and_recurrent_bytes: kv_est,
+            compute_scratch_bytes: scratch_est,
+            inflight_io_and_device_bytes: self.single_expert_bytes,
+            draft_model_bytes: 0,
+            safety_margin_bytes: safety,
+            single_expert_bytes: self.single_expert_bytes,
+            top_k: self.expert_used_count.max(1),
+        };
+        inp.plan().map_err(|e| e.to_string())
+    }
+}
+
+/// Resolves and strictly validates a single unified mobile execution plan BEFORE opening any engine.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_mobile_execution(
+    probe: &ModelProbeReport,
+    memory_mode_code: u32,
+    requested_backend_code: u32,
+    app_budget_bytes: usize,
+    max_context_tokens: usize,
+    enable_draft: bool,
+    expert_pool_slots: usize,
+    expert_pool_bytes: usize,
+) -> Result<MobileExecutionPlan, MobilePlanError> {
+    if enable_draft {
+        return Err(MobilePlanError::InvalidConfig(
+            "speculative draft decoding is not configured for TvSessionConfig v1".to_string(),
+        ));
+    }
+    let requested_backend = match requested_backend_code {
+        0 => RequestedMobileBackend::Auto,
+        1 => RequestedMobileBackend::Cpu,
+        2 => RequestedMobileBackend::Metal,
+        3 => RequestedMobileBackend::Vulkan,
+        other => {
+            return Err(MobilePlanError::InvalidConfig(format!(
+                "unsupported requested_backend code {other}"
+            )));
+        }
+    };
+    let memory_mode = match memory_mode_code {
+        0 => probe.recommended_mode,
+        1 => Qwen4MemoryMode::FullResident,
+        2 => Qwen4MemoryMode::StreamingExperts32Gb,
+        other => {
+            return Err(MobilePlanError::InvalidConfig(format!(
+                "unsupported memory_mode code {other}"
+            )));
+        }
+    };
+
+    let metal_available = cfg!(all(
+        any(target_os = "macos", target_os = "ios"),
+        feature = "metal"
+    ));
+    match requested_backend {
+        RequestedMobileBackend::Metal if !metal_available => {
+            return Err(MobilePlanError::UnsupportedBackend(
+                "explicit Metal backend requested, but Metal is unavailable on this build/host"
+                    .to_string(),
+            ));
+        }
+        RequestedMobileBackend::Vulkan => {
+            return Err(MobilePlanError::UnsupportedBackend(
+                "explicit Vulkan GPU backend is not yet dispatchable in mobile sessions; use auto or cpu"
+                    .to_string(),
+            ));
+        }
+        _ => {}
+    }
+
+    let model_ctx_cap = if probe.context_length > 0 {
+        probe.context_length
+    } else {
+        500_000
+    };
+    if max_context_tokens > model_ctx_cap {
+        return Err(MobilePlanError::InvalidConfig(format!(
+            "requested max_context_tokens {max_context_tokens} exceeds model context ceiling {model_ctx_cap}"
+        )));
+    }
+    let effective_ctx = if max_context_tokens == 0 {
+        model_ctx_cap.min(2048)
+    } else {
+        max_context_tokens
+    };
+
+    let (effective_backend, fallback_reason) =
+        resolve_mobile_backend(requested_backend, memory_mode);
+
+    let mut budget_plan = None;
+    if app_budget_bytes > 0 {
+        match memory_mode {
+            Qwen4MemoryMode::FullResident => {
+                let required = probe
+                    .estimated_fixed_resident_bytes
+                    .saturating_add(probe.estimated_streamed_expert_bytes)
+                    .max(probe.total_tensor_bytes);
+                if required > app_budget_bytes {
+                    return Err(MobilePlanError::BudgetExhausted(format!(
+                        "full-resident mode requires {required} bytes exceeding app budget {app_budget_bytes} bytes"
+                    )));
+                }
+                if expert_pool_bytes > 0
+                    && required.saturating_add(expert_pool_bytes) > app_budget_bytes
+                {
+                    return Err(MobilePlanError::BudgetExhausted(format!(
+                        "full-resident model ({required} bytes) plus expert_pool_bytes ({expert_pool_bytes} bytes) exceeds app budget {app_budget_bytes} bytes"
+                    )));
+                }
+            }
+            Qwen4MemoryMode::StreamingExperts32Gb => {
+                if probe.expert_count <= 1 || probe.single_expert_bytes == 0 {
+                    if probe.total_tensor_bytes > app_budget_bytes {
+                        return Err(MobilePlanError::BudgetExhausted(format!(
+                            "non-MoE model requires {} bytes exceeding app budget {app_budget_bytes} bytes",
+                            probe.total_tensor_bytes
+                        )));
+                    }
+                } else {
+                    let plan = probe
+                        .plan_streaming_budget(app_budget_bytes, effective_ctx)
+                        .map_err(MobilePlanError::BudgetExhausted)?;
+                    if expert_pool_bytes > 0
+                        && expert_pool_bytes > plan.expert_cache_available_bytes
+                    {
+                        return Err(MobilePlanError::BudgetExhausted(format!(
+                            "requested expert_pool_bytes {expert_pool_bytes} exceeds remaining streaming cache budget {} bytes",
+                            plan.expert_cache_available_bytes
+                        )));
+                    }
+                    if expert_pool_slots > 0 {
+                        let min_bytes = expert_pool_slots.saturating_mul(probe.single_expert_bytes);
+                        let effective_req = if expert_pool_bytes > 0 {
+                            expert_pool_bytes.max(min_bytes)
+                        } else {
+                            min_bytes
+                        };
+                        if effective_req > plan.expert_cache_available_bytes {
+                            return Err(MobilePlanError::BudgetExhausted(format!(
+                                "requested expert_pool_slots {expert_pool_slots} ({effective_req} bytes) exceeds remaining streaming cache budget {} bytes",
+                                plan.expert_cache_available_bytes
+                            )));
+                        }
+                    }
+                    budget_plan = Some(plan);
+                }
+            }
+        }
+    }
+
+    let (resolved_slots, resolved_bytes) = if memory_mode == Qwen4MemoryMode::StreamingExperts32Gb {
+        if expert_pool_slots > 0 && expert_pool_bytes > 0 {
+            (Some(expert_pool_slots), Some(expert_pool_bytes))
+        } else if expert_pool_slots > 0 && probe.single_expert_bytes > 0 {
+            (
+                Some(expert_pool_slots),
+                Some(expert_pool_slots.saturating_mul(probe.single_expert_bytes)),
+            )
+        } else if expert_pool_bytes > 0 && probe.single_expert_bytes > 0 {
+            let slots = (expert_pool_bytes / probe.single_expert_bytes).max(1);
+            (Some(slots), Some(expert_pool_bytes))
+        } else if let Some(ref plan) = budget_plan {
+            (
+                Some(plan.expert_cache_slots),
+                Some(plan.expert_cache_available_bytes),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    Ok(MobileExecutionPlan {
+        memory_mode,
+        requested_backend,
+        effective_backend,
+        fallback_reason,
+        max_context_tokens: effective_ctx,
+        expert_pool_slots: resolved_slots,
+        expert_pool_bytes: resolved_bytes,
+        budget_plan,
+    })
 }
 
 /// Resolves the honest effective backend and fallback explanation for a requested mobile backend.
@@ -161,7 +399,7 @@ pub fn resolve_mobile_backend(
                 Qwen4MemoryMode::StreamingExperts32Gb => ExecutionBackendKind::CpuQuantStreaming,
             },
             Some(
-                "Vulkan backend is unimplemented (capability-only stub); falling back to CPU"
+                "Vulkan backend currently provides SPIR-V validation and host-reference kernels only (GPU queue submission not active); falling back to CPU"
                     .to_string(),
             ),
         ),
@@ -211,6 +449,9 @@ pub fn probe_local_model(
             architecture: "hf-safetensors".to_string(),
             shard_count: 1,
             total_tensor_bytes: 0,
+            context_length: 0,
+            head_count_kv: 0,
+            head_dim: 0,
             vocab_size: 0,
             layer_count: 0,
             hidden_dim: 0,
@@ -298,52 +539,17 @@ pub fn probe_local_model(
     let (effective_backend, fallback_reason) =
         resolve_mobile_backend(requested_backend, recommended_mode);
 
-    let (can_run_in_budget, budget_plan, budget_error) = if app_budget_bytes == 0 {
-        (true, None, None)
-    } else if recommended_mode == Qwen4MemoryMode::StreamingExperts32Gb {
-        let kv_est = hp
-            .block_count
-            .saturating_mul(hp.head_count_kv.max(1))
-            .saturating_mul(hp.head_dim.max(1))
-            .saturating_mul(512);
-        let scratch_est = single_expert_bytes.saturating_mul(2);
-        let safety = app_budget_bytes / 16;
-        let inp = MobileMemoryBudgetInput {
-            app_budget_bytes,
-            fixed_resident_bytes: fixed_resident,
-            kv_and_recurrent_bytes: kv_est,
-            compute_scratch_bytes: scratch_est,
-            inflight_io_and_device_bytes: single_expert_bytes,
-            draft_model_bytes: 0,
-            safety_margin_bytes: safety,
-            single_expert_bytes,
-            top_k: expert_used_count.max(1),
-        };
-        match inp.plan() {
-            Ok(plan) => (true, Some(plan), None),
-            Err(e) => (false, None, Some(e.to_string())),
-        }
-    } else {
-        let fits = fixed_resident.saturating_add(streamed_experts) <= app_budget_bytes;
-        let err = if fits {
-            None
-        } else {
-            Some(format!(
-                "model requires {} bytes exceeding app budget {} bytes",
-                total_tensor_bytes, app_budget_bytes
-            ))
-        };
-        (fits, None, err)
-    };
-
     let quant_types: Vec<u32> = quant_set.into_iter().collect();
     let quant_names: Vec<&'static str> = quant_types.iter().map(|&t| ggml_type_name(t)).collect();
 
-    Ok(ModelProbeReport {
+    let mut report = ModelProbeReport {
         model_family,
         architecture: hp.architecture,
         shard_count: reader.shard_count(),
         total_tensor_bytes,
+        context_length: hp.context_length as usize,
+        head_count_kv: hp.head_count_kv,
+        head_dim: hp.head_dim,
         vocab_size: hp.vocab_size.unwrap_or(0),
         layer_count: hp.block_count,
         hidden_dim: hp.embedding_length,
@@ -358,8 +564,33 @@ pub fn probe_local_model(
         effective_backend,
         fallback_reason,
         recommended_mode,
-        can_run_in_budget,
-        budget_plan,
-        budget_error,
-    })
+        can_run_in_budget: true,
+        budget_plan: None,
+        budget_error: None,
+    };
+
+    if app_budget_bytes > 0 {
+        if recommended_mode == Qwen4MemoryMode::StreamingExperts32Gb {
+            match report.plan_streaming_budget(app_budget_bytes, 512) {
+                Ok(plan) => {
+                    report.can_run_in_budget = true;
+                    report.budget_plan = Some(plan);
+                }
+                Err(e) => {
+                    report.can_run_in_budget = false;
+                    report.budget_error = Some(e);
+                }
+            }
+        } else {
+            let fits = fixed_resident.saturating_add(streamed_experts) <= app_budget_bytes;
+            report.can_run_in_budget = fits;
+            if !fits {
+                report.budget_error = Some(format!(
+                    "model requires {total_tensor_bytes} bytes exceeding app budget {app_budget_bytes} bytes"
+                ));
+            }
+        }
+    }
+
+    Ok(report)
 }

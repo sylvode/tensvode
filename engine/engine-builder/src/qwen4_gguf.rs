@@ -1010,6 +1010,21 @@ impl Qwen4ExpGgufEngine {
         &self.hyperparams
     }
 
+    /// Returns the actual effective maximum context length (tokens) active on this engine,
+    /// reflecting the resident GPU session configuration (`TV_QWEN4_MAX_SEQ_LEN` + GGUF ceiling).
+    #[must_use]
+    pub fn effective_max_seq_len(&self) -> usize {
+        if let Some(ref gpu) = self.resident_gpu {
+            let gpu_len = gpu.max_seq_len();
+            if gpu_len > 0 {
+                return gpu_len;
+            }
+        }
+        crate::qwen4_resident_wire::resolve_effective_max_seq_len(
+            self.hyperparams.context_length as usize,
+        )
+    }
+
     /// Runs autoregressive generation with configurable temperature (`<= 0.0` for greedy).
     pub fn generate_tokens(
         &self,
@@ -1062,6 +1077,24 @@ impl Qwen4ExpGgufEngine {
         max_new_tokens: usize,
         cancel_slot_at_step: Option<(usize, usize)>,
     ) -> CoreResult<crate::qwen4_multislot_wire::Qwen4MultiSlotBatchReport> {
+        let limits = vec![max_new_tokens.max(1); prompts.len()];
+        self.generate_concurrent_batch_greedy_per_slot(prompts, &limits, cancel_slot_at_step)
+    }
+
+    /// Executes `1..=4` concurrent prompts in a shared-weight Metal GPU decode batch with
+    /// independent per-slot `max_tokens` ceilings so short requests stop immediately without
+    /// waiting for longer siblings.
+    pub fn generate_concurrent_batch_greedy_per_slot(
+        &self,
+        prompts: &[&str],
+        per_slot_max_tokens: &[usize],
+        cancel_slot_at_step: Option<(usize, usize)>,
+    ) -> CoreResult<crate::qwen4_multislot_wire::Qwen4MultiSlotBatchReport> {
+        if per_slot_max_tokens.len() != prompts.len() {
+            return Err(CoreError::Config(
+                "per_slot_max_tokens length must match prompts length",
+            ));
+        }
         let mut prompt_id_lists = Vec::with_capacity(prompts.len());
         for &prompt in prompts {
             let mut ids = self
@@ -1074,11 +1107,11 @@ impl Qwen4ExpGgufEngine {
             prompt_id_lists.push(ids);
         }
         if let Some(driver) = &self.resident_gpu {
-            return crate::qwen4_multislot_wire::run_qwen4_multislot_batch_metal(
+            return crate::qwen4_multislot_wire::run_qwen4_multislot_batch_metal_per_slot(
                 driver,
                 &self.resident_run_ctx(),
                 &prompt_id_lists,
-                max_new_tokens,
+                per_slot_max_tokens,
                 cancel_slot_at_step,
             );
         }

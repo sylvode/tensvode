@@ -206,6 +206,7 @@ pub unsafe extern "C" fn tv_ios_get_metrics(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::path::Path;
     use tensvode_engine_ffi::{TV_ERR_INVALID_HANDLE, TV_INVALID_HANDLE};
 
     #[test]
@@ -214,5 +215,83 @@ mod tests {
             tv_ios_close_and_drain_handle(TV_INVALID_HANDLE),
             TV_ERR_INVALID_HANDLE
         );
+    }
+
+    #[test]
+    fn swift_wrapper_fields_and_functions_match_c_abi_header_exactly() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let header_src =
+            std::fs::read_to_string(manifest_dir.join("../engine-ffi/include/tensvode_ffi.h"))
+                .unwrap();
+        let swift_src = std::fs::read_to_string(
+            manifest_dir.join("../../mobile/ios/Sources/Tensvode/TensvodeSession.swift"),
+        )
+        .unwrap();
+
+        let required_c_calls = [
+            "tv_last_error_message(",
+            "tv_global_shutdown_join(",
+            "tv_model_probe(",
+            "tv_session_open(",
+            "tv_session_generate_stream(",
+            "tv_session_cancel(",
+            "tv_session_notify_memory_pressure(",
+            "tv_session_get_metrics(",
+            "tv_handle_close(",
+            "tv_handle_drain(",
+        ];
+        for sym in required_c_calls {
+            assert!(
+                header_src.contains(sym),
+                "header missing expected C symbol `{sym}`"
+            );
+            assert!(
+                swift_src.contains(sym),
+                "Swift wrapper missing expected C call `{sym}`"
+            );
+        }
+
+        let required_fields = [
+            ("cfg.", "abi_version"),
+            ("cfg.", "memory_mode"),
+            ("cfg.", "requested_backend"),
+            ("cfg.", "lookahead_mode"),
+            ("cfg.", "enable_draft"),
+            ("cfg.", "max_context_tokens"),
+            ("cfg.", "app_budget_bytes"),
+            ("cfg.", "expert_pool_slots"),
+            ("cfg.", "expert_pool_bytes"),
+            ("info.", "fixed_resident_bytes"),
+            ("info.", "streamed_expert_bytes"),
+            ("info.", "can_run_in_budget"),
+            ("m.", "reclaim_bytes_freed"),
+        ];
+        for (prefix, field) in required_fields {
+            assert!(
+                header_src.contains(&format!("{field};")),
+                "header missing struct field `{field}`"
+            );
+            assert!(
+                swift_src.contains(&format!("{prefix}{field}")),
+                "Swift wrapper missing `{prefix}{field}`"
+            );
+        }
+
+        let forbidden_legacy = [
+            "tv_engine_destroy",
+            "estimated_fixed_resident_bytes",
+            "estimated_streamed_expert_bytes",
+            "info.can_run ",
+            "memory_budget_bytes",
+            "expert_pool_max_slots",
+            "expert_pool_max_bytes",
+            "m.reclaimed_bytes",
+        ];
+        for bad in forbidden_legacy {
+            assert!(
+                !swift_src.contains(bad),
+                "Swift wrapper must not reference removed/mismatched symbol `{bad}`"
+            );
+        }
     }
 }

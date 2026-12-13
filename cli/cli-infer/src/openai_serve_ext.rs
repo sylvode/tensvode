@@ -103,11 +103,15 @@ impl Qwen4ServeBatcher {
         self.submit_with_runner(
             prompt,
             opts.max_tokens.max(1),
-            |batch_prompts, max_toks| {
+            |batch_prompts, per_slot_max| {
                 if batch_prompts.len() >= 2 && engine.is_metal_multislot_ready() {
                     let refs: Vec<&str> = batch_prompts.iter().map(String::as_str).collect();
                     let t0 = Instant::now();
-                    let rep = engine.generate_concurrent_batch_greedy(&refs, max_toks, None)?;
+                    let rep = engine.generate_concurrent_batch_greedy_per_slot(
+                        &refs,
+                        per_slot_max,
+                        None,
+                    )?;
                     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     self.multi_batches_executed.fetch_add(1, Ordering::Relaxed);
                     self.weight_reads_saved_total
@@ -119,31 +123,38 @@ impl Qwen4ServeBatcher {
                         rep.weight_reads_saved,
                         rep.decode_ms
                     );
+                    let prefill_ms = (elapsed_ms - rep.decode_ms).max(0.0);
                     let mut out = Vec::with_capacity(rep.outputs.len());
                     for slot in rep.outputs {
                         let gen_n = slot.generated_tokens.len();
+                        let slot_ms = slot.decode_ms.max(0.0);
                         let itl = if gen_n > 1 {
-                            rep.decode_ms / ((gen_n - 1) as f64)
+                            slot_ms / ((gen_n - 1) as f64)
+                        } else {
+                            0.0
+                        };
+                        let slot_tok_s = if gen_n > 0 && slot_ms > 0.0 {
+                            (gen_n as f64) * 1000.0 / slot_ms
                         } else {
                             0.0
                         };
                         out.push(Ok(BackendGenerateOutput {
                             text: slot.text,
-                            prompt_tokens: 0,
+                            prompt_tokens: slot.prompt_tokens,
                             completion_tokens: gen_n,
                             restored_prefix: 0,
                             finish_reason: slot.finish_reason,
-                            ttft_ms: (elapsed_ms - rep.decode_ms).max(0.0),
+                            ttft_ms: prefill_ms,
                             itl_ms: itl,
-                            decode_tok_s: rep.aggregate_tok_s,
+                            decode_tok_s: slot_tok_s,
                         }));
                     }
                     Ok(out)
                 } else {
                     let mut out = Vec::with_capacity(batch_prompts.len());
-                    for p in batch_prompts {
+                    for (p, &slot_max) in batch_prompts.iter().zip(per_slot_max.iter()) {
                         let single_opts = Qwen4GenerateOptions {
-                            max_tokens: max_toks,
+                            max_tokens: slot_max.max(1),
                             ..opts.clone()
                         };
                         out.push(engine.generate_with_options(p, &single_opts).map(|r| {
@@ -165,6 +176,9 @@ impl Qwen4ServeBatcher {
         )
     }
 
+    /// Coalesces concurrent requests into batches of up to `max_batch`, passing independent
+    /// per-slot `max_tokens` limits to `run_batch`. Hands off leadership after one batch so the
+    /// initial caller is never starved by continuous subsequent arrivals.
     pub(super) fn submit_with_runner<F>(
         &self,
         prompt: &str,
@@ -172,10 +186,10 @@ impl Qwen4ServeBatcher {
         run_batch: F,
     ) -> CoreResult<BackendGenerateOutput>
     where
-        F: Fn(&[String], usize) -> CoreResult<Vec<CoreResult<BackendGenerateOutput>>>,
+        F: Fn(&[String], &[usize]) -> CoreResult<Vec<CoreResult<BackendGenerateOutput>>>,
     {
         let reply = Arc::new((Mutex::new(None), Condvar::new()));
-        let become_leader = {
+        {
             let mut st = self
                 .state
                 .lock()
@@ -185,25 +199,38 @@ impl Qwen4ServeBatcher {
                 max_tokens: max_tokens.max(1),
                 reply: Arc::clone(&reply),
             });
-            if !st.leader_active {
-                st.leader_active = true;
-                true
-            } else {
-                self.cv.notify_all();
-                false
-            }
-        };
+            self.cv.notify_all();
+        }
 
-        if become_leader {
-            loop {
-                let batch = {
-                    let mut st = self.state.lock().map_err(|_| {
-                        CoreError::IoError("serve batcher mutex poisoned".to_string())
-                    })?;
-                    if st.pending.is_empty() {
-                        st.leader_active = false;
-                        break;
-                    }
+        loop {
+            // Fast path: return immediately if another leader already completed our request.
+            {
+                let (lock, _) = &*reply;
+                let mut guard = lock
+                    .lock()
+                    .map_err(|_| CoreError::IoError("batch reply mutex poisoned".to_string()))?;
+                if let Some(res) = guard.take() {
+                    return res;
+                }
+            }
+
+            // Try to claim leadership for ONE batch (or wait for either leadership handoff or reply).
+            let batch_opt = {
+                let mut st = self
+                    .state
+                    .lock()
+                    .map_err(|_| CoreError::IoError("serve batcher mutex poisoned".to_string()))?;
+                if st.leader_active || st.pending.is_empty() {
+                    let (guard, _) =
+                        self.cv
+                            .wait_timeout(st, Duration::from_millis(5))
+                            .map_err(|_| {
+                                CoreError::IoError("serve batcher condvar poisoned".to_string())
+                            })?;
+                    drop(guard);
+                    None
+                } else {
+                    st.leader_active = true;
                     if st.pending.len() < self.max_batch && !self.coalesce_window.is_zero() {
                         let deadline = Instant::now() + self.coalesce_window;
                         while st.pending.len() < self.max_batch {
@@ -234,62 +261,59 @@ impl Qwen4ServeBatcher {
                             drained.push(item);
                         }
                     }
-                    drained
-                };
-
-                if batch.is_empty() {
-                    if let Ok(mut st) = self.state.lock() {
+                    if drained.is_empty() {
                         st.leader_active = false;
+                        self.cv.notify_all();
+                        None
+                    } else {
+                        Some(drained)
                     }
-                    break;
                 }
+            };
 
-                let prompts: Vec<String> = batch.iter().map(|b| b.prompt.clone()).collect();
-                let batch_max = batch.iter().map(|b| b.max_tokens).max().unwrap_or(1);
-                let results = run_batch(&prompts, batch_max);
+            let Some(batch) = batch_opt else {
+                continue;
+            };
 
-                match results {
-                    Ok(mut per_slot) => {
-                        for item in batch {
-                            let res = if !per_slot.is_empty() {
-                                per_slot.remove(0)
-                            } else {
-                                Err(CoreError::IoError(
-                                    "batch executor returned fewer outputs than slots".to_string(),
-                                ))
-                            };
-                            let (lock, cv) = &*item.reply;
-                            if let Ok(mut slot) = lock.lock() {
-                                *slot = Some(res);
-                                cv.notify_one();
-                            }
+            let prompts: Vec<String> = batch.iter().map(|b| b.prompt.clone()).collect();
+            let per_slot_max: Vec<usize> = batch.iter().map(|b| b.max_tokens).collect();
+            let results = run_batch(&prompts, &per_slot_max);
+
+            match results {
+                Ok(mut per_slot) => {
+                    for item in batch {
+                        let res = if !per_slot.is_empty() {
+                            per_slot.remove(0)
+                        } else {
+                            Err(CoreError::IoError(
+                                "batch executor returned fewer outputs than slots".to_string(),
+                            ))
+                        };
+                        let (lock, cv) = &*item.reply;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(res);
+                            cv.notify_one();
                         }
                     }
-                    Err(err) => {
-                        for item in batch {
-                            let (lock, cv) = &*item.reply;
-                            if let Ok(mut slot) = lock.lock() {
-                                *slot = Some(Err(err.clone()));
-                                cv.notify_one();
-                            }
+                }
+                Err(err) => {
+                    for item in batch {
+                        let (lock, cv) = &*item.reply;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(Err(err.clone()));
+                            cv.notify_one();
                         }
                     }
                 }
             }
-        }
 
-        let (lock, cv) = &*reply;
-        let mut guard = lock
-            .lock()
-            .map_err(|_| CoreError::IoError("batch reply mutex poisoned".to_string()))?;
-        while guard.is_none() {
-            guard = cv
-                .wait(guard)
-                .map_err(|_| CoreError::IoError("batch reply condvar poisoned".to_string()))?;
+            // Release leadership immediately after ONE batch so remaining waiters elect a new leader
+            // and this caller returns without being delayed by subsequent arrivals.
+            if let Ok(mut st) = self.state.lock() {
+                st.leader_active = false;
+                self.cv.notify_all();
+            }
         }
-        guard
-            .take()
-            .unwrap_or_else(|| Err(CoreError::IoError("missing batch reply".to_string())))
     }
 }
 
@@ -365,11 +389,12 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
+    let max_output_cap = state.backend.context_length().clamp(1, 32_768);
     let max_tokens = root
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
         .unwrap_or(128)
-        .clamp(1, 8192);
+        .clamp(1, max_output_cap);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -738,12 +763,13 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
+    let max_output_cap = state.backend.context_length().clamp(1, 32_768);
     let max_tokens = root
         .get("max_output_tokens")
         .or_else(|| root.get("max_tokens"))
         .and_then(JsonValue::as_usize)
         .unwrap_or(256)
-        .clamp(1, 8192);
+        .clamp(1, max_output_cap);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -824,15 +850,16 @@ mod tests {
             let b = Arc::clone(&batcher);
             let seen = Arc::clone(&max_seen_batch);
             handles.push(std::thread::spawn(move || {
-                b.submit_with_runner(&format!("prompt-{idx}"), 16, |prompts, _max_t| {
+                b.submit_with_runner(&format!("prompt-{idx}"), 16, |prompts, per_slot_max| {
                     seen.fetch_max(prompts.len() as u64, Ordering::SeqCst);
                     Ok(prompts
                         .iter()
-                        .map(|p| {
+                        .zip(per_slot_max.iter())
+                        .map(|(p, &slot_max)| {
                             Ok(BackendGenerateOutput {
                                 text: format!("reply:{p}"),
                                 prompt_tokens: 2,
-                                completion_tokens: 3,
+                                completion_tokens: slot_max.min(3),
                                 restored_prefix: 0,
                                 finish_reason: "Eos",
                                 ttft_ms: 1.0,
@@ -853,6 +880,133 @@ mod tests {
             max_seen_batch.load(Ordering::SeqCst),
             2,
             "two concurrent requests must coalesce into a single B=2 batch forward"
+        );
+    }
+
+    #[test]
+    fn audit_mixed_limits_and_staggered_exits_preserve_per_slot_isolation() {
+        for limits in [
+            vec![1_usize, 16],
+            vec![16, 1],
+            vec![1, 1],
+            vec![1, 4, 8, 16],
+        ] {
+            let batcher = Arc::new(Qwen4ServeBatcher::new(Duration::from_millis(60), 4));
+            let max_seen_batch = Arc::new(AtomicU64::new(0));
+            let mut handles = Vec::new();
+            for (idx, &limit) in limits.iter().enumerate() {
+                let b = Arc::clone(&batcher);
+                let seen = Arc::clone(&max_seen_batch);
+                handles.push(std::thread::spawn(move || {
+                    b.submit_with_runner(&format!("prompt-{idx}"), limit, |prompts, per_slot| {
+                        seen.fetch_max(prompts.len() as u64, Ordering::SeqCst);
+                        Ok(prompts
+                            .iter()
+                            .zip(per_slot.iter())
+                            .map(|(p, &slot_max)| {
+                                // Simulate early EOS at 6 tokens on prompt-2 while other slots hit their exact ceiling.
+                                let early_eos = p == "prompt-2" && slot_max > 6;
+                                let emitted = if early_eos { 6 } else { slot_max };
+                                Ok(BackendGenerateOutput {
+                                    text: format!("reply:{p}"),
+                                    prompt_tokens: p.len(),
+                                    completion_tokens: emitted,
+                                    restored_prefix: 0,
+                                    finish_reason: if early_eos { "Eos" } else { "Length" },
+                                    ttft_ms: 1.0,
+                                    itl_ms: 1.0,
+                                    decode_tok_s: 100.0,
+                                })
+                            })
+                            .collect())
+                    })
+                }));
+            }
+            for (idx, (&limit, h)) in limits.iter().zip(handles).enumerate() {
+                let r = h.join().unwrap().unwrap();
+                let expected = if idx == 2 && limit > 6 { 6 } else { limit };
+                assert_eq!(
+                    r.completion_tokens, expected,
+                    "slot {idx} must respect its own max_tokens={limit}"
+                );
+                assert_eq!(r.prompt_tokens, format!("prompt-{idx}").len());
+                assert_eq!(r.text, format!("reply:prompt-{idx}"));
+            }
+            assert_eq!(
+                max_seen_batch.load(Ordering::SeqCst),
+                limits.len() as u64,
+                "concurrent requests must coalesce into a single B={} batch",
+                limits.len()
+            );
+        }
+    }
+
+    #[test]
+    fn serve_batcher_hands_off_leadership_so_first_caller_is_not_starved() {
+        let batcher = Arc::new(Qwen4ServeBatcher::new(Duration::from_millis(10), 1));
+        let b1 = Arc::clone(&batcher);
+        let t_first_done = Arc::new(Mutex::new(None::<Instant>));
+        let t_first_done_c = Arc::clone(&t_first_done);
+        let h1 = std::thread::spawn(move || {
+            let res = b1.submit_with_runner("first", 4, |prompts, per_slot| {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(prompts
+                    .iter()
+                    .zip(per_slot.iter())
+                    .map(|(p, &m)| {
+                        Ok(BackendGenerateOutput {
+                            text: p.clone(),
+                            prompt_tokens: 1,
+                            completion_tokens: m,
+                            restored_prefix: 0,
+                            finish_reason: "Length",
+                            ttft_ms: 1.0,
+                            itl_ms: 1.0,
+                            decode_tok_s: 100.0,
+                        })
+                    })
+                    .collect())
+            });
+            *t_first_done_c.lock().unwrap() = Some(Instant::now());
+            res
+        });
+
+        // Enqueue a slow second batch while batch #1 is in flight.
+        std::thread::sleep(Duration::from_millis(15));
+        let b2 = Arc::clone(&batcher);
+        let t_second_done = Arc::new(Mutex::new(None::<Instant>));
+        let t_second_done_c = Arc::clone(&t_second_done);
+        let h2 = std::thread::spawn(move || {
+            let res = b2.submit_with_runner("second", 4, |prompts, per_slot| {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(prompts
+                    .iter()
+                    .zip(per_slot.iter())
+                    .map(|(p, &m)| {
+                        Ok(BackendGenerateOutput {
+                            text: p.clone(),
+                            prompt_tokens: 1,
+                            completion_tokens: m,
+                            restored_prefix: 0,
+                            finish_reason: "Length",
+                            ttft_ms: 1.0,
+                            itl_ms: 1.0,
+                            decode_tok_s: 100.0,
+                        })
+                    })
+                    .collect())
+            });
+            *t_second_done_c.lock().unwrap() = Some(Instant::now());
+            res
+        });
+
+        assert_eq!(h1.join().unwrap().unwrap().text, "first");
+        assert_eq!(h2.join().unwrap().unwrap().text, "second");
+        let t1 = t_first_done.lock().unwrap().unwrap();
+        let t2 = t_second_done.lock().unwrap().unwrap();
+        assert!(
+            t1 < t2,
+            "first caller must return before slow second batch finishes (leader handoff)"
         );
     }
 

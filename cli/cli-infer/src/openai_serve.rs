@@ -1267,9 +1267,10 @@ impl ServeBackend {
     fn context_length(&self) -> usize {
         match self {
             Self::Inkling2(engine) => engine.max_context_length(),
-            Self::Qwen4(_) | Self::Tier0(_) => 500_000,
+            Self::Qwen4(engine) => engine.effective_max_seq_len(),
+            Self::Tier0(_) => 32_768,
             #[cfg(test)]
-            Self::Mock(_) => 500_000,
+            Self::Mock(_) => 32_768,
         }
     }
 
