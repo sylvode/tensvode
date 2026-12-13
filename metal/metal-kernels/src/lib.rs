@@ -22,6 +22,7 @@ mod metal_qwen4_deltanet_chunk_msl;
 pub mod metal_qwen4_gpu;
 pub mod metal_qwen4_indexer;
 mod metal_qwen4_indexer_msl;
+pub mod metal_qwen4_kv_quant_msl;
 mod metal_qwen4_kv_sparse_wire;
 pub mod metal_qwen4_mtp;
 mod metal_qwen4_mtp_msl;
@@ -59,6 +60,10 @@ pub use metal_q3k_gpu::{
 };
 pub use metal_qwen4_gpu::{
     gpu_gated_deltanet_step_f32, gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv,
+};
+pub use metal_qwen4_kv_quant_msl::{
+    KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,
+    gpu_kv_quant_pack_and_attn_fp8_e4m3, gpu_kv_quant_pack_and_attn_int4,
 };
 pub use metal_resident::{
     MetalResidentDecodeSession, ResidentLayerWeightsRef, ResidentTransformerSpec,

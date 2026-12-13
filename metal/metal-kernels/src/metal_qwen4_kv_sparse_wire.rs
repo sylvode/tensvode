@@ -23,12 +23,26 @@ pub enum KvStorageMode {
     Fp16,
     /// Per-head symmetric INT8 K and V tensors with FP16 per-row scales (~50% VRAM savings).
     Int8,
+    /// Per-head OCP FP8 E4M3 K and V tensors with FP16 per-row scales (~50% VRAM savings, wider dynamic range).
+    Fp8E4m3,
+    /// 32-element group symmetric INT4 packed nibble K and V tensors (18 B / 32 elems -> 3.55x savings vs FP16).
+    Int4,
 }
 
 impl KvStorageMode {
-    /// Selects `Int8` when `TV_QWEN4_KV_INT8` is enabled in the environment, else `Fp16`.
+    /// Selects storage mode from `TV_QWEN4_KV_MODE` (`int4` | `fp8` | `int8` | `fp16`),
+    /// falling back to `TV_QWEN4_KV_INT8` and then `Fp16`.
     #[must_use]
     pub fn from_env() -> Self {
+        if let Ok(raw) = std::env::var("TV_QWEN4_KV_MODE") {
+            match raw.trim().to_ascii_lowercase().as_str() {
+                "int4" | "q4" | "4bit" => return Self::Int4,
+                "fp8" | "fp8_e4m3" | "e4m3" => return Self::Fp8E4m3,
+                "int8" | "q8" | "8bit" => return Self::Int8,
+                "fp16" | "f16" => return Self::Fp16,
+                _ => {}
+            }
+        }
         if qwen4_kv_int8_env_enabled() {
             Self::Int8
         } else {
@@ -41,7 +55,11 @@ impl KvStorageMode {
     pub const fn bytes_per_kv_head_token(self, head_dim: usize) -> Option<usize> {
         let per_cache = match self {
             Self::Fp16 => head_dim.checked_mul(core::mem::size_of::<u16>()),
-            Self::Int8 => head_dim.checked_add(core::mem::size_of::<u16>()),
+            Self::Int8 | Self::Fp8E4m3 => head_dim.checked_add(core::mem::size_of::<u16>()),
+            Self::Int4 => {
+                let groups = head_dim.div_ceil(32);
+                groups.checked_mul(18)
+            }
         };
         match per_cache {
             Some(v) => v.checked_mul(2),
@@ -406,10 +424,10 @@ mod imp {
                     v_f16: alloc_buf(dev, b)?,
                 })
             }
-            KvStorageMode::Int8 => {
+            KvStorageMode::Int8 | KvStorageMode::Fp8E4m3 | KvStorageMode::Int4 => {
                 let sb = rows
                     .checked_mul(2)
-                    .ok_or_else(|| "INT8 scale bytes overflow".to_string())?;
+                    .ok_or_else(|| "quantized KV scale bytes overflow".to_string())?;
                 Ok(KvBacking::Int8 {
                     k_i8: alloc_buf(dev, elems)?,
                     k_scale_f16: alloc_buf(dev, sb)?,

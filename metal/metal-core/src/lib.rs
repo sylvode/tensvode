@@ -27,16 +27,18 @@ pub use tensvode_metal_kernels::metal_qwen4_indexer::*;
 pub use tensvode_metal_kernels::metal_qwen4_mtp::*;
 pub use tensvode_metal_kernels::metal_qwen4_prefix_cache::*;
 pub use tensvode_metal_kernels::metal_qwen4_resident::*;
+pub use tensvode_metal_kernels::{
+    KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,
+    gpu_gated_deltanet_step_f32, gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
+    gpu_kv_quant_pack_and_attn_fp8_e4m3, gpu_kv_quant_pack_and_attn_int4,
+    gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
+    gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,
+    gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv, iq4_nl_lookup_row_f32,
+};
 use tensvode_metal_kernels::{
     MetalPsoCache, MetalResidentDecodeSession, ResidentKvFormat, ResidentLayerWeightsRef,
     ResidentSessionOptions, ResidentTransformerSpec, ResidentWeightPrecision, gpu_matmul_f32,
     gpu_rmsnorm_f32,
-};
-pub use tensvode_metal_kernels::{
-    gpu_gated_deltanet_step_f32, gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
-    gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
-    gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,
-    gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv, iq4_nl_lookup_row_f32,
 };
 use tensvode_metal_matmul::metal_reference_matmul_f32;
 use tensvode_metal_planner::select_verified_gemm_pso;
