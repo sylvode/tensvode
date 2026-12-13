@@ -7,7 +7,9 @@ use std::time::Instant;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLDevice};
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState, MTLDevice,
+};
 
 use crate::metal_gpu_exec::imp::{
     MtlSize, check_command_buffer_status, compile_library, pipeline_from_library,
@@ -351,6 +353,22 @@ fn init_prefill_state(
         moe_reduce_postconv_res: pso("tv_ink2p_moe_reduce_postconv_res")?,
     };
 
+    if std::env::var("TV_INKLING2_PROFILE")
+        .ok()
+        .map(|v| v != "0" && !v.is_empty())
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "[ink2p-pso maxTPTG] gemm_q8={} gemm_f16={} gu_fp4={} gu_q5k={} dn_fp4={} dn_q8={}",
+            psos.gemm_q8_0.maxTotalThreadsPerThreadgroup(),
+            psos.gemm_f16.maxTotalThreadsPerThreadgroup(),
+            psos.moe_gate_up_nvfp4.maxTotalThreadsPerThreadgroup(),
+            psos.moe_gate_up_q5_k.maxTotalThreadsPerThreadgroup(),
+            psos.moe_down_nvfp4.maxTotalThreadsPerThreadgroup(),
+            psos.moe_down_q8_0.maxTotalThreadsPerThreadgroup(),
+        );
+    }
+
     let tile_m = resolve_prefill_tile_m();
     let m = tile_m;
     let n_embd = cfg.n_embd;
@@ -361,7 +379,7 @@ fn init_prefill_state(
     let exp_list_cap = cfg.n_expert.max(1) * m;
 
     let max_tiles_cap = (m * cfg.n_expert_used)
-        .min(cfg.n_expert + (m * cfg.n_expert_used) / 8)
+        .min(cfg.n_expert + (m * cfg.n_expert_used) / 4)
         .max(1);
     let scratch = Ink2PrefillScratch {
         max_m: m,
@@ -980,7 +998,7 @@ impl MetalResidentInkling2Session {
         };
         let tg = MtlSize {
             width: out_dim.div_ceil(4),
-            height: batch_m.div_ceil(8),
+            height: batch_m.div_ceil(4),
             depth: 1,
         };
         let tptg = MtlSize {
@@ -1032,7 +1050,7 @@ impl MetalResidentInkling2Session {
         };
         let tg = MtlSize {
             width: out_dim.div_ceil(4),
-            height: batch_m.div_ceil(8),
+            height: batch_m.div_ceil(4),
             depth: 1,
         };
         let tptg = MtlSize {
@@ -2177,10 +2195,10 @@ impl MetalResidentInkling2Session {
         }
         memory_barrier(encoder);
 
-        // Tight upper bound on compact work tiles: at most min(S, n_expert + S / 8).
+        // Tight upper bound on compact 4-token work tiles: at most min(S, n_expert + S / 4).
         let total_assign = batch_m * self.cfg.n_expert_used;
         let max_tiles = total_assign
-            .min(self.cfg.n_expert + total_assign / 8)
+            .min(self.cfg.n_expert + total_assign / 4)
             .max(1);
 
         // Compact Work-Tile Split Gate-then-Up + SITU (5x-8x fewer TGs than dense 3D grid!).

@@ -121,8 +121,8 @@ struct Ink2PMoeDownParams {
 
 // --- Kernels ---
 
-// 1) Tiled Q8_0 GEMM for arbitrary batch_m: grid (ceil(out_dim/4), ceil(batch_m/8)), TPTG (32, 4).
-// Decodes each Q8_0 weight block once into registers and reuses across up to 8 tokens.
+// 1) Tiled Q8_0 GEMM for arbitrary batch_m: grid (ceil(out_dim/4), ceil(batch_m/4)), TPTG (32, 4).
+// 4-token tile keeps live registers minimal (zero spills on Apple8 M2 Max) while reusing W hot in L2.
 kernel void tv_ink2p_gemm_q8_0(
     device const float* X [[buffer(0)]],
     device const uchar* W [[buffer(1)]],
@@ -133,9 +133,9 @@ kernel void tv_ink2p_gemm_q8_0(
 {
     uint lane = tptg.x;
     uint row = tgid.x * 4u + tptg.y;
-    uint m_base = tgid.y * 8u;
+    uint m_base = tgid.y * 4u;
     if (row >= p.out_dim || m_base >= p.batch_m) { return; }
-    uint m_cnt = min(8u, p.batch_m - m_base);
+    uint m_cnt = min(4u, p.batch_m - m_base);
 
     ulong row_bytes = ulong(p.blocks) * 34ul;
     device const uchar* row_ptr = W + ulong(row) * row_bytes;
@@ -147,9 +147,8 @@ kernel void tv_ink2p_gemm_q8_0(
     device const float* x0_base = X + ulong(m_base) * xs + ulong(p.x_off);
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
-    if (m_cnt == 8u && p.in_dim == p.blocks * 32u) {
+    if (m_cnt == 4u && p.in_dim == p.blocks * 32u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 34ul;
             float d = float(*(device const half*)(blk));
@@ -161,10 +160,6 @@ kernel void tv_ink2p_gemm_q8_0(
             a1 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + xs + kb), a1);
             a2 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 2ul * xs + kb), a2);
             a3 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 3ul * xs + kb), a3);
-            a4 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 4ul * xs + kb), a4);
-            a5 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 5ul * xs + kb), a5);
-            a6 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 6ul * xs + kb), a6);
-            a7 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 7ul * xs + kb), a7);
         }
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
@@ -180,10 +175,6 @@ kernel void tv_ink2p_gemm_q8_0(
                 if (m_cnt > 1u) { a1 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + xs + kb), a1); }
                 if (m_cnt > 2u) { a2 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 2ul * xs + kb), a2); }
                 if (m_cnt > 3u) { a3 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 3ul * xs + kb), a3); }
-                if (m_cnt > 4u) { a4 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 4ul * xs + kb), a4); }
-                if (m_cnt > 5u) { a5 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 5ul * xs + kb), a5); }
-                if (m_cnt > 6u) { a6 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 6ul * xs + kb), a6); }
-                if (m_cnt > 7u) { a7 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 7ul * xs + kb), a7); }
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint idx = k_base + j;
@@ -193,10 +184,6 @@ kernel void tv_ink2p_gemm_q8_0(
                         if (m_cnt > 1u) { a1 = fma(wv, x0_base[xs + idx], a1); }
                         if (m_cnt > 2u) { a2 = fma(wv, x0_base[2ul * xs + idx], a2); }
                         if (m_cnt > 3u) { a3 = fma(wv, x0_base[3ul * xs + idx], a3); }
-                        if (m_cnt > 4u) { a4 = fma(wv, x0_base[4ul * xs + idx], a4); }
-                        if (m_cnt > 5u) { a5 = fma(wv, x0_base[5ul * xs + idx], a5); }
-                        if (m_cnt > 6u) { a6 = fma(wv, x0_base[6ul * xs + idx], a6); }
-                        if (m_cnt > 7u) { a7 = fma(wv, x0_base[7ul * xs + idx], a7); }
                     }
                 }
             }
@@ -214,14 +201,10 @@ kernel void tv_ink2p_gemm_q8_0(
     INK2P_STORE(1u, a1)
     INK2P_STORE(2u, a2)
     INK2P_STORE(3u, a3)
-    INK2P_STORE(4u, a4)
-    INK2P_STORE(5u, a5)
-    INK2P_STORE(6u, a6)
-    INK2P_STORE(7u, a7)
     #undef INK2P_STORE
 }
 
-// 2) Tiled FP16 GEMM for arbitrary batch_m: grid (ceil(out_dim/4), ceil(batch_m/8)), TPTG (32, 4).
+// 2) Tiled FP16 GEMM for arbitrary batch_m: grid (ceil(out_dim/4), ceil(batch_m/4)), TPTG (32, 4).
 kernel void tv_ink2p_gemm_f16(
     device const float* X [[buffer(0)]],
     device const half* W [[buffer(1)]],
@@ -232,21 +215,20 @@ kernel void tv_ink2p_gemm_f16(
 {
     uint lane = tptg.x;
     uint row = tgid.x * 4u + tptg.y;
-    uint m_base = tgid.y * 8u;
+    uint m_base = tgid.y * 4u;
     if (row >= p.out_dim || m_base >= p.batch_m) { return; }
-    uint m_cnt = min(8u, p.batch_m - m_base);
+    uint m_cnt = min(4u, p.batch_m - m_base);
 
     device const half* row_ptr = W + ulong(row) * ulong(p.in_dim);
     ulong xs = ulong(p.x_tok_stride);
     device const float* x0_base = X + ulong(m_base) * xs + ulong(p.x_off);
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
 
     if ((p.in_dim & 3u) == 0u) {
         uint k4 = p.in_dim >> 2u;
         device const half4* w4 = reinterpret_cast<device const half4*>(row_ptr);
-        if (m_cnt == 8u) {
+        if (m_cnt == 4u) {
             for (uint i = lane; i < k4; i += 32u) {
                 float4 wv = float4(w4[i]);
                 ulong io = ulong(i) * 4ul;
@@ -254,18 +236,10 @@ kernel void tv_ink2p_gemm_f16(
                 float4 s1 = wv * (*reinterpret_cast<device const float4*>(x0_base + xs + io));
                 float4 s2 = wv * (*reinterpret_cast<device const float4*>(x0_base + 2ul * xs + io));
                 float4 s3 = wv * (*reinterpret_cast<device const float4*>(x0_base + 3ul * xs + io));
-                float4 s4 = wv * (*reinterpret_cast<device const float4*>(x0_base + 4ul * xs + io));
-                float4 s5 = wv * (*reinterpret_cast<device const float4*>(x0_base + 5ul * xs + io));
-                float4 s6 = wv * (*reinterpret_cast<device const float4*>(x0_base + 6ul * xs + io));
-                float4 s7 = wv * (*reinterpret_cast<device const float4*>(x0_base + 7ul * xs + io));
                 a0 += (s0.x + s0.y) + (s0.z + s0.w);
                 a1 += (s1.x + s1.y) + (s1.z + s1.w);
                 a2 += (s2.x + s2.y) + (s2.z + s2.w);
                 a3 += (s3.x + s3.y) + (s3.z + s3.w);
-                a4 += (s4.x + s4.y) + (s4.z + s4.w);
-                a5 += (s5.x + s5.y) + (s5.z + s5.w);
-                a6 += (s6.x + s6.y) + (s6.z + s6.w);
-                a7 += (s7.x + s7.y) + (s7.z + s7.w);
             }
         } else {
             for (uint i = lane; i < k4; i += 32u) {
@@ -276,10 +250,6 @@ kernel void tv_ink2p_gemm_f16(
                 if (m_cnt > 1u) { float4 s1 = wv * (*reinterpret_cast<device const float4*>(x0_base + xs + io));      a1 += (s1.x + s1.y) + (s1.z + s1.w); }
                 if (m_cnt > 2u) { float4 s2 = wv * (*reinterpret_cast<device const float4*>(x0_base + 2ul*xs + io));  a2 += (s2.x + s2.y) + (s2.z + s2.w); }
                 if (m_cnt > 3u) { float4 s3 = wv * (*reinterpret_cast<device const float4*>(x0_base + 3ul*xs + io));  a3 += (s3.x + s3.y) + (s3.z + s3.w); }
-                if (m_cnt > 4u) { float4 s4 = wv * (*reinterpret_cast<device const float4*>(x0_base + 4ul*xs + io));  a4 += (s4.x + s4.y) + (s4.z + s4.w); }
-                if (m_cnt > 5u) { float4 s5 = wv * (*reinterpret_cast<device const float4*>(x0_base + 5ul*xs + io));  a5 += (s5.x + s5.y) + (s5.z + s5.w); }
-                if (m_cnt > 6u) { float4 s6 = wv * (*reinterpret_cast<device const float4*>(x0_base + 6ul*xs + io));  a6 += (s6.x + s6.y) + (s6.z + s6.w); }
-                if (m_cnt > 7u) { float4 s7 = wv * (*reinterpret_cast<device const float4*>(x0_base + 7ul*xs + io));  a7 += (s7.x + s7.y) + (s7.z + s7.w); }
             }
         }
     } else {
@@ -289,10 +259,6 @@ kernel void tv_ink2p_gemm_f16(
             if (m_cnt > 1u) { a1 = fma(wv, x0_base[xs + i], a1); }
             if (m_cnt > 2u) { a2 = fma(wv, x0_base[2ul * xs + i], a2); }
             if (m_cnt > 3u) { a3 = fma(wv, x0_base[3ul * xs + i], a3); }
-            if (m_cnt > 4u) { a4 = fma(wv, x0_base[4ul * xs + i], a4); }
-            if (m_cnt > 5u) { a5 = fma(wv, x0_base[5ul * xs + i], a5); }
-            if (m_cnt > 6u) { a6 = fma(wv, x0_base[6ul * xs + i], a6); }
-            if (m_cnt > 7u) { a7 = fma(wv, x0_base[7ul * xs + i], a7); }
         }
     }
 
@@ -307,10 +273,6 @@ kernel void tv_ink2p_gemm_f16(
     INK2P_STORE_F16(1u, a1)
     INK2P_STORE_F16(2u, a2)
     INK2P_STORE_F16(3u, a3)
-    INK2P_STORE_F16(4u, a4)
-    INK2P_STORE_F16(5u, a5)
-    INK2P_STORE_F16(6u, a6)
-    INK2P_STORE_F16(7u, a7)
     #undef INK2P_STORE_F16
 }
 
@@ -712,8 +674,8 @@ kernel void tv_ink2p_router_topk_group(
         uint n_tiles = 0u;
         for (uint eid = 0u; eid < p.n_expert; ++eid) {
             uint cnt = atomic_load_explicit(&tg_counts[eid], memory_order_relaxed);
-            for (uint off = 0u; off < cnt; off += 8u) {
-                uint rem = min(8u, cnt - off);
+            for (uint off = 0u; off < cnt; off += 4u) {
+                uint rem = min(4u, cnt - off);
                 TileMeta[n_tiles] = (eid << 16u) | (off << 4u) | rem;
                 n_tiles += 1u;
             }
@@ -722,7 +684,7 @@ kernel void tv_ink2p_router_topk_group(
     }
 }
 
-// 8) Split Gate-then-Up Compact Work-Tile NVFP4 MoE Gate+Up + SITU.
+// 8) Zero-Spill Apple8/Metal4 Compact Work-Tile NVFP4 MoE Gate+Up + SITU (sub_tile=4, 32-bit offsets).
 // Grid: (ceil(n_ff/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_gate_up_nvfp4(
     device const float* X [[buffer(0)]],
@@ -749,7 +711,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     uint off = (meta >> 4u) & 0xFFFu;
     uint rem = meta & 0xFu;
 
-    threadgroup float tg_gate[4][8];
+    threadgroup float tg_gate[4][4];
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 36ul;
@@ -762,239 +724,167 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     uint sub = lane & 3u;
     uint q_off = 4u + (sub << 3u);
     uint x_off = sub << 4u;
-    ulong xs = ulong(p.in_dim);
-    ulong e_base = ulong(eid) * ulong(p.max_batch);
+    uint xs = p.in_dim;
+    uint e_base = eid * p.max_batch + off;
 
-    {
-        uint t0 = ExpTok[e_base + off + 0u];
-        uint t1 = (rem > 1u) ? ExpTok[e_base + off + 1u] : t0;
-        uint t2 = (rem > 2u) ? ExpTok[e_base + off + 2u] : t0;
-        uint t3 = (rem > 3u) ? ExpTok[e_base + off + 3u] : t0;
-        uint t4 = (rem > 4u) ? ExpTok[e_base + off + 4u] : t0;
-        uint t5 = (rem > 5u) ? ExpTok[e_base + off + 5u] : t0;
-        uint t6 = (rem > 6u) ? ExpTok[e_base + off + 6u] : t0;
-        uint t7 = (rem > 7u) ? ExpTok[e_base + off + 7u] : t0;
+    uint t0 = ExpTok[e_base + 0u];
+    uint t1 = (rem > 1u) ? ExpTok[e_base + 1u] : t0;
+    uint t2 = (rem > 2u) ? ExpTok[e_base + 2u] : t0;
+    uint t3 = (rem > 3u) ? ExpTok[e_base + 3u] : t0;
+    uint o0 = t0 * xs, o1 = t1 * xs, o2 = t2 * xs, o3 = t3 * xs;
 
-        device const float* x0 = X + ulong(t0) * xs;
-        device const float* x1 = X + ulong(t1) * xs;
-        device const float* x2 = X + ulong(t2) * xs;
-        device const float* x3 = X + ulong(t3) * xs;
-        device const float* x4 = X + ulong(t4) * xs;
-        device const float* x5 = X + ulong(t5) * xs;
-        device const float* x6 = X + ulong(t6) * xs;
-        device const float* x7 = X + ulong(t7) * xs;
-
-        // Pass A: Gate projection (only 8 float accumulators live!).
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-        if (rem == 8u && p.in_dim == p.blocks * 64u) {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = r_gate + ulong(b) * 36ul;
-                float sc0 = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
+    // Pass A: Gate projection (only 4 float accumulators + 4 uint32 offsets!).
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    if (rem == 4u && p.in_dim == p.blocks * 64u) {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = r_gate + ulong(b) * 36ul;
+            float sc0 = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
+            float4 wlo, whi;
+            tv_decode_fp4x8(qp[0], wlo, whi);
+            a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 0u, 2u), a0);
+            a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 0u, 2u), a1);
+            a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 0u, 2u), a2);
+            a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 0u, 2u), a3);
+            tv_decode_fp4x8(qp[1], wlo, whi);
+            a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 1u, 3u), a0);
+            a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 1u, 3u), a1);
+            a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 1u, 3u), a2);
+            a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 1u, 3u), a3);
+        }
+    } else {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = r_gate + ulong(b) * 36ul;
+            float sc0 = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            if (kb + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
                 float4 wlo, whi;
                 tv_decode_fp4x8(qp[0], wlo, whi);
-                a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x0 + kb, 0u, 2u), a0);
-                a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x1 + kb, 0u, 2u), a1);
-                a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x2 + kb, 0u, 2u), a2);
-                a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x3 + kb, 0u, 2u), a3);
-                a4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x4 + kb, 0u, 2u), a4);
-                a5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x5 + kb, 0u, 2u), a5);
-                a6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x6 + kb, 0u, 2u), a6);
-                a7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x7 + kb, 0u, 2u), a7);
+                a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 0u, 2u), a0);
+                if (rem > 1u) { a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 0u, 2u), a1); }
+                if (rem > 2u) { a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 0u, 2u), a2); }
+                if (rem > 3u) { a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 0u, 2u), a3); }
                 tv_decode_fp4x8(qp[1], wlo, whi);
-                a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x0 + kb, 1u, 3u), a0);
-                a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x1 + kb, 1u, 3u), a1);
-                a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x2 + kb, 1u, 3u), a2);
-                a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x3 + kb, 1u, 3u), a3);
-                a4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x4 + kb, 1u, 3u), a4);
-                a5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x5 + kb, 1u, 3u), a5);
-                a6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x6 + kb, 1u, 3u), a6);
-                a7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x7 + kb, 1u, 3u), a7);
-            }
-        } else {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = r_gate + ulong(b) * 36ul;
-                float sc0 = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
-                if (kb + 16u <= p.in_dim) {
-                    device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-                    float4 wlo, whi;
-                    tv_decode_fp4x8(qp[0], wlo, whi);
-                    a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x0 + kb, 0u, 2u), a0);
-                    if (rem > 1u) { a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x1 + kb, 0u, 2u), a1); }
-                    if (rem > 2u) { a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x2 + kb, 0u, 2u), a2); }
-                    if (rem > 3u) { a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x3 + kb, 0u, 2u), a3); }
-                    if (rem > 4u) { a4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x4 + kb, 0u, 2u), a4); }
-                    if (rem > 5u) { a5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x5 + kb, 0u, 2u), a5); }
-                    if (rem > 6u) { a6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x6 + kb, 0u, 2u), a6); }
-                    if (rem > 7u) { a7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x7 + kb, 0u, 2u), a7); }
-                    tv_decode_fp4x8(qp[1], wlo, whi);
-                    a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x0 + kb, 1u, 3u), a0);
-                    if (rem > 1u) { a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x1 + kb, 1u, 3u), a1); }
-                    if (rem > 2u) { a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x2 + kb, 1u, 3u), a2); }
-                    if (rem > 3u) { a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x3 + kb, 1u, 3u), a3); }
-                    if (rem > 4u) { a4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x4 + kb, 1u, 3u), a4); }
-                    if (rem > 5u) { a5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x5 + kb, 1u, 3u), a5); }
-                    if (rem > 6u) { a6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x6 + kb, 1u, 3u), a6); }
-                    if (rem > 7u) { a7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, x7 + kb, 1u, 3u), a7); }
-                } else {
-                    device const uchar* qs = blk + q_off;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uchar q = qs[j];
-                        uint k_lo = kb + j, k_hi = k_lo + 8u;
-                        if (k_lo < p.in_dim) {
-                            float wl = sc0 * TV_FP4_LUT[q & 0x0Fu];
-                            a0 = fma(wl, x0[k_lo], a0);
-                            if (rem > 1u) { a1 = fma(wl, x1[k_lo], a1); }
-                            if (rem > 2u) { a2 = fma(wl, x2[k_lo], a2); }
-                            if (rem > 3u) { a3 = fma(wl, x3[k_lo], a3); }
-                            if (rem > 4u) { a4 = fma(wl, x4[k_lo], a4); }
-                            if (rem > 5u) { a5 = fma(wl, x5[k_lo], a5); }
-                            if (rem > 6u) { a6 = fma(wl, x6[k_lo], a6); }
-                            if (rem > 7u) { a7 = fma(wl, x7[k_lo], a7); }
-                        }
-                        if (k_hi < p.in_dim) {
-                            float wh = sc0 * TV_FP4_LUT[q >> 4u];
-                            a0 = fma(wh, x0[k_hi], a0);
-                            if (rem > 1u) { a1 = fma(wh, x1[k_hi], a1); }
-                            if (rem > 2u) { a2 = fma(wh, x2[k_hi], a2); }
-                            if (rem > 3u) { a3 = fma(wh, x3[k_hi], a3); }
-                            if (rem > 4u) { a4 = fma(wh, x4[k_hi], a4); }
-                            if (rem > 5u) { a5 = fma(wh, x5[k_hi], a5); }
-                            if (rem > 6u) { a6 = fma(wh, x6[k_hi], a6); }
-                            if (rem > 7u) { a7 = fma(wh, x7[k_hi], a7); }
-                        }
+                a0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 1u, 3u), a0);
+                if (rem > 1u) { a1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 1u, 3u), a1); }
+                if (rem > 2u) { a2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 1u, 3u), a2); }
+                if (rem > 3u) { a3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 1u, 3u), a3); }
+            } else {
+                device const uchar* qs = blk + q_off;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uchar q = qs[j];
+                    uint k_lo = kb + j, k_hi = k_lo + 8u;
+                    if (k_lo < p.in_dim) {
+                        float wl = sc0 * TV_FP4_LUT[q & 0x0Fu];
+                        a0 = fma(wl, X[o0 + k_lo], a0);
+                        if (rem > 1u) { a1 = fma(wl, X[o1 + k_lo], a1); }
+                        if (rem > 2u) { a2 = fma(wl, X[o2 + k_lo], a2); }
+                        if (rem > 3u) { a3 = fma(wl, X[o3 + k_lo], a3); }
+                    }
+                    if (k_hi < p.in_dim) {
+                        float wh = sc0 * TV_FP4_LUT[q >> 4u];
+                        a0 = fma(wh, X[o0 + k_hi], a0);
+                        if (rem > 1u) { a1 = fma(wh, X[o1 + k_hi], a1); }
+                        if (rem > 2u) { a2 = fma(wh, X[o2 + k_hi], a2); }
+                        if (rem > 3u) { a3 = fma(wh, X[o3 + k_hi], a3); }
                     }
                 }
             }
         }
-        #define INK2P_SAVE_G(K, REG) \
-            if (rem > (K)) { \
-                float gg = simd_sum(REG) * exp_sc; \
-                if (lane == 0u) { tg_gate[sg][K] = gg; } \
-            }
-        INK2P_SAVE_G(0u, a0)
-        INK2P_SAVE_G(1u, a1)
-        INK2P_SAVE_G(2u, a2)
-        INK2P_SAVE_G(3u, a3)
-        INK2P_SAVE_G(4u, a4)
-        INK2P_SAVE_G(5u, a5)
-        INK2P_SAVE_G(6u, a6)
-        INK2P_SAVE_G(7u, a7)
-        #undef INK2P_SAVE_G
-
-        // Pass B: Up projection (reuses a0..a7!).
-        a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
-        a4 = 0.0f; a5 = 0.0f; a6 = 0.0f; a7 = 0.0f;
-        if (rem == 8u && p.in_dim == p.blocks * 64u) {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = r_up + ulong(b) * 36ul;
-                float sc1 = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
-                device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-                float4 wlo, whi;
-                tv_decode_fp4x8(qp[0], wlo, whi);
-                a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x0 + kb, 0u, 2u), a0);
-                a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x1 + kb, 0u, 2u), a1);
-                a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x2 + kb, 0u, 2u), a2);
-                a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x3 + kb, 0u, 2u), a3);
-                a4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x4 + kb, 0u, 2u), a4);
-                a5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x5 + kb, 0u, 2u), a5);
-                a6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x6 + kb, 0u, 2u), a6);
-                a7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x7 + kb, 0u, 2u), a7);
-                tv_decode_fp4x8(qp[1], wlo, whi);
-                a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x0 + kb, 1u, 3u), a0);
-                a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x1 + kb, 1u, 3u), a1);
-                a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x2 + kb, 1u, 3u), a2);
-                a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x3 + kb, 1u, 3u), a3);
-                a4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x4 + kb, 1u, 3u), a4);
-                a5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x5 + kb, 1u, 3u), a5);
-                a6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x6 + kb, 1u, 3u), a6);
-                a7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x7 + kb, 1u, 3u), a7);
-            }
-        } else {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = r_up + ulong(b) * 36ul;
-                float sc1 = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
-                if (kb + 16u <= p.in_dim) {
-                    device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-                    float4 wlo, whi;
-                    tv_decode_fp4x8(qp[0], wlo, whi);
-                    a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x0 + kb, 0u, 2u), a0);
-                    if (rem > 1u) { a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x1 + kb, 0u, 2u), a1); }
-                    if (rem > 2u) { a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x2 + kb, 0u, 2u), a2); }
-                    if (rem > 3u) { a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x3 + kb, 0u, 2u), a3); }
-                    if (rem > 4u) { a4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x4 + kb, 0u, 2u), a4); }
-                    if (rem > 5u) { a5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x5 + kb, 0u, 2u), a5); }
-                    if (rem > 6u) { a6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x6 + kb, 0u, 2u), a6); }
-                    if (rem > 7u) { a7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x7 + kb, 0u, 2u), a7); }
-                    tv_decode_fp4x8(qp[1], wlo, whi);
-                    a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x0 + kb, 1u, 3u), a0);
-                    if (rem > 1u) { a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x1 + kb, 1u, 3u), a1); }
-                    if (rem > 2u) { a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x2 + kb, 1u, 3u), a2); }
-                    if (rem > 3u) { a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x3 + kb, 1u, 3u), a3); }
-                    if (rem > 4u) { a4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x4 + kb, 1u, 3u), a4); }
-                    if (rem > 5u) { a5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x5 + kb, 1u, 3u), a5); }
-                    if (rem > 6u) { a6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x6 + kb, 1u, 3u), a6); }
-                    if (rem > 7u) { a7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, x7 + kb, 1u, 3u), a7); }
-                } else {
-                    device const uchar* qs = blk + q_off;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uchar q = qs[j];
-                        uint k_lo = kb + j, k_hi = k_lo + 8u;
-                        if (k_lo < p.in_dim) {
-                            float wl = sc1 * TV_FP4_LUT[q & 0x0Fu];
-                            a0 = fma(wl, x0[k_lo], a0);
-                            if (rem > 1u) { a1 = fma(wl, x1[k_lo], a1); }
-                            if (rem > 2u) { a2 = fma(wl, x2[k_lo], a2); }
-                            if (rem > 3u) { a3 = fma(wl, x3[k_lo], a3); }
-                            if (rem > 4u) { a4 = fma(wl, x4[k_lo], a4); }
-                            if (rem > 5u) { a5 = fma(wl, x5[k_lo], a5); }
-                            if (rem > 6u) { a6 = fma(wl, x6[k_lo], a6); }
-                            if (rem > 7u) { a7 = fma(wl, x7[k_lo], a7); }
-                        }
-                        if (k_hi < p.in_dim) {
-                            float wh = sc1 * TV_FP4_LUT[q >> 4u];
-                            a0 = fma(wh, x0[k_hi], a0);
-                            if (rem > 1u) { a1 = fma(wh, x1[k_hi], a1); }
-                            if (rem > 2u) { a2 = fma(wh, x2[k_hi], a2); }
-                            if (rem > 3u) { a3 = fma(wh, x3[k_hi], a3); }
-                            if (rem > 4u) { a4 = fma(wh, x4[k_hi], a4); }
-                            if (rem > 5u) { a5 = fma(wh, x5[k_hi], a5); }
-                            if (rem > 6u) { a6 = fma(wh, x6[k_hi], a6); }
-                            if (rem > 7u) { a7 = fma(wh, x7[k_hi], a7); }
-                        }
-                    }
-                }
-            }
-        }
-        #define INK2P_EMIT_GU(K, TOK, REG) \
-            if (rem > (K)) { \
-                float uu = simd_sum(REG) * exp_sc; \
-                if (lane == 0u) { \
-                    float gg = tg_gate[sg][K]; \
-                    uint sl = ExpSlot[e_base + off + (K)]; \
-                    float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                    float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
-                    HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
-                } \
-            }
-        INK2P_EMIT_GU(0u, t0, a0)
-        INK2P_EMIT_GU(1u, t1, a1)
-        INK2P_EMIT_GU(2u, t2, a2)
-        INK2P_EMIT_GU(3u, t3, a3)
-        INK2P_EMIT_GU(4u, t4, a4)
-        INK2P_EMIT_GU(5u, t5, a5)
-        INK2P_EMIT_GU(6u, t6, a6)
-        INK2P_EMIT_GU(7u, t7, a7)
-        #undef INK2P_EMIT_GU
     }
+    #define INK2P_SAVE_G(K, REG) \
+        if (rem > (K)) { \
+            float gg = simd_sum(REG) * exp_sc; \
+            if (lane == 0u) { tg_gate[sg][K] = gg; } \
+        }
+    INK2P_SAVE_G(0u, a0)
+    INK2P_SAVE_G(1u, a1)
+    INK2P_SAVE_G(2u, a2)
+    INK2P_SAVE_G(3u, a3)
+    #undef INK2P_SAVE_G
+
+    // Pass B: Up projection (reuses a0..a3!).
+    a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+    if (rem == 4u && p.in_dim == p.blocks * 64u) {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = r_up + ulong(b) * 36ul;
+            float sc1 = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
+            float4 wlo, whi;
+            tv_decode_fp4x8(qp[0], wlo, whi);
+            a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 0u, 2u), a0);
+            a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 0u, 2u), a1);
+            a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 0u, 2u), a2);
+            a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 0u, 2u), a3);
+            tv_decode_fp4x8(qp[1], wlo, whi);
+            a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 1u, 3u), a0);
+            a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 1u, 3u), a1);
+            a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 1u, 3u), a2);
+            a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 1u, 3u), a3);
+        }
+    } else {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = r_up + ulong(b) * 36ul;
+            float sc1 = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            if (kb + 16u <= p.in_dim) {
+                device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
+                float4 wlo, whi;
+                tv_decode_fp4x8(qp[0], wlo, whi);
+                a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 0u, 2u), a0);
+                if (rem > 1u) { a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 0u, 2u), a1); }
+                if (rem > 2u) { a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 0u, 2u), a2); }
+                if (rem > 3u) { a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 0u, 2u), a3); }
+                tv_decode_fp4x8(qp[1], wlo, whi);
+                a0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o0 + kb), 1u, 3u), a0);
+                if (rem > 1u) { a1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o1 + kb), 1u, 3u), a1); }
+                if (rem > 2u) { a2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o2 + kb), 1u, 3u), a2); }
+                if (rem > 3u) { a3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + (o3 + kb), 1u, 3u), a3); }
+            } else {
+                device const uchar* qs = blk + q_off;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uchar q = qs[j];
+                    uint k_lo = kb + j, k_hi = k_lo + 8u;
+                    if (k_lo < p.in_dim) {
+                        float wl = sc1 * TV_FP4_LUT[q & 0x0Fu];
+                        a0 = fma(wl, X[o0 + k_lo], a0);
+                        if (rem > 1u) { a1 = fma(wl, X[o1 + k_lo], a1); }
+                        if (rem > 2u) { a2 = fma(wl, X[o2 + k_lo], a2); }
+                        if (rem > 3u) { a3 = fma(wl, X[o3 + k_lo], a3); }
+                    }
+                    if (k_hi < p.in_dim) {
+                        float wh = sc1 * TV_FP4_LUT[q >> 4u];
+                        a0 = fma(wh, X[o0 + k_hi], a0);
+                        if (rem > 1u) { a1 = fma(wh, X[o1 + k_hi], a1); }
+                        if (rem > 2u) { a2 = fma(wh, X[o2 + k_hi], a2); }
+                        if (rem > 3u) { a3 = fma(wh, X[o3 + k_hi], a3); }
+                    }
+                }
+            }
+        }
+    }
+    #define INK2P_EMIT_GU(K, TOK, REG) \
+        if (rem > (K)) { \
+            float uu = simd_sum(REG) * exp_sc; \
+            if (lane == 0u) { \
+                float gg = tg_gate[sg][K]; \
+                uint sl = ExpSlot[e_base + (K)]; \
+                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
+            } \
+        }
+    INK2P_EMIT_GU(0u, t0, a0)
+    INK2P_EMIT_GU(1u, t1, a1)
+    INK2P_EMIT_GU(2u, t2, a2)
+    INK2P_EMIT_GU(3u, t3, a3)
+    #undef INK2P_EMIT_GU
 }
 
-// 9) Split Gate-then-Up Compact Work-Tile Q5_K MoE Gate+Up + SITU (blk.20..23).
+// 9) Zero-Spill Compact Work-Tile Q5_K MoE Gate+Up + SITU (blk.20..23, sub_tile=4).
 // Grid: (ceil(n_ff/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_gate_up_q5_k(
     device const float* X [[buffer(0)]],
@@ -1021,7 +911,7 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
     uint off = (meta >> 4u) & 0xFFFu;
     uint rem = meta & 0xFu;
 
-    threadgroup float tg_gate[4][8];
+    threadgroup float tg_gate[4][4];
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 176ul;
@@ -1029,115 +919,85 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
     device const uchar* base = Slab + ulong(eid) * exp_bytes;
     device const uchar* r_gate = base + ulong(row) * row_bytes;
     device const uchar* r_up   = base + ulong(row + p.n_ff) * row_bytes;
-    ulong xs = ulong(p.in_dim);
-    ulong e_base = ulong(eid) * ulong(p.max_batch);
+    uint xs = p.in_dim;
+    uint e_base = eid * p.max_batch + off;
 
-    {
-        uint t0 = ExpTok[e_base + off + 0u];
-        uint t1 = (rem > 1u) ? ExpTok[e_base + off + 1u] : t0;
-        uint t2 = (rem > 2u) ? ExpTok[e_base + off + 2u] : t0;
-        uint t3 = (rem > 3u) ? ExpTok[e_base + off + 3u] : t0;
-        uint t4 = (rem > 4u) ? ExpTok[e_base + off + 4u] : t0;
-        uint t5 = (rem > 5u) ? ExpTok[e_base + off + 5u] : t0;
-        uint t6 = (rem > 6u) ? ExpTok[e_base + off + 6u] : t0;
-        uint t7 = (rem > 7u) ? ExpTok[e_base + off + 7u] : t0;
+    uint t0 = ExpTok[e_base + 0u];
+    uint t1 = (rem > 1u) ? ExpTok[e_base + 1u] : t0;
+    uint t2 = (rem > 2u) ? ExpTok[e_base + 2u] : t0;
+    uint t3 = (rem > 3u) ? ExpTok[e_base + 3u] : t0;
+    uint o0 = t0 * xs, o1 = t1 * xs, o2 = t2 * xs, o3 = t3 * xs;
 
-        device const float* x0 = X + ulong(t0) * xs;
-        device const float* x1 = X + ulong(t1) * xs;
-        device const float* x2 = X + ulong(t2) * xs;
-        device const float* x3 = X + ulong(t3) * xs;
-        device const float* x4 = X + ulong(t4) * xs;
-        device const float* x5 = X + ulong(t5) * xs;
-        device const float* x6 = X + ulong(t6) * xs;
-        device const float* x7 = X + ulong(t7) * xs;
-
-        for (uint pass = 0u; pass < 2u; ++pass) {
-            device const uchar* r_ptr = (pass == 0u) ? r_gate : r_up;
-            float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-            float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-            for (uint b = 0u; b < p.blocks; ++b) {
-                device const uchar* blk = r_ptr + ulong(b) * 176ul;
-                uint k_base = b * 256u;
-                float dg = float(*(device const half*)(blk));
-                float dming = float(*(device const half*)(blk + 2u));
-                uint slo, shi, mlo, mhi;
-                tv_unpack_k4_scales(blk, slo, shi, mlo, mhi);
-                uchar qh = blk[16u + lane];
-                device const uchar* qs = blk + 48u;
-                for (uint ch = 0u; ch < 4u; ++ch) {
-                    uint sh = (ch & 1u) * 16u;
-                    uint sw = (ch < 2u) ? slo : shi;
-                    uint mw = (ch < 2u) ? mlo : mhi;
-                    float d1 = dg * float((sw >> sh) & 0xFFu), mn1 = dming * float((mw >> sh) & 0xFFu);
-                    float d2 = dg * float((sw >> (sh + 8u)) & 0xFFu), mn2 = dming * float((mw >> (sh + 8u)) & 0xFFu);
-                    uint b1 = 1u << (ch * 2u), b2 = b1 << 1u;
-                    uchar q = qs[ch * 32u + lane];
-                    float wl = fma(d1, float((q & 0x0Fu) + (((qh & b1) != 0u) ? 16u : 0u)), -mn1);
-                    float wh = fma(d2, float((q >> 4u)   + (((qh & b2) != 0u) ? 16u : 0u)), -mn2);
-                    uint il = k_base + ch * 64u + lane;
-                    uint ih = il + 32u;
-                    if (rem == 8u && ih < p.in_dim) {
-                        a0 = fma(wl, x0[il], fma(wh, x0[ih], a0));
-                        a1 = fma(wl, x1[il], fma(wh, x1[ih], a1));
-                        a2 = fma(wl, x2[il], fma(wh, x2[ih], a2));
-                        a3 = fma(wl, x3[il], fma(wh, x3[ih], a3));
-                        a4 = fma(wl, x4[il], fma(wh, x4[ih], a4));
-                        a5 = fma(wl, x5[il], fma(wh, x5[ih], a5));
-                        a6 = fma(wl, x6[il], fma(wh, x6[ih], a6));
-                        a7 = fma(wl, x7[il], fma(wh, x7[ih], a7));
-                    } else {
-                        if (il < p.in_dim) {
-                            a0 = fma(wl, x0[il], a0);
-                            if (rem > 1u) { a1 = fma(wl, x1[il], a1); }
-                            if (rem > 2u) { a2 = fma(wl, x2[il], a2); }
-                            if (rem > 3u) { a3 = fma(wl, x3[il], a3); }
-                            if (rem > 4u) { a4 = fma(wl, x4[il], a4); }
-                            if (rem > 5u) { a5 = fma(wl, x5[il], a5); }
-                            if (rem > 6u) { a6 = fma(wl, x6[il], a6); }
-                            if (rem > 7u) { a7 = fma(wl, x7[il], a7); }
-                        }
-                        if (ih < p.in_dim) {
-                            a0 = fma(wh, x0[ih], a0);
-                            if (rem > 1u) { a1 = fma(wh, x1[ih], a1); }
-                            if (rem > 2u) { a2 = fma(wh, x2[ih], a2); }
-                            if (rem > 3u) { a3 = fma(wh, x3[ih], a3); }
-                            if (rem > 4u) { a4 = fma(wh, x4[ih], a4); }
-                            if (rem > 5u) { a5 = fma(wh, x5[ih], a5); }
-                            if (rem > 6u) { a6 = fma(wh, x6[ih], a6); }
-                            if (rem > 7u) { a7 = fma(wh, x7[ih], a7); }
-                        }
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        device const uchar* r_ptr = (pass == 0u) ? r_gate : r_up;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (uint b = 0u; b < p.blocks; ++b) {
+            device const uchar* blk = r_ptr + ulong(b) * 176ul;
+            uint k_base = b * 256u;
+            float dg = float(*(device const half*)(blk));
+            float dming = float(*(device const half*)(blk + 2u));
+            uint slo, shi, mlo, mhi;
+            tv_unpack_k4_scales(blk, slo, shi, mlo, mhi);
+            uchar qh = blk[16u + lane];
+            device const uchar* qs = blk + 48u;
+            for (uint ch = 0u; ch < 4u; ++ch) {
+                uint sh = (ch & 1u) * 16u;
+                uint sw = (ch < 2u) ? slo : shi;
+                uint mw = (ch < 2u) ? mlo : mhi;
+                float d1 = dg * float((sw >> sh) & 0xFFu), mn1 = dming * float((mw >> sh) & 0xFFu);
+                float d2 = dg * float((sw >> (sh + 8u)) & 0xFFu), mn2 = dming * float((mw >> (sh + 8u)) & 0xFFu);
+                uint b1 = 1u << (ch * 2u), b2 = b1 << 1u;
+                uchar q = qs[ch * 32u + lane];
+                float wl = fma(d1, float((q & 0x0Fu) + (((qh & b1) != 0u) ? 16u : 0u)), -mn1);
+                float wh = fma(d2, float((q >> 4u)   + (((qh & b2) != 0u) ? 16u : 0u)), -mn2);
+                uint il = k_base + ch * 64u + lane;
+                uint ih = il + 32u;
+                if (rem == 4u && ih < p.in_dim) {
+                    a0 = fma(wl, X[o0 + il], fma(wh, X[o0 + ih], a0));
+                    a1 = fma(wl, X[o1 + il], fma(wh, X[o1 + ih], a1));
+                    a2 = fma(wl, X[o2 + il], fma(wh, X[o2 + ih], a2));
+                    a3 = fma(wl, X[o3 + il], fma(wh, X[o3 + ih], a3));
+                } else {
+                    if (il < p.in_dim) {
+                        a0 = fma(wl, X[o0 + il], a0);
+                        if (rem > 1u) { a1 = fma(wl, X[o1 + il], a1); }
+                        if (rem > 2u) { a2 = fma(wl, X[o2 + il], a2); }
+                        if (rem > 3u) { a3 = fma(wl, X[o3 + il], a3); }
+                    }
+                    if (ih < p.in_dim) {
+                        a0 = fma(wh, X[o0 + ih], a0);
+                        if (rem > 1u) { a1 = fma(wh, X[o1 + ih], a1); }
+                        if (rem > 2u) { a2 = fma(wh, X[o2 + ih], a2); }
+                        if (rem > 3u) { a3 = fma(wh, X[o3 + ih], a3); }
                     }
                 }
             }
-            if (pass == 0u) {
-                #define INK2P_Q5_G(K, REG) \
-                    if (rem > (K)) { float gg = simd_sum(REG) * exp_sc; if (lane == 0u) { tg_gate[sg][K] = gg; } }
-                INK2P_Q5_G(0u, a0) INK2P_Q5_G(1u, a1) INK2P_Q5_G(2u, a2) INK2P_Q5_G(3u, a3)
-                INK2P_Q5_G(4u, a4) INK2P_Q5_G(5u, a5) INK2P_Q5_G(6u, a6) INK2P_Q5_G(7u, a7)
-                #undef INK2P_Q5_G
-            } else {
-                #define INK2P_Q5_EMIT(K, TOK, REG) \
-                    if (rem > (K)) { \
-                        float uu = simd_sum(REG) * exp_sc; \
-                        if (lane == 0u) { \
-                            float gg = tg_gate[sg][K]; \
-                            uint sl = ExpSlot[e_base + off + (K)]; \
-                            float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                            float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
-                            HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
-                        } \
-                    }
-                INK2P_Q5_EMIT(0u, t0, a0) INK2P_Q5_EMIT(1u, t1, a1)
-                INK2P_Q5_EMIT(2u, t2, a2) INK2P_Q5_EMIT(3u, t3, a3)
-                INK2P_Q5_EMIT(4u, t4, a4) INK2P_Q5_EMIT(5u, t5, a5)
-                INK2P_Q5_EMIT(6u, t6, a6) INK2P_Q5_EMIT(7u, t7, a7)
-                #undef INK2P_Q5_EMIT
-            }
+        }
+        if (pass == 0u) {
+            #define INK2P_Q5_G(K, REG) \
+                if (rem > (K)) { float gg = simd_sum(REG) * exp_sc; if (lane == 0u) { tg_gate[sg][K] = gg; } }
+            INK2P_Q5_G(0u, a0) INK2P_Q5_G(1u, a1) INK2P_Q5_G(2u, a2) INK2P_Q5_G(3u, a3)
+            #undef INK2P_Q5_G
+        } else {
+            #define INK2P_Q5_EMIT(K, TOK, REG) \
+                if (rem > (K)) { \
+                    float uu = simd_sum(REG) * exp_sc; \
+                    if (lane == 0u) { \
+                        float gg = tg_gate[sg][K]; \
+                        uint sl = ExpSlot[e_base + (K)]; \
+                        float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                        HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
+                    } \
+                }
+            INK2P_Q5_EMIT(0u, t0, a0) INK2P_Q5_EMIT(1u, t1, a1)
+            INK2P_Q5_EMIT(2u, t2, a2) INK2P_Q5_EMIT(3u, t3, a3)
+            #undef INK2P_Q5_EMIT
         }
     }
 }
 
-// 10) Compact Work-Tile NVFP4 MoE Down Stage-1 (zero atomics, deterministic FP32).
+// 10) Zero-Spill Compact Work-Tile NVFP4 MoE Down Stage-1 (sub_tile=4, 32-bit offsets, zero atomics).
 // Grid: (ceil(out_dim/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_down_nvfp4(
     device const float* Hidden [[buffer(0)]],
@@ -1173,133 +1033,90 @@ kernel void tv_ink2p_moe_down_nvfp4(
     uint sub = lane & 3u;
     uint q_off = 4u + (sub << 3u);
     uint x_off = sub << 4u;
-    ulong hid_s = ulong(p.in_dim);
+    uint hid_s = p.in_dim;
     ulong od = ulong(p.out_dim);
-    ulong e_base = ulong(eid) * ulong(p.max_batch);
+    uint e_base = eid * p.max_batch + off;
 
-    {
-        uint ts0 = ExpTok[e_base + off + 0u] * p.top_k + ExpSlot[e_base + off + 0u];
-        uint ts1 = (rem > 1u) ? (ExpTok[e_base + off + 1u] * p.top_k + ExpSlot[e_base + off + 1u]) : ts0;
-        uint ts2 = (rem > 2u) ? (ExpTok[e_base + off + 2u] * p.top_k + ExpSlot[e_base + off + 2u]) : ts0;
-        uint ts3 = (rem > 3u) ? (ExpTok[e_base + off + 3u] * p.top_k + ExpSlot[e_base + off + 3u]) : ts0;
-        uint ts4 = (rem > 4u) ? (ExpTok[e_base + off + 4u] * p.top_k + ExpSlot[e_base + off + 4u]) : ts0;
-        uint ts5 = (rem > 5u) ? (ExpTok[e_base + off + 5u] * p.top_k + ExpSlot[e_base + off + 5u]) : ts0;
-        uint ts6 = (rem > 6u) ? (ExpTok[e_base + off + 6u] * p.top_k + ExpSlot[e_base + off + 6u]) : ts0;
-        uint ts7 = (rem > 7u) ? (ExpTok[e_base + off + 7u] * p.top_k + ExpSlot[e_base + off + 7u]) : ts0;
+    uint ts0 = ExpTok[e_base + 0u] * p.top_k + ExpSlot[e_base + 0u];
+    uint ts1 = (rem > 1u) ? (ExpTok[e_base + 1u] * p.top_k + ExpSlot[e_base + 1u]) : ts0;
+    uint ts2 = (rem > 2u) ? (ExpTok[e_base + 2u] * p.top_k + ExpSlot[e_base + 2u]) : ts0;
+    uint ts3 = (rem > 3u) ? (ExpTok[e_base + 3u] * p.top_k + ExpSlot[e_base + 3u]) : ts0;
+    uint ho0 = ts0 * hid_s, ho1 = ts1 * hid_s, ho2 = ts2 * hid_s, ho3 = ts3 * hid_s;
 
-        device const float* h0 = Hidden + ulong(ts0) * hid_s;
-        device const float* h1 = Hidden + ulong(ts1) * hid_s;
-        device const float* h2 = Hidden + ulong(ts2) * hid_s;
-        device const float* h3 = Hidden + ulong(ts3) * hid_s;
-        device const float* h4 = Hidden + ulong(ts4) * hid_s;
-        device const float* h5 = Hidden + ulong(ts5) * hid_s;
-        device const float* h6 = Hidden + ulong(ts6) * hid_s;
-        device const float* h7 = Hidden + ulong(ts7) * hid_s;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-
-        if (rem == 8u && p.in_dim == p.blocks * 64u) {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = row_ptr + ulong(b) * 36ul;
-                float sc = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
+    if (rem == 4u && p.in_dim == p.blocks * 64u) {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = row_ptr + ulong(b) * 36ul;
+            float sc = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
+            float4 wlo, whi;
+            tv_decode_fp4x8(qp[0], wlo, whi);
+            d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
+            d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1);
+            d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2);
+            d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3);
+            tv_decode_fp4x8(qp[1], wlo, whi);
+            d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
+            d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1);
+            d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2);
+            d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3);
+        }
+    } else {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = row_ptr + ulong(b) * 36ul;
+            float sc = TV_UE4M3_LUT[blk[sub]];
+            uint kb = b * 64u + x_off;
+            if (kb + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
                 float4 wlo, whi;
                 tv_decode_fp4x8(qp[0], wlo, whi);
-                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, h0 + kb, 0u, 2u), d0);
-                d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, h1 + kb, 0u, 2u), d1);
-                d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, h2 + kb, 0u, 2u), d2);
-                d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, h3 + kb, 0u, 2u), d3);
-                d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, h4 + kb, 0u, 2u), d4);
-                d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, h5 + kb, 0u, 2u), d5);
-                d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, h6 + kb, 0u, 2u), d6);
-                d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, h7 + kb, 0u, 2u), d7);
+                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
+                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1); }
+                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2); }
+                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3); }
                 tv_decode_fp4x8(qp[1], wlo, whi);
-                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, h0 + kb, 1u, 3u), d0);
-                d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, h1 + kb, 1u, 3u), d1);
-                d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, h2 + kb, 1u, 3u), d2);
-                d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, h3 + kb, 1u, 3u), d3);
-                d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, h4 + kb, 1u, 3u), d4);
-                d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, h5 + kb, 1u, 3u), d5);
-                d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, h6 + kb, 1u, 3u), d6);
-                d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, h7 + kb, 1u, 3u), d7);
-            }
-        } else {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = row_ptr + ulong(b) * 36ul;
-                float sc = TV_UE4M3_LUT[blk[sub]];
-                uint kb = b * 64u + x_off;
-                if (kb + 16u <= p.in_dim) {
-                    device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-                    float4 wlo, whi;
-                    tv_decode_fp4x8(qp[0], wlo, whi);
-                    d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, h0 + kb, 0u, 2u), d0);
-                    if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, h1 + kb, 0u, 2u), d1); }
-                    if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, h2 + kb, 0u, 2u), d2); }
-                    if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, h3 + kb, 0u, 2u), d3); }
-                    if (rem > 4u) { d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, h4 + kb, 0u, 2u), d4); }
-                    if (rem > 5u) { d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, h5 + kb, 0u, 2u), d5); }
-                    if (rem > 6u) { d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, h6 + kb, 0u, 2u), d6); }
-                    if (rem > 7u) { d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, h7 + kb, 0u, 2u), d7); }
-                    tv_decode_fp4x8(qp[1], wlo, whi);
-                    d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, h0 + kb, 1u, 3u), d0);
-                    if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, h1 + kb, 1u, 3u), d1); }
-                    if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, h2 + kb, 1u, 3u), d2); }
-                    if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, h3 + kb, 1u, 3u), d3); }
-                    if (rem > 4u) { d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, h4 + kb, 1u, 3u), d4); }
-                    if (rem > 5u) { d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, h5 + kb, 1u, 3u), d5); }
-                    if (rem > 6u) { d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, h6 + kb, 1u, 3u), d6); }
-                    if (rem > 7u) { d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, h7 + kb, 1u, 3u), d7); }
-                } else {
-                    device const uchar* qs = blk + q_off;
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uchar q = qs[j];
-                        uint k_lo = kb + j, k_hi = k_lo + 8u;
-                        if (k_lo < p.in_dim) {
-                            float wl = sc * TV_FP4_LUT[q & 0x0Fu];
-                            d0 = fma(wl, h0[k_lo], d0);
-                            if (rem > 1u) { d1 = fma(wl, h1[k_lo], d1); }
-                            if (rem > 2u) { d2 = fma(wl, h2[k_lo], d2); }
-                            if (rem > 3u) { d3 = fma(wl, h3[k_lo], d3); }
-                            if (rem > 4u) { d4 = fma(wl, h4[k_lo], d4); }
-                            if (rem > 5u) { d5 = fma(wl, h5[k_lo], d5); }
-                            if (rem > 6u) { d6 = fma(wl, h6[k_lo], d6); }
-                            if (rem > 7u) { d7 = fma(wl, h7[k_lo], d7); }
-                        }
-                        if (k_hi < p.in_dim) {
-                            float wh = sc * TV_FP4_LUT[q >> 4u];
-                            d0 = fma(wh, h0[k_hi], d0);
-                            if (rem > 1u) { d1 = fma(wh, h1[k_hi], d1); }
-                            if (rem > 2u) { d2 = fma(wh, h2[k_hi], d2); }
-                            if (rem > 3u) { d3 = fma(wh, h3[k_hi], d3); }
-                            if (rem > 4u) { d4 = fma(wh, h4[k_hi], d4); }
-                            if (rem > 5u) { d5 = fma(wh, h5[k_hi], d5); }
-                            if (rem > 6u) { d6 = fma(wh, h6[k_hi], d6); }
-                            if (rem > 7u) { d7 = fma(wh, h7[k_hi], d7); }
-                        }
+                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
+                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1); }
+                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2); }
+                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3); }
+            } else {
+                device const uchar* qs = blk + q_off;
+                for (uint j = 0u; j < 8u; ++j) {
+                    uchar q = qs[j];
+                    uint k_lo = kb + j, k_hi = k_lo + 8u;
+                    if (k_lo < p.in_dim) {
+                        float wl = sc * TV_FP4_LUT[q & 0x0Fu];
+                        d0 = fma(wl, Hidden[ho0 + k_lo], d0);
+                        if (rem > 1u) { d1 = fma(wl, Hidden[ho1 + k_lo], d1); }
+                        if (rem > 2u) { d2 = fma(wl, Hidden[ho2 + k_lo], d2); }
+                        if (rem > 3u) { d3 = fma(wl, Hidden[ho3 + k_lo], d3); }
+                    }
+                    if (k_hi < p.in_dim) {
+                        float wh = sc * TV_FP4_LUT[q >> 4u];
+                        d0 = fma(wh, Hidden[ho0 + k_hi], d0);
+                        if (rem > 1u) { d1 = fma(wh, Hidden[ho1 + k_hi], d1); }
+                        if (rem > 2u) { d2 = fma(wh, Hidden[ho2 + k_hi], d2); }
+                        if (rem > 3u) { d3 = fma(wh, Hidden[ho3 + k_hi], d3); }
                     }
                 }
             }
         }
-        #define INK2P_EMIT_DN(K, TS, REG) \
-            if (rem > (K)) { \
-                float v = simd_sum(REG) * (ExpWeight[e_base + off + (K)] * exp_sc); \
-                if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
-            }
-        INK2P_EMIT_DN(0u, ts0, d0)
-        INK2P_EMIT_DN(1u, ts1, d1)
-        INK2P_EMIT_DN(2u, ts2, d2)
-        INK2P_EMIT_DN(3u, ts3, d3)
-        INK2P_EMIT_DN(4u, ts4, d4)
-        INK2P_EMIT_DN(5u, ts5, d5)
-        INK2P_EMIT_DN(6u, ts6, d6)
-        INK2P_EMIT_DN(7u, ts7, d7)
-        #undef INK2P_EMIT_DN
     }
+    #define INK2P_EMIT_DN(K, TS, REG) \
+        if (rem > (K)) { \
+            float v = simd_sum(REG) * (ExpWeight[e_base + (K)] * exp_sc); \
+            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
+        }
+    INK2P_EMIT_DN(0u, ts0, d0)
+    INK2P_EMIT_DN(1u, ts1, d1)
+    INK2P_EMIT_DN(2u, ts2, d2)
+    INK2P_EMIT_DN(3u, ts3, d3)
+    #undef INK2P_EMIT_DN
 }
 
-// 11) Compact Work-Tile Q8_0 MoE Down Stage-1 (blk.20..23).
+// 11) Zero-Spill Compact Work-Tile Q8_0 MoE Down Stage-1 (blk.20..23, sub_tile=4).
 // Grid: (ceil(out_dim/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_down_q8_0(
     device const float* Hidden [[buffer(0)]],
@@ -1335,97 +1152,66 @@ kernel void tv_ink2p_moe_down_q8_0(
     uint sub_q = lane & 3u;
     uint q_off = 2u + (sub_q << 3u);
     uint x_off = sub_q << 3u;
-    ulong hid_s = ulong(p.in_dim);
+    uint hid_s = p.in_dim;
     ulong od = ulong(p.out_dim);
-    ulong e_base = ulong(eid) * ulong(p.max_batch);
+    uint e_base = eid * p.max_batch + off;
 
-    {
-        uint ts0 = ExpTok[e_base + off + 0u] * p.top_k + ExpSlot[e_base + off + 0u];
-        uint ts1 = (rem > 1u) ? (ExpTok[e_base + off + 1u] * p.top_k + ExpSlot[e_base + off + 1u]) : ts0;
-        uint ts2 = (rem > 2u) ? (ExpTok[e_base + off + 2u] * p.top_k + ExpSlot[e_base + off + 2u]) : ts0;
-        uint ts3 = (rem > 3u) ? (ExpTok[e_base + off + 3u] * p.top_k + ExpSlot[e_base + off + 3u]) : ts0;
-        uint ts4 = (rem > 4u) ? (ExpTok[e_base + off + 4u] * p.top_k + ExpSlot[e_base + off + 4u]) : ts0;
-        uint ts5 = (rem > 5u) ? (ExpTok[e_base + off + 5u] * p.top_k + ExpSlot[e_base + off + 5u]) : ts0;
-        uint ts6 = (rem > 6u) ? (ExpTok[e_base + off + 6u] * p.top_k + ExpSlot[e_base + off + 6u]) : ts0;
-        uint ts7 = (rem > 7u) ? (ExpTok[e_base + off + 7u] * p.top_k + ExpSlot[e_base + off + 7u]) : ts0;
+    uint ts0 = ExpTok[e_base + 0u] * p.top_k + ExpSlot[e_base + 0u];
+    uint ts1 = (rem > 1u) ? (ExpTok[e_base + 1u] * p.top_k + ExpSlot[e_base + 1u]) : ts0;
+    uint ts2 = (rem > 2u) ? (ExpTok[e_base + 2u] * p.top_k + ExpSlot[e_base + 2u]) : ts0;
+    uint ts3 = (rem > 3u) ? (ExpTok[e_base + 3u] * p.top_k + ExpSlot[e_base + 3u]) : ts0;
+    uint ho0 = ts0 * hid_s, ho1 = ts1 * hid_s, ho2 = ts2 * hid_s, ho3 = ts3 * hid_s;
 
-        device const float* h0 = Hidden + ulong(ts0) * hid_s;
-        device const float* h1 = Hidden + ulong(ts1) * hid_s;
-        device const float* h2 = Hidden + ulong(ts2) * hid_s;
-        device const float* h3 = Hidden + ulong(ts3) * hid_s;
-        device const float* h4 = Hidden + ulong(ts4) * hid_s;
-        device const float* h5 = Hidden + ulong(ts5) * hid_s;
-        device const float* h6 = Hidden + ulong(ts6) * hid_s;
-        device const float* h7 = Hidden + ulong(ts7) * hid_s;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
-
-        if (rem == 8u && p.in_dim == p.blocks * 32u) {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = row_ptr + ulong(b) * 34ul;
-                float d = float(*(device const half*)(blk));
+    if (rem == 4u && p.in_dim == p.blocks * 32u) {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = row_ptr + ulong(b) * 34ul;
+            float d = float(*(device const half*)(blk));
+            device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
+            float4 w0 = float4(char4(qp[0])), w1 = float4(char4(qp[1]));
+            uint kb = b * 32u + x_off;
+            d0 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho0 + kb)), d0);
+            d1 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho1 + kb)), d1);
+            d2 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho2 + kb)), d2);
+            d3 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho3 + kb)), d3);
+        }
+    } else {
+        for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
+            device const uchar* blk = row_ptr + ulong(b) * 34ul;
+            float d = float(*(device const half*)(blk));
+            uint kb = b * 32u + x_off;
+            if (kb + 8u <= p.in_dim) {
                 device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
                 float4 w0 = float4(char4(qp[0])), w1 = float4(char4(qp[1]));
-                uint kb = b * 32u + x_off;
-                d0 = fma(d, tv_q8_dot_pair(w0, w1, h0 + kb), d0);
-                d1 = fma(d, tv_q8_dot_pair(w0, w1, h1 + kb), d1);
-                d2 = fma(d, tv_q8_dot_pair(w0, w1, h2 + kb), d2);
-                d3 = fma(d, tv_q8_dot_pair(w0, w1, h3 + kb), d3);
-                d4 = fma(d, tv_q8_dot_pair(w0, w1, h4 + kb), d4);
-                d5 = fma(d, tv_q8_dot_pair(w0, w1, h5 + kb), d5);
-                d6 = fma(d, tv_q8_dot_pair(w0, w1, h6 + kb), d6);
-                d7 = fma(d, tv_q8_dot_pair(w0, w1, h7 + kb), d7);
-            }
-        } else {
-            for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
-                device const uchar* blk = row_ptr + ulong(b) * 34ul;
-                float d = float(*(device const half*)(blk));
-                uint kb = b * 32u + x_off;
-                if (kb + 8u <= p.in_dim) {
-                    device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
-                    float4 w0 = float4(char4(qp[0])), w1 = float4(char4(qp[1]));
-                    d0 = fma(d, tv_q8_dot_pair(w0, w1, h0 + kb), d0);
-                    if (rem > 1u) { d1 = fma(d, tv_q8_dot_pair(w0, w1, h1 + kb), d1); }
-                    if (rem > 2u) { d2 = fma(d, tv_q8_dot_pair(w0, w1, h2 + kb), d2); }
-                    if (rem > 3u) { d3 = fma(d, tv_q8_dot_pair(w0, w1, h3 + kb), d3); }
-                    if (rem > 4u) { d4 = fma(d, tv_q8_dot_pair(w0, w1, h4 + kb), d4); }
-                    if (rem > 5u) { d5 = fma(d, tv_q8_dot_pair(w0, w1, h5 + kb), d5); }
-                    if (rem > 6u) { d6 = fma(d, tv_q8_dot_pair(w0, w1, h6 + kb), d6); }
-                    if (rem > 7u) { d7 = fma(d, tv_q8_dot_pair(w0, w1, h7 + kb), d7); }
-                } else {
-                    for (uint j = 0u; j < 8u; ++j) {
-                        uint idx = kb + j;
-                        if (idx < p.in_dim) {
-                            float wv = d * float(as_type<char>(blk[q_off + j]));
-                            d0 = fma(wv, h0[idx], d0);
-                            if (rem > 1u) { d1 = fma(wv, h1[idx], d1); }
-                            if (rem > 2u) { d2 = fma(wv, h2[idx], d2); }
-                            if (rem > 3u) { d3 = fma(wv, h3[idx], d3); }
-                            if (rem > 4u) { d4 = fma(wv, h4[idx], d4); }
-                            if (rem > 5u) { d5 = fma(wv, h5[idx], d5); }
-                            if (rem > 6u) { d6 = fma(wv, h6[idx], d6); }
-                            if (rem > 7u) { d7 = fma(wv, h7[idx], d7); }
-                        }
+                d0 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho0 + kb)), d0);
+                if (rem > 1u) { d1 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho1 + kb)), d1); }
+                if (rem > 2u) { d2 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho2 + kb)), d2); }
+                if (rem > 3u) { d3 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho3 + kb)), d3); }
+            } else {
+                for (uint j = 0u; j < 8u; ++j) {
+                    uint idx = kb + j;
+                    if (idx < p.in_dim) {
+                        float wv = d * float(as_type<char>(blk[q_off + j]));
+                        d0 = fma(wv, Hidden[ho0 + idx], d0);
+                        if (rem > 1u) { d1 = fma(wv, Hidden[ho1 + idx], d1); }
+                        if (rem > 2u) { d2 = fma(wv, Hidden[ho2 + idx], d2); }
+                        if (rem > 3u) { d3 = fma(wv, Hidden[ho3 + idx], d3); }
                     }
                 }
             }
         }
-        #define INK2P_EMIT_DN8(K, TS, REG) \
-            if (rem > (K)) { \
-                float v = simd_sum(REG) * (ExpWeight[e_base + off + (K)] * exp_sc); \
-                if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
-            }
-        INK2P_EMIT_DN8(0u, ts0, d0)
-        INK2P_EMIT_DN8(1u, ts1, d1)
-        INK2P_EMIT_DN8(2u, ts2, d2)
-        INK2P_EMIT_DN8(3u, ts3, d3)
-        INK2P_EMIT_DN8(4u, ts4, d4)
-        INK2P_EMIT_DN8(5u, ts5, d5)
-        INK2P_EMIT_DN8(6u, ts6, d6)
-        INK2P_EMIT_DN8(7u, ts7, d7)
-        #undef INK2P_EMIT_DN8
     }
+    #define INK2P_EMIT_DN8(K, TS, REG) \
+        if (rem > (K)) { \
+            float v = simd_sum(REG) * (ExpWeight[e_base + (K)] * exp_sc); \
+            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
+        }
+    INK2P_EMIT_DN8(0u, ts0, d0)
+    INK2P_EMIT_DN8(1u, ts1, d1)
+    INK2P_EMIT_DN8(2u, ts2, d2)
+    INK2P_EMIT_DN8(3u, ts3, d3)
+    #undef INK2P_EMIT_DN8
 }
 
 // 12) Deterministic MoE Down reduce + register-resident causal post-FFN short-conv + residual.
