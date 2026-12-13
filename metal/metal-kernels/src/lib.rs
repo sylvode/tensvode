@@ -3,9 +3,13 @@
 
 mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;
+pub mod metal_inkling2_dspark;
+mod metal_inkling2_dspark_msl;
 pub mod metal_inkling2_resident;
 mod metal_inkling2_resident_msl;
 pub mod metal_inkling2_resident_types;
+mod metal_inkling2_verify_moe_msl;
+mod metal_inkling2_verify_msl;
 pub mod metal_iq4_gpu;
 pub mod metal_kquant_gpu;
 mod metal_loop_nvfp4_msl;
@@ -33,6 +37,7 @@ pub mod metal_resident;
 mod metal_resident_prefill;
 mod metal_resident_prefill_msl;
 pub mod metal_resident_quant;
+pub mod metal_shared_msl;
 
 pub use metal_gpu_exec::{
     MetalGpuExecutor, benchmark_gpu_gemv_q4_0_gbps, gpu_gemv_q4_0, gpu_matmul_f32, gpu_rmsnorm_f32,

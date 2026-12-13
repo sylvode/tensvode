@@ -39,6 +39,14 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         summary: "Hybrid DeltaNet+GQA 256-expert MoE (154-212 tok/s on M5 Max; 32 GB via TV_LOW_MEM_32G=1)",
     },
     CuratedModelSpec {
+        alias: "swift-qwen4-35b",
+        repo_id: "bartowski/ukisai_Swift-Qwen4-35B-A3B-GGUF",
+        files: &["ukisai_Swift-Qwen4-35B-A3B-Q4_K_M.gguf"],
+        approx_gib: 33.6,
+        min_ram_gb: 32,
+        summary: "Reasoning-efficient Qwen4-35B-A3B (~50% fewer thinking tokens, native blk.40 MTP)",
+    },
+    CuratedModelSpec {
         alias: "qwen2.5-0.5b",
         repo_id: "Qwen/Qwen2.5-0.5B-Instruct",
         files: &["config.json", "tokenizer.json", "model.safetensors"],

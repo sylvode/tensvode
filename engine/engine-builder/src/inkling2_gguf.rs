@@ -352,7 +352,7 @@ impl Inkling2GgufEngine {
         let token_embd_row_bytes =
             ggml_tensor_byte_len(token_embd_ggml_type, meta.embedding_length)?;
 
-        if let Some(gpu) = ResidentInkling2Driver::try_open(&reader, &meta)? {
+        if let Some(gpu) = ResidentInkling2Driver::try_open(path, &reader, &meta)? {
             return Ok(Self {
                 engine_id: NEXT_INKLING2_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
                 reader,
@@ -1261,12 +1261,13 @@ impl Inkling2GgufEngine {
             if prompt_u32.len() > 1 {
                 gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
             }
-            let mut next_tok = gpu.step_argmax(prompt_u32[prompt_u32.len() - 1])?;
+            let mut next_tok = gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?;
             let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
             let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
             let mut finish_reason = "length";
             let mut emitted_text = String::new();
+            let mut eos_committed = false;
 
             let emit_delta = |generated: &[TokenId],
                               emitted_text: &mut String,
@@ -1301,17 +1302,35 @@ impl Inkling2GgufEngine {
                     finish_reason = "stop";
                     break;
                 }
-                next_tok = gpu.step_argmax(next_tok)?;
-                decode_steps += 1;
-                if next_tok == self.eos_token_id {
-                    finish_reason = "eos";
-                    break;
+                if gpu.has_dspark() {
+                    let rem = max_new_tokens.saturating_sub(generated.len());
+                    let step = gpu.speculative_step(next_tok, rem, self.eos_token_id)?;
+                    if !step.emitted.is_empty() {
+                        decode_steps += step.emitted.len();
+                        for &t in &step.emitted {
+                            generated.push(TokenId(t));
+                        }
+                        emit_delta(&generated, &mut emitted_text, on_delta)?;
+                    }
+                    if step.hit_eos {
+                        finish_reason = "eos";
+                        eos_committed = true;
+                        break;
+                    }
+                    next_tok = step.next_anchor;
+                } else {
+                    next_tok = gpu.step_argmax(next_tok)?;
+                    decode_steps += 1;
+                    if next_tok == self.eos_token_id {
+                        finish_reason = "eos";
+                        break;
+                    }
+                    generated.push(TokenId(next_tok));
+                    emit_delta(&generated, &mut emitted_text, on_delta)?;
                 }
-                generated.push(TokenId(next_tok));
-                emit_delta(&generated, &mut emitted_text, on_delta)?;
             }
 
-            if finish_reason == "eos" {
+            if finish_reason == "eos" && !eos_committed {
                 let _ = gpu.prefill_tokens(&[self.eos_token_id]);
             }
             session.pos = gpu.seq_pos()?;

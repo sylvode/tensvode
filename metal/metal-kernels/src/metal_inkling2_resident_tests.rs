@@ -179,6 +179,34 @@ fn apple_silicon_compiles_all_20_inkling2_kernels_and_runs_looped_step() {
     let tok = sess.step_token_argmax(4).unwrap();
     assert!(tok < 32);
     assert_eq!(sess.seq_pos(), 4);
+
+    // Verify batched M=4 parity against sequential step_token_argmax + lossless rollback.
     sess.reset_state();
-    assert_eq!(sess.seq_pos(), 0);
+    let seq_toks = [1_u32, 5, 9, 13];
+    let mut expected = Vec::new();
+    for &t in &seq_toks {
+        expected.push(sess.step_token_argmax(t).unwrap());
+    }
+    sess.reset_state();
+    let batched = sess.verify_tokens_batch(&seq_toks, true, true).unwrap();
+    assert_eq!(batched, expected, "batched M=4 verify must match AR");
+    assert_eq!(
+        sess.seq_pos(),
+        0,
+        "verify must not advance seq_pos before commit"
+    );
+
+    // Rollback to accepted=2, then diverge with token 20 and compare with fresh AR run.
+    sess.commit_verified_batch(2).unwrap();
+    assert_eq!(sess.seq_pos(), 2);
+    let after_rollback = sess.step_token_argmax(20).unwrap();
+
+    sess.reset_state();
+    let _ = sess.step_token_argmax(1).unwrap();
+    let _ = sess.step_token_argmax(5).unwrap();
+    let fresh_ref = sess.step_token_argmax(20).unwrap();
+    assert_eq!(
+        after_rollback, fresh_ref,
+        "rollback must restore exact conv/KV state"
+    );
 }

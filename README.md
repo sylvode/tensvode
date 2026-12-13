@@ -83,6 +83,7 @@ cargo build --release --locked -p tensvode-trainer-cli --no-default-features --f
 # Pull a curated model alias (resumable download into ~/.cache/tensvode/models/)
 tv pull inkling2-mini
 tv pull qwen4-35b
+tv pull swift-qwen4-35b
 
 # Or pull any HuggingFace GGUF / SafeTensors repository directly
 tv pull unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
@@ -163,7 +164,8 @@ All measurements recorded directly on local Apple M5 Max hardware (Metal 4, 614 
 | **`Qwen4-35B-A3B`** (32K Multi-Turn Agent) | GPU Blit Prefix Cache (27 turns) | **`99.8%` prefix hit** | `617 ms` TTFT at 32,063 tokens |
 | **`Qwen4-35B-A3B`** (Cross-Restart SSD KV) | NVMe Extent (`TV_QWEN4_SSD_ENCRYPT=0`) | **`7.60 GB/s` W · `10.02 GB/s` R** | `281.5 ms` cold-restart TTFT (`9.10x` speedup) |
 | **`Qwen4-35B-A3B`** (Encrypted SSD KV) | 8-Core ChaCha20-Poly1305 (`ENCRYPT=1`) | **`2.63 GB/s` W · `3.08 GB/s` R** | `309.2 ms` cold-restart TTFT (`8.28x` speedup) |
-| **`Inkling-2-Mini`** (48 Eff. Layers, 3-Pass Loop) | Single-CmdBuf Resident `NVFP4` + `Q8_0` Metal | **`53.42 tok/s`** | `429–671 ms` TTFT (16.61 GB, fits 32 GB Mac) |
+| **`Inkling-2-Mini`** (48 Eff. Layers, Code Refactor) | Resident `NVFP4`/`Q8_0` + GPU `dspark` Spec (`K=3`) | **`120.40 tok/s`** | `1.78x` over AR, 100% greedy bit-exact (fits 32 GB Mac) |
+| **`Inkling-2-Mini`** (48 Eff. Layers, Pure AR) | Single-CmdBuf Resident `NVFP4` + `Q8_0` Metal | **`76.43–79.4 tok/s`** | `149–212 ms` TTFT (557 GB/s LM head, 16.61 GB) |
 | **`Qwen2.5-0.5B-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
 | **`SmolLM2-135M-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
 
@@ -174,6 +176,7 @@ All measurements recorded directly on local Apple M5 Max hardware (Metal 4, 614 
 - [Quickstart Guide](docs/QUICKSTART.md) — Installation, model setup, first inference, and OpenAI client integration.
 - [CLI & Server Reference](docs/CLI_AND_SERVER.md) — Complete flags, HTTP API endpoints, tool calling, JSON Schema constraints, multimodal vision, and environment variables.
 - [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) — Five-vendor accelerator matrix, 214-crate workspace architecture, security invariants, and verification scripts.
+- [Metal Optimization Playbook](docs/METAL_OPTIMIZATION_PLAYBOOK.md) — Empirically verified Apple Silicon MSL kernel rules, shared primitive composition, and roofline parity gates.
 - [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
 ---

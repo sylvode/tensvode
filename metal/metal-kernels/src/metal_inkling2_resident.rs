@@ -13,6 +13,7 @@ pub use crate::metal_inkling2_resident_types::{
 #[allow(unsafe_code)]
 mod imp {
     use core::ffi::c_void;
+    use std::time::Instant;
 
     use objc2::msg_send;
     use objc2::rc::Retained;
@@ -27,252 +28,101 @@ mod imp {
         create_shared_f32_buffer, create_shared_u8_buffer, pipeline_from_library,
     };
     use crate::metal_inkling2_resident_msl::MSL_INKLING2_RESIDENT_SOURCE;
+    use crate::metal_inkling2_resident_types::{
+        Ink2AttnParams, Ink2CopyParams, Ink2EmbdParams, Ink2GemvParams, Ink2LmHeadParams,
+        Ink2LoopApplyParams, Ink2LoopPairBatchParams, Ink2MixDepthNormParams, Ink2MixDepthParams,
+        Ink2MoeDownPostParams, Ink2MoeGateUpParams, Ink2QRClipParams, Ink2RmsNormParams,
+        Ink2RouterSelectParams, Ink2ShortConvKParams, Ink2ShortConvVParams, Ink2WoPostConvParams,
+        f32_to_f16_bits,
+    };
+    use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
     use super::{
         Ink2MoeQuantKind, Inkling2ModelUpload, Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
-        validate_upload,
+        validate_upload, verify,
     };
 
-    type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
-    type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+    pub(crate) type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
+    pub(super) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2EmbdParams {
-        token_id: u32,
-        n_embd: u32,
-        blocks: u32,
-        eps: f32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2CopyParams {
-        src_off: u32,
-        dst_off: u32,
-        count: u32,
-        _pad0: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2RmsNormParams {
-        n_embd: u32,
-        dst_off: u32,
-        eps: f32,
-        has_gamma: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2MixDepthParams {
-        n_embd: u32,
-        n_blocks: u32,
-        n_queries: u32,
-        _pad0: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2GemvParams {
-        in_dim: u32,
-        out_dim: u32,
-        blocks: u32,
-        _pad0: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2LoopApplyParams {
-        n_embd: u32,
-        rank: u32,
-        cur_off: u32,
-        msg_off: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2ShortConvKParams {
-        kv_dim: u32,
-        head_dim: u32,
-        n_head_kv: u32,
-        n_conv: u32,
-        has_dyn: u32,
-        kv_slot: u32,
-        pos: u32,
-        qk_clip: f32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2ShortConvVParams {
-        kv_dim: u32,
-        head_dim: u32,
-        n_head_kv: u32,
-        n_conv: u32,
-        has_dyn: u32,
-        kv_slot: u32,
-        eps: f32,
-        _pad0: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2QRClipParams {
-        n_head: u32,
-        head_dim: u32,
-        d_rel: u32,
-        qk_clip: f32,
-        rel_clip: f32,
-        tau: f32,
-        _pad0: u32,
-        _pad1: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2AttnParams {
-        n_head: u32,
-        n_head_kv: u32,
-        head_dim: u32,
-        d_rel: u32,
-        rel_extent: u32,
-        cache_len: u32,
-        pos: u32,
-        qk_scale: f32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2PostConvParams {
-        n_embd: u32,
-        n_conv: u32,
-        add_res: u32,
-        _pad0: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2RouterParams {
-        n_embd: u32,
-        n_expert: u32,
-        top_k: u32,
-        has_bias: u32,
-        weight_scale: f32,
-        _pad0: u32,
-        _pad1: u32,
-        _pad2: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2MoeGateUpParams {
-        in_dim: u32,
-        n_ff: u32,
-        blocks: u32,
-        top_k: u32,
-        situ_beta: f32,
-        situ_linear_beta: f32,
-        _pad0: u32,
-        _pad1: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2MoeDownParams {
-        in_dim: u32,
-        out_dim: u32,
-        blocks: u32,
-        top_k: u32,
-    }
-
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct Ink2LmHeadParams {
-        in_dim: u32,
-        vocab_size: u32,
-        blocks: u32,
-        softcap: f32,
-    }
-
-    struct Ink2Pipelines {
+    pub(super) struct Ink2Pipelines {
         embd_q8_norm: MtlPso,
         copy_f32: MtlPso,
         rmsnorm: MtlPso,
         mix_depth: MtlPso,
-        rmsnorm_pair: MtlPso,
-        loop_ctrl_apply: MtlPso,
+        mix_depth_rmsnorm: MtlPso,
+        rmsnorm_pair_batch: MtlPso,
+        loop_ctrl_apply_f16: MtlPso,
         gemv_q8_0: MtlPso,
-        gemv_f32: MtlPso,
+        wo_q8_postconv_res: MtlPso,
+        gemv_f16: MtlPso,
         shortconv_k_clip_store: MtlPso,
         shortconv_v_norm_store: MtlPso,
         q_r_clip_tau: MtlPso,
         gqa_rel_sink_gate: MtlPso,
-        shortconv_post_res: MtlPso,
-        router_sigmoid_topk: MtlPso,
+        router_select_topk: MtlPso,
         moe_gate_up_nvfp4: MtlPso,
         moe_gate_up_q5_k: MtlPso,
-        moe_down_nvfp4: MtlPso,
-        moe_down_q8_0: MtlPso,
+        moe_down_post_nvfp4: MtlPso,
+        moe_down_post_q8_0: MtlPso,
         lmhead_q8_argmax1: MtlPso,
         argmax_stage2: MtlPso,
     }
 
-    struct GpuInk2Layer {
-        is_swa: bool,
-        attn_res_query: Option<MtlBuf>,
-        attn_norm_swa: Option<MtlBuf>,
-        attn_q_inp_norm: Option<MtlBuf>,
-        attn_k_inp_norm: Option<MtlBuf>,
-        attn_v_inp_norm: Option<MtlBuf>,
-        attn_k_conv_proj: Option<MtlBuf>,
-        attn_v_conv_proj: Option<MtlBuf>,
-        wq: MtlBuf,
-        wk: MtlBuf,
-        wv: MtlBuf,
-        wo: MtlBuf,
-        wqkv_gate: MtlBuf,
-        attn_rel: MtlBuf,
-        attn_sink_proj: MtlBuf,
-        attn_q_clip: MtlBuf,
-        attn_rel_clip: MtlBuf,
-        attn_rel_bias: MtlBuf,
-        attn_k_conv: MtlBuf,
-        attn_v_conv: MtlBuf,
-        attn_post_conv: MtlBuf,
-        ffn_res_query: MtlBuf,
-        ffn_norm: MtlBuf,
-        ffn_gate_inp: MtlBuf,
-        exp_probs_b: Option<MtlBuf>,
-        ffn_gate_up_kind: Ink2MoeQuantKind,
-        ffn_gate_up: MtlBuf,
-        ffn_gate_up_scales: MtlBuf,
-        ffn_down_kind: Ink2MoeQuantKind,
-        ffn_down: MtlBuf,
-        ffn_down_scales: MtlBuf,
-        ffn_post_conv: MtlBuf,
+    pub(super) struct GpuInk2Layer {
+        pub(super) is_swa: bool,
+        pub(super) attn_res_query: Option<MtlBuf>,
+        pub(super) attn_norm_swa: Option<MtlBuf>,
+        /// Concatenated `[q_inp_norm, k_inp_norm, v_inp_norm]` (`3 * n_embd` floats) for global layers.
+        pub(super) attn_qkv_inp_norm: Option<MtlBuf>,
+        pub(super) attn_k_conv_proj_f16: Option<MtlBuf>,
+        pub(super) attn_v_conv_proj_f16: Option<MtlBuf>,
+        pub(super) wq: MtlBuf,
+        pub(super) wk: MtlBuf,
+        pub(super) wv: MtlBuf,
+        pub(super) wo: MtlBuf,
+        pub(super) wqkv_gate: MtlBuf,
+        pub(super) attn_rel: MtlBuf,
+        pub(super) attn_sink_proj_f16: MtlBuf,
+        pub(super) attn_q_clip: MtlBuf,
+        pub(super) attn_rel_clip: MtlBuf,
+        pub(super) attn_rel_bias: MtlBuf,
+        pub(super) attn_k_conv: MtlBuf,
+        pub(super) attn_v_conv: MtlBuf,
+        pub(super) attn_post_conv: MtlBuf,
+        pub(super) ffn_res_query: MtlBuf,
+        pub(super) ffn_norm: MtlBuf,
+        pub(super) ffn_gate_inp_f16: MtlBuf,
+        pub(super) exp_probs_b: Option<MtlBuf>,
+        pub(super) ffn_gate_up_kind: Ink2MoeQuantKind,
+        pub(super) ffn_gate_up: MtlBuf,
+        pub(super) ffn_gate_up_scales: MtlBuf,
+        pub(super) ffn_down_kind: Ink2MoeQuantKind,
+        pub(super) ffn_down: MtlBuf,
+        pub(super) ffn_down_scales: MtlBuf,
+        pub(super) ffn_post_conv: MtlBuf,
     }
 
-    struct GpuInk2LoopLayer {
-        msg_query: MtlBuf,
-        ctrl_down: [MtlBuf; 4],
-        ctrl_gain: [MtlBuf; 4],
-        ctrl_forget: [MtlBuf; 4],
+    pub(super) struct GpuInk2LoopLayer {
+        pub(super) msg_query: MtlBuf,
+        pub(super) ctrl_down_f16: [MtlBuf; 4],
+        pub(super) ctrl_gain_f16: [MtlBuf; 4],
+        pub(super) ctrl_forget_f16: [MtlBuf; 4],
     }
 
-    struct GpuInk2SlotState {
-        is_swa: bool,
-        capacity: usize,
-        k_cache: MtlBuf,
-        v_cache: MtlBuf,
-        pos_cache: MtlBuf,
-        k_conv_hist: MtlBuf,
-        v_conv_hist: MtlBuf,
-        attn_post_hist: MtlBuf,
-        ffn_post_hist: MtlBuf,
+    pub(super) struct GpuInk2SlotState {
+        pub(super) is_swa: bool,
+        pub(super) capacity: usize,
+        pub(super) k_cache: MtlBuf,
+        pub(super) v_cache: MtlBuf,
+        pub(super) pos_cache: MtlBuf,
+        pub(super) k_conv_hist: MtlBuf,
+        pub(super) v_conv_hist: MtlBuf,
+        pub(super) attn_post_hist: MtlBuf,
+        pub(super) ffn_post_hist: MtlBuf,
     }
 
-    struct GpuInk2Scratch {
+    pub(super) struct GpuInk2Scratch {
         cur: MtlBuf,
         inp_sa: MtlBuf,
         ffn_inp: MtlBuf,
@@ -284,8 +134,8 @@ mod imp {
         attn_in: MtlBuf,     // [3 * n_embd]
         attn_normed: MtlBuf, // [3 * n_embd]
         loop_msgs: MtlBuf,   // [4 * n_embd]
-        ctrl_pair: MtlBuf,   // [2 * n_embd]
-        ctrl_h: MtlBuf,      // [rank]
+        ctrl_pair: MtlBuf,   // [3 * 2 * n_embd] for 3 concurrent Q/K/V branches
+        ctrl_h: MtlBuf,      // [3 * rank] for 3 concurrent Q/K/V branches
         q_buf: MtlBuf,
         k_raw: MtlBuf,
         v_raw: MtlBuf,
@@ -295,20 +145,30 @@ mod imp {
         sinks: MtlBuf,
         gate_logits: MtlBuf,
         attn_out: MtlBuf,
-        wo_out: MtlBuf,
         ffn_in: MtlBuf,
         ffn_normed: MtlBuf,
+        router_logits: MtlBuf, // [n_expert]
         exp_ids: MtlBuf,
         exp_weights: MtlBuf,
         moe_hidden: MtlBuf,
-        moe_out: MtlBuf,
-        dummy_f32: MtlBuf,
+        pub(super) dummy_f32: MtlBuf,
         partial_vals: MtlBuf,
         partial_idx: MtlBuf,
         out_token: MtlBuf,
     }
 
-    fn memory_barrier(encoder: &AnyObject) {
+    fn upload_f32_as_f16(
+        device: &ProtocolObject<dyn MTLDevice>,
+        data: &[f32],
+    ) -> Result<MtlBuf, String> {
+        let mut bytes = Vec::with_capacity(data.len() * 2);
+        for &v in data {
+            bytes.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+        }
+        create_shared_u8_buffer(device, &bytes).map_err(|e| format!("{e:?}"))
+    }
+
+    pub(super) fn memory_barrier(encoder: &AnyObject) {
         // SAFETY: `encoder` is an active concurrent MTLComputeCommandEncoder; scope 1 = Buffers.
         unsafe {
             let _: () = msg_send![encoder, memoryBarrierWithScope: 1_usize];
@@ -321,6 +181,17 @@ mod imp {
         unsafe {
             let ptr = buf.contents().as_ptr().cast::<u8>();
             core::ptr::write_bytes(ptr, 0, len);
+        }
+    }
+
+    fn fill_u32_buffer(buf: &MtlBuf, val: u32) {
+        let count = buf.length() / 4;
+        // SAFETY: `StorageModeShared` buffer is 4-byte aligned and writable for `count` u32s.
+        unsafe {
+            let ptr = buf.contents().as_ptr().cast::<u32>();
+            for i in 0..count {
+                *ptr.add(i) = val;
+            }
         }
     }
 
@@ -337,14 +208,20 @@ mod imp {
         create_shared_u8_buffer(device, data).map_err(|e| format!("{e:?}"))
     }
 
-    fn alloc_f32(device: &ProtocolObject<dyn MTLDevice>, count: usize) -> Result<MtlBuf, String> {
+    pub(super) fn alloc_f32(
+        device: &ProtocolObject<dyn MTLDevice>,
+        count: usize,
+    ) -> Result<MtlBuf, String> {
         let buf = alloc_shared_buffer(device, count.max(1) * core::mem::size_of::<f32>())
             .map_err(|e| format!("{e:?}"))?;
         zero_buffer(&buf);
         Ok(buf)
     }
 
-    fn alloc_bytes(device: &ProtocolObject<dyn MTLDevice>, bytes: usize) -> Result<MtlBuf, String> {
+    pub(super) fn alloc_bytes(
+        device: &ProtocolObject<dyn MTLDevice>,
+        bytes: usize,
+    ) -> Result<MtlBuf, String> {
         let buf = alloc_shared_buffer(device, bytes.max(4)).map_err(|e| format!("{e:?}"))?;
         zero_buffer(&buf);
         Ok(buf)
@@ -352,20 +229,25 @@ mod imp {
 
     /// Single-`MTLCommandBuffer` GPU-resident `inkling2_loop` Metal session.
     pub struct MetalResidentInkling2Session {
-        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-        cfg: Inkling2ResidentConfig,
-        psos: Ink2Pipelines,
-        token_embd: MtlBuf,
-        token_embd_norm: MtlBuf,
-        output_weight: MtlBuf,
-        output_norm: MtlBuf,
-        output_res_query: MtlBuf,
-        layers: Vec<GpuInk2Layer>,
-        loop_layers: Vec<GpuInk2LoopLayer>,
-        slots: Vec<GpuInk2SlotState>,
-        scratch: GpuInk2Scratch,
-        seq_pos: usize,
-        lm_stage1_groups: usize,
+        pub(super) device: Retained<ProtocolObject<dyn MTLDevice>>,
+        pub(super) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pub(super) cfg: Inkling2ResidentConfig,
+        pub(super) psos: Ink2Pipelines,
+        pub(super) v_psos: verify::Ink2VerifyPipelines,
+        pub(super) token_embd: MtlBuf,
+        pub(super) token_embd_norm: MtlBuf,
+        pub(super) output_weight: MtlBuf,
+        pub(super) output_norm: MtlBuf,
+        pub(super) output_res_query: MtlBuf,
+        pub(super) layers: Vec<GpuInk2Layer>,
+        pub(super) loop_layers: Vec<GpuInk2LoopLayer>,
+        pub(super) slots: Vec<GpuInk2SlotState>,
+        pub(super) scratch: GpuInk2Scratch,
+        pub(super) v_scratch: verify::Ink2VerifyScratch,
+        pub(super) seq_pos: usize,
+        pub(super) lm_stage1_groups: usize,
+        pub(super) profile: u8,
+        pub(super) profile_steps: usize,
     }
 
     // SAFETY: Metal objects are thread-safe; mutable step methods require `&mut self`.
@@ -393,20 +275,21 @@ mod imp {
                 copy_f32: pso("tv_ink2_copy_f32")?,
                 rmsnorm: pso("tv_ink2_rmsnorm")?,
                 mix_depth: pso("tv_ink2_mix_depth")?,
-                rmsnorm_pair: pso("tv_ink2_rmsnorm_pair")?,
-                loop_ctrl_apply: pso("tv_ink2_loop_ctrl_apply")?,
+                mix_depth_rmsnorm: pso("tv_ink2_mix_depth_rmsnorm")?,
+                rmsnorm_pair_batch: pso("tv_ink2_rmsnorm_pair_batch")?,
+                loop_ctrl_apply_f16: pso("tv_ink2_loop_ctrl_apply_f16")?,
                 gemv_q8_0: pso("tv_ink2_gemv_q8_0")?,
-                gemv_f32: pso("tv_ink2_gemv_f32")?,
+                wo_q8_postconv_res: pso("tv_ink2_wo_q8_postconv_res")?,
+                gemv_f16: pso("tv_ink2_gemv_f16")?,
                 shortconv_k_clip_store: pso("tv_ink2_shortconv_k_clip_store")?,
                 shortconv_v_norm_store: pso("tv_ink2_shortconv_v_norm_store")?,
                 q_r_clip_tau: pso("tv_ink2_q_r_clip_tau")?,
                 gqa_rel_sink_gate: pso("tv_ink2_gqa_rel_sink_gate")?,
-                shortconv_post_res: pso("tv_ink2_shortconv_post_res")?,
-                router_sigmoid_topk: pso("tv_ink2_router_sigmoid_topk")?,
+                router_select_topk: pso("tv_ink2_router_select_topk")?,
                 moe_gate_up_nvfp4: pso("tv_ink2_moe_gate_up_situ_nvfp4")?,
                 moe_gate_up_q5_k: pso("tv_ink2_moe_gate_up_situ_q5_k")?,
-                moe_down_nvfp4: pso("tv_ink2_moe_down_sum_nvfp4")?,
-                moe_down_q8_0: pso("tv_ink2_moe_down_sum_q8_0")?,
+                moe_down_post_nvfp4: pso("tv_ink2_moe_down_postconv_res_nvfp4")?,
+                moe_down_post_q8_0: pso("tv_ink2_moe_down_postconv_res_q8_0")?,
                 lmhead_q8_argmax1: pso("tv_ink2_lmhead_q8_0_softcap_argmax1")?,
                 argmax_stage2: pso("tv_ink2_argmax_stage2")?,
             };
@@ -419,6 +302,19 @@ mod imp {
 
             let mut layers = Vec::with_capacity(upload.layers.len());
             for l in upload.layers {
+                let attn_qkv_inp_norm = if l.is_swa {
+                    None
+                } else {
+                    let mut cat = Vec::with_capacity(3 * cfg.n_embd);
+                    for opt in [&l.attn_q_inp_norm, &l.attn_k_inp_norm, &l.attn_v_inp_norm] {
+                        if let Some(v) = opt {
+                            cat.extend_from_slice(v);
+                        } else {
+                            cat.resize(cat.len() + cfg.n_embd, 1.0_f32);
+                        }
+                    }
+                    Some(upload_f32(&device, &cat)?)
+                };
                 layers.push(GpuInk2Layer {
                     is_swa: l.is_swa,
                     attn_res_query: match l.attn_res_query {
@@ -429,24 +325,13 @@ mod imp {
                         Some(v) => Some(upload_f32(&device, &v)?),
                         None => None,
                     },
-                    attn_q_inp_norm: match l.attn_q_inp_norm {
-                        Some(v) => Some(upload_f32(&device, &v)?),
+                    attn_qkv_inp_norm,
+                    attn_k_conv_proj_f16: match l.attn_k_conv_proj {
+                        Some(v) => Some(upload_f32_as_f16(&device, &v)?),
                         None => None,
                     },
-                    attn_k_inp_norm: match l.attn_k_inp_norm {
-                        Some(v) => Some(upload_f32(&device, &v)?),
-                        None => None,
-                    },
-                    attn_v_inp_norm: match l.attn_v_inp_norm {
-                        Some(v) => Some(upload_f32(&device, &v)?),
-                        None => None,
-                    },
-                    attn_k_conv_proj: match l.attn_k_conv_proj {
-                        Some(v) => Some(upload_f32(&device, &v)?),
-                        None => None,
-                    },
-                    attn_v_conv_proj: match l.attn_v_conv_proj {
-                        Some(v) => Some(upload_f32(&device, &v)?),
+                    attn_v_conv_proj_f16: match l.attn_v_conv_proj {
+                        Some(v) => Some(upload_f32_as_f16(&device, &v)?),
                         None => None,
                     },
                     wq: upload_u8(&device, &l.wq_q8)?,
@@ -455,7 +340,7 @@ mod imp {
                     wo: upload_u8(&device, &l.wo_q8)?,
                     wqkv_gate: upload_u8(&device, &l.wqkv_gate_q8)?,
                     attn_rel: upload_u8(&device, &l.attn_rel_q8)?,
-                    attn_sink_proj: upload_f32(&device, &l.attn_sink_proj)?,
+                    attn_sink_proj_f16: upload_f32_as_f16(&device, &l.attn_sink_proj)?,
                     attn_q_clip: upload_f32(&device, &l.attn_q_clip)?,
                     attn_rel_clip: upload_f32(&device, &l.attn_rel_clip)?,
                     attn_rel_bias: upload_f32(&device, &l.attn_rel_bias)?,
@@ -464,7 +349,7 @@ mod imp {
                     attn_post_conv: upload_f32(&device, &l.attn_post_conv)?,
                     ffn_res_query: upload_f32(&device, &l.ffn_res_query)?,
                     ffn_norm: upload_f32(&device, &l.ffn_norm)?,
-                    ffn_gate_inp: upload_f32(&device, &l.ffn_gate_inp)?,
+                    ffn_gate_inp_f16: upload_f32_as_f16(&device, &l.ffn_gate_inp)?,
                     exp_probs_b: match l.exp_probs_b {
                         Some(v) => Some(upload_f32(&device, &v)?),
                         None => None,
@@ -485,24 +370,24 @@ mod imp {
                 let mut cg = Vec::with_capacity(4);
                 let mut cf = Vec::with_capacity(4);
                 for c in 0..4 {
-                    cd.push(upload_f32(&device, &ll.ctrl_down[c])?);
-                    cg.push(upload_f32(&device, &ll.ctrl_gain[c])?);
-                    cf.push(upload_f32(&device, &ll.ctrl_forget[c])?);
+                    cd.push(upload_f32_as_f16(&device, &ll.ctrl_down[c])?);
+                    cg.push(upload_f32_as_f16(&device, &ll.ctrl_gain[c])?);
+                    cf.push(upload_f32_as_f16(&device, &ll.ctrl_forget[c])?);
                 }
-                let ctrl_down: [MtlBuf; 4] = cd
+                let ctrl_down_f16: [MtlBuf; 4] = cd
                     .try_into()
                     .map_err(|_| "expected 4 ctrl_down buffers".to_string())?;
-                let ctrl_gain: [MtlBuf; 4] = cg
+                let ctrl_gain_f16: [MtlBuf; 4] = cg
                     .try_into()
                     .map_err(|_| "expected 4 ctrl_gain buffers".to_string())?;
-                let ctrl_forget: [MtlBuf; 4] = cf
+                let ctrl_forget_f16: [MtlBuf; 4] = cf
                     .try_into()
                     .map_err(|_| "expected 4 ctrl_forget buffers".to_string())?;
                 loop_layers.push(GpuInk2LoopLayer {
                     msg_query: upload_f32(&device, &ll.msg_query)?,
-                    ctrl_down,
-                    ctrl_gain,
-                    ctrl_forget,
+                    ctrl_down_f16,
+                    ctrl_gain_f16,
+                    ctrl_forget_f16,
                 });
             }
 
@@ -510,6 +395,7 @@ mod imp {
             let core_len = cfg.loop_end - cfg.loop_start;
             let kv_dim = cfg.n_head_kv * cfg.head_dim;
             let hlen = cfg.shortconv_l_cache.saturating_sub(1);
+            let hist_stride = hlen + MAX_INK2_VERIFY_BATCH;
             let mut slots = Vec::with_capacity(n_slots);
             for slot in 0..n_slots {
                 let ip = if slot < cfg.block_count {
@@ -519,25 +405,29 @@ mod imp {
                 };
                 let is_swa = layers[ip].is_swa;
                 let cap = if is_swa {
-                    cfg.sliding_window
+                    cfg.sliding_window + MAX_INK2_VERIFY_BATCH
                 } else {
                     cfg.max_seq_len.max(64)
                 };
-                let kv_bytes = cap * kv_dim * 2; // FP16 KV cache
+                let kv_bytes = cap * kv_dim * 2;
+                let pos_cache = alloc_bytes(&device, cap * 4)?;
+                fill_u32_buffer(&pos_cache, u32::MAX);
                 slots.push(GpuInk2SlotState {
                     is_swa,
                     capacity: cap,
                     k_cache: alloc_bytes(&device, kv_bytes)?,
                     v_cache: alloc_bytes(&device, kv_bytes)?,
-                    pos_cache: alloc_bytes(&device, cap * 4)?,
-                    k_conv_hist: alloc_f32(&device, kv_dim * hlen)?,
-                    v_conv_hist: alloc_f32(&device, kv_dim * hlen)?,
-                    attn_post_hist: alloc_f32(&device, cfg.n_embd * hlen)?,
-                    ffn_post_hist: alloc_f32(&device, cfg.n_embd * hlen)?,
+                    pos_cache,
+                    k_conv_hist: alloc_f32(&device, kv_dim * hist_stride)?,
+                    v_conv_hist: alloc_f32(&device, kv_dim * hist_stride)?,
+                    attn_post_hist: alloc_f32(&device, cfg.n_embd * hist_stride)?,
+                    ffn_post_hist: alloc_f32(&device, cfg.n_embd * hist_stride)?,
                 });
             }
 
-            let lm_stage1_groups = cfg.vocab_size_unpadded.div_ceil(8);
+            let (v_psos, v_scratch) = verify::init_verify_state(&device, &cfg)?;
+
+            let lm_stage1_groups = cfg.vocab_size_unpadded.div_ceil(16);
             let q_dim = cfg.n_head * cfg.head_dim;
             let scratch = GpuInk2Scratch {
                 cur: alloc_f32(&device, cfg.n_embd)?,
@@ -551,8 +441,8 @@ mod imp {
                 attn_in: alloc_f32(&device, 3 * cfg.n_embd)?,
                 attn_normed: alloc_f32(&device, 3 * cfg.n_embd)?,
                 loop_msgs: alloc_f32(&device, 4 * cfg.n_embd)?,
-                ctrl_pair: alloc_f32(&device, 2 * cfg.n_embd)?,
-                ctrl_h: alloc_f32(&device, cfg.loop_gate_rank)?,
+                ctrl_pair: alloc_f32(&device, 3 * 2 * cfg.n_embd)?,
+                ctrl_h: alloc_f32(&device, 3 * cfg.loop_gate_rank)?,
                 q_buf: alloc_f32(&device, q_dim)?,
                 k_raw: alloc_f32(&device, kv_dim)?,
                 v_raw: alloc_f32(&device, kv_dim)?,
@@ -562,23 +452,29 @@ mod imp {
                 sinks: alloc_f32(&device, cfg.n_head)?,
                 gate_logits: alloc_f32(&device, q_dim)?,
                 attn_out: alloc_f32(&device, q_dim)?,
-                wo_out: alloc_f32(&device, cfg.n_embd)?,
                 ffn_in: alloc_f32(&device, cfg.n_embd)?,
                 ffn_normed: alloc_f32(&device, cfg.n_embd)?,
+                router_logits: alloc_f32(&device, cfg.n_expert)?,
                 exp_ids: alloc_bytes(&device, cfg.n_expert_used * 4)?,
                 exp_weights: alloc_f32(&device, cfg.n_expert_used)?,
                 moe_hidden: alloc_f32(&device, cfg.n_expert_used * cfg.n_ff_exp)?,
-                moe_out: alloc_f32(&device, cfg.n_embd)?,
                 dummy_f32: alloc_f32(&device, 4)?,
                 partial_vals: alloc_f32(&device, lm_stage1_groups)?,
                 partial_idx: alloc_bytes(&device, lm_stage1_groups * 4)?,
                 out_token: alloc_bytes(&device, 4)?,
             };
 
+            let profile: u8 = std::env::var("TV_INKLING2_PROFILE")
+                .ok()
+                .and_then(|v| v.parse::<u8>().ok())
+                .unwrap_or(0);
+
             Ok(Self {
+                device,
                 queue,
                 cfg,
                 psos,
+                v_psos,
                 token_embd,
                 token_embd_norm,
                 output_weight,
@@ -588,14 +484,18 @@ mod imp {
                 loop_layers,
                 slots,
                 scratch,
+                v_scratch,
                 seq_pos: 0,
                 lm_stage1_groups,
+                profile,
+                profile_steps: 0,
             })
         }
 
         /// Resets all 48 KV and causal short-convolution states to position 0.
         pub fn reset_state(&mut self) {
             for s in &self.slots {
+                fill_u32_buffer(&s.pos_cache, u32::MAX);
                 zero_buffer(&s.k_conv_hist);
                 zero_buffer(&s.v_conv_hist);
                 zero_buffer(&s.attn_post_hist);
@@ -610,41 +510,17 @@ mod imp {
             self.seq_pos
         }
 
-        /// Prefills a batch of prompt tokens in a single `MTLCommandBuffer` (skipping LM head).
+        /// Prefills a batch of prompt tokens using batched `M=8` expert-deduplicated GPU chunks.
         pub fn prefill_tokens_batch(&mut self, token_ids: &[u32]) -> Result<(), String> {
-            if token_ids.is_empty() {
-                return Ok(());
-            }
-            // Process in chunks of up to 16 tokens per command buffer to keep GPU responsive.
-            for chunk in token_ids.chunks(16) {
-                if self.seq_pos + chunk.len() > self.cfg.max_seq_len {
-                    return Err("Inkling2 session exceeded max_seq_len".to_string());
-                }
-                let cmd_buf = self
-                    .queue
-                    .commandBuffer()
-                    .ok_or_else(|| "commandBuffer returned nil".to_string())?;
-                // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
-                let encoder: Option<Retained<AnyObject>> =
-                    unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
-                let encoder = encoder.ok_or_else(|| {
-                    "computeCommandEncoderWithDispatchType returned nil".to_string()
-                })?;
-
-                for &tok in chunk {
-                    self.encode_full_step(&encoder, tok, self.seq_pos, false);
-                    self.seq_pos += 1;
-                    memory_barrier(&encoder);
-                }
-                // SAFETY: `encoder` is active.
-                unsafe {
-                    let _: () = msg_send![&*encoder, endEncoding];
-                }
-                cmd_buf.commit();
-                cmd_buf.waitUntilCompleted();
-                check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            for chunk in token_ids.chunks(MAX_INK2_VERIFY_BATCH) {
+                self.verify_tokens_batch(chunk, false, false)?;
+                self.commit_verified_batch(chunk.len())?;
             }
             Ok(())
+        }
+
+        pub(crate) fn shared_device_mtl(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
+            &self.device
         }
 
         /// Executes one token forward pass through all 48 effective layers + 200K LM head
@@ -653,6 +529,11 @@ mod imp {
             if self.seq_pos >= self.cfg.max_seq_len {
                 return Err("Inkling2 session exceeded max_seq_len".to_string());
             }
+            let t0 = if self.profile > 0 {
+                Some(Instant::now())
+            } else {
+                None
+            };
             let cmd_buf = self
                 .queue
                 .commandBuffer()
@@ -670,9 +551,30 @@ mod imp {
             unsafe {
                 let _: () = msg_send![&*encoder, endEncoding];
             }
+            let t_enc = t0.map(|s| s.elapsed().as_secs_f64() * 1000.0);
             cmd_buf.commit();
             cmd_buf.waitUntilCompleted();
             check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            if let (Some(t_start), Some(enc_ms)) = (t0, t_enc) {
+                let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                // SAFETY: `cmd_buf` has completed; GPU timestamps are valid doubles in seconds.
+                let (gpu_s, gpu_e): (f64, f64) = unsafe {
+                    (
+                        msg_send![&*cmd_buf, GPUStartTime],
+                        msg_send![&*cmd_buf, GPUEndTime],
+                    )
+                };
+                let gpu_ms = (gpu_e - gpu_s) * 1000.0;
+                self.profile_steps += 1;
+                if self.profile_steps <= 4 || self.profile_steps % 16 == 0 {
+                    eprintln!(
+                        "[ink2-prof] step={} pos={} total={total_ms:.2}ms enc={enc_ms:.2}ms gpu_hw={gpu_ms:.2}ms ({:.1} tok/s)",
+                        self.profile_steps,
+                        self.seq_pos,
+                        1000.0 / total_ms.max(1e-6)
+                    );
+                }
+            }
             Ok(read_u32_first(&self.scratch.out_token))
         }
 
@@ -728,7 +630,7 @@ mod imp {
             encoder: &AnyObject,
             src: &MtlBuf,
             src_byte_off: usize,
-            gamma: Option<&MtlBuf>,
+            gamma: Option<(&MtlBuf, usize)>,
             dst: &MtlBuf,
             dst_float_off: usize,
             eps: f32,
@@ -739,7 +641,7 @@ mod imp {
                 eps,
                 has_gamma: u32::from(gamma.is_some()),
             };
-            let g_buf = gamma.unwrap_or(&self.scratch.dummy_f32);
+            let (g_buf, g_off) = gamma.unwrap_or((&self.scratch.dummy_f32, 0));
             let tg = MtlSize {
                 width: 1,
                 height: 1,
@@ -756,7 +658,7 @@ mod imp {
                 let _: () =
                     msg_send![encoder, setBuffer: &**src, offset: src_byte_off, atIndex: 0_usize];
                 let _: () =
-                    msg_send![encoder, setBuffer: &**g_buf, offset: 0_usize, atIndex: 1_usize];
+                    msg_send![encoder, setBuffer: &**g_buf, offset: g_off, atIndex: 1_usize];
                 let _: () =
                     msg_send![encoder, setBuffer: &**dst, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![
@@ -819,6 +721,64 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
+        fn encode_mix_depth_rmsnorm(
+            &self,
+            encoder: &AnyObject,
+            blocks_norm: &MtlBuf,
+            n_blocks: usize,
+            cur: &MtlBuf,
+            query: &MtlBuf,
+            gamma: &MtlBuf,
+            n_queries: usize,
+            gamma_stride: usize,
+            eps: f32,
+            out: &MtlBuf,
+        ) {
+            let p = Ink2MixDepthNormParams {
+                n_embd: self.cfg.n_embd as u32,
+                n_blocks: n_blocks as u32,
+                n_queries: n_queries as u32,
+                gamma_stride: gamma_stride as u32,
+                eps,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let tg = MtlSize {
+                width: n_queries,
+                height: 1,
+                depth: 1,
+            };
+            let tptg = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: active encoder; buffers remain alive through command buffer completion.
+            unsafe {
+                let _: () =
+                    msg_send![encoder, setComputePipelineState: &*self.psos.mix_depth_rmsnorm];
+                let _: () = msg_send![encoder, setBuffer: &**blocks_norm, offset: 0_usize, atIndex: 0_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &**cur, offset: 0_usize, atIndex: 1_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &**query, offset: 0_usize, atIndex: 2_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &**gamma, offset: 0_usize, atIndex: 3_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &**out, offset: 0_usize, atIndex: 4_usize];
+                let _: () = msg_send![
+                    encoder,
+                    setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ink2MixDepthNormParams>(),
+                    atIndex: 5_usize
+                ];
+                let _: () =
+                    msg_send![encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn encode_gemv_q8(
             &self,
             encoder: &AnyObject,
@@ -865,13 +825,14 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn encode_gemv_f32(
+        fn encode_gemv_f16(
             &self,
             encoder: &AnyObject,
             x: &MtlBuf,
             x_byte_off: usize,
-            w: &MtlBuf,
+            w_f16: &MtlBuf,
             out: &MtlBuf,
+            out_byte_off: usize,
             in_dim: usize,
             out_dim: usize,
         ) {
@@ -893,12 +854,13 @@ mod imp {
             };
             // SAFETY: active encoder; buffers remain alive through command buffer completion.
             unsafe {
-                let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.gemv_f32];
+                let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.gemv_f16];
                 let _: () =
                     msg_send![encoder, setBuffer: &**x, offset: x_byte_off, atIndex: 0_usize];
-                let _: () = msg_send![encoder, setBuffer: &**w, offset: 0_usize, atIndex: 1_usize];
                 let _: () =
-                    msg_send![encoder, setBuffer: &**out, offset: 0_usize, atIndex: 2_usize];
+                    msg_send![encoder, setBuffer: &**w_f16, offset: 0_usize, atIndex: 1_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &**out, offset: out_byte_off, atIndex: 2_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
@@ -910,34 +872,40 @@ mod imp {
             }
         }
 
-        fn encode_loop_control(
+        /// Executes `n_branches` (`3` for Q/K/V or `1` for FFN) FP16 loop controllers concurrently.
+        #[allow(clippy::too_many_arguments)]
+        fn encode_loop_control_batch(
             &self,
             encoder: &AnyObject,
             cur_buf: &MtlBuf,
-            cur_float_off: usize,
-            msg_float_off: usize,
+            cur_base: usize,
+            msg_base: usize,
             ll: &GpuInk2LoopLayer,
-            ctrl_idx: usize,
+            ctrl_start: usize,
+            n_branches: usize,
         ) {
-            let p = Ink2LoopApplyParams {
-                n_embd: self.cfg.n_embd as u32,
-                rank: self.cfg.loop_gate_rank as u32,
-                cur_off: cur_float_off as u32,
-                msg_off: msg_float_off as u32,
+            let n_embd = self.cfg.n_embd;
+            let rank = self.cfg.loop_gate_rank;
+            let pair_p = Ink2LoopPairBatchParams {
+                n_embd: n_embd as u32,
+                n_branches: n_branches as u32,
+                cur_base: cur_base as u32,
+                msg_base: msg_base as u32,
             };
             let tg_pair = MtlSize {
                 width: 2,
-                height: 1,
+                height: n_branches,
                 depth: 1,
             };
-            let tptg_pair = MtlSize {
+            let tptg256 = MtlSize {
                 width: 256,
                 height: 1,
                 depth: 1,
             };
             // SAFETY: active encoder; buffers remain alive through command buffer completion.
             unsafe {
-                let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.rmsnorm_pair];
+                let _: () =
+                    msg_send![encoder, setComputePipelineState: &*self.psos.rmsnorm_pair_batch];
                 let _: () =
                     msg_send![encoder, setBuffer: &**cur_buf, offset: 0_usize, atIndex: 0_usize];
                 let _: () = msg_send![
@@ -954,26 +922,32 @@ mod imp {
                 ];
                 let _: () = msg_send![
                     encoder,
-                    setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2LoopApplyParams>(),
+                    setBytes: core::ptr::from_ref(&pair_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ink2LoopPairBatchParams>(),
                     atIndex: 3_usize
                 ];
-                let _: () = msg_send![encoder, dispatchThreadgroups: tg_pair, threadsPerThreadgroup: tptg_pair];
+                let _: () = msg_send![encoder, dispatchThreadgroups: tg_pair, threadsPerThreadgroup: tptg256];
             }
             memory_barrier(encoder);
-            self.encode_gemv_f32(
-                encoder,
-                &self.scratch.ctrl_pair,
-                0,
-                &ll.ctrl_down[ctrl_idx],
-                &self.scratch.ctrl_h,
-                2 * self.cfg.n_embd,
-                self.cfg.loop_gate_rank,
-            );
+
+            let pair_stride_bytes = 2 * n_embd * core::mem::size_of::<f32>();
+            let h_stride_bytes = rank * core::mem::size_of::<f32>();
+            for b in 0..n_branches {
+                self.encode_gemv_f16(
+                    encoder,
+                    &self.scratch.ctrl_pair,
+                    b * pair_stride_bytes,
+                    &ll.ctrl_down_f16[ctrl_start + b],
+                    &self.scratch.ctrl_h,
+                    b * h_stride_bytes,
+                    2 * n_embd,
+                    rank,
+                );
+            }
             memory_barrier(encoder);
 
             let tg_app = MtlSize {
-                width: self.cfg.n_embd.div_ceil(4),
+                width: n_embd.div_ceil(4),
                 height: 1,
                 depth: 1,
             };
@@ -982,44 +956,51 @@ mod imp {
                 height: 4,
                 depth: 1,
             };
-            // SAFETY: active encoder; buffers remain alive through command buffer completion.
-            unsafe {
-                let _: () =
-                    msg_send![encoder, setComputePipelineState: &*self.psos.loop_ctrl_apply];
-                let _: () =
-                    msg_send![encoder, setBuffer: &**cur_buf, offset: 0_usize, atIndex: 0_usize];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.loop_msgs,
-                    offset: 0_usize,
-                    atIndex: 1_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.ctrl_h,
-                    offset: 0_usize,
-                    atIndex: 2_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*ll.ctrl_gain[ctrl_idx],
-                    offset: 0_usize,
-                    atIndex: 3_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*ll.ctrl_forget[ctrl_idx],
-                    offset: 0_usize,
-                    atIndex: 4_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2LoopApplyParams>(),
-                    atIndex: 5_usize
-                ];
-                let _: () = msg_send![encoder, dispatchThreadgroups: tg_app, threadsPerThreadgroup: tptg_app];
+            for b in 0..n_branches {
+                let app_p = Ink2LoopApplyParams {
+                    n_embd: n_embd as u32,
+                    rank: rank as u32,
+                    cur_off: (cur_base + b * n_embd) as u32,
+                    msg_off: (msg_base + b * n_embd) as u32,
+                };
+                // SAFETY: active encoder; buffers remain alive through command buffer completion.
+                unsafe {
+                    let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.loop_ctrl_apply_f16];
+                    let _: () = msg_send![encoder, setBuffer: &**cur_buf, offset: 0_usize, atIndex: 0_usize];
+                    let _: () = msg_send![
+                        encoder,
+                        setBuffer: &*self.scratch.loop_msgs,
+                        offset: 0_usize,
+                        atIndex: 1_usize
+                    ];
+                    let _: () = msg_send![
+                        encoder,
+                        setBuffer: &*self.scratch.ctrl_h,
+                        offset: b * h_stride_bytes,
+                        atIndex: 2_usize
+                    ];
+                    let _: () = msg_send![
+                        encoder,
+                        setBuffer: &*ll.ctrl_gain_f16[ctrl_start + b],
+                        offset: 0_usize,
+                        atIndex: 3_usize
+                    ];
+                    let _: () = msg_send![
+                        encoder,
+                        setBuffer: &*ll.ctrl_forget_f16[ctrl_start + b],
+                        offset: 0_usize,
+                        atIndex: 4_usize
+                    ];
+                    let _: () = msg_send![
+                        encoder,
+                        setBytes: core::ptr::from_ref(&app_p).cast::<c_void>(),
+                        length: core::mem::size_of::<Ink2LoopApplyParams>(),
+                        atIndex: 5_usize
+                    ];
+                    let _: () = msg_send![encoder, dispatchThreadgroups: tg_app, threadsPerThreadgroup: tptg_app];
+                }
             }
+            memory_barrier(encoder);
         }
 
         fn encode_full_step(
@@ -1059,24 +1040,9 @@ mod imp {
             // SAFETY: active encoder; all resident buffers remain alive past completion.
             unsafe {
                 let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.embd_q8_norm];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.token_embd,
-                    offset: 0_usize,
-                    atIndex: 0_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.token_embd_norm,
-                    offset: 0_usize,
-                    atIndex: 1_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.cur,
-                    offset: 0_usize,
-                    atIndex: 2_usize
-                ];
+                let _: () = msg_send![encoder, setBuffer: &*self.token_embd, offset: 0_usize, atIndex: 0_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.token_embd_norm, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.cur, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&emb_p).cast::<c_void>(),
@@ -1090,7 +1056,7 @@ mod imp {
 
             let mut n_blocks = 0_usize;
             for ip in 0..start {
-                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None);
+                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0);
             }
 
             // Save prelude state & blocks for multi-pass loop core.
@@ -1166,52 +1132,35 @@ mod imp {
                     } else {
                         n_phys + (pass - 1) * (end - start) + (ip - start)
                     };
-                    if pass == 0 {
-                        self.encode_layer(encoder, slot, ip, pos, tau, &mut n_blocks, None);
+                    let ll = if pass == 0 {
+                        None
                     } else {
-                        let ll = &self.loop_layers[ip - start];
-                        self.encode_mix_depth(
-                            encoder,
-                            &self.scratch.bank_norm,
-                            n_bank,
-                            &self.scratch.bank_out,
-                            &ll.msg_query,
-                            4,
-                            &self.scratch.loop_msgs,
-                        );
-                        memory_barrier(encoder);
-                        self.encode_layer(encoder, slot, ip, pos, tau, &mut n_blocks, Some(ll));
-                    }
+                        Some(&self.loop_layers[ip - start])
+                    };
+                    self.encode_layer(encoder, slot, ip, pos, tau, &mut n_blocks, ll, n_bank);
                 }
             }
 
             for ip in end..n_phys {
-                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None);
+                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0);
             }
 
             if !compute_argmax {
                 return;
             }
 
-            // Final output_res_query depth mix -> output_norm -> Q8_0 LM head + softcap + 2-stage Argmax.
-            self.encode_mix_depth(
+            // Fused output_res_query depth mix + output_norm -> 4-row/SG Q8_0 LM head + Argmax.
+            self.encode_mix_depth_rmsnorm(
                 encoder,
                 &self.scratch.blocks_norm,
                 n_blocks,
                 &self.scratch.cur,
                 &self.output_res_query,
+                &self.output_norm,
                 1,
-                &self.scratch.ffn_in,
-            );
-            memory_barrier(encoder);
-            self.encode_rmsnorm(
-                encoder,
-                &self.scratch.ffn_in,
-                0,
-                Some(&self.output_norm),
-                &self.scratch.ffn_normed,
                 0,
                 self.cfg.rms_norm_eps,
+                &self.scratch.ffn_normed,
             );
             memory_barrier(encoder);
 
@@ -1235,30 +1184,10 @@ mod imp {
             unsafe {
                 let _: () =
                     msg_send![encoder, setComputePipelineState: &*self.psos.lmhead_q8_argmax1];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.ffn_normed,
-                    offset: 0_usize,
-                    atIndex: 0_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.output_weight,
-                    offset: 0_usize,
-                    atIndex: 1_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.partial_vals,
-                    offset: 0_usize,
-                    atIndex: 2_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.partial_idx,
-                    offset: 0_usize,
-                    atIndex: 3_usize
-                ];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.output_weight, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.partial_vals, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.partial_idx, offset: 0_usize, atIndex: 3_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&lm_p).cast::<c_void>(),
@@ -1274,24 +1203,9 @@ mod imp {
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
                 let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.argmax_stage2];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.partial_vals,
-                    offset: 0_usize,
-                    atIndex: 0_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.partial_idx,
-                    offset: 0_usize,
-                    atIndex: 1_usize
-                ];
-                let _: () = msg_send![
-                    encoder,
-                    setBuffer: &*self.scratch.out_token,
-                    offset: 0_usize,
-                    atIndex: 2_usize
-                ];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.partial_vals, offset: 0_usize, atIndex: 0_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.partial_idx, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.out_token, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&count_u32).cast::<c_void>(),
@@ -1313,6 +1227,7 @@ mod imp {
             tau: f32,
             n_blocks: &mut usize,
             loop_layer: Option<&GpuInk2LoopLayer>,
+            n_bank: usize,
         ) {
             let layer = &self.layers[ip];
             let slot = &self.slots[slot_idx];
@@ -1322,7 +1237,7 @@ mod imp {
             let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
             let eps = self.cfg.rms_norm_eps;
 
-            // Save inp_sa = cur concurrently with attn_res_query mix (if present).
+            // Save inp_sa = cur concurrently with attention input mix/norm (and loop_msgs in pass > 0).
             self.encode_copy(
                 encoder,
                 &self.scratch.cur,
@@ -1331,123 +1246,192 @@ mod imp {
                 0,
                 n_embd,
             );
-            if let Some(ref rq) = layer.attn_res_query {
-                let nq = if layer.is_swa { 1 } else { 3 };
+            let (k_in_off, v_in_off) = if let Some(ll) = loop_layer {
+                // Run loop_msgs depth mix concurrently with attn_res_query mix!
                 self.encode_mix_depth(
                     encoder,
-                    &self.scratch.blocks_norm,
-                    *n_blocks,
-                    &self.scratch.cur,
-                    rq,
-                    nq,
-                    &self.scratch.attn_in,
+                    &self.scratch.bank_norm,
+                    n_bank,
+                    &self.scratch.bank_out,
+                    &ll.msg_query,
+                    4,
+                    &self.scratch.loop_msgs,
                 );
-            } else {
-                self.encode_copy(
-                    encoder,
-                    &self.scratch.cur,
-                    0,
-                    &self.scratch.attn_in,
-                    0,
-                    n_embd,
-                );
-            }
-            memory_barrier(encoder);
-
-            // For SWA with loop_layer, replicate attn_in[0] into [1] and [2] before per-branch control.
-            if layer.is_swa && loop_layer.is_some() {
-                self.encode_copy(
-                    encoder,
-                    &self.scratch.attn_in,
-                    0,
-                    &self.scratch.attn_in,
-                    n_embd,
-                    n_embd,
-                );
-                self.encode_copy(
-                    encoder,
-                    &self.scratch.attn_in,
-                    0,
-                    &self.scratch.attn_in,
-                    2 * n_embd,
-                    n_embd,
-                );
+                if let Some(ref rq) = layer.attn_res_query {
+                    let nq = if layer.is_swa { 1 } else { 3 };
+                    self.encode_mix_depth(
+                        encoder,
+                        &self.scratch.blocks_norm,
+                        *n_blocks,
+                        &self.scratch.cur,
+                        rq,
+                        nq,
+                        &self.scratch.attn_in,
+                    );
+                } else {
+                    self.encode_copy(
+                        encoder,
+                        &self.scratch.cur,
+                        0,
+                        &self.scratch.attn_in,
+                        0,
+                        n_embd,
+                    );
+                }
                 memory_barrier(encoder);
-            }
 
-            if let Some(ll) = loop_layer {
-                for j in 0..3 {
-                    self.encode_loop_control(
+                if layer.is_swa {
+                    self.encode_copy(
                         encoder,
                         &self.scratch.attn_in,
-                        j * n_embd,
-                        j * n_embd,
-                        ll,
-                        j,
+                        0,
+                        &self.scratch.attn_in,
+                        n_embd,
+                        n_embd,
+                    );
+                    self.encode_copy(
+                        encoder,
+                        &self.scratch.attn_in,
+                        0,
+                        &self.scratch.attn_in,
+                        2 * n_embd,
+                        n_embd,
                     );
                     memory_barrier(encoder);
                 }
-            }
 
-            // Attention input RMSNorms (concurrent!).
-            let (k_in_off, v_in_off) = if layer.is_swa {
-                let norm_w = layer.attn_norm_swa.as_ref();
-                if loop_layer.is_some() {
+                // Concurrent 3-branch FP16 loop control (Q, K, V).
+                self.encode_loop_control_batch(encoder, &self.scratch.attn_in, 0, 0, ll, 0, 3);
+
+                // Concurrent Q/K/V RMSNorms.
+                if layer.is_swa {
+                    let g = layer.attn_norm_swa.as_ref().map(|b| (b, 0));
                     for j in 0..3 {
                         self.encode_rmsnorm(
                             encoder,
                             &self.scratch.attn_in,
                             j * n_embd_bytes,
-                            norm_w,
+                            g,
                             &self.scratch.attn_normed,
                             j * n_embd,
                             eps,
                         );
                     }
-                    (n_embd_bytes, 2 * n_embd_bytes)
                 } else {
+                    for j in 0..3 {
+                        let g = layer
+                            .attn_qkv_inp_norm
+                            .as_ref()
+                            .map(|b| (b, j * n_embd_bytes));
+                        self.encode_rmsnorm(
+                            encoder,
+                            &self.scratch.attn_in,
+                            j * n_embd_bytes,
+                            g,
+                            &self.scratch.attn_normed,
+                            j * n_embd,
+                            eps,
+                        );
+                    }
+                }
+                memory_barrier(encoder);
+                (n_embd_bytes, 2 * n_embd_bytes)
+            } else {
+                // Non-loop visit: fuse attn_res_query mix_depth + rmsnorm directly into attn_normed!
+                if let Some(ref rq) = layer.attn_res_query {
+                    if layer.is_swa {
+                        if let Some(ref g) = layer.attn_norm_swa {
+                            self.encode_mix_depth_rmsnorm(
+                                encoder,
+                                &self.scratch.blocks_norm,
+                                *n_blocks,
+                                &self.scratch.cur,
+                                rq,
+                                g,
+                                1,
+                                0,
+                                eps,
+                                &self.scratch.attn_normed,
+                            );
+                        } else {
+                            self.encode_mix_depth(
+                                encoder,
+                                &self.scratch.blocks_norm,
+                                *n_blocks,
+                                &self.scratch.cur,
+                                rq,
+                                1,
+                                &self.scratch.attn_in,
+                            );
+                            memory_barrier(encoder);
+                            self.encode_rmsnorm(
+                                encoder,
+                                &self.scratch.attn_in,
+                                0,
+                                None,
+                                &self.scratch.attn_normed,
+                                0,
+                                eps,
+                            );
+                        }
+                        memory_barrier(encoder);
+                        (0, 0)
+                    } else if let Some(ref g_cat) = layer.attn_qkv_inp_norm {
+                        self.encode_mix_depth_rmsnorm(
+                            encoder,
+                            &self.scratch.blocks_norm,
+                            *n_blocks,
+                            &self.scratch.cur,
+                            rq,
+                            g_cat,
+                            3,
+                            n_embd,
+                            eps,
+                            &self.scratch.attn_normed,
+                        );
+                        memory_barrier(encoder);
+                        (n_embd_bytes, 2 * n_embd_bytes)
+                    } else {
+                        self.encode_mix_depth(
+                            encoder,
+                            &self.scratch.blocks_norm,
+                            *n_blocks,
+                            &self.scratch.cur,
+                            rq,
+                            3,
+                            &self.scratch.attn_in,
+                        );
+                        memory_barrier(encoder);
+                        for j in 0..3 {
+                            self.encode_rmsnorm(
+                                encoder,
+                                &self.scratch.attn_in,
+                                j * n_embd_bytes,
+                                None,
+                                &self.scratch.attn_normed,
+                                j * n_embd,
+                                eps,
+                            );
+                        }
+                        memory_barrier(encoder);
+                        (n_embd_bytes, 2 * n_embd_bytes)
+                    }
+                } else {
+                    // blk.0: no attn_res_query, normalize cur directly into attn_normed!
+                    let g = layer.attn_norm_swa.as_ref().map(|b| (b, 0));
                     self.encode_rmsnorm(
                         encoder,
-                        &self.scratch.attn_in,
+                        &self.scratch.cur,
                         0,
-                        norm_w,
+                        g,
                         &self.scratch.attn_normed,
                         0,
                         eps,
                     );
+                    memory_barrier(encoder);
                     (0, 0)
                 }
-            } else {
-                self.encode_rmsnorm(
-                    encoder,
-                    &self.scratch.attn_in,
-                    0,
-                    layer.attn_q_inp_norm.as_ref(),
-                    &self.scratch.attn_normed,
-                    0,
-                    eps,
-                );
-                self.encode_rmsnorm(
-                    encoder,
-                    &self.scratch.attn_in,
-                    n_embd_bytes,
-                    layer.attn_k_inp_norm.as_ref(),
-                    &self.scratch.attn_normed,
-                    n_embd,
-                    eps,
-                );
-                self.encode_rmsnorm(
-                    encoder,
-                    &self.scratch.attn_in,
-                    2 * n_embd_bytes,
-                    layer.attn_v_inp_norm.as_ref(),
-                    &self.scratch.attn_normed,
-                    2 * n_embd,
-                    eps,
-                );
-                (n_embd_bytes, 2 * n_embd_bytes)
             };
-            memory_barrier(encoder);
 
             // Concurrent Q, K, V, R, Gate, Sink (+ K/V dynamic conv proj on global layers).
             self.encode_gemv_q8(
@@ -1495,34 +1479,37 @@ mod imp {
                 n_embd,
                 q_dim,
             );
-            self.encode_gemv_f32(
+            self.encode_gemv_f16(
                 encoder,
                 &self.scratch.attn_normed,
                 0,
-                &layer.attn_sink_proj,
+                &layer.attn_sink_proj_f16,
                 &self.scratch.sinks,
+                0,
                 n_embd,
                 self.cfg.n_head,
             );
             let dyn_dim = self.cfg.shortconv_l_cache * self.cfg.n_head_kv;
-            if let Some(ref kp) = layer.attn_k_conv_proj {
-                self.encode_gemv_f32(
+            if let Some(ref kp) = layer.attn_k_conv_proj_f16 {
+                self.encode_gemv_f16(
                     encoder,
                     &self.scratch.attn_normed,
                     k_in_off,
                     kp,
                     &self.scratch.k_dyn,
+                    0,
                     n_embd,
                     dyn_dim,
                 );
             }
-            if let Some(ref vp) = layer.attn_v_conv_proj {
-                self.encode_gemv_f32(
+            if let Some(ref vp) = layer.attn_v_conv_proj_f16 {
+                self.encode_gemv_f16(
                     encoder,
                     &self.scratch.attn_normed,
                     v_in_off,
                     vp,
                     &self.scratch.v_dyn,
+                    0,
                     n_embd,
                     dyn_dim,
                 );
@@ -1634,6 +1621,11 @@ mod imp {
             memory_barrier(encoder);
 
             // Fused GQA + relative bias + zero sink + sigmoid output gate.
+            let window_limit = if layer.is_swa {
+                self.cfg.sliding_window as u32
+            } else {
+                u32::MAX
+            };
             let attn_p = Ink2AttnParams {
                 n_head: self.cfg.n_head as u32,
                 n_head_kv: self.cfg.n_head_kv as u32,
@@ -1646,7 +1638,16 @@ mod imp {
                 }) as u32,
                 cache_len: cache_len as u32,
                 pos: pos as u32,
+                window_limit,
                 qk_scale: 1.0_f32 / (self.cfg.head_dim as f32).sqrt(),
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let tptg256 = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
             };
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
@@ -1668,20 +1669,11 @@ mod imp {
                     atIndex: 9_usize
                 ];
                 let _: () =
-                    msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg128];
+                    msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg256];
             }
             memory_barrier(encoder);
 
-            // W_o projection -> post-attention short conv + block residual boundary.
-            self.encode_gemv_q8(
-                encoder,
-                &self.scratch.attn_out,
-                0,
-                &layer.wo,
-                &self.scratch.wo_out,
-                q_dim,
-                n_embd,
-            );
+            // Fused W_o + post-attention short-conv + conditional inp_sa residual (concurrent with block_norm!).
             let is_block_start = ip % self.cfg.attn_res_block_size == 0;
             if is_block_start {
                 self.encode_rmsnorm(
@@ -1695,79 +1687,111 @@ mod imp {
                 );
                 *n_blocks += 1;
             }
-            memory_barrier(encoder);
-
-            let post_a_p = Ink2PostConvParams {
-                n_embd: n_embd as u32,
+            let wo_p = Ink2WoPostConvParams {
+                in_dim: q_dim as u32,
+                out_dim: n_embd as u32,
+                blocks: q_dim.div_ceil(32) as u32,
                 n_conv: self.cfg.shortconv_l_cache as u32,
                 add_res: u32::from(!is_block_start),
                 _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
-            let tg_emb = MtlSize {
-                width: n_embd.div_ceil(256),
+            let tg_wo = MtlSize {
+                width: n_embd.div_ceil(8),
                 height: 1,
                 depth: 1,
             };
-            let tptg256 = MtlSize {
-                width: 256,
-                height: 1,
+            let tptg32x4 = MtlSize {
+                width: 32,
+                height: 4,
                 depth: 1,
             };
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
                 let _: () =
-                    msg_send![encoder, setComputePipelineState: &*self.psos.shortconv_post_res];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.wo_out, offset: 0_usize, atIndex: 0_usize];
-                let _: () = msg_send![encoder, setBuffer: &*layer.attn_post_conv, offset: 0_usize, atIndex: 1_usize];
-                let _: () = msg_send![encoder, setBuffer: &*slot.attn_post_hist, offset: 0_usize, atIndex: 2_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.inp_sa, offset: 0_usize, atIndex: 3_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_inp, offset: 0_usize, atIndex: 4_usize];
+                    msg_send![encoder, setComputePipelineState: &*self.psos.wo_q8_postconv_res];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.attn_out, offset: 0_usize, atIndex: 0_usize];
+                let _: () =
+                    msg_send![encoder, setBuffer: &*layer.wo, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*layer.attn_post_conv, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![encoder, setBuffer: &*slot.attn_post_hist, offset: 0_usize, atIndex: 3_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.inp_sa, offset: 0_usize, atIndex: 4_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_inp, offset: 0_usize, atIndex: 5_usize];
                 let _: () = msg_send![
                     encoder,
-                    setBytes: core::ptr::from_ref(&post_a_p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2PostConvParams>(),
-                    atIndex: 5_usize
+                    setBytes: core::ptr::from_ref(&wo_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ink2WoPostConvParams>(),
+                    atIndex: 6_usize
                 ];
-                let _: () = msg_send![encoder, dispatchThreadgroups: tg_emb, threadsPerThreadgroup: tptg256];
+                let _: () = msg_send![encoder, dispatchThreadgroups: tg_wo, threadsPerThreadgroup: tptg32x4];
             }
             memory_barrier(encoder);
 
-            // MoE FFN depth mix -> optional loop ctrl[3] -> ffn_norm -> router -> MoE -> ffn_post_conv + res.
-            self.encode_mix_depth(
-                encoder,
-                &self.scratch.blocks_norm,
-                *n_blocks,
-                &self.scratch.ffn_inp,
-                &layer.ffn_res_query,
-                1,
-                &self.scratch.ffn_in,
-            );
-            memory_barrier(encoder);
+            // MoE FFN depth mix (+ optional loop ctrl[3]) + ffn_norm.
             if let Some(ll) = loop_layer {
-                self.encode_loop_control(encoder, &self.scratch.ffn_in, 0, 3 * n_embd, ll, 3);
+                self.encode_mix_depth(
+                    encoder,
+                    &self.scratch.blocks_norm,
+                    *n_blocks,
+                    &self.scratch.ffn_inp,
+                    &layer.ffn_res_query,
+                    1,
+                    &self.scratch.ffn_in,
+                );
                 memory_barrier(encoder);
+                self.encode_loop_control_batch(
+                    encoder,
+                    &self.scratch.ffn_in,
+                    0,
+                    3 * n_embd,
+                    ll,
+                    3,
+                    1,
+                );
+                self.encode_rmsnorm(
+                    encoder,
+                    &self.scratch.ffn_in,
+                    0,
+                    Some((&layer.ffn_norm, 0)),
+                    &self.scratch.ffn_normed,
+                    0,
+                    eps,
+                );
+            } else {
+                self.encode_mix_depth_rmsnorm(
+                    encoder,
+                    &self.scratch.blocks_norm,
+                    *n_blocks,
+                    &self.scratch.ffn_inp,
+                    &layer.ffn_res_query,
+                    &layer.ffn_norm,
+                    1,
+                    0,
+                    eps,
+                    &self.scratch.ffn_normed,
+                );
             }
-            self.encode_rmsnorm(
+            memory_barrier(encoder);
+
+            // Multi-TG FP16 Router GEMV (32 TGs) -> fast 1-TG Top-K selection.
+            self.encode_gemv_f16(
                 encoder,
-                &self.scratch.ffn_in,
-                0,
-                Some(&layer.ffn_norm),
                 &self.scratch.ffn_normed,
                 0,
-                eps,
+                &layer.ffn_gate_inp_f16,
+                &self.scratch.router_logits,
+                0,
+                n_embd,
+                self.cfg.n_expert,
             );
             memory_barrier(encoder);
 
-            // Router Top-K sigmoid+bias.
-            let rt_p = Ink2RouterParams {
-                n_embd: n_embd as u32,
+            let rt_p = Ink2RouterSelectParams {
                 n_expert: self.cfg.n_expert as u32,
                 top_k: self.cfg.n_expert_used as u32,
                 has_bias: u32::from(layer.exp_probs_b.is_some()),
                 weight_scale: self.cfg.expert_weights_scale,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
             };
             let bias_buf = layer
                 .exp_probs_b
@@ -1781,21 +1805,20 @@ mod imp {
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
                 let _: () =
-                    msg_send![encoder, setComputePipelineState: &*self.psos.router_sigmoid_topk];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
-                let _: () = msg_send![encoder, setBuffer: &*layer.ffn_gate_inp, offset: 0_usize, atIndex: 1_usize];
+                    msg_send![encoder, setComputePipelineState: &*self.psos.router_select_topk];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.router_logits, offset: 0_usize, atIndex: 0_usize];
                 let _: () =
-                    msg_send![encoder, setBuffer: &**bias_buf, offset: 0_usize, atIndex: 2_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_ids, offset: 0_usize, atIndex: 3_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_weights, offset: 0_usize, atIndex: 4_usize];
+                    msg_send![encoder, setBuffer: &**bias_buf, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_ids, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_weights, offset: 0_usize, atIndex: 3_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&rt_p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2RouterParams>(),
-                    atIndex: 5_usize
+                    length: core::mem::size_of::<Ink2RouterSelectParams>(),
+                    atIndex: 4_usize
                 ];
                 let _: () =
-                    msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
+                    msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg128];
             }
             memory_barrier(encoder);
 
@@ -1843,21 +1866,30 @@ mod imp {
             }
             memory_barrier(encoder);
 
-            // MoE Down weighted sum (2 rows/TG = 64 threads for high occupancy).
+            // Fused MoE Down weighted sum + post-FFN short-conv + ffn_inp residual -> scratch.cur.
             let (dn_pso, dn_blocks) = match layer.ffn_down_kind {
-                Ink2MoeQuantKind::Nvfp4 => {
-                    (&self.psos.moe_down_nvfp4, self.cfg.n_ff_exp.div_ceil(64))
-                }
-                Ink2MoeQuantKind::Q80 => (&self.psos.moe_down_q8_0, self.cfg.n_ff_exp.div_ceil(32)),
-                Ink2MoeQuantKind::Q5K => {
-                    (&self.psos.moe_down_nvfp4, self.cfg.n_ff_exp.div_ceil(64))
-                }
+                Ink2MoeQuantKind::Nvfp4 => (
+                    &self.psos.moe_down_post_nvfp4,
+                    self.cfg.n_ff_exp.div_ceil(64),
+                ),
+                Ink2MoeQuantKind::Q80 => (
+                    &self.psos.moe_down_post_q8_0,
+                    self.cfg.n_ff_exp.div_ceil(32),
+                ),
+                Ink2MoeQuantKind::Q5K => (
+                    &self.psos.moe_down_post_nvfp4,
+                    self.cfg.n_ff_exp.div_ceil(64),
+                ),
             };
-            let dn_p = Ink2MoeDownParams {
+            let dn_p = Ink2MoeDownPostParams {
                 in_dim: self.cfg.n_ff_exp as u32,
                 out_dim: n_embd as u32,
                 blocks: dn_blocks as u32,
                 top_k: self.cfg.n_expert_used as u32,
+                n_conv: self.cfg.shortconv_l_cache as u32,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             let tg_dn = MtlSize {
                 width: n_embd.div_ceil(2),
@@ -1872,40 +1904,17 @@ mod imp {
                 let _: () = msg_send![encoder, setBuffer: &*layer.ffn_down_scales, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_ids, offset: 0_usize, atIndex: 3_usize];
                 let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_weights, offset: 0_usize, atIndex: 4_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.moe_out, offset: 0_usize, atIndex: 5_usize];
+                let _: () = msg_send![encoder, setBuffer: &*layer.ffn_post_conv, offset: 0_usize, atIndex: 5_usize];
+                let _: () = msg_send![encoder, setBuffer: &*slot.ffn_post_hist, offset: 0_usize, atIndex: 6_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_inp, offset: 0_usize, atIndex: 7_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.cur, offset: 0_usize, atIndex: 8_usize];
                 let _: () = msg_send![
                     encoder,
                     setBytes: core::ptr::from_ref(&dn_p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2MoeDownParams>(),
-                    atIndex: 6_usize
+                    length: core::mem::size_of::<Ink2MoeDownPostParams>(),
+                    atIndex: 9_usize
                 ];
                 let _: () = msg_send![encoder, dispatchThreadgroups: tg_dn, threadsPerThreadgroup: tptg32x2];
-            }
-            memory_barrier(encoder);
-
-            // FFN post short conv + residual add -> scratch.cur.
-            let post_f_p = Ink2PostConvParams {
-                n_embd: n_embd as u32,
-                n_conv: self.cfg.shortconv_l_cache as u32,
-                add_res: 1,
-                _pad0: 0,
-            };
-            // SAFETY: active encoder; buffers remain alive past completion.
-            unsafe {
-                let _: () =
-                    msg_send![encoder, setComputePipelineState: &*self.psos.shortconv_post_res];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.moe_out, offset: 0_usize, atIndex: 0_usize];
-                let _: () = msg_send![encoder, setBuffer: &*layer.ffn_post_conv, offset: 0_usize, atIndex: 1_usize];
-                let _: () = msg_send![encoder, setBuffer: &*slot.ffn_post_hist, offset: 0_usize, atIndex: 2_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_inp, offset: 0_usize, atIndex: 3_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.cur, offset: 0_usize, atIndex: 4_usize];
-                let _: () = msg_send![
-                    encoder,
-                    setBytes: core::ptr::from_ref(&post_f_p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2PostConvParams>(),
-                    atIndex: 5_usize
-                ];
-                let _: () = msg_send![encoder, dispatchThreadgroups: tg_emb, threadsPerThreadgroup: tptg256];
             }
             memory_barrier(encoder);
         }
@@ -1938,10 +1947,30 @@ mod imp {
         pub fn step_token_argmax(&mut self, _token_id: u32) -> Result<u32, String> {
             Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
         }
+        pub fn verify_tokens_batch(
+            &mut self,
+            _token_ids: &[u32],
+            _compute_argmax: bool,
+            _capture_taps: bool,
+        ) -> Result<Vec<u32>, String> {
+            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+        }
+        pub fn commit_verified_batch(&mut self, _accepted: usize) -> Result<(), String> {
+            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+        }
+        #[must_use]
+        pub fn captured_taps_f32(&self, _n_tokens: usize) -> &[f32] {
+            &[]
+        }
     }
 }
 
 pub use imp::MetalResidentInkling2Session;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(unsafe_code)]
+#[path = "metal_inkling2_verify.rs"]
+mod verify;
 
 #[cfg(test)]
 #[path = "metal_inkling2_resident_tests.rs"]

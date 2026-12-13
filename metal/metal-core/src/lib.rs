@@ -11,6 +11,9 @@ use tensvode_core_dtype::DType;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_metal_device::{AppleGpuFamily, MetalDeviceProfile, probe_native_metal_profile};
 use tensvode_metal_fusion::metal_fused_residual_rmsnorm_f32;
+pub use tensvode_metal_kernels::metal_inkling2_dspark::{
+    DsparkConfig, DsparkLayerUpload, DsparkModelUpload, MetalInkling2DsparkDrafter,
+};
 pub use tensvode_metal_kernels::metal_inkling2_resident::{
     Ink2MoeQuantKind, Inkling2LayerUpload, Inkling2LoopLayerUpload, Inkling2ModelUpload,
     Inkling2ResidentConfig, MetalResidentInkling2Session,

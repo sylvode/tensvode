@@ -144,3 +144,225 @@ pub(crate) fn validate_upload(u: &Inkling2ModelUpload) -> Result<(), String> {
     }
     Ok(())
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2EmbdParams {
+    pub token_id: u32,
+    pub n_embd: u32,
+    pub blocks: u32,
+    pub eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2CopyParams {
+    pub src_off: u32,
+    pub dst_off: u32,
+    pub count: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2RmsNormParams {
+    pub n_embd: u32,
+    pub dst_off: u32,
+    pub eps: f32,
+    pub has_gamma: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2MixDepthParams {
+    pub n_embd: u32,
+    pub n_blocks: u32,
+    pub n_queries: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2MixDepthNormParams {
+    pub n_embd: u32,
+    pub n_blocks: u32,
+    pub n_queries: u32,
+    pub gamma_stride: u32,
+    pub eps: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2GemvParams {
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub blocks: u32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2WoPostConvParams {
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub blocks: u32,
+    pub n_conv: u32,
+    pub add_res: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2LoopApplyParams {
+    pub n_embd: u32,
+    pub rank: u32,
+    pub cur_off: u32,
+    pub msg_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2LoopPairBatchParams {
+    pub n_embd: u32,
+    pub n_branches: u32,
+    pub cur_base: u32,
+    pub msg_base: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2ShortConvKParams {
+    pub kv_dim: u32,
+    pub head_dim: u32,
+    pub n_head_kv: u32,
+    pub n_conv: u32,
+    pub has_dyn: u32,
+    pub kv_slot: u32,
+    pub pos: u32,
+    pub qk_clip: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2ShortConvVParams {
+    pub kv_dim: u32,
+    pub head_dim: u32,
+    pub n_head_kv: u32,
+    pub n_conv: u32,
+    pub has_dyn: u32,
+    pub kv_slot: u32,
+    pub eps: f32,
+    pub _pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2QRClipParams {
+    pub n_head: u32,
+    pub head_dim: u32,
+    pub d_rel: u32,
+    pub qk_clip: f32,
+    pub rel_clip: f32,
+    pub tau: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2AttnParams {
+    pub n_head: u32,
+    pub n_head_kv: u32,
+    pub head_dim: u32,
+    pub d_rel: u32,
+    pub rel_extent: u32,
+    pub cache_len: u32,
+    pub pos: u32,
+    pub window_limit: u32,
+    pub qk_scale: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2RouterSelectParams {
+    pub n_expert: u32,
+    pub top_k: u32,
+    pub has_bias: u32,
+    pub weight_scale: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2MoeGateUpParams {
+    pub in_dim: u32,
+    pub n_ff: u32,
+    pub blocks: u32,
+    pub top_k: u32,
+    pub situ_beta: f32,
+    pub situ_linear_beta: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2MoeDownPostParams {
+    pub in_dim: u32,
+    pub out_dim: u32,
+    pub blocks: u32,
+    pub top_k: u32,
+    pub n_conv: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Ink2LmHeadParams {
+    pub in_dim: u32,
+    pub vocab_size: u32,
+    pub blocks: u32,
+    pub softcap: f32,
+}
+
+/// IEEE 754 round-to-nearest-even `f32` to `f16` bit-pattern conversion.
+#[inline]
+pub(crate) fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let shift = (14 - new_exp) as u32;
+        let m = mant | 0x0080_0000;
+        let half = 1_u32 << (shift - 1);
+        let rem = m & ((1_u32 << shift) - 1);
+        let q = m >> shift;
+        let inc = u32::from(rem > half || (rem == half && (q & 1) != 0));
+        return sign | ((q + inc) as u16);
+    }
+    let rem = mant & 0x1FFF;
+    let q = mant >> 13;
+    let inc = u32::from(rem > 0x1000 || (rem == 0x1000 && (q & 1) != 0));
+    let res = (((new_exp as u32) << 10) + q + inc).min(0x7C00);
+    sign | (res as u16)
+}
