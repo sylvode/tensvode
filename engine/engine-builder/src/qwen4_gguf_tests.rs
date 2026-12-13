@@ -100,7 +100,7 @@ fn make_iq4_nl_table_bytes(row_elems: usize, num_rows: usize, seed: usize) -> Ve
     out
 }
 
-fn write_synthetic_two_shard_qwen4exp(tag: &str) -> PathBuf {
+pub(crate) fn write_synthetic_two_shard_qwen4exp(tag: &str) -> PathBuf {
     let dir = unique_temp_dir(tag);
 
     let (hidden, q_heads, kv_heads, head_dim, rotary_dim) = (256, 4, 2, 64, 16);

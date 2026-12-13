@@ -2,7 +2,7 @@
 //! hybrid Gated DeltaNet + Partial-RoPE GQA + Sparse MoE + 4-Stream Hyper-Connection models.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
@@ -14,7 +14,8 @@ use tensvode_loader_gguf::{
 };
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_loader_gguf::{
-    GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
+    GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
 };
 use tensvode_loader_tokenizer::ByteSecurityTokenizer;
 
@@ -24,7 +25,7 @@ use crate::qwen4_math::{
     CausalConv1dState, HcModuleWeights, PleConfig, PleLayerWeights, PleState, apply_partial_rope,
     apply_per_head_rmsnorm, build_hc_combine, build_hc_mix, build_ple, compute_ple_ngram_rows,
     inject_ple_for_layer, l2_normalize_in_place, mix_hc_streams, run_deltanet_recurrence,
-    scatter_hc_streams, select_top_k_softmax_first,
+    scatter_hc_streams,
 };
 use crate::qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor, run_generate_greedy_with_mtp};
 use crate::qwen4_resident_wire::{
@@ -32,11 +33,18 @@ use crate::qwen4_resident_wire::{
     try_build_resident_gpu_driver,
 };
 
+use crate::qwen4_expert_les::ExpertScheduler;
+
 #[path = "qwen4_budget.rs"]
 mod qwen4_budget;
-pub use qwen4_budget::{Qwen4MemoryMode, StreamingMoeSlabRef, moe_top_k_matvec_streaming};
+pub(crate) use qwen4_budget::moe_single_expert_matvec_into;
+pub use qwen4_budget::{
+    Qwen4MemoryMode, StreamingMoeSlabRef, moe_top_k_matvec_streaming,
+    moe_top_k_matvec_streaming_into,
+};
 use qwen4_budget::{
-    Qwen4MoeSlabStorage, compute_engine_memory_footprint, dispatch_moe_slab_matvec, load_moe_slab,
+    Qwen4MoeSlabStorage, build_default_streaming_scheduler, compute_engine_memory_footprint,
+    compute_model_fingerprint, load_moe_slab, run_moe_layer_streaming_aware,
 };
 
 /// Fast header-only probe returning `true` iff `path` is a valid single or sharded GGUF
@@ -281,6 +289,24 @@ pub fn moe_top_k_matvec(
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
     {
         let gpu_res = match slab.ggml_type {
+            GGML_TYPE_Q2_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q2_k(
+                x,
+                &slab.raw_bytes,
+                slab.num_experts,
+                expert_ids,
+                expert_weights,
+                slab.in_dim,
+                slab.out_dim,
+            )),
+            GGML_TYPE_Q3_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q3_k(
+                x,
+                &slab.raw_bytes,
+                slab.num_experts,
+                expert_ids,
+                expert_weights,
+                slab.in_dim,
+                slab.out_dim,
+            )),
             GGML_TYPE_IQ4_XS => Some(tensvode_metal_core::gpu_moe_top_k_gemv_iq4_xs(
                 x,
                 &slab.raw_bytes,
@@ -616,6 +642,8 @@ pub struct Qwen4ExpGgufEngine {
     mtp_predictor: Option<Qwen4NativeMtpPredictor>,
     resident_gpu: Option<ResidentQwen4MetalDriver>,
     memory_mode: Qwen4MemoryMode,
+    model_fingerprint: u64,
+    expert_scheduler: Mutex<Option<ExpertScheduler>>,
     load_ms: f64,
 }
 
@@ -736,6 +764,11 @@ impl Qwen4ExpGgufEngine {
             &mut output_head,
         )?;
 
+        let model_fingerprint =
+            compute_model_fingerprint(&reader, &hyperparams.architecture, main_layers, vocab_size);
+        let expert_scheduler =
+            build_default_streaming_scheduler(memory_mode, model_fingerprint, &layers)?;
+
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         Ok(Self {
             reader,
@@ -764,6 +797,8 @@ impl Qwen4ExpGgufEngine {
             mtp_predictor,
             resident_gpu,
             memory_mode,
+            model_fingerprint,
+            expert_scheduler: Mutex::new(expert_scheduler),
             load_ms,
         })
     }
@@ -929,7 +964,7 @@ impl Qwen4ExpGgufEngine {
         run_generate_greedy_with_mtp(self, prompt, max_new_tokens, enable_mtp)
     }
 
-    fn init_layer_states(&self) -> Vec<Qwen4LayerRuntimeState> {
+    pub(crate) fn init_layer_states(&self) -> Vec<Qwen4LayerRuntimeState> {
         let hc_dim = self.hc_streams * self.hidden_dim;
         self.layers
             .iter()
@@ -1231,6 +1266,12 @@ impl Qwen4ExpGgufEngine {
 
         let mut streams: Vec<Vec<f32>> = (0..self.hc_streams).map(|_| base_emb.clone()).collect();
 
+        if let Ok(mut sched_guard) = self.expert_scheduler.lock() {
+            if let Some(sched) = sched_guard.as_mut() {
+                sched.begin_decode_step();
+            }
+        }
+
         for (layer_idx, (layer, state)) in
             self.layers.iter().zip(layer_states.iter_mut()).enumerate()
         {
@@ -1323,7 +1364,21 @@ impl Qwen4ExpGgufEngine {
                 let h_ffn_in = mix_hc_streams(&streams, layer.ffn_hc_in.as_deref());
                 (rms_norm_f32(&h_ffn_in, &layer.ffn_norm, self.rms_eps), None)
             };
-            let y_ffn = run_moe_layer(&self.reader, &layer.moe, &x_ffn, self.top_k)?;
+            let next_moe = self.layers.get(layer_idx + 1).map(|l| &l.moe);
+            let y_ffn = {
+                let mut sched_guard = self.expert_scheduler.lock().map_err(|_| {
+                    CoreError::IoError("expert_scheduler mutex poisoned".to_string())
+                })?;
+                run_moe_layer_streaming_aware(
+                    &self.reader,
+                    layer_idx,
+                    &layer.moe,
+                    next_moe,
+                    &x_ffn,
+                    self.top_k,
+                    sched_guard.as_mut(),
+                )?
+            };
             if let Some(inj) = &ffn_inject {
                 build_hc_combine(&mut streams, &y_ffn, inj);
             } else {
@@ -1820,51 +1875,6 @@ fn run_partial_rope_gqa_layer(
     matvec_quantized(&gqa.o_proj, &ctx)
 }
 
-fn run_moe_layer(
-    reader: &ShardedGgufReader,
-    moe: &Qwen4MoeWeights,
-    x: &[f32],
-    top_k: usize,
-) -> CoreResult<Vec<f32>> {
-    let router_logits = matvec_quantized(&moe.router, x)?;
-    let (expert_ids, expert_weights) = select_top_k_softmax_first(&router_logits, top_k);
-
-    let mut out = vec![0.0_f32; moe.down_exps.out_dim()];
-    for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
-        let gate = dispatch_moe_slab_matvec(reader, &moe.gate_exps, x, &[eid], &[1.0])?;
-        let up = dispatch_moe_slab_matvec(reader, &moe.up_exps, x, &[eid], &[1.0])?;
-        let act: Vec<f32> = gate
-            .iter()
-            .zip(up.iter())
-            .map(|(&g, &u)| silu_f32(g) * u)
-            .collect();
-        let down = dispatch_moe_slab_matvec(reader, &moe.down_exps, &act, &[eid], &[weight])?;
-        for (o, &d) in out.iter_mut().zip(down.iter()) {
-            *o += d;
-        }
-    }
-
-    if let (Some(sg), Some(su), Some(sd)) = (&moe.shared_gate, &moe.shared_up, &moe.shared_down) {
-        let g = matvec_quantized(sg, x)?;
-        let u = matvec_quantized(su, x)?;
-        let act: Vec<f32> = g
-            .iter()
-            .zip(u.iter())
-            .map(|(&gv, &uv)| silu_f32(gv) * uv)
-            .collect();
-        let shared_out = matvec_quantized(sd, &act)?;
-        let shared_scale = match &moe.shared_gate_inp {
-            Some(w) if w.len() == x.len() => sigmoid_f32(dot_f32(w, x)),
-            _ => 1.0_f32,
-        };
-        for (o, &s) in out.iter_mut().zip(shared_out.iter()) {
-            *o = shared_scale.mul_add(s, *o);
-        }
-    }
-
-    Ok(out)
-}
-
 pub(crate) fn rms_norm_f32(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
     if x.is_empty() {
         return Vec::new();
@@ -1908,4 +1918,4 @@ pub(crate) fn argmax_logits(logits: &[f32]) -> TokenId {
 
 #[cfg(test)]
 #[path = "qwen4_gguf_tests.rs"]
-mod tests;
+pub(crate) mod tests;

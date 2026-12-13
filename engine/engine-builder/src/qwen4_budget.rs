@@ -2,12 +2,24 @@
 //! accounting for `Qwen4ExpGgufEngine` on 32 GB Apple Silicon unified-memory systems.
 
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_loader_gguf::{ShardedGgufReader, ggml_tensor_byte_len};
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use tensvode_loader_gguf::{
+    GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
+    GGML_TYPE_Q6_K,
+};
+use tensvode_loader_gguf::{ShardedGgufReader, decode_ggml_bytes_to_f32, ggml_tensor_byte_len};
+
+use crate::qwen4_expert_les::{
+    ExpertScheduler, LookaheadMode, NextLayerLookahead, StreamingLayerSlabs,
+};
+use crate::qwen4_expert_pool::StreamingScratchBuffers;
 
 use super::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4LayerWeights, Qwen4MixerWeights,
-    StreamingEmbeddingSpec, moe_top_k_matvec,
+    Qwen4MoeWeights, StreamingEmbeddingSpec, dot_f32, matvec_quantized, moe_top_k_matvec,
+    sigmoid_f32, silu_f32,
 };
+use crate::qwen4_math::select_top_k_softmax_first;
 
 /// Memory residency policy for `Qwen4ExpGgufEngine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,8 +168,331 @@ pub(super) fn dispatch_moe_slab_matvec(
     }
 }
 
+/// Executes one single expert matrix-vector multiply from a borrowed `&[u8]` weight slice
+/// directly into caller-owned `out` (zero temporary `Vec<u8>` copy).
+///
+/// Returns `Ok(true)` when executed via a fused Metal GPU kernel (`Q2_K`, `Q3_K`, `Q4_K`,
+/// `Q5_K`, `Q6_K`, `IQ4_XS`), or `Ok(false)` when executed on CPU.
+pub(crate) fn moe_single_expert_matvec_into(
+    ggml_type: u32,
+    in_dim: usize,
+    out_dim: usize,
+    expert_raw: &[u8],
+    x: &[f32],
+    weight: f32,
+    out: &mut [f32],
+) -> CoreResult<bool> {
+    if x.len() != in_dim || out.len() != out_dim {
+        return Err(CoreError::InvalidLayout(
+            "moe_single_expert_matvec_into dimension mismatch",
+        ));
+    }
+    let row_bytes = ggml_tensor_byte_len(ggml_type, in_dim)?;
+    let expected_bytes = row_bytes
+        .checked_mul(out_dim)
+        .ok_or(CoreError::InvalidLayout(
+            "moe_single_expert_matvec_into byte length overflow",
+        ))?;
+    if expert_raw.len() != expected_bytes {
+        return Err(CoreError::ArtifactCorrupted(
+            "moe_single_expert_matvec_into payload length mismatch",
+        ));
+    }
+    if weight == 0.0 {
+        out.fill(0.0);
+        return Ok(false);
+    }
+
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+    {
+        let ids = [0_u32];
+        let ws = [weight];
+        let gpu_res = match ggml_type {
+            GGML_TYPE_Q2_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q2_k(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            GGML_TYPE_Q3_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q3_k(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            GGML_TYPE_Q4_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q4_k(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            GGML_TYPE_Q5_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q5_k(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            GGML_TYPE_Q6_K => Some(tensvode_metal_core::gpu_moe_top_k_gemv_q6_k(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            GGML_TYPE_IQ4_XS => Some(tensvode_metal_core::gpu_moe_top_k_gemv_iq4_xs(
+                x, expert_raw, 1, &ids, &ws, in_dim, out_dim,
+            )),
+            _ => None,
+        };
+        if let Some(Ok(gpu_out)) = gpu_res {
+            out.copy_from_slice(&gpu_out);
+            return Ok(true);
+        }
+    }
+
+    for (row_idx, slot) in out.iter_mut().enumerate() {
+        let row_slice = &expert_raw[row_idx * row_bytes..(row_idx + 1) * row_bytes];
+        let decoded = decode_ggml_bytes_to_f32(ggml_type, row_slice, in_dim)?;
+        *slot = weight * dot_f32(&decoded, x);
+    }
+    Ok(false)
+}
+
+/// Computes a deterministic 64-bit model fingerprint from GGUF header metadata (no payload reads).
+pub(super) fn compute_model_fingerprint(
+    reader: &ShardedGgufReader,
+    arch: &str,
+    main_layers: usize,
+    vocab_size: usize,
+) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= u64::from(b);
+            *acc = acc.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+    };
+    mix(&mut h, arch.as_bytes());
+    mix(&mut h, &(main_layers as u64).to_le_bytes());
+    mix(&mut h, &(vocab_size as u64).to_le_bytes());
+    mix(&mut h, &(reader.shard_count() as u64).to_le_bytes());
+    mix(&mut h, &(reader.tensor_count() as u64).to_le_bytes());
+    h.max(1)
+}
+
+/// Pre-allocates reusable streaming scratch buffers sized to the largest expert across `layers`.
+pub(super) fn build_streaming_scratch(layers: &[Qwen4LayerWeights]) -> StreamingScratchBuffers {
+    let mut max_gate = 0_usize;
+    let mut max_up = 0_usize;
+    let mut max_down = 0_usize;
+    let mut max_ffn = 0_usize;
+    let mut max_hidden = 0_usize;
+    for layer in layers {
+        if let Qwen4MoeSlabStorage::Streaming(g) = &layer.moe.gate_exps {
+            max_gate = max_gate.max(usize::try_from(g.expert_stride_bytes).unwrap_or(0));
+            max_ffn = max_ffn.max(g.out_dim);
+        }
+        if let Qwen4MoeSlabStorage::Streaming(u) = &layer.moe.up_exps {
+            max_up = max_up.max(usize::try_from(u.expert_stride_bytes).unwrap_or(0));
+            max_ffn = max_ffn.max(u.out_dim);
+        }
+        if let Qwen4MoeSlabStorage::Streaming(d) = &layer.moe.down_exps {
+            max_down = max_down.max(usize::try_from(d.expert_stride_bytes).unwrap_or(0));
+            max_hidden = max_hidden.max(d.out_dim);
+        }
+    }
+    StreamingScratchBuffers::preallocate(max_gate, max_up, max_down, max_ffn, max_hidden)
+}
+
+/// Initializes the default streaming scheduler for `memory_mode` (`None` in `FullResident` so
+/// full-resident execution incurs zero pool or scheduler overhead).
+pub(super) fn build_default_streaming_scheduler(
+    memory_mode: Qwen4MemoryMode,
+    model_fingerprint: u64,
+    layers: &[Qwen4LayerWeights],
+) -> CoreResult<Option<ExpertScheduler>> {
+    if memory_mode != Qwen4MemoryMode::StreamingExperts32Gb {
+        return Ok(None);
+    }
+    let scratch = build_streaming_scratch(layers);
+    let les = LookaheadMode::from_env();
+    let env_slots = std::env::var("TV_EXPERT_POOL_SLOTS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    if let Some(slots) = env_slots {
+        let single_bytes = scratch
+            .gate_raw
+            .len()
+            .saturating_add(scratch.up_raw.len())
+            .saturating_add(scratch.down_raw.len())
+            .max(1);
+        let max_bytes = std::env::var("TV_EXPERT_POOL_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or_else(|| single_bytes.saturating_mul(slots));
+        let sched = ExpertScheduler::new_pooled(
+            model_fingerprint,
+            slots,
+            max_bytes.max(single_bytes),
+            les,
+            scratch,
+        )?;
+        Ok(Some(sched))
+    } else {
+        let mut sched = ExpertScheduler::new_reuse_only(model_fingerprint, scratch);
+        sched.set_lookahead_mode(les);
+        Ok(Some(sched))
+    }
+}
+
+/// Executes a streaming MoE layer via `ExpertScheduler` (or falls back to direct resident path),
+/// preserving exact per-expert SwiGLU + shared-expert math order.
+pub(super) fn run_moe_layer_streaming_aware(
+    reader: &ShardedGgufReader,
+    layer_idx: usize,
+    moe: &Qwen4MoeWeights,
+    next_moe: Option<&Qwen4MoeWeights>,
+    x: &[f32],
+    top_k: usize,
+    scheduler: Option<&mut ExpertScheduler>,
+) -> CoreResult<Vec<f32>> {
+    let router_logits = matvec_quantized(&moe.router, x)?;
+    let (expert_ids, expert_weights) = select_top_k_softmax_first(&router_logits, top_k);
+
+    let mut out = match (&moe.gate_exps, &moe.up_exps, &moe.down_exps, scheduler) {
+        (
+            Qwen4MoeSlabStorage::Streaming(g),
+            Qwen4MoeSlabStorage::Streaming(u),
+            Qwen4MoeSlabStorage::Streaming(d),
+            Some(sched),
+        ) => {
+            let slabs = StreamingLayerSlabs {
+                layer_idx,
+                gate: g,
+                up: u,
+                down: d,
+            };
+            let next_target =
+                next_moe.and_then(|nm| match (&nm.gate_exps, &nm.up_exps, &nm.down_exps) {
+                    (
+                        Qwen4MoeSlabStorage::Streaming(ng),
+                        Qwen4MoeSlabStorage::Streaming(nu),
+                        Qwen4MoeSlabStorage::Streaming(nd),
+                    ) => Some(NextLayerLookahead {
+                        router: &nm.router,
+                        slabs: StreamingLayerSlabs {
+                            layer_idx: layer_idx + 1,
+                            gate: ng,
+                            up: nu,
+                            down: nd,
+                        },
+                        top_k,
+                    }),
+                    _ => None,
+                });
+            sched.execute_moe_layer(
+                reader,
+                &slabs,
+                x,
+                &expert_ids,
+                &expert_weights,
+                next_target.as_ref(),
+            )?
+        }
+        _ => {
+            let mut acc = vec![0.0_f32; moe.down_exps.out_dim()];
+            for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
+                let gate = dispatch_moe_slab_matvec(reader, &moe.gate_exps, x, &[eid], &[1.0])?;
+                let up = dispatch_moe_slab_matvec(reader, &moe.up_exps, x, &[eid], &[1.0])?;
+                let act: Vec<f32> = gate
+                    .iter()
+                    .zip(up.iter())
+                    .map(|(&gv, &uv)| silu_f32(gv) * uv)
+                    .collect();
+                let down =
+                    dispatch_moe_slab_matvec(reader, &moe.down_exps, &act, &[eid], &[weight])?;
+                for (o, &dv) in acc.iter_mut().zip(down.iter()) {
+                    *o += dv;
+                }
+            }
+            acc
+        }
+    };
+
+    if let (Some(sg), Some(su), Some(sd)) = (&moe.shared_gate, &moe.shared_up, &moe.shared_down) {
+        let g = matvec_quantized(sg, x)?;
+        let u = matvec_quantized(su, x)?;
+        let act: Vec<f32> = g
+            .iter()
+            .zip(u.iter())
+            .map(|(&gv, &uv)| silu_f32(gv) * uv)
+            .collect();
+        let shared_out = matvec_quantized(sd, &act)?;
+        let shared_scale = match &moe.shared_gate_inp {
+            Some(w) if w.len() == x.len() => sigmoid_f32(dot_f32(w, x)),
+            _ => 1.0_f32,
+        };
+        for (o, &s) in out.iter_mut().zip(shared_out.iter()) {
+            *o = shared_scale.mul_add(s, *o);
+        }
+    }
+
+    Ok(out)
+}
+
 /// Executes sparse Top-K MoE weighted GEMV by streaming only the active `expert_ids`
-/// directly from disk via `ShardedGgufReader::read_tensor_subrange`.
+/// directly into a reusable buffer via `ShardedGgufReader::read_tensor_subrange_into`
+/// (zero temporary per-expert `Vec` allocation or secondary copy).
+pub fn moe_top_k_matvec_streaming_into(
+    reader: &ShardedGgufReader,
+    slab: &StreamingMoeSlabRef,
+    x: &[f32],
+    expert_ids: &[u32],
+    expert_weights: &[f32],
+    raw_scratch: &mut Vec<u8>,
+    out: &mut [f32],
+) -> CoreResult<()> {
+    if x.len() != slab.in_dim || out.len() != slab.out_dim {
+        return Err(CoreError::InvalidLayout(
+            "moe_top_k_matvec_streaming_into dimension mismatch",
+        ));
+    }
+    if expert_ids.len() != expert_weights.len() {
+        return Err(CoreError::InvalidLayout(
+            "moe_top_k_matvec_streaming_into expert_ids and expert_weights length mismatch",
+        ));
+    }
+    out.fill(0.0);
+    if expert_ids.is_empty() {
+        return Ok(());
+    }
+    let expert_bytes_len = usize::try_from(slab.expert_stride_bytes)
+        .map_err(|_| CoreError::InvalidLayout("streaming MoE expert stride exceeds usize"))?;
+    if raw_scratch.len() < expert_bytes_len {
+        raw_scratch.resize(expert_bytes_len, 0);
+    }
+    let mut partial = vec![0.0_f32; slab.out_dim];
+    for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
+        if (eid as usize) >= slab.num_experts {
+            return Err(CoreError::InvalidLayout(
+                "moe_top_k_matvec_streaming_into expert ID out of bounds",
+            ));
+        }
+        let byte_offset =
+            (eid as u64)
+                .checked_mul(slab.expert_stride_bytes)
+                .ok_or(CoreError::InvalidLayout(
+                    "streaming MoE expert byte offset overflow",
+                ))?;
+        reader.read_tensor_subrange_into(
+            &slab.tensor_name,
+            byte_offset,
+            &mut raw_scratch[..expert_bytes_len],
+        )?;
+        let _ = moe_single_expert_matvec_into(
+            slab.ggml_type,
+            slab.in_dim,
+            slab.out_dim,
+            &raw_scratch[..expert_bytes_len],
+            x,
+            weight,
+            &mut partial,
+        )?;
+        for (dst, &v) in out.iter_mut().zip(partial.iter()) {
+            *dst += v;
+        }
+    }
+    Ok(())
+}
+
+/// Executes sparse Top-K MoE weighted GEMV by streaming only the active `expert_ids`
+/// directly from disk via `ShardedGgufReader::read_tensor_subrange_into`.
 pub fn moe_top_k_matvec_streaming(
     reader: &ShardedGgufReader,
     slab: &StreamingMoeSlabRef,
@@ -165,57 +500,18 @@ pub fn moe_top_k_matvec_streaming(
     expert_ids: &[u32],
     expert_weights: &[f32],
 ) -> CoreResult<Vec<f32>> {
-    if x.len() != slab.in_dim {
-        return Err(CoreError::InvalidLayout(
-            "moe_top_k_matvec_streaming input vector length mismatch",
-        ));
-    }
-    if expert_ids.len() != expert_weights.len() {
-        return Err(CoreError::InvalidLayout(
-            "moe_top_k_matvec_streaming expert_ids and expert_weights length mismatch",
-        ));
-    }
-    if expert_ids.is_empty() {
-        return Ok(vec![0.0_f32; slab.out_dim]);
-    }
-    for &eid in expert_ids {
-        if (eid as usize) >= slab.num_experts {
-            return Err(CoreError::InvalidLayout(
-                "moe_top_k_matvec_streaming expert ID out of bounds",
-            ));
-        }
-    }
-
-    let expert_bytes_len = usize::try_from(slab.expert_stride_bytes)
-        .map_err(|_| CoreError::InvalidLayout("streaming MoE expert stride exceeds usize"))?;
-    let packed_cap =
-        expert_bytes_len
-            .checked_mul(expert_ids.len())
-            .ok_or(CoreError::InvalidLayout(
-                "streaming MoE active expert buffer overflow",
-            ))?;
-    let mut packed_raw = Vec::with_capacity(packed_cap);
-    for &eid in expert_ids {
-        let byte_offset =
-            (eid as u64)
-                .checked_mul(slab.expert_stride_bytes)
-                .ok_or(CoreError::InvalidLayout(
-                    "streaming MoE expert byte offset overflow",
-                ))?;
-        let slice =
-            reader.read_tensor_subrange(&slab.tensor_name, byte_offset, expert_bytes_len)?;
-        packed_raw.extend_from_slice(&slice);
-    }
-
-    let local_ids: Vec<u32> = (0..expert_ids.len() as u32).collect();
-    let active_slab = QuantizedGgmlMoeSlab {
-        in_dim: slab.in_dim,
-        out_dim: slab.out_dim,
-        num_experts: expert_ids.len(),
-        ggml_type: slab.ggml_type,
-        raw_bytes: packed_raw,
-    };
-    moe_top_k_matvec(&active_slab, x, &local_ids, expert_weights)
+    let mut scratch = Vec::new();
+    let mut out = vec![0.0_f32; slab.out_dim];
+    moe_top_k_matvec_streaming_into(
+        reader,
+        slab,
+        x,
+        expert_ids,
+        expert_weights,
+        &mut scratch,
+        &mut out,
+    )?;
+    Ok(out)
 }
 
 /// Computes `(resident_bytes, streamed_on_demand_bytes)` for all decoder weights and streamed tables.
@@ -286,4 +582,106 @@ pub(super) fn compute_engine_memory_footprint(
     }
 
     (resident, streamed)
+}
+
+impl super::Qwen4ExpGgufEngine {
+    /// Returns the deterministic header-derived 64-bit model fingerprint.
+    #[must_use]
+    pub fn model_fingerprint(&self) -> u64 {
+        self.model_fingerprint
+    }
+
+    /// Returns the actual active compute backend (`FullResidentMetal`, `HybridMetalStreaming`,
+    /// `CpuQuantStreaming`, or `CpuFullResident`).
+    #[must_use]
+    pub fn effective_backend(&self) -> crate::qwen4_expert_pool::ExecutionBackendKind {
+        if self.resident_gpu.is_some() {
+            return crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal;
+        }
+        if let Ok(guard) = self.expert_scheduler.lock() {
+            if let Some(sched) = guard.as_ref() {
+                if let Some(b) = sched.metrics().active_backend {
+                    return b;
+                }
+                return crate::qwen4_expert_pool::ExecutionBackendKind::CpuQuantStreaming;
+            }
+        }
+        match self.memory_mode {
+            Qwen4MemoryMode::FullResident => {
+                crate::qwen4_expert_pool::ExecutionBackendKind::CpuFullResident
+            }
+            Qwen4MemoryMode::StreamingExperts32Gb => {
+                crate::qwen4_expert_pool::ExecutionBackendKind::CpuQuantStreaming
+            }
+        }
+    }
+
+    /// Returns a snapshot of streaming expert telemetry counters (`logical_reads`, `physical_reads`,
+    /// cache hits/misses, prefetch hits/waste, temp allocs, and reclaim stats).
+    #[must_use]
+    pub fn streaming_metrics(&self) -> crate::qwen4_expert_pool::ExpertStreamingMetrics {
+        self.expert_scheduler
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.metrics().clone()))
+            .unwrap_or_default()
+    }
+
+    /// Reconfigures the streaming `ExpertPool` capacity and Lookahead Expert Scheduling mode.
+    pub fn configure_expert_pool(
+        &self,
+        max_slots: usize,
+        max_bytes: usize,
+        lookahead_mode: LookaheadMode,
+    ) -> CoreResult<()> {
+        if self.memory_mode != Qwen4MemoryMode::StreamingExperts32Gb {
+            return Ok(());
+        }
+        let scratch = build_streaming_scratch(&self.layers);
+        let sched = ExpertScheduler::new_pooled(
+            self.model_fingerprint,
+            max_slots,
+            max_bytes,
+            lookahead_mode,
+            scratch,
+        )?;
+        let mut guard = self
+            .expert_scheduler
+            .lock()
+            .map_err(|_| CoreError::IoError("expert_scheduler mutex poisoned".to_string()))?;
+        *guard = Some(sched);
+        Ok(())
+    }
+
+    /// Updates the Lookahead Expert Scheduling mode (`Off` | `ShadowObserve` | `ActiveOneLayer`).
+    pub fn set_lookahead_mode(&self, mode: LookaheadMode) {
+        if let Ok(mut guard) = self.expert_scheduler.lock() {
+            if let Some(sched) = guard.as_mut() {
+                sched.set_lookahead_mode(mode);
+            }
+        }
+    }
+
+    /// Applies OS memory pressure (`onTrimMemory` / iOS warning) directly to the streaming pool.
+    #[must_use]
+    pub fn notify_memory_pressure(
+        &self,
+        target_free_bytes: usize,
+    ) -> crate::qwen4_expert_pool::ReclaimOutcome {
+        if let Ok(mut guard) = self.expert_scheduler.lock() {
+            if let Some(sched) = guard.as_mut() {
+                return sched.notify_memory_pressure(target_free_bytes);
+            }
+        }
+        crate::qwen4_expert_pool::ReclaimOutcome::FailedInsufficientFreeable
+    }
+
+    /// Returns whether the internal streaming scheduler is attached (`false` for `FullResident`).
+    #[must_use]
+    pub fn has_streaming_scheduler(&self) -> bool {
+        self.expert_scheduler
+            .lock()
+            .ok()
+            .is_some_and(|g| g.is_some())
+    }
 }

@@ -4,11 +4,16 @@ pub mod hw_autotune;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
+pub mod mobile_probe;
 pub mod multimodal_av;
 pub(crate) mod qwen4_agent_cache;
+pub mod qwen4_expert_les;
+pub mod qwen4_expert_pool;
 pub mod qwen4_gguf;
 pub(crate) mod qwen4_indexer_wire;
 pub(crate) mod qwen4_math;
+#[cfg(test)]
+mod qwen4_mobile_audit_tests;
 pub mod qwen4_mtp;
 pub(crate) mod qwen4_mtp_wire;
 pub mod qwen4_multislot_wire;
@@ -26,7 +31,21 @@ pub use hw_autotune::{
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
 };
-pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, is_qwen4exp_gguf};
+pub use mobile_probe::{
+    MobileModelFamily, ModelProbeReport, RequestedMobileBackend, probe_local_model,
+    resolve_mobile_backend,
+};
+pub use qwen4_expert_les::{
+    ExpertScheduler, IoAdmissionClass, IoAdmissionController, LookaheadMode,
+};
+pub use qwen4_expert_pool::{
+    ExecutionBackendKind, ExpertByteRange, ExpertKey, ExpertPool, ExpertProjection,
+    ExpertSlotLease, ExpertSlotState, ExpertSource, ExpertStreamingMetrics, ExpertTriplePayload,
+    InFlightSlotTicket, MobileMemoryBudgetInput, MobileMemoryBudgetPlan, QuantBackendSupportRow,
+    ReclaimOutcome, ReclaimPolicy, StreamingScratchBuffers, ggml_type_name,
+    quant_backend_support_matrix,
+};
+pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
 pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
 pub use vision_gguf::{EncodedVisionTokens, MmprojGgufVisionEncoder, discover_sibling_mmproj};
