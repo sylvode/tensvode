@@ -1,0 +1,926 @@
+//! Extended OpenAI serving endpoints (`/v1/completions`, `/v1/embeddings`, `/v1/responses`)
+//! and live concurrent Metal multi-slot shared-weight batch coalescing (`Qwen4ServeBatcher`).
+
+use std::collections::VecDeque;
+use std::io::Write;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_types::RequestId;
+use tensvode_engine_sdk::{Qwen4ExpGgufEngine, Qwen4GenerateOptions};
+use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
+
+use super::{
+    BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, parse_json,
+    render_inkling2_chat_prompt, render_qwen4_chat_prompt, validate_json_schema_node,
+    write_http_response, write_json_error, write_json_string,
+};
+
+struct PendingBatchItem {
+    prompt: String,
+    max_tokens: usize,
+    reply: Arc<(Mutex<Option<CoreResult<BackendGenerateOutput>>>, Condvar)>,
+}
+
+struct BatchQueueState {
+    pending: VecDeque<PendingBatchItem>,
+    leader_active: bool,
+}
+
+/// Micro-batching coalescer grouping `2..=4` concurrent greedy Qwen4 HTTP requests into a single
+/// Metal GPU shared-weight multi-slot forward (`Qwen4ExpGgufEngine::generate_concurrent_batch_greedy`).
+pub(super) struct Qwen4ServeBatcher {
+    state: Mutex<BatchQueueState>,
+    cv: Condvar,
+    coalesce_window: Duration,
+    max_batch: usize,
+    multi_batches_executed: AtomicU64,
+    weight_reads_saved_total: AtomicU64,
+}
+
+impl Qwen4ServeBatcher {
+    #[must_use]
+    pub(super) fn from_env() -> Self {
+        let window_ms = std::env::var("TV_SERVE_BATCH_WINDOW_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(4);
+        Self::new(Duration::from_millis(window_ms), 4)
+    }
+
+    #[must_use]
+    pub(super) fn new(coalesce_window: Duration, max_batch: usize) -> Self {
+        Self {
+            state: Mutex::new(BatchQueueState {
+                pending: VecDeque::new(),
+                leader_active: false,
+            }),
+            cv: Condvar::new(),
+            coalesce_window,
+            max_batch: max_batch.clamp(1, 4),
+            multi_batches_executed: AtomicU64::new(0),
+            weight_reads_saved_total: AtomicU64::new(0),
+        }
+    }
+
+    /// Returns `true` when `opts` can safely share Metal weights via greedy multi-slot batching.
+    #[must_use]
+    pub(super) fn is_eligible(opts: &Qwen4GenerateOptions, images: &[String]) -> bool {
+        images.is_empty()
+            && opts.temperature <= 0.0
+            && !opts.effective_json_grammar()
+            && opts.stop_sequences.is_empty()
+            && (opts.effective_repetition_penalty() - 1.0).abs() <= f32::EPSILON
+            && opts.presence_penalty == 0.0
+            && opts.frequency_penalty == 0.0
+            && opts.effective_think_budget().is_none()
+    }
+
+    #[must_use]
+    pub(super) fn multi_batches_executed(&self) -> u64 {
+        self.multi_batches_executed.load(Ordering::Relaxed)
+    }
+
+    #[must_use]
+    pub(super) fn weight_reads_saved_total(&self) -> u64 {
+        self.weight_reads_saved_total.load(Ordering::Relaxed)
+    }
+
+    /// Submits a Qwen4 prompt to the coalescer, running a multi-slot Metal GPU batch when
+    /// `>= 2` requests overlap within `coalesce_window` or single-slot decode otherwise.
+    pub(super) fn submit_qwen4(
+        &self,
+        engine: &Qwen4ExpGgufEngine,
+        prompt: &str,
+        opts: &Qwen4GenerateOptions,
+    ) -> CoreResult<BackendGenerateOutput> {
+        self.submit_with_runner(
+            prompt,
+            opts.max_tokens.max(1),
+            |batch_prompts, max_toks| {
+                if batch_prompts.len() >= 2 && engine.is_metal_multislot_ready() {
+                    let refs: Vec<&str> = batch_prompts.iter().map(String::as_str).collect();
+                    let t0 = Instant::now();
+                    let rep = engine.generate_concurrent_batch_greedy(&refs, max_toks, None)?;
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    self.multi_batches_executed.fetch_add(1, Ordering::Relaxed);
+                    self.weight_reads_saved_total
+                        .fetch_add(rep.weight_reads_saved as u64, Ordering::Relaxed);
+                    eprintln!(
+                        "[tv-serve-batch] slots={} agg_tok_s={:.2} weight_reads_saved={} decode_ms={:.1}",
+                        refs.len(),
+                        rep.aggregate_tok_s,
+                        rep.weight_reads_saved,
+                        rep.decode_ms
+                    );
+                    let mut out = Vec::with_capacity(rep.outputs.len());
+                    for slot in rep.outputs {
+                        let gen_n = slot.generated_tokens.len();
+                        let itl = if gen_n > 1 {
+                            rep.decode_ms / ((gen_n - 1) as f64)
+                        } else {
+                            0.0
+                        };
+                        out.push(Ok(BackendGenerateOutput {
+                            text: slot.text,
+                            prompt_tokens: 0,
+                            completion_tokens: gen_n,
+                            restored_prefix: 0,
+                            finish_reason: slot.finish_reason,
+                            ttft_ms: (elapsed_ms - rep.decode_ms).max(0.0),
+                            itl_ms: itl,
+                            decode_tok_s: rep.aggregate_tok_s,
+                        }));
+                    }
+                    Ok(out)
+                } else {
+                    let mut out = Vec::with_capacity(batch_prompts.len());
+                    for p in batch_prompts {
+                        let single_opts = Qwen4GenerateOptions {
+                            max_tokens: max_toks,
+                            ..opts.clone()
+                        };
+                        out.push(engine.generate_with_options(p, &single_opts).map(|r| {
+                            BackendGenerateOutput {
+                                text: r.text,
+                                prompt_tokens: r.prompt_tokens,
+                                completion_tokens: r.generated_token_count,
+                                restored_prefix: r.restored_prefix,
+                                finish_reason: r.finish_reason,
+                                ttft_ms: r.ttft_ms,
+                                itl_ms: r.itl_ms,
+                                decode_tok_s: r.decode_tok_s,
+                            }
+                        }));
+                    }
+                    Ok(out)
+                }
+            },
+        )
+    }
+
+    pub(super) fn submit_with_runner<F>(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        run_batch: F,
+    ) -> CoreResult<BackendGenerateOutput>
+    where
+        F: Fn(&[String], usize) -> CoreResult<Vec<CoreResult<BackendGenerateOutput>>>,
+    {
+        let reply = Arc::new((Mutex::new(None), Condvar::new()));
+        let become_leader = {
+            let mut st = self
+                .state
+                .lock()
+                .map_err(|_| CoreError::IoError("serve batcher mutex poisoned".to_string()))?;
+            st.pending.push_back(PendingBatchItem {
+                prompt: prompt.to_string(),
+                max_tokens: max_tokens.max(1),
+                reply: Arc::clone(&reply),
+            });
+            if !st.leader_active {
+                st.leader_active = true;
+                true
+            } else {
+                self.cv.notify_all();
+                false
+            }
+        };
+
+        if become_leader {
+            loop {
+                let batch = {
+                    let mut st = self.state.lock().map_err(|_| {
+                        CoreError::IoError("serve batcher mutex poisoned".to_string())
+                    })?;
+                    if st.pending.is_empty() {
+                        st.leader_active = false;
+                        break;
+                    }
+                    if st.pending.len() < self.max_batch && !self.coalesce_window.is_zero() {
+                        let deadline = Instant::now() + self.coalesce_window;
+                        while st.pending.len() < self.max_batch {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let wait_res = self.cv.wait_timeout(st, deadline - now);
+                            match wait_res {
+                                Ok((guard, timeout)) => {
+                                    st = guard;
+                                    if timeout.timed_out() {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    return Err(CoreError::IoError(
+                                        "serve batcher condvar poisoned".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    let take_n = st.pending.len().min(self.max_batch);
+                    let mut drained = Vec::with_capacity(take_n);
+                    for _ in 0..take_n {
+                        if let Some(item) = st.pending.pop_front() {
+                            drained.push(item);
+                        }
+                    }
+                    drained
+                };
+
+                if batch.is_empty() {
+                    if let Ok(mut st) = self.state.lock() {
+                        st.leader_active = false;
+                    }
+                    break;
+                }
+
+                let prompts: Vec<String> = batch.iter().map(|b| b.prompt.clone()).collect();
+                let batch_max = batch.iter().map(|b| b.max_tokens).max().unwrap_or(1);
+                let results = run_batch(&prompts, batch_max);
+
+                match results {
+                    Ok(mut per_slot) => {
+                        for item in batch {
+                            let res = if !per_slot.is_empty() {
+                                per_slot.remove(0)
+                            } else {
+                                Err(CoreError::IoError(
+                                    "batch executor returned fewer outputs than slots".to_string(),
+                                ))
+                            };
+                            let (lock, cv) = &*item.reply;
+                            if let Ok(mut slot) = lock.lock() {
+                                *slot = Some(res);
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        for item in batch {
+                            let (lock, cv) = &*item.reply;
+                            if let Ok(mut slot) = lock.lock() {
+                                *slot = Some(Err(err.clone()));
+                                cv.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (lock, cv) = &*reply;
+        let mut guard = lock
+            .lock()
+            .map_err(|_| CoreError::IoError("batch reply mutex poisoned".to_string()))?;
+        while guard.is_none() {
+            guard = cv
+                .wait(guard)
+                .map_err(|_| CoreError::IoError("batch reply condvar poisoned".to_string()))?;
+        }
+        guard
+            .take()
+            .unwrap_or_else(|| Err(CoreError::IoError("missing batch reply".to_string())))
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn parse_string_or_array(v: &JsonValue, field: &str) -> Result<Vec<String>, String> {
+    match v {
+        JsonValue::String(s) => Ok(vec![s.clone()]),
+        JsonValue::Array(items) if !items.is_empty() => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| format!("`{field}` array elements must be strings"))?;
+                out.push(s.to_string());
+            }
+            Ok(out)
+        }
+        _ => Err(format!(
+            "`{field}` must be a string or non-empty string array"
+        )),
+    }
+}
+
+fn finish_reason_openai(reason: &str) -> &'static str {
+    match reason {
+        "Eos" | "Stop" | "StopSequence" => "stop",
+        _ => "length",
+    }
+}
+
+/// Handles `POST /v1/completions` (both non-streaming JSON and SSE streaming).
+pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8]) {
+    let Ok(body_str) = std::str::from_utf8(raw_body) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "request body must be UTF-8 JSON",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let Some(prompt_val) = root.get("prompt") else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "missing required `prompt` field",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let prompts = match parse_string_or_array(prompt_val, "prompt") {
+        Ok(ps) => ps,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let model_name = root
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&state.model_id);
+    let max_tokens = root
+        .get("max_tokens")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(128)
+        .clamp(1, 8192);
+    let temperature = root
+        .get("temperature")
+        .and_then(JsonValue::as_f64)
+        .map_or(0.0_f32, |v| (v as f32).max(0.0));
+    let echo = root
+        .get("echo")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let stream_mode = root
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let mut stop = Vec::new();
+    if let Some(sv) = root.get("stop") {
+        if let Some(s) = sv.as_str() {
+            stop.push(s.to_string());
+        } else if let Some(arr) = sv.as_array() {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    stop.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let cmpl_id = format!("cmpl-tv-{req_seq}");
+    let created = unix_now_secs();
+    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature);
+    opts.stop_sequences = stop;
+
+    if stream_mode {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+        let _ = stream.write_all(hdr.as_bytes());
+        let _ = stream.flush();
+        let prompt = &prompts[0];
+        let mut write_failed = false;
+        let mut on_delta = |delta: &str| -> CoreResult<()> {
+            if delta.is_empty() {
+                return Ok(());
+            }
+            let mut chunk = String::from("data: {\"id\":");
+            write_json_string(&mut chunk, &cmpl_id);
+            chunk.push_str(",\"object\":\"text_completion\",\"created\":");
+            chunk.push_str(&created.to_string());
+            chunk.push_str(",\"model\":");
+            write_json_string(&mut chunk, model_name);
+            chunk.push_str(",\"choices\":[{\"text\":");
+            write_json_string(&mut chunk, delta);
+            chunk.push_str(",\"index\":0,\"finish_reason\":null}]}\n\n");
+            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
+                write_failed = true;
+                return Err(CoreError::IoError("SSE client disconnected".to_string()));
+            }
+            Ok(())
+        };
+        match state
+            .backend
+            .generate_with_callback(prompt, &[], &opts, req_seq, Some(&mut on_delta))
+        {
+            Ok(out) => {
+                let mut fin = String::from("data: {\"id\":");
+                write_json_string(&mut fin, &cmpl_id);
+                fin.push_str(",\"object\":\"text_completion\",\"created\":");
+                fin.push_str(&created.to_string());
+                fin.push_str(",\"model\":");
+                write_json_string(&mut fin, model_name);
+                fin.push_str(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":");
+                write_json_string(&mut fin, finish_reason_openai(out.finish_reason));
+                fin.push_str("}]}\n\ndata: [DONE]\n\n");
+                let _ = stream.write_all(fin.as_bytes());
+                let _ = stream.flush();
+            }
+            Err(e) if !write_failed => {
+                let mut err_sse = String::from("data: {\"error\":");
+                write_json_string(&mut err_sse, &e.to_string());
+                err_sse.push_str("}\n\ndata: [DONE]\n\n");
+                let _ = stream.write_all(err_sse.as_bytes());
+                let _ = stream.flush();
+            }
+            Err(_) => {}
+        }
+        return;
+    }
+
+    let mut prompt_tokens_total = 0_usize;
+    let mut comp_tokens_total = 0_usize;
+    let mut choices_json = String::from("[");
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let out = match state.generate_batched_or_single(prompt, &[], &opts, req_seq) {
+            Ok(v) => v,
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "server_error",
+                );
+                return;
+            }
+        };
+        prompt_tokens_total = prompt_tokens_total.saturating_add(out.prompt_tokens);
+        comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
+        let full_text = if echo {
+            format!("{prompt}{}", out.text)
+        } else {
+            out.text
+        };
+        if idx > 0 {
+            choices_json.push(',');
+        }
+        choices_json.push_str("{\"text\":");
+        write_json_string(&mut choices_json, &full_text);
+        choices_json.push_str(&format!(
+            ",\"index\":{idx},\"logprobs\":null,\"finish_reason\":"
+        ));
+        write_json_string(&mut choices_json, finish_reason_openai(out.finish_reason));
+        choices_json.push('}');
+    }
+    choices_json.push(']');
+
+    let mut body = String::from("{\"id\":");
+    write_json_string(&mut body, &cmpl_id);
+    body.push_str(",\"object\":\"text_completion\",\"created\":");
+    body.push_str(&created.to_string());
+    body.push_str(",\"model\":");
+    write_json_string(&mut body, model_name);
+    body.push_str(",\"choices\":");
+    body.push_str(&choices_json);
+    body.push_str(&format!(
+        ",\"usage\":{{\"prompt_tokens\":{prompt_tokens_total},\"completion_tokens\":{comp_tokens_total},\"total_tokens\":{}}}}}",
+        prompt_tokens_total.saturating_add(comp_tokens_total)
+    ));
+    write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
+}
+
+fn deterministic_fallback_embedding(text: &str, dim: usize) -> (Vec<f32>, usize) {
+    let mut vec = vec![0.0_f32; dim];
+    let bytes = text.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        let slot = (usize::from(b).wrapping_mul(31).wrapping_add(i)) % dim;
+        vec[slot] += if (b & 1) == 0 { 1.0 } else { -1.0 };
+    }
+    let norm_sq: f64 = vec.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    if norm_sq > 1e-12 {
+        let inv = (1.0_f64 / norm_sq.sqrt()) as f32;
+        for v in &mut vec {
+            *v *= inv;
+        }
+    }
+    (vec, bytes.len().max(1))
+}
+
+/// Handles `POST /v1/embeddings` (single string or array of strings -> L2-normalized vectors).
+pub(super) fn handle_embeddings(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8]) {
+    let Ok(body_str) = std::str::from_utf8(raw_body) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "request body must be UTF-8 JSON",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let Some(input_val) = root.get("input") else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "missing required `input` field",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let inputs = match parse_string_or_array(input_val, "input") {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let model_name = root
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&state.model_id);
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+
+    let mut prompt_tokens = 0_usize;
+    let mut data_json = String::from("[");
+    for (idx, text) in inputs.iter().enumerate() {
+        let embed_res: CoreResult<(Vec<f32>, usize)> = match &state.backend {
+            ServeBackend::Qwen4(engine) => engine.embed_text(text),
+            ServeBackend::Tier0(engine) => {
+                let req = EmbedRequest {
+                    request_id: RequestId(req_seq.wrapping_add(idx as u64)),
+                    payload: text.as_bytes().to_vec(),
+                    overflow_policy: LengthOverflowPolicy::RejectOverflow,
+                };
+                engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
+            }
+            ServeBackend::Inkling2(_) => Ok(deterministic_fallback_embedding(text, 64)),
+            #[cfg(test)]
+            ServeBackend::Mock(_) => Ok(deterministic_fallback_embedding(text, 16)),
+        };
+        let (vec, toks) = match embed_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "server_error",
+                );
+                return;
+            }
+        };
+        prompt_tokens = prompt_tokens.saturating_add(toks);
+        if idx > 0 {
+            data_json.push(',');
+        }
+        data_json.push_str(&format!(
+            "{{\"object\":\"embedding\",\"index\":{idx},\"embedding\":["
+        ));
+        for (j, &v) in vec.iter().enumerate() {
+            if j > 0 {
+                data_json.push(',');
+            }
+            data_json.push_str(&format!("{v:.6}"));
+        }
+        data_json.push_str("]}");
+    }
+    data_json.push(']');
+
+    let mut body = String::from("{\"object\":\"list\",\"data\":");
+    body.push_str(&data_json);
+    body.push_str(",\"model\":");
+    write_json_string(&mut body, model_name);
+    body.push_str(&format!(
+        ",\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{prompt_tokens}}}}}"
+    ));
+    write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
+}
+
+/// Handles `POST /v1/responses` (OpenAI Responses API format).
+pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8]) {
+    let Ok(body_str) = std::str::from_utf8(raw_body) else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "request body must be UTF-8 JSON",
+            "invalid_request_error",
+        );
+        return;
+    };
+    let root = match parse_json(body_str) {
+        Ok(v) => v,
+        Err(msg) => {
+            write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+            return;
+        }
+    };
+    let Some(input_val) = root.get("input") else {
+        write_json_error(
+            stream,
+            400,
+            "Bad Request",
+            "missing required `input` field",
+            "invalid_request_error",
+        );
+        return;
+    };
+
+    let mut messages = Vec::new();
+    if let Some(instr) = root.get("instructions").and_then(JsonValue::as_str) {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: instr.to_string(),
+            name: None,
+            tool_calls: Vec::new(),
+        });
+    }
+    match input_val {
+        JsonValue::String(s) => {
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: s.clone(),
+                name: None,
+                tool_calls: Vec::new(),
+            });
+        }
+        JsonValue::Array(items) if !items.is_empty() => {
+            for item in items {
+                let role = item
+                    .get("role")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("user")
+                    .to_string();
+                let content = item
+                    .get("content")
+                    .and_then(JsonValue::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                messages.push(ChatMessage {
+                    role,
+                    content,
+                    name: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+        }
+        _ => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                "`input` must be a string or message array",
+                "invalid_request_error",
+            );
+            return;
+        }
+    }
+
+    let (json_grammar, json_schema) = match root
+        .get("text")
+        .and_then(|t| t.get("format"))
+        .and_then(|f| f.get("type"))
+        .and_then(JsonValue::as_str)
+    {
+        Some("json_object") => (true, None),
+        Some("json_schema") => {
+            let Some(schema) = root
+                .get("text")
+                .and_then(|t| t.get("format"))
+                .and_then(|f| f.get("schema"))
+            else {
+                write_json_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "invalid text.format: missing schema",
+                    "invalid_request_error",
+                );
+                return;
+            };
+            if let Err(msg) = validate_json_schema_node(schema) {
+                write_json_error(stream, 400, "Bad Request", &msg, "invalid_request_error");
+                return;
+            }
+            (true, Some(schema.to_json_string()))
+        }
+        _ => (false, None),
+    };
+
+    let model_name = root
+        .get("model")
+        .and_then(JsonValue::as_str)
+        .unwrap_or(&state.model_id);
+    let max_tokens = root
+        .get("max_output_tokens")
+        .or_else(|| root.get("max_tokens"))
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(256)
+        .clamp(1, 8192);
+    let temperature = root
+        .get("temperature")
+        .and_then(JsonValue::as_f64)
+        .map_or(0.0_f32, |v| (v as f32).max(0.0));
+
+    let prompt = match &state.backend {
+        ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
+        _ => render_qwen4_chat_prompt(&messages, &[]),
+    };
+    let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature);
+    opts.json_grammar = json_grammar;
+    opts.json_schema = json_schema;
+
+    let out = match state.generate_batched_or_single(&prompt, &[], &opts, req_seq) {
+        Ok(v) => v,
+        Err(e) => {
+            write_json_error(
+                stream,
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+                "server_error",
+            );
+            return;
+        }
+    };
+
+    let resp_id = format!("resp-tv-{req_seq}");
+    let msg_id = format!("msg-tv-{req_seq}");
+    let created = unix_now_secs();
+    let mut body = String::from("{\"id\":");
+    write_json_string(&mut body, &resp_id);
+    body.push_str(",\"object\":\"response\",\"created_at\":");
+    body.push_str(&created.to_string());
+    body.push_str(",\"status\":\"completed\",\"model\":");
+    write_json_string(&mut body, model_name);
+    body.push_str(",\"output\":[{\"id\":");
+    write_json_string(&mut body, &msg_id);
+    body.push_str(
+        ",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
+    );
+    write_json_string(&mut body, &out.text);
+    body.push_str(",\"annotations\":[]}]}],\"output_text\":");
+    write_json_string(&mut body, &out.text);
+    body.push_str(&format!(
+        ",\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"total_tokens\":{}}}}}",
+        out.prompt_tokens,
+        out.completion_tokens,
+        out.prompt_tokens.saturating_add(out.completion_tokens)
+    ));
+    write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    fn send_http(addr: std::net::SocketAddr, req: &str) -> String {
+        let mut s = TcpStream::connect(addr).unwrap();
+        s.write_all(req.as_bytes()).unwrap();
+        s.flush().unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn serve_batcher_coalesces_concurrent_requests_into_single_multislot_batch() {
+        let batcher = Arc::new(Qwen4ServeBatcher::new(Duration::from_millis(60), 4));
+        let max_seen_batch = Arc::new(AtomicU64::new(0));
+
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let b = Arc::clone(&batcher);
+            let seen = Arc::clone(&max_seen_batch);
+            handles.push(std::thread::spawn(move || {
+                b.submit_with_runner(&format!("prompt-{idx}"), 16, |prompts, _max_t| {
+                    seen.fetch_max(prompts.len() as u64, Ordering::SeqCst);
+                    Ok(prompts
+                        .iter()
+                        .map(|p| {
+                            Ok(BackendGenerateOutput {
+                                text: format!("reply:{p}"),
+                                prompt_tokens: 2,
+                                completion_tokens: 3,
+                                restored_prefix: 0,
+                                finish_reason: "Eos",
+                                ttft_ms: 1.0,
+                                itl_ms: 1.0,
+                                decode_tok_s: 150.0,
+                            })
+                        })
+                        .collect())
+                })
+            }));
+        }
+
+        let r0 = handles.remove(0).join().unwrap().unwrap();
+        let r1 = handles.remove(0).join().unwrap().unwrap();
+        assert_eq!(r0.text, "reply:prompt-0");
+        assert_eq!(r1.text, "reply:prompt-1");
+        assert_eq!(
+            max_seen_batch.load(Ordering::SeqCst),
+            2,
+            "two concurrent requests must coalesce into a single B=2 batch forward"
+        );
+    }
+
+    #[test]
+    fn extended_openai_endpoints_completions_embeddings_and_responses_work() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = Arc::new(ServerState {
+            model_id: "qwen4-test".to_string(),
+            backend: ServeBackend::Mock(Box::new(|prompt, _max_t, _temp| {
+                Ok(BackendGenerateOutput {
+                    text: format!("ok:{}", prompt.len()),
+                    prompt_tokens: 4,
+                    completion_tokens: 2,
+                    restored_prefix: 0,
+                    finish_reason: "Eos",
+                    ttft_ms: 1.0,
+                    itl_ms: 0.5,
+                    decode_tok_s: 200.0,
+                })
+            })),
+            request_counter: AtomicU64::new(0),
+            batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
+        });
+        let srv_state = Arc::clone(&state);
+        let srv = std::thread::spawn(move || {
+            super::super::serve_on_listener(&listener, srv_state, Some(3)).unwrap()
+        });
+
+        // 1) POST /v1/completions
+        let c_body = r#"{"model":"qwen4-test","prompt":"Hello","max_tokens":8}"#;
+        let c_resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                c_body.len(),
+                c_body
+            ),
+        );
+        assert!(c_resp.contains("200 OK"), "completions failed: {c_resp}");
+        assert!(c_resp.contains("\"object\":\"text_completion\""));
+        assert!(c_resp.contains("\"text\":\"ok:5\""));
+
+        // 2) POST /v1/embeddings
+        let e_body = r#"{"model":"qwen4-test","input":["alpha","beta"]}"#;
+        let e_resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                e_body.len(),
+                e_body
+            ),
+        );
+        assert!(e_resp.contains("200 OK"), "embeddings failed: {e_resp}");
+        assert!(e_resp.contains("\"object\":\"embedding\""));
+        assert!(e_resp.contains("\"index\":1"));
+
+        // 3) POST /v1/responses
+        let r_body = r#"{"model":"qwen4-test","input":"Hi","max_output_tokens":16}"#;
+        let r_resp = send_http(
+            addr,
+            &format!(
+                "POST /v1/responses HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                r_body.len(),
+                r_body
+            ),
+        );
+        assert!(r_resp.contains("200 OK"), "responses failed: {r_resp}");
+        assert!(r_resp.contains("\"object\":\"response\""));
+        assert!(r_resp.contains("\"output_text\":"));
+
+        assert_eq!(srv.join().unwrap(), 3);
+    }
+}

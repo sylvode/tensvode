@@ -161,6 +161,7 @@ fn loopback_http_server_serves_health_models_and_chat_completions() {
             })
         })),
         request_counter: AtomicU64::new(0),
+        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
     });
     let handle = thread::spawn(move || serve_on_listener(&listener, state, Some(5)).unwrap());
 
@@ -303,6 +304,7 @@ fn concurrent_health_responds_immediately_during_slow_generation() {
             })
         })),
         request_counter: AtomicU64::new(0),
+        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
     });
     let server_handle =
         thread::spawn(move || serve_on_listener(&listener, state, Some(2)).unwrap());

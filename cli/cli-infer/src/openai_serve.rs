@@ -421,6 +421,7 @@ impl ChatCompletionRequest {
         opts.frequency_penalty = self.frequency_penalty;
         opts.repetition_penalty = self.repetition_penalty;
         opts.json_grammar = self.json_grammar;
+        opts.json_schema = self.json_schema.clone();
         opts.stop_sequences = self.stop.clone();
         opts
     }
@@ -1404,10 +1405,33 @@ impl ServeBackend {
 
 include!("openai_serve_sse.rs");
 
+#[path = "openai_serve_ext.rs"]
+mod ext;
+
 struct ServerState {
     model_id: String,
     backend: ServeBackend,
     request_counter: AtomicU64,
+    batcher: ext::Qwen4ServeBatcher,
+}
+
+impl ServerState {
+    fn generate_batched_or_single(
+        &self,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+    ) -> CoreResult<BackendGenerateOutput> {
+        if let ServeBackend::Qwen4(engine) = &self.backend {
+            if engine.is_metal_multislot_ready()
+                && ext::Qwen4ServeBatcher::is_eligible(opts, images)
+            {
+                return self.batcher.submit_qwen4(engine, prompt, opts);
+            }
+        }
+        self.backend.generate(prompt, images, opts, req_seq)
+    }
 }
 
 struct HttpRequest {
@@ -1564,7 +1588,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             write_json_string(&mut body, &state.model_id);
             body.push_str(",\"backend\":");
             write_json_string(&mut body, state.backend.backend_label());
-            body.push('}');
+            body.push_str(&format!(
+                ",\"multi_batches\":{},\"weight_reads_saved\":{}}}",
+                state.batcher.multi_batches_executed(),
+                state.batcher.weight_reads_saved_total()
+            ));
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/models") => {
@@ -1705,23 +1733,24 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 );
                 emitter.finish(&parsed, &metrics);
             } else {
-                let metrics =
-                    match state
-                        .backend
-                        .generate(&prompt, &chat_req.image_urls, &gen_opts, req_seq)
-                    {
-                        Ok(out) => out,
-                        Err(e) => {
-                            write_json_error(
-                                &mut stream,
-                                500,
-                                "Internal Server Error",
-                                &e.to_string(),
-                                "server_error",
-                            );
-                            return;
-                        }
-                    };
+                let metrics = match state.generate_batched_or_single(
+                    &prompt,
+                    &chat_req.image_urls,
+                    &gen_opts,
+                    req_seq,
+                ) {
+                    Ok(out) => out,
+                    Err(e) => {
+                        write_json_error(
+                            &mut stream,
+                            500,
+                            "Internal Server Error",
+                            &e.to_string(),
+                            "server_error",
+                        );
+                        return;
+                    }
+                };
                 let parsed = parse_assistant_output(
                     &metrics.text,
                     &chat_req.stop,
@@ -1748,6 +1777,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 write_http_response(&mut stream, 200, "OK", "application/json", json.as_bytes());
             }
         }
+        ("POST", "/v1/completions") => ext::handle_completions(&mut stream, state, &req.body),
+        ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, state, &req.body),
+        ("POST", "/v1/responses") => ext::handle_responses(&mut stream, state, &req.body),
         _ => write_json_error(
             &mut stream,
             404,
@@ -1867,6 +1899,7 @@ pub fn run_cli_serve_with_options(
         model_id,
         backend,
         request_counter: AtomicU64::new(0),
+        batcher: ext::Qwen4ServeBatcher::from_env(),
     });
     let served = serve_on_listener(&listener, state, None)?;
     Ok(format!("served_requests={served}"))
