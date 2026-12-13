@@ -409,7 +409,7 @@ fn incremental_tool_call_streaming_emits_live_header_and_argument_deltas() {
                 assert_eq!(name, "write_file");
                 assert_eq!(
                     tcs[0].get("id").and_then(JsonValue::as_str),
-                    Some("call_tv_0")
+                    Some("call_tv_1700000000_42_0")
                 );
                 headers += 1;
             } else if let Some(part) = func.get("arguments").and_then(JsonValue::as_str) {
