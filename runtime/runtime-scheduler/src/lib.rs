@@ -82,6 +82,8 @@ pub struct ContinuousScheduler {
     cancelled_total: u64,
     step_ticks_total: u64,
     batch_epoch: u64,
+    decode_rr_cursor: usize,
+    prefill_starved_steps: usize,
 }
 
 /// Canonical alias for the continuous batching scheduler integrated into `InferenceRuntime`.
@@ -108,6 +110,8 @@ impl ContinuousScheduler {
             cancelled_total: 0,
             step_ticks_total: 0,
             batch_epoch: 1,
+            decode_rr_cursor: 0,
+            prefill_starved_steps: 0,
         }
     }
 
@@ -242,8 +246,13 @@ impl ContinuousScheduler {
         max_context_window: u32,
     ) -> CoreResult<Option<PackedIterationBatch>> {
         let _ = self.queue.prune_cancelled();
+        let batch = self.build_mixed_continuous_step(
+            max_step_tokens,
+            prefill_chunk_cap,
+            max_context_window,
+        )?;
         self.step_ticks_total = self.step_ticks_total.saturating_add(1);
-        self.build_mixed_continuous_step(max_step_tokens, prefill_chunk_cap, max_context_window)
+        Ok(batch)
     }
 
     /// Marks `seq_id` as completed, releasing its scheduler slot and memory budget lease.
@@ -346,65 +355,133 @@ impl ContinuousScheduler {
         Some(removed)
     }
 
-    /// Assembles one mixed Continuous Batching step (`PackedIterationBatch`):
-    /// 1. Schedules 1-token decode steps for in-flight `Decoding` sequences first (preserving low ITL latency).
-    /// 2. Fills remaining `max_step_tokens` budget with Chunked Prefill slices (`<= prefill_chunk_cap`) maintaining `M <= L - 1`!
+    /// Assembles one mixed Continuous Batching step (`PackedIterationBatch`) atomically:
+    /// 1. Pass 1 (Decode-first, `TV-05`): schedules 1-token decode steps for runnable `Decoding`
+    ///    sequences by priority with round-robin fairness when Decodes exceed `max_step_tokens`
+    ///    and anti-starvation reservation for waiting Prefill requests.
+    /// 2. Pass 2 (Chunked Prefill): fills remaining `max_step_tokens` budget with Chunked Prefill
+    ///    slices (`<= prefill_chunk_cap`) maintaining `M <= L - 1`.
+    /// 3. Pre-commit validation (`TV-03`): validates `PackedIterationBatch::pack` BEFORE mutating
+    ///    `active_pool`, `preempted_pool`, positions, budgets, or `batch_epoch`. Any packing or
+    ///    context-window error leaves scheduler state completely unchanged.
     pub fn build_mixed_continuous_step(
         &mut self,
         max_step_tokens: usize,
         prefill_chunk_cap: usize,
         max_context_window: u32,
     ) -> CoreResult<Option<PackedIterationBatch>> {
-        if self.active_pool.is_empty() && !self.preempted_pool.is_empty() {
-            if let Some(resumed) = self.preempted_pool.pop_front() {
-                self.active_pool.push_back(resumed);
+        let mut cand_active = self.active_pool.clone();
+        let mut resumed_from_preempted = false;
+        if cand_active.is_empty() && !self.preempted_pool.is_empty() {
+            if let Some(resumed) = self.preempted_pool.front().cloned() {
+                cand_active.push_back(resumed);
+                resumed_from_preempted = true;
             }
         }
-        if self.active_pool.is_empty() {
+        if cand_active.is_empty() {
             return Ok(None);
         }
 
         let budget = max_step_tokens.max(1);
         let chunk_cap = prefill_chunk_cap.max(1);
-        let mut used_tokens = 0_usize;
-        let mut packed_items: Vec<(SeqId, Vec<TokenId>, u32)> = Vec::new();
-        let count = self.active_pool.len();
-        let mut next_active = VecDeque::with_capacity(count);
+        let n = cand_active.len();
+        let rr_start = if n > 0 { self.decode_rr_cursor % n } else { 0 };
 
-        for mut seq in self.active_pool.drain(..) {
-            if !seq.is_prefill_pending() && seq.remaining_decode_budget > 0 && used_tokens < budget
-            {
-                let start_pos = seq.materialized_pos as u32;
-                packed_items.push((seq.seq_id, vec![seq.frontier_token], start_pos));
-                seq.materialized_pos += 1;
-                seq.remaining_decode_budget -= 1;
-                used_tokens += 1;
-                if seq.remaining_decode_budget > 0 {
-                    next_active.push_back(seq);
-                }
-            } else if seq.is_prefill_pending() && used_tokens < budget {
-                let target_m = seq.prompt_tokens.len() - 1;
-                let rem_prefill = target_m - seq.materialized_pos;
-                let take = rem_prefill.min(chunk_cap).min(budget - used_tokens);
-                let slice =
-                    seq.prompt_tokens[seq.materialized_pos..seq.materialized_pos + take].to_vec();
-                let start_pos = seq.materialized_pos as u32;
-                seq.materialized_pos += take;
-                used_tokens += take;
-                packed_items.push((seq.seq_id, slice, start_pos));
-                next_active.push_back(seq);
-            } else if seq.remaining_decode_budget > 0 || seq.is_prefill_pending() {
-                next_active.push_back(seq);
+        let mut decode_indices: Vec<(u8, usize, usize)> = Vec::new();
+        let mut prefill_indices: Vec<(u8, usize)> = Vec::new();
+        for (idx, seq) in cand_active.iter().enumerate() {
+            if !seq.is_prefill_pending() && seq.remaining_decode_budget > 0 {
+                let rotated = (idx + n - rr_start) % n;
+                decode_indices.push((seq.priority, rotated, idx));
+            } else if seq.is_prefill_pending() {
+                prefill_indices.push((seq.priority, idx));
             }
         }
-        self.active_pool = next_active;
+        decode_indices.sort_by_key(|&(prio, rot, _)| (prio, rot));
+        prefill_indices.sort_by_key(|&(prio, idx)| (prio, idx));
+
+        // Reserve at least 1 token for waiting Prefill after 4 consecutive Decode-saturated steps.
+        const MAX_PREFILL_STARVE_STEPS: usize = 4;
+        let decode_budget_cap = if !prefill_indices.is_empty()
+            && decode_indices.len() >= budget
+            && budget >= 2
+            && self.prefill_starved_steps >= MAX_PREFILL_STARVE_STEPS
+        {
+            budget - 1
+        } else {
+            budget
+        };
+
+        let mut used_tokens = 0_usize;
+        let mut packed_items: Vec<(SeqId, Vec<TokenId>, u32)> = Vec::new();
+        let mut decode_scheduled = 0_usize;
+        let mut prefill_scheduled_tokens = 0_usize;
+
+        // Pass 1: runnable Decode sequences first (immune to queue arrival order).
+        for &(_, _, idx) in &decode_indices {
+            if used_tokens >= decode_budget_cap {
+                break;
+            }
+            let seq = &mut cand_active[idx];
+            let start_pos = seq.materialized_pos as u32;
+            packed_items.push((seq.seq_id, vec![seq.frontier_token], start_pos));
+            seq.materialized_pos += 1;
+            seq.remaining_decode_budget -= 1;
+            used_tokens += 1;
+            decode_scheduled += 1;
+        }
+
+        // Pass 2: fill remaining budget with Chunked Prefill slices (`M <= L - 1`).
+        for &(_, idx) in &prefill_indices {
+            if used_tokens >= budget {
+                break;
+            }
+            let seq = &mut cand_active[idx];
+            let target_m = seq.prompt_tokens.len() - 1;
+            let rem_prefill = target_m - seq.materialized_pos;
+            if rem_prefill == 0 {
+                continue;
+            }
+            let take = rem_prefill.min(chunk_cap).min(budget - used_tokens);
+            let slice =
+                seq.prompt_tokens[seq.materialized_pos..seq.materialized_pos + take].to_vec();
+            let start_pos = seq.materialized_pos as u32;
+            seq.materialized_pos += take;
+            used_tokens += take;
+            prefill_scheduled_tokens += take;
+            packed_items.push((seq.seq_id, slice, start_pos));
+        }
 
         if packed_items.is_empty() {
+            cand_active.retain(|s| s.remaining_decode_budget > 0 || s.is_prefill_pending());
+            if resumed_from_preempted {
+                let _ = self.preempted_pool.pop_front();
+            }
+            self.active_pool = cand_active;
             return Ok(None);
         }
+
+        // Validate packed batch BEFORE mutating scheduler state (`TV-03`).
         let ver = self.batch_epoch;
-        self.batch_epoch += 1;
         let batch = PackedIterationBatch::pack(ver, &packed_items, max_context_window)?;
+
+        // Atomic commit after pack validation succeeds.
+        if resumed_from_preempted {
+            let _ = self.preempted_pool.pop_front();
+        }
+        cand_active.retain(|s| s.remaining_decode_budget > 0 || s.is_prefill_pending());
+        self.active_pool = cand_active;
+        self.batch_epoch += 1;
+        if decode_indices.len() > decode_scheduled {
+            self.decode_rr_cursor = rr_start.wrapping_add(decode_scheduled.max(1));
+        } else {
+            self.decode_rr_cursor = 0;
+        }
+        if !prefill_indices.is_empty() && prefill_scheduled_tokens == 0 {
+            self.prefill_starved_steps = self.prefill_starved_steps.saturating_add(1);
+        } else {
+            self.prefill_starved_steps = 0;
+        }
         Ok(Some(batch))
     }
 }
@@ -487,5 +564,89 @@ mod tests {
         assert_eq!(snap.cancelled_total, 1);
         assert_eq!(snap.step_ticks_total, 1);
         assert_eq!(snap.used_memory_bytes, 0);
+    }
+
+    #[test]
+    fn t05_decode_priority_holds_regardless_of_queue_order_and_anti_starvation_works() {
+        for prefill_first in [true, false] {
+            let mut sched =
+                ContinuousScheduler::new(AdmissionConfig::default(), ByteSize(64 * 1024 * 1024));
+            let long_prefill = ActiveContinuousSeq {
+                seq_id: SeqId(10),
+                priority: 1,
+                prompt_tokens: (0..400).map(TokenId).collect(),
+                materialized_pos: 0,
+                frontier_token: TokenId(399),
+                remaining_decode_budget: 8,
+            };
+            let active_decode = ActiveContinuousSeq {
+                seq_id: SeqId(20),
+                priority: 1,
+                prompt_tokens: vec![TokenId(1), TokenId(2), TokenId(3), TokenId(4)],
+                materialized_pos: 3,
+                frontier_token: TokenId(4),
+                remaining_decode_budget: 8,
+            };
+            if prefill_first {
+                sched.enroll_active_sequence(long_prefill);
+                sched.enroll_active_sequence(active_decode);
+            } else {
+                sched.enroll_active_sequence(active_decode);
+                sched.enroll_active_sequence(long_prefill);
+            }
+
+            let step = sched
+                .build_mixed_continuous_step(256, 256, 1024)
+                .unwrap()
+                .unwrap();
+            // Decode Seq(20) MUST be scheduled first with 1 token, leaving <= 255 for Prefill Seq(10).
+            assert_eq!(step.seq_ids, vec![SeqId(20), SeqId(10)]);
+            assert_eq!(step.ragged_desc.cu_seqlens, vec![0, 1, 256]);
+        }
+
+        // Budget=1 with 2 Decodes rotates fairly across steps.
+        let mut rr = ContinuousScheduler::new(AdmissionConfig::default(), ByteSize(1024 * 1024));
+        for id in [1_u64, 2] {
+            rr.enroll_active_sequence(ActiveContinuousSeq {
+                seq_id: SeqId(id),
+                priority: 1,
+                prompt_tokens: vec![TokenId(1), TokenId(2)],
+                materialized_pos: 1,
+                frontier_token: TokenId(2),
+                remaining_decode_budget: 3,
+            });
+        }
+        let s1 = rr.build_mixed_continuous_step(1, 1, 128).unwrap().unwrap();
+        let s2 = rr.build_mixed_continuous_step(1, 1, 128).unwrap().unwrap();
+        assert_eq!(s1.seq_ids, vec![SeqId(1)]);
+        assert_eq!(s2.seq_ids, vec![SeqId(2)]);
+    }
+
+    #[test]
+    fn t06_pack_failure_rolls_back_all_scheduler_state_atomically() {
+        let mut sched = ContinuousScheduler::new(AdmissionConfig::default(), ByteSize(1024 * 1024));
+        // Sequence already at start_pos == max_context_window (64) needing 1 decode token -> pack MUST fail.
+        sched.enroll_active_sequence(ActiveContinuousSeq {
+            seq_id: SeqId(99),
+            priority: 0,
+            prompt_tokens: (0..65).map(TokenId).collect(),
+            materialized_pos: 64,
+            frontier_token: TokenId(64),
+            remaining_decode_budget: 2,
+        });
+        let before_snap = sched.snapshot();
+        let before_pos = sched.active_pool[0].materialized_pos;
+        let before_budget = sched.active_pool[0].remaining_decode_budget;
+
+        let err = sched.schedule_step(16, 16, 64).unwrap_err();
+        assert!(matches!(err, CoreError::InputLengthExceeded { .. }));
+
+        // Verify ZERO state mutation after pack error (`TV-03` / `T06`).
+        let after_snap = sched.snapshot();
+        assert_eq!(after_snap.batch_epoch, before_snap.batch_epoch);
+        assert_eq!(after_snap.step_ticks_total, before_snap.step_ticks_total);
+        assert_eq!(sched.active_pool.len(), 1);
+        assert_eq!(sched.active_pool[0].materialized_pos, before_pos);
+        assert_eq!(sched.active_pool[0].remaining_decode_budget, before_budget);
     }
 }
