@@ -1004,6 +1004,18 @@ mod tests {
         assert_eq!(parsed.tool_calls[0].name, "read");
         assert_eq!(parsed.tool_calls[0].arguments, "{\"path\":\".\"}");
 
+        let raw_embedded = "Creating game now.file_write{\"name\":\"file_write\",\"args\":{\"path\":\"neon_breaker.html\",\"content\":\"<html></html>\"}}";
+        let parsed2 = super::super::parse_assistant_output(raw_embedded, &[], true, "stop");
+        assert_eq!(parsed2.finish_reason, "tool_calls");
+        assert_eq!(parsed2.content, "Creating game now.");
+        assert_eq!(parsed2.tool_calls.len(), 1);
+        assert_eq!(parsed2.tool_calls[0].name, "file_write");
+        assert!(
+            parsed2.tool_calls[0]
+                .arguments
+                .contains("neon_breaker.html")
+        );
+
         let tools =
             vec![parse_json(r#"{"type":"function","function":{"name":"file_write"}}"#).unwrap()];
         let msgs = vec![ChatMessage {
@@ -1454,6 +1466,37 @@ pub(super) fn extract_triple_brace_tool_calls(
         } else {
             kept.push_str("{{{");
             rest = &rest[pos + 3..];
+        }
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// Extracts Inkling-2 embedded `<fn_name?>{"name":"...","args":{...}}` tool calls
+/// (e.g. `file_write{"name":"file_write","args":{...}}`) into OpenAI [`ToolCallSpec`] entries.
+pub(super) fn extract_embedded_json_tool_calls(
+    input: &str,
+    tool_calls: &mut Vec<ToolCallSpec>,
+) -> String {
+    let mut kept = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("{\"name\":") {
+        let json_slice = &rest[pos..];
+        let Some(end_rel) = find_balanced_json_object_end(json_slice) else {
+            kept.push_str(rest);
+            return kept;
+        };
+        let obj_str = &json_slice[..end_rel];
+        if let Some(tc) = parse_tool_call_json(obj_str, tool_calls.len()) {
+            let prefix = &rest[..pos];
+            // Strip an optional immediately preceding bare tool name (e.g. `file_write{"name":"file_write"...}`).
+            let trimmed_prefix = prefix.strip_suffix(&tc.name).unwrap_or(prefix);
+            kept.push_str(trimmed_prefix);
+            tool_calls.push(tc);
+            rest = &json_slice[end_rel..];
+        } else {
+            kept.push_str(&rest[..pos + 8]);
+            rest = &rest[pos + 8..];
         }
     }
     kept.push_str(rest);

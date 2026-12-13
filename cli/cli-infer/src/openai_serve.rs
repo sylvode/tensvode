@@ -874,6 +874,12 @@ pub fn parse_assistant_output(
                 content = kept.trim().to_string();
             }
         }
+        if tool_calls.is_empty() && content.contains("{\"name\":") {
+            let kept = ext::extract_embedded_json_tool_calls(&content, &mut tool_calls);
+            if !tool_calls.is_empty() {
+                content = kept.trim().to_string();
+            }
+        }
         let candidate = strip_code_fence(&content);
         if tool_calls.is_empty() && candidate.starts_with('{') {
             if let Some(tc) = parse_tool_call_json(candidate, 0) {

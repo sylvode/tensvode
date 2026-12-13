@@ -210,6 +210,11 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                             }
                         }
                     }
+                    if self.pending.as_bytes().get(p) == Some(&b'{')
+                        && self.pending[p..].starts_with("{{{")
+                    {
+                        p += 2;
+                    }
                     let p = match expect_lits(&self.pending, p, &["{", "\"name\"", ":"]) {
                         Ok(Some(n)) => n,
                         Ok(None) => break,
@@ -249,10 +254,14 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                     let p = match expect_lits(&self.pending, p, &[",", "\"arguments\"", ":"]) {
                         Ok(Some(n)) => n,
                         Ok(None) => break,
-                        Err(()) => {
-                            self.tool_phase = ToolStreamPhase::Done;
-                            break;
-                        }
+                        Err(()) => match expect_lits(&self.pending, p, &[",", "\"args\"", ":"]) {
+                            Ok(Some(n)) => n,
+                            Ok(None) => break,
+                            Err(()) => {
+                                self.tool_phase = ToolStreamPhase::Done;
+                                break;
+                            }
+                        },
                     };
                     let Some(&c) = self.pending.as_bytes().get(p) else {
                         break;
@@ -385,10 +394,15 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         .has_tools
                         .then(|| self.pending.find("<function="))
                         .flatten();
-                    let tool_pos = match (tc_pos, fn_pos) {
-                        (Some(a), Some(b)) => Some(a.min(b)),
-                        (a, b) => a.or(b),
-                    };
+                    let tri_pos = self.has_tools.then(|| self.pending.find("{{{")).flatten();
+                    let json_pos = self
+                        .has_tools
+                        .then(|| self.pending.find("{\"name\":"))
+                        .flatten();
+                    let tool_pos = [tc_pos, fn_pos, tri_pos, json_pos]
+                        .into_iter()
+                        .flatten()
+                        .min();
                     let think_pos = self.pending.find("<think>");
                     if let Some(idx) = tool_pos.filter(|&i| think_pos.is_none_or(|t| i < t)) {
                         let chunk: String = self.pending.drain(..idx).collect();
@@ -401,7 +415,7 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         self.mode = SseStreamMode::Thinking;
                     } else {
                         let tags: &[&str] = if self.has_tools {
-                            &["<tool_call>", "<function=", "<think>"]
+                            &["<tool_call>", "<function=", "{{{", "{\"name\":", "<think>"]
                         } else {
                             &["<tool_call>", "<think>"]
                         };

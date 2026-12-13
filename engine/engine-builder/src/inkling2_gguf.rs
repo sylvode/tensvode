@@ -1497,14 +1497,16 @@ impl Inkling2GgufEngine {
         let prompt_len = encoded.tokens.len();
 
         if let Some(gpu) = &self.resident_gpu {
-            if session.pos == 0 {
-                gpu.reset_state()?;
-            }
-            let restored_prefix = gpu.seq_pos()?;
             let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
-            if prompt_u32.len() > 1 {
-                gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
-            }
+            let restored_prefix = if session.pos == 0 {
+                gpu.prepare_prefill_with_prefix_cache(&prompt_u32)?
+            } else {
+                let prev = gpu.seq_pos()?;
+                if prompt_u32.len() > 1 {
+                    gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
+                }
+                prev
+            };
             let mut next_tok = gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?;
             let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 

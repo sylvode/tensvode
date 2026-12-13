@@ -210,6 +210,7 @@ struct ResidentInkling2Inner {
     spec_steps: usize,
     spec_accepted_total: usize,
     adaptive_guard: AdaptiveSpecGuard,
+    cached_tokens: Vec<u32>,
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -248,7 +249,7 @@ impl ResidentInkling2Driver {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(8192);
+            .unwrap_or(16384);
 
         let token_embd_q8 = reader.read_tensor_raw_bytes("token_embd.weight")?;
         let token_embd_norm = read_f32_vec(reader, "token_embd_norm.weight")?;
@@ -530,6 +531,7 @@ impl ResidentInkling2Driver {
                 spec_steps: 0,
                 spec_accepted_total: 0,
                 adaptive_guard: AdaptiveSpecGuard::new(force_draft),
+                cached_tokens: Vec::new(),
             }),
             has_dspark,
         }))
@@ -556,7 +558,46 @@ impl ResidentInkling2Driver {
         guard.spec_steps = 0;
         guard.spec_accepted_total = 0;
         guard.adaptive_guard.reset();
+        guard.cached_tokens.clear();
         Ok(())
+    }
+
+    /// Reuses resident GPU KV + DSpark state whenever `prompt_u32` strictly extends the exact
+    /// token prefix already materialized on GPU; otherwise resets state cleanly and prefills
+    /// `prompt_u32[..len - 1]`. Returns the number of cached prefix tokens reused.
+    pub(crate) fn prepare_prefill_with_prefix_cache(
+        &self,
+        prompt_u32: &[u32],
+    ) -> CoreResult<usize> {
+        let prefill_end = prompt_u32.len().saturating_sub(1);
+        let (restored, start_idx) = {
+            let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 resident Metal mutex poisoned",
+            })?;
+            let cached_len = guard.cached_tokens.len();
+            if cached_len > 0
+                && cached_len <= prefill_end
+                && cached_len == guard.session.seq_pos()
+                && prompt_u32.starts_with(&guard.cached_tokens)
+            {
+                (cached_len, cached_len)
+            } else {
+                guard.session.reset_state();
+                if let Some(ref mut d) = guard.drafter {
+                    d.reset_state();
+                }
+                guard.spec_steps = 0;
+                guard.spec_accepted_total = 0;
+                guard.adaptive_guard.reset();
+                guard.cached_tokens.clear();
+                (0, 0)
+            }
+        };
+        if start_idx < prefill_end {
+            self.prefill_tokens(&prompt_u32[start_idx..prefill_end])?;
+        }
+        Ok(restored)
     }
 
     pub(crate) fn seq_pos(&self) -> CoreResult<usize> {
@@ -579,6 +620,7 @@ impl ResidentInkling2Driver {
             session,
             drafter,
             adaptive_guard,
+            cached_tokens,
             ..
         } = &mut *guard;
         if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
@@ -595,15 +637,27 @@ impl ResidentInkling2Driver {
                         device: DeviceId(0),
                         reason: "DSpark fused prefill commit+inject failed",
                     })?;
+                if cached_tokens.len() == start_pos {
+                    cached_tokens.extend_from_slice(chunk);
+                } else {
+                    cached_tokens.clear();
+                }
             }
             Ok(())
         } else {
+            let start_pos = session.seq_pos();
             session
                 .prefill_tokens_batch(tokens)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal prefill failed",
-                })
+                })?;
+            if cached_tokens.len() == start_pos {
+                cached_tokens.extend_from_slice(tokens);
+            } else {
+                cached_tokens.clear();
+            }
+            Ok(())
         }
     }
 
@@ -624,8 +678,10 @@ impl ResidentInkling2Driver {
             session,
             drafter,
             adaptive_guard,
+            cached_tokens,
             ..
         } = &mut *guard;
+        cached_tokens.clear();
         let active_dspark = drafter.is_some() && !adaptive_guard.is_disabled();
         for chunk in embeds.chunks(8 * n_embd) {
             let n_tok = chunk.len() / n_embd;
@@ -665,10 +721,11 @@ impl ResidentInkling2Driver {
             session,
             drafter,
             adaptive_guard,
+            cached_tokens,
             ..
         } = &mut *guard;
-        if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
-            let start_pos = session.seq_pos();
+        let start_pos = session.seq_pos();
+        let out = if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
             let t_m1 = Instant::now();
             let toks = session
                 .verify_tokens_batch(&[token_id], true, true)
@@ -677,26 +734,26 @@ impl ResidentInkling2Driver {
                     reason: "Inkling2 Metal first-token verify failed",
                 })?;
             adaptive_guard.record_m1_verify_ms(t_m1.elapsed().as_secs_f64() * 1000.0);
-            session
-                .commit_verified_batch(1)
+            d.commit_and_inject(session, start_pos, 1)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
-                    reason: "Inkling2 Metal first-token commit failed",
+                    reason: "DSpark first-token fused commit+inject failed",
                 })?;
-            d.inject_from_target(session, start_pos, 1)
-                .map_err(|_| CoreError::DeviceFault {
-                    device: DeviceId(0),
-                    reason: "DSpark first-token context inject failed",
-                })?;
-            Ok(toks[0])
+            toks[0]
         } else {
             session
                 .step_token_argmax(token_id)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal step_argmax failed",
-                })
+                })?
+        };
+        if cached_tokens.len() == start_pos {
+            cached_tokens.push(token_id);
+        } else {
+            cached_tokens.clear();
         }
+        Ok(out)
     }
 
     pub(crate) fn step_argmax(&self, token_id: u32) -> CoreResult<u32> {
@@ -704,13 +761,21 @@ impl ResidentInkling2Driver {
             device: DeviceId(0),
             reason: "Inkling2 resident Metal mutex poisoned",
         })?;
-        guard
-            .session
-            .step_token_argmax(token_id)
-            .map_err(|_| CoreError::DeviceFault {
-                device: DeviceId(0),
-                reason: "Inkling2 Metal step_argmax failed",
-            })
+        let start_pos = guard.session.seq_pos();
+        let out =
+            guard
+                .session
+                .step_token_argmax(token_id)
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal step_argmax failed",
+                })?;
+        if guard.cached_tokens.len() == start_pos {
+            guard.cached_tokens.push(token_id);
+        } else {
+            guard.cached_tokens.clear();
+        }
+        Ok(out)
     }
 
     /// Executes one lossless DSpark Block-8 draft + batched target verification + rollback step.
@@ -732,8 +797,10 @@ impl ResidentInkling2Driver {
             spec_steps,
             spec_accepted_total,
             adaptive_guard,
+            cached_tokens,
         } = &mut *guard;
         let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) else {
+            let start_pos = session.seq_pos();
             let next =
                 session
                     .step_token_argmax(anchor_tok)
@@ -741,8 +808,20 @@ impl ResidentInkling2Driver {
                         device: DeviceId(0),
                         reason: "Inkling2 Metal step_argmax failed",
                     })?;
+            if cached_tokens.len() == start_pos {
+                cached_tokens.push(anchor_tok);
+            } else {
+                cached_tokens.clear();
+            }
             if next == eos_token_id {
-                let _ = session.prefill_tokens_batch(&[eos_token_id]);
+                let eos_pos = session.seq_pos();
+                if session.prefill_tokens_batch(&[eos_token_id]).is_ok()
+                    && cached_tokens.len() == eos_pos
+                {
+                    cached_tokens.push(eos_token_id);
+                } else {
+                    cached_tokens.clear();
+                }
                 return Ok(Inkling2SpecStepResult {
                     emitted: Vec::new(),
                     hit_eos: true,
@@ -860,11 +939,24 @@ impl ResidentInkling2Driver {
                 device: DeviceId(0),
                 reason: "DSpark fused commit_and_inject failed",
             })?;
+        if cached_tokens.len() == anchor_pos {
+            cached_tokens.extend_from_slice(&block[..n_commit]);
+        } else {
+            cached_tokens.clear();
+        }
 
         if hit_eos && !eos_was_in_block {
             let eos_pos = session.seq_pos();
-            let _ = session.verify_tokens_batch(&[eos_token_id], false, true);
-            let _ = d.commit_and_inject(session, eos_pos, 1);
+            if session
+                .verify_tokens_batch(&[eos_token_id], false, true)
+                .is_ok()
+                && d.commit_and_inject(session, eos_pos, 1).is_ok()
+                && cached_tokens.len() == eos_pos
+            {
+                cached_tokens.push(eos_token_id);
+            } else {
+                cached_tokens.clear();
+            }
         }
 
         let step_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
@@ -930,6 +1022,13 @@ impl ResidentInkling2Driver {
 
     pub(crate) fn reset_state(&self) -> CoreResult<()> {
         Ok(())
+    }
+
+    pub(crate) fn prepare_prefill_with_prefix_cache(
+        &self,
+        _prompt_u32: &[u32],
+    ) -> CoreResult<usize> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 
     pub(crate) fn seq_pos(&self) -> CoreResult<usize> {
