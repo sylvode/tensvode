@@ -1571,10 +1571,28 @@ pub(crate) mod metal_imp {
     }
 
     include!("metal_qwen4_mtp_verify.rs");
+    include!("metal_qwen4_multislot.rs");
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) use metal_imp::MtpResidentGpuState;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub use metal_imp::Qwen4GpuSlotState;
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+pub struct Qwen4GpuSlotState {
+    pub pos: usize,
+    pub conv_step: usize,
+    pub slot_epoch: u64,
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+impl Qwen4GpuSlotState {
+    pub fn zeroize_all(&mut self) {
+        self.pos = 0;
+        self.conv_step = 0;
+    }
+}
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 impl crate::metal_qwen4_resident::MetalResidentQwen4Session {
@@ -1591,6 +1609,35 @@ impl crate::metal_qwen4_resident::MetalResidentQwen4Session {
     /// Stub for non-macOS or non-`metal`-feature builds.
     pub fn has_fused_verify_draft(&self) -> bool {
         false
+    }
+
+    /// Stub for non-macOS or non-`metal`-feature builds.
+    pub fn alloc_gpu_slot(&self, _slot_epoch: u64) -> Result<Qwen4GpuSlotState, String> {
+        Err("Metal resident Qwen4 multi-slot requires macOS with metal feature".to_string())
+    }
+
+    /// Stub for non-macOS or non-`metal`-feature builds.
+    pub fn save_active_to_slot(
+        &self,
+        _slot: &mut Qwen4GpuSlotState,
+        _pos: usize,
+    ) -> Result<(), String> {
+        Err("Metal resident Qwen4 multi-slot requires macOS with metal feature".to_string())
+    }
+
+    /// Stub for non-macOS or non-`metal`-feature builds.
+    pub fn restore_slot_to_active(&mut self, _slot: &Qwen4GpuSlotState) -> Result<(), String> {
+        Err("Metal resident Qwen4 multi-slot requires macOS with metal feature".to_string())
+    }
+
+    /// Stub for non-macOS or non-`metal`-feature builds.
+    pub fn step_multi_slot_decode_argmax(
+        &mut self,
+        _slots: &mut [&mut Qwen4GpuSlotState],
+        _embs: &[&[f32]],
+        _ples: &[Option<&[f32]>],
+    ) -> Result<Vec<u32>, String> {
+        Err("Metal resident Qwen4 multi-slot requires macOS with metal feature".to_string())
     }
 
     /// Stub for non-macOS or non-`metal`-feature builds.

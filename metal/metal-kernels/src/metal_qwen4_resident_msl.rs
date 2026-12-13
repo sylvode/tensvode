@@ -1399,6 +1399,7 @@ kernel void tv_q4r_ple_gate_and_norm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_k = rsqrt(tg_k[0] / float(n) + p.eps), inv_q = rsqrt(tg_q[0] / float(n) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float dot_acc = 0.0f;
     for (uint i = tid; i < n; i += tg_size) {
         dot_acc = fma(PleKeyOut[base + i] * inv_k * NormKey[base + i], ResHc[base + i] * inv_q * NormQuery[base + i], dot_acc);
@@ -1410,6 +1411,7 @@ kernel void tv_q4r_ple_gate_and_norm(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float s_val = tg_k[0] * rsqrt(float(n));
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float sgn = (s_val > 0.0f) ? 1.0f : ((s_val < 0.0f) ? -1.0f : 0.0f);
     float gate = q4a_sigmoid(sgn * sqrt(max(fabs(s_val), 1e-6f)));
     float sq_g = 0.0f;
@@ -1801,6 +1803,7 @@ kernel void tv_q4r_moe_router_softmax_topk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float max_val = tg_red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float local_sum = 0.0f;
     for (uint e = tid; e < p.num_experts; e += tg_size) {
@@ -1815,6 +1818,7 @@ kernel void tv_q4r_moe_router_softmax_topk(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_sum = (tg_red[0] > 0.0f) ? (1.0f / tg_red[0]) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < p.num_experts; e += tg_size) { tg_logits[e] *= inv_sum; }
 
     float sh_dot = 0.0f;

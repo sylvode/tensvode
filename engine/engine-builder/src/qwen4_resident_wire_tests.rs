@@ -594,5 +594,115 @@ fn full_hc_ple_qwen4_resident_gpu_matches_streaming_cpu_reference() {
     assert_eq!(sampled_rep.prompt_tokens, ref_rep.prompt_tokens);
     assert!(sampled_rep.generated_token_count >= 1 || sampled_rep.finish_reason == "Eos");
 
+    // T09: Real Metal GPU multi-slot shared-weight batched decode (2 concurrent prompts in ONE
+    // MTLCommandBuffer) + mid-flight cancellation parity vs standalone serial baseline!
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+    if full_engine.is_resident_gpu_active() {
+        let serial_a = full_engine.generate_greedy("Hello world", 4).unwrap();
+        let serial_b = full_engine.generate_greedy("H!", 4).unwrap();
+
+        // 1. Run A and B together in shared-weight Metal decode batches.
+        let batch = full_engine
+            .generate_concurrent_batch_greedy(&["Hello world", "H!"], 4, None)
+            .unwrap();
+        assert!(batch.executed_on_metal_gpu);
+        assert!(
+            batch.multi_request_batch_forwards >= 1,
+            "expected at least one true cross-request GPU batch forward"
+        );
+        assert!(batch.weight_reads_saved >= 1);
+        assert_eq!(batch.outputs[0].generated_tokens, serial_a.generated_tokens);
+        assert_eq!(batch.outputs[1].generated_tokens, serial_b.generated_tokens);
+
+        // 2. Cancel slot 0 mid-flight; surviving slot 1 MUST match serial baseline bit-exact!
+        let cancel_step = usize::from(serial_a.generated_tokens.len() > 1);
+        let cancelled = full_engine
+            .generate_concurrent_batch_greedy(&["Hello world", "H!"], 4, Some((0, cancel_step)))
+            .unwrap();
+        assert!(cancelled.outputs[0].cancelled);
+        assert_eq!(cancelled.outputs[0].finish_reason, "Cancelled");
+        assert!(!cancelled.outputs[1].cancelled);
+        assert_eq!(
+            cancelled.outputs[1].generated_tokens,
+            serial_b.generated_tokens
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local Qwen4 GGUF path via TV_LIVE_QWEN4_MODEL"]
+fn t09_live_qwen4_metal_multislot_batch_parity_and_throughput() {
+    let model_path = std::env::var("TV_LIVE_QWEN4_MODEL").unwrap();
+    let engine = Qwen4ExpGgufEngine::open(std::path::Path::new(&model_path)).unwrap();
+    let p_a = "<|im_start|>user\nExplain how quicksort works step by step with time complexity analysis.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
+    let p_b = "<|im_start|>user\nWrite an iterative binary search function in Rust with doc comments and unit tests.<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n";
+
+    let serial_a = engine.generate_greedy(p_a, 48).unwrap();
+    let serial_b = engine.generate_greedy(p_b, 48).unwrap();
+    let slot_m1_a = engine
+        .generate_concurrent_batch_greedy(&[p_a], 48, None)
+        .unwrap();
+    let slot_m1_b = engine
+        .generate_concurrent_batch_greedy(&[p_b], 48, None)
+        .unwrap();
+
+    let batch = engine
+        .generate_concurrent_batch_greedy(&[p_a, p_b], 48, None)
+        .unwrap();
+    eprintln!(
+        "[T09-live-qwen4-metal] batch_forwards={} multi_req_forwards={} weight_reads_saved={} decode_ms={:.1} agg_tok_s={:.2} (serial_a={:.2} serial_b={:.2})",
+        batch.total_batch_forwards,
+        batch.multi_request_batch_forwards,
+        batch.weight_reads_saved,
+        batch.decode_ms,
+        batch.aggregate_tok_s,
+        serial_a.decode_tok_s,
+        serial_b.decode_tok_s,
+    );
+    let first_diff_a = batch.outputs[0]
+        .generated_tokens
+        .iter()
+        .zip(slot_m1_a.outputs[0].generated_tokens.iter())
+        .position(|(a, b)| a != b);
+    let first_diff_b = batch.outputs[1]
+        .generated_tokens
+        .iter()
+        .zip(slot_m1_b.outputs[0].generated_tokens.iter())
+        .position(|(a, b)| a != b);
+    eprintln!(
+        "[T09-parity] m2_vs_m1_a_first_diff={first_diff_a:?} m2_vs_m1_b_first_diff={first_diff_b:?} m1_vs_serial_a={} m1_vs_serial_b={}",
+        slot_m1_a.outputs[0].generated_tokens == serial_a.generated_tokens,
+        slot_m1_b.outputs[0].generated_tokens == serial_b.generated_tokens,
+    );
+    assert!(batch.executed_on_metal_gpu);
+    assert!(batch.multi_request_batch_forwards >= 40);
+    // Both concurrent slots must match M=1 and serial baselines token-for-token across all 48 tokens.
+    assert_eq!(
+        batch.outputs[0].generated_tokens,
+        slot_m1_a.outputs[0].generated_tokens
+    );
+    assert_eq!(
+        batch.outputs[1].generated_tokens,
+        slot_m1_b.outputs[0].generated_tokens
+    );
+    assert_eq!(
+        slot_m1_a.outputs[0].generated_tokens,
+        serial_a.generated_tokens
+    );
+    assert_eq!(
+        slot_m1_b.outputs[0].generated_tokens,
+        serial_b.generated_tokens
+    );
+
+    // Mid-flight cancel slot 0 at step 12 -> slot 1 must still match M=1 baseline token-for-token!
+    let c_batch = engine
+        .generate_concurrent_batch_greedy(&[p_a, p_b], 48, Some((0, 12)))
+        .unwrap();
+    assert!(c_batch.outputs[0].cancelled);
+    assert_eq!(
+        c_batch.outputs[1].generated_tokens,
+        slot_m1_b.outputs[0].generated_tokens
+    );
 }

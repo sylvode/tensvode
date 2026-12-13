@@ -1031,6 +1031,39 @@ impl Qwen4ExpGgufEngine {
         self.generate_impl(prompt, opts, Some(&mut on_delta))
     }
 
+    /// Executes `1..=4` concurrent prompts in a true cross-request shared-weight Metal GPU
+    /// decode batch (`Audit Work Package E` / `T09`), optionally cancelling one slot mid-flight.
+    pub fn generate_concurrent_batch_greedy(
+        &self,
+        prompts: &[&str],
+        max_new_tokens: usize,
+        cancel_slot_at_step: Option<(usize, usize)>,
+    ) -> CoreResult<crate::qwen4_multislot_wire::Qwen4MultiSlotBatchReport> {
+        let mut prompt_id_lists = Vec::with_capacity(prompts.len());
+        for &prompt in prompts {
+            let mut ids = self
+                .tokenizer
+                .encode_bytes(prompt.as_bytes(), Some(prompt))?
+                .tokens;
+            if ids.is_empty() {
+                ids.push(self.tokenizer.bos_token().unwrap_or(TokenId(0)));
+            }
+            prompt_id_lists.push(ids);
+        }
+        if let Some(driver) = &self.resident_gpu {
+            return crate::qwen4_multislot_wire::run_qwen4_multislot_batch_metal(
+                driver,
+                &self.resident_run_ctx(),
+                &prompt_id_lists,
+                max_new_tokens,
+                cancel_slot_at_step,
+            );
+        }
+        Err(CoreError::Unsupported(
+            "generate_concurrent_batch_greedy requires resident Metal GPU backend",
+        ))
+    }
+
     fn generate_impl(
         &self,
         prompt: &str,

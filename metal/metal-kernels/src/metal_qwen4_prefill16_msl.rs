@@ -1001,6 +1001,7 @@ kernel void tv_q4p_router_topk_16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float max_val = tg_red[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float local_sum = 0.0f;
     for (uint e = tid; e < p.num_experts; e += tg_size) {
@@ -1015,6 +1016,7 @@ kernel void tv_q4p_router_topk_16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_sum = (tg_red[0] > 0.0f) ? (1.0f / tg_red[0]) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint e = tid; e < p.num_experts; e += tg_size) { tg_logits[e] *= inv_sum; }
 
     float sh_dot = 0.0f;

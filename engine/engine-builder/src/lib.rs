@@ -11,6 +11,7 @@ pub(crate) mod qwen4_indexer_wire;
 pub(crate) mod qwen4_math;
 pub mod qwen4_mtp;
 pub(crate) mod qwen4_mtp_wire;
+pub mod qwen4_multislot_wire;
 pub(crate) mod qwen4_resident_wire;
 pub mod qwen4_slot_scheduler;
 pub mod qwen4_ssd_kv_bridge;
@@ -27,6 +28,7 @@ pub use inkling2_gguf::{
 };
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
+pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
 pub use vision_gguf::{EncodedVisionTokens, MmprojGgufVisionEncoder, discover_sibling_mmproj};
 pub use vision_image::DecodedRgbImage;
 

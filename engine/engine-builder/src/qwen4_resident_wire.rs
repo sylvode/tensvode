@@ -192,6 +192,14 @@ mod imp {
             self.resident_bytes
         }
 
+        pub(crate) fn lock_state(
+            &self,
+        ) -> CoreResult<std::sync::MutexGuard<'_, ResidentQwen4State>> {
+            self.state.lock().map_err(|_| {
+                CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
+            })
+        }
+
         /// Resets all GPU-resident recurrent states, KV caches, and PLE token history.
         #[allow(dead_code)]
         pub(crate) fn reset_state(&self) -> CoreResult<()> {

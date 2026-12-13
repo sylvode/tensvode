@@ -848,4 +848,73 @@ mod tests {
             .unwrap();
         assert_eq!(worker.admit_pending_requests(), 1);
     }
+
+    #[test]
+    fn t11_long_soak_mixed_short_long_with_periodic_cancel_zero_leaks() {
+        let mut worker = ContinuousBatchWorker::new(BatchWorkerConfig {
+            max_slots: 6,
+            max_queue_depth: 32,
+            total_kv_pages: 96,
+            page_size_tokens: 8,
+            max_step_tokens: 32,
+            prefill_chunk_cap: 16,
+            output_queue_cap: 128,
+        });
+        let mut exec = MockBatchExecutor::default();
+        let total_requests = 480_u64;
+        let mut next_id = 1_u64;
+        let mut cancelled_ids = Vec::new();
+
+        while next_id <= total_requests
+            || worker.used_kv_pages() > 0
+            || worker.in_flight_count() > 0
+        {
+            // Submit a burst of mixed short (4-tok) and long (40-tok) requests whenever queue has room.
+            while next_id <= total_requests {
+                let prompt_len = if next_id % 5 == 0 { 40 } else { 4 };
+                let max_new = if next_id % 3 == 0 { 6 } else { 3 };
+                let req = BatchWorkerRequest {
+                    request_id: RequestId(next_id),
+                    priority: (next_id % 3) as u8,
+                    prompt_tokens: (0..prompt_len)
+                        .map(|k| TokenId((next_id as u32) * 100 + k as u32))
+                        .collect(),
+                    max_new_tokens: max_new,
+                    eos_token_id: TokenId(999_999),
+                };
+                if worker.submit_request(req).is_err() {
+                    break;
+                }
+                // Periodically cancel every 7th request to stress slot reuse & resource reclamation.
+                if next_id % 7 == 0 {
+                    worker.cancel_request(RequestId(next_id));
+                    cancelled_ids.push(RequestId(next_id));
+                }
+                next_id += 1;
+            }
+            if !worker.step_once(&mut exec).unwrap() {
+                break;
+            }
+            assert!(worker.used_kv_pages() <= 96);
+        }
+
+        // After full drain: zero leaked KV pages, zero in-flight receipts, zero malformed batches!
+        assert_eq!(worker.used_kv_pages(), 0);
+        assert_eq!(worker.in_flight_count(), 0);
+        assert_eq!(worker.malformed_batches_rejected(), 0);
+        assert!(worker.traces().iter().any(|t| t.distinct_requests >= 2));
+
+        let mut completed_count = 0_usize;
+        for id in 1..=total_requests {
+            let out = worker.output(RequestId(id)).unwrap();
+            assert!(!out.quarantined);
+            if cancelled_ids.contains(&RequestId(id)) {
+                assert!(out.cancelled);
+            } else {
+                assert!(out.completed);
+                completed_count += 1;
+            }
+        }
+        assert!(completed_count > 400);
+    }
 }
