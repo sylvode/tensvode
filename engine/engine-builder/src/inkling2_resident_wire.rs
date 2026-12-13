@@ -19,7 +19,7 @@ use tensvode_loader_gguf::{
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_metal_core::{
     DsparkConfig, DsparkLayerUpload, DsparkModelUpload, Ink2MoeQuantKind, Inkling2HeaderUpload,
-    Inkling2LayerUpload, Inkling2LoopLayerUpload, Inkling2ResidentConfig,
+    Inkling2LayerUpload, Inkling2LoopLayerUpload, Inkling2PrefixCheckpoint, Inkling2ResidentConfig,
     MetalInkling2DsparkDrafter, MetalResidentInkling2Session,
 };
 
@@ -212,6 +212,9 @@ struct ResidentInkling2Inner {
     adaptive_guard: AdaptiveSpecGuard,
     cached_tokens: Vec<u32>,
     last_first_token: Option<u32>,
+    checkpoint: Option<Inkling2PrefixCheckpoint>,
+    checkpoint_tokens: Vec<u32>,
+    checkpoint_has_dspark: bool,
     max_seq_len: usize,
 }
 
@@ -535,6 +538,9 @@ impl ResidentInkling2Driver {
                 adaptive_guard: AdaptiveSpecGuard::new(force_draft),
                 cached_tokens: Vec::new(),
                 last_first_token: None,
+                checkpoint: None,
+                checkpoint_tokens: Vec::new(),
+                checkpoint_has_dspark: false,
                 max_seq_len,
             }),
             has_dspark,
@@ -564,12 +570,17 @@ impl ResidentInkling2Driver {
         guard.adaptive_guard.reset();
         guard.cached_tokens.clear();
         guard.last_first_token = None;
+        guard.checkpoint_tokens.clear();
+        guard.checkpoint_has_dspark = false;
         Ok(())
     }
 
     /// Reuses resident GPU KV + DSpark state whenever `prompt_u32` matches or strictly extends
-    /// the exact token prefix already materialized on GPU; otherwise resets state cleanly and
-    /// prefills `prompt_u32[..len - 1]`. Returns `(restored_prefix, cached_first_token)`.
+    /// the exact token prefix already materialized on GPU, or rolls back bit-for-bit to the
+    /// saved GPU LCP checkpoint (short-conv + SWA KV + DSpark `f_rnn_last`) when `prompt_u32`
+    /// extends a prior turn's prompt prefix. Prefills only the delta via tiled `B=128` Metal
+    /// kernels and refreshes the LCP checkpoint at `prefill_end`.
+    /// Returns `(restored_prefix, cached_first_token)`.
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         prompt_u32: &[u32],
@@ -585,9 +596,54 @@ impl ResidentInkling2Driver {
                 && cached_len == prompt_u32.len()
                 && cached_len == guard.session.seq_pos()
                 && guard.cached_tokens.as_slice() == prompt_u32;
+            let ckpt_len = guard.checkpoint_tokens.len();
+            let can_restore_ckpt = ckpt_len > 0
+                && ckpt_len <= prefill_end
+                && guard.checkpoint.as_ref().map(|c| c.pos()) == Some(ckpt_len)
+                && guard.checkpoint_has_dspark == guard.drafter.is_some()
+                && prompt_u32.starts_with(&guard.checkpoint_tokens);
+
             if exact_retry {
                 if let Some(first_tok) = guard.last_first_token {
                     (cached_len, prefill_end, Some(first_tok))
+                } else if can_restore_ckpt {
+                    let ResidentInkling2Inner {
+                        session,
+                        drafter,
+                        checkpoint,
+                        checkpoint_tokens,
+                        cached_tokens,
+                        last_first_token,
+                        spec_steps,
+                        spec_accepted_total,
+                        adaptive_guard,
+                        ..
+                    } = &mut *guard;
+                    if let Some(ckpt) = checkpoint.as_ref() {
+                        session
+                            .restore_prefix_checkpoint(ckpt, drafter.as_mut())
+                            .map_err(|_| CoreError::DeviceFault {
+                                device: DeviceId(0),
+                                reason: "Inkling2 LCP checkpoint restore failed",
+                            })?;
+                        cached_tokens.clear();
+                        cached_tokens.extend_from_slice(checkpoint_tokens);
+                        *last_first_token = None;
+                        *spec_steps = 0;
+                        *spec_accepted_total = 0;
+                        adaptive_guard.reset();
+                        (ckpt_len, ckpt_len, None)
+                    } else {
+                        session.reset_state();
+                        if let Some(d) = drafter {
+                            d.reset_state();
+                        }
+                        *spec_steps = 0;
+                        *spec_accepted_total = 0;
+                        adaptive_guard.reset();
+                        cached_tokens.clear();
+                        (0, 0, None)
+                    }
                 } else {
                     guard.session.reset_state();
                     if let Some(ref mut d) = guard.drafter {
@@ -606,6 +662,54 @@ impl ResidentInkling2Driver {
             {
                 guard.last_first_token = None;
                 (cached_len, cached_len, None)
+            } else if can_restore_ckpt {
+                let ResidentInkling2Inner {
+                    session,
+                    drafter,
+                    checkpoint,
+                    checkpoint_tokens,
+                    cached_tokens,
+                    last_first_token,
+                    spec_steps,
+                    spec_accepted_total,
+                    adaptive_guard,
+                    profile,
+                    ..
+                } = &mut *guard;
+                if let Some(ckpt) = checkpoint.as_ref() {
+                    let t_cp = Instant::now();
+                    session
+                        .restore_prefix_checkpoint(ckpt, drafter.as_mut())
+                        .map_err(|_| CoreError::DeviceFault {
+                            device: DeviceId(0),
+                            reason: "Inkling2 LCP checkpoint restore failed",
+                        })?;
+                    cached_tokens.clear();
+                    cached_tokens.extend_from_slice(checkpoint_tokens);
+                    *last_first_token = None;
+                    *spec_steps = 0;
+                    *spec_accepted_total = 0;
+                    adaptive_guard.reset();
+                    if *profile {
+                        eprintln!(
+                            "[ink2-lcp] restored checkpoint pos={ckpt_len} in {:.2}ms (delta={})",
+                            t_cp.elapsed().as_secs_f64() * 1000.0,
+                            prefill_end.saturating_sub(ckpt_len)
+                        );
+                    }
+                    (ckpt_len, ckpt_len, None)
+                } else {
+                    session.reset_state();
+                    if let Some(d) = drafter {
+                        d.reset_state();
+                    }
+                    *spec_steps = 0;
+                    *spec_accepted_total = 0;
+                    adaptive_guard.reset();
+                    cached_tokens.clear();
+                    *last_first_token = None;
+                    (0, 0, None)
+                }
             } else {
                 guard.session.reset_state();
                 if let Some(ref mut d) = guard.drafter {
@@ -621,6 +725,52 @@ impl ResidentInkling2Driver {
         };
         if exact_first_tok.is_none() && start_idx < prefill_end {
             self.prefill_tokens(&prompt_u32[start_idx..prefill_end])?;
+        }
+        // Refresh bit-exact GPU LCP checkpoint at `prefill_end` so subsequent multi-turn tool calls
+        // that diverge at or after the assistant boundary skip re-prefilling the entire prefix.
+        if exact_first_tok.is_none() && prefill_end >= 32 {
+            let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 resident Metal mutex poisoned",
+            })?;
+            let ResidentInkling2Inner {
+                session,
+                drafter,
+                cached_tokens,
+                checkpoint,
+                checkpoint_tokens,
+                checkpoint_has_dspark,
+                profile,
+                ..
+            } = &mut *guard;
+            let already_saved = checkpoint_tokens.len() == prefill_end
+                && checkpoint_tokens.as_slice() == &prompt_u32[..prefill_end]
+                && checkpoint.as_ref().map(|c| c.pos()) == Some(prefill_end);
+            let dspark_synced = drafter
+                .as_ref()
+                .map(|d| d.ctx_len() == session.seq_pos())
+                .unwrap_or(true);
+            if !already_saved
+                && session.seq_pos() == prefill_end
+                && cached_tokens.len() == prefill_end
+                && dspark_synced
+            {
+                let t_sv = Instant::now();
+                if session
+                    .save_prefix_checkpoint(checkpoint, drafter.as_ref())
+                    .is_ok()
+                {
+                    checkpoint_tokens.clear();
+                    checkpoint_tokens.extend_from_slice(&prompt_u32[..prefill_end]);
+                    *checkpoint_has_dspark = drafter.is_some();
+                    if *profile {
+                        eprintln!(
+                            "[ink2-lcp] saved checkpoint pos={prefill_end} in {:.2}ms",
+                            t_sv.elapsed().as_secs_f64() * 1000.0
+                        );
+                    }
+                }
+            }
         }
         Ok((restored, exact_first_tok))
     }
@@ -657,18 +807,19 @@ impl ResidentInkling2Driver {
             ..
         } = &mut *guard;
         if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
-            for chunk in tokens.chunks(8) {
+            let tile = session.prefill_tile_size();
+            for chunk in tokens.chunks(tile) {
                 let start_pos = session.seq_pos();
                 session
-                    .verify_tokens_batch(chunk, false, true)
+                    .prefill_tile(chunk, true)
                     .map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
-                        reason: "Inkling2 Metal batched prefill failed",
+                        reason: "Inkling2 Metal tiled prefill failed",
                     })?;
-                d.commit_and_inject(session, start_pos, chunk.len())
+                d.inject_from_prefill_taps(session, start_pos, chunk.len())
                     .map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
-                        reason: "DSpark fused prefill commit+inject failed",
+                        reason: "DSpark tiled prefill tap injection failed",
                     })?;
                 if cached_tokens.len() == start_pos {
                     cached_tokens.extend_from_slice(chunk);

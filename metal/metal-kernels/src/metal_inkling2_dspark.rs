@@ -498,6 +498,189 @@ mod imp {
             self.ctx_len
         }
 
+        pub(crate) fn set_ctx_len(&mut self, len: usize) {
+            self.ctx_len = len;
+        }
+
+        pub(crate) fn f_rnn_last_mtl(&self) -> &MtlBuf {
+            &self.scratch.f_rnn_last
+        }
+
+        /// Injects `count` (`1..=128`) prefilled target tokens' tapped features (`[5, 23, 41, 48]`)
+        /// directly from `target.prefill_taps_mtl_buffer()` into DSpark's 3-layer context KV cache
+        /// in chunks of 8 inside ONE single concurrent `MTLCommandBuffer`, updating `f_rnn_last`
+        /// from the final token (`count - 1`).
+        pub fn inject_from_prefill_taps(
+            &mut self,
+            target: &MetalResidentInkling2Session,
+            start_pos: usize,
+            count: usize,
+        ) -> Result<(), String> {
+            if count == 0 {
+                return Ok(());
+            }
+            if start_pos + count > self.cfg.max_seq_len {
+                return Err("DSpark context cache exceeded max_seq_len".to_string());
+            }
+            let Some(taps) = target.prefill_taps_mtl_buffer() else {
+                return self.inject_from_target(target, start_pos, count);
+            };
+            let queue = target.shared_queue_mtl();
+            let cmd_buf = queue
+                .commandBuffer()
+                .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+            // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+            let encoder = encoder
+                .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+
+            let n_embd = self.cfg.n_embd;
+            let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+            let tap_tok_bytes = self.cfg.n_target * n_embd * core::mem::size_of::<f32>();
+            let tptg256 = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let tptg128 = MtlSize {
+                width: 128,
+                height: 1,
+                depth: 1,
+            };
+            let tg1 = MtlSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+
+            // Compute f_rnn for the final prefilled token (`count - 1`) into `f_rnn_last`.
+            let last_tap_byte_off = (count - 1) * tap_tok_bytes;
+            let mix_last_p = DspCtxMixParams {
+                n_embd: n_embd as u32,
+                n_target: self.cfg.n_target as u32,
+                batch_m: 1,
+                eps: self.cfg.rms_norm_eps,
+            };
+            // SAFETY: active encoder; buffers remain alive past completion.
+            unsafe {
+                let _: () = msg_send![&*encoder, setComputePipelineState: &*self.psos.ctx_mix_norm];
+                let _: () = msg_send![&*encoder, setBuffer: &**taps, offset: last_tap_byte_off, atIndex: 0_usize];
+                let _: () = msg_send![&*encoder, setBuffer: &*self.markov_ctx_mix, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![&*encoder, setBuffer: &*self.markov_ctx_norm, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![&*encoder, setBuffer: &*self.scratch.f_rnn_last, offset: 0_usize, atIndex: 3_usize];
+                let _: () = msg_send![
+                    &*encoder,
+                    setBytes: core::ptr::from_ref(&mix_last_p).cast::<c_void>(),
+                    length: core::mem::size_of::<DspCtxMixParams>(),
+                    atIndex: 4_usize
+                ];
+                let _: () =
+                    msg_send![&*encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
+            }
+
+            let mut off = 0_usize;
+            while off < count {
+                let c = (count - off).min(MAX_INK2_VERIFY_BATCH);
+                let tap_off_bytes = off * tap_tok_bytes;
+                let mix_p = DspCtxMixParams {
+                    n_embd: n_embd as u32,
+                    n_target: self.cfg.n_target as u32,
+                    batch_m: c as u32,
+                    eps: self.cfg.rms_norm_eps,
+                };
+                let tg_m = MtlSize {
+                    width: c,
+                    height: 1,
+                    depth: 1,
+                };
+                let kv_inj_p = DspKvInjectParams {
+                    n_head_kv: self.cfg.n_head_kv as u32,
+                    head_dim: self.cfg.head_dim as u32,
+                    start_pos: (start_pos + off) as u32,
+                    batch_m: c as u32,
+                    eps: self.cfg.rms_norm_eps,
+                    rope_theta: self.cfg.rope_freq_base,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let tg_kv = MtlSize {
+                    width: self.cfg.n_head_kv,
+                    height: c,
+                    depth: 1,
+                };
+                for layer in &self.layers {
+                    // SAFETY: active encoder; buffers remain alive past completion.
+                    unsafe {
+                        let _: () =
+                            msg_send![&*encoder, setComputePipelineState: &*self.psos.ctx_mix_norm];
+                        let _: () = msg_send![&*encoder, setBuffer: &**taps, offset: tap_off_bytes, atIndex: 0_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*layer.ctx_mix, offset: 0_usize, atIndex: 1_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*layer.ctx_norm, offset: 0_usize, atIndex: 2_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*self.scratch.ctx_mixed, offset: 0_usize, atIndex: 3_usize];
+                        let _: () = msg_send![
+                            &*encoder,
+                            setBytes: core::ptr::from_ref(&mix_p).cast::<c_void>(),
+                            length: core::mem::size_of::<DspCtxMixParams>(),
+                            atIndex: 4_usize
+                        ];
+                        let _: () = msg_send![&*encoder, dispatchThreadgroups: tg_m, threadsPerThreadgroup: tptg256];
+                    }
+                    memory_barrier(&encoder);
+                    self.encode_gemm_q8(
+                        &encoder,
+                        &self.scratch.ctx_mixed,
+                        &layer.attn_k_ctx,
+                        &self.scratch.ctx_k_raw,
+                        n_embd,
+                        kv_dim,
+                        c,
+                    );
+                    self.encode_gemm_q8(
+                        &encoder,
+                        &self.scratch.ctx_mixed,
+                        &layer.attn_v_ctx,
+                        &self.scratch.ctx_v_raw,
+                        n_embd,
+                        kv_dim,
+                        c,
+                    );
+                    memory_barrier(&encoder);
+                    // SAFETY: active encoder; buffers remain alive past completion.
+                    unsafe {
+                        let _: () = msg_send![
+                            &*encoder,
+                            setComputePipelineState: &*self.psos.kv_ctx_norm_rope_store
+                        ];
+                        let _: () = msg_send![&*encoder, setBuffer: &*self.scratch.ctx_k_raw, offset: 0_usize, atIndex: 0_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*self.scratch.ctx_v_raw, offset: 0_usize, atIndex: 1_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*layer.attn_k_ctx_norm, offset: 0_usize, atIndex: 2_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*layer.ctx_k_cache, offset: 0_usize, atIndex: 3_usize];
+                        let _: () = msg_send![&*encoder, setBuffer: &*layer.ctx_v_cache, offset: 0_usize, atIndex: 4_usize];
+                        let _: () = msg_send![
+                            &*encoder,
+                            setBytes: core::ptr::from_ref(&kv_inj_p).cast::<c_void>(),
+                            length: core::mem::size_of::<DspKvInjectParams>(),
+                            atIndex: 5_usize
+                        ];
+                        let _: () = msg_send![&*encoder, dispatchThreadgroups: tg_kv, threadsPerThreadgroup: tptg128];
+                    }
+                    memory_barrier(&encoder);
+                }
+                off += c;
+            }
+
+            // SAFETY: active encoder.
+            unsafe {
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            self.ctx_len = start_pos + count;
+            Ok(())
+        }
+
         /// Returns the configured maximum draft tokens per block (`block_size - 1 = 7`).
         #[must_use]
         pub fn max_draft_tokens(&self) -> usize {
@@ -1376,6 +1559,14 @@ mod imp {
             0
         }
         pub fn inject_from_target(
+            &mut self,
+            _target: &MetalResidentInkling2Session,
+            _start_pos: usize,
+            _count: usize,
+        ) -> Result<(), String> {
+            Err("MetalInkling2DsparkDrafter requires feature = \"metal\"".to_string())
+        }
+        pub fn inject_from_prefill_taps(
             &mut self,
             _target: &MetalResidentInkling2Session,
             _start_pos: usize,

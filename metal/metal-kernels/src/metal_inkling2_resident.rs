@@ -27,6 +27,7 @@ mod imp {
         MtlSize, alloc_shared_buffer, check_command_buffer_status, compile_library,
         create_shared_f32_buffer, create_shared_u8_buffer, pipeline_from_library,
     };
+    use crate::metal_inkling2_prefill_msl::MAX_INK2_PREFILL_BATCH;
     use crate::metal_inkling2_resident_msl::MSL_INKLING2_RESIDENT_SOURCE;
     pub(crate) use crate::metal_inkling2_resident_types::{
         GpuInk2Layer, GpuInk2LoopLayer, GpuInk2SlotState, MtlBuf,
@@ -42,7 +43,8 @@ mod imp {
 
     use super::{
         Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload,
-        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, validate_header, validate_upload, verify,
+        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, prefill, validate_header, validate_upload,
+        verify,
     };
 
     pub(super) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -193,6 +195,7 @@ mod imp {
         pub(super) slots: Vec<GpuInk2SlotState>,
         pub(super) scratch: GpuInk2Scratch,
         pub(super) v_scratch: verify::Ink2VerifyScratch,
+        pub(super) p_state: Option<prefill::Ink2PrefillState>,
         pub(super) seq_pos: usize,
         pub(super) lm_stage1_groups: usize,
         pub(super) profile: u8,
@@ -385,7 +388,7 @@ mod imp {
                 };
                 let is_swa = layers[ip].is_swa;
                 let cap = if is_swa {
-                    cfg.sliding_window + MAX_INK2_VERIFY_BATCH
+                    cfg.sliding_window + MAX_INK2_PREFILL_BATCH
                 } else {
                     cfg.max_seq_len.max(64)
                 };
@@ -465,6 +468,7 @@ mod imp {
                 slots,
                 scratch,
                 v_scratch,
+                p_state: None,
                 seq_pos: 0,
                 lm_stage1_groups,
                 profile,
@@ -490,11 +494,11 @@ mod imp {
             self.seq_pos
         }
 
-        /// Prefills a batch of prompt tokens using batched `M=8` expert-deduplicated GPU chunks.
+        /// Prefills a batch of prompt tokens using tiled GPU chunks (`B=128` default).
         pub fn prefill_tokens_batch(&mut self, token_ids: &[u32]) -> Result<(), String> {
-            for chunk in token_ids.chunks(MAX_INK2_VERIFY_BATCH) {
-                self.verify_tokens_batch(chunk, false, false)?;
-                self.commit_verified_batch(chunk.len())?;
+            let tile = self.prefill_tile_size();
+            for chunk in token_ids.chunks(tile) {
+                self.prefill_tile(chunk, false)?;
             }
             Ok(())
         }
@@ -1902,63 +1906,19 @@ mod imp {
 }
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
-mod imp {
-    use super::{
-        Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload, validate_header,
-        validate_upload,
-    };
+#[path = "metal_inkling2_resident_stub.rs"]
+mod imp;
 
-    /// Stub for non-macOS or non-`metal`-feature builds.
-    pub struct MetalResidentInkling2Session;
-
-    impl MetalResidentInkling2Session {
-        pub fn new(upload: Inkling2ModelUpload) -> Result<Self, String> {
-            validate_upload(&upload)?;
-            Err(
-                "MetalResidentInkling2Session requires macOS/iOS with feature = \"metal\""
-                    .to_string(),
-            )
-        }
-        pub fn new_streaming<F>(
-            header: Inkling2HeaderUpload,
-            _load_layer: F,
-        ) -> Result<Self, String>
-        where
-            F: FnMut(usize) -> Result<Inkling2LayerUpload, String>,
-        {
-            validate_header(&header.config, header.loop_layers.len())?;
-            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
-        }
-        pub fn reset_state(&mut self) {}
-        #[must_use]
-        pub fn seq_pos(&self) -> usize {
-            0
-        }
-        pub fn prefill_tokens_batch(&mut self, _token_ids: &[u32]) -> Result<(), String> {
-            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
-        }
-        pub fn step_token_argmax(&mut self, _token_id: u32) -> Result<u32, String> {
-            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
-        }
-        pub fn verify_tokens_batch(
-            &mut self,
-            _token_ids: &[u32],
-            _compute_argmax: bool,
-            _capture_taps: bool,
-        ) -> Result<Vec<u32>, String> {
-            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
-        }
-        pub fn commit_verified_batch(&mut self, _accepted: usize) -> Result<(), String> {
-            Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
-        }
-        #[must_use]
-        pub fn captured_taps_f32(&self, _n_tokens: usize) -> &[f32] {
-            &[]
-        }
-    }
-}
-
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+pub use imp::Inkling2PrefixCheckpoint;
 pub use imp::MetalResidentInkling2Session;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+pub use prefill::Inkling2PrefixCheckpoint;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(unsafe_code)]
+#[path = "metal_inkling2_prefill.rs"]
+mod prefill;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]

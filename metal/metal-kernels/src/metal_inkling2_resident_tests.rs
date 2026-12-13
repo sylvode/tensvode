@@ -210,3 +210,305 @@ fn apple_silicon_compiles_all_20_inkling2_kernels_and_runs_looped_step() {
         "rollback must restore exact conv/KV state"
     );
 }
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[test]
+fn apple_silicon_tiled_prefill_and_lcp_checkpoint_match_verify_and_ar() {
+    // Non-trivial deterministic weights exercising SWA + Global layers, loop controllers,
+    // NVFP4 + Q5_K gate_up, NVFP4 + Q8_0 down, SWA ring wrap-around, and LCP rollback.
+    struct Rng(u64);
+    impl Rng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 32) as u32
+        }
+        fn f32s(&mut self, len: usize, scale: f32) -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    let u = (self.next_u32() as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+        fn q8(&mut self, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols.div_ceil(32);
+            let mut out = vec![0_u8; rows * blocks * 34];
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 34;
+                    out[off] = 0x00;
+                    out[off + 1] = 0x24;
+                    for j in 0..32 {
+                        let v = ((self.next_u32() % 25) as i8) - 12;
+                        out[off + 2 + j] = v as u8;
+                    }
+                }
+            }
+            out
+        }
+        fn nvfp4(&mut self, exps: usize, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols.div_ceil(64);
+            let mut out = vec![0_u8; exps * rows * blocks * 36];
+            for chunk in out.chunks_exact_mut(36) {
+                for s in &mut chunk[0..4] {
+                    *s = 0x20 + (self.next_u32() % 8) as u8;
+                }
+                for q in &mut chunk[4..36] {
+                    *q = (self.next_u32() & 0xFF) as u8;
+                }
+            }
+            out
+        }
+        fn q5k(&mut self, exps: usize, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols.div_ceil(256);
+            let mut out = vec![0_u8; exps * rows * blocks * 176];
+            for chunk in out.chunks_exact_mut(176) {
+                chunk[0] = 0x00;
+                chunk[1] = 0x20;
+                chunk[2] = 0x00;
+                chunk[3] = 0x1C;
+                for b in &mut chunk[4..16] {
+                    *b = (self.next_u32() % 16) as u8;
+                }
+                for b in &mut chunk[16..176] {
+                    *b = (self.next_u32() & 0xFF) as u8;
+                }
+            }
+            out
+        }
+    }
+    let mut rng = Rng(0x5EED_1234_ABCD_9876);
+
+    let cfg = Inkling2ResidentConfig {
+        block_count: 4,
+        loop_start: 1,
+        loop_end: 3,
+        loop_count: 2,
+        loop_gate_rank: 8,
+        attn_res_block_size: 2,
+        n_embd: 64,
+        n_ff_exp: 64,
+        n_expert: 8,
+        n_expert_used: 3,
+        n_head: 2,
+        n_head_kv: 1,
+        head_dim: 32,
+        d_rel: 8,
+        rel_extent: 16,
+        sliding_window: 16,
+        shortconv_l_cache: 4,
+        vocab_size_unpadded: 64,
+        max_seq_len: 256,
+        rms_norm_eps: 1e-6,
+        qk_clip: 22.627_417,
+        rel_clip: 8.0,
+        log_scale_floor: 32,
+        log_scale_alpha: 0.1,
+        expert_weights_scale: 8.0,
+        situ_beta: 4.0,
+        situ_linear_beta: 25.0,
+        final_logit_softcapping: 30.0,
+    };
+
+    let mut layers = Vec::new();
+    for i in 0..4 {
+        let is_swa = i != 3;
+        let use_q5_q8 = i == 3;
+        layers.push(Inkling2LayerUpload {
+            is_swa,
+            attn_res_query: if i > 0 {
+                Some(rng.f32s(if is_swa { 64 } else { 192 }, 0.2))
+            } else {
+                None
+            },
+            attn_norm_swa: if is_swa {
+                Some(rng.f32s(64, 1.0))
+            } else {
+                None
+            },
+            attn_q_inp_norm: if !is_swa {
+                Some(rng.f32s(64, 1.0))
+            } else {
+                None
+            },
+            attn_k_inp_norm: if !is_swa {
+                Some(rng.f32s(64, 1.0))
+            } else {
+                None
+            },
+            attn_v_inp_norm: if !is_swa {
+                Some(rng.f32s(64, 1.0))
+            } else {
+                None
+            },
+            attn_k_conv_proj: if !is_swa {
+                Some(rng.f32s(4 * 64, 0.15))
+            } else {
+                None
+            },
+            attn_v_conv_proj: if !is_swa {
+                Some(rng.f32s(4 * 64, 0.15))
+            } else {
+                None
+            },
+            wq_q8: rng.q8(64, 64),
+            wk_q8: rng.q8(32, 64),
+            wv_q8: rng.q8(32, 64),
+            wo_q8: rng.q8(64, 64),
+            wqkv_gate_q8: rng.q8(64, 64),
+            attn_rel_q8: rng.q8(16, 64),
+            attn_sink_proj: rng.f32s(2 * 64, 0.1),
+            attn_q_clip: vec![1.0_f32; 64],
+            attn_rel_clip: vec![1.0_f32; 16],
+            attn_rel_bias: rng.f32s(16 * 8, 0.1),
+            attn_k_conv: rng.f32s(32 * 4, 0.15),
+            attn_v_conv: rng.f32s(32 * 4, 0.15),
+            attn_post_conv: rng.f32s(64 * 4, 0.15),
+            ffn_res_query: rng.f32s(64, 0.2),
+            ffn_norm: rng.f32s(64, 1.0),
+            ffn_gate_inp: rng.f32s(8 * 64, 0.3),
+            exp_probs_b: Some(rng.f32s(8, 0.05)),
+            ffn_gate_up_kind: if use_q5_q8 {
+                Ink2MoeQuantKind::Q5K
+            } else {
+                Ink2MoeQuantKind::Nvfp4
+            },
+            ffn_gate_up_bytes: if use_q5_q8 {
+                rng.q5k(8, 128, 64)
+            } else {
+                rng.nvfp4(8, 128, 64)
+            },
+            ffn_gate_up_scales: vec![0.25_f32; 8],
+            ffn_down_kind: if use_q5_q8 {
+                Ink2MoeQuantKind::Q80
+            } else {
+                Ink2MoeQuantKind::Nvfp4
+            },
+            ffn_down_bytes: if use_q5_q8 {
+                rng.q8(8 * 64, 64)
+            } else {
+                rng.nvfp4(8, 64, 64)
+            },
+            ffn_down_scales: vec![0.25_f32; 8],
+            ffn_post_conv: rng.f32s(64 * 4, 0.15),
+        });
+    }
+    let mut loop_layers = Vec::new();
+    for _ in 1..3 {
+        loop_layers.push(Inkling2LoopLayerUpload {
+            msg_query: rng.f32s(4 * 64, 0.2),
+            ctrl_down: [
+                rng.f32s(8 * 128, 0.1),
+                rng.f32s(8 * 128, 0.1),
+                rng.f32s(8 * 128, 0.1),
+                rng.f32s(8 * 128, 0.1),
+            ],
+            ctrl_gain: [
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+            ],
+            ctrl_forget: [
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+                rng.f32s(64 * 8, 0.1),
+            ],
+        });
+    }
+    let upload = Inkling2ModelUpload {
+        config: cfg,
+        token_embd_q8: rng.q8(64, 64),
+        token_embd_norm: rng.f32s(64, 1.0),
+        output_weight_q8: rng.q8(64, 64),
+        output_norm: rng.f32s(64, 1.0),
+        output_res_query: rng.f32s(64, 0.2),
+        layers,
+        loop_layers,
+    };
+
+    let mut sess = MetalResidentInkling2Session::new(upload).unwrap();
+    let prompt: Vec<u32> = (0..73).map(|i| ((i * 17 + 3) % 64) as u32).collect();
+
+    // 1) Reference: verify_tokens_batch(8) + commit_verified_batch + 4 AR steps.
+    for chunk in prompt.chunks(8) {
+        let _ = sess.verify_tokens_batch(chunk, false, false).unwrap();
+        sess.commit_verified_batch(chunk.len()).unwrap();
+    }
+    assert_eq!(sess.seq_pos(), prompt.len());
+    let mut ref_out = Vec::new();
+    let mut tok = 11_u32;
+    for _ in 0..4 {
+        tok = sess.step_token_argmax(tok).unwrap();
+        ref_out.push(tok);
+    }
+
+    // 2) Tiled prefill (`prefill_tile` in `prefill_tile_size()` chunks across 73 tokens > sliding_window=16!) + 4 AR steps.
+    sess.reset_state();
+    let tile = sess.prefill_tile_size();
+    for chunk in prompt.chunks(tile) {
+        sess.prefill_tile(chunk, true).unwrap();
+    }
+    assert_eq!(sess.seq_pos(), prompt.len());
+    let mut tiled_out = Vec::new();
+    tok = 11_u32;
+    for _ in 0..4 {
+        tok = sess.step_token_argmax(tok).unwrap();
+        tiled_out.push(tok);
+    }
+    assert_eq!(
+        tiled_out, ref_out,
+        "tiled B=73 prefill must match M=8 verify+commit exactly across SWA wrap-around"
+    );
+
+    // 3) LCP Checkpoint save at pos=45, decode 35 tokens past SWA wrap-around, restore to 45,
+    //    prefill divergent suffix, and verify exact argmax parity vs fresh prefill!
+    sess.reset_state();
+    let prefix = &prompt[..45];
+    sess.prefill_tile(prefix, false).unwrap();
+    let mut ckpt: Option<Inkling2PrefixCheckpoint> = None;
+    sess.save_prefix_checkpoint(&mut ckpt, None).unwrap();
+    let ckpt = ckpt.unwrap();
+    assert_eq!(ckpt.pos(), 45);
+
+    // Advance 35 tokens past checkpoint (> 2x sliding_window=16!) to aggressively overwrite SWA ring.
+    let mut cur = 7_u32;
+    for _ in 0..35 {
+        cur = sess.step_token_argmax(cur).unwrap();
+    }
+    assert_eq!(sess.seq_pos(), 80);
+
+    // Restore checkpoint to pos=45, prefill 19 divergent tokens, then generate 4 tokens.
+    let restored_pos = sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    assert_eq!(restored_pos, 45);
+    assert_eq!(sess.seq_pos(), 45);
+    let suffix: Vec<u32> = (0..19).map(|i| ((i * 29 + 5) % 64) as u32).collect();
+    sess.prefill_tile(&suffix, false).unwrap();
+    let mut lcp_out = Vec::new();
+    cur = 23_u32;
+    for _ in 0..4 {
+        cur = sess.step_token_argmax(cur).unwrap();
+        lcp_out.push(cur);
+    }
+
+    // Fresh reference from scratch on [prefix, suffix].
+    sess.reset_state();
+    let mut full = Vec::with_capacity(prefix.len() + suffix.len());
+    full.extend_from_slice(prefix);
+    full.extend_from_slice(&suffix);
+    sess.prefill_tile(&full, false).unwrap();
+    let mut fresh_out = Vec::new();
+    cur = 23_u32;
+    for _ in 0..4 {
+        cur = sess.step_token_argmax(cur).unwrap();
+        fresh_out.push(cur);
+    }
+    assert_eq!(
+        lcp_out, fresh_out,
+        "LCP checkpoint restore across SWA wrap-around must match fresh prefill bit-for-bit"
+    );
+}
