@@ -1,0 +1,155 @@
+//! `tensvode-backend-core` — Unified compute backend contract, 3-mode `ExecutionContext`, and narrow `OpRecorder`.
+
+use tensvode_backend_device::DeviceDescriptor;
+use tensvode_core_dtype::DType;
+use tensvode_core_error::CoreResult;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExecutionMode {
+    Eager,
+    GraphCapture,
+    AutodiffTape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LogicalOpKind {
+    MatMul,
+    RmsNorm,
+    RoPE,
+    SwiGLU,
+    Attention,
+    LinearRecurrentScan,
+    LogSoftmax,
+    ElementwiseAdd,
+}
+
+/// Narrow recorder trait implemented by `model-graph` and `autodiff-tape` without L1 knowing L3/T1.
+pub trait OpRecorder: Send {
+    fn record_op(&mut self, op: LogicalOpKind, input_ids: &[u64], output_id: u64)
+    -> CoreResult<()>;
+}
+
+/// Execution context threaded through all shared `Model` layers.
+pub struct ExecutionContext<'a> {
+    mode: ExecutionMode,
+    recorder: Option<&'a mut dyn OpRecorder>,
+}
+
+impl<'a> ExecutionContext<'a> {
+    #[must_use]
+    pub fn eager() -> Self {
+        Self {
+            mode: ExecutionMode::Eager,
+            recorder: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_recorder(mode: ExecutionMode, recorder: &'a mut dyn OpRecorder) -> Self {
+        Self {
+            mode,
+            recorder: Some(recorder),
+        }
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> ExecutionMode {
+        self.mode
+    }
+
+    pub fn notify_op(&mut self, op: LogicalOpKind, inputs: &[u64], output: u64) -> CoreResult<()> {
+        if let Some(rec) = self.recorder.as_deref_mut() {
+            rec.record_op(op, inputs, output)?;
+        }
+        Ok(())
+    }
+}
+
+/// Static architecture specification for a backend-resident autoregressive Transformer decode session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackendResidentSpec {
+    pub vocab_size: usize,
+    pub hidden_dim: usize,
+    pub num_layers: usize,
+    pub num_q_heads: usize,
+    pub num_kv_heads: usize,
+    pub head_dim: usize,
+    pub ffn_dim: usize,
+    pub max_seq_len: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+}
+
+/// Borrowed host FP32 weight slices for a single Transformer decoder layer.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendResidentLayerWeights<'a> {
+    pub attn_norm: &'a [f32],
+    pub q_w: &'a [f32],
+    pub k_w: &'a [f32],
+    pub v_w: &'a [f32],
+    pub o_w: &'a [f32],
+    pub q_bias: Option<&'a [f32]>,
+    pub k_bias: Option<&'a [f32]>,
+    pub v_bias: Option<&'a [f32]>,
+    pub ffn_norm: &'a [f32],
+    pub gate_w: &'a [f32],
+    pub up_w: &'a [f32],
+    pub down_w: &'a [f32],
+}
+
+/// Hardware-agnostic resident autoregressive decode session holding persistent device weights and KV cache.
+pub trait ResidentDecodeSession: Send {
+    fn reset_kv(&mut self);
+    fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>>;
+    fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32>;
+
+    fn step_batch_logits(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<Vec<f32>> {
+        let mut out = Vec::new();
+        for (i, &tok) in token_ids.iter().enumerate() {
+            let logits = self.step_token_logits(tok, start_pos + i)?;
+            out.extend_from_slice(&logits);
+        }
+        Ok(out)
+    }
+
+    fn prefill_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<()> {
+        for (i, &tok) in token_ids.iter().enumerate() {
+            let _ = self.step_token_argmax(tok, start_pos + i)?;
+        }
+        Ok(())
+    }
+}
+
+/// Unified hardware backend trait implemented by `cpu-core`, `metal-core`, `cuda-core`, and reserved stubs.
+pub trait ComputeBackend: Send + Sync {
+    fn descriptor(&self) -> &DeviceDescriptor;
+    fn supports_op(&self, op: LogicalOpKind, dtype: DType, backward: bool) -> bool;
+    fn matmul_f32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> CoreResult<Vec<f32>>;
+    fn rmsnorm_f32(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        eps: f32,
+        hidden: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> CoreResult<Vec<f32>>;
+
+    fn create_resident_decode_session(
+        &self,
+        _spec: &BackendResidentSpec,
+        _embed_table: &[f32],
+        _layers: &[BackendResidentLayerWeights<'_>],
+        _final_norm: &[f32],
+        _lm_head_w: &[f32],
+    ) -> CoreResult<Option<Box<dyn ResidentDecodeSession>>> {
+        Ok(None)
+    }
+}

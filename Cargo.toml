@@ -1,0 +1,479 @@
+[workspace]
+resolver = "3"
+default-members = ["cli/cli-core"]
+members = [
+    "core/core-types",
+    "core/core-error",
+    "core/core-config",
+    "core/core-dtype",
+    "core/core-shape",
+    "core/core-tensor",
+    "core/core-tracing",
+    "core/core-traits",
+    "backend/backend-core",
+    "backend/backend-device",
+    "backend/backend-buffer",
+    "backend/backend-memory",
+    "backend/backend-event",
+    "backend/backend-dispatch",
+    "backend/backend-vulkan",
+    "backend/backend-rocm",
+    "backend/backend-intel",
+    "backend/backend-wgpu",
+    "cpu/cpu-core",
+    "cpu/cpu-scalar",
+    "cpu/cpu-simd",
+    "cpu/cpu-neon",
+    "cpu/cpu-avx2",
+    "cpu/cpu-avx512",
+    "cpu/cpu-matmul",
+    "cpu/cpu-quant",
+    "cpu/cpu-threadpool",
+    "cpu/cpu-bench",
+    "metal/metal-core",
+    "metal/metal-device",
+    "metal/metal-buffer",
+    "metal/metal-memory",
+    "metal/metal-command",
+    "metal/metal-kernels",
+    "metal/metal-matmul",
+    "metal/metal-attention",
+    "metal/metal-quant",
+    "metal/metal-fusion",
+    "metal/metal-calibration",
+    "metal/metal-planner",
+    "metal/metal-bench",
+    "cuda/cuda-core",
+    "cuda/cuda-device",
+    "cuda/cuda-buffer",
+    "cuda/cuda-memory",
+    "cuda/cuda-stream",
+    "cuda/cuda-kernels",
+    "cuda/cuda-matmul",
+    "cuda/cuda-attention",
+    "cuda/cuda-quant",
+    "cuda/cuda-fusion",
+    "cuda/cuda-graph",
+    "cuda/cuda-planner",
+    "cuda/cuda-bench",
+    "cann/cann-core",
+    "model/model-core",
+    "model/model-config",
+    "model/model-registry",
+    "model/model-graph",
+    "model/model-embedding",
+    "model/model-attention",
+    "model/model-linear",
+    "model/model-norm",
+    "model/model-activation",
+    "model/model-rope",
+    "model/model-ffn",
+    "model/model-moe",
+    "model/model-recurrent",
+    "model/model-head",
+    "model/model-state",
+    "loader/loader-core",
+    "loader/loader-manifest",
+    "loader/loader-safetensors",
+    "loader/loader-gguf",
+    "loader/loader-weights",
+    "loader/loader-mmap",
+    "loader/loader-validate",
+    "loader/loader-quant",
+    "loader/loader-layout",
+    "loader/loader-tokenizer",
+    "kv-cache/kv-core",
+    "kv-cache/kv-radix",
+    "kv-cache/kv-index",
+    "kv-cache/kv-arena",
+    "kv-cache/kv-eviction",
+    "kv-cache/kv-scheduler",
+    "kv-cache/kv-simd",
+    "kv-cache/kv-persist",
+    "kv-cache/kv-bench",
+    "decode/decode-core",
+    "decode/decode-prefill",
+    "decode/decode-ar",
+    "decode/decode-logits",
+    "decode/decode-sampling",
+    "decode/decode-grammar",
+    "decode/decode-speculative",
+    "decode/decode-mtp",
+    "decode/decode-dflash",
+    "decode/decode-verify",
+    "decode/decode-commit",
+    "decode/decode-stream",
+    "runtime/runtime-core",
+    "runtime/runtime-request",
+    "runtime/runtime-queue",
+    "runtime/runtime-admission",
+    "runtime/runtime-resource",
+    "runtime/runtime-session",
+    "runtime/runtime-sequence",
+    "runtime/runtime-scheduler",
+    "runtime/runtime-batch",
+    "runtime/runtime-executor",
+    "runtime/runtime-worker",
+    "runtime/runtime-cancel",
+    "runtime/runtime-metrics",
+    "runtime/runtime-lifecycle",
+    "engine/engine-core",
+    "engine/engine-builder",
+    "engine/engine-registry",
+    "engine/engine-sdk",
+    "engine/engine-ffi",
+    "engine/engine-ios",
+    "engine/engine-android",
+    "cli/cli-core",
+    "cli/cli-infer",
+    "cli/cli-model",
+    "cli/cli-inspect",
+    "cli/cli-bench",
+    "server/server-core",
+    "server/server-http",
+    "server/server-api",
+    "server/server-openai",
+    "server/server-stream",
+    "benchmark/bench-core",
+    "benchmark/bench-tensor",
+    "benchmark/bench-kernel",
+    "benchmark/bench-memory",
+    "benchmark/bench-model",
+    "benchmark/bench-runtime",
+    "benchmark/bench-correctness",
+    "benchmark/bench-report",
+    "autodiff/autodiff-core",
+    "autodiff/autodiff-tape",
+    "autodiff/autodiff-grad",
+    "autodiff/autodiff-ops",
+    "autodiff/autodiff-nn",
+    "autodiff/autodiff-recurrent",
+    "autodiff/autodiff-checkpoint",
+    "autodiff/autodiff-higher",
+    "autodiff/autodiff-check",
+    "dataset/dataset-core",
+    "dataset/dataset-manifest",
+    "dataset/dataset-parquet",
+    "dataset/dataset-jsonl",
+    "dataset/dataset-tokenize",
+    "dataset/dataset-security",
+    "dataset/dataset-sampler",
+    "dataset/dataset-collate",
+    "dataset/dataset-prefetch",
+    "dataset/dataset-cache",
+    "dataset/dataset-validate",
+    "optimizer/optimizer-core",
+    "optimizer/optimizer-adamw",
+    "optimizer/optimizer-lion",
+    "optimizer/optimizer-muon",
+    "optimizer/optimizer-sgd",
+    "optimizer/optimizer-schedule",
+    "optimizer/optimizer-clip",
+    "optimizer/optimizer-quant",
+    "optimizer/optimizer-state",
+    "finetune/finetune-core",
+    "finetune/finetune-lora",
+    "finetune/finetune-qlora",
+    "finetune/finetune-sft",
+    "finetune/finetune-preference",
+    "finetune/finetune-merge",
+    "finetune/finetune-adapter",
+    "distillation/distillation-core",
+    "distillation/distillation-kl",
+    "distillation/distillation-feature",
+    "distillation/distillation-offline",
+    "distillation/distillation-online",
+    "distillation/distillation-draft",
+    "distillation/distillation-prune",
+    "distributed/distributed-core",
+    "distributed/distributed-nccl",
+    "distributed/distributed-hccl",
+    "distributed/distributed-ccl",
+    "distributed/distributed-ddp",
+    "distributed/distributed-zero",
+    "distributed/distributed-tp",
+    "distributed/distributed-cp",
+    "distributed/distributed-barrier",
+    "distributed/distributed-elastic",
+    "trainer/trainer-core",
+    "trainer/trainer-config",
+    "trainer/trainer-loop",
+    "trainer/trainer-loss",
+    "trainer/trainer-amp",
+    "trainer/trainer-eval",
+    "trainer/trainer-checkpoint",
+    "trainer/trainer-rng",
+    "trainer/trainer-metrics",
+    "trainer/trainer-earlystop",
+    "trainer/trainer-profiler",
+    "trainer/trainer-cli",
+    "export/export-core",
+    "export/export-safetensors",
+    "export/export-gguf",
+    "export/export-quantize",
+    "export/export-qat",
+    "export/export-manifest",
+    "export/export-layout",
+    "export/export-strip",
+    "export/export-verify",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+license = "Apache-2.0"
+authors = ["Sylvode Engineering <engineering@sylvode.org>"]
+repository = "https://github.com/sylvode/tensvode"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+
+[workspace.dependencies]
+tensvode-core-types = { path = "core/core-types", version = "0.1.0" }
+tensvode-core-error = { path = "core/core-error", version = "0.1.0" }
+tensvode-core-config = { path = "core/core-config", version = "0.1.0" }
+tensvode-core-dtype = { path = "core/core-dtype", version = "0.1.0" }
+tensvode-core-shape = { path = "core/core-shape", version = "0.1.0" }
+tensvode-core-tensor = { path = "core/core-tensor", version = "0.1.0" }
+tensvode-core-tracing = { path = "core/core-tracing", version = "0.1.0" }
+tensvode-core-traits = { path = "core/core-traits", version = "0.1.0" }
+tensvode-backend-core = { path = "backend/backend-core", version = "0.1.0" }
+tensvode-backend-device = { path = "backend/backend-device", version = "0.1.0" }
+tensvode-backend-buffer = { path = "backend/backend-buffer", version = "0.1.0" }
+tensvode-backend-memory = { path = "backend/backend-memory", version = "0.1.0" }
+tensvode-backend-event = { path = "backend/backend-event", version = "0.1.0" }
+tensvode-backend-dispatch = { path = "backend/backend-dispatch", version = "0.1.0" }
+tensvode-backend-vulkan = { path = "backend/backend-vulkan", version = "0.1.0" }
+tensvode-backend-rocm = { path = "backend/backend-rocm", version = "0.1.0" }
+tensvode-backend-intel = { path = "backend/backend-intel", version = "0.1.0" }
+tensvode-backend-wgpu = { path = "backend/backend-wgpu", version = "0.1.0" }
+tensvode-cpu-core = { path = "cpu/cpu-core", version = "0.1.0" }
+tensvode-cpu-scalar = { path = "cpu/cpu-scalar", version = "0.1.0" }
+tensvode-cpu-simd = { path = "cpu/cpu-simd", version = "0.1.0" }
+tensvode-cpu-neon = { path = "cpu/cpu-neon", version = "0.1.0" }
+tensvode-cpu-avx2 = { path = "cpu/cpu-avx2", version = "0.1.0" }
+tensvode-cpu-avx512 = { path = "cpu/cpu-avx512", version = "0.1.0" }
+tensvode-cpu-matmul = { path = "cpu/cpu-matmul", version = "0.1.0" }
+tensvode-cpu-quant = { path = "cpu/cpu-quant", version = "0.1.0" }
+tensvode-cpu-threadpool = { path = "cpu/cpu-threadpool", version = "0.1.0" }
+tensvode-cpu-bench = { path = "cpu/cpu-bench", version = "0.1.0" }
+tensvode-metal-core = { path = "metal/metal-core", version = "0.1.0" }
+tensvode-metal-device = { path = "metal/metal-device", version = "0.1.0" }
+tensvode-metal-buffer = { path = "metal/metal-buffer", version = "0.1.0" }
+tensvode-metal-memory = { path = "metal/metal-memory", version = "0.1.0" }
+tensvode-metal-command = { path = "metal/metal-command", version = "0.1.0" }
+tensvode-metal-kernels = { path = "metal/metal-kernels", version = "0.1.0" }
+tensvode-metal-matmul = { path = "metal/metal-matmul", version = "0.1.0" }
+tensvode-metal-attention = { path = "metal/metal-attention", version = "0.1.0" }
+tensvode-metal-quant = { path = "metal/metal-quant", version = "0.1.0" }
+tensvode-metal-fusion = { path = "metal/metal-fusion", version = "0.1.0" }
+tensvode-metal-calibration = { path = "metal/metal-calibration", version = "0.1.0" }
+tensvode-metal-planner = { path = "metal/metal-planner", version = "0.1.0" }
+tensvode-metal-bench = { path = "metal/metal-bench", version = "0.1.0" }
+tensvode-cuda-core = { path = "cuda/cuda-core", version = "0.1.0" }
+tensvode-cuda-device = { path = "cuda/cuda-device", version = "0.1.0" }
+tensvode-cuda-buffer = { path = "cuda/cuda-buffer", version = "0.1.0" }
+tensvode-cuda-memory = { path = "cuda/cuda-memory", version = "0.1.0" }
+tensvode-cuda-stream = { path = "cuda/cuda-stream", version = "0.1.0" }
+tensvode-cuda-kernels = { path = "cuda/cuda-kernels", version = "0.1.0" }
+tensvode-cuda-matmul = { path = "cuda/cuda-matmul", version = "0.1.0" }
+tensvode-cuda-attention = { path = "cuda/cuda-attention", version = "0.1.0" }
+tensvode-cuda-quant = { path = "cuda/cuda-quant", version = "0.1.0" }
+tensvode-cuda-fusion = { path = "cuda/cuda-fusion", version = "0.1.0" }
+tensvode-cuda-graph = { path = "cuda/cuda-graph", version = "0.1.0" }
+tensvode-cuda-planner = { path = "cuda/cuda-planner", version = "0.1.0" }
+tensvode-cuda-bench = { path = "cuda/cuda-bench", version = "0.1.0" }
+tensvode-cann-core = { path = "cann/cann-core", version = "0.1.0" }
+tensvode-model-core = { path = "model/model-core", version = "0.1.0" }
+tensvode-model-config = { path = "model/model-config", version = "0.1.0" }
+tensvode-model-registry = { path = "model/model-registry", version = "0.1.0" }
+tensvode-model-graph = { path = "model/model-graph", version = "0.1.0" }
+tensvode-model-embedding = { path = "model/model-embedding", version = "0.1.0" }
+tensvode-model-attention = { path = "model/model-attention", version = "0.1.0" }
+tensvode-model-linear = { path = "model/model-linear", version = "0.1.0" }
+tensvode-model-norm = { path = "model/model-norm", version = "0.1.0" }
+tensvode-model-activation = { path = "model/model-activation", version = "0.1.0" }
+tensvode-model-rope = { path = "model/model-rope", version = "0.1.0" }
+tensvode-model-ffn = { path = "model/model-ffn", version = "0.1.0" }
+tensvode-model-moe = { path = "model/model-moe", version = "0.1.0" }
+tensvode-model-recurrent = { path = "model/model-recurrent", version = "0.1.0" }
+tensvode-model-head = { path = "model/model-head", version = "0.1.0" }
+tensvode-model-state = { path = "model/model-state", version = "0.1.0" }
+tensvode-loader-core = { path = "loader/loader-core", version = "0.1.0" }
+tensvode-loader-manifest = { path = "loader/loader-manifest", version = "0.1.0" }
+tensvode-loader-safetensors = { path = "loader/loader-safetensors", version = "0.1.0" }
+tensvode-loader-gguf = { path = "loader/loader-gguf", version = "0.1.0" }
+tensvode-loader-weights = { path = "loader/loader-weights", version = "0.1.0" }
+tensvode-loader-mmap = { path = "loader/loader-mmap", version = "0.1.0" }
+tensvode-loader-validate = { path = "loader/loader-validate", version = "0.1.0" }
+tensvode-loader-quant = { path = "loader/loader-quant", version = "0.1.0" }
+tensvode-loader-layout = { path = "loader/loader-layout", version = "0.1.0" }
+tensvode-loader-tokenizer = { path = "loader/loader-tokenizer", version = "0.1.0" }
+tensvode-kv-core = { path = "kv-cache/kv-core", version = "0.1.0" }
+tensvode-kv-radix = { path = "kv-cache/kv-radix", version = "0.1.0" }
+tensvode-kv-index = { path = "kv-cache/kv-index", version = "0.1.0" }
+tensvode-kv-arena = { path = "kv-cache/kv-arena", version = "0.1.0" }
+tensvode-kv-eviction = { path = "kv-cache/kv-eviction", version = "0.1.0" }
+tensvode-kv-scheduler = { path = "kv-cache/kv-scheduler", version = "0.1.0" }
+tensvode-kv-simd = { path = "kv-cache/kv-simd", version = "0.1.0" }
+tensvode-kv-persist = { path = "kv-cache/kv-persist", version = "0.1.0" }
+tensvode-kv-bench = { path = "kv-cache/kv-bench", version = "0.1.0" }
+tensvode-decode-core = { path = "decode/decode-core", version = "0.1.0" }
+tensvode-decode-prefill = { path = "decode/decode-prefill", version = "0.1.0" }
+tensvode-decode-ar = { path = "decode/decode-ar", version = "0.1.0" }
+tensvode-decode-logits = { path = "decode/decode-logits", version = "0.1.0" }
+tensvode-decode-sampling = { path = "decode/decode-sampling", version = "0.1.0" }
+tensvode-decode-grammar = { path = "decode/decode-grammar", version = "0.1.0" }
+tensvode-decode-speculative = { path = "decode/decode-speculative", version = "0.1.0" }
+tensvode-decode-mtp = { path = "decode/decode-mtp", version = "0.1.0" }
+tensvode-decode-dflash = { path = "decode/decode-dflash", version = "0.1.0" }
+tensvode-decode-verify = { path = "decode/decode-verify", version = "0.1.0" }
+tensvode-decode-commit = { path = "decode/decode-commit", version = "0.1.0" }
+tensvode-decode-stream = { path = "decode/decode-stream", version = "0.1.0" }
+tensvode-runtime-core = { path = "runtime/runtime-core", version = "0.1.0" }
+tensvode-runtime-request = { path = "runtime/runtime-request", version = "0.1.0" }
+tensvode-runtime-queue = { path = "runtime/runtime-queue", version = "0.1.0" }
+tensvode-runtime-admission = { path = "runtime/runtime-admission", version = "0.1.0" }
+tensvode-runtime-resource = { path = "runtime/runtime-resource", version = "0.1.0" }
+tensvode-runtime-session = { path = "runtime/runtime-session", version = "0.1.0" }
+tensvode-runtime-sequence = { path = "runtime/runtime-sequence", version = "0.1.0" }
+tensvode-runtime-scheduler = { path = "runtime/runtime-scheduler", version = "0.1.0" }
+tensvode-runtime-batch = { path = "runtime/runtime-batch", version = "0.1.0" }
+tensvode-runtime-executor = { path = "runtime/runtime-executor", version = "0.1.0" }
+tensvode-runtime-worker = { path = "runtime/runtime-worker", version = "0.1.0" }
+tensvode-runtime-cancel = { path = "runtime/runtime-cancel", version = "0.1.0" }
+tensvode-runtime-metrics = { path = "runtime/runtime-metrics", version = "0.1.0" }
+tensvode-runtime-lifecycle = { path = "runtime/runtime-lifecycle", version = "0.1.0" }
+tensvode-engine-core = { path = "engine/engine-core", version = "0.1.0" }
+tensvode-engine-builder = { path = "engine/engine-builder", version = "0.1.0" }
+tensvode-engine-registry = { path = "engine/engine-registry", version = "0.1.0" }
+tensvode-engine-sdk = { path = "engine/engine-sdk", version = "0.1.0" }
+tensvode-engine-ffi = { path = "engine/engine-ffi", version = "0.1.0" }
+tensvode-engine-ios = { path = "engine/engine-ios", version = "0.1.0" }
+tensvode-engine-android = { path = "engine/engine-android", version = "0.1.0" }
+tensvode-cli-core = { path = "cli/cli-core", version = "0.1.0" }
+tensvode-cli-infer = { path = "cli/cli-infer", version = "0.1.0" }
+tensvode-cli-model = { path = "cli/cli-model", version = "0.1.0" }
+tensvode-cli-inspect = { path = "cli/cli-inspect", version = "0.1.0" }
+tensvode-cli-bench = { path = "cli/cli-bench", version = "0.1.0" }
+tensvode-server-core = { path = "server/server-core", version = "0.1.0" }
+tensvode-server-http = { path = "server/server-http", version = "0.1.0" }
+tensvode-server-api = { path = "server/server-api", version = "0.1.0" }
+tensvode-server-openai = { path = "server/server-openai", version = "0.1.0" }
+tensvode-server-stream = { path = "server/server-stream", version = "0.1.0" }
+tensvode-bench-core = { path = "benchmark/bench-core", version = "0.1.0" }
+tensvode-bench-tensor = { path = "benchmark/bench-tensor", version = "0.1.0" }
+tensvode-bench-kernel = { path = "benchmark/bench-kernel", version = "0.1.0" }
+tensvode-bench-memory = { path = "benchmark/bench-memory", version = "0.1.0" }
+tensvode-bench-model = { path = "benchmark/bench-model", version = "0.1.0" }
+tensvode-bench-runtime = { path = "benchmark/bench-runtime", version = "0.1.0" }
+tensvode-bench-correctness = { path = "benchmark/bench-correctness", version = "0.1.0" }
+tensvode-bench-report = { path = "benchmark/bench-report", version = "0.1.0" }
+tensvode-autodiff-core = { path = "autodiff/autodiff-core", version = "0.1.0" }
+tensvode-autodiff-tape = { path = "autodiff/autodiff-tape", version = "0.1.0" }
+tensvode-autodiff-grad = { path = "autodiff/autodiff-grad", version = "0.1.0" }
+tensvode-autodiff-ops = { path = "autodiff/autodiff-ops", version = "0.1.0" }
+tensvode-autodiff-nn = { path = "autodiff/autodiff-nn", version = "0.1.0" }
+tensvode-autodiff-recurrent = { path = "autodiff/autodiff-recurrent", version = "0.1.0" }
+tensvode-autodiff-checkpoint = { path = "autodiff/autodiff-checkpoint", version = "0.1.0" }
+tensvode-autodiff-higher = { path = "autodiff/autodiff-higher", version = "0.1.0" }
+tensvode-autodiff-check = { path = "autodiff/autodiff-check", version = "0.1.0" }
+tensvode-dataset-core = { path = "dataset/dataset-core", version = "0.1.0" }
+tensvode-dataset-manifest = { path = "dataset/dataset-manifest", version = "0.1.0" }
+tensvode-dataset-parquet = { path = "dataset/dataset-parquet", version = "0.1.0" }
+tensvode-dataset-jsonl = { path = "dataset/dataset-jsonl", version = "0.1.0" }
+tensvode-dataset-tokenize = { path = "dataset/dataset-tokenize", version = "0.1.0" }
+tensvode-dataset-security = { path = "dataset/dataset-security", version = "0.1.0" }
+tensvode-dataset-sampler = { path = "dataset/dataset-sampler", version = "0.1.0" }
+tensvode-dataset-collate = { path = "dataset/dataset-collate", version = "0.1.0" }
+tensvode-dataset-prefetch = { path = "dataset/dataset-prefetch", version = "0.1.0" }
+tensvode-dataset-cache = { path = "dataset/dataset-cache", version = "0.1.0" }
+tensvode-dataset-validate = { path = "dataset/dataset-validate", version = "0.1.0" }
+tensvode-optimizer-core = { path = "optimizer/optimizer-core", version = "0.1.0" }
+tensvode-optimizer-adamw = { path = "optimizer/optimizer-adamw", version = "0.1.0" }
+tensvode-optimizer-lion = { path = "optimizer/optimizer-lion", version = "0.1.0" }
+tensvode-optimizer-muon = { path = "optimizer/optimizer-muon", version = "0.1.0" }
+tensvode-optimizer-sgd = { path = "optimizer/optimizer-sgd", version = "0.1.0" }
+tensvode-optimizer-schedule = { path = "optimizer/optimizer-schedule", version = "0.1.0" }
+tensvode-optimizer-clip = { path = "optimizer/optimizer-clip", version = "0.1.0" }
+tensvode-optimizer-quant = { path = "optimizer/optimizer-quant", version = "0.1.0" }
+tensvode-optimizer-state = { path = "optimizer/optimizer-state", version = "0.1.0" }
+tensvode-finetune-core = { path = "finetune/finetune-core", version = "0.1.0" }
+tensvode-finetune-lora = { path = "finetune/finetune-lora", version = "0.1.0" }
+tensvode-finetune-qlora = { path = "finetune/finetune-qlora", version = "0.1.0" }
+tensvode-finetune-sft = { path = "finetune/finetune-sft", version = "0.1.0" }
+tensvode-finetune-preference = { path = "finetune/finetune-preference", version = "0.1.0" }
+tensvode-finetune-merge = { path = "finetune/finetune-merge", version = "0.1.0" }
+tensvode-finetune-adapter = { path = "finetune/finetune-adapter", version = "0.1.0" }
+tensvode-distillation-core = { path = "distillation/distillation-core", version = "0.1.0" }
+tensvode-distillation-kl = { path = "distillation/distillation-kl", version = "0.1.0" }
+tensvode-distillation-feature = { path = "distillation/distillation-feature", version = "0.1.0" }
+tensvode-distillation-offline = { path = "distillation/distillation-offline", version = "0.1.0" }
+tensvode-distillation-online = { path = "distillation/distillation-online", version = "0.1.0" }
+tensvode-distillation-draft = { path = "distillation/distillation-draft", version = "0.1.0" }
+tensvode-distillation-prune = { path = "distillation/distillation-prune", version = "0.1.0" }
+tensvode-distributed-core = { path = "distributed/distributed-core", version = "0.1.0" }
+tensvode-distributed-nccl = { path = "distributed/distributed-nccl", version = "0.1.0" }
+tensvode-distributed-hccl = { path = "distributed/distributed-hccl", version = "0.1.0" }
+tensvode-distributed-ccl = { path = "distributed/distributed-ccl", version = "0.1.0" }
+tensvode-distributed-ddp = { path = "distributed/distributed-ddp", version = "0.1.0" }
+tensvode-distributed-zero = { path = "distributed/distributed-zero", version = "0.1.0" }
+tensvode-distributed-tp = { path = "distributed/distributed-tp", version = "0.1.0" }
+tensvode-distributed-cp = { path = "distributed/distributed-cp", version = "0.1.0" }
+tensvode-distributed-barrier = { path = "distributed/distributed-barrier", version = "0.1.0" }
+tensvode-distributed-elastic = { path = "distributed/distributed-elastic", version = "0.1.0" }
+tensvode-trainer-core = { path = "trainer/trainer-core", version = "0.1.0" }
+tensvode-trainer-config = { path = "trainer/trainer-config", version = "0.1.0" }
+tensvode-trainer-loop = { path = "trainer/trainer-loop", version = "0.1.0" }
+tensvode-trainer-loss = { path = "trainer/trainer-loss", version = "0.1.0" }
+tensvode-trainer-amp = { path = "trainer/trainer-amp", version = "0.1.0" }
+tensvode-trainer-eval = { path = "trainer/trainer-eval", version = "0.1.0" }
+tensvode-trainer-checkpoint = { path = "trainer/trainer-checkpoint", version = "0.1.0" }
+tensvode-trainer-rng = { path = "trainer/trainer-rng", version = "0.1.0" }
+tensvode-trainer-metrics = { path = "trainer/trainer-metrics", version = "0.1.0" }
+tensvode-trainer-earlystop = { path = "trainer/trainer-earlystop", version = "0.1.0" }
+tensvode-trainer-profiler = { path = "trainer/trainer-profiler", version = "0.1.0" }
+tensvode-trainer-cli = { path = "trainer/trainer-cli", version = "0.1.0" }
+tensvode-export-core = { path = "export/export-core", version = "0.1.0" }
+tensvode-export-safetensors = { path = "export/export-safetensors", version = "0.1.0" }
+tensvode-export-gguf = { path = "export/export-gguf", version = "0.1.0" }
+tensvode-export-quantize = { path = "export/export-quantize", version = "0.1.0" }
+tensvode-export-qat = { path = "export/export-qat", version = "0.1.0" }
+tensvode-export-manifest = { path = "export/export-manifest", version = "0.1.0" }
+tensvode-export-layout = { path = "export/export-layout", version = "0.1.0" }
+tensvode-export-strip = { path = "export/export-strip", version = "0.1.0" }
+tensvode-export-verify = { path = "export/export-verify", version = "0.1.0" }
+
+# --- Open-Source Ecosystem Dependencies (MSRV 1.85.0 Locked) ---
+bytemuck = { version = "1.21", features = ["derive"] }
+half = { version = "2.4", features = ["bytemuck"] }
+matrixmultiply = { version = "0.3", features = ["threading"] }
+memmap2 = "0.9"
+safetensors = "0.5"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hmac = "0.12"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+ed25519-dalek = { version = "2.1", default-features = false, features = ["std", "fast"] }
+zeroize = "1.8"
+rand_chacha = "0.9"
+rand_core = "0.9"
+libloading = "0.8"
+cudarc = { version = "0.18", default-features = false, features = ["std", "driver", "nccl", "dynamic-loading", "cuda-12060", "f16"] }
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "0.3", default-features = false, features = ["std", "MTLDevice", "MTLBuffer", "MTLCommandQueue", "MTLCommandBuffer", "MTLComputeCommandEncoder", "MTLLibrary", "MTLComputePipeline", "MTLEvent", "MTLResource"] }
+jni-sys = "0.4"
+
+[profile.release]
+panic = "unwind"
+lto = "thin"
+codegen-units = 16

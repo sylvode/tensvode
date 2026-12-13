@@ -1,0 +1,25 @@
+[package]
+name = "tensvode-engine-ios"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+ios = ["dep:objc2", "dep:objc2-foundation", "dep:objc2-metal"]
+
+[target.'cfg(target_os = "ios")'.dependencies]
+objc2 = { workspace = true, optional = true }
+objc2-foundation = { workspace = true, optional = true }
+objc2-metal = { workspace = true, optional = true }
+
+[dependencies]
+tensvode-core-error.workspace = true
+tensvode-core-types.workspace = true
+tensvode-engine-core.workspace = true
+tensvode-engine-ffi.workspace = true

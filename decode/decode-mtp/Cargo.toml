@@ -1,0 +1,22 @@
+[package]
+name = "tensvode-decode-mtp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-model-core.workspace = true
+tensvode-decode-core.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-model-state.workspace = true
+
+[dev-dependencies]
+tensvode-core-dtype.workspace = true
+tensvode-backend-device.workspace = true

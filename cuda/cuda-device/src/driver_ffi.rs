@@ -1,0 +1,559 @@
+//! Runtime-loaded NVIDIA CUDA Driver API (`libcuda.so.1` / `nvcuda.dll` / `TV_CUDA_DRIVER_LIB`)
+//! backed by `libloading` and `cudarc` dynamic symbol resolution so zero CUDA Toolkit headers/libraries
+//! are needed at compile time.
+
+#![allow(unsafe_code)]
+
+use core::ffi::{c_char, c_int, c_uint, c_void};
+use libloading::Library;
+use std::path::Path;
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_types::DeviceId;
+
+use crate::{CudaDeviceProfile, CudaP2pLinkKind, CudaP2pTopology, SmVersion};
+
+pub const CUDA_SUCCESS: c_int = 0;
+pub const CUDA_ERROR_NOT_READY: c_int = 600;
+
+type CuInitFn = unsafe extern "C" fn(c_uint) -> c_int;
+type CuDriverGetVersionFn = unsafe extern "C" fn(*mut c_int) -> c_int;
+type CuDeviceGetCountFn = unsafe extern "C" fn(*mut c_int) -> c_int;
+type CuDeviceGetFn = unsafe extern "C" fn(*mut c_int, c_int) -> c_int;
+type CuDeviceComputeCapabilityFn = unsafe extern "C" fn(*mut c_int, *mut c_int, c_int) -> c_int;
+type CuDeviceTotalMemV2Fn = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
+type CuDeviceCanAccessPeerFn = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
+type CuMemAllocV2Fn = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+type CuMemFreeV2Fn = unsafe extern "C" fn(u64) -> c_int;
+type CuMemcpyHtoDAsyncV2Fn = unsafe extern "C" fn(u64, *const c_void, usize, usize) -> c_int;
+type CuMemcpyDtoHAsyncV2Fn = unsafe extern "C" fn(*mut c_void, u64, usize, usize) -> c_int;
+type CuMemsetD8AsyncFn = unsafe extern "C" fn(u64, u8, usize, usize) -> c_int;
+type CuStreamCreateFn = unsafe extern "C" fn(*mut usize, c_uint) -> c_int;
+type CuStreamSynchronizeFn = unsafe extern "C" fn(usize) -> c_int;
+type CuStreamWaitEventFn = unsafe extern "C" fn(usize, usize, c_uint) -> c_int;
+type CuStreamDestroyV2Fn = unsafe extern "C" fn(usize) -> c_int;
+type CuEventCreateFn = unsafe extern "C" fn(*mut usize, c_uint) -> c_int;
+type CuEventRecordFn = unsafe extern "C" fn(usize, usize) -> c_int;
+type CuEventQueryFn = unsafe extern "C" fn(usize) -> c_int;
+type CuEventDestroyV2Fn = unsafe extern "C" fn(usize) -> c_int;
+type CuModuleLoadDataFn = unsafe extern "C" fn(*mut usize, *const c_void) -> c_int;
+type CuModuleGetFunctionFn = unsafe extern "C" fn(*mut usize, usize, *const c_char) -> c_int;
+type CuModuleUnloadFn = unsafe extern "C" fn(usize) -> c_int;
+type CuLaunchKernelFn = unsafe extern "C" fn(
+    usize,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_uint,
+    usize,
+    *mut *mut c_void,
+    *mut *mut c_void,
+) -> c_int;
+type CuGraphLaunchFn = unsafe extern "C" fn(usize, usize) -> c_int;
+
+/// Dynamically loaded CUDA Driver API table (`Send + Sync`, keeping `Library` alive for the table's lifetime).
+pub struct DynamicCudaDriver {
+    _lib: Library,
+    loaded_path: String,
+    cu_init: CuInitFn,
+    cu_driver_get_version: CuDriverGetVersionFn,
+    cu_device_get_count: CuDeviceGetCountFn,
+    cu_device_get: CuDeviceGetFn,
+    cu_device_compute_capability: CuDeviceComputeCapabilityFn,
+    cu_device_total_mem_v2: CuDeviceTotalMemV2Fn,
+    cu_device_can_access_peer: CuDeviceCanAccessPeerFn,
+    cu_mem_alloc_v2: CuMemAllocV2Fn,
+    cu_mem_free_v2: CuMemFreeV2Fn,
+    cu_memcpy_htod_async_v2: CuMemcpyHtoDAsyncV2Fn,
+    cu_memcpy_dtoh_async_v2: CuMemcpyDtoHAsyncV2Fn,
+    cu_memset_d8_async: CuMemsetD8AsyncFn,
+    cu_stream_create: CuStreamCreateFn,
+    cu_stream_synchronize: CuStreamSynchronizeFn,
+    cu_stream_wait_event: CuStreamWaitEventFn,
+    cu_stream_destroy_v2: CuStreamDestroyV2Fn,
+    cu_event_create: CuEventCreateFn,
+    cu_event_record: CuEventRecordFn,
+    cu_event_query: CuEventQueryFn,
+    cu_event_destroy_v2: CuEventDestroyV2Fn,
+    cu_module_load_data: CuModuleLoadDataFn,
+    cu_module_get_function: CuModuleGetFunctionFn,
+    cu_module_unload: CuModuleUnloadFn,
+    cu_launch_kernel: CuLaunchKernelFn,
+    cu_graph_launch: CuGraphLaunchFn,
+}
+
+impl core::fmt::Debug for DynamicCudaDriver {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DynamicCudaDriver")
+            .field("loaded_path", &self.loaded_path)
+            .finish()
+    }
+}
+
+unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> CoreResult<T> {
+    // SAFETY: Caller passes NUL-terminated CUDA C ABI symbol names matching `T`'s `extern "C"` signature,
+    // and `_lib` outlives all function pointers stored inside `DynamicCudaDriver`.
+    let sym = unsafe { lib.get::<T>(name) }
+        .map_err(|_| CoreError::Unsupported("missing required CUDA Driver API symbol"))?;
+    Ok(*sym)
+}
+
+impl DynamicCudaDriver {
+    /// Loads `TV_CUDA_DRIVER_LIB` if set, otherwise probes standard `libcuda.so.1` / `nvcuda.dll` paths.
+    pub fn open_system_or_env() -> CoreResult<Self> {
+        if let Ok(custom) = std::env::var("TV_CUDA_DRIVER_LIB") {
+            if !custom.trim().is_empty() {
+                return Self::open_from_path(Path::new(&custom));
+            }
+        }
+        let candidates = [
+            "libcuda.so.1",
+            "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+            "/usr/lib64/libcuda.so.1",
+            "nvcuda.dll",
+        ];
+        for cand in candidates {
+            if let Ok(drv) = Self::open_from_path(Path::new(cand)) {
+                return Ok(drv);
+            }
+        }
+        Err(CoreError::Unsupported(
+            "libcuda.so.1 not available on this host",
+        ))
+    }
+
+    /// Dynamically opens a specific CUDA Driver shared library (or C11 test mock `.so`) and initializes `cuInit(0)`.
+    pub fn open_from_path(path: &Path) -> CoreResult<Self> {
+        // SAFETY: Loading a dynamic C shared library via `dlopen` and resolving standard CUDA Driver C ABI symbols.
+        let lib = unsafe { Library::new(path) }
+            .map_err(|_| CoreError::Unsupported("unable to dlopen CUDA driver shared library"))?;
+
+        // SAFETY: Each symbol signature matches NVIDIA's stable CUDA Driver C ABI (`cuda.h`).
+        let drv = unsafe {
+            Self {
+                loaded_path: path.display().to_string(),
+                cu_init: load_sym(&lib, b"cuInit\0")?,
+                cu_driver_get_version: load_sym(&lib, b"cuDriverGetVersion\0")?,
+                cu_device_get_count: load_sym(&lib, b"cuDeviceGetCount\0")?,
+                cu_device_get: load_sym(&lib, b"cuDeviceGet\0")?,
+                cu_device_compute_capability: load_sym(&lib, b"cuDeviceComputeCapability\0")?,
+                cu_device_total_mem_v2: load_sym(&lib, b"cuDeviceTotalMem_v2\0")?,
+                cu_device_can_access_peer: load_sym(&lib, b"cuDeviceCanAccessPeer\0")?,
+                cu_mem_alloc_v2: load_sym(&lib, b"cuMemAlloc_v2\0")?,
+                cu_mem_free_v2: load_sym(&lib, b"cuMemFree_v2\0")?,
+                cu_memcpy_htod_async_v2: load_sym(&lib, b"cuMemcpyHtoDAsync_v2\0")?,
+                cu_memcpy_dtoh_async_v2: load_sym(&lib, b"cuMemcpyDtoHAsync_v2\0")?,
+                cu_memset_d8_async: load_sym(&lib, b"cuMemsetD8Async\0")?,
+                cu_stream_create: load_sym(&lib, b"cuStreamCreate\0")?,
+                cu_stream_synchronize: load_sym(&lib, b"cuStreamSynchronize\0")?,
+                cu_stream_wait_event: load_sym(&lib, b"cuStreamWaitEvent\0")?,
+                cu_stream_destroy_v2: load_sym(&lib, b"cuStreamDestroy_v2\0")?,
+                cu_event_create: load_sym(&lib, b"cuEventCreate\0")?,
+                cu_event_record: load_sym(&lib, b"cuEventRecord\0")?,
+                cu_event_query: load_sym(&lib, b"cuEventQuery\0")?,
+                cu_event_destroy_v2: load_sym(&lib, b"cuEventDestroy_v2\0")?,
+                cu_module_load_data: load_sym(&lib, b"cuModuleLoadData\0")?,
+                cu_module_get_function: load_sym(&lib, b"cuModuleGetFunction\0")?,
+                cu_module_unload: load_sym(&lib, b"cuModuleUnload\0")?,
+                cu_launch_kernel: load_sym(&lib, b"cuLaunchKernel\0")?,
+                cu_graph_launch: load_sym(&lib, b"cuGraphLaunch\0")?,
+                _lib: lib,
+            }
+        };
+
+        // SAFETY: `cuInit(0)` initializes the CUDA Driver runtime with flags = 0.
+        let rc = unsafe { (drv.cu_init)(0) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuInit(0) returned non-zero CUDA driver status",
+            });
+        }
+        Ok(drv)
+    }
+
+    #[must_use]
+    pub fn loaded_path(&self) -> &str {
+        &self.loaded_path
+    }
+
+    pub fn driver_version(&self) -> CoreResult<i32> {
+        let mut ver: c_int = 0;
+        // SAFETY: `&mut ver` is a valid aligned `c_int` out-pointer.
+        let rc = unsafe { (self.cu_driver_get_version)(&mut ver) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuDriverGetVersion failed",
+            });
+        }
+        Ok(ver)
+    }
+
+    pub fn enumerate_device_profiles(&self) -> CoreResult<Vec<CudaDeviceProfile>> {
+        let mut count: c_int = 0;
+        // SAFETY: `&mut count` is a valid out-pointer.
+        let rc = unsafe { (self.cu_device_get_count)(&mut count) };
+        if rc != CUDA_SUCCESS || count <= 0 {
+            return Err(CoreError::Unsupported("zero NVIDIA CUDA devices reported"));
+        }
+        let mut profiles = Vec::with_capacity(count as usize);
+        for ordinal in 0..count {
+            let mut dev: c_int = 0;
+            let mut maj: c_int = 0;
+            let mut min: c_int = 0;
+            let mut total_bytes: usize = 0;
+            // SAFETY: Valid stack pointers passed to `cuDeviceGet`, `cuDeviceComputeCapability`, `cuDeviceTotalMem_v2`.
+            let ok = unsafe {
+                (self.cu_device_get)(&mut dev, ordinal) == CUDA_SUCCESS
+                    && (self.cu_device_compute_capability)(&mut maj, &mut min, dev) == CUDA_SUCCESS
+                    && (self.cu_device_total_mem_v2)(&mut total_bytes, dev) == CUDA_SUCCESS
+            };
+            if !ok {
+                return Err(CoreError::DeviceFault {
+                    device: DeviceId(ordinal as u16),
+                    reason: "failed to query CUDA SM version or total VRAM",
+                });
+            }
+            let sm = SmVersion {
+                major: u8::try_from(maj).unwrap_or(8),
+                minor: u8::try_from(min).unwrap_or(0),
+            };
+            let vram_gib = (total_bytes / (1024 * 1024 * 1024)).max(1);
+            let mut prof =
+                CudaDeviceProfile::for_architecture(DeviceId(ordinal as u16), sm, vram_gib);
+            prof.descriptor.total_memory.0 = total_bytes;
+            profiles.push(prof);
+        }
+        Ok(profiles)
+    }
+
+    pub fn query_p2p_topology(&self, num_devices: usize) -> CoreResult<CudaP2pTopology> {
+        let n = num_devices.max(1);
+        let mut links = Vec::with_capacity(n * n);
+        for src in 0..n {
+            for dst in 0..n {
+                if src == dst {
+                    links.push(CudaP2pLinkKind::SelfLoopback);
+                } else {
+                    let mut can_access: c_int = 0;
+                    // SAFETY: `can_access` is a valid `c_int` pointer.
+                    let rc = unsafe {
+                        (self.cu_device_can_access_peer)(
+                            &mut can_access,
+                            src as c_int,
+                            dst as c_int,
+                        )
+                    };
+                    if rc == CUDA_SUCCESS && can_access != 0 {
+                        links.push(CudaP2pLinkKind::PciePeerDirect);
+                    } else {
+                        links.push(CudaP2pLinkKind::HostPinnedBounceRequired);
+                    }
+                }
+            }
+        }
+        Ok(CudaP2pTopology {
+            num_devices: n,
+            links,
+        })
+    }
+
+    pub fn alloc_device_bytes(&self, byte_len: usize) -> CoreResult<u64> {
+        let mut dptr: u64 = 0;
+        // SAFETY: `&mut dptr` receives device pointer of `byte_len.max(256)` bytes.
+        let rc = unsafe { (self.cu_mem_alloc_v2)(&mut dptr, byte_len.max(256)) };
+        if rc != CUDA_SUCCESS || dptr == 0 {
+            return Err(CoreError::ResourceExhausted("cuMemAlloc_v2 failed"));
+        }
+        Ok(dptr)
+    }
+
+    pub fn free_device_bytes(&self, dptr: u64) -> CoreResult<()> {
+        if dptr == 0 {
+            return Ok(());
+        }
+        // SAFETY: `dptr` was allocated by `cuMemAlloc_v2` on this driver.
+        let rc = unsafe { (self.cu_mem_free_v2)(dptr) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemFree_v2 failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn memcpy_htod_async(
+        &self,
+        dst_dptr: u64,
+        src_host: &[u8],
+        raw_stream: usize,
+    ) -> CoreResult<()> {
+        if src_host.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `src_host` is valid for `src_host.len()` bytes; `dst_dptr` is device allocation.
+        let rc = unsafe {
+            (self.cu_memcpy_htod_async_v2)(
+                dst_dptr,
+                src_host.as_ptr().cast(),
+                src_host.len(),
+                raw_stream,
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemcpyHtoDAsync_v2 failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn memcpy_dtoh_async(
+        &self,
+        dst_host: &mut [u8],
+        src_dptr: u64,
+        raw_stream: usize,
+    ) -> CoreResult<()> {
+        if dst_host.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `dst_host` is valid mutable buffer for `dst_host.len()` bytes.
+        let rc = unsafe {
+            (self.cu_memcpy_dtoh_async_v2)(
+                dst_host.as_mut_ptr().cast(),
+                src_dptr,
+                dst_host.len(),
+                raw_stream,
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemcpyDtoHAsync_v2 failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn memset_d8_async(
+        &self,
+        dst_dptr: u64,
+        val: u8,
+        byte_len: usize,
+        raw_stream: usize,
+    ) -> CoreResult<()> {
+        // SAFETY: Enqueues stream-ordered byte fill (`val`) of `byte_len` bytes at `dst_dptr`.
+        let rc = unsafe { (self.cu_memset_d8_async)(dst_dptr, val, byte_len, raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemsetD8Async zeroization failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn create_stream(&self) -> CoreResult<usize> {
+        let mut s: usize = 0;
+        // SAFETY: `1` = `CU_STREAM_NON_BLOCKING`.
+        let rc = unsafe { (self.cu_stream_create)(&mut s, 1) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuStreamCreate failed",
+            });
+        }
+        Ok(s)
+    }
+
+    pub fn synchronize_stream(&self, raw_stream: usize) -> CoreResult<()> {
+        // SAFETY: Synchronizes valid `CUstream` handle.
+        let rc = unsafe { (self.cu_stream_synchronize)(raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuStreamSynchronize failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn stream_wait_event(&self, raw_stream: usize, raw_event: usize) -> CoreResult<()> {
+        // SAFETY: Records hardware cross-stream fence `cuStreamWaitEvent(stream, event, 0)`.
+        let rc = unsafe { (self.cu_stream_wait_event)(raw_stream, raw_event, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuStreamWaitEvent failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn destroy_stream(&self, raw_stream: usize) {
+        if raw_stream != 0 {
+            // SAFETY: Releases `CUstream` created by `create_stream`.
+            unsafe {
+                let _ = (self.cu_stream_destroy_v2)(raw_stream);
+            }
+        }
+    }
+
+    pub fn create_event(&self) -> CoreResult<usize> {
+        let mut ev: usize = 0;
+        // SAFETY: `2` = `CU_EVENT_DISABLE_TIMING` for low-overhead completion fences.
+        let rc = unsafe { (self.cu_event_create)(&mut ev, 2) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventCreate failed",
+            });
+        }
+        Ok(ev)
+    }
+
+    pub fn record_event(&self, raw_event: usize, raw_stream: usize) -> CoreResult<()> {
+        // SAFETY: Records `raw_event` onto `raw_stream`.
+        let rc = unsafe { (self.cu_event_record)(raw_event, raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventRecord failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn query_event_complete(&self, raw_event: usize) -> CoreResult<bool> {
+        // SAFETY: Non-blocking `cuEventQuery` poll driving `EventTracker::poll`.
+        let rc = unsafe { (self.cu_event_query)(raw_event) };
+        if rc == CUDA_SUCCESS {
+            Ok(true)
+        } else if rc == CUDA_ERROR_NOT_READY {
+            Ok(false)
+        } else {
+            Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventQuery reported device error",
+            })
+        }
+    }
+
+    pub fn destroy_event(&self, raw_event: usize) {
+        if raw_event != 0 {
+            // SAFETY: Releases `CUevent` created by `create_event`.
+            unsafe {
+                let _ = (self.cu_event_destroy_v2)(raw_event);
+            }
+        }
+    }
+
+    /// Loads a NUL-terminated PTX module, resolves `symbol_nul`, launches with `(dptrs, dims, eps)`, and unloads cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_ptx_kernel_3ptr_dims(
+        &self,
+        ptx_nul: &[u8],
+        symbol_nul: &[u8],
+        grid_x: u32,
+        block_x: u32,
+        shared_bytes: u32,
+        raw_stream: usize,
+        mut ptr_a: u64,
+        mut ptr_b: u64,
+        mut ptr_out: u64,
+        mut dim_m: u32,
+        mut dim_k: u32,
+        mut dim_n: u32,
+        mut eps: f32,
+    ) -> CoreResult<()> {
+        if !ptx_nul.ends_with(b"\0") || !symbol_nul.ends_with(b"\0") {
+            return Err(CoreError::InvalidLayout(
+                "PTX image and kernel symbol must be NUL-terminated",
+            ));
+        }
+        let mut module: usize = 0;
+        // SAFETY: `ptx_nul` is NUL-terminated PTX text.
+        let rc_mod = unsafe { (self.cu_module_load_data)(&mut module, ptx_nul.as_ptr().cast()) };
+        if rc_mod != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuModuleLoadData failed on PTX image",
+            });
+        }
+        let mut func: usize = 0;
+        // SAFETY: `module` is valid and `symbol_nul` is NUL-terminated.
+        let rc_fn =
+            unsafe { (self.cu_module_get_function)(&mut func, module, symbol_nul.as_ptr().cast()) };
+        if rc_fn != CUDA_SUCCESS {
+            unsafe {
+                let _ = (self.cu_module_unload)(module);
+            }
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuModuleGetFunction failed",
+            });
+        }
+
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut ptr_a).cast(),
+            (&raw mut ptr_b).cast(),
+            (&raw mut ptr_out).cast(),
+            (&raw mut dim_m).cast(),
+            (&raw mut dim_k).cast(),
+            (&raw mut dim_n).cast(),
+            (&raw mut eps).cast(),
+        ];
+
+        // SAFETY: `params` points to live stack arguments matching the 7-parameter Tensvode PTX ABI.
+        let rc_launch = unsafe {
+            (self.cu_launch_kernel)(
+                func,
+                grid_x.max(1),
+                1,
+                1,
+                block_x.max(1),
+                1,
+                1,
+                shared_bytes,
+                raw_stream,
+                params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        };
+        // SAFETY: Synchronize before unloading module if stream == 0, or unload after launch completion.
+        let _ = unsafe { (self.cu_stream_synchronize)(raw_stream) };
+        unsafe {
+            let _ = (self.cu_module_unload)(module);
+        }
+        if rc_launch != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuLaunchKernel failed",
+            });
+        }
+        Ok(())
+    }
+
+    pub fn launch_graph_exec(&self, raw_graph_exec: usize, raw_stream: usize) -> CoreResult<()> {
+        // SAFETY: Launches instantiated `CUgraphExec` onto `raw_stream`.
+        let rc = unsafe { (self.cu_graph_launch)(raw_graph_exec, raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuGraphLaunch failed",
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Optional `cudarc` dynamic-loading probe (`cudarc::driver::result::init`) verifying `cudarc` FFI readiness.
+#[must_use]
+pub fn probe_cudarc_dynamic_init() -> bool {
+    std::panic::catch_unwind(|| cudarc::driver::result::init().is_ok()).unwrap_or(false)
+}

@@ -1,0 +1,16 @@
+[package]
+name = "tensvode-cuda-stream"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-cuda-device.workspace = true

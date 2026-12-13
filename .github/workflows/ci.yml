@@ -1,0 +1,142 @@
+name: Tensvode CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  pr-linux-gate:
+    name: Linux Zero-SDK & Policy Gate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.85.1)
+        uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          components: rustfmt, clippy
+
+      - name: Install MSRV Rust toolchain (1.85.0)
+        uses: dtolnay/rust-toolchain@1.85.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check source line limits and LF endings
+        run: python3 scripts/check_source_limits.py
+
+      - name: Check workspace dependency DAG and layer boundaries
+        run: python3 scripts/check_dep_dag.py
+
+      - name: Run architecture verification oracle
+        run: python3 scripts/oracle.py
+
+      - name: Check formatting
+        run: cargo +1.85.1 fmt --all -- --check
+
+      - name: MSRV 1.85.0 workspace check (--no-default-features)
+        run: cargo +1.85.0 check --workspace --locked --no-default-features
+
+      - name: Clippy workspace (--no-default-features)
+        run: cargo +1.85.1 clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+
+      - name: Clippy CPU CLI & trainer crates (--features cpu)
+        run: cargo +1.85.1 clippy -p tensvode-cli-core -p tensvode-trainer-cli --all-targets --locked --no-default-features --features cpu -- -D warnings
+
+      - name: Clippy heterogeneous accelerator backends (CANN / ROCm / Intel XPU)
+        run: |
+          cargo +1.85.1 clippy -p tensvode-engine-builder -p tensvode-cli-inspect --all-targets --locked --no-default-features --features "cpu cann" -- -D warnings
+          cargo +1.85.1 clippy -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --all-targets --locked --no-default-features -- -D warnings
+
+      - name: Test workspace (--no-default-features)
+        run: cargo +1.85.1 test --workspace --locked --no-default-features
+
+      - name: Test CPU and heterogeneous mock ABI backends
+        run: |
+          cargo +1.85.1 test -p tensvode-cli-core -p tensvode-trainer-cli -p tensvode-cpu-scalar --locked --no-default-features --features cpu
+          cargo +1.85.1 test -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --locked --no-default-features
+          cargo +1.85.1 test -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu cann"
+
+      - name: Run workspace doctests (--no-default-features)
+        run: cargo +1.85.1 test --workspace --doc --locked --no-default-features
+
+  macos-apple-silicon:
+    name: macOS Apple Silicon (CPU + Metal)
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.85.1)
+        uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Clippy Apple Silicon crates (--features "cpu metal")
+        run: |
+          cargo clippy -p tensvode-metal-kernels -p tensvode-metal-core -p tensvode-engine-builder -p tensvode-cli-infer -p tensvode-cli-inspect -p tensvode-cli-core --all-targets --locked --no-default-features --features "cpu metal" -- -D warnings
+
+      - name: Test Apple Silicon crates (--features "cpu metal")
+        run: |
+          cargo test -p tensvode-metal-kernels -p tensvode-metal-core -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu metal"
+
+  linux-cuda-gate:
+    name: Linux CUDA Gate (SM70 V100 & SM80+ Self-Hosted)
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: [self-hosted, linux, gpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.85.1)
+        uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Probe NVIDIA GPU topology
+        run: nvidia-smi --query-gpu=name,compute_cap,driver_version --format=csv
+
+      - name: Clippy CUDA crates (--features "cpu cuda")
+        run: cargo clippy -p tensvode-cuda-core -p tensvode-engine-builder -p tensvode-cli-inspect --all-targets --locked --no-default-features --features "cpu cuda" -- -D warnings
+
+      - name: Validate SM70 V100 and SM80+ CUDA execution (--features "cpu cuda")
+        run: cargo test -p tensvode-cuda-core -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu cuda"
+
+  android-cross-check:
+    name: Android Cross-Compilation Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain with Android target
+        uses: dtolnay/rust-toolchain@1.85.1
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check tensvode-engine-android for aarch64-linux-android
+        run: cargo check -p tensvode-engine-android --target aarch64-linux-android --locked --no-default-features --features android
+
+      - name: Check tensvode-engine-android on host (--no-default-features)
+        run: cargo check -p tensvode-engine-android --locked --no-default-features

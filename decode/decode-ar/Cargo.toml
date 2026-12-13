@@ -1,0 +1,17 @@
+[package]
+name = "tensvode-decode-ar"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-decode-core.workspace = true
+tensvode-decode-sampling.workspace = true
+tensvode-core-traits.workspace = true

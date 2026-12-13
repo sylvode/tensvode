@@ -1,0 +1,27 @@
+[package]
+name = "tensvode-cli-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cpu = ["tensvode-engine-sdk/cpu"]
+metal = ["tensvode-engine-sdk/metal"]
+cuda = ["tensvode-engine-sdk/cuda"]
+cann = ["tensvode-engine-sdk/cann"]
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-bench-core.workspace = true
+tensvode-bench-correctness.workspace = true
+tensvode-bench-runtime.workspace = true
+tensvode-bench-report.workspace = true
+tensvode-kv-bench.workspace = true
+tensvode-engine-sdk.workspace = true

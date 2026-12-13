@@ -1,0 +1,27 @@
+[package]
+name = "tensvode-engine-sdk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cpu = ["tensvode-engine-builder/cpu"]
+metal = ["tensvode-engine-builder/metal"]
+cuda = ["tensvode-engine-builder/cuda"]
+cann = ["tensvode-engine-builder/cann"]
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-model-config.workspace = true
+tensvode-model-core.workspace = true
+tensvode-runtime-request.workspace = true
+tensvode-engine-core.workspace = true
+tensvode-engine-builder.workspace = true
+tensvode-loader-validate.workspace = true

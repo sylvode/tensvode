@@ -1,0 +1,23 @@
+[package]
+name = "tensvode-kv-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-traits.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-bench-core.workspace = true
+tensvode-kv-core.workspace = true
+tensvode-kv-radix.workspace = true
+tensvode-kv-eviction.workspace = true
+tensvode-kv-scheduler.workspace = true
+tensvode-kv-simd.workspace = true
+tensvode-kv-persist.workspace = true

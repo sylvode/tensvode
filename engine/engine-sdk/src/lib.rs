@@ -1,0 +1,173 @@
+//! `tensvode-engine-sdk` — Ergonomic Rust SDK and strictly in-process `EvalInspectionApi`
+//! enforcing layer whitelists & byte capture quotas.
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
+pub use tensvode_engine_builder::{
+    Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateReport, is_inkling2_loop_gguf,
+    is_qwen4exp_gguf,
+};
+use tensvode_engine_core::TensvodeEngine;
+use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};
+
+/// Local offline evaluation & export verification inspection handle.
+/// Architectural invariant: `server-*` NEVER depends on `engine-sdk` or mounts this API.
+pub struct EvalInspectionApi<'a> {
+    engine: &'a TensvodeEngine,
+    allowed_layers: Vec<usize>,
+    max_capture_bytes: usize,
+}
+
+impl<'a> EvalInspectionApi<'a> {
+    pub fn new(
+        engine: &'a TensvodeEngine,
+        allowed_layers: Vec<usize>,
+        max_capture_bytes: usize,
+    ) -> CoreResult<Self> {
+        if max_capture_bytes == 0 {
+            return Err(CoreError::Config(
+                "EvalInspectionApi max_capture_bytes must be > 0",
+            ));
+        }
+        Ok(Self {
+            engine,
+            allowed_layers,
+            max_capture_bytes,
+        })
+    }
+
+    pub fn capture_activations(
+        &self,
+        payload: &[u8],
+        requested_layers: &[usize],
+        capture_final_norm: bool,
+    ) -> CoreResult<HiddenTapBuffer> {
+        for &req_l in requested_layers {
+            if !self.allowed_layers.contains(&req_l) {
+                return Err(CoreError::Config(
+                    "requested layer not in EvalInspectionApi whitelist",
+                ));
+            }
+        }
+        let spec = LayerTapSpec {
+            capture_final_norm,
+            capture_layers: requested_layers.to_vec(),
+            max_capture_floats: self.max_capture_bytes / std::mem::size_of::<f32>(),
+        };
+        self.engine.run_local_eval_tap(payload, &spec)
+    }
+}
+
+#[must_use]
+pub fn create_tier0_engine() -> TensvodeEngine {
+    EngineBuilder::new().build_tier0_fixture()
+}
+
+pub fn load_hf_engine(model_dir: &std::path::Path) -> CoreResult<TensvodeEngine> {
+    EngineBuilder::new().build_from_hf_directory(model_dir)
+}
+
+pub fn load_gguf_engine(gguf_path: &std::path::Path) -> CoreResult<TensvodeEngine> {
+    EngineBuilder::new().build_from_gguf_file(gguf_path)
+}
+
+/// Auto-detects a local model path: loads a `.gguf` file or sharded `.gguf` directory
+/// (without `config.json`) via `load_gguf_engine`, or a HuggingFace model directory via
+/// `load_hf_engine`.
+pub fn load_local_model_engine(path: &std::path::Path) -> CoreResult<TensvodeEngine> {
+    if path.is_file() {
+        let is_gguf = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"));
+        if is_gguf {
+            return load_gguf_engine(path);
+        }
+        return Err(CoreError::Unsupported(
+            "unsupported model file format (expected a .gguf file or HuggingFace directory)",
+        ));
+    }
+    if path.is_dir() {
+        let has_config_json = path.join("config.json").is_file();
+        if !has_config_json && dir_contains_gguf_files(path)? {
+            return load_gguf_engine(path);
+        }
+        return load_hf_engine(path);
+    }
+    Err(CoreError::IoError(format!(
+        "model path does not exist: {}",
+        path.display()
+    )))
+}
+
+fn dir_contains_gguf_files(dir: &std::path::Path) -> CoreResult<bool> {
+    let entries = std::fs::read_dir(dir).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to inspect model directory {}: {e}",
+            dir.display()
+        ))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read directory entry in {}: {e}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn load_verified_engine_with_key(
+    artifact_dir: &std::path::Path,
+    key_id: &str,
+    trusted_pubkey: [u8; 32],
+) -> CoreResult<TensvodeEngine> {
+    let mut policy = tensvode_loader_validate::TrustRootPolicy::production();
+    policy.add_trusted_key(key_id, trusted_pubkey);
+    EngineBuilder::new()
+        .with_trust_policy(policy)
+        .build_from_directory(artifact_dir)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_inspection_enforces_whitelist_and_byte_quota() {
+        let engine = create_tier0_engine();
+        let api = EvalInspectionApi::new(&engine, vec![0, 2], 16384).unwrap();
+
+        // Whitelisted layer 0 + final norm succeeds
+        let captured = api
+            .capture_activations(b"ALERT sshd root", &[0], true)
+            .unwrap();
+        assert!(captured.final_norm_hidden.is_some());
+        assert!(captured.layer_activations.contains_key(&0));
+
+        // Non-whitelisted layer 1 rejected!
+        assert!(matches!(
+            api.capture_activations(b"ALERT", &[1], false),
+            Err(CoreError::Config(_))
+        ));
+
+        // Tiny quota (32 bytes < 1 token * 128 floats * 4B = 512B) rejected with ResourceExhausted!
+        let tiny_api = EvalInspectionApi::new(&engine, vec![0], 32).unwrap();
+        assert!(matches!(
+            tiny_api.capture_activations(b"ALERT", &[0], true),
+            Err(CoreError::ResourceExhausted(_))
+        ));
+    }
+}

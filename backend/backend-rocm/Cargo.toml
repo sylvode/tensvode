@@ -1,0 +1,17 @@
+[package]
+name = "tensvode-backend-rocm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-device.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-core-dtype.workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "tensvode-export-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-model-config.workspace = true
+tensvode-finetune-merge.workspace = true
+tensvode-export-strip.workspace = true
+tensvode-export-safetensors.workspace = true
+tensvode-export-gguf.workspace = true
+tensvode-export-quantize.workspace = true
+tensvode-export-qat.workspace = true
+tensvode-export-layout.workspace = true
+tensvode-export-manifest.workspace = true

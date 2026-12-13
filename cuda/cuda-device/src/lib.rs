@@ -1,0 +1,214 @@
+//! `tensvode-cuda-device` — NVIDIA Compute Capability topology strictly distinguishing Volta V100
+//! (`SM70` legacy CUDA 12.9 track: FP16 HMMA, NO `cp.async`, NO native BF16) from Ampere/Ada/Hopper (`SM80+`),
+//! P2P interconnect matrix, and zero-SDK runtime driver probe.
+
+pub mod driver_ffi;
+
+pub use driver_ffi::{
+    CUDA_ERROR_NOT_READY, CUDA_SUCCESS, DynamicCudaDriver, probe_cudarc_dynamic_init,
+};
+
+use std::path::Path;
+use tensvode_backend_device::{BackendKind, DeviceDescriptor};
+use tensvode_core_dtype::DType;
+use tensvode_core_types::{ByteSize, DeviceId};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SmVersion {
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl SmVersion {
+    pub const VOLTA_SM70: Self = Self { major: 7, minor: 0 };
+    pub const TURING_SM75: Self = Self { major: 7, minor: 5 };
+    pub const AMPERE_SM80: Self = Self { major: 8, minor: 0 };
+    pub const AMPERE_SM86: Self = Self { major: 8, minor: 6 };
+    pub const ADA_SM89: Self = Self { major: 8, minor: 9 };
+    pub const HOPPER_SM90: Self = Self { major: 9, minor: 0 };
+}
+
+/// Explicit CI & toolchain track separation between Volta SM70 and SM75/SM80+.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CudaGenerationTrack {
+    VoltaSm70PinnedCuda12_9,
+    TuringSm75Int8TensorCore,
+    ModernSm80PlusAsyncMma,
+}
+
+/// Multi-GPU peer-to-peer link capability between two `DeviceId`s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CudaP2pLinkKind {
+    SelfLoopback,
+    NvLinkHighBandwidth,
+    PciePeerDirect,
+    HostPinnedBounceRequired,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaP2pTopology {
+    pub num_devices: usize,
+    pub links: Vec<CudaP2pLinkKind>,
+}
+
+impl CudaP2pTopology {
+    #[must_use]
+    pub fn uniform_nvlink(num_devices: usize) -> Self {
+        let n = num_devices.max(1);
+        let mut links = Vec::with_capacity(n * n);
+        for r in 0..n {
+            for c in 0..n {
+                links.push(if r == c {
+                    CudaP2pLinkKind::SelfLoopback
+                } else {
+                    CudaP2pLinkKind::NvLinkHighBandwidth
+                });
+            }
+        }
+        Self {
+            num_devices: n,
+            links,
+        }
+    }
+
+    #[must_use]
+    pub fn link_between(&self, src: usize, dst: usize) -> CudaP2pLinkKind {
+        if src >= self.num_devices || dst >= self.num_devices {
+            return CudaP2pLinkKind::HostPinnedBounceRequired;
+        }
+        self.links[src * self.num_devices + dst]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaDriverProbeStatus {
+    pub driver_library_found: bool,
+    pub device_node_present: bool,
+    pub probed_path: &'static str,
+}
+
+/// Zero-SDK runtime filesystem check for `libcuda.so.1` + `/dev/nvidiactl` on Linux hosts.
+#[must_use]
+pub fn probe_host_cuda_driver() -> CudaDriverProbeStatus {
+    let candidates = [
+        "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+        "/usr/lib64/libcuda.so.1",
+        "/usr/local/cuda/lib64/stubs/libcuda.so",
+    ];
+    let mut found_path = "none";
+    let mut lib_found = false;
+    for &p in &candidates {
+        if Path::new(p).exists() {
+            lib_found = true;
+            found_path = p;
+            break;
+        }
+    }
+    let dev_present = Path::new("/dev/nvidiactl").exists();
+    CudaDriverProbeStatus {
+        driver_library_found: lib_found,
+        device_node_present: dev_present,
+        probed_path: found_path,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CudaDeviceProfile {
+    pub descriptor: DeviceDescriptor,
+    pub sm: SmVersion,
+    pub track: CudaGenerationTrack,
+    pub max_shared_mem_per_block_optin: usize,
+    pub max_registers_per_block: u32,
+    pub has_tensor_cores_fp16: bool,
+    pub has_native_bf16: bool,
+    pub has_native_fp8: bool,
+    pub has_cp_async: bool,
+    pub has_tma_wgmma: bool,
+}
+
+impl CudaDeviceProfile {
+    #[must_use]
+    pub fn for_architecture(device_id: DeviceId, sm: SmVersion, vram_gib: usize) -> Self {
+        let is_sm80_plus = sm.major >= 8;
+        let is_sm89_plus = sm.major > 8 || (sm.major == 8 && sm.minor >= 9);
+        let is_sm90_plus = sm.major >= 9;
+        let mut dtypes = vec![DType::FP32, DType::FP16, DType::INT8, DType::INT32];
+        if is_sm80_plus {
+            dtypes.push(DType::BF16);
+        }
+        if is_sm89_plus {
+            dtypes.push(DType::FP8E4M3);
+            dtypes.push(DType::FP8E5M2);
+        }
+        let arch_tag = format!("sm_{}{}", sm.major, sm.minor);
+        let (name, max_smem) = match (sm.major, sm.minor) {
+            (7, 0) => ("NVIDIA Tesla V100 (Volta SM70)", 96 * 1024),
+            (7, 5) => ("NVIDIA T4 (Turing SM75)", 64 * 1024),
+            (8, 0) => ("NVIDIA A100 (Ampere SM80)", 163 * 1024),
+            (8, 6) => ("NVIDIA A10 / RTX 3090 (Ampere SM86)", 99 * 1024),
+            (8, 9) => ("NVIDIA L40S / RTX 4090 (Ada SM89)", 99 * 1024),
+            (9, 0) => ("NVIDIA H100 (Hopper SM90)", 227 * 1024),
+            _ => ("NVIDIA CUDA GPU", 48 * 1024),
+        };
+        let track = if sm == SmVersion::VOLTA_SM70 {
+            CudaGenerationTrack::VoltaSm70PinnedCuda12_9
+        } else if sm.major == 7 {
+            CudaGenerationTrack::TuringSm75Int8TensorCore
+        } else {
+            CudaGenerationTrack::ModernSm80PlusAsyncMma
+        };
+        Self {
+            descriptor: DeviceDescriptor {
+                id: device_id,
+                generation: 1,
+                kind: BackendKind::Cuda,
+                name: name.to_string(),
+                arch_tag,
+                unified_memory: false,
+                total_memory: ByteSize(vram_gib * 1024 * 1024 * 1024),
+                warp_or_simd_width: 32,
+                supported_dtypes: dtypes,
+            },
+            sm,
+            track,
+            max_shared_mem_per_block_optin: max_smem,
+            max_registers_per_block: 65_536,
+            has_tensor_cores_fp16: sm.major >= 7,
+            has_native_bf16: is_sm80_plus,
+            has_native_fp8: is_sm89_plus,
+            has_cp_async: is_sm80_plus,
+            has_tma_wgmma: is_sm90_plus,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn volta_v100_sm70_disables_cp_async_and_bf16_while_ampere_and_hopper_enable_modern_tracks() {
+        let v100 = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::VOLTA_SM70, 32);
+        assert_eq!(v100.track, CudaGenerationTrack::VoltaSm70PinnedCuda12_9);
+        assert!(v100.has_tensor_cores_fp16);
+        assert!(!v100.has_cp_async);
+        assert!(!v100.has_native_bf16);
+        assert!(!v100.descriptor.supports_dtype(DType::BF16));
+
+        let a100 = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::AMPERE_SM80, 80);
+        assert!(a100.has_cp_async);
+        assert!(a100.has_native_bf16);
+        assert!(!a100.has_native_fp8);
+
+        let h100 = CudaDeviceProfile::for_architecture(DeviceId(1), SmVersion::HOPPER_SM90, 80);
+        assert!(h100.has_tma_wgmma);
+        assert!(h100.has_native_fp8);
+
+        let topo = CudaP2pTopology::uniform_nvlink(4);
+        assert_eq!(topo.link_between(0, 0), CudaP2pLinkKind::SelfLoopback);
+        assert_eq!(
+            topo.link_between(0, 3),
+            CudaP2pLinkKind::NvLinkHighBandwidth
+        );
+    }
+}

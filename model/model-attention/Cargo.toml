@@ -1,0 +1,21 @@
+[package]
+name = "tensvode-model-attention"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-shape.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-kv-core.workspace = true
+tensvode-model-config.workspace = true
+tensvode-model-linear.workspace = true
+tensvode-model-rope.workspace = true
+tensvode-model-norm.workspace = true

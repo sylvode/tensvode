@@ -1,0 +1,19 @@
+[package]
+name = "tensvode-bench-memory"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-buffer.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-backend-memory.workspace = true
+tensvode-kv-scheduler.workspace = true
+tensvode-bench-core.workspace = true

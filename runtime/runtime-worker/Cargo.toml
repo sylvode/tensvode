@@ -1,0 +1,19 @@
+[package]
+name = "tensvode-runtime-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-runtime-request.workspace = true
+tensvode-runtime-scheduler.workspace = true
+tensvode-runtime-executor.workspace = true
+tensvode-runtime-cancel.workspace = true
+tensvode-runtime-metrics.workspace = true

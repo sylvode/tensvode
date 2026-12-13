@@ -1,0 +1,18 @@
+[package]
+name = "tensvode-bench-tensor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-shape.workspace = true
+tensvode-core-tensor.workspace = true
+tensvode-bench-core.workspace = true
+tensvode-core-dtype.workspace = true

@@ -1,0 +1,917 @@
+//! `tensvode-cli-core` — Top-level command router, redacted audit logger initialization,
+//! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
+
+use std::path::{Path, PathBuf};
+use tensvode_cli_bench::{
+    BenchmarkSuite, DEFAULT_PREFILL_TOKEN_TARGETS, P1P6ScenarioResult, estimate_prompt_tokens,
+    run_benchmark_suite_with_runner, run_cli_bench_mflashkv, run_cli_bench_smoke,
+    run_prefill_benchmark,
+};
+use tensvode_cli_infer::{
+    run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_draft_model,
+    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
+    run_cli_serve_with_options,
+};
+use tensvode_cli_inspect::run_cli_inspect;
+use tensvode_cli_model::{run_cli_model_info, verify_safetensors_file_cli};
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
+
+#[derive(Default)]
+struct SubcommandOptions {
+    model_dir: Option<PathBuf>,
+    draft_model_dir: Option<PathBuf>,
+    suite: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+    max_tokens: Option<usize>,
+    tokens: Option<Vec<usize>>,
+    draft_k: Option<usize>,
+    temperature: Option<f32>,
+    prompt: Option<String>,
+    positionals: Vec<String>,
+}
+
+fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions> {
+    let mut opts = SubcommandOptions::default();
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
+        if arg == "--" {
+            opts.positionals.extend(raw_args[i + 1..].iter().cloned());
+            break;
+        }
+        if arg == "--model" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --model"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --model"));
+            }
+            opts.model_dir = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--model=") {
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --model="));
+            }
+            opts.model_dir = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if arg == "--draft-model" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --draft-model"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --draft-model",
+                ));
+            }
+            opts.draft_model_dir = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--draft-model=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --draft-model=",
+                ));
+            }
+            opts.draft_model_dir = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if arg == "--suite" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected suite name after --suite"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty suite name after --suite",
+                ));
+            }
+            opts.suite = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--suite=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty suite name after --suite=",
+                ));
+            }
+            opts.suite = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--max-tokens" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected integer after --max-tokens"))?;
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --max-tokens integer value"))?;
+            opts.max_tokens = Some(parsed);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--max-tokens=") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --max-tokens integer value"))?;
+            opts.max_tokens = Some(parsed);
+            i += 1;
+            continue;
+        }
+        if arg == "--draft-k" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected integer after --draft-k"))?;
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --draft-k integer value"))?;
+            opts.draft_k = Some(parsed);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--draft-k=") {
+            let parsed = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --draft-k integer value"))?;
+            opts.draft_k = Some(parsed);
+            i += 1;
+            continue;
+        }
+        if arg == "--temperature" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected float after --temperature"))?;
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|_| CoreError::Config("invalid --temperature float value"))?;
+            opts.temperature = Some(parsed);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--temperature=") {
+            let parsed = val
+                .parse::<f32>()
+                .map_err(|_| CoreError::Config("invalid --temperature float value"))?;
+            opts.temperature = Some(parsed);
+            i += 1;
+            continue;
+        }
+        if arg == "--host" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected host address after --host"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty host after --host"));
+            }
+            opts.host = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--host=") {
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty host after --host="));
+            }
+            opts.host = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--port" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected integer port after --port"))?;
+            let parsed = val
+                .parse::<u16>()
+                .map_err(|_| CoreError::Config("invalid --port integer value"))?;
+            opts.port = Some(parsed);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--port=") {
+            let parsed = val
+                .parse::<u16>()
+                .map_err(|_| CoreError::Config("invalid --port integer value"))?;
+            opts.port = Some(parsed);
+            i += 1;
+            continue;
+        }
+        if arg == "--tokens" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected comma-separated list after --tokens",
+            ))?;
+            opts.tokens = Some(parse_token_targets(val)?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--tokens=") {
+            opts.tokens = Some(parse_token_targets(val)?);
+            i += 1;
+            continue;
+        }
+        if arg == "--prompt" || arg == "-p" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected text after --prompt"))?;
+            opts.prompt = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--prompt=") {
+            opts.prompt = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        opts.positionals.push(arg.clone());
+        i += 1;
+    }
+    Ok(opts)
+}
+
+fn parse_token_targets(raw: &str) -> CoreResult<Vec<usize>> {
+    let mut targets = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Config(
+                "invalid --tokens comma-separated integer list",
+            ));
+        }
+        let val = trimmed
+            .parse::<usize>()
+            .map_err(|_| CoreError::Config("invalid --tokens integer value"))?;
+        if val == 0 {
+            return Err(CoreError::Config("--tokens values must be >= 1"));
+        }
+        targets.push(val);
+    }
+    if targets.is_empty() {
+        return Err(CoreError::Config(
+            "expected at least one token target in --tokens",
+        ));
+    }
+    Ok(targets)
+}
+
+fn parse_infer_metrics_for_p1p6(
+    scenario_id: &'static str,
+    prompt: &str,
+    raw_output: &str,
+) -> (f64, P1P6ScenarioResult) {
+    let (metrics_part, output_part) = match raw_output.split_once(" output=") {
+        Some((head, tail)) => (head, tail),
+        None => (raw_output, ""),
+    };
+
+    let mut generated_tokens = 0_usize;
+    let mut restored_prefix = 0_usize;
+    let mut load_ms = 0.0_f64;
+    let mut ttft_ms = 0.0_f64;
+    let mut itl_ms = 0.0_f64;
+    let mut decode_tok_s = 0.0_f64;
+
+    for token in metrics_part.split_whitespace() {
+        if let Some((key, val)) = token.split_once('=') {
+            match key {
+                "generated_tokens" => {
+                    if let Ok(v) = val.parse::<usize>() {
+                        generated_tokens = v;
+                    }
+                }
+                "restored_prefix" => {
+                    if let Ok(v) = val.parse::<usize>() {
+                        restored_prefix = v;
+                    }
+                }
+                "load_ms" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        load_ms = v;
+                    }
+                }
+                "ttft_ms" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        ttft_ms = v;
+                    }
+                }
+                "itl_ms" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        itl_ms = v;
+                    }
+                }
+                "decode_tok_s" => {
+                    if let Ok(v) = val.parse::<f64>() {
+                        decode_tok_s = v;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let trimmed = output_part.trim();
+    let snippet = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed)
+        .to_string();
+
+    (
+        load_ms,
+        P1P6ScenarioResult {
+            scenario_id,
+            prompt_tokens: estimate_prompt_tokens(prompt),
+            restored_prefix,
+            generated_tokens,
+            ttft_ms,
+            itl_ms,
+            decode_tok_s,
+            output_snippet: snippet,
+        },
+    )
+}
+
+/// Standardized POSIX / CI exit codes distinguishing usage, artifact signature, and runtime errors.
+#[must_use]
+pub const fn map_error_to_exit_code(err: &CoreError) -> u8 {
+    match err {
+        CoreError::Config(_) => 2,
+        CoreError::ArtifactVerify(_) | CoreError::ArtifactCorrupted(_) => 3,
+        CoreError::InputLengthExceeded { .. } | CoreError::GrammarDeadlock(_) => 4,
+        CoreError::ResourceExhausted(_) => 5,
+        CoreError::Cancelled(_) => 130,
+        _ => 1,
+    }
+}
+
+pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
+    let sink = AuditTraceSink::new(32, TraceLevel::Info);
+    let sub = args.get(1).map_or("info", String::as_str);
+    sink.emit_event(RedactedAuditEvent::info(
+        "cli-core",
+        None,
+        None,
+        0,
+        format!("dispatching tv subcommand `{sub}`"),
+    ));
+
+    match sub {
+        "infer" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let prompt = opts
+                .prompt
+                .as_deref()
+                .or_else(|| opts.positionals.first().map(String::as_str))
+                .unwrap_or("ALERT sshd root");
+            let max_tokens = opts.max_tokens.unwrap_or_else(|| {
+                opts.positionals
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4)
+            });
+            let draft_k = opts.draft_k.unwrap_or_else(|| {
+                opts.positionals
+                    .get(2)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0)
+            });
+            let temperature = opts.temperature.unwrap_or(0.0);
+            run_cli_infer_with_draft_model(
+                opts.model_dir.as_deref(),
+                opts.draft_model_dir.as_deref(),
+                prompt,
+                max_tokens,
+                draft_k,
+                temperature,
+            )
+        }
+        "classify" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let payload = opts
+                .positionals
+                .first()
+                .map_or("SELECT * FROM users WHERE 1=1", String::as_str);
+            run_cli_classify_with_model(opts.model_dir.as_deref(), payload)
+        }
+        "redact" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let payload = opts
+                .positionals
+                .first()
+                .map_or("token=tv_secret_1234", String::as_str);
+            run_cli_redact_with_model(opts.model_dir.as_deref(), payload)
+        }
+        "embed" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let payload = opts
+                .positionals
+                .first()
+                .map_or("CVE-2026 privilege escalation", String::as_str);
+            run_cli_embed_with_model(opts.model_dir.as_deref(), payload)
+        }
+        "rerank" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let query = opts
+                .positionals
+                .first()
+                .map_or("unauthorized root shell", String::as_str);
+            let candidates: Vec<&str> = opts
+                .positionals
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .collect();
+            run_cli_rerank_with_model(opts.model_dir.as_deref(), query, &candidates)
+        }
+        "model" | "info" => {
+            if args.get(2).map(String::as_str) == Some("verify-safetensors") {
+                let p = args
+                    .get(3)
+                    .ok_or(CoreError::Config("expected path after verify-safetensors"))?;
+                return verify_safetensors_file_cli(Path::new(p));
+            }
+            Ok(run_cli_model_info())
+        }
+        "inspect" => Ok(run_cli_inspect()),
+        "bench" => {
+            if args.get(2).map(String::as_str) == Some("kv") {
+                let num_blocks = match args.get(3) {
+                    Some(raw) => raw
+                        .parse::<usize>()
+                        .map_err(|_| CoreError::Config("invalid num_blocks integer value"))?,
+                    None => 256,
+                };
+                let top_k = match args.get(4) {
+                    Some(raw) => raw
+                        .parse::<usize>()
+                        .map_err(|_| CoreError::Config("invalid top_k integer value"))?,
+                    None => 32,
+                };
+                return run_cli_bench_mflashkv(num_blocks, top_k);
+            }
+            if args.get(2).map(String::as_str) == Some("p1p6") {
+                let opts = parse_subcommand_options(args.get(3..).unwrap_or(&[]))?;
+                let suite_name = opts.suite.as_deref().unwrap_or("p1p6");
+                let suite = BenchmarkSuite::parse(suite_name).ok_or(CoreError::Config(
+                    "invalid --suite value; expected `p1p6`, `code-tools`, or `agent-multiturn`",
+                ))?;
+                let max_tokens = opts.max_tokens.unwrap_or(32);
+                let temperature = opts.temperature.unwrap_or(0.0);
+                let model_dir = opts.model_dir.as_deref();
+                return run_benchmark_suite_with_runner(
+                    suite,
+                    model_dir,
+                    max_tokens,
+                    temperature,
+                    |scenario, max_tok, temp| {
+                        // Built-in tier0 fixture uses a 512-byte context window; real `--model`
+                        // paths always execute the full unmodified scenario prompt.
+                        let effective_prompt = if model_dir.is_none() {
+                            let budget = 512_usize.saturating_sub(max_tok).min(480);
+                            if scenario.prompt.len() > budget {
+                                let mut end = budget;
+                                while end > 0 && !scenario.prompt.is_char_boundary(end) {
+                                    end -= 1;
+                                }
+                                &scenario.prompt[..end]
+                            } else {
+                                scenario.prompt
+                            }
+                        } else {
+                            scenario.prompt
+                        };
+                        let raw = run_cli_infer_with_options(
+                            model_dir,
+                            effective_prompt,
+                            max_tok,
+                            0,
+                            temp,
+                        )?;
+                        Ok(parse_infer_metrics_for_p1p6(
+                            scenario.id,
+                            scenario.prompt,
+                            &raw,
+                        ))
+                    },
+                );
+            }
+            if args.get(2).map(String::as_str) == Some("prefill") {
+                let opts = parse_subcommand_options(args.get(3..).unwrap_or(&[]))?;
+                let model_dir = opts.model_dir.as_deref().ok_or(CoreError::Config(
+                    "expected --model <dir> for `tv bench prefill`",
+                ))?;
+                let targets = opts
+                    .tokens
+                    .unwrap_or_else(|| DEFAULT_PREFILL_TOKEN_TARGETS.to_vec());
+                return run_prefill_benchmark(model_dir, &targets);
+            }
+            run_cli_bench_smoke()
+        }
+        "serve" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let host = opts.host.as_deref().unwrap_or("127.0.0.1");
+            let port = opts.port.unwrap_or(8080);
+            run_cli_serve_with_options(opts.model_dir.as_deref(), host, port)
+        }
+        "--help" | "-h" | "help" => Ok(concat!(
+            "tv (Tensvode ",
+            env!("CARGO_PKG_VERSION"),
+            ") — subcommands: infer | serve | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>]"
+        )
+        .to_string()),
+        _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_all_tv_subcommands_and_maps_structured_exit_codes() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        assert!(
+            execute_tv_cli(&s(&["tv", "infer", "ALERT"]))
+                .unwrap()
+                .contains("generated_tokens=")
+        );
+        assert!(
+            execute_tv_cli(&s(&["tv", "embed", "ALERT"]))
+                .unwrap()
+                .contains("space=")
+        );
+        assert!(
+            execute_tv_cli(&s(&["tv", "rerank", "ALERT"]))
+                .unwrap()
+                .contains("top_candidate=")
+        );
+        assert!(
+            execute_tv_cli(&s(&["tv", "inspect"]))
+                .unwrap()
+                .contains("backend=")
+        );
+
+        let err = execute_tv_cli(&s(&["tv", "nonexistent"])).unwrap_err();
+        assert_eq!(map_error_to_exit_code(&err), 2);
+        assert_eq!(
+            map_error_to_exit_code(&CoreError::ArtifactVerify("bad sig")),
+            3
+        );
+    }
+
+    #[test]
+    fn parses_model_and_sampling_flags_in_any_order_preserving_positional_compat() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        // Existing positional call remains 100% compatible.
+        assert!(
+            execute_tv_cli(&s(&["tv", "infer", "ALERT", "4", "0"]))
+                .unwrap()
+                .contains("generated_tokens=")
+        );
+
+        // Flags in any order alongside positional arguments.
+        assert!(
+            execute_tv_cli(&s(&[
+                "tv",
+                "infer",
+                "--max-tokens",
+                "2",
+                "ALERT",
+                "--draft-k=0",
+                "--temperature",
+                "0.0"
+            ]))
+            .unwrap()
+            .contains("generated_tokens=")
+        );
+
+        // Nonexistent --model directory cleanly returns CoreError::IoError.
+        let missing_err = execute_tv_cli(&s(&[
+            "tv",
+            "infer",
+            "--model",
+            "/nonexistent/tensvode/hf_model_dir_does_not_exist",
+            "hello",
+        ]))
+        .unwrap_err();
+        assert!(matches!(missing_err, CoreError::IoError(_)));
+
+        // --model=<path> syntax also propagates CoreError::IoError.
+        let missing_eq_err = execute_tv_cli(&s(&[
+            "tv",
+            "classify",
+            "--model=/nonexistent/tensvode/hf_model_dir_does_not_exist",
+            "SELECT 1=1",
+        ]))
+        .unwrap_err();
+        assert!(matches!(missing_eq_err, CoreError::IoError(_)));
+
+        // Help output documents --model flag.
+        let help = execute_tv_cli(&s(&["tv", "--help"])).unwrap();
+        assert!(help.contains("[--model <hf-dir>]"));
+    }
+
+    #[test]
+    fn routes_bench_kv_subcommand_and_reports_mflashkv_metrics() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+        let output = execute_tv_cli(&s(&["tv", "bench", "kv", "64", "16"])).unwrap();
+        assert!(output.contains("blocks: 64"));
+        assert!(output.contains("top_k: 16"));
+        assert!(output.contains("async_slab_read_mb_per_sec:"));
+        assert!(output.contains("cross_domain_zeroize_verified: true"));
+        assert!(output.contains("wrong_branch_rejected: true"));
+    }
+
+    #[test]
+    fn routes_bench_p1p6_subcommand_and_formats_markdown_table() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        // Running against the built-in tier0 fixture executes all 6 P1-P6 scenarios.
+        let md = execute_tv_cli(&s(&["tv", "bench", "p1p6", "--max-tokens", "2"])).unwrap();
+        assert!(md.contains("| Scenario | Prompt Tok | Gen Tok | TTFT (ms) | ITL (ms) | Decode (tok/s) | Output Snippet |"));
+        assert!(md.contains("P1_prose"));
+        assert!(md.contains("P2_rust_code"));
+        assert!(md.contains("P3_cot_security"));
+        assert!(md.contains("P4_sarif_json"));
+        assert!(md.contains("P5_multiturn_prefix"));
+        assert!(md.contains("P6_multidoc_rag"));
+
+        // Nonexistent --model returns CoreError::IoError.
+        let err = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "p1p6",
+            "--model",
+            "/nonexistent/tensvode/p1p6_model_dir",
+            "--max-tokens=4",
+        ]))
+        .unwrap_err();
+        assert!(matches!(err, CoreError::IoError(_)));
+
+        // --suite code-tools routes to the 6 coding & tool-calling scenarios.
+        let code_md = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "p1p6",
+            "--suite",
+            "code-tools",
+            "--max-tokens",
+            "2",
+        ]))
+        .unwrap();
+        assert!(code_md.contains("# Code & Tool-Calling Benchmark Suite"));
+        assert!(code_md.contains("C1_tool_call_single"));
+        assert!(code_md.contains("C2_tool_call_multi"));
+        assert!(code_md.contains("C3_rust_struct_edit"));
+        assert!(code_md.contains("C4_rust_bugfix_patch"));
+        assert!(code_md.contains("C5_json_schema_extract"));
+        assert!(code_md.contains("C6_code_impl_scratch"));
+
+        // --suite agent-multiturn routes to the 3-turn prefix-reuse coding agent suite.
+        let agent_md = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "p1p6",
+            "--suite",
+            "agent-multiturn",
+            "--max-tokens",
+            "2",
+        ]))
+        .unwrap();
+        assert!(agent_md.contains("# Multi-Turn Coding Agent Prefix-Reuse Benchmark Suite"));
+        assert!(agent_md.contains("| Scenario | Prompt Tok | Restored Tok | Gen Tok | TTFT (ms) | ITL (ms) | Decode (tok/s) | Output Snippet |"));
+        assert!(agent_md.contains("A1_turn1_cold_repo"));
+        assert!(agent_md.contains("A2_turn2_shared_prefix_edit"));
+        assert!(agent_md.contains("A3_turn3_shared_prefix_tool"));
+        assert!(agent_md.contains("total_restored_prefix="));
+
+        // --suite=agent-multiturn syntax also works.
+        let agent_eq = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "p1p6",
+            "--suite=agent-multiturn",
+            "--max-tokens=2",
+        ]))
+        .unwrap();
+        assert!(agent_eq.contains("A1_turn1_cold_repo"));
+
+        // Metric parser preserves restored_prefix from infer output lines.
+        let (parsed_load, parsed_row) = parse_infer_metrics_for_p1p6(
+            "A2_turn2_shared_prefix_edit",
+            "shared prompt",
+            "generated_tokens=16 finish_reason=Stop restored_prefix=480 load_ms=12.5 ttft_ms=5.2 itl_ms=4.0 decode_tok_s=250.0 output=\"ok\"",
+        );
+        assert!((parsed_load - 12.5).abs() < 1e-6);
+        assert_eq!(parsed_row.restored_prefix, 480);
+        assert_eq!(parsed_row.generated_tokens, 16);
+
+        // --suite=p1p6 syntax also works, while unknown suite returns Config error (exit 2).
+        let p1_eq = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "p1p6",
+            "--suite=p1p6",
+            "--max-tokens=2",
+        ]))
+        .unwrap();
+        assert!(p1_eq.contains("P1_prose"));
+        let bad_suite =
+            execute_tv_cli(&s(&["tv", "bench", "p1p6", "--suite", "invalid-suite"])).unwrap_err();
+        assert!(matches!(bad_suite, CoreError::Config(_)));
+        assert_eq!(map_error_to_exit_code(&bad_suite), 2);
+    }
+
+    #[test]
+    fn parses_draft_model_flag_and_rejects_target_mismatch() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        // Help output documents --draft-model flag.
+        let help = execute_tv_cli(&s(&["tv", "--help"])).unwrap();
+        assert!(help.contains("--draft-model"));
+
+        // Missing or empty --draft-model returns CoreError::Config.
+        let missing_val = execute_tv_cli(&s(&["tv", "infer", "--draft-model"])).unwrap_err();
+        assert!(matches!(missing_val, CoreError::Config(_)));
+        let empty_eq = execute_tv_cli(&s(&["tv", "infer", "--draft-model="])).unwrap_err();
+        assert!(matches!(empty_eq, CoreError::Config(_)));
+
+        // Nonexistent --draft-model directory returns CoreError::IoError.
+        let missing_dir = execute_tv_cli(&s(&[
+            "tv",
+            "infer",
+            "--draft-model",
+            "/nonexistent/tensvode/dflash2_dir_does_not_exist",
+            "hello",
+        ]))
+        .unwrap_err();
+        assert!(matches!(missing_dir, CoreError::IoError(_)));
+
+        // Valid and mismatched temporary draft checkpoints.
+        let base = std::env::temp_dir().join(format!(
+            "tensvode_cli_core_dflash2_test_{}",
+            std::process::id()
+        ));
+        let valid_dir = base.join("valid_draft");
+        let mismatch_dir = base.join("mismatch_draft");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&valid_dir).unwrap();
+        std::fs::create_dir_all(&mismatch_dir).unwrap();
+
+        let valid_cfg = r#"{
+  "architectures": ["DFlash2DraftModel"],
+  "hidden_size": 128,
+  "num_hidden_layers": 2,
+  "num_target_layers": 3,
+  "num_attention_heads": 4,
+  "num_key_value_heads": 2,
+  "head_dim": 32,
+  "intermediate_size": 256,
+  "vocab_size": 1024,
+  "is_causal": false,
+  "eos_token_id": 1023,
+  "dflash_config": {
+    "block_size": 4,
+    "conv_group_size": 4,
+    "conv_kernel_size": 2,
+    "mask_token_id": 1020,
+    "selector_rank": 16,
+    "selector_top_k": 4,
+    "target_layer_ids": [0, 2]
+  }
+}"#;
+        std::fs::write(valid_dir.join("config.json"), valid_cfg).unwrap();
+        std::fs::write(valid_dir.join("model.safetensors"), b"stub").unwrap();
+
+        let mismatch_cfg = valid_cfg.replace("\"vocab_size\": 1024", "\"vocab_size\": 248320");
+        std::fs::write(mismatch_dir.join("config.json"), mismatch_cfg).unwrap();
+        std::fs::write(mismatch_dir.join("model.safetensors"), b"stub").unwrap();
+
+        let valid_arg = format!("--draft-model={}", valid_dir.display());
+        let out =
+            execute_tv_cli(&s(&["tv", "infer", &valid_arg, "ALERT", "--max-tokens=2"])).unwrap();
+        assert!(out.contains("generated_tokens="));
+        assert!(out.contains("dflash2_block_size=4"));
+        assert!(out.contains("dflash2_taps=[0,2]"));
+
+        let mismatch_path = mismatch_dir.to_string_lossy().into_owned();
+        let mismatch_err = execute_tv_cli(&s(&[
+            "tv",
+            "infer",
+            "--draft-model",
+            &mismatch_path,
+            "ALERT",
+        ]))
+        .unwrap_err();
+        assert!(matches!(mismatch_err, CoreError::Config(_)));
+        assert_eq!(map_error_to_exit_code(&mismatch_err), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_serve_subcommand_flags_and_validates_host_port_and_model() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        let help = execute_tv_cli(&s(&["tv", "--help"])).unwrap();
+        assert!(help.contains("serve"));
+        assert!(help.contains("--host"));
+        assert!(help.contains("--port"));
+
+        let parsed = parse_subcommand_options(&s(&[
+            "--model",
+            "/tmp/qwen4",
+            "--host=0.0.0.0",
+            "--port",
+            "9090",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.model_dir.as_deref(), Some(Path::new("/tmp/qwen4")));
+        assert_eq!(parsed.host.as_deref(), Some("0.0.0.0"));
+        assert_eq!(parsed.port, Some(9090));
+
+        let parsed_eq =
+            parse_subcommand_options(&s(&["--host", "127.0.0.1", "--port=8081"])).unwrap();
+        assert_eq!(parsed_eq.host.as_deref(), Some("127.0.0.1"));
+        assert_eq!(parsed_eq.port, Some(8081));
+
+        let bad_port = execute_tv_cli(&s(&["tv", "serve", "--port", "99999"])).unwrap_err();
+        assert!(matches!(bad_port, CoreError::Config(_)));
+        assert_eq!(map_error_to_exit_code(&bad_port), 2);
+
+        let empty_host = execute_tv_cli(&s(&["tv", "serve", "--host="])).unwrap_err();
+        assert!(matches!(empty_host, CoreError::Config(_)));
+
+        let missing_model = execute_tv_cli(&s(&[
+            "tv",
+            "serve",
+            "--model",
+            "/nonexistent/tensvode/serve_model_dir",
+            "--port=0",
+        ]))
+        .unwrap_err();
+        assert!(matches!(missing_model, CoreError::IoError(_)));
+    }
+
+    #[test]
+    fn routes_bench_prefill_subcommand_and_validates_tokens_and_model() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        let parsed = parse_subcommand_options(&s(&[
+            "--model",
+            "/tmp/qwen4",
+            "--tokens",
+            "1024,4096,16384",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.model_dir.as_deref(), Some(Path::new("/tmp/qwen4")));
+        assert_eq!(parsed.tokens.as_deref(), Some(&[1024, 4096, 16384][..]));
+
+        let parsed_eq = parse_subcommand_options(&s(&["--tokens=512, 2048"])).unwrap();
+        assert_eq!(parsed_eq.tokens.as_deref(), Some(&[512, 2048][..]));
+
+        let missing_model = execute_tv_cli(&s(&["tv", "bench", "prefill"])).unwrap_err();
+        assert!(matches!(missing_model, CoreError::Config(_)));
+        assert_eq!(map_error_to_exit_code(&missing_model), 2);
+
+        let zero_tokens = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "prefill",
+            "--model",
+            "/tmp/qwen4",
+            "--tokens=512,0",
+        ]))
+        .unwrap_err();
+        assert!(matches!(zero_tokens, CoreError::Config(_)));
+
+        let bad_tokens = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "prefill",
+            "--model",
+            "/tmp/qwen4",
+            "--tokens",
+            "abc",
+        ]))
+        .unwrap_err();
+        assert!(matches!(bad_tokens, CoreError::Config(_)));
+
+        let missing_dir = execute_tv_cli(&s(&[
+            "tv",
+            "bench",
+            "prefill",
+            "--model",
+            "/nonexistent/tensvode/prefill_model_dir",
+            "--tokens=512,2048",
+        ]))
+        .unwrap_err();
+        assert!(matches!(missing_dir, CoreError::IoError(_)));
+    }
+}

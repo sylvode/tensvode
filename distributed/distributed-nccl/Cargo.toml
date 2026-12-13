@@ -1,0 +1,23 @@
+[package]
+name = "tensvode-distributed-nccl"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+nccl-sdk = []
+
+[dependencies]
+cudarc.workspace = true
+libloading.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-types.workspace = true
+tensvode-cuda-buffer.workspace = true
+tensvode-cuda-stream.workspace = true
+tensvode-distributed-core.workspace = true

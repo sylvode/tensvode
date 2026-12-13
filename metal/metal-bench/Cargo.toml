@@ -1,0 +1,22 @@
+[package]
+name = "tensvode-metal-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-bench-core.workspace = true
+tensvode-metal-device.workspace = true
+tensvode-metal-calibration.workspace = true
+tensvode-metal-fusion.workspace = true
+tensvode-metal-memory.workspace = true
+tensvode-metal-planner.workspace = true
+tensvode-metal-core.workspace = true

@@ -1,0 +1,24 @@
+[package]
+name = "tensvode-cuda-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-shape.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-bench-core.workspace = true
+tensvode-cuda-device.workspace = true
+tensvode-cuda-stream.workspace = true
+tensvode-cuda-memory.workspace = true
+tensvode-cuda-planner.workspace = true
+tensvode-cuda-core.workspace = true
+tensvode-cuda-graph.workspace = true

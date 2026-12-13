@@ -1,0 +1,18 @@
+[package]
+name = "tensvode-cuda-graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-backend-memory.workspace = true
+tensvode-cuda-stream.workspace = true
+tensvode-cuda-device.workspace = true

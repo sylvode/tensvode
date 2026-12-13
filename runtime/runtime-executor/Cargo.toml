@@ -1,0 +1,33 @@
+[package]
+name = "tensvode-runtime-executor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-traits.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-kv-core.workspace = true
+tensvode-model-core.workspace = true
+tensvode-model-head.workspace = true
+tensvode-model-state.workspace = true
+tensvode-decode-core.workspace = true
+tensvode-decode-prefill.workspace = true
+tensvode-decode-ar.workspace = true
+tensvode-decode-logits.workspace = true
+tensvode-decode-sampling.workspace = true
+tensvode-decode-grammar.workspace = true
+tensvode-decode-speculative.workspace = true
+tensvode-decode-verify.workspace = true
+tensvode-decode-commit.workspace = true
+tensvode-decode-stream.workspace = true
+tensvode-runtime-request.workspace = true
+tensvode-runtime-sequence.workspace = true
+tensvode-decode-mtp.workspace = true

@@ -1,0 +1,9 @@
+Tensvode
+Copyright 2026 Sylvode (https://sylvode.org)
+
+This product includes software developed by Sylvode (https://sylvode.org).
+Source repository: https://github.com/sylvode/tensvode
+
+Third-party Rust dependencies are licensed under their respective open-source
+licenses (MIT, Apache-2.0, BSD-3-Clause, ISC, Zlib) as declared in Cargo.toml
+and Cargo.lock.

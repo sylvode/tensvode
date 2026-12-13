@@ -1,0 +1,19 @@
+[package]
+name = "tensvode-loader-manifest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+tensvode-core-dtype.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-types.workspace = true

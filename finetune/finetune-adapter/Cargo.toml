@@ -1,0 +1,16 @@
+[package]
+name = "tensvode-finetune-adapter"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-loader-manifest.workspace = true
+tensvode-finetune-lora.workspace = true

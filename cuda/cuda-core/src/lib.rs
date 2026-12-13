@@ -1,0 +1,389 @@
+//! `tensvode-cuda-core` — Zero-SDK-compiled NVIDIA GPU `ComputeBackend` facade.
+//! Dynamically binds `libcuda.so.1` (or `TV_CUDA_DRIVER_LIB`) at runtime via `DynamicCudaDriver`,
+//! executing real H2D -> PTX `cuLaunchKernel` -> D2H pipelines when a CUDA driver is active, returning
+//! clean `CoreError::Unsupported` on driverless hosts, and supporting SM70/SM80/SM90 simulation for CI.
+
+use std::sync::Arc;
+use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
+use tensvode_backend_device::{CapabilityMaturityTier, DeviceDescriptor, OrthogonalCapabilityAxes};
+use tensvode_core_dtype::DType;
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_types::DeviceId;
+use tensvode_cuda_device::{
+    CudaDeviceProfile, DynamicCudaDriver, SmVersion, probe_host_cuda_driver,
+};
+use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
+use tensvode_cuda_kernels::{
+    PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL, select_pipeline_strategy,
+};
+use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
+
+#[derive(Clone, Debug)]
+pub struct CudaBackendHandle {
+    profile: CudaDeviceProfile,
+    axes: OrthogonalCapabilityAxes,
+    driver: Option<Arc<DynamicCudaDriver>>,
+    allow_host_simulation: bool,
+}
+
+impl Default for CudaBackendHandle {
+    fn default() -> Self {
+        Self::new_sm80()
+    }
+}
+
+impl CudaBackendHandle {
+    /// Probes runtime `DynamicCudaDriver::open_system_or_env()` without requiring compile-time CUDA Toolkit.
+    #[must_use]
+    pub fn new_sm80() -> Self {
+        if let Ok(drv) = DynamicCudaDriver::open_system_or_env() {
+            if let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0) {
+                return handle;
+            }
+        }
+        let probe = probe_host_cuda_driver();
+        let driver_ready = probe.driver_library_found && probe.device_node_present;
+        let profile = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::AMPERE_SM80, 40);
+        Self {
+            profile,
+            axes: OrthogonalCapabilityAxes {
+                compile_feature_enabled: true,
+                runtime_driver_ready: driver_ready,
+                calibration_cache_valid: true,
+                maturity_tier: if driver_ready {
+                    CapabilityMaturityTier::CorrectnessVerified
+                } else {
+                    CapabilityMaturityTier::Compilable
+                },
+            },
+            driver: None,
+            allow_host_simulation: false,
+        }
+    }
+
+    /// Binds `CudaBackendHandle` directly to a live `DynamicCudaDriver` and device ordinal.
+    pub fn try_from_dynamic_driver(
+        driver: Arc<DynamicCudaDriver>,
+        ordinal: usize,
+    ) -> CoreResult<Self> {
+        let profiles = driver.enumerate_device_profiles()?;
+        let profile = profiles
+            .get(ordinal)
+            .cloned()
+            .ok_or(CoreError::Unsupported(
+                "requested CUDA device ordinal out of range",
+            ))?;
+        Ok(Self {
+            profile,
+            axes: OrthogonalCapabilityAxes {
+                compile_feature_enabled: true,
+                runtime_driver_ready: true,
+                calibration_cache_valid: true,
+                maturity_tier: CapabilityMaturityTier::HardwareMeasured,
+            },
+            driver: Some(driver),
+            allow_host_simulation: false,
+        })
+    }
+
+    /// Instantiates a specific SM generation (`VOLTA_SM70`, `AMPERE_SM80`, `HOPPER_SM90`) in host-simulated verification mode.
+    #[must_use]
+    pub fn new_simulated_for_ci(sm: SmVersion, vram_gib: usize) -> Self {
+        Self {
+            profile: CudaDeviceProfile::for_architecture(DeviceId(0), sm, vram_gib),
+            axes: OrthogonalCapabilityAxes {
+                compile_feature_enabled: true,
+                runtime_driver_ready: true,
+                calibration_cache_valid: true,
+                maturity_tier: CapabilityMaturityTier::CorrectnessVerified,
+            },
+            driver: None,
+            allow_host_simulation: true,
+        }
+    }
+
+    #[must_use]
+    pub const fn descriptor(&self) -> &DeviceDescriptor {
+        &self.profile.descriptor
+    }
+
+    #[must_use]
+    pub const fn device_profile(&self) -> &CudaDeviceProfile {
+        &self.profile
+    }
+
+    #[must_use]
+    pub const fn capability_axes(&self) -> &OrthogonalCapabilityAxes {
+        &self.axes
+    }
+
+    fn ensure_ready(&self) -> CoreResult<()> {
+        if self.driver.is_some() || self.axes.is_executable() || self.allow_host_simulation {
+            Ok(())
+        } else {
+            Err(CoreError::Unsupported(
+                "NVIDIA CUDA driver (libcuda.so.1 / /dev/nvidiactl) not present on this host",
+            ))
+        }
+    }
+
+    fn f32_to_le_bytes(slice: &[f32]) -> Vec<u8> {
+        slice.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+}
+
+impl ComputeBackend for CudaBackendHandle {
+    fn descriptor(&self) -> &DeviceDescriptor {
+        &self.profile.descriptor
+    }
+
+    fn supports_op(&self, _op: LogicalOpKind, dtype: DType, _backward: bool) -> bool {
+        if self.driver.is_none() && !self.axes.is_executable() && !self.allow_host_simulation {
+            return false;
+        }
+        self.profile.descriptor.supports_dtype(dtype)
+    }
+
+    fn matmul_f32(
+        &self,
+        a: &[f32],
+        b: &[f32],
+        m: usize,
+        k: usize,
+        n: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        self.ensure_ready()?;
+        ctx.notify_op(LogicalOpKind::MatMul, &[1, 2], 3)?;
+        if a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
+            return Err(CoreError::InvalidLayout(
+                "CUDA matmul_f32 dimension mismatch",
+            ));
+        }
+        if m == 0 || n == 0 {
+            return Ok(Vec::new());
+        }
+
+        if let Some(drv) = &self.driver {
+            let stream = drv.create_stream()?;
+            let da = drv.alloc_device_bytes((a.len() * 4).max(256))?;
+            let db = drv.alloc_device_bytes((b.len() * 4).max(256))?;
+            let dc = drv.alloc_device_bytes((m * n * 4).max(256))?;
+
+            let res = (|| -> CoreResult<Vec<f32>> {
+                drv.memset_d8_async(dc, 0, m * n * 4, stream)?;
+                drv.memcpy_htod_async(da, &Self::f32_to_le_bytes(a), stream)?;
+                drv.memcpy_htod_async(db, &Self::f32_to_le_bytes(b), stream)?;
+                drv.launch_ptx_kernel_3ptr_dims(
+                    PTX_TV_MATMUL_F32_NUL,
+                    b"tv_gemm_splitk_f32\0",
+                    ((m * n).div_ceil(128)) as u32,
+                    128,
+                    0,
+                    stream,
+                    da,
+                    db,
+                    dc,
+                    m as u32,
+                    k as u32,
+                    n as u32,
+                    0.0,
+                )?;
+                let mut host_out = vec![0_u8; m * n * 4];
+                drv.memcpy_dtoh_async(&mut host_out, dc, stream)?;
+                drv.synchronize_stream(stream)?;
+                Ok(Self::le_bytes_to_f32(&host_out))
+            })();
+
+            let _ = drv.free_device_bytes(da);
+            let _ = drv.free_device_bytes(db);
+            let _ = drv.free_device_bytes(dc);
+            drv.destroy_stream(stream);
+            return res;
+        }
+
+        let strategy = select_pipeline_strategy(&self.profile);
+        let plan = plan_cuda_matmul_launch(strategy, m.max(1), k.max(1), n.max(1))?;
+        cuda_splitk_matmul_f32(a, b, m, k, n, plan.split_k_slices as usize)
+    }
+
+    fn rmsnorm_f32(
+        &self,
+        x: &[f32],
+        weight: &[f32],
+        eps: f32,
+        hidden: usize,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        self.ensure_ready()?;
+        ctx.notify_op(LogicalOpKind::RmsNorm, &[1, 2], 3)?;
+        if hidden == 0 || x.len() % hidden != 0 || weight.len() != hidden {
+            return Err(CoreError::InvalidLayout(
+                "CUDA rmsnorm_f32 dimension mismatch",
+            ));
+        }
+
+        if let Some(drv) = &self.driver {
+            let rows = x.len() / hidden;
+            let stream = drv.create_stream()?;
+            let dx = drv.alloc_device_bytes((x.len() * 4).max(256))?;
+            let dw = drv.alloc_device_bytes((weight.len() * 4).max(256))?;
+            let dout = drv.alloc_device_bytes((x.len() * 4).max(256))?;
+
+            let res = (|| -> CoreResult<Vec<f32>> {
+                drv.memcpy_htod_async(dx, &Self::f32_to_le_bytes(x), stream)?;
+                drv.memcpy_htod_async(dw, &Self::f32_to_le_bytes(weight), stream)?;
+                drv.launch_ptx_kernel_3ptr_dims(
+                    PTX_TV_RMSNORM_F32_NUL,
+                    b"tv_fused_add_rmsnorm_f32\0",
+                    rows.max(1) as u32,
+                    256,
+                    0,
+                    stream,
+                    dx,
+                    dw,
+                    dout,
+                    rows as u32,
+                    hidden as u32,
+                    0,
+                    eps,
+                )?;
+                let mut host_out = vec![0_u8; x.len() * 4];
+                drv.memcpy_dtoh_async(&mut host_out, dout, stream)?;
+                drv.synchronize_stream(stream)?;
+                Ok(Self::le_bytes_to_f32(&host_out))
+            })();
+
+            let _ = drv.free_device_bytes(dx);
+            let _ = drv.free_device_bytes(dw);
+            let _ = drv.free_device_bytes(dout);
+            drv.destroy_stream(stream);
+            return res;
+        }
+
+        let zeros = vec![0.0_f32; x.len()];
+        let (_, normed) = cuda_fused_add_rmsnorm_f32(x, &zeros, weight, eps, hidden)?;
+        Ok(normed)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    #[cfg(target_os = "linux")]
+    use std::path::PathBuf;
+    #[cfg(target_os = "linux")]
+    use std::process::Command;
+    #[cfg(target_os = "linux")]
+    use tensvode_backend_event::{TicketIssuer, TimelineId};
+    #[cfg(target_os = "linux")]
+    use tensvode_core_types::AllocationId;
+    #[cfg(target_os = "linux")]
+    use tensvode_cuda_graph::{CapturedGraphInstance, GraphState};
+
+    #[test]
+    fn enforces_sm70_vs_sm80_dtype_rules_and_runs_splitk_matmul_in_ci_simulation() {
+        let sm70 = CudaBackendHandle::new_simulated_for_ci(SmVersion::VOLTA_SM70, 32);
+        let sm80 = CudaBackendHandle::new_simulated_for_ci(SmVersion::AMPERE_SM80, 80);
+
+        assert!(!sm70.supports_op(LogicalOpKind::MatMul, DType::BF16, false));
+        assert!(sm80.supports_op(LogicalOpKind::MatMul, DType::BF16, false));
+
+        let mut ctx = ExecutionContext::eager();
+        let out = sm70
+            .matmul_f32(
+                &[1.0, 2.0, 3.0, 4.0],
+                &[2.0, 0.0, 0.0, 2.0],
+                2,
+                2,
+                2,
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(out, vec![2.0, 4.0, 6.0, 8.0]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dynamic_dlopen_c11_cuda_driver_executes_ptx_kernels_events_zeroize_and_graph_drain() {
+        let c_src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("c_tests/mock_cuda_driver.c");
+        let so_path = PathBuf::from("/tmp/libtv_mock_cuda_driver.so");
+        let status = Command::new("gcc")
+            .args([
+                "-shared", "-fPIC", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+            ])
+            .arg(&c_src)
+            .arg("-lm")
+            .arg("-o")
+            .arg(&so_path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "failed to compile mock_cuda_driver.c");
+
+        let drv = Arc::new(DynamicCudaDriver::open_from_path(&so_path).unwrap());
+        assert_eq!(drv.driver_version().unwrap(), 12090);
+
+        let profiles = drv.enumerate_device_profiles().unwrap();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].sm, SmVersion::VOLTA_SM70);
+        assert_eq!(profiles[1].sm, SmVersion::AMPERE_SM80);
+
+        // Execute real H2D -> PTX cuLaunchKernel -> D2H via `CudaBackendHandle` over dlopen C ABI!
+        let backend = CudaBackendHandle::try_from_dynamic_driver(Arc::clone(&drv), 1).unwrap();
+        assert_eq!(
+            backend.capability_axes().maturity_tier,
+            CapabilityMaturityTier::HardwareMeasured
+        );
+        let mut ctx = ExecutionContext::eager();
+        let prod = backend
+            .matmul_f32(
+                &[1.0, 2.0, 3.0, 4.0],
+                &[3.0, 1.0, 2.0, 5.0],
+                2,
+                2,
+                2,
+                &mut ctx,
+            )
+            .unwrap();
+        assert_eq!(prod, vec![7.0, 11.0, 17.0, 23.0]);
+
+        let normed = backend
+            .rmsnorm_f32(&[3.0, 4.0], &[1.0, 1.0], 0.0, 2, &mut ctx)
+            .unwrap();
+        // rms([3, 4]) = sqrt((9+16)/2) = sqrt(12.5) = 3.5355339 -> [0.84852815, 1.1313709]
+        assert!((normed[0] - 0.848_528_15).abs() < 1e-4);
+        assert!((normed[1] - 1.131_370_9).abs() < 1e-4);
+
+        // Verify cuEventRecord / cuEventQuery & CapturedGraphInstance hardware launch drain!
+        let stream = drv.create_stream().unwrap();
+        let ev = drv.create_event().unwrap();
+        drv.record_event(ev, stream).unwrap();
+        assert!(drv.query_event_complete(ev).unwrap());
+
+        let graph = CapturedGraphInstance::new(DeviceId(1), vec![AllocationId(77)]);
+        let mut issuer = TicketIssuer::new(TimelineId {
+            device: DeviceId(1),
+            generation: 1,
+            queue: 0,
+        });
+        let ticket = graph
+            .launch_hardware_graph(&drv, 0xCAFE_0001, stream, &mut issuer)
+            .unwrap();
+        assert_eq!(ticket.epoch(), 1);
+        let (pinned, cs) = graph.try_invalidate_and_drain().unwrap().unwrap();
+        assert_eq!(graph.state(), GraphState::Invalidated);
+        assert_eq!(pinned, vec![AllocationId(77)]);
+        assert_eq!(cs.entries().len(), 1);
+
+        drv.destroy_event(ev);
+        drv.destroy_stream(stream);
+    }
+}

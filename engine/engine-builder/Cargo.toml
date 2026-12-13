@@ -1,0 +1,47 @@
+[package]
+name = "tensvode-engine-builder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cpu = ["dep:tensvode-cpu-core"]
+metal = ["dep:tensvode-metal-core", "tensvode-metal-core/metal"]
+cuda = ["dep:tensvode-cuda-core"]
+cann = ["dep:tensvode-cann-core"]
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-config.workspace = true
+tensvode-core-traits.workspace = true
+tensvode-backend-dispatch.workspace = true
+tensvode-loader-core.workspace = true
+tensvode-loader-manifest.workspace = true
+tensvode-loader-validate.workspace = true
+tensvode-loader-safetensors.workspace = true
+tensvode-loader-gguf.workspace = true
+tensvode-loader-weights.workspace = true
+tensvode-loader-tokenizer.workspace = true
+tensvode-kv-scheduler.workspace = true
+tensvode-kv-index.workspace = true
+tensvode-kv-persist.workspace = true
+tensvode-model-config.workspace = true
+tensvode-model-core.workspace = true
+tensvode-model-registry.workspace = true
+tensvode-runtime-core.workspace = true
+tensvode-runtime-lifecycle.workspace = true
+tensvode-engine-core.workspace = true
+tensvode-engine-registry.workspace = true
+tensvode-cpu-core = { workspace = true, optional = true }
+tensvode-metal-core = { workspace = true, optional = true }
+tensvode-cuda-core = { workspace = true, optional = true }
+tensvode-cann-core = { workspace = true, optional = true }
+tensvode-backend-core.workspace = true
+tensvode-kv-core.workspace = true

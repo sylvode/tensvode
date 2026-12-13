@@ -1,0 +1,24 @@
+[package]
+name = "tensvode-engine-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-traits.workspace = true
+tensvode-model-config.workspace = true
+tensvode-model-core.workspace = true
+tensvode-decode-core.workspace = true
+tensvode-runtime-request.workspace = true
+tensvode-runtime-core.workspace = true
+tensvode-runtime-metrics.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-model-state.workspace = true
+tensvode-runtime-cancel.workspace = true

@@ -1,0 +1,19 @@
+[package]
+name = "tensvode-decode-commit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-kv-core.workspace = true
+tensvode-model-core.workspace = true
+tensvode-decode-core.workspace = true
+tensvode-decode-verify.workspace = true
+tensvode-model-state.workspace = true

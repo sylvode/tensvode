@@ -1,0 +1,31 @@
+[package]
+name = "tensvode-trainer-loop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-autodiff-core.workspace = true
+tensvode-dataset-core.workspace = true
+tensvode-dataset-collate.workspace = true
+tensvode-optimizer-core.workspace = true
+tensvode-optimizer-schedule.workspace = true
+tensvode-optimizer-clip.workspace = true
+tensvode-distributed-core.workspace = true
+tensvode-distributed-ddp.workspace = true
+tensvode-trainer-core.workspace = true
+tensvode-trainer-loss.workspace = true
+tensvode-trainer-amp.workspace = true
+tensvode-optimizer-adamw.workspace = true
+tensvode-optimizer-state.workspace = true
+tensvode-trainer-checkpoint.workspace = true
+tensvode-trainer-config.workspace = true
+tensvode-trainer-metrics.workspace = true
+tensvode-trainer-rng.workspace = true

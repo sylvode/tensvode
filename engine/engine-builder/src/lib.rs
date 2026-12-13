@@ -1,0 +1,945 @@
+//! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
+
+pub mod hw_autotune;
+pub mod inkling2_gguf;
+pub mod inkling2_varloop;
+pub(crate) mod qwen4_agent_cache;
+pub mod qwen4_gguf;
+pub(crate) mod qwen4_indexer_wire;
+pub(crate) mod qwen4_math;
+pub mod qwen4_mtp;
+pub(crate) mod qwen4_mtp_wire;
+pub(crate) mod qwen4_resident_wire;
+pub mod qwen4_slot_scheduler;
+pub mod qwen4_ssd_kv_bridge;
+pub(crate) mod qwen4_suffix_draft;
+pub mod sensenova_loop;
+pub mod vision_mmproj;
+pub use hw_autotune::{
+    HardwareProfile, Qwen4AutoTuneConfig, detect_hardware_profile, resolve_qwen4_autotune,
+};
+pub use inkling2_gguf::{Inkling2GgufEngine, is_inkling2_loop_gguf};
+pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, is_qwen4exp_gguf};
+pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tensvode_backend_core::ComputeBackend;
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_traits::{EncodedInput, Tokenizer};
+use tensvode_core_types::{ByteSpan, IsolationDomainId, TokenId};
+use tensvode_engine_core::TensvodeEngine;
+#[cfg(not(feature = "cpu"))]
+use tensvode_engine_registry::PortableScalarBackend;
+use tensvode_kv_core::CacheIsolationKey;
+use tensvode_kv_scheduler::KvCacheScheduler;
+use tensvode_loader_core::load_verified_directory;
+use tensvode_loader_gguf::ShardedGgufReader;
+use tensvode_loader_manifest::sha2;
+use tensvode_loader_safetensors::ParsedSafeTensors;
+use tensvode_loader_tokenizer::{ByteSecurityTokenizer, HfJsonTokenizer};
+use tensvode_loader_validate::TrustRootPolicy;
+use tensvode_loader_weights::{LoadedWeightMap, canonicalize_weight_name};
+use tensvode_model_config::ModelConfig;
+use tensvode_model_core::HybridSecurityModel;
+use tensvode_runtime_core::InferenceRuntime;
+
+#[derive(Clone)]
+pub struct EngineBuilder {
+    kv_pages: usize,
+    page_tokens: usize,
+    worker_threads: usize,
+    trust_policy: TrustRootPolicy,
+    backend_override: Option<Arc<dyn ComputeBackend>>,
+}
+
+impl std::fmt::Debug for EngineBuilder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineBuilder")
+            .field("kv_pages", &self.kv_pages)
+            .field("page_tokens", &self.page_tokens)
+            .field("worker_threads", &self.worker_threads)
+            .field("trust_policy", &self.trust_policy)
+            .field(
+                "backend_override",
+                &self
+                    .backend_override
+                    .as_ref()
+                    .map(|b| b.descriptor().name.as_str()),
+            )
+            .finish()
+    }
+}
+
+impl Default for EngineBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineBuilder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            kv_pages: 64,
+            page_tokens: 16,
+            worker_threads: 1,
+            trust_policy: TrustRootPolicy::production(),
+            backend_override: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_kv_capacity(mut self, kv_pages: usize, page_tokens: usize) -> Self {
+        self.kv_pages = kv_pages.max(4);
+        self.page_tokens = page_tokens.max(2);
+        self
+    }
+
+    #[must_use]
+    pub fn with_worker_threads(mut self, threads: usize) -> Self {
+        self.worker_threads = threads.max(1);
+        self
+    }
+
+    #[must_use]
+    pub fn with_trust_policy(mut self, policy: TrustRootPolicy) -> Self {
+        self.trust_policy = policy;
+        self
+    }
+
+    #[must_use]
+    pub fn with_backend(mut self, backend: Arc<dyn ComputeBackend>) -> Self {
+        self.backend_override = Some(backend);
+        self
+    }
+
+    fn default_backend(&self) -> Arc<dyn ComputeBackend> {
+        if let Some(backend) = &self.backend_override {
+            return Arc::clone(backend);
+        }
+        #[cfg(feature = "metal")]
+        {
+            let metal = tensvode_metal_core::MetalBackendHandle::new();
+            if metal.capability_axes().is_executable() {
+                return Arc::new(metal);
+            }
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let cuda = tensvode_cuda_core::CudaBackendHandle::new_sm80();
+            if cuda.capability_axes().is_executable() {
+                return Arc::new(cuda);
+            }
+        }
+        #[cfg(feature = "cann")]
+        {
+            let cann = tensvode_cann_core::CannBackendHandle::new_ascend910b2();
+            if cann.capability_axes().is_executable() {
+                return Arc::new(cann);
+            }
+        }
+        #[cfg(feature = "cpu")]
+        {
+            Arc::new(tensvode_cpu_core::CpuBackend::new(self.worker_threads))
+        }
+        #[cfg(not(feature = "cpu"))]
+        {
+            Arc::new(PortableScalarBackend::new())
+        }
+    }
+
+    /// Builds a deterministic in-memory `tv-micro-sec-hybrid` Tier-0 engine without external files.
+    #[must_use]
+    pub fn build_tier0_fixture(self) -> TensvodeEngine {
+        let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(ByteSecurityTokenizer::tier0_micro_1024());
+        self.assemble_engine(model, tokenizer, [0x16_u8; 16])
+    }
+
+    /// Verifies `tv-manifest.json` + detached Ed25519 `.sig` + shard SHA-256 + contiguous SafeTensors
+    /// before instantiating `TensvodeEngine`.
+    pub fn build_from_directory(self, artifact_dir: &Path) -> CoreResult<TensvodeEngine> {
+        let bundle = load_verified_directory(artifact_dir, &self.trust_policy)?;
+        let mut model = HybridSecurityModel::deterministic_tier0_fixture();
+        model.load_from_weight_map(&bundle.weights.tensors)?;
+        model.heads.classify_temperature = bundle.manifest.classify_temperature;
+        model.heads.anomaly_threshold = bundle.manifest.anomaly_threshold;
+        model.config.embedding_space_id = bundle.manifest.embedding_space_id.clone();
+
+        let mut digest16 = [0_u8; 16];
+        for (i, b) in bundle
+            .manifest
+            .shards
+            .first()
+            .map(|s| s.sha256_hex.as_bytes())
+            .unwrap_or(b"0000000000000000")
+            .iter()
+            .take(16)
+            .enumerate()
+        {
+            digest16[i] = *b;
+        }
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(bundle.tokenizer);
+        Ok(self.assemble_engine(Arc::new(model), tokenizer, digest16))
+    }
+
+    /// Loads an unencrypted HuggingFace model directory containing `config.json`, `tokenizer.json`,
+    /// and one or more `.safetensors` weight shards into a ready `TensvodeEngine`.
+    pub fn build_from_hf_directory(self, model_dir: &Path) -> CoreResult<TensvodeEngine> {
+        let config_path = model_dir.join("config.json");
+        let cfg_bytes = std::fs::read(&config_path).map_err(|e| {
+            CoreError::IoError(format!("failed to read {}: {e}", config_path.display()))
+        })?;
+        let cfg = ModelConfig::from_hf_config_json(&cfg_bytes)?;
+
+        let tokenizer_path = model_dir.join("tokenizer.json");
+        let tok_bytes = std::fs::read(&tokenizer_path).map_err(|e| {
+            CoreError::IoError(format!("failed to read {}: {e}", tokenizer_path.display()))
+        })?;
+        let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+
+        let dir_entries = std::fs::read_dir(model_dir).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read HF model directory {}: {e}",
+                model_dir.display()
+            ))
+        })?;
+        let mut shard_files: Vec<(String, PathBuf)> = Vec::new();
+        for entry_res in dir_entries {
+            let entry = entry_res.map_err(|e| {
+                CoreError::IoError(format!(
+                    "failed to read directory entry in {}: {e}",
+                    model_dir.display()
+                ))
+            })?;
+            let file_type = entry.file_type().map_err(|e| {
+                CoreError::IoError(format!(
+                    "failed to inspect entry type in {}: {e}",
+                    model_dir.display()
+                ))
+            })?;
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("safetensors") {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                shard_files.push((name, path));
+            }
+        }
+        shard_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if shard_files.is_empty() {
+            return Err(CoreError::ArtifactCorrupted(
+                "no .safetensors weight shards found in HF model directory",
+            ));
+        }
+
+        let mut merged_tensors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut digest_input = Vec::with_capacity(cfg_bytes.len() + shard_files.len() * 64);
+        digest_input.extend_from_slice(&cfg_bytes);
+
+        for (shard_name, shard_path) in &shard_files {
+            let shard_bytes = std::fs::read(shard_path).map_err(|e| {
+                CoreError::IoError(format!(
+                    "failed to read safetensors shard {}: {e}",
+                    shard_path.display()
+                ))
+            })?;
+            let parsed = ParsedSafeTensors::parse_and_validate(&shard_bytes)?;
+            let loaded = LoadedWeightMap::from_safetensors(&parsed, &shard_bytes)?;
+            for (tensor_name, values) in loaded.tensors {
+                if merged_tensors.insert(tensor_name, values).is_some() {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "duplicate tensor key across HF safetensors shards",
+                    ));
+                }
+            }
+            digest_input.extend_from_slice(shard_name.as_bytes());
+            digest_input.extend_from_slice(&sha2::sha256(&shard_bytes));
+        }
+
+        let full_digest = sha2::sha256(&digest_input);
+        let mut digest16 = [0_u8; 16];
+        digest16.copy_from_slice(&full_digest[..16]);
+
+        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        model.load_from_hf_weight_map(&merged_tensors)?;
+        Ok(self.assemble_engine(Arc::new(model), Arc::new(tokenizer), digest16))
+    }
+
+    /// Loads a native GGUF v2/v3 single file or multi-shard directory directly into a ready
+    /// `TensvodeEngine`.
+    ///
+    /// Opens via `ShardedGgufReader`, decodes dense/quantized tensors, canonicalizes GGUF tensor
+    /// names, and prefers the embedded GGUF BPE tokenizer over sibling `tokenizer.json` or fallback.
+    pub fn build_from_gguf_file(self, gguf_path: &Path) -> CoreResult<TensvodeEngine> {
+        let reader = ShardedGgufReader::open(gguf_path)?;
+        let hyperparams = reader.extract_model_hyperparams()?;
+
+        let vocab_size = hyperparams.vocab_size.ok_or(CoreError::Config(
+            "unable to determine vocab_size from GGUF metadata or token_embd.weight",
+        ))?;
+        if vocab_size == 0 {
+            return Err(CoreError::Config("GGUF vocab_size must be > 0"));
+        }
+
+        let mut cfg = ModelConfig::tier0_micro_sec_hybrid();
+        cfg.arch_id = hyperparams.architecture.clone();
+        cfg.vocab_size = vocab_size;
+        cfg.hidden_dim = hyperparams.embedding_length;
+        cfg.num_q_heads = hyperparams.head_count;
+        cfg.num_kv_heads = hyperparams.head_count_kv;
+        cfg.head_dim = hyperparams.head_dim;
+        cfg.ffn_dim = hyperparams.feed_forward_length;
+        cfg.num_gqa_layers = hyperparams.block_count;
+        cfg.num_recurrent_layers = 0;
+        cfg.max_context_window = hyperparams.context_length;
+        cfg.rms_eps = hyperparams.rms_norm_eps;
+        cfg.rope_theta = hyperparams.rope_freq_base;
+        cfg.num_classes = 4;
+        cfg.num_sequence_tags = 9;
+        cfg.embedding_space_id = "tv-gguf-imported-emb-v1".to_string();
+
+        let mut canonical_map: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut digest_input = Vec::new();
+        digest_input.extend_from_slice(hyperparams.architecture.as_bytes());
+        digest_input.extend_from_slice(&(reader.shard_count() as u64).to_le_bytes());
+
+        let tensor_names: Vec<String> = reader.tensor_names().map(str::to_string).collect();
+        for name in &tensor_names {
+            let values = reader.read_tensor_f32(name)?;
+            if let Some(info) = reader.tensor_info(name) {
+                digest_input.extend_from_slice(name.as_bytes());
+                digest_input.extend_from_slice(&info.ggml_type.to_le_bytes());
+                digest_input.extend_from_slice(&(info.byte_len as u64).to_le_bytes());
+            }
+            let canonical = normalize_gguf_canonical_name(&canonicalize_weight_name(name));
+            canonical_map.insert(canonical, values);
+        }
+
+        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        model.load_from_hf_weight_map(&canonical_map)?;
+
+        let sibling_tokenizer = if gguf_path.is_dir() {
+            Some(gguf_path.join("tokenizer.json"))
+        } else {
+            gguf_path.parent().map(|p| p.join("tokenizer.json"))
+        };
+        let tokenizer: Arc<dyn Tokenizer> = match reader.extract_embedded_tokenizer() {
+            Ok(embedded) if embedded.vocab_size() >= 256 => Arc::new(embedded),
+            _ => match sibling_tokenizer {
+                Some(tok_path) if tok_path.is_file() => {
+                    let tok_bytes = std::fs::read(&tok_path).map_err(|e| {
+                        CoreError::IoError(format!(
+                            "failed to read sibling tokenizer {}: {e}",
+                            tok_path.display()
+                        ))
+                    })?;
+                    Arc::new(HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?)
+                }
+                _ if vocab_size == 1024 && hyperparams.tokens.is_none() => {
+                    Arc::new(ByteSecurityTokenizer::tier0_micro_1024())
+                }
+                _ => Arc::new(GgufFallbackTokenizer::from_gguf(
+                    vocab_size,
+                    hyperparams.tokens,
+                    hyperparams.bos_token_id,
+                    hyperparams.eos_token_id,
+                )),
+            },
+        };
+
+        let full_digest = sha2::sha256(&digest_input);
+        let mut digest16 = [0_u8; 16];
+        digest16.copy_from_slice(&full_digest[..16]);
+
+        Ok(self.assemble_engine(Arc::new(model), tokenizer, digest16))
+    }
+
+    fn assemble_engine(
+        self,
+        model: Arc<HybridSecurityModel>,
+        tokenizer: Arc<dyn Tokenizer>,
+        weights_digest_128: [u8; 16],
+    ) -> TensvodeEngine {
+        let backend = self.default_backend();
+        let kv_stride = model.config.num_kv_heads * model.config.head_dim;
+        let kv_sched = KvCacheScheduler::new(
+            self.kv_pages,
+            self.page_tokens,
+            kv_stride,
+            model.config.has_recurrent_layers(),
+        );
+        let base_key = CacheIsolationKey {
+            isolation_domain: IsolationDomainId::authorized_public(),
+            weights_digest_128,
+            kv_layout_fingerprint: ((kv_stride as u64) << 16) | (self.page_tokens as u64),
+            tokenizer_digest_64: tokenizer.semantic_digest_64(),
+            rope_config_digest_64: model.config.rope_theta.to_bits() as u64,
+            adapter_stack_digest_128: [0_u8; 16],
+        };
+        let runtime = Arc::new(InferenceRuntime::new(
+            model,
+            tokenizer,
+            backend,
+            kv_sched,
+            base_key,
+            self.worker_threads,
+        ));
+        TensvodeEngine::new(runtime)
+    }
+}
+
+fn normalize_gguf_canonical_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("layers.") {
+        if let Some((idx, suffix)) = rest.split_once('.') {
+            let mapped = match suffix {
+                "attn_q.bias" => "attn.q_proj.bias",
+                "attn_k.bias" => "attn.k_proj.bias",
+                "attn_v.bias" => "attn.v_proj.bias",
+                other => other,
+            };
+            return format!("layers.{idx}.{mapped}");
+        }
+    }
+    name.to_string()
+}
+
+/// Deterministic fallback tokenizer for GGUF models without a sibling `tokenizer.json`.
+#[derive(Clone, Debug)]
+struct GgufFallbackTokenizer {
+    vocab: Vec<Vec<u8>>,
+    matches: Vec<(Vec<u8>, TokenId)>,
+    bos: Option<TokenId>,
+    eos: TokenId,
+    digest_64: u64,
+}
+
+impl GgufFallbackTokenizer {
+    fn from_gguf(
+        vocab_size: usize,
+        tokens: Option<Vec<String>>,
+        bos_id: Option<u32>,
+        eos_id: Option<u32>,
+    ) -> Self {
+        let mut vocab = Vec::with_capacity(vocab_size);
+        let mut matches = Vec::new();
+        if let Some(tok_list) = tokens {
+            for (idx, tok) in tok_list.into_iter().take(vocab_size).enumerate() {
+                let normalized = tok.replace(['\u{2581}', '\u{0120}'], " ");
+                let raw = normalized.into_bytes();
+                if !raw.is_empty() && !tok.starts_with('<') {
+                    matches.push((raw.clone(), TokenId(idx as u32)));
+                }
+                vocab.push(raw);
+            }
+        }
+        while vocab.len() < vocab_size {
+            let idx = vocab.len();
+            if idx < 256 {
+                vocab.push(vec![idx as u8]);
+            } else {
+                vocab.push(format!("<tok_{idx}>").into_bytes());
+            }
+        }
+        matches.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+
+        let bos = bos_id.filter(|&id| (id as usize) < vocab_size).map(TokenId);
+        let eos = eos_id
+            .filter(|&id| (id as usize) < vocab_size)
+            .map_or_else(|| TokenId(vocab_size.saturating_sub(1) as u32), TokenId);
+
+        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (vocab_size as u64);
+        for entry in vocab.iter().take(256) {
+            for &b in entry {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+
+        Self {
+            vocab,
+            matches,
+            bos,
+            eos,
+            digest_64: h,
+        }
+    }
+}
+
+impl Tokenizer for GgufFallbackTokenizer {
+    fn vocab_size(&self) -> usize {
+        self.vocab.len()
+    }
+
+    fn eos_token(&self) -> TokenId {
+        self.eos
+    }
+
+    fn bos_token(&self) -> Option<TokenId> {
+        self.bos
+    }
+
+    fn encode_bytes(&self, raw: &[u8], as_utf8_text: Option<&str>) -> CoreResult<EncodedInput> {
+        let mut tokens = Vec::with_capacity(raw.len());
+        let mut spans = Vec::with_capacity(raw.len());
+        let mut pos = 0_usize;
+        let vocab_len = self.vocab.len().max(1);
+        while pos < raw.len() {
+            let mut found: Option<(usize, TokenId)> = None;
+            for (pat, tid) in &self.matches {
+                if raw[pos..].starts_with(pat) {
+                    found = Some((pat.len(), *tid));
+                    break;
+                }
+            }
+            let (step, tok) =
+                found.unwrap_or((1, TokenId((usize::from(raw[pos]) % vocab_len) as u32)));
+            let span = ByteSpan::checked_for_bytes(pos, pos + step, raw, as_utf8_text).ok_or(
+                CoreError::InvalidLayout("GGUF fallback tokenizer produced invalid byte span"),
+            )?;
+            tokens.push(tok);
+            spans.push(span);
+            pos += step;
+        }
+        Ok(EncodedInput {
+            tokens,
+            byte_spans: spans,
+        })
+    }
+
+    fn token_bytes(&self, token: TokenId) -> CoreResult<&[u8]> {
+        if Some(token) == self.bos || token == self.eos {
+            return Ok(&[]);
+        }
+        self.vocab
+            .get(token.0 as usize)
+            .map(Vec::as_slice)
+            .ok_or(CoreError::InvalidLayout("TokenId exceeds GGUF vocabulary"))
+    }
+
+    fn decode_batch_lossy(&self, tokens: &[TokenId]) -> CoreResult<String> {
+        let mut out = Vec::new();
+        for &t in tokens {
+            out.extend_from_slice(self.token_bytes(t)?);
+        }
+        Ok(String::from_utf8_lossy(&out).into_owned())
+    }
+
+    fn semantic_digest_64(&self) -> u64 {
+        self.digest_64
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tensvode_core_types::RequestId;
+    use tensvode_engine_core::{
+        ClassifyRequest, EmbedRequest, GenerateRequest, LengthOverflowPolicy, SamplingParams,
+    };
+    use tensvode_engine_registry::PortableScalarBackend;
+
+    fn serialize_f32_safetensors(tensors: &[(&str, &[usize], &[f32])]) -> Vec<u8> {
+        let mut header = String::from("{");
+        let mut payload = Vec::new();
+        for (idx, (name, shape, values)) in tensors.iter().enumerate() {
+            if idx > 0 {
+                header.push(',');
+            }
+            let start = payload.len();
+            for &v in *values {
+                payload.extend_from_slice(&v.to_le_bytes());
+            }
+            let end = payload.len();
+            let shape_str = shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            header.push_str(&format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{shape_str}],\"data_offsets\":[{start},{end}]}}"
+            ));
+        }
+        header.push('}');
+        let header_bytes = header.as_bytes();
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + payload.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(header_bytes);
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    #[test]
+    fn with_backend_override_selects_explicit_backend() {
+        let custom: Arc<dyn ComputeBackend> = Arc::new(PortableScalarBackend::new());
+        let builder = EngineBuilder::new().with_backend(Arc::clone(&custom));
+        let selected = builder.default_backend();
+        assert_eq!(
+            selected.descriptor().name,
+            "Tensvode Portable Scalar Host Backend"
+        );
+        let engine = builder.build_tier0_fixture();
+        assert_eq!(engine.goodput_snapshot().submitted, 0);
+    }
+
+    #[test]
+    fn default_backend_builds_tier0_engine_cleanly() {
+        let builder = EngineBuilder::new().with_worker_threads(2);
+        let selected = builder.default_backend();
+        assert!(!selected.descriptor().name.is_empty());
+        let engine = builder.build_tier0_fixture();
+        assert_eq!(engine.goodput_snapshot().submitted, 0);
+    }
+
+    #[cfg(feature = "cann")]
+    #[test]
+    fn cann_feature_registers_and_routes_ascend_backend_handle() {
+        use tensvode_cann_core::{AscendSocProfile, CannBackendHandle};
+
+        let probed = CannBackendHandle::new_ascend910b2();
+        assert!(probed.capability_axes().compile_feature_enabled);
+        assert!(probed.descriptor().name.contains("Ascend"));
+
+        let simulated = Arc::new(CannBackendHandle::new_simulated_for_ci(
+            AscendSocProfile::Ascend910B2,
+            64,
+        ));
+        assert!(simulated.capability_axes().is_executable());
+
+        let builder = EngineBuilder::new().with_backend(simulated);
+        let selected = builder.default_backend();
+        assert_eq!(selected.descriptor().arch_tag, "ascend910b2");
+        assert!(selected.descriptor().name.contains("Ascend 910B2"));
+
+        let engine = builder.build_tier0_fixture();
+        assert_eq!(engine.goodput_snapshot().submitted, 0);
+
+        // Default backend selection on driverless hosts falls back cleanly without panicking.
+        let fallback_builder = EngineBuilder::new().with_worker_threads(1);
+        let fallback_selected = fallback_builder.default_backend();
+        assert!(!fallback_selected.descriptor().name.is_empty());
+    }
+
+    #[test]
+    fn build_from_hf_directory_loads_qwen2_fixture_and_runs_generate_classify_embed() {
+        let unique = format!(
+            "tensvode_hf_dir_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let config_json = r#"{
+            "model_type": "qwen2",
+            "num_hidden_layers": 1,
+            "hidden_size": 8,
+            "num_attention_heads": 2,
+            "num_key_value_heads": 1,
+            "intermediate_size": 12,
+            "vocab_size": 16,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "max_position_embeddings": 128
+        }"#;
+        std::fs::write(dir.join("config.json"), config_json).unwrap();
+
+        let tokenizer_json = r#"{
+            "version": "1.0",
+            "added_tokens": [
+                {"id": 14, "content": "<|im_start|>", "special": true},
+                {"id": 15, "content": "<|im_end|>", "special": true}
+            ],
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "S": 0, "E": 1, "C": 2, "\u0120": 3, "k": 4, "e": 5, "y": 6,
+                    "SE": 7, "SEC": 8, "\u0120k": 9, "\u0120ke": 10, "\u0120key": 11,
+                    "A": 12, "B": 13
+                },
+                "merges": [
+                    "S E",
+                    "SE C",
+                    "\u0120 k",
+                    "\u0120k e",
+                    "\u0120ke y"
+                ]
+            }
+        }"#;
+        std::fs::write(dir.join("tokenizer.json"), tokenizer_json).unwrap();
+
+        // Build deterministic PyTorch `[out, in]` weights + QKV biases for the 1-layer Qwen2 config.
+        let fill = |len: usize, scale: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * scale)
+                .collect()
+        };
+        let embed = fill(16 * 8, 0.05);
+        let final_norm = vec![1.0_f32; 8];
+        let lm_head = fill(16 * 8, 0.04);
+        let in_norm = vec![1.0_f32; 8];
+        let q_w = fill(8 * 8, 0.03);
+        let k_w = fill(4 * 8, 0.03);
+        let v_w = fill(4 * 8, 0.03);
+        let q_b = fill(8, 0.01);
+        let k_b = fill(4, 0.01);
+        let v_b = fill(4, 0.01);
+        let o_w = fill(8 * 8, 0.03);
+        let post_norm = vec![1.0_f32; 8];
+        let gate_w = fill(12 * 8, 0.03);
+        let up_w = fill(12 * 8, 0.03);
+        let down_w = fill(8 * 12, 0.03);
+
+        let st_bytes = serialize_f32_safetensors(&[
+            ("model.embed_tokens.weight", &[16, 8], &embed),
+            ("model.norm.weight", &[8], &final_norm),
+            ("lm_head.weight", &[16, 8], &lm_head),
+            ("model.layers.0.input_layernorm.weight", &[8], &in_norm),
+            ("model.layers.0.self_attn.q_proj.weight", &[8, 8], &q_w),
+            ("model.layers.0.self_attn.k_proj.weight", &[4, 8], &k_w),
+            ("model.layers.0.self_attn.v_proj.weight", &[4, 8], &v_w),
+            ("model.layers.0.self_attn.q_proj.bias", &[8], &q_b),
+            ("model.layers.0.self_attn.k_proj.bias", &[4], &k_b),
+            ("model.layers.0.self_attn.v_proj.bias", &[4], &v_b),
+            ("model.layers.0.self_attn.o_proj.weight", &[8, 8], &o_w),
+            (
+                "model.layers.0.post_attention_layernorm.weight",
+                &[8],
+                &post_norm,
+            ),
+            ("model.layers.0.mlp.gate_proj.weight", &[12, 8], &gate_w),
+            ("model.layers.0.mlp.up_proj.weight", &[12, 8], &up_w),
+            ("model.layers.0.mlp.down_proj.weight", &[8, 12], &down_w),
+        ]);
+        std::fs::write(dir.join("model.safetensors"), st_bytes).unwrap();
+
+        let engine = EngineBuilder::new().build_from_hf_directory(&dir).unwrap();
+        assert_eq!(engine.model_config().hidden_dim, 8);
+        assert_eq!(engine.model_config().vocab_size, 16);
+        assert_eq!(engine.model_config().num_gqa_layers, 1);
+
+        let gen_resp = engine
+            .generate(&GenerateRequest {
+                request_id: RequestId(101),
+                domain: IsolationDomainId::authorized_public(),
+                prompt: b"SEC key".to_vec(),
+                max_new_tokens: 3,
+                sampling: SamplingParams::default(),
+                stop_strings: Vec::new(),
+                draft_k: 0,
+                overflow_policy: LengthOverflowPolicy::RejectOverflow,
+                priority: 0,
+            })
+            .unwrap();
+        assert!(gen_resp.generated_token_count >= 1);
+
+        let cls_resp = engine
+            .classify(&ClassifyRequest {
+                request_id: RequestId(102),
+                payload: b"SEC key".to_vec(),
+                overflow_policy: LengthOverflowPolicy::default_for_security_scan(64),
+            })
+            .unwrap();
+        assert!(cls_resp.anomaly_score.is_finite());
+
+        let emb_resp = engine
+            .embed(&EmbedRequest {
+                request_id: RequestId(103),
+                payload: b"SEC key".to_vec(),
+                overflow_policy: LengthOverflowPolicy::RejectOverflow,
+            })
+            .unwrap();
+        assert_eq!(emb_resp.vector.len(), 8);
+        assert!(emb_resp.vector.iter().all(|v| v.is_finite()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_from_gguf_file_loads_synthetic_gguf_v3_and_runs_generate_and_embed() {
+        use tensvode_loader_gguf::{GgufV3Writer, GgufValue};
+
+        let unique = format!(
+            "tensvode_gguf_file_test_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let gguf_path = std::env::temp_dir().join(unique);
+
+        let hidden = 8_usize;
+        let q_heads = 2_usize;
+        let kv_heads = 1_usize;
+        let head_dim = 4_usize;
+        let ffn = 16_usize;
+        let vocab = 16_usize;
+        let q_out = q_heads * head_dim;
+        let kv_out = kv_heads * head_dim;
+
+        let mut writer = GgufV3Writer::new();
+        writer.add_metadata("general.architecture", GgufValue::Str("qwen2".to_string()));
+        writer.add_metadata("qwen2.block_count", GgufValue::U32(1));
+        writer.add_metadata("qwen2.embedding_length", GgufValue::U32(hidden as u32));
+        writer.add_metadata("qwen2.attention.head_count", GgufValue::U32(q_heads as u32));
+        writer.add_metadata(
+            "qwen2.attention.head_count_kv",
+            GgufValue::U32(kv_heads as u32),
+        );
+        writer.add_metadata("qwen2.feed_forward_length", GgufValue::U32(ffn as u32));
+        writer.add_metadata("qwen2.context_length", GgufValue::U32(128));
+        writer.add_metadata("qwen2.rope.freq_base", GgufValue::F32(10_000.0));
+        writer.add_metadata(
+            "qwen2.attention.layer_norm_rms_epsilon",
+            GgufValue::F32(1e-6),
+        );
+        let tok_strings = vec![
+            "<bos>", "S", "E", "C", " ", "k", "e", "y", "SEC", " key", "A", "B", "C2", "D", "E2",
+            "<eos>",
+        ];
+        writer.add_metadata(
+            "tokenizer.ggml.tokens",
+            GgufValue::Array(
+                tok_strings
+                    .into_iter()
+                    .map(|s| GgufValue::Str(s.to_string()))
+                    .collect(),
+            ),
+        );
+        writer.add_metadata("tokenizer.ggml.bos_token_id", GgufValue::U32(0));
+        writer.add_metadata("tokenizer.ggml.eos_token_id", GgufValue::U32(15));
+
+        let fill = |len: usize, scale: f32| -> Vec<f32> {
+            (0..len)
+                .map(|i| (((i * 7 + 3) % 13) as f32 - 6.0) * scale)
+                .collect()
+        };
+
+        writer
+            .add_f32_tensor(
+                "token_embd.weight",
+                vec![hidden, vocab],
+                &fill(vocab * hidden, 0.05),
+            )
+            .unwrap();
+        writer
+            .add_f32_tensor("output_norm.weight", vec![hidden], &vec![1.0_f32; hidden])
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "output.weight",
+                vec![hidden, vocab],
+                &fill(vocab * hidden, 0.04),
+            )
+            .unwrap();
+        writer
+            .add_f32_tensor(
+                "blk.0.attn_norm.weight",
+                vec![hidden],
+                &vec![1.0_f32; hidden],
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.attn_q.weight",
+                vec![hidden, q_out],
+                &fill(q_out * hidden, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.attn_k.weight",
+                vec![hidden, kv_out],
+                &fill(kv_out * hidden, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.attn_v.weight",
+                vec![hidden, kv_out],
+                &fill(kv_out * hidden, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.attn_output.weight",
+                vec![q_out, hidden],
+                &fill(hidden * q_out, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_f32_tensor(
+                "blk.0.ffn_norm.weight",
+                vec![hidden],
+                &vec![1.0_f32; hidden],
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.ffn_gate.weight",
+                vec![hidden, ffn],
+                &fill(ffn * hidden, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.ffn_up.weight",
+                vec![hidden, ffn],
+                &fill(ffn * hidden, 0.03),
+            )
+            .unwrap();
+        writer
+            .add_q4_0_tensor(
+                "blk.0.ffn_down.weight",
+                vec![ffn, hidden],
+                &fill(hidden * ffn, 0.03),
+            )
+            .unwrap();
+
+        let gguf_bytes = writer.serialize().unwrap();
+        std::fs::write(&gguf_path, gguf_bytes).unwrap();
+
+        let engine = EngineBuilder::new()
+            .build_from_gguf_file(&gguf_path)
+            .unwrap();
+        assert_eq!(engine.model_config().hidden_dim, hidden);
+        assert_eq!(engine.model_config().vocab_size, vocab);
+        assert_eq!(engine.model_config().num_gqa_layers, 1);
+
+        let gen_resp = engine
+            .generate(&GenerateRequest {
+                request_id: RequestId(201),
+                domain: IsolationDomainId::authorized_public(),
+                prompt: b"SEC key".to_vec(),
+                max_new_tokens: 3,
+                sampling: SamplingParams::default(),
+                stop_strings: Vec::new(),
+                draft_k: 0,
+                overflow_policy: LengthOverflowPolicy::RejectOverflow,
+                priority: 0,
+            })
+            .unwrap();
+        assert!(gen_resp.generated_token_count >= 1);
+
+        let emb_resp = engine
+            .embed(&EmbedRequest {
+                request_id: RequestId(202),
+                payload: b"SEC key".to_vec(),
+                overflow_policy: LengthOverflowPolicy::RejectOverflow,
+            })
+            .unwrap();
+        assert_eq!(emb_resp.vector.len(), hidden);
+        assert!(emb_resp.vector.iter().all(|v| v.is_finite()));
+
+        let _ = std::fs::remove_file(&gguf_path);
+    }
+}

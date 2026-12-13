@@ -1,0 +1,334 @@
+//! Runtime-loaded NVIDIA NCCL 2.x C ABI (`libnccl.so.2` / `TV_NCCL_DRIVER_LIB`) enabling
+//! zero-SDK default builds while binding genuine `ncclCommInitAll`, `ncclGroupStart`/`End`,
+//! `ncclAllReduce`, `ncclAllGather`, and `ncclReduceScatter` collectives at runtime.
+
+#![allow(unsafe_code)]
+
+use core::ffi::{c_int, c_void};
+use libloading::Library;
+use std::path::Path;
+use std::sync::Arc;
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_distributed_core::CollectiveCommunicator;
+
+pub const NCCL_SUCCESS: c_int = 0;
+pub const NCCL_OP_SUM: c_int = 0;
+pub const NCCL_OP_MIN: c_int = 3;
+pub const NCCL_TYPE_UINT32: c_int = 3;
+pub const NCCL_TYPE_FLOAT32: c_int = 7;
+pub const NCCL_TYPE_FLOAT64: c_int = 8;
+
+type NcclGetVersionFn = unsafe extern "C" fn(*mut c_int) -> c_int;
+type NcclCommInitAllFn = unsafe extern "C" fn(*mut usize, c_int, *const c_int) -> c_int;
+type NcclCommDestroyFn = unsafe extern "C" fn(usize) -> c_int;
+type NcclGroupStartFn = unsafe extern "C" fn() -> c_int;
+type NcclGroupEndFn = unsafe extern "C" fn() -> c_int;
+type NcclAllReduceFn =
+    unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, usize, usize) -> c_int;
+type NcclAllGatherFn =
+    unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, usize, usize) -> c_int;
+type NcclReduceScatterFn =
+    unsafe extern "C" fn(*const c_void, *mut c_void, usize, c_int, c_int, usize, usize) -> c_int;
+
+pub struct DynamicNcclLibrary {
+    _lib: Library,
+    nccl_get_version: NcclGetVersionFn,
+    nccl_comm_init_all: NcclCommInitAllFn,
+    nccl_comm_destroy: NcclCommDestroyFn,
+    nccl_group_start: NcclGroupStartFn,
+    nccl_group_end: NcclGroupEndFn,
+    nccl_all_reduce: NcclAllReduceFn,
+    nccl_all_gather: NcclAllGatherFn,
+    nccl_reduce_scatter: NcclReduceScatterFn,
+}
+
+impl core::fmt::Debug for DynamicNcclLibrary {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("DynamicNcclLibrary").finish()
+    }
+}
+
+unsafe fn load_nccl_sym<T: Copy>(lib: &Library, name: &[u8]) -> CoreResult<T> {
+    // SAFETY: Caller passes NUL-terminated NCCL 2.x C ABI symbol names matching `T`.
+    let sym = unsafe { lib.get::<T>(name) }
+        .map_err(|_| CoreError::Unsupported("missing required NCCL 2.x C ABI symbol"))?;
+    Ok(*sym)
+}
+
+impl DynamicNcclLibrary {
+    pub fn open_system_or_env() -> CoreResult<Self> {
+        if let Ok(p) = std::env::var("TV_NCCL_DRIVER_LIB") {
+            if !p.trim().is_empty() {
+                return Self::open_from_path(Path::new(&p));
+            }
+        }
+        let candidates = [
+            "libnccl.so.2",
+            "/usr/lib/x86_64-linux-gnu/libnccl.so.2",
+            "/usr/local/cuda/lib64/libnccl.so.2",
+            "/usr/lib64/libnccl.so.2",
+        ];
+        for cand in candidates {
+            if let Ok(lib) = Self::open_from_path(Path::new(cand)) {
+                return Ok(lib);
+            }
+        }
+        Err(CoreError::Unsupported(
+            "libnccl.so.2 not present on this host",
+        ))
+    }
+
+    pub fn open_from_path(path: &Path) -> CoreResult<Self> {
+        // SAFETY: Opens `libnccl.so.2` (or a C11 hermetic mock `.so`) via `dlopen`.
+        let lib = unsafe { Library::new(path) }
+            .map_err(|_| CoreError::Unsupported("unable to dlopen NCCL shared library"))?;
+        // SAFETY: All function pointer types match standard `nccl.h` C ABI signatures.
+        unsafe {
+            Ok(Self {
+                nccl_get_version: load_nccl_sym(&lib, b"ncclGetVersion\0")?,
+                nccl_comm_init_all: load_nccl_sym(&lib, b"ncclCommInitAll\0")?,
+                nccl_comm_destroy: load_nccl_sym(&lib, b"ncclCommDestroy\0")?,
+                nccl_group_start: load_nccl_sym(&lib, b"ncclGroupStart\0")?,
+                nccl_group_end: load_nccl_sym(&lib, b"ncclGroupEnd\0")?,
+                nccl_all_reduce: load_nccl_sym(&lib, b"ncclAllReduce\0")?,
+                nccl_all_gather: load_nccl_sym(&lib, b"ncclAllGather\0")?,
+                nccl_reduce_scatter: load_nccl_sym(&lib, b"ncclReduceScatter\0")?,
+                _lib: lib,
+            })
+        }
+    }
+
+    pub fn version(&self) -> CoreResult<i32> {
+        let mut v: c_int = 0;
+        // SAFETY: `&mut v` is a valid `c_int` pointer.
+        let rc = unsafe { (self.nccl_get_version)(&mut v) };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclGetVersion failed"));
+        }
+        Ok(v)
+    }
+}
+
+/// Multi-GPU single-process NCCL communicator group created via `ncclCommInitAll`.
+pub struct NcclCommGroup {
+    lib: Arc<DynamicNcclLibrary>,
+    comms: Vec<usize>,
+}
+
+impl NcclCommGroup {
+    pub fn init_all(lib: Arc<DynamicNcclLibrary>, world_size: usize) -> CoreResult<Self> {
+        if world_size == 0 {
+            return Err(CoreError::Config("NCCL world_size must be >= 1"));
+        }
+        let devs: Vec<c_int> = (0..world_size as c_int).collect();
+        let mut comms = vec![0_usize; world_size];
+        // SAFETY: `comms` and `devs` both have length `world_size`.
+        let rc = unsafe {
+            (lib.nccl_comm_init_all)(comms.as_mut_ptr(), world_size as c_int, devs.as_ptr())
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclCommInitAll failed"));
+        }
+        Ok(Self { lib, comms })
+    }
+
+    #[must_use]
+    pub fn world_size(&self) -> usize {
+        self.comms.len()
+    }
+
+    /// Executes grouped `ncclAllReduce(SUM, FP32)` across all ranks in this group on `raw_streams`.
+    pub fn grouped_all_reduce_sum_f32(
+        &self,
+        per_rank_inputs: &[Vec<f32>],
+        raw_stream: usize,
+    ) -> CoreResult<Vec<Vec<f32>>> {
+        let ws = self.comms.len();
+        if per_rank_inputs.len() != ws {
+            return Err(CoreError::InvalidLayout(
+                "per_rank_inputs length != world_size",
+            ));
+        }
+        let len = per_rank_inputs[0].len();
+        if per_rank_inputs.iter().any(|v| v.len() != len) {
+            return Err(CoreError::InvalidLayout(
+                "mismatched tensor length across NCCL ranks",
+            ));
+        }
+        let mut outputs: Vec<Vec<f32>> = (0..ws).map(|_| vec![0.0_f32; len]).collect();
+
+        // SAFETY: Grouped `ncclGroupStart` -> per-rank `ncclAllReduce` -> `ncclGroupEnd` over live buffers.
+        unsafe {
+            if (self.lib.nccl_group_start)() != NCCL_SUCCESS {
+                return Err(CoreError::Unsupported("ncclGroupStart failed"));
+            }
+            for r in 0..ws {
+                let rc = (self.lib.nccl_all_reduce)(
+                    per_rank_inputs[r].as_ptr().cast(),
+                    outputs[r].as_mut_ptr().cast(),
+                    len,
+                    NCCL_TYPE_FLOAT32,
+                    NCCL_OP_SUM,
+                    self.comms[r],
+                    raw_stream,
+                );
+                if rc != NCCL_SUCCESS {
+                    let _ = (self.lib.nccl_group_end)();
+                    return Err(CoreError::Unsupported("ncclAllReduce failed"));
+                }
+            }
+            if (self.lib.nccl_group_end)() != NCCL_SUCCESS {
+                return Err(CoreError::Unsupported("ncclGroupEnd failed"));
+            }
+        }
+        Ok(outputs)
+    }
+
+    /// Returns a rank-bound `CollectiveCommunicator` handle for single-rank or peer-synced execution.
+    #[must_use]
+    pub fn rank_handle(&self, rank: usize, raw_stream: usize) -> NcclRankCommunicator {
+        NcclRankCommunicator {
+            lib: Arc::clone(&self.lib),
+            comm: self.comms[rank],
+            rank,
+            world_size: self.comms.len(),
+            raw_stream,
+        }
+    }
+}
+
+impl Drop for NcclCommGroup {
+    fn drop(&mut self) {
+        for &c in &self.comms {
+            if c != 0 {
+                // SAFETY: Each `c` was initialized by `ncclCommInitAll`.
+                unsafe {
+                    let _ = (self.lib.nccl_comm_destroy)(c);
+                }
+            }
+        }
+    }
+}
+
+pub struct NcclRankCommunicator {
+    lib: Arc<DynamicNcclLibrary>,
+    comm: usize,
+    rank: usize,
+    world_size: usize,
+    raw_stream: usize,
+}
+
+impl CollectiveCommunicator for NcclRankCommunicator {
+    fn rank(&self) -> usize {
+        self.rank
+    }
+
+    fn world_size(&self) -> usize {
+        self.world_size
+    }
+
+    fn all_reduce_sum_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+        let mut out = vec![0.0_f32; local.len()];
+        // SAFETY: `local` and `out` have exact length `local.len()`.
+        let rc = unsafe {
+            (self.lib.nccl_all_reduce)(
+                local.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                local.len(),
+                NCCL_TYPE_FLOAT32,
+                NCCL_OP_SUM,
+                self.comm,
+                self.raw_stream,
+            )
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclAllReduce(FP32) failed"));
+        }
+        Ok(out)
+    }
+
+    fn all_reduce_sum_f64(&self, local: &[f64]) -> CoreResult<Vec<f64>> {
+        let mut out = vec![0.0_f64; local.len()];
+        // SAFETY: `local` and `out` have exact length `local.len()`.
+        let rc = unsafe {
+            (self.lib.nccl_all_reduce)(
+                local.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                local.len(),
+                NCCL_TYPE_FLOAT64,
+                NCCL_OP_SUM,
+                self.comm,
+                self.raw_stream,
+            )
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclAllReduce(FP64) failed"));
+        }
+        Ok(out)
+    }
+
+    fn all_reduce_min_u32(&self, local: u32) -> CoreResult<u32> {
+        let mut out: u32 = 0;
+        // SAFETY: Single `u32` scalar reduction (`NCCL_OP_MIN`) for post-reduction finiteness voting!
+        let rc = unsafe {
+            (self.lib.nccl_all_reduce)(
+                (&raw const local).cast(),
+                (&raw mut out).cast(),
+                1,
+                NCCL_TYPE_UINT32,
+                NCCL_OP_MIN,
+                self.comm,
+                self.raw_stream,
+            )
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclAllReduce(MIN, u32) failed"));
+        }
+        Ok(out)
+    }
+
+    fn all_gather_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+        let mut out = vec![0.0_f32; local.len() * self.world_size];
+        // SAFETY: `out` is sized `local.len() * self.world_size` per NCCL `sendcount` contract.
+        let rc = unsafe {
+            (self.lib.nccl_all_gather)(
+                local.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                local.len(),
+                NCCL_TYPE_FLOAT32,
+                self.comm,
+                self.raw_stream,
+            )
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclAllGather(FP32) failed"));
+        }
+        Ok(out)
+    }
+
+    fn reduce_scatter_sum_f32(&self, full: &[f32]) -> CoreResult<Vec<f32>> {
+        if full.len() % self.world_size != 0 {
+            return Err(CoreError::InvalidLayout(
+                "ncclReduceScatter input length not divisible by world_size",
+            ));
+        }
+        let recv_count = full.len() / self.world_size;
+        let mut out = vec![0.0_f32; recv_count];
+        // SAFETY: `full` has `recv_count * world_size` floats and `out` has `recv_count` floats.
+        let rc = unsafe {
+            (self.lib.nccl_reduce_scatter)(
+                full.as_ptr().cast(),
+                out.as_mut_ptr().cast(),
+                recv_count,
+                NCCL_TYPE_FLOAT32,
+                NCCL_OP_SUM,
+                self.comm,
+                self.raw_stream,
+            )
+        };
+        if rc != NCCL_SUCCESS {
+            return Err(CoreError::Unsupported("ncclReduceScatter(FP32) failed"));
+        }
+        Ok(out)
+    }
+}

@@ -1,0 +1,25 @@
+[package]
+name = "tensvode-loader-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-buffer.workspace = true
+tensvode-backend-memory.workspace = true
+tensvode-loader-manifest.workspace = true
+tensvode-loader-mmap.workspace = true
+tensvode-loader-validate.workspace = true
+tensvode-loader-safetensors.workspace = true
+tensvode-loader-gguf.workspace = true
+tensvode-loader-quant.workspace = true
+tensvode-loader-weights.workspace = true
+tensvode-loader-layout.workspace = true
+tensvode-loader-tokenizer.workspace = true

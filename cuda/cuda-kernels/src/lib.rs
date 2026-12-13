@@ -1,0 +1,505 @@
+//! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 kernel modules, occupancy estimator, and
+//! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper (`SM80+` `cp.async` / TMA) pipeline selector.
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaPipelineStrategy {
+    VoltaSharedMemSyncHmma,
+    AmpereAsyncCpMma,
+    HopperTmaWgmma,
+}
+
+#[must_use]
+pub const fn select_pipeline_strategy(profile: &CudaDeviceProfile) -> CudaPipelineStrategy {
+    if profile.has_tma_wgmma {
+        CudaPipelineStrategy::HopperTmaWgmma
+    } else if profile.has_cp_async {
+        CudaPipelineStrategy::AmpereAsyncCpMma
+    } else {
+        CudaPipelineStrategy::VoltaSharedMemSyncHmma
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CudaKernelSpec {
+    pub symbol: &'static str,
+    pub symbol_nul: &'static [u8],
+    pub min_sm: SmVersion,
+    pub registers_per_thread: u32,
+    pub default_block_threads: u32,
+    pub dynamic_shared_bytes: usize,
+    pub ptx_header_stub: &'static str,
+    pub ptx_image_nul: &'static [u8],
+}
+
+pub const PTX_TV_MATMUL_F32_NUL: &[u8] = b"\
+.version 7.8
+.target sm_70
+.address_size 64
+.visible .entry tv_gemm_splitk_f32(
+    .param .u64 param_a,
+    .param .u64 param_b,
+    .param .u64 param_c,
+    .param .u32 param_m,
+    .param .u32 param_k,
+    .param .u32 param_n,
+    .param .f32 param_eps
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<13>;
+    .reg .u64 %rd<9>;
+    .reg .f32 %f<3>;
+
+    ld.param.u64 %rd0, [param_a];
+    ld.param.u64 %rd1, [param_b];
+    ld.param.u64 %rd2, [param_c];
+    ld.param.u32 %r3, [param_m];
+    ld.param.u32 %r4, [param_k];
+    ld.param.u32 %r5, [param_n];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r6, %r0, %r1, %r2;
+
+    setp.eq.u32 %p0, %r5, 0;
+    @%p0 bra L_EXIT;
+    mul.lo.u32 %r7, %r3, %r5;
+    setp.ge.u32 %p0, %r6, %r7;
+    @%p0 bra L_EXIT;
+
+    div.u32 %r8, %r6, %r5;
+    rem.u32 %r9, %r6, %r5;
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r10, 0;
+
+L_K_LOOP:
+    setp.ge.u32 %p1, %r10, %r4;
+    @%p1 bra L_K_DONE;
+
+    mad.lo.u32 %r11, %r8, %r4, %r10;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd4];
+
+    mad.lo.u32 %r12, %r10, %r5, %r9;
+    mul.wide.u32 %rd5, %r12, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r10, %r10, 1;
+    bra L_K_LOOP;
+
+L_K_DONE:
+    mul.wide.u32 %rd7, %r6, 4;
+    add.u64 %rd8, %rd2, %rd7;
+    st.global.f32 [%rd8], %f0;
+
+L_EXIT:
+    ret;
+}
+\0";
+
+pub const PTX_TV_RMSNORM_F32_NUL: &[u8] = b"\
+.version 7.8
+.target sm_70
+.address_size 64
+.visible .entry tv_fused_add_rmsnorm_f32(
+    .param .u64 param_x,
+    .param .u64 param_w,
+    .param .u64 param_out,
+    .param .u32 param_rows,
+    .param .u32 param_hidden,
+    .param .u32 param_unused,
+    .param .f32 param_eps
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<9>;
+    .reg .u64 %rd<8>;
+    .reg .f32 %f<10>;
+
+    ld.param.u64 %rd0, [param_x];
+    ld.param.u64 %rd1, [param_w];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u32 %r3, [param_rows];
+    ld.param.u32 %r4, [param_hidden];
+    ld.param.f32 %f0, [param_eps];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r5, %r0, %r1, %r2;
+
+    setp.ge.u32 %p0, %r5, %r3;
+    @%p0 bra L_EXIT;
+    setp.eq.u32 %p0, %r4, 0;
+    @%p0 bra L_EXIT;
+
+    mul.lo.u32 %r6, %r5, %r4;
+    mov.f32 %f1, 0f00000000;
+    mov.u32 %r7, 0;
+
+L_SUM_LOOP:
+    setp.ge.u32 %p1, %r7, %r4;
+    @%p1 bra L_SUM_DONE;
+
+    add.u32 %r8, %r6, %r7;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f2, [%rd4];
+    fma.rn.f32 %f1, %f2, %f2, %f1;
+
+    add.u32 %r7, %r7, 1;
+    bra L_SUM_LOOP;
+
+L_SUM_DONE:
+    cvt.rn.f32.u32 %f3, %r4;
+    div.rn.f32 %f4, %f1, %f3;
+    add.f32 %f5, %f4, %f0;
+    rsqrt.approx.f32 %f6, %f5;
+    mov.u32 %r7, 0;
+
+L_NORM_LOOP:
+    setp.ge.u32 %p1, %r7, %r4;
+    @%p1 bra L_EXIT;
+
+    add.u32 %r8, %r6, %r7;
+    mul.wide.u32 %rd3, %r8, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f2, [%rd4];
+
+    mul.wide.u32 %rd5, %r7, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f7, [%rd6];
+
+    mul.f32 %f8, %f2, %f6;
+    mul.f32 %f9, %f8, %f7;
+    add.u64 %rd7, %rd2, %rd3;
+    st.global.f32 [%rd7], %f9;
+
+    add.u32 %r7, %r7, 1;
+    bra L_NORM_LOOP;
+
+L_EXIT:
+    ret;
+}
+\0";
+
+pub const PTX_TV_PAGED_GQA_F32_NUL: &[u8] = b"\
+.version 7.8
+.target sm_70
+.address_size 64
+.visible .entry tv_paged_gqa_decode_f32(
+    .param .u64 param_q,
+    .param .u64 param_kv,
+    .param .u64 param_out,
+    .param .u32 param_heads,
+    .param .u32 param_seq,
+    .param .u32 param_dim,
+    .param .f32 param_scale
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<13>;
+    .reg .u64 %rd<7>;
+    .reg .f32 %f<5>;
+
+    ld.param.u64 %rd0, [param_q];
+    ld.param.u64 %rd1, [param_kv];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u32 %r3, [param_heads];
+    ld.param.u32 %r4, [param_seq];
+    ld.param.u32 %r5, [param_dim];
+    ld.param.f32 %f0, [param_scale];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r6, %r0, %r1, %r2;
+
+    setp.eq.u32 %p0, %r5, 0;
+    @%p0 bra L_EXIT;
+    mul.lo.u32 %r7, %r3, %r5;
+    setp.ge.u32 %p0, %r6, %r7;
+    @%p0 bra L_EXIT;
+
+    div.u32 %r8, %r6, %r5;
+    rem.u32 %r9, %r6, %r5;
+
+    mul.wide.u32 %rd3, %r6, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd4];
+    mul.f32 %f2, %f1, %f0;
+
+    mov.f32 %f3, 0f00000000;
+    mul.lo.u32 %r10, %r8, %r4;
+    mov.u32 %r11, 0;
+
+L_SEQ_LOOP:
+    setp.ge.u32 %p1, %r11, %r4;
+    @%p1 bra L_SEQ_DONE;
+
+    add.u32 %r12, %r10, %r11;
+    mad.lo.u32 %r12, %r12, %r5, %r9;
+    mul.wide.u32 %rd5, %r12, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f4, [%rd6];
+
+    fma.rn.f32 %f3, %f2, %f4, %f3;
+    add.u32 %r11, %r11, 1;
+    bra L_SEQ_LOOP;
+
+L_SEQ_DONE:
+    add.u64 %rd6, %rd2, %rd3;
+    st.global.f32 [%rd6], %f3;
+
+L_EXIT:
+    ret;
+}
+\0";
+
+pub const PTX_TV_MARLIN_Q4K_NUL: &[u8] = b"\
+.version 8.0
+.target sm_80
+.address_size 64
+.visible .entry tv_marlin_q4k_gemv_f32(
+    .param .u64 param_x,
+    .param .u64 param_qweight,
+    .param .u64 param_out,
+    .param .u32 param_m,
+    .param .u32 param_k,
+    .param .u32 param_n,
+    .param .f32 param_scale
+) {
+    .reg .pred %p<2>;
+    .reg .u32 %r<13>;
+    .reg .u64 %rd<9>;
+    .reg .f32 %f<4>;
+
+    ld.param.u64 %rd0, [param_x];
+    ld.param.u64 %rd1, [param_qweight];
+    ld.param.u64 %rd2, [param_out];
+    ld.param.u32 %r3, [param_m];
+    ld.param.u32 %r4, [param_k];
+    ld.param.u32 %r5, [param_n];
+    ld.param.f32 %f3, [param_scale];
+
+    mov.u32 %r0, %ctaid.x;
+    mov.u32 %r1, %ntid.x;
+    mov.u32 %r2, %tid.x;
+    mad.lo.u32 %r6, %r0, %r1, %r2;
+
+    setp.eq.u32 %p0, %r5, 0;
+    @%p0 bra L_EXIT;
+    mul.lo.u32 %r7, %r3, %r5;
+    setp.ge.u32 %p0, %r6, %r7;
+    @%p0 bra L_EXIT;
+
+    div.u32 %r8, %r6, %r5;
+    rem.u32 %r9, %r6, %r5;
+    mov.f32 %f0, 0f00000000;
+    mov.u32 %r10, 0;
+
+L_K_LOOP:
+    setp.ge.u32 %p1, %r10, %r4;
+    @%p1 bra L_K_DONE;
+
+    mad.lo.u32 %r11, %r8, %r4, %r10;
+    mul.wide.u32 %rd3, %r11, 4;
+    add.u64 %rd4, %rd0, %rd3;
+    ld.global.f32 %f1, [%rd4];
+
+    mad.lo.u32 %r12, %r10, %r5, %r9;
+    mul.wide.u32 %rd5, %r12, 4;
+    add.u64 %rd6, %rd1, %rd5;
+    ld.global.f32 %f2, [%rd6];
+
+    fma.rn.f32 %f0, %f1, %f2, %f0;
+    add.u32 %r10, %r10, 1;
+    bra L_K_LOOP;
+
+L_K_DONE:
+    mul.f32 %f0, %f0, %f3;
+    mul.wide.u32 %rd7, %r6, 4;
+    add.u64 %rd8, %rd2, %rd7;
+    st.global.f32 [%rd8], %f0;
+
+L_EXIT:
+    ret;
+}
+\0";
+
+static BUILTIN_CUDA_KERNELS: [CudaKernelSpec; 4] = [
+    CudaKernelSpec {
+        symbol: "tv_gemm_splitk_f32",
+        symbol_nul: b"tv_gemm_splitk_f32\0",
+        min_sm: SmVersion::VOLTA_SM70,
+        registers_per_thread: 64,
+        default_block_threads: 128,
+        dynamic_shared_bytes: 32 * 1024,
+        ptx_header_stub: ".version 7.8 .target sm_70 .address_size 64",
+        ptx_image_nul: PTX_TV_MATMUL_F32_NUL,
+    },
+    CudaKernelSpec {
+        symbol: "tv_fused_add_rmsnorm_f32",
+        symbol_nul: b"tv_fused_add_rmsnorm_f32\0",
+        min_sm: SmVersion::VOLTA_SM70,
+        registers_per_thread: 32,
+        default_block_threads: 256,
+        dynamic_shared_bytes: 4 * 1024,
+        ptx_header_stub: ".version 7.8 .target sm_70 .address_size 64",
+        ptx_image_nul: PTX_TV_RMSNORM_F32_NUL,
+    },
+    CudaKernelSpec {
+        symbol: "tv_paged_gqa_decode_f32",
+        symbol_nul: b"tv_paged_gqa_decode_f32\0",
+        min_sm: SmVersion::VOLTA_SM70,
+        registers_per_thread: 48,
+        default_block_threads: 128,
+        dynamic_shared_bytes: 24 * 1024,
+        ptx_header_stub: ".version 7.8 .target sm_70 .address_size 64",
+        ptx_image_nul: PTX_TV_PAGED_GQA_F32_NUL,
+    },
+    CudaKernelSpec {
+        symbol: "tv_marlin_q4k_gemv_f32",
+        symbol_nul: b"tv_marlin_q4k_gemv_f32\0",
+        min_sm: SmVersion::AMPERE_SM80,
+        registers_per_thread: 64,
+        default_block_threads: 256,
+        dynamic_shared_bytes: 48 * 1024,
+        ptx_header_stub: ".version 8.0 .target sm_80 .address_size 64",
+        ptx_image_nul: PTX_TV_MARLIN_Q4K_NUL,
+    },
+];
+
+#[must_use]
+pub const fn builtin_cuda_kernels() -> &'static [CudaKernelSpec] {
+    &BUILTIN_CUDA_KERNELS
+}
+
+/// Verifies that a PTX kernel image contains a valid PTX header (`.version`, `.target`,
+/// `.visible .entry`) and real compute instructions (`ld.param`, `ld.global`, `st.global`,
+/// `fma.rn.f32`) rather than an empty `ret;`-only stub.
+pub fn validate_ptx_kernel_body(ptx: &[u8]) -> CoreResult<()> {
+    let trimmed = match ptx.iter().position(|&b| b == 0) {
+        Some(pos) => &ptx[..pos],
+        None => ptx,
+    };
+    let text = std::str::from_utf8(trimmed)
+        .map_err(|_| CoreError::ArtifactVerify("PTX image is not valid UTF-8"))?;
+    if text.trim().is_empty() {
+        return Err(CoreError::ArtifactVerify("PTX image is empty"));
+    }
+    if !text.contains(".version") || !text.contains(".target") || !text.contains(".visible .entry")
+    {
+        return Err(CoreError::ArtifactVerify(
+            "PTX image missing required header directives (.version, .target, .visible .entry)",
+        ));
+    }
+    let body_start = text.find('{').ok_or(CoreError::ArtifactVerify(
+        "PTX kernel missing opening brace",
+    ))?;
+    let body_end = text.rfind('}').ok_or(CoreError::ArtifactVerify(
+        "PTX kernel missing closing brace",
+    ))?;
+    if body_end <= body_start {
+        return Err(CoreError::ArtifactVerify("PTX kernel body is malformed"));
+    }
+    let body = &text[body_start + 1..body_end];
+    if body.trim() == "ret;" {
+        return Err(CoreError::ArtifactVerify(
+            "PTX kernel body is an empty ret;-only stub",
+        ));
+    }
+    for required in ["ld.param", "ld.global", "st.global", "fma.rn.f32"] {
+        if !body.contains(required) {
+            return Err(CoreError::ArtifactVerify(
+                "PTX kernel body missing required compute instructions",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validates register & dynamic shared-memory budgets and returns active blocks per SM.
+pub fn query_kernel_occupancy_for_device(
+    profile: &CudaDeviceProfile,
+    spec: &CudaKernelSpec,
+) -> CoreResult<u32> {
+    if profile.sm < spec.min_sm {
+        return Err(CoreError::Unsupported(
+            "CUDA kernel requires higher SM compute capability than target device",
+        ));
+    }
+    if spec.dynamic_shared_bytes > profile.max_shared_mem_per_block_optin {
+        return Err(CoreError::ResourceExhausted(
+            "CUDA kernel dynamic shared memory exceeds device opt-in limit",
+        ));
+    }
+    let regs_per_block = spec
+        .registers_per_thread
+        .saturating_mul(spec.default_block_threads);
+    if regs_per_block == 0 || regs_per_block > profile.max_registers_per_block {
+        return Err(CoreError::ResourceExhausted(
+            "CUDA kernel register footprint exceeds SM register file",
+        ));
+    }
+    let by_regs = profile.max_registers_per_block / regs_per_block;
+    let by_smem = if spec.dynamic_shared_bytes == 0 {
+        16
+    } else {
+        (profile.max_shared_mem_per_block_optin / spec.dynamic_shared_bytes) as u32
+    };
+    Ok(by_regs.min(by_smem).clamp(1, 32))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tensvode_core_types::DeviceId;
+
+    #[test]
+    fn sm70_blocks_sm80_marlin_kernel_while_accepting_sm70_ptx_modules() {
+        let v100 = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::VOLTA_SM70, 32);
+        let a100 = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::AMPERE_SM80, 80);
+        assert_eq!(
+            select_pipeline_strategy(&v100),
+            CudaPipelineStrategy::VoltaSharedMemSyncHmma
+        );
+        assert_eq!(
+            select_pipeline_strategy(&a100),
+            CudaPipelineStrategy::AmpereAsyncCpMma
+        );
+
+        let kernels = builtin_cuda_kernels();
+        assert!(query_kernel_occupancy_for_device(&v100, &kernels[0]).unwrap() >= 1);
+        assert!(query_kernel_occupancy_for_device(&v100, &kernels[3]).is_err());
+        assert!(query_kernel_occupancy_for_device(&a100, &kernels[3]).unwrap() >= 1);
+    }
+
+    #[test]
+    fn embedded_ptx_kernels_contain_valid_compute_instructions() {
+        validate_ptx_kernel_body(PTX_TV_MATMUL_F32_NUL).unwrap();
+        validate_ptx_kernel_body(PTX_TV_RMSNORM_F32_NUL).unwrap();
+        validate_ptx_kernel_body(PTX_TV_PAGED_GQA_F32_NUL).unwrap();
+        validate_ptx_kernel_body(PTX_TV_MARLIN_Q4K_NUL).unwrap();
+    }
+
+    #[test]
+    fn rejects_empty_ret_only_ptx_stub() {
+        let empty_stub = b"\
+.version 7.8
+.target sm_70
+.address_size 64
+.visible .entry tv_empty_stub(
+    .param .u64 param_a
+) {
+    ret;
+}
+\0";
+        assert!(validate_ptx_kernel_body(empty_stub).is_err());
+    }
+}

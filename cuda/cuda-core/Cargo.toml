@@ -1,0 +1,35 @@
+[package]
+name = "tensvode-cuda-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda-toolkit-build = []
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-dtype.workspace = true
+tensvode-core-shape.workspace = true
+tensvode-core-tensor.workspace = true
+tensvode-backend-device.workspace = true
+tensvode-backend-buffer.workspace = true
+tensvode-backend-memory.workspace = true
+tensvode-backend-event.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-cuda-device.workspace = true
+tensvode-cuda-buffer.workspace = true
+tensvode-cuda-stream.workspace = true
+tensvode-cuda-memory.workspace = true
+tensvode-cuda-kernels.workspace = true
+tensvode-cuda-matmul.workspace = true
+tensvode-cuda-fusion.workspace = true
+tensvode-cuda-graph.workspace = true
+tensvode-cuda-planner.workspace = true

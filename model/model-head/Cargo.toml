@@ -1,0 +1,18 @@
+[package]
+name = "tensvode-model-head"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-backend-core.workspace = true
+tensvode-model-config.workspace = true
+tensvode-model-linear.workspace = true
+tensvode-model-norm.workspace = true

@@ -1,0 +1,30 @@
+[package]
+name = "tensvode-cli-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "tv"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[features]
+default = ["cpu"]
+cpu = ["tensvode-cli-infer/cpu", "tensvode-cli-model/cpu", "tensvode-cli-inspect/cpu", "tensvode-cli-bench/cpu"]
+metal = ["tensvode-cli-infer/metal", "tensvode-cli-model/metal", "tensvode-cli-inspect/metal", "tensvode-cli-bench/metal"]
+cuda = ["tensvode-cli-infer/cuda", "tensvode-cli-model/cuda", "tensvode-cli-inspect/cuda", "tensvode-cli-bench/cuda"]
+cann = ["tensvode-cli-infer/cann", "tensvode-cli-model/cann", "tensvode-cli-inspect/cann", "tensvode-cli-bench/cann"]
+
+[dependencies]
+tensvode-core-types.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-tracing.workspace = true
+tensvode-cli-infer.workspace = true
+tensvode-cli-model.workspace = true
+tensvode-cli-inspect.workspace = true
+tensvode-cli-bench.workspace = true

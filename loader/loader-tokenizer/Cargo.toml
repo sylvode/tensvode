@@ -1,0 +1,18 @@
+[package]
+name = "tensvode-loader-tokenizer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tensvode-core-error.workspace = true
+tensvode-core-traits.workspace = true
+tensvode-core-types.workspace = true
+tensvode-loader-manifest.workspace = true
