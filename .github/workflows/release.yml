@@ -37,8 +37,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (1.85.1)
-        uses: dtolnay/rust-toolchain@1.85.1
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: ${{ matrix.target }}
 

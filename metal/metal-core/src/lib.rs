@@ -601,9 +601,8 @@ mod tests {
                     let q_slice = &q[qh * spec.head_dim..(qh + 1) * spec.head_dim];
                     let mut scores = Vec::with_capacity(pos + 1);
                     let mut max_s = f64::NEG_INFINITY;
-                    for t in 0..=pos {
-                        let k_slice = &cpu_k_cache[layer_idx][t]
-                            [kvh * spec.head_dim..(kvh + 1) * spec.head_dim];
+                    for k_entry in &cpu_k_cache[layer_idx][..=pos] {
+                        let k_slice = &k_entry[kvh * spec.head_dim..(kvh + 1) * spec.head_dim];
                         let dot: f64 = q_slice
                             .iter()
                             .zip(k_slice.iter())

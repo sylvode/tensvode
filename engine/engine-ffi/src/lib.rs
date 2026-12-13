@@ -661,7 +661,7 @@ pub extern "C" fn tv_global_shutdown_join() -> i32 {
                     }
                 }
             }
-            st.worker_threads.drain(..).collect()
+            std::mem::take(&mut st.worker_threads)
         };
 
         for jh in workers_to_join {

@@ -53,7 +53,7 @@ tv inspect
 
 ### Build from Source
 
-Requires Rust `1.85.0+` (`1.85.1` recommended).
+Requires Rust `1.85.0+` (`1.100.1` recommended).
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git

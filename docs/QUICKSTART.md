@@ -27,7 +27,7 @@ TV_FROM_SOURCE=1 curl -fsSL https://sylvode.org/install.sh | sh
 
 ### Option B: Build from Source with Cargo
 
-Ensure Rust `1.85.0` or newer is installed (`rustup toolchain install 1.85.1`).
+Ensure Rust `1.85.0` or newer is installed (`rustup toolchain install 1.100.1`).
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git

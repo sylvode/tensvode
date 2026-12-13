@@ -1065,7 +1065,7 @@ mod tests {
             // Alternate between a repeating 4-token ASCII cycle (high speculative acceptance)
             // and hash-driven ASCII transitions (rejections + stale KV overwrite checks).
             let winner: u32 = if pos < 24 {
-                let cycle = [b'a', b'b', b'c', b'd'];
+                let cycle = b"abcd";
                 u32::from(cycle[(pos + 1) % cycle.len()])
             } else {
                 u32::from(b'a' + ((hash % 16) as u8))

@@ -146,7 +146,7 @@ pub fn enumerate_host_capability_ledger_with_features(
         CapabilityLedgerEntry {
             crate_name: "tensvode-cpu-core",
             target_and_hardware: format!("{host_tag} (SIMD + BLIS matrixmultiply)"),
-            driver_os_toolchain: "rustc 1.85.1 / MSRV 1.85.0",
+            driver_os_toolchain: "rustc 1.100.1 / MSRV 1.85.0",
             model_and_tasks: "tv-micro-sec-hybrid / Qwen2.5 / Llama-3.2 / ModernBERT (5 tasks)",
             ops_and_dtypes: "GEMM/GEMV/GQA/RMSNorm/RoPE/SwiGLU (FP32/FP16/BF16/Q4_K/Q6_K/Q8_0/NF4)",
             active_features: if cpu_enabled {

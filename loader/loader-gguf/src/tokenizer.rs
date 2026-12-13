@@ -124,13 +124,11 @@ fn next_inkling2_pretoken_end(text: &str, start: usize) -> usize {
 
     // Branch 2: 1 to 3 consecutive Unicode numeric digits (\p{N}{1,3}).
     if first_ch.is_numeric() {
-        let mut digits = 1_usize;
         let mut end = first_ch.len_utf8();
-        for (idx, ch) in chars {
+        for (digits, (idx, ch)) in (1_usize..).zip(chars) {
             if digits >= 3 || !ch.is_numeric() {
                 return start + idx;
             }
-            digits += 1;
             end = idx + ch.len_utf8();
         }
         return start + end;

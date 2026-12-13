@@ -580,7 +580,7 @@ impl EncryptedSlabStore {
                 }
             }
         }
-        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_unstable_by_key(|c| std::cmp::Reverse(c.0));
 
         for (g, path) in candidates {
             let Ok(raw) = fs::read(&path) else {

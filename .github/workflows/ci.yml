@@ -23,8 +23,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (1.85.1)
-        uses: dtolnay/rust-toolchain@1.85.1
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
@@ -44,33 +44,33 @@ jobs:
         run: python3 scripts/oracle.py
 
       - name: Check formatting
-        run: cargo +1.85.1 fmt --all -- --check
+        run: cargo +1.100.1 fmt --all -- --check
 
       - name: MSRV 1.85.0 workspace check (--no-default-features)
         run: cargo +1.85.0 check --workspace --locked --no-default-features
 
       - name: Clippy workspace (--no-default-features)
-        run: cargo +1.85.1 clippy --workspace --all-targets --locked --no-default-features -- -D warnings
+        run: cargo +1.100.1 clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 
       - name: Clippy CPU CLI & trainer crates (--features cpu)
-        run: cargo +1.85.1 clippy -p tensvode-cli-core -p tensvode-trainer-cli --all-targets --locked --no-default-features --features cpu -- -D warnings
+        run: cargo +1.100.1 clippy -p tensvode-cli-core -p tensvode-trainer-cli --all-targets --locked --no-default-features --features cpu -- -D warnings
 
       - name: Clippy heterogeneous accelerator backends (CANN / ROCm / Intel XPU)
         run: |
-          cargo +1.85.1 clippy -p tensvode-engine-builder -p tensvode-cli-inspect --all-targets --locked --no-default-features --features "cpu cann" -- -D warnings
-          cargo +1.85.1 clippy -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --all-targets --locked --no-default-features -- -D warnings
+          cargo +1.100.1 clippy -p tensvode-engine-builder -p tensvode-cli-inspect --all-targets --locked --no-default-features --features "cpu cann" -- -D warnings
+          cargo +1.100.1 clippy -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --all-targets --locked --no-default-features -- -D warnings
 
       - name: Test workspace (--no-default-features)
-        run: cargo +1.85.1 test --workspace --locked --no-default-features
+        run: cargo +1.100.1 test --workspace --locked --no-default-features
 
       - name: Test CPU and heterogeneous mock ABI backends
         run: |
-          cargo +1.85.1 test -p tensvode-cli-core -p tensvode-trainer-cli -p tensvode-cpu-scalar --locked --no-default-features --features cpu
-          cargo +1.85.1 test -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --locked --no-default-features
-          cargo +1.85.1 test -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu cann"
+          cargo +1.100.1 test -p tensvode-cli-core -p tensvode-trainer-cli -p tensvode-cpu-scalar --locked --no-default-features --features cpu
+          cargo +1.100.1 test -p tensvode-cann-core -p tensvode-distributed-hccl -p tensvode-backend-rocm -p tensvode-backend-intel --locked --no-default-features
+          cargo +1.100.1 test -p tensvode-engine-builder -p tensvode-cli-inspect --locked --no-default-features --features "cpu cann"
 
       - name: Run workspace doctests (--no-default-features)
-        run: cargo +1.85.1 test --workspace --doc --locked --no-default-features
+        run: cargo +1.100.1 test --workspace --doc --locked --no-default-features
 
   macos-apple-silicon:
     name: macOS Apple Silicon (CPU + Metal)
@@ -79,8 +79,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (1.85.1)
-        uses: dtolnay/rust-toolchain@1.85.1
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -103,8 +103,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain (1.85.1)
-        uses: dtolnay/rust-toolchain@1.85.1
+      - name: Install Rust toolchain (1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
 
@@ -128,7 +128,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install Rust toolchain with Android target
-        uses: dtolnay/rust-toolchain@1.85.1
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: aarch64-linux-android
 

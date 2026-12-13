@@ -374,13 +374,13 @@ fn parse_json_val(b: &[u8], pos: &mut usize) -> Result<JsonVal, String> {
         }
         b'-' | b'0'..=b'9' => {
             let start = *pos;
-            (validate_number(b, pos, false) == Ok(Status::Complete))
-                .then(|| {
-                    core::str::from_utf8(&b[start..*pos])
-                        .map(|s| JsonVal::Num(s.into()))
-                        .map_err(|_| "bad UTF-8".into())
-                })
-                .unwrap_or_else(|| Err("bad number".into()))
+            if validate_number(b, pos, false) == Ok(Status::Complete) {
+                core::str::from_utf8(&b[start..*pos])
+                    .map(|s| JsonVal::Num(s.into()))
+                    .map_err(|_| "bad UTF-8".into())
+            } else {
+                Err("bad number".into())
+            }
         }
         _ => Err(format!("unexpected byte 0x{ch:02x}")),
     }

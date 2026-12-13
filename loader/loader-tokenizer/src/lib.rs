@@ -64,7 +64,7 @@ impl ByteSecurityTokenizer {
             let idx = vocab.len();
             vocab.push(format!("<tok_{idx}>").into_bytes());
         }
-        merges.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        merges.sort_by_key(|m| std::cmp::Reverse(m.0.len()));
 
         Self {
             vocab,

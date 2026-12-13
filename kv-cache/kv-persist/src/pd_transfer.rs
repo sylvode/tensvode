@@ -731,7 +731,7 @@ impl EncryptedKvTransferChannel {
         for (peer_addr, indexed_reqs) in per_peer {
             let batch: Vec<SlabReadRequest> = indexed_reqs.iter().map(|(_, r)| r.clone()).collect();
             let batch_res = self.client.pull_and_verify_pages(peer_addr, &batch)?;
-            for ((idx, _), outcome) in indexed_reqs.into_iter().zip(batch_res.into_iter()) {
+            for ((idx, _), outcome) in indexed_reqs.into_iter().zip(batch_res) {
                 results[idx] = Some(outcome);
             }
         }

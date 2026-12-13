@@ -209,7 +209,7 @@ impl HfJsonTokenizer {
             }
         }
         // Longest special token first so `<|endoftext|>` matches completely
-        special_patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        special_patterns.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
 
         let mut bpe_ranks = HashMap::with_capacity(raw.model.merges.len());
         for (rank, entry) in raw.model.merges.into_iter().enumerate() {

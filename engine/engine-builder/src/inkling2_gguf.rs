@@ -206,11 +206,7 @@ impl CausalShortConvState {
         let mut out = vec![0.0_f32; self.channels];
         let hlen = self.hist_len;
         let dyn_heads = dynamic.map_or(0, |d| d.len() / n_conv);
-        let head_dim = if dyn_heads > 0 {
-            self.channels / dyn_heads
-        } else {
-            0
-        };
+        let head_dim = self.channels.checked_div(dyn_heads).unwrap_or(0);
         let scale =
             1.0_f32 / (((if dynamic.is_some() { 2 } else { 1 }) * n_conv + 1) as f32).sqrt();
 

@@ -4,7 +4,7 @@
   "edition": "2024",
   "resolver": "3",
   "msrv": "1.85.0",
-  "primary_toolchain": "1.85.1",
+  "primary_toolchain": "1.100.1",
   "subsystems_total": 22,
   "crates_total": 211,
   "inference_crates": 138,

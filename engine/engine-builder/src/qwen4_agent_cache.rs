@@ -458,9 +458,7 @@ impl Qwen4PrefixLruCache {
             {
                 if ssd_len > l1_best_len && ssd_len < prompt_ids.len() {
                     let imported = session.import_prefix_snapshot_bytes(domain_id, &raw);
-                    for b in &mut raw {
-                        *b = 0;
-                    }
+                    raw.fill(0);
                     if let Ok(snap) = imported {
                         let tail_start = ssd_len.saturating_sub(8);
                         let tail = prompt_ids[tail_start..ssd_len].to_vec();
@@ -475,9 +473,7 @@ impl Qwen4PrefixLruCache {
                         self.insert_l1_only(domain_id, prompt_ids[..ssd_len].to_vec(), tail, snap);
                     }
                 } else {
-                    for b in &mut raw {
-                        *b = 0;
-                    }
+                    raw.fill(0);
                 }
             }
         }
@@ -548,9 +544,7 @@ impl Qwen4PrefixLruCache {
                         st.last_persist_mb_s,
                     );
                 }
-                for b in &mut raw {
-                    *b = 0;
-                }
+                raw.fill(0);
             }
         }
         self.insert_l1_only(domain_id, tokens, prev_tokens_tail, snapshot);
@@ -1204,7 +1198,6 @@ pub(crate) mod metal_hooks {
         t_start: Instant,
     ) -> CoreResult<(Vec<TokenId>, &'static str, f64)> {
         let mut validator = use_json.then(StreamingToolJsonValidator::new);
-        let mut pos = start_pos;
         let mut rng_state = start_pos as u64;
         let mut generated_tokens = Vec::with_capacity(max_tokens);
         let mut finish_reason = "Length";
@@ -1212,6 +1205,7 @@ pub(crate) mod metal_hooks {
         let mut ttft_ms = 0.0_f64;
 
         for step in 0..max_tokens {
+            let pos = start_pos + step;
             let has_ple = prepare_step_inputs_into(st, ctx, cur_tok)?;
             let mut logits = {
                 let ResidentQwen4State {
@@ -1247,7 +1241,6 @@ pub(crate) mod metal_hooks {
                 )
                 .0
             };
-            pos += 1;
             if step == 0 {
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             }

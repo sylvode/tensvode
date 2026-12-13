@@ -447,11 +447,10 @@ pub fn query_kernel_occupancy_for_device(
         ));
     }
     let by_regs = profile.max_registers_per_block / regs_per_block;
-    let by_smem = if spec.dynamic_shared_bytes == 0 {
-        16
-    } else {
-        (profile.max_shared_mem_per_block_optin / spec.dynamic_shared_bytes) as u32
-    };
+    let by_smem = profile
+        .max_shared_mem_per_block_optin
+        .checked_div(spec.dynamic_shared_bytes)
+        .map_or(16, |v| v as u32);
     Ok(by_regs.min(by_smem).clamp(1, 32))
 }
 

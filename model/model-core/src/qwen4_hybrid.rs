@@ -53,11 +53,7 @@ impl Qwen4GqaKvCache {
     #[must_use]
     pub fn seq_len(&self) -> usize {
         let stride = self.kv_stride();
-        if stride == 0 {
-            0
-        } else {
-            self.keys.len() / stride
-        }
+        self.keys.len().checked_div(stride).unwrap_or(0)
     }
 
     pub fn validate(&self, expected_kv_heads: usize, expected_head_dim: usize) -> CoreResult<()> {

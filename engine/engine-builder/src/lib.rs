@@ -448,7 +448,7 @@ impl GgufFallbackTokenizer {
                 vocab.push(format!("<tok_{idx}>").into_bytes());
             }
         }
-        matches.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        matches.sort_by_key(|m| std::cmp::Reverse(m.0.len()));
 
         let bos = bos_id.filter(|&id| (id as usize) < vocab_size).map(TokenId);
         let eos = eos_id

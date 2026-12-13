@@ -100,13 +100,13 @@ impl CollectiveCommunicator for InProcessRankComm {
         }
         let len = local.len();
         let mut out = vec![0.0_f64; len];
-        for r in 0..self.world.world_size {
-            if st.f64_contribs[r].len() != len {
+        for contrib in st.f64_contribs.iter().take(self.world.world_size) {
+            if contrib.len() != len {
                 return Err(CoreError::InvalidLayout(
                     "all_reduce_sum_f64 length mismatch across ranks",
                 ));
             }
-            for (dst, &v) in out.iter_mut().zip(st.f64_contribs[r].iter()) {
+            for (dst, &v) in out.iter_mut().zip(contrib.iter()) {
                 *dst += v;
             }
         }
@@ -162,13 +162,13 @@ impl CollectiveCommunicator for InProcessRankComm {
         }
         let len = local.len();
         let mut out = Vec::with_capacity(self.world.world_size * len);
-        for r in 0..self.world.world_size {
-            if st.f32_contribs[r].len() != len {
+        for contrib in st.f32_contribs.iter().take(self.world.world_size) {
+            if contrib.len() != len {
                 return Err(CoreError::InvalidLayout(
                     "all_gather_f32 length mismatch across ranks",
                 ));
             }
-            out.extend_from_slice(&st.f32_contribs[r]);
+            out.extend_from_slice(contrib);
         }
         Ok(out)
     }
