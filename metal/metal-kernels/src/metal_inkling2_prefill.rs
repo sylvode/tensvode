@@ -25,8 +25,8 @@ use prefill_state::{
     Ink2PAttnParams, Ink2PCopyParams, Ink2PEmbdParams, Ink2PGemmParams, Ink2PLoopApplyParams,
     Ink2PLoopPairParams, Ink2PMixDepthParams, Ink2PMoeDownParams, Ink2PMoeGateUpParams,
     Ink2PPostConvParams, Ink2PQRClipParams, Ink2PRmsNormParams, Ink2PRouterGroupParams,
-    Ink2PShortConvKParams, Ink2PShortConvVParams, init_prefill_state, resolve_prefill_tile_m,
-    supports_tiled_prefill,
+    Ink2PShortConvKParams, Ink2PShortConvVParams, init_prefill_state,
+    resolve_prefill_tile_m_for_device, supports_tiled_prefill,
 };
 
 impl MetalResidentInkling2Session {
@@ -39,7 +39,7 @@ impl MetalResidentInkling2Session {
         if let Some(ref st) = self.p_state {
             st.tile_m
         } else {
-            resolve_prefill_tile_m()
+            resolve_prefill_tile_m_for_device(&self.device)
         }
     }
 

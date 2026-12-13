@@ -345,14 +345,6 @@ pub(super) fn resolve_prefill_tile_m_for_device(device: &ProtocolObject<dyn MTLD
     }
 }
 
-pub(super) fn resolve_prefill_tile_m() -> usize {
-    std::env::var("TV_INKLING2_PREFILL_TILE")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&v| (1..=MAX_INK2_PREFILL_BATCH).contains(&v))
-        .unwrap_or(DEFAULT_INK2_PREFILL_TILE)
-}
-
 pub(super) fn init_prefill_state(
     device: &ProtocolObject<dyn MTLDevice>,
     cfg: &super::super::Inkling2ResidentConfig,
