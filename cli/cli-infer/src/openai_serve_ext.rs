@@ -17,9 +17,9 @@ use tensvode_engine_sdk::{
 use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
 
 use super::{
-    BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, parse_json,
-    render_inkling2_chat_prompt, render_qwen4_chat_prompt, validate_json_schema_node,
-    write_http_response, write_json_error, write_json_string,
+    BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, ToolCallSpec,
+    parse_json, parse_tool_call_json, render_inkling2_chat_prompt, render_qwen4_chat_prompt,
+    validate_json_schema_node, write_http_response, write_json_error, write_json_string,
 };
 
 struct PendingBatchItem {
@@ -993,6 +993,30 @@ mod tests {
         assert_eq!(received.recurrent_payload.len(), 1024);
         assert_eq!(srv.join().unwrap(), 2);
     }
+
+    #[test]
+    fn inkling2_triple_brace_tool_call_and_tools_prompt_render_work() {
+        let raw = "Let me inspect the directory.{{{\"name\":\"read\",\"args\":{\"path\":\".\"}}}}";
+        let parsed = super::super::parse_assistant_output(raw, &[], true, "stop");
+        assert_eq!(parsed.finish_reason, "tool_calls");
+        assert_eq!(parsed.content, "Let me inspect the directory.");
+        assert_eq!(parsed.tool_calls.len(), 1);
+        assert_eq!(parsed.tool_calls[0].name, "read");
+        assert_eq!(parsed.tool_calls[0].arguments, "{\"path\":\".\"}");
+
+        let tools =
+            vec![parse_json(r#"{"type":"function","function":{"name":"file_write"}}"#).unwrap()];
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: "Write neon_breaker.html".to_string(),
+            name: None,
+            tool_calls: Vec::new(),
+        }];
+        let rendered = render_inkling2_chat_prompt_with_tools(&msgs, &tools);
+        assert!(rendered.contains("<tools>"));
+        assert!(rendered.contains("file_write"));
+        assert!(rendered.contains("<tool_call>"));
+    }
 }
 
 /// Disaggregated Prefill/Decode serving role configured via `--pd-role`.
@@ -1333,4 +1357,135 @@ pub(super) fn handle_multimodal_encode(stream: &mut TcpStream, body: &[u8]) {
             "invalid_request_error",
         ),
     }
+}
+
+/// Renders an OpenAI chat conversation + optional OpenAI `tools` declarations into the official
+/// `Inkling 2` prompt format, including multi-turn `assistant.tool_calls` and `role == "tool"`.
+#[must_use]
+pub(super) fn render_inkling2_chat_prompt_with_tools(
+    messages: &[ChatMessage],
+    tools: &[JsonValue],
+) -> String {
+    if tools.is_empty() && messages.iter().all(|m| m.tool_calls.is_empty()) {
+        return render_inkling2_chat_prompt(messages);
+    }
+    let effort = std::env::var("TV_INKLING2_EFFORT").unwrap_or_else(|_| "0".to_string());
+    let mut out = String::with_capacity(1024);
+    out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+    out.push_str(effort.trim());
+    if !tools.is_empty() {
+        out.push_str(
+            "\n\n# Tools\nYou may call one or more functions to complete the user task.\n<tools>\n",
+        );
+        for tool in tools {
+            out.push_str(&tool.to_json_string());
+            out.push('\n');
+        }
+        out.push_str(
+            "</tools>\nFor each function call, emit:\n<tool_call>\n{\"name\": \"<function-name>\", \"arguments\": {<args>}}\n</tool_call>",
+        );
+    }
+    out.push_str("<|end_message|>");
+
+    for msg in messages {
+        let role_tok = match msg.role.as_str() {
+            "system" => "<|message_system|>",
+            "assistant" => "<|message_model|>",
+            "tool" => "<|message_tool|>",
+            _ => "<|message_user|>",
+        };
+        out.push_str(role_tok);
+        out.push_str("<|content_text|>");
+        out.push_str(&msg.content);
+        if msg.role == "assistant" {
+            for (idx, tc) in msg.tool_calls.iter().enumerate() {
+                if idx > 0 || !msg.content.is_empty() {
+                    out.push('\n');
+                }
+                let mut name_json = String::new();
+                write_json_string(&mut name_json, &tc.name);
+                out.push_str("<tool_call>\n{\"name\": ");
+                out.push_str(&name_json);
+                out.push_str(", \"arguments\": ");
+                if parse_json(&tc.arguments).is_ok() {
+                    out.push_str(&tc.arguments);
+                } else {
+                    write_json_string(&mut out, &tc.arguments);
+                }
+                out.push_str("}\n</tool_call>");
+            }
+        }
+        out.push_str("<|end_message|>");
+        if msg.role == "assistant" {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+    out.push_str("<|message_model|>");
+    if effort.trim() == "0" || effort.trim().eq_ignore_ascii_case("none") {
+        out.push_str("<|content_text|>");
+    }
+    out
+}
+
+/// Extracts Inkling-2 style `{{{"name":"...","args":{...}}}` (or `"arguments"`) tool calls
+/// into OpenAI [`ToolCallSpec`] entries, returning the remaining visible assistant prose.
+pub(super) fn extract_triple_brace_tool_calls(
+    input: &str,
+    tool_calls: &mut Vec<ToolCallSpec>,
+) -> String {
+    let mut kept = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find("{{{") {
+        kept.push_str(&rest[..pos]);
+        // Inner JSON object starts at the 3rd '{' (`pos + 2`).
+        let json_slice = &rest[pos + 2..];
+        let Some(end_rel) = find_balanced_json_object_end(json_slice) else {
+            kept.push_str(&rest[pos..]);
+            return kept;
+        };
+        let obj_str = &json_slice[..end_rel];
+        if let Some(tc) = parse_tool_call_json(obj_str, tool_calls.len()) {
+            tool_calls.push(tc);
+            let mut after = &json_slice[end_rel..];
+            while let Some(stripped) = after.strip_prefix('}') {
+                after = stripped;
+            }
+            rest = after;
+        } else {
+            kept.push_str("{{{");
+            rest = &rest[pos + 3..];
+        }
+    }
+    kept.push_str(rest);
+    kept
+}
+
+fn find_balanced_json_object_end(s: &str) -> Option<usize> {
+    let mut depth = 0_usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    for (idx, ch) in s.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(idx + ch.len_utf8());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

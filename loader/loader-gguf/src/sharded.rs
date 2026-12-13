@@ -712,8 +712,23 @@ fn discover_shard_paths(path: &Path) -> CoreResult<Vec<PathBuf>> {
             "no .gguf shard files found in directory",
         ));
     }
-    files.sort();
-    Ok(files)
+    // Skip sibling auxiliary adapters (DSpark drafters, multimodal vision/audio mmproj)
+    // whenever primary model GGUF file(s) exist in the same directory.
+    let primary: Vec<PathBuf> = files
+        .iter()
+        .filter(|p| {
+            let name = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            !name.starts_with("dspark") && !name.starts_with("mmproj")
+        })
+        .cloned()
+        .collect();
+    let mut selected = if primary.is_empty() { files } else { primary };
+    selected.sort();
+    Ok(selected)
 }
 
 fn parse_shard_header_only(

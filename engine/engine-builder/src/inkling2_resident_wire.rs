@@ -590,16 +590,10 @@ impl ResidentInkling2Driver {
                         device: DeviceId(0),
                         reason: "Inkling2 Metal batched prefill failed",
                     })?;
-                session
-                    .commit_verified_batch(chunk.len())
+                d.commit_and_inject(session, start_pos, chunk.len())
                     .map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
-                        reason: "Inkling2 Metal prefill commit failed",
-                    })?;
-                d.inject_from_target(session, start_pos, chunk.len())
-                    .map_err(|_| CoreError::DeviceFault {
-                        device: DeviceId(0),
-                        reason: "DSpark prefill context inject failed",
+                        reason: "DSpark fused prefill commit+inject failed",
                     })?;
             }
             Ok(())
@@ -642,20 +636,19 @@ impl ResidentInkling2Driver {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal vision embedding prefill failed",
                 })?;
-            session
-                .commit_verified_batch(n_tok)
-                .map_err(|_| CoreError::DeviceFault {
-                    device: DeviceId(0),
-                    reason: "Inkling2 Metal vision embedding commit failed",
-                })?;
-            if active_dspark {
-                if let Some(d) = drafter.as_mut() {
-                    d.inject_from_target(session, start_pos, n_tok)
-                        .map_err(|_| CoreError::DeviceFault {
-                            device: DeviceId(0),
-                            reason: "DSpark vision embedding context inject failed",
-                        })?;
-                }
+            if let Some(d) = drafter.as_mut().filter(|_| active_dspark) {
+                d.commit_and_inject(session, start_pos, n_tok)
+                    .map_err(|_| CoreError::DeviceFault {
+                        device: DeviceId(0),
+                        reason: "DSpark fused vision embedding commit+inject failed",
+                    })?;
+            } else {
+                session
+                    .commit_verified_batch(n_tok)
+                    .map_err(|_| CoreError::DeviceFault {
+                        device: DeviceId(0),
+                        reason: "Inkling2 Metal vision embedding commit failed",
+                    })?;
             }
         }
         Ok(())

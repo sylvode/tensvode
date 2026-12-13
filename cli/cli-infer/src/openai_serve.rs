@@ -868,6 +868,12 @@ pub fn parse_assistant_output(
                 content = kept.trim().to_string();
             }
         }
+        if tool_calls.is_empty() && content.contains("{{{") {
+            let kept = ext::extract_triple_brace_tool_calls(&content, &mut tool_calls);
+            if !tool_calls.is_empty() {
+                content = kept.trim().to_string();
+            }
+        }
         let candidate = strip_code_fence(&content);
         if tool_calls.is_empty() && candidate.starts_with('{') {
             if let Some(tc) = parse_tool_call_json(candidate, 0) {
@@ -1029,7 +1035,7 @@ fn parse_tool_call_json(raw: &str, idx: usize) -> Option<ToolCallSpec> {
         .or_else(|_| parse_json(&sanitize_llm_tool_json(raw)))
         .ok()?;
     let name = val.get("name")?.as_str()?.to_string();
-    let arguments = match val.get("arguments") {
+    let arguments = match val.get("arguments").or_else(|| val.get("args")) {
         Some(JsonValue::String(s)) => s.clone(),
         Some(other) => other.to_json_string(),
         None => "{}".to_string(),
@@ -1628,7 +1634,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
             };
             let prompt = match &state.backend {
-                ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&chat_req.messages),
+                ServeBackend::Inkling2(_) => {
+                    ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
+                }
                 _ => render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
             };
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
