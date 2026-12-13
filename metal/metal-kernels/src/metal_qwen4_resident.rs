@@ -136,6 +136,7 @@ pub(crate) mod imp {
         pub(crate) gqa_qknorm_rope_kv: MtlPso,
         pub(crate) gqa_decode_attn: MtlPso,
         pub(crate) gqa_splitkv_stage1: MtlPso,
+        pub(crate) gqa_splitkv_grouped_stage1: MtlPso,
         pub(crate) gqa_splitkv_reduce: MtlPso,
         pub(crate) moe_router_topk: MtlPso,
         pub(crate) swiglu_mul: MtlPso,
@@ -575,6 +576,12 @@ pub(crate) mod imp {
                     "tv_q4m_gqa_splitkv_stage1",
                 )
                 .map_err(|e| format!("compile PSO splitkv_s1: {e}"))?,
+                gqa_splitkv_grouped_stage1: pipeline_from_library(
+                    &device,
+                    &tok2_lib,
+                    "tv_q4m_gqa_splitkv_grouped_stage1",
+                )
+                .map_err(|e| format!("compile PSO splitkv_grp_s1: {e}"))?,
                 gqa_splitkv_reduce: pipeline_from_library(
                     &device,
                     &tok2_lib,
@@ -1508,9 +1515,24 @@ pub(crate) mod imp {
                     };
                     let sp_ptr = core::ptr::from_ref(&sp_p).cast::<c_void>();
                     let sp_sz = core::mem::size_of::<Q4mGqaMTokParams>();
+                    let use_grouped = c.full_attn_kv_heads > 0
+                        && c.full_attn_heads > c.full_attn_kv_heads
+                        && c.full_attn_heads % c.full_attn_kv_heads == 0
+                        && (c.full_attn_head_dim & 3) == 0
+                        && c.full_attn_head_dim <= 256;
+                    let (s1_pso, s1_w, s1_tg) = if use_grouped {
+                        let g = c.full_attn_heads / c.full_attn_kv_heads;
+                        (
+                            &self.psos.gqa_splitkv_grouped_stage1,
+                            c.full_attn_kv_heads * g.div_ceil(8),
+                            256,
+                        )
+                    } else {
+                        (&self.psos.gqa_splitkv_stage1, c.full_attn_heads, 128)
+                    };
                     encode_dispatch(
                         encoder,
-                        &self.psos.gqa_splitkv_stage1,
+                        s1_pso,
                         &[
                             &self.scratch.gqa_q_rot,
                             &fa.k_cache,
@@ -1521,11 +1543,11 @@ pub(crate) mod imp {
                         ],
                         Some((sp_ptr, sp_sz, 6)),
                         MtlSize {
-                            width: c.full_attn_heads,
+                            width: s1_w,
                             height: 16,
                             depth: 1,
                         },
-                        mtl_sz(128, 1),
+                        mtl_sz(s1_tg, 1),
                     );
                     memory_barrier(encoder);
                     encode_dispatch(

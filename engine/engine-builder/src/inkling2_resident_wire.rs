@@ -202,6 +202,14 @@ impl SessionLeaseGuard<'_> {
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+struct PrefixCheckpointSlot {
+    ckpt: Option<Inkling2PrefixCheckpoint>,
+    tokens: Vec<u32>,
+    has_dspark: bool,
+    pinned_anchor: bool,
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 struct ResidentInkling2Inner {
     session: MetalResidentInkling2Session,
     drafter: Option<MetalInkling2DsparkDrafter>,
@@ -212,9 +220,8 @@ struct ResidentInkling2Inner {
     adaptive_guard: AdaptiveSpecGuard,
     cached_tokens: Vec<u32>,
     last_first_token: Option<u32>,
-    checkpoint: Option<Inkling2PrefixCheckpoint>,
-    checkpoint_tokens: Vec<u32>,
-    checkpoint_has_dspark: bool,
+    prefix_slots: Vec<PrefixCheckpointSlot>,
+    max_prefix_slots: usize,
     max_seq_len: usize,
 }
 
@@ -361,7 +368,7 @@ impl ResidentInkling2Driver {
             output_res_query,
             loop_layers,
         };
-        let session = MetalResidentInkling2Session::new_streaming(header, |i| {
+        let mut session = MetalResidentInkling2Session::new_streaming(header, |i| {
             let is_swa = meta.sliding_window_pattern.get(i).copied().unwrap_or(true);
             let gu_name = format!("blk.{i}.ffn_gate_up_exps.weight");
             let gu_loc = reader
@@ -526,6 +533,10 @@ impl ResidentInkling2Driver {
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
 
+        // Pre-warm tiled prefill MSL pipelines at model open to eliminate first-request JIT stall.
+        let _ = session.warmup_prefill_state();
+        let gpu_prof = crate::hw_autotune::detect_apple_gpu_profile();
+
         Ok(Some(Self {
             session_gate: SessionLeaseGate::new(),
             inner: Mutex::new(ResidentInkling2Inner {
@@ -538,9 +549,8 @@ impl ResidentInkling2Driver {
                 adaptive_guard: AdaptiveSpecGuard::new(force_draft),
                 cached_tokens: Vec::new(),
                 last_first_token: None,
-                checkpoint: None,
-                checkpoint_tokens: Vec::new(),
-                checkpoint_has_dspark: false,
+                prefix_slots: Vec::with_capacity(gpu_prof.recommended_prefix_slots),
+                max_prefix_slots: gpu_prof.recommended_prefix_slots,
                 max_seq_len,
             }),
             has_dspark,
@@ -570,20 +580,112 @@ impl ResidentInkling2Driver {
         guard.adaptive_guard.reset();
         guard.cached_tokens.clear();
         guard.last_first_token = None;
-        guard.checkpoint_tokens.clear();
-        guard.checkpoint_has_dspark = false;
+        for slot in &mut guard.prefix_slots {
+            slot.tokens.clear();
+            slot.has_dspark = false;
+        }
         Ok(())
+    }
+
+    fn save_checkpoint_slot_locked(
+        guard: &mut ResidentInkling2Inner,
+        prefix_tokens: &[u32],
+        pinned_anchor: bool,
+    ) {
+        let pos = prefix_tokens.len();
+        if pos < 32 {
+            return;
+        }
+        let has_dspark = guard.drafter.is_some();
+        let dspark_synced = guard
+            .drafter
+            .as_ref()
+            .map(|d| d.ctx_len() == guard.session.seq_pos())
+            .unwrap_or(true);
+        if guard.session.seq_pos() != pos || guard.cached_tokens.len() != pos || !dspark_synced {
+            return;
+        }
+        if guard.prefix_slots.iter().any(|s| {
+            s.tokens.len() == pos
+                && s.has_dspark == has_dspark
+                && s.ckpt.as_ref().map(|c| c.pos()) == Some(pos)
+                && s.tokens.as_slice() == prefix_tokens
+        }) {
+            return;
+        }
+        // Choose target slot: reuse matching kind or empty slot, else grow up to `max_prefix_slots`.
+        let slot_idx = if let Some(i) = guard.prefix_slots.iter().position(|s| s.tokens.is_empty())
+        {
+            i
+        } else if !pinned_anchor {
+            if let Some(i) = guard.prefix_slots.iter().position(|s| !s.pinned_anchor) {
+                i
+            } else if guard.prefix_slots.len() < guard.max_prefix_slots {
+                guard.prefix_slots.push(PrefixCheckpointSlot {
+                    ckpt: None,
+                    tokens: Vec::new(),
+                    has_dspark: false,
+                    pinned_anchor: false,
+                });
+                guard.prefix_slots.len() - 1
+            } else {
+                guard.prefix_slots.len() - 1
+            }
+        } else if guard.prefix_slots.len() < guard.max_prefix_slots {
+            guard.prefix_slots.push(PrefixCheckpointSlot {
+                ckpt: None,
+                tokens: Vec::new(),
+                has_dspark: false,
+                pinned_anchor: true,
+            });
+            guard.prefix_slots.len() - 1
+        } else {
+            // Replace the shortest anchor slot so longer system/tools anchors stay pinned.
+            guard
+                .prefix_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.pinned_anchor)
+                .min_by_key(|(_, s)| s.tokens.len())
+                .map(|(i, _)| i)
+                .unwrap_or(0)
+        };
+        let t_sv = Instant::now();
+        let ResidentInkling2Inner {
+            session,
+            drafter,
+            prefix_slots,
+            profile,
+            ..
+        } = guard;
+        let slot = &mut prefix_slots[slot_idx];
+        if session
+            .save_prefix_checkpoint(&mut slot.ckpt, drafter.as_ref())
+            .is_ok()
+        {
+            slot.tokens.clear();
+            slot.tokens.extend_from_slice(prefix_tokens);
+            slot.has_dspark = has_dspark;
+            slot.pinned_anchor = pinned_anchor;
+            if *profile {
+                eprintln!(
+                    "[ink2-lcp] saved {} checkpoint slot={slot_idx} pos={pos} in {:.2}ms",
+                    if pinned_anchor { "anchor" } else { "turn" },
+                    t_sv.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 
     /// Reuses resident GPU KV + DSpark state whenever `prompt_u32` matches or strictly extends
     /// the exact token prefix already materialized on GPU, or rolls back bit-for-bit to the
-    /// saved GPU LCP checkpoint (short-conv + SWA KV + DSpark `f_rnn_last`) when `prompt_u32`
-    /// extends a prior turn's prompt prefix. Prefills only the delta via tiled `B=128` Metal
-    /// kernels and refreshes the LCP checkpoint at `prefill_end`.
+    /// longest matching GPU checkpoint (pinned `<tools>`/system anchors or latest turn).
+    /// Prefills only the delta via tiled Metal kernels and refreshes anchors + latest checkpoint.
     /// Returns `(restored_prefix, cached_first_token)`.
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         prompt_u32: &[u32],
+        anchor_positions: &[usize],
     ) -> CoreResult<(usize, Option<u32>)> {
         let prefill_end = prompt_u32.len().saturating_sub(1);
         let (restored, start_idx, exact_first_tok) = {
@@ -596,22 +698,30 @@ impl ResidentInkling2Driver {
                 && cached_len == prompt_u32.len()
                 && cached_len == guard.session.seq_pos()
                 && guard.cached_tokens.as_slice() == prompt_u32;
-            let ckpt_len = guard.checkpoint_tokens.len();
-            let can_restore_ckpt = ckpt_len > 0
-                && ckpt_len <= prefill_end
-                && guard.checkpoint.as_ref().map(|c| c.pos()) == Some(ckpt_len)
-                && guard.checkpoint_has_dspark == guard.drafter.is_some()
-                && prompt_u32.starts_with(&guard.checkpoint_tokens);
+            let has_dspark = guard.drafter.is_some();
+            let best_slot = guard
+                .prefix_slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    let len = s.tokens.len();
+                    len > 0
+                        && len <= prefill_end
+                        && s.has_dspark == has_dspark
+                        && s.ckpt.as_ref().map(|c| c.pos()) == Some(len)
+                        && prompt_u32.starts_with(&s.tokens)
+                })
+                .max_by_key(|(_, s)| s.tokens.len())
+                .map(|(i, _)| i);
 
             if exact_retry {
                 if let Some(first_tok) = guard.last_first_token {
                     (cached_len, prefill_end, Some(first_tok))
-                } else if can_restore_ckpt {
+                } else if let Some(sidx) = best_slot {
                     let ResidentInkling2Inner {
                         session,
                         drafter,
-                        checkpoint,
-                        checkpoint_tokens,
+                        prefix_slots,
                         cached_tokens,
                         last_first_token,
                         spec_steps,
@@ -619,7 +729,9 @@ impl ResidentInkling2Driver {
                         adaptive_guard,
                         ..
                     } = &mut *guard;
-                    if let Some(ckpt) = checkpoint.as_ref() {
+                    let slot = &prefix_slots[sidx];
+                    let ckpt_len = slot.tokens.len();
+                    if let Some(ckpt) = slot.ckpt.as_ref() {
                         session
                             .restore_prefix_checkpoint(ckpt, drafter.as_mut())
                             .map_err(|_| CoreError::DeviceFault {
@@ -627,7 +739,7 @@ impl ResidentInkling2Driver {
                                 reason: "Inkling2 LCP checkpoint restore failed",
                             })?;
                         cached_tokens.clear();
-                        cached_tokens.extend_from_slice(checkpoint_tokens);
+                        cached_tokens.extend_from_slice(&slot.tokens);
                         *last_first_token = None;
                         *spec_steps = 0;
                         *spec_accepted_total = 0;
@@ -662,12 +774,11 @@ impl ResidentInkling2Driver {
             {
                 guard.last_first_token = None;
                 (cached_len, cached_len, None)
-            } else if can_restore_ckpt {
+            } else if let Some(sidx) = best_slot {
                 let ResidentInkling2Inner {
                     session,
                     drafter,
-                    checkpoint,
-                    checkpoint_tokens,
+                    prefix_slots,
                     cached_tokens,
                     last_first_token,
                     spec_steps,
@@ -676,7 +787,9 @@ impl ResidentInkling2Driver {
                     profile,
                     ..
                 } = &mut *guard;
-                if let Some(ckpt) = checkpoint.as_ref() {
+                let slot = &prefix_slots[sidx];
+                let ckpt_len = slot.tokens.len();
+                if let Some(ckpt) = slot.ckpt.as_ref() {
                     let t_cp = Instant::now();
                     session
                         .restore_prefix_checkpoint(ckpt, drafter.as_mut())
@@ -685,14 +798,15 @@ impl ResidentInkling2Driver {
                             reason: "Inkling2 LCP checkpoint restore failed",
                         })?;
                     cached_tokens.clear();
-                    cached_tokens.extend_from_slice(checkpoint_tokens);
+                    cached_tokens.extend_from_slice(&slot.tokens);
                     *last_first_token = None;
                     *spec_steps = 0;
                     *spec_accepted_total = 0;
                     adaptive_guard.reset();
                     if *profile {
                         eprintln!(
-                            "[ink2-lcp] restored checkpoint pos={ckpt_len} in {:.2}ms (delta={})",
+                            "[ink2-lcp] restored {} slot={sidx} pos={ckpt_len} in {:.2}ms (delta={})",
+                            if slot.pinned_anchor { "anchor" } else { "turn" },
                             t_cp.elapsed().as_secs_f64() * 1000.0,
                             prefill_end.saturating_sub(ckpt_len)
                         );
@@ -723,54 +837,38 @@ impl ResidentInkling2Driver {
                 (0, 0, None)
             }
         };
+
         if exact_first_tok.is_none() && start_idx < prefill_end {
-            self.prefill_tokens(&prompt_u32[start_idx..prefill_end])?;
-        }
-        // Refresh bit-exact GPU LCP checkpoint at `prefill_end` so subsequent multi-turn tool calls
-        // that diverge at or after the assistant boundary skip re-prefilling the entire prefix.
-        if exact_first_tok.is_none() && prefill_end >= 32 {
+            let mut cuts: Vec<(usize, bool)> = anchor_positions
+                .iter()
+                .copied()
+                .filter(|&p| p > start_idx && p < prefill_end && p >= 64)
+                .map(|p| (p, true))
+                .collect();
+            cuts.sort_unstable_by_key(|&(p, _)| p);
+            cuts.dedup_by_key(|x| x.0);
+            cuts.push((prefill_end, false));
+
+            let mut cur = start_idx;
+            for (cut, is_anchor) in cuts {
+                if cut > cur {
+                    self.prefill_tokens(&prompt_u32[cur..cut])?;
+                    cur = cut;
+                }
+                if cur >= 32 {
+                    let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+                        device: DeviceId(0),
+                        reason: "Inkling2 resident Metal mutex poisoned",
+                    })?;
+                    Self::save_checkpoint_slot_locked(&mut guard, &prompt_u32[..cur], is_anchor);
+                }
+            }
+        } else if exact_first_tok.is_none() && prefill_end >= 32 {
             let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
                 device: DeviceId(0),
                 reason: "Inkling2 resident Metal mutex poisoned",
             })?;
-            let ResidentInkling2Inner {
-                session,
-                drafter,
-                cached_tokens,
-                checkpoint,
-                checkpoint_tokens,
-                checkpoint_has_dspark,
-                profile,
-                ..
-            } = &mut *guard;
-            let already_saved = checkpoint_tokens.len() == prefill_end
-                && checkpoint_tokens.as_slice() == &prompt_u32[..prefill_end]
-                && checkpoint.as_ref().map(|c| c.pos()) == Some(prefill_end);
-            let dspark_synced = drafter
-                .as_ref()
-                .map(|d| d.ctx_len() == session.seq_pos())
-                .unwrap_or(true);
-            if !already_saved
-                && session.seq_pos() == prefill_end
-                && cached_tokens.len() == prefill_end
-                && dspark_synced
-            {
-                let t_sv = Instant::now();
-                if session
-                    .save_prefix_checkpoint(checkpoint, drafter.as_ref())
-                    .is_ok()
-                {
-                    checkpoint_tokens.clear();
-                    checkpoint_tokens.extend_from_slice(&prompt_u32[..prefill_end]);
-                    *checkpoint_has_dspark = drafter.is_some();
-                    if *profile {
-                        eprintln!(
-                            "[ink2-lcp] saved checkpoint pos={prefill_end} in {:.2}ms",
-                            t_sv.elapsed().as_secs_f64() * 1000.0
-                        );
-                    }
-                }
-            }
+            Self::save_checkpoint_slot_locked(&mut guard, &prompt_u32[..prefill_end], false);
         }
         Ok((restored, exact_first_tok))
     }
@@ -922,7 +1020,13 @@ impl ResidentInkling2Driver {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal first-token verify failed",
                 })?;
-            adaptive_guard.record_m1_verify_ms(t_m1.elapsed().as_secs_f64() * 1000.0);
+            let gpu_ms = session.last_verify_gpu_ms();
+            let calib_ms = if gpu_ms > 0.0 {
+                gpu_ms
+            } else {
+                t_m1.elapsed().as_secs_f64() * 1000.0
+            };
+            adaptive_guard.record_m1_verify_ms(calib_ms);
             d.commit_and_inject(session, start_pos, 1)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
@@ -1222,6 +1326,7 @@ impl ResidentInkling2Driver {
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         _prompt_u32: &[u32],
+        _anchor_positions: &[usize],
     ) -> CoreResult<(usize, Option<u32>)> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }

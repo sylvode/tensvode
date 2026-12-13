@@ -512,3 +512,239 @@ fn apple_silicon_tiled_prefill_and_lcp_checkpoint_match_verify_and_ar() {
         "LCP checkpoint restore across SWA wrap-around must match fresh prefill bit-for-bit"
     );
 }
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[test]
+fn apple_silicon_splitkv_flash_decode_matches_reference_at_1280_ctx() {
+    struct SplitRng(u64);
+    impl SplitRng {
+        fn next_u32(&mut self) -> u32 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (self.0 >> 32) as u32
+        }
+        fn f32s(&mut self, n: usize, scale: f32) -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    let u = (self.next_u32() as f32) / (u32::MAX as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        }
+        fn q8(&mut self, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols / 32;
+            let mut out = vec![0_u8; rows * blocks * 34];
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 34;
+                    out[off..off + 2].copy_from_slice(&0x2900_u16.to_le_bytes());
+                    for j in 0..32 {
+                        let q = ((self.next_u32() % 21) as i8) - 10;
+                        out[off + 2 + j] = q as u8;
+                    }
+                }
+            }
+            out
+        }
+        fn nvfp4(&mut self, rows: usize, cols: usize) -> Vec<u8> {
+            let blocks = cols / 64;
+            let mut out = vec![0_u8; rows * blocks * 36];
+            for r in 0..rows {
+                for b in 0..blocks {
+                    let off = (r * blocks + b) * 36;
+                    for s in 0..4 {
+                        out[off + s] = 0x38;
+                    }
+                    for j in 0..32 {
+                        out[off + 4 + j] = (self.next_u32() & 0xFF) as u8;
+                    }
+                }
+            }
+            out
+        }
+    }
+    let mut rng = SplitRng(0x517_C0DE_1280);
+    let cfg = Inkling2ResidentConfig {
+        n_embd: 64,
+        n_head: 8,
+        n_head_kv: 1, // 8:1 GQA matching Inkling-2-Mini ratio
+        head_dim: 64,
+        d_rel: 16,
+        rel_extent: 64,
+        sliding_window: 16,
+        shortconv_l_cache: 4,
+        n_expert: 8,
+        n_expert_used: 2,
+        n_ff_exp: 64,
+        vocab_size_unpadded: 64,
+        block_count: 2,
+        loop_start: 1,
+        loop_end: 2,
+        loop_count: 2,
+        loop_gate_rank: 16,
+        attn_res_block_size: 2,
+        max_seq_len: 2048,
+        rms_norm_eps: 1e-6,
+        qk_clip: 22.627_417,
+        rel_clip: 8.0,
+        log_scale_alpha: 0.1,
+        log_scale_floor: 32,
+        situ_beta: 4.0,
+        situ_linear_beta: 25.0,
+        expert_weights_scale: 8.0,
+        final_logit_softcapping: 30.0,
+    };
+
+    let mut layers = Vec::new();
+    for ip in 0..2 {
+        let is_swa = ip == 0;
+        let q_dim = cfg.n_head * cfg.head_dim;
+        let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        let r_dim = cfg.n_head * cfg.d_rel;
+        let rel_rows = if is_swa {
+            cfg.sliding_window
+        } else {
+            cfg.rel_extent
+        };
+        layers.push(Inkling2LayerUpload {
+            is_swa,
+            attn_res_query: if ip == 0 {
+                None
+            } else {
+                Some(rng.f32s(if is_swa { 64 } else { 3 * 64 }, 0.2))
+            },
+            attn_norm_swa: if is_swa {
+                Some(rng.f32s(64, 1.0))
+            } else {
+                None
+            },
+            attn_q_inp_norm: if is_swa {
+                None
+            } else {
+                Some(rng.f32s(64, 1.0))
+            },
+            attn_k_inp_norm: if is_swa {
+                None
+            } else {
+                Some(rng.f32s(64, 1.0))
+            },
+            attn_v_inp_norm: if is_swa {
+                None
+            } else {
+                Some(rng.f32s(64, 1.0))
+            },
+            attn_k_conv_proj: if is_swa {
+                None
+            } else {
+                Some(rng.f32s(cfg.shortconv_l_cache * cfg.n_head_kv * 64, 0.2))
+            },
+            attn_v_conv_proj: if is_swa {
+                None
+            } else {
+                Some(rng.f32s(cfg.shortconv_l_cache * cfg.n_head_kv * 64, 0.2))
+            },
+            wq_q8: rng.q8(q_dim, 64),
+            wk_q8: rng.q8(kv_dim, 64),
+            wv_q8: rng.q8(kv_dim, 64),
+            wo_q8: rng.q8(64, q_dim),
+            wqkv_gate_q8: rng.q8(q_dim, 64),
+            attn_rel_q8: rng.q8(r_dim, 64),
+            attn_sink_proj: rng.f32s(cfg.n_head * 64, 0.1),
+            attn_q_clip: vec![1.0_f32; q_dim],
+            attn_rel_clip: vec![1.0_f32; r_dim],
+            attn_rel_bias: rng.f32s(rel_rows * cfg.d_rel, 0.1),
+            attn_k_conv: rng.f32s(kv_dim * cfg.shortconv_l_cache, 0.2),
+            attn_v_conv: rng.f32s(kv_dim * cfg.shortconv_l_cache, 0.2),
+            attn_post_conv: rng.f32s(64 * cfg.shortconv_l_cache, 0.2),
+            ffn_res_query: rng.f32s(64, 0.2),
+            ffn_norm: rng.f32s(64, 1.0),
+            ffn_gate_inp: rng.f32s(cfg.n_expert * 64, 0.2),
+            exp_probs_b: Some(rng.f32s(cfg.n_expert, 0.1)),
+            ffn_gate_up_kind: Ink2MoeQuantKind::Nvfp4,
+            ffn_gate_up_bytes: rng.nvfp4(cfg.n_expert * 2 * cfg.n_ff_exp, 64),
+            ffn_gate_up_scales: vec![0.1_f32; cfg.n_expert],
+            ffn_down_kind: Ink2MoeQuantKind::Nvfp4,
+            ffn_down_bytes: rng.nvfp4(cfg.n_expert * 64, cfg.n_ff_exp),
+            ffn_down_scales: vec![0.1_f32; cfg.n_expert],
+            ffn_post_conv: rng.f32s(64 * cfg.shortconv_l_cache, 0.2),
+        });
+    }
+    let loop_layers = vec![Inkling2LoopLayerUpload {
+        msg_query: rng.f32s(4 * 64, 0.2),
+        ctrl_down: [
+            rng.f32s(16 * 128, 0.1),
+            rng.f32s(16 * 128, 0.1),
+            rng.f32s(16 * 128, 0.1),
+            rng.f32s(16 * 128, 0.1),
+        ],
+        ctrl_gain: [
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+        ],
+        ctrl_forget: [
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+            rng.f32s(64 * 16, 0.1),
+        ],
+    }];
+
+    let upload = Inkling2ModelUpload {
+        config: cfg,
+        token_embd_q8: rng.q8(64, 64),
+        token_embd_norm: rng.f32s(64, 1.0),
+        output_weight_q8: rng.q8(64, 64),
+        output_norm: rng.f32s(64, 1.0),
+        output_res_query: rng.f32s(64, 0.2),
+        layers,
+        loop_layers,
+    };
+
+    let mut sess = MetalResidentInkling2Session::new(upload).unwrap();
+    let prompt: Vec<u32> = (0..1280).map(|i| ((i * 19 + 7) % 64) as u32).collect();
+    let tile = sess.prefill_tile_size();
+    for chunk in prompt.chunks(tile) {
+        sess.prefill_tile(chunk, false).unwrap();
+    }
+    assert_eq!(sess.seq_pos(), 1280);
+    let mut ckpt: Option<Inkling2PrefixCheckpoint> = None;
+    sess.save_prefix_checkpoint(&mut ckpt, None).unwrap();
+    let ckpt = ckpt.unwrap();
+
+    // A) Reference single-TG attention at pos=1280 (M=1 AR + M=4 verify).
+    sess.set_splitkv_min_len_for_test(usize::MAX);
+    let mut ref_ar = Vec::new();
+    let mut tok = 5_u32;
+    for _ in 0..4 {
+        tok = sess.step_token_argmax(tok).unwrap();
+        ref_ar.push(tok);
+    }
+    sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    let ref_v = sess
+        .verify_tokens_batch(&[5, 11, 23, 37], true, false)
+        .unwrap();
+
+    // B) Multi-split GQA-Grouped Split-KV FlashDecoding at pos=1280 (n_splits >= 8!).
+    sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    sess.set_splitkv_min_len_for_test(1024);
+    let mut split_ar = Vec::new();
+    tok = 5_u32;
+    for _ in 0..4 {
+        tok = sess.step_token_argmax(tok).unwrap();
+        split_ar.push(tok);
+    }
+    sess.restore_prefix_checkpoint(&ckpt, None).unwrap();
+    let split_v = sess
+        .verify_tokens_batch(&[5, 11, 23, 37], true, false)
+        .unwrap();
+
+    assert_eq!(
+        split_ar, ref_ar,
+        "Split-KV M=1 AR decode at pos=1280 must match single-TG reference exactly"
+    );
+    assert_eq!(
+        split_v, ref_v,
+        "Split-KV M=4 verify at pos=1280 must match single-TG reference exactly"
+    );
+}

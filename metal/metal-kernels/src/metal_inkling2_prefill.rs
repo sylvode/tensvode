@@ -43,6 +43,15 @@ impl MetalResidentInkling2Session {
         }
     }
 
+    /// Eagerly compiles tiled prefill MSL pipelines and allocates prefill scratch at model open
+    /// so the first inference request incurs zero shader JIT latency.
+    pub fn warmup_prefill_state(&mut self) -> Result<(), String> {
+        if supports_tiled_prefill(&self.cfg) && self.p_state.is_none() {
+            self.p_state = Some(init_prefill_state(&self.device, &self.cfg)?);
+        }
+        Ok(())
+    }
+
     /// Returns the shared GPU buffer holding `[m, 4, n_embd]` captured taps from the most recent
     /// `prefill_tile(..., capture_taps = true)` call.
     pub(crate) fn prefill_taps_mtl_buffer(&self) -> Option<&MtlBuf> {
@@ -612,6 +621,54 @@ impl MetalResidentInkling2Session {
             }
         }
         memory_barrier(encoder);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_p_commit_conv_ring(
+        &self,
+        p_state: &Ink2PrefillState,
+        encoder: &AnyObject,
+        x_raw: &MtlBuf,
+        conv_ring: &MtlBuf,
+        out_dim: usize,
+        batch_m: usize,
+        hist_stride: usize,
+    ) {
+        let p = Ink2PPostConvParams {
+            out_dim: out_dim as u32,
+            batch_m: batch_m as u32,
+            n_conv: self.cfg.shortconv_l_cache as u32,
+            hist_stride: hist_stride as u32,
+            add_res: 0,
+            top_k: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let tg = MtlSize {
+            width: out_dim.div_ceil(256),
+            height: 1,
+            depth: 1,
+        };
+        let tptg = MtlSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
+        // SAFETY: active encoder; buffers remain alive past completion.
+        unsafe {
+            let _: () =
+                msg_send![encoder, setComputePipelineState: &*p_state.psos.commit_conv_ring];
+            let _: () = msg_send![encoder, setBuffer: &**x_raw, offset: 0_usize, atIndex: 0_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &**conv_ring, offset: 0_usize, atIndex: 1_usize];
+            let _: () = msg_send![
+                encoder,
+                setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
+                length: core::mem::size_of::<Ink2PPostConvParams>(),
+                atIndex: 2_usize
+            ];
+            let _: () = msg_send![encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
+        }
     }
 
     fn maybe_capture_p_tap(
@@ -1278,7 +1335,7 @@ impl MetalResidentInkling2Session {
         };
         let tg_kv = MtlSize {
             width: self.cfg.n_head_kv,
-            height: 1,
+            height: batch_m,
             depth: 1,
         };
         let tg_qm = MtlSize {
@@ -1430,6 +1487,25 @@ impl MetalResidentInkling2Session {
             let _: () =
                 msg_send![encoder, dispatchThreadgroups: tg_attn, threadsPerThreadgroup: tptg_attn];
         }
+        // Commit K/V short-conv ring tails concurrently alongside FlashGQA (zero extra barriers).
+        self.encode_p_commit_conv_ring(
+            p_state,
+            encoder,
+            &sc.k_raw,
+            &slot.k_conv_hist,
+            kv_dim,
+            batch_m,
+            hist_stride,
+        );
+        self.encode_p_commit_conv_ring(
+            p_state,
+            encoder,
+            &sc.v_raw,
+            &slot.v_conv_hist,
+            kv_dim,
+            batch_m,
+            hist_stride,
+        );
         memory_barrier(encoder);
 
         // Concurrent: optional block_norm + tiled Wo Q8_0 GEMM -> register-resident post-attn short-conv + residual.
@@ -1477,7 +1553,7 @@ impl MetalResidentInkling2Session {
         };
         let tg_emb = MtlSize {
             width: n_embd.div_ceil(256),
-            height: 1,
+            height: batch_m,
             depth: 1,
         };
         // SAFETY: active encoder; buffers remain alive past completion.
@@ -1501,6 +1577,16 @@ impl MetalResidentInkling2Session {
                 msg_send![encoder, dispatchThreadgroups: tg_emb, threadsPerThreadgroup: tptg256];
         }
         memory_barrier(encoder);
+        // Commit post-attn conv ring tail concurrently alongside FFN depth-mix/norm (zero extra barriers).
+        self.encode_p_commit_conv_ring(
+            p_state,
+            encoder,
+            &sc.wo_out,
+            &slot.attn_post_hist,
+            n_embd,
+            batch_m,
+            hist_stride,
+        );
 
         // MoE FFN depth mix (+ optional loop ctrl[3]) + ffn_norm.
         if let Some(ll) = loop_layer {
@@ -1590,6 +1676,11 @@ impl MetalResidentInkling2Session {
             .exp_probs_b
             .as_ref()
             .unwrap_or(&self.scratch.dummy_f32);
+        let tg_rt = MtlSize {
+            width: batch_m.div_ceil(8),
+            height: 1,
+            depth: 1,
+        };
         let tg1 = MtlSize {
             width: 1,
             height: 1,
@@ -1600,31 +1691,51 @@ impl MetalResidentInkling2Session {
             height: 8,
             depth: 1,
         };
+        // Stage 1: Multi-TG parallel top-K + atomic per-expert binning (64 TGs at B=512).
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () =
-                msg_send![encoder, setComputePipelineState: &*p_state.psos.router_topk_group];
+                msg_send![encoder, setComputePipelineState: &*p_state.psos.router_topk_assign];
             let _: () = msg_send![encoder, setBuffer: &*sc.router_logits, offset: 0_usize, atIndex: 0_usize];
             let _: () =
                 msg_send![encoder, setBuffer: &**bias_buf, offset: 0_usize, atIndex: 1_usize];
             let _: () =
-                msg_send![encoder, setBuffer: &*sc.tile_count, offset: 0_usize, atIndex: 2_usize];
+                msg_send![encoder, setBuffer: &*sc.exp_counts, offset: 0_usize, atIndex: 2_usize];
             let _: () =
-                msg_send![encoder, setBuffer: &*sc.tile_meta, offset: 0_usize, atIndex: 3_usize];
+                msg_send![encoder, setBuffer: &*sc.exp_tok, offset: 0_usize, atIndex: 3_usize];
             let _: () =
-                msg_send![encoder, setBuffer: &*sc.exp_tok, offset: 0_usize, atIndex: 4_usize];
+                msg_send![encoder, setBuffer: &*sc.exp_slot, offset: 0_usize, atIndex: 4_usize];
             let _: () =
-                msg_send![encoder, setBuffer: &*sc.exp_slot, offset: 0_usize, atIndex: 5_usize];
-            let _: () =
-                msg_send![encoder, setBuffer: &*sc.exp_weight, offset: 0_usize, atIndex: 6_usize];
+                msg_send![encoder, setBuffer: &*sc.exp_weight, offset: 0_usize, atIndex: 5_usize];
             let _: () = msg_send![
                 encoder,
                 setBytes: core::ptr::from_ref(&rt_p).cast::<c_void>(),
                 length: core::mem::size_of::<Ink2PRouterGroupParams>(),
-                atIndex: 7_usize
+                atIndex: 6_usize
             ];
             let _: () =
-                msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg32x8];
+                msg_send![encoder, dispatchThreadgroups: tg_rt, threadsPerThreadgroup: tptg32x8];
+        }
+        memory_barrier(encoder);
+        // Stage 2: Compact work-tile packing + atomic zero-reset of `exp_counts`.
+        // SAFETY: active encoder; buffers remain alive past completion.
+        unsafe {
+            let _: () =
+                msg_send![encoder, setComputePipelineState: &*p_state.psos.router_pack_tiles];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.exp_counts, offset: 0_usize, atIndex: 0_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.tile_count, offset: 0_usize, atIndex: 1_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.tile_meta, offset: 0_usize, atIndex: 2_usize];
+            let _: () = msg_send![
+                encoder,
+                setBytes: core::ptr::from_ref(&rt_p).cast::<c_void>(),
+                length: core::mem::size_of::<Ink2PRouterGroupParams>(),
+                atIndex: 3_usize
+            ];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
         }
         memory_barrier(encoder);
 
@@ -1786,13 +1897,28 @@ impl MetalResidentInkling2Session {
             _pad0: 0,
             _pad1: 0,
         };
+        // 2D-parallel MoE Down sum -> sc.wo_out, then 2D-parallel post-FFN short-conv + residual -> sc.cur.
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
+            let _: () = msg_send![encoder, setComputePipelineState: &*p_state.psos.moe_reduce_sum];
+            let _: () = msg_send![encoder, setBuffer: &*sc.moe_down_parts, offset: 0_usize, atIndex: 0_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.wo_out, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![
                 encoder,
-                setComputePipelineState: &*p_state.psos.moe_reduce_postconv_res
+                setBytes: core::ptr::from_ref(&red_p).cast::<c_void>(),
+                length: core::mem::size_of::<Ink2PPostConvParams>(),
+                atIndex: 2_usize
             ];
-            let _: () = msg_send![encoder, setBuffer: &*sc.moe_down_parts, offset: 0_usize, atIndex: 0_usize];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg_emb, threadsPerThreadgroup: tptg256];
+        }
+        memory_barrier(encoder);
+        // SAFETY: active encoder; buffers remain alive past completion.
+        unsafe {
+            let _: () = msg_send![encoder, setComputePipelineState: &*p_state.psos.postconv_res];
+            let _: () =
+                msg_send![encoder, setBuffer: &*sc.wo_out, offset: 0_usize, atIndex: 0_usize];
             let _: () = msg_send![encoder, setBuffer: &*layer.ffn_post_conv, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &*slot.ffn_post_hist, offset: 0_usize, atIndex: 2_usize];
             let _: () =
@@ -1807,6 +1933,16 @@ impl MetalResidentInkling2Session {
             let _: () =
                 msg_send![encoder, dispatchThreadgroups: tg_emb, threadsPerThreadgroup: tptg256];
         }
+        memory_barrier(encoder);
+        self.encode_p_commit_conv_ring(
+            p_state,
+            encoder,
+            &sc.wo_out,
+            &slot.ffn_post_hist,
+            n_embd,
+            batch_m,
+            hist_stride,
+        );
         memory_barrier(encoder);
     }
 }

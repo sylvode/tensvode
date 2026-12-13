@@ -33,7 +33,9 @@ pub use arch_frontier::{
     gemma3_gqa_decode_step,
 };
 pub use hw_autotune::{
-    HardwareProfile, Qwen4AutoTuneConfig, detect_hardware_profile, resolve_qwen4_autotune,
+    AppleGpuProfile, AppleGpuTier, AppleSiliconGen, HardwareProfile, Qwen4AutoTuneConfig,
+    classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,
+    resolve_qwen4_autotune,
 };
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,

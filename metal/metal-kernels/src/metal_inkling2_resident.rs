@@ -43,8 +43,8 @@ mod imp {
 
     use super::{
         Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload,
-        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, prefill, validate_header, validate_upload,
-        verify,
+        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, flash_decode, prefill, validate_header,
+        validate_upload, verify,
     };
 
     pub(super) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -196,10 +196,12 @@ mod imp {
         pub(super) scratch: GpuInk2Scratch,
         pub(super) v_scratch: verify::Ink2VerifyScratch,
         pub(super) p_state: Option<prefill::Ink2PrefillState>,
+        pub(super) splitkv: flash_decode::Ink2SplitKvState,
         pub(super) seq_pos: usize,
         pub(super) lm_stage1_groups: usize,
         pub(super) profile: u8,
         pub(super) profile_steps: usize,
+        pub(super) last_verify_gpu_ms: f64,
     }
 
     // SAFETY: Metal objects are thread-safe; mutable step methods require `&mut self`.
@@ -448,6 +450,7 @@ mod imp {
                 out_token: alloc_bytes(&device, 4)?,
             };
 
+            let splitkv = flash_decode::init_splitkv_state(&device, &cfg)?;
             let profile: u8 = std::env::var("TV_INKLING2_PROFILE")
                 .ok()
                 .and_then(|v| v.parse::<u8>().ok())
@@ -470,10 +473,12 @@ mod imp {
                 scratch,
                 v_scratch,
                 p_state: None,
+                splitkv,
                 seq_pos: 0,
                 lm_stage1_groups,
                 profile,
                 profile_steps: 0,
+                last_verify_gpu_ms: 0.0,
             })
         }
 
@@ -487,6 +492,12 @@ mod imp {
                 zero_buffer(&s.ffn_post_hist);
             }
             self.seq_pos = 0;
+        }
+
+        /// Returns the exact hardware GPU time (ms) of the most recent `verify_tokens_batch` call.
+        #[must_use]
+        pub fn last_verify_gpu_ms(&self) -> f64 {
+            self.last_verify_gpu_ms
         }
 
         /// Returns the current sequence position cached in the session.
@@ -1612,50 +1623,66 @@ mod imp {
             } else {
                 u32::MAX
             };
-            let attn_p = Ink2AttnParams {
-                n_head: self.cfg.n_head as u32,
-                n_head_kv: self.cfg.n_head_kv as u32,
-                head_dim: self.cfg.head_dim as u32,
-                d_rel: self.cfg.d_rel as u32,
-                rel_extent: (if layer.is_swa {
-                    self.cfg.sliding_window
-                } else {
-                    self.cfg.rel_extent
-                }) as u32,
-                cache_len: cache_len as u32,
-                pos: pos as u32,
-                window_limit,
-                qk_scale: 1.0_f32 / (self.cfg.head_dim as f32).sqrt(),
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            let tptg256 = MtlSize {
-                width: 256,
-                height: 1,
-                depth: 1,
-            };
-            // SAFETY: active encoder; buffers remain alive past completion.
-            unsafe {
-                let _: () =
-                    msg_send![encoder, setComputePipelineState: &*self.psos.gqa_rel_sink_gate];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.q_buf, offset: 0_usize, atIndex: 0_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.r_buf, offset: 0_usize, atIndex: 1_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.sinks, offset: 0_usize, atIndex: 2_usize];
-                let _: () = msg_send![encoder, setBuffer: &*layer.attn_rel_bias, offset: 0_usize, atIndex: 3_usize];
-                let _: () = msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
-                let _: () = msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 5_usize];
-                let _: () = msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 6_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.gate_logits, offset: 0_usize, atIndex: 7_usize];
-                let _: () = msg_send![encoder, setBuffer: &*self.scratch.attn_out, offset: 0_usize, atIndex: 8_usize];
-                let _: () = msg_send![
+            if self.should_use_splitkv(layer, cache_len) {
+                self.encode_gqa_splitkv(
                     encoder,
-                    setBytes: core::ptr::from_ref(&attn_p).cast::<c_void>(),
-                    length: core::mem::size_of::<Ink2AttnParams>(),
-                    atIndex: 9_usize
-                ];
-                let _: () =
-                    msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg256];
+                    layer,
+                    slot,
+                    &self.scratch.q_buf,
+                    &self.scratch.r_buf,
+                    &self.scratch.sinks,
+                    &self.scratch.gate_logits,
+                    &self.scratch.attn_out,
+                    cache_len,
+                    pos,
+                    window_limit,
+                    1,
+                );
+            } else {
+                let attn_p = Ink2AttnParams {
+                    n_head: self.cfg.n_head as u32,
+                    n_head_kv: self.cfg.n_head_kv as u32,
+                    head_dim: self.cfg.head_dim as u32,
+                    d_rel: self.cfg.d_rel as u32,
+                    rel_extent: (if layer.is_swa {
+                        self.cfg.sliding_window
+                    } else {
+                        self.cfg.rel_extent
+                    }) as u32,
+                    cache_len: cache_len as u32,
+                    pos: pos as u32,
+                    window_limit,
+                    qk_scale: 1.0_f32 / (self.cfg.head_dim as f32).sqrt(),
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let tptg256 = MtlSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                };
+                // SAFETY: active encoder; buffers remain alive past completion.
+                unsafe {
+                    let _: () =
+                        msg_send![encoder, setComputePipelineState: &*self.psos.gqa_rel_sink_gate];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.q_buf, offset: 0_usize, atIndex: 0_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.r_buf, offset: 0_usize, atIndex: 1_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.sinks, offset: 0_usize, atIndex: 2_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*layer.attn_rel_bias, offset: 0_usize, atIndex: 3_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 5_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 6_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.gate_logits, offset: 0_usize, atIndex: 7_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.attn_out, offset: 0_usize, atIndex: 8_usize];
+                    let _: () = msg_send![
+                        encoder,
+                        setBytes: core::ptr::from_ref(&attn_p).cast::<c_void>(),
+                        length: core::mem::size_of::<Ink2AttnParams>(),
+                        atIndex: 9_usize
+                    ];
+                    let _: () = msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg256];
+                }
             }
             memory_barrier(encoder);
 
@@ -1916,6 +1943,11 @@ pub use imp::Inkling2PrefixCheckpoint;
 pub use imp::MetalResidentInkling2Session;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub use prefill::Inkling2PrefixCheckpoint;
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(unsafe_code)]
+#[path = "metal_inkling2_flash_decode.rs"]
+mod flash_decode;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]

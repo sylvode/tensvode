@@ -1001,7 +1001,12 @@ kernel void tv_msl_gemv_q4_0_simd(
         let ns_src = NSString::from_str(msl_source);
         device
             .newLibraryWithSource_options_error(&ns_src, None)
-            .map_err(|_| CoreError::ArtifactCorrupted("MTLLibrary MSL source compilation failed"))
+            .map_err(|err| {
+                if std::env::var_os("TV_METAL_DEBUG").is_some() {
+                    eprintln!("[tv-metal] MSL compile error: {err:?}");
+                }
+                CoreError::ArtifactCorrupted("MTLLibrary MSL source compilation failed")
+            })
     }
 
     pub(crate) fn pipeline_from_library(

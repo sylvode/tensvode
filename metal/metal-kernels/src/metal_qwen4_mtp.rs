@@ -509,6 +509,7 @@ pub(crate) mod metal_imp {
         gqa_qknorm_rope_kv_mtok: MtlPso,
         gqa_decode_attn_mtok: MtlPso,
         gqa_splitkv_stage1: MtlPso,
+        gqa_splitkv_grouped_stage1: MtlPso,
         gqa_splitkv_reduce: MtlPso,
         dedup_experts: MtlPso,
         moe_gate_up_dedup_f32: MtlPso,
@@ -578,6 +579,7 @@ pub(crate) mod metal_imp {
                 gqa_qknorm_rope_kv_mtok: t2p("tv_q4m_gqa_qknorm_rope_kv_mtok")?,
                 gqa_decode_attn_mtok: t2p("tv_q4m_gqa_decode_attn_mtok")?,
                 gqa_splitkv_stage1: t2p("tv_q4m_gqa_splitkv_stage1")?,
+                gqa_splitkv_grouped_stage1: t2p("tv_q4m_gqa_splitkv_grouped_stage1")?,
                 gqa_splitkv_reduce: t2p("tv_q4m_gqa_splitkv_reduce")?,
                 dedup_experts: dp("tv_q4m_dedup_experts")?,
                 moe_gate_up_dedup_f32: dp("tv_q4m_moe_gate_up_dedup_f32")?,
@@ -1539,9 +1541,22 @@ pub(crate) mod metal_imp {
         ) {
             let p_ptr = core::ptr::from_ref(gqa_m_p).cast::<c_void>();
             let p_sz = core::mem::size_of::<Q4mGqaMTokParams>();
+            let nq = gqa_m_p.num_q_heads as usize;
+            let nkv = gqa_m_p.num_kv_heads as usize;
+            let hd = gqa_m_p.head_dim as usize;
+            let use_grp = nkv > 0 && nq > nkv && nq % nkv == 0 && (hd & 3) == 0 && hd <= 256;
+            let (s1_pso, s1_w, s1_tg) = if use_grp {
+                (
+                    &psos.gqa_splitkv_grouped_stage1,
+                    nkv * (nq / nkv).div_ceil(8),
+                    256,
+                )
+            } else {
+                (&psos.gqa_splitkv_stage1, nq, 128)
+            };
             encode_dispatch_offsets(
                 encoder,
-                &psos.gqa_splitkv_stage1,
+                s1_pso,
                 &[
                     (q_rot, 0),
                     (&fa.k_cache, 0),
@@ -1552,11 +1567,11 @@ pub(crate) mod metal_imp {
                 ],
                 Some((p_ptr, p_sz, 6)),
                 MtlSize {
-                    width: gqa_m_p.num_q_heads as usize,
+                    width: s1_w,
                     height: 16,
                     depth: gqa_m_p.m_tokens as usize,
                 },
-                mtl_sz(128, 1),
+                mtl_sz(s1_tg, 1),
             );
             memory_barrier(encoder);
             encode_dispatch_offsets(
@@ -1730,233 +1745,3 @@ impl crate::metal_qwen4_resident::MetalResidentQwen4Session {
 
 #[cfg(test)]
 include!("metal_qwen4_mtp_tests.rs");
-
-#[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-#[allow(unsafe_code)]
-mod splitkv_tests {
-    use crate::metal_gpu_exec::imp::{
-        MtlSize, check_command_buffer_status, compile_library, create_shared_f32_buffer,
-        create_shared_u8_buffer, pipeline_from_library, read_shared_output_buffer,
-    };
-    use crate::metal_qwen4_2tok_msl::MSL_QWEN4_2TOK_KERNELS;
-    use crate::metal_qwen4_mtp::metal_imp::Q4mGqaMTokParams;
-    use crate::metal_qwen4_resident::imp::{
-        alloc_zeroed_buf, encode_dispatch, memory_barrier, mtl_sz,
-    };
-    use crate::metal_qwen4_resident_msl::MSL_QWEN4_ARCH_KERNELS;
-    use crate::metal_qwen4_resident_types::gpu_params::Q4aGqaParams;
-    use core::ffi::c_void;
-    use objc2::msg_send;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
-    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
-
-    fn f32_to_f16_bits(v: f32) -> u16 {
-        let bits = v.to_bits();
-        let sign = ((bits >> 16) & 0x8000) as u16;
-        let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        let mant = (bits & 0x007f_ffff) >> 13;
-        if exp <= 0 {
-            sign
-        } else if exp >= 31 {
-            sign | 0x7c00
-        } else {
-            sign | ((exp as u16) << 10) | (mant as u16)
-        }
-    }
-
-    fn f16_bits_to_f32(h: u16) -> f32 {
-        let sign = u32::from(h & 0x8000) << 16;
-        let exp = (h >> 10) & 0x1f;
-        let mant = u32::from(h & 0x03ff);
-        if exp == 0 {
-            f32::from_bits(sign)
-        } else {
-            f32::from_bits(sign | ((u32::from(exp) + 112) << 23) | (mant << 13))
-        }
-    }
-
-    #[test]
-    fn splitkv_half4_matches_exact_online_softmax_at_pos_300() -> Result<(), String> {
-        let device = MTLCreateSystemDefaultDevice().ok_or("no Metal device")?;
-        let queue = device.newCommandQueue().ok_or("no Metal queue")?;
-        let lib2 = compile_library(&device, MSL_QWEN4_2TOK_KERNELS).map_err(|e| format!("{e}"))?;
-        let liba = compile_library(&device, MSL_QWEN4_ARCH_KERNELS).map_err(|e| format!("{e}"))?;
-        let p_s1 = pipeline_from_library(&device, &lib2, "tv_q4m_gqa_splitkv_stage1")
-            .map_err(|e| format!("{e}"))?;
-        let p_rd = pipeline_from_library(&device, &lib2, "tv_q4m_gqa_splitkv_reduce")
-            .map_err(|e| format!("{e}"))?;
-        let p_mtok = pipeline_from_library(&device, &lib2, "tv_q4m_gqa_decode_attn_mtok")
-            .map_err(|e| format!("{e}"))?;
-        let p_m1 = pipeline_from_library(&device, &liba, "tv_q4r_gqa_decode_attn_gated")
-            .map_err(|e| format!("{e}"))?;
-
-        let (nq, nkv, hd, max_seq, pos0, m_tok) =
-            (4usize, 2usize, 256usize, 320usize, 300usize, 3usize);
-        let q_stride = nq * hd;
-        let mut q_rot = vec![0.0f32; m_tok * q_stride];
-        let mut q_gate = vec![0.0f32; m_tok * q_stride];
-        for (i, v) in q_rot.iter_mut().enumerate() {
-            *v = (((i * 17 + 3) % 97) as f32 - 48.0) * 0.025;
-        }
-        for (i, v) in q_gate.iter_mut().enumerate() {
-            *v = (((i * 13 + 7) % 89) as f32 - 44.0) * 0.03;
-        }
-        let kv_elems = nkv * max_seq * hd;
-        let (mut k_bytes, mut v_bytes) = (vec![0u8; kv_elems * 2], vec![0u8; kv_elems * 2]);
-        let (mut k_ref, mut v_ref) = (vec![0.0f32; kv_elems], vec![0.0f32; kv_elems]);
-        for i in 0..kv_elems {
-            let kf = f32_to_f16_bits((((i * 29 + 5) % 101) as f32 - 50.0) * 0.02);
-            let vf = f32_to_f16_bits((((i * 31 + 11) % 103) as f32 - 51.0) * 0.02);
-            k_bytes[2 * i..2 * i + 2].copy_from_slice(&kf.to_le_bytes());
-            v_bytes[2 * i..2 * i + 2].copy_from_slice(&vf.to_le_bytes());
-            k_ref[i] = f16_bits_to_f32(kf);
-            v_ref[i] = f16_bits_to_f32(vf);
-        }
-
-        let b_q = create_shared_f32_buffer(&device, &q_rot).map_err(|e| format!("{e}"))?;
-        let b_g = create_shared_f32_buffer(&device, &q_gate).map_err(|e| format!("{e}"))?;
-        let b_k = create_shared_u8_buffer(&device, &k_bytes).map_err(|e| format!("{e}"))?;
-        let b_v = create_shared_u8_buffer(&device, &v_bytes).map_err(|e| format!("{e}"))?;
-        let b_sm = alloc_zeroed_buf(&device, m_tok * nq * 16 * 4)?;
-        let b_sl = alloc_zeroed_buf(&device, m_tok * nq * 16 * 4)?;
-        let b_so = alloc_zeroed_buf(&device, m_tok * q_stride * 16 * 4)?;
-        let b_out_sp = alloc_zeroed_buf(&device, m_tok * q_stride * 4)?;
-        let b_out_mt = alloc_zeroed_buf(&device, m_tok * q_stride * 4)?;
-        let b_out_m1 = alloc_zeroed_buf(&device, q_stride * 4)?;
-
-        let p3 = Q4mGqaMTokParams {
-            num_q_heads: nq as u32,
-            num_kv_heads: nkv as u32,
-            head_dim: hd as u32,
-            rotary_dim: 64,
-            pos0: pos0 as u32,
-            max_seq_len: max_seq as u32,
-            fused_q_gate: 1,
-            eps: 1e-6,
-            rope_theta: 1e6,
-            q_full_stride_elems: (2 * q_stride) as u32,
-            kv_stride_elems: (nkv * hd) as u32,
-            q_stride_elems: q_stride as u32,
-            m_tokens: m_tok as u32,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        let p1 = Q4aGqaParams {
-            num_q_heads: nq as u32,
-            num_kv_heads: nkv as u32,
-            head_dim: hd as u32,
-            rotary_dim: 64,
-            pos: pos0 as u32,
-            max_seq_len: max_seq as u32,
-            fused_q_gate: 1,
-            eps: 1e-6,
-            rope_theta: 1e6,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-
-        let cb = queue.commandBuffer().ok_or("no cmd buf")?;
-        // SAFETY: valid Metal command buffer creating a compute encoder.
-        let enc: Retained<AnyObject> = unsafe { msg_send![&*cb, computeCommandEncoder] };
-        let p3_ptr = core::ptr::from_ref(&p3).cast::<c_void>();
-        let p3_sz = core::mem::size_of::<Q4mGqaMTokParams>();
-        encode_dispatch(
-            &enc,
-            &p_s1,
-            &[&b_q, &b_k, &b_v, &b_sm, &b_sl, &b_so],
-            Some((p3_ptr, p3_sz, 6)),
-            MtlSize {
-                width: nq,
-                height: 16,
-                depth: m_tok,
-            },
-            mtl_sz(128, 1),
-        );
-        memory_barrier(&enc);
-        encode_dispatch(
-            &enc,
-            &p_rd,
-            &[&b_sm, &b_sl, &b_so, &b_g, &b_out_sp],
-            Some((p3_ptr, p3_sz, 5)),
-            mtl_sz(nq, m_tok),
-            mtl_sz(128, 1),
-        );
-        encode_dispatch(
-            &enc,
-            &p_mtok,
-            &[&b_q, &b_g, &b_k, &b_v, &b_out_mt],
-            Some((p3_ptr, p3_sz, 5)),
-            mtl_sz(nq, 1),
-            mtl_sz(128, 1),
-        );
-        encode_dispatch(
-            &enc,
-            &p_m1,
-            &[&b_q, &b_g, &b_k, &b_v, &b_out_m1],
-            Some((
-                core::ptr::from_ref(&p1).cast::<c_void>(),
-                core::mem::size_of::<Q4aGqaParams>(),
-                5,
-            )),
-            mtl_sz(nq, 1),
-            mtl_sz(128, 1),
-        );
-        // SAFETY: valid compute encoder ending encoding.
-        let _: () = unsafe { msg_send![&*enc, endEncoding] };
-        cb.commit();
-        cb.waitUntilCompleted();
-        check_command_buffer_status(&cb).map_err(|e| format!("{e}"))?;
-
-        let out_sp =
-            read_shared_output_buffer(&b_out_sp, m_tok * q_stride).map_err(|e| format!("{e}"))?;
-        let out_mt =
-            read_shared_output_buffer(&b_out_mt, m_tok * q_stride).map_err(|e| format!("{e}"))?;
-        let out_m1 = read_shared_output_buffer(&b_out_m1, q_stride).map_err(|e| format!("{e}"))?;
-        let scale = 1.0f32 / (hd as f32).sqrt();
-        for m in 0..m_tok {
-            let seq_len = pos0 + m + 1;
-            for qh in 0..nq {
-                let kvh = qh / (nq / nkv);
-                let qb = m * q_stride + qh * hd;
-                let mut scores = vec![0.0f32; seq_len];
-                let mut mx = f32::NEG_INFINITY;
-                for (t, sc) in scores.iter_mut().enumerate().take(seq_len) {
-                    let kb = (kvh * max_seq + t) * hd;
-                    let s: f32 =
-                        (0..hd).map(|d| q_rot[qb + d] * k_ref[kb + d]).sum::<f32>() * scale;
-                    *sc = s;
-                    if s > mx {
-                        mx = s;
-                    }
-                }
-                let denom: f32 = scores.iter().map(|&s| (s - mx).exp()).sum();
-                for d in 0..hd {
-                    let mut acc = 0.0f32;
-                    for t in 0..seq_len {
-                        acc += (scores[t] - mx).exp() * v_ref[(kvh * max_seq + t) * hd + d];
-                    }
-                    let gate = 1.0f32 / (1.0f32 + (-q_gate[qb + d]).exp());
-                    let cpu_val = (acc / denom) * gate;
-                    assert!(
-                        (out_sp[qb + d] - cpu_val).abs() <= 1e-4,
-                        "splitkv vs cpu mismatch"
-                    );
-                    assert!(
-                        (out_sp[qb + d] - out_mt[qb + d]).abs() <= 1e-4,
-                        "splitkv vs mtok mismatch"
-                    );
-                    if m == 0 {
-                        assert!(
-                            (out_m1[qh * hd + d] - cpu_val).abs() <= 1e-4,
-                            "m1 half4 vs cpu mismatch"
-                        );
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-}

@@ -12,6 +12,130 @@ pub const DEFAULT_INITIAL_KV_TOKENS: usize = 4096;
 /// Default logical maximum context length when `TV_QWEN4_MAX_SEQ_LEN` is unset (500K).
 pub const DEFAULT_MAX_SEQ_LEN: usize = 500_000;
 
+/// Detected Apple Silicon chip generation for cross-generation Metal kernel auto-tuning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleSiliconGen {
+    Apple7M1,
+    Apple8M2,
+    Apple9M3M4,
+    Apple10M5,
+    Other,
+}
+
+/// Detected Apple Silicon GPU core tier (Base / Pro / Max / Ultra).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppleGpuTier {
+    Base,
+    Pro,
+    Max,
+    Ultra,
+}
+
+/// Unified Apple Silicon GPU + memory profile driving zero-config prefill tile size,
+/// Split-KV FlashDecoding partition count, and prefix checkpoint bank depth across M1..M5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppleGpuProfile {
+    pub generation: AppleSiliconGen,
+    pub gpu_tier: AppleGpuTier,
+    pub estimated_gpu_cores: usize,
+    pub memory_tier: HardwareMemoryTier,
+    pub recommended_prefill_tile: usize,
+    pub recommended_split_kv_splits: usize,
+    pub recommended_prefix_slots: usize,
+}
+
+/// Classifies an Apple Silicon brand string and RAM size into an [`AppleGpuProfile`].
+#[must_use]
+pub fn classify_apple_gpu_profile(
+    brand: &str,
+    total_ram_bytes: u64,
+    unified_memory: bool,
+) -> AppleGpuProfile {
+    let hw = classify_hardware_profile(total_ram_bytes, unified_memory);
+    let lower = brand.to_ascii_lowercase();
+    let generation = if lower.contains("m5") {
+        AppleSiliconGen::Apple10M5
+    } else if lower.contains("m4") || lower.contains("m3") {
+        AppleSiliconGen::Apple9M3M4
+    } else if lower.contains("m2") {
+        AppleSiliconGen::Apple8M2
+    } else if lower.contains("m1") {
+        AppleSiliconGen::Apple7M1
+    } else {
+        AppleSiliconGen::Other
+    };
+    let gpu_tier = if lower.contains("ultra") {
+        AppleGpuTier::Ultra
+    } else if lower.contains("max") {
+        AppleGpuTier::Max
+    } else if lower.contains("pro") {
+        AppleGpuTier::Pro
+    } else {
+        AppleGpuTier::Base
+    };
+    let estimated_gpu_cores = match (generation, gpu_tier) {
+        (_, AppleGpuTier::Ultra) => 64,
+        (AppleSiliconGen::Apple10M5 | AppleSiliconGen::Apple9M3M4, AppleGpuTier::Max) => 40,
+        (AppleSiliconGen::Apple8M2, AppleGpuTier::Max) => 38,
+        (AppleSiliconGen::Apple7M1, AppleGpuTier::Max) => 32,
+        (_, AppleGpuTier::Max) => 32,
+        (_, AppleGpuTier::Pro) => 18,
+        (_, AppleGpuTier::Base) => 10,
+    };
+    let recommended_prefill_tile = if !unified_memory
+        || total_ram_bytes < 24 * GIB
+        || (matches!(gpu_tier, AppleGpuTier::Base) && total_ram_bytes < 32 * GIB)
+    {
+        256
+    } else {
+        512
+    };
+    let recommended_split_kv_splits = match gpu_tier {
+        AppleGpuTier::Ultra | AppleGpuTier::Max => 32,
+        AppleGpuTier::Pro => 16,
+        AppleGpuTier::Base => 8,
+    };
+    let recommended_prefix_slots = if total_ram_bytes >= 32 * GIB { 3 } else { 2 };
+    AppleGpuProfile {
+        generation,
+        gpu_tier,
+        estimated_gpu_cores,
+        memory_tier: hw.tier,
+        recommended_prefill_tile,
+        recommended_split_kv_splits,
+        recommended_prefix_slots,
+    }
+}
+
+/// Detects the current host's [`AppleGpuProfile`] using safe `sysctl` queries (zero `unsafe`).
+#[must_use]
+pub fn detect_apple_gpu_profile() -> AppleGpuProfile {
+    let total_ram_bytes = detect_total_ram_bytes().unwrap_or(16 * GIB);
+    let unified_memory = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+    let brand = detect_cpu_brand_string().unwrap_or_default();
+    classify_apple_gpu_profile(&brand, total_ram_bytes, unified_memory)
+}
+
+fn detect_cpu_brand_string() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|s| s.trim().to_string())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
 /// Coarse hardware memory tier used to derive zero-config Qwen4 execution defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareMemoryTier {
@@ -399,5 +523,35 @@ mod tests {
         let cpu_only = classify_hardware_profile(64 * GIB, false);
         assert_eq!(cpu_only.tier, HardwareMemoryTier::CpuOnly);
         assert_eq!(cpu_only.gpu_working_set_bytes, 0);
+    }
+
+    #[test]
+    fn apple_gpu_profile_autotunes_across_m1_to_m5_tiers() {
+        let m1_base = classify_apple_gpu_profile("Apple M1", 16 * GIB, true);
+        assert_eq!(m1_base.generation, AppleSiliconGen::Apple7M1);
+        assert_eq!(m1_base.gpu_tier, AppleGpuTier::Base);
+        assert_eq!(m1_base.recommended_prefill_tile, 256);
+        assert_eq!(m1_base.recommended_split_kv_splits, 8);
+        assert_eq!(m1_base.recommended_prefix_slots, 2);
+
+        let m2_pro = classify_apple_gpu_profile("Apple M2 Pro", 32 * GIB, true);
+        assert_eq!(m2_pro.generation, AppleSiliconGen::Apple8M2);
+        assert_eq!(m2_pro.gpu_tier, AppleGpuTier::Pro);
+        assert_eq!(m2_pro.recommended_prefill_tile, 512);
+        assert_eq!(m2_pro.recommended_split_kv_splits, 16);
+        assert_eq!(m2_pro.recommended_prefix_slots, 3);
+
+        let m2_max = classify_apple_gpu_profile("Apple M2 Max", 32 * GIB, true);
+        assert_eq!(m2_max.generation, AppleSiliconGen::Apple8M2);
+        assert_eq!(m2_max.gpu_tier, AppleGpuTier::Max);
+        assert_eq!(m2_max.estimated_gpu_cores, 38);
+        assert_eq!(m2_max.recommended_prefill_tile, 512);
+        assert_eq!(m2_max.recommended_split_kv_splits, 32);
+
+        let m5_max = classify_apple_gpu_profile("Apple M5 Max", 128 * GIB, true);
+        assert_eq!(m5_max.generation, AppleSiliconGen::Apple10M5);
+        assert_eq!(m5_max.gpu_tier, AppleGpuTier::Max);
+        assert_eq!(m5_max.estimated_gpu_cores, 40);
+        assert_eq!(m5_max.recommended_split_kv_splits, 32);
     }
 }

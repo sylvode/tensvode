@@ -349,341 +349,314 @@ kernel void tv_ink2p_loop_ctrl_apply_f16(
     #undef INK2P_APPLY_CTRL
 }
 
-// 4) Register-resident causal K short-conv + head L2 clip + FP16 KV cache store.
-// Updates ConvRing[c * hist_stride + 0..hlen] in place (zero post-pass commit needed!).
+// 4) Fully 2D-parallel causal K short-conv + head L2 clip + FP16 KV cache store.
+// Grid: (n_head_kv, batch_m, 1), TPTG: (128, 1, 1). Reads pre-tile ConvRing read-only;
+// ConvRing tail update runs concurrently via `tv_ink2p_commit_conv_ring`.
 kernel void tv_ink2p_shortconv_k_clip_store(
     device const float* KRaw [[buffer(0)]],
     device const float* ConvW [[buffer(1)]],
     device const float* DynTaps [[buffer(2)]],
-    device float* ConvRing [[buffer(3)]],
+    device const float* ConvRing [[buffer(3)]],
     device half* KCache [[buffer(4)]],
     device uint* PosCache [[buffer(5)]],
     constant Ink2PShortConvKParams& p [[buffer(6)]],
-    uint kh [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (kh >= p.n_head_kv) { return; }
+    uint kh = tgid.x;
+    uint m = tgid.y;
+    if (kh >= p.n_head_kv || m >= p.batch_m) { return; }
     threadgroup float sg_sq[4];
+    uint tid = tptg.x;
     uint d = tid;
     uint c = kh * p.head_dim + d;
     uint hlen = p.n_conv - 1u;
     float scale = rsqrt(float(((p.has_dyn != 0u) ? 2u : 1u) * p.n_conv + 1u));
     ulong r_off = ulong(c) * ulong(p.hist_stride);
     ulong w_off = ulong(c) * ulong(p.n_conv);
+    ulong kvd = ulong(p.kv_dim);
     uint dyn_stride = p.n_head_kv * p.n_conv;
 
-    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
-    float cw0 = 0.0f, cw1 = 0.0f, cw2 = 0.0f, cw3 = 0.0f;
+    float val = 0.0f;
     if (d < p.head_dim) {
-        if (hlen > 0u) { h0 = ConvRing[r_off + 0u]; }
-        if (hlen > 1u) { h1 = ConvRing[r_off + 1u]; }
-        if (hlen > 2u) { h2 = ConvRing[r_off + 2u]; }
-        if (p.n_conv > 0u) { cw0 = ConvW[w_off + 0u]; }
-        if (p.n_conv > 1u) { cw1 = ConvW[w_off + 1u]; }
-        if (p.n_conv > 2u) { cw2 = ConvW[w_off + 2u]; }
-        if (p.n_conv > 3u) { cw3 = ConvW[w_off + 3u]; }
+        float x_cur = KRaw[ulong(m) * kvd + ulong(c)];
+        float xm1 = (hlen >= 1u) ? ((m >= 1u) ? KRaw[ulong(m - 1u) * kvd + ulong(c)] : ConvRing[r_off + hlen - 1u]) : 0.0f;
+        float xm2 = (hlen >= 2u) ? ((m >= 2u) ? KRaw[ulong(m - 2u) * kvd + ulong(c)] : ConvRing[r_off + hlen + m - 2u]) : 0.0f;
+        float xm3 = (hlen >= 3u) ? ((m >= 3u) ? KRaw[ulong(m - 3u) * kvd + ulong(c)] : ConvRing[r_off + hlen + m - 3u]) : 0.0f;
+        float acc = 0.0f;
+        if (hlen == 3u) {
+            acc = fma(xm3, ConvW[w_off + 0u], acc);
+            acc = fma(xm2, ConvW[w_off + 1u], acc);
+            acc = fma(xm1, ConvW[w_off + 2u], acc);
+            acc = fma(x_cur, ConvW[w_off + 3u], acc);
+        } else if (hlen == 2u) {
+            acc = fma(xm2, ConvW[w_off + 0u], acc);
+            acc = fma(xm1, ConvW[w_off + 1u], acc);
+            acc = fma(x_cur, ConvW[w_off + 2u], acc);
+        } else if (hlen == 1u) {
+            acc = fma(xm1, ConvW[w_off + 0u], acc);
+            acc = fma(x_cur, ConvW[w_off + 1u], acc);
+        } else {
+            acc = fma(x_cur, ConvW[w_off + 0u], acc);
+        }
+        if (p.has_dyn != 0u) {
+            ulong t_off = ulong(m) * ulong(dyn_stride) + ulong(kh) * ulong(p.n_conv);
+            acc = fma(x_cur, DynTaps[t_off], acc);
+            if (hlen >= 1u) { acc = fma(xm1, DynTaps[t_off + 1u], acc); }
+            if (hlen >= 2u) { acc = fma(xm2, DynTaps[t_off + 2u], acc); }
+            if (hlen >= 3u) { acc = fma(xm3, DynTaps[t_off + 3u], acc); }
+        }
+        val = (x_cur + acc) * scale;
     }
-
-    for (uint m = 0u; m < p.batch_m; ++m) {
-        float val = 0.0f;
-        if (d < p.head_dim) {
-            float x_cur = KRaw[ulong(m) * ulong(p.kv_dim) + ulong(c)];
-            float acc = 0.0f;
-            if (hlen == 3u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(h1, cw1, acc);
-                acc = fma(h2, cw2, acc);
-                acc = fma(x_cur, cw3, acc);
-            } else if (hlen == 2u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(h1, cw1, acc);
-                acc = fma(x_cur, cw2, acc);
-            } else if (hlen == 1u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(x_cur, cw1, acc);
-            } else {
-                acc = fma(x_cur, cw0, acc);
-            }
-            if (p.has_dyn != 0u) {
-                ulong t_off = ulong(m) * ulong(dyn_stride) + ulong(kh) * ulong(p.n_conv);
-                acc = fma(x_cur, DynTaps[t_off], acc);
-                if (hlen == 3u) {
-                    acc = fma(h2, DynTaps[t_off + 1u], acc);
-                    acc = fma(h1, DynTaps[t_off + 2u], acc);
-                    acc = fma(h0, DynTaps[t_off + 3u], acc);
-                } else if (hlen == 2u) {
-                    acc = fma(h1, DynTaps[t_off + 1u], acc);
-                    acc = fma(h0, DynTaps[t_off + 2u], acc);
-                } else if (hlen == 1u) {
-                    acc = fma(h0, DynTaps[t_off + 1u], acc);
-                }
-            }
-            if (hlen == 3u) { h0 = h1; h1 = h2; h2 = x_cur; }
-            else if (hlen == 2u) { h0 = h1; h1 = x_cur; }
-            else if (hlen == 1u) { h0 = x_cur; }
-            val = (x_cur + acc) * scale;
-        }
-        float s = simd_sum(val * val);
-        if (lane == 0u) { sg_sq[sgitg] = s; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float norm = sqrt(sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]);
-        if (norm > p.qk_clip) {
-            val *= (p.qk_clip / norm);
-        }
-        uint pos = p.start_pos + m;
-        uint kv_slot = (p.is_swa != 0u) ? (pos % p.capacity) : pos;
-        if (d < p.head_dim) {
-            KCache[ulong(kv_slot) * ulong(p.kv_dim) + ulong(c)] = half(val);
-        }
-        if (kh == 0u && tid == 0u) {
-            PosCache[kv_slot] = pos;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    float s = simd_sum(val * val);
+    if (lane == 0u) { sg_sq[sgitg] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float norm = sqrt(sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3]);
+    if (norm > p.qk_clip) {
+        val *= (p.qk_clip / norm);
     }
-
+    uint pos = p.start_pos + m;
+    uint kv_slot = (p.is_swa != 0u) ? (pos % p.capacity) : pos;
     if (d < p.head_dim) {
-        if (hlen > 0u) { ConvRing[r_off + 0u] = h0; }
-        if (hlen > 1u) { ConvRing[r_off + 1u] = h1; }
-        if (hlen > 2u) { ConvRing[r_off + 2u] = h2; }
+        KCache[ulong(kv_slot) * kvd + ulong(c)] = half(val);
+    }
+    if (kh == 0u && tid == 0u) {
+        PosCache[kv_slot] = pos;
     }
 }
 
-// 5) Register-resident causal V short-conv + head RMSNorm + FP16 KV cache store.
+// 5) Fully 2D-parallel causal V short-conv + head RMSNorm + FP16 KV cache store.
+// Grid: (n_head_kv, batch_m, 1), TPTG: (128, 1, 1).
 kernel void tv_ink2p_shortconv_v_norm_store(
     device const float* VRaw [[buffer(0)]],
     device const float* ConvW [[buffer(1)]],
     device const float* DynTaps [[buffer(2)]],
-    device float* ConvRing [[buffer(3)]],
+    device const float* ConvRing [[buffer(3)]],
     device half* VCache [[buffer(4)]],
     constant Ink2PShortConvVParams& p [[buffer(5)]],
-    uint kh [[threadgroup_position_in_grid]],
-    uint tid [[thread_position_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-    if (kh >= p.n_head_kv) { return; }
+    uint kh = tgid.x;
+    uint m = tgid.y;
+    if (kh >= p.n_head_kv || m >= p.batch_m) { return; }
     threadgroup float sg_sq[4];
+    uint tid = tptg.x;
     uint d = tid;
     uint c = kh * p.head_dim + d;
     uint hlen = p.n_conv - 1u;
     float scale = rsqrt(float(((p.has_dyn != 0u) ? 2u : 1u) * p.n_conv + 1u));
     ulong r_off = ulong(c) * ulong(p.hist_stride);
     ulong w_off = ulong(c) * ulong(p.n_conv);
+    ulong kvd = ulong(p.kv_dim);
     uint dyn_stride = p.n_head_kv * p.n_conv;
 
-    float h0 = 0.0f, h1 = 0.0f, h2 = 0.0f;
-    float cw0 = 0.0f, cw1 = 0.0f, cw2 = 0.0f, cw3 = 0.0f;
+    float val = 0.0f;
     if (d < p.head_dim) {
-        if (hlen > 0u) { h0 = ConvRing[r_off + 0u]; }
-        if (hlen > 1u) { h1 = ConvRing[r_off + 1u]; }
-        if (hlen > 2u) { h2 = ConvRing[r_off + 2u]; }
-        if (p.n_conv > 0u) { cw0 = ConvW[w_off + 0u]; }
-        if (p.n_conv > 1u) { cw1 = ConvW[w_off + 1u]; }
-        if (p.n_conv > 2u) { cw2 = ConvW[w_off + 2u]; }
-        if (p.n_conv > 3u) { cw3 = ConvW[w_off + 3u]; }
-    }
-
-    for (uint m = 0u; m < p.batch_m; ++m) {
-        float val = 0.0f;
-        if (d < p.head_dim) {
-            float x_cur = VRaw[ulong(m) * ulong(p.kv_dim) + ulong(c)];
-            float acc = 0.0f;
-            if (hlen == 3u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(h1, cw1, acc);
-                acc = fma(h2, cw2, acc);
-                acc = fma(x_cur, cw3, acc);
-            } else if (hlen == 2u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(h1, cw1, acc);
-                acc = fma(x_cur, cw2, acc);
-            } else if (hlen == 1u) {
-                acc = fma(h0, cw0, acc);
-                acc = fma(x_cur, cw1, acc);
-            } else {
-                acc = fma(x_cur, cw0, acc);
-            }
-            if (p.has_dyn != 0u) {
-                ulong t_off = ulong(m) * ulong(dyn_stride) + ulong(kh) * ulong(p.n_conv);
-                acc = fma(x_cur, DynTaps[t_off], acc);
-                if (hlen == 3u) {
-                    acc = fma(h2, DynTaps[t_off + 1u], acc);
-                    acc = fma(h1, DynTaps[t_off + 2u], acc);
-                    acc = fma(h0, DynTaps[t_off + 3u], acc);
-                } else if (hlen == 2u) {
-                    acc = fma(h1, DynTaps[t_off + 1u], acc);
-                    acc = fma(h0, DynTaps[t_off + 2u], acc);
-                } else if (hlen == 1u) {
-                    acc = fma(h0, DynTaps[t_off + 1u], acc);
-                }
-            }
-            if (hlen == 3u) { h0 = h1; h1 = h2; h2 = x_cur; }
-            else if (hlen == 2u) { h0 = h1; h1 = x_cur; }
-            else if (hlen == 1u) { h0 = x_cur; }
-            val = (x_cur + acc) * scale;
+        float x_cur = VRaw[ulong(m) * kvd + ulong(c)];
+        float xm1 = (hlen >= 1u) ? ((m >= 1u) ? VRaw[ulong(m - 1u) * kvd + ulong(c)] : ConvRing[r_off + hlen - 1u]) : 0.0f;
+        float xm2 = (hlen >= 2u) ? ((m >= 2u) ? VRaw[ulong(m - 2u) * kvd + ulong(c)] : ConvRing[r_off + hlen + m - 2u]) : 0.0f;
+        float xm3 = (hlen >= 3u) ? ((m >= 3u) ? VRaw[ulong(m - 3u) * kvd + ulong(c)] : ConvRing[r_off + hlen + m - 3u]) : 0.0f;
+        float acc = 0.0f;
+        if (hlen == 3u) {
+            acc = fma(xm3, ConvW[w_off + 0u], acc);
+            acc = fma(xm2, ConvW[w_off + 1u], acc);
+            acc = fma(xm1, ConvW[w_off + 2u], acc);
+            acc = fma(x_cur, ConvW[w_off + 3u], acc);
+        } else if (hlen == 2u) {
+            acc = fma(xm2, ConvW[w_off + 0u], acc);
+            acc = fma(xm1, ConvW[w_off + 1u], acc);
+            acc = fma(x_cur, ConvW[w_off + 2u], acc);
+        } else if (hlen == 1u) {
+            acc = fma(xm1, ConvW[w_off + 0u], acc);
+            acc = fma(x_cur, ConvW[w_off + 1u], acc);
+        } else {
+            acc = fma(x_cur, ConvW[w_off + 0u], acc);
         }
-        float s = simd_sum(val * val);
-        if (lane == 0u) { sg_sq[sgitg] = s; }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float total = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
-        float inv = rsqrt(total / float(p.head_dim) + p.eps);
-        uint pos = p.start_pos + m;
-        uint kv_slot = (p.is_swa != 0u) ? (pos % p.capacity) : pos;
-        if (d < p.head_dim) {
-            VCache[ulong(kv_slot) * ulong(p.kv_dim) + ulong(c)] = half(val * inv);
+        if (p.has_dyn != 0u) {
+            ulong t_off = ulong(m) * ulong(dyn_stride) + ulong(kh) * ulong(p.n_conv);
+            acc = fma(x_cur, DynTaps[t_off], acc);
+            if (hlen >= 1u) { acc = fma(xm1, DynTaps[t_off + 1u], acc); }
+            if (hlen >= 2u) { acc = fma(xm2, DynTaps[t_off + 2u], acc); }
+            if (hlen >= 3u) { acc = fma(xm3, DynTaps[t_off + 3u], acc); }
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        val = (x_cur + acc) * scale;
     }
-
+    float s = simd_sum(val * val);
+    if (lane == 0u) { sg_sq[sgitg] = s; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float inv = rsqrt(total / float(p.head_dim) + p.eps);
+    uint pos = p.start_pos + m;
+    uint kv_slot = (p.is_swa != 0u) ? (pos % p.capacity) : pos;
     if (d < p.head_dim) {
-        if (hlen > 0u) { ConvRing[r_off + 0u] = h0; }
-        if (hlen > 1u) { ConvRing[r_off + 1u] = h1; }
-        if (hlen > 2u) { ConvRing[r_off + 2u] = h2; }
+        VCache[ulong(kv_slot) * kvd + ulong(c)] = half(val * inv);
     }
 }
 
-// 6) Register-resident causal post-attention short-conv + optional residual (after tiled Wo GEMM).
+// 5b) Concurrent tail commit updating ConvRing[c * hist_stride + 0..hlen] from last `hlen` tokens of XRaw.
+// Grid: (ceil(out_dim/256), 1, 1), TPTG: (256, 1, 1).
+kernel void tv_ink2p_commit_conv_ring(
+    device const float* XRaw [[buffer(0)]],
+    device float* ConvRing [[buffer(1)]],
+    constant Ink2PPostConvParams& p [[buffer(2)]],
+    uint row [[thread_position_in_grid]])
+{
+    if (row >= p.out_dim || p.n_conv <= 1u) { return; }
+    uint hlen = p.n_conv - 1u;
+    ulong r_off = ulong(row) * ulong(p.hist_stride);
+    ulong od = ulong(p.out_dim);
+    float old_h[3];
+    for (uint i = 0u; i < hlen; ++i) { old_h[i] = ConvRing[r_off + i]; }
+    for (uint i = 0u; i < hlen; ++i) {
+        uint lag = hlen - i; // hlen, ..., 1 from end of batch
+        if (p.batch_m >= lag) {
+            ConvRing[r_off + i] = XRaw[ulong(p.batch_m - lag) * od + ulong(row)];
+        } else {
+            ConvRing[r_off + i] = old_h[i + p.batch_m];
+        }
+    }
+}
+
+// 6) Fully 2D-parallel causal post-attention/FFN short-conv + optional residual.
+// Grid: (ceil(out_dim/256), batch_m, 1), TPTG: (256, 1, 1). Reads ConvRing read-only.
 kernel void tv_ink2p_postconv_res(
     device const float* XIn [[buffer(0)]],
     device const float* ConvW [[buffer(1)]],
-    device float* ConvRing [[buffer(2)]],
+    device const float* ConvRing [[buffer(2)]],
     device const float* ResInp [[buffer(3)]],
     device float* Out [[buffer(4)]],
     constant Ink2PPostConvParams& p [[buffer(5)]],
-    uint row [[thread_position_in_grid]])
+    uint2 gid [[thread_position_in_grid]])
 {
-    if (row >= p.out_dim) { return; }
+    uint row = gid.x;
+    uint m = gid.y;
+    if (row >= p.out_dim || m >= p.batch_m) { return; }
     uint hlen = p.n_conv - 1u;
     ulong r_off = ulong(row) * ulong(p.hist_stride);
     ulong w_off = ulong(row) * ulong(p.n_conv);
     ulong od = ulong(p.out_dim);
     float scale = rsqrt(float(p.n_conv + 1u));
 
-    float h0 = (hlen > 0u) ? ConvRing[r_off + 0u] : 0.0f;
-    float h1 = (hlen > 1u) ? ConvRing[r_off + 1u] : 0.0f;
-    float h2 = (hlen > 2u) ? ConvRing[r_off + 2u] : 0.0f;
-    float cw0 = (p.n_conv > 0u) ? ConvW[w_off + 0u] : 0.0f;
-    float cw1 = (p.n_conv > 1u) ? ConvW[w_off + 1u] : 0.0f;
-    float cw2 = (p.n_conv > 2u) ? ConvW[w_off + 2u] : 0.0f;
-    float cw3 = (p.n_conv > 3u) ? ConvW[w_off + 3u] : 0.0f;
-
-    for (uint m = 0u; m < p.batch_m; ++m) {
-        ulong idx = ulong(m) * od + ulong(row);
-        float xc = XIn[idx];
-        float c_acc = 0.0f;
-        if (hlen == 3u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(h1, cw1, c_acc);
-            c_acc = fma(h2, cw2, c_acc);
-            c_acc = fma(xc, cw3, c_acc);
-            h0 = h1; h1 = h2; h2 = xc;
-        } else if (hlen == 2u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(h1, cw1, c_acc);
-            c_acc = fma(xc, cw2, c_acc);
-            h0 = h1; h1 = xc;
-        } else if (hlen == 1u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(xc, cw1, c_acc);
-            h0 = xc;
-        } else {
-            c_acc = fma(xc, cw0, c_acc);
-        }
-        float y = (xc + c_acc) * scale;
-        if (p.add_res != 0u) { y += ResInp[idx]; }
-        Out[idx] = y;
+    ulong idx = ulong(m) * od + ulong(row);
+    float xc = XIn[idx];
+    float xm1 = (hlen >= 1u) ? ((m >= 1u) ? XIn[ulong(m - 1u) * od + ulong(row)] : ConvRing[r_off + hlen - 1u]) : 0.0f;
+    float xm2 = (hlen >= 2u) ? ((m >= 2u) ? XIn[ulong(m - 2u) * od + ulong(row)] : ConvRing[r_off + hlen + m - 2u]) : 0.0f;
+    float xm3 = (hlen >= 3u) ? ((m >= 3u) ? XIn[ulong(m - 3u) * od + ulong(row)] : ConvRing[r_off + hlen + m - 3u]) : 0.0f;
+    float c_acc = 0.0f;
+    if (hlen == 3u) {
+        c_acc = fma(xm3, ConvW[w_off + 0u], c_acc);
+        c_acc = fma(xm2, ConvW[w_off + 1u], c_acc);
+        c_acc = fma(xm1, ConvW[w_off + 2u], c_acc);
+        c_acc = fma(xc, ConvW[w_off + 3u], c_acc);
+    } else if (hlen == 2u) {
+        c_acc = fma(xm2, ConvW[w_off + 0u], c_acc);
+        c_acc = fma(xm1, ConvW[w_off + 1u], c_acc);
+        c_acc = fma(xc, ConvW[w_off + 2u], c_acc);
+    } else if (hlen == 1u) {
+        c_acc = fma(xm1, ConvW[w_off + 0u], c_acc);
+        c_acc = fma(xc, ConvW[w_off + 1u], c_acc);
+    } else {
+        c_acc = fma(xc, ConvW[w_off + 0u], c_acc);
     }
-
-    if (hlen > 0u) { ConvRing[r_off + 0u] = h0; }
-    if (hlen > 1u) { ConvRing[r_off + 1u] = h1; }
-    if (hlen > 2u) { ConvRing[r_off + 2u] = h2; }
+    float y = (xc + c_acc) * scale;
+    if (p.add_res != 0u) { y += ResInp[idx]; }
+    Out[idx] = y;
 }
 
-// 7) 8-SIMD Parallel Router Top-K + Compact Per-Expert Grouping + Work-Tile Packing.
-// Emits compact TileMeta[0..TileCount[0]] packing (eid << 16 | off << 4 | rem) so MoE
-// kernels launch ONLY active 8-token tiles (5x-8x fewer threadgroups than dense 3D grid!).
-// Grid: (1, 1), TPTG: (32, 8). Total TG memory = 17 KB.
-kernel void tv_ink2p_router_topk_group(
+// 7a) Multi-TG Parallel Router Top-K + Atomic Per-Expert Bin Assignment.
+// Grid: (ceil(batch_m/8), 1, 1), TPTG: (32, 8) = 8 tokens per TG (64 TGs at B=512!).
+kernel void tv_ink2p_router_topk_assign(
     device const float* Logits [[buffer(0)]],
     device const float* Bias [[buffer(1)]],
-    device uint* TileCount [[buffer(2)]],
-    device uint* TileMeta [[buffer(3)]],
-    device uint* ExpTok [[buffer(4)]],
-    device uint* ExpSlot [[buffer(5)]],
-    device float* ExpWeight [[buffer(6)]],
-    constant Ink2PRouterGroupParams& p [[buffer(7)]],
+    device atomic_uint* ExpCounts [[buffer(2)]],
+    device uint* ExpTok [[buffer(3)]],
+    device uint* ExpSlot [[buffer(4)]],
+    device float* ExpWeight [[buffer(5)]],
+    constant Ink2PRouterGroupParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
 {
     uint lane = tptg.x;
     uint sg = tptg.y;
-    uint tid = sg * 32u + lane;
+    uint m = tgid.x * 8u + sg;
+    if (m >= p.batch_m) { return; }
 
     threadgroup float probs[8][256];
     threadgroup float sel_scores[8][256];
-    threadgroup atomic_uint tg_counts[256];
 
-    if (tid < 256u) {
-        atomic_store_explicit(&tg_counts[tid], 0u, memory_order_relaxed);
+    device const float* log_m = Logits + ulong(m) * ulong(p.n_expert);
+    for (uint e = lane; e < p.n_expert; e += 32u) {
+        float pr = tv_sigmoid(log_m[e]);
+        float b = (p.has_bias != 0u) ? Bias[e] : 0.0f;
+        probs[sg][e] = pr;
+        sel_scores[sg][e] = pr + b;
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
 
-    for (uint m = sg; m < p.batch_m; m += 8u) {
-        device const float* log_m = Logits + ulong(m) * ulong(p.n_expert);
+    uint top_ids[16];
+    float top_wts[16];
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float my_v = -INFINITY;
+        uint my_i = 0xFFFFFFFFu;
         for (uint e = lane; e < p.n_expert; e += 32u) {
-            float pr = tv_sigmoid(log_m[e]);
-            float b = (p.has_bias != 0u) ? Bias[e] : 0.0f;
-            probs[sg][e] = pr;
-            sel_scores[sg][e] = pr + b;
+            float v = sel_scores[sg][e];
+            if (v > my_v || (v == my_v && e < my_i)) {
+                my_v = v;
+                my_i = e;
+            }
+        }
+        float wmax = simd_max(my_v);
+        uint cand = (my_v == wmax) ? my_i : 0xFFFFFFFFu;
+        uint best_i = simd_min(cand);
+        if (lane == 0u) {
+            top_ids[k] = best_i;
+            float pr = probs[sg][best_i];
+            top_wts[k] = pr;
+            w_sum += pr;
+            sel_scores[sg][best_i] = -INFINITY;
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
-
-        uint top_ids[16];
-        float top_wts[16];
-        float w_sum = 0.0f;
+    }
+    if (lane == 0u) {
+        float denom = max(w_sum + 1e-20f, 1e-20f);
+        float mult = p.weight_scale / denom;
         for (uint k = 0u; k < p.top_k; ++k) {
-            float my_v = -INFINITY;
-            uint my_i = 0xFFFFFFFFu;
-            for (uint e = lane; e < p.n_expert; e += 32u) {
-                float v = sel_scores[sg][e];
-                if (v > my_v || (v == my_v && e < my_i)) {
-                    my_v = v;
-                    my_i = e;
-                }
-            }
-            float wmax = simd_max(my_v);
-            uint cand = (my_v == wmax) ? my_i : 0xFFFFFFFFu;
-            uint best_i = simd_min(cand);
-            if (lane == 0u) {
-                top_ids[k] = best_i;
-                float pr = probs[sg][best_i];
-                top_wts[k] = pr;
-                w_sum += pr;
-                sel_scores[sg][best_i] = -INFINITY;
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        if (lane == 0u) {
-            float denom = max(w_sum + 1e-20f, 1e-20f);
-            float mult = p.weight_scale / denom;
-            for (uint k = 0u; k < p.top_k; ++k) {
-                uint eid = top_ids[k];
-                uint pos = atomic_fetch_add_explicit(&tg_counts[eid], 1u, memory_order_relaxed);
-                ulong idx = ulong(eid) * ulong(p.max_batch) + ulong(pos);
-                ExpTok[idx] = m;
-                ExpSlot[idx] = k;
-                ExpWeight[idx] = top_wts[k] * mult;
-            }
+            uint eid = top_ids[k];
+            uint pos = atomic_fetch_add_explicit(&ExpCounts[eid], 1u, memory_order_relaxed);
+            ulong idx = ulong(eid) * ulong(p.max_batch) + ulong(pos);
+            ExpTok[idx] = m;
+            ExpSlot[idx] = k;
+            ExpWeight[idx] = top_wts[k] * mult;
         }
     }
+}
 
+// 7b) Compact Work-Tile Packer + ExpCounts Zero Reset (1 TG of 256 threads).
+kernel void tv_ink2p_router_pack_tiles(
+    device atomic_uint* ExpCounts [[buffer(0)]],
+    device uint* TileCount [[buffer(1)]],
+    device uint* TileMeta [[buffer(2)]],
+    constant Ink2PRouterGroupParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]])
+{
+    threadgroup uint tg_cnt[256];
+    if (tid < 256u) {
+        tg_cnt[tid] = (tid < p.n_expert)
+            ? atomic_exchange_explicit(&ExpCounts[tid], 0u, memory_order_relaxed)
+            : 0u;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
         uint ts = (p.tile_size > 0u) ? p.tile_size : 4u;
         uint n_tiles = 0u;
         for (uint eid = 0u; eid < p.n_expert; ++eid) {
-            uint cnt = atomic_load_explicit(&tg_counts[eid], memory_order_relaxed);
+            uint cnt = tg_cnt[eid];
             for (uint off = 0u; off < cnt; off += ts) {
                 uint rem = min(ts, cnt - off);
                 TileMeta[n_tiles] = (eid << 16u) | (off << 6u) | rem;
@@ -1224,62 +1197,23 @@ kernel void tv_ink2p_moe_down_q8_0(
     #undef INK2P_EMIT_DN8
 }
 
-// 12) Deterministic MoE Down reduce + register-resident causal post-FFN short-conv + residual.
-kernel void tv_ink2p_moe_reduce_postconv_res(
+// 12) Fully 2D-parallel deterministic MoE Down top_k sum -> flat buffer (fed into parallel postconv_res).
+// Grid: (ceil(out_dim/256), batch_m, 1), TPTG: (256, 1, 1).
+kernel void tv_ink2p_moe_reduce_sum(
     device const float* DownParts [[buffer(0)]],
-    device const float* ConvW [[buffer(1)]],
-    device float* ConvRing [[buffer(2)]],
-    device const float* ResInp [[buffer(3)]],
-    device float* Out [[buffer(4)]],
-    constant Ink2PPostConvParams& p [[buffer(5)]],
-    uint row [[thread_position_in_grid]])
+    device float* OutSum [[buffer(1)]],
+    constant Ink2PPostConvParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]])
 {
-    if (row >= p.out_dim) { return; }
-    uint hlen = p.n_conv - 1u;
-    ulong r_off = ulong(row) * ulong(p.hist_stride);
-    ulong w_off = ulong(row) * ulong(p.n_conv);
+    uint row = gid.x;
+    uint m = gid.y;
+    if (row >= p.out_dim || m >= p.batch_m) { return; }
     ulong od = ulong(p.out_dim);
-    float scale = rsqrt(float(p.n_conv + 1u));
-
-    float h0 = (hlen > 0u) ? ConvRing[r_off + 0u] : 0.0f;
-    float h1 = (hlen > 1u) ? ConvRing[r_off + 1u] : 0.0f;
-    float h2 = (hlen > 2u) ? ConvRing[r_off + 2u] : 0.0f;
-    float cw0 = (p.n_conv > 0u) ? ConvW[w_off + 0u] : 0.0f;
-    float cw1 = (p.n_conv > 1u) ? ConvW[w_off + 1u] : 0.0f;
-    float cw2 = (p.n_conv > 2u) ? ConvW[w_off + 2u] : 0.0f;
-    float cw3 = (p.n_conv > 3u) ? ConvW[w_off + 3u] : 0.0f;
-
-    for (uint m = 0u; m < p.batch_m; ++m) {
-        float xc = 0.0f;
-        uint slot_base = m * p.top_k;
-        for (uint s = 0u; s < p.top_k; ++s) {
-            xc += DownParts[ulong(slot_base + s) * od + ulong(row)];
-        }
-        float c_acc = 0.0f;
-        if (hlen == 3u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(h1, cw1, c_acc);
-            c_acc = fma(h2, cw2, c_acc);
-            c_acc = fma(xc, cw3, c_acc);
-            h0 = h1; h1 = h2; h2 = xc;
-        } else if (hlen == 2u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(h1, cw1, c_acc);
-            c_acc = fma(xc, cw2, c_acc);
-            h0 = h1; h1 = xc;
-        } else if (hlen == 1u) {
-            c_acc = fma(h0, cw0, c_acc);
-            c_acc = fma(xc, cw1, c_acc);
-            h0 = xc;
-        } else {
-            c_acc = fma(xc, cw0, c_acc);
-        }
-        ulong idx = ulong(m) * od + ulong(row);
-        Out[idx] = (xc + c_acc) * scale + ResInp[idx];
+    uint slot_base = m * p.top_k;
+    float xc = 0.0f;
+    for (uint s = 0u; s < p.top_k; ++s) {
+        xc += DownParts[ulong(slot_base + s) * od + ulong(row)];
     }
-
-    if (hlen > 0u) { ConvRing[r_off + 0u] = h0; }
-    if (hlen > 1u) { ConvRing[r_off + 1u] = h1; }
-    if (hlen > 2u) { ConvRing[r_off + 2u] = h2; }
+    OutSum[ulong(m) * od + ulong(row)] = xc;
 }
 "#;

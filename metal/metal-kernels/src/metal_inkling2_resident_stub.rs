@@ -51,6 +51,15 @@ impl MetalResidentInkling2Session {
         8
     }
 
+    pub fn warmup_prefill_state(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn last_verify_gpu_ms(&self) -> f64 {
+        0.0
+    }
+
     pub fn prefill_tile(&mut self, _token_ids: &[u32], _taps: bool) -> Result<(), String> {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }

@@ -86,17 +86,20 @@ impl MetalResidentInkling2Session {
         cmd_buf.waitUntilCompleted();
         check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
 
+        // SAFETY: completed command buffer timestamps.
+        let (gs, ge): (f64, f64) = unsafe {
+            (
+                msg_send![&*cmd_buf, GPUStartTime],
+                msg_send![&*cmd_buf, GPUEndTime],
+            )
+        };
+        let gpu_ms = (ge - gs) * 1000.0;
+        if gpu_ms > 0.0 && gpu_ms.is_finite() {
+            self.last_verify_gpu_ms = gpu_ms;
+        }
         if let Some(t_start) = t0 {
             if compute_argmax {
                 let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                // SAFETY: completed command buffer timestamps.
-                let (gs, ge): (f64, f64) = unsafe {
-                    (
-                        msg_send![&*cmd_buf, GPUStartTime],
-                        msg_send![&*cmd_buf, GPUEndTime],
-                    )
-                };
-                let gpu_ms = (ge - gs) * 1000.0;
                 eprintln!(
                     "[ink2-verify] M={m} pos={} total={total_ms:.2}ms gpu_hw={gpu_ms:.2}ms",
                     self.seq_pos
@@ -1609,48 +1612,57 @@ impl MetalResidentInkling2Session {
         } else {
             u32::MAX
         };
-        let attn_p = Ink2VAttnParams {
-            n_head: self.cfg.n_head as u32,
-            n_head_kv: self.cfg.n_head_kv as u32,
-            head_dim: self.cfg.head_dim as u32,
-            d_rel: self.cfg.d_rel as u32,
-            rel_extent: (if layer.is_swa {
-                self.cfg.sliding_window
-            } else {
-                self.cfg.rel_extent
-            }) as u32,
-            cache_len: cache_len as u32,
-            start_pos: start_pos as u32,
-            window_limit,
-            batch_m: batch_m as u32,
-            qk_scale: 1.0_f32 / (self.cfg.head_dim as f32).sqrt(),
-            _pad0: 0,
-            _pad1: 0,
-        };
-        // SAFETY: active encoder; buffers remain alive past completion.
-        unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.v_psos.gqa_rel_sink_gate];
-            let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.q_buf, offset: 0_usize, atIndex: 0_usize];
-            let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.r_buf, offset: 0_usize, atIndex: 1_usize];
-            let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.sinks, offset: 0_usize, atIndex: 2_usize];
-            let _: () = msg_send![encoder, setBuffer: &*layer.attn_rel_bias, offset: 0_usize, atIndex: 3_usize];
-            let _: () =
-                msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
-            let _: () =
-                msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 5_usize];
-            let _: () =
-                msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 6_usize];
-            let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.gate_logits, offset: 0_usize, atIndex: 7_usize];
-            let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.attn_out, offset: 0_usize, atIndex: 8_usize];
-            let _: () = msg_send![
+        if self.should_use_splitkv(layer, cache_len) {
+            self.encode_gqa_splitkv(
                 encoder,
-                setBytes: core::ptr::from_ref(&attn_p).cast::<c_void>(),
-                length: core::mem::size_of::<Ink2VAttnParams>(),
-                atIndex: 9_usize
-            ];
-            let _: () =
-                msg_send![encoder, dispatchThreadgroups: tg_qm, threadsPerThreadgroup: tptg256];
+                layer,
+                slot,
+                &self.v_scratch.q_buf,
+                &self.v_scratch.r_buf,
+                &self.v_scratch.sinks,
+                &self.v_scratch.gate_logits,
+                &self.v_scratch.attn_out,
+                cache_len,
+                start_pos,
+                window_limit,
+                batch_m,
+            );
+        } else {
+            let attn_p = Ink2VAttnParams {
+                n_head: self.cfg.n_head as u32,
+                n_head_kv: self.cfg.n_head_kv as u32,
+                head_dim: self.cfg.head_dim as u32,
+                d_rel: self.cfg.d_rel as u32,
+                rel_extent: (if layer.is_swa {
+                    self.cfg.sliding_window
+                } else {
+                    self.cfg.rel_extent
+                }) as u32,
+                cache_len: cache_len as u32,
+                start_pos: start_pos as u32,
+                window_limit,
+                batch_m: batch_m as u32,
+                qk_scale: 1.0_f32 / (self.cfg.head_dim as f32).sqrt(),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            // SAFETY: active encoder; buffers remain alive past completion.
+            unsafe {
+                let _: () =
+                    msg_send![encoder, setComputePipelineState: &*self.v_psos.gqa_rel_sink_gate];
+                let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.q_buf, offset: 0_usize, atIndex: 0_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.r_buf, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.sinks, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![encoder, setBuffer: &*layer.attn_rel_bias, offset: 0_usize, atIndex: 3_usize];
+                let _: () = msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
+                let _: () = msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 5_usize];
+                let _: () = msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 6_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.gate_logits, offset: 0_usize, atIndex: 7_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.attn_out, offset: 0_usize, atIndex: 8_usize];
+                let _: () = msg_send![encoder, setBytes: core::ptr::from_ref(&attn_p).cast::<c_void>(), length: core::mem::size_of::<Ink2VAttnParams>(), atIndex: 9_usize];
+                let _: () =
+                    msg_send![encoder, dispatchThreadgroups: tg_qm, threadsPerThreadgroup: tptg256];
+            }
         }
         memory_barrier(encoder);
 

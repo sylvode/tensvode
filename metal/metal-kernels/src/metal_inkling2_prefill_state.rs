@@ -240,9 +240,11 @@ pub(super) struct Ink2PrefillPipelines {
     pub(super) loop_ctrl_apply_f16: MtlPso,
     pub(super) shortconv_k_clip_store: MtlPso,
     pub(super) shortconv_v_norm_store: MtlPso,
+    pub(super) commit_conv_ring: MtlPso,
     pub(super) flash_gqa_rel_sink_gate: MtlPso,
     pub(super) postconv_res: MtlPso,
-    pub(super) router_topk_group: MtlPso,
+    pub(super) router_topk_assign: MtlPso,
+    pub(super) router_pack_tiles: MtlPso,
     pub(super) moe_gate_up_nvfp4: MtlPso,
     pub(super) moe_gate_up_nvfp4_mm: MtlPso,
     pub(super) moe_gate_up_q5_k: MtlPso,
@@ -251,7 +253,7 @@ pub(super) struct Ink2PrefillPipelines {
     pub(super) moe_down_nvfp4_mm: MtlPso,
     pub(super) moe_down_q8_0: MtlPso,
     pub(super) moe_down_q8_0_mm: MtlPso,
-    pub(super) moe_reduce_postconv_res: MtlPso,
+    pub(super) moe_reduce_sum: MtlPso,
 }
 
 pub(super) struct Ink2PrefillScratch {
@@ -283,6 +285,7 @@ pub(super) struct Ink2PrefillScratch {
     pub(super) ffn_in: MtlBuf,
     pub(super) ffn_normed: MtlBuf,
     pub(super) router_logits: MtlBuf,
+    pub(super) exp_counts: MtlBuf,
     pub(super) tile_count: MtlBuf,
     pub(super) tile_meta: MtlBuf,
     pub(super) exp_tok: MtlBuf,
@@ -324,6 +327,24 @@ impl Inkling2PrefixCheckpoint {
     }
 }
 
+pub(super) fn resolve_prefill_tile_m_for_device(device: &ProtocolObject<dyn MTLDevice>) -> usize {
+    if let Some(explicit) = std::env::var("TV_INKLING2_PREFILL_TILE")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| (1..=MAX_INK2_PREFILL_BATCH).contains(&v))
+    {
+        return explicit;
+    }
+    // Auto-tune tile size across M1..M5 RAM tiers: <= 24 GB working set (< 20 GiB GPU budget)
+    // uses B=256 to avoid paging pressure; 32 GB+ Pro/Max/Ultra uses B=512 for max MoE batching.
+    let ws = device.recommendedMaxWorkingSetSize();
+    if ws > 0 && ws < 20_u64 * 1024 * 1024 * 1024 {
+        256
+    } else {
+        DEFAULT_INK2_PREFILL_TILE
+    }
+}
+
 pub(super) fn resolve_prefill_tile_m() -> usize {
     std::env::var("TV_INKLING2_PREFILL_TILE")
         .ok()
@@ -351,9 +372,11 @@ pub(super) fn init_prefill_state(
         loop_ctrl_apply_f16: pso("tv_ink2p_loop_ctrl_apply_f16")?,
         shortconv_k_clip_store: pso("tv_ink2p_shortconv_k_clip_store")?,
         shortconv_v_norm_store: pso("tv_ink2p_shortconv_v_norm_store")?,
+        commit_conv_ring: pso("tv_ink2p_commit_conv_ring")?,
         flash_gqa_rel_sink_gate: pso("tv_ink2p_flash_gqa_rel_sink_gate")?,
         postconv_res: pso("tv_ink2p_postconv_res")?,
-        router_topk_group: pso("tv_ink2p_router_topk_group")?,
+        router_topk_assign: pso("tv_ink2p_router_topk_assign")?,
+        router_pack_tiles: pso("tv_ink2p_router_pack_tiles")?,
         moe_gate_up_nvfp4: pso("tv_ink2p_moe_gate_up_nvfp4")?,
         moe_gate_up_nvfp4_mm: pso("tv_ink2p_moe_gate_up_nvfp4_mm")?,
         moe_gate_up_q5_k: pso("tv_ink2p_moe_gate_up_q5_k")?,
@@ -362,7 +385,7 @@ pub(super) fn init_prefill_state(
         moe_down_nvfp4_mm: pso("tv_ink2p_moe_down_nvfp4_mm")?,
         moe_down_q8_0: pso("tv_ink2p_moe_down_q8_0")?,
         moe_down_q8_0_mm: pso("tv_ink2p_moe_down_q8_0_mm")?,
-        moe_reduce_postconv_res: pso("tv_ink2p_moe_reduce_postconv_res")?,
+        moe_reduce_sum: pso("tv_ink2p_moe_reduce_sum")?,
     };
 
     if std::env::var("TV_INKLING2_PROFILE")
@@ -382,7 +405,7 @@ pub(super) fn init_prefill_state(
         );
     }
 
-    let tile_m = resolve_prefill_tile_m();
+    let tile_m = resolve_prefill_tile_m_for_device(device);
     let m = tile_m;
     let n_embd = cfg.n_embd;
     let q_dim = cfg.n_head * cfg.head_dim;
@@ -394,6 +417,8 @@ pub(super) fn init_prefill_state(
     let max_tiles_cap = (m * cfg.n_expert_used)
         .min(cfg.n_expert + (m * cfg.n_expert_used) / 4)
         .max(1);
+    let exp_counts = alloc_bytes(device, 256 * 4)?;
+    fill_u32_buffer(&exp_counts, 0);
     let scratch = Ink2PrefillScratch {
         max_m: m,
         token_ids: alloc_bytes(device, m * 4)?,
@@ -423,6 +448,7 @@ pub(super) fn init_prefill_state(
         ffn_in: alloc_f32(device, m * n_embd)?,
         ffn_normed: alloc_f32(device, m * n_embd)?,
         router_logits: alloc_f32(device, m * cfg.n_expert)?,
+        exp_counts,
         tile_count: alloc_bytes(device, 4)?,
         tile_meta: alloc_bytes(device, max_tiles_cap * 4)?,
         exp_tok: alloc_bytes(device, exp_list_cap * 4)?,

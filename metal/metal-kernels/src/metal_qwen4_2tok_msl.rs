@@ -657,6 +657,117 @@ kernel void tv_q4m_gqa_splitkv_stage1(
     }
 }
 
+// Stage 1 (GQA-Grouped): grid = (num_kv_heads * ceil(group_size / 8), 16, m_tokens), tg = (256, 1, 1).
+// All 8 SIMD-groups cooperatively load 8 KV tokens ONCE from DRAM into 8 KB SRAM (tg_k + tg_v)
+// and share them across all query heads in the GQA group (4x-8x less DRAM KV bandwidth!).
+// Writes identical SplitM/SplitL/SplitO layout consumed directly by `tv_q4m_gqa_splitkv_reduce`.
+kernel void tv_q4m_gqa_splitkv_grouped_stage1(
+    device const float* QRot [[buffer(0)]], device const half* KCache [[buffer(1)]],
+    device const half* VCache [[buffer(2)]], device float* SplitM [[buffer(3)]],
+    device float* SplitL [[buffer(4)]], device float* SplitO [[buffer(5)]],
+    constant Q4mGqaMTokParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint3 tptg [[thread_position_in_threadgroup]])
+{
+    uint tid = tptg.x;
+    uint sg = tid >> 5u;
+    uint lane = tid & 31u;
+    uint group_size = max(p.num_q_heads / max(p.num_kv_heads, 1u), 1u);
+    uint n_gblk = (group_size + 7u) >> 3u;
+    uint kvh = tgid.x / n_gblk;
+    uint g_in_grp = (tgid.x % n_gblk) * 8u + sg;
+    uint sp = tgid.y;
+    uint m = tgid.z;
+    if (kvh >= p.num_kv_heads || sp >= 16u || m >= p.m_tokens) { return; }
+
+    bool sg_active = (g_in_grp < group_size);
+    uint qh = kvh * group_size + (sg_active ? g_in_grp : 0u);
+    uint hd = p.head_dim;
+    uint seq_len = p.pos0 + m + 1u;
+    uint chunk = (seq_len + 15u) >> 4u;
+    uint t_start = sp * chunk;
+    uint t_end = min(t_start + chunk, seq_len);
+    uint slot = (m * p.num_q_heads + qh) * 16u + sp;
+    ulong o_base = ulong(slot) * ulong(hd);
+
+    if (t_start >= t_end) {
+        if (sg_active) {
+            if (lane == 0u) { SplitM[slot] = -INFINITY; SplitL[slot] = 0.0f; }
+            for (uint d = lane; d < hd; d += 32u) { SplitO[o_base + d] = 0.0f; }
+        }
+        return;
+    }
+
+    threadgroup half tg_k[8 * 256];
+    threadgroup half tg_v[8 * 256];
+
+    float scale = rsqrt(float(hd));
+    ulong kv_head_base = ulong(kvh) * ulong(p.max_seq_len) * ulong(hd);
+    uint hd4 = hd >> 2u;
+    uint d0 = lane << 2u;
+    uint d1 = (lane + 32u) << 2u;
+    bool h0 = lane < hd4;
+    bool h1 = (lane + 32u) < hd4;
+
+    float4 q0 = float4(0.0f), q1 = float4(0.0f);
+    if (sg_active) {
+        ulong q_base = ulong(m) * ulong(p.q_stride_elems) + ulong(qh * hd);
+        if (h0) { q0 = *reinterpret_cast<device const float4*>(QRot + q_base + d0); }
+        if (h1) { q1 = *reinterpret_cast<device const float4*>(QRot + q_base + d1); }
+    }
+
+    float m_sg = -INFINITY, l_sg = 0.0f;
+    float4 o0 = float4(0.0f), o1 = float4(0.0f);
+
+    for (uint kv_base = t_start; kv_base < t_end; kv_base += 8u) {
+        uint t_ld = kv_base + sg;
+        if (t_ld < t_end) {
+            ulong row_off = kv_head_base + ulong(t_ld) * ulong(hd);
+            device const half4* kp = reinterpret_cast<device const half4*>(KCache + row_off);
+            device const half4* vp = reinterpret_cast<device const half4*>(VCache + row_off);
+            if (h0) {
+                *reinterpret_cast<threadgroup half4*>(&tg_k[sg * 256u + d0]) = kp[lane];
+                *reinterpret_cast<threadgroup half4*>(&tg_v[sg * 256u + d0]) = vp[lane];
+            }
+            if (h1) {
+                *reinterpret_cast<threadgroup half4*>(&tg_k[sg * 256u + d1]) = kp[lane + 32u];
+                *reinterpret_cast<threadgroup half4*>(&tg_v[sg * 256u + d1]) = vp[lane + 32u];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg_active) {
+            uint u_cnt = min(8u, t_end - kv_base);
+            for (uint u = 0u; u < u_cnt; ++u) {
+                uint kb = u * 256u;
+                float4 d4 = h0 ? (q0 * float4(*reinterpret_cast<threadgroup const half4*>(&tg_k[kb + d0]))) : float4(0.0f);
+                if (h1) {
+                    d4 = fma(q1, float4(*reinterpret_cast<threadgroup const half4*>(&tg_k[kb + d1])), d4);
+                }
+                float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w)) * scale;
+                float m_new = max(m_sg, score);
+                float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
+                float beta = exp(score - m_new);
+                l_sg = l_sg * alpha + beta;
+                if (h0) {
+                    o0 = fma(float4(beta), float4(*reinterpret_cast<threadgroup const half4*>(&tg_v[kb + d0])), o0 * alpha);
+                }
+                if (h1) {
+                    o1 = fma(float4(beta), float4(*reinterpret_cast<threadgroup const half4*>(&tg_v[kb + d1])), o1 * alpha);
+                }
+                m_sg = m_new;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (sg_active) {
+        if (lane == 0u) { SplitM[slot] = m_sg; SplitL[slot] = l_sg; }
+        if (h0) { *reinterpret_cast<device float4*>(SplitO + o_base + d0) = o0; }
+        if (h1) { *reinterpret_cast<device float4*>(SplitO + o_base + d1) = o1; }
+    }
+}
+
 // Stage 2: grid = (num_q_heads, m_tokens, 1), tg = (128, 1, 1).
 // Exact log-sum-exp combine over the 16 splits + optional sigmoid(QGate).
 kernel void tv_q4m_gqa_splitkv_reduce(
