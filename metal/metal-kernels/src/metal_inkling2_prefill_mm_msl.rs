@@ -779,9 +779,9 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
     uint q_cnt = min(16u, total_q - q_base);
 
     // Total TG SRAM: 4096 + 8192 + 2048 + 1024 + 480 = 15,840 B (< 16 KB => 2 TGs/core on M1..M5!).
+    // Zero float/half aliasing: tg_kv is strictly half; dead float tg_s is reused per-SG for rare rescale & epilogue.
     threadgroup half tg_q[16 * 128];
-    threadgroup float tg_kv_f[16 * 128];
-    threadgroup half* tg_kv = reinterpret_cast<threadgroup half*>(tg_kv_f);
+    threadgroup half tg_kv[32 * 128];
     threadgroup float tg_s[16 * 32];
     threadgroup half tg_p[16 * 32];
     threadgroup uint tg_kpos[32];
@@ -925,7 +925,7 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
                 if (blk_needs_rel && p.d_rel > 0u) {
                     uint dist = ok ? (pos_m - kp_lane) : 0xFFFFFFFFu;
                     bool do_rel = ok && (dist < p.rel_extent);
-                    device const float* rb = do_rel ? (RelBias + ulong(dist) * ulong(p.d_rel)) : nullptr;
+                    device const float* rb = RelBias + (do_rel ? (ulong(dist) * ulong(p.d_rel)) : 0ul);
                     float rv = r_reg[i];
                     for (uint j = 0u; j < p.d_rel; ++j) {
                         float rj = simd_shuffle(rv, j);
@@ -955,32 +955,25 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
         if (lane == 0u) { tg_sg_rescale[sg] = sg_need_rescale; }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        // Rare rescale path: temporarily reuse dead tg_kv_f (8 KB) only when any row's max grew.
+        // Rare rescale path: reuse dead float tg_s[sg * 128] (same type, zero aliasing, zero extra TG barrier!).
         bool any_rescale = has_o && ((tg_sg_rescale[0] | tg_sg_rescale[1] | tg_sg_rescale[2] | tg_sg_rescale[3]) != 0u);
-        if (any_rescale) {
-            if (d_base < p.head_dim) {
-                for (uint c = 0u; c < 4u; ++c) {
-                    uint d_col = d_base + c * 8u;
-                    if (d_col >= p.head_dim) { break; }
-                    simdgroup_store(o0[c], &tg_kv_f[0u * 128u + d_col], 128ul);
-                    simdgroup_store(o1[c], &tg_kv_f[8u * 128u + d_col], 128ul);
-                }
+        if (any_rescale && d_base < p.head_dim) {
+            threadgroup float* sg_tmp = &tg_s[sg * 128u];
+            for (uint c = 0u; c < 4u; ++c) {
+                uint d_col = d_base + c * 8u;
+                if (d_col >= p.head_dim) { break; }
+                simdgroup_store(o0[c], sg_tmp, 8ul);
+                simdgroup_store(o1[c], sg_tmp + 64u, 8ul);
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint r = 0u; r < 16u; ++r) {
+                for (uint idx = lane; idx < 128u; idx += 32u) {
+                    uint r = idx >> 3u;
                     float a = tg_alpha[r];
-                    if (a != 1.0f) {
-                        tg_kv_f[r * 128u + d_base + lane] *= a;
-                    }
+                    if (a != 1.0f) { sg_tmp[idx] *= a; }
                 }
                 simdgroup_barrier(mem_flags::mem_threadgroup);
-                for (uint c = 0u; c < 4u; ++c) {
-                    uint d_col = d_base + c * 8u;
-                    if (d_col >= p.head_dim) { break; }
-                    simdgroup_load(o0[c], &tg_kv_f[0u * 128u + d_col], 128ul);
-                    simdgroup_load(o1[c], &tg_kv_f[8u * 128u + d_col], 128ul);
-                }
+                simdgroup_load(o0[c], sg_tmp, 8ul);
+                simdgroup_load(o1[c], sg_tmp + 64u, 8ul);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
 
         // Load full 32 x head_dim V directly as raw half4 into tg_kv.
@@ -1018,26 +1011,27 @@ kernel void tv_ink2p_flash_gqa_rel_sink_gate(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    // Epilogue: spill register-resident O once into dead tg_kv_f, normalize by l_sum, apply sigmoid gate.
+    // Epilogue: spill each 16x8 O tile into dead float tg_s[sg * 128], normalize by l_sum, apply sigmoid gate.
     if (d_base < p.head_dim) {
+        threadgroup float* sg_tmp = &tg_s[sg * 128u];
         for (uint c = 0u; c < 4u; ++c) {
             uint d_col = d_base + c * 8u;
             if (d_col >= p.head_dim) { break; }
-            simdgroup_store(o0[c], &tg_kv_f[0u * 128u + d_col], 128ul);
-            simdgroup_store(o1[c], &tg_kv_f[8u * 128u + d_col], 128ul);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    for (uint idx = tid; idx < 16u * 128u; idx += 128u) {
-        uint r = idx >> 7u;
-        uint d = idx & 127u;
-        if (r < q_cnt && d < p.head_dim) {
-            uint qi = q_base + r;
-            uint m = qi / group_size;
-            uint h = kh * group_size + (qi - m * group_size);
-            ulong out_i = ulong(m) * ulong(q_dim) + ulong(h * p.head_dim + d);
-            Out[out_i] = (tg_kv_f[idx] / tg_l_sum[r]) * tv_sigmoid(GateLogits[out_i]);
+            simdgroup_store(o0[c], sg_tmp, 8ul);
+            simdgroup_store(o1[c], sg_tmp + 64u, 8ul);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint idx = lane; idx < 128u; idx += 32u) {
+                uint r = idx >> 3u;
+                uint d = d_col + (idx & 7u);
+                if (r < q_cnt && d < p.head_dim) {
+                    uint qi = q_base + r;
+                    uint m = qi / group_size;
+                    uint h = kh * group_size + (qi - m * group_size);
+                    ulong out_i = ulong(m) * ulong(q_dim) + ulong(h * p.head_dim + d);
+                    Out[out_i] = (sg_tmp[idx] / tg_l_sum[r]) * tv_sigmoid(GateLogits[out_i]);
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
         }
     }
 }

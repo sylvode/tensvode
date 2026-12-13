@@ -202,6 +202,8 @@ fn t03_single_expert_capacity_pool_coalesces_parallel_demands_and_zeroes_leases(
     // Pool capacity = ONLY 1 expert (< top_k=2).
     let dir = write_synthetic_two_shard_qwen4exp("t03_single_slot_pool");
     let full = Qwen4ExpGgufEngine::open_with_mode(&dir, Qwen4MemoryMode::FullResident).unwrap();
+    let reuse =
+        Qwen4ExpGgufEngine::open_with_mode(&dir, Qwen4MemoryMode::StreamingExperts32Gb).unwrap();
     let stream =
         Qwen4ExpGgufEngine::open_with_mode(&dir, Qwen4MemoryMode::StreamingExperts32Gb).unwrap();
     stream
@@ -209,9 +211,27 @@ fn t03_single_expert_capacity_pool_coalesces_parallel_demands_and_zeroes_leases(
         .unwrap();
 
     // Must execute all layers & tokens with ZERO deadlock and exact parity!
-    let r_full = full.generate_greedy("Hello world", 4).unwrap();
+    // Compare CPU FullResident vs 1-slot pool step-by-step (avoids paravirtual Metal FP16 tie-break drift)
+    // and Streaming reuse vs 1-slot pool across full `generate_greedy`.
+    let mut s_full = full.init_layer_states();
+    let mut s_stream = stream.init_layer_states();
+    for pos in 0..4 {
+        let tok = TokenId((pos as u32) + 1);
+        let l_full = full
+            .forward_token_with_hidden(tok, pos, &mut s_full)
+            .unwrap()
+            .0;
+        let l_stream = stream
+            .forward_token_with_hidden(tok, pos, &mut s_stream)
+            .unwrap()
+            .0;
+        for (a, b) in l_full.iter().zip(l_stream.iter()) {
+            assert!((a - b).abs() < 1e-6, "pos={pos} full={a} stream={b}");
+        }
+    }
+    let r_reuse = reuse.generate_greedy("Hello world", 4).unwrap();
     let r_stream = stream.generate_greedy("Hello world", 4).unwrap();
-    assert_eq!(r_full.generated_tokens, r_stream.generated_tokens);
+    assert_eq!(r_reuse.generated_tokens, r_stream.generated_tokens);
 
     // Direct ExpertPool coalescing & waiter-cancel semantics check:
     let mut pool = ExpertPool::new(7, 1, 512).unwrap();

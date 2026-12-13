@@ -139,6 +139,7 @@ fn scalar_dot_f32(lhs: &[f32], rhs: &[f32]) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(unused_unsafe)]
 unsafe fn hsum256_ps(v: core::arch::x86_64::__m256) -> f32 {
     use core::arch::x86_64::{
         _mm_add_ps, _mm_add_ss, _mm_cvtss_f32, _mm_movehl_ps, _mm_shuffle_ps,
