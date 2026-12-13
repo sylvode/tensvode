@@ -1,5 +1,6 @@
 //! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
+pub mod arch_frontier;
 pub mod hw_autotune;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
@@ -27,6 +28,10 @@ pub mod sensenova_loop;
 pub mod vision_gguf;
 pub mod vision_image;
 pub mod vision_mmproj;
+pub use arch_frontier::{
+    DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
+    gemma3_gqa_decode_step,
+};
 pub use hw_autotune::{
     HardwareProfile, Qwen4AutoTuneConfig, detect_hardware_profile, resolve_qwen4_autotune,
 };

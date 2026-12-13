@@ -5,16 +5,17 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
-    AudioEncoderConfig, AudioGgufEncoder, DecodedRgbImage, EncodedAudioTokens, EncodedVideoTokens,
-    EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler, ExpertStreamingMetrics,
-    Inkling2ChatSession, Inkling2GgufEngine, LookaheadMode, MmprojGgufVisionEncoder,
+    AudioEncoderConfig, AudioGgufEncoder, DecodedRgbImage, DeepSeekMlaConfig, EncodedAudioTokens,
+    EncodedVideoTokens, EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler,
+    ExpertStreamingMetrics, Gemma3AttentionConfig, Inkling2ChatSession, Inkling2GgufEngine,
+    Llama4IropeConfig, LookaheadMode, MlaCompressedKvCache, MmprojGgufVisionEncoder,
     MobileMemoryBudgetInput, MobileMemoryBudgetPlan, MobileModelFamily, ModelProbeReport,
     MultimodalEmbeddingSplicer, MultimodalSpan, QuantBackendSupportRow, Qwen4ExpGgufEngine,
     Qwen4GenerateReport, Qwen4MemoryMode, Qwen4MultiSlotBatchReport, Qwen4SlotOutput,
     ReclaimOutcome, RequestedMobileBackend, SplicedMultimodalSequence, VideoEncoderConfig,
-    VideoGgufEncoder, discover_sibling_mmproj, format_inkling2_turn_prompt, ggml_type_name,
-    is_inkling2_loop_gguf, is_qwen4exp_gguf, probe_local_model, quant_backend_support_matrix,
-    resolve_mobile_backend,
+    VideoGgufEncoder, discover_sibling_mmproj, format_inkling2_turn_prompt, gemma3_gqa_decode_step,
+    ggml_type_name, is_inkling2_loop_gguf, is_qwen4exp_gguf, probe_local_model,
+    quant_backend_support_matrix, resolve_mobile_backend,
 };
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};

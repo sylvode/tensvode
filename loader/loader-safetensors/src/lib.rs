@@ -1,5 +1,12 @@
 //! `tensvode-loader-safetensors` — Strict zero-hole contiguous SafeTensors parser with official
-//! HuggingFace `safetensors` crate bidirectional verification and multi-dtype decoding.
+//! HuggingFace `safetensors` crate bidirectional verification, multi-dtype decoding, and native
+//! MLX 4-bit/8-bit affine group-quantized direct loading.
+
+pub mod mlx_quant;
+pub use mlx_quant::{
+    MlxAffineMatrix, MlxQuantConfig, SafetensorsDirProbe, dot_mlx_q4_row_f32, dot_mlx_q8_row_f32,
+    probe_safetensors_dir,
+};
 
 use safetensors::SafeTensors;
 use std::collections::BTreeMap;
