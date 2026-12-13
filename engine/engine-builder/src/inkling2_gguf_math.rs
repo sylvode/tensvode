@@ -1,0 +1,237 @@
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0_f32 / (1.0_f32 + (-x).exp())
+}
+
+fn rms_norm_no_gamma(x: &[f32], eps: f32) -> Vec<f32> {
+    let mut sum_sq = 0.0_f32;
+    for &v in x {
+        sum_sq += v * v;
+    }
+    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    x.iter().map(|&v| v * inv).collect()
+}
+
+fn rms_norm_no_gamma_in_place(x: &mut [f32], eps: f32) {
+    let mut sum_sq = 0.0_f32;
+    for &v in x.iter() {
+        sum_sq += v * v;
+    }
+    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    for v in x.iter_mut() {
+        *v *= inv;
+    }
+}
+
+fn rms_norm_with_weight(x: &[f32], w: &[f32], eps: f32) -> Vec<f32> {
+    let mut sum_sq = 0.0_f32;
+    for &v in x {
+        sum_sq += v * v;
+    }
+    let inv = 1.0_f32 / (sum_sq / (x.len() as f32) + eps).sqrt();
+    x.iter()
+        .zip(w.iter())
+        .map(|(&v, &wv)| v * inv * wv)
+        .collect()
+}
+
+fn l2_clip_scaled_in_place(v: &mut [f32], scale: Option<&[f32]>, threshold: f32) {
+    if let Some(sc) = scale {
+        for (x, &s) in v.iter_mut().zip(sc.iter()) {
+            *x *= s;
+        }
+    }
+    let mut sum_sq = 0.0_f32;
+    for &x in v.iter() {
+        sum_sq += x * x;
+    }
+    let norm = sum_sq.sqrt();
+    if norm > threshold {
+        let factor = threshold / norm;
+        for x in v.iter_mut() {
+            *x *= factor;
+        }
+    }
+}
+
+/// Depth attention over normalized block residual outputs (`blocks_norm`) and `cur`.
+fn mix_depth(
+    blocks_norm: &[Vec<f32>],
+    cur: &[f32],
+    query: &[f32],
+    n_queries: usize,
+    n_embd: usize,
+) -> Vec<Vec<f32>> {
+    let cur_norm = rms_norm_no_gamma(cur, 1e-6_f32);
+    let n_states = blocks_norm.len() + 1;
+    let inv_sqrt = 1.0_f32 / (n_embd as f32).sqrt();
+    let mut outputs = Vec::with_capacity(n_queries);
+    let mut scores = vec![0.0_f32; n_states];
+
+    for q_idx in 0..n_queries {
+        let qv = &query[q_idx * n_embd..(q_idx + 1) * n_embd];
+        let mut max_s = f32::NEG_INFINITY;
+        for (i, st) in blocks_norm.iter().enumerate() {
+            let mut dot = 0.0_f32;
+            for (&a, &b) in st.iter().zip(qv.iter()) {
+                dot += a * b;
+            }
+            let s = dot * inv_sqrt;
+            scores[i] = s;
+            if s > max_s {
+                max_s = s;
+            }
+        }
+        let mut cur_dot = 0.0_f32;
+        for (&a, &b) in cur_norm.iter().zip(qv.iter()) {
+            cur_dot += a * b;
+        }
+        let cur_s = cur_dot * inv_sqrt;
+        scores[n_states - 1] = cur_s;
+        if cur_s > max_s {
+            max_s = cur_s;
+        }
+
+        let mut sum_e = 0.0_f32;
+        for s in &mut scores {
+            *s = (*s - max_s).exp();
+            sum_e += *s;
+        }
+        let inv_sum = 1.0_f32 / sum_e;
+        let mut acc = vec![0.0_f32; n_embd];
+        for (i, st) in blocks_norm.iter().enumerate() {
+            let w = scores[i] * inv_sum;
+            for (dst, &sv) in acc.iter_mut().zip(st.iter()) {
+                *dst += w * sv;
+            }
+        }
+        let w_cur = scores[n_states - 1] * inv_sum;
+        for (dst, &sv) in acc.iter_mut().zip(cur_norm.iter()) {
+            *dst += w_cur * sv;
+        }
+        outputs.push(acc);
+    }
+    outputs
+}
+
+/// Low-rank cross-pass loop controller: `(1 - forget) * cur + gain * message`.
+fn apply_loop_control(cur: &[f32], message: &[f32], ctrl: &LoopControllerWeights) -> Vec<f32> {
+    let n_embd = cur.len();
+    let cur_n = rms_norm_no_gamma(cur, 1e-6_f32);
+    let msg_n = rms_norm_no_gamma(message, 1e-6_f32);
+    let mut gate_in = Vec::with_capacity(2 * n_embd);
+    gate_in.extend_from_slice(&cur_n);
+    gate_in.extend_from_slice(&msg_n);
+    let h = ctrl.ctrl_down.matvec(&gate_in);
+    let gain = ctrl.ctrl_gain.matvec(&h);
+    let forget = ctrl.ctrl_forget.matvec(&h);
+    let mut out = vec![0.0_f32; n_embd];
+    for i in 0..n_embd {
+        let g = gain[i].tanh();
+        let f = forget[i].tanh();
+        out[i] = cur[i] - f * cur[i] + g * message[i];
+    }
+    out
+}
+
+fn select_top_k_sigmoid(
+    logits: &[f32],
+    bias: Option<&[f32]>,
+    top_k: usize,
+    scale: f32,
+) -> (Vec<usize>, Vec<f32>) {
+    let probs: Vec<f32> = logits.iter().map(|&l| sigmoid_f32(l)).collect();
+    let mut scored: Vec<(usize, f32)> = probs
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let b = bias.and_then(|arr| arr.get(i).copied()).unwrap_or(0.0_f32);
+            (i, p + b)
+        })
+        .collect();
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(top_k.min(scored.len()));
+
+    let mut ids = Vec::with_capacity(scored.len());
+    let mut weights = Vec::with_capacity(scored.len());
+    let mut w_sum = 0.0_f32;
+    for (idx, _) in scored {
+        let p = probs[idx];
+        ids.push(idx);
+        weights.push(p);
+        w_sum += p;
+    }
+    let denom = (w_sum + 1e-20_f32).max(1e-20_f32);
+    for w in &mut weights {
+        *w = (*w / denom) * scale;
+    }
+    (ids, weights)
+}
+
+fn argmax_f32(values: &[f32]) -> u32 {
+    let mut best_idx = 0_usize;
+    let mut best_val = f32::NEG_INFINITY;
+    for (i, &v) in values.iter().enumerate() {
+        if v > best_val {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    best_idx as u32
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn causal_short_conv_matches_static_and_dynamic_taps() {
+        let mut st = CausalShortConvState::new(4, 4);
+        let weight = vec![0.1_f32; 16];
+        let dyn_taps = vec![0.5_f32, 0.25, 0.125, 0.0625, 0.5, 0.25, 0.125, 0.0625];
+        let y0 = st.step(&[1.0, 2.0, 3.0, 4.0], &weight, Some(&dyn_taps), 4);
+        for (i, &val) in y0.iter().enumerate() {
+            let expected = (1.6_f32 * ((i + 1) as f32)) / 3.0_f32;
+            assert!(
+                (val - expected).abs() < 1e-5,
+                "step0 mismatch at {i}: {val} vs {expected}"
+            );
+        }
+        let y1 = st.step(&[0.0, 0.0, 0.0, 0.0], &weight, Some(&dyn_taps), 4);
+        for (i, &val) in y1.iter().enumerate() {
+            let expected = (0.35_f32 * ((i + 1) as f32)) / 3.0_f32;
+            assert!(
+                (val - expected).abs() < 1e-5,
+                "step1 mismatch at {i}: {val} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn sigmoid_top_k_uses_bias_only_for_selection_and_scales_unbiased_probs() {
+        let logits = vec![-2.0_f32, 0.0, 2.0, 1.0];
+        let bias = vec![5.0_f32, 0.0, 0.0, 0.0];
+        let (ids, weights) = select_top_k_sigmoid(&logits, Some(&bias), 2, 8.0);
+        assert_eq!(ids, vec![0, 2]);
+        let p0 = sigmoid_f32(-2.0);
+        let p2 = sigmoid_f32(2.0);
+        let sum = p0 + p2;
+        assert!((weights[0] - (p0 / sum) * 8.0).abs() < 1e-5);
+        assert!((weights[1] - (p2 / sum) * 8.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn depth_mix_and_l2_clip_preserve_finite_bounds() {
+        let b0 = rms_norm_no_gamma(&[1.0, 2.0, 3.0, 4.0], 1e-6);
+        let cur = vec![4.0, 3.0, 2.0, 1.0];
+        let q = vec![0.5, -0.5, 0.25, 0.25];
+        let mixed = mix_depth(&[b0], &cur, &q, 1, 4);
+        assert_eq!(mixed.len(), 1);
+        assert!(mixed[0].iter().all(|v| v.is_finite()));
+
+        let mut v = vec![30.0_f32, 40.0];
+        l2_clip_scaled_in_place(&mut v, None, 10.0);
+        let norm = (v[0] * v[0] + v[1] * v[1]).sqrt();
+        assert!((norm - 10.0).abs() < 1e-4);
+    }
+}

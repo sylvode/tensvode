@@ -3,7 +3,8 @@
 //! on Apple Silicon Metal.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use std::time::Instant;
 
@@ -140,6 +141,66 @@ impl AdaptiveSpecGuard {
     }
 }
 
+/// Request-scoped exclusive session gate with monotonic epoch tracking (`TV-01`).
+///
+/// Separate from the internal device state mutex so a request holds exclusive ownership
+/// from `reset_state` through `prefill`, `step_first_token`, decode, and EOS/cleanup
+/// without re-entrant locking. Each acquisition advances `epoch` so delayed completions
+/// from cancelled or retired requests can never mutate a reused session.
+#[derive(Debug)]
+pub(crate) struct SessionLeaseGate {
+    gate: Mutex<()>,
+    epoch: AtomicU64,
+}
+
+impl SessionLeaseGate {
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn new() -> Self {
+        Self {
+            gate: Mutex::new(()),
+            epoch: AtomicU64::new(0),
+        }
+    }
+
+    pub(crate) fn acquire(&self) -> CoreResult<SessionLeaseGuard<'_>> {
+        let guard = self.gate.lock().map_err(|_| {
+            CoreError::HandlePoisoned("Inkling2 request session lease mutex poisoned")
+        })?;
+        let epoch = self.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(SessionLeaseGuard {
+            _guard: guard,
+            epoch,
+        })
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn current_epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) fn accepts_epoch(&self, candidate_epoch: u64) -> bool {
+        candidate_epoch != 0 && candidate_epoch == self.current_epoch()
+    }
+}
+
+/// Exclusive request-scoped lease guard over a single resident Inkling2 Metal session.
+pub(crate) struct SessionLeaseGuard<'a> {
+    _guard: MutexGuard<'a, ()>,
+    epoch: u64,
+}
+
+impl SessionLeaseGuard<'_> {
+    #[must_use]
+    #[allow(dead_code)]
+    pub(crate) const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 struct ResidentInkling2Inner {
     session: MetalResidentInkling2Session,
@@ -153,12 +214,15 @@ struct ResidentInkling2Inner {
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) struct ResidentInkling2Driver {
+    session_gate: SessionLeaseGate,
     inner: Mutex<ResidentInkling2Inner>,
     has_dspark: bool,
 }
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
-pub(crate) struct ResidentInkling2Driver;
+pub(crate) struct ResidentInkling2Driver {
+    session_gate: SessionLeaseGate,
+}
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 impl ResidentInkling2Driver {
@@ -457,6 +521,7 @@ impl ResidentInkling2Driver {
             .unwrap_or(false);
 
         Ok(Some(Self {
+            session_gate: SessionLeaseGate::new(),
             inner: Mutex::new(ResidentInkling2Inner {
                 session,
                 drafter,
@@ -468,6 +533,10 @@ impl ResidentInkling2Driver {
             }),
             has_dspark,
         }))
+    }
+
+    pub(crate) fn acquire_session_lease(&self) -> CoreResult<SessionLeaseGuard<'_>> {
+        self.session_gate.acquire()
     }
 
     #[must_use]
@@ -862,6 +931,10 @@ impl ResidentInkling2Driver {
         false
     }
 
+    pub(crate) fn acquire_session_lease(&self) -> CoreResult<SessionLeaseGuard<'_>> {
+        self.session_gate.acquire()
+    }
+
     pub(crate) fn reset_state(&self) -> CoreResult<()> {
         Ok(())
     }
@@ -1242,8 +1315,12 @@ fn try_read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult<Option
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::AdaptiveSpecGuard;
+    use super::{AdaptiveSpecGuard, SessionLeaseGate};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Barrier, Mutex};
+    use std::thread;
 
     #[test]
     fn adaptive_guard_disables_when_spec_slower_than_ar() {
@@ -1278,5 +1355,93 @@ mod tests {
             assert!(!forced.record_spec_step(80.0, 1));
         }
         assert!(!forced.is_disabled());
+    }
+
+    #[test]
+    fn t01_t02_session_lease_serializes_interleaved_requests_and_rejects_stale_epochs() {
+        struct MockDeviceState {
+            owner: u32,
+            kv: Vec<u32>,
+        }
+        let gate = Arc::new(SessionLeaseGate::new());
+        let dev = Arc::new(Mutex::new(MockDeviceState {
+            owner: 0,
+            kv: Vec::new(),
+        }));
+        let start_barrier = Arc::new(Barrier::new(2));
+
+        let run_req = |gate: Arc<SessionLeaseGate>,
+                       dev: Arc<Mutex<MockDeviceState>>,
+                       barrier: Arc<Barrier>,
+                       req_id: u32,
+                       prompt: Vec<u32>| {
+            thread::spawn(move || {
+                barrier.wait();
+                let lease = gate.acquire().unwrap();
+                let my_epoch = lease.epoch();
+                // Separate inner lock calls simulating reset -> prefill -> step1 -> decode
+                {
+                    let mut st = dev.lock().unwrap();
+                    st.owner = req_id;
+                    st.kv.clear();
+                }
+                thread::yield_now();
+                {
+                    let mut st = dev.lock().unwrap();
+                    assert_eq!(st.owner, req_id, "session state clobbered before prefill");
+                    st.kv.extend_from_slice(&prompt);
+                }
+                thread::yield_now();
+                let mut emitted = Vec::new();
+                for step in 0..4_u32 {
+                    let mut st = dev.lock().unwrap();
+                    assert_eq!(st.owner, req_id, "session state clobbered during decode");
+                    let tok = st.kv.iter().copied().sum::<u32>() + step;
+                    st.kv.push(tok);
+                    emitted.push(tok);
+                }
+                assert!(gate.accepts_epoch(my_epoch));
+                (my_epoch, emitted)
+            })
+        };
+
+        let p_a = vec![10, 20, 30];
+        let p_b = vec![100, 200, 300];
+        let h_a = run_req(
+            Arc::clone(&gate),
+            Arc::clone(&dev),
+            Arc::clone(&start_barrier),
+            1,
+            p_a,
+        );
+        let h_b = run_req(
+            Arc::clone(&gate),
+            Arc::clone(&dev),
+            Arc::clone(&start_barrier),
+            2,
+            p_b,
+        );
+        let (ep_a, out_a) = h_a.join().unwrap();
+        let (ep_b, out_b) = h_b.join().unwrap();
+
+        assert_ne!(ep_a, ep_b);
+        // Deterministic serial baselines:
+        assert_eq!(out_a, vec![60, 121, 243, 487]);
+        assert_eq!(out_b, vec![600, 1201, 2403, 4807]);
+
+        // T02: Stale delayed completion from cancelled epoch A must be rejected after slot reuse B.
+        let cleaned_once = AtomicUsize::new(0);
+        let stale_epoch = {
+            let lease_a = gate.acquire().unwrap();
+            let ep = lease_a.epoch();
+            // Simulate cancel & single cleanup of A before releasing lease
+            cleaned_once.fetch_add(1, Ordering::SeqCst);
+            ep
+        };
+        let lease_b = gate.acquire().unwrap();
+        assert!(lease_b.epoch() > stale_epoch);
+        assert!(!gate.accepts_epoch(stale_epoch));
+        assert!(gate.accepts_epoch(lease_b.epoch()));
+        assert_eq!(cleaned_once.load(Ordering::SeqCst), 1);
     }
 }
