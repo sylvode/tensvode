@@ -2,7 +2,7 @@
 //! launch-lease state machine and per-allocation `CompletionSet` merging.
 
 use std::sync::Mutex;
-use tensvode_backend_event::{CompletionSet, SubmissionTicket, TicketIssuer};
+pub use tensvode_backend_event::{CompletionSet, SubmissionTicket, TicketIssuer, TimelineId};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::{AllocationId, DeviceId};
 use tensvode_cuda_device::DynamicCudaDriver;

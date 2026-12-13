@@ -8,11 +8,16 @@
 
 pub mod async_slab;
 pub mod chacha20poly1305;
+pub mod pd_handoff;
 pub mod pd_transfer;
 
 pub use crate::async_slab::{
     AsyncSlabIoLink, EncryptedSlabStore, SLAB_PAGE_SIZE, SlabReadBatchHandle, SlabReadRequest,
     SlabSlotMeta, SlabWriteBatchHandle, SlabWriteRequest, compute_branch_commitment,
+};
+pub use crate::pd_handoff::{
+    HandoffInstallOutcome, PdHandoffCoordinator, PdHandoffEnvelope, PdLayoutSignature,
+    SourceLeaseState,
 };
 pub use crate::pd_transfer::{
     ChunkPlacement, ChunkPlacementDirectory, EncryptedKvTransferChannel, EncryptedKvTransferClient,

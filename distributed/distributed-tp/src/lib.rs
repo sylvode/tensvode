@@ -164,6 +164,146 @@ fn matmul_f32_ref(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32
     out
 }
 
+/// Multi-layer Megatron-LM tensor-parallel MLP block weights (`[hidden -> ffn -> hidden]`).
+#[derive(Clone, Debug)]
+pub struct TpMlpLayerWeights {
+    pub rms_gamma: Vec<f32>, // Replicated [hidden]
+    pub w_up: Vec<f32>,      // [hidden, ffn] (ColumnParallel split across ffn)
+    pub w_down: Vec<f32>,    // [ffn, hidden] (RowParallel split across ffn)
+}
+
+/// Telemetry from executing a full multi-layer model under `tp_size` (`T13`).
+#[derive(Clone, Debug)]
+pub struct TpParityReport {
+    pub tp_size: usize,
+    pub layer_outputs: Vec<Vec<f32>>,
+    pub final_logits: Vec<f32>,
+    pub generated_tokens: Vec<usize>,
+    pub allreduce_calls: usize,
+    pub allreduce_bytes: usize,
+}
+
+fn rms_norm_replicated(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
+    let sum_sq: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let inv = (1.0_f64 / (sum_sq / (x.len() as f64) + f64::from(eps)).sqrt()) as f32;
+    x.iter()
+        .zip(gamma.iter())
+        .map(|(&v, &g)| v * inv * g)
+        .collect()
+}
+
+fn silu_f32(x: f32) -> f32 {
+    x / (1.0_f32 + (-x).exp())
+}
+
+/// Executes an N-layer Megatron-LM transformer MLP stack + LM head under `tp_size` ranks
+/// (`1`, `2`, `4`, ...), returning layer-wise hidden states, final logits, greedy tokens, and
+/// exact AllReduce communication volume for TP1/TP2/TP4 numerical parity verification (`T13`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_multi_layer_tp_generation(
+    embed_table: &[f32],
+    layers: &[TpMlpLayerWeights],
+    final_gamma: &[f32],
+    lm_head: &[f32],
+    hidden: usize,
+    ffn: usize,
+    vocab: usize,
+    tp_size: usize,
+    start_token: usize,
+    steps: usize,
+) -> CoreResult<TpParityReport> {
+    if tp_size == 0 || ffn % tp_size != 0 {
+        return Err(CoreError::InvalidLayout(
+            "ffn dimension must be cleanly divisible by tp_size",
+        ));
+    }
+    let ffn_shard = ffn / tp_size;
+
+    // Pre-shard weights per rank cleanly.
+    let mut up_shards: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(layers.len()); tp_size];
+    let mut dn_shards: Vec<Vec<Vec<f32>>> = vec![Vec::with_capacity(layers.len()); tp_size];
+    for layer in layers {
+        for rank in 0..tp_size {
+            let c0 = rank * ffn_shard;
+            let mut w_up_r = vec![0.0_f32; hidden * ffn_shard];
+            for h in 0..hidden {
+                for c in 0..ffn_shard {
+                    w_up_r[h * ffn_shard + c] = layer.w_up[h * ffn + (c0 + c)];
+                }
+            }
+            let mut w_dn_r = vec![0.0_f32; ffn_shard * hidden];
+            for c in 0..ffn_shard {
+                for h in 0..hidden {
+                    w_dn_r[c * hidden + h] = layer.w_down[(c0 + c) * hidden + h];
+                }
+            }
+            up_shards[rank].push(w_up_r);
+            dn_shards[rank].push(w_dn_r);
+        }
+    }
+
+    let mut cur_tok = start_token % vocab;
+    let mut generated_tokens = Vec::with_capacity(steps);
+    let mut first_layer_outputs = Vec::new();
+    let mut first_logits = Vec::new();
+    let mut allreduce_calls = 0_usize;
+    let mut allreduce_bytes = 0_usize;
+
+    for step in 0..steps {
+        let mut h = embed_table[cur_tok * hidden..(cur_tok + 1) * hidden].to_vec();
+        let mut step_layers = Vec::with_capacity(layers.len());
+        for (l_idx, layer) in layers.iter().enumerate() {
+            // Replicated RMSNorm (never reduce norm across TP!).
+            let xn = rms_norm_replicated(&h, &layer.rms_gamma, 1e-6);
+            // ColumnParallel up + local SiLU + RowParallel partial down per rank.
+            let mut sum_acc = vec![0.0_f64; hidden];
+            for rank in 0..tp_size {
+                let mut up_r =
+                    column_parallel_forward(&xn, &up_shards[rank][l_idx], 1, hidden, ffn_shard)?;
+                for v in &mut up_r {
+                    *v = silu_f32(*v);
+                }
+                let partial = matmul_f32_ref(&up_r, &dn_shards[rank][l_idx], 1, ffn_shard, hidden);
+                for (dst, &pv) in sum_acc.iter_mut().zip(partial.iter()) {
+                    *dst += f64::from(pv);
+                }
+            }
+            if tp_size > 1 {
+                allreduce_calls += 1;
+                // Ring AllReduce traffic per rank = 2 * (P - 1) / P * bytes.
+                allreduce_bytes +=
+                    2 * (tp_size - 1) * hidden * core::mem::size_of::<f32>() / tp_size;
+            }
+            for i in 0..hidden {
+                h[i] += sum_acc[i] as f32;
+            }
+            step_layers.push(h.clone());
+        }
+        let hn = rms_norm_replicated(&h, final_gamma, 1e-6);
+        let logits = matmul_f32_ref(&hn, lm_head, 1, hidden, vocab);
+        let next_tok = logits
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map_or(0, |(idx, _)| idx);
+        if step == 0 {
+            first_layer_outputs = step_layers;
+            first_logits = logits;
+        }
+        generated_tokens.push(next_tok);
+        cur_tok = next_tok;
+    }
+
+    Ok(TpParityReport {
+        tp_size,
+        layer_outputs: first_layer_outputs,
+        final_logits: first_logits,
+        generated_tokens,
+        allreduce_calls,
+        allreduce_bytes,
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -256,5 +396,98 @@ mod tests {
         assert!((y0[0] - y_dense[0]).abs() < 1e-6 && (y0[1] - y_dense[1]).abs() < 1e-6);
         assert_eq!(y0, y1);
         assert_eq!(dx0, dx1);
+    }
+
+    #[test]
+    fn t13_tp1_tp2_tp4_multilayer_hidden_logits_and_tokens_match_exactly() {
+        let hidden = 16_usize;
+        let ffn = 32_usize;
+        let vocab = 24_usize;
+        let n_layers = 4_usize;
+
+        let synth = |len: usize, seed: u64| -> Vec<f32> {
+            let mut s = seed;
+            (0..len)
+                .map(|_| {
+                    s = s
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((s >> 40) as f32) / ((1_u32 << 24) as f32);
+                    (u - 0.5) * 0.4
+                })
+                .collect()
+        };
+
+        let embed = synth(vocab * hidden, 101);
+        let layers: Vec<TpMlpLayerWeights> = (0..n_layers)
+            .map(|l| TpMlpLayerWeights {
+                rms_gamma: vec![1.0_f32; hidden],
+                w_up: synth(hidden * ffn, 200 + l as u64),
+                w_down: synth(ffn * hidden, 300 + l as u64),
+            })
+            .collect();
+        let final_gamma = vec![1.0_f32; hidden];
+        let lm_head = synth(hidden * vocab, 999);
+
+        let tp1 = run_multi_layer_tp_generation(
+            &embed,
+            &layers,
+            &final_gamma,
+            &lm_head,
+            hidden,
+            ffn,
+            vocab,
+            1,
+            3,
+            8,
+        )
+        .unwrap();
+        let tp2 = run_multi_layer_tp_generation(
+            &embed,
+            &layers,
+            &final_gamma,
+            &lm_head,
+            hidden,
+            ffn,
+            vocab,
+            2,
+            3,
+            8,
+        )
+        .unwrap();
+        let tp4 = run_multi_layer_tp_generation(
+            &embed,
+            &layers,
+            &final_gamma,
+            &lm_head,
+            hidden,
+            ffn,
+            vocab,
+            4,
+            3,
+            8,
+        )
+        .unwrap();
+
+        assert_eq!(tp1.allreduce_calls, 0);
+        assert_eq!(tp2.allreduce_calls, n_layers * 8);
+        assert_eq!(tp4.allreduce_calls, n_layers * 8);
+        assert!(tp4.allreduce_bytes > tp2.allreduce_bytes);
+
+        // Layer-by-layer hidden error < 1e-5 across TP1, TP2, TP4
+        for l in 0..n_layers {
+            for i in 0..hidden {
+                assert!((tp1.layer_outputs[l][i] - tp2.layer_outputs[l][i]).abs() < 1e-5);
+                assert!((tp1.layer_outputs[l][i] - tp4.layer_outputs[l][i]).abs() < 1e-5);
+            }
+        }
+        // Final logits error < 1e-5
+        for v in 0..vocab {
+            assert!((tp1.final_logits[v] - tp2.final_logits[v]).abs() < 1e-5);
+            assert!((tp1.final_logits[v] - tp4.final_logits[v]).abs() < 1e-5);
+        }
+        // Deterministic greedy token-for-token parity
+        assert_eq!(tp1.generated_tokens, tp2.generated_tokens);
+        assert_eq!(tp1.generated_tokens, tp4.generated_tokens);
     }
 }
