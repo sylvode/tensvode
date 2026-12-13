@@ -9,7 +9,7 @@ use std::ffi::{CStr, c_char, c_void};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 
 use tensvode_core_types::{IsolationDomainId, RequestId};
@@ -18,6 +18,21 @@ use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::create_tier0_engine;
 use tensvode_runtime_cancel::CancellationToken;
 use tensvode_runtime_request::{ClassifyRequest, GenerateRequest, LengthOverflowPolicy};
+
+pub mod mobile_session;
+pub use mobile_session::{
+    TV_BACKEND_AUTO, TV_BACKEND_CPU, TV_BACKEND_METAL, TV_BACKEND_VULKAN,
+    TV_EFFECTIVE_CPU_FULL_RESIDENT, TV_EFFECTIVE_CPU_QUANT_STREAMING,
+    TV_EFFECTIVE_METAL_FULL_RESIDENT, TV_EFFECTIVE_METAL_HYBRID_STREAMING,
+    TV_LES_MODE_ACTIVE_ONE_LAYER, TV_LES_MODE_OFF, TV_LES_MODE_SHADOW_OBSERVE, TV_MEMORY_MODE_AUTO,
+    TV_MEMORY_MODE_FULL_RESIDENT, TV_MEMORY_MODE_STREAMING_EXPERTS, TV_MODEL_FAMILY_DENSE_GGUF,
+    TV_MODEL_FAMILY_HF_DIR, TV_MODEL_FAMILY_INKLING2, TV_MODEL_FAMILY_QWEN4EXP,
+    TV_MODEL_FAMILY_TIER0, TV_MODEL_FAMILY_UNKNOWN, TV_PRESSURE_CRITICAL, TV_PRESSURE_LOW,
+    TV_PRESSURE_MODERATE, TV_PRESSURE_NORMAL, TV_SESSION_ABI_VERSION, TvModelProbeInfo,
+    TvSessionConfig, TvSessionMetrics, tv_model_probe, tv_session_cancel,
+    tv_session_generate_stream, tv_session_get_metrics, tv_session_notify_memory_pressure,
+    tv_session_open,
+};
 
 pub type TvHandle = u64;
 pub const TV_INVALID_HANDLE: TvHandle = 0;
@@ -29,6 +44,8 @@ pub const TV_ERR_RUNTIME: i32 = -3;
 pub const TV_ERR_POISONED: i32 = -4;
 pub const TV_ERR_WOULD_DEADLOCK: i32 = -5;
 pub const TV_ERR_SHUTTING_DOWN: i32 = -6;
+pub const TV_ERR_UNSUPPORTED_ABI: i32 = -7;
+pub const TV_ERR_RESOURCE_EXHAUSTED: i32 = -8;
 
 /// C streaming delta callback: `void (*cb)(const uint8_t* utf8_ptr, size_t len, void* userdata)`.
 pub type TvTokenCallback = Option<unsafe extern "C" fn(*const u8, usize, *mut c_void)>;
@@ -41,23 +58,38 @@ enum SlotPhase {
     Poisoned,
 }
 
-struct HandleSlot {
-    generation: NonZeroU32,
+#[derive(Clone)]
+pub(crate) enum SessionPayload {
+    Tier0(TensvodeEngine),
+    Qwen4(Arc<mobile_session::Qwen4MobileSession>),
+    Inkling2(Arc<mobile_session::Inkling2MobileSession>),
+}
+
+impl SessionPayload {
+    fn shutdown_if_tier0(self) {
+        if let Self::Tier0(eng) = self {
+            let _ = eng.shutdown();
+        }
+    }
+}
+
+pub(crate) struct HandleSlot {
+    pub(crate) generation: NonZeroU32,
     phase: SlotPhase,
     in_flight_calls: usize,
     in_flight_callbacks: usize,
-    engine: Option<TensvodeEngine>,
-    cancel: CancellationToken,
+    engine: Option<SessionPayload>,
+    pub(crate) cancel: CancellationToken,
 }
 
-struct GlobalFfiState {
+pub(crate) struct GlobalFfiState {
     shutting_down: bool,
-    slots: Vec<HandleSlot>,
+    pub(crate) slots: Vec<HandleSlot>,
     worker_threads: Vec<JoinHandle<()>>,
 }
 
-struct GlobalFfiTable {
-    mu: Mutex<GlobalFfiState>,
+pub(crate) struct GlobalFfiTable {
+    pub(crate) mu: Mutex<GlobalFfiState>,
     cv: Condvar,
 }
 
@@ -69,7 +101,7 @@ thread_local! {
     static LAST_FFI_ERROR: RefCell<Vec<u8>> = RefCell::new(vec![0]);
 }
 
-fn table() -> &'static GlobalFfiTable {
+pub(crate) fn table() -> &'static GlobalFfiTable {
     FFI_TABLE.get_or_init(|| GlobalFfiTable {
         mu: Mutex::new(GlobalFfiState {
             shutting_down: false,
@@ -80,7 +112,7 @@ fn table() -> &'static GlobalFfiTable {
     })
 }
 
-fn set_last_error(msg: &str) {
+pub(crate) fn set_last_error(msg: &str) {
     LAST_FFI_ERROR.with(|buf| {
         let mut b = buf.borrow_mut();
         b.clear();
@@ -99,7 +131,7 @@ fn pack_handle(slot_idx: u32, generation: NonZeroU32) -> TvHandle {
 }
 
 #[inline]
-fn unpack_handle(h: TvHandle) -> Option<(usize, NonZeroU32)> {
+pub(crate) fn unpack_handle(h: TvHandle) -> Option<(usize, NonZeroU32)> {
     let gen_raw = (h >> 32) as u32;
     let slot_idx = (h & 0xFFFF_FFFF) as usize;
     NonZeroU32::new(gen_raw).map(|g| (slot_idx, g))
@@ -112,8 +144,8 @@ fn next_nonzero_gen(cur: NonZeroU32) -> NonZeroU32 {
 }
 
 /// Retires slot when `Closing` and `in_flight_calls == 0 && in_flight_callbacks == 0`.
-/// Returns any `TensvodeEngine` payload so the caller drops it OUTSIDE the table mutex!
-fn maybe_finalize_slot_locked(slot: &mut HandleSlot) -> Option<TensvodeEngine> {
+/// Returns any `SessionPayload` so the caller drops it OUTSIDE the table mutex!
+fn maybe_finalize_slot_locked(slot: &mut HandleSlot) -> Option<SessionPayload> {
     if slot.phase == SlotPhase::Closing
         && slot.in_flight_calls == 0
         && slot.in_flight_callbacks == 0
@@ -127,8 +159,53 @@ fn maybe_finalize_slot_locked(slot: &mut HandleSlot) -> Option<TensvodeEngine> {
     None
 }
 
-/// Acquires an in-flight call lease on `handle`, returning `(slot_idx, engine_clone, cancel_clone)`.
-fn acquire_call_lease(handle: TvHandle) -> Result<(usize, TensvodeEngine, CancellationToken), i32> {
+pub(crate) fn insert_session_payload(payload: SessionPayload) -> Result<TvHandle, i32> {
+    let tbl = table();
+    let Ok(mut st) = tbl.mu.lock() else {
+        set_last_error("global FFI table mutex poisoned");
+        return Err(TV_ERR_POISONED);
+    };
+    if st.shutting_down && st.worker_threads.is_empty() {
+        st.shutting_down = false;
+    }
+    if st.shutting_down {
+        set_last_error("cannot create engine while global shutdown is in progress");
+        return Err(TV_ERR_SHUTTING_DOWN);
+    }
+    let handle = if let Some((idx, slot)) = st
+        .slots
+        .iter_mut()
+        .enumerate()
+        .find(|(_, s)| s.phase == SlotPhase::Vacant)
+    {
+        slot.phase = SlotPhase::Active;
+        slot.in_flight_calls = 0;
+        slot.in_flight_callbacks = 0;
+        slot.engine = Some(payload);
+        slot.cancel = CancellationToken::new();
+        pack_handle(idx as u32, slot.generation)
+    } else {
+        let idx = st.slots.len();
+        let gen_init = NonZeroU32::MIN;
+        st.slots.push(HandleSlot {
+            generation: gen_init,
+            phase: SlotPhase::Active,
+            in_flight_calls: 0,
+            in_flight_callbacks: 0,
+            engine: Some(payload),
+            cancel: CancellationToken::new(),
+        });
+        pack_handle(idx as u32, gen_init)
+    };
+    Ok(handle)
+}
+
+/// Acquires an in-flight call lease on any typed session handle. When `reset_turn_cancel` is true
+/// and no other calls are active on this slot, installs a fresh `CancellationToken` for the turn.
+pub(crate) fn acquire_session_call_lease(
+    handle: TvHandle,
+    reset_turn_cancel: bool,
+) -> Result<(usize, SessionPayload, CancellationToken), i32> {
     let Some((idx, gen_id)) = unpack_handle(handle) else {
         set_last_error("malformed or zero TvHandle");
         return Err(TV_ERR_INVALID_HANDLE);
@@ -160,17 +237,33 @@ fn acquire_call_lease(handle: TvHandle) -> Result<(usize, TensvodeEngine, Cancel
             Err(TV_ERR_POISONED)
         }
         SlotPhase::Active => {
-            let Some(eng) = slot.engine.clone() else {
+            let Some(payload) = slot.engine.clone() else {
                 set_last_error("missing engine payload");
                 return Err(TV_ERR_INVALID_HANDLE);
             };
+            if reset_turn_cancel && slot.in_flight_calls == 0 {
+                slot.cancel = CancellationToken::new();
+            }
             slot.in_flight_calls += 1;
-            Ok((idx, eng, slot.cancel.clone()))
+            Ok((idx, payload, slot.cancel.clone()))
         }
     }
 }
 
-fn release_call_lease(slot_idx: usize, panicked: bool) {
+/// Acquires an in-flight call lease on a Tier-0 `handle`, returning `(slot_idx, engine_clone, cancel_clone)`.
+fn acquire_call_lease(handle: TvHandle) -> Result<(usize, TensvodeEngine, CancellationToken), i32> {
+    let (idx, payload, cancel) = acquire_session_call_lease(handle, false)?;
+    match payload {
+        SessionPayload::Tier0(eng) => Ok((idx, eng, cancel)),
+        SessionPayload::Qwen4(_) | SessionPayload::Inkling2(_) => {
+            release_call_lease(idx, false);
+            set_last_error("handle is a typed mobile session; use tv_session_* APIs");
+            Err(TV_ERR_INVALID_HANDLE)
+        }
+    }
+}
+
+pub(crate) fn release_call_lease(slot_idx: usize, panicked: bool) {
     let tbl = table();
     let mut to_drop = None;
     if let Ok(mut st) = tbl.mu.lock() {
@@ -187,12 +280,12 @@ fn release_call_lease(slot_idx: usize, panicked: bool) {
     drop(to_drop);
 }
 
-struct CallbackScopeGuard {
+pub(crate) struct CallbackScopeGuard {
     slot_idx: usize,
 }
 
 impl CallbackScopeGuard {
-    fn enter(slot_idx: usize, handle: TvHandle) -> Self {
+    pub(crate) fn enter(slot_idx: usize, handle: TvHandle) -> Self {
         if let Ok(mut st) = table().mu.lock() {
             if let Some(slot) = st.slots.get_mut(slot_idx) {
                 slot.in_flight_callbacks += 1;
@@ -257,44 +350,9 @@ pub unsafe extern "C" fn tv_engine_create_tier0(out_handle: *mut TvHandle) -> i3
             return TV_ERR_NULL_PTR;
         }
         let engine = create_tier0_engine();
-        let tbl = table();
-        let Ok(mut st) = tbl.mu.lock() else {
-            set_last_error("global FFI table mutex poisoned");
-            return TV_ERR_POISONED;
-        };
-        // Re-enable table automatically if previously shut down and all workers were drained
-        if st.shutting_down && st.worker_threads.is_empty() {
-            st.shutting_down = false;
-        }
-        if st.shutting_down {
-            set_last_error("cannot create engine while global shutdown is in progress");
-            return TV_ERR_SHUTTING_DOWN;
-        }
-
-        let handle = if let Some((idx, slot)) = st
-            .slots
-            .iter_mut()
-            .enumerate()
-            .find(|(_, s)| s.phase == SlotPhase::Vacant)
-        {
-            slot.phase = SlotPhase::Active;
-            slot.in_flight_calls = 0;
-            slot.in_flight_callbacks = 0;
-            slot.engine = Some(engine);
-            slot.cancel = CancellationToken::new();
-            pack_handle(idx as u32, slot.generation)
-        } else {
-            let idx = st.slots.len();
-            let gen_init = NonZeroU32::MIN;
-            st.slots.push(HandleSlot {
-                generation: gen_init,
-                phase: SlotPhase::Active,
-                in_flight_calls: 0,
-                in_flight_callbacks: 0,
-                engine: Some(engine),
-                cancel: CancellationToken::new(),
-            });
-            pack_handle(idx as u32, gen_init)
+        let handle = match insert_session_payload(SessionPayload::Tier0(engine)) {
+            Ok(h) => h,
+            Err(code) => return code,
         };
 
         // SAFETY: `out_handle` was verified non-null above and points to a writable `TvHandle`.
@@ -686,7 +744,7 @@ pub extern "C" fn tv_global_shutdown_join() -> i32 {
             }
         }
         for eng in engines_to_drop {
-            let _ = eng.shutdown();
+            eng.shutdown_if_tier0();
         }
         TV_OK
     }));

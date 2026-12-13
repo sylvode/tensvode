@@ -5,10 +5,14 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
-    DecodedRgbImage, EncodedVisionTokens, Inkling2ChatSession, Inkling2GgufEngine,
-    MmprojGgufVisionEncoder, Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MultiSlotBatchReport,
-    Qwen4SlotOutput, discover_sibling_mmproj, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
-    is_qwen4exp_gguf,
+    DecodedRgbImage, EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler,
+    ExpertStreamingMetrics, Inkling2ChatSession, Inkling2GgufEngine, LookaheadMode,
+    MmprojGgufVisionEncoder, MobileMemoryBudgetInput, MobileMemoryBudgetPlan, MobileModelFamily,
+    ModelProbeReport, QuantBackendSupportRow, Qwen4ExpGgufEngine, Qwen4GenerateReport,
+    Qwen4MemoryMode, Qwen4MultiSlotBatchReport, Qwen4SlotOutput, ReclaimOutcome,
+    RequestedMobileBackend, discover_sibling_mmproj, format_inkling2_turn_prompt, ggml_type_name,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, probe_local_model, quant_backend_support_matrix,
+    resolve_mobile_backend,
 };
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};

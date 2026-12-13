@@ -3,7 +3,12 @@
 
 use tensvode_core_error::CoreResult;
 use tensvode_engine_core::TensvodeEngine;
-use tensvode_engine_ffi::{TV_OK, TvHandle, tv_handle_close, tv_handle_drain};
+use tensvode_engine_ffi::{
+    TV_OK, TV_PRESSURE_CRITICAL, TV_PRESSURE_LOW, TV_PRESSURE_MODERATE, TV_PRESSURE_NORMAL,
+    TvHandle, TvModelProbeInfo, TvSessionConfig, TvSessionMetrics, tv_handle_close,
+    tv_handle_drain, tv_model_probe, tv_session_cancel, tv_session_get_metrics,
+    tv_session_notify_memory_pressure, tv_session_open,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IosMemoryPressure {
@@ -21,10 +26,12 @@ pub struct IosLifecycleDirective {
     pub evicted_zero_lease_pages: bool,
     pub cancelled_low_priority: bool,
     pub background_drained: bool,
+    pub reclaimed_expert_bytes: u64,
 }
 
 pub struct IosEngineBridge {
     engine: TensvodeEngine,
+    bound_handle: Option<TvHandle>,
     default_batch_limit: usize,
     last_pressure: IosMemoryPressure,
     last_directive: IosLifecycleDirective,
@@ -35,6 +42,7 @@ impl IosEngineBridge {
     pub const fn new(engine: TensvodeEngine) -> Self {
         Self {
             engine,
+            bound_handle: None,
             default_batch_limit: 8,
             last_pressure: IosMemoryPressure::Normal,
             last_directive: IosLifecycleDirective {
@@ -43,8 +51,14 @@ impl IosEngineBridge {
                 evicted_zero_lease_pages: false,
                 cancelled_low_priority: false,
                 background_drained: false,
+                reclaimed_expert_bytes: 0,
             },
         }
+    }
+
+    /// Binds a live `TvHandle` so iOS memory warnings invoke real `ExpertPool` reclamation.
+    pub fn bind_session_handle(&mut self, handle: TvHandle) {
+        self.bound_handle = Some(handle);
     }
 
     pub fn handle_memory_pressure(
@@ -52,6 +66,20 @@ impl IosEngineBridge {
         level: IosMemoryPressure,
     ) -> CoreResult<IosLifecycleDirective> {
         self.last_pressure = level;
+        let pressure_code = match level {
+            IosMemoryPressure::Normal => TV_PRESSURE_NORMAL,
+            IosMemoryPressure::Warning => TV_PRESSURE_MODERATE,
+            IosMemoryPressure::UrgentJetSamApproaching => TV_PRESSURE_LOW,
+            IosMemoryPressure::CriticalBackground => TV_PRESSURE_CRITICAL,
+        };
+        let mut reclaimed_expert_bytes = 0_u64;
+        if let Some(h) = self.bound_handle {
+            #[allow(unsafe_code)]
+            // SAFETY: `reclaimed_expert_bytes` is a valid aligned stack `u64` pointer.
+            let _ = unsafe {
+                tv_session_notify_memory_pressure(h, pressure_code, &mut reclaimed_expert_bytes)
+            };
+        }
         let directive = match level {
             IosMemoryPressure::Normal => IosLifecycleDirective {
                 active_batch_limit: self.default_batch_limit,
@@ -59,6 +87,7 @@ impl IosEngineBridge {
                 evicted_zero_lease_pages: false,
                 cancelled_low_priority: false,
                 background_drained: false,
+                reclaimed_expert_bytes,
             },
             IosMemoryPressure::Warning => IosLifecycleDirective {
                 active_batch_limit: (self.default_batch_limit / 2).max(1),
@@ -66,6 +95,7 @@ impl IosEngineBridge {
                 evicted_zero_lease_pages: true,
                 cancelled_low_priority: false,
                 background_drained: false,
+                reclaimed_expert_bytes,
             },
             IosMemoryPressure::UrgentJetSamApproaching => IosLifecycleDirective {
                 active_batch_limit: 1,
@@ -73,6 +103,7 @@ impl IosEngineBridge {
                 evicted_zero_lease_pages: true,
                 cancelled_low_priority: true,
                 background_drained: false,
+                reclaimed_expert_bytes,
             },
             IosMemoryPressure::CriticalBackground => {
                 let _ = self.engine.goodput_snapshot();
@@ -82,6 +113,7 @@ impl IosEngineBridge {
                     evicted_zero_lease_pages: true,
                     cancelled_low_priority: true,
                     background_drained: true,
+                    reclaimed_expert_bytes,
                 }
             }
         };
@@ -107,6 +139,67 @@ pub extern "C" fn tv_ios_close_and_drain_handle(handle: TvHandle) -> i32 {
         return close_rc;
     }
     tv_handle_drain(handle)
+}
+
+/// Swift / Objective-C header-only model probe entrypoint.
+///
+/// # Safety
+/// `path_cstr` and `out_info` must satisfy `tv_model_probe` preconditions.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_model_probe(
+    path_cstr: *const core::ffi::c_char,
+    requested_backend: u32,
+    app_budget_bytes: u64,
+    out_info: *mut TvModelProbeInfo,
+) -> i32 {
+    // SAFETY: Forwarded from Swift/ObjC C-ABI caller under identical preconditions.
+    unsafe { tv_model_probe(path_cstr, requested_backend, app_budget_bytes, out_info) }
+}
+
+/// Swift / Objective-C typed session open entrypoint.
+///
+/// # Safety
+/// `path_cstr`, `config`, and `out_handle` must satisfy `tv_session_open` preconditions.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_session_open(
+    path_cstr: *const core::ffi::c_char,
+    config: *const TvSessionConfig,
+    out_handle: *mut TvHandle,
+) -> i32 {
+    // SAFETY: Forwarded from Swift/ObjC C-ABI caller under identical preconditions.
+    unsafe { tv_session_open(path_cstr, config, out_handle) }
+}
+
+/// Swift / Objective-C active generation cancel entrypoint.
+pub extern "C" fn tv_ios_session_cancel(handle: TvHandle) -> i32 {
+    tv_session_cancel(handle)
+}
+
+/// Swift / Objective-C real allocator memory-pressure reclaim hook.
+///
+/// # Safety
+/// `out_reclaimed_bytes` may be null or a valid writable pointer to `u64`.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_notify_memory_pressure(
+    handle: TvHandle,
+    level: u32,
+    out_reclaimed_bytes: *mut u64,
+) -> i32 {
+    // SAFETY: Forwarded from Swift/ObjC C-ABI caller under identical preconditions.
+    unsafe { tv_session_notify_memory_pressure(handle, level, out_reclaimed_bytes) }
+}
+
+/// Swift / Objective-C live session metrics query.
+///
+/// # Safety
+/// `out_metrics` must be a valid writable pointer to `TvSessionMetrics`.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_get_metrics(
+    handle: TvHandle,
+    out_metrics: *mut TvSessionMetrics,
+) -> i32 {
+    // SAFETY: Forwarded from Swift/ObjC C-ABI caller under identical preconditions.
+    unsafe { tv_session_get_metrics(handle, out_metrics) }
 }
 
 #[cfg(test)]
