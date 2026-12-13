@@ -157,8 +157,12 @@ impl<W: Write> LiveSseEmitter<'_, W> {
             self.write_chunk("{\"role\":\"assistant\"}", None, None)?;
             self.role_sent = true;
         }
+        let call_id = match self.completion_id.strip_prefix("chatcmpl-tv-") {
+            Some(req_seq) => format!("call_tv_{}_{}_{index}", self.created, req_seq),
+            None => format!("call_tv_{index}"),
+        };
         let mut delta = format!(
-            "{{\"tool_calls\":[{{\"index\":{index},\"id\":\"call_tv_{index}\",\"type\":\"function\",\"function\":{{\"name\":"
+            "{{\"tool_calls\":[{{\"index\":{index},\"id\":\"{call_id}\",\"type\":\"function\",\"function\":{{\"name\":"
         );
         write_json_string(&mut delta, fn_name);
         delta.push_str(",\"arguments\":\"\"}}]}");

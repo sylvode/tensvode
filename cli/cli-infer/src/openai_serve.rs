@@ -1730,12 +1730,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         return;
                     }
                 };
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &metrics.text,
                     &chat_req.stop,
                     has_tools,
                     metrics.finish_reason,
                 );
+                for (idx, tc) in parsed.tool_calls.iter_mut().enumerate() {
+                    tc.id = format!("call_tv_{created}_{req_seq}_{idx}");
+                }
                 eprintln!(
                     "[tv-serve] req={req_seq} done stream=true prompt={} cached={} gen={} ttft_ms={:.1} first_content_ms={:.1} tok_s={:.2} tool_calls={} finish={}",
                     metrics.prompt_tokens,
@@ -1767,12 +1770,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                         return;
                     }
                 };
-                let parsed = parse_assistant_output(
+                let mut parsed = parse_assistant_output(
                     &metrics.text,
                     &chat_req.stop,
                     has_tools,
                     metrics.finish_reason,
                 );
+                for (idx, tc) in parsed.tool_calls.iter_mut().enumerate() {
+                    tc.id = format!("call_tv_{created}_{req_seq}_{idx}");
+                }
                 eprintln!(
                     "[tv-serve] req={req_seq} done stream=false prompt={} cached={} gen={} ttft_ms={:.1} tok_s={:.2} tool_calls={} finish={}",
                     metrics.prompt_tokens,
