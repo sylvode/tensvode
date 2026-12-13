@@ -1,5 +1,12 @@
-//! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 kernel modules, occupancy estimator, and
-//! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper (`SM80+` `cp.async` / TMA) pipeline selector.
+//! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
+//! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
+
+pub mod cuda_quant_fa;
+pub use cuda_quant_fa::{
+    CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,
+    CudaDeviceExpertMap, CudaExpertKey, CudaQuantKernelSpec, CudaSlotBinding,
+    cuda_quant_fa_kernel_catalog, validate_ptx_module,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};
