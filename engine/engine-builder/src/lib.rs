@@ -6,6 +6,7 @@ pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
 pub mod mobile_probe;
 pub mod multimodal_av;
+pub mod multimodal_av_encoder;
 pub(crate) mod qwen4_agent_cache;
 pub mod qwen4_expert_async_io;
 pub mod qwen4_expert_les;
@@ -35,6 +36,11 @@ pub use inkling2_gguf::{
 pub use mobile_probe::{
     MobileModelFamily, ModelProbeReport, RequestedMobileBackend, probe_local_model,
     resolve_mobile_backend,
+};
+pub use multimodal_av_encoder::{
+    AudioEncoderConfig, AudioGgufEncoder, EncodedAudioTokens, EncodedVideoTokens,
+    MultimodalEmbeddingSplicer, MultimodalSpan, SplicedMultimodalSequence, VideoEncoderConfig,
+    VideoGgufEncoder,
 };
 pub use qwen4_expert_les::{
     ExpertScheduler, IoAdmissionClass, IoAdmissionController, LookaheadMode,
