@@ -1264,6 +1264,15 @@ impl ServeBackend {
         }
     }
 
+    fn context_length(&self) -> usize {
+        match self {
+            Self::Inkling2(engine) => engine.max_context_length(),
+            Self::Qwen4(_) | Self::Tier0(_) => 500_000,
+            #[cfg(test)]
+            Self::Mock(_) => 500_000,
+        }
+    }
+
     fn generate(
         &self,
         prompt: &str,
@@ -1609,9 +1618,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/models") => {
+            let ctx = state.backend.context_length();
             let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
             write_json_string(&mut body, &state.model_id);
-            body.push_str(",\"object\":\"model\",\"owned_by\":\"tensvode\"}]}");
+            body.push_str(&format!(
+                ",\"object\":\"model\",\"owned_by\":\"tensvode\",\"context_length\":{ctx},\"max_model_len\":{ctx}}}]}}"
+            ));
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/chat/completions") => {

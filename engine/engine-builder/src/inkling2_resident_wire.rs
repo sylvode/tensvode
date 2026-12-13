@@ -254,7 +254,7 @@ impl ResidentInkling2Driver {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(32768);
+            .unwrap_or(500_000);
 
         let token_embd_q8 = reader.read_tensor_raw_bytes("token_embd.weight")?;
         let token_embd_norm = read_f32_vec(reader, "token_embd_norm.weight")?;
@@ -791,6 +791,10 @@ impl ResidentInkling2Driver {
         Ok(guard.max_seq_len.saturating_sub(guard.session.seq_pos()))
     }
 
+    pub(crate) fn max_seq_len(&self) -> usize {
+        self.inner.lock().map(|g| g.max_seq_len).unwrap_or(500_000)
+    }
+
     pub(crate) fn prefill_tokens(&self, tokens: &[u32]) -> CoreResult<()> {
         if tokens.is_empty() {
             return Ok(());
@@ -1228,6 +1232,10 @@ impl ResidentInkling2Driver {
 
     pub(crate) fn remaining_ctx_tokens(&self) -> CoreResult<usize> {
         Ok(0)
+    }
+
+    pub(crate) fn max_seq_len(&self) -> usize {
+        500_000
     }
 
     pub(crate) fn prefill_tokens(&self, _tokens: &[u32]) -> CoreResult<()> {

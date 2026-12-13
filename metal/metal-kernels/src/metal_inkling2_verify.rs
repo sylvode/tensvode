@@ -50,6 +50,7 @@ impl MetalResidentInkling2Session {
         if self.seq_pos + m > self.cfg.max_seq_len {
             return Err("Inkling2 session exceeded max_seq_len".to_string());
         }
+        self.ensure_global_kv_capacity(self.seq_pos + m)?;
         let t0 = if self.profile > 0 {
             Some(Instant::now())
         } else {
@@ -152,6 +153,7 @@ impl MetalResidentInkling2Session {
         if self.seq_pos + m > self.cfg.max_seq_len {
             return Err("Inkling2 session exceeded max_seq_len".to_string());
         }
+        self.ensure_global_kv_capacity(self.seq_pos + m)?;
         let target_buf = if apply_embd_norm {
             &self.v_scratch.ffn_inp
         } else {

@@ -9,8 +9,8 @@
 pub const GIB: u64 = 1024 * 1024 * 1024;
 /// Default initial dynamic KV allocation in tokens.
 pub const DEFAULT_INITIAL_KV_TOKENS: usize = 4096;
-/// Default logical maximum context length when `TV_QWEN4_MAX_SEQ_LEN` is unset.
-pub const DEFAULT_MAX_SEQ_LEN: usize = 32_768;
+/// Default logical maximum context length when `TV_QWEN4_MAX_SEQ_LEN` is unset (500K).
+pub const DEFAULT_MAX_SEQ_LEN: usize = 500_000;
 
 /// Coarse hardware memory tier used to derive zero-config Qwen4 execution defaults.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,7 +273,7 @@ mod tests {
         assert!(cfg.kv_int8);
         assert!(cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
-        assert_eq!(cfg.max_seq_len, 32_768);
+        assert_eq!(cfg.max_seq_len, 500_000);
         assert!(cfg.sparse_indexer);
         assert_eq!(cfg.think_budget, None);
 
@@ -292,9 +292,17 @@ mod tests {
 
         let cfg = resolve_qwen4_autotune_with_env(&host_64g, 32 * GIB, env_from(&[]));
         assert_eq!(cfg.q4_fast_mode, 1);
-        assert!(!cfg.kv_int8);
+        assert!(cfg.kv_int8);
         assert!(!cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
+        assert_eq!(cfg.max_seq_len, 500_000);
+
+        let cfg_32k = resolve_qwen4_autotune_with_env(
+            &host_64g,
+            32 * GIB,
+            env_from(&[("TV_QWEN4_MAX_SEQ_LEN", "32768")]),
+        );
+        assert!(!cfg_32k.kv_int8);
 
         // Long 131K context on 64 GB auto-enables INT8 KV.
         let cfg_long = resolve_qwen4_autotune_with_env(
@@ -314,11 +322,18 @@ mod tests {
 
         let cfg = resolve_qwen4_autotune_with_env(&m5_128g, 32 * GIB, env_from(&[]));
         assert_eq!(cfg.q4_fast_mode, 0);
-        assert!(!cfg.kv_int8);
+        assert!(cfg.kv_int8);
         assert!(!cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
-        assert_eq!(cfg.max_seq_len, 32_768);
+        assert_eq!(cfg.max_seq_len, 500_000);
         assert!(cfg.sparse_indexer);
+
+        let cfg_32k = resolve_qwen4_autotune_with_env(
+            &m5_128g,
+            32 * GIB,
+            env_from(&[("TV_QWEN4_MAX_SEQ_LEN", "32768")]),
+        );
+        assert!(!cfg_32k.kv_int8);
 
         // At >= 65536 context on 128 GB M5 Max, INT8 KV auto-enables unless overridden.
         let cfg_64k = resolve_qwen4_autotune_with_env(

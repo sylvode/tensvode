@@ -555,6 +555,19 @@ impl Inkling2GgufEngine {
         &self.meta
     }
 
+    /// Returns the active logical maximum context length in tokens (default 500K).
+    #[must_use]
+    pub fn max_context_length(&self) -> usize {
+        if let Some(ref gpu) = self.resident_gpu {
+            return gpu.max_seq_len();
+        }
+        std::env::var("TV_INKLING2_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 256)
+            .unwrap_or(500_000)
+    }
+
     #[must_use]
     pub fn effective_layer_count(&self) -> usize {
         self.meta.block_count

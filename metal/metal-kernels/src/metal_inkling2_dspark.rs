@@ -364,6 +364,7 @@ mod imp {
         markov_w2_bias: MtlBuf,
         layers: Vec<GpuDsparkLayer>,
         scratch: GpuDsparkScratch,
+        kv_cap: usize,
         ctx_len: usize,
         profile: bool,
     }
@@ -407,7 +408,8 @@ mod imp {
 
             let kv_dim = cfg.n_head_kv * cfg.head_dim;
             let q_dim = cfg.n_head * cfg.head_dim;
-            let kv_cache_bytes = cfg.max_seq_len.max(64) * kv_dim * 2;
+            let initial_kv_cap = cfg.max_seq_len.clamp(64, 16_384);
+            let kv_cache_bytes = initial_kv_cap * kv_dim * 2;
             let mut layers = Vec::with_capacity(cfg.block_count);
             for (il, l) in upload.layers.into_iter().enumerate() {
                 layers.push(GpuDsparkLayer {
@@ -482,6 +484,7 @@ mod imp {
                 markov_w2_bias: upload_f32(device, &upload.markov_w2_bias)?,
                 layers,
                 scratch,
+                kv_cap: initial_kv_cap,
                 ctx_len: 0,
                 profile,
             })
@@ -506,6 +509,85 @@ mod imp {
             &self.scratch.f_rnn_last
         }
 
+        fn ensure_ctx_kv_capacity(
+            &mut self,
+            target: &MetalResidentInkling2Session,
+            required: usize,
+        ) -> Result<(), String> {
+            if required > self.cfg.max_seq_len {
+                return Err("DSpark context cache exceeded max_seq_len".to_string());
+            }
+            if required <= self.kv_cap {
+                return Ok(());
+            }
+            let old_cap = self.kv_cap;
+            let mut new_cap = old_cap.max(64);
+            while new_cap < required {
+                new_cap = new_cap.saturating_mul(2);
+            }
+            new_cap = new_cap.min(self.cfg.max_seq_len).max(required);
+            let device = target.shared_device_mtl();
+            let kv_dim = self.cfg.n_head_kv * self.cfg.head_dim;
+            let new_bytes = new_cap * kv_dim * 2;
+            let mut replacements: Vec<(MtlBuf, MtlBuf)> = Vec::with_capacity(self.layers.len());
+            for _ in 0..self.layers.len() {
+                replacements.push((
+                    alloc_zeroed(device, new_bytes)?,
+                    alloc_zeroed(device, new_bytes)?,
+                ));
+            }
+            let live = self.ctx_len;
+            if live > 0 {
+                let queue = target.shared_queue_mtl();
+                let cmd_buf = queue
+                    .commandBuffer()
+                    .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+                // SAFETY: `cmd_buf` is valid; `blitCommandEncoder` returns an active blit encoder.
+                let blit: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*cmd_buf, blitCommandEncoder] };
+                let blit = blit.ok_or_else(|| "blitCommandEncoder returned nil".to_string())?;
+                let copy_bytes = live * kv_dim * 2;
+                // SAFETY: active blit encoder; copy sizes are within old and new buffers.
+                unsafe {
+                    for (layer, (k_new, v_new)) in self.layers.iter().zip(replacements.iter()) {
+                        let len = copy_bytes.min(layer.ctx_k_cache.length());
+                        let _: () = msg_send![
+                            &*blit,
+                            copyFromBuffer: &*layer.ctx_k_cache,
+                            sourceOffset: 0_usize,
+                            toBuffer: &**k_new,
+                            destinationOffset: 0_usize,
+                            size: len
+                        ];
+                        let _: () = msg_send![
+                            &*blit,
+                            copyFromBuffer: &*layer.ctx_v_cache,
+                            sourceOffset: 0_usize,
+                            toBuffer: &**v_new,
+                            destinationOffset: 0_usize,
+                            size: len
+                        ];
+                    }
+                    let _: () = msg_send![&*blit, endEncoding];
+                }
+                cmd_buf.commit();
+                cmd_buf.waitUntilCompleted();
+                check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            }
+            for (layer, (k_new, v_new)) in self.layers.iter_mut().zip(replacements) {
+                layer.ctx_k_cache = k_new;
+                layer.ctx_v_cache = v_new;
+            }
+            self.kv_cap = new_cap;
+            if self.profile {
+                eprintln!(
+                    "[dspark-kv] dynamically grew ctx KV capacity {old_cap} -> {new_cap} (max_seq_len={})",
+                    self.cfg.max_seq_len
+                );
+            }
+            Ok(())
+        }
+
         /// Injects `count` (`1..=128`) prefilled target tokens' tapped features (`[5, 23, 41, 48]`)
         /// directly from `target.prefill_taps_mtl_buffer()` into DSpark's 3-layer context KV cache
         /// in chunks of 8 inside ONE single concurrent `MTLCommandBuffer`, updating `f_rnn_last`
@@ -522,6 +604,7 @@ mod imp {
             if start_pos + count > self.cfg.max_seq_len {
                 return Err("DSpark context cache exceeded max_seq_len".to_string());
             }
+            self.ensure_ctx_kv_capacity(target, start_pos + count)?;
             let Some(taps) = target.prefill_taps_mtl_buffer() else {
                 return self.inject_from_target(target, start_pos, count);
             };
@@ -731,6 +814,7 @@ mod imp {
             if start_pos + count > self.cfg.max_seq_len {
                 return Err("DSpark context cache exceeded max_seq_len".to_string());
             }
+            self.ensure_ctx_kv_capacity(target, start_pos + count)?;
 
             let queue = target.shared_queue_mtl();
             let taps = target.taps_mtl_buffer();

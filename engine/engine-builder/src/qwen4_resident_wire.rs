@@ -137,7 +137,7 @@ mod imp {
 
     use super::{ResidentBuildParams, ResidentRunContext};
 
-    const DEFAULT_RESIDENT_MAX_SEQ_LEN: usize = 8192;
+    const DEFAULT_RESIDENT_MAX_SEQ_LEN: usize = 500_000;
     const TOKEN_EMBD_TENSOR_NAME: &str = "token_embd.weight";
     const PLE_EMBD_TENSOR_NAME: &str = "per_layer_token_embd.weight";
     const TOKEN_EMBD_CACHE_CAP: usize = 16_384;

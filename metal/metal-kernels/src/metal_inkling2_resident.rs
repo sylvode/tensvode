@@ -135,7 +135,7 @@ mod imp {
         }
     }
 
-    fn fill_u32_buffer(buf: &MtlBuf, val: u32) {
+    pub(super) fn fill_u32_buffer(buf: &MtlBuf, val: u32) {
         let count = buf.length() / 4;
         // SAFETY: `StorageModeShared` buffer is 4-byte aligned and writable for `count` u32s.
         unsafe {
@@ -390,7 +390,8 @@ mod imp {
                 let cap = if is_swa {
                     cfg.sliding_window + MAX_INK2_PREFILL_BATCH
                 } else {
-                    cfg.max_seq_len.max(64)
+                    cfg.max_seq_len
+                        .clamp(64, prefill::INK2_INITIAL_GLOBAL_KV_CAP)
                 };
                 let kv_bytes = cap * kv_dim * 2;
                 let pos_cache = alloc_bytes(&device, cap * 4)?;
@@ -513,6 +514,7 @@ mod imp {
             if self.seq_pos >= self.cfg.max_seq_len {
                 return Err("Inkling2 session exceeded max_seq_len".to_string());
             }
+            self.ensure_global_kv_capacity(self.seq_pos + 1)?;
             let t0 = if self.profile > 0 {
                 Some(Instant::now())
             } else {
