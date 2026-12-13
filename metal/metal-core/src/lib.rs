@@ -11,6 +11,10 @@ use tensvode_core_dtype::DType;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_metal_device::{AppleGpuFamily, MetalDeviceProfile, probe_native_metal_profile};
 use tensvode_metal_fusion::metal_fused_residual_rmsnorm_f32;
+pub use tensvode_metal_kernels::metal_expert_map::{
+    DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
+    FrozenSlotBinding,
+};
 pub use tensvode_metal_kernels::metal_inkling2_dspark::{
     DsparkConfig, DsparkLayerUpload, DsparkModelUpload, MetalInkling2DsparkDrafter,
 };
@@ -30,8 +34,9 @@ use tensvode_metal_kernels::{
 };
 pub use tensvode_metal_kernels::{
     gpu_gated_deltanet_step_f32, gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
-    gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k,
-    gpu_moe_top_k_gemv_q6_k, gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv, iq4_nl_lookup_row_f32,
+    gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
+    gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,
+    gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv, iq4_nl_lookup_row_f32,
 };
 use tensvode_metal_matmul::metal_reference_matmul_f32;
 use tensvode_metal_planner::select_verified_gemm_pso;

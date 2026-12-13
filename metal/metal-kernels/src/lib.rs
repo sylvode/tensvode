@@ -1,6 +1,7 @@
 //! `tensvode-metal-kernels` — Embedded Metal Shading Language (`.metal`) kernel library and
 //! Function-Constant specialized Pipeline State Object (PSO) concurrent cache.
 
+pub mod metal_expert_map;
 mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;
 pub mod metal_inkling2_dspark;
@@ -39,6 +40,10 @@ mod metal_resident_prefill_msl;
 pub mod metal_resident_quant;
 pub mod metal_shared_msl;
 
+pub use metal_expert_map::{
+    DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
+    FrozenSlotBinding,
+};
 pub use metal_gpu_exec::{
     MetalGpuExecutor, benchmark_gpu_gemv_q4_0_gbps, gpu_gemv_q4_0, gpu_matmul_f32, gpu_rmsnorm_f32,
 };
