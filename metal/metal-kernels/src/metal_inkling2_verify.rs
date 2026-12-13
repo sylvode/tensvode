@@ -514,9 +514,14 @@ impl MetalResidentInkling2Session {
             height: 4,
             depth: 1,
         };
+        let gemm_pso = if batch_m <= 4 {
+            &self.v_psos.gemm_q8_0_m4
+        } else {
+            &self.v_psos.gemm_q8_0
+        };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.gemm_q8_0];
+            let _: () = msg_send![encoder, setComputePipelineState: &**gemm_pso];
             let _: () = msg_send![encoder, setBuffer: &**x, offset: 0_usize, atIndex: 0_usize];
             let _: () = msg_send![encoder, setBuffer: &**w, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &**out, offset: 0_usize, atIndex: 2_usize];
@@ -954,10 +959,14 @@ impl MetalResidentInkling2Session {
             height: 4,
             depth: 1,
         };
+        let lm_pso = if batch_m <= 4 {
+            &self.v_psos.lmhead_q8_argmax1_m4
+        } else {
+            &self.v_psos.lmhead_q8_argmax1
+        };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.v_psos.lmhead_q8_argmax1];
+            let _: () = msg_send![encoder, setComputePipelineState: &**lm_pso];
             let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.output_weight, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.partial_vals, offset: 0_usize, atIndex: 2_usize];
@@ -1570,10 +1579,14 @@ impl MetalResidentInkling2Session {
             height: 4,
             depth: 1,
         };
+        let wo_pso = if batch_m <= 4 {
+            &self.v_psos.wo_q8_postconv_res_m4
+        } else {
+            &self.v_psos.wo_q8_postconv_res
+        };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.v_psos.wo_q8_postconv_res];
+            let _: () = msg_send![encoder, setComputePipelineState: &**wo_pso];
             let _: () = msg_send![encoder, setBuffer: &*self.v_scratch.attn_out, offset: 0_usize, atIndex: 0_usize];
             let _: () =
                 msg_send![encoder, setBuffer: &*layer.wo, offset: 0_usize, atIndex: 1_usize];
@@ -1712,9 +1725,14 @@ impl MetalResidentInkling2Session {
 
         // Expert-deduplicated Gate+Up + SITU (reads each unique expert slab ONCE!).
         let (gu_pso, gu_blocks) = match layer.ffn_gate_up_kind {
-            Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q80 => {
-                (&self.v_psos.moe_gate_up_dedup_nvfp4, n_embd.div_ceil(64))
-            }
+            Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q80 => (
+                if batch_m <= 4 {
+                    &self.v_psos.moe_gate_up_dedup_nvfp4_m4
+                } else {
+                    &self.v_psos.moe_gate_up_dedup_nvfp4
+                },
+                n_embd.div_ceil(64),
+            ),
             Ink2MoeQuantKind::Q5K => (&self.v_psos.moe_gate_up_dedup_q5_k, n_embd.div_ceil(256)),
         };
         let gu_p = Ink2VMoeGateUpParams {
@@ -1766,7 +1784,11 @@ impl MetalResidentInkling2Session {
         // 2-Stage Parallel Expert-deduplicated MoE Down + causal post-FFN short-conv + residual add -> v_scratch.cur.
         let (dn_pso, dn_blocks, dn_rows_per_tg) = match layer.ffn_down_kind {
             Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q5K => (
-                &self.v_psos.moe_down_stage1_nvfp4,
+                if batch_m <= 4 {
+                    &self.v_psos.moe_down_stage1_nvfp4_m4
+                } else {
+                    &self.v_psos.moe_down_stage1_nvfp4
+                },
                 self.cfg.n_ff_exp.div_ceil(64),
                 8_usize,
             ),

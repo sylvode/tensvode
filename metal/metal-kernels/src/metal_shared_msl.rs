@@ -80,6 +80,21 @@ inline float tv_fp4_dot_quad(float4 w0, float4 w1, float4 w2, float4 w3, device 
     return (s.x + s.y) + (s.z + s.w);
 }
 
+// Unpacks 8 E2M1 FP4 weights from 1 packed uint32 word into 2 float4 vectors (low/high nibbles).
+// Using 8-element halves cuts live weight+input registers in half on Apple8 (M2 Max) GPUs.
+inline void tv_decode_fp4x8(uint q, thread float4& wlo, thread float4& whi) {
+    wlo = float4(TV_FP4_LUT[q & 0xFu], TV_FP4_LUT[(q >> 8u) & 0xFu],
+                 TV_FP4_LUT[(q >> 16u) & 0xFu], TV_FP4_LUT[(q >> 24u) & 0xFu]);
+    whi = float4(TV_FP4_LUT[(q >> 4u) & 0xFu], TV_FP4_LUT[(q >> 12u) & 0xFu],
+                 TV_FP4_LUT[(q >> 20u) & 0xFu], TV_FP4_LUT[(q >> 28u) & 0xFu]);
+}
+
+inline float tv_fp4_dot_pair(float4 wlo, float4 whi, device const float* xptr, uint idx_lo, uint idx_hi) {
+    device const float4* xp = reinterpret_cast<device const float4*>(xptr);
+    float4 s = fma(whi, xp[idx_hi], wlo * xp[idx_lo]);
+    return (s.x + s.y) + (s.z + s.w);
+}
+
 // Unpacks 16 E2M1 FP4 weights from 2 packed uint32 words into 4 float4 vectors.
 inline void tv_decode_fp4x16(
     uint qlo,

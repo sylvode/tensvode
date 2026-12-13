@@ -129,8 +129,12 @@ impl MetalResidentInkling2Session {
             for (i, layer) in self.layers.iter().enumerate() {
                 // SAFETY: active encoder; buffers remain live past completion.
                 unsafe {
-                    let _: () =
-                        msg_send![enc, setComputePipelineState: &*self.v_psos.wo_q8_postconv_res];
+                    let wo_pso = if batch_m <= 4 {
+                        &self.v_psos.wo_q8_postconv_res_m4
+                    } else {
+                        &self.v_psos.wo_q8_postconv_res
+                    };
+                    let _: () = msg_send![enc, setComputePipelineState: &**wo_pso];
                     let _: () = msg_send![enc, setBuffer: &*self.v_scratch.attn_out, offset: 0_usize, atIndex: 0_usize];
                     let _: () =
                         msg_send![enc, setBuffer: &*layer.wo, offset: 0_usize, atIndex: 1_usize];
@@ -176,7 +180,12 @@ impl MetalResidentInkling2Session {
             {
                 // SAFETY: active encoder; buffers remain live past completion.
                 unsafe {
-                    let _: () = msg_send![enc, setComputePipelineState: &*self.v_psos.moe_gate_up_dedup_nvfp4];
+                    let gu_pso = if batch_m <= 4 {
+                        &self.v_psos.moe_gate_up_dedup_nvfp4_m4
+                    } else {
+                        &self.v_psos.moe_gate_up_dedup_nvfp4
+                    };
+                    let _: () = msg_send![enc, setComputePipelineState: &**gu_pso];
                     let _: () = msg_send![enc, setBuffer: &*self.v_scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
                     let _: () = msg_send![enc, setBuffer: &*layer.ffn_gate_up, offset: 0_usize, atIndex: 1_usize];
                     let _: () = msg_send![enc, setBuffer: &*layer.ffn_gate_up_scales, offset: 0_usize, atIndex: 2_usize];
@@ -216,7 +225,12 @@ impl MetalResidentInkling2Session {
             {
                 // SAFETY: active encoder; buffers remain live past completion.
                 unsafe {
-                    let _: () = msg_send![enc, setComputePipelineState: &*self.v_psos.moe_down_stage1_nvfp4];
+                    let dn_pso = if batch_m <= 4 {
+                        &self.v_psos.moe_down_stage1_nvfp4_m4
+                    } else {
+                        &self.v_psos.moe_down_stage1_nvfp4
+                    };
+                    let _: () = msg_send![enc, setComputePipelineState: &**dn_pso];
                     let _: () = msg_send![enc, setBuffer: &*self.v_scratch.moe_hidden, offset: 0_usize, atIndex: 0_usize];
                     let _: () = msg_send![enc, setBuffer: &*layer.ffn_down, offset: 0_usize, atIndex: 1_usize];
                     let _: () = msg_send![enc, setBuffer: &*layer.ffn_down_scales, offset: 0_usize, atIndex: 2_usize];
@@ -322,8 +336,12 @@ impl MetalResidentInkling2Session {
             };
             // SAFETY: active encoder; buffers remain live past completion.
             unsafe {
-                let _: () =
-                    msg_send![enc, setComputePipelineState: &*self.v_psos.lmhead_q8_argmax1];
+                let lm_pso = if batch_m <= 4 {
+                    &self.v_psos.lmhead_q8_argmax1_m4
+                } else {
+                    &self.v_psos.lmhead_q8_argmax1
+                };
+                let _: () = msg_send![enc, setComputePipelineState: &**lm_pso];
                 let _: () = msg_send![enc, setBuffer: &*self.v_scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
                 let _: () = msg_send![enc, setBuffer: &*self.output_weight, offset: 0_usize, atIndex: 1_usize];
                 let _: () = msg_send![enc, setBuffer: &*self.v_scratch.partial_vals, offset: 0_usize, atIndex: 2_usize];

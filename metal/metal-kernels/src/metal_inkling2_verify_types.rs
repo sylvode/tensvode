@@ -6,7 +6,9 @@ use objc2_metal::{MTLComputePipelineState, MTLDevice};
 
 use crate::metal_gpu_exec::imp::{compile_library, pipeline_from_library};
 use crate::metal_inkling2_resident_types::MAX_INK2_RES_BLOCKS;
-use crate::metal_inkling2_verify_msl::{MAX_INK2_VERIFY_BATCH, build_inkling2_verify_msl_source};
+use crate::metal_inkling2_verify_msl::{
+    MAX_INK2_VERIFY_BATCH, build_inkling2_verify_msl_source, build_inkling2_verify_msl_source_m4,
+};
 
 use super::super::imp::{MtlBuf, MtlPso, alloc_bytes, alloc_f32};
 
@@ -248,7 +250,9 @@ pub(in super::super) struct Ink2VerifyPipelines {
     pub rmsnorm_pair_batch: MtlPso,
     pub loop_ctrl_apply_f16: MtlPso,
     pub gemm_q8_0: MtlPso,
+    pub gemm_q8_0_m4: MtlPso,
     pub wo_q8_postconv_res: MtlPso,
+    pub wo_q8_postconv_res_m4: MtlPso,
     pub gemm_f16: MtlPso,
     pub shortconv_k_clip_store: MtlPso,
     pub shortconv_v_norm_store: MtlPso,
@@ -256,11 +260,14 @@ pub(in super::super) struct Ink2VerifyPipelines {
     pub gqa_rel_sink_gate: MtlPso,
     pub router_topk_dedup_plan: MtlPso,
     pub moe_gate_up_dedup_nvfp4: MtlPso,
+    pub moe_gate_up_dedup_nvfp4_m4: MtlPso,
     pub moe_gate_up_dedup_q5_k: MtlPso,
     pub moe_down_stage1_nvfp4: MtlPso,
+    pub moe_down_stage1_nvfp4_m4: MtlPso,
     pub moe_down_stage1_q8_0: MtlPso,
     pub moe_down_reduce_postconv_res: MtlPso,
     pub lmhead_q8_argmax1: MtlPso,
+    pub lmhead_q8_argmax1_m4: MtlPso,
     pub argmax_stage2: MtlPso,
     pub commit_conv_ring: MtlPso,
 }
@@ -313,9 +320,16 @@ pub(in super::super) fn init_verify_state(
     let msl_src = build_inkling2_verify_msl_source();
     let lib = compile_library(device, &msl_src)
         .map_err(|e| format!("Inkling2 verify MSL compile failed: {e:?}"))?;
+    let msl_src_m4 = build_inkling2_verify_msl_source_m4();
+    let lib_m4 = compile_library(device, &msl_src_m4)
+        .map_err(|e| format!("Inkling2 verify M4 MSL compile failed: {e:?}"))?;
     let pso = |name: &str| {
         pipeline_from_library(device, &lib, name)
             .map_err(|e| format!("Verify PSO `{name}` failed: {e:?}"))
+    };
+    let pso_m4 = |name: &str| {
+        pipeline_from_library(device, &lib_m4, name)
+            .map_err(|e| format!("Verify M4 PSO `{name}` failed: {e:?}"))
     };
     let psos = Ink2VerifyPipelines {
         embd_q8_norm: pso("tv_ink2v_embd_q8_0_norm")?,
@@ -326,7 +340,9 @@ pub(in super::super) fn init_verify_state(
         rmsnorm_pair_batch: pso("tv_ink2v_rmsnorm_pair_batch")?,
         loop_ctrl_apply_f16: pso("tv_ink2v_loop_ctrl_apply_f16")?,
         gemm_q8_0: pso("tv_ink2v_gemm_q8_0")?,
+        gemm_q8_0_m4: pso_m4("tv_ink2v_gemm_q8_0")?,
         wo_q8_postconv_res: pso("tv_ink2v_wo_q8_postconv_res")?,
+        wo_q8_postconv_res_m4: pso_m4("tv_ink2v_wo_q8_postconv_res")?,
         gemm_f16: pso("tv_ink2v_gemm_f16")?,
         shortconv_k_clip_store: pso("tv_ink2v_shortconv_k_clip_store")?,
         shortconv_v_norm_store: pso("tv_ink2v_shortconv_v_norm_store")?,
@@ -334,26 +350,29 @@ pub(in super::super) fn init_verify_state(
         gqa_rel_sink_gate: pso("tv_ink2v_gqa_rel_sink_gate")?,
         router_topk_dedup_plan: pso("tv_ink2v_router_topk_dedup_plan")?,
         moe_gate_up_dedup_nvfp4: pso("tv_ink2v_moe_gate_up_dedup_nvfp4")?,
+        moe_gate_up_dedup_nvfp4_m4: pso_m4("tv_ink2v_moe_gate_up_dedup_nvfp4")?,
         moe_gate_up_dedup_q5_k: pso("tv_ink2v_moe_gate_up_dedup_q5_k")?,
         moe_down_stage1_nvfp4: pso("tv_ink2v_moe_down_stage1_nvfp4")?,
+        moe_down_stage1_nvfp4_m4: pso_m4("tv_ink2v_moe_down_stage1_nvfp4")?,
         moe_down_stage1_q8_0: pso("tv_ink2v_moe_down_stage1_q8_0")?,
         moe_down_reduce_postconv_res: pso("tv_ink2v_moe_down_reduce_postconv_res")?,
         lmhead_q8_argmax1: pso("tv_ink2v_lmhead_q8_0_argmax1")?,
+        lmhead_q8_argmax1_m4: pso_m4("tv_ink2v_lmhead_q8_0_argmax1")?,
         argmax_stage2: pso("tv_ink2v_argmax_stage2")?,
         commit_conv_ring: pso("tv_ink2v_commit_conv_ring")?,
     };
     if std::env::var("TV_INKLING2_STAGE_PROFILE").ok().as_deref() == Some("1") {
         let items: [(&str, &MtlPso); 10] = [
-            ("gemm_q8_0", &psos.gemm_q8_0),
-            ("wo_q8_post", &psos.wo_q8_postconv_res),
+            ("gemm_q8_m4", &psos.gemm_q8_0_m4),
+            ("wo_q8_m4", &psos.wo_q8_postconv_res_m4),
             ("gemm_f16", &psos.gemm_f16),
             ("loop_ctrl", &psos.loop_ctrl_apply_f16),
             ("gqa_rel", &psos.gqa_rel_sink_gate),
             ("router", &psos.router_topk_dedup_plan),
-            ("gu_nvfp4", &psos.moe_gate_up_dedup_nvfp4),
+            ("gu_fp4_m4", &psos.moe_gate_up_dedup_nvfp4_m4),
             ("gu_q5_k", &psos.moe_gate_up_dedup_q5_k),
-            ("dn_nvfp4", &psos.moe_down_stage1_nvfp4),
-            ("lmhead_q8", &psos.lmhead_q8_argmax1),
+            ("dn_fp4_m4", &psos.moe_down_stage1_nvfp4_m4),
+            ("lmhead_m4", &psos.lmhead_q8_argmax1_m4),
         ];
         let mut msg = String::from("[ink2v-pso maxTPTG]");
         for (name, p) in items {

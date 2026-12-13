@@ -47,6 +47,22 @@ pub const CURATED_MODELS: &[CuratedModelSpec] = &[
         summary: "Reasoning-efficient Qwen4-35B-A3B (~50% fewer thinking tokens, native blk.40 MTP)",
     },
     CuratedModelSpec {
+        alias: "clef-2",
+        repo_id: "Cloudflare/clef-2",
+        files: &[
+            "config.json",
+            "generation_config.json",
+            "joint_head_config.json",
+            "joint_head.safetensors",
+            "model.safetensors.index.json",
+            "tokenizer_config.json",
+            "tiktoken.model",
+        ],
+        approx_gib: 70.0,
+        min_ram_gb: 96,
+        summary: "Cloudflare Clef-2 multimodal decision model (Qwen4-35B-A3B BF16 backbone + single-pass joint schema head)",
+    },
+    CuratedModelSpec {
         alias: "qwen2.5-0.5b",
         repo_id: "Qwen/Qwen2.5-0.5B-Instruct",
         files: &["config.json", "tokenizer.json", "model.safetensors"],

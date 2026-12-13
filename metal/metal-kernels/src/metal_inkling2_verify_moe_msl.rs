@@ -150,18 +150,21 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
             device const uchar* b1 = r_up + boff;
             float sc0 = TV_UE4M3_LUT[b0[sub]];
             float sc1 = TV_UE4M3_LUT[b1[sub]];
-            device const float4* xp = reinterpret_cast<device const float4*>(xm0 + b * 64u + x_off);
-            float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-            float4 w0, w1, w2, w3;
+            device const float* xp = xm0 + b * 64u + x_off;
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            tv_decode_fp4x16(qp0[0], qp0[1], 1.0f, w0, w1, w2, w3);
-            float4 sg = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
-            g0 = fma(sc0, (sg.x + sg.y) + (sg.z + sg.w), g0);
-
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            tv_decode_fp4x16(qp1[0], qp1[1], 1.0f, w0, w1, w2, w3);
-            float4 su = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
-            u0 = fma(sc1, (su.x + su.y) + (su.z + su.w), u0);
+            float4 wlo, whi;
+            tv_decode_fp4x8(qp0[0], wlo, whi);
+            float dg = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
+            tv_decode_fp4x8(qp0[1], wlo, whi);
+            dg += tv_fp4_dot_pair(wlo, whi, xp, 1u, 3u);
+            g0 = fma(sc0, dg, g0);
+
+            tv_decode_fp4x8(qp1[0], wlo, whi);
+            float du = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
+            tv_decode_fp4x8(qp1[1], wlo, whi);
+            du += tv_fp4_dot_pair(wlo, whi, xp, 1u, 3u);
+            u0 = fma(sc1, du, u0);
         }
         float g = simd_sum(g0) * sc;
         float uv = simd_sum(u0) * sc;
@@ -183,20 +186,30 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             ulong boff = ulong(b) * 36ul;
             uint kb = b * 64u + x_off;
-            float4 w0, w1, w2, w3;
+            float4 wlo, whi;
             device const uchar* b0 = r_gate + boff;
             float sc0 = TV_UE4M3_LUT[b0[sub]];
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            tv_decode_fp4x16(qp0[0], qp0[1], 1.0f, w0, w1, w2, w3);
-            g0 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, xm0 + kb), g0);
-            g1 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, xm1 + kb), g1);
+            tv_decode_fp4x8(qp0[0], wlo, whi);
+            float dg0 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
+            float dg1 = tv_fp4_dot_pair(wlo, whi, xm1 + kb, 0u, 2u);
+            tv_decode_fp4x8(qp0[1], wlo, whi);
+            dg0 += tv_fp4_dot_pair(wlo, whi, xm0 + kb, 1u, 3u);
+            dg1 += tv_fp4_dot_pair(wlo, whi, xm1 + kb, 1u, 3u);
+            g0 = fma(sc0, dg0, g0);
+            g1 = fma(sc0, dg1, g1);
 
             device const uchar* b1 = r_up + boff;
             float sc1 = TV_UE4M3_LUT[b1[sub]];
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            tv_decode_fp4x16(qp1[0], qp1[1], 1.0f, w0, w1, w2, w3);
-            u0 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, xm0 + kb), u0);
-            u1 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, xm1 + kb), u1);
+            tv_decode_fp4x8(qp1[0], wlo, whi);
+            float du0 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
+            float du1 = tv_fp4_dot_pair(wlo, whi, xm1 + kb, 0u, 2u);
+            tv_decode_fp4x8(qp1[1], wlo, whi);
+            du0 += tv_fp4_dot_pair(wlo, whi, xm0 + kb, 1u, 3u);
+            du1 += tv_fp4_dot_pair(wlo, whi, xm1 + kb, 1u, 3u);
+            u0 = fma(sc1, du0, u0);
+            u1 = fma(sc1, du1, u1);
         }
         float gg0 = simd_sum(g0) * sc, uu0 = simd_sum(u0) * sc;
         float gg1 = simd_sum(g1) * sc, uu1 = simd_sum(u1) * sc;
@@ -214,8 +227,12 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         return;
     }
 
-    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f, g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
-    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f, u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+    float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
+    float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+#if !INK2V_M4_ONLY
+    float g4 = 0.0f, g5 = 0.0f, g6 = 0.0f, g7 = 0.0f;
+    float u4 = 0.0f, u5 = 0.0f, u6 = 0.0f, u7 = 0.0f;
+#endif
     for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
         ulong boff = ulong(b) * 36ul;
         device const uchar* b0 = r_gate + boff;
@@ -225,28 +242,54 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         uint k_base = b * 64u + x_off;
         if (k_base + 16u <= p.in_dim) {
             ulong kb = ulong(k_base);
-            float4 w0, w1, w2, w3;
+            float4 wlo, whi;
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            tv_decode_fp4x16(qp0[0], qp0[1], 1.0f, w0, w1, w2, w3);
-            if (mask & 1u)   { g0 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + kb), g0); }
-            if (mask & 2u)   { g1 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + xs + kb), g1); }
-            if (mask & 4u)   { g2 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 2ul*xs + kb), g2); }
-            if (mask & 8u)   { g3 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 3ul*xs + kb), g3); }
-            if (mask & 16u)  { g4 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 4ul*xs + kb), g4); }
-            if (mask & 32u)  { g5 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 5ul*xs + kb), g5); }
-            if (mask & 64u)  { g6 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 6ul*xs + kb), g6); }
-            if (mask & 128u) { g7 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, X + 7ul*xs + kb), g7); }
+            tv_decode_fp4x8(qp0[0], wlo, whi);
+            if (mask & 1u)   { g0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + kb, 0u, 2u), g0); }
+            if (mask & 2u)   { g1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + xs + kb, 0u, 2u), g1); }
+            if (mask & 4u)   { g2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 2ul*xs + kb, 0u, 2u), g2); }
+            if (mask & 8u)   { g3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 3ul*xs + kb, 0u, 2u), g3); }
+#if !INK2V_M4_ONLY
+            if (mask & 16u)  { g4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 4ul*xs + kb, 0u, 2u), g4); }
+            if (mask & 32u)  { g5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 5ul*xs + kb, 0u, 2u), g5); }
+            if (mask & 64u)  { g6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 6ul*xs + kb, 0u, 2u), g6); }
+            if (mask & 128u) { g7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 7ul*xs + kb, 0u, 2u), g7); }
+#endif
+            tv_decode_fp4x8(qp0[1], wlo, whi);
+            if (mask & 1u)   { g0 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + kb, 1u, 3u), g0); }
+            if (mask & 2u)   { g1 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + xs + kb, 1u, 3u), g1); }
+            if (mask & 4u)   { g2 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 2ul*xs + kb, 1u, 3u), g2); }
+            if (mask & 8u)   { g3 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 3ul*xs + kb, 1u, 3u), g3); }
+#if !INK2V_M4_ONLY
+            if (mask & 16u)  { g4 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 4ul*xs + kb, 1u, 3u), g4); }
+            if (mask & 32u)  { g5 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 5ul*xs + kb, 1u, 3u), g5); }
+            if (mask & 64u)  { g6 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 6ul*xs + kb, 1u, 3u), g6); }
+            if (mask & 128u) { g7 = fma(sc0, tv_fp4_dot_pair(wlo, whi, X + 7ul*xs + kb, 1u, 3u), g7); }
+#endif
 
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            tv_decode_fp4x16(qp1[0], qp1[1], 1.0f, w0, w1, w2, w3);
-            if (mask & 1u)   { u0 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + kb), u0); }
-            if (mask & 2u)   { u1 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + xs + kb), u1); }
-            if (mask & 4u)   { u2 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 2ul*xs + kb), u2); }
-            if (mask & 8u)   { u3 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 3ul*xs + kb), u3); }
-            if (mask & 16u)  { u4 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 4ul*xs + kb), u4); }
-            if (mask & 32u)  { u5 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 5ul*xs + kb), u5); }
-            if (mask & 64u)  { u6 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 6ul*xs + kb), u6); }
-            if (mask & 128u) { u7 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, X + 7ul*xs + kb), u7); }
+            tv_decode_fp4x8(qp1[0], wlo, whi);
+            if (mask & 1u)   { u0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + kb, 0u, 2u), u0); }
+            if (mask & 2u)   { u1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + xs + kb, 0u, 2u), u1); }
+            if (mask & 4u)   { u2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 2ul*xs + kb, 0u, 2u), u2); }
+            if (mask & 8u)   { u3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 3ul*xs + kb, 0u, 2u), u3); }
+#if !INK2V_M4_ONLY
+            if (mask & 16u)  { u4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 4ul*xs + kb, 0u, 2u), u4); }
+            if (mask & 32u)  { u5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 5ul*xs + kb, 0u, 2u), u5); }
+            if (mask & 64u)  { u6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 6ul*xs + kb, 0u, 2u), u6); }
+            if (mask & 128u) { u7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 7ul*xs + kb, 0u, 2u), u7); }
+#endif
+            tv_decode_fp4x8(qp1[1], wlo, whi);
+            if (mask & 1u)   { u0 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + kb, 1u, 3u), u0); }
+            if (mask & 2u)   { u1 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + xs + kb, 1u, 3u), u1); }
+            if (mask & 4u)   { u2 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 2ul*xs + kb, 1u, 3u), u2); }
+            if (mask & 8u)   { u3 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 3ul*xs + kb, 1u, 3u), u3); }
+#if !INK2V_M4_ONLY
+            if (mask & 16u)  { u4 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 4ul*xs + kb, 1u, 3u), u4); }
+            if (mask & 32u)  { u5 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 5ul*xs + kb, 1u, 3u), u5); }
+            if (mask & 64u)  { u6 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 6ul*xs + kb, 1u, 3u), u6); }
+            if (mask & 128u) { u7 = fma(sc1, tv_fp4_dot_pair(wlo, whi, X + 7ul*xs + kb, 1u, 3u), u7); }
+#endif
         } else {
             device const uchar* qs0 = b0 + q_off;
             device const uchar* qs1 = b1 + q_off;
@@ -260,10 +303,12 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
                     if (mask & 2u)   { float xv = X[xs + k_lo];     g1 = fma(wgl, xv, g1); u1 = fma(wul, xv, u1); }
                     if (mask & 4u)   { float xv = X[2ul*xs + k_lo]; g2 = fma(wgl, xv, g2); u2 = fma(wul, xv, u2); }
                     if (mask & 8u)   { float xv = X[3ul*xs + k_lo]; g3 = fma(wgl, xv, g3); u3 = fma(wul, xv, u3); }
+#if !INK2V_M4_ONLY
                     if (mask & 16u)  { float xv = X[4ul*xs + k_lo]; g4 = fma(wgl, xv, g4); u4 = fma(wul, xv, u4); }
                     if (mask & 32u)  { float xv = X[5ul*xs + k_lo]; g5 = fma(wgl, xv, g5); u5 = fma(wul, xv, u5); }
                     if (mask & 64u)  { float xv = X[6ul*xs + k_lo]; g6 = fma(wgl, xv, g6); u6 = fma(wul, xv, u6); }
                     if (mask & 128u) { float xv = X[7ul*xs + k_lo]; g7 = fma(wgl, xv, g7); u7 = fma(wul, xv, u7); }
+#endif
                 }
                 if (k_hi < p.in_dim) {
                     float wgh = sc0 * TV_FP4_LUT[a >> 4u], wuh = sc1 * TV_FP4_LUT[c >> 4u];
@@ -271,10 +316,12 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
                     if (mask & 2u)   { float xv = X[xs + k_hi];     g1 = fma(wgh, xv, g1); u1 = fma(wuh, xv, u1); }
                     if (mask & 4u)   { float xv = X[2ul*xs + k_hi]; g2 = fma(wgh, xv, g2); u2 = fma(wuh, xv, u2); }
                     if (mask & 8u)   { float xv = X[3ul*xs + k_hi]; g3 = fma(wgh, xv, g3); u3 = fma(wuh, xv, u3); }
+#if !INK2V_M4_ONLY
                     if (mask & 16u)  { float xv = X[4ul*xs + k_hi]; g4 = fma(wgh, xv, g4); u4 = fma(wuh, xv, u4); }
                     if (mask & 32u)  { float xv = X[5ul*xs + k_hi]; g5 = fma(wgh, xv, g5); u5 = fma(wuh, xv, u5); }
                     if (mask & 64u)  { float xv = X[6ul*xs + k_hi]; g6 = fma(wgh, xv, g6); u6 = fma(wuh, xv, u6); }
                     if (mask & 128u) { float xv = X[7ul*xs + k_hi]; g7 = fma(wgh, xv, g7); u7 = fma(wuh, xv, u7); }
+#endif
                 }
             }
         }
@@ -294,10 +341,12 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
     INK2V_EMIT_GU(1u, 2u,   g1, u1)
     INK2V_EMIT_GU(2u, 4u,   g2, u2)
     INK2V_EMIT_GU(3u, 8u,   g3, u3)
+#if !INK2V_M4_ONLY
     INK2V_EMIT_GU(4u, 16u,  g4, u4)
     INK2V_EMIT_GU(5u, 32u,  g5, u5)
     INK2V_EMIT_GU(6u, 64u,  g6, u6)
     INK2V_EMIT_GU(7u, 128u, g7, u7)
+#endif
     #undef INK2V_EMIT_GU
 }
 
@@ -611,23 +660,26 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
         float acc0 = 0.0f, acc1 = 0.0f;
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             ulong boff = ulong(b) * 36ul;
-            device const float4* xp = reinterpret_cast<device const float4*>(xm0 + b * 64u + x_off);
-            float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
-            float4 w0, w1, w2, w3;
+            device const float* xp = xm0 + b * 64u + x_off;
+            float4 wlo, whi;
 
             device const uchar* b0 = r0_ptr + boff;
             float sc0 = TV_UE4M3_LUT[b0[sub]];
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            tv_decode_fp4x16(qp0[0], qp0[1], 1.0f, w0, w1, w2, w3);
-            float4 d0v = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
-            acc0 = fma(sc0, (d0v.x + d0v.y) + (d0v.z + d0v.w), acc0);
+            tv_decode_fp4x8(qp0[0], wlo, whi);
+            float d0v = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
+            tv_decode_fp4x8(qp0[1], wlo, whi);
+            d0v += tv_fp4_dot_pair(wlo, whi, xp, 1u, 3u);
+            acc0 = fma(sc0, d0v, acc0);
 
             device const uchar* b1 = r1_ptr + boff;
             float sc1 = TV_UE4M3_LUT[b1[sub]];
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            tv_decode_fp4x16(qp1[0], qp1[1], 1.0f, w0, w1, w2, w3);
-            float4 d1v = fma(w3, x3, fma(w2, x2, fma(w1, x1, w0 * x0)));
-            acc1 = fma(sc1, (d1v.x + d1v.y) + (d1v.z + d1v.w), acc1);
+            tv_decode_fp4x8(qp1[0], wlo, whi);
+            float d1v = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
+            tv_decode_fp4x8(qp1[1], wlo, whi);
+            d1v += tv_fp4_dot_pair(wlo, whi, xp, 1u, 3u);
+            acc1 = fma(sc1, d1v, acc1);
         }
         float v0 = simd_sum(acc0) * w0_sc;
         float v1 = simd_sum(acc1) * w0_sc;
@@ -651,21 +703,31 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             ulong boff = ulong(b) * 36ul;
             uint kb = b * 64u + x_off;
-            float4 w0, w1, w2, w3;
+            float4 wlo, whi;
 
             device const uchar* b0 = r0_ptr + boff;
             float sc0 = TV_UE4M3_LUT[b0[sub]];
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            tv_decode_fp4x16(qp0[0], qp0[1], 1.0f, w0, w1, w2, w3);
-            r0_m0 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, xm0 + kb), r0_m0);
-            r0_m1 = fma(sc0, tv_fp4_dot_quad(w0, w1, w2, w3, xm1 + kb), r0_m1);
+            tv_decode_fp4x8(qp0[0], wlo, whi);
+            float t00 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
+            float t01 = tv_fp4_dot_pair(wlo, whi, xm1 + kb, 0u, 2u);
+            tv_decode_fp4x8(qp0[1], wlo, whi);
+            t00 += tv_fp4_dot_pair(wlo, whi, xm0 + kb, 1u, 3u);
+            t01 += tv_fp4_dot_pair(wlo, whi, xm1 + kb, 1u, 3u);
+            r0_m0 = fma(sc0, t00, r0_m0);
+            r0_m1 = fma(sc0, t01, r0_m1);
 
             device const uchar* b1 = r1_ptr + boff;
             float sc1 = TV_UE4M3_LUT[b1[sub]];
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            tv_decode_fp4x16(qp1[0], qp1[1], 1.0f, w0, w1, w2, w3);
-            r1_m0 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, xm0 + kb), r1_m0);
-            r1_m1 = fma(sc1, tv_fp4_dot_quad(w0, w1, w2, w3, xm1 + kb), r1_m1);
+            tv_decode_fp4x8(qp1[0], wlo, whi);
+            float t10 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
+            float t11 = tv_fp4_dot_pair(wlo, whi, xm1 + kb, 0u, 2u);
+            tv_decode_fp4x8(qp1[1], wlo, whi);
+            t10 += tv_fp4_dot_pair(wlo, whi, xm0 + kb, 1u, 3u);
+            t11 += tv_fp4_dot_pair(wlo, whi, xm1 + kb, 1u, 3u);
+            r1_m0 = fma(sc1, t10, r1_m0);
+            r1_m1 = fma(sc1, t11, r1_m1);
         }
         float v00 = simd_sum(r0_m0) * w0_sc, v01 = simd_sum(r0_m1) * w1_sc;
         float v10 = simd_sum(r1_m0) * w0_sc, v11 = simd_sum(r1_m1) * w1_sc;
@@ -684,23 +746,38 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
         if (row >= p.out_dim) { break; }
         device const uchar* row_ptr = (rr == 0u) ? r0_ptr : r1_ptr;
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#if !INK2V_M4_ONLY
         float d4 = 0.0f, d5 = 0.0f, d6 = 0.0f, d7 = 0.0f;
+#endif
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
             float sc = TV_UE4M3_LUT[blk[sub]];
             uint k_base = b * 64u + x_off;
             if (k_base + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-                float4 w0, w1, w2, w3;
-                tv_decode_fp4x16(qp[0], qp[1], 1.0f, w0, w1, w2, w3);
-                if (mask & 1u)   { d0 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(0u * p.top_k + UniqueSlot[u*8u + 0u]) * hid_s + k_base), d0); }
-                if (mask & 2u)   { d1 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_base), d1); }
-                if (mask & 4u)   { d2 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_base), d2); }
-                if (mask & 8u)   { d3 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(3u * p.top_k + UniqueSlot[u*8u + 3u]) * hid_s + k_base), d3); }
-                if (mask & 16u)  { d4 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(4u * p.top_k + UniqueSlot[u*8u + 4u]) * hid_s + k_base), d4); }
-                if (mask & 32u)  { d5 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(5u * p.top_k + UniqueSlot[u*8u + 5u]) * hid_s + k_base), d5); }
-                if (mask & 64u)  { d6 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(6u * p.top_k + UniqueSlot[u*8u + 6u]) * hid_s + k_base), d6); }
-                if (mask & 128u) { d7 = fma(sc, tv_fp4_dot_quad(w0, w1, w2, w3, Hidden + ulong(7u * p.top_k + UniqueSlot[u*8u + 7u]) * hid_s + k_base), d7); }
+                float4 wlo, whi;
+                tv_decode_fp4x8(qp[0], wlo, whi);
+                if (mask & 1u)   { d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(0u * p.top_k + UniqueSlot[u*8u + 0u]) * hid_s + k_base, 0u, 2u), d0); }
+                if (mask & 2u)   { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_base, 0u, 2u), d1); }
+                if (mask & 4u)   { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_base, 0u, 2u), d2); }
+                if (mask & 8u)   { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(3u * p.top_k + UniqueSlot[u*8u + 3u]) * hid_s + k_base, 0u, 2u), d3); }
+#if !INK2V_M4_ONLY
+                if (mask & 16u)  { d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(4u * p.top_k + UniqueSlot[u*8u + 4u]) * hid_s + k_base, 0u, 2u), d4); }
+                if (mask & 32u)  { d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(5u * p.top_k + UniqueSlot[u*8u + 5u]) * hid_s + k_base, 0u, 2u), d5); }
+                if (mask & 64u)  { d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(6u * p.top_k + UniqueSlot[u*8u + 6u]) * hid_s + k_base, 0u, 2u), d6); }
+                if (mask & 128u) { d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(7u * p.top_k + UniqueSlot[u*8u + 7u]) * hid_s + k_base, 0u, 2u), d7); }
+#endif
+                tv_decode_fp4x8(qp[1], wlo, whi);
+                if (mask & 1u)   { d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(0u * p.top_k + UniqueSlot[u*8u + 0u]) * hid_s + k_base, 1u, 3u), d0); }
+                if (mask & 2u)   { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_base, 1u, 3u), d1); }
+                if (mask & 4u)   { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_base, 1u, 3u), d2); }
+                if (mask & 8u)   { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(3u * p.top_k + UniqueSlot[u*8u + 3u]) * hid_s + k_base, 1u, 3u), d3); }
+#if !INK2V_M4_ONLY
+                if (mask & 16u)  { d4 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(4u * p.top_k + UniqueSlot[u*8u + 4u]) * hid_s + k_base, 1u, 3u), d4); }
+                if (mask & 32u)  { d5 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(5u * p.top_k + UniqueSlot[u*8u + 5u]) * hid_s + k_base, 1u, 3u), d5); }
+                if (mask & 64u)  { d6 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(6u * p.top_k + UniqueSlot[u*8u + 6u]) * hid_s + k_base, 1u, 3u), d6); }
+                if (mask & 128u) { d7 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + ulong(7u * p.top_k + UniqueSlot[u*8u + 7u]) * hid_s + k_base, 1u, 3u), d7); }
+#endif
             } else {
                 device const uchar* qs = blk + q_off;
                 for (uint j = 0u; j < 8u; ++j) {
@@ -713,10 +790,12 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
                         if (mask & 2u)   { d1 = fma(wl, Hidden[ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_lo], d1); }
                         if (mask & 4u)   { d2 = fma(wl, Hidden[ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_lo], d2); }
                         if (mask & 8u)   { d3 = fma(wl, Hidden[ulong(3u * p.top_k + UniqueSlot[u*8u + 3u]) * hid_s + k_lo], d3); }
+#if !INK2V_M4_ONLY
                         if (mask & 16u)  { d4 = fma(wl, Hidden[ulong(4u * p.top_k + UniqueSlot[u*8u + 4u]) * hid_s + k_lo], d4); }
                         if (mask & 32u)  { d5 = fma(wl, Hidden[ulong(5u * p.top_k + UniqueSlot[u*8u + 5u]) * hid_s + k_lo], d5); }
                         if (mask & 64u)  { d6 = fma(wl, Hidden[ulong(6u * p.top_k + UniqueSlot[u*8u + 6u]) * hid_s + k_lo], d6); }
                         if (mask & 128u) { d7 = fma(wl, Hidden[ulong(7u * p.top_k + UniqueSlot[u*8u + 7u]) * hid_s + k_lo], d7); }
+#endif
                     }
                     if (k_hi < p.in_dim) {
                         float wh = sc * TV_FP4_LUT[q >> 4u];
@@ -724,10 +803,12 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
                         if (mask & 2u)   { d1 = fma(wh, Hidden[ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_hi], d1); }
                         if (mask & 4u)   { d2 = fma(wh, Hidden[ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_hi], d2); }
                         if (mask & 8u)   { d3 = fma(wh, Hidden[ulong(3u * p.top_k + UniqueSlot[u*8u + 3u]) * hid_s + k_hi], d3); }
+#if !INK2V_M4_ONLY
                         if (mask & 16u)  { d4 = fma(wh, Hidden[ulong(4u * p.top_k + UniqueSlot[u*8u + 4u]) * hid_s + k_hi], d4); }
                         if (mask & 32u)  { d5 = fma(wh, Hidden[ulong(5u * p.top_k + UniqueSlot[u*8u + 5u]) * hid_s + k_hi], d5); }
                         if (mask & 64u)  { d6 = fma(wh, Hidden[ulong(6u * p.top_k + UniqueSlot[u*8u + 6u]) * hid_s + k_hi], d6); }
                         if (mask & 128u) { d7 = fma(wh, Hidden[ulong(7u * p.top_k + UniqueSlot[u*8u + 7u]) * hid_s + k_hi], d7); }
+#endif
                     }
                 }
             }
@@ -744,10 +825,12 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
         INK2V_EMIT_DN(1u, 2u,   d1)
         INK2V_EMIT_DN(2u, 4u,   d2)
         INK2V_EMIT_DN(3u, 8u,   d3)
+#if !INK2V_M4_ONLY
         INK2V_EMIT_DN(4u, 16u,  d4)
         INK2V_EMIT_DN(5u, 32u,  d5)
         INK2V_EMIT_DN(6u, 64u,  d6)
         INK2V_EMIT_DN(7u, 128u, d7)
+#endif
         #undef INK2V_EMIT_DN
     }
 }
@@ -929,8 +1012,13 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
 {
+#if INK2V_M4_ONLY
+    threadgroup float sg_v[4][4];
+    threadgroup uint  sg_i[4][4];
+#else
     threadgroup float sg_v[8][4];
     threadgroup uint  sg_i[8][4];
+#endif
 
     uint lane = tptg.x;
     uint sg = tptg.y;
@@ -939,11 +1027,15 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
     ulong xs = ulong(p.in_dim);
 
     float a0 = -INFINITY, a1 = -INFINITY, a2 = -INFINITY, a3 = -INFINITY;
+#if !INK2V_M4_ONLY
     float a4 = -INFINITY, a5 = -INFINITY, a6 = -INFINITY, a7 = -INFINITY;
+#endif
 
     if (row < p.vocab_size) {
         a0 = 0.0f; a1 = 0.0f; a2 = 0.0f; a3 = 0.0f;
+#if !INK2V_M4_ONLY
         a4 = 0.0f; a5 = 0.0f; a6 = 0.0f; a7 = 0.0f;
+#endif
         device const uchar* row_ptr = W + ulong(row) * row_bytes;
         uint blk_in_warp = lane >> 2u;
         uint sub_q = lane & 3u;
@@ -962,7 +1054,9 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
                 a2 = fma(d, tv_q8_dot_pair(w0, w1, X + 2ul * xs + kb), a2);
                 a3 = fma(d, tv_q8_dot_pair(w0, w1, X + 3ul * xs + kb), a3);
             }
-        } else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
+        }
+#if !INK2V_M4_ONLY
+        else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
             for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
                 device const uchar* blk = row_ptr + ulong(b) * 34ul;
                 float d = float(*(device const half*)(blk));
@@ -979,7 +1073,9 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
                 a6 = fma(d, tv_q8_dot_pair(w0, w1, X + 6ul * xs + kb), a6);
                 a7 = fma(d, tv_q8_dot_pair(w0, w1, X + 7ul * xs + kb), a7);
             }
-        } else {
+        }
+#endif
+        else {
             for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
                 device const uchar* blk = row_ptr + ulong(b) * 34ul;
                 float d = float(*(device const half*)(blk));
@@ -993,10 +1089,12 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
                     if (p.batch_m > 1u) { a1 = fma(d, tv_q8_dot_pair(w0, w1, X + xs + kb), a1); }
                     if (p.batch_m > 2u) { a2 = fma(d, tv_q8_dot_pair(w0, w1, X + 2ul * xs + kb), a2); }
                     if (p.batch_m > 3u) { a3 = fma(d, tv_q8_dot_pair(w0, w1, X + 3ul * xs + kb), a3); }
+#if !INK2V_M4_ONLY
                     if (p.batch_m > 4u) { a4 = fma(d, tv_q8_dot_pair(w0, w1, X + 4ul * xs + kb), a4); }
                     if (p.batch_m > 5u) { a5 = fma(d, tv_q8_dot_pair(w0, w1, X + 5ul * xs + kb), a5); }
                     if (p.batch_m > 6u) { a6 = fma(d, tv_q8_dot_pair(w0, w1, X + 6ul * xs + kb), a6); }
                     if (p.batch_m > 7u) { a7 = fma(d, tv_q8_dot_pair(w0, w1, X + 7ul * xs + kb), a7); }
+#endif
                 } else {
                     for (uint j = 0u; j < 8u; ++j) {
                         uint idx = k_base + j;
@@ -1006,10 +1104,12 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
                             if (p.batch_m > 1u) { a1 = fma(wv, X[xs + idx], a1); }
                             if (p.batch_m > 2u) { a2 = fma(wv, X[2ul * xs + idx], a2); }
                             if (p.batch_m > 3u) { a3 = fma(wv, X[3ul * xs + idx], a3); }
+#if !INK2V_M4_ONLY
                             if (p.batch_m > 4u) { a4 = fma(wv, X[4ul * xs + idx], a4); }
                             if (p.batch_m > 5u) { a5 = fma(wv, X[5ul * xs + idx], a5); }
                             if (p.batch_m > 6u) { a6 = fma(wv, X[6ul * xs + idx], a6); }
                             if (p.batch_m > 7u) { a7 = fma(wv, X[7ul * xs + idx], a7); }
+#endif
                         }
                     }
                 }
@@ -1022,10 +1122,12 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
         if (p.batch_m > 1u) { INK2V_SCAP(a1) }
         if (p.batch_m > 2u) { INK2V_SCAP(a2) }
         if (p.batch_m > 3u) { INK2V_SCAP(a3) }
+#if !INK2V_M4_ONLY
         if (p.batch_m > 4u) { INK2V_SCAP(a4) }
         if (p.batch_m > 5u) { INK2V_SCAP(a5) }
         if (p.batch_m > 6u) { INK2V_SCAP(a6) }
         if (p.batch_m > 7u) { INK2V_SCAP(a7) }
+#endif
         #undef INK2V_SCAP
     }
 
@@ -1034,10 +1136,12 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
         if (p.batch_m > 1u) { sg_v[1][sg] = a1; sg_i[1][sg] = row; }
         if (p.batch_m > 2u) { sg_v[2][sg] = a2; sg_i[2][sg] = row; }
         if (p.batch_m > 3u) { sg_v[3][sg] = a3; sg_i[3][sg] = row; }
+#if !INK2V_M4_ONLY
         if (p.batch_m > 4u) { sg_v[4][sg] = a4; sg_i[4][sg] = row; }
         if (p.batch_m > 5u) { sg_v[5][sg] = a5; sg_i[5][sg] = row; }
         if (p.batch_m > 6u) { sg_v[6][sg] = a6; sg_i[6][sg] = row; }
         if (p.batch_m > 7u) { sg_v[7][sg] = a7; sg_i[7][sg] = row; }
+#endif
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 

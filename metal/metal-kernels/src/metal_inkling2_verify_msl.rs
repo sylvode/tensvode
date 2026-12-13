@@ -14,10 +14,30 @@ pub const MAX_INK2_VERIFY_BATCH: usize = 8;
 
 /// Builds the complete MSL source by composing shared Metal primitives with batched verification kernels.
 pub fn build_inkling2_verify_msl_source() -> String {
-    let mut out = crate::metal_shared_msl::compose_msl_with_shared(MSL_INKLING2_VERIFY_BODY);
-    out.push('\n');
-    out.push_str(crate::metal_inkling2_verify_moe_msl::MSL_INKLING2_VERIFY_MOE_BODY);
-    out
+    build_inkling2_verify_msl_source_for_mode(false)
+}
+
+/// Builds the low-register `M<=4` specialized MSL source (dead-code eliminates `a4..a7`
+/// before register allocation so Apple8 M1/M2 GPUs achieve full 1024-thread occupancy).
+pub fn build_inkling2_verify_msl_source_m4() -> String {
+    build_inkling2_verify_msl_source_for_mode(true)
+}
+
+fn build_inkling2_verify_msl_source_for_mode(m4_only: bool) -> String {
+    let mut body = String::with_capacity(
+        MSL_INKLING2_VERIFY_BODY.len()
+            + crate::metal_inkling2_verify_moe_msl::MSL_INKLING2_VERIFY_MOE_BODY.len()
+            + 64,
+    );
+    body.push_str(if m4_only {
+        "#define INK2V_M4_ONLY 1\n"
+    } else {
+        "#define INK2V_M4_ONLY 0\n"
+    });
+    body.push_str(MSL_INKLING2_VERIFY_BODY);
+    body.push('\n');
+    body.push_str(crate::metal_inkling2_verify_moe_msl::MSL_INKLING2_VERIFY_MOE_BODY);
+    crate::metal_shared_msl::compose_msl_with_shared(&body)
 }
 
 const MSL_INKLING2_VERIFY_BODY: &str = r#"
@@ -636,7 +656,9 @@ kernel void tv_ink2v_gemm_q8_0(
     device const float* x0_base = X + ulong(p.x_off);
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#if !INK2V_M4_ONLY
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+#endif
 
     if (p.batch_m == 4u && p.in_dim == p.blocks * 32u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
@@ -651,7 +673,9 @@ kernel void tv_ink2v_gemm_q8_0(
             a2 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 2ul * xs + kb), a2);
             a3 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 3ul * xs + kb), a3);
         }
-    } else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
+    }
+#if !INK2V_M4_ONLY
+    else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 34ul;
             float d = float(*(device const half*)(blk));
@@ -668,7 +692,9 @@ kernel void tv_ink2v_gemm_q8_0(
             a6 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 6ul * xs + kb), a6);
             a7 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 7ul * xs + kb), a7);
         }
-    } else {
+    }
+#endif
+    else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 34ul;
             uint k_base = b * 32u + x_off;
@@ -682,10 +708,12 @@ kernel void tv_ink2v_gemm_q8_0(
                 if (p.batch_m > 1u) { a1 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + xs + kb), a1); }
                 if (p.batch_m > 2u) { a2 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 2ul * xs + kb), a2); }
                 if (p.batch_m > 3u) { a3 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 3ul * xs + kb), a3); }
+#if !INK2V_M4_ONLY
                 if (p.batch_m > 4u) { a4 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 4ul * xs + kb), a4); }
                 if (p.batch_m > 5u) { a5 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 5ul * xs + kb), a5); }
                 if (p.batch_m > 6u) { a6 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 6ul * xs + kb), a6); }
                 if (p.batch_m > 7u) { a7 = fma(d, tv_q8_dot_pair(w0, w1, x0_base + 7ul * xs + kb), a7); }
+#endif
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint idx = k_base + j;
@@ -695,10 +723,12 @@ kernel void tv_ink2v_gemm_q8_0(
                         if (p.batch_m > 1u) { a1 = fma(wv, x0_base[xs + idx], a1); }
                         if (p.batch_m > 2u) { a2 = fma(wv, x0_base[2ul * xs + idx], a2); }
                         if (p.batch_m > 3u) { a3 = fma(wv, x0_base[3ul * xs + idx], a3); }
+#if !INK2V_M4_ONLY
                         if (p.batch_m > 4u) { a4 = fma(wv, x0_base[4ul * xs + idx], a4); }
                         if (p.batch_m > 5u) { a5 = fma(wv, x0_base[5ul * xs + idx], a5); }
                         if (p.batch_m > 6u) { a6 = fma(wv, x0_base[6ul * xs + idx], a6); }
                         if (p.batch_m > 7u) { a7 = fma(wv, x0_base[7ul * xs + idx], a7); }
+#endif
                     }
                 }
             }
@@ -716,10 +746,12 @@ kernel void tv_ink2v_gemm_q8_0(
     INK2V_STORE_GEMM(1u, a1)
     INK2V_STORE_GEMM(2u, a2)
     INK2V_STORE_GEMM(3u, a3)
+#if !INK2V_M4_ONLY
     INK2V_STORE_GEMM(4u, a4)
     INK2V_STORE_GEMM(5u, a5)
     INK2V_STORE_GEMM(6u, a6)
     INK2V_STORE_GEMM(7u, a7)
+#endif
     #undef INK2V_STORE_GEMM
 }
 
@@ -748,7 +780,9 @@ kernel void tv_ink2v_wo_q8_postconv_res(
     ulong xs = ulong(p.in_dim);
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+#if !INK2V_M4_ONLY
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+#endif
 
     if (p.batch_m == 4u && p.in_dim == p.blocks * 32u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
@@ -763,7 +797,9 @@ kernel void tv_ink2v_wo_q8_postconv_res(
             a2 = fma(d, tv_q8_dot_pair(w0, w1, X + 2ul * xs + kb), a2);
             a3 = fma(d, tv_q8_dot_pair(w0, w1, X + 3ul * xs + kb), a3);
         }
-    } else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
+    }
+#if !INK2V_M4_ONLY
+    else if (p.batch_m == 8u && p.in_dim == p.blocks * 32u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 34ul;
             float d = float(*(device const half*)(blk));
@@ -780,7 +816,9 @@ kernel void tv_ink2v_wo_q8_postconv_res(
             a6 = fma(d, tv_q8_dot_pair(w0, w1, X + 6ul * xs + kb), a6);
             a7 = fma(d, tv_q8_dot_pair(w0, w1, X + 7ul * xs + kb), a7);
         }
-    } else {
+    }
+#endif
+    else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 34ul;
             uint k_base = b * 32u + x_off;
@@ -794,10 +832,12 @@ kernel void tv_ink2v_wo_q8_postconv_res(
                 if (p.batch_m > 1u) { a1 = fma(d, tv_q8_dot_pair(w0, w1, X + xs + kb), a1); }
                 if (p.batch_m > 2u) { a2 = fma(d, tv_q8_dot_pair(w0, w1, X + 2ul * xs + kb), a2); }
                 if (p.batch_m > 3u) { a3 = fma(d, tv_q8_dot_pair(w0, w1, X + 3ul * xs + kb), a3); }
+#if !INK2V_M4_ONLY
                 if (p.batch_m > 4u) { a4 = fma(d, tv_q8_dot_pair(w0, w1, X + 4ul * xs + kb), a4); }
                 if (p.batch_m > 5u) { a5 = fma(d, tv_q8_dot_pair(w0, w1, X + 5ul * xs + kb), a5); }
                 if (p.batch_m > 6u) { a6 = fma(d, tv_q8_dot_pair(w0, w1, X + 6ul * xs + kb), a6); }
                 if (p.batch_m > 7u) { a7 = fma(d, tv_q8_dot_pair(w0, w1, X + 7ul * xs + kb), a7); }
+#endif
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint idx = k_base + j;
@@ -807,10 +847,12 @@ kernel void tv_ink2v_wo_q8_postconv_res(
                         if (p.batch_m > 1u) { a1 = fma(wv, X[xs + idx], a1); }
                         if (p.batch_m > 2u) { a2 = fma(wv, X[2ul * xs + idx], a2); }
                         if (p.batch_m > 3u) { a3 = fma(wv, X[3ul * xs + idx], a3); }
+#if !INK2V_M4_ONLY
                         if (p.batch_m > 4u) { a4 = fma(wv, X[4ul * xs + idx], a4); }
                         if (p.batch_m > 5u) { a5 = fma(wv, X[5ul * xs + idx], a5); }
                         if (p.batch_m > 6u) { a6 = fma(wv, X[6ul * xs + idx], a6); }
                         if (p.batch_m > 7u) { a7 = fma(wv, X[7ul * xs + idx], a7); }
+#endif
                     }
                 }
             }
@@ -821,10 +863,12 @@ kernel void tv_ink2v_wo_q8_postconv_res(
     float v1 = (p.batch_m > 1u) ? simd_sum(a1) : 0.0f;
     float v2 = (p.batch_m > 2u) ? simd_sum(a2) : 0.0f;
     float v3 = (p.batch_m > 3u) ? simd_sum(a3) : 0.0f;
+#if !INK2V_M4_ONLY
     float v4 = (p.batch_m > 4u) ? simd_sum(a4) : 0.0f;
     float v5 = (p.batch_m > 5u) ? simd_sum(a5) : 0.0f;
     float v6 = (p.batch_m > 6u) ? simd_sum(a6) : 0.0f;
     float v7 = (p.batch_m > 7u) ? simd_sum(a7) : 0.0f;
+#endif
 
     if (lane == 0u) {
         uint hlen = p.n_conv - 1u;
@@ -848,10 +892,12 @@ kernel void tv_ink2v_wo_q8_postconv_res(
         INK2V_POST_WO(1u, v1)
         INK2V_POST_WO(2u, v2)
         INK2V_POST_WO(3u, v3)
+#if !INK2V_M4_ONLY
         INK2V_POST_WO(4u, v4)
         INK2V_POST_WO(5u, v5)
         INK2V_POST_WO(6u, v6)
         INK2V_POST_WO(7u, v7)
+#endif
         #undef INK2V_POST_WO
     }
 }
