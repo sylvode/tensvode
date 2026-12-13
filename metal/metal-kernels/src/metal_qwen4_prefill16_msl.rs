@@ -17,6 +17,9 @@ pub(crate) const MSL_QWEN4_PREFILL16_KERNELS: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+#ifdef TV_USE_METAL4_NAX
+using namespace mpp::tensor_ops;
+#endif
 
 struct Q4pGemm16Params {
     uint in_dim;
@@ -164,68 +167,115 @@ inline void q4p_unpack_k4_scales(
 }
 
 // -----------------------------------------------------------------------------
-// 1) Full-FP32 simdgroup_float8x8 Batched GEMM (BM = 64, BN = 32, BK = 32)
-//    Grid: (ceil(N / 32), ceil(M / 64), 1), Threadgroup: (256, 1, 1) = 8 SIMD-groups
-//    4 M-groups (16 tokens each) x 2 N-groups (16 output rows each), 12 KB TG SRAM.
+// 1) Dual-Path Batched GEMM (BM = 64, BN = 64, BK = 32, 4 SGs / 128 threads)
+//    - Apple M5+ (Metal 4 NAX): mpp::tensor_ops::matmul2d (8 KB TG SRAM, ~40 TFLOPS)
+//    - Apple M1..M4: simdgroup_half8x8 -> float8x8 4x4 MMA (9 KB TG SRAM, zero aliasing)
+//    Grid: (ceil(N / 64), ceil(M / 64), 1), Threadgroup: (128, 1, 1)
 // -----------------------------------------------------------------------------
+
+inline void q4p_load_x64x32_h(
+    device const float* X, uint m_base, uint m_tokens, uint k_base, uint in_dim,
+    bool exact_k, uint tid, threadgroup half* tg_x)
+{
+    uint xm = tid >> 3u, xk = (tid & 7u) * 4u, gk = k_base + xk;
+    for (uint rm = 0u; rm < 64u; rm += 16u) {
+        uint m = m_base + rm + xm, dst = (rm + xm) * 32u + xk;
+        if (m < m_tokens && (exact_k || gk + 4u <= in_dim)) {
+            *reinterpret_cast<threadgroup half4*>(tg_x + dst) =
+                half4(*reinterpret_cast<device const float4*>(X + ulong(m) * ulong(in_dim) + ulong(gk)));
+        } else {
+            for (uint j = 0u; j < 4u; ++j) {
+                tg_x[dst + j] = (m < m_tokens && gk + j < in_dim)
+                    ? half(X[ulong(m) * ulong(in_dim) + ulong(gk + j)]) : half(0.0h);
+            }
+        }
+    }
+}
+
+#ifdef TV_USE_METAL4_NAX
+#define Q4P_GEMM64_PROLOGUE() \
+    constexpr auto desc = matmul2d_descriptor( \
+        64, 64, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    auto tX = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_x, dextents<int, 2>(32, 64)); \
+    auto tW = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_w, dextents<int, 2>(32, 64)); \
+    auto cT = op.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) { cT[i] = 0.0f; } }
+
+#define Q4P_GEMM64_MMA_STEP() \
+    op.run(tX, tW, cT); \
+    threadgroup_barrier(mem_flags::mem_threadgroup)
+
+#define Q4P_GEMM64_STORE() \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) { \
+            auto idx = cT.get_multidimensional_index(i); \
+            uint n = n_base + uint(idx[0]), m = m_base + uint(idx[1]); \
+            if (m < p.m_tokens && n < p.out_dim) { Out[ulong(m) * ulong(p.out_dim) + ulong(n)] = cT[i]; } \
+        } \
+    }
+#else
+#define Q4P_GEMM64_PROLOGUE() \
+    uint m0 = (sg >> 1u) * 32u, n0 = (sg & 1u) * 32u; \
+    threadgroup float tg_ep[4 * 64]; \
+    simdgroup_float8x8 acc[4][4]; \
+    for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 4u; ++nj) acc[mi][nj] = simdgroup_float8x8(0.0f);
 
 #define Q4P_GEMM64_MMA_STEP() \
     for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) { \
-        simdgroup_float8x8 a0, a1, b0, b1; \
-        simdgroup_load(a0, &tg_x[m0 * 32u + k_sub], 32ul); \
-        simdgroup_load(a1, &tg_x[(m0 + 8u) * 32u + k_sub], 32ul); \
-        simdgroup_load(b0, &tg_w[n0 * 32u + k_sub], 32ul, ulong2(0ul), true); \
-        simdgroup_load(b1, &tg_w[(n0 + 8u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
-        simdgroup_multiply_accumulate(c00, a0, b0, c00); \
-        simdgroup_multiply_accumulate(c01, a0, b1, c01); \
-        simdgroup_multiply_accumulate(c10, a1, b0, c10); \
-        simdgroup_multiply_accumulate(c11, a1, b1, c11); \
+        simdgroup_half8x8 a[4]; \
+        simdgroup_load(a[0], &tg_x[(m0 + 0u)  * 32u + k_sub], 32ul); \
+        simdgroup_load(a[1], &tg_x[(m0 + 8u)  * 32u + k_sub], 32ul); \
+        simdgroup_load(a[2], &tg_x[(m0 + 16u) * 32u + k_sub], 32ul); \
+        simdgroup_load(a[3], &tg_x[(m0 + 24u) * 32u + k_sub], 32ul); \
+        for (uint nj = 0u; nj < 4u; ++nj) { \
+            simdgroup_half8x8 bj; \
+            simdgroup_load(bj, &tg_w[(n0 + nj * 8u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
+            simdgroup_multiply_accumulate(acc[0][nj], a[0], bj, acc[0][nj]); \
+            simdgroup_multiply_accumulate(acc[1][nj], a[1], bj, acc[1][nj]); \
+            simdgroup_multiply_accumulate(acc[2][nj], a[2], bj, acc[2][nj]); \
+            simdgroup_multiply_accumulate(acc[3][nj], a[3], bj, acc[3][nj]); \
+        } \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup)
 
 #define Q4P_GEMM64_STORE() \
-    simdgroup_store(c00, &tg_x[m0 * 32u + n0], 32ul); \
-    simdgroup_store(c01, &tg_x[m0 * 32u + n0 + 8u], 32ul); \
-    simdgroup_store(c10, &tg_x[(m0 + 8u) * 32u + n0], 32ul); \
-    simdgroup_store(c11, &tg_x[(m0 + 8u) * 32u + n0 + 8u], 32ul); \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    for (uint idx = tid; idx < 2048u; idx += 256u) { \
-        uint m = m_base + (idx >> 5u), col = idx & 31u, n = n_base + col; \
-        if (m < p.m_tokens && n < p.out_dim) { \
-            Out[ulong(m) * ulong(p.out_dim) + ulong(n)] = tg_x[idx]; \
+    threadgroup float* ep = &tg_ep[sg * 64u]; \
+    for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 4u; ++nj) { \
+        simdgroup_store(acc[mi][nj], ep, 8ul); \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
+        for (uint idx = lane; idx < 64u; idx += 32u) { \
+            uint m = m_base + m0 + mi * 8u + (idx >> 3u), n = n_base + n0 + nj * 8u + (idx & 7u); \
+            if (m < p.m_tokens && n < p.out_dim) { Out[ulong(m) * ulong(p.out_dim) + ulong(n)] = ep[idx]; } \
         } \
+        simdgroup_barrier(mem_flags::mem_threadgroup); \
     }
+#endif
 
-kernel void tv_q4p_gemm64_q8_0(
-    device const float* X [[buffer(0)]],
-    device const uchar* W [[buffer(1)]],
-    device float* Out [[buffer(2)]],
-    constant Q4pGemm16Params& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tptg [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    uint tid = tptg.x;
-    uint n_base = tgid.x * 32u, m_base = tgid.y * 64u;
-    uint m0 = (sg >> 1u) * 16u, n0 = (sg & 1u) * 16u;
-    threadgroup float tg_x[64 * 32], tg_w[32 * 32];
-    simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f), c01 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 c10 = simdgroup_float8x8(0.0f), c11 = simdgroup_float8x8(0.0f);
-    uint rn = tid >> 3u, n_row = n_base + rn, k0 = (tid & 7u) * 4u;
+#define Q4P_GEMM64_SIG(WTYPE) \
+    device const float* X [[buffer(0)]], device const WTYPE* W [[buffer(1)]], \
+    device float* Out [[buffer(2)]], constant Q4pGemm16Params& p [[buffer(3)]], \
+    uint2 tgid [[threadgroup_position_in_grid]], uint2 tptg [[thread_position_in_threadgroup]], \
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 
+kernel void tv_q4p_gemm64_q8_0(Q4P_GEMM64_SIG(uchar)) {
+    uint tid = tptg.x, n_base = tgid.x * 64u, m_base = tgid.y * 64u;
+    threadgroup half tg_x[64 * 32], tg_w[64 * 32];
+    Q4P_GEMM64_PROLOGUE();
+    uint rn = tid >> 3u, k0 = (tid & 7u) * 4u;
+    bool exact_k = (p.in_dim == p.blocks_per_row * 32u);
     for (uint b = 0u; b < p.blocks_per_row; ++b) {
-        uint k_base = b * 32u;
-        for (uint idx = tid; idx < 2048u; idx += 256u) {
-            uint m = m_base + (idx >> 5u), k = idx & 31u;
-            tg_x[idx] = (m < p.m_tokens) ? X[ulong(m) * ulong(p.in_dim) + ulong(k_base + k)] : 0.0f;
-        }
-        if (n_row < p.out_dim) {
-            device const uchar* blk = W + (ulong(n_row) * ulong(p.blocks_per_row) + ulong(b)) * 34ul;
-            float d = float(*(device const half*)blk);
-            device const char* qs = (device const char*)(blk + 2u);
-            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = d * float(qs[k0 + j]); }
-        } else {
-            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = 0.0f; }
+        q4p_load_x64x32_h(X, m_base, p.m_tokens, b * 32u, p.in_dim, exact_k, tid, tg_x);
+        for (uint ro = 0u; ro < 64u; ro += 16u) {
+            uint rl = ro + rn, n_row = n_base + rl;
+            if (n_row < p.out_dim) {
+                device const uchar* blk = W + (ulong(n_row) * ulong(p.blocks_per_row) + ulong(b)) * 34ul;
+                float d = float(*(device const half*)blk);
+                char4 q4 = char4(*reinterpret_cast<device const packed_char4*>(blk + 2u + k0));
+                *reinterpret_cast<threadgroup half4*>(tg_w + rl * 32u + k0) = half4(float4(q4) * d);
+            } else { *reinterpret_cast<threadgroup half4*>(tg_w + rl * 32u + k0) = half4(0.0h); }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Q4P_GEMM64_MMA_STEP();
@@ -233,42 +283,28 @@ kernel void tv_q4p_gemm64_q8_0(
     Q4P_GEMM64_STORE();
 }
 
-kernel void tv_q4p_gemm64_q4_0(
-    device const float* X [[buffer(0)]],
-    device const uchar* W [[buffer(1)]],
-    device float* Out [[buffer(2)]],
-    constant Q4pGemm16Params& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tptg [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    uint tid = tptg.x;
-    uint n_base = tgid.x * 32u, m_base = tgid.y * 64u;
-    uint m0 = (sg >> 1u) * 16u, n0 = (sg & 1u) * 16u;
-    threadgroup float tg_x[64 * 32], tg_w[32 * 32];
-    simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f), c01 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 c10 = simdgroup_float8x8(0.0f), c11 = simdgroup_float8x8(0.0f);
-    uint rn = tid >> 3u, n_row = n_base + rn, j0 = (tid & 7u) * 2u;
-
+kernel void tv_q4p_gemm64_q4_0(Q4P_GEMM64_SIG(uchar)) {
+    uint tid = tptg.x, n_base = tgid.x * 64u, m_base = tgid.y * 64u;
+    threadgroup half tg_x[64 * 32], tg_w[64 * 32];
+    Q4P_GEMM64_PROLOGUE();
+    uint rn = tid >> 3u, j0 = (tid & 7u) * 2u;
+    bool exact_k = (p.in_dim == p.blocks_per_row * 32u);
     for (uint b = 0u; b < p.blocks_per_row; ++b) {
-        uint k_base = b * 32u;
-        for (uint idx = tid; idx < 2048u; idx += 256u) {
-            uint m = m_base + (idx >> 5u), k = idx & 31u;
-            tg_x[idx] = (m < p.m_tokens) ? X[ulong(m) * ulong(p.in_dim) + ulong(k_base + k)] : 0.0f;
-        }
-        if (n_row < p.out_dim) {
-            device const uchar* blk = W + (ulong(n_row) * ulong(p.blocks_per_row) + ulong(b)) * 18ul;
-            float d = float(*(device const half*)blk);
-            device const uchar* qs = blk + 2u;
-            for (uint i = 0u; i < 2u; ++i) {
-                uchar byte_val = qs[j0 + i];
-                tg_w[rn * 32u + j0 + i]       = d * float(int(byte_val & 0x0Fu) - 8);
-                tg_w[rn * 32u + 16u + j0 + i] = d * float(int(byte_val >> 4u) - 8);
-            }
-        } else {
-            for (uint i = 0u; i < 2u; ++i) {
-                tg_w[rn * 32u + j0 + i] = 0.0f;
-                tg_w[rn * 32u + 16u + j0 + i] = 0.0f;
+        q4p_load_x64x32_h(X, m_base, p.m_tokens, b * 32u, p.in_dim, exact_k, tid, tg_x);
+        for (uint ro = 0u; ro < 64u; ro += 16u) {
+            uint rl = ro + rn, n_row = n_base + rl;
+            if (n_row < p.out_dim) {
+                device const uchar* blk = W + (ulong(n_row) * ulong(p.blocks_per_row) + ulong(b)) * 18ul;
+                float d = float(*(device const half*)blk);
+                device const uchar* qs = blk + 2u;
+                for (uint i = 0u; i < 2u; ++i) {
+                    uchar bv = qs[j0 + i];
+                    tg_w[rl * 32u + j0 + i]       = half(d * float(int(bv & 0x0Fu) - 8));
+                    tg_w[rl * 32u + 16u + j0 + i] = half(d * float(int(bv >> 4u) - 8));
+                }
+            } else {
+                tg_w[rl * 32u + j0] = half(0.0h); tg_w[rl * 32u + j0 + 1u] = half(0.0h);
+                tg_w[rl * 32u + 16u + j0] = half(0.0h); tg_w[rl * 32u + 16u + j0 + 1u] = half(0.0h);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -277,38 +313,31 @@ kernel void tv_q4p_gemm64_q4_0(
     Q4P_GEMM64_STORE();
 }
 
-kernel void tv_q4p_gemm64_f32(
-    device const float* X [[buffer(0)]],
-    device const float* W [[buffer(1)]],
-    device float* Out [[buffer(2)]],
-    constant Q4pGemm16Params& p [[buffer(3)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint2 tptg [[thread_position_in_threadgroup]],
-    uint sg [[simdgroup_index_in_threadgroup]])
-{
-    uint tid = tptg.x;
-    uint n_base = tgid.x * 32u, m_base = tgid.y * 64u;
-    uint m0 = (sg >> 1u) * 16u, n0 = (sg & 1u) * 16u;
-    threadgroup float tg_x[64 * 32], tg_w[32 * 32];
-    simdgroup_float8x8 c00 = simdgroup_float8x8(0.0f), c01 = simdgroup_float8x8(0.0f);
-    simdgroup_float8x8 c10 = simdgroup_float8x8(0.0f), c11 = simdgroup_float8x8(0.0f);
-    uint rn = tid >> 3u, n_row = n_base + rn, k0 = (tid & 7u) * 4u;
-    uint n_blocks = (p.in_dim + 31u) >> 5u;
-
+kernel void tv_q4p_gemm64_f32(Q4P_GEMM64_SIG(float)) {
+    uint tid = tptg.x, n_base = tgid.x * 64u, m_base = tgid.y * 64u;
+    threadgroup half tg_x[64 * 32], tg_w[64 * 32];
+    Q4P_GEMM64_PROLOGUE();
+    uint rn = tid >> 3u, k0 = (tid & 7u) * 4u, n_blocks = (p.in_dim + 31u) >> 5u;
+    bool exact_k = (p.in_dim == n_blocks * 32u);
     for (uint b = 0u; b < n_blocks; ++b) {
         uint k_base = b * 32u;
-        for (uint idx = tid; idx < 2048u; idx += 256u) {
-            uint m = m_base + (idx >> 5u), k = idx & 31u, gk = k_base + k;
-            tg_x[idx] = (m < p.m_tokens && gk < p.in_dim) ? X[ulong(m) * ulong(p.in_dim) + ulong(gk)] : 0.0f;
-        }
-        if (n_row < p.out_dim) {
-            ulong row_off = ulong(n_row) * ulong(p.in_dim) + ulong(k_base);
-            for (uint j = 0u; j < 4u; ++j) {
-                uint gk = k_base + k0 + j;
-                tg_w[rn * 32u + k0 + j] = (gk < p.in_dim) ? W[row_off + k0 + j] : 0.0f;
+        q4p_load_x64x32_h(X, m_base, p.m_tokens, k_base, p.in_dim, exact_k, tid, tg_x);
+        for (uint ro = 0u; ro < 64u; ro += 16u) {
+            uint rl = ro + rn, n_row = n_base + rl;
+            if (n_row < p.out_dim) {
+                ulong row_off = ulong(n_row) * ulong(p.in_dim) + ulong(k_base);
+                if (exact_k || k_base + k0 + 4u <= p.in_dim) {
+                    *reinterpret_cast<threadgroup half4*>(tg_w + rl * 32u + k0) =
+                        half4(*reinterpret_cast<device const float4*>(W + row_off + k0));
+                } else {
+                    for (uint j = 0u; j < 4u; ++j) {
+                        uint gk = k_base + k0 + j;
+                        tg_w[rl * 32u + k0 + j] = (gk < p.in_dim) ? half(W[row_off + k0 + j]) : half(0.0h);
+                    }
+                }
+            } else {
+                *reinterpret_cast<threadgroup half4*>(tg_w + rl * 32u + k0) = half4(0.0h);
             }
-        } else {
-            for (uint j = 0u; j < 4u; ++j) { tg_w[rn * 32u + k0 + j] = 0.0f; }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         Q4P_GEMM64_MMA_STEP();

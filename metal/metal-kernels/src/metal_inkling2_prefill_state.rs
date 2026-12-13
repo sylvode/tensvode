@@ -236,9 +236,11 @@ pub(super) struct Ink2PMoeDownParams {
 pub(super) struct Ink2PrefillPipelines {
     pub(super) gemm_q8_0: MtlPso,
     pub(super) gemm64_q8_0: MtlPso,
+    pub(super) gemm64_q8_0_pair: MtlPso,
     pub(super) gemm_f16: MtlPso,
     pub(super) gemm64_f16: MtlPso,
     pub(super) loop_ctrl_apply_f16: MtlPso,
+    pub(super) loop_ctrl_apply64_f16: MtlPso,
     pub(super) shortconv_k_clip_store: MtlPso,
     pub(super) shortconv_v_norm_store: MtlPso,
     pub(super) commit_conv_ring: MtlPso,
@@ -395,9 +397,11 @@ pub(super) fn init_prefill_state(
     let psos = Ink2PrefillPipelines {
         gemm_q8_0: pso("tv_ink2p_gemm_q8_0")?,
         gemm64_q8_0: pso("tv_ink2p_gemm64_q8_0")?,
+        gemm64_q8_0_pair: pso("tv_ink2p_gemm64_q8_0_pair")?,
         gemm_f16: pso("tv_ink2p_gemm_f16")?,
         gemm64_f16: pso("tv_ink2p_gemm64_f16")?,
         loop_ctrl_apply_f16: pso("tv_ink2p_loop_ctrl_apply_f16")?,
+        loop_ctrl_apply64_f16: pso("tv_ink2p_loop_ctrl_apply64_f16")?,
         shortconv_k_clip_store: pso("tv_ink2p_shortconv_k_clip_store")?,
         shortconv_v_norm_store: pso("tv_ink2p_shortconv_v_norm_store")?,
         commit_conv_ring: pso("tv_ink2p_commit_conv_ring")?,
@@ -482,8 +486,8 @@ pub(super) fn init_prefill_state(
         exp_tok: alloc_bytes(device, exp_list_cap * 4)?,
         exp_slot: alloc_bytes(device, exp_list_cap * 4)?,
         exp_weight: alloc_f32(device, exp_list_cap)?,
-        moe_hidden: alloc_f32(device, m * cfg.n_expert_used * cfg.n_ff_exp)?,
-        moe_down_parts: alloc_f32(device, m * cfg.n_expert_used * n_embd)?,
+        moe_hidden: alloc_bytes(device, m * cfg.n_expert_used * cfg.n_ff_exp * 2)?,
+        moe_down_parts: alloc_bytes(device, m * cfg.n_expert_used * n_embd * 2)?,
         taps_out: alloc_f32(device, m * 4 * n_embd)?,
     };
 

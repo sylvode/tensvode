@@ -19,7 +19,8 @@ pub(crate) mod imp {
     };
 
     use crate::metal_gpu_exec::imp::{
-        MtlSize, check_command_buffer_status, compile_library, pipeline_from_library,
+        MtlSize, check_command_buffer_status, compile_library, compile_with_optional_metal4_nax,
+        pipeline_from_library,
     };
     use crate::metal_qwen4_deltanet_chunk_msl::MSL_QWEN4_DELTANET_CHUNK_KERNELS;
     use crate::metal_qwen4_prefill_fa2_msl::MSL_QWEN4_PREFILL_FA2_KERNELS;
@@ -329,9 +330,9 @@ pub(crate) mod imp {
             config: &Qwen4ResidentConfig,
             ple_in_dim: usize,
         ) -> Result<Self, String> {
-            let lib = compile_library(device, MSL_QWEN4_PREFILL16_KERNELS)
+            let lib = compile_with_optional_metal4_nax(device, MSL_QWEN4_PREFILL16_KERNELS)
                 .map_err(|e| format!("compile Qwen4 prefill16 MSL: {e}"))?;
-            let lib_fa2 = compile_library(device, MSL_QWEN4_PREFILL_FA2_KERNELS)
+            let lib_fa2 = compile_with_optional_metal4_nax(device, MSL_QWEN4_PREFILL_FA2_KERNELS)
                 .map_err(|e| format!("compile Qwen4 prefill FA2 MSL: {e}"))?;
             let lib_dn = compile_library(device, MSL_QWEN4_DELTANET_CHUNK_KERNELS)
                 .map_err(|e| format!("compile Qwen4 DeltaNet chunk MSL: {e}"))?;
@@ -520,8 +521,8 @@ pub(crate) mod imp {
                     core::mem::size_of::<Q4pGemm16Params>(),
                     3,
                 )),
-                mtl_sz(rows.div_ceil(32), m.div_ceil(64)),
-                mtl_sz(256, 1),
+                mtl_sz(rows.div_ceil(64), m.div_ceil(64)),
+                mtl_sz(128, 1),
             );
         }
 
@@ -556,8 +557,8 @@ pub(crate) mod imp {
                             core::mem::size_of::<Q4pGemm16Params>(),
                             3,
                         )),
-                        mtl_sz(w.rows.div_ceil(32), m.div_ceil(64)),
-                        mtl_sz(256, 1),
+                        mtl_sz(w.rows.div_ceil(64), m.div_ceil(64)),
+                        mtl_sz(128, 1),
                     );
                 }
                 Qwen4QuantKind::F32 => {

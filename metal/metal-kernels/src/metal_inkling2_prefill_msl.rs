@@ -681,7 +681,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     device const uint* TileMeta [[buffer(4)]],
     device const uint* ExpTok [[buffer(5)]],
     device const uint* ExpSlot [[buffer(6)]],
-    device float* HiddenOut [[buffer(7)]],
+    device half* HiddenOut [[buffer(7)]],
     constant Ink2PMoeGateUpParams& p [[buffer(8)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
@@ -861,7 +861,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
                 uint sl = ExpSlot[e_base + (K)]; \
                 float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
                 float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
-                HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
+                HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = half(ga * ua); \
             } \
         }
     INK2P_EMIT_GU(0u, t0, a0)
@@ -881,7 +881,7 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
     device const uint* TileMeta [[buffer(4)]],
     device const uint* ExpTok [[buffer(5)]],
     device const uint* ExpSlot [[buffer(6)]],
-    device float* HiddenOut [[buffer(7)]],
+    device half* HiddenOut [[buffer(7)]],
     constant Ink2PMoeGateUpParams& p [[buffer(8)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
@@ -974,7 +974,7 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
                         uint sl = ExpSlot[e_base + (K)]; \
                         float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
                         float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
-                        HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
+                        HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = half(ga * ua); \
                     } \
                 }
             INK2P_Q5_EMIT(0u, t0, a0) INK2P_Q5_EMIT(1u, t1, a1)
@@ -984,10 +984,24 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
     }
 }
 
+// Vectorized 16-element NVFP4 dot against FP16 hidden buffer.
+inline float tv_fp4_dot_pair_h(float4 wlo, float4 whi, device const half* xptr, uint idx_lo, uint idx_hi) {
+    device const half4* xp = reinterpret_cast<device const half4*>(xptr);
+    float4 s = fma(whi, float4(xp[idx_hi]), wlo * float4(xp[idx_lo]));
+    return (s.x + s.y) + (s.z + s.w);
+}
+
+// Vectorized 8-element Q8_0 dot against FP16 hidden buffer.
+inline float tv_q8_dot_pair_h(float4 w0, float4 w1, device const half* xptr) {
+    device const half4* xp = reinterpret_cast<device const half4*>(xptr);
+    float4 s = fma(w1, float4(xp[1]), w0 * float4(xp[0]));
+    return (s.x + s.y) + (s.z + s.w);
+}
+
 // 10) Zero-Spill Compact Work-Tile NVFP4 MoE Down Stage-1 (sub_tile=4, 32-bit offsets, zero atomics).
 // Grid: (ceil(out_dim/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_down_nvfp4(
-    device const float* Hidden [[buffer(0)]],
+    device const half* Hidden [[buffer(0)]],
     device const uchar* Slab [[buffer(1)]],
     device const float* ExpScales [[buffer(2)]],
     device const uint* TileCount [[buffer(3)]],
@@ -995,7 +1009,7 @@ kernel void tv_ink2p_moe_down_nvfp4(
     device const uint* ExpTok [[buffer(5)]],
     device const uint* ExpSlot [[buffer(6)]],
     device const float* ExpWeight [[buffer(7)]],
-    device float* DownParts [[buffer(8)]],
+    device half* DownParts [[buffer(8)]],
     constant Ink2PMoeDownParams& p [[buffer(9)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
@@ -1040,15 +1054,15 @@ kernel void tv_ink2p_moe_down_nvfp4(
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
             float4 wlo, whi;
             tv_decode_fp4x8(qp[0], wlo, whi);
-            d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
-            d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1);
-            d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2);
-            d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3);
+            d0 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
+            d1 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1);
+            d2 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2);
+            d3 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3);
             tv_decode_fp4x8(qp[1], wlo, whi);
-            d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
-            d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1);
-            d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2);
-            d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3);
+            d0 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
+            d1 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1);
+            d2 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2);
+            d3 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3);
         }
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
@@ -1059,15 +1073,15 @@ kernel void tv_ink2p_moe_down_nvfp4(
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
                 float4 wlo, whi;
                 tv_decode_fp4x8(qp[0], wlo, whi);
-                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
-                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1); }
-                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2); }
-                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3); }
+                d0 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho0 + kb), 0u, 2u), d0);
+                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho1 + kb), 0u, 2u), d1); }
+                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho2 + kb), 0u, 2u), d2); }
+                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho3 + kb), 0u, 2u), d3); }
                 tv_decode_fp4x8(qp[1], wlo, whi);
-                d0 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
-                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1); }
-                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2); }
-                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3); }
+                d0 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho0 + kb), 1u, 3u), d0);
+                if (rem > 1u) { d1 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho1 + kb), 1u, 3u), d1); }
+                if (rem > 2u) { d2 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho2 + kb), 1u, 3u), d2); }
+                if (rem > 3u) { d3 = fma(sc, tv_fp4_dot_pair_h(wlo, whi, Hidden + (ho3 + kb), 1u, 3u), d3); }
             } else {
                 device const uchar* qs = blk + q_off;
                 for (uint j = 0u; j < 8u; ++j) {
@@ -1075,17 +1089,17 @@ kernel void tv_ink2p_moe_down_nvfp4(
                     uint k_lo = kb + j, k_hi = k_lo + 8u;
                     if (k_lo < p.in_dim) {
                         float wl = sc * tv_e2m1_2x(q & 0x0Fu);
-                        d0 = fma(wl, Hidden[ho0 + k_lo], d0);
-                        if (rem > 1u) { d1 = fma(wl, Hidden[ho1 + k_lo], d1); }
-                        if (rem > 2u) { d2 = fma(wl, Hidden[ho2 + k_lo], d2); }
-                        if (rem > 3u) { d3 = fma(wl, Hidden[ho3 + k_lo], d3); }
+                        d0 = fma(wl, float(Hidden[ho0 + k_lo]), d0);
+                        if (rem > 1u) { d1 = fma(wl, float(Hidden[ho1 + k_lo]), d1); }
+                        if (rem > 2u) { d2 = fma(wl, float(Hidden[ho2 + k_lo]), d2); }
+                        if (rem > 3u) { d3 = fma(wl, float(Hidden[ho3 + k_lo]), d3); }
                     }
                     if (k_hi < p.in_dim) {
                         float wh = sc * tv_e2m1_2x(q >> 4u);
-                        d0 = fma(wh, Hidden[ho0 + k_hi], d0);
-                        if (rem > 1u) { d1 = fma(wh, Hidden[ho1 + k_hi], d1); }
-                        if (rem > 2u) { d2 = fma(wh, Hidden[ho2 + k_hi], d2); }
-                        if (rem > 3u) { d3 = fma(wh, Hidden[ho3 + k_hi], d3); }
+                        d0 = fma(wh, float(Hidden[ho0 + k_hi]), d0);
+                        if (rem > 1u) { d1 = fma(wh, float(Hidden[ho1 + k_hi]), d1); }
+                        if (rem > 2u) { d2 = fma(wh, float(Hidden[ho2 + k_hi]), d2); }
+                        if (rem > 3u) { d3 = fma(wh, float(Hidden[ho3 + k_hi]), d3); }
                     }
                 }
             }
@@ -1094,7 +1108,7 @@ kernel void tv_ink2p_moe_down_nvfp4(
     #define INK2P_EMIT_DN(K, TS, REG) \
         if (rem > (K)) { \
             float v = simd_sum(REG) * (ExpWeight[e_base + (K)] * exp_sc); \
-            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
+            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = half(v); } \
         }
     INK2P_EMIT_DN(0u, ts0, d0)
     INK2P_EMIT_DN(1u, ts1, d1)
@@ -1106,7 +1120,7 @@ kernel void tv_ink2p_moe_down_nvfp4(
 // 11) Zero-Spill Compact Work-Tile Q8_0 MoE Down Stage-1 (blk.20..23, sub_tile=4).
 // Grid: (ceil(out_dim/4), max_tiles), TPTG: (32, 4).
 kernel void tv_ink2p_moe_down_q8_0(
-    device const float* Hidden [[buffer(0)]],
+    device const half* Hidden [[buffer(0)]],
     device const uchar* Slab [[buffer(1)]],
     device const float* ExpScales [[buffer(2)]],
     device const uint* TileCount [[buffer(3)]],
@@ -1114,7 +1128,7 @@ kernel void tv_ink2p_moe_down_q8_0(
     device const uint* ExpTok [[buffer(5)]],
     device const uint* ExpSlot [[buffer(6)]],
     device const float* ExpWeight [[buffer(7)]],
-    device float* DownParts [[buffer(8)]],
+    device half* DownParts [[buffer(8)]],
     constant Ink2PMoeDownParams& p [[buffer(9)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint2 tptg [[thread_position_in_threadgroup]])
@@ -1158,10 +1172,10 @@ kernel void tv_ink2p_moe_down_q8_0(
             device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
             float4 w0 = float4(char4(qp[0])), w1 = float4(char4(qp[1]));
             uint kb = b * 32u + x_off;
-            d0 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho0 + kb)), d0);
-            d1 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho1 + kb)), d1);
-            d2 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho2 + kb)), d2);
-            d3 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho3 + kb)), d3);
+            d0 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho0 + kb)), d0);
+            d1 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho1 + kb)), d1);
+            d2 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho2 + kb)), d2);
+            d3 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho3 + kb)), d3);
         }
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
@@ -1171,19 +1185,19 @@ kernel void tv_ink2p_moe_down_q8_0(
             if (kb + 8u <= p.in_dim) {
                 device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
                 float4 w0 = float4(char4(qp[0])), w1 = float4(char4(qp[1]));
-                d0 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho0 + kb)), d0);
-                if (rem > 1u) { d1 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho1 + kb)), d1); }
-                if (rem > 2u) { d2 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho2 + kb)), d2); }
-                if (rem > 3u) { d3 = fma(d, tv_q8_dot_pair(w0, w1, Hidden + (ho3 + kb)), d3); }
+                d0 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho0 + kb)), d0);
+                if (rem > 1u) { d1 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho1 + kb)), d1); }
+                if (rem > 2u) { d2 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho2 + kb)), d2); }
+                if (rem > 3u) { d3 = fma(d, tv_q8_dot_pair_h(w0, w1, Hidden + (ho3 + kb)), d3); }
             } else {
                 for (uint j = 0u; j < 8u; ++j) {
                     uint idx = kb + j;
                     if (idx < p.in_dim) {
                         float wv = d * float(as_type<char>(blk[q_off + j]));
-                        d0 = fma(wv, Hidden[ho0 + idx], d0);
-                        if (rem > 1u) { d1 = fma(wv, Hidden[ho1 + idx], d1); }
-                        if (rem > 2u) { d2 = fma(wv, Hidden[ho2 + idx], d2); }
-                        if (rem > 3u) { d3 = fma(wv, Hidden[ho3 + idx], d3); }
+                        d0 = fma(wv, float(Hidden[ho0 + idx]), d0);
+                        if (rem > 1u) { d1 = fma(wv, float(Hidden[ho1 + idx]), d1); }
+                        if (rem > 2u) { d2 = fma(wv, float(Hidden[ho2 + idx]), d2); }
+                        if (rem > 3u) { d3 = fma(wv, float(Hidden[ho3 + idx]), d3); }
                     }
                 }
             }
@@ -1192,7 +1206,7 @@ kernel void tv_ink2p_moe_down_q8_0(
     #define INK2P_EMIT_DN8(K, TS, REG) \
         if (rem > (K)) { \
             float v = simd_sum(REG) * (ExpWeight[e_base + (K)] * exp_sc); \
-            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = v; } \
+            if (lane == 0u) { DownParts[ulong(TS) * od + ulong(row)] = half(v); } \
         }
     INK2P_EMIT_DN8(0u, ts0, d0)
     INK2P_EMIT_DN8(1u, ts1, d1)
@@ -1201,10 +1215,10 @@ kernel void tv_ink2p_moe_down_q8_0(
     #undef INK2P_EMIT_DN8
 }
 
-// 12) Fully 2D-parallel deterministic MoE Down top_k sum -> flat buffer (fed into parallel postconv_res).
+// 12) Fully 2D-parallel deterministic MoE Down top_k sum (FP16 partials -> FP32 sum).
 // Grid: (ceil(out_dim/256), batch_m, 1), TPTG: (256, 1, 1).
 kernel void tv_ink2p_moe_reduce_sum(
-    device const float* DownParts [[buffer(0)]],
+    device const half* DownParts [[buffer(0)]],
     device float* OutSum [[buffer(1)]],
     constant Ink2PPostConvParams& p [[buffer(2)]],
     uint2 gid [[thread_position_in_grid]])
@@ -1216,7 +1230,7 @@ kernel void tv_ink2p_moe_reduce_sum(
     uint slot_base = m * p.top_k;
     float xc = 0.0f;
     for (uint s = 0u; s < p.top_k; ++s) {
-        xc += DownParts[ulong(slot_base + s) * od + ulong(row)];
+        xc += float(DownParts[ulong(slot_base + s) * od + ulong(row)]);
     }
     OutSum[ulong(m) * od + ulong(row)] = xc;
 }

@@ -1061,6 +1061,25 @@ kernel void tv_msl_gemv_q4_0_simd(
             })
     }
 
+    /// Compiles `msl_source` with Metal 4 NAX (`#define TV_USE_METAL4_NAX 1` + MPP tensor headers)
+    /// on Apple10/Metal4 devices, automatically falling back to standard MSL on M1..M4.
+    pub(crate) fn compile_with_optional_metal4_nax(
+        device: &ProtocolObject<dyn MTLDevice>,
+        msl_source: &str,
+    ) -> CoreResult<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        if supports_metal4_nax(device) {
+            let mut m4 = String::with_capacity(msl_source.len() + 160);
+            m4.push_str("#include <metal_tensor>\n");
+            m4.push_str("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n");
+            m4.push_str("#define TV_USE_METAL4_NAX 1\n");
+            m4.push_str(msl_source);
+            if let Ok(lib) = compile_library_metal4(device, &m4) {
+                return Ok(lib);
+            }
+        }
+        compile_library(device, msl_source)
+    }
+
     pub(crate) fn pipeline_from_library(
         device: &ProtocolObject<dyn MTLDevice>,
         library: &ProtocolObject<dyn MTLLibrary>,

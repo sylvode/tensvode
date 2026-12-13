@@ -12,6 +12,9 @@ pub(crate) const MSL_QWEN4_PREFILL_FA2_KERNELS: &str = r#"
 #include <metal_stdlib>
 #include <metal_simdgroup_matrix>
 using namespace metal;
+#ifdef TV_USE_METAL4_NAX
+using namespace mpp::tensor_ops;
+#endif
 
 struct Q4pGqa16Params {
     uint num_q_heads;
@@ -181,8 +184,9 @@ kernel void tv_q4p_gqa_flash_prefill_b8(
                         }
                         float score = simd_sum(dot) * scale;
                         float m_new = max(m_acc[qi], score);
-                        float alpha = (l_acc[qi] > 0.0f) ? exp(m_acc[qi] - m_new) : 0.0f;
-                        float beta = exp(score - m_new);
+                        constexpr float LOG2E = 1.4426950408889634f;
+                        float alpha = (l_acc[qi] > 0.0f) ? exp2((m_acc[qi] - m_new) * LOG2E) : 0.0f;
+                        float beta = exp2((score - m_new) * LOG2E);
                         l_acc[qi] = l_acc[qi] * alpha + beta;
                         m_acc[qi] = m_new;
                         o_acc[qi][0] = fma(float4(beta), v0, o_acc[qi][0] * alpha);
@@ -255,7 +259,7 @@ inline void q4p_sg_load_x32(
     uint in_dim,
     uint k_tile,
     uint tid,
-    threadgroup float* tg_x)
+    threadgroup half* tg_x)
 {
     uint xm = tid >> 4u;
     uint xk = (tid & 15u) << 1u;
@@ -264,86 +268,98 @@ inline void q4p_sg_load_x32(
     float2 xv = (k + 1u < in_dim)
         ? *(device const float2*)(X + base)
         : float2((k < in_dim) ? X[base] : 0.0f, 0.0f);
-    tg_x[xm * 32u + xk] = xv.x;
-    tg_x[xm * 32u + xk + 1u] = xv.y;
+    tg_x[xm * 32u + xk] = half(xv.x);
+    tg_x[xm * 32u + xk + 1u] = half(xv.y);
 }
 
-inline void q4p_sg_zero_w8(threadgroup float* tg_w, uint rn, uint base) {
-    threadgroup float* dst = tg_w + rn * 32u + base;
+inline void q4p_sg_zero_w8(threadgroup half* tg_w, uint rn, uint base) {
+    threadgroup half* dst = tg_w + rn * 32u + base;
     #pragma unroll
-    for (uint j = 0u; j < 8u; ++j) { dst[j] = 0.0f; }
+    for (uint j = 0u; j < 8u; ++j) { dst[j] = half(0.0h); }
 }
 
 inline void q4p_sg_dequant_iq4_xs_32(
     device const uchar* blk, uint ib, uint rn, uint k_grp,
-    threadgroup const char* lut, threadgroup float* tg_w)
+    threadgroup const char* lut, threadgroup half* tg_w)
 {
-    threadgroup float* dst = tg_w + rn * 32u + k_grp * 4u;
+    threadgroup half* dst = tg_w + rn * 32u + k_grp * 4u;
     float d = float(*(device const half*)(blk));
     uint sh = uint(*(device const ushort*)(blk + 2u));
     uint sl = *(device const uint*)(blk + 4u);
     float dl = d * float(int(((sl >> (4u * ib)) & 0x0Fu) | (((sh >> (2u * ib)) & 0x03u) << 4u)) - 32);
     uint q4 = *(device const uint*)(blk + 8u + ib * 16u + k_grp * 4u);
-    dst[0u]  = dl * float(lut[q4 & 0x0Fu]);
-    dst[1u]  = dl * float(lut[(q4 >> 8u) & 0x0Fu]);
-    dst[2u]  = dl * float(lut[(q4 >> 16u) & 0x0Fu]);
-    dst[3u]  = dl * float(lut[(q4 >> 24u) & 0x0Fu]);
-    dst[16u] = dl * float(lut[(q4 >> 4u) & 0x0Fu]);
-    dst[17u] = dl * float(lut[(q4 >> 12u) & 0x0Fu]);
-    dst[18u] = dl * float(lut[(q4 >> 20u) & 0x0Fu]);
-    dst[19u] = dl * float(lut[q4 >> 28u]);
+    dst[0u]  = half(dl * float(lut[q4 & 0x0Fu]));
+    dst[1u]  = half(dl * float(lut[(q4 >> 8u) & 0x0Fu]));
+    dst[2u]  = half(dl * float(lut[(q4 >> 16u) & 0x0Fu]));
+    dst[3u]  = half(dl * float(lut[(q4 >> 24u) & 0x0Fu]));
+    dst[16u] = half(dl * float(lut[(q4 >> 4u) & 0x0Fu]));
+    dst[17u] = half(dl * float(lut[(q4 >> 12u) & 0x0Fu]));
+    dst[18u] = half(dl * float(lut[(q4 >> 20u) & 0x0Fu]));
+    dst[19u] = half(dl * float(lut[q4 >> 28u]));
 }
 
 inline void q4p_sg_dequant_q4_k_half(
     uint q0, uint q1, float ds, float dm, bool hi,
-    uint rn, uint base, threadgroup float* tg_w)
+    uint rn, uint base, threadgroup half* tg_w)
 {
-    threadgroup float* dst = tg_w + rn * 32u + base;
+    threadgroup half* dst = tg_w + rn * 32u + base;
     uint sh = hi ? 4u : 0u;
-    dst[0u] = fma(ds, float((q0 >> sh) & 0x0Fu), dm);
-    dst[1u] = fma(ds, float((q0 >> (8u + sh)) & 0x0Fu), dm);
-    dst[2u] = fma(ds, float((q0 >> (16u + sh)) & 0x0Fu), dm);
-    dst[3u] = fma(ds, float((q0 >> (24u + sh)) & 0x0Fu), dm);
-    dst[4u] = fma(ds, float((q1 >> sh) & 0x0Fu), dm);
-    dst[5u] = fma(ds, float((q1 >> (8u + sh)) & 0x0Fu), dm);
-    dst[6u] = fma(ds, float((q1 >> (16u + sh)) & 0x0Fu), dm);
-    dst[7u] = fma(ds, float((q1 >> (24u + sh)) & 0x0Fu), dm);
+    dst[0u] = half(fma(ds, float((q0 >> sh) & 0x0Fu), dm));
+    dst[1u] = half(fma(ds, float((q0 >> (8u + sh)) & 0x0Fu), dm));
+    dst[2u] = half(fma(ds, float((q0 >> (16u + sh)) & 0x0Fu), dm));
+    dst[3u] = half(fma(ds, float((q0 >> (24u + sh)) & 0x0Fu), dm));
+    dst[4u] = half(fma(ds, float((q1 >> sh) & 0x0Fu), dm));
+    dst[5u] = half(fma(ds, float((q1 >> (8u + sh)) & 0x0Fu), dm));
+    dst[6u] = half(fma(ds, float((q1 >> (16u + sh)) & 0x0Fu), dm));
+    dst[7u] = half(fma(ds, float((q1 >> (24u + sh)) & 0x0Fu), dm));
 }
 
 inline void q4p_sg_dequant_q5_k_half(
     uint q0, uint q1, uint qh0, uint qh1, uint qhs, float ds, float dm, bool hi,
-    uint rn, uint base, threadgroup float* tg_w)
+    uint rn, uint base, threadgroup half* tg_w)
 {
-    threadgroup float* dst = tg_w + rn * 32u + base;
+    threadgroup half* dst = tg_w + rn * 32u + base;
     uint sh = hi ? 4u : 0u;
     uint hb = qhs + (hi ? 1u : 0u);
-    dst[0u] = fma(ds, float(((q0 >> sh) & 0x0Fu) | (((qh0 >> hb) & 1u) << 4u)), dm);
-    dst[1u] = fma(ds, float(((q0 >> (8u + sh)) & 0x0Fu) | (((qh0 >> (8u + hb)) & 1u) << 4u)), dm);
-    dst[2u] = fma(ds, float(((q0 >> (16u + sh)) & 0x0Fu) | (((qh0 >> (16u + hb)) & 1u) << 4u)), dm);
-    dst[3u] = fma(ds, float(((q0 >> (24u + sh)) & 0x0Fu) | (((qh0 >> (24u + hb)) & 1u) << 4u)), dm);
-    dst[4u] = fma(ds, float(((q1 >> sh) & 0x0Fu) | (((qh1 >> hb) & 1u) << 4u)), dm);
-    dst[5u] = fma(ds, float(((q1 >> (8u + sh)) & 0x0Fu) | (((qh1 >> (8u + hb)) & 1u) << 4u)), dm);
-    dst[6u] = fma(ds, float(((q1 >> (16u + sh)) & 0x0Fu) | (((qh1 >> (16u + hb)) & 1u) << 4u)), dm);
-    dst[7u] = fma(ds, float(((q1 >> (24u + sh)) & 0x0Fu) | (((qh1 >> (24u + hb)) & 1u) << 4u)), dm);
+    dst[0u] = half(fma(ds, float(((q0 >> sh) & 0x0Fu) | (((qh0 >> hb) & 1u) << 4u)), dm));
+    dst[1u] = half(fma(ds, float(((q0 >> (8u + sh)) & 0x0Fu) | (((qh0 >> (8u + hb)) & 1u) << 4u)), dm));
+    dst[2u] = half(fma(ds, float(((q0 >> (16u + sh)) & 0x0Fu) | (((qh0 >> (16u + hb)) & 1u) << 4u)), dm));
+    dst[3u] = half(fma(ds, float(((q0 >> (24u + sh)) & 0x0Fu) | (((qh0 >> (24u + hb)) & 1u) << 4u)), dm));
+    dst[4u] = half(fma(ds, float(((q1 >> sh) & 0x0Fu) | (((qh1 >> hb) & 1u) << 4u)), dm));
+    dst[5u] = half(fma(ds, float(((q1 >> (8u + sh)) & 0x0Fu) | (((qh1 >> (8u + hb)) & 1u) << 4u)), dm));
+    dst[6u] = half(fma(ds, float(((q1 >> (16u + sh)) & 0x0Fu) | (((qh1 >> (16u + hb)) & 1u) << 4u)), dm));
+    dst[7u] = half(fma(ds, float(((q1 >> (24u + sh)) & 0x0Fu) | (((qh1 >> (24u + hb)) & 1u) << 4u)), dm));
 }
 
 inline void q4p_sg_dequant_q6_k_seg(
     device const uchar* ql_p, device const uchar* qh_p,
     uint ql_sh, uint qh_sh, float sc,
-    uint rn, uint base, threadgroup float* tg_w)
+    uint rn, uint base, threadgroup half* tg_w)
 {
-    threadgroup float* dst = tg_w + rn * 32u + base;
+    threadgroup half* dst = tg_w + rn * 32u + base;
     #pragma unroll
     for (uint j = 0u; j < 8u; ++j) {
         uint q = ((uint(ql_p[j]) >> ql_sh) & 0x0Fu) | (((uint(qh_p[j]) >> qh_sh) & 3u) << 4u);
-        dst[j] = sc * float(int(q) - 32);
+        dst[j] = half(sc * float(int(q) - 32));
     }
 }
 
+#ifdef TV_USE_METAL4_NAX
+#define Q4P_SG_MMA_GU() \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    op.run(tX, tWg, gT); \
+    op.run(tX, tWu, uT); \
+    threadgroup_barrier(mem_flags::mem_threadgroup)
+
+#define Q4P_SG_MMA_DN() \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    op.run(tX, tW, cT); \
+    threadgroup_barrier(mem_flags::mem_threadgroup)
+#else
 #define Q4P_SG_MMA_GU() \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint ks = 0u; ks < 32u; ks += 8u) { \
-        simdgroup_float8x8 a, bg, bu; \
+        simdgroup_half8x8 a, bg, bu; \
         simdgroup_load(a, &tg_x[ks], 32ul); \
         simdgroup_load(bg, &tg_wg[n0 * 32u + ks], 32ul, ulong2(0ul), true); \
         simdgroup_load(bu, &tg_wu[n0 * 32u + ks], 32ul, ulong2(0ul), true); \
@@ -355,12 +371,13 @@ inline void q4p_sg_dequant_q6_k_seg(
 #define Q4P_SG_MMA_DN() \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint ks = 0u; ks < 32u; ks += 8u) { \
-        simdgroup_float8x8 a, b; \
+        simdgroup_half8x8 a, b; \
         simdgroup_load(a, &tg_x[ks], 32ul); \
         simdgroup_load(b, &tg_w[n0 * 32u + ks], 32ul, ulong2(0ul), true); \
         simdgroup_multiply_accumulate(c, a, b, c); \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup)
+#endif
 
 // --- Fast scalar register tail helpers (1..7 tokens, zero TG barriers) ---
 
@@ -563,6 +580,7 @@ inline void q4p_sg_tail_q6_k_1(
         } \
     }
 
+#ifdef TV_USE_METAL4_NAX
 #define Q4P_SG_GU_PROLOGUE(BLK_BYTES, SETUP_LUT) \
     uint eid = tgid.y, cnt = ExpCounts[eid]; \
     if (cnt == 0u) { return; } \
@@ -572,21 +590,34 @@ inline void q4p_sg_tail_q6_k_1(
     uint n_row = n_base + rn; \
     uint start = ExpOffsets[eid]; \
     SETUP_LUT \
-    threadgroup float tg_x[8 * 32], tg_wg[32 * 32], tg_wu[32 * 32]; \
+    threadgroup half tg_x[8 * 32], tg_wg[32 * 32], tg_wu[32 * 32]; \
     threadgroup uint tg_x_row[8], tg_out_row[8]; \
+    constexpr auto desc = matmul2d_descriptor( \
+        8, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    auto tX  = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_x, dextents<int, 2>(32, 8)); \
+    auto tWg = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_wg, dextents<int, 2>(32, 32)); \
+    auto tWu = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_wu, dextents<int, 2>(32, 32)); \
     ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
     device const uchar* row_g = GateSlab + (ulong(eid) * ulong(p.ffn_dim) + ulong(n_row)) * row_bytes; \
     device const uchar* row_u = UpSlab + (ulong(eid) * ulong(p.ffn_dim) + ulong(n_row)) * row_bytes; \
     bool valid_row = (n_row < p.ffn_dim);
 
+#define Q4P_SG_GU_INIT_ACC() \
+    auto gT = op.get_destination_cooperative_tensor<decltype(tX), decltype(tWg), float>(); \
+    auto uT = op.get_destination_cooperative_tensor<decltype(tX), decltype(tWu), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < gT.get_capacity(); ++i) { if (gT.is_valid_element(i)) { gT[i] = 0.0f; uT[i] = 0.0f; } }
+
 #define Q4P_SG_GU_STORE8() \
-    simdgroup_store(cg, &tg_wg[n0], 32ul); \
-    simdgroup_store(cu, &tg_wu[n0], 32ul); \
-    threadgroup_barrier(mem_flags::mem_threadgroup); \
-    for (uint idx = tid; idx < 256u; idx += 128u) { \
-        uint m = idx >> 5u, col = idx & 31u, row = n_base + col; \
-        if (row < p.ffn_dim) { \
-            MoeHidden[ulong(tg_out_row[m]) * ulong(p.ffn_dim) + ulong(row)] = q4p_fa2_silu(tg_wg[idx]) * tg_wu[idx]; \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < gT.get_capacity(); ++i) { \
+        if (gT.is_valid_element(i)) { \
+            auto idx = gT.get_multidimensional_index(i); \
+            uint row = n_base + uint(idx[0]), m = uint(idx[1]); \
+            if (row < p.ffn_dim) { \
+                MoeHidden[ulong(tg_out_row[m]) * ulong(p.ffn_dim) + ulong(row)] = q4p_fa2_silu(gT[i]) * uT[i]; \
+            } \
         } \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -600,22 +631,96 @@ inline void q4p_sg_tail_q6_k_1(
     uint n_row = n_base + rn; \
     uint start = ExpOffsets[eid]; \
     SETUP_LUT \
-    threadgroup float tg_x[8 * 32], tg_w[32 * 32]; \
+    threadgroup half tg_x[8 * 32], tg_w[32 * 32]; \
+    threadgroup uint tg_x_row[8]; \
+    constexpr auto desc = matmul2d_descriptor( \
+        8, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate); \
+    matmul2d<desc, execution_simdgroups<4>> op; \
+    auto tX = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_x, dextents<int, 2>(32, 8)); \
+    auto tW = tensor<threadgroup half, dextents<int, 2>, tensor_inline>(tg_w, dextents<int, 2>(32, 32)); \
+    ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
+    device const uchar* row_w = DownSlab + (ulong(eid) * ulong(p.out_dim) + ulong(n_row)) * row_bytes; \
+    bool valid_row = (n_row < p.out_dim);
+
+#define Q4P_SG_DN_INIT_ACC() \
+    auto cT = op.get_destination_cooperative_tensor<decltype(tX), decltype(tW), float>(); \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) { if (cT.is_valid_element(i)) { cT[i] = 0.0f; } }
+
+#define Q4P_SG_DN_STORE8() \
+    _Pragma("clang loop unroll(full)") \
+    for (unsigned short i = 0; i < cT.get_capacity(); ++i) { \
+        if (cT.is_valid_element(i)) { \
+            auto idx = cT.get_multidimensional_index(i); \
+            uint row = n_base + uint(idx[0]), m = uint(idx[1]); \
+            if (row < p.out_dim) { MoeSlotOut[ulong(tg_x_row[m]) * ulong(p.out_dim) + ulong(row)] = cT[i]; } \
+        } \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+#else
+#define Q4P_SG_GU_PROLOGUE(BLK_BYTES, SETUP_LUT) \
+    uint eid = tgid.y, cnt = ExpCounts[eid]; \
+    if (cnt == 0u) { return; } \
+    uint tid = tptg.x, sg = tid >> 5u, lane = tid & 31u; \
+    uint n_base = tgid.x * 32u, n0 = sg * 8u; \
+    uint rn = tid >> 2u, k_grp = tid & 3u, base = k_grp * 8u; \
+    uint n_row = n_base + rn; \
+    uint start = ExpOffsets[eid]; \
+    SETUP_LUT \
+    threadgroup half tg_x[8 * 32], tg_wg[32 * 32], tg_wu[32 * 32]; \
+    threadgroup float tg_ep_g[8 * 32], tg_ep_u[8 * 32]; \
+    threadgroup uint tg_x_row[8], tg_out_row[8]; \
+    ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
+    device const uchar* row_g = GateSlab + (ulong(eid) * ulong(p.ffn_dim) + ulong(n_row)) * row_bytes; \
+    device const uchar* row_u = UpSlab + (ulong(eid) * ulong(p.ffn_dim) + ulong(n_row)) * row_bytes; \
+    bool valid_row = (n_row < p.ffn_dim);
+
+#define Q4P_SG_GU_INIT_ACC() \
+    simdgroup_float8x8 cg = simdgroup_float8x8(0.0f); \
+    simdgroup_float8x8 cu = simdgroup_float8x8(0.0f);
+
+#define Q4P_SG_GU_STORE8() \
+    simdgroup_store(cg, &tg_ep_g[n0], 32ul); \
+    simdgroup_store(cu, &tg_ep_u[n0], 32ul); \
+    threadgroup_barrier(mem_flags::mem_threadgroup); \
+    for (uint idx = tid; idx < 256u; idx += 128u) { \
+        uint m = idx >> 5u, col = idx & 31u, row = n_base + col; \
+        if (row < p.ffn_dim) { \
+            MoeHidden[ulong(tg_out_row[m]) * ulong(p.ffn_dim) + ulong(row)] = q4p_fa2_silu(tg_ep_g[idx]) * tg_ep_u[idx]; \
+        } \
+    } \
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+#define Q4P_SG_DN_PROLOGUE(BLK_BYTES, SETUP_LUT) \
+    uint eid = tgid.y, cnt = ExpCounts[eid]; \
+    if (cnt == 0u) { return; } \
+    uint tid = tptg.x, sg = tid >> 5u, lane = tid & 31u; \
+    uint n_base = tgid.x * 32u, n0 = sg * 8u; \
+    uint rn = tid >> 2u, k_grp = tid & 3u, base = k_grp * 8u; \
+    uint n_row = n_base + rn; \
+    uint start = ExpOffsets[eid]; \
+    SETUP_LUT \
+    threadgroup half tg_x[8 * 32], tg_w[32 * 32]; \
+    threadgroup float tg_ep[8 * 32]; \
     threadgroup uint tg_x_row[8]; \
     ulong row_bytes = ulong(p.blocks_per_row) * ulong(BLK_BYTES); \
     device const uchar* row_w = DownSlab + (ulong(eid) * ulong(p.out_dim) + ulong(n_row)) * row_bytes; \
     bool valid_row = (n_row < p.out_dim);
 
+#define Q4P_SG_DN_INIT_ACC() \
+    simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+
 #define Q4P_SG_DN_STORE8() \
-    simdgroup_store(c, &tg_x[n0], 32ul); \
+    simdgroup_store(c, &tg_ep[n0], 32ul); \
     threadgroup_barrier(mem_flags::mem_threadgroup); \
     for (uint idx = tid; idx < 256u; idx += 128u) { \
         uint m = idx >> 5u, col = idx & 31u, row = n_base + col; \
         if (row < p.out_dim) { \
-            MoeSlotOut[ulong(tg_x_row[m]) * ulong(p.out_dim) + ulong(row)] = tg_x[idx]; \
+            MoeSlotOut[ulong(tg_x_row[m]) * ulong(p.out_dim) + ulong(row)] = tg_ep[idx]; \
         } \
     } \
     threadgroup_barrier(mem_flags::mem_threadgroup);
+#endif
 
 #define Q4P_SG_NO_LUT
 #define Q4P_SG_IQ4_LUT \
@@ -645,8 +750,7 @@ kernel void tv_q4p_moe_gate_up_sgmm_iq4_xs(
             tg_out_row[tid] = tk * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 cg = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 cu = simdgroup_float8x8(0.0f);
+        Q4P_SG_GU_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bg = row_g + ulong(b) * 136ul;
             device const uchar* bu = row_u + ulong(b) * 136ul;
@@ -689,7 +793,7 @@ kernel void tv_q4p_moe_down_sgmm_iq4_xs(
             tg_x_row[tid] = AssignTok[start + t0 + tid] * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+        Q4P_SG_DN_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bw = row_w + ulong(b) * 136ul;
             for (uint ib = 0u; ib < 8u; ++ib) {
@@ -728,8 +832,7 @@ kernel void tv_q4p_moe_gate_up_sgmm_q4_k(
             tg_out_row[tid] = tk * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 cg = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 cu = simdgroup_float8x8(0.0f);
+        Q4P_SG_GU_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bg = row_g + ulong(b) * 144ul;
             device const uchar* bu = row_u + ulong(b) * 144ul;
@@ -794,7 +897,7 @@ kernel void tv_q4p_moe_down_sgmm_q4_k(
             tg_x_row[tid] = AssignTok[start + t0 + tid] * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+        Q4P_SG_DN_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bw = row_w + ulong(b) * 144ul;
             float dw = 0.0f, dmw = 0.0f;
@@ -853,8 +956,7 @@ kernel void tv_q4p_moe_gate_up_sgmm_q5_k(
             tg_out_row[tid] = tk * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 cg = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 cu = simdgroup_float8x8(0.0f);
+        Q4P_SG_GU_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bg = row_g + ulong(b) * 176ul;
             device const uchar* bu = row_u + ulong(b) * 176ul;
@@ -922,7 +1024,7 @@ kernel void tv_q4p_moe_down_sgmm_q5_k(
             tg_x_row[tid] = AssignTok[start + t0 + tid] * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+        Q4P_SG_DN_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bw = row_w + ulong(b) * 176ul;
             float dw = 0.0f, dmw = 0.0f;
@@ -983,8 +1085,7 @@ kernel void tv_q4p_moe_gate_up_sgmm_q6_k(
             tg_out_row[tid] = tk * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 cg = simdgroup_float8x8(0.0f);
-        simdgroup_float8x8 cu = simdgroup_float8x8(0.0f);
+        Q4P_SG_GU_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bg = row_g + ulong(b) * 210ul;
             device const uchar* bu = row_u + ulong(b) * 210ul;
@@ -1058,7 +1159,7 @@ kernel void tv_q4p_moe_down_sgmm_q6_k(
             tg_x_row[tid] = AssignTok[start + t0 + tid] * p.top_k + AssignSlot[start + t0 + tid];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        simdgroup_float8x8 c = simdgroup_float8x8(0.0f);
+        Q4P_SG_DN_INIT_ACC()
         for (uint b = 0u; b < p.blocks_per_row; ++b) {
             device const uchar* bw = row_w + ulong(b) * 210ul;
             float dw = valid_row ? float(*(device const half*)(bw + 208u)) : 0.0f;
@@ -1113,7 +1214,8 @@ mod tests {
 
     use crate::metal_gpu_exec::f32_to_f16_bits;
     use crate::metal_gpu_exec::imp::{
-        MtlSize, check_command_buffer_status, compile_library, pipeline_from_library,
+        MtlSize, check_command_buffer_status, compile_library, compile_with_optional_metal4_nax,
+        pipeline_from_library,
     };
     use crate::metal_qwen4_prefill16_msl::MSL_QWEN4_PREFILL16_KERNELS;
 
@@ -1377,7 +1479,7 @@ mod tests {
         let dev = MTLCreateSystemDefaultDevice().unwrap();
         let queue = dev.newCommandQueue().unwrap();
         let lib_ref = compile_library(&dev, MSL_QWEN4_PREFILL16_KERNELS).unwrap();
-        let lib_sg = compile_library(&dev, MSL_QWEN4_PREFILL_FA2_KERNELS).unwrap();
+        let lib_sg = compile_with_optional_metal4_nax(&dev, MSL_QWEN4_PREFILL_FA2_KERNELS).unwrap();
 
         let (num_exp, in_dim, out_dim, top_k, m) = (3usize, 256usize, 70usize, 2usize, 24usize);
         // Expert 0: 19 tokens (2 full 8-tok SGMM tiles + 3 tail), Expert 1: 5 tokens (< 8 tail), Expert 2: 0 tokens.
@@ -1477,16 +1579,18 @@ mod tests {
                 },
             );
 
-            let (gu_diff, gu_rel) = read_buf_f32(&b_gu_ref, out_len)
+            let ref_gu = read_buf_f32(&b_gu_ref, out_len);
+            let sg_gu = read_buf_f32(&b_gu_sg, out_len);
+            let (gu_diff, gu_peak) = ref_gu
                 .iter()
-                .zip(read_buf_f32(&b_gu_sg, out_len))
-                .fold((0.0_f32, 0.0_f32), |(ma, mr), (&x, y)| {
-                    let d = (x - y).abs();
-                    (ma.max(d), mr.max(d / x.abs().max(1.0)))
+                .zip(&sg_gu)
+                .fold((0.0_f32, 1.0_f32), |(md, mp), (&x, &y)| {
+                    (md.max((x - y).abs()), mp.max(x.abs()))
                 });
+            let gu_rel = gu_diff / gu_peak;
             assert!(
-                gu_rel <= 5e-4,
-                "gate_up SGMM {tag} max_diff={gu_diff} max_rel={gu_rel}"
+                gu_rel <= 2e-3,
+                "gate_up SGMM {tag} max_diff={gu_diff} peak={gu_peak} rel={gu_rel}"
             );
 
             let b_dn_ref = make_buf_f32(&dev, &vec![0.0_f32; out_len]);
@@ -1531,16 +1635,16 @@ mod tests {
                 },
             );
 
-            let (dn_diff, dn_rel) = read_buf_f32(&b_dn_ref, out_len)
+            let (dn_diff, dn_peak) = read_buf_f32(&b_dn_ref, out_len)
                 .iter()
                 .zip(read_buf_f32(&b_dn_sg, out_len))
-                .fold((0.0_f32, 0.0_f32), |(ma, mr), (&x, y)| {
-                    let d = (x - y).abs();
-                    (ma.max(d), mr.max(d / x.abs().max(1.0)))
+                .fold((0.0_f32, 1.0_f32), |(md, mp), (&x, y)| {
+                    (md.max((x - y).abs()), mp.max(x.abs()))
                 });
+            let dn_rel = dn_diff / dn_peak;
             assert!(
-                dn_rel <= 5e-4,
-                "down SGMM {tag} max_diff={dn_diff} max_rel={dn_rel}"
+                dn_rel <= 2e-3,
+                "down SGMM {tag} max_diff={dn_diff} peak={dn_peak} rel={dn_rel}"
             );
         }
     }

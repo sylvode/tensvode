@@ -29,6 +29,15 @@ use prefill_state::{
     resolve_prefill_tile_m_for_device, supports_tiled_prefill,
 };
 
+#[inline]
+const fn mtl_sz(width: usize, height: usize) -> MtlSize {
+    MtlSize {
+        width,
+        height,
+        depth: 1,
+    }
+}
+
 impl MetalResidentInkling2Session {
     /// Returns the active tiled prefill batch size (`1..=128`, or `8` for unsupported exotic configs).
     #[must_use]
@@ -175,16 +184,8 @@ impl MetalResidentInkling2Session {
             _pad0: 0,
             _pad1: 0,
         };
-        let tg = MtlSize {
-            width: count.div_ceil(256),
-            height: batch_m,
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg = mtl_sz(count.div_ceil(256), batch_m);
+        let tptg = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.copy_strided];
@@ -225,16 +226,8 @@ impl MetalResidentInkling2Session {
             has_gamma: u32::from(gamma.is_some()),
         };
         let (g_buf, g_off) = gamma.unwrap_or((&self.scratch.dummy_f32, 0));
-        let tg = MtlSize {
-            width: 1,
-            height: batch_m,
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg = mtl_sz(1, batch_m);
+        let tptg = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.rmsnorm];
@@ -274,16 +267,8 @@ impl MetalResidentInkling2Session {
             gamma_stride: 0,
             eps: self.cfg.rms_norm_eps,
         };
-        let tg = MtlSize {
-            width: n_queries,
-            height: batch_m,
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg = mtl_sz(n_queries, batch_m);
+        let tptg = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.mix_depth];
@@ -327,16 +312,8 @@ impl MetalResidentInkling2Session {
             gamma_stride: gamma_stride as u32,
             eps: self.cfg.rms_norm_eps,
         };
-        let tg = MtlSize {
-            width: n_queries,
-            height: batch_m,
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg = mtl_sz(n_queries, batch_m);
+        let tptg = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () =
@@ -386,30 +363,14 @@ impl MetalResidentInkling2Session {
         let (pso, tg, tptg) = if batch_m >= 16 {
             (
                 &p_state.psos.gemm64_q8_0,
-                MtlSize {
-                    width: out_dim.div_ceil(64),
-                    height: batch_m.div_ceil(64),
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
+                mtl_sz(out_dim.div_ceil(64), batch_m.div_ceil(64)),
+                mtl_sz(128, 1),
             )
         } else {
             (
                 &p_state.psos.gemm_q8_0,
-                MtlSize {
-                    width: out_dim.div_ceil(4),
-                    height: batch_m.div_ceil(4),
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 32,
-                    height: 4,
-                    depth: 1,
-                },
+                mtl_sz(out_dim.div_ceil(4), batch_m.div_ceil(4)),
+                mtl_sz(32, 4),
             )
         };
         // SAFETY: active encoder; buffers remain alive past completion.
@@ -424,6 +385,80 @@ impl MetalResidentInkling2Session {
                 length: core::mem::size_of::<Ink2PGemmParams>(),
                 atIndex: 3_usize
             ];
+            let _: () = msg_send![encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_p_gemm_q8_pair(
+        &self,
+        p_state: &Ink2PrefillState,
+        encoder: &AnyObject,
+        x: &MtlBuf,
+        x_tok_stride: usize,
+        x_off: usize,
+        w0: &MtlBuf,
+        w1: &MtlBuf,
+        out0: &MtlBuf,
+        out1: &MtlBuf,
+        out_tok_stride: usize,
+        in_dim: usize,
+        out_dim: usize,
+        batch_m: usize,
+    ) {
+        if batch_m < 16 {
+            self.encode_p_gemm_q8(
+                p_state,
+                encoder,
+                x,
+                x_tok_stride,
+                x_off,
+                w0,
+                out0,
+                out_tok_stride,
+                0,
+                in_dim,
+                out_dim,
+                batch_m,
+            );
+            self.encode_p_gemm_q8(
+                p_state,
+                encoder,
+                x,
+                x_tok_stride,
+                x_off,
+                w1,
+                out1,
+                out_tok_stride,
+                0,
+                in_dim,
+                out_dim,
+                batch_m,
+            );
+            return;
+        }
+        let p = Ink2PGemmParams {
+            in_dim: in_dim as u32,
+            out_dim: out_dim as u32,
+            blocks: in_dim.div_ceil(32) as u32,
+            batch_m: batch_m as u32,
+            x_tok_stride: x_tok_stride as u32,
+            x_off: x_off as u32,
+            out_tok_stride: out_tok_stride as u32,
+            out_off: 0,
+        };
+        let tg = mtl_sz(out_dim.div_ceil(32), batch_m.div_ceil(64));
+        let tptg = mtl_sz(128, 1);
+        // SAFETY: active encoder; buffers remain alive past completion.
+        unsafe {
+            let _: () =
+                msg_send![encoder, setComputePipelineState: &*p_state.psos.gemm64_q8_0_pair];
+            let _: () = msg_send![encoder, setBuffer: &**x, offset: 0_usize, atIndex: 0_usize];
+            let _: () = msg_send![encoder, setBuffer: &**w0, offset: 0_usize, atIndex: 1_usize];
+            let _: () = msg_send![encoder, setBuffer: &**w1, offset: 0_usize, atIndex: 2_usize];
+            let _: () = msg_send![encoder, setBuffer: &**out0, offset: 0_usize, atIndex: 3_usize];
+            let _: () = msg_send![encoder, setBuffer: &**out1, offset: 0_usize, atIndex: 4_usize];
+            let _: () = msg_send![encoder, setBytes: core::ptr::from_ref(&p).cast::<c_void>(), length: core::mem::size_of::<Ink2PGemmParams>(), atIndex: 5_usize];
             let _: () = msg_send![encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
         }
     }
@@ -457,30 +492,14 @@ impl MetalResidentInkling2Session {
         let (pso, tg, tptg) = if batch_m >= 16 && out_dim >= 32 {
             (
                 &p_state.psos.gemm64_f16,
-                MtlSize {
-                    width: out_dim.div_ceil(64),
-                    height: batch_m.div_ceil(64),
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 128,
-                    height: 1,
-                    depth: 1,
-                },
+                mtl_sz(out_dim.div_ceil(64), batch_m.div_ceil(64)),
+                mtl_sz(128, 1),
             )
         } else {
             (
                 &p_state.psos.gemm_f16,
-                MtlSize {
-                    width: out_dim.div_ceil(4),
-                    height: batch_m.div_ceil(4),
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 32,
-                    height: 4,
-                    depth: 1,
-                },
+                mtl_sz(out_dim.div_ceil(4), batch_m.div_ceil(4)),
+                mtl_sz(32, 4),
             )
         };
         // SAFETY: active encoder; buffers remain alive past completion.
@@ -526,16 +545,8 @@ impl MetalResidentInkling2Session {
             batch_m: batch_m as u32,
             _pad0: 0,
         };
-        let tg_pair = MtlSize {
-            width: 2,
-            height: n_branches * batch_m,
-            depth: 1,
-        };
-        let tptg256 = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg_pair = mtl_sz(2, n_branches * batch_m);
+        let tptg256 = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () =
@@ -577,15 +588,18 @@ impl MetalResidentInkling2Session {
         }
         memory_barrier(encoder);
 
-        let tg_app = MtlSize {
-            width: n_embd.div_ceil(4),
-            height: batch_m.div_ceil(4),
-            depth: 1,
-        };
-        let tptg_app = MtlSize {
-            width: 32,
-            height: 4,
-            depth: 1,
+        let (app_pso, tg_app, tptg_app) = if batch_m >= 16 {
+            (
+                &p_state.psos.loop_ctrl_apply64_f16,
+                mtl_sz(n_embd.div_ceil(32), batch_m.div_ceil(64)),
+                mtl_sz(128, 1),
+            )
+        } else {
+            (
+                &p_state.psos.loop_ctrl_apply_f16,
+                mtl_sz(n_embd.div_ceil(4), batch_m.div_ceil(4)),
+                mtl_sz(32, 4),
+            )
         };
         for b in 0..n_branches {
             let app_p = Ink2PLoopApplyParams {
@@ -601,10 +615,7 @@ impl MetalResidentInkling2Session {
             let h_byte_off = b * rank * core::mem::size_of::<f32>();
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
-                let _: () = msg_send![
-                    encoder,
-                    setComputePipelineState: &*p_state.psos.loop_ctrl_apply_f16
-                ];
+                let _: () = msg_send![encoder, setComputePipelineState: &**app_pso];
                 let _: () =
                     msg_send![encoder, setBuffer: &**cur_buf, offset: 0_usize, atIndex: 0_usize];
                 let _: () = msg_send![encoder, setBuffer: &*sc.loop_msgs, offset: 0_usize, atIndex: 1_usize];
@@ -644,16 +655,8 @@ impl MetalResidentInkling2Session {
             _pad0: 0,
             _pad1: 0,
         };
-        let tg = MtlSize {
-            width: out_dim.div_ceil(256),
-            height: 1,
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg = mtl_sz(out_dim.div_ceil(256), 1);
+        let tptg = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () =
@@ -721,16 +724,8 @@ impl MetalResidentInkling2Session {
             batch_m: batch_m as u32,
             eps: self.cfg.rms_norm_eps,
         };
-        let tg_m = MtlSize {
-            width: batch_m,
-            height: 1,
-            depth: 1,
-        };
-        let tptg256 = MtlSize {
-            width: 256,
-            height: 1,
-            depth: 1,
-        };
+        let tg_m = mtl_sz(batch_m, 1);
+        let tptg256 = mtl_sz(256, 1);
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
             let _: () = msg_send![encoder, setComputePipelineState: &*self.v_psos.embd_q8_norm];
@@ -1168,49 +1163,68 @@ impl MetalResidentInkling2Session {
             (0, 0)
         };
 
-        // Concurrent Q, K, V, R, Gate, Sink (+ K/V dynamic conv proj on global layers).
-        self.encode_p_gemm_q8(
+        // Concurrent fused Q+Gate, K+V (paired on SWA), R, Sink (+ K/V dyn conv on global layers).
+        self.encode_p_gemm_q8_pair(
             p_state,
             encoder,
             &sc.attn_normed,
             3 * n_embd,
             0,
             &layer.wq,
+            &layer.wqkv_gate,
             &sc.q_buf,
+            &sc.gate_logits,
             q_dim,
-            0,
             n_embd,
             q_dim,
             batch_m,
         );
-        self.encode_p_gemm_q8(
-            p_state,
-            encoder,
-            &sc.attn_normed,
-            3 * n_embd,
-            k_in_off,
-            &layer.wk,
-            &sc.k_raw,
-            kv_dim,
-            0,
-            n_embd,
-            kv_dim,
-            batch_m,
-        );
-        self.encode_p_gemm_q8(
-            p_state,
-            encoder,
-            &sc.attn_normed,
-            3 * n_embd,
-            v_in_off,
-            &layer.wv,
-            &sc.v_raw,
-            kv_dim,
-            0,
-            n_embd,
-            kv_dim,
-            batch_m,
-        );
+        if k_in_off == v_in_off {
+            self.encode_p_gemm_q8_pair(
+                p_state,
+                encoder,
+                &sc.attn_normed,
+                3 * n_embd,
+                k_in_off,
+                &layer.wk,
+                &layer.wv,
+                &sc.k_raw,
+                &sc.v_raw,
+                kv_dim,
+                n_embd,
+                kv_dim,
+                batch_m,
+            );
+        } else {
+            self.encode_p_gemm_q8(
+                p_state,
+                encoder,
+                &sc.attn_normed,
+                3 * n_embd,
+                k_in_off,
+                &layer.wk,
+                &sc.k_raw,
+                kv_dim,
+                0,
+                n_embd,
+                kv_dim,
+                batch_m,
+            );
+            self.encode_p_gemm_q8(
+                p_state,
+                encoder,
+                &sc.attn_normed,
+                3 * n_embd,
+                v_in_off,
+                &layer.wv,
+                &sc.v_raw,
+                kv_dim,
+                0,
+                n_embd,
+                kv_dim,
+                batch_m,
+            );
+        }
         let r_dim = self.cfg.n_head * self.cfg.d_rel;
         self.encode_p_gemm_q8(
             p_state,
@@ -1224,20 +1238,6 @@ impl MetalResidentInkling2Session {
             0,
             n_embd,
             r_dim,
-            batch_m,
-        );
-        self.encode_p_gemm_q8(
-            p_state,
-            encoder,
-            &sc.attn_normed,
-            3 * n_embd,
-            0,
-            &layer.wqkv_gate,
-            &sc.gate_logits,
-            q_dim,
-            0,
-            n_embd,
-            q_dim,
             batch_m,
         );
         self.encode_p_gemm_f16(
