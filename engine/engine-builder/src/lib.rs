@@ -4,6 +4,7 @@ pub mod hw_autotune;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
+pub mod multimodal_av;
 pub(crate) mod qwen4_agent_cache;
 pub mod qwen4_gguf;
 pub(crate) mod qwen4_indexer_wire;
@@ -15,6 +16,8 @@ pub mod qwen4_slot_scheduler;
 pub mod qwen4_ssd_kv_bridge;
 pub(crate) mod qwen4_suffix_draft;
 pub mod sensenova_loop;
+pub mod vision_gguf;
+pub mod vision_image;
 pub mod vision_mmproj;
 pub use hw_autotune::{
     HardwareProfile, Qwen4AutoTuneConfig, detect_hardware_profile, resolve_qwen4_autotune,
@@ -24,6 +27,8 @@ pub use inkling2_gguf::{
 };
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
+pub use vision_gguf::{EncodedVisionTokens, MmprojGgufVisionEncoder, discover_sibling_mmproj};
+pub use vision_image::DecodedRgbImage;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

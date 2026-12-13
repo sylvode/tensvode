@@ -8,9 +8,9 @@ use tensvode_cli_bench::{
     run_prefill_benchmark,
 };
 use tensvode_cli_infer::{
-    run_cli_chat, run_cli_classify_with_model, run_cli_embed_with_model,
-    run_cli_infer_with_draft_model, run_cli_infer_with_options, run_cli_redact_with_model,
-    run_cli_rerank_with_model, run_cli_serve_with_options,
+    run_cli_chat, run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_images,
+    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
+    run_cli_serve_with_options,
 };
 use tensvode_cli_inspect::run_cli_inspect;
 use tensvode_cli_model::{
@@ -32,6 +32,8 @@ struct SubcommandOptions {
     draft_k: Option<usize>,
     temperature: Option<f32>,
     prompt: Option<String>,
+    images: Vec<String>,
+    mmproj: Option<PathBuf>,
     effort: Option<String>,
     think_budget: Option<usize>,
     with_extras: bool,
@@ -230,6 +232,44 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
         }
         if let Some(val) = arg.strip_prefix("--prompt=") {
             opts.prompt = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--image" || arg == "-i" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected image path or URI after --image",
+            ))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --image"));
+            }
+            opts.images.push(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--image=") {
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --image="));
+            }
+            opts.images.push(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--mmproj" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --mmproj"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --mmproj"));
+            }
+            opts.mmproj = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--mmproj=") {
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --mmproj="));
+            }
+            opts.mmproj = Some(PathBuf::from(val));
             i += 1;
             continue;
         }
@@ -461,9 +501,11 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                     .unwrap_or(0)
             });
             let temperature = opts.temperature.unwrap_or(0.0);
-            run_cli_infer_with_draft_model(
+            run_cli_infer_with_images(
                 opts.model_dir.as_deref(),
                 opts.draft_model_dir.as_deref(),
+                &opts.images,
+                opts.mmproj.as_deref(),
                 prompt,
                 max_tokens,
                 draft_k,
@@ -601,7 +643,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: infer | serve | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>]"
+            ") — subcommands: infer | chat | serve | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),

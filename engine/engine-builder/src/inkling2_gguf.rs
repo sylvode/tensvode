@@ -14,9 +14,9 @@
 //!   sigmoid routing + selection bias, SITU soft-capped activation, and native Metal 4
 //!   `GGML_TYPE_NVFP4` / `Q5_K` / `Q8_0` execution.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
@@ -33,6 +33,7 @@ use crate::inkling2_resident_wire::ResidentInkling2Driver;
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4GenerateReport, matvec_quantized,
 };
+use crate::vision_gguf::{MmprojGgufVisionEncoder, discover_sibling_mmproj};
 
 static NEXT_INKLING2_ENGINE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -301,6 +302,7 @@ pub struct Inkling2GgufEngine {
         allow(dead_code)
     )]
     engine_id: u64,
+    model_path: PathBuf,
     reader: ShardedGgufReader,
     meta: Inkling2LoopMetadata,
     tokenizer: Arc<dyn Tokenizer>,
@@ -314,6 +316,7 @@ pub struct Inkling2GgufEngine {
     layers: Vec<Inkling2LayerWeights>,
     loop_layers: Vec<LoopLayerWeights>,
     resident_gpu: Option<ResidentInkling2Driver>,
+    vision_encoder: Mutex<Option<(PathBuf, Arc<MmprojGgufVisionEncoder>)>>,
 }
 
 impl Inkling2GgufEngine {
@@ -351,6 +354,7 @@ impl Inkling2GgufEngine {
         if let Some(gpu) = ResidentInkling2Driver::try_open(path, &reader, &meta)? {
             return Ok(Self {
                 engine_id: NEXT_INKLING2_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+                model_path: path.to_path_buf(),
                 reader,
                 meta,
                 tokenizer,
@@ -364,6 +368,7 @@ impl Inkling2GgufEngine {
                 layers: Vec::new(),
                 loop_layers: Vec::new(),
                 resident_gpu: Some(gpu),
+                vision_encoder: Mutex::new(None),
             });
         }
 
@@ -527,6 +532,7 @@ impl Inkling2GgufEngine {
 
         Ok(Self {
             engine_id: NEXT_INKLING2_ENGINE_ID.fetch_add(1, Ordering::Relaxed),
+            model_path: path.to_path_buf(),
             reader,
             meta,
             tokenizer,
@@ -540,6 +546,7 @@ impl Inkling2GgufEngine {
             layers,
             loop_layers,
             resident_gpu: None,
+            vision_encoder: Mutex::new(None),
         })
     }
 
@@ -614,7 +621,17 @@ impl Inkling2GgufEngine {
         emb_scratch: &mut Vec<u8>,
         compute_logits: bool,
     ) -> CoreResult<Vec<f32>> {
-        let mut cur = self.read_token_embedding(token_id, emb_scratch)?;
+        let cur = self.read_token_embedding(token_id, emb_scratch)?;
+        self.forward_embedding(cur, pos, slots, compute_logits)
+    }
+
+    fn forward_embedding(
+        &self,
+        mut cur: Vec<f32>,
+        pos: usize,
+        slots: &mut [SlotKvConvState],
+        compute_logits: bool,
+    ) -> CoreResult<Vec<f32>> {
         let n_embd = self.meta.embedding_length;
         let start = self.meta.loop_start;
         let end = self.meta.loop_end;
@@ -1208,6 +1225,151 @@ impl Inkling2GgufEngine {
     ) -> CoreResult<Qwen4GenerateReport> {
         let mut noop = |_delta: &str| {};
         self.generate_with_callback(prompt, max_new_tokens, &[], &mut noop)
+    }
+
+    /// Runs multimodal greedy generation with one or more image paths or OpenAI `image_url`
+    /// data URIs using the sibling (or explicitly supplied) `mmproj-*.gguf` vision encoder.
+    pub fn generate_greedy_with_images(
+        &self,
+        prompt: &str,
+        image_urls_or_paths: &[String],
+        mmproj_override: Option<&Path>,
+        max_new_tokens: usize,
+    ) -> CoreResult<Qwen4GenerateReport> {
+        let mut noop = |_delta: &str| {};
+        self.generate_with_images_and_callback(
+            prompt,
+            image_urls_or_paths,
+            mmproj_override,
+            max_new_tokens,
+            &[],
+            &mut noop,
+        )
+    }
+
+    fn get_or_load_vision_encoder(
+        &self,
+        mmproj_override: Option<&Path>,
+    ) -> CoreResult<Arc<MmprojGgufVisionEncoder>> {
+        let mmproj_path = mmproj_override
+            .map(Path::to_path_buf)
+            .or_else(|| discover_sibling_mmproj(&self.model_path))
+            .ok_or(CoreError::Config(
+                "no sibling mmproj-*.gguf found; pass --mmproj <path> or set TV_MMPROJ_PATH",
+            ))?;
+        let mut guard = self
+            .vision_encoder
+            .lock()
+            .map_err(|_| CoreError::Config("vision encoder cache lock poisoned"))?;
+        if let Some((ref cached_path, ref enc)) = *guard {
+            if cached_path == &mmproj_path {
+                return Ok(Arc::clone(enc));
+            }
+        }
+        let enc = Arc::new(MmprojGgufVisionEncoder::open(&mmproj_path)?);
+        *guard = Some((mmproj_path, Arc::clone(&enc)));
+        Ok(enc)
+    }
+
+    /// Runs multimodal generation with progressive UTF-8 text streaming callback.
+    pub fn generate_with_images_and_callback(
+        &self,
+        prompt: &str,
+        image_urls_or_paths: &[String],
+        mmproj_override: Option<&Path>,
+        max_new_tokens: usize,
+        stop_sequences: &[String],
+        on_delta: &mut dyn FnMut(&str),
+    ) -> CoreResult<Qwen4GenerateReport> {
+        if image_urls_or_paths.is_empty() {
+            return self.generate_with_callback(prompt, max_new_tokens, stop_sequences, on_delta);
+        }
+        let encoder = self.get_or_load_vision_encoder(mmproj_override)?;
+        let mut encoded_images = Vec::with_capacity(image_urls_or_paths.len());
+        for src in image_urls_or_paths {
+            let vis = encoder.encode_image_url_or_path(src)?;
+            if vis.hidden_dim != self.meta.embedding_length {
+                return Err(CoreError::InvalidLayout(
+                    "mmproj vision projection_dim does not match text embedding_length",
+                ));
+            }
+            encoded_images.push(vis);
+        }
+
+        let apply_embd_norm = std::env::var("TV_INKLING2_VISION_NORM").ok().as_deref() == Some("1");
+        let effort = std::env::var("TV_INKLING2_EFFORT")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "0".to_string());
+        let header = format!(
+            "<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>"
+        );
+        let img_open = "<|message_user|><|content_image|>";
+        let img_close = "<|end_message|>";
+
+        let mut session = self.start_chat_session();
+        if let Some(gpu) = &self.resident_gpu {
+            gpu.reset_state()?;
+        }
+
+        let prefill_text_chunk =
+            |session: &mut Inkling2ChatSession, text: &str| -> CoreResult<()> {
+                let enc = self.tokenizer.encode_bytes(text.as_bytes(), Some(text))?;
+                if let Some(gpu) = &self.resident_gpu {
+                    let ids: Vec<u32> = enc.tokens.iter().map(|t| t.0).collect();
+                    gpu.prefill_tokens(&ids)?;
+                    session.pos = gpu.seq_pos()?;
+                } else {
+                    for &tok in &enc.tokens {
+                        let _ = self.forward_token(
+                            tok.0,
+                            session.pos,
+                            &mut session.slots,
+                            &mut session.emb_scratch,
+                            false,
+                        )?;
+                        session.pos += 1;
+                    }
+                }
+                Ok(())
+            };
+
+        prefill_text_chunk(&mut session, &header)?;
+        let n_embd = self.meta.embedding_length;
+        for vis in &encoded_images {
+            prefill_text_chunk(&mut session, img_open)?;
+            if let Some(gpu) = &self.resident_gpu {
+                gpu.prefill_embeddings(&vis.embeddings, n_embd, apply_embd_norm)?;
+                session.pos = gpu.seq_pos()?;
+            } else {
+                for t in 0..vis.num_tokens {
+                    let raw_emb = &vis.embeddings[t * n_embd..(t + 1) * n_embd];
+                    let cur = if apply_embd_norm {
+                        rms_norm_with_weight(raw_emb, &self.token_embd_norm, self.meta.rms_norm_eps)
+                    } else {
+                        raw_emb.to_vec()
+                    };
+                    let _ = self.forward_embedding(cur, session.pos, &mut session.slots, false)?;
+                    session.pos += 1;
+                }
+            }
+            prefill_text_chunk(&mut session, img_close)?;
+        }
+
+        let user_suffix = if prompt.contains("<|message_") {
+            prompt.to_string()
+        } else {
+            format_inkling2_turn_prompt(prompt, &effort, false)
+        };
+        let mut report = self.generate_in_session(
+            &mut session,
+            &user_suffix,
+            max_new_tokens,
+            stop_sequences,
+            on_delta,
+        )?;
+        report.restored_prefix = 0;
+        Ok(report)
     }
 
     /// Runs greedy autoregressive generation with progressive UTF-8 text streaming callback.

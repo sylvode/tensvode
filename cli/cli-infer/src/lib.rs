@@ -56,6 +56,29 @@ pub fn run_cli_infer_with_draft_model(
     draft_k: usize,
     temperature: f32,
 ) -> CoreResult<String> {
+    run_cli_infer_with_images(
+        model_dir,
+        draft_model_dir,
+        &[],
+        None,
+        prompt,
+        max_tokens,
+        draft_k,
+        temperature,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_cli_infer_with_images(
+    model_dir: Option<&Path>,
+    draft_model_dir: Option<&Path>,
+    images: &[String],
+    mmproj_path: Option<&Path>,
+    prompt: &str,
+    max_tokens: usize,
+    draft_k: usize,
+    temperature: f32,
+) -> CoreResult<String> {
     if !temperature.is_finite() || temperature < 0.0 {
         return Err(CoreError::Config(
             "temperature must be a finite value >= 0.0",
@@ -123,7 +146,16 @@ pub fn run_cli_infer_with_draft_model(
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Inkling2GgufEngine::open(p)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-            let report = engine.generate_greedy(prompt, max_tokens.max(1))?;
+            let report = if images.is_empty() {
+                engine.generate_greedy(prompt, max_tokens.max(1))?
+            } else {
+                engine.generate_greedy_with_images(
+                    prompt,
+                    images,
+                    mmproj_path,
+                    max_tokens.max(1),
+                )?
+            };
             return Ok(format!(
                 "generated_tokens={} finish_reason={} restored_prefix={} load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} output={:?}{}",
                 report.generated_token_count,
@@ -138,6 +170,11 @@ pub fn run_cli_infer_with_draft_model(
                 dflash_suffix
             ));
         }
+    }
+    if !images.is_empty() {
+        return Err(CoreError::Unsupported(
+            "--image multimodal input is currently supported on Inkling-2-Mini GGUF models with mmproj-F16.gguf",
+        ));
     }
     let t_load = Instant::now();
     let engine = load_cli_engine(model_dir)?;

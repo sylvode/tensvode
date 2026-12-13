@@ -5,7 +5,8 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
-    Inkling2ChatSession, Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateReport,
+    DecodedRgbImage, EncodedVisionTokens, Inkling2ChatSession, Inkling2GgufEngine,
+    MmprojGgufVisionEncoder, Qwen4ExpGgufEngine, Qwen4GenerateReport, discover_sibling_mmproj,
     format_inkling2_turn_prompt, is_inkling2_loop_gguf, is_qwen4exp_gguf,
 };
 use tensvode_engine_core::TensvodeEngine;

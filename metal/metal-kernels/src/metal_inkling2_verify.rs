@@ -126,6 +126,88 @@ impl MetalResidentInkling2Session {
         Ok(out)
     }
 
+    /// Executes a batched `M=1..8` forward pass from precomputed float32 hidden embeddings
+    /// (`[M, n_embd]`, e.g., projected vision tokens) without advancing `seq_pos`.
+    /// Call `commit_verified_batch(accepted)` afterwards to commit short-conv rings and `seq_pos`.
+    pub fn verify_embeddings_batch(
+        &mut self,
+        embeds: &[f32],
+        apply_embd_norm: bool,
+        compute_argmax: bool,
+        capture_taps: bool,
+    ) -> Result<Vec<u32>, String> {
+        let n_embd = self.cfg.n_embd;
+        if n_embd == 0 || embeds.len() % n_embd != 0 {
+            return Err("verify_embeddings_batch length must be a multiple of n_embd".to_string());
+        }
+        let m = embeds.len() / n_embd;
+        if m == 0 {
+            return Ok(Vec::new());
+        }
+        if m > MAX_INK2_VERIFY_BATCH {
+            return Err(format!(
+                "verify_embeddings_batch supports at most {MAX_INK2_VERIFY_BATCH} tokens, got {m}"
+            ));
+        }
+        if self.seq_pos + m > self.cfg.max_seq_len {
+            return Err("Inkling2 session exceeded max_seq_len".to_string());
+        }
+        let target_buf = if apply_embd_norm {
+            &self.v_scratch.ffn_inp
+        } else {
+            &self.v_scratch.cur
+        };
+        // SAFETY: `target_buf` holds at least `MAX_INK2_VERIFY_BATCH * n_embd` f32s.
+        unsafe {
+            let dst = target_buf.contents().as_ptr().cast::<f32>();
+            core::ptr::copy_nonoverlapping(embeds.as_ptr(), dst, embeds.len());
+        }
+        let cmd_buf = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+        // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+        let encoder: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+        let encoder = encoder
+            .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+        if apply_embd_norm {
+            self.encode_v_rmsnorm(
+                &encoder,
+                &self.v_scratch.ffn_inp,
+                n_embd,
+                0,
+                Some((&self.token_embd_norm, 0)),
+                &self.v_scratch.cur,
+                n_embd,
+                0,
+                m,
+                self.cfg.rms_norm_eps,
+            );
+            memory_barrier(&encoder);
+        }
+        self.encode_verify_batch_from_cur(&encoder, m, self.seq_pos, compute_argmax, capture_taps);
+        // SAFETY: `encoder` is active.
+        unsafe {
+            let _: () = msg_send![&*encoder, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+        if !compute_argmax {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::with_capacity(m);
+        // SAFETY: `out_tokens` holds at least `m` u32s written prior to completion.
+        unsafe {
+            let ptr = self.v_scratch.out_tokens.contents().as_ptr().cast::<u32>();
+            for i in 0..m {
+                out.push(*ptr.add(i));
+            }
+        }
+        Ok(out)
+    }
+
     /// Encodes all 48 effective slots' short-conv ring shifts into an existing concurrent encoder.
     pub(crate) fn encode_commit_verified_batch(&self, encoder: &AnyObject, accepted: usize) {
         if accepted == 0 {
@@ -740,10 +822,6 @@ impl MetalResidentInkling2Session {
         capture_taps: bool,
     ) {
         let n_embd = self.cfg.n_embd;
-        let start = self.cfg.loop_start;
-        let end = self.cfg.loop_end;
-        let n_phys = self.cfg.block_count;
-        let blocks_tok_stride = MAX_INK2_RES_BLOCKS * n_embd;
 
         // 1. Batched Q8_0 token embedding + RMSNorm -> v_scratch.cur.
         let emb_p = Ink2VEmbdParams {
@@ -780,6 +858,38 @@ impl MetalResidentInkling2Session {
                 msg_send![encoder, dispatchThreadgroups: tg_m, threadsPerThreadgroup: tptg256];
         }
         memory_barrier(encoder);
+        self.encode_verify_batch_from_cur(
+            encoder,
+            batch_m,
+            start_pos,
+            compute_argmax,
+            capture_taps,
+        );
+    }
+
+    fn encode_verify_batch_from_cur(
+        &self,
+        encoder: &AnyObject,
+        batch_m: usize,
+        start_pos: usize,
+        compute_argmax: bool,
+        capture_taps: bool,
+    ) {
+        let n_embd = self.cfg.n_embd;
+        let start = self.cfg.loop_start;
+        let end = self.cfg.loop_end;
+        let n_phys = self.cfg.block_count;
+        let blocks_tok_stride = MAX_INK2_RES_BLOCKS * n_embd;
+        let tg_m = MtlSize {
+            width: batch_m,
+            height: 1,
+            depth: 1,
+        };
+        let tptg256 = MtlSize {
+            width: 256,
+            height: 1,
+            depth: 1,
+        };
 
         let mut visit = 0_usize;
         let mut n_blocks = 0_usize;

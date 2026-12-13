@@ -4,6 +4,8 @@
 
 use std::path::Path;
 use std::sync::Mutex;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -31,6 +33,113 @@ pub(crate) struct Inkling2SpecStepResult {
     pub(crate) next_anchor: u32,
 }
 
+/// Adaptive speculative decoding anti-degradation guard.
+///
+/// Tracks measured single-token AR latency against live speculative ms/token and disables
+/// drafting for the remainder of the session when speculation becomes slower than pure AR
+/// on the current prompt/device (preventing negative speedups on low-acceptance prompts).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct AdaptiveSpecGuard {
+    force_enabled: bool,
+    disabled: bool,
+    ar_baseline_ms: Option<f64>,
+    warmup_seen: usize,
+    window_steps: usize,
+    window_ms: f64,
+    window_tokens: usize,
+}
+
+#[allow(dead_code)]
+impl AdaptiveSpecGuard {
+    const MIN_EVAL_STEPS: usize = 4;
+    const DEGRADATION_RATIO: f64 = 1.03;
+    const FALLBACK_MIN_AVG_TOK: f64 = 1.35;
+
+    pub(crate) fn new(force_enabled: bool) -> Self {
+        Self {
+            force_enabled,
+            disabled: false,
+            ar_baseline_ms: None,
+            warmup_seen: 0,
+            window_steps: 0,
+            window_ms: 0.0,
+            window_tokens: 0,
+        }
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.disabled = false;
+        self.warmup_seen = 0;
+        self.window_steps = 0;
+        self.window_ms = 0.0;
+        self.window_tokens = 0;
+    }
+
+    #[must_use]
+    pub(crate) fn is_disabled(&self) -> bool {
+        !self.force_enabled && self.disabled
+    }
+
+    /// Calibrates single-token AR baseline from a single-token verify step (`M=1` verify runs
+    /// slightly slower than pure AR due to tap capture, so we apply a 0.92 factor).
+    pub(crate) fn record_m1_verify_ms(&mut self, verify_m1_ms: f64) {
+        if verify_m1_ms > 0.0 && verify_m1_ms.is_finite() {
+            let est_ar = verify_m1_ms * 0.92;
+            self.ar_baseline_ms = Some(match self.ar_baseline_ms {
+                Some(prev) => prev * 0.7 + est_ar * 0.3,
+                None => est_ar,
+            });
+        }
+    }
+
+    /// Records one completed speculative step and returns `true` if adaptive fallback just triggered.
+    pub(crate) fn record_spec_step(&mut self, step_ms: f64, emitted_tokens: usize) -> bool {
+        if self.force_enabled || self.disabled {
+            return false;
+        }
+        // Ignore the very first speculative step to avoid cold-cache jitter.
+        if self.warmup_seen == 0 {
+            self.warmup_seen = 1;
+            return false;
+        }
+        self.window_steps += 1;
+        if step_ms > 0.0 && step_ms.is_finite() {
+            self.window_ms += step_ms;
+        }
+        self.window_tokens += emitted_tokens.max(1);
+        if self.window_steps < Self::MIN_EVAL_STEPS {
+            return false;
+        }
+        let spec_ms_per_tok = self.window_ms / (self.window_tokens.max(1) as f64);
+        let should_disable = if let Some(ar_ms) = self.ar_baseline_ms {
+            spec_ms_per_tok > ar_ms * Self::DEGRADATION_RATIO
+        } else {
+            let avg_tok = (self.window_tokens as f64) / (self.window_steps as f64);
+            avg_tok < Self::FALLBACK_MIN_AVG_TOK
+        };
+        if should_disable {
+            self.disabled = true;
+            return true;
+        }
+        false
+    }
+
+    #[must_use]
+    pub(crate) fn last_spec_ms_per_tok(&self) -> f64 {
+        if self.window_tokens == 0 {
+            0.0
+        } else {
+            self.window_ms / (self.window_tokens as f64)
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn ar_baseline_ms(&self) -> Option<f64> {
+        self.ar_baseline_ms
+    }
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 struct ResidentInkling2Inner {
     session: MetalResidentInkling2Session,
@@ -39,6 +148,7 @@ struct ResidentInkling2Inner {
     profile: bool,
     spec_steps: usize,
     spec_accepted_total: usize,
+    adaptive_guard: AdaptiveSpecGuard,
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -342,6 +452,9 @@ impl ResidentInkling2Driver {
         let profile = std::env::var("TV_INKLING2_PROFILE")
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
+        let force_draft = std::env::var("TV_INKLING2_DRAFT_FORCE")
+            .map(|v| v != "0" && !v.is_empty())
+            .unwrap_or(false);
 
         Ok(Some(Self {
             inner: Mutex::new(ResidentInkling2Inner {
@@ -351,6 +464,7 @@ impl ResidentInkling2Driver {
                 profile,
                 spec_steps: 0,
                 spec_accepted_total: 0,
+                adaptive_guard: AdaptiveSpecGuard::new(force_draft),
             }),
             has_dspark,
         }))
@@ -372,6 +486,7 @@ impl ResidentInkling2Driver {
         }
         guard.spec_steps = 0;
         guard.spec_accepted_total = 0;
+        guard.adaptive_guard.reset();
         Ok(())
     }
 
@@ -392,9 +507,12 @@ impl ResidentInkling2Driver {
             reason: "Inkling2 resident Metal mutex poisoned",
         })?;
         let ResidentInkling2Inner {
-            session, drafter, ..
+            session,
+            drafter,
+            adaptive_guard,
+            ..
         } = &mut *guard;
-        if let Some(d) = drafter.as_mut() {
+        if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
             for chunk in tokens.chunks(8) {
                 let start_pos = session.seq_pos();
                 session
@@ -426,6 +544,54 @@ impl ResidentInkling2Driver {
         }
     }
 
+    pub(crate) fn prefill_embeddings(
+        &self,
+        embeds: &[f32],
+        n_embd: usize,
+        apply_embd_norm: bool,
+    ) -> CoreResult<()> {
+        if embeds.is_empty() || n_embd == 0 {
+            return Ok(());
+        }
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        let ResidentInkling2Inner {
+            session,
+            drafter,
+            adaptive_guard,
+            ..
+        } = &mut *guard;
+        let active_dspark = drafter.is_some() && !adaptive_guard.is_disabled();
+        for chunk in embeds.chunks(8 * n_embd) {
+            let n_tok = chunk.len() / n_embd;
+            let start_pos = session.seq_pos();
+            session
+                .verify_embeddings_batch(chunk, apply_embd_norm, false, active_dspark)
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal vision embedding prefill failed",
+                })?;
+            session
+                .commit_verified_batch(n_tok)
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal vision embedding commit failed",
+                })?;
+            if active_dspark {
+                if let Some(d) = drafter.as_mut() {
+                    d.inject_from_target(session, start_pos, n_tok)
+                        .map_err(|_| CoreError::DeviceFault {
+                            device: DeviceId(0),
+                            reason: "DSpark vision embedding context inject failed",
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates the final prompt token, returning the first generated token and injecting
     /// its target features into DSpark when attached.
     pub(crate) fn step_first_token(&self, token_id: u32) -> CoreResult<u32> {
@@ -434,16 +600,21 @@ impl ResidentInkling2Driver {
             reason: "Inkling2 resident Metal mutex poisoned",
         })?;
         let ResidentInkling2Inner {
-            session, drafter, ..
+            session,
+            drafter,
+            adaptive_guard,
+            ..
         } = &mut *guard;
-        if let Some(d) = drafter.as_mut() {
+        if let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) {
             let start_pos = session.seq_pos();
+            let t_m1 = Instant::now();
             let toks = session
                 .verify_tokens_batch(&[token_id], true, true)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal first-token verify failed",
                 })?;
+            adaptive_guard.record_m1_verify_ms(t_m1.elapsed().as_secs_f64() * 1000.0);
             session
                 .commit_verified_batch(1)
                 .map_err(|_| CoreError::DeviceFault {
@@ -498,8 +669,9 @@ impl ResidentInkling2Driver {
             profile,
             spec_steps,
             spec_accepted_total,
+            adaptive_guard,
         } = &mut *guard;
-        let Some(d) = drafter.as_mut() else {
+        let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) else {
             let next =
                 session
                     .step_token_argmax(anchor_tok)
@@ -555,6 +727,7 @@ impl ResidentInkling2Driver {
         }
 
         // 1. Draft n_draft tokens on GPU with DSpark Block-8.
+        let t_spec = Instant::now();
         let drafts = d
             .draft_block(session, anchor_tok, anchor_pos, n_draft)
             .map_err(|_| CoreError::DeviceFault {
@@ -632,17 +805,26 @@ impl ResidentInkling2Driver {
             let _ = d.commit_and_inject(session, eos_pos, 1);
         }
 
+        let step_ms = t_spec.elapsed().as_secs_f64() * 1000.0;
         *spec_steps += 1;
         *spec_accepted_total += raw_emitted.len();
+        let tripped = adaptive_guard.record_spec_step(step_ms, raw_emitted.len());
         if *profile {
             let avg = (*spec_accepted_total as f64) / (*spec_steps as f64);
             eprintln!(
-                "[dspark-spec] step={} matched={}/{} emitted={} avg_tok_per_step={avg:.2}",
+                "[dspark-spec] step={} matched={}/{} emitted={} step_ms={step_ms:.2} avg_tok_per_step={avg:.2}",
                 *spec_steps,
                 n_matched,
                 n_draft,
                 raw_emitted.len()
             );
+            if tripped {
+                eprintln!(
+                    "[dspark-spec] adaptive fallback -> pure AR (spec={:.2}ms/tok > ar_est={:.2}ms/tok)",
+                    adaptive_guard.last_spec_ms_per_tok(),
+                    adaptive_guard.ar_baseline_ms().unwrap_or(0.0)
+                );
+            }
         }
 
         let next_anchor = emitted.last().copied().unwrap_or(eos_token_id);
@@ -689,6 +871,15 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn prefill_tokens(&self, _tokens: &[u32]) -> CoreResult<()> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn prefill_embeddings(
+        &self,
+        _embeds: &[f32],
+        _n_embd: usize,
+        _apply_embd_norm: bool,
+    ) -> CoreResult<()> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 
@@ -1048,4 +1239,44 @@ fn try_read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult<Option
         return Ok(None);
     }
     Ok(Some(read_f32_vec(reader, name)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AdaptiveSpecGuard;
+
+    #[test]
+    fn adaptive_guard_disables_when_spec_slower_than_ar() {
+        let mut g = AdaptiveSpecGuard::new(false);
+        // Simulate M2 Max: M=1 verify = 24.5 ms (~22.54 ms AR baseline),
+        // M=4 verify = 50 ms with 1.5 avg emitted tokens (~33.3 ms/tok > 22.54 * 1.03).
+        g.record_m1_verify_ms(24.5);
+        assert!(!g.record_spec_step(55.0, 1)); // warmup step ignored
+        assert!(!g.is_disabled());
+        assert!(!g.record_spec_step(50.0, 2));
+        assert!(!g.record_spec_step(50.0, 1));
+        assert!(!g.record_spec_step(50.0, 2));
+        assert!(g.record_spec_step(50.0, 1));
+        assert!(g.is_disabled());
+        g.reset();
+        assert!(!g.is_disabled());
+    }
+
+    #[test]
+    fn adaptive_guard_stays_enabled_when_spec_faster_and_respects_force() {
+        let mut fast = AdaptiveSpecGuard::new(false);
+        fast.record_m1_verify_ms(24.5);
+        fast.record_spec_step(60.0, 1); // warmup ignored
+        for _ in 0..8 {
+            assert!(!fast.record_spec_step(50.0, 3)); // 16.7 ms/tok < 22.5 ms/tok
+        }
+        assert!(!fast.is_disabled());
+
+        let mut forced = AdaptiveSpecGuard::new(true);
+        forced.record_m1_verify_ms(10.0);
+        for _ in 0..8 {
+            assert!(!forced.record_spec_step(80.0, 1));
+        }
+        assert!(!forced.is_disabled());
+    }
 }

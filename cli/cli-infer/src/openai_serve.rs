@@ -395,6 +395,7 @@ pub struct ChatMessage {
 pub struct ChatCompletionRequest {
     pub model: Option<String>,
     pub messages: Vec<ChatMessage>,
+    pub image_urls: Vec<String>,
     pub tools: Vec<JsonValue>,
     pub max_tokens: usize,
     pub temperature: f32,
@@ -481,6 +482,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
     }
 
     let mut messages = Vec::with_capacity(raw_msgs.len());
+    let mut image_urls = Vec::new();
     for msg in raw_msgs {
         let role = msg
             .get("role")
@@ -489,14 +491,33 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
             .to_string();
         let content = match msg.get("content") {
             Some(JsonValue::String(s)) => s.clone(),
-            Some(JsonValue::Array(parts)) => parts
-                .iter()
-                .filter_map(|p| {
-                    p.as_str()
-                        .or_else(|| p.get("text").and_then(JsonValue::as_str))
-                })
-                .collect::<Vec<_>>()
-                .join("\n"),
+            Some(JsonValue::Array(parts)) => {
+                let mut text_parts = Vec::new();
+                for p in parts {
+                    if let Some(s) = p.as_str() {
+                        text_parts.push(s);
+                        continue;
+                    }
+                    let ptype = p.get("type").and_then(JsonValue::as_str);
+                    if matches!(ptype, Some("image_url" | "input_image" | "image")) {
+                        if let Some(url) = p
+                            .get("image_url")
+                            .and_then(|iu| {
+                                iu.as_str()
+                                    .or_else(|| iu.get("url").and_then(JsonValue::as_str))
+                            })
+                            .or_else(|| p.get("url").and_then(JsonValue::as_str))
+                        {
+                            if !url.trim().is_empty() {
+                                image_urls.push(url.trim().to_string());
+                            }
+                        }
+                    } else if let Some(txt) = p.get("text").and_then(JsonValue::as_str) {
+                        text_parts.push(txt);
+                    }
+                }
+                text_parts.join("\n")
+            }
             _ => String::new(),
         };
         let name = msg
@@ -637,6 +658,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
     Ok(ChatCompletionRequest {
         model,
         messages,
+        image_urls,
         tools,
         max_tokens,
         temperature,
@@ -1232,16 +1254,18 @@ impl ServeBackend {
     fn generate(
         &self,
         prompt: &str,
+        images: &[String],
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
     ) -> CoreResult<BackendGenerateOutput> {
-        self.generate_with_callback(prompt, opts, req_seq, None)
+        self.generate_with_callback(prompt, images, opts, req_seq, None)
     }
 
     #[allow(clippy::type_complexity)]
     fn generate_with_callback(
         &self,
         prompt: &str,
+        images: &[String],
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
         mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
@@ -1274,18 +1298,40 @@ impl ServeBackend {
                                 }
                             }
                         };
-                        let report = engine.generate_with_callback(
-                            prompt,
-                            opts.max_tokens.max(1),
-                            &opts.stop_sequences,
-                            &mut adapter,
-                        )?;
+                        let report = if images.is_empty() {
+                            engine.generate_with_callback(
+                                prompt,
+                                opts.max_tokens.max(1),
+                                &opts.stop_sequences,
+                                &mut adapter,
+                            )?
+                        } else {
+                            engine.generate_with_images_and_callback(
+                                prompt,
+                                images,
+                                None,
+                                opts.max_tokens.max(1),
+                                &opts.stop_sequences,
+                                &mut adapter,
+                            )?
+                        };
                         if let Some(e) = cb_err {
                             return Err(e);
                         }
                         report
                     }
-                    None => engine.generate_greedy(prompt, opts.max_tokens.max(1))?,
+                    None => {
+                        if images.is_empty() {
+                            engine.generate_greedy(prompt, opts.max_tokens.max(1))?
+                        } else {
+                            engine.generate_greedy_with_images(
+                                prompt,
+                                images,
+                                None,
+                                opts.max_tokens.max(1),
+                            )?
+                        }
+                    }
                 };
                 Ok(BackendGenerateOutput {
                     text: r.text,
@@ -1632,6 +1678,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 };
                 let gen_res = state.backend.generate_with_callback(
                     &prompt,
+                    &chat_req.image_urls,
                     &gen_opts,
                     req_seq,
                     Some(&mut on_delta),
@@ -1666,19 +1713,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 );
                 emitter.finish(&parsed, &metrics);
             } else {
-                let metrics = match state.backend.generate(&prompt, &gen_opts, req_seq) {
-                    Ok(out) => out,
-                    Err(e) => {
-                        write_json_error(
-                            &mut stream,
-                            500,
-                            "Internal Server Error",
-                            &e.to_string(),
-                            "server_error",
-                        );
-                        return;
-                    }
-                };
+                let metrics =
+                    match state
+                        .backend
+                        .generate(&prompt, &chat_req.image_urls, &gen_opts, req_seq)
+                    {
+                        Ok(out) => out,
+                        Err(e) => {
+                            write_json_error(
+                                &mut stream,
+                                500,
+                                "Internal Server Error",
+                                &e.to_string(),
+                                "server_error",
+                            );
+                            return;
+                        }
+                    };
                 let parsed = parse_assistant_output(
                     &metrics.text,
                     &chat_req.stop,
