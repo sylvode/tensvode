@@ -96,7 +96,7 @@ pub fn iq4_nl_lookup_row_f32(iq4_nl_row_bytes: &[u8], dim: usize) -> CoreResult<
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
-mod imp {
+pub(crate) mod imp {
     use core::ffi::c_void;
     use core::ptr::NonNull;
     use std::collections::HashMap;
@@ -627,6 +627,69 @@ kernel void tv_msl_moe_top_k_gemv_q6_k(
                 return Ok(vec![0.0_f32; out_dim]);
             }
 
+            let buf_slab = self.get_or_upload_slab(slab)?;
+            self.dispatch_moe_gemv_on_buffer(
+                pso,
+                block_bytes,
+                x,
+                &buf_slab,
+                slab.len(),
+                num_experts,
+                expert_ids,
+                expert_weights,
+                in_dim,
+                out_dim,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_moe_gemv_on_buffer(
+            &self,
+            pso: &ProtocolObject<dyn MTLComputePipelineState>,
+            block_bytes: usize,
+            x: &[f32],
+            buf_slab: &ProtocolObject<dyn MTLBuffer>,
+            slab_byte_len: usize,
+            num_experts: usize,
+            expert_ids: &[u32],
+            expert_weights: &[f32],
+            in_dim: usize,
+            out_dim: usize,
+        ) -> CoreResult<Vec<f32>> {
+            if in_dim == 0 || out_dim == 0 || num_experts == 0 {
+                return Err(CoreError::InvalidLayout(
+                    "MoE quantized GPU GEMV dimensions must be non-zero",
+                ));
+            }
+            if x.len() != in_dim || expert_ids.len() != expert_weights.len() {
+                return Err(CoreError::InvalidLayout(
+                    "MoE quantized GPU GEMV input length mismatch",
+                ));
+            }
+            let blocks_per_row = in_dim.div_ceil(QK_K_BLOCK_ELEMS);
+            let expected_slab_bytes = num_experts
+                .checked_mul(out_dim)
+                .and_then(|v| v.checked_mul(blocks_per_row))
+                .and_then(|v| v.checked_mul(block_bytes))
+                .ok_or(CoreError::InvalidLayout(
+                    "MoE quantized GPU GEMV slab byte size overflow",
+                ))?;
+            if slab_byte_len < expected_slab_bytes {
+                return Err(CoreError::InvalidLayout(
+                    "MoE quantized GPU GEMV slab length mismatch",
+                ));
+            }
+            for &eid in expert_ids {
+                if (eid as usize) >= num_experts {
+                    return Err(CoreError::InvalidLayout(
+                        "MoE quantized GPU GEMV expert_id out of range",
+                    ));
+                }
+            }
+            if expert_ids.is_empty() {
+                return Ok(vec![0.0_f32; out_dim]);
+            }
+
             let in_dim_u32 = u32::try_from(in_dim)
                 .map_err(|_| CoreError::InvalidLayout("in_dim exceeds u32::MAX"))?;
             let out_dim_u32 = u32::try_from(out_dim)
@@ -637,7 +700,6 @@ kernel void tv_msl_moe_top_k_gemv_q6_k(
                 .map_err(|_| CoreError::InvalidLayout("top_k exceeds u32::MAX"))?;
 
             let buf_x = create_shared_f32_buffer(&self.device, x)?;
-            let buf_slab = self.get_or_upload_slab(slab)?;
             let buf_ids = create_shared_u32_buffer(&self.device, expert_ids)?;
             let buf_weights = create_shared_f32_buffer(&self.device, expert_weights)?;
             let out_bytes = out_dim
@@ -684,7 +746,7 @@ kernel void tv_msl_moe_top_k_gemv_q6_k(
                 let _: () =
                     msg_send![&*encoder, setBuffer: &*buf_x, offset: 0_usize, atIndex: 0_usize];
                 let _: () =
-                    msg_send![&*encoder, setBuffer: &*buf_slab, offset: 0_usize, atIndex: 1_usize];
+                    msg_send![&*encoder, setBuffer: buf_slab, offset: 0_usize, atIndex: 1_usize];
                 let _: () =
                     msg_send![&*encoder, setBuffer: &*buf_ids, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![
@@ -717,11 +779,107 @@ kernel void tv_msl_moe_top_k_gemv_q6_k(
         }
     }
 
+    /// Persistent unified-memory `MTLBuffer` backing a bounded `DeviceExpertMap` slab.
+    pub(crate) struct SharedMetalSlabBuffer {
+        buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+        byte_len: usize,
+    }
+
+    // SAFETY: Apple Silicon `StorageModeShared` `MTLBuffer` is safe to transfer and access across
+    // threads under external `&mut` synchronization in `DeviceExpertMap`.
+    unsafe impl Send for SharedMetalSlabBuffer {}
+    // SAFETY: Shared references only inspect immutable metadata or are synchronized by callers.
+    unsafe impl Sync for SharedMetalSlabBuffer {}
+
+    impl SharedMetalSlabBuffer {
+        pub(crate) fn alloc(byte_len: usize) -> CoreResult<Self> {
+            let exec = Iq4MoeGpuExecutor::global()?;
+            let buf = alloc_shared_buffer(&exec.device, byte_len)?;
+            Ok(Self { buf, byte_len })
+        }
+
+        pub(crate) fn write_at(&mut self, offset: usize, src: &[u8]) -> CoreResult<()> {
+            let end = offset
+                .checked_add(src.len())
+                .ok_or(CoreError::InvalidLayout(
+                    "SharedMetalSlabBuffer write offset overflow",
+                ))?;
+            if end > self.byte_len {
+                return Err(CoreError::InvalidLayout(
+                    "SharedMetalSlabBuffer write extends past allocated slab",
+                ));
+            }
+            if src.is_empty() {
+                return Ok(());
+            }
+            let dst_base = self.buf.contents().as_ptr().cast::<u8>();
+            // SAFETY: `self.buf` is a `StorageModeShared` allocation of `self.byte_len` bytes,
+            // `end <= self.byte_len` is verified above, and `&mut self` guarantees exclusive write access.
+            unsafe {
+                core::ptr::copy_nonoverlapping(src.as_ptr(), dst_base.add(offset), src.len());
+            }
+            Ok(())
+        }
+
+        pub(crate) fn zero_range(&mut self, offset: usize, len: usize) {
+            let Some(end) = offset.checked_add(len) else {
+                return;
+            };
+            if end > self.byte_len || len == 0 {
+                return;
+            }
+            let dst_base = self.buf.contents().as_ptr().cast::<u8>();
+            // SAFETY: `end <= self.byte_len` verified above and `&mut self` guarantees exclusive access.
+            unsafe {
+                core::ptr::write_bytes(dst_base.add(offset), 0, len);
+            }
+        }
+
+        pub(crate) fn as_mtl_buffer(&self) -> &ProtocolObject<dyn MTLBuffer> {
+            &self.buf
+        }
+
+        pub(crate) const fn byte_len(&self) -> usize {
+            self.byte_len
+        }
+    }
+
     #[derive(Clone, Copy)]
-    pub(super) enum MoeQuantKind {
+    pub(crate) enum MoeQuantKind {
         Iq4Xs,
         Q4K,
         Q6K,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_moe_top_k_gemv_on_buffer(
+        kind: MoeQuantKind,
+        x: &[f32],
+        slab: &SharedMetalSlabBuffer,
+        num_experts: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> CoreResult<Vec<f32>> {
+        let exec = Iq4MoeGpuExecutor::global()?;
+        let (pso, block_bytes) = match kind {
+            MoeQuantKind::Iq4Xs => (&exec.moe_iq4_xs_pso, IQ4_XS_BLOCK_BYTES),
+            MoeQuantKind::Q4K => (&exec.moe_q4_k_pso, Q4_K_BLOCK_BYTES),
+            MoeQuantKind::Q6K => (&exec.moe_q6_k_pso, Q6_K_BLOCK_BYTES),
+        };
+        exec.dispatch_moe_gemv_on_buffer(
+            pso,
+            block_bytes,
+            x,
+            slab.as_mtl_buffer(),
+            slab.byte_len(),
+            num_experts,
+            expert_ids,
+            expert_weights,
+            in_dim,
+            out_dim,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 
 use crate::kquants::{decode_ggml_bytes_to_f32, ggml_tensor_byte_len};
@@ -452,6 +453,58 @@ impl ShardedGgufReader {
         Ok(buf)
     }
 
+    /// Resolves `(shard_idx, abs_file_offset)` for a validated `[byte_offset .. byte_offset + byte_len)`
+    /// tensor subrange so background I/O workers can issue lock-free positioned reads.
+    pub fn resolve_tensor_subrange(
+        &self,
+        name: &str,
+        byte_offset: u64,
+        byte_len: usize,
+    ) -> CoreResult<(usize, u64)> {
+        let loc = self.tensors.get(name).ok_or(CoreError::ArtifactCorrupted(
+            "requested GGUF tensor missing from sharded index",
+        ))?;
+        let end = byte_offset
+            .checked_add(byte_len as u64)
+            .ok_or(CoreError::InvalidLayout("tensor subrange offset overflow"))?;
+        if end > loc.byte_len as u64 {
+            return Err(CoreError::InvalidLayout(
+                "tensor subrange extends past tensor byte length",
+            ));
+        }
+        if loc.shard_idx >= self.shards.len() {
+            return Err(CoreError::ArtifactCorrupted(
+                "invalid shard index in GGUF tensor table",
+            ));
+        }
+        let abs_offset = loc
+            .file_byte_offset
+            .checked_add(byte_offset)
+            .ok_or(CoreError::InvalidLayout("shard absolute offset overflow"))?;
+        Ok((loc.shard_idx, abs_offset))
+    }
+
+    /// Clones a lightweight `Send + Sync` positioned-read handle covering all indexed GGUF shards
+    /// for concurrent background prefetch workers without reopening files on every read.
+    pub fn clone_read_handle(&self) -> CoreResult<ShardedReadHandle> {
+        let mut targets = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let file = shard.file.try_clone().map_err(|e| {
+                CoreError::IoError(format!(
+                    "failed cloning GGUF shard handle {}: {e}",
+                    shard.path.display()
+                ))
+            })?;
+            targets.push(ShardReadTarget {
+                path: shard.path.clone(),
+                file,
+            });
+        }
+        Ok(ShardedReadHandle {
+            shards: Arc::new(targets),
+        })
+    }
+
     /// Reads an exact `[byte_offset .. byte_offset + dst.len())` slice of a tensor directly
     /// from its shard file into a caller-supplied buffer without allocating.
     pub fn read_tensor_subrange_into(
@@ -541,37 +594,65 @@ impl ShardedGgufReader {
     }
 }
 
+/// Thread-safe, cheaply cloneable positioned-read handle for background GGUF prefetch workers.
+#[derive(Clone, Debug)]
+pub struct ShardedReadHandle {
+    shards: Arc<Vec<ShardReadTarget>>,
+}
+
+#[derive(Debug)]
+struct ShardReadTarget {
+    path: PathBuf,
+    file: File,
+}
+
+impl ShardedReadHandle {
+    /// Reads `dst.len()` bytes at absolute `abs_offset` from `shard_idx` using lock-free `pread`
+    /// on Unix (or seek+read fallback on non-Unix).
+    pub fn read_exact_at_shard(
+        &self,
+        shard_idx: usize,
+        abs_offset: u64,
+        dst: &mut [u8],
+    ) -> CoreResult<()> {
+        let shard = self
+            .shards
+            .get(shard_idx)
+            .ok_or(CoreError::ArtifactCorrupted(
+                "invalid shard index in ShardedReadHandle",
+            ))?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        read_exact_at_file(&shard.file, &shard.path, abs_offset, dst)
+    }
+}
+
 #[cfg(unix)]
-fn read_exact_at_offset(shard: &ShardHandle, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
+fn read_exact_at_file(file: &File, path: &Path, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
     use std::os::unix::fs::FileExt;
-    shard
-        .file
-        .read_exact_at(buf, offset)
-        .map_err(|e| match e.kind() {
-            ErrorKind::UnexpectedEof => {
-                CoreError::ArtifactCorrupted("GGUF shard truncated during tensor read")
-            }
-            _ => CoreError::IoError(format!(
-                "failed reading GGUF tensor bytes from {}: {e}",
-                shard.path.display()
-            )),
-        })
+    file.read_exact_at(buf, offset).map_err(|e| match e.kind() {
+        ErrorKind::UnexpectedEof => {
+            CoreError::ArtifactCorrupted("GGUF shard truncated during tensor read")
+        }
+        _ => CoreError::IoError(format!(
+            "failed reading GGUF tensor bytes from {}: {e}",
+            path.display()
+        )),
+    })
 }
 
 #[cfg(not(unix))]
-fn read_exact_at_offset(shard: &ShardHandle, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
+fn read_exact_at_file(_file: &File, path: &Path, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
     use std::io::{Seek, SeekFrom};
-    let mut file = File::open(&shard.path).map_err(|e| {
+    let mut file = File::open(path).map_err(|e| {
         CoreError::IoError(format!(
             "failed reopening GGUF shard {}: {e}",
-            shard.path.display()
+            path.display()
         ))
     })?;
     file.seek(SeekFrom::Start(offset)).map_err(|e| {
-        CoreError::IoError(format!(
-            "failed seeking GGUF shard {}: {e}",
-            shard.path.display()
-        ))
+        CoreError::IoError(format!("failed seeking GGUF shard {}: {e}", path.display()))
     })?;
     file.read_exact(buf).map_err(|e| match e.kind() {
         ErrorKind::UnexpectedEof => {
@@ -579,9 +660,13 @@ fn read_exact_at_offset(shard: &ShardHandle, offset: u64, buf: &mut [u8]) -> Cor
         }
         _ => CoreError::IoError(format!(
             "failed reading GGUF tensor bytes from {}: {e}",
-            shard.path.display()
+            path.display()
         )),
     })
+}
+
+fn read_exact_at_offset(shard: &ShardHandle, offset: u64, buf: &mut [u8]) -> CoreResult<()> {
+    read_exact_at_file(&shard.file, &shard.path, offset, buf)
 }
 
 fn discover_shard_paths(path: &Path) -> CoreResult<Vec<PathBuf>> {

@@ -9,6 +9,7 @@ use tensvode_core_dtype::{
 use tensvode_core_error::{CoreError, CoreResult};
 
 pub mod kquants;
+pub mod kquants_dot;
 pub mod sharded;
 pub mod tokenizer;
 
@@ -23,8 +24,10 @@ pub use kquants::{
     dequantize_nvfp4_row, dequantize_row_ggml, dot_nvfp4_f32, get_scale_min_k4,
     ggml_tensor_byte_len, ggml_type_block_size, ggml_type_block_spec, ue4m3_to_f32,
 };
+pub use kquants_dot::{dot_ggml_row_f32, gemv_ggml_parallel_into};
 pub use sharded::{
-    Inkling2LoopMetadata, MAX_GGUF_HEADER_BYTES, ShardedGgufReader, ShardedTensorLocation,
+    Inkling2LoopMetadata, MAX_GGUF_HEADER_BYTES, ShardedGgufReader, ShardedReadHandle,
+    ShardedTensorLocation,
 };
 pub use tokenizer::{GGML_TOKEN_TYPE_CONTROL, GgufEmbeddedTokenizer, build_gpt2_byte_unicode_maps};
 

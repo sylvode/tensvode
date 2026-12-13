@@ -23,7 +23,7 @@ pub const Q3_K_BLOCK_BYTES: usize = 110;
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
-mod imp {
+pub(crate) mod imp {
     use core::ffi::c_void;
     use core::ptr::NonNull;
     use std::collections::HashMap;
@@ -613,6 +613,69 @@ kernel void tv_msl_moe_top_k_gemv_q3_k(
                 return Ok(vec![0.0_f32; out_dim]);
             }
 
+            let buf_slab = self.get_or_upload_slab(expert_slab)?;
+            self.dispatch_moe_top_k_gemv_on_buffer(
+                pso,
+                x,
+                &buf_slab,
+                expert_slab.len(),
+                num_experts,
+                expert_ids,
+                expert_weights,
+                in_dim,
+                out_dim,
+                block_bytes,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn dispatch_moe_top_k_gemv_on_buffer(
+            &self,
+            pso: &ProtocolObject<dyn MTLComputePipelineState>,
+            x: &[f32],
+            buf_slab: &ProtocolObject<dyn MTLBuffer>,
+            slab_byte_len: usize,
+            num_experts: usize,
+            expert_ids: &[u32],
+            expert_weights: &[f32],
+            in_dim: usize,
+            out_dim: usize,
+            block_bytes: usize,
+        ) -> CoreResult<Vec<f32>> {
+            if in_dim == 0 || out_dim == 0 || num_experts == 0 {
+                return Err(CoreError::InvalidLayout(
+                    "gpu_moe_top_k_gemv_q23k dimensions must be non-zero",
+                ));
+            }
+            if x.len() != in_dim || expert_ids.len() != expert_weights.len() {
+                return Err(CoreError::InvalidLayout(
+                    "gpu_moe_top_k_gemv_q23k input length mismatch",
+                ));
+            }
+            let blocks_per_row = in_dim.div_ceil(QK_K_BLOCK_ELEMS);
+            let expected_slab_bytes = num_experts
+                .checked_mul(out_dim)
+                .and_then(|v| v.checked_mul(blocks_per_row))
+                .and_then(|v| v.checked_mul(block_bytes))
+                .ok_or(CoreError::InvalidLayout(
+                    "gpu_moe_top_k_gemv_q23k slab byte size overflow",
+                ))?;
+            if slab_byte_len < expected_slab_bytes {
+                return Err(CoreError::InvalidLayout(
+                    "gpu_moe_top_k_gemv_q23k slab length mismatch",
+                ));
+            }
+            for &eid in expert_ids {
+                if (eid as usize) >= num_experts {
+                    return Err(CoreError::InvalidLayout(
+                        "gpu_moe_top_k_gemv_q23k expert_id out of range",
+                    ));
+                }
+            }
+            if expert_ids.is_empty() {
+                return Ok(vec![0.0_f32; out_dim]);
+            }
+
             let in_dim_u32 = u32::try_from(in_dim)
                 .map_err(|_| CoreError::InvalidLayout("in_dim exceeds u32::MAX"))?;
             let out_dim_u32 = u32::try_from(out_dim)
@@ -623,7 +686,6 @@ kernel void tv_msl_moe_top_k_gemv_q3_k(
                 .map_err(|_| CoreError::InvalidLayout("top_k exceeds u32::MAX"))?;
 
             let buf_x = create_shared_f32_buffer(&self.device, x)?;
-            let buf_slab = self.get_or_upload_slab(expert_slab)?;
             let buf_ids = create_shared_u32_buffer(&self.device, expert_ids)?;
             let buf_weights = create_shared_f32_buffer(&self.device, expert_weights)?;
             let out_bytes = out_dim
@@ -670,7 +732,7 @@ kernel void tv_msl_moe_top_k_gemv_q3_k(
                 let _: () =
                     msg_send![&*encoder, setBuffer: &*buf_x, offset: 0_usize, atIndex: 0_usize];
                 let _: () =
-                    msg_send![&*encoder, setBuffer: &*buf_slab, offset: 0_usize, atIndex: 1_usize];
+                    msg_send![&*encoder, setBuffer: buf_slab, offset: 0_usize, atIndex: 1_usize];
                 let _: () =
                     msg_send![&*encoder, setBuffer: &*buf_ids, offset: 0_usize, atIndex: 2_usize];
                 let _: () = msg_send![
@@ -704,9 +766,39 @@ kernel void tv_msl_moe_top_k_gemv_q3_k(
     }
 
     #[derive(Clone, Copy)]
-    pub(super) enum Q23KKind {
+    pub(crate) enum Q23KKind {
         Q2K,
         Q3K,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn exec_moe_top_k_gemv_on_buffer(
+        kind: Q23KKind,
+        x: &[f32],
+        slab: &crate::metal_iq4_gpu::imp::SharedMetalSlabBuffer,
+        num_experts: usize,
+        expert_ids: &[u32],
+        expert_weights: &[f32],
+        in_dim: usize,
+        out_dim: usize,
+    ) -> CoreResult<Vec<f32>> {
+        let exec = Q23KGpuExecutor::global()?;
+        let (pso, block_bytes) = match kind {
+            Q23KKind::Q2K => (&exec.moe_q2_k_pso, Q2_K_BLOCK_BYTES),
+            Q23KKind::Q3K => (&exec.moe_q3_k_pso, Q3_K_BLOCK_BYTES),
+        };
+        exec.dispatch_moe_top_k_gemv_on_buffer(
+            pso,
+            x,
+            slab.as_mtl_buffer(),
+            slab.byte_len(),
+            num_experts,
+            expert_ids,
+            expert_weights,
+            in_dim,
+            out_dim,
+            block_bytes,
+        )
     }
 
     pub(super) fn exec_gemv(

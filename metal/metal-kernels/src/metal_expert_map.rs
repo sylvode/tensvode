@@ -11,9 +11,15 @@ use std::collections::BTreeMap;
 use tensvode_core_error::{CoreError, CoreResult};
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-use crate::{
-    gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
-    gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,
+use crate::metal_iq4_gpu::imp::{
+    MoeQuantKind as Iq4MoeKind, SharedMetalSlabBuffer,
+    exec_moe_top_k_gemv_on_buffer as exec_iq4_moe_on_buffer,
+};
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use crate::metal_kquant_gpu::imp::exec_moe_top_k_gemv_q5_k_on_buffer;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+use crate::metal_q3k_gpu::imp::{
+    Q23KKind, exec_moe_top_k_gemv_on_buffer as exec_q23k_moe_on_buffer,
 };
 
 const GGML_F32: u32 = 0;
@@ -186,7 +192,10 @@ pub struct DeviceExpertMap {
     ggml_type: u32,
     in_dim: usize,
     out_dim: usize,
-    /// Contiguous bounded slab buffer of size `max_slots * slot_stride_bytes`.
+    /// Persistent unified-memory Metal slab (`StorageModeShared`) when running on Apple GPU.
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+    metal_slab: Option<SharedMetalSlabBuffer>,
+    /// Contiguous bounded host slab buffer (only allocated when `metal_slab` is absent).
     slab_bytes: Vec<u8>,
     slots: Vec<DeviceSlotMeta>,
     key_to_slot: BTreeMap<DeviceExpertKey, usize>,
@@ -225,13 +234,35 @@ impl DeviceExpertMap {
         for _ in 0..max_slots {
             slots.push(DeviceSlotMeta::empty());
         }
+
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+        let metal_slab = if matches!(
+            ggml_type,
+            GGML_Q2_K | GGML_Q3_K | GGML_Q4_K | GGML_Q5_K | GGML_Q6_K | GGML_IQ4_XS
+        ) {
+            SharedMetalSlabBuffer::alloc(total_bytes).ok()
+        } else {
+            None
+        };
+
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+        let slab_bytes = if metal_slab.is_some() {
+            Vec::new()
+        } else {
+            vec![0_u8; total_bytes]
+        };
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+        let slab_bytes = vec![0_u8; total_bytes];
+
         Ok(Self {
             max_slots,
             slot_stride_bytes,
             ggml_type,
             in_dim,
             out_dim,
-            slab_bytes: vec![0_u8; total_bytes],
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+            metal_slab,
+            slab_bytes,
             slots,
             key_to_slot: BTreeMap::new(),
             next_submission_id: 1,
@@ -239,6 +270,25 @@ impl DeviceExpertMap {
             pressure_active: false,
             stats: DeviceExpertMapStats::default(),
         })
+    }
+
+    /// Returns `true` if this map's quantization format and dimensions match `(ggml_type, in_dim, out_dim)`.
+    #[must_use]
+    pub const fn matches_shape(&self, ggml_type: u32, in_dim: usize, out_dim: usize) -> bool {
+        self.ggml_type == ggml_type && self.in_dim == in_dim && self.out_dim == out_dim
+    }
+
+    /// Returns `true` when backed by a persistent Apple Silicon `StorageModeShared` `MTLBuffer`.
+    #[must_use]
+    pub fn has_persistent_metal_slab(&self) -> bool {
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+        {
+            self.metal_slab.is_some()
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+        {
+            false
+        }
     }
 
     #[must_use]
@@ -304,7 +354,16 @@ impl DeviceExpertMap {
         }
         let dst_start = victim_idx * self.slot_stride_bytes;
         let dst_end = dst_start + self.slot_stride_bytes;
-        self.slab_bytes[dst_start..dst_end].copy_from_slice(raw_expert_bytes);
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+        if let Some(ref mut metal_slab) = self.metal_slab {
+            metal_slab.write_at(dst_start, raw_expert_bytes)?;
+        } else {
+            self.slab_bytes[dst_start..dst_end].copy_from_slice(raw_expert_bytes);
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+        {
+            self.slab_bytes[dst_start..dst_end].copy_from_slice(raw_expert_bytes);
+        }
 
         let slot = &mut self.slots[victim_idx];
         slot.generation = slot.generation.wrapping_add(1).max(1);
@@ -396,56 +455,61 @@ impl DeviceExpertMap {
         }
 
         #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-        {
+        if let Some(ref metal_slab) = self.metal_slab {
             let gpu_res = match self.ggml_type {
-                GGML_Q2_K => Some(gpu_moe_top_k_gemv_q2_k(
+                GGML_Q2_K => Some(exec_q23k_moe_on_buffer(
+                    Q23KKind::Q2K,
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
                     self.in_dim,
                     self.out_dim,
                 )),
-                GGML_Q3_K => Some(gpu_moe_top_k_gemv_q3_k(
+                GGML_Q3_K => Some(exec_q23k_moe_on_buffer(
+                    Q23KKind::Q3K,
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
                     self.in_dim,
                     self.out_dim,
                 )),
-                GGML_Q4_K => Some(gpu_moe_top_k_gemv_q4_k(
+                GGML_Q4_K => Some(exec_iq4_moe_on_buffer(
+                    Iq4MoeKind::Q4K,
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
                     self.in_dim,
                     self.out_dim,
                 )),
-                GGML_Q5_K => Some(gpu_moe_top_k_gemv_q5_k(
+                GGML_Q5_K => Some(exec_moe_top_k_gemv_q5_k_on_buffer(
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
                     self.in_dim,
                     self.out_dim,
                 )),
-                GGML_Q6_K => Some(gpu_moe_top_k_gemv_q6_k(
+                GGML_Q6_K => Some(exec_iq4_moe_on_buffer(
+                    Iq4MoeKind::Q6K,
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
                     self.in_dim,
                     self.out_dim,
                 )),
-                GGML_IQ4_XS => Some(gpu_moe_top_k_gemv_iq4_xs(
+                GGML_IQ4_XS => Some(exec_iq4_moe_on_buffer(
+                    Iq4MoeKind::Iq4Xs,
                     x,
-                    &self.slab_bytes,
+                    metal_slab,
                     self.max_slots,
                     &local_ids,
                     &submission.weights,
@@ -560,13 +624,46 @@ impl DeviceExpertMap {
         Ok((acc, all_gpu))
     }
 
+    /// Executes a single logical expert through the persistent device slab directly into `dst`,
+    /// avoiding per-dispatch `MTLBuffer` allocation and full-slab copies.
+    pub fn execute_single_expert_into(
+        &mut self,
+        key: DeviceExpertKey,
+        raw: &[u8],
+        x: &[f32],
+        weight: f32,
+        dst: &mut [f32],
+    ) -> CoreResult<bool> {
+        if dst.len() != self.out_dim {
+            return Err(CoreError::InvalidLayout(
+                "DeviceExpertMap execute_single_expert_into output length mismatch",
+            ));
+        }
+        let binding = self.bind_expert(key, raw)?;
+        let submission = self.freeze_submission(vec![binding], vec![weight])?;
+        let res = self.execute_frozen_submission(&submission, x);
+        self.retire_submission(submission);
+        let (out, used_gpu) = res?;
+        dst.copy_from_slice(&out);
+        Ok(used_gpu)
+    }
+
     fn reclaim_slot_now(&mut self, idx: usize) {
         if let Some(old_key) = self.slots[idx].key.take() {
             self.key_to_slot.remove(&old_key);
         }
         let start = idx * self.slot_stride_bytes;
         let end = start + self.slot_stride_bytes;
-        self.slab_bytes[start..end].fill(0);
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+        if let Some(ref mut metal_slab) = self.metal_slab {
+            metal_slab.zero_range(start, self.slot_stride_bytes);
+        } else if end <= self.slab_bytes.len() {
+            self.slab_bytes[start..end].fill(0);
+        }
+        #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+        if end <= self.slab_bytes.len() {
+            self.slab_bytes[start..end].fill(0);
+        }
         let slot = &mut self.slots[idx];
         slot.pending_reclaim = false;
         slot.generation = slot.generation.wrapping_add(1).max(1);
