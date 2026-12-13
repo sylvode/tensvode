@@ -1718,6 +1718,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let metrics = match gen_res {
                     Ok(out) => out,
                     Err(e) => {
+                        eprintln!("[tv-serve] req={req_seq} error={e}");
                         emitter.stop_heartbeat();
                         if !emitter.write_failed {
                             let mut err_sse = String::from("data: {\"error\":");

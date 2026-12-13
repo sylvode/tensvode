@@ -211,6 +211,7 @@ struct ResidentInkling2Inner {
     spec_accepted_total: usize,
     adaptive_guard: AdaptiveSpecGuard,
     cached_tokens: Vec<u32>,
+    last_first_token: Option<u32>,
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -532,6 +533,7 @@ impl ResidentInkling2Driver {
                 spec_accepted_total: 0,
                 adaptive_guard: AdaptiveSpecGuard::new(force_draft),
                 cached_tokens: Vec::new(),
+                last_first_token: None,
             }),
             has_dspark,
         }))
@@ -559,29 +561,49 @@ impl ResidentInkling2Driver {
         guard.spec_accepted_total = 0;
         guard.adaptive_guard.reset();
         guard.cached_tokens.clear();
+        guard.last_first_token = None;
         Ok(())
     }
 
-    /// Reuses resident GPU KV + DSpark state whenever `prompt_u32` strictly extends the exact
-    /// token prefix already materialized on GPU; otherwise resets state cleanly and prefills
-    /// `prompt_u32[..len - 1]`. Returns the number of cached prefix tokens reused.
+    /// Reuses resident GPU KV + DSpark state whenever `prompt_u32` matches or strictly extends
+    /// the exact token prefix already materialized on GPU; otherwise resets state cleanly and
+    /// prefills `prompt_u32[..len - 1]`. Returns `(restored_prefix, cached_first_token)`.
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         prompt_u32: &[u32],
-    ) -> CoreResult<usize> {
+    ) -> CoreResult<(usize, Option<u32>)> {
         let prefill_end = prompt_u32.len().saturating_sub(1);
-        let (restored, start_idx) = {
+        let (restored, start_idx, exact_first_tok) = {
             let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
                 device: DeviceId(0),
                 reason: "Inkling2 resident Metal mutex poisoned",
             })?;
             let cached_len = guard.cached_tokens.len();
-            if cached_len > 0
+            let exact_retry = cached_len > 0
+                && cached_len == prompt_u32.len()
+                && cached_len == guard.session.seq_pos()
+                && guard.cached_tokens.as_slice() == prompt_u32;
+            if exact_retry {
+                if let Some(first_tok) = guard.last_first_token {
+                    (cached_len, prefill_end, Some(first_tok))
+                } else {
+                    guard.session.reset_state();
+                    if let Some(ref mut d) = guard.drafter {
+                        d.reset_state();
+                    }
+                    guard.spec_steps = 0;
+                    guard.spec_accepted_total = 0;
+                    guard.adaptive_guard.reset();
+                    guard.cached_tokens.clear();
+                    (0, 0, None)
+                }
+            } else if cached_len > 0
                 && cached_len <= prefill_end
                 && cached_len == guard.session.seq_pos()
                 && prompt_u32.starts_with(&guard.cached_tokens)
             {
-                (cached_len, cached_len)
+                guard.last_first_token = None;
+                (cached_len, cached_len, None)
             } else {
                 guard.session.reset_state();
                 if let Some(ref mut d) = guard.drafter {
@@ -591,13 +613,14 @@ impl ResidentInkling2Driver {
                 guard.spec_accepted_total = 0;
                 guard.adaptive_guard.reset();
                 guard.cached_tokens.clear();
-                (0, 0)
+                guard.last_first_token = None;
+                (0, 0, None)
             }
         };
-        if start_idx < prefill_end {
+        if exact_first_tok.is_none() && start_idx < prefill_end {
             self.prefill_tokens(&prompt_u32[start_idx..prefill_end])?;
         }
-        Ok(restored)
+        Ok((restored, exact_first_tok))
     }
 
     pub(crate) fn seq_pos(&self) -> CoreResult<usize> {
@@ -722,6 +745,7 @@ impl ResidentInkling2Driver {
             drafter,
             adaptive_guard,
             cached_tokens,
+            last_first_token,
             ..
         } = &mut *guard;
         let start_pos = session.seq_pos();
@@ -750,8 +774,10 @@ impl ResidentInkling2Driver {
         };
         if cached_tokens.len() == start_pos {
             cached_tokens.push(token_id);
+            *last_first_token = Some(out);
         } else {
             cached_tokens.clear();
+            *last_first_token = None;
         }
         Ok(out)
     }
@@ -761,6 +787,7 @@ impl ResidentInkling2Driver {
             device: DeviceId(0),
             reason: "Inkling2 resident Metal mutex poisoned",
         })?;
+        guard.last_first_token = None;
         let start_pos = guard.session.seq_pos();
         let out =
             guard
@@ -798,7 +825,9 @@ impl ResidentInkling2Driver {
             spec_accepted_total,
             adaptive_guard,
             cached_tokens,
+            last_first_token,
         } = &mut *guard;
+        *last_first_token = None;
         let Some(d) = drafter.as_mut().filter(|_| !adaptive_guard.is_disabled()) else {
             let start_pos = session.seq_pos();
             let next =
@@ -1027,7 +1056,7 @@ impl ResidentInkling2Driver {
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         _prompt_u32: &[u32],
-    ) -> CoreResult<usize> {
+    ) -> CoreResult<(usize, Option<u32>)> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 

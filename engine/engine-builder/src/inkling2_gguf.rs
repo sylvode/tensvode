@@ -1498,16 +1498,19 @@ impl Inkling2GgufEngine {
 
         if let Some(gpu) = &self.resident_gpu {
             let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
-            let restored_prefix = if session.pos == 0 {
+            let (restored_prefix, cached_first) = if session.pos == 0 {
                 gpu.prepare_prefill_with_prefix_cache(&prompt_u32)?
             } else {
                 let prev = gpu.seq_pos()?;
                 if prompt_u32.len() > 1 {
                     gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
                 }
-                prev
+                (prev, None)
             };
-            let mut next_tok = gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?;
+            let mut next_tok = match cached_first {
+                Some(tok) => tok,
+                None => gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?,
+            };
             let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
             let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
@@ -1534,10 +1537,9 @@ impl Inkling2GgufEngine {
                 finish_reason = "eos";
             } else {
                 generated.push(TokenId(next_tok));
-                if let Err(e) = emit_delta(&generated, &mut emitted_text, on_delta) {
-                    let _ = gpu.reset_state();
-                    return Err(e);
-                }
+                // Preserve resident GPU prefix cache when client disconnects before decode starts
+                // so immediate client retries hit 100% cached prompt tokens with ~0 ms TTFT.
+                emit_delta(&generated, &mut emitted_text, on_delta)?;
             }
 
             let t_decode = Instant::now();
