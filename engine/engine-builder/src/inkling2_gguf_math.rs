@@ -234,4 +234,74 @@ mod tests {
         let norm = (v[0] * v[0] + v[1] * v[1]).sqrt();
         assert!((norm - 10.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn exact_repeat_loop_detector_catches_runaway_periods_without_false_positives() {
+        let normal: Vec<tensvode_core_types::TokenId> = (0..256)
+            .map(|i| tensvode_core_types::TokenId((i % 97) as u32))
+            .collect();
+        assert!(!has_exact_repeat_loop(&normal));
+
+        let mut looped = Vec::new();
+        for _ in 0..8 {
+            for k in 0..24_u32 {
+                looped.push(tensvode_core_types::TokenId(100 + k));
+            }
+        }
+        assert!(has_exact_repeat_loop(&looped));
+    }
+}
+
+/// Detects runaway degenerate repetition loops: returns `true` iff the tail of `generated`
+/// consists of `>= 8` exact consecutive copies of any period `p` in `4..=64` (or `>= 24` copies
+/// of a 1..=3 token cycle). Zero false positives on real code/JSON/prose.
+pub(crate) fn has_exact_repeat_loop(generated: &[tensvode_core_types::TokenId]) -> bool {
+    let n = generated.len();
+    if n < 32 {
+        return false;
+    }
+    for p in 1..=3 {
+        let reps = 24_usize;
+        if n >= p * reps {
+            let pat = &generated[n - p..n];
+            if (1..reps).all(|k| &generated[n - (k + 1) * p..n - k * p] == pat) {
+                return true;
+            }
+        }
+    }
+    for p in 4..=64 {
+        let reps = 8_usize;
+        if n >= p * reps {
+            let pat = &generated[n - p..n];
+            if (1..reps).all(|k| &generated[n - (k + 1) * p..n - k * p] == pat) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Applies penalties + `temperature / top_p / min_p` sampling over Inkling2 FP32 logits.
+pub(crate) fn sample_inkling2_logits(
+    logits: &mut [f32],
+    generated: &[tensvode_core_types::TokenId],
+    opts: &crate::qwen4_agent_cache::Qwen4GenerateOptions,
+    rng_state: &mut u64,
+) -> u32 {
+    let rep_pen = opts.effective_repetition_penalty();
+    crate::qwen4_agent_cache::apply_repetition_penalty(logits, generated, rep_pen);
+    crate::qwen4_agent_cache::apply_presence_frequency_penalties(
+        logits,
+        generated,
+        opts.presence_penalty,
+        opts.frequency_penalty,
+    );
+    crate::qwen4_agent_cache::sample_token_with_top_p_min_p(
+        logits,
+        opts.temperature,
+        opts.top_p,
+        opts.min_p,
+        rng_state,
+    )
+    .0
 }

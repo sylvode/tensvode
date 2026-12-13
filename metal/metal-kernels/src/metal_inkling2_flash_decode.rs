@@ -17,10 +17,13 @@
 use core::ffi::c_void;
 
 use objc2::msg_send;
+use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_metal::MTLDevice;
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLDevice};
 
-use crate::metal_gpu_exec::imp::{MtlSize, compile_library, pipeline_from_library};
+use crate::metal_gpu_exec::imp::{
+    MtlSize, check_command_buffer_status, compile_library, pipeline_from_library,
+};
 use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
 use super::imp::{
@@ -229,6 +232,55 @@ impl MetalResidentInkling2Session {
             ];
             let _: () = msg_send![encoder, dispatchThreadgroups: tg2, threadsPerThreadgroup: tptg2];
         }
+    }
+
+    /// Executes one token forward pass through all 48 effective layers + soft-capped LM head
+    /// and returns the full FP32 vocabulary logits for stochastic sampling (`temperature > 0`).
+    pub fn step_token_logits(&mut self, token_id: u32) -> Result<Vec<f32>, String> {
+        if self.seq_pos >= self.cfg.max_seq_len {
+            return Err("Inkling2 session exceeded max_seq_len".to_string());
+        }
+        self.ensure_global_kv_capacity(self.seq_pos + 1)?;
+        let vocab = self.cfg.vocab_size_unpadded;
+        if self.logits_out.is_none() {
+            self.logits_out = Some(alloc_f32(&self.device, vocab)?);
+        }
+        let cmd_buf = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+        // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+        let encoder: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+        let encoder = encoder
+            .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+
+        let logits_buf = self
+            .logits_out
+            .as_ref()
+            .ok_or_else(|| "Inkling2 logits buffer uninitialized".to_string())?;
+        self.encode_full_step(&encoder, token_id, self.seq_pos, false, Some(logits_buf));
+        self.seq_pos += 1;
+
+        // SAFETY: `encoder` is active.
+        unsafe {
+            let _: () = msg_send![&*encoder, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+
+        let logits_buf = self
+            .logits_out
+            .as_ref()
+            .ok_or_else(|| "Inkling2 logits buffer uninitialized".to_string())?;
+        let mut out = vec![0.0_f32; vocab];
+        // SAFETY: `logits_buf` is StorageModeShared with at least `vocab` f32 elements and GPU completed.
+        unsafe {
+            let src = logits_buf.contents().as_ptr().cast::<f32>();
+            core::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), vocab);
+        }
+        Ok(out)
     }
 }
 

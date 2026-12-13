@@ -70,6 +70,7 @@ mod imp {
         moe_down_post_nvfp4: MtlPso,
         moe_down_post_q8_0: MtlPso,
         lmhead_q8_argmax1: MtlPso,
+        lmhead_q8_logits: MtlPso,
         argmax_stage2: MtlPso,
     }
 
@@ -197,6 +198,7 @@ mod imp {
         pub(super) v_scratch: verify::Ink2VerifyScratch,
         pub(super) p_state: Option<prefill::Ink2PrefillState>,
         pub(super) splitkv: flash_decode::Ink2SplitKvState,
+        pub(super) logits_out: Option<MtlBuf>,
         pub(super) seq_pos: usize,
         pub(super) lm_stage1_groups: usize,
         pub(super) profile: u8,
@@ -272,6 +274,7 @@ mod imp {
                 moe_down_post_nvfp4: pso("tv_ink2_moe_down_postconv_res_nvfp4")?,
                 moe_down_post_q8_0: pso("tv_ink2_moe_down_postconv_res_q8_0")?,
                 lmhead_q8_argmax1: pso("tv_ink2_lmhead_q8_0_softcap_argmax1")?,
+                lmhead_q8_logits: pso("tv_ink2_lmhead_q8_0_softcap_logits")?,
                 argmax_stage2: pso("tv_ink2_argmax_stage2")?,
             };
 
@@ -474,6 +477,7 @@ mod imp {
                 v_scratch,
                 p_state: None,
                 splitkv,
+                logits_out: None,
                 seq_pos: 0,
                 lm_stage1_groups,
                 profile,
@@ -541,7 +545,7 @@ mod imp {
             let encoder = encoder
                 .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
 
-            self.encode_full_step(&encoder, token_id, self.seq_pos, true);
+            self.encode_full_step(&encoder, token_id, self.seq_pos, true, None);
             self.seq_pos += 1;
 
             // SAFETY: `encoder` is active.
@@ -1000,12 +1004,13 @@ mod imp {
             memory_barrier(encoder);
         }
 
-        fn encode_full_step(
+        pub(super) fn encode_full_step(
             &self,
             encoder: &AnyObject,
             token_id: u32,
             pos: usize,
             compute_argmax: bool,
+            logits_dst: Option<&MtlBuf>,
         ) {
             let n_embd = self.cfg.n_embd;
             let start = self.cfg.loop_start;
@@ -1142,11 +1147,11 @@ mod imp {
                 self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0);
             }
 
-            if !compute_argmax {
+            if !compute_argmax && logits_dst.is_none() {
                 return;
             }
 
-            // Fused output_res_query depth mix + output_norm -> 4-row/SG Q8_0 LM head + Argmax.
+            // Fused output_res_query depth mix + output_norm -> 4-row/SG Q8_0 LM head.
             self.encode_mix_depth_rmsnorm(
                 encoder,
                 &self.scratch.blocks_norm,
@@ -1177,6 +1182,24 @@ mod imp {
                 height: 4,
                 depth: 1,
             };
+            if let Some(dst_logits) = logits_dst {
+                // SAFETY: active encoder; buffers remain alive past completion.
+                unsafe {
+                    let _: () =
+                        msg_send![encoder, setComputePipelineState: &*self.psos.lmhead_q8_logits];
+                    let _: () = msg_send![encoder, setBuffer: &*self.scratch.ffn_normed, offset: 0_usize, atIndex: 0_usize];
+                    let _: () = msg_send![encoder, setBuffer: &*self.output_weight, offset: 0_usize, atIndex: 1_usize];
+                    let _: () = msg_send![encoder, setBuffer: &**dst_logits, offset: 0_usize, atIndex: 2_usize];
+                    let _: () = msg_send![
+                        encoder,
+                        setBytes: core::ptr::from_ref(&lm_p).cast::<c_void>(),
+                        length: core::mem::size_of::<Ink2LmHeadParams>(),
+                        atIndex: 3_usize
+                    ];
+                    let _: () = msg_send![encoder, dispatchThreadgroups: tg_lm, threadsPerThreadgroup: tptg_lm];
+                }
+                return;
+            }
             // SAFETY: active encoder; buffers remain alive past completion.
             unsafe {
                 let _: () =

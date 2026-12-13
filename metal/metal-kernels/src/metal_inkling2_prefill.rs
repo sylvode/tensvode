@@ -387,12 +387,12 @@ impl MetalResidentInkling2Session {
             (
                 &p_state.psos.gemm64_q8_0,
                 MtlSize {
-                    width: out_dim.div_ceil(32),
+                    width: out_dim.div_ceil(64),
                     height: batch_m.div_ceil(64),
                     depth: 1,
                 },
                 MtlSize {
-                    width: 256,
+                    width: 128,
                     height: 1,
                     depth: 1,
                 },
@@ -458,12 +458,12 @@ impl MetalResidentInkling2Session {
             (
                 &p_state.psos.gemm64_f16,
                 MtlSize {
-                    width: out_dim.div_ceil(32),
+                    width: out_dim.div_ceil(64),
                     height: batch_m.div_ceil(64),
                     depth: 1,
                 },
                 MtlSize {
-                    width: 256,
+                    width: 128,
                     height: 1,
                     depth: 1,
                 },
@@ -1450,7 +1450,7 @@ impl MetalResidentInkling2Session {
                 &p_state.psos.flash_gqa_rel_sink_gate,
                 MtlSize {
                     width: self.cfg.n_head_kv,
-                    height: total_q_per_kv.div_ceil(16),
+                    height: total_q_per_kv.div_ceil(32),
                     depth: 1,
                 },
                 tptg128,
@@ -1661,7 +1661,7 @@ impl MetalResidentInkling2Session {
         memory_barrier(encoder);
 
         let use_moe_mm = batch_m >= 16;
-        let moe_tile_size = if use_moe_mm { 32_usize } else { 4_usize };
+        let moe_tile_size = if use_moe_mm { 64_usize } else { 4_usize };
         let rt_p = Ink2PRouterGroupParams {
             n_expert: self.cfg.n_expert as u32,
             top_k: self.cfg.n_expert_used as u32,
@@ -1777,7 +1777,7 @@ impl MetalResidentInkling2Session {
                     height: max_tiles,
                     depth: 1,
                 },
-                tptg256,
+                tptg128,
             )
         } else {
             (
@@ -1850,7 +1850,7 @@ impl MetalResidentInkling2Session {
         };
         let tg_dn = MtlSize {
             width: if use_moe_mm {
-                n_embd.div_ceil(32)
+                n_embd.div_ceil(64)
             } else {
                 n_embd.div_ceil(4)
             },

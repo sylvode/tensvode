@@ -1012,6 +1012,19 @@ kernel void tv_msl_gemv_q4_0_simd(
         }
     }
 
+    pub(crate) fn supports_metal4_nax(device: &ProtocolObject<dyn MTLDevice>) -> bool {
+        if std::env::var("TV_METAL4_NAX").ok().as_deref() == Some("0") {
+            return false;
+        }
+        // MTLGPUFamilyApple10 = 1010, MTLGPUFamilyMetal4 = 5002 (Apple M5+ on macOS 26+).
+        // SAFETY: `supportsFamily:` is a standard read-only MTLDevice selector.
+        unsafe {
+            let apple10: bool = msg_send![device, supportsFamily: 1010_isize];
+            let metal4: bool = msg_send![device, supportsFamily: 5002_isize];
+            apple10 && metal4
+        }
+    }
+
     pub(crate) fn compile_library(
         device: &ProtocolObject<dyn MTLDevice>,
         msl_source: &str,
@@ -1024,6 +1037,27 @@ kernel void tv_msl_gemv_q4_0_simd(
                     eprintln!("[tv-metal] MSL compile error: {err:?}");
                 }
                 CoreError::ArtifactCorrupted("MTLLibrary MSL source compilation failed")
+            })
+    }
+
+    pub(crate) fn compile_library_metal4(
+        device: &ProtocolObject<dyn MTLDevice>,
+        msl_source: &str,
+    ) -> CoreResult<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        let ns_src = NSString::from_str(msl_source);
+        let opts = objc2_metal::MTLCompileOptions::new();
+        // MTLLanguageVersion4_0 = (4 << 16) | 0 = 0x40000.
+        // SAFETY: `setLanguageVersion:` is a standard MTLCompileOptions setter.
+        unsafe {
+            let _: () = msg_send![&*opts, setLanguageVersion: 0x40000_usize];
+        }
+        device
+            .newLibraryWithSource_options_error(&ns_src, Some(&opts))
+            .map_err(|err| {
+                if std::env::var_os("TV_METAL_DEBUG").is_some() {
+                    eprintln!("[tv-metal] Metal 4 MSL compile error: {err:?}");
+                }
+                CoreError::ArtifactCorrupted("Metal 4 MTLLibrary MSL source compilation failed")
             })
     }
 

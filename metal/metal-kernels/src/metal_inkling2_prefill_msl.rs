@@ -9,21 +9,25 @@
 #![allow(dead_code)]
 
 /// Maximum prefill tile batch size supported by the tiled Metal prefill engine.
-pub const MAX_INK2_PREFILL_BATCH: usize = 512;
+pub const MAX_INK2_PREFILL_BATCH: usize = 2048;
 
-/// Default prefill tile size (`512` maximizes MoE expert batching at `512*8/128 = 32` tokens/expert,
-/// saturating all 8 SIMD-groups of `BM=32` `simdgroup_half8x8->float8x8` tiles; tunable via
-/// `TV_INKLING2_PREFILL_TILE`).
-pub const DEFAULT_INK2_PREFILL_TILE: usize = 512;
+/// Default prefill tile size (`1024` maximizes MoE expert batching at `1024*8/128 = 64` tokens/expert,
+/// saturating `BM=64` matrix-core and Metal 4 NAX tiles; tunable via `TV_INKLING2_PREFILL_TILE`).
+pub const DEFAULT_INK2_PREFILL_TILE: usize = 1024;
 
 /// Builds the complete MSL source by composing shared Metal primitives with tiled prefill kernels.
-pub fn build_inkling2_prefill_msl_source() -> String {
+pub fn build_inkling2_prefill_msl_source(use_metal4_nax: bool) -> String {
     let mut combined = String::with_capacity(
         MSL_INKLING2_PREFILL_BODY.len()
             + crate::metal_inkling2_prefill_mm_msl::MSL_INKLING2_PREFILL_MM_BODY.len()
-            + 64,
+            + 192,
     );
     combined.push_str("#include <metal_simdgroup_matrix>\n");
+    if use_metal4_nax {
+        combined.push_str("#include <metal_tensor>\n");
+        combined.push_str("#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n");
+        combined.push_str("#define TV_USE_METAL4_NAX 1\n");
+    }
     combined.push_str(MSL_INKLING2_PREFILL_BODY);
     combined.push_str(crate::metal_inkling2_prefill_mm_msl::MSL_INKLING2_PREFILL_MM_BODY);
     crate::metal_shared_msl::compose_msl_with_shared(&combined)
@@ -659,7 +663,7 @@ kernel void tv_ink2p_router_pack_tiles(
             uint cnt = tg_cnt[eid];
             for (uint off = 0u; off < cnt; off += ts) {
                 uint rem = min(ts, cnt - off);
-                TileMeta[n_tiles] = (eid << 16u) | (off << 6u) | rem;
+                TileMeta[n_tiles] = (eid << 23u) | (off << 7u) | rem;
                 n_tiles += 1u;
             }
         }
@@ -690,9 +694,9 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     if (row >= p.n_ff) { return; }
 
     uint meta = TileMeta[t_idx];
-    uint eid = meta >> 16u;
-    uint off = (meta >> 6u) & 0x3FFu;
-    uint rem = meta & 0x3Fu;
+    uint eid = meta >> 23u;
+    uint off = (meta >> 7u) & 0xFFFFu;
+    uint rem = meta & 0x7Fu;
 
     threadgroup float tg_gate[4][4];
 
@@ -890,9 +894,9 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
     if (row >= p.n_ff) { return; }
 
     uint meta = TileMeta[t_idx];
-    uint eid = meta >> 16u;
-    uint off = (meta >> 6u) & 0x3FFu;
-    uint rem = meta & 0x3Fu;
+    uint eid = meta >> 23u;
+    uint off = (meta >> 7u) & 0xFFFFu;
+    uint rem = meta & 0x7Fu;
 
     threadgroup float tg_gate[4][4];
 
@@ -1003,9 +1007,9 @@ kernel void tv_ink2p_moe_down_nvfp4(
     if (row >= p.out_dim) { return; }
 
     uint meta = TileMeta[t_idx];
-    uint eid = meta >> 16u;
-    uint off = (meta >> 6u) & 0x3FFu;
-    uint rem = meta & 0x3Fu;
+    uint eid = meta >> 23u;
+    uint off = (meta >> 7u) & 0xFFFFu;
+    uint rem = meta & 0x7Fu;
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 36ul;
@@ -1122,9 +1126,9 @@ kernel void tv_ink2p_moe_down_q8_0(
     if (row >= p.out_dim) { return; }
 
     uint meta = TileMeta[t_idx];
-    uint eid = meta >> 16u;
-    uint off = (meta >> 6u) & 0x3FFu;
-    uint rem = meta & 0x3Fu;
+    uint eid = meta >> 23u;
+    uint off = (meta >> 7u) & 0xFFFFu;
+    uint rem = meta & 0x7Fu;
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 34ul;

@@ -1074,6 +1074,29 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
+    pub(crate) fn step_logits(&self, token_id: u32) -> CoreResult<Vec<f32>> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let start_pos = guard.session.seq_pos();
+        let out =
+            guard
+                .session
+                .step_token_logits(token_id)
+                .map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Inkling2 Metal step_logits failed",
+                })?;
+        if guard.cached_tokens.len() == start_pos {
+            guard.cached_tokens.push(token_id);
+        } else {
+            guard.cached_tokens.clear();
+        }
+        Ok(out)
+    }
+
     /// Executes one lossless DSpark Block-8 draft + batched target verification + rollback step.
     pub(crate) fn speculative_step(
         &self,
@@ -1361,6 +1384,10 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn step_argmax(&self, _token_id: u32) -> CoreResult<u32> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn step_logits(&self, _token_id: u32) -> CoreResult<Vec<f32>> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 

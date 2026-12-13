@@ -84,6 +84,10 @@ impl MetalResidentInkling2Session {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 
+    pub fn step_token_logits(&mut self, _token_id: u32) -> Result<Vec<f32>, String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
     pub fn verify_tokens_batch(
         &mut self,
         _token_ids: &[u32],

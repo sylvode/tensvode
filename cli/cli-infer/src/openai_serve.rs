@@ -1256,8 +1256,20 @@ enum ServeBackend {
 impl ServeBackend {
     fn backend_label(&self) -> &'static str {
         match self {
-            Self::Qwen4(_) => "metal-qwen4",
-            Self::Inkling2(_) => "metal-inkling2",
+            Self::Qwen4(engine) => {
+                if engine.is_resident_gpu_active() {
+                    "metal-qwen4"
+                } else {
+                    "cpu-qwen4"
+                }
+            }
+            Self::Inkling2(engine) => {
+                if engine.is_resident_gpu_active() {
+                    "metal-inkling2"
+                } else {
+                    "cpu-inkling2"
+                }
+            }
             Self::Tier0(_) => "tier0-cpu",
             #[cfg(test)]
             Self::Mock(_) => "metal-qwen4",
@@ -1311,35 +1323,33 @@ impl ServeBackend {
                 })
             }
             Self::Inkling2(engine) => {
+                let mut ink_opts = opts.clone();
+                ink_opts.max_tokens = ink_opts.max_tokens.max(1);
                 let r = match on_delta {
                     Some(cb) => {
                         if images.is_empty() {
-                            engine.generate_with_fallible_callback(
-                                prompt,
-                                opts.max_tokens.max(1),
-                                &opts.stop_sequences,
-                                cb,
-                            )?
+                            engine.generate_with_options_fallible(prompt, &ink_opts, cb)?
                         } else {
                             engine.generate_with_images_fallible(
                                 prompt,
                                 images,
                                 None,
-                                opts.max_tokens.max(1),
-                                &opts.stop_sequences,
+                                ink_opts.max_tokens,
+                                &ink_opts.stop_sequences,
                                 cb,
                             )?
                         }
                     }
                     None => {
                         if images.is_empty() {
-                            engine.generate_greedy(prompt, opts.max_tokens.max(1))?
+                            let mut noop = |_: &str| Ok(());
+                            engine.generate_with_options_fallible(prompt, &ink_opts, &mut noop)?
                         } else {
                             engine.generate_greedy_with_images(
                                 prompt,
                                 images,
                                 None,
-                                opts.max_tokens.max(1),
+                                ink_opts.max_tokens,
                             )?
                         }
                     }

@@ -9,7 +9,8 @@ use objc2_metal::{
 };
 
 use crate::metal_gpu_exec::imp::{
-    check_command_buffer_status, compile_library, pipeline_from_library,
+    check_command_buffer_status, compile_library, compile_library_metal4, pipeline_from_library,
+    supports_metal4_nax,
 };
 use crate::metal_inkling2_dspark::MetalInkling2DsparkDrafter;
 use crate::metal_inkling2_prefill_msl::{
@@ -335,11 +336,15 @@ pub(super) fn resolve_prefill_tile_m_for_device(device: &ProtocolObject<dyn MTLD
     {
         return explicit;
     }
-    // Auto-tune tile size across M1..M5 RAM tiers: <= 24 GB working set (< 20 GiB GPU budget)
-    // uses B=256 to avoid paging pressure; 32 GB+ Pro/Max/Ultra uses B=512 for max MoE batching.
+    // Auto-tune tile size across M1..M5 RAM tiers:
+    // - <= 24 GB (< 20 GiB GPU budget): B=256 to avoid paging pressure.
+    // - 32 GB (< 44 GiB GPU budget, e.g. M2 Max 32 GB): B=1024 (64 tok/expert avg, 2x fewer weight reads).
+    // - 64 GB+ (>= 44 GiB GPU budget, e.g. M5 Max 128 GB): B=2048 (128 tok/expert avg, 4x fewer weight reads).
     let ws = device.recommendedMaxWorkingSetSize();
     if ws > 0 && ws < 20_u64 * 1024 * 1024 * 1024 {
         256
+    } else if ws >= 44_u64 * 1024 * 1024 * 1024 {
+        MAX_INK2_PREFILL_BATCH
     } else {
         DEFAULT_INK2_PREFILL_TILE
     }
@@ -349,9 +354,40 @@ pub(super) fn init_prefill_state(
     device: &ProtocolObject<dyn MTLDevice>,
     cfg: &super::super::Inkling2ResidentConfig,
 ) -> Result<Ink2PrefillState, String> {
-    let msl = build_inkling2_prefill_msl_source();
-    let lib = compile_library(device, &msl)
-        .map_err(|e| format!("Inkling2 prefill MSL compile failed: {e:?}"))?;
+    let want_m4 = supports_metal4_nax(device);
+    let (lib, used_m4) = if want_m4 {
+        let msl_m4 = build_inkling2_prefill_msl_source(true);
+        match compile_library_metal4(device, &msl_m4) {
+            Ok(l) => (l, true),
+            Err(_) => {
+                let msl = build_inkling2_prefill_msl_source(false);
+                (
+                    compile_library(device, &msl)
+                        .map_err(|e| format!("Inkling2 prefill MSL compile failed: {e:?}"))?,
+                    false,
+                )
+            }
+        }
+    } else {
+        let msl = build_inkling2_prefill_msl_source(false);
+        (
+            compile_library(device, &msl)
+                .map_err(|e| format!("Inkling2 prefill MSL compile failed: {e:?}"))?,
+            false,
+        )
+    };
+    if std::env::var("TV_INKLING2_PROFILE")
+        .ok()
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+        > 0
+    {
+        eprintln!(
+            "[ink2-prefill] init tile_m={} metal4_nax={}",
+            resolve_prefill_tile_m_for_device(device),
+            used_m4
+        );
+    }
     let pso = |name: &str| {
         pipeline_from_library(device, &lib, name)
             .map_err(|e| format!("Inkling2 prefill PSO `{name}` failed: {e:?}"))

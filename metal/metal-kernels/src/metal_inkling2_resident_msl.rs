@@ -14,46 +14,32 @@ pub const MSL_INKLING2_RESIDENT_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-constant float INK2_FP4_LUT[16] = {
-    0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 6.0f, 8.0f, 12.0f,
-    0.0f, -1.0f, -2.0f, -3.0f, -4.0f, -6.0f, -8.0f, -12.0f
-};
+// Branchless pure-ALU GGML NVFP4 E2M1 decode (2x-scaled, zero constant-LUT serialization).
+inline float ink2_e2m1_2x(uint n) {
+    uint e = (n >> 1u) & 3u;
+    uint m = n & 1u;
+    uint mag = (e == 0u) ? m : ((2u | m) << (e - 1u));
+    return float(((n & 8u) != 0u) ? -int(mag) : int(mag));
+}
 
-// Precomputed UE4M3 block scale lookup table (exact bit-for-bit match to ldexp decode * 0.5).
-constant float INK2_UE4M3_LUT[256] = {
-    0.0f, 0.0009765625f, 0.001953125f, 0.0029296875f, 0.00390625f, 0.0048828125f, 0.005859375f, 0.0068359375f,
-    0.0078125f, 0.0087890625f, 0.009765625f, 0.0107421875f, 0.01171875f, 0.0126953125f, 0.013671875f, 0.0146484375f,
-    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
-    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
-    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
-    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
-    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
-    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
-    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
-    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
-    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
-    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
-    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
-    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
-    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
-    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 0.0f,
-    0.0f, 0.0009765625f, 0.001953125f, 0.0029296875f, 0.00390625f, 0.0048828125f, 0.005859375f, 0.0068359375f,
-    0.0078125f, 0.0087890625f, 0.009765625f, 0.0107421875f, 0.01171875f, 0.0126953125f, 0.013671875f, 0.0146484375f,
-    0.015625f, 0.017578125f, 0.01953125f, 0.021484375f, 0.0234375f, 0.025390625f, 0.02734375f, 0.029296875f,
-    0.03125f, 0.03515625f, 0.0390625f, 0.04296875f, 0.046875f, 0.05078125f, 0.0546875f, 0.05859375f,
-    0.0625f, 0.0703125f, 0.078125f, 0.0859375f, 0.09375f, 0.1015625f, 0.109375f, 0.1171875f,
-    0.125f, 0.140625f, 0.15625f, 0.171875f, 0.1875f, 0.203125f, 0.21875f, 0.234375f,
-    0.25f, 0.28125f, 0.3125f, 0.34375f, 0.375f, 0.40625f, 0.4375f, 0.46875f,
-    0.5f, 0.5625f, 0.625f, 0.6875f, 0.75f, 0.8125f, 0.875f, 0.9375f,
-    1.0f, 1.125f, 1.25f, 1.375f, 1.5f, 1.625f, 1.75f, 1.875f,
-    2.0f, 2.25f, 2.5f, 2.75f, 3.0f, 3.25f, 3.5f, 3.75f,
-    4.0f, 4.5f, 5.0f, 5.5f, 6.0f, 6.5f, 7.0f, 7.5f,
-    8.0f, 9.0f, 10.0f, 11.0f, 12.0f, 13.0f, 14.0f, 15.0f,
-    16.0f, 18.0f, 20.0f, 22.0f, 24.0f, 26.0f, 28.0f, 30.0f,
-    32.0f, 36.0f, 40.0f, 44.0f, 48.0f, 52.0f, 56.0f, 60.0f,
-    64.0f, 72.0f, 80.0f, 88.0f, 96.0f, 104.0f, 112.0f, 120.0f,
-    128.0f, 144.0f, 160.0f, 176.0f, 192.0f, 208.0f, 224.0f, 240.0f
-};
+// Branchless pure-ALU GGML NVFP4 UE4M3 scale decode (0.5x-scaled, zero constant-LUT serialization).
+inline float ink2_decode_ue4m3(uchar u) {
+    if (u == 0x7Fu) { return 0.0f; }
+    uint b = uint(u) & 0x7Fu;
+    uint e = b >> 3u;
+    uint m = b & 7u;
+    return (e == 0u)
+        ? (float(m) * 0.0009765625f)
+        : as_type<float>(((e + 119u) << 23u) | (m << 20u));
+}
+
+// Unpacks 8 E2M1 FP4 weights from 1 uint32 word into 2 float4 vectors (low/high nibbles).
+inline void ink2_decode_fp4x8(uint q, thread float4& wlo, thread float4& whi) {
+    wlo = float4(ink2_e2m1_2x(q & 0xFu), ink2_e2m1_2x((q >> 8u) & 0xFu),
+                 ink2_e2m1_2x((q >> 16u) & 0xFu), ink2_e2m1_2x((q >> 24u) & 0xFu));
+    whi = float4(ink2_e2m1_2x((q >> 4u) & 0xFu), ink2_e2m1_2x((q >> 12u) & 0xFu),
+                 ink2_e2m1_2x((q >> 20u) & 0xFu), ink2_e2m1_2x((q >> 28u) & 0xFu));
+}
 
 inline float ink2_sigmoid(float x) {
     return 1.0f / (1.0f + exp(-x));
@@ -309,7 +295,7 @@ inline float4 ink2_q8_0_row_dot4(
     return float4(simd_sum(acc0), simd_sum(acc1), simd_sum(acc2), simd_sum(acc3));
 }
 
-// LUT + uint32-packed NVFP4 (36 B / 64 elems): 4-lane-per-block coalesced dot product.
+// Pure-ALU uint32-packed NVFP4 (36 B / 64 elems): 4-lane-per-block coalesced dot product.
 inline float ink2_nvfp4_row_dot_nosum(
     device const float* X,
     device const uchar* row_ptr,
@@ -325,42 +311,28 @@ inline float ink2_nvfp4_row_dot_nosum(
     if (in_dim == blocks * 64u) {
         for (uint b = blk_in_warp; b < blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
-            float sc = INK2_UE4M3_LUT[blk[sub]];
+            float sc = ink2_decode_ue4m3(blk[sub]);
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-            uint qlo = qp[0];
-            uint qhi = qp[1];
             uint k_base = b * 64u + x_off;
             device const float4* xp = reinterpret_cast<device const float4*>(X + k_base);
-            float4 w0 = float4(INK2_FP4_LUT[qlo & 0xFu], INK2_FP4_LUT[(qlo >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(qlo >> 16u) & 0xFu], INK2_FP4_LUT[(qlo >> 24u) & 0xFu]);
-            float4 w1 = float4(INK2_FP4_LUT[qhi & 0xFu], INK2_FP4_LUT[(qhi >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(qhi >> 16u) & 0xFu], INK2_FP4_LUT[(qhi >> 24u) & 0xFu]);
-            float4 w2 = float4(INK2_FP4_LUT[(qlo >> 4u) & 0xFu], INK2_FP4_LUT[(qlo >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(qlo >> 20u) & 0xFu], INK2_FP4_LUT[(qlo >> 28u) & 0xFu]);
-            float4 w3 = float4(INK2_FP4_LUT[(qhi >> 4u) & 0xFu], INK2_FP4_LUT[(qhi >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(qhi >> 20u) & 0xFu], INK2_FP4_LUT[(qhi >> 28u) & 0xFu]);
+            float4 w0, w1, w2, w3;
+            ink2_decode_fp4x8(qp[0], w0, w2);
+            ink2_decode_fp4x8(qp[1], w1, w3);
             float4 s = fma(w3, xp[3], fma(w2, xp[2], fma(w1, xp[1], w0 * xp[0])));
             acc = fma(sc, (s.x + s.y) + (s.z + s.w), acc);
         }
     } else {
         for (uint b = blk_in_warp; b < blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
-            float sc = INK2_UE4M3_LUT[blk[sub]];
+            float sc = ink2_decode_ue4m3(blk[sub]);
             device const uchar* qs = blk + q_off;
             uint k_base = b * 64u + x_off;
             if (k_base + 16u <= in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(qs);
-                uint qlo = qp[0];
-                uint qhi = qp[1];
                 device const float4* xp = reinterpret_cast<device const float4*>(X + k_base);
-                float4 w0 = float4(INK2_FP4_LUT[qlo & 0xFu], INK2_FP4_LUT[(qlo >> 8u) & 0xFu],
-                                   INK2_FP4_LUT[(qlo >> 16u) & 0xFu], INK2_FP4_LUT[(qlo >> 24u) & 0xFu]);
-                float4 w1 = float4(INK2_FP4_LUT[qhi & 0xFu], INK2_FP4_LUT[(qhi >> 8u) & 0xFu],
-                                   INK2_FP4_LUT[(qhi >> 16u) & 0xFu], INK2_FP4_LUT[(qhi >> 24u) & 0xFu]);
-                float4 w2 = float4(INK2_FP4_LUT[(qlo >> 4u) & 0xFu], INK2_FP4_LUT[(qlo >> 12u) & 0xFu],
-                                   INK2_FP4_LUT[(qlo >> 20u) & 0xFu], INK2_FP4_LUT[(qlo >> 28u) & 0xFu]);
-                float4 w3 = float4(INK2_FP4_LUT[(qhi >> 4u) & 0xFu], INK2_FP4_LUT[(qhi >> 12u) & 0xFu],
-                                   INK2_FP4_LUT[(qhi >> 20u) & 0xFu], INK2_FP4_LUT[(qhi >> 28u) & 0xFu]);
+                float4 w0, w1, w2, w3;
+                ink2_decode_fp4x8(qp[0], w0, w2);
+                ink2_decode_fp4x8(qp[1], w1, w3);
                 float4 s = fma(w3, xp[3], fma(w2, xp[2], fma(w1, xp[1], w0 * xp[0])));
                 acc = fma(sc, (s.x + s.y) + (s.z + s.w), acc);
             } else {
@@ -369,8 +341,8 @@ inline float ink2_nvfp4_row_dot_nosum(
                     uchar q = qs[j];
                     uint k_lo = k_base + j;
                     uint k_hi = k_lo + 8u;
-                    if (k_lo < in_dim) { sub_dot = fma(INK2_FP4_LUT[q & 0x0Fu], X[k_lo], sub_dot); }
-                    if (k_hi < in_dim) { sub_dot = fma(INK2_FP4_LUT[q >> 4u], X[k_hi], sub_dot); }
+                    if (k_lo < in_dim) { sub_dot = fma(ink2_e2m1_2x(q & 0x0Fu), X[k_lo], sub_dot); }
+                    if (k_hi < in_dim) { sub_dot = fma(ink2_e2m1_2x(q >> 4u), X[k_hi], sub_dot); }
                 }
                 acc = fma(sc, sub_dot, acc);
             }
@@ -379,7 +351,7 @@ inline float ink2_nvfp4_row_dot_nosum(
     return acc;
 }
 
-// Paired LUT + uint32-packed NVFP4 dot product for gate + up sharing X register loads.
+// Paired pure-ALU uint32-packed NVFP4 dot product for gate + up sharing X register loads.
 inline float2 ink2_nvfp4_row_dot2(
     device const float* X,
     device const uchar* r0,
@@ -398,41 +370,88 @@ inline float2 ink2_nvfp4_row_dot2(
             ulong boff = ulong(b) * 36ul;
             device const uchar* b0 = r0 + boff;
             device const uchar* b1 = r1 + boff;
-            float sc0 = INK2_UE4M3_LUT[b0[sub]];
-            float sc1 = INK2_UE4M3_LUT[b1[sub]];
+            float sc0 = ink2_decode_ue4m3(b0[sub]);
+            float sc1 = ink2_decode_ue4m3(b1[sub]);
             uint k_base = b * 64u + x_off;
             device const float4* xp = reinterpret_cast<device const float4*>(X + k_base);
             float4 x0 = xp[0], x1 = xp[1], x2 = xp[2], x3 = xp[3];
 
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
-            uint a0 = qp0[0], a1 = qp0[1];
-            float4 g0 = float4(INK2_FP4_LUT[a0 & 0xFu], INK2_FP4_LUT[(a0 >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(a0 >> 16u) & 0xFu], INK2_FP4_LUT[(a0 >> 24u) & 0xFu]);
-            float4 g1 = float4(INK2_FP4_LUT[a1 & 0xFu], INK2_FP4_LUT[(a1 >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(a1 >> 16u) & 0xFu], INK2_FP4_LUT[(a1 >> 24u) & 0xFu]);
-            float4 g2 = float4(INK2_FP4_LUT[(a0 >> 4u) & 0xFu], INK2_FP4_LUT[(a0 >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(a0 >> 20u) & 0xFu], INK2_FP4_LUT[(a0 >> 28u) & 0xFu]);
-            float4 g3 = float4(INK2_FP4_LUT[(a1 >> 4u) & 0xFu], INK2_FP4_LUT[(a1 >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(a1 >> 20u) & 0xFu], INK2_FP4_LUT[(a1 >> 28u) & 0xFu]);
+            float4 g0, g1, g2, g3;
+            ink2_decode_fp4x8(qp0[0], g0, g2);
+            ink2_decode_fp4x8(qp0[1], g1, g3);
             float4 sg = fma(g3, x3, fma(g2, x2, fma(g1, x1, g0 * x0)));
             acc0 = fma(sc0, (sg.x + sg.y) + (sg.z + sg.w), acc0);
 
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
-            uint c0 = qp1[0], c1 = qp1[1];
-            float4 u0 = float4(INK2_FP4_LUT[c0 & 0xFu], INK2_FP4_LUT[(c0 >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(c0 >> 16u) & 0xFu], INK2_FP4_LUT[(c0 >> 24u) & 0xFu]);
-            float4 u1 = float4(INK2_FP4_LUT[c1 & 0xFu], INK2_FP4_LUT[(c1 >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(c1 >> 16u) & 0xFu], INK2_FP4_LUT[(c1 >> 24u) & 0xFu]);
-            float4 u2 = float4(INK2_FP4_LUT[(c0 >> 4u) & 0xFu], INK2_FP4_LUT[(c0 >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(c0 >> 20u) & 0xFu], INK2_FP4_LUT[(c0 >> 28u) & 0xFu]);
-            float4 u3 = float4(INK2_FP4_LUT[(c1 >> 4u) & 0xFu], INK2_FP4_LUT[(c1 >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(c1 >> 20u) & 0xFu], INK2_FP4_LUT[(c1 >> 28u) & 0xFu]);
+            float4 u0, u1, u2, u3;
+            ink2_decode_fp4x8(qp1[0], u0, u2);
+            ink2_decode_fp4x8(qp1[1], u1, u3);
             float4 su = fma(u3, x3, fma(u2, x2, fma(u1, x1, u0 * x0)));
             acc1 = fma(sc1, (su.x + su.y) + (su.z + su.w), acc1);
         }
     } else {
         acc0 = ink2_nvfp4_row_dot_nosum(X, r0, blocks, in_dim, lane);
         acc1 = ink2_nvfp4_row_dot_nosum(X, r1, blocks, in_dim, lane);
+    }
+    return float2(simd_sum(acc0), simd_sum(acc1));
+}
+
+// Paired Q5_K dot product for gate + up sharing X register loads across both rows.
+inline float2 ink2_q5_k_row_dot2(
+    device const float* X,
+    device const uchar* r0,
+    device const uchar* r1,
+    uint blocks,
+    uint in_dim,
+    uint lane)
+{
+    float acc0 = 0.0f, acc1 = 0.0f;
+    for (uint b = 0u; b < blocks; ++b) {
+        ulong boff = ulong(b) * 176ul;
+        device const uchar* b0 = r0 + boff;
+        device const uchar* b1 = r1 + boff;
+        float d0 = float(*(device const half*)(b0));
+        float dm0 = float(*(device const half*)(b0 + 2u));
+        float d1_g = float(*(device const half*)(b1));
+        float dm1_g = float(*(device const half*)(b1 + 2u));
+        uint s0_lo, s0_hi, m0_lo, m0_hi;
+        uint s1_lo, s1_hi, m1_lo, m1_hi;
+        ink2_unpack_k4_scales(b0, s0_lo, s0_hi, m0_lo, m0_hi);
+        ink2_unpack_k4_scales(b1, s1_lo, s1_hi, m1_lo, m1_hi);
+        uchar qh0 = b0[16u + lane];
+        uchar qh1 = b1[16u + lane];
+        device const uchar* qs0 = b0 + 48u;
+        device const uchar* qs1 = b1 + 48u;
+        uint k_base = b * 256u;
+
+        #pragma unroll
+        for (uint chunk = 0u; chunk < 4u; ++chunk) {
+            uint sh = (chunk & 1u) * 16u;
+            uint sw0 = (chunk < 2u) ? s0_lo : s0_hi;
+            uint mw0 = (chunk < 2u) ? m0_lo : m0_hi;
+            uint sw1 = (chunk < 2u) ? s1_lo : s1_hi;
+            uint mw1 = (chunk < 2u) ? m1_lo : m1_hi;
+            float a0 = d0 * float((sw0 >> sh) & 0xFFu), n0 = dm0 * float((mw0 >> sh) & 0xFFu);
+            float b0s = d0 * float((sw0 >> (sh + 8u)) & 0xFFu), n0h = dm0 * float((mw0 >> (sh + 8u)) & 0xFFu);
+            float a1 = d1_g * float((sw1 >> sh) & 0xFFu), n1 = dm1_g * float((mw1 >> sh) & 0xFFu);
+            float b1s = d1_g * float((sw1 >> (sh + 8u)) & 0xFFu), n1h = dm1_g * float((mw1 >> (sh + 8u)) & 0xFFu);
+
+            uint idx_lo = k_base + chunk * 64u + lane;
+            uint idx_hi = idx_lo + 32u;
+            float xl = (idx_lo < in_dim) ? X[idx_lo] : 0.0f;
+            float xh = (idx_hi < in_dim) ? X[idx_hi] : 0.0f;
+            uint u1 = 1u << (chunk * 2u);
+            uint u2 = u1 << 1u;
+
+            uchar q0 = qs0[chunk * 32u + lane];
+            acc0 = fma(fma(a0, float((q0 & 0x0Fu) + (((qh0 & u1) != 0u) ? 16u : 0u)), -n0), xl, acc0);
+            acc0 = fma(fma(b0s, float((q0 >> 4u) + (((qh0 & u2) != 0u) ? 16u : 0u)), -n0h), xh, acc0);
+
+            uchar q1 = qs1[chunk * 32u + lane];
+            acc1 = fma(fma(a1, float((q1 & 0x0Fu) + (((qh1 & u1) != 0u) ? 16u : 0u)), -n1), xl, acc1);
+            acc1 = fma(fma(b1s, float((q1 >> 4u) + (((qh1 & u2) != 0u) ? 16u : 0u)), -n1h), xh, acc1);
+        }
     }
     return float2(simd_sum(acc0), simd_sum(acc1));
 }
@@ -1483,12 +1502,12 @@ kernel void tv_ink2_moe_gate_up_situ_q5_k(
     ulong row_bytes = ulong(p.blocks) * 176ul;
     ulong exp_bytes = ulong(2u * p.n_ff) * row_bytes;
     device const uchar* base = Slab + ulong(eid) * exp_bytes;
-    float g_dot = simd_sum(ink2_q5_k_row_dot_nosum(X, base + ulong(row) * row_bytes, p.blocks, p.in_dim, lane));
-    float u_dot = simd_sum(ink2_q5_k_row_dot_nosum(X, base + ulong(row + p.n_ff) * row_bytes, p.blocks, p.in_dim, lane));
+    float2 gu = ink2_q5_k_row_dot2(
+        X, base + ulong(row) * row_bytes, base + ulong(row + p.n_ff) * row_bytes, p.blocks, p.in_dim, lane);
     if (lane == 0u) {
         float sc = ExpScales[eid];
-        float g = g_dot * sc;
-        float u = u_dot * sc;
+        float g = gu.x * sc;
+        float u = gu.y * sc;
         float g_act = p.situ_beta * tanh(g / p.situ_beta) * ink2_sigmoid(g);
         float u_act = (p.situ_linear_beta > 0.0f)
             ? (p.situ_linear_beta * tanh(u / p.situ_linear_beta))
@@ -1518,40 +1537,44 @@ kernel void tv_ink2_moe_down_postconv_res_nvfp4(
     ulong row_bytes = ulong(p.blocks) * 36ul;
     ulong exp_bytes = ulong(p.out_dim) * row_bytes;
 
+    threadgroup uint tg_eid[16];
+    threadgroup float tg_wt[16];
+    if (tptg.y == 0u && lane < p.top_k) {
+        uint eid = ExpIds[lane];
+        tg_eid[lane] = eid;
+        tg_wt[lane] = ExpWeights[lane] * ExpScales[eid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     float total = 0.0f;
     if (p.in_dim == p.blocks * 64u) {
         uint blk_in_warp = lane >> 2u;
         uint sub = lane & 3u;
         uint q_off = 4u + (sub << 3u);
         uint x_off = sub << 4u;
-        uint total_blocks = p.top_k * p.blocks;
-        for (uint fb = blk_in_warp; fb < total_blocks; fb += 8u) {
-            uint slot = fb / p.blocks;
-            uint b = fb - slot * p.blocks;
-            uint eid = ExpIds[slot];
-            float w = ExpWeights[slot] * ExpScales[eid];
+        uint slot = 0u;
+        uint b = blk_in_warp;
+        while (b >= p.blocks) { b -= p.blocks; slot += 1u; }
+        while (slot < p.top_k) {
+            uint eid = tg_eid[slot];
+            float w = tg_wt[slot];
             device const uchar* blk = Slab + ulong(eid) * exp_bytes + ulong(row) * row_bytes + ulong(b) * 36ul;
-            float sc = INK2_UE4M3_LUT[blk[sub]] * w;
+            float sc = ink2_decode_ue4m3(blk[sub]) * w;
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
-            uint qlo = qp[0];
-            uint qhi = qp[1];
             device const float4* xp = reinterpret_cast<device const float4*>(
                 Hidden + ulong(slot) * ulong(p.in_dim) + ulong(b * 64u + x_off));
-            float4 w0 = float4(INK2_FP4_LUT[qlo & 0xFu], INK2_FP4_LUT[(qlo >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(qlo >> 16u) & 0xFu], INK2_FP4_LUT[(qlo >> 24u) & 0xFu]);
-            float4 w1 = float4(INK2_FP4_LUT[qhi & 0xFu], INK2_FP4_LUT[(qhi >> 8u) & 0xFu],
-                               INK2_FP4_LUT[(qhi >> 16u) & 0xFu], INK2_FP4_LUT[(qhi >> 24u) & 0xFu]);
-            float4 w2 = float4(INK2_FP4_LUT[(qlo >> 4u) & 0xFu], INK2_FP4_LUT[(qlo >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(qlo >> 20u) & 0xFu], INK2_FP4_LUT[(qlo >> 28u) & 0xFu]);
-            float4 w3 = float4(INK2_FP4_LUT[(qhi >> 4u) & 0xFu], INK2_FP4_LUT[(qhi >> 12u) & 0xFu],
-                               INK2_FP4_LUT[(qhi >> 20u) & 0xFu], INK2_FP4_LUT[(qhi >> 28u) & 0xFu]);
+            float4 w0, w1, w2, w3;
+            ink2_decode_fp4x8(qp[0], w0, w2);
+            ink2_decode_fp4x8(qp[1], w1, w3);
             float4 s = fma(w3, xp[3], fma(w2, xp[2], fma(w1, xp[1], w0 * xp[0])));
             total = fma(sc, (s.x + s.y) + (s.z + s.w), total);
+            b += 8u;
+            while (b >= p.blocks) { b -= p.blocks; slot += 1u; }
         }
     } else {
         for (uint slot = 0u; slot < p.top_k; ++slot) {
-            uint eid = ExpIds[slot];
-            float w = ExpWeights[slot] * ExpScales[eid];
+            uint eid = tg_eid[slot];
+            float w = tg_wt[slot];
             device const float* x_slot = Hidden + ulong(slot) * ulong(p.in_dim);
             device const uchar* row_ptr = Slab + ulong(eid) * exp_bytes + ulong(row) * row_bytes;
             total = fma(w, ink2_nvfp4_row_dot_nosum(x_slot, row_ptr, p.blocks, p.in_dim, lane), total);
@@ -1585,18 +1608,27 @@ kernel void tv_ink2_moe_down_postconv_res_q8_0(
     ulong row_bytes = ulong(p.blocks) * 34ul;
     ulong exp_bytes = ulong(p.out_dim) * row_bytes;
 
+    threadgroup uint tg_eid[16];
+    threadgroup float tg_wt[16];
+    if (tptg.y == 0u && lane < p.top_k) {
+        uint eid = ExpIds[lane];
+        tg_eid[lane] = eid;
+        tg_wt[lane] = ExpWeights[lane] * ExpScales[eid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     float total = 0.0f;
     if (p.in_dim == p.blocks * 32u) {
         uint blk_in_warp = lane >> 2u;
         uint sub_q = lane & 3u;
         uint q_off = 2u + (sub_q << 3u);
         uint x_off = sub_q << 3u;
-        uint total_blocks = p.top_k * p.blocks;
-        for (uint fb = blk_in_warp; fb < total_blocks; fb += 8u) {
-            uint slot = fb / p.blocks;
-            uint b = fb - slot * p.blocks;
-            uint eid = ExpIds[slot];
-            float w = ExpWeights[slot] * ExpScales[eid];
+        uint slot = 0u;
+        uint b = blk_in_warp;
+        while (b >= p.blocks) { b -= p.blocks; slot += 1u; }
+        while (slot < p.top_k) {
+            uint eid = tg_eid[slot];
+            float w = tg_wt[slot];
             device const uchar* blk = Slab + ulong(eid) * exp_bytes + ulong(row) * row_bytes + ulong(b) * 34ul;
             float d = float(*(device const half*)(blk)) * w;
             device const float4* xp = reinterpret_cast<device const float4*>(
@@ -1604,11 +1636,13 @@ kernel void tv_ink2_moe_down_postconv_res_q8_0(
             device const packed_char4* qp = reinterpret_cast<device const packed_char4*>(blk + q_off);
             float4 s = fma(float4(char4(qp[1])), xp[1], float4(char4(qp[0])) * xp[0]);
             total = fma(d, (s.x + s.y) + (s.z + s.w), total);
+            b += 8u;
+            while (b >= p.blocks) { b -= p.blocks; slot += 1u; }
         }
     } else {
         for (uint slot = 0u; slot < p.top_k; ++slot) {
-            uint eid = ExpIds[slot];
-            float w = ExpWeights[slot] * ExpScales[eid];
+            uint eid = tg_eid[slot];
+            float w = tg_wt[slot];
             device const float* x_slot = Hidden + ulong(slot) * ulong(p.in_dim);
             device const uchar* row_ptr = Slab + ulong(eid) * exp_bytes + ulong(row) * row_bytes;
             total = fma(w, ink2_q8_0_row_dot_nosum(x_slot, row_ptr, p.blocks, p.in_dim, lane), total);
@@ -1729,6 +1763,40 @@ kernel void tv_ink2_argmax_stage2(
             }
         }
         OutToken[0] = bi;
+    }
+}
+
+// 20) Soft-capped Q8_0 LM head writing full FP32 logits for temperature / top-p / min-p sampling.
+// Grid: (ceil(vocab_size / 16), 1, 1), TPTG: (32, 4, 1) — 4 rows/SG sharing X in registers.
+kernel void tv_ink2_lmhead_q8_0_softcap_logits(
+    device const float* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device float* OutLogits [[buffer(2)]],
+    constant Ink2LmHeadParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint sg = tptg.y;
+    uint row0 = (tgid.x * 4u + sg) * 4u;
+    ulong row_bytes = ulong(p.blocks) * 34ul;
+    if (row0 + 3u < p.vocab_size) {
+        float4 res = ink2_q8_0_row_dot4(X, W + ulong(row0) * row_bytes, row_bytes, p.blocks, p.in_dim, lane);
+        if (lane == 0u) {
+            if (p.softcap > 0.0f) {
+                float inv_sc = 1.0f / p.softcap;
+                res = p.softcap * tanh(res * inv_sc);
+            }
+            *reinterpret_cast<device float4*>(OutLogits + row0) = res;
+        }
+    } else if (row0 < p.vocab_size) {
+        for (uint k = 0u; k < 4u && row0 + k < p.vocab_size; ++k) {
+            float raw = simd_sum(ink2_q8_0_row_dot_nosum(
+                X, W + ulong(row0 + k) * row_bytes, p.blocks, p.in_dim, lane));
+            if (lane == 0u) {
+                OutLogits[row0 + k] = (p.softcap > 0.0f) ? (p.softcap * tanh(raw / p.softcap)) : raw;
+            }
+        }
     }
 }
 "#;

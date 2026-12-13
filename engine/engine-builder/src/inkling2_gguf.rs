@@ -30,6 +30,7 @@ use tensvode_loader_gguf::{
 use tensvode_loader_gguf::{GGML_TYPE_Q5_K, GGML_TYPE_Q8_0};
 
 use crate::inkling2_resident_wire::ResidentInkling2Driver;
+use crate::qwen4_agent_cache::Qwen4GenerateOptions;
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4GenerateReport, matvec_quantized,
 };
@@ -566,6 +567,12 @@ impl Inkling2GgufEngine {
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
             .unwrap_or(500_000)
+    }
+
+    /// Returns `true` when the Metal GPU-resident Inkling2 backend is active.
+    #[must_use]
+    pub fn is_resident_gpu_active(&self) -> bool {
+        self.resident_gpu.is_some()
     }
 
     /// Returns the active execution backend for this Inkling2 session.
@@ -1419,11 +1426,12 @@ impl Inkling2GgufEngine {
         } else {
             format_inkling2_turn_prompt(prompt, &effort, false)
         };
+        let mut mm_opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
+        mm_opts.stop_sequences = stop_sequences.to_vec();
         let mut report = self.generate_in_session_locked(
             &mut session,
             &user_suffix,
-            max_new_tokens,
-            stop_sequences,
+            &mm_opts,
             t_total,
             on_delta,
         )?;
@@ -1446,12 +1454,11 @@ impl Inkling2GgufEngine {
         self.generate_with_fallible_callback(prompt, max_new_tokens, stop_sequences, &mut ok_cb)
     }
 
-    /// Runs greedy generation with a fallible streaming callback and exclusive GPU session lease (`TV-01` / `TV-06`).
-    pub fn generate_with_fallible_callback(
+    /// Runs generation with full sampling/penalty options and a fallible streaming callback.
+    pub fn generate_with_options_fallible(
         &self,
         prompt: &str,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
+        opts: &Qwen4GenerateOptions,
         on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
     ) -> CoreResult<Qwen4GenerateReport> {
         let t_total = Instant::now();
@@ -1461,14 +1468,20 @@ impl Inkling2GgufEngine {
             .as_ref()
             .map(|g| g.acquire_session_lease())
             .transpose()?;
-        self.generate_in_session_locked(
-            &mut session,
-            prompt,
-            max_new_tokens,
-            stop_sequences,
-            t_total,
-            on_delta,
-        )
+        self.generate_in_session_locked(&mut session, prompt, opts, t_total, on_delta)
+    }
+
+    /// Runs greedy generation with a fallible streaming callback and exclusive GPU session lease (`TV-01` / `TV-06`).
+    pub fn generate_with_fallible_callback(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        stop_sequences: &[String],
+        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
+    ) -> CoreResult<Qwen4GenerateReport> {
+        let mut opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
+        opts.stop_sequences = stop_sequences.to_vec();
+        self.generate_with_options_fallible(prompt, &opts, on_delta)
     }
 
     /// Appends `chunk_prompt` to an existing stateful `Inkling2ChatSession`, advancing only the
@@ -1491,25 +1504,28 @@ impl Inkling2GgufEngine {
             on_delta(d);
             Ok(())
         };
-        self.generate_in_session_locked(
-            session,
-            chunk_prompt,
-            max_new_tokens,
-            stop_sequences,
-            t_total,
-            &mut ok_cb,
-        )
+        let mut opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
+        opts.stop_sequences = stop_sequences.to_vec();
+        self.generate_in_session_locked(session, chunk_prompt, &opts, t_total, &mut ok_cb)
     }
 
     fn generate_in_session_locked(
         &self,
         session: &mut Inkling2ChatSession,
         chunk_prompt: &str,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
+        opts: &Qwen4GenerateOptions,
         t_total: Instant,
         on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
     ) -> CoreResult<Qwen4GenerateReport> {
+        let max_new_tokens = opts.max_tokens;
+        let stop_sequences = opts.stop_sequences.as_slice();
+        let use_sampling = (opts.temperature.is_finite() && opts.temperature > 0.0)
+            || opts.effective_repetition_penalty() > 1.0
+            || opts.presence_penalty != 0.0
+            || opts.frequency_penalty != 0.0;
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
+            ^ (chunk_prompt.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (t_total.elapsed().as_nanos() as u64);
         let encoded = self
             .tokenizer
             .encode_bytes(chunk_prompt.as_bytes(), Some(chunk_prompt))?;
@@ -1575,28 +1591,37 @@ impl Inkling2GgufEngine {
             } else {
                 restored_prefix + prompt_len
             };
+            let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
             let mut next_tok = match cached_first {
                 Some(tok) => tok,
+                None if use_sampling => {
+                    let mut logits = gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?;
+                    sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
+                }
                 None => gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?,
             };
             let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
-            let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
             let mut finish_reason = "length";
             let mut emitted_text = String::new();
+            let mut decoded_cursor = 0_usize;
             let mut eos_committed = false;
 
             let emit_delta = |generated: &[TokenId],
+                              decoded_cursor: &mut usize,
                               emitted_text: &mut String,
                               on_delta: &mut dyn FnMut(&str) -> CoreResult<()>|
              -> CoreResult<()> {
-                let full = self.tokenizer.decode_batch_lossy(generated)?;
-                if full.len() > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
-                    let delta = &full[emitted_text.len()..];
-                    if !delta.is_empty() {
-                        on_delta(delta)?;
-                    }
-                    *emitted_text = full;
+                if *decoded_cursor >= generated.len() {
+                    return Ok(());
+                }
+                let chunk = self
+                    .tokenizer
+                    .decode_batch_lossy(&generated[*decoded_cursor..])?;
+                if !chunk.is_empty() && !chunk.ends_with('\u{FFFD}') {
+                    on_delta(&chunk)?;
+                    emitted_text.push_str(&chunk);
+                    *decoded_cursor = generated.len();
                 }
                 Ok(())
             };
@@ -1607,13 +1632,13 @@ impl Inkling2GgufEngine {
                 generated.push(TokenId(next_tok));
                 // Preserve resident GPU prefix cache when client disconnects before decode starts
                 // so immediate client retries hit 100% cached prompt tokens with ~0 ms TTFT.
-                emit_delta(&generated, &mut emitted_text, on_delta)?;
+                emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)?;
             }
 
             let t_decode = Instant::now();
             let mut decode_steps = 0_usize;
             while finish_reason == "length" && generated.len() < max_new_tokens {
-                if gpu.remaining_ctx_tokens()? <= 8 {
+                if gpu.remaining_ctx_tokens()? <= 8 || has_exact_repeat_loop(&generated) {
                     break;
                 }
                 if !stop_sequences.is_empty()
@@ -1624,7 +1649,7 @@ impl Inkling2GgufEngine {
                     finish_reason = "stop";
                     break;
                 }
-                if gpu.has_dspark() {
+                if !use_sampling && gpu.has_dspark() {
                     let rem = max_new_tokens.saturating_sub(generated.len());
                     let step = gpu.speculative_step(next_tok, rem, self.eos_token_id)?;
                     if !step.emitted.is_empty() {
@@ -1632,7 +1657,9 @@ impl Inkling2GgufEngine {
                         for &t in &step.emitted {
                             generated.push(TokenId(t));
                         }
-                        if let Err(e) = emit_delta(&generated, &mut emitted_text, on_delta) {
+                        if let Err(e) =
+                            emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
+                        {
                             let _ = gpu.reset_state();
                             return Err(e);
                         }
@@ -1644,16 +1671,34 @@ impl Inkling2GgufEngine {
                     }
                     next_tok = step.next_anchor;
                 } else {
-                    next_tok = gpu.step_argmax(next_tok)?;
+                    next_tok = if use_sampling {
+                        let mut logits = gpu.step_logits(next_tok)?;
+                        sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
+                    } else {
+                        gpu.step_argmax(next_tok)?
+                    };
                     decode_steps += 1;
                     if next_tok == self.eos_token_id {
                         finish_reason = "eos";
                         break;
                     }
                     generated.push(TokenId(next_tok));
-                    if let Err(e) = emit_delta(&generated, &mut emitted_text, on_delta) {
+                    if let Err(e) =
+                        emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
+                    {
                         let _ = gpu.reset_state();
                         return Err(e);
+                    }
+                }
+            }
+            if decoded_cursor < generated.len() {
+                if let Ok(tail) = self
+                    .tokenizer
+                    .decode_batch_lossy(&generated[decoded_cursor..])
+                {
+                    if !tail.is_empty() {
+                        let _ = on_delta(&tail);
+                        emitted_text.push_str(&tail);
                     }
                 }
             }
