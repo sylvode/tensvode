@@ -564,7 +564,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .get("max_tokens")
         .or_else(|| root.get("max_completion_tokens"))
         .and_then(JsonValue::as_usize)
-        .unwrap_or(12288)
+        .unwrap_or(32768)
         .max(1);
     let temperature = root
         .get("temperature")
