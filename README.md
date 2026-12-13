@@ -77,11 +77,33 @@ cargo build --release --locked -p tensvode-trainer-cli --no-default-features --f
 
 ## Quickstart
 
-### 1. Run Local Inference (`tv infer`)
+### 1. Pull a Model (`tv pull` / `tv list`)
+
+```sh
+# Pull a curated model alias (resumable download into ~/.cache/tensvode/models/)
+tv pull inkling2-mini
+tv pull qwen4-35b
+
+# Or pull any HuggingFace GGUF / SafeTensors repository directly
+tv pull unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
+
+# Inspect cached models and curated aliases
+tv list
+```
+
+### 2. Interactive Multi-Turn Chat (`tv chat`)
+
+```sh
+# Chat with a pulled model alias or local GGUF/HF path (streams live with KV prefix reuse)
+tv chat inkling2-mini
+tv chat --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M --think-budget 768
+```
+
+### 3. Single-Turn CLI Inference (`tv infer`)
 
 ```sh
 # Single-file or sharded GGUF model (e.g., Qwen4-35B-A3B, Inkling-2-Mini, Qwen3, Llama)
-tv infer --model /path/to/model-dir-or-file.gguf \
+tv infer --model inkling2-mini \
   --prompt "Write a concise Rust function to reverse a string." \
   --max-tokens 128
 
@@ -89,7 +111,7 @@ tv infer --model /path/to/model-dir-or-file.gguf \
 tv infer --model /path/to/hf-model-dir --prompt "Explain memory ordering in Rust." --max-tokens 128
 ```
 
-### 2. Start OpenAI-Compatible Server (`tv serve`)
+### 4. Start OpenAI-Compatible Server (`tv serve`)
 
 ```sh
 # Start server on 127.0.0.1:18080 with NVMe SSD KV persistence and thinking budget

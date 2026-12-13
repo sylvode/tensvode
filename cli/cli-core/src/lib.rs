@@ -8,12 +8,15 @@ use tensvode_cli_bench::{
     run_prefill_benchmark,
 };
 use tensvode_cli_infer::{
-    run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_draft_model,
-    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
-    run_cli_serve_with_options,
+    run_cli_chat, run_cli_classify_with_model, run_cli_embed_with_model,
+    run_cli_infer_with_draft_model, run_cli_infer_with_options, run_cli_redact_with_model,
+    run_cli_rerank_with_model, run_cli_serve_with_options,
 };
 use tensvode_cli_inspect::run_cli_inspect;
-use tensvode_cli_model::{run_cli_model_info, verify_safetensors_file_cli};
+use tensvode_cli_model::{
+    resolve_model_path, run_cli_list, run_cli_model_info, run_cli_pull, run_cli_rm,
+    verify_safetensors_file_cli,
+};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
 
@@ -29,6 +32,9 @@ struct SubcommandOptions {
     draft_k: Option<usize>,
     temperature: Option<f32>,
     prompt: Option<String>,
+    effort: Option<String>,
+    think_budget: Option<usize>,
+    with_extras: bool,
     positionals: Vec<String>,
 }
 
@@ -48,7 +54,7 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             if val.is_empty() {
                 return Err(CoreError::Config("expected non-empty path after --model"));
             }
-            opts.model_dir = Some(PathBuf::from(val));
+            opts.model_dir = Some(resolve_model_path(val));
             i += 2;
             continue;
         }
@@ -56,7 +62,7 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             if val.is_empty() {
                 return Err(CoreError::Config("expected non-empty path after --model="));
             }
-            opts.model_dir = Some(PathBuf::from(val));
+            opts.model_dir = Some(resolve_model_path(val));
             i += 1;
             continue;
         }
@@ -227,6 +233,43 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             i += 1;
             continue;
         }
+        if arg == "--effort" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected level after --effort"))?;
+            opts.effort = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--effort=") {
+            opts.effort = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--think-budget" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected integer after --think-budget"))?;
+            let n = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --think-budget integer value"))?;
+            opts.think_budget = Some(n);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--think-budget=") {
+            let n = val
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --think-budget= integer value"))?;
+            opts.think_budget = Some(n);
+            i += 1;
+            continue;
+        }
+        if arg == "--with-extras" {
+            opts.with_extras = true;
+            i += 1;
+            continue;
+        }
         opts.positionals.push(arg.clone());
         i += 1;
     }
@@ -360,6 +403,44 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
     ));
 
     match sub {
+        "pull" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let spec = opts
+                .positionals
+                .first()
+                .ok_or(CoreError::Config(
+                    "expected model alias or org/repo[:quant] after `tv pull`",
+                ))?;
+            run_cli_pull(spec, opts.with_extras)
+        }
+        "list" | "ls" => run_cli_list(),
+        "rm" | "remove" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let spec = opts
+                .positionals
+                .first()
+                .ok_or(CoreError::Config("expected model name after `tv rm`"))?;
+            run_cli_rm(spec)
+        }
+        "chat" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let model_path = if let Some(p) = opts.model_dir {
+                p
+            } else if let Some(spec) = opts.positionals.first() {
+                resolve_model_path(spec)
+            } else {
+                return Err(CoreError::Config(
+                    "expected model alias or path (e.g. `tv chat inkling2-mini` or `tv chat --model <path>`)",
+                ));
+            };
+            let max_tokens = opts.max_tokens.unwrap_or(512);
+            run_cli_chat(
+                &model_path,
+                max_tokens,
+                opts.effort.as_deref(),
+                opts.think_budget,
+            )
+        }
         "infer" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let prompt = opts

@@ -60,9 +60,25 @@ tv inspect
 
 ---
 
-## 3. Run Your First Inference
+## 3. Pull a Model & Start Chatting
 
-Tensvode automatically detects model format and architecture from either a directory or a single `.gguf` file:
+Pull a curated model alias (or any HuggingFace `org/repo[:quant]` GGUF/SafeTensors repository) directly into `~/.cache/tensvode/models/`:
+
+```sh
+# Pull Inkling 2 Mini (15.5 GiB, fits 32 GB+ unified memory)
+tv pull inkling2-mini
+
+# Or pull Qwen4-35B-A3B (32.8 GiB)
+tv pull qwen4-35b
+
+# View local models and curated aliases
+tv list
+
+# Launch interactive multi-turn streaming chat
+tv chat inkling2-mini
+```
+
+You can also pass any local `.gguf` file or model directory directly to `tv chat`, `tv infer`, or `tv serve`:
 
 - **Sharded or single-file GGUF (`v2` / `v3`)**: `Qwen4-35B-A3B` (`qwen4exp`), `Inkling 2 Mini` / `TML-d24-varloop` (`inkling2_loop`), `Qwen2`/`Qwen3`/`Qwen3-MoE`, `Llama`, `Gemma3`, `Mistral`.
 - **HuggingFace directory**: `config.json` + `tokenizer.json` + `*.safetensors`.

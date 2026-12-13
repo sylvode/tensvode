@@ -1,5 +1,11 @@
-//! `tensvode-cli-model` — `tv model` detached Ed25519 manifest signature audit, SafeTensors
-//! zero-hole contiguous storage check, and Tier-0 model metadata inspector.
+//! `tensvode-cli-model` — `tv model`, `tv pull`, `tv list`, and `tv rm` model cache
+//! management, manifest signature audit, and SafeTensors layout verification.
+
+pub mod registry;
+pub use registry::{
+    CURATED_MODELS, CuratedModelSpec, find_curated_model, models_cache_dir, resolve_model_path,
+    run_cli_list, run_cli_pull, run_cli_rm,
+};
 
 use std::path::Path;
 use tensvode_core_error::{CoreError, CoreResult};

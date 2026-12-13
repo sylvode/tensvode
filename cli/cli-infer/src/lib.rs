@@ -1,7 +1,9 @@
 //! `tensvode-cli-infer` — `tv infer`, `tv serve`, `tv classify`, `tv redact`, `tv embed`,
 //! and `tv rerank` local inference & OpenAI-compatible HTTP serving subcommands.
 
+pub mod chat_repl;
 pub mod openai_serve;
+pub use chat_repl::run_cli_chat;
 pub use openai_serve::run_cli_serve_with_options;
 
 use std::path::Path;

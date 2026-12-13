@@ -8,8 +8,12 @@ Complete command-line, HTTP API, structured decoding, and environment tuning ref
 
 | Command | Synopsis | Description |
 | :--- | :--- | :--- |
-| `tv infer` | `tv infer --model <path> [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Local text generation with TTFT, ITL, and decode throughput metrics. |
-| `tv serve` | `tv serve --model <path> [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server with prefix caching and incremental tool streaming. |
+| `tv pull` | `tv pull <alias\|org/repo[:quant]> [--with-extras]` | Resumable download into `$TV_MODELS_DIR` (`~/.cache/tensvode/models/`) with `HF_ENDPOINT` mirror support. |
+| `tv list` | `tv list` (`tv ls`) | Lists cached local models with disk size/format and curated pull aliases. |
+| `tv rm` | `tv rm <name>` (`tv remove`) | Removes a cached model directory from the local cache. |
+| `tv chat` | `tv chat <alias\|--model path> [--max-tokens N] [--effort none\|low\|medium\|high] [--think-budget N]` | Interactive multi-turn terminal REPL with real-time token streaming, stateful KV prefix reuse, and slash commands (`/help`, `/clear`, `/stats`, `/max`, `/effort`, `/think`, `/exit`). |
+| `tv infer` | `tv infer --model <alias\|path> [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Local text generation with TTFT, ITL, and decode throughput metrics. |
+| `tv serve` | `tv serve --model <alias\|path> [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`Qwen4`, `Inkling 2`, and generic models) with prefix caching and incremental tool streaming. |
 | `tv bench` | `tv bench p1p6 [--suite default\|code-tools\|agent-multiturn] --model <path>` | Standardized prose, coding, tool-calling, and multi-turn agent benchmarks. |
 | `tv bench prefill` | `tv bench prefill --model <path> --tokens 2048,4096,20441` | Long-context prefill and decode scaling benchmark. |
 | `tv bench kv` | `tv bench kv` | Local NVMe SSD 4 KiB KV slab read/write and FP4 index scan benchmark. |

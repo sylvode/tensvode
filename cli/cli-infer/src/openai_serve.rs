@@ -17,8 +17,8 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::{CancellationToken, TensvodeEngine};
 use tensvode_engine_sdk::{
-    Qwen4ExpGgufEngine, Qwen4GenerateOptions, create_tier0_engine, is_qwen4exp_gguf,
-    load_local_model_engine,
+    Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions, create_tier0_engine,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, load_local_model_engine,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -652,6 +652,35 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
     })
 }
 
+/// Renders an OpenAI chat conversation into the official `Inkling 2` prompt format.
+fn render_inkling2_chat_prompt(messages: &[ChatMessage]) -> String {
+    let effort = std::env::var("TV_INKLING2_EFFORT").unwrap_or_else(|_| "0".to_string());
+    let mut out = String::with_capacity(512);
+    out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
+    out.push_str(effort.trim());
+    out.push_str("<|end_message|>");
+    for msg in messages {
+        let role_tok = match msg.role.as_str() {
+            "system" => "<|message_system|>",
+            "assistant" => "<|message_model|>",
+            "tool" => "<|message_tool|>",
+            _ => "<|message_user|>",
+        };
+        out.push_str(role_tok);
+        out.push_str("<|content_text|>");
+        out.push_str(&msg.content);
+        out.push_str("<|end_message|>");
+        if msg.role == "assistant" {
+            out.push_str("<|content_model_end_sampling|>");
+        }
+    }
+    out.push_str("<|message_model|>");
+    if effort.trim() == "0" || effort.trim().eq_ignore_ascii_case("none") {
+        out.push_str("<|content_text|>");
+    }
+    out
+}
+
 /// Renders an OpenAI chat conversation + optional tools into the deterministic Qwen4
 /// `<|im_start|>`/`<|im_end|>` template so Turn 2+ hits the GPU prefix cache automatically.
 #[must_use]
@@ -1183,6 +1212,7 @@ type MockBackendFn =
 
 enum ServeBackend {
     Qwen4(Box<Qwen4ExpGgufEngine>),
+    Inkling2(Box<Inkling2GgufEngine>),
     Tier0(Box<TensvodeEngine>),
     #[cfg(test)]
     Mock(MockBackendFn),
@@ -1192,6 +1222,7 @@ impl ServeBackend {
     fn backend_label(&self) -> &'static str {
         match self {
             Self::Qwen4(_) => "metal-qwen4",
+            Self::Inkling2(_) => "metal-inkling2",
             Self::Tier0(_) => "tier0-cpu",
             #[cfg(test)]
             Self::Mock(_) => "metal-qwen4",
@@ -1220,6 +1251,41 @@ impl ServeBackend {
                 let r = match on_delta {
                     Some(cb) => engine.generate_with_callback(prompt, opts, cb)?,
                     None => engine.generate_with_options(prompt, opts)?,
+                };
+                Ok(BackendGenerateOutput {
+                    text: r.text,
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.generated_token_count,
+                    restored_prefix: r.restored_prefix,
+                    finish_reason: r.finish_reason,
+                    ttft_ms: r.ttft_ms,
+                    itl_ms: r.itl_ms,
+                    decode_tok_s: r.decode_tok_s,
+                })
+            }
+            Self::Inkling2(engine) => {
+                let r = match on_delta {
+                    Some(cb) => {
+                        let mut cb_err: Option<CoreError> = None;
+                        let mut adapter = |delta: &str| {
+                            if cb_err.is_none() {
+                                if let Err(e) = cb(delta) {
+                                    cb_err = Some(e);
+                                }
+                            }
+                        };
+                        let report = engine.generate_with_callback(
+                            prompt,
+                            opts.max_tokens.max(1),
+                            &opts.stop_sequences,
+                            &mut adapter,
+                        )?;
+                        if let Some(e) = cb_err {
+                            return Err(e);
+                        }
+                        report
+                    }
+                    None => engine.generate_greedy(prompt, opts.max_tokens.max(1))?,
                 };
                 Ok(BackendGenerateOutput {
                     text: r.text,
@@ -1497,7 +1563,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     return;
                 }
             };
-            let prompt = render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools);
+            let prompt = match &state.backend {
+                ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&chat_req.messages),
+                _ => render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
+            };
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
             eprintln!(
                 "[tv-serve] req={req_seq} start stream={} msgs={} tools={} prompt_bytes={} max_tokens={} temp={:.2}",
@@ -1716,6 +1785,15 @@ pub fn run_cli_serve_with_options(
                 .unwrap_or("qwen4-35b-a3b")
                 .to_string();
             (id, ServeBackend::Qwen4(Box::new(engine)))
+        }
+        Some(p) if is_inkling2_loop_gguf(p) => {
+            let engine = Inkling2GgufEngine::open(p)?;
+            let id = p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("inkling2-mini")
+                .to_string();
+            (id, ServeBackend::Inkling2(Box::new(engine)))
         }
         Some(p) => {
             let engine = load_local_model_engine(p)?;

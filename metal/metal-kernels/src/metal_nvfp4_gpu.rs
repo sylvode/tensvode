@@ -75,6 +75,78 @@ struct Nvfp4MoeTopkParams {
     uint _pad2;
 };
 
+struct Q8GemvParams {
+    uint in_dim;
+    uint out_dim;
+    uint blocks_per_row;
+    uint _pad0;
+};
+
+inline float q8_0_row_dot(
+    device const float* X,
+    device const uchar* row_ptr,
+    uint blocks,
+    uint in_dim,
+    uint lane)
+{
+    float acc = 0.0f;
+    for (uint b = 0u; b < blocks; ++b) {
+        device const uchar* blk = row_ptr + ulong(b) * 34ul;
+        ushort d_bits = ushort(blk[0]) | (ushort(blk[1]) << 8u);
+        float d = float(as_type<half>(d_bits));
+        char q = as_type<char>(blk[2u + lane]);
+        uint k = b * 32u + lane;
+        if (k < in_dim) {
+            acc = fma(d * float(q), X[k], acc);
+        }
+    }
+    return simd_sum(acc);
+}
+
+kernel void tv_msl_gemv_q8_0_batch(
+    device const float* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device float* Out [[buffer(2)]],
+    constant Q8GemvParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint row = tgid.x * 4u + tptg.y;
+    if (row >= p.out_dim) { return; }
+    ulong row_bytes = ulong(p.blocks_per_row) * 34ul;
+    device const uchar* row_ptr = W + ulong(row) * row_bytes;
+    float sum = q8_0_row_dot(X, row_ptr, p.blocks_per_row, p.in_dim, lane);
+    if (lane == 0u) {
+        Out[row] = sum;
+    }
+}
+
+kernel void tv_msl_moe_topk_q8_0(
+    device const float* X [[buffer(0)]],
+    device const uchar* W [[buffer(1)]],
+    device const uint* ExpertIds [[buffer(2)]],
+    device const float* ExpertScales [[buffer(3)]],
+    device float* Out [[buffer(4)]],
+    constant Nvfp4MoeTopkParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint row = tgid.x * 4u + tptg.y;
+    uint slot = tgid.y;
+    if (row >= p.out_dim || slot >= p.top_k) { return; }
+    uint eid = ExpertIds[slot];
+    ulong row_bytes = ulong(p.blocks_per_row) * 34ul;
+    ulong exp_bytes = ulong(p.out_dim) * row_bytes;
+    device const uchar* row_ptr = W + ulong(eid) * exp_bytes + ulong(row) * row_bytes;
+    device const float* x_ptr = (p.single_x != 0u) ? X : (X + ulong(slot) * ulong(p.in_dim));
+    float sum = q8_0_row_dot(x_ptr, row_ptr, p.blocks_per_row, p.in_dim, lane);
+    if (lane == 0u) {
+        Out[ulong(slot) * ulong(p.out_dim) + ulong(row)] = sum * ExpertScales[slot];
+    }
+}
+
 constant char KVALUES_FP4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12,
     0, -1, -2, -3, -4, -6, -8, -12
@@ -261,12 +333,23 @@ kernel void tv_msl_moe_topk_nvfp4(
         .ok_or_else(|| "Metal failed to allocate shared u32 input buffer".to_string())
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Q8GemvParams {
+        in_dim: u32,
+        out_dim: u32,
+        blocks_per_row: u32,
+        _pad0: u32,
+    }
+
     /// Apple Silicon Metal GPU executor for resident `GGML_TYPE_NVFP4` GEMV and Top-K MoE slabs.
     pub struct MetalGpuNvfp4Executor {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         moe_topk_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        q8_gemv_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        q8_moe_topk_pso: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         slab_cache: Mutex<BoundedSlabCache>,
     }
 
@@ -291,11 +374,17 @@ kernel void tv_msl_moe_topk_nvfp4(
                 .map_err(|e| format!("{e:?}"))?;
             let moe_topk_pso = pipeline_from_library(&device, &lib, "tv_msl_moe_topk_nvfp4")
                 .map_err(|e| format!("{e:?}"))?;
+            let q8_gemv_pso = pipeline_from_library(&device, &lib, "tv_msl_gemv_q8_0_batch")
+                .map_err(|e| format!("{e:?}"))?;
+            let q8_moe_topk_pso = pipeline_from_library(&device, &lib, "tv_msl_moe_topk_q8_0")
+                .map_err(|e| format!("{e:?}"))?;
             Ok(Self {
                 device,
                 queue,
                 gemv_pso,
                 moe_topk_pso,
+                q8_gemv_pso,
+                q8_moe_topk_pso,
                 slab_cache: Mutex::new(BoundedSlabCache::new(MAX_RESIDENT_SLAB_ENTRIES)),
             })
         }
@@ -562,6 +651,203 @@ kernel void tv_msl_moe_topk_nvfp4(
             check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
             read_shared_output_buffer(&buf_out, total_out).map_err(|e| format!("{e:?}"))
         }
+
+        /// Dispatches multiple resident `Q8_0` GEMV projections in a single `MTLCommandBuffer`
+        /// to eliminate per-projection GPU synchronization overhead.
+        ///
+        /// Each job tuple is `(cache_key, raw_bytes, out_dim, in_dim, x)`.
+        #[allow(clippy::type_complexity)]
+        pub fn batch_gemv_q8_0_cached(
+            &self,
+            jobs: &[(u64, &[u8], usize, usize, &[f32])],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            if jobs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut prepared = Vec::with_capacity(jobs.len());
+            for &(cache_key, raw_bytes, out_dim, in_dim, x) in jobs {
+                if out_dim == 0 || in_dim == 0 || x.len() != in_dim {
+                    return Err("batch_gemv_q8_0_cached invalid job dimensions".to_string());
+                }
+                let blocks_per_row = in_dim.div_ceil(32);
+                let expected_bytes = out_dim
+                    .checked_mul(blocks_per_row)
+                    .and_then(|v| v.checked_mul(34))
+                    .ok_or_else(|| "batch_gemv_q8_0_cached byte overflow".to_string())?;
+                let buf_w = self.get_or_upload_slab(cache_key, raw_bytes, expected_bytes)?;
+                let buf_x =
+                    create_shared_f32_buffer(&self.device, x).map_err(|e| format!("{e:?}"))?;
+                let buf_out =
+                    alloc_shared_buffer(&self.device, out_dim * core::mem::size_of::<f32>())
+                        .map_err(|e| format!("{e:?}"))?;
+                let params = Q8GemvParams {
+                    in_dim: in_dim as u32,
+                    out_dim: out_dim as u32,
+                    blocks_per_row: blocks_per_row as u32,
+                    _pad0: 0,
+                };
+                prepared.push((buf_x, buf_w, buf_out, params, out_dim));
+            }
+
+            let cmd_buf = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| "MTLCommandQueue::commandBuffer returned nil".to_string())?;
+            // SAFETY: `cmd_buf` is valid; `computeCommandEncoder` returns an autoreleased encoder.
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoder] };
+            let encoder = encoder.ok_or_else(|| {
+                "MTLCommandBuffer::computeCommandEncoder returned nil".to_string()
+            })?;
+
+            let tptg = MtlSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            };
+            // SAFETY: `encoder` is active; all prepared buffers remain alive until after completion.
+            unsafe {
+                let _: () = msg_send![&*encoder, setComputePipelineState: &*self.q8_gemv_pso];
+                for (buf_x, buf_w, buf_out, params, out_dim) in &prepared {
+                    let params_ptr = core::ptr::from_ref(params).cast::<c_void>();
+                    let tg = MtlSize {
+                        width: out_dim.div_ceil(4),
+                        height: 1,
+                        depth: 1,
+                    };
+                    let _: () = msg_send![&*encoder, setBuffer: &**buf_x, offset: 0_usize, atIndex: 0_usize];
+                    let _: () = msg_send![&*encoder, setBuffer: &**buf_w, offset: 0_usize, atIndex: 1_usize];
+                    let _: () = msg_send![&*encoder, setBuffer: &**buf_out, offset: 0_usize, atIndex: 2_usize];
+                    let _: () = msg_send![
+                        &*encoder,
+                        setBytes: params_ptr,
+                        length: core::mem::size_of::<Q8GemvParams>(),
+                        atIndex: 3_usize
+                    ];
+                    let _: () =
+                        msg_send![&*encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
+                }
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+
+            let mut outputs = Vec::with_capacity(prepared.len());
+            for (_, _, buf_out, _, out_dim) in &prepared {
+                outputs.push(
+                    read_shared_output_buffer(buf_out, *out_dim).map_err(|e| format!("{e:?}"))?,
+                );
+            }
+            Ok(outputs)
+        }
+
+        /// Executes Top-K sparse `Q8_0` MoE GEMV in a single `MTLCommandBuffer` using a
+        /// GPU-resident cached 3D expert slab.
+        #[allow(clippy::too_many_arguments)]
+        pub fn moe_topk_q8_0_cached(
+            &self,
+            cache_key: u64,
+            raw_bytes: &[u8],
+            num_experts: usize,
+            out_dim: usize,
+            in_dim: usize,
+            expert_ids: &[u32],
+            expert_scales: &[f32],
+            x_per_slot: &[f32],
+            single_x: bool,
+        ) -> Result<Vec<f32>, String> {
+            let top_k = expert_ids.len();
+            if num_experts == 0 || out_dim == 0 || in_dim == 0 || top_k == 0 {
+                return Err(
+                    "moe_topk_q8_0_cached dimensions and top_k must be non-zero".to_string()
+                );
+            }
+            if expert_scales.len() != top_k {
+                return Err("moe_topk_q8_0_cached expert_scales length mismatch".to_string());
+            }
+            let expected_x = if single_x { in_dim } else { top_k * in_dim };
+            if x_per_slot.len() != expected_x {
+                return Err("moe_topk_q8_0_cached input x length mismatch".to_string());
+            }
+            let blocks_per_row = in_dim.div_ceil(32);
+            let expected_bytes = num_experts
+                .checked_mul(out_dim)
+                .and_then(|v| v.checked_mul(blocks_per_row))
+                .and_then(|v| v.checked_mul(34))
+                .ok_or_else(|| "moe_topk_q8_0_cached byte size overflow".to_string())?;
+            let buf_slab = self.get_or_upload_slab(cache_key, raw_bytes, expected_bytes)?;
+            let buf_x =
+                create_shared_f32_buffer(&self.device, x_per_slot).map_err(|e| format!("{e:?}"))?;
+            let buf_ids = create_shared_u32_buffer(&self.device, expert_ids)?;
+            let buf_scales = create_shared_f32_buffer(&self.device, expert_scales)
+                .map_err(|e| format!("{e:?}"))?;
+            let total_out = top_k * out_dim;
+            let buf_out =
+                alloc_shared_buffer(&self.device, total_out * core::mem::size_of::<f32>())
+                    .map_err(|e| format!("{e:?}"))?;
+
+            let params = Nvfp4MoeTopkParams {
+                in_dim: in_dim as u32,
+                out_dim: out_dim as u32,
+                blocks_per_row: blocks_per_row as u32,
+                top_k: top_k as u32,
+                single_x: u32::from(single_x),
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let params_ptr = core::ptr::from_ref(&params).cast::<c_void>();
+            let cmd_buf = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| "MTLCommandQueue::commandBuffer returned nil".to_string())?;
+            // SAFETY: `cmd_buf` is valid; `computeCommandEncoder` returns an autoreleased encoder.
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoder] };
+            let encoder = encoder.ok_or_else(|| {
+                "MTLCommandBuffer::computeCommandEncoder returned nil".to_string()
+            })?;
+
+            let tg = MtlSize {
+                width: out_dim.div_ceil(4),
+                height: top_k,
+                depth: 1,
+            };
+            let tptg = MtlSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            };
+            // SAFETY: `encoder` is active; all buffers and PSO remain alive past completion.
+            unsafe {
+                let _: () = msg_send![&*encoder, setComputePipelineState: &*self.q8_moe_topk_pso];
+                let _: () =
+                    msg_send![&*encoder, setBuffer: &*buf_x, offset: 0_usize, atIndex: 0_usize];
+                let _: () =
+                    msg_send![&*encoder, setBuffer: &*buf_slab, offset: 0_usize, atIndex: 1_usize];
+                let _: () =
+                    msg_send![&*encoder, setBuffer: &*buf_ids, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![&*encoder, setBuffer: &*buf_scales, offset: 0_usize, atIndex: 3_usize];
+                let _: () =
+                    msg_send![&*encoder, setBuffer: &*buf_out, offset: 0_usize, atIndex: 4_usize];
+                let _: () = msg_send![
+                    &*encoder,
+                    setBytes: params_ptr,
+                    length: core::mem::size_of::<Nvfp4MoeTopkParams>(),
+                    atIndex: 5_usize
+                ];
+                let _: () =
+                    msg_send![&*encoder, dispatchThreadgroups: tg, threadsPerThreadgroup: tptg];
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+            read_shared_output_buffer(&buf_out, total_out).map_err(|e| format!("{e:?}"))
+        }
     }
 }
 
@@ -606,6 +892,28 @@ mod imp {
             _single_x: bool,
         ) -> Result<Vec<f32>, String> {
             Err("moe_topk_nvfp4_cached requires macOS/iOS with feature = \"metal\"".to_string())
+        }
+        #[allow(clippy::type_complexity)]
+        pub fn batch_gemv_q8_0_cached(
+            &self,
+            _jobs: &[(u64, &[u8], usize, usize, &[f32])],
+        ) -> Result<Vec<Vec<f32>>, String> {
+            Err("batch_gemv_q8_0_cached requires macOS/iOS with feature = \"metal\"".to_string())
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn moe_topk_q8_0_cached(
+            &self,
+            _cache_key: u64,
+            _raw_bytes: &[u8],
+            _num_experts: usize,
+            _out_dim: usize,
+            _in_dim: usize,
+            _expert_ids: &[u32],
+            _expert_scales: &[f32],
+            _x_per_slot: &[f32],
+            _single_x: bool,
+        ) -> Result<Vec<f32>, String> {
+            Err("moe_topk_q8_0_cached requires macOS/iOS with feature = \"metal\"".to_string())
         }
     }
 }

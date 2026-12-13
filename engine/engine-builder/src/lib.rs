@@ -18,7 +18,9 @@ pub mod vision_mmproj;
 pub use hw_autotune::{
     HardwareProfile, Qwen4AutoTuneConfig, detect_hardware_profile, resolve_qwen4_autotune,
 };
-pub use inkling2_gguf::{Inkling2GgufEngine, is_inkling2_loop_gguf};
+pub use inkling2_gguf::{
+    Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
+};
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
 
