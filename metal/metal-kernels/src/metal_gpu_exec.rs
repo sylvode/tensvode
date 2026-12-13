@@ -152,23 +152,41 @@ pub(crate) fn fingerprint_f32_slice(data: &[f32]) -> u64 {
     all(any(target_os = "macos", target_os = "ios"), feature = "metal")
 ))]
 pub(crate) fn fingerprint_u8_slice(data: &[u8]) -> u64 {
+    const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01B3;
     let len = data.len();
-    let mut h = 0xCBF2_9CE4_8422_2325_u64 ^ (len as u64);
+    let mut h = FNV_OFFSET ^ (len as u64);
     if len == 0 {
         return h;
     }
-    let indices = [
-        0,
-        len / 8,
-        len / 4,
-        len / 2,
-        (len * 3) / 4,
-        (len * 7) / 8,
-        len - 1,
-    ];
-    for idx in indices {
-        h ^= u64::from(data[idx]);
-        h = h.wrapping_mul(0x0100_0000_01B3);
+    if len <= 65_536 {
+        // Hash every 8-byte word + tail for <= 64 KiB slabs (eliminates heap-reuse & block-aligned collisions).
+        let mut chunks = data.chunks_exact(8);
+        for c in &mut chunks {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h ^= w;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        for &b in chunks.remainder() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(FNV_PRIME);
+        }
+        return h;
+    }
+    // For larger slabs (> 64 KiB), sample 64 coprime-offset 64-byte windows (4 KiB total) so
+    // power-of-two / GGML block headers (34/136/144/176/210 B) can never alias all sample points.
+    let windows = 64_usize;
+    let span = len - 64;
+    for w_idx in 0..windows {
+        let base = ((w_idx.wrapping_mul(span)) / (windows - 1))
+            .saturating_add((w_idx.wrapping_mul(13)) % 31)
+            .min(span);
+        let slice = &data[base..base + 64];
+        for c in slice.chunks_exact(8) {
+            let w = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h ^= w;
+            h = h.wrapping_mul(FNV_PRIME);
+        }
     }
     h
 }
