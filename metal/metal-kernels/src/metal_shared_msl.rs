@@ -80,13 +80,34 @@ inline float tv_fp4_dot_quad(float4 w0, float4 w1, float4 w2, float4 w3, device 
     return (s.x + s.y) + (s.z + s.w);
 }
 
+// Branchless pure-ALU GGML NVFP4 E2M1 decode (2x-scaled, bit-identical to TV_FP4_LUT[0..15]).
+// Eliminates dynamic constant-cache array serialization across SIMD lanes on Apple8 GPUs.
+inline float tv_e2m1_2x(uint n) {
+    uint e = (n >> 1u) & 3u;
+    uint m = n & 1u;
+    uint mag = (e == 0u) ? m : ((2u | m) << (e - 1u));
+    return float(((n & 8u) != 0u) ? -int(mag) : int(mag));
+}
+
+// Branchless pure-ALU GGML NVFP4 UE4M3 scale decode (0.5x-scaled, bit-identical to TV_UE4M3_LUT[0..255]).
+// Eliminates dynamic constant-cache array serialization across SIMD lanes on Apple8 GPUs.
+inline float tv_decode_ue4m3(uchar u) {
+    if (u == 0x7Fu) { return 0.0f; }
+    uint b = uint(u) & 0x7Fu;
+    uint e = b >> 3u;
+    uint m = b & 7u;
+    return (e == 0u)
+        ? (float(m) * 0.0009765625f)
+        : as_type<float>(((e + 119u) << 23u) | (m << 20u));
+}
+
 // Unpacks 8 E2M1 FP4 weights from 1 packed uint32 word into 2 float4 vectors (low/high nibbles).
 // Using 8-element halves cuts live weight+input registers in half on Apple8 (M2 Max) GPUs.
 inline void tv_decode_fp4x8(uint q, thread float4& wlo, thread float4& whi) {
-    wlo = float4(TV_FP4_LUT[q & 0xFu], TV_FP4_LUT[(q >> 8u) & 0xFu],
-                 TV_FP4_LUT[(q >> 16u) & 0xFu], TV_FP4_LUT[(q >> 24u) & 0xFu]);
-    whi = float4(TV_FP4_LUT[(q >> 4u) & 0xFu], TV_FP4_LUT[(q >> 12u) & 0xFu],
-                 TV_FP4_LUT[(q >> 20u) & 0xFu], TV_FP4_LUT[(q >> 28u) & 0xFu]);
+    wlo = float4(tv_e2m1_2x(q & 0xFu), tv_e2m1_2x((q >> 8u) & 0xFu),
+                 tv_e2m1_2x((q >> 16u) & 0xFu), tv_e2m1_2x((q >> 24u) & 0xFu));
+    whi = float4(tv_e2m1_2x((q >> 4u) & 0xFu), tv_e2m1_2x((q >> 12u) & 0xFu),
+                 tv_e2m1_2x((q >> 20u) & 0xFu), tv_e2m1_2x((q >> 28u) & 0xFu));
 }
 
 inline float tv_fp4_dot_pair(float4 wlo, float4 whi, device const float* xptr, uint idx_lo, uint idx_hi) {
@@ -105,14 +126,14 @@ inline void tv_decode_fp4x16(
     thread float4& w2,
     thread float4& w3)
 {
-    w0 = float4(TV_FP4_LUT[qlo & 0xFu], TV_FP4_LUT[(qlo >> 8u) & 0xFu],
-                TV_FP4_LUT[(qlo >> 16u) & 0xFu], TV_FP4_LUT[(qlo >> 24u) & 0xFu]) * scale;
-    w1 = float4(TV_FP4_LUT[qhi & 0xFu], TV_FP4_LUT[(qhi >> 8u) & 0xFu],
-                TV_FP4_LUT[(qhi >> 16u) & 0xFu], TV_FP4_LUT[(qhi >> 24u) & 0xFu]) * scale;
-    w2 = float4(TV_FP4_LUT[(qlo >> 4u) & 0xFu], TV_FP4_LUT[(qlo >> 12u) & 0xFu],
-                TV_FP4_LUT[(qlo >> 20u) & 0xFu], TV_FP4_LUT[(qlo >> 28u) & 0xFu]) * scale;
-    w3 = float4(TV_FP4_LUT[(qhi >> 4u) & 0xFu], TV_FP4_LUT[(qhi >> 12u) & 0xFu],
-                TV_FP4_LUT[(qhi >> 20u) & 0xFu], TV_FP4_LUT[(qhi >> 28u) & 0xFu]) * scale;
+    w0 = float4(tv_e2m1_2x(qlo & 0xFu), tv_e2m1_2x((qlo >> 8u) & 0xFu),
+                tv_e2m1_2x((qlo >> 16u) & 0xFu), tv_e2m1_2x((qlo >> 24u) & 0xFu)) * scale;
+    w1 = float4(tv_e2m1_2x(qhi & 0xFu), tv_e2m1_2x((qhi >> 8u) & 0xFu),
+                tv_e2m1_2x((qhi >> 16u) & 0xFu), tv_e2m1_2x((qhi >> 24u) & 0xFu)) * scale;
+    w2 = float4(tv_e2m1_2x((qlo >> 4u) & 0xFu), tv_e2m1_2x((qlo >> 12u) & 0xFu),
+                tv_e2m1_2x((qlo >> 20u) & 0xFu), tv_e2m1_2x((qlo >> 28u) & 0xFu)) * scale;
+    w3 = float4(tv_e2m1_2x((qhi >> 4u) & 0xFu), tv_e2m1_2x((qhi >> 12u) & 0xFu),
+                tv_e2m1_2x((qhi >> 20u) & 0xFu), tv_e2m1_2x((qhi >> 28u) & 0xFu)) * scale;
 }
 
 // Unpacks 6-bit K-quant (Q4_K / Q5_K) scales and mins into packed 8-bit lanes.

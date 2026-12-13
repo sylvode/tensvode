@@ -6,6 +6,7 @@ mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;
 pub mod metal_inkling2_dspark;
 mod metal_inkling2_dspark_msl;
+mod metal_inkling2_prefill_mm_msl;
 mod metal_inkling2_prefill_msl;
 pub mod metal_inkling2_resident;
 mod metal_inkling2_resident_msl;

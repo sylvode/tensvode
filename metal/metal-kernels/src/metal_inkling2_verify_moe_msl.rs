@@ -148,8 +148,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
             ulong boff = ulong(b) * 36ul;
             device const uchar* b0 = r_gate + boff;
             device const uchar* b1 = r_up + boff;
-            float sc0 = TV_UE4M3_LUT[b0[sub]];
-            float sc1 = TV_UE4M3_LUT[b1[sub]];
+            float sc0 = tv_decode_ue4m3(b0[sub]);
+            float sc1 = tv_decode_ue4m3(b1[sub]);
             device const float* xp = xm0 + b * 64u + x_off;
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
@@ -188,7 +188,7 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
             uint kb = b * 64u + x_off;
             float4 wlo, whi;
             device const uchar* b0 = r_gate + boff;
-            float sc0 = TV_UE4M3_LUT[b0[sub]];
+            float sc0 = tv_decode_ue4m3(b0[sub]);
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
             tv_decode_fp4x8(qp0[0], wlo, whi);
             float dg0 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
@@ -200,7 +200,7 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
             g1 = fma(sc0, dg1, g1);
 
             device const uchar* b1 = r_up + boff;
-            float sc1 = TV_UE4M3_LUT[b1[sub]];
+            float sc1 = tv_decode_ue4m3(b1[sub]);
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
             tv_decode_fp4x8(qp1[0], wlo, whi);
             float du0 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
@@ -237,8 +237,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         ulong boff = ulong(b) * 36ul;
         device const uchar* b0 = r_gate + boff;
         device const uchar* b1 = r_up + boff;
-        float sc0 = TV_UE4M3_LUT[b0[sub]];
-        float sc1 = TV_UE4M3_LUT[b1[sub]];
+        float sc0 = tv_decode_ue4m3(b0[sub]);
+        float sc1 = tv_decode_ue4m3(b1[sub]);
         uint k_base = b * 64u + x_off;
         if (k_base + 16u <= p.in_dim) {
             ulong kb = ulong(k_base);
@@ -298,7 +298,7 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
                 uint k_lo = k_base + j;
                 uint k_hi = k_lo + 8u;
                 if (k_lo < p.in_dim) {
-                    float wgl = sc0 * TV_FP4_LUT[a & 0x0Fu], wul = sc1 * TV_FP4_LUT[c & 0x0Fu];
+                    float wgl = sc0 * tv_e2m1_2x(a & 0x0Fu), wul = sc1 * tv_e2m1_2x(c & 0x0Fu);
                     if (mask & 1u)   { float xv = X[k_lo];          g0 = fma(wgl, xv, g0); u0 = fma(wul, xv, u0); }
                     if (mask & 2u)   { float xv = X[xs + k_lo];     g1 = fma(wgl, xv, g1); u1 = fma(wul, xv, u1); }
                     if (mask & 4u)   { float xv = X[2ul*xs + k_lo]; g2 = fma(wgl, xv, g2); u2 = fma(wul, xv, u2); }
@@ -311,7 +311,7 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
 #endif
                 }
                 if (k_hi < p.in_dim) {
-                    float wgh = sc0 * TV_FP4_LUT[a >> 4u], wuh = sc1 * TV_FP4_LUT[c >> 4u];
+                    float wgh = sc0 * tv_e2m1_2x(a >> 4u), wuh = sc1 * tv_e2m1_2x(c >> 4u);
                     if (mask & 1u)   { float xv = X[k_hi];          g0 = fma(wgh, xv, g0); u0 = fma(wuh, xv, u0); }
                     if (mask & 2u)   { float xv = X[xs + k_hi];     g1 = fma(wgh, xv, g1); u1 = fma(wuh, xv, u1); }
                     if (mask & 4u)   { float xv = X[2ul*xs + k_hi]; g2 = fma(wgh, xv, g2); u2 = fma(wuh, xv, u2); }
@@ -664,7 +664,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
             float4 wlo, whi;
 
             device const uchar* b0 = r0_ptr + boff;
-            float sc0 = TV_UE4M3_LUT[b0[sub]];
+            float sc0 = tv_decode_ue4m3(b0[sub]);
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
             tv_decode_fp4x8(qp0[0], wlo, whi);
             float d0v = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
@@ -673,7 +673,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
             acc0 = fma(sc0, d0v, acc0);
 
             device const uchar* b1 = r1_ptr + boff;
-            float sc1 = TV_UE4M3_LUT[b1[sub]];
+            float sc1 = tv_decode_ue4m3(b1[sub]);
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
             tv_decode_fp4x8(qp1[0], wlo, whi);
             float d1v = tv_fp4_dot_pair(wlo, whi, xp, 0u, 2u);
@@ -706,7 +706,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
             float4 wlo, whi;
 
             device const uchar* b0 = r0_ptr + boff;
-            float sc0 = TV_UE4M3_LUT[b0[sub]];
+            float sc0 = tv_decode_ue4m3(b0[sub]);
             device const uint* qp0 = reinterpret_cast<device const uint*>(b0 + q_off);
             tv_decode_fp4x8(qp0[0], wlo, whi);
             float t00 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
@@ -718,7 +718,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
             r0_m1 = fma(sc0, t01, r0_m1);
 
             device const uchar* b1 = r1_ptr + boff;
-            float sc1 = TV_UE4M3_LUT[b1[sub]];
+            float sc1 = tv_decode_ue4m3(b1[sub]);
             device const uint* qp1 = reinterpret_cast<device const uint*>(b1 + q_off);
             tv_decode_fp4x8(qp1[0], wlo, whi);
             float t10 = tv_fp4_dot_pair(wlo, whi, xm0 + kb, 0u, 2u);
@@ -751,7 +751,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
 #endif
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
-            float sc = TV_UE4M3_LUT[blk[sub]];
+            float sc = tv_decode_ue4m3(blk[sub]);
             uint k_base = b * 64u + x_off;
             if (k_base + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
@@ -785,7 +785,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
                     uint k_lo = k_base + j;
                     uint k_hi = k_lo + 8u;
                     if (k_lo < p.in_dim) {
-                        float wl = sc * TV_FP4_LUT[q & 0x0Fu];
+                        float wl = sc * tv_e2m1_2x(q & 0x0Fu);
                         if (mask & 1u)   { d0 = fma(wl, Hidden[ulong(0u * p.top_k + UniqueSlot[u*8u + 0u]) * hid_s + k_lo], d0); }
                         if (mask & 2u)   { d1 = fma(wl, Hidden[ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_lo], d1); }
                         if (mask & 4u)   { d2 = fma(wl, Hidden[ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_lo], d2); }
@@ -798,7 +798,7 @@ kernel void tv_ink2v_moe_down_stage1_nvfp4(
 #endif
                     }
                     if (k_hi < p.in_dim) {
-                        float wh = sc * TV_FP4_LUT[q >> 4u];
+                        float wh = sc * tv_e2m1_2x(q >> 4u);
                         if (mask & 1u)   { d0 = fma(wh, Hidden[ulong(0u * p.top_k + UniqueSlot[u*8u + 0u]) * hid_s + k_hi], d0); }
                         if (mask & 2u)   { d1 = fma(wh, Hidden[ulong(1u * p.top_k + UniqueSlot[u*8u + 1u]) * hid_s + k_hi], d1); }
                         if (mask & 4u)   { d2 = fma(wh, Hidden[ulong(2u * p.top_k + UniqueSlot[u*8u + 2u]) * hid_s + k_hi], d2); }

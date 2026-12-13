@@ -9,15 +9,23 @@
 #![allow(dead_code)]
 
 /// Maximum prefill tile batch size supported by the tiled Metal prefill engine.
-pub const MAX_INK2_PREFILL_BATCH: usize = 128;
+pub const MAX_INK2_PREFILL_BATCH: usize = 256;
 
-/// Default prefill tile size (`64` is the measured Apple Silicon sweet spot balancing MoE
-/// weight reuse and L2 activation locality; can be tuned up to `128` via `TV_INKLING2_PREFILL_TILE`).
-pub const DEFAULT_INK2_PREFILL_TILE: usize = 64;
+/// Default prefill tile size (`256` maximizes MoE expert batching at `256*8/128 = 16` tokens/expert
+/// for hardware `simdgroup_float8x8` matrix cores; tunable via `TV_INKLING2_PREFILL_TILE`).
+pub const DEFAULT_INK2_PREFILL_TILE: usize = 256;
 
 /// Builds the complete MSL source by composing shared Metal primitives with tiled prefill kernels.
 pub fn build_inkling2_prefill_msl_source() -> String {
-    crate::metal_shared_msl::compose_msl_with_shared(MSL_INKLING2_PREFILL_BODY)
+    let mut combined = String::with_capacity(
+        MSL_INKLING2_PREFILL_BODY.len()
+            + crate::metal_inkling2_prefill_mm_msl::MSL_INKLING2_PREFILL_MM_BODY.len()
+            + 64,
+    );
+    combined.push_str("#include <metal_simdgroup_matrix>\n");
+    combined.push_str(MSL_INKLING2_PREFILL_BODY);
+    combined.push_str(crate::metal_inkling2_prefill_mm_msl::MSL_INKLING2_PREFILL_MM_BODY);
+    crate::metal_shared_msl::compose_msl_with_shared(&combined)
 }
 
 const MSL_INKLING2_PREFILL_BODY: &str = r#"
@@ -93,7 +101,7 @@ struct Ink2PRouterGroupParams {
     uint batch_m;
     uint max_batch;
     float weight_scale;
-    uint _pad0;
+    uint tile_size;
     uint _pad1;
 };
 
@@ -671,12 +679,13 @@ kernel void tv_ink2p_router_topk_group(
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid == 0u) {
+        uint ts = (p.tile_size > 0u) ? p.tile_size : 4u;
         uint n_tiles = 0u;
         for (uint eid = 0u; eid < p.n_expert; ++eid) {
             uint cnt = atomic_load_explicit(&tg_counts[eid], memory_order_relaxed);
-            for (uint off = 0u; off < cnt; off += 4u) {
-                uint rem = min(4u, cnt - off);
-                TileMeta[n_tiles] = (eid << 16u) | (off << 4u) | rem;
+            for (uint off = 0u; off < cnt; off += ts) {
+                uint rem = min(ts, cnt - off);
+                TileMeta[n_tiles] = (eid << 16u) | (off << 6u) | rem;
                 n_tiles += 1u;
             }
         }
@@ -708,8 +717,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
 
     uint meta = TileMeta[t_idx];
     uint eid = meta >> 16u;
-    uint off = (meta >> 4u) & 0xFFFu;
-    uint rem = meta & 0xFu;
+    uint off = (meta >> 6u) & 0x3FFu;
+    uint rem = meta & 0x3Fu;
 
     threadgroup float tg_gate[4][4];
 
@@ -738,7 +747,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     if (rem == 4u && p.in_dim == p.blocks * 64u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = r_gate + ulong(b) * 36ul;
-            float sc0 = TV_UE4M3_LUT[blk[sub]];
+            float sc0 = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
             float4 wlo, whi;
@@ -756,7 +765,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = r_gate + ulong(b) * 36ul;
-            float sc0 = TV_UE4M3_LUT[blk[sub]];
+            float sc0 = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             if (kb + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
@@ -777,14 +786,14 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
                     uchar q = qs[j];
                     uint k_lo = kb + j, k_hi = k_lo + 8u;
                     if (k_lo < p.in_dim) {
-                        float wl = sc0 * TV_FP4_LUT[q & 0x0Fu];
+                        float wl = sc0 * tv_e2m1_2x(q & 0x0Fu);
                         a0 = fma(wl, X[o0 + k_lo], a0);
                         if (rem > 1u) { a1 = fma(wl, X[o1 + k_lo], a1); }
                         if (rem > 2u) { a2 = fma(wl, X[o2 + k_lo], a2); }
                         if (rem > 3u) { a3 = fma(wl, X[o3 + k_lo], a3); }
                     }
                     if (k_hi < p.in_dim) {
-                        float wh = sc0 * TV_FP4_LUT[q >> 4u];
+                        float wh = sc0 * tv_e2m1_2x(q >> 4u);
                         a0 = fma(wh, X[o0 + k_hi], a0);
                         if (rem > 1u) { a1 = fma(wh, X[o1 + k_hi], a1); }
                         if (rem > 2u) { a2 = fma(wh, X[o2 + k_hi], a2); }
@@ -810,7 +819,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     if (rem == 4u && p.in_dim == p.blocks * 64u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = r_up + ulong(b) * 36ul;
-            float sc1 = TV_UE4M3_LUT[blk[sub]];
+            float sc1 = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
             float4 wlo, whi;
@@ -828,7 +837,7 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = r_up + ulong(b) * 36ul;
-            float sc1 = TV_UE4M3_LUT[blk[sub]];
+            float sc1 = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             if (kb + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
@@ -849,14 +858,14 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
                     uchar q = qs[j];
                     uint k_lo = kb + j, k_hi = k_lo + 8u;
                     if (k_lo < p.in_dim) {
-                        float wl = sc1 * TV_FP4_LUT[q & 0x0Fu];
+                        float wl = sc1 * tv_e2m1_2x(q & 0x0Fu);
                         a0 = fma(wl, X[o0 + k_lo], a0);
                         if (rem > 1u) { a1 = fma(wl, X[o1 + k_lo], a1); }
                         if (rem > 2u) { a2 = fma(wl, X[o2 + k_lo], a2); }
                         if (rem > 3u) { a3 = fma(wl, X[o3 + k_lo], a3); }
                     }
                     if (k_hi < p.in_dim) {
-                        float wh = sc1 * TV_FP4_LUT[q >> 4u];
+                        float wh = sc1 * tv_e2m1_2x(q >> 4u);
                         a0 = fma(wh, X[o0 + k_hi], a0);
                         if (rem > 1u) { a1 = fma(wh, X[o1 + k_hi], a1); }
                         if (rem > 2u) { a2 = fma(wh, X[o2 + k_hi], a2); }
@@ -908,8 +917,8 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
 
     uint meta = TileMeta[t_idx];
     uint eid = meta >> 16u;
-    uint off = (meta >> 4u) & 0xFFFu;
-    uint rem = meta & 0xFu;
+    uint off = (meta >> 6u) & 0x3FFu;
+    uint rem = meta & 0x3Fu;
 
     threadgroup float tg_gate[4][4];
 
@@ -1021,8 +1030,8 @@ kernel void tv_ink2p_moe_down_nvfp4(
 
     uint meta = TileMeta[t_idx];
     uint eid = meta >> 16u;
-    uint off = (meta >> 4u) & 0xFFFu;
-    uint rem = meta & 0xFu;
+    uint off = (meta >> 6u) & 0x3FFu;
+    uint rem = meta & 0x3Fu;
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 36ul;
@@ -1048,7 +1057,7 @@ kernel void tv_ink2p_moe_down_nvfp4(
     if (rem == 4u && p.in_dim == p.blocks * 64u) {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
-            float sc = TV_UE4M3_LUT[blk[sub]];
+            float sc = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
             float4 wlo, whi;
@@ -1066,7 +1075,7 @@ kernel void tv_ink2p_moe_down_nvfp4(
     } else {
         for (uint b = blk_in_warp; b < p.blocks; b += 8u) {
             device const uchar* blk = row_ptr + ulong(b) * 36ul;
-            float sc = TV_UE4M3_LUT[blk[sub]];
+            float sc = tv_decode_ue4m3(blk[sub]);
             uint kb = b * 64u + x_off;
             if (kb + 16u <= p.in_dim) {
                 device const uint* qp = reinterpret_cast<device const uint*>(blk + q_off);
@@ -1087,14 +1096,14 @@ kernel void tv_ink2p_moe_down_nvfp4(
                     uchar q = qs[j];
                     uint k_lo = kb + j, k_hi = k_lo + 8u;
                     if (k_lo < p.in_dim) {
-                        float wl = sc * TV_FP4_LUT[q & 0x0Fu];
+                        float wl = sc * tv_e2m1_2x(q & 0x0Fu);
                         d0 = fma(wl, Hidden[ho0 + k_lo], d0);
                         if (rem > 1u) { d1 = fma(wl, Hidden[ho1 + k_lo], d1); }
                         if (rem > 2u) { d2 = fma(wl, Hidden[ho2 + k_lo], d2); }
                         if (rem > 3u) { d3 = fma(wl, Hidden[ho3 + k_lo], d3); }
                     }
                     if (k_hi < p.in_dim) {
-                        float wh = sc * TV_FP4_LUT[q >> 4u];
+                        float wh = sc * tv_e2m1_2x(q >> 4u);
                         d0 = fma(wh, Hidden[ho0 + k_hi], d0);
                         if (rem > 1u) { d1 = fma(wh, Hidden[ho1 + k_hi], d1); }
                         if (rem > 2u) { d2 = fma(wh, Hidden[ho2 + k_hi], d2); }
@@ -1140,8 +1149,8 @@ kernel void tv_ink2p_moe_down_q8_0(
 
     uint meta = TileMeta[t_idx];
     uint eid = meta >> 16u;
-    uint off = (meta >> 4u) & 0xFFFu;
-    uint rem = meta & 0xFu;
+    uint off = (meta >> 6u) & 0x3FFu;
+    uint rem = meta & 0x3Fu;
 
     float exp_sc = ExpScales[eid];
     ulong row_bytes = ulong(p.blocks) * 34ul;

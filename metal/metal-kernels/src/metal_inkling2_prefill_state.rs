@@ -202,7 +202,7 @@ pub(super) struct Ink2PRouterGroupParams {
     pub(super) batch_m: u32,
     pub(super) max_batch: u32,
     pub(super) weight_scale: f32,
-    pub(super) _pad0: u32,
+    pub(super) tile_size: u32,
     pub(super) _pad1: u32,
 }
 
@@ -234,16 +234,23 @@ pub(super) struct Ink2PMoeDownParams {
 
 pub(super) struct Ink2PrefillPipelines {
     pub(super) gemm_q8_0: MtlPso,
+    pub(super) gemm64_q8_0: MtlPso,
     pub(super) gemm_f16: MtlPso,
+    pub(super) gemm64_f16: MtlPso,
     pub(super) loop_ctrl_apply_f16: MtlPso,
     pub(super) shortconv_k_clip_store: MtlPso,
     pub(super) shortconv_v_norm_store: MtlPso,
+    pub(super) flash_gqa_rel_sink_gate: MtlPso,
     pub(super) postconv_res: MtlPso,
     pub(super) router_topk_group: MtlPso,
     pub(super) moe_gate_up_nvfp4: MtlPso,
+    pub(super) moe_gate_up_nvfp4_mm: MtlPso,
     pub(super) moe_gate_up_q5_k: MtlPso,
+    pub(super) moe_gate_up_q5_k_mm: MtlPso,
     pub(super) moe_down_nvfp4: MtlPso,
+    pub(super) moe_down_nvfp4_mm: MtlPso,
     pub(super) moe_down_q8_0: MtlPso,
+    pub(super) moe_down_q8_0_mm: MtlPso,
     pub(super) moe_reduce_postconv_res: MtlPso,
 }
 
@@ -338,16 +345,23 @@ pub(super) fn init_prefill_state(
     };
     let psos = Ink2PrefillPipelines {
         gemm_q8_0: pso("tv_ink2p_gemm_q8_0")?,
+        gemm64_q8_0: pso("tv_ink2p_gemm64_q8_0")?,
         gemm_f16: pso("tv_ink2p_gemm_f16")?,
+        gemm64_f16: pso("tv_ink2p_gemm64_f16")?,
         loop_ctrl_apply_f16: pso("tv_ink2p_loop_ctrl_apply_f16")?,
         shortconv_k_clip_store: pso("tv_ink2p_shortconv_k_clip_store")?,
         shortconv_v_norm_store: pso("tv_ink2p_shortconv_v_norm_store")?,
+        flash_gqa_rel_sink_gate: pso("tv_ink2p_flash_gqa_rel_sink_gate")?,
         postconv_res: pso("tv_ink2p_postconv_res")?,
         router_topk_group: pso("tv_ink2p_router_topk_group")?,
         moe_gate_up_nvfp4: pso("tv_ink2p_moe_gate_up_nvfp4")?,
+        moe_gate_up_nvfp4_mm: pso("tv_ink2p_moe_gate_up_nvfp4_mm")?,
         moe_gate_up_q5_k: pso("tv_ink2p_moe_gate_up_q5_k")?,
+        moe_gate_up_q5_k_mm: pso("tv_ink2p_moe_gate_up_q5_k_mm")?,
         moe_down_nvfp4: pso("tv_ink2p_moe_down_nvfp4")?,
+        moe_down_nvfp4_mm: pso("tv_ink2p_moe_down_nvfp4_mm")?,
         moe_down_q8_0: pso("tv_ink2p_moe_down_q8_0")?,
+        moe_down_q8_0_mm: pso("tv_ink2p_moe_down_q8_0_mm")?,
         moe_reduce_postconv_res: pso("tv_ink2p_moe_reduce_postconv_res")?,
     };
 
@@ -357,13 +371,14 @@ pub(super) fn init_prefill_state(
         .unwrap_or(false)
     {
         eprintln!(
-            "[ink2p-pso maxTPTG] gemm_q8={} gemm_f16={} gu_fp4={} gu_q5k={} dn_fp4={} dn_q8={}",
-            psos.gemm_q8_0.maxTotalThreadsPerThreadgroup(),
-            psos.gemm_f16.maxTotalThreadsPerThreadgroup(),
-            psos.moe_gate_up_nvfp4.maxTotalThreadsPerThreadgroup(),
-            psos.moe_gate_up_q5_k.maxTotalThreadsPerThreadgroup(),
-            psos.moe_down_nvfp4.maxTotalThreadsPerThreadgroup(),
-            psos.moe_down_q8_0.maxTotalThreadsPerThreadgroup(),
+            "[ink2p-pso maxTPTG] gemm64_q8={} gemm64_f16={} gu_fp4_mm={} gu_q5k_mm={} dn_fp4_mm={} dn_q8_mm={} flash_gqa={}",
+            psos.gemm64_q8_0.maxTotalThreadsPerThreadgroup(),
+            psos.gemm64_f16.maxTotalThreadsPerThreadgroup(),
+            psos.moe_gate_up_nvfp4_mm.maxTotalThreadsPerThreadgroup(),
+            psos.moe_gate_up_q5_k_mm.maxTotalThreadsPerThreadgroup(),
+            psos.moe_down_nvfp4_mm.maxTotalThreadsPerThreadgroup(),
+            psos.moe_down_q8_0_mm.maxTotalThreadsPerThreadgroup(),
+            psos.flash_gqa_rel_sink_gate.maxTotalThreadsPerThreadgroup(),
         );
     }
 

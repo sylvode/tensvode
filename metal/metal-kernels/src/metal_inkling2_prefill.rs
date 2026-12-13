@@ -374,19 +374,38 @@ impl MetalResidentInkling2Session {
             out_tok_stride: out_tok_stride as u32,
             out_off: out_off as u32,
         };
-        let tg = MtlSize {
-            width: out_dim.div_ceil(4),
-            height: batch_m.div_ceil(4),
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 32,
-            height: 4,
-            depth: 1,
+        let (pso, tg, tptg) = if batch_m >= 16 {
+            (
+                &p_state.psos.gemm64_q8_0,
+                MtlSize {
+                    width: out_dim.div_ceil(32),
+                    height: batch_m.div_ceil(64),
+                    depth: 1,
+                },
+                MtlSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            )
+        } else {
+            (
+                &p_state.psos.gemm_q8_0,
+                MtlSize {
+                    width: out_dim.div_ceil(4),
+                    height: batch_m.div_ceil(4),
+                    depth: 1,
+                },
+                MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            )
         };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () = msg_send![encoder, setComputePipelineState: &*p_state.psos.gemm_q8_0];
+            let _: () = msg_send![encoder, setComputePipelineState: &**pso];
             let _: () = msg_send![encoder, setBuffer: &**x, offset: 0_usize, atIndex: 0_usize];
             let _: () = msg_send![encoder, setBuffer: &**w, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &**out, offset: 0_usize, atIndex: 2_usize];
@@ -426,19 +445,38 @@ impl MetalResidentInkling2Session {
             out_tok_stride: out_tok_stride as u32,
             out_off: out_off as u32,
         };
-        let tg = MtlSize {
-            width: out_dim.div_ceil(4),
-            height: batch_m.div_ceil(4),
-            depth: 1,
-        };
-        let tptg = MtlSize {
-            width: 32,
-            height: 4,
-            depth: 1,
+        let (pso, tg, tptg) = if batch_m >= 16 && out_dim >= 32 {
+            (
+                &p_state.psos.gemm64_f16,
+                MtlSize {
+                    width: out_dim.div_ceil(32),
+                    height: batch_m.div_ceil(64),
+                    depth: 1,
+                },
+                MtlSize {
+                    width: 256,
+                    height: 1,
+                    depth: 1,
+                },
+            )
+        } else {
+            (
+                &p_state.psos.gemm_f16,
+                MtlSize {
+                    width: out_dim.div_ceil(4),
+                    height: batch_m.div_ceil(4),
+                    depth: 1,
+                },
+                MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            )
         };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () = msg_send![encoder, setComputePipelineState: &*p_state.psos.gemm_f16];
+            let _: () = msg_send![encoder, setComputePipelineState: &**pso];
             let _: () = msg_send![encoder, setBuffer: &**x, offset: 0_usize, atIndex: 0_usize];
             let _: () = msg_send![encoder, setBuffer: &**w_f16, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &**out, offset: 0_usize, atIndex: 2_usize];
@@ -1347,10 +1385,25 @@ impl MetalResidentInkling2Session {
             _pad0: 0,
             _pad1: 0,
         };
+        let use_flash_gqa = batch_m >= 8 && self.cfg.head_dim <= 128 && self.cfg.d_rel <= 32;
+        let (attn_pso, tg_attn, tptg_attn) = if use_flash_gqa {
+            let group_size = self.cfg.n_head / self.cfg.n_head_kv;
+            let total_q_per_kv = group_size * batch_m;
+            (
+                &p_state.psos.flash_gqa_rel_sink_gate,
+                MtlSize {
+                    width: self.cfg.n_head_kv,
+                    height: total_q_per_kv.div_ceil(16),
+                    depth: 1,
+                },
+                tptg128,
+            )
+        } else {
+            (&self.v_psos.gqa_rel_sink_gate, tg_qm, tptg256)
+        };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.v_psos.gqa_rel_sink_gate];
+            let _: () = msg_send![encoder, setComputePipelineState: &**attn_pso];
             let _: () =
                 msg_send![encoder, setBuffer: &*sc.q_buf, offset: 0_usize, atIndex: 0_usize];
             let _: () =
@@ -1375,7 +1428,7 @@ impl MetalResidentInkling2Session {
                 atIndex: 9_usize
             ];
             let _: () =
-                msg_send![encoder, dispatchThreadgroups: tg_qm, threadsPerThreadgroup: tptg256];
+                msg_send![encoder, dispatchThreadgroups: tg_attn, threadsPerThreadgroup: tptg_attn];
         }
         memory_barrier(encoder);
 
@@ -1521,6 +1574,8 @@ impl MetalResidentInkling2Session {
         );
         memory_barrier(encoder);
 
+        let use_moe_mm = batch_m >= 16;
+        let moe_tile_size = if use_moe_mm { 32_usize } else { 4_usize };
         let rt_p = Ink2PRouterGroupParams {
             n_expert: self.cfg.n_expert as u32,
             top_k: self.cfg.n_expert_used as u32,
@@ -1528,7 +1583,7 @@ impl MetalResidentInkling2Session {
             batch_m: batch_m as u32,
             max_batch: sc.max_m as u32,
             weight_scale: self.cfg.expert_weights_scale,
-            _pad0: 0,
+            tile_size: moe_tile_size as u32,
             _pad1: 0,
         };
         let bias_buf = layer
@@ -1573,18 +1628,26 @@ impl MetalResidentInkling2Session {
         }
         memory_barrier(encoder);
 
-        // Tight upper bound on compact 4-token work tiles: at most min(S, n_expert + S / 4).
+        // Tight upper bound on compact work tiles: at most min(S, n_expert + S / moe_tile_size).
         let total_assign = batch_m * self.cfg.n_expert_used;
         let max_tiles = total_assign
-            .min(self.cfg.n_expert + total_assign / 4)
+            .min(self.cfg.n_expert + total_assign / moe_tile_size)
             .max(1);
 
-        // Compact Work-Tile Split Gate-then-Up + SITU (5x-8x fewer TGs than dense 3D grid!).
-        let (gu_pso, gu_blocks) = match layer.ffn_gate_up_kind {
-            Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q80 => {
+        // Compact Work-Tile Gate+Up + SITU (simdgroup_float8x8 for batch_m >= 16, scalar fallback for tiny tails).
+        let (gu_pso, gu_blocks) = match (use_moe_mm, layer.ffn_gate_up_kind) {
+            (true, Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q80) => {
+                (&p_state.psos.moe_gate_up_nvfp4_mm, n_embd.div_ceil(64))
+            }
+            (true, Ink2MoeQuantKind::Q5K) => {
+                (&p_state.psos.moe_gate_up_q5_k_mm, n_embd.div_ceil(256))
+            }
+            (false, Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q80) => {
                 (&p_state.psos.moe_gate_up_nvfp4, n_embd.div_ceil(64))
             }
-            Ink2MoeQuantKind::Q5K => (&p_state.psos.moe_gate_up_q5_k, n_embd.div_ceil(256)),
+            (false, Ink2MoeQuantKind::Q5K) => {
+                (&p_state.psos.moe_gate_up_q5_k, n_embd.div_ceil(256))
+            }
         };
         let gu_p = Ink2PMoeGateUpParams {
             in_dim: n_embd as u32,
@@ -1596,15 +1659,28 @@ impl MetalResidentInkling2Session {
             situ_linear_beta: self.cfg.situ_linear_beta,
             _pad0: 0,
         };
-        let tg_gu = MtlSize {
-            width: self.cfg.n_ff_exp.div_ceil(4),
-            height: max_tiles,
-            depth: 1,
-        };
-        let tptg32x4 = MtlSize {
-            width: 32,
-            height: 4,
-            depth: 1,
+        let (tg_gu, tptg_moe) = if use_moe_mm {
+            (
+                MtlSize {
+                    width: self.cfg.n_ff_exp.div_ceil(32),
+                    height: max_tiles,
+                    depth: 1,
+                },
+                tptg256,
+            )
+        } else {
+            (
+                MtlSize {
+                    width: self.cfg.n_ff_exp.div_ceil(4),
+                    height: max_tiles,
+                    depth: 1,
+                },
+                MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                },
+            )
         };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
@@ -1630,16 +1706,26 @@ impl MetalResidentInkling2Session {
                 atIndex: 8_usize
             ];
             let _: () =
-                msg_send![encoder, dispatchThreadgroups: tg_gu, threadsPerThreadgroup: tptg32x4];
+                msg_send![encoder, dispatchThreadgroups: tg_gu, threadsPerThreadgroup: tptg_moe];
         }
         memory_barrier(encoder);
 
         // Compact Work-Tile Down Stage-1 (zero atomics!) -> Deterministic Reduce + Post-FFN Short-Conv.
-        let (dn_pso, dn_blocks) = match layer.ffn_down_kind {
-            Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q5K => {
+        let (dn_pso, dn_blocks) = match (use_moe_mm, layer.ffn_down_kind) {
+            (true, Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q5K) => (
+                &p_state.psos.moe_down_nvfp4_mm,
+                self.cfg.n_ff_exp.div_ceil(64),
+            ),
+            (true, Ink2MoeQuantKind::Q80) => (
+                &p_state.psos.moe_down_q8_0_mm,
+                self.cfg.n_ff_exp.div_ceil(32),
+            ),
+            (false, Ink2MoeQuantKind::Nvfp4 | Ink2MoeQuantKind::Q5K) => {
                 (&p_state.psos.moe_down_nvfp4, self.cfg.n_ff_exp.div_ceil(64))
             }
-            Ink2MoeQuantKind::Q80 => (&p_state.psos.moe_down_q8_0, self.cfg.n_ff_exp.div_ceil(32)),
+            (false, Ink2MoeQuantKind::Q80) => {
+                (&p_state.psos.moe_down_q8_0, self.cfg.n_ff_exp.div_ceil(32))
+            }
         };
         let dn_p = Ink2PMoeDownParams {
             in_dim: self.cfg.n_ff_exp as u32,
@@ -1652,7 +1738,11 @@ impl MetalResidentInkling2Session {
             _pad2: 0,
         };
         let tg_dn = MtlSize {
-            width: n_embd.div_ceil(4),
+            width: if use_moe_mm {
+                n_embd.div_ceil(32)
+            } else {
+                n_embd.div_ceil(4)
+            },
             height: max_tiles,
             depth: 1,
         };
@@ -1682,7 +1772,7 @@ impl MetalResidentInkling2Session {
                 atIndex: 9_usize
             ];
             let _: () =
-                msg_send![encoder, dispatchThreadgroups: tg_dn, threadsPerThreadgroup: tptg32x4];
+                msg_send![encoder, dispatchThreadgroups: tg_dn, threadsPerThreadgroup: tptg_moe];
         }
         memory_barrier(encoder);
 
