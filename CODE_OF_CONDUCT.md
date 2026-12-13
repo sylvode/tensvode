@@ -22,4 +22,4 @@ Examples of unacceptable behavior include:
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the maintainers at **engineering@sylvode.org**. All reports will be reviewed promptly and confidentially.
+Instances of abusive, harassing, or otherwise unacceptable behavior may be reported to the maintainers at **info@sylvode.org**. All reports will be reviewed promptly and confidentially.

@@ -223,7 +223,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85.0"
 license = "Apache-2.0"
-authors = ["Sylvode Engineering <engineering@sylvode.org>"]
+authors = ["Sylvode <info@sylvode.org>"]
 repository = "https://github.com/sylvode/tensvode"
 
 [workspace.lints.rust]

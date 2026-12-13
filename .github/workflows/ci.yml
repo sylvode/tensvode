@@ -74,7 +74,7 @@ jobs:
 
   macos-apple-silicon:
     name: macOS Apple Silicon (CPU + Metal)
-    runs-on: macos-14
+    runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
