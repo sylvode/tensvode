@@ -1,7 +1,9 @@
 //! `tensvode-distributed-ccl` — Real concurrent multi-rank in-process and cross-node TCP
 //! collective communicators executing synchronized `AllReduce`, `AllGather`, and `ReduceScatter`.
 
+pub mod ring_tcp;
 pub mod tcp_comm;
+pub use ring_tcp::RingAllReduceTcp;
 pub use tcp_comm::TcpRankComm;
 
 use std::sync::{Arc, Condvar, Mutex};

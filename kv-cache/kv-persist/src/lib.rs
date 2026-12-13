@@ -9,6 +9,7 @@
 pub mod async_slab;
 pub mod chacha20poly1305;
 pub mod pd_handoff;
+pub mod pd_tcp_wire;
 pub mod pd_transfer;
 
 pub use crate::async_slab::{
@@ -18,6 +19,9 @@ pub use crate::async_slab::{
 pub use crate::pd_handoff::{
     HandoffInstallOutcome, PdHandoffCoordinator, PdHandoffEnvelope, PdLayoutSignature,
     SourceLeaseState,
+};
+pub use crate::pd_tcp_wire::{
+    PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,
 };
 pub use crate::pd_transfer::{
     ChunkPlacement, ChunkPlacementDirectory, EncryptedKvTransferChannel, EncryptedKvTransferClient,
