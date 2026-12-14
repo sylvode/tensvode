@@ -50,7 +50,12 @@ impl RuntimeExecutor {
         {
             return Ok(None);
         }
-        let max_seq_len = (model.config.max_context_window as usize).clamp(1, RESIDENT_MAX_SEQ_LEN);
+        let seq_cap = std::env::var("TV_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(RESIDENT_MAX_SEQ_LEN);
+        let max_seq_len = (model.config.max_context_window as usize).clamp(1, seq_cap);
         let spec = BackendResidentSpec {
             vocab_size: model.config.vocab_size,
             hidden_dim: model.config.hidden_dim,
