@@ -330,7 +330,10 @@ fn is_training_split(split: &str) -> bool {
 }
 
 fn is_eval_split(split: &str) -> bool {
-    matches!(split, "eval" | "val" | "test" | "blind")
+    matches!(
+        split,
+        "eval" | "val" | "validation" | "test" | "sealed_test" | "blind"
+    )
 }
 
 fn parse_and_validate_messages(obj: &RsiJson) -> Result<Vec<TrajectoryMessage>, &'static str> {
@@ -399,7 +402,9 @@ fn parse_and_validate_messages(obj: &RsiJson) -> Result<Vec<TrajectoryMessage>, 
                     })
                     .unwrap_or("{}")
                     .to_string();
-                emitted_call_ids.insert(id.clone());
+                if !emitted_call_ids.insert(id.clone()) {
+                    return Err("duplicate_tool_call_id");
+                }
                 pending_call_ids.insert(id.clone());
                 tool_calls.push(TrajectoryToolCall {
                     id,
@@ -422,7 +427,9 @@ fn parse_and_validate_messages(obj: &RsiJson) -> Result<Vec<TrajectoryMessage>, 
             if !emitted_call_ids.contains(tcid) {
                 return Err("orphan_tool_result");
             }
-            pending_call_ids.remove(tcid);
+            if !pending_call_ids.remove(tcid) {
+                return Err("duplicate_tool_result");
+            }
         } else if role == TrajectoryRole::Assistant
             && (!content.trim().is_empty() || !tool_calls.is_empty())
         {
@@ -437,6 +444,9 @@ fn parse_and_validate_messages(obj: &RsiJson) -> Result<Vec<TrajectoryMessage>, 
         });
     }
 
+    if !pending_call_ids.is_empty() {
+        return Err("dangling_tool_call");
+    }
     if !has_assistant_target {
         return Err("no_assistant_supervision");
     }

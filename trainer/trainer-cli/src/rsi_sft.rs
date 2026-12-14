@@ -2,7 +2,11 @@
 //! TV-05 (versioned checkpoint save/restore with model/dataset digest guards + TVCKPT16 compat).
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static V17_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};
@@ -37,14 +41,10 @@ pub struct VersionedResumeCheckpoint {
 }
 
 impl VersionedResumeCheckpoint {
-    /// Atomically writes a `TVCKPT17` resume checkpoint to `dst_path`.
+    /// Atomically writes a `TVCKPT17` resume checkpoint to `dst_path` using pure in-memory inner
+    /// encoding and a unique same-directory temporary file with `fsync` + parent-dir sync.
     pub fn save_atomic(&self, dst_path: &Path) -> CoreResult<()> {
-        let inner_tmp = dst_path.with_extension("inner.ckpt.tmp");
-        self.inner.save_atomic(&inner_tmp)?;
-        let inner_bytes = std::fs::read(&inner_tmp).map_err(|e| {
-            CoreError::IoError(format!("failed to read inner checkpoint bytes: {e}"))
-        })?;
-        let _ = std::fs::remove_file(&inner_tmp);
+        let inner_bytes = self.inner.encode_bytes();
 
         let mut buf = Vec::with_capacity(128 + inner_bytes.len());
         buf.extend_from_slice(TV_CKPT_V2_MAGIC);
@@ -59,21 +59,52 @@ impl VersionedResumeCheckpoint {
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
-        let tmp = dst_path.with_extension("v17.tmp");
-        std::fs::write(&tmp, &buf)
-            .map_err(|e| CoreError::IoError(format!("failed to write {}: {e}", tmp.display())))?;
+        let seq = V17_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let base_name = dst_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("checkpoint");
+        let tmp_name = format!(".{base_name}.{}.{seq}.v17.tmp", std::process::id());
+        let tmp = match dst_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.join(tmp_name),
+            _ => PathBuf::from(tmp_name),
+        };
+        {
+            let mut file = std::fs::File::create(&tmp).map_err(|e| {
+                CoreError::IoError(format!("failed to create {}: {e}", tmp.display()))
+            })?;
+            file.write_all(&buf).map_err(|e| {
+                CoreError::IoError(format!("failed to write {}: {e}", tmp.display()))
+            })?;
+            file.sync_all().map_err(|e| {
+                CoreError::IoError(format!("failed to fsync {}: {e}", tmp.display()))
+            })?;
+        }
         std::fs::rename(&tmp, dst_path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
             CoreError::IoError(format!(
                 "failed to rename {} -> {}: {e}",
                 tmp.display(),
                 dst_path.display()
             ))
         })?;
+        #[cfg(unix)]
+        if let Some(parent) = dst_path.parent() {
+            let dir_path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            if let Ok(dir) = std::fs::File::open(dir_path) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     }
 
-    /// Loads either a `TVCKPT17` versioned checkpoint (verifying checksum + optional expected
-    /// `model_sha256`/`dataset_sha256`) or a legacy `TVCKPT16` checkpoint for backward compat.
+    /// Loads a `TVCKPT17` versioned checkpoint (verifying checksum + optional expected
+    /// `model_sha256`/`dataset_sha256`) strictly in memory. Legacy `TVCKPT16` checkpoints carry
+    /// no identity binding and are REJECTED whenever any expected identity digest is provided.
     pub fn load_verified(
         path: &Path,
         expected_model_sha: Option<&str>,
@@ -83,19 +114,12 @@ impl VersionedResumeCheckpoint {
             CoreError::IoError(format!("failed to read checkpoint {}: {e}", path.display()))
         })?;
         if raw.len() >= 8 && &raw[..8] == b"TVCKPT16" {
-            let inner = TrainingCheckpoint::load_readonly(path)?;
             if expected_model_sha.is_some() || expected_dataset_sha.is_some() {
-                // Legacy TVCKPT16 has no embedded model/dataset digest; allow only when no strict binding demanded.
-                return Ok(Self {
-                    schema_version: 1,
-                    artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
-                    model_sha256: String::new(),
-                    dataset_sha256: String::new(),
-                    seed: 0,
-                    run_id: String::new(),
-                    inner,
-                });
+                return Err(CoreError::ArtifactVerify(
+                    "legacy TVCKPT16 checkpoint lacks model/dataset identity binding; refusing strict resume",
+                ));
             }
+            let inner = TrainingCheckpoint::decode_bytes(&raw)?;
             return Ok(Self {
                 schema_version: 1,
                 artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
@@ -132,7 +156,7 @@ impl VersionedResumeCheckpoint {
         let seed = read_u64(body, &mut pos)?;
         let run_id = read_len_str(body, &mut pos)?;
         let inner_len = read_u64(body, &mut pos)? as usize;
-        if pos.saturating_add(inner_len) != body.len() {
+        if pos.checked_add(inner_len) != Some(body.len()) {
             return Err(CoreError::ArtifactCorrupted(
                 "truncated TVCKPT17 inner payload",
             ));
@@ -151,13 +175,7 @@ impl VersionedResumeCheckpoint {
                 ));
             }
         }
-        let tmp_in =
-            std::env::temp_dir().join(format!("tv_ckpt_load_{}_{}.bin", std::process::id(), seed));
-        std::fs::write(&tmp_in, &body[pos..pos + inner_len])
-            .map_err(|e| CoreError::IoError(e.to_string()))?;
-        let inner = TrainingCheckpoint::load_readonly(&tmp_in);
-        let _ = std::fs::remove_file(&tmp_in);
-        let inner = inner?;
+        let inner = TrainingCheckpoint::decode_bytes(&body[pos..pos + inner_len])?;
         Ok(Self {
             schema_version,
             artifact_kind,
@@ -578,13 +596,15 @@ fn lm_head_masked_ce_loss_and_grad(
             }
         }
         let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let z_tgt = logits[tgt];
         let mut sum_exp = 0.0_f64;
         for l in &mut logits {
             *l = (*l - max_l).exp();
             sum_exp += *l;
         }
-        let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
-        total_loss += -p_tgt.ln();
+        // Exact numerically stable logsumexp cross-entropy (no artificial probability floor).
+        let log_z = max_l + sum_exp.ln();
+        total_loss += log_z - z_tgt;
 
         // d_logits = (softmax - one_hot(tgt)) / sup_count
         let inv_sum = 1.0 / sum_exp;

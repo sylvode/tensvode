@@ -20,6 +20,9 @@ use crate::rsi_json::{RsiJson, parse_json, write_escaped_str};
 use crate::rsi_sft::{VersionedResumeCheckpoint, weights_sha256_hex};
 
 pub const CANDIDATE_EXPORT_SCHEMA_V1: &str = "tv-candidate-export-v1";
+pub const MAX_EXTERNAL_LORA_TOLERANCE: f64 = 1e-4;
+pub const MAX_EXTERNAL_HEAD_TOLERANCE: f64 = 1e-5;
+pub const MAX_EXTERNAL_MICRO_TOLERANCE: f64 = 1e-6;
 
 #[derive(Clone, Debug)]
 pub struct CandidateExportReport {
@@ -137,10 +140,111 @@ pub fn export_candidate_artifact(
         });
     }
 
-    // Otherwise treat candidate_path as a TVCKPT17/16 checkpoint file (micro or full weights).
+    // Otherwise treat candidate_path as a TVCKPT17/16 checkpoint file.
+    // R13: Real SFT checkpoints (bound to a 64-hex base model SHA-256 or exported with --base-model)
+    // MUST NEVER be labeled `micro-candidate`; export them under the dedicated `tv-head-v1` schema.
     let ckpt = VersionedResumeCheckpoint::load_verified(candidate_path, None, None)?;
     let raw_ckpt = std::fs::read(candidate_path).map_err(|e| CoreError::IoError(e.to_string()))?;
     let ckpt_sha = hex_lower(&sha256(&raw_ckpt));
+
+    let micro_model_sha = hex_lower(&sha256(b"tensvode-micro-driver:v32-h8"));
+    let is_real_sft_ckpt = base_model_dir.is_some()
+        || (!ckpt.model_sha256.is_empty()
+            && ckpt.model_sha256 != micro_model_sha
+            && ckpt.schema_version >= 2);
+    if is_real_sft_ckpt {
+        let (parent_model_id, verified_base_sha) = if let Some(base_dir) = base_model_dir {
+            let model_id = base_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("hf-model")
+                .to_string();
+            let base_receipt = compute_model_identity_receipt(
+                Some(base_dir),
+                &model_id,
+                "hf-safetensors",
+                None,
+                Some(run_id),
+            )?;
+            if !ckpt.model_sha256.is_empty() && base_receipt.base_sha256 != ckpt.model_sha256 {
+                return Err(CoreError::ArtifactVerify(
+                    "SFT checkpoint model_sha256 does not match --base-model; refusing export",
+                ));
+            }
+            (model_id, base_receipt.base_sha256)
+        } else {
+            ("hf-sft-base".to_string(), ckpt.model_sha256.clone())
+        };
+
+        // Write raw head-only tensor weights (no optimizer states or sampler cursor!).
+        let mut head_bytes = Vec::new();
+        let mut tensor_specs = Vec::new();
+        let mut probe_vec = Vec::new();
+        for (&pid, w) in &ckpt.inner.master_weights {
+            let mut tb = Vec::with_capacity(w.len() * 4);
+            for &val in w {
+                if !val.is_finite() {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "non-finite SFT head weight; refusing export",
+                    ));
+                }
+                tb.extend_from_slice(&val.to_bits().to_le_bytes());
+            }
+            head_bytes.extend_from_slice(&tb);
+            tensor_specs.push((
+                format!("lm_head.param_{}", pid.0),
+                vec![w.len()],
+                "f32",
+                weights_sha256_hex(w),
+            ));
+            probe_vec.extend_from_slice(&deterministic_tensor_probe(w, probe_prompt));
+        }
+        if tensor_specs.is_empty() {
+            return Err(CoreError::ArtifactCorrupted(
+                "SFT checkpoint contains zero parameter tensors",
+            ));
+        }
+        let head_sha = hex_lower(&sha256(&head_bytes));
+        std::fs::write(out_dir.join("head_weights.bin"), &head_bytes)
+            .map_err(|e| CoreError::IoError(e.to_string()))?;
+
+        let mut art_h = Sha256Stream::new();
+        art_h.update(b"tv-head-v1:");
+        art_h.update(head_sha.as_bytes());
+        let artifact_id = format!("head-{}", &art_h.finalize_hex()[..12]);
+        let probe_sha = weights_sha256_hex(&probe_vec);
+        let tolerance = MAX_EXTERNAL_HEAD_TOLERANCE;
+
+        let manifest = build_export_manifest_json(
+            &artifact_id,
+            "tv-head-v1",
+            run_id,
+            &parent_model_id,
+            &verified_base_sha,
+            &head_sha,
+            &tensor_specs,
+            probe_prompt,
+            &probe_vec,
+            &probe_sha,
+            tolerance,
+        );
+        std::fs::write(
+            out_dir.join("tv-candidate-manifest.json"),
+            manifest.as_bytes(),
+        )
+        .map_err(|e| CoreError::IoError(e.to_string()))?;
+
+        return Ok(CandidateExportReport {
+            artifact_id,
+            artifact_kind: "tv-head-v1".to_string(),
+            run_id: run_id.to_string(),
+            parent_base_sha256: verified_base_sha,
+            candidate_sha256: head_sha,
+            out_dir: out_dir.display().to_string(),
+            tolerance,
+        });
+    }
+
     std::fs::write(out_dir.join("candidate.ckpt"), &raw_ckpt)
         .map_err(|e| CoreError::IoError(e.to_string()))?;
 
@@ -168,7 +272,7 @@ pub fn export_candidate_artifact(
     art_h.update(ckpt_sha.as_bytes());
     let artifact_id = format!("cand-{}", &art_h.finalize_hex()[..12]);
     let probe_sha = weights_sha256_hex(&probe_vec);
-    let tolerance = 1e-6_f64;
+    let tolerance = MAX_EXTERNAL_MICRO_TOLERANCE;
 
     let manifest = build_export_manifest_json(
         &artifact_id,
@@ -276,6 +380,17 @@ pub fn verify_exported_candidate(
 
     match artifact_kind.as_str() {
         "lora-adapter" => {
+            if !tolerance.is_finite() || tolerance < 0.0 || tolerance > MAX_EXTERNAL_LORA_TOLERANCE
+            {
+                return Err(CoreError::ArtifactVerify(
+                    "manifest tolerance exceeds external verifier ceiling for lora-adapter",
+                ));
+            }
+            if tensor_arr.len() != 2 {
+                return Err(CoreError::ArtifactVerify(
+                    "unexpected tensor count in lora-adapter export manifest",
+                ));
+            }
             let base_dir = base_model_dir.ok_or(CoreError::Config(
                 "verifying a lora-adapter artifact requires --base-model <hf-dir>",
             ))?;
@@ -340,7 +455,110 @@ pub fn verify_exported_candidate(
                 candidate_sha256: adapter.adapter_sha256,
             })
         }
+        "tv-head-v1" => {
+            if !tolerance.is_finite() || tolerance < 0.0 || tolerance > MAX_EXTERNAL_HEAD_TOLERANCE
+            {
+                return Err(CoreError::ArtifactVerify(
+                    "manifest tolerance exceeds external verifier ceiling for tv-head-v1",
+                ));
+            }
+            let head_path = artifact_dir.join("head_weights.bin");
+            let raw_head = std::fs::read(&head_path)
+                .map_err(|e| CoreError::IoError(format!("missing head_weights.bin: {e}")))?;
+            let actual_sha = hex_lower(&sha256(&raw_head));
+            if actual_sha != expected_cand_sha {
+                return Err(CoreError::ArtifactCorrupted(
+                    "head_weights.bin SHA-256 mismatch (tampered artifact)",
+                ));
+            }
+            if let Some(base_dir) = base_model_dir {
+                let model_id = base_dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("hf-model");
+                let base_receipt = compute_model_identity_receipt(
+                    Some(base_dir),
+                    model_id,
+                    "hf-safetensors",
+                    None,
+                    None,
+                )?;
+                if !expected_base_sha.is_empty() && base_receipt.base_sha256 != expected_base_sha {
+                    return Err(CoreError::ArtifactVerify(
+                        "base model SHA-256 does not match exported tv-head-v1 parent_base_sha256",
+                    ));
+                }
+            }
+            let mut offset = 0_usize;
+            let mut actual_probe = Vec::new();
+            for t in tensor_arr {
+                let shape = t
+                    .get("shape")
+                    .and_then(RsiJson::as_array)
+                    .ok_or(CoreError::ArtifactVerify("missing tensor shape"))?;
+                let dtype = t.get("dtype").and_then(RsiJson::as_str).unwrap_or("");
+                if dtype != "f32" {
+                    return Err(CoreError::ArtifactVerify(
+                        "unsupported tensor dtype in tv-head-v1 manifest",
+                    ));
+                }
+                let n_elems: usize = shape.iter().try_fold(1_usize, |acc, v| {
+                    v.as_usize()
+                        .and_then(|d| acc.checked_mul(d))
+                        .ok_or(CoreError::ArtifactCorrupted("invalid tensor shape"))
+                })?;
+                let byte_len = n_elems
+                    .checked_mul(4)
+                    .ok_or(CoreError::ArtifactCorrupted("tensor byte size overflow"))?;
+                let slice = raw_head
+                    .get(offset..offset + byte_len)
+                    .ok_or(CoreError::ArtifactCorrupted("truncated head_weights.bin"))?;
+                offset += byte_len;
+                let mut w = Vec::with_capacity(n_elems);
+                for chunk in slice.chunks_exact(4) {
+                    let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if !v.is_finite() {
+                        return Err(CoreError::ArtifactCorrupted(
+                            "non-finite float in head_weights.bin",
+                        ));
+                    }
+                    w.push(v);
+                }
+                let exp_sha = t.get("sha256").and_then(RsiJson::as_str).unwrap_or("");
+                if exp_sha != weights_sha256_hex(&w) {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "reloaded tv-head-v1 tensor SHA-256 mismatch",
+                    ));
+                }
+                actual_probe.extend_from_slice(&deterministic_tensor_probe(&w, probe_prompt));
+            }
+            if offset != raw_head.len() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "unexpected trailing bytes in head_weights.bin",
+                ));
+            }
+            let max_diff = max_abs_diff(&expected_probe, &actual_probe)?;
+            if max_diff > tolerance {
+                return Err(CoreError::ArtifactVerify(
+                    "reloaded tv-head-v1 probe outputs diverged beyond tolerance",
+                ));
+            }
+            Ok(CandidateVerifyReport {
+                artifact_id,
+                artifact_kind,
+                max_abs_diff: max_diff,
+                tolerance,
+                probe_exact_match: max_diff <= 1e-6,
+                candidate_sha256: actual_sha,
+            })
+        }
         "micro-candidate" => {
+            if !tolerance.is_finite() || tolerance < 0.0 || tolerance > MAX_EXTERNAL_MICRO_TOLERANCE
+            {
+                return Err(CoreError::ArtifactVerify(
+                    "manifest tolerance exceeds external verifier ceiling for micro-candidate",
+                ));
+            }
             let ckpt_path = artifact_dir.join("candidate.ckpt");
             let raw_ckpt = std::fs::read(&ckpt_path)
                 .map_err(|e| CoreError::IoError(format!("missing candidate.ckpt: {e}")))?;
@@ -434,7 +652,11 @@ pub fn compute_hf_probe_logits(
     let fwd = model.forward_causal_staged(&toks, &empty_state, None, backend.as_ref(), &mut ctx)?;
     let vocab = fwd.vocab_size;
     let last_row = &fwd.lm_logits[(fwd.step_len - 1) * vocab..fwd.step_len * vocab];
-    Ok(last_row.iter().take(64).copied().collect())
+    // R13: Cover both leading logits AND full-vocab deterministic projections so tampering ANY
+    // vocab index (>= 64) invalidates the probe digest and verification check.
+    let mut probe: Vec<f32> = last_row.iter().take(64).copied().collect();
+    probe.extend_from_slice(&deterministic_tensor_probe(last_row, probe_prompt));
+    Ok(probe)
 }
 
 fn deterministic_tensor_probe(w: &[f32], prompt: &str) -> Vec<f32> {
@@ -477,6 +699,12 @@ fn verify_tensor_spec_entry(
     if !shape_ok {
         return Err(CoreError::ArtifactVerify(
             "tensor shape in export manifest does not match reloaded tensor",
+        ));
+    }
+    let dtype = entry.get("dtype").and_then(RsiJson::as_str).unwrap_or("");
+    if dtype != "f32" {
+        return Err(CoreError::ArtifactVerify(
+            "unexpected tensor dtype in export manifest",
         ));
     }
     let exp_sha = entry.get("sha256").and_then(RsiJson::as_str).unwrap_or("");

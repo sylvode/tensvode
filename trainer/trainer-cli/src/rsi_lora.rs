@@ -288,13 +288,14 @@ pub fn run_real_lora_training(
                 }
 
                 let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let z_tgt = logits[tgt];
                 let mut sum_exp = 0.0_f64;
                 for l in &mut logits {
                     *l = (*l - max_l).exp();
                     sum_exp += *l;
                 }
-                let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
-                step_loss += -p_tgt.ln();
+                let log_z = max_l + sum_exp.ln();
+                step_loss += log_z - z_tgt;
 
                 let inv_sum = 1.0 / sum_exp;
                 for (v, l) in logits.iter_mut().enumerate() {

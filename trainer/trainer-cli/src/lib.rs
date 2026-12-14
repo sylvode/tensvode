@@ -2,12 +2,14 @@
 //! lora | qlora | distill | prune | eval | export | verify`) and sole architectural adapter bridging
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
+pub mod rsi_contracts;
 pub mod rsi_data;
 pub mod rsi_eval;
 pub mod rsi_export;
 pub mod rsi_json;
 pub mod rsi_lora;
 pub mod rsi_lora_attn;
+pub mod rsi_post_train;
 pub mod rsi_sft;
 
 use std::path::Path;
@@ -37,9 +39,10 @@ use tensvode_trainer_eval::evaluate_fpr_clopper_pearson_95;
 use tensvode_trainer_loop::HybridTrainerDriver;
 
 use rsi_data::ingest_prx_trajectory_jsonl;
-use rsi_eval::{run_real_classification_eval, run_real_generation_eval};
+use rsi_eval::{run_real_classification_eval_with_adapter, run_real_generation_eval};
 use rsi_export::{export_candidate_artifact, verify_exported_candidate};
 use rsi_lora::{RealLoraConfig, run_real_lora_training};
+use rsi_post_train::{RealDpoConfig, run_real_dpo_training};
 use rsi_sft::{RealSftConfig, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, run_real_model_sft};
 
 /// Sole architectural bridge adapting an in-process `TensvodeEngine` + `EvalInspectionApi` into
@@ -99,6 +102,7 @@ impl TeacherPredictor for EngineSdkTeacherAdapter<'_> {
 
 fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a str>> {
     let prefix = format!("{flag}=");
+    let mut found: Option<&'a str> = None;
     let mut i = 2_usize;
     while i < args.len() {
         let a = args[i].as_str();
@@ -110,17 +114,161 @@ fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a 
             if v.is_empty() {
                 return Err(CoreError::Config("empty value after CLI flag"));
             }
-            return Ok(Some(v));
+            if found.is_some() {
+                return Err(CoreError::Config("duplicate CLI flag rejected"));
+            }
+            found = Some(v);
+            i += 2;
+            continue;
         }
         if let Some(v) = a.strip_prefix(&prefix) {
             if v.is_empty() {
                 return Err(CoreError::Config("empty value after CLI flag="));
             }
-            return Ok(Some(v));
+            if found.is_some() {
+                return Err(CoreError::Config("duplicate CLI flag rejected"));
+            }
+            found = Some(v);
         }
         i += 1;
     }
-    Ok(None)
+    Ok(found)
+}
+
+fn parse_opt_usize_strict(
+    args: &[String],
+    flag: &str,
+    default: usize,
+    min_val: usize,
+) -> CoreResult<usize> {
+    match extract_opt_str(args, flag)? {
+        None => Ok(default),
+        Some(raw) => {
+            let v = raw
+                .parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid unsigned integer CLI argument"))?;
+            if v < min_val {
+                return Err(CoreError::Config(
+                    "CLI integer argument below minimum bound",
+                ));
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_opt_u64_strict(args: &[String], flag: &str, default: u64) -> CoreResult<u64> {
+    match extract_opt_str(args, flag)? {
+        None => Ok(default),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| CoreError::Config("invalid u64 CLI argument")),
+    }
+}
+
+fn parse_opt_f64_strict(
+    args: &[String],
+    flag: &str,
+    default: f64,
+    min_exclusive: Option<f64>,
+) -> CoreResult<f64> {
+    match extract_opt_str(args, flag)? {
+        None => Ok(default),
+        Some(raw) => {
+            let v = raw
+                .parse::<f64>()
+                .map_err(|_| CoreError::Config("invalid floating-point CLI argument"))?;
+            if !v.is_finite() {
+                return Err(CoreError::Config("non-finite (NaN/Inf) CLI float rejected"));
+            }
+            if let Some(lo) = min_exclusive {
+                if v <= lo {
+                    return Err(CoreError::Config("CLI float argument out of allowed range"));
+                }
+            }
+            Ok(v)
+        }
+    }
+}
+
+fn parse_opt_f32_strict(
+    args: &[String],
+    flag: &str,
+    default: f32,
+    min_exclusive: Option<f32>,
+) -> CoreResult<f32> {
+    let v = parse_opt_f64_strict(args, flag, f64::from(default), min_exclusive.map(f64::from))?;
+    let vf = v as f32;
+    if !vf.is_finite() {
+        return Err(CoreError::Config("non-finite f32 CLI argument"));
+    }
+    Ok(vf)
+}
+
+/// Validates `--backend <cpu|cuda|metal>` fail-closed (`PT-01`, `R07`):
+/// an explicit `--backend cuda` or `--backend metal` request NEVER silently falls back to CPU.
+fn resolve_training_backend(args: &[String]) -> CoreResult<(&'static str, &'static str)> {
+    let req = extract_opt_str(args, "--backend")?.unwrap_or("cpu");
+    match req.trim().to_ascii_lowercase().as_str() {
+        "cpu" => Ok(("cpu", "cpu")),
+        "cuda" => {
+            // R07: Real CUDA training requires BOTH CUDA feature + verified live GPU + backward
+            // training kernels. Until PT-05 CUDA training backward is verified on live GPU, fail closed.
+            Err(CoreError::Unsupported(
+                "requested backend `cuda` unavailable or lacks verified training backward kernels (no silent CPU fallback)",
+            ))
+        }
+        "metal" => Err(CoreError::Unsupported(
+            "requested backend `metal` lacks verified training backward kernels (no silent CPU fallback)",
+        )),
+        _ => Err(CoreError::Config(
+            "unknown --backend value (expected cpu | cuda | metal)",
+        )),
+    }
+}
+
+fn validate_known_flags(
+    args: &[String],
+    allowed_value_flags: &[&str],
+    allowed_bool_flags: &[&str],
+) -> CoreResult<()> {
+    let mut i = 2_usize;
+    let mut seen_bools = std::collections::BTreeSet::new();
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with('-') {
+            let (flag_name, has_eq) = match a.split_once('=') {
+                Some((k, _)) => (k, true),
+                None => (a, false),
+            };
+            if allowed_bool_flags.contains(&flag_name) {
+                if has_eq {
+                    return Err(CoreError::Config(
+                        "boolean CLI flag does not accept `=` value",
+                    ));
+                }
+                if !seen_bools.insert(flag_name) {
+                    return Err(CoreError::Config("duplicate boolean CLI flag rejected"));
+                }
+                i += 1;
+                continue;
+            }
+            if allowed_value_flags.contains(&flag_name) {
+                if !has_eq {
+                    if i + 1 >= args.len() {
+                        return Err(CoreError::Config("missing value after CLI flag"));
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            return Err(CoreError::Config("unknown CLI flag rejected"));
+        }
+        i += 1;
+    }
+    Ok(())
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
@@ -138,7 +286,9 @@ fn extract_dataset_arg(args: &[String]) -> CoreResult<Option<&str>> {
     while i < args.len() {
         let a = args[i].as_str();
         if a.starts_with("--") {
-            if !a.contains('=') && !matches!(a, "--training-only" | "--strict" | "--demo-fpr") {
+            if !a.contains('=')
+                && !matches!(a, "--training-only" | "--strict" | "--demo-fpr" | "--demo")
+            {
                 i += 2;
             } else {
                 i += 1;
@@ -404,22 +554,35 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "sft" => {
+            validate_known_flags(
+                args,
+                &[
+                    "--model",
+                    "--dataset",
+                    "-d",
+                    "--manifest",
+                    "--steps",
+                    "--total-steps",
+                    "--max-seq-len",
+                    "--lr",
+                    "--seed",
+                    "--run-id",
+                    "--resume-ckpt",
+                    "--save-ckpt",
+                    "--backend",
+                ],
+                &["--strict"],
+            )?;
+            let (req_be, act_be) = resolve_training_backend(args)?;
+            let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
+            let _total_steps = parse_opt_u64_strict(args, "--total-steps", 8)?;
+            let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
+            let lr = parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?;
+            let seed = parse_opt_u64_strict(args, "--seed", 42)?;
             if let Some(model_path) = extract_opt_str(args, "--model")? {
                 let ds = extract_dataset_arg(args)?
                     .ok_or(CoreError::Config("real SFT requires --dataset <prx.jsonl>"))?;
                 let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
-                let steps = extract_opt_str(args, "--steps")?
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(2);
-                let max_seq_len = extract_opt_str(args, "--max-seq-len")?
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(128);
-                let lr = extract_opt_str(args, "--lr")?
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1e-3);
-                let seed = extract_opt_str(args, "--seed")?
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(42);
                 let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("sft-run");
                 let resume = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
                 let save = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
@@ -438,8 +601,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     resume,
                     save,
                 )?;
+                let step_status = if rep.steps_executed == 0 {
+                    "zero_new_steps"
+                } else {
+                    "updated"
+                };
                 return Ok(format!(
-                    "tv-train sft: mode=real-sft model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} steps={} global_step={} cursor={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
+                    "tv-train sft: mode=real-sft requested_backend={req_be} actual_backend={act_be} step_status={step_status} model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} steps={} global_step={} cursor={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
                     rep.model_id,
                     &rep.base_sha256[..12],
                     rep.accepted_samples,
@@ -473,18 +641,106 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let (inp, tgts) = build_multiturn_assistant_sft(&turns)?;
             let supervised = tgts.iter().filter(|t| t.is_some()).count();
             Ok(format!(
-                "tv-train sft: mode=micro-regression seq_len={} supervised_assistant_tokens={supervised}",
+                "tv-train sft: mode=micro-regression requested_backend={req_be} actual_backend={act_be} seq_len={} supervised_assistant_tokens={supervised}",
                 inp.len()
             ))
         }
         "dpo" => {
-            let out = dpo_loss_and_grads(-1.4, -2.9, -1.8, -2.5, 0.2)?;
+            validate_known_flags(
+                args,
+                &[
+                    "--model",
+                    "--dataset",
+                    "-d",
+                    "--beta",
+                    "--steps",
+                    "--lr",
+                    "--max-seq-len",
+                    "--seed",
+                    "--run-id",
+                    "--backend",
+                ],
+                &["--demo", "--strict"],
+            )?;
+            let (req_be, act_be) = resolve_training_backend(args)?;
+            if has_flag(args, "--demo") {
+                if has_flag(args, "--strict") {
+                    return Err(CoreError::Config(
+                        "strict DPO refuses --demo fixed example",
+                    ));
+                }
+                let out = dpo_loss_and_grads(-1.4, -2.9, -1.8, -2.5, 0.2)?;
+                return Ok(format!(
+                    "tv-train dpo: mode=demo_unverified requested_backend={req_be} actual_backend={act_be} loss={:.6} reward_margin={:.6}",
+                    out.loss, out.implicit_reward_margin
+                ));
+            }
+            let ds = extract_dataset_arg(args)?.ok_or(CoreError::Config(
+                "tv-train dpo requires --dataset <pairs.jsonl> (or explicit --demo for unverified math example)",
+            ))?;
+            let ds_path = Path::new(ds);
+            if !ds_path.is_file() {
+                return Err(CoreError::IoError(format!(
+                    "DPO dataset file not found: {ds}"
+                )));
+            }
+            let model_path = extract_opt_str(args, "--model")?.ok_or(CoreError::Config(
+                "real DPO training requires --model <hf-dir> alongside --dataset <pairs.jsonl>",
+            ))?;
+            let cfg = RealDpoConfig {
+                beta: parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?,
+                steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
+                lr: parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?,
+                max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+                seed: parse_opt_u64_strict(args, "--seed", 42)?,
+                run_id: extract_opt_str(args, "--run-id")?
+                    .unwrap_or("dpo-run")
+                    .to_string(),
+            };
+            let rep = run_real_dpo_training(Path::new(model_path), ds_path, &cfg)?;
             Ok(format!(
-                "tv-train dpo: loss={:.6} reward_margin={:.6}",
-                out.loss, out.implicit_reward_margin
+                "tv-train dpo: mode=real-dpo requested_backend={req_be} actual_backend={act_be} model={} base_sha256={} ref_frozen={} pairs={} steps={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} param_l2_delta={:.6}",
+                rep.model_id,
+                &rep.base_sha256[..12],
+                rep.reference_sha256_before == rep.reference_sha256_after,
+                rep.pairs_used,
+                rep.steps_executed,
+                rep.loss_init,
+                rep.loss_final,
+                rep.mean_margin_before,
+                rep.mean_margin_after,
+                rep.param_l2_delta,
             ))
         }
         "lora" => {
+            validate_known_flags(
+                args,
+                &[
+                    "--model",
+                    "--dataset",
+                    "-d",
+                    "--manifest",
+                    "--out",
+                    "--target-layer",
+                    "--rank",
+                    "--alpha",
+                    "--steps",
+                    "--max-seq-len",
+                    "--lr",
+                    "--seed",
+                    "--run-id",
+                    "--artifact-id",
+                    "--backend",
+                ],
+                &["--strict"],
+            )?;
+            let (req_be, act_be) = resolve_training_backend(args)?;
+            let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
+            let alpha = parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?;
+            let steps = parse_opt_usize_strict(args, "--steps", 6, 1)?;
+            let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
+            let lr = parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?;
+            let seed = parse_opt_u64_strict(args, "--seed", 42)?;
             if let Some(model_path) = extract_opt_str(args, "--model")? {
                 let ds = extract_dataset_arg(args)?
                     .ok_or(CoreError::Config("real LoRA requires --dataset <prx.jsonl>"))?;
@@ -495,24 +751,12 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     target_layer: extract_opt_str(args, "--target-layer")?
                         .unwrap_or("lm_head")
                         .to_string(),
-                    rank: extract_opt_str(args, "--rank")?
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(4),
-                    alpha: extract_opt_str(args, "--alpha")?
-                        .and_then(|v| v.parse::<f32>().ok())
-                        .unwrap_or(8.0),
-                    steps: extract_opt_str(args, "--steps")?
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(6),
-                    max_seq_len: extract_opt_str(args, "--max-seq-len")?
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(128),
-                    lr: extract_opt_str(args, "--lr")?
-                        .and_then(|v| v.parse::<f64>().ok())
-                        .unwrap_or(5e-3),
-                    seed: extract_opt_str(args, "--seed")?
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(42),
+                    rank,
+                    alpha,
+                    steps,
+                    max_seq_len,
+                    lr,
+                    seed,
                     run_id: extract_opt_str(args, "--run-id")?
                         .unwrap_or("lora-run")
                         .to_string(),
@@ -528,7 +772,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     &cfg,
                 )?;
                 return Ok(format!(
-                    "tv-train lora: mode=real-lora artifact_id={} base_model={} base_sha256={} adapter_sha256={} target_layer={} rank={} steps={} supervised_tokens={} loss_start={:.6} loss_end={:.6} lora_a_delta={:.6} lora_b_delta={:.6}",
+                    "tv-train lora: mode=real-lora requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} adapter_sha256={} target_layer={} rank={} steps={} supervised_tokens={} loss_start={:.6} loss_end={:.6} lora_a_delta={:.6} lora_b_delta={:.6}",
                     rep.artifact_id,
                     rep.base_model_id,
                     &rep.base_sha256_after[..12],
@@ -553,7 +797,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let br = init_dora_branch("cli-dora", &w, 8, 8, &cfg)?;
             let (_y, grads) = lora_forward_and_backward(&[0.5; 8], &w, &[1.0; 8], 1, 8, 8, &br)?;
             Ok(format!(
-                "tv-train lora: mode=micro-demo rank={} d_b_len={}",
+                "tv-train lora: mode=micro-demo requested_backend={req_be} actual_backend={act_be} rank={} d_b_len={}",
                 br.rank,
                 grads.d_lora_b.len()
             ))
@@ -610,18 +854,35 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "eval" => {
+            validate_known_flags(
+                args,
+                &[
+                    "--dataset",
+                    "-d",
+                    "--task",
+                    "--model",
+                    "--adapter",
+                    "--fpr-gate",
+                    "--max-new-tokens",
+                ],
+                &["--strict", "--demo-fpr"],
+            )?;
             if let Some(ds) = extract_dataset_arg(args)? {
                 let task = extract_opt_str(args, "--task")?.unwrap_or("classification");
                 let model = extract_opt_str(args, "--model")?.map(Path::new);
                 let adapter = extract_opt_str(args, "--adapter")?.map(Path::new);
                 return match task {
                     "classification" => {
-                        let fpr_gate = extract_opt_str(args, "--fpr-gate")?
-                            .and_then(|v| v.parse::<f64>().ok())
-                            .unwrap_or(0.001);
-                        let rep = run_real_classification_eval(Path::new(ds), model, fpr_gate)?;
+                        let fpr_gate = parse_opt_f64_strict(args, "--fpr-gate", 0.001, Some(0.0))?;
+                        let rep = run_real_classification_eval_with_adapter(
+                            Path::new(ds),
+                            model,
+                            adapter,
+                            fpr_gate,
+                        )?;
                         Ok(format!(
-                            "tv-train eval: task=classification total={} benign_n={} threat_n={} fp={} tp={} upper95_fpr={:.6} fpr_gate={:.6} meets_gate={}",
+                            "tv-train eval: task=classification eval_mode={} total={} benign_n={} threat_n={} fp={} tp={} upper95_fpr={:.6} fpr_gate={:.6} meets_gate={}",
+                            rep.eval_mode,
                             rep.total_samples,
                             rep.benign_total,
                             rep.threat_total,
@@ -636,17 +897,17 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         let m = model.ok_or(CoreError::Config(
                             "generation eval requires explicit --model <hf-dir>",
                         ))?;
-                        let max_new = extract_opt_str(args, "--max-new-tokens")?
-                            .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(16);
+                        let max_new = parse_opt_usize_strict(args, "--max-new-tokens", 16, 1)?;
                         let rep = run_real_generation_eval(Path::new(ds), m, adapter, max_new)?;
                         Ok(format!(
-                            "tv-train eval: task=generation total={} supervised_tokens={} val_loss={:.6} ppl={:.4} exact_matches={} task_score={:.4}",
+                            "tv-train eval: task=generation total={} supervised_tokens={} val_loss={:.6} ppl={:.4} exact_matches={} prefix_matches={} budget={} task_score={:.4}",
                             rep.total_samples,
                             rep.supervised_tokens,
                             rep.mean_val_loss,
                             rep.perplexity,
                             rep.exact_matches,
+                            rep.prefix_matches,
+                            rep.max_new_tokens_budget,
                             rep.task_score,
                         ))
                     }
@@ -720,14 +981,21 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             }
             run_legacy_tier0_export_verify("verify")
         }
+        "capabilities" => {
+            let cuda_compiled = cfg!(feature = "cuda");
+            let metal_compiled = cfg!(feature = "metal");
+            Ok(format!(
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_verified=false metal_feature_compiled={metal_compiled} metal_backward_verified=false formats=tv-lora-v1,tv-head-v1,TVCKPT17"
+            ))
+        }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | help"
+            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | help"
         )
         .to_string()),
-        _ => Ok(format!(
-            "tv-train unknown subcommand `{subcmd}`; run `tv-train help`"
+        _ => Err(CoreError::Config(
+            "unknown tv-train subcommand; run `tv-train help`",
         )),
     }
 }
@@ -766,6 +1034,10 @@ fn run_legacy_tier0_export_verify(subcmd: &str) -> CoreResult<String> {
 mod rsi_tests;
 
 #[cfg(test)]
+#[path = "pt_v21_tests.rs"]
+mod pt_v21_tests;
+
+#[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
@@ -773,11 +1045,29 @@ mod tests {
     #[test]
     fn tv_train_cli_executes_all_ten_training_distillation_and_export_subcommands() {
         for cmd in [
-            "smoke", "sft", "dpo", "lora", "qlora", "distill", "prune", "eval", "verify", "help",
+            "capabilities",
+            "smoke",
+            "sft",
+            "lora",
+            "qlora",
+            "distill",
+            "prune",
+            "eval",
+            "verify",
+            "help",
         ] {
             let out = execute_tv_train_args(&["tv-train".to_string(), cmd.to_string()]).unwrap();
             assert!(!out.is_empty(), "empty output for {cmd}");
         }
+        let dpo_demo = execute_tv_train_args(&[
+            "tv-train".to_string(),
+            "dpo".to_string(),
+            "--demo".to_string(),
+        ])
+        .unwrap();
+        assert!(dpo_demo.contains("mode=demo_unverified"));
+        assert!(execute_tv_train_args(&["tv-train".to_string(), "dpo".to_string()]).is_err());
+        assert!(execute_tv_train_args(&["tv-train".to_string(), "bogus".to_string()]).is_err());
     }
 
     fn extract_metric_f64(output: &str, key: &str) -> f64 {

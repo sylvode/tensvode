@@ -220,13 +220,14 @@ pub fn last_oproj_lora_loss_and_grads(
         matvec_rowmajor_f64(&fh, w_lm, h_dim, v_dim, &mut logits);
 
         let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let z_tgt = logits[tgt];
         let mut sum_exp = 0.0_f64;
         for l in &mut logits {
             *l = (*l - max_l).exp();
             sum_exp += *l;
         }
-        let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
-        total_loss += -p_tgt.ln();
+        let log_z = max_l + sum_exp.ln();
+        total_loss += log_z - z_tgt;
 
         // 4. Backward: d_logits -> d_fh -> d_x_out
         let inv_sum = 1.0 / sum_exp;

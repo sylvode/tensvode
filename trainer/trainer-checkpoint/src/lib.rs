@@ -5,8 +5,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use tensvode_core_error::{CoreError, CoreResult};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_CHECKPOINT_TENSORS: usize = 1_000_000;
+const MAX_CHECKPOINT_BYTES: usize = 8 * 1024 * 1024 * 1024;
 use tensvode_core_types::ParamId;
 use tensvode_optimizer_state::{OptimizerStateSnapshot, ParamMomentState};
 use tensvode_trainer_rng::{SplitMixStream, TrainerRngSuite};
@@ -44,7 +49,9 @@ impl TrainingCheckpoint {
         }
     }
 
-    pub fn save_atomic(&self, dst_path: &Path) -> CoreResult<()> {
+    /// Encodes the checkpoint payload in memory without touching disk.
+    #[must_use]
+    pub fn encode_bytes(&self) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(b"TVCKPT16");
         buf.extend_from_slice(&self.global_step.to_le_bytes());
@@ -75,20 +82,33 @@ impl TrainingCheckpoint {
                 buf.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
+        buf
+    }
 
-        let tmp = dst_path.with_extension("ckpt.tmp");
+    pub fn save_atomic(&self, dst_path: &Path) -> CoreResult<()> {
+        let buf = self.encode_bytes();
+        let tmp = unique_sibling_tmp(dst_path, "ckpt.tmp");
         durable_write_atomic(&tmp, dst_path, &buf)?;
         Ok(())
     }
 
-    pub fn load_readonly(path: &Path) -> CoreResult<Self> {
-        let raw = fs::read(path).map_err(|e| CoreError::IoError(e.to_string()))?;
+    /// Decodes a `TVCKPT16` checkpoint strictly from memory, validating bounds, duplicate IDs,
+    /// float finiteness, and exact trailing-byte consumption.
+    pub fn decode_bytes(raw: &[u8]) -> CoreResult<Self> {
+        if raw.len() > MAX_CHECKPOINT_BYTES {
+            return Err(CoreError::ArtifactCorrupted(
+                "TVCKPT16 checkpoint exceeds maximum allowed byte size",
+            ));
+        }
         if raw.len() < 84 || &raw[..8] != b"TVCKPT16" {
             return Err(CoreError::ArtifactCorrupted("invalid TVCKPT16 header"));
         }
         let mut pos = 8_usize;
         let read_u64 = |p: &mut usize| -> CoreResult<u64> {
-            if *p + 8 > raw.len() {
+            let end = p
+                .checked_add(8)
+                .ok_or(CoreError::ArtifactCorrupted("checkpoint offset overflow"))?;
+            if end > raw.len() {
                 return Err(CoreError::ArtifactCorrupted("truncated u64 in checkpoint"));
             }
             let v = u64::from_le_bytes([
@@ -101,15 +121,18 @@ impl TrainingCheckpoint {
                 raw[*p + 6],
                 raw[*p + 7],
             ]);
-            *p += 8;
+            *p = end;
             Ok(v)
         };
         let read_u32 = |p: &mut usize| -> CoreResult<u32> {
-            if *p + 4 > raw.len() {
+            let end = p
+                .checked_add(4)
+                .ok_or(CoreError::ArtifactCorrupted("checkpoint offset overflow"))?;
+            if end > raw.len() {
                 return Err(CoreError::ArtifactCorrupted("truncated u32 in checkpoint"));
             }
             let v = u32::from_le_bytes([raw[*p], raw[*p + 1], raw[*p + 2], raw[*p + 3]]);
-            *p += 4;
+            *p = end;
             Ok(v)
         };
 
@@ -117,6 +140,11 @@ impl TrainingCheckpoint {
         let epoch = read_u64(&mut pos)?;
         let sampler_cursor = read_u64(&mut pos)? as usize;
         let loss_scaler_scale = f64::from_bits(read_u64(&mut pos)?);
+        if !loss_scaler_scale.is_finite() {
+            return Err(CoreError::ArtifactCorrupted(
+                "non-finite loss_scaler_scale in checkpoint",
+            ));
+        }
         let loss_scaler_consecutive_finite = read_u64(&mut pos)?;
         let rng_states = [
             read_u64(&mut pos)?,
@@ -126,38 +154,99 @@ impl TrainingCheckpoint {
         ];
 
         let nw = read_u32(&mut pos)? as usize;
+        if nw > MAX_CHECKPOINT_TENSORS {
+            return Err(CoreError::ArtifactCorrupted(
+                "checkpoint master_weights count exceeds bound",
+            ));
+        }
         let mut master_weights = BTreeMap::new();
         for _ in 0..nw {
             let pid = ParamId(read_u32(&mut pos)?);
             let len = read_u32(&mut pos)? as usize;
+            let bytes_needed = len
+                .checked_mul(4)
+                .ok_or(CoreError::ArtifactCorrupted("tensor byte size overflow"))?;
+            if pos.checked_add(bytes_needed).is_none_or(|e| e > raw.len()) {
+                return Err(CoreError::ArtifactCorrupted(
+                    "truncated master_weights payload in checkpoint",
+                ));
+            }
             let mut vec = Vec::with_capacity(len);
             for _ in 0..len {
-                vec.push(f32::from_bits(read_u32(&mut pos)?));
+                let val = f32::from_bits(read_u32(&mut pos)?);
+                if !val.is_finite() {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "non-finite master weight in checkpoint",
+                    ));
+                }
+                vec.push(val);
             }
-            master_weights.insert(pid, vec);
+            if master_weights.insert(pid, vec).is_some() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "duplicate ParamId in checkpoint master_weights",
+                ));
+            }
         }
 
         let step_count = read_u64(&mut pos)?;
         let nm = read_u32(&mut pos)? as usize;
+        if nm > MAX_CHECKPOINT_TENSORS {
+            return Err(CoreError::ArtifactCorrupted(
+                "checkpoint moments count exceeds bound",
+            ));
+        }
         let mut moments = BTreeMap::new();
         for _ in 0..nm {
             let pid = ParamId(read_u32(&mut pos)?);
             let len = read_u32(&mut pos)? as usize;
+            let bytes_needed = len
+                .checked_mul(8)
+                .ok_or(CoreError::ArtifactCorrupted("moment byte size overflow"))?;
+            if pos.checked_add(bytes_needed).is_none_or(|e| e > raw.len()) {
+                return Err(CoreError::ArtifactCorrupted(
+                    "truncated optimizer moment payload in checkpoint",
+                ));
+            }
             let mut exp_avg = Vec::with_capacity(len);
             let mut exp_avg_sq = Vec::with_capacity(len);
             for _ in 0..len {
-                exp_avg.push(f32::from_bits(read_u32(&mut pos)?));
+                let val = f32::from_bits(read_u32(&mut pos)?);
+                if !val.is_finite() {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "non-finite exp_avg in checkpoint",
+                    ));
+                }
+                exp_avg.push(val);
             }
             for _ in 0..len {
-                exp_avg_sq.push(f32::from_bits(read_u32(&mut pos)?));
+                let val = f32::from_bits(read_u32(&mut pos)?);
+                if !val.is_finite() {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "non-finite exp_avg_sq in checkpoint",
+                    ));
+                }
+                exp_avg_sq.push(val);
             }
-            moments.insert(
-                pid,
-                ParamMomentState {
-                    exp_avg,
-                    exp_avg_sq,
-                },
-            );
+            if moments
+                .insert(
+                    pid,
+                    ParamMomentState {
+                        exp_avg,
+                        exp_avg_sq,
+                    },
+                )
+                .is_some()
+            {
+                return Err(CoreError::ArtifactCorrupted(
+                    "duplicate ParamId in checkpoint moments",
+                ));
+            }
+        }
+
+        if pos != raw.len() {
+            return Err(CoreError::ArtifactCorrupted(
+                "unexpected trailing bytes in TVCKPT16 checkpoint",
+            ));
         }
 
         Ok(Self {
@@ -173,6 +262,25 @@ impl TrainingCheckpoint {
                 moments,
             },
         })
+    }
+
+    pub fn load_readonly(path: &Path) -> CoreResult<Self> {
+        let raw = fs::read(path).map_err(|e| CoreError::IoError(e.to_string()))?;
+        Self::decode_bytes(&raw)
+    }
+}
+
+fn unique_sibling_tmp(dst_path: &Path, suffix: &str) -> PathBuf {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let base_name = dst_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("checkpoint");
+    let file_name = format!(".{base_name}.{pid}.{seq}.{suffix}");
+    match dst_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
     }
 }
 

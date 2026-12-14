@@ -46,7 +46,12 @@ def ok(msg: str) -> None:
 
 
 def run_cmd(
-    cmd: list[str], *, expect_ok: bool = True, timeout: int = 300
+    cmd: list[str],
+    *,
+    expect_ok: bool = True,
+    timeout: int = 300,
+    allowed_fail_codes: tuple[int, ...] = (1, 2, 3, 4),
+    expect_err_substr: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
         cmd,
@@ -60,11 +65,25 @@ def run_cmd(
             f"Command failed (rc={proc.returncode}): {' '.join(cmd)}\n"
             f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
         )
-    if not expect_ok and proc.returncode == 0:
-        fail(
-            f"Command unexpectedly succeeded: {' '.join(cmd)}\n"
-            f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
-        )
+    if not expect_ok:
+        if proc.returncode == 0:
+            fail(
+                f"Command unexpectedly succeeded: {' '.join(cmd)}\n"
+                f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+            )
+        if proc.returncode not in allowed_fail_codes:
+            fail(
+                f"Negative test exited with unrelated code {proc.returncode} "
+                f"(allowed={allowed_fail_codes}): {' '.join(cmd)}\n"
+                f"--- stdout ---\n{proc.stdout}\n--- stderr ---\n{proc.stderr}"
+            )
+        if expect_err_substr is not None:
+            combined = proc.stdout + "\n" + proc.stderr
+            if expect_err_substr not in combined:
+                fail(
+                    f"Negative test missing expected error `{expect_err_substr}`: {' '.join(cmd)}\n"
+                    f"--- combined ---\n{combined}"
+                )
     return proc
 
 
@@ -389,8 +408,15 @@ def write_rsi_datasets(work_dir: Path) -> tuple[Path, Path, Path]:
     }
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
+    # R01: Strictly disjoint held-out validation set (0/4 overlap with training pairs/groups).
+    heldout_pairs = [
+        ("rsi-val-001", "grp-val-mem", "Codeword for memory arena isolation?", "ARENA-ISOLATED-OK"),
+        ("rsi-val-002", "grp-val-ce", "Codeword for stable logsumexp loss?", "LOGSUMEXP-EXACT-OK"),
+        ("rsi-val-003", "grp-val-kl", "Codeword for reverse KL reference?", "REVKL-FROZEN-OK"),
+        ("rsi-val-004", "grp-val-r12", "Codeword for reward evidence gate?", "REWARD-TRUTH-OK"),
+    ]
     eval_lines = []
-    for _, _, q, a in pairs:
+    for _, _, q, a in heldout_pairs:
         prompt = (
             f"<|im_start|>system\n{sys_msg}<|im_end|>\n"
             f"<|im_start|>user\n{q}<|im_end|>\n"
