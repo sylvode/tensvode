@@ -464,8 +464,12 @@ impl InferenceRuntime {
     where
         F: FnMut(&str) -> CoreResult<()>,
     {
-        let resident_cap =
-            (self.model.config.max_context_window as usize).min(RESIDENT_MAX_SEQ_LEN);
+        let seq_cap = std::env::var("TV_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(RESIDENT_MAX_SEQ_LEN);
+        let resident_cap = (self.model.config.max_context_window as usize).min(seq_cap);
         let resident_speculative_eligible = req.draft_k > 0
             && req.sampling.temperature <= 0.0
             && (req.sampling.repetition_penalty - 1.0).abs() <= f64::EPSILON;
