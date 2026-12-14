@@ -389,7 +389,11 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_output_cap = state.backend.context_length().clamp(1, 32_768);
+    let max_output_cap = state
+        .active_payload()
+        .backend
+        .context_length()
+        .clamp(1, 32_768);
     let max_tokens = root
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
@@ -451,10 +455,13 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
             }
             Ok(())
         };
-        match state
-            .backend
-            .generate_with_callback(prompt, &[], &opts, req_seq, Some(&mut on_delta))
-        {
+        match state.active_payload().backend.generate_with_callback(
+            prompt,
+            &[],
+            &opts,
+            req_seq,
+            Some(&mut on_delta),
+        ) {
             Ok(out) => {
                 let mut fin = String::from("data: {\"id\":");
                 write_json_string(&mut fin, &cmpl_id);
@@ -594,7 +601,8 @@ pub(super) fn handle_embeddings(stream: &mut TcpStream, state: &ServerState, raw
     let mut prompt_tokens = 0_usize;
     let mut data_json = String::from("[");
     for (idx, text) in inputs.iter().enumerate() {
-        let embed_res: CoreResult<(Vec<f32>, usize)> = match &state.backend {
+        let snap = state.active_payload();
+        let embed_res: CoreResult<(Vec<f32>, usize)> = match &snap.backend {
             ServeBackend::Qwen4(engine) => engine.embed_text(text),
             ServeBackend::Tier0(engine) => {
                 let req = EmbedRequest {
@@ -763,7 +771,11 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_output_cap = state.backend.context_length().clamp(1, 32_768);
+    let max_output_cap = state
+        .active_payload()
+        .backend
+        .context_length()
+        .clamp(1, 32_768);
     let max_tokens = root
         .get("max_output_tokens")
         .or_else(|| root.get("max_tokens"))
@@ -775,7 +787,8 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .and_then(JsonValue::as_f64)
         .map_or(0.0_f32, |v| (v as f32).max(0.0));
 
-    let prompt = match &state.backend {
+    let snap_resp = state.active_payload();
+    let prompt = match &snap_resp.backend {
         ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
         _ => render_qwen4_chat_prompt(&messages, &[]),
     };
@@ -1014,9 +1027,10 @@ mod tests {
     fn extended_openai_endpoints_completions_embeddings_and_responses_work() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let state = Arc::new(ServerState {
-            model_id: "qwen4-test".to_string(),
-            backend: ServeBackend::Mock(Box::new(|prompt, _max_t, _temp| {
+        let state = Arc::new(ServerState::new_state(
+            "qwen4-test".to_string(),
+            None,
+            ServeBackend::Mock(Box::new(|prompt, _max_t, _temp| {
                 Ok(BackendGenerateOutput {
                     text: format!("ok:{}", prompt.len()),
                     prompt_tokens: 4,
@@ -1028,8 +1042,7 @@ mod tests {
                     decode_tok_s: 200.0,
                 })
             })),
-            request_counter: AtomicU64::new(0),
-            receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+            tensvode_engine_sdk::compute_model_identity_receipt(
                 None,
                 "qwen4-test",
                 "mock",
@@ -1037,9 +1050,8 @@ mod tests {
                 None,
             )
             .unwrap(),
-            batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
-            pd: PdRuntimeTracker::disabled(),
-        });
+            PdRuntimeTracker::disabled(),
+        ));
         let srv_state = Arc::clone(&state);
         let srv = std::thread::spawn(move || {
             super::super::serve_on_listener(&listener, srv_state, Some(3)).unwrap()
@@ -1104,9 +1116,10 @@ mod tests {
             pd_peer: Some(decode_addr.to_string()),
         })
         .unwrap();
-        let state = Arc::new(ServerState {
-            model_id: "qwen4-pd-test".to_string(),
-            backend: ServeBackend::Mock(Box::new(|_p, _m, _t| {
+        let state = Arc::new(ServerState::new_state(
+            "qwen4-pd-test".to_string(),
+            None,
+            ServeBackend::Mock(Box::new(|_p, _m, _t| {
                 Ok(BackendGenerateOutput {
                     text: "ok".to_string(),
                     prompt_tokens: 1,
@@ -1118,8 +1131,7 @@ mod tests {
                     decode_tok_s: 100.0,
                 })
             })),
-            request_counter: AtomicU64::new(0),
-            receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+            tensvode_engine_sdk::compute_model_identity_receipt(
                 None,
                 "qwen4-pd-test",
                 "mock",
@@ -1127,9 +1139,8 @@ mod tests {
                 None,
             )
             .unwrap(),
-            batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
             pd,
-        });
+        ));
         let srv_state = Arc::clone(&state);
         let srv = std::thread::spawn(move || {
             super::super::serve_on_listener(&listener, srv_state, Some(2)).unwrap()

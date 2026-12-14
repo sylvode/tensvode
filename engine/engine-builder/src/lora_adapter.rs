@@ -418,8 +418,11 @@ pub fn resolve_target_linear_mut<'a>(
         "k_proj" => Ok(&mut block.1.k_proj),
         "v_proj" => Ok(&mut block.1.v_proj),
         "o_proj" => Ok(&mut block.1.o_proj),
+        "gate_proj" | "ffn_gate" => Ok(&mut block.3.gate_proj),
+        "up_proj" | "ffn_up" => Ok(&mut block.3.up_proj),
+        "down_proj" | "ffn_down" => Ok(&mut block.3.down_proj),
         _ => Err(CoreError::ArtifactVerify(
-            "unsupported GQA projection in LoRA target_layer",
+            "unsupported GQA/FFN projection in LoRA target_layer",
         )),
     }
 }
@@ -781,7 +784,7 @@ impl EngineBuilder {
     }
 }
 
-fn atomic_write(dst: &Path, data: &[u8]) -> CoreResult<()> {
+pub(crate) fn atomic_write(dst: &Path, data: &[u8]) -> CoreResult<()> {
     let tmp = dst.with_extension("tmp");
     std::fs::write(&tmp, data)
         .map_err(|e| CoreError::IoError(format!("failed to write {}: {e}", tmp.display())))?;
@@ -795,7 +798,7 @@ fn atomic_write(dst: &Path, data: &[u8]) -> CoreResult<()> {
     Ok(())
 }
 
-fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
+pub(crate) fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
     if !first {
         out.push(',');
     }

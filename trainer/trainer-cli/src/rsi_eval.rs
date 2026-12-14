@@ -15,7 +15,7 @@ use tensvode_core_types::{IsolationDomainId, RequestId, TokenId};
 use tensvode_engine_core::{
     ClassifyRequest, GenerateRequest, LengthOverflowPolicy, SamplingParams,
 };
-use tensvode_engine_sdk::{load_hf_engine_with_lora, load_local_model_engine};
+use tensvode_engine_sdk::{load_hf_engine_with_any_lora, load_local_model_engine};
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_state::MaterializedModelState;
 use tensvode_trainer_eval::evaluate_fpr_clopper_pearson_95;
@@ -86,7 +86,7 @@ pub fn run_real_classification_eval_with_adapter(
 
     let (engine, eval_mode) = match (model_path, adapter_path) {
         (Some(m), Some(adp)) => (
-            Some(load_hf_engine_with_lora(m, adp)?.0),
+            Some(load_hf_engine_with_any_lora(m, adp)?.0),
             "live_model_adapter",
         ),
         (Some(m), None) => (Some(load_local_model_engine(m)?), "live_model"),
@@ -225,7 +225,7 @@ pub fn run_real_generation_eval(
     }
 
     let engine = match adapter_path {
-        Some(adp) => load_hf_engine_with_lora(model_path, adp)?.0,
+        Some(adp) => load_hf_engine_with_any_lora(model_path, adp)?.0,
         None => load_local_model_engine(model_path)?,
     };
     let tok_bytes = std::fs::read(model_path.join("tokenizer.json"))

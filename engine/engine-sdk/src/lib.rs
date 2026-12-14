@@ -8,15 +8,18 @@ pub use tensvode_engine_builder::{
     AudioEncoderConfig, AudioGgufEncoder, DecodedRgbImage, DeepSeekMlaConfig, EncodedAudioTokens,
     EncodedVideoTokens, EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler,
     ExpertStreamingMetrics, Gemma3AttentionConfig, Inkling2ChatSession, Inkling2GgufEngine,
-    Llama4IropeConfig, LookaheadMode, LoraAdapterBundle, MlaCompressedKvCache, MlxAffineMatrix,
-    MlxQuantConfig, MmprojGgufVisionEncoder, MobileExecutionPlan, MobileMemoryBudgetInput,
-    MobileMemoryBudgetPlan, MobileModelFamily, MobilePlanError, ModelIdentityReceipt,
-    ModelProbeReport, MultimodalEmbeddingSplicer, MultimodalSpan, PdTcpWireClient, PdTcpWireServer,
+    Llama4IropeConfig, LoadedLoraAdapter, LookaheadMode, LoraAdapterBundle, MlaCompressedKvCache,
+    MlxAffineMatrix, MlxQuantConfig, MmprojGgufVisionEncoder, MobileExecutionPlan,
+    MobileMemoryBudgetInput, MobileMemoryBudgetPlan, MobileModelFamily, MobilePlanError,
+    ModelIdentityReceipt, ModelProbeReport, MultiLoraAdapterBundle, MultiLoraTargetEntry,
+    MultimodalEmbeddingSplicer, MultimodalSpan, PdTcpWireClient, PdTcpWireServer,
     PdWireStateBundle, PdWireTransferReceipt, PortableScalarBackend, QuantBackendSupportRow,
     Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, Qwen4MultiSlotBatchReport,
     Qwen4SlotOutput, ReclaimOutcome, RequestedMobileBackend, SafetensorsDirProbe,
-    ShardReceiptEntry, SplicedMultimodalSequence, TV_LORA_SCHEMA_VERSION, VideoEncoderConfig,
-    VideoGgufEncoder, apply_lora_to_model, compute_model_identity_receipt, discover_sibling_mmproj,
+    ShardReceiptEntry, SplicedMultimodalSequence, TV_LORA_SCHEMA_VERSION,
+    TV_LORA_V2_SCHEMA_VERSION, VideoEncoderConfig, VideoGgufEncoder, apply_lora_to_model,
+    apply_multi_lora_to_model, compute_model_identity_receipt,
+    compute_model_identity_receipt_with_any_lora, discover_sibling_mmproj,
     format_inkling2_turn_prompt, gemma3_gqa_decode_step, ggml_type_name, is_inkling2_loop_gguf,
     is_qwen4exp_gguf, plan_mobile_execution, probe_local_model, probe_safetensors_dir,
     quant_backend_support_matrix, resolve_mobile_backend, resolve_target_linear_mut,
@@ -86,6 +89,13 @@ pub fn load_hf_engine_with_lora(
     adapter_dir: &std::path::Path,
 ) -> CoreResult<(TensvodeEngine, LoraAdapterBundle)> {
     EngineBuilder::new().build_from_hf_directory_with_lora(model_dir, adapter_dir)
+}
+
+pub fn load_hf_engine_with_any_lora(
+    model_dir: &std::path::Path,
+    adapter_dir: &std::path::Path,
+) -> CoreResult<(TensvodeEngine, LoadedLoraAdapter)> {
+    EngineBuilder::new().build_from_hf_directory_with_any_lora(model_dir, adapter_dir)
 }
 
 pub fn load_gguf_engine(gguf_path: &std::path::Path) -> CoreResult<TensvodeEngine> {

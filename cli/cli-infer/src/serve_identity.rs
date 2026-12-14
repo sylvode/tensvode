@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine, compute_model_identity_receipt,
-    create_tier0_engine, is_inkling2_loop_gguf, is_qwen4exp_gguf, load_hf_engine_with_lora,
-    load_local_model_engine,
+    compute_model_identity_receipt_with_any_lora, create_tier0_engine, is_inkling2_loop_gguf,
+    is_qwen4exp_gguf, load_hf_engine_with_any_lora, load_local_model_engine,
 };
 
 use super::{ServeBackend, ServePdOptions, ServerState, write_json_string};
@@ -84,14 +84,14 @@ pub(super) fn load_serve_backend_and_receipt(
     }
 
     if let Some(adapter_dir) = opts.adapter_dir.as_deref() {
-        let (engine, adapter) = load_hf_engine_with_lora(path, adapter_dir)?;
+        let (engine, adapter) = load_hf_engine_with_any_lora(path, adapter_dir)?;
         let id = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("tensvode-local")
             .to_string();
         let backend = ServeBackend::Tier0(Box::new(engine));
-        let receipt = compute_model_identity_receipt(
+        let receipt = compute_model_identity_receipt_with_any_lora(
             Some(path),
             &id,
             backend.backend_label(),
@@ -138,13 +138,15 @@ pub(super) fn load_serve_backend_and_receipt(
 }
 
 pub(super) fn format_health_json(state: &ServerState) -> String {
-    let r = &state.receipt;
+    let snap = state.active_payload();
+    let r = &snap.receipt;
+    let backend_label = snap.backend.backend_label();
     let mut body = String::from("{\"status\":\"ok\",\"model\":");
     write_json_string(&mut body, &state.model_id);
     body.push_str(",\"model_id\":");
     write_json_string(&mut body, &state.model_id);
     body.push_str(",\"backend\":");
-    write_json_string(&mut body, state.backend.backend_label());
+    write_json_string(&mut body, backend_label);
     body.push_str(",\"quantization\":");
     write_json_string(&mut body, &r.quantization);
     body.push_str(",\"base_sha256\":");
@@ -169,14 +171,16 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
 }
 
 pub(super) fn format_models_json(state: &ServerState) -> String {
-    let ctx = state.backend.context_length();
-    let r = &state.receipt;
+    let snap = state.active_payload();
+    let ctx = snap.backend.context_length();
+    let backend_label = snap.backend.backend_label();
+    let r = &snap.receipt;
     let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
     write_json_string(&mut body, &state.model_id);
     body.push_str(",\"model_id\":");
     write_json_string(&mut body, &state.model_id);
     body.push_str(",\"object\":\"model\",\"owned_by\":\"tensvode\",\"backend\":");
-    write_json_string(&mut body, state.backend.backend_label());
+    write_json_string(&mut body, backend_label);
     body.push_str(",\"quantization\":");
     write_json_string(&mut body, &r.quantization);
     body.push_str(",\"base_sha256\":");

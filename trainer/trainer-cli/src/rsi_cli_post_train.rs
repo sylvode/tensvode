@@ -9,12 +9,13 @@ use std::path::Path;
 use tensvode_core_error::{CoreError, CoreResult};
 
 use crate::rsi_advanced_pt::{
-    PairedTaskOutcome, PpoKlPlacement, evaluate_paired_cluster_bootstrap,
+    PairedTaskOutcome, PpoKlPlacement, ThreeWayReleaseDecision, evaluate_paired_cluster_bootstrap,
     outcome_rm_pairwise_loss_and_grad, prm_locate_first_error, prm_prefix_causal_scores,
-    run_ppo_actor_critic_step,
+    run_ppo_actor_critic_step, write_immutable_evidence_bundle,
 };
 use crate::rsi_contracts::{
-    EvidenceRecord, ExecutionOutcome, SCHEMA_EVIDENCE_V1, SCHEMA_REWARD_V1,
+    CanonicalSplit, EvidenceRecord, ExecutionOutcome, SCHEMA_EVIDENCE_V1, SCHEMA_REWARD_V1,
+    SCHEMA_SPLIT_REGISTRY_V1, SplitIsolationRegistry, SplitRegistryEntry, normalized_task_digest,
 };
 use crate::rsi_json::{RsiJson, parse_json, write_escaped_str};
 use crate::rsi_rollout_grpo::{
@@ -352,12 +353,138 @@ fn run_score_cli(args: &[String]) -> CoreResult<String> {
     ))
 }
 
+/// Validates a PRX `tv-split-registry-v1` JSONL file for strict zero-overlap `R01` isolation
+/// across `train | validation | sealed_test` and ensures none of the ingested training `group_id`s
+/// collide with `validation` or `sealed_test` splits.
+pub fn verify_split_registry_jsonl(
+    registry_path: &Path,
+    ingested_train_groups: &[&str],
+) -> CoreResult<usize> {
+    let raw = std::fs::read_to_string(registry_path).map_err(|_| {
+        CoreError::Config("failed to read --split-registry JSONL file (ensure path exists)")
+    })?;
+    let mut reg = SplitIsolationRegistry::default();
+    let mut non_train_groups = std::collections::BTreeSet::new();
+    let mut count = 0_usize;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj = parse_json(trimmed)?;
+        let schema = required_str(&obj, "schema_version")?;
+        if schema != SCHEMA_SPLIT_REGISTRY_V1 {
+            return Err(CoreError::ArtifactVerify(
+                "split registry schema_version must be tv-split-registry-v1",
+            ));
+        }
+        let split_str = required_str(&obj, "split")?;
+        let split = CanonicalSplit::parse_strict(split_str)?;
+        let root_task = required_str(&obj, "root_task")?.to_string();
+        let split_group_id = required_str(&obj, "split_group_id")?.to_string();
+        let normalized_digest = obj
+            .get("normalized_digest")
+            .or_else(|| obj.get("normalized_task_digest"))
+            .and_then(RsiJson::as_str)
+            .map(ToString::to_string)
+            .or_else(|| {
+                obj.get("task_text")
+                    .and_then(RsiJson::as_str)
+                    .map(normalized_task_digest)
+            })
+            .ok_or(CoreError::ArtifactVerify(
+                "split registry entry requires normalized_digest or task_text",
+            ))?;
+        let source_id = obj
+            .get("source_id")
+            .and_then(RsiJson::as_str)
+            .unwrap_or("prx")
+            .to_string();
+        let repo_commit = obj
+            .get("repo_commit")
+            .and_then(RsiJson::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let derived_from_patch = obj
+            .get("derived_from_patch")
+            .and_then(RsiJson::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if split != CanonicalSplit::Train {
+            non_train_groups.insert(split_group_id.clone());
+        }
+        reg.register(&SplitRegistryEntry {
+            split_group_id,
+            source_id,
+            repo_commit,
+            root_task,
+            normalized_digest,
+            split,
+            derived_from_patch,
+        })?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(CoreError::ArtifactVerify(
+            "split registry JSONL contained zero entries",
+        ));
+    }
+    for &gid in ingested_train_groups {
+        if non_train_groups.contains(gid) {
+            return Err(CoreError::ArtifactVerify(
+                "R01 cross-split leakage: ingested training group_id appears in validation/sealed_test registry",
+            ));
+        }
+    }
+    Ok(count)
+}
+
 fn run_rm_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(args, &["--backend"], &["--demo"])?;
+    validate_known_flags(args, &["--pairs", "--backend"], &["--demo"])?;
     let _ = resolve_training_backend(args)?;
+    if let Some(path) = extract_opt_str(args, "--pairs")? {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|_| CoreError::Config("failed to read --pairs JSONL file"))?;
+        let mut total = 0_usize;
+        let mut correct = 0_usize;
+        let mut loss_sum = 0.0_f64;
+        let mut margin_sum = 0.0_f64;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = parse_json(trimmed)?;
+            let s_pos = obj
+                .get("s_pos")
+                .and_then(RsiJson::as_f64)
+                .ok_or(CoreError::ArtifactVerify("RM pair missing finite `s_pos`"))?;
+            let s_neg = obj
+                .get("s_neg")
+                .and_then(RsiJson::as_f64)
+                .ok_or(CoreError::ArtifactVerify("RM pair missing finite `s_neg`"))?;
+            let (loss, margin, _, _) = outcome_rm_pairwise_loss_and_grad(s_pos, s_neg);
+            total += 1;
+            if margin > 0.0 {
+                correct += 1;
+            }
+            loss_sum += loss;
+            margin_sum += margin;
+        }
+        if total == 0 {
+            return Err(CoreError::ArtifactVerify("RM --pairs JSONL is empty"));
+        }
+        let inv = 1.0 / (total as f64);
+        return Ok(format!(
+            "tv-train rm: mode=real-rm pairs={total} mean_loss={:.6} mean_margin={:.6} accuracy={:.4}",
+            loss_sum * inv,
+            margin_sum * inv,
+            (correct as f64) * inv,
+        ));
+    }
     if !has_flag(args, "--demo") {
         return Err(CoreError::Config(
-            "rm requires explicit --demo or library outcome_rm_pairwise_loss_and_grad",
+            "rm requires --pairs <pairs.jsonl> (or explicit --demo)",
         ));
     }
     let (loss, margin, d_pos, d_neg) = outcome_rm_pairwise_loss_and_grad(0.8, -0.2);
@@ -367,35 +494,129 @@ fn run_rm_cli(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_prm_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(args, &["--backend"], &["--demo"])?;
+    validate_known_flags(args, &["--steps", "--threshold", "--backend"], &["--demo"])?;
     let _ = resolve_training_backend(args)?;
+    let threshold = parse_opt_f64_strict(args, "--threshold", 0.5, Some(0.0))?;
+    if let Some(path) = extract_opt_str(args, "--steps")? {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|_| CoreError::Config("failed to read --steps JSONL file"))?;
+        let mut feats = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = parse_json(trimmed)?;
+            let f =
+                obj.get("feature")
+                    .and_then(RsiJson::as_f64)
+                    .ok_or(CoreError::ArtifactVerify(
+                        "PRM step record missing finite `feature`",
+                    ))?;
+            feats.push(f);
+        }
+        if feats.is_empty() {
+            return Err(CoreError::ArtifactVerify("PRM --steps JSONL is empty"));
+        }
+        let scores = prm_prefix_causal_scores(&feats, 1.0, 0.25);
+        let first_err = prm_locate_first_error(&scores, threshold);
+        return Ok(format!(
+            "tv-train prm: mode=real-prm steps={} threshold={threshold:.4} first_error_step={first_err:?} last_score={:.6}",
+            scores.len(),
+            scores[scores.len() - 1],
+        ));
+    }
     if !has_flag(args, "--demo") {
         return Err(CoreError::Config(
-            "prm requires explicit --demo or library prm_prefix_causal_scores",
+            "prm requires --steps <steps.jsonl> (or explicit --demo)",
         ));
     }
     let scores = prm_prefix_causal_scores(&[1.5, 1.0, -1.8, -0.5], 1.0, 0.25);
-    let first_err = prm_locate_first_error(&scores, 0.5);
+    let first_err = prm_locate_first_error(&scores, threshold);
     Ok(format!(
-        "tv-train prm: mode=demo_unverified steps={} first_error_step={:?}",
-        scores.len(),
-        first_err
+        "tv-train prm: mode=demo_unverified steps={} first_error_step={first_err:?}",
+        scores.len()
     ))
 }
 
 fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
     validate_known_flags(
         args,
-        &["--clip-delta", "--beta-kl", "--lr", "--backend"],
+        &[
+            "--trajectory",
+            "--clip-delta",
+            "--beta-kl",
+            "--lr",
+            "--backend",
+        ],
         &["--demo"],
     )?;
     let _ = resolve_training_backend(args)?;
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.05, None)?;
     let lr = parse_opt_f64_strict(args, "--lr", 0.1, Some(0.0))?;
+    if let Some(path) = extract_opt_str(args, "--trajectory")? {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|_| CoreError::Config("failed to read --trajectory JSONL file"))?;
+        let mut rewards = Vec::new();
+        let mut values = Vec::new();
+        let mut ratios = Vec::new();
+        let mut kls = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = parse_json(trimmed)?;
+            rewards.push(
+                obj.get("reward")
+                    .and_then(RsiJson::as_f64)
+                    .ok_or(CoreError::ArtifactVerify("PPO row missing finite `reward`"))?,
+            );
+            values.push(
+                obj.get("value")
+                    .and_then(RsiJson::as_f64)
+                    .ok_or(CoreError::ArtifactVerify("PPO row missing finite `value`"))?,
+            );
+            ratios.push(
+                obj.get("ratio")
+                    .and_then(RsiJson::as_f64)
+                    .ok_or(CoreError::ArtifactVerify("PPO row missing finite `ratio`"))?,
+            );
+            kls.push(
+                obj.get("kl")
+                    .and_then(RsiJson::as_f64)
+                    .ok_or(CoreError::ArtifactVerify("PPO row missing finite `kl`"))?,
+            );
+        }
+        let rep = run_ppo_actor_critic_step(
+            &rewards,
+            &mut values,
+            0.0,
+            &ratios,
+            &kls,
+            beta_kl,
+            PpoKlPlacement::InLossOnly,
+            clip_delta,
+            0.99,
+            0.95,
+            0.0,
+            1.0,
+            false,
+            false,
+            lr,
+        )?;
+        return Ok(format!(
+            "tv-train ppo: mode=real-ppo steps={} actor_loss={:.6} critic_loss={:.6} kl_applied_count={}",
+            rewards.len(),
+            rep.actor_loss,
+            rep.critic_loss,
+            rep.kl_applied_count,
+        ));
+    }
     if !has_flag(args, "--demo") {
         return Err(CoreError::Config(
-            "ppo requires explicit --demo or library run_ppo_actor_critic_step",
+            "ppo requires --trajectory <traj.jsonl> (or explicit --demo)",
         ));
     }
     let mut vals = vec![0.4_f64, 0.5_f64];
@@ -425,16 +646,128 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
 fn run_bootstrap_cli(args: &[String]) -> CoreResult<String> {
     validate_known_flags(
         args,
-        &["--iterations", "--seed", "--min-delta-pp", "--backend"],
+        &[
+            "--outcomes",
+            "--out",
+            "--run-id",
+            "--commit",
+            "--scope",
+            "--iterations",
+            "--seed",
+            "--min-delta-pp",
+            "--backend",
+        ],
         &["--demo"],
     )?;
     let _ = resolve_training_backend(args)?;
     let iterations = parse_opt_usize_strict(args, "--iterations", 10_000, 100)?;
     let seed = parse_opt_u64_strict(args, "--seed", 42)?;
     let min_delta_pp = parse_opt_f64_strict(args, "--min-delta-pp", 5.0, None)?;
+    if let Some(outcomes_path) = extract_opt_str(args, "--outcomes")? {
+        let raw = std::fs::read_to_string(outcomes_path)
+            .map_err(|_| CoreError::Config("failed to read --outcomes JSONL file"))?;
+        let mut outcomes = Vec::new();
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = parse_json(trimmed)?;
+            let root_task = required_str(&obj, "root_task")?.to_string();
+            let base_passed = match obj.get("base_passed") {
+                Some(RsiJson::Bool(b)) => *b,
+                _ => {
+                    return Err(CoreError::ArtifactVerify(
+                        "bootstrap outcome missing boolean `base_passed`",
+                    ));
+                }
+            };
+            let cand_passed = match obj.get("cand_passed") {
+                Some(RsiJson::Bool(b)) => *b,
+                _ => {
+                    return Err(CoreError::ArtifactVerify(
+                        "bootstrap outcome missing boolean `cand_passed`",
+                    ));
+                }
+            };
+            outcomes.push(PairedTaskOutcome {
+                root_task,
+                base_passed,
+                cand_passed,
+            });
+        }
+        let rep = evaluate_paired_cluster_bootstrap(&outcomes, iterations, seed, min_delta_pp)?;
+        let mut bundle_info = String::from("none");
+        if let Some(out_root) = extract_opt_str(args, "--out")? {
+            let run_id = extract_opt_str(args, "--run-id")?
+                .ok_or(CoreError::Config(
+                    "bootstrap --out <evidence_dir> requires explicit --run-id <id>",
+                ))?
+                .to_string();
+            let commit_sha = extract_opt_str(args, "--commit")?
+                .unwrap_or("unknown")
+                .to_string();
+            let scope = extract_opt_str(args, "--scope")?
+                .unwrap_or("blind_eval")
+                .to_string();
+            let decision = ThreeWayReleaseDecision {
+                run_id: run_id.clone(),
+                commit_sha,
+                scope,
+                highest_verified_level: if rep.meets_gain_threshold && rep.total_tasks >= 20 {
+                    "BLIND_GAIN_PROVEN".to_string()
+                } else {
+                    "IMPLEMENTATION_VERIFIED_ONLY".to_string()
+                },
+                implementation_ready: true,
+                model_net_gain_proven: rep.meets_gain_threshold && rep.total_tasks >= 20,
+                deploy_ready: false,
+            };
+            let bundle_sha = write_immutable_evidence_bundle(Path::new(out_root), &decision)?;
+            let ev_dir = Path::new(out_root).join(&run_id);
+            let boot_json = format!(
+                "{{\"run_id\":\"{}\",\"decision_sha256\":\"{}\",\"total_tasks\":{},\"clusters\":{},\"both_pass\":{},\"cand_only\":{},\"base_only\":{},\"both_fail\":{},\"base_rate\":{:.6},\"cand_rate\":{:.6},\"delta_pp\":{:.4},\"ci95_low_pp\":{:.4},\"ci95_high_pp\":{:.4},\"bootstrap_iters\":{},\"seed\":{},\"meets_gain_threshold\":{}}}\n",
+                run_id,
+                bundle_sha,
+                rep.total_tasks,
+                rep.clusters,
+                rep.both_pass,
+                rep.cand_only,
+                rep.base_only,
+                rep.both_fail,
+                rep.base_rate,
+                rep.cand_rate,
+                rep.delta_pp,
+                rep.ci95_low_pp,
+                rep.ci95_high_pp,
+                rep.bootstrap_iters,
+                rep.seed,
+                rep.meets_gain_threshold,
+            );
+            std::fs::write(ev_dir.join("bootstrap.json"), boot_json.as_bytes()).map_err(|_| {
+                CoreError::ArtifactVerify("failed to write bootstrap.json into evidence bundle")
+            })?;
+            bundle_info = ev_dir.display().to_string();
+        }
+        return Ok(format!(
+            "tv-train bootstrap: mode=real-bootstrap tasks={} clusters={} both_pass={} cand_only={} base_only={} both_fail={} delta_pp={:.2} ci95=[{:.2},{:.2}] meets_gain={} iters={} evidence={}",
+            rep.total_tasks,
+            rep.clusters,
+            rep.both_pass,
+            rep.cand_only,
+            rep.base_only,
+            rep.both_fail,
+            rep.delta_pp,
+            rep.ci95_low_pp,
+            rep.ci95_high_pp,
+            rep.meets_gain_threshold,
+            rep.bootstrap_iters,
+            bundle_info,
+        ));
+    }
     if !has_flag(args, "--demo") {
         return Err(CoreError::Config(
-            "bootstrap requires explicit --demo or library evaluate_paired_cluster_bootstrap",
+            "bootstrap requires --outcomes <paired.jsonl> (or explicit --demo)",
         ));
     }
     let outcomes: Vec<PairedTaskOutcome> = (0..20_u32)

@@ -12,6 +12,7 @@ pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
 pub mod lora_adapter;
+pub mod lora_v2;
 pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;
@@ -55,6 +56,10 @@ pub use inkling2_gguf::{
 pub use lora_adapter::{
     LoraAdapterBundle, ModelIdentityReceipt, ShardReceiptEntry, TV_LORA_SCHEMA_VERSION,
     apply_lora_to_model, compute_model_identity_receipt, resolve_target_linear_mut,
+};
+pub use lora_v2::{
+    LoadedLoraAdapter, MultiLoraAdapterBundle, MultiLoraTargetEntry, TV_LORA_V2_SCHEMA_VERSION,
+    apply_multi_lora_to_model, compute_model_identity_receipt_with_any_lora,
 };
 pub use mobile_probe::{
     MobileExecutionPlan, MobileModelFamily, MobilePlanError, ModelProbeReport,

@@ -145,9 +145,10 @@ fn send_http(addr: std::net::SocketAddr, raw_req: &str) -> String {
 fn loopback_http_server_serves_health_models_and_chat_completions() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServerState {
-        model_id: "qwen4-35b-a3b".into(),
-        backend: ServeBackend::Mock(Box::new(|prompt, _max_tokens, _temp| {
+    let state = Arc::new(ServerState::new_state(
+        "qwen4-35b-a3b".into(),
+        None,
+        ServeBackend::Mock(Box::new(|prompt, _max_tokens, _temp| {
             assert!(prompt.contains("<|im_start|>assistant\n"));
             Ok(BackendGenerateOutput {
                 text: "<think>Check repo</think><tool_call>{\"name\":\"read_file\",\"arguments\":{\"path\":\"README.md\"}}</tool_call>".into(),
@@ -160,7 +161,7 @@ fn loopback_http_server_serves_health_models_and_chat_completions() {
                 decode_tok_s: 196.0,
             })
         })),
-        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+        tensvode_engine_sdk::compute_model_identity_receipt(
             None,
             "qwen4-35b-a3b",
             "metal-qwen4",
@@ -168,10 +169,8 @@ fn loopback_http_server_serves_health_models_and_chat_completions() {
             None,
         )
         .unwrap(),
-        request_counter: AtomicU64::new(0),
-        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
-        pd: ext::PdRuntimeTracker::disabled(),
-    });
+        ext::PdRuntimeTracker::disabled(),
+    ));
     let handle = thread::spawn(move || serve_on_listener(&listener, state, Some(5)).unwrap());
 
     let health = send_http(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -293,9 +292,10 @@ fn concurrent_health_responds_immediately_during_slow_generation() {
     let started_bg = Arc::clone(&started);
     let release_bg = Arc::clone(&release);
 
-    let state = Arc::new(ServerState {
-        model_id: "qwen4-35b-a3b".into(),
-        backend: ServeBackend::Mock(Box::new(move |_prompt, _max_tokens, _temp| {
+    let state = Arc::new(ServerState::new_state(
+        "qwen4-35b-a3b".into(),
+        None,
+        ServeBackend::Mock(Box::new(move |_prompt, _max_tokens, _temp| {
             started_bg.store(true, Ordering::Release);
             let deadline = Instant::now() + Duration::from_secs(2);
             while !release_bg.load(Ordering::Acquire) && Instant::now() < deadline {
@@ -312,7 +312,7 @@ fn concurrent_health_responds_immediately_during_slow_generation() {
                 decode_tok_s: 100.0,
             })
         })),
-        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+        tensvode_engine_sdk::compute_model_identity_receipt(
             None,
             "qwen4-35b-a3b",
             "metal-qwen4",
@@ -320,10 +320,8 @@ fn concurrent_health_responds_immediately_during_slow_generation() {
             None,
         )
         .unwrap(),
-        request_counter: AtomicU64::new(0),
-        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
-        pd: ext::PdRuntimeTracker::disabled(),
-    });
+        ext::PdRuntimeTracker::disabled(),
+    ));
     let server_handle =
         thread::spawn(move || serve_on_listener(&listener, state, Some(2)).unwrap());
 
@@ -546,10 +544,11 @@ fn t04_t10_sse_disconnect_aborts_immediately_and_first_content_excludes_role_and
 fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServerState {
-        model_id: "tier0-test".to_string(),
-        backend: ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
-        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+    let state = Arc::new(ServerState::new_state(
+        "tier0-test".to_string(),
+        None,
+        ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+        tensvode_engine_sdk::compute_model_identity_receipt(
             None,
             "tier0-test",
             "demo-tier0",
@@ -557,10 +556,8 @@ fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
             None,
         )
         .unwrap(),
-        request_counter: AtomicU64::new(0),
-        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
-        pd: ext::PdRuntimeTracker::disabled(),
-    });
+        ext::PdRuntimeTracker::disabled(),
+    ));
     let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(1)).unwrap());
     let resp = send_http(addr, "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\r\n");
     srv.join().unwrap();
@@ -654,14 +651,13 @@ fn tv01_tv02_strict_mode_rejects_demo_invalid_path_errors_and_shard_swap_changes
     // 5. `/v1/tensvode/receipt` endpoint serves complete J1 receipt JSON.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let state = Arc::new(ServerState {
-        model_id: "same-model-name".to_string(),
-        backend: ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
-        receipt: r2.clone(),
-        request_counter: AtomicU64::new(0),
-        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
-        pd: ext::PdRuntimeTracker::disabled(),
-    });
+    let state = Arc::new(ServerState::new_state(
+        "same-model-name".to_string(),
+        None,
+        ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+        r2.clone(),
+        ext::PdRuntimeTracker::disabled(),
+    ));
     let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(1)).unwrap());
     let resp = send_http(
         addr,

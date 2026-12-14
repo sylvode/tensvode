@@ -1,0 +1,448 @@
+//! Live HTTP hot-swap & bit-exact rollback endpoints for `tv serve` (`PT-06`, `R03`):
+//!   - `GET  /v1/tensvode/adapter/status`
+//!   - `POST /v1/tensvode/adapter/stage`
+//!   - `POST /v1/tensvode/adapter/activate`
+//!   - `POST /v1/tensvode/adapter/rollback`
+//!
+//! Supports both `tv-lora-v1` (`tv-adapter-manifest.json`) and `tv-lora-v2`
+//! (`tv-lora-v2-manifest.json`) bundles against a frozen HF Safetensors base directory.
+//! Uses `HotSwapSnapshotManager<Arc<LiveSnapshotPayload>>` so in-flight requests retain their
+//! snapshot `Arc` through completion and rollback to `base-g0` is instantaneous & bit-exact.
+
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use tensvode_core_error::CoreResult;
+use tensvode_engine_sdk::{
+    ModelIdentityReceipt, Qwen4GenerateOptions, compute_model_identity_receipt,
+    compute_model_identity_receipt_with_any_lora, load_hf_engine_with_any_lora,
+    load_local_model_engine,
+};
+
+use crate::hotswap_manager::{HotSwapSnapshotManager, SnapshotExecutionIdentity};
+
+use super::{
+    BackendGenerateOutput, ServeBackend, ServerState, ext, write_http_response, write_json_error,
+    write_json_string,
+};
+
+pub(super) struct LiveSnapshotPayload {
+    pub(super) backend: ServeBackend,
+    pub(super) receipt: ModelIdentityReceipt,
+    pub(super) schema_version: String,
+    pub(super) target_count: usize,
+}
+
+pub(super) struct LiveHotSwapRuntime {
+    pub(super) manager: HotSwapSnapshotManager<Arc<LiveSnapshotPayload>>,
+    pub(super) fallback_base: Arc<LiveSnapshotPayload>,
+    pub(super) hotswap_supported: bool,
+    key_seq: AtomicU64,
+}
+
+fn identity_from_receipt(receipt: &ModelIdentityReceipt) -> SnapshotExecutionIdentity {
+    let adapter_stack = if receipt.adapter_sha256.is_empty() {
+        Vec::new()
+    } else {
+        vec![receipt.adapter_sha256.clone()]
+    };
+    SnapshotExecutionIdentity {
+        base_sha256: receipt.base_sha256.clone(),
+        adapter_stack,
+        quant_layout: receipt.quantization.clone(),
+        template_sha256: receipt.template_sha256.clone(),
+        loop_config: "default".to_string(),
+        isolation_domain: receipt.backend.clone(),
+    }
+}
+
+impl ServerState {
+    pub(super) fn new_state(
+        model_id: String,
+        model_path: Option<PathBuf>,
+        backend: ServeBackend,
+        receipt: ModelIdentityReceipt,
+        pd: ext::PdRuntimeTracker,
+    ) -> Self {
+        let hotswap_supported = model_path
+            .as_ref()
+            .is_some_and(|p| p.is_dir() && p.join("config.json").is_file());
+        let init_snap_id = if receipt.adapter_sha256.is_empty() {
+            "base-g0".to_string()
+        } else if !receipt.artifact_id.is_empty() {
+            receipt.artifact_id.clone()
+        } else {
+            "startup-adapter".to_string()
+        };
+        let init_schema = if receipt.adapter_sha256.is_empty() {
+            "base".to_string()
+        } else {
+            "startup-lora".to_string()
+        };
+        let init_targets = usize::from(!receipt.adapter_sha256.is_empty());
+        let id = identity_from_receipt(&receipt);
+        let art_id = if receipt.artifact_id.is_empty() {
+            "base-g0".to_string()
+        } else {
+            receipt.artifact_id.clone()
+        };
+        let payload = Arc::new(LiveSnapshotPayload {
+            backend,
+            receipt,
+            schema_version: init_schema,
+            target_count: init_targets,
+        });
+        let manager =
+            HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
+        Self {
+            model_id,
+            model_path,
+            hotswap: LiveHotSwapRuntime {
+                manager,
+                fallback_base: payload,
+                hotswap_supported,
+                key_seq: AtomicU64::new(1),
+            },
+            request_counter: AtomicU64::new(0),
+            batcher: ext::Qwen4ServeBatcher::from_env(),
+            pd,
+        }
+    }
+
+    pub(super) fn active_payload(&self) -> Arc<LiveSnapshotPayload> {
+        match self.hotswap.manager.acquire_request_snapshot() {
+            Ok(snap) => snap.payload.clone(),
+            Err(_) => Arc::clone(&self.hotswap.fallback_base),
+        }
+    }
+
+    pub(super) fn generate_batched_or_single(
+        &self,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+    ) -> CoreResult<BackendGenerateOutput> {
+        let snap = self.active_payload();
+        if let ServeBackend::Qwen4(engine) = &snap.backend {
+            if engine.is_metal_multislot_ready()
+                && ext::Qwen4ServeBatcher::is_eligible(opts, images)
+            {
+                return self.batcher.submit_qwen4(engine, prompt, opts);
+            }
+        }
+        snap.backend.generate(prompt, images, opts, req_seq)
+    }
+}
+
+/// Handles `/v1/tensvode/adapter/*` live hot-swap HTTP routes; returns `true` if handled.
+pub(super) fn try_handle_hotswap_route(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    stream: &mut TcpStream,
+    state: &ServerState,
+) -> bool {
+    match (method, path) {
+        ("GET", "/v1/tensvode/adapter/status") => {
+            let json = format_status_json(state);
+            write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+            true
+        }
+        ("POST", "/v1/tensvode/adapter/stage") => {
+            respond_hotswap(stream, handle_stage(body, state));
+            true
+        }
+        ("POST", "/v1/tensvode/adapter/activate") => {
+            respond_hotswap(stream, handle_activate(body, state));
+            true
+        }
+        ("POST", "/v1/tensvode/adapter/rollback") => {
+            respond_hotswap(stream, handle_rollback(body, state));
+            true
+        }
+        _ => false,
+    }
+}
+
+fn respond_hotswap(stream: &mut TcpStream, res: Result<String, (u16, String)>) {
+    match res {
+        Ok(json) => write_http_response(stream, 200, "OK", "application/json", json.as_bytes()),
+        Err((code, msg)) => {
+            let reason = match code {
+                422 => "Unprocessable Entity",
+                500 => "Internal Server Error",
+                _ => "Bad Request",
+            };
+            write_json_error(stream, code, reason, &msg, "adapter_hotswap_error");
+        }
+    }
+}
+
+fn format_status_json(state: &ServerState) -> String {
+    let payload = state.active_payload();
+    let r = &payload.receipt;
+    let Ok(st) = state.hotswap.manager.status() else {
+        return "{\"status\":\"error\",\"reason\":\"hotswap lock poisoned\"}".to_string();
+    };
+    let mut out = String::from("{\"status\":\"ok\",\"hotswap_supported\":");
+    out.push_str(if state.hotswap.hotswap_supported {
+        "true"
+    } else {
+        "false"
+    });
+    out.push_str(",\"active_snapshot_id\":");
+    write_json_string(&mut out, &st.active_snapshot_id);
+    out.push_str(",\"active_schema\":");
+    write_json_string(&mut out, &payload.schema_version);
+    out.push_str(&format!(
+        ",\"active_target_count\":{},\"generation\":{},\"history_len\":{}",
+        payload.target_count, st.active_generation, st.history_len
+    ));
+    out.push_str(",\"staged_snapshot_id\":");
+    match &st.staged_snapshot_id {
+        Some(s) => write_json_string(&mut out, s),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"execution_identity_digest\":");
+    write_json_string(&mut out, &st.active_identity_digest);
+    out.push_str(",\"base_sha256\":");
+    write_json_string(&mut out, &r.base_sha256);
+    out.push_str(",\"adapter_sha256\":");
+    write_json_string(&mut out, &r.adapter_sha256);
+    out.push_str(",\"run_id\":");
+    write_json_string(&mut out, &r.run_id);
+    out.push('}');
+    out
+}
+
+fn require_hf_model_dir(state: &ServerState) -> Result<&Path, (u16, String)> {
+    let Some(model_path) = state.model_path.as_deref() else {
+        return Err((
+            400,
+            "hot-swap requires an HF Safetensors base model directory (demo/tier0 unsupported)"
+                .to_string(),
+        ));
+    };
+    if !(model_path.is_dir() && model_path.join("config.json").is_file()) {
+        return Err((
+            400,
+            "hot-swap requires an HF Safetensors base model directory; quantized .gguf base models are unsupported"
+                .to_string(),
+        ));
+    }
+    Ok(model_path)
+}
+
+fn stage_adapter_internal(
+    adapter_dir: &Path,
+    run_id: Option<&str>,
+    idem_key: Option<&str>,
+    state: &ServerState,
+) -> Result<(String, u64), (u16, String)> {
+    let model_path = require_hf_model_dir(state)?;
+    let cur = state
+        .hotswap
+        .manager
+        .status()
+        .map_err(|e| (500, e.to_string()))?;
+    let (engine, loaded_adapter) =
+        load_hf_engine_with_any_lora(model_path, adapter_dir).map_err(|e| (422, e.to_string()))?;
+    let backend = ServeBackend::Tier0(Box::new(engine));
+    let receipt = compute_model_identity_receipt_with_any_lora(
+        Some(model_path),
+        &state.model_id,
+        backend.backend_label(),
+        Some(&loaded_adapter),
+        run_id,
+    )
+    .map_err(|e| (422, e.to_string()))?;
+
+    let snap_id = format!(
+        "{}-{}",
+        loaded_adapter.schema_version(),
+        &loaded_adapter.adapter_sha256()[..loaded_adapter.adapter_sha256().len().min(12)]
+    );
+    let art_id = loaded_adapter.artifact_id().to_string();
+    let schema_ver = loaded_adapter.schema_version().to_string();
+    let target_cnt = loaded_adapter.target_count();
+    let identity = identity_from_receipt(&receipt);
+    let key = idem_key.map(ToString::to_string).unwrap_or_else(|| {
+        let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
+        format!("stage-{n}-{snap_id}")
+    });
+
+    let payload = Arc::new(LiveSnapshotPayload {
+        backend,
+        receipt,
+        schema_version: schema_ver,
+        target_count: target_cnt,
+    });
+    let gen_id = state
+        .hotswap
+        .manager
+        .stage(
+            &snap_id,
+            &art_id,
+            &cur.active_snapshot_id,
+            &key,
+            identity,
+            || Ok(payload),
+        )
+        .map_err(|e| (422, e.to_string()))?;
+    Ok((snap_id, gen_id))
+}
+
+fn handle_stage(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {
+    let raw = std::str::from_utf8(body)
+        .map_err(|_| (400, "stage body must be UTF-8 JSON".to_string()))?;
+    let adapter_dir = extract_json_str_field(raw, "adapter_dir").ok_or_else(|| {
+        (
+            400,
+            "missing required string field `adapter_dir`".to_string(),
+        )
+    })?;
+    let run_id = extract_json_str_field(raw, "run_id");
+    let idem_key = extract_json_str_field(raw, "idempotency_key");
+    let (snap_id, gen_id) = stage_adapter_internal(
+        Path::new(&adapter_dir),
+        run_id.as_deref(),
+        idem_key.as_deref(),
+        state,
+    )?;
+    let mut out = String::from("{\"status\":\"staged\",\"snapshot_id\":");
+    write_json_string(&mut out, &snap_id);
+    out.push_str(&format!(",\"generation\":{gen_id}}}"));
+    Ok(out)
+}
+
+fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {
+    let raw = std::str::from_utf8(body)
+        .map_err(|_| (400, "activate body must be UTF-8 JSON".to_string()))?;
+    let cur = state
+        .hotswap
+        .manager
+        .status()
+        .map_err(|e| (500, e.to_string()))?;
+    let snap_id = if let Some(sid) = extract_json_str_field(raw, "snapshot_id") {
+        sid
+    } else if let Some(adp_dir) = extract_json_str_field(raw, "adapter_dir") {
+        let run_id = extract_json_str_field(raw, "run_id");
+        let idem_key = extract_json_str_field(raw, "idempotency_key");
+        stage_adapter_internal(
+            Path::new(&adp_dir),
+            run_id.as_deref(),
+            idem_key.as_deref(),
+            state,
+        )?
+        .0
+    } else {
+        return Err((
+            400,
+            "activate requires either `snapshot_id` or `adapter_dir`".to_string(),
+        ));
+    };
+    state
+        .hotswap
+        .manager
+        .activate(&snap_id, &cur.active_snapshot_id)
+        .map_err(|e| (422, e.to_string()))?;
+    Ok(format_status_json(state))
+}
+
+fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {
+    let model_path = require_hf_model_dir(state)?;
+    let target = std::str::from_utf8(body)
+        .ok()
+        .and_then(|s| extract_json_str_field(s, "snapshot_id"))
+        .unwrap_or_else(|| "base-g0".to_string());
+
+    if state.hotswap.manager.rollback(&target).is_err() {
+        if target != "base-g0" {
+            return Err((
+                422,
+                format!("rollback target snapshot `{target}` not found in verified history"),
+            ));
+        }
+        // Server started directly with `--adapter`: load clean frozen base-g0 on demand!
+        let cur = state
+            .hotswap
+            .manager
+            .status()
+            .map_err(|e| (500, e.to_string()))?;
+        let engine = load_local_model_engine(model_path).map_err(|e| (500, e.to_string()))?;
+        let backend = ServeBackend::Tier0(Box::new(engine));
+        let receipt = compute_model_identity_receipt(
+            Some(model_path),
+            &state.model_id,
+            backend.backend_label(),
+            None,
+            None,
+        )
+        .map_err(|e| (500, e.to_string()))?;
+        let identity = identity_from_receipt(&receipt);
+        let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
+        let payload = Arc::new(LiveSnapshotPayload {
+            backend,
+            receipt,
+            schema_version: "base".to_string(),
+            target_count: 0,
+        });
+        state
+            .hotswap
+            .manager
+            .stage(
+                "base-g0",
+                "base-g0",
+                &cur.active_snapshot_id,
+                &format!("rollback-base-{n}"),
+                identity,
+                || Ok(payload),
+            )
+            .map_err(|e| (500, e.to_string()))?;
+        state
+            .hotswap
+            .manager
+            .activate("base-g0", &cur.active_snapshot_id)
+            .map_err(|e| (500, e.to_string()))?;
+    }
+    Ok(format_status_json(state))
+}
+
+fn extract_json_str_field(raw: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    let idx = raw.find(&pat)?;
+    let rest = &raw[idx + pat.len()..];
+    let colon = rest.find(':')?;
+    let after_colon = rest[colon + 1..].trim_start();
+    if !after_colon.starts_with('"') {
+        return None;
+    }
+    let bytes = after_colon.as_bytes();
+    let mut i = 1_usize;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let c = bytes[i];
+        i += 1;
+        if c == b'"' {
+            return if out.is_empty() { None } else { Some(out) };
+        }
+        if c == b'\\' && i < bytes.len() {
+            let esc = bytes[i];
+            i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b't' => out.push('\t'),
+                _ => return None,
+            }
+        } else {
+            out.push(c as char);
+        }
+    }
+    None
+}

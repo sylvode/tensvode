@@ -9,7 +9,8 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::TokenId;
 use tensvode_engine_sdk::{
-    LoraAdapterBundle, compute_model_identity_receipt, load_hf_engine_with_lora,
+    LoadedLoraAdapter, LoraAdapterBundle, MultiLoraAdapterBundle, compute_model_identity_receipt,
+    compute_model_identity_receipt_with_any_lora, load_hf_engine_with_any_lora,
     load_local_model_engine,
 };
 use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256};
@@ -135,6 +136,77 @@ pub fn export_candidate_artifact(
             run_id: run_id.to_string(),
             parent_base_sha256: base_receipt.base_sha256,
             candidate_sha256: adapter.adapter_sha256,
+            out_dir: out_dir.display().to_string(),
+            tolerance,
+        });
+    }
+
+    if candidate_path.is_dir() && candidate_path.join("tv-lora-v2-manifest.json").is_file() {
+        let base_dir = base_model_dir.ok_or(CoreError::Config(
+            "exporting a tv-lora-v2 adapter candidate requires --base-model <hf-dir>",
+        ))?;
+        let mut adapter = MultiLoraAdapterBundle::load_from_dir(candidate_path)?;
+        let model_id = base_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hf-model");
+        let loaded_enum = LoadedLoraAdapter::V2(adapter.clone());
+        let base_receipt = compute_model_identity_receipt_with_any_lora(
+            Some(base_dir),
+            model_id,
+            "hf-safetensors",
+            Some(&loaded_enum),
+            Some(run_id),
+        )?;
+
+        let probe_logits = compute_hf_probe_logits(base_dir, Some(candidate_path), probe_prompt)?;
+
+        let adp_out = out_dir.join("adapter");
+        adapter.save_to_dir(&adp_out)?;
+
+        let mut tensor_specs = Vec::with_capacity(adapter.targets.len() * 2);
+        for t in &adapter.targets {
+            tensor_specs.push((
+                format!("{}.lora_a", t.canonical_key),
+                vec![t.in_features, t.rank],
+                "f32",
+                weights_sha256_hex(&t.lora_a),
+            ));
+            tensor_specs.push((
+                format!("{}.lora_b", t.canonical_key),
+                vec![t.rank, t.out_features],
+                "f32",
+                weights_sha256_hex(&t.lora_b),
+            ));
+        }
+        let probe_sha = weights_sha256_hex(&probe_logits);
+        let tolerance = MAX_EXTERNAL_LORA_TOLERANCE;
+
+        let manifest = build_export_manifest_json(
+            &adapter.artifact_id,
+            "lora-adapter-v2",
+            run_id,
+            model_id,
+            &base_receipt.base_sha256,
+            &adapter.bundle_sha256,
+            &tensor_specs,
+            probe_prompt,
+            &probe_logits,
+            &probe_sha,
+            tolerance,
+        );
+        std::fs::write(
+            out_dir.join("tv-candidate-manifest.json"),
+            manifest.as_bytes(),
+        )
+        .map_err(|e| CoreError::IoError(e.to_string()))?;
+
+        return Ok(CandidateExportReport {
+            artifact_id: adapter.artifact_id,
+            artifact_kind: "lora-adapter-v2".to_string(),
+            run_id: run_id.to_string(),
+            parent_base_sha256: base_receipt.base_sha256,
+            candidate_sha256: adapter.bundle_sha256,
             out_dir: out_dir.display().to_string(),
             tolerance,
         });
@@ -455,6 +527,87 @@ pub fn verify_exported_candidate(
                 candidate_sha256: adapter.adapter_sha256,
             })
         }
+        "lora-adapter-v2" => {
+            if !tolerance.is_finite() || tolerance < 0.0 || tolerance > MAX_EXTERNAL_LORA_TOLERANCE
+            {
+                return Err(CoreError::ArtifactVerify(
+                    "manifest tolerance exceeds external verifier ceiling for lora-adapter-v2",
+                ));
+            }
+            let base_dir = base_model_dir.ok_or(CoreError::Config(
+                "verifying a lora-adapter-v2 artifact requires --base-model <hf-dir>",
+            ))?;
+            let adp_dir = artifact_dir.join("adapter");
+            let adapter = MultiLoraAdapterBundle::load_from_dir(&adp_dir)?;
+            if adapter.bundle_sha256 != expected_cand_sha {
+                return Err(CoreError::ArtifactVerify(
+                    "reloaded tv-lora-v2 bundle_sha256 does not match export manifest",
+                ));
+            }
+            if tensor_arr.len() != adapter.targets.len() * 2 {
+                return Err(CoreError::ArtifactVerify(
+                    "unexpected tensor count in lora-adapter-v2 export manifest",
+                ));
+            }
+            if let Some(ref_cand) = reference_candidate {
+                let ref_adp = MultiLoraAdapterBundle::load_from_dir(ref_cand)?;
+                if ref_adp.weights_sha256 != adapter.weights_sha256
+                    || ref_adp.targets.len() != adapter.targets.len()
+                {
+                    return Err(CoreError::ArtifactVerify(
+                        "candidate mismatch: exported tv-lora-v2 adapter differs from reference candidate",
+                    ));
+                }
+            }
+            for t in &adapter.targets {
+                verify_tensor_spec_entry(
+                    tensor_arr,
+                    &format!("{}.lora_a", t.canonical_key),
+                    &[t.in_features, t.rank],
+                    &weights_sha256_hex(&t.lora_a),
+                )?;
+                verify_tensor_spec_entry(
+                    tensor_arr,
+                    &format!("{}.lora_b", t.canonical_key),
+                    &[t.rank, t.out_features],
+                    &weights_sha256_hex(&t.lora_b),
+                )?;
+            }
+
+            let model_id = base_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("hf-model");
+            let loaded_enum = LoadedLoraAdapter::V2(adapter.clone());
+            let base_receipt = compute_model_identity_receipt_with_any_lora(
+                Some(base_dir),
+                model_id,
+                "hf-safetensors",
+                Some(&loaded_enum),
+                None,
+            )?;
+            if base_receipt.base_sha256 != expected_base_sha {
+                return Err(CoreError::ArtifactVerify(
+                    "base model SHA-256 does not match exported parent_base_sha256",
+                ));
+            }
+
+            let actual_probe = compute_hf_probe_logits(base_dir, Some(&adp_dir), probe_prompt)?;
+            let max_diff = max_abs_diff(&expected_probe, &actual_probe)?;
+            if max_diff > tolerance {
+                return Err(CoreError::ArtifactVerify(
+                    "reloaded tv-lora-v2 candidate probe outputs diverged beyond tolerance",
+                ));
+            }
+            Ok(CandidateVerifyReport {
+                artifact_id,
+                artifact_kind,
+                max_abs_diff: max_diff,
+                tolerance,
+                probe_exact_match: max_diff <= 1e-6,
+                candidate_sha256: adapter.bundle_sha256,
+            })
+        }
         "tv-head-v1" => {
             if !tolerance.is_finite() || tolerance < 0.0 || tolerance > MAX_EXTERNAL_HEAD_TOLERANCE
             {
@@ -621,7 +774,7 @@ pub fn compute_hf_probe_logits(
     probe_prompt: &str,
 ) -> CoreResult<Vec<f32>> {
     let engine = match adapter_dir {
-        Some(adp) => load_hf_engine_with_lora(base_dir, adp)?.0,
+        Some(adp) => load_hf_engine_with_any_lora(base_dir, adp)?.0,
         None => load_local_model_engine(base_dir)?,
     };
     let tok_bytes = std::fs::read(base_dir.join("tokenizer.json"))

@@ -729,5 +729,149 @@ fn cli_v21_prx_evidence_rft_grpo_and_extension_subcommands_end_to_end() {
         assert!(demo_out.contains("mode=demo_unverified"), "{demo_out}");
     }
 
+    // Real JSONL CLI closure for split-registry, bootstrap immutable evidence, rm, prm, ppo!
+    let reg_ok = dir.join("split_reg_ok.jsonl");
+    let d_tr = crate::rsi_contracts::normalized_task_digest("train task alpha");
+    let d_ev = crate::rsi_contracts::normalized_task_digest("blind task beta");
+    std::fs::write(
+        &reg_ok,
+        format!(
+            "{{\"schema_version\":\"tv-split-registry-v1\",\"split\":\"train\",\"root_task\":\"tr-1\",\"split_group_id\":\"grp-tr\",\"normalized_digest\":\"{d_tr}\"}}\n\
+             {{\"schema_version\":\"tv-split-registry-v1\",\"split\":\"sealed_test\",\"root_task\":\"ev-1\",\"split_group_id\":\"grp-ev\",\"normalized_digest\":\"{d_ev}\"}}\n"
+        ),
+    )
+    .unwrap();
+    let tr_ds = dir.join("tr_ds.jsonl");
+    std::fs::write(
+        &tr_ds,
+        "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s1\",\"task_family\":\"tf\",\"group_id\":\"grp-tr\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"assistant\",\"content\":\"ok\"}]}\n",
+    )
+    .unwrap();
+    let ing_ok = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ingest".into(),
+        "--dataset".into(),
+        tr_ds.to_string_lossy().to_string(),
+        "--split-registry".into(),
+        reg_ok.to_string_lossy().to_string(),
+        "--training-only".into(),
+    ])
+    .unwrap();
+    assert!(ing_ok.contains("split_registry_verified=2"), "{ing_ok}");
+
+    // Cross-split leakage MUST fail closed!
+    let reg_leak = dir.join("split_reg_leak.jsonl");
+    std::fs::write(
+        &reg_leak,
+        format!(
+            "{{\"schema_version\":\"tv-split-registry-v1\",\"split\":\"train\",\"root_task\":\"tr-1\",\"split_group_id\":\"grp-tr\",\"normalized_digest\":\"{d_tr}\"}}\n\
+             {{\"schema_version\":\"tv-split-registry-v1\",\"split\":\"sealed_test\",\"root_task\":\"tr-1\",\"split_group_id\":\"grp-ev\",\"normalized_digest\":\"{d_ev}\"}}\n"
+        ),
+    )
+    .unwrap();
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "ingest".into(),
+            "--dataset".into(),
+            tr_ds.to_string_lossy().to_string(),
+            "--split-registry".into(),
+            reg_leak.to_string_lossy().to_string(),
+        ])
+        .is_err()
+    );
+
+    // Real paired bootstrap + immutable evidence bundle!
+    let outcomes_path = dir.join("outcomes.jsonl");
+    let mut out_lines = String::new();
+    for i in 0..20_u32 {
+        let bp = i < 8;
+        let cp = i < 16;
+        out_lines.push_str(&format!(
+            "{{\"root_task\":\"rt-{i}\",\"base_passed\":{bp},\"cand_passed\":{cp}}}\n"
+        ));
+    }
+    std::fs::write(&outcomes_path, out_lines).unwrap();
+    let ev_root = dir.join("evidence");
+    let boot_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "bootstrap".into(),
+        "--outcomes".into(),
+        outcomes_path.to_string_lossy().to_string(),
+        "--out".into(),
+        ev_root.to_string_lossy().to_string(),
+        "--run-id".into(),
+        "boot-e2e-1".into(),
+        "--commit".into(),
+        "389722d".into(),
+        "--iterations".into(),
+        "2000".into(),
+    ])
+    .unwrap();
+    assert!(boot_out.contains("mode=real-bootstrap"), "{boot_out}");
+    assert!(boot_out.contains("meets_gain=true"), "{boot_out}");
+    assert!(ev_root.join("boot-e2e-1").join("bootstrap.json").is_file());
+    // Second write to same run_id MUST fail closed (immutable)!
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "bootstrap".into(),
+            "--outcomes".into(),
+            outcomes_path.to_string_lossy().to_string(),
+            "--out".into(),
+            ev_root.to_string_lossy().to_string(),
+            "--run-id".into(),
+            "boot-e2e-1".into(),
+        ])
+        .is_err()
+    );
+
+    // Real JSONL rm / prm / ppo CLI!
+    let pairs_p = dir.join("rm_pairs.jsonl");
+    std::fs::write(
+        &pairs_p,
+        "{\"s_pos\":1.2,\"s_neg\":-0.4}\n{\"s_pos\":0.9,\"s_neg\":0.1}\n",
+    )
+    .unwrap();
+    let rm_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "rm".into(),
+        "--pairs".into(),
+        pairs_p.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        rm_out.contains("mode=real-rm") && rm_out.contains("accuracy=1.0000"),
+        "{rm_out}"
+    );
+
+    let steps_p = dir.join("prm_steps.jsonl");
+    std::fs::write(&steps_p, "{\"feature\":1.2}\n{\"feature\":-2.0}\n").unwrap();
+    let prm_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "prm".into(),
+        "--steps".into(),
+        steps_p.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        prm_out.contains("mode=real-prm") && prm_out.contains("first_error_step=Some(1)"),
+        "{prm_out}"
+    );
+
+    let traj_p = dir.join("ppo_traj.jsonl");
+    std::fs::write(&traj_p, "{\"reward\":1.0,\"value\":0.4,\"ratio\":1.02,\"kl\":0.01}\n{\"reward\":0.0,\"value\":0.5,\"ratio\":0.98,\"kl\":0.02}\n").unwrap();
+    let ppo_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--trajectory".into(),
+        traj_p.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        ppo_out.contains("mode=real-ppo") && ppo_out.contains("kl_applied_count=1"),
+        "{ppo_out}"
+    );
+
     let _ = std::fs::remove_dir_all(&dir);
 }

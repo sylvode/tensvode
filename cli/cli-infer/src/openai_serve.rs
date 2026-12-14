@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -16,9 +16,7 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::{CancellationToken, TensvodeEngine};
-use tensvode_engine_sdk::{
-    Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
-};
+use tensvode_engine_sdk::{Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions};
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -1451,35 +1449,18 @@ include!("openai_serve_sse.rs");
 
 #[path = "openai_serve_ext.rs"]
 mod ext;
+#[path = "serve_hotswap_http.rs"]
+mod hotswap_http;
 #[path = "serve_identity.rs"]
 mod identity;
 
 struct ServerState {
     model_id: String,
-    backend: ServeBackend,
-    receipt: ModelIdentityReceipt,
+    model_path: Option<PathBuf>,
+    hotswap: hotswap_http::LiveHotSwapRuntime,
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
-}
-
-impl ServerState {
-    fn generate_batched_or_single(
-        &self,
-        prompt: &str,
-        images: &[String],
-        opts: &Qwen4GenerateOptions,
-        req_seq: u64,
-    ) -> CoreResult<BackendGenerateOutput> {
-        if let ServeBackend::Qwen4(engine) = &self.backend {
-            if engine.is_metal_multislot_ready()
-                && ext::Qwen4ServeBatcher::is_eligible(opts, images)
-            {
-                return self.batcher.submit_qwen4(engine, prompt, opts);
-            }
-        }
-        self.backend.generate(prompt, images, opts, req_seq)
-    }
 }
 
 struct HttpRequest {
@@ -1630,6 +1611,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     }
 
+    if hotswap_http::try_handle_hotswap_route(
+        req.method.as_str(),
+        req.path.as_str(),
+        &req.body,
+        &mut stream,
+        state,
+    ) {
+        return;
+    }
+
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
             let body = identity::format_health_json(state);
@@ -1640,7 +1631,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/tensvode/receipt") => {
-            let body = state.receipt.to_json_string();
+            let body = state.active_payload().receipt.to_json_string();
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/chat/completions") => {
@@ -1668,7 +1659,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     return;
                 }
             };
-            let prompt = match &state.backend {
+            let snap = state.active_payload();
+            let prompt = match &snap.backend {
                 ServeBackend::Inkling2(_) => {
                     ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
                 }
@@ -1737,7 +1729,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     write_failed: false,
                 };
                 let mut on_delta = |delta: &str| -> CoreResult<()> { emitter.push_delta(delta) };
-                let gen_res = state.backend.generate_with_callback(
+                let gen_res = snap.backend.generate_with_callback(
                     &prompt,
                     &chat_req.image_urls,
                     &gen_opts,
@@ -1967,14 +1959,13 @@ pub fn run_cli_serve_with_runtime(
     );
 
     let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
-    let state = Arc::new(ServerState {
+    let state = Arc::new(ServerState::new_state(
         model_id,
+        model_dir.map(Path::to_path_buf),
         backend,
         receipt,
-        request_counter: AtomicU64::new(0),
-        batcher: ext::Qwen4ServeBatcher::from_env(),
         pd,
-    });
+    ));
     let served = serve_on_listener(&listener, state, None)?;
     Ok(format!("served_requests={served}"))
 }

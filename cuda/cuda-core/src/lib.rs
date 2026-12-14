@@ -29,8 +29,8 @@ pub use tensvode_cuda_kernels::{
     CudaInkling2LoopLayerUpload, CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload,
     CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload,
     CudaQwen4MatrixUpload, CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload,
-    CudaResidentInkling2Session, CudaResidentQwen4Session, ggml_cuda_block_layout,
-    qwen4_cuda_block_layout,
+    CudaResidentInkling2Session, CudaResidentQwen4Session, CudaTrainBackwardSession,
+    ggml_cuda_block_layout, qwen4_cuda_block_layout,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -114,6 +114,22 @@ impl CudaBackendHandle {
         self.driver
             .as_ref()
             .map(|d| (Arc::clone(d), self.primary_ctx))
+    }
+
+    /// Creates a real NVRTC-compiled [`CudaTrainBackwardSession`] bound to the live NVIDIA GPU
+    /// driver (`PT-05`, `R07`). Fails closed with `CoreError::Unsupported` when no live GPU is attached.
+    pub fn create_train_backward_session(&self) -> CoreResult<CudaTrainBackwardSession> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available (no silent CPU fallback)",
+            ));
+        }
+        let Some(drv) = &self.driver else {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available (no silent CPU fallback)",
+            ));
+        };
+        CudaTrainBackwardSession::new(Arc::clone(drv), self.primary_ctx, self.profile.sm)
     }
 
     /// Creates a zero-FP32-inflation direct-GGUF CUDA Graph resident decode session when a live

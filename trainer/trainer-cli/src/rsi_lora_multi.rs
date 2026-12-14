@@ -5,22 +5,23 @@
 //! multi-layer deployable bundle serialization & reload verification.
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
 use std::path::Path;
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
-use tensvode_engine_sdk::{compute_model_identity_receipt, load_local_model_engine};
-use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256};
+use tensvode_engine_sdk::{
+    MultiLoraAdapterBundle, MultiLoraTargetEntry, compute_model_identity_receipt,
+    load_local_model_engine,
+};
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_core::HybridSecurityModel;
 use tensvode_optimizer_adamw::{AdamWConfig, AdamWOptimizer};
 use tensvode_optimizer_core::ShardedParamGrad;
+use tensvode_optimizer_state::ParamMomentState;
 
 use crate::rsi_data::ingest_prx_trajectory_jsonl;
-use crate::rsi_json::{RsiJson, parse_json, write_escaped_str};
 use crate::rsi_post_train::DeterministicParamRegistry;
-use crate::rsi_sft::{MaskedSftSample, build_prx_assistant_sft_mask, l2_diff, weights_sha256_hex};
+use crate::rsi_sft::{MaskedSftSample, build_prx_assistant_sft_mask, l2_diff};
 
 pub const TV_LORA_V2_SCHEMA: &str = "tv-lora-v2";
 
@@ -82,6 +83,28 @@ pub fn run_multilayer_lora_training(
     manifest_path: Option<&Path>,
     out_dir: &Path,
     cfg: &MultiLayerLoraConfig,
+) -> CoreResult<MultiLayerLoraReport> {
+    run_multilayer_lora_training_with_ckpt(
+        model_dir,
+        dataset_path,
+        manifest_path,
+        out_dir,
+        cfg,
+        None,
+        None,
+    )
+}
+
+/// Same as [`run_multilayer_lora_training`] with optional `TVCKPT17` deterministic checkpoint
+/// save/resume (`--resume-ckpt` / `--save-ckpt`).
+pub fn run_multilayer_lora_training_with_ckpt(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &MultiLayerLoraConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
 ) -> CoreResult<MultiLayerLoraReport> {
     if cfg.rank == 0 || cfg.steps == 0 || !cfg.lr.is_finite() || cfg.lr <= 0.0 {
         return Err(CoreError::Config(
@@ -215,9 +238,56 @@ pub fn run_multilayer_lora_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let mut global_step = 0_u64;
+    let mut sampler_cursor = 0_usize;
 
-    for step in 0..cfg.steps {
-        let sample = &masked[step % masked.len()];
+    if let Some(rp) = resume_ckpt {
+        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint(
+            rp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+        )?;
+        global_step = loaded.inner.global_step;
+        sampler_cursor = loaded.inner.sampler_cursor;
+        opt.step_t = loaded.inner.optimizer.step_count;
+        for t in &mut targets {
+            let pid_a = registry.key_to_id[&format!("{}.lora_a", t.canonical_key)];
+            let pid_b = registry.key_to_id[&format!("{}.lora_b", t.canonical_key)];
+            let aw = loaded
+                .inner
+                .master_weights
+                .get(&pid_a)
+                .ok_or(CoreError::ArtifactCorrupted("missing multi-LoRA A in ckpt"))?;
+            let bw = loaded
+                .inner
+                .master_weights
+                .get(&pid_b)
+                .ok_or(CoreError::ArtifactCorrupted("missing multi-LoRA B in ckpt"))?;
+            if aw.len() != t.lora_a.len() || bw.len() != t.lora_b.len() {
+                return Err(CoreError::ArtifactVerify(
+                    "multi-LoRA resume checkpoint dimensions mismatch",
+                ));
+            }
+            t.lora_a.clone_from(aw);
+            t.lora_b.clone_from(bw);
+            for pid in [pid_a, pid_b] {
+                if let Some(mom) = loaded.inner.optimizer.moments.get(&pid) {
+                    opt.states.insert(
+                        pid,
+                        tensvode_optimizer_adamw::AdamWMoments {
+                            m: mom.exp_avg.clone(),
+                            v: mom.exp_avg_sq.clone(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    let mut steps_executed = 0_usize;
+    while (global_step as usize) < cfg.steps {
+        let sample = &masked[sampler_cursor % masked.len()];
+        sampler_cursor += 1;
         let (_step_loss, grads) =
             multilayer_forward_and_backward(model, sample, start_layer, &targets)?;
         let mut pgs = Vec::with_capacity(targets.len() * 2);
@@ -250,6 +320,42 @@ pub fn run_multilayer_lora_training(
             t.lora_a = std::mem::take(&mut pgs[idx * 2].master_weights);
             t.lora_b = std::mem::take(&mut pgs[idx * 2 + 1].master_weights);
         }
+        global_step += 1;
+        steps_executed += 1;
+    }
+
+    if let Some(sp) = save_ckpt {
+        let mut tensors = Vec::with_capacity(targets.len() * 2);
+        let mut moments = std::collections::BTreeMap::new();
+        for t in &targets {
+            let pid_a = registry.key_to_id[&format!("{}.lora_a", t.canonical_key)];
+            let pid_b = registry.key_to_id[&format!("{}.lora_b", t.canonical_key)];
+            tensors.push((pid_a.0, t.lora_a.clone()));
+            tensors.push((pid_b.0, t.lora_b.clone()));
+            for pid in [pid_a, pid_b] {
+                if let Some(m) = opt.states.get(&pid) {
+                    moments.insert(
+                        pid,
+                        ParamMomentState {
+                            exp_avg: m.m.clone(),
+                            exp_avg_sq: m.v.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        crate::rsi_cuda_lora::save_lora_resume_checkpoint(
+            sp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+            &cfg.run_id,
+            global_step,
+            sampler_cursor,
+            cfg.seed,
+            tensors,
+            moments,
+            opt.step_t,
+        )?;
     }
 
     // Fixed diagnostic batch post-update loss (R15!).
@@ -277,16 +383,36 @@ pub fn run_multilayer_lora_training(
         });
     }
 
-    let bundle_sha256 = save_tv_lora_v2_bundle(
-        out_dir,
-        &cfg.artifact_id,
-        &cfg.run_id,
-        &model_id,
-        &receipt_after.base_sha256,
-        &receipt_after.tokenizer_sha256,
-        &registry.registry_sha256,
-        &targets,
-    )?;
+    let mut bundle = MultiLoraAdapterBundle {
+        schema_version: TV_LORA_V2_SCHEMA.to_string(),
+        artifact_id: cfg.artifact_id.clone(),
+        run_id: cfg.run_id.clone(),
+        magnitude_mode: "plain_lora".to_string(),
+        base_model_id: model_id.clone(),
+        base_sha256: receipt_after.base_sha256.clone(),
+        tokenizer_sha256: receipt_after.tokenizer_sha256.clone(),
+        registry_sha256: registry.registry_sha256.clone(),
+        weights_sha256: String::new(),
+        bundle_sha256: String::new(),
+        targets: targets
+            .iter()
+            .map(|t| MultiLoraTargetEntry {
+                canonical_key: t.canonical_key.clone(),
+                layer_idx: t.layer_idx,
+                in_features: t.in_features,
+                out_features: t.out_features,
+                rank: t.rank,
+                alpha: t.alpha,
+                scaling: t.scaling,
+                lora_a_sha256: String::new(),
+                lora_b_sha256: String::new(),
+                lora_a: t.lora_a.clone(),
+                lora_b: t.lora_b.clone(),
+            })
+            .collect(),
+    };
+    bundle.save_to_dir(out_dir)?;
+    let bundle_sha256 = bundle.bundle_sha256;
 
     Ok(MultiLayerLoraReport {
         artifact_id: cfg.artifact_id.clone(),
@@ -297,7 +423,7 @@ pub fn run_multilayer_lora_training(
         bundle_sha256,
         registry_sha256: registry.registry_sha256,
         target_stats,
-        steps_executed: cfg.steps,
+        steps_executed,
         supervised_tokens,
         diag_loss_before,
         diag_loss_after,
@@ -655,118 +781,19 @@ pub fn multilayer_forward_and_backward(
     Ok((total_loss * inv_sup, grads))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn save_tv_lora_v2_bundle(
-    out_dir: &Path,
-    artifact_id: &str,
-    run_id: &str,
-    base_model_id: &str,
-    base_sha256: &str,
-    tokenizer_sha256: &str,
-    registry_sha256: &str,
-    targets: &[MultiLayerLoraTarget],
-) -> CoreResult<String> {
-    std::fs::create_dir_all(out_dir).map_err(|e| CoreError::IoError(e.to_string()))?;
-    let mut bin = Vec::new();
-    let mut manifest = String::with_capacity(1024);
-    manifest.push('{');
-    push_kv(&mut manifest, "schema_version", TV_LORA_V2_SCHEMA, true);
-    push_kv(&mut manifest, "artifact_id", artifact_id, false);
-    push_kv(&mut manifest, "run_id", run_id, false);
-    push_kv(&mut manifest, "magnitude_mode", "plain_lora", false);
-    push_kv(&mut manifest, "base_model_id", base_model_id, false);
-    push_kv(&mut manifest, "base_sha256", base_sha256, false);
-    push_kv(&mut manifest, "tokenizer_sha256", tokenizer_sha256, false);
-    push_kv(&mut manifest, "registry_sha256", registry_sha256, false);
-    manifest.push_str(",\"targets\":[");
-    for (idx, t) in targets.iter().enumerate() {
-        if idx > 0 {
-            manifest.push(',');
-        }
-        let a_off = bin.len();
-        for &v in &t.lora_a {
-            bin.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        let b_off = bin.len();
-        for &v in &t.lora_b {
-            bin.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        let a_sha = weights_sha256_hex(&t.lora_a);
-        let b_sha = weights_sha256_hex(&t.lora_b);
-        manifest.push('{');
-        push_kv(&mut manifest, "canonical_key", &t.canonical_key, true);
-        let _ = write!(
-            manifest,
-            ",\"layer_idx\":{},\"in_features\":{},\"out_features\":{},\"rank\":{},\"alpha\":{},\"a_offset\":{},\"b_offset\":{}",
-            t.layer_idx, t.in_features, t.out_features, t.rank, t.alpha, a_off, b_off
-        );
-        push_kv(&mut manifest, "lora_a_sha256", &a_sha, false);
-        push_kv(&mut manifest, "lora_b_sha256", &b_sha, false);
-        manifest.push('}');
-    }
-    let weights_sha = hex_lower(&sha256(&bin));
-    manifest.push(']');
-    push_kv(&mut manifest, "weights_sha256", &weights_sha, false);
-    manifest.push('}');
-
-    let mut h = Sha256Stream::new();
-    h.update(manifest.as_bytes());
-    h.update(&bin);
-    let bundle_sha = h.finalize_hex();
-
-    std::fs::write(out_dir.join("lora_v2_weights.bin"), &bin)
-        .map_err(|e| CoreError::IoError(e.to_string()))?;
-    std::fs::write(
-        out_dir.join("tv-lora-v2-manifest.json"),
-        manifest.as_bytes(),
-    )
-    .map_err(|e| CoreError::IoError(e.to_string()))?;
-    Ok(bundle_sha)
-}
-
-/// Independently reloads and verifies a `tv-lora-v2` multi-layer adapter bundle from disk.
+/// Independently reloads and verifies a `tv-lora-v2` multi-layer adapter bundle from disk
+/// via the canonical `MultiLoraAdapterBundle::load_from_dir` cryptographic verifier.
 pub fn verify_tv_lora_v2_bundle(bundle_dir: &Path, expected_base_sha: &str) -> CoreResult<usize> {
-    let raw_m = std::fs::read_to_string(bundle_dir.join("tv-lora-v2-manifest.json"))
-        .map_err(|e| CoreError::IoError(e.to_string()))?;
-    let val = parse_json(&raw_m)?;
-    if val.get("schema_version").and_then(RsiJson::as_str) != Some(TV_LORA_V2_SCHEMA) {
-        return Err(CoreError::ArtifactVerify("not a tv-lora-v2 manifest"));
-    }
-    let base_sha = val
-        .get("base_sha256")
-        .and_then(RsiJson::as_str)
-        .unwrap_or("");
-    if base_sha != expected_base_sha {
+    let loaded = MultiLoraAdapterBundle::load_from_dir(bundle_dir)?;
+    if loaded.base_sha256 != expected_base_sha {
         return Err(CoreError::ArtifactVerify("tv-lora-v2 base_sha256 mismatch"));
     }
-    let bin = std::fs::read(bundle_dir.join("lora_v2_weights.bin"))
-        .map_err(|e| CoreError::IoError(e.to_string()))?;
-    let w_sha = val
-        .get("weights_sha256")
-        .and_then(RsiJson::as_str)
-        .unwrap_or("");
-    if hex_lower(&sha256(&bin)) != w_sha {
-        return Err(CoreError::ArtifactCorrupted(
-            "tv-lora-v2 weights_sha256 mismatch",
+    if loaded.targets.len() < 2 {
+        return Err(CoreError::ArtifactVerify(
+            "tv-lora-v2 manifest must contain >= 2 adapter targets",
         ));
     }
-    let targets = val
-        .get("targets")
-        .and_then(RsiJson::as_array)
-        .filter(|a| a.len() >= 2)
-        .ok_or(CoreError::ArtifactVerify(
-            "tv-lora-v2 manifest must contain >= 2 adapter targets",
-        ))?;
-    Ok(targets.len())
-}
-
-fn push_kv(out: &mut String, k: &str, v: &str, first: bool) {
-    if !first {
-        out.push(',');
-    }
-    write_escaped_str(out, k);
-    out.push(':');
-    write_escaped_str(out, v);
+    Ok(loaded.targets.len())
 }
 
 fn add_lora_fwd(x: &[f64], lora: &MultiLayerLoraTarget, y: &mut [f64]) {
