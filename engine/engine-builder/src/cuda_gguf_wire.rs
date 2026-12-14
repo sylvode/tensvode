@@ -154,12 +154,14 @@ pub(crate) fn try_build_direct_cuda_gguf_session(
         });
     }
 
-    let to_ref = |m: &(u32, usize, usize, Vec<u8>)| CudaCoreGgufMatrixRef {
-        ggml_type: m.0,
-        in_dim: m.1,
-        out_dim: m.2,
-        raw_bytes: &m.3,
-    };
+    fn to_ref(m: &(u32, usize, usize, Vec<u8>)) -> CudaCoreGgufMatrixRef<'_> {
+        CudaCoreGgufMatrixRef {
+            ggml_type: m.0,
+            in_dim: m.1,
+            out_dim: m.2,
+            raw_bytes: &m.3,
+        }
+    }
     let layer_refs: Vec<CudaCoreGgufLayerRef<'_>> = owned_layers
         .iter()
         .map(|l| CudaCoreGgufLayerRef {
