@@ -15,6 +15,10 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
 use crate::cuda_resident_prefill::CudaPrefillState;
+use crate::cuda_resident_quant::{
+    CUDA_NVFP4_BLOCK_ELEMS, pack_f32_transposed_to_fp8_e4m3, pack_f32_transposed_to_nvfp4_split,
+};
+use crate::cuda_resident_quant_src::CUDA_RESIDENT_QUANT_EXT_SOURCE;
 use crate::cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 
 /// Number of weights per Q4_0 block.
@@ -28,6 +32,12 @@ pub enum CudaResidentPrecision {
     #[default]
     Fp16,
     Q4_0,
+    /// Split-array `Q4_0` weights with on-the-fly `Q8_1` activation quantization and `dp4a.s32.s32`.
+    Q4_0Dp4a,
+    /// `FP8 E4M3FN` weights (1 byte/weight, `uint4` 16-weight loads) with per-row FP32 scales.
+    Fp8E4M3,
+    /// Blackwell `NVFP4` (`E2M1` 4-bit weights + 16-element `FP8 E4M3` micro-block scales).
+    Nvfp4,
 }
 
 /// Architecture specification for [`CudaResidentDecodeSession`].
@@ -322,8 +332,17 @@ struct ResidentCudaFuncs {
     gemv_swiglu_f16: usize,
     gemv_q4_0_bias: usize,
     gemv_swiglu_q4_0: usize,
+    quantize_x_q8_1: usize,
+    gemv_q4_0_dp4a_bias: usize,
+    gemv_swiglu_q4_0_dp4a: usize,
+    gemv_fp8_bias: usize,
+    gemv_swiglu_fp8: usize,
+    gemv_nvfp4_bias: usize,
+    gemv_swiglu_nvfp4: usize,
     rope_kv_write_f16: usize,
     gqa_decode_f16kv: usize,
+    gqa_splitkv_part1: usize,
+    gqa_splitkv_reduce: usize,
     argmax_f32: usize,
 }
 
@@ -379,6 +398,13 @@ pub struct CudaResidentDecodeSession {
     d_gate: u64,
     d_logits: u64,
     d_argmax: u64,
+    d_xq_qs: u64,
+    d_xq_d: u64,
+    d_xq_sub_sum: u64,
+    d_split_m: u64,
+    d_split_l: u64,
+    d_split_acc: u64,
+    split_kv_splits: u32,
     graph_exec_logits: usize,
     graph_exec_argmax: usize,
     pub(crate) prefill_state: Option<CudaPrefillState>,
@@ -459,8 +485,20 @@ impl<'a> AllocTracker<'a> {
                 let primary = self.upload_bytes(&encoded)?;
                 Ok(DeviceWeightMatrix { primary, aux: 0 })
             }
-            CudaResidentPrecision::Q4_0 => {
+            CudaResidentPrecision::Q4_0 | CudaResidentPrecision::Q4_0Dp4a => {
                 let (scales, qs) = pack_f32_transposed_to_q4_0_split(w_in_out, in_dim, out_dim);
+                let primary = self.upload_bytes(&scales)?;
+                let aux = self.upload_bytes(&qs)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+            CudaResidentPrecision::Fp8E4M3 => {
+                let (fp8, scales) = pack_f32_transposed_to_fp8_e4m3(w_in_out, in_dim, out_dim);
+                let primary = self.upload_bytes(&fp8)?;
+                let aux = self.upload_bytes(&scales)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+            CudaResidentPrecision::Nvfp4 => {
+                let (scales, qs) = pack_f32_transposed_to_nvfp4_split(w_in_out, in_dim, out_dim);
                 let primary = self.upload_bytes(&scales)?;
                 let aux = self.upload_bytes(&qs)?;
                 Ok(DeviceWeightMatrix { primary, aux })
@@ -487,10 +525,34 @@ impl<'a> AllocTracker<'a> {
                 let primary = self.upload_bytes(&combined)?;
                 Ok(DeviceWeightMatrix { primary, aux: 0 })
             }
-            CudaResidentPrecision::Q4_0 => {
+            CudaResidentPrecision::Q4_0 | CudaResidentPrecision::Q4_0Dp4a => {
                 let (mut sc, mut qs) = pack_f32_transposed_to_q4_0_split(q_w, in_dim, q_dim);
                 let (sc_k, qs_k) = pack_f32_transposed_to_q4_0_split(k_w, in_dim, kv_dim);
                 let (sc_v, qs_v) = pack_f32_transposed_to_q4_0_split(v_w, in_dim, kv_dim);
+                sc.extend_from_slice(&sc_k);
+                sc.extend_from_slice(&sc_v);
+                qs.extend_from_slice(&qs_k);
+                qs.extend_from_slice(&qs_v);
+                let primary = self.upload_bytes(&sc)?;
+                let aux = self.upload_bytes(&qs)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+            CudaResidentPrecision::Fp8E4M3 => {
+                let (mut fp8, mut sc) = pack_f32_transposed_to_fp8_e4m3(q_w, in_dim, q_dim);
+                let (fp8_k, sc_k) = pack_f32_transposed_to_fp8_e4m3(k_w, in_dim, kv_dim);
+                let (fp8_v, sc_v) = pack_f32_transposed_to_fp8_e4m3(v_w, in_dim, kv_dim);
+                fp8.extend_from_slice(&fp8_k);
+                fp8.extend_from_slice(&fp8_v);
+                sc.extend_from_slice(&sc_k);
+                sc.extend_from_slice(&sc_v);
+                let primary = self.upload_bytes(&fp8)?;
+                let aux = self.upload_bytes(&sc)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+            CudaResidentPrecision::Nvfp4 => {
+                let (mut sc, mut qs) = pack_f32_transposed_to_nvfp4_split(q_w, in_dim, q_dim);
+                let (sc_k, qs_k) = pack_f32_transposed_to_nvfp4_split(k_w, in_dim, kv_dim);
+                let (sc_v, qs_v) = pack_f32_transposed_to_nvfp4_split(v_w, in_dim, kv_dim);
                 sc.extend_from_slice(&sc_k);
                 sc.extend_from_slice(&sc_v);
                 qs.extend_from_slice(&qs_k);
@@ -517,7 +579,7 @@ struct UploadedSessionBuffers {
     d_zero_bias: u64,
     d_step_state: u64,
     dev_layers: Vec<DeviceLayerBuffers>,
-    scratch: [u64; 8],
+    scratch: [u64; 14],
 }
 
 impl CudaResidentDecodeSession {
@@ -538,11 +600,9 @@ impl CudaResidentDecodeSession {
         validate_inputs(&spec, embed_table, layers, final_norm, lm_head_w)?;
         driver.set_current_context(primary_ctx)?;
 
-        let compiled = compile_cuda_source_to_ptx(
-            CUDA_RESIDENT_SM70_SOURCE,
-            "tv_cuda_resident_sm70_v3_fused",
-            sm,
-        )?;
+        let full_src = format!("{CUDA_RESIDENT_SM70_SOURCE}\n{CUDA_RESIDENT_QUANT_EXT_SOURCE}");
+        let compiled =
+            compile_cuda_source_to_ptx(&full_src, "tv_cuda_resident_sm70_v4_quant_splitkv", sm)?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = match resolve_resident_funcs(&driver, module) {
             Ok(f) => f,
@@ -630,6 +690,13 @@ impl CudaResidentDecodeSession {
                 });
             }
 
+            let split_kv_splits = resolve_split_kv_splits(spec.max_seq_len);
+            let max_k_blocks = spec
+                .hidden_dim
+                .max(spec.ffn_dim)
+                .max(q_dim)
+                .div_ceil(CUDA_Q4_0_BLOCK_ELEMS);
+            let split_slots = spec.num_q_heads.saturating_mul(split_kv_splits as usize);
             let scratch = [
                 alloc.alloc_zeroed(spec.hidden_dim * 4)?,
                 alloc.alloc_zeroed(spec.hidden_dim * 4)?,
@@ -639,6 +706,12 @@ impl CudaResidentDecodeSession {
                 alloc.alloc_zeroed(spec.ffn_dim * 4)?,
                 alloc.alloc_zeroed(spec.vocab_size * 4)?,
                 alloc.alloc_zeroed(16)?,
+                alloc.alloc_zeroed(max_k_blocks * 32)?,
+                alloc.alloc_zeroed(max_k_blocks * 4)?,
+                alloc.alloc_zeroed(max_k_blocks * 16)?,
+                alloc.alloc_zeroed(split_slots * 4)?,
+                alloc.alloc_zeroed(split_slots * 4)?,
+                alloc.alloc_zeroed(split_slots * spec.head_dim * 4)?,
             ];
             driver.synchronize_stream(stream)?;
             Ok(UploadedSessionBuffers {
@@ -666,6 +739,7 @@ impl CudaResidentDecodeSession {
             }) => {
                 let vram_bytes = alloc.total_bytes;
                 let allocations = alloc.ptrs;
+                let split_kv_splits = resolve_split_kv_splits(spec.max_seq_len);
                 Self {
                     driver,
                     primary_ctx,
@@ -693,6 +767,13 @@ impl CudaResidentDecodeSession {
                     d_gate: s[5],
                     d_logits: s[6],
                     d_argmax: s[7],
+                    d_xq_qs: s[8],
+                    d_xq_d: s[9],
+                    d_xq_sub_sum: s[10],
+                    d_split_m: s[11],
+                    d_split_l: s[12],
+                    d_split_acc: s[13],
+                    split_kv_splits,
                     graph_exec_logits: 0,
                     graph_exec_argmax: 0,
                     prefill_state: None,
@@ -853,6 +934,87 @@ impl CudaResidentDecodeSession {
                     )
                 }
             }
+            CudaResidentPrecision::Q4_0Dp4a => {
+                let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
+                self.enqueue_quantize_x_q8_1(d_x, ku, bpr)?;
+                let mut xq_qs = self.d_xq_qs;
+                let mut xq_d = self.d_xq_d;
+                let mut xq_sub = self.d_xq_sub_sum;
+                let mut w_qs = w.aux;
+                let mut params: [*mut c_void; 11] = [
+                    (&raw mut xq_qs).cast(),
+                    (&raw mut xq_d).cast(),
+                    (&raw mut xq_sub).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_qs).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                    (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_q4_0_dp4a_bias,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Fp8E4M3 => {
+                let mut w_sc = w.aux;
+                let mut params: [*mut c_void; 9] = [
+                    (&raw mut x).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_sc).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_fp8_bias,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Nvfp4 => {
+                let mut w_qs = w.aux;
+                let mut bpr = k.div_ceil(CUDA_NVFP4_BLOCK_ELEMS) as u32;
+                let mut params: [*mut c_void; 10] = [
+                    (&raw mut x).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_qs).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                    (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_nvfp4_bias,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
         }
     }
 
@@ -923,6 +1085,123 @@ impl CudaResidentDecodeSession {
                     )
                 }
             }
+            CudaResidentPrecision::Q4_0Dp4a => {
+                let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
+                self.enqueue_quantize_x_q8_1(d_x, ku, bpr)?;
+                let mut xq_qs = self.d_xq_qs;
+                let mut xq_d = self.d_xq_d;
+                let mut xq_sub = self.d_xq_sub_sum;
+                let mut wg_s = w_gate.primary;
+                let mut wg_q = w_gate.aux;
+                let mut wu_s = w_up.primary;
+                let mut wu_q = w_up.aux;
+                let mut params: [*mut c_void; 10] = [
+                    (&raw mut xq_qs).cast(),
+                    (&raw mut xq_d).cast(),
+                    (&raw mut xq_sub).cast(),
+                    (&raw mut wg_s).cast(),
+                    (&raw mut wg_q).cast(),
+                    (&raw mut wu_s).cast(),
+                    (&raw mut wu_q).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_swiglu_q4_0_dp4a,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Fp8E4M3 => {
+                let mut wg_p = w_gate.primary;
+                let mut wg_s = w_gate.aux;
+                let mut wu_p = w_up.primary;
+                let mut wu_s = w_up.aux;
+                let mut params: [*mut c_void; 8] = [
+                    (&raw mut x).cast(),
+                    (&raw mut wg_p).cast(),
+                    (&raw mut wg_s).cast(),
+                    (&raw mut wu_p).cast(),
+                    (&raw mut wu_s).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_swiglu_fp8,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Nvfp4 => {
+                let mut wg_s = w_gate.primary;
+                let mut wg_q = w_gate.aux;
+                let mut wu_s = w_up.primary;
+                let mut wu_q = w_up.aux;
+                let mut bpr = k.div_ceil(CUDA_NVFP4_BLOCK_ELEMS) as u32;
+                let mut params: [*mut c_void; 9] = [
+                    (&raw mut x).cast(),
+                    (&raw mut wg_s).cast(),
+                    (&raw mut wg_q).cast(),
+                    (&raw mut wu_s).cast(),
+                    (&raw mut wu_q).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_swiglu_nvfp4,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+        }
+    }
+
+    fn enqueue_quantize_x_q8_1(
+        &self,
+        d_x: u64,
+        mut ku: u32,
+        mut num_blocks: u32,
+    ) -> CoreResult<()> {
+        let mut x = d_x;
+        let mut xq_qs = self.d_xq_qs;
+        let mut xq_d = self.d_xq_d;
+        let mut xq_sub = self.d_xq_sub_sum;
+        let mut params: [*mut c_void; 6] = [
+            (&raw mut x).cast(),
+            (&raw mut xq_qs).cast(),
+            (&raw mut xq_d).cast(),
+            (&raw mut xq_sub).cast(),
+            (&raw mut ku).cast(),
+            (&raw mut num_blocks).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.funcs.quantize_x_q8_1,
+                [num_blocks.max(1), 1, 1],
+                [32, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )
         }
     }
 
@@ -1041,7 +1320,65 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            {
+            if self.split_kv_splits > 1 {
+                let mut q = d_q;
+                let mut kc = layer.k_cache;
+                let mut vc = layer.v_cache;
+                let mut sm = self.d_split_m;
+                let mut sl = self.d_split_l;
+                let mut sa = self.d_split_acc;
+                let mut ss = self.d_step_state;
+                let mut nq_u = num_q_u;
+                let mut gr_u = gqa_ratio;
+                let mut hd_u = head_dim_u;
+                let mut kvd_u = kv_dim_u;
+                let mut ns_u = self.split_kv_splits;
+                let mut params1: [*mut c_void; 12] = [
+                    (&raw mut q).cast(),
+                    (&raw mut kc).cast(),
+                    (&raw mut vc).cast(),
+                    (&raw mut sm).cast(),
+                    (&raw mut sl).cast(),
+                    (&raw mut sa).cast(),
+                    (&raw mut ss).cast(),
+                    (&raw mut nq_u).cast(),
+                    (&raw mut gr_u).cast(),
+                    (&raw mut hd_u).cast(),
+                    (&raw mut kvd_u).cast(),
+                    (&raw mut ns_u).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gqa_splitkv_part1,
+                        [num_q_u, self.split_kv_splits, 1],
+                        [128, 1, 1],
+                        0,
+                        self.stream,
+                        &mut params1,
+                    )?;
+                }
+                let mut out = self.d_attn_out;
+                let mut params2: [*mut c_void; 7] = [
+                    (&raw mut sm).cast(),
+                    (&raw mut sl).cast(),
+                    (&raw mut sa).cast(),
+                    (&raw mut out).cast(),
+                    (&raw mut nq_u).cast(),
+                    (&raw mut hd_u).cast(),
+                    (&raw mut ns_u).cast(),
+                ];
+                let red_threads = (head_dim_u.div_ceil(32) * 32).clamp(32, 256);
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gqa_splitkv_reduce,
+                        [num_q_u, 1, 1],
+                        [red_threads, 1, 1],
+                        0,
+                        self.stream,
+                        &mut params2,
+                    )?;
+                }
+            } else {
                 let mut q = d_q;
                 let mut kc = layer.k_cache;
                 let mut vc = layer.v_cache;
@@ -1234,6 +1571,19 @@ impl CudaResidentDecodeSession {
     }
 }
 
+fn resolve_split_kv_splits(max_seq_len: usize) -> u32 {
+    if let Ok(raw) = std::env::var("TV_CUDA_SPLIT_KV") {
+        let s = raw.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "0" | "false" | "off" | "no" | "1") {
+            return 1;
+        }
+        if let Ok(v) = s.parse::<u32>() {
+            return v.clamp(1, 64);
+        }
+    }
+    if max_seq_len >= 4096 { 32 } else { 16 }
+}
+
 fn resolve_resident_funcs(
     driver: &DynamicCudaDriver,
     module: usize,
@@ -1246,8 +1596,17 @@ fn resolve_resident_funcs(
         gemv_swiglu_f16: driver.get_function(module, b"tv_cuda_gemv_swiglu_f16\0")?,
         gemv_q4_0_bias: driver.get_function(module, b"tv_cuda_gemv_q4_0_bias\0")?,
         gemv_swiglu_q4_0: driver.get_function(module, b"tv_cuda_gemv_swiglu_q4_0\0")?,
+        quantize_x_q8_1: driver.get_function(module, b"tv_cuda_quantize_x_q8_1\0")?,
+        gemv_q4_0_dp4a_bias: driver.get_function(module, b"tv_cuda_gemv_q4_0_dp4a_bias\0")?,
+        gemv_swiglu_q4_0_dp4a: driver.get_function(module, b"tv_cuda_gemv_swiglu_q4_0_dp4a\0")?,
+        gemv_fp8_bias: driver.get_function(module, b"tv_cuda_gemv_fp8_bias\0")?,
+        gemv_swiglu_fp8: driver.get_function(module, b"tv_cuda_gemv_swiglu_fp8\0")?,
+        gemv_nvfp4_bias: driver.get_function(module, b"tv_cuda_gemv_nvfp4_bias\0")?,
+        gemv_swiglu_nvfp4: driver.get_function(module, b"tv_cuda_gemv_swiglu_nvfp4\0")?,
         rope_kv_write_f16: driver.get_function(module, b"tv_cuda_rope_kv_write_f16\0")?,
         gqa_decode_f16kv: driver.get_function(module, b"tv_cuda_gqa_decode_f16kv\0")?,
+        gqa_splitkv_part1: driver.get_function(module, b"tv_cuda_gqa_splitkv_part1\0")?,
+        gqa_splitkv_reduce: driver.get_function(module, b"tv_cuda_gqa_splitkv_reduce\0")?,
         argmax_f32: driver.get_function(module, b"tv_cuda_argmax_f32\0")?,
     })
 }

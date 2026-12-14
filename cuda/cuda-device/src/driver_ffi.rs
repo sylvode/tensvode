@@ -63,6 +63,8 @@ type CuStreamEndCaptureFn = unsafe extern "C" fn(usize, *mut usize) -> c_int;
 type CuGraphInstantiateWithFlagsFn = unsafe extern "C" fn(*mut usize, usize, u64) -> c_int;
 type CuGraphDestroyFn = unsafe extern "C" fn(usize) -> c_int;
 type CuGraphExecDestroyFn = unsafe extern "C" fn(usize) -> c_int;
+type CuCtxEnablePeerAccessFn = unsafe extern "C" fn(usize, c_uint) -> c_int;
+type CuMemcpyPeerAsyncFn = unsafe extern "C" fn(u64, usize, u64, usize, usize, usize) -> c_int;
 
 /// Dynamically loaded CUDA Driver API table (`Send + Sync`, keeping `Library` alive for the table's lifetime).
 pub struct DynamicCudaDriver {
@@ -104,6 +106,8 @@ pub struct DynamicCudaDriver {
     cu_graph_instantiate_with_flags: Option<CuGraphInstantiateWithFlagsFn>,
     cu_graph_destroy: Option<CuGraphDestroyFn>,
     cu_graph_exec_destroy: Option<CuGraphExecDestroyFn>,
+    cu_ctx_enable_peer_access: Option<CuCtxEnablePeerAccessFn>,
+    cu_memcpy_peer_async: Option<CuMemcpyPeerAsyncFn>,
 }
 
 impl core::fmt::Debug for DynamicCudaDriver {
@@ -197,6 +201,8 @@ impl DynamicCudaDriver {
                     .ok(),
                 cu_graph_destroy: load_sym(&lib, b"cuGraphDestroy\0").ok(),
                 cu_graph_exec_destroy: load_sym(&lib, b"cuGraphExecDestroy\0").ok(),
+                cu_ctx_enable_peer_access: load_sym(&lib, b"cuCtxEnablePeerAccess\0").ok(),
+                cu_memcpy_peer_async: load_sym(&lib, b"cuMemcpyPeerAsync\0").ok(),
                 _lib: lib,
             }
         };
@@ -871,6 +877,68 @@ impl DynamicCudaDriver {
                 }
             }
         }
+    }
+
+    /// Queries whether `src_ordinal` can directly access memory on `peer_ordinal` via P2P.
+    pub fn can_access_peer(&self, src_ordinal: usize, peer_ordinal: usize) -> CoreResult<bool> {
+        let mut src_dev: c_int = 0;
+        let mut peer_dev: c_int = 0;
+        // SAFETY: Output pointers are valid stack integers.
+        let rc0 = unsafe { (self.cu_device_get)(&mut src_dev, src_ordinal as c_int) };
+        let rc1 = unsafe { (self.cu_device_get)(&mut peer_dev, peer_ordinal as c_int) };
+        if rc0 != CUDA_SUCCESS || rc1 != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(src_ordinal as u16),
+                reason: "cuDeviceGet failed during P2P query",
+            });
+        }
+        let mut can_access: c_int = 0;
+        // SAFETY: Queries peer access capability between two valid device handles.
+        let rc = unsafe { (self.cu_device_can_access_peer)(&mut can_access, src_dev, peer_dev) };
+        if rc != CUDA_SUCCESS {
+            return Ok(false);
+        }
+        Ok(can_access != 0)
+    }
+
+    /// Enables direct P2P access from the current CUDA context to `peer_ctx`.
+    /// Returns `Ok(true)` if P2P was enabled or already enabled (`CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704`).
+    pub fn enable_peer_access(&self, peer_ctx: usize) -> CoreResult<bool> {
+        const CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED: c_int = 704;
+        let Some(f) = self.cu_ctx_enable_peer_access else {
+            return Ok(false);
+        };
+        if peer_ctx == 0 {
+            return Ok(false);
+        }
+        // SAFETY: Enables P2P access from the thread's current context to `peer_ctx` with flags=0.
+        let rc = unsafe { f(peer_ctx, 0) };
+        Ok(rc == CUDA_SUCCESS || rc == CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED)
+    }
+
+    /// Asynchronous GPU-to-GPU peer copy (`cuMemcpyPeerAsync`) between contexts (uses NVLink/PCIe P2P
+    /// when enabled, or automatic CUDA driver staging otherwise).
+    pub fn memcpy_peer_async(
+        &self,
+        dst_ptr: u64,
+        dst_ctx: usize,
+        src_ptr: u64,
+        src_ctx: usize,
+        byte_len: usize,
+        raw_stream: usize,
+    ) -> CoreResult<()> {
+        let f = self.cu_memcpy_peer_async.ok_or(CoreError::Unsupported(
+            "cuMemcpyPeerAsync not available in loaded CUDA driver",
+        ))?;
+        // SAFETY: Caller guarantees valid device pointers, contexts, byte_len, and stream.
+        let rc = unsafe { f(dst_ptr, dst_ctx, src_ptr, src_ctx, byte_len, raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemcpyPeerAsync failed",
+            });
+        }
+        Ok(())
     }
 }
 

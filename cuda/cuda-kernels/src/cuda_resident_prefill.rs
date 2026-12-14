@@ -11,6 +11,7 @@ use crate::cuda_resident::{
     CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession, CudaResidentPrecision, DeviceWeightMatrix,
 };
 use crate::cuda_resident_prefill_src::{CUDA_PREFILL_MAX_CHUNK, CUDA_RESIDENT_PREFILL_SM70_SOURCE};
+use crate::cuda_resident_quant::CUDA_NVFP4_BLOCK_ELEMS;
 
 pub(crate) struct CudaPrefillFuncs {
     embed_batch_f16: usize,
@@ -18,6 +19,8 @@ pub(crate) struct CudaPrefillFuncs {
     add_rmsnorm_batch: usize,
     gemm_f16_tiled: usize,
     gemm_q4_0_tiled: usize,
+    gemm_fp8_tiled: usize,
+    gemm_nvfp4_tiled: usize,
     swiglu_batch: usize,
     rope_kv_write_batch_f16: usize,
     gqa_prefill_causal_f16: usize,
@@ -49,7 +52,7 @@ impl CudaPrefillState {
     ) -> CoreResult<Self> {
         let compiled = compile_cuda_source_to_ptx(
             CUDA_RESIDENT_PREFILL_SM70_SOURCE,
-            "tv_cuda_resident_prefill_sm70_v1",
+            "tv_cuda_resident_prefill_sm70_v2_fp8_nvfp4",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -131,6 +134,8 @@ fn resolve_prefill_funcs(
         add_rmsnorm_batch: driver.get_function(module, b"tv_cuda_add_rmsnorm_batch\0")?,
         gemm_f16_tiled: driver.get_function(module, b"tv_cuda_gemm_f16_tiled\0")?,
         gemm_q4_0_tiled: driver.get_function(module, b"tv_cuda_gemm_q4_0_tiled\0")?,
+        gemm_fp8_tiled: driver.get_function(module, b"tv_cuda_gemm_fp8_tiled\0")?,
+        gemm_nvfp4_tiled: driver.get_function(module, b"tv_cuda_gemm_nvfp4_tiled\0")?,
         swiglu_batch: driver.get_function(module, b"tv_cuda_swiglu_batch\0")?,
         rope_kv_write_batch_f16: driver
             .get_function(module, b"tv_cuda_rope_kv_write_batch_f16\0")?,
@@ -247,7 +252,7 @@ impl CudaResidentDecodeSession {
                     )
                 }
             }
-            CudaResidentPrecision::Q4_0 => {
+            CudaResidentPrecision::Q4_0 | CudaResidentPrecision::Q4_0Dp4a => {
                 let mut w_qs = w.aux;
                 let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
                 let mut params: [*mut c_void; 11] = [
@@ -266,6 +271,58 @@ impl CudaResidentDecodeSession {
                 unsafe {
                     self.driver.launch_kernel_raw(
                         pf.funcs.gemm_q4_0_tiled,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Fp8E4M3 => {
+                let mut w_sc = w.aux;
+                let mut params: [*mut c_void; 10] = [
+                    (&raw mut x).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_sc).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut mu).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        pf.funcs.gemm_fp8_tiled,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Nvfp4 => {
+                let mut w_qs = w.aux;
+                let mut bpr = k.div_ceil(CUDA_NVFP4_BLOCK_ELEMS) as u32;
+                let mut params: [*mut c_void; 11] = [
+                    (&raw mut x).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_qs).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut mu).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                    (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        pf.funcs.gemm_nvfp4_tiled,
                         grid,
                         block,
                         0,

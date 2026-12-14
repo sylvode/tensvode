@@ -264,3 +264,25 @@ int cuGraphLaunch(size_t hGraphExec, size_t hStream) {
     (void)hStream;
     return (hGraphExec != 0) ? MOCK_CUDA_SUCCESS : 1;
 }
+
+int cuCtxEnablePeerAccess(size_t peerContext, unsigned int Flags) {
+    (void)peerContext;
+    (void)Flags;
+    return MOCK_CUDA_SUCCESS;
+}
+
+int cuMemcpyPeerAsync(
+    uint64_t dstDevice,
+    size_t dstContext,
+    uint64_t srcDevice,
+    size_t srcContext,
+    size_t ByteCount,
+    size_t hStream
+) {
+    (void)dstContext;
+    (void)srcContext;
+    (void)hStream;
+    if (!dstDevice || !srcDevice) return 1;
+    memcpy((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return MOCK_CUDA_SUCCESS;
+}

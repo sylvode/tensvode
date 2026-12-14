@@ -234,6 +234,22 @@ pub(crate) fn moe_single_expert_matvec_into(
         }
     }
 
+    #[cfg(feature = "cuda")]
+    {
+        if tensvode_cuda_core::ggml_cuda_block_layout(ggml_type).is_some() {
+            if let Ok(exec) = tensvode_cuda_core::CudaGgufSlabExecutor::global() {
+                let ids = [0_u32];
+                let ws = [weight];
+                if let Ok(gpu_out) =
+                    exec.moe_topk_weighted(ggml_type, x, expert_raw, 1, &ids, &ws, in_dim, out_dim)
+                {
+                    out.copy_from_slice(&gpu_out);
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
     tensvode_loader_gguf::gemv_ggml_parallel_into(
         ggml_type, expert_raw, in_dim, out_dim, x, weight, out,
     )?;

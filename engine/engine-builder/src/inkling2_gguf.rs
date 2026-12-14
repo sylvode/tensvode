@@ -1047,6 +1047,34 @@ impl Inkling2GgufEngine {
     ) -> CoreResult<Vec<f32>> {
         let top_k = exp_ids.len();
 
+        #[cfg(feature = "cuda")]
+        {
+            if tensvode_cuda_core::ggml_cuda_block_layout(slab.ggml_type).is_some() {
+                if let Ok(exec) = tensvode_cuda_core::CudaGgufSlabExecutor::global() {
+                    let cache_key = (self.engine_id << 24) | ((ip as u64) << 4) | kind_tag;
+                    let ids_u32: Vec<u32> = exp_ids.iter().map(|&id| id as u32).collect();
+                    let exp_scales: Vec<f32> = exp_ids
+                        .iter()
+                        .map(|&id| scales.get(id).copied().unwrap_or(1.0_f32))
+                        .collect();
+                    if let Ok(res) = exec.moe_topk_slots(
+                        cache_key,
+                        slab.ggml_type,
+                        &slab.raw_bytes,
+                        slab.num_experts,
+                        slab.out_dim,
+                        slab.in_dim,
+                        &ids_u32,
+                        &exp_scales,
+                        x,
+                        single_x,
+                    ) {
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+
         #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
         {
             if slab.ggml_type == GGML_TYPE_NVFP4 {

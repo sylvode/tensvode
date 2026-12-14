@@ -17,8 +17,14 @@ use tensvode_cuda_device::{
 };
 use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
 use tensvode_cuda_kernels::{
+    CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaResidentDecodeSession, CudaResidentLayerWeightsRef, CudaResidentPrecision,
-    CudaResidentSpec, PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL, select_pipeline_strategy,
+    CudaResidentSpec, CudaResidentTpSession, PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL,
+    select_pipeline_strategy,
+};
+pub use tensvode_cuda_kernels::{
+    CudaGgufLayerRef as CudaCoreGgufLayerRef, CudaGgufMatrixRef as CudaCoreGgufMatrixRef,
+    CudaGgufResidentSpec as CudaCoreGgufResidentSpec, CudaGgufSlabExecutor, ggml_cuda_block_layout,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -102,6 +108,42 @@ impl CudaBackendHandle {
         self.driver
             .as_ref()
             .map(|d| (Arc::clone(d), self.primary_ctx))
+    }
+
+    /// Creates a zero-FP32-inflation direct-GGUF CUDA Graph resident decode session when a live
+    /// NVIDIA GPU driver is attached.
+    pub fn create_gguf_resident_session(
+        &self,
+        spec: CudaGgufResidentSpec,
+        embed_w: CudaGgufMatrixRef<'_>,
+        layers: &[CudaGgufLayerRef<'_>],
+        final_norm: &[f32],
+        lm_head_w: CudaGgufMatrixRef<'_>,
+    ) -> CoreResult<Option<Box<dyn ResidentDecodeSession>>> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Ok(None);
+        }
+        let Some(drv) = &self.driver else {
+            return Ok(None);
+        };
+        let session = CudaGgufResidentSession::new(
+            Arc::clone(drv),
+            self.primary_ctx,
+            self.profile.sm,
+            spec,
+            embed_w,
+            layers,
+            final_norm,
+            lm_head_w,
+        )?;
+        eprintln!(
+            "[tv-cuda-gguf] direct K-Quant resident decode active: {} graph={} vram={:.1} MiB compiler={}",
+            self.profile.descriptor.name,
+            session.cuda_graph_active(),
+            session.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+            session.compiler_used(),
+        );
+        Ok(Some(Box::new(CudaGgufResidentAdapter(session))))
     }
 
     /// Instantiates a specific SM generation (`VOLTA_SM70`, `AMPERE_SM80`, `HOPPER_SM90`, `BLACKWELL_SM120`) in host-simulated verification mode.
@@ -339,12 +381,52 @@ impl ComputeBackend for CudaBackendHandle {
             .collect();
         let precision = match std::env::var("TV_CUDA_QUANT")
             .unwrap_or_default()
+            .trim()
             .to_ascii_lowercase()
             .as_str()
         {
             "q4" | "q4_0" => CudaResidentPrecision::Q4_0,
+            "q4_dp4a" | "q4_0_dp4a" | "dp4a" => CudaResidentPrecision::Q4_0Dp4a,
+            "fp8" | "fp8_e4m3" | "e4m3" => CudaResidentPrecision::Fp8E4M3,
+            "nvfp4" | "fp4" | "e2m1" => CudaResidentPrecision::Nvfp4,
             _ => CudaResidentPrecision::Fp16,
         };
+        let requested_tp = std::env::var("TV_CUDA_TP")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(1);
+        if requested_tp > 1 {
+            let profiles = drv.enumerate_device_profiles()?;
+            if profiles.len() < requested_tp {
+                return Err(CoreError::Unsupported(
+                    "TV_CUDA_TP exceeds available NVIDIA GPU count",
+                ));
+            }
+            let ordinals: Vec<usize> = (0..requested_tp).collect();
+            let tp_session = CudaResidentTpSession::new(
+                Arc::clone(drv),
+                &ordinals,
+                self.profile.sm,
+                cuda_spec,
+                embed_table,
+                &cuda_layers,
+                final_norm,
+                lm_head_w,
+                precision,
+            )?;
+            eprintln!(
+                "[tv-cuda-tp] multi-GPU TP={} active: {} quant={:?} p2p_mesh={} mode={:?} total_vram={:.1} MiB compiler={}",
+                tp_session.tp_size(),
+                self.profile.descriptor.name,
+                precision,
+                tp_session.p2p_mesh_enabled(),
+                tp_session.allreduce_mode(),
+                tp_session.total_vram_bytes() as f64 / (1024.0 * 1024.0),
+                tp_session.compiler_used(),
+            );
+            return Ok(Some(Box::new(CudaResidentTpAdapter(tp_session))));
+        }
+
         let session = CudaResidentDecodeSession::new(
             Arc::clone(drv),
             self.primary_ctx,
@@ -385,6 +467,38 @@ impl ResidentDecodeSession for CudaResidentSessionAdapter {
 
     fn prefill_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<()> {
         self.0.prefill_tokens(token_ids, start_pos)
+    }
+}
+
+struct CudaGgufResidentAdapter(CudaGgufResidentSession);
+
+impl ResidentDecodeSession for CudaGgufResidentAdapter {
+    fn reset_kv(&mut self) {
+        self.0.reset_kv();
+    }
+
+    fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.0.step_token_logits(token_id, pos)
+    }
+
+    fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.0.step_token_argmax(token_id, pos)
+    }
+}
+
+struct CudaResidentTpAdapter(CudaResidentTpSession);
+
+impl ResidentDecodeSession for CudaResidentTpAdapter {
+    fn reset_kv(&mut self) {
+        self.0.reset_kv();
+    }
+
+    fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.0.step_token_logits(token_id, pos)
+    }
+
+    fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.0.step_token_argmax(token_id, pos)
     }
 }
 

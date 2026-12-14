@@ -136,6 +136,52 @@ impl HybridSecurityModel {
         Ok(Self::build_zeroed_for_load_unchecked(cfg, effective_seed))
     }
 
+    /// Zero-weight metadata shell for direct GPU-resident quantized GGUF sessions so 7B–70B GGUFs
+    /// do not allocate tens of gigabytes of unused FP32 host weight buffers.
+    pub fn from_config_resident_shell(cfg: ModelConfig) -> CoreResult<Self> {
+        Self::validate_config(&cfg)?;
+        let h = cfg.hidden_dim;
+        Ok(Self {
+            embedding: TokenEmbedding {
+                table: Vec::new(),
+                vocab_size: cfg.vocab_size,
+                hidden_dim: h,
+            },
+            gqa_blocks: Vec::new(),
+            recurrent_blocks: Vec::new(),
+            final_norm: RmsNormLayer {
+                weight: Vec::new(),
+                eps: cfg.rms_eps,
+            },
+            heads: SecurityTaskHeads {
+                lm_head: LinearLayer {
+                    weight: Vec::new(),
+                    in_features: h,
+                    out_features: cfg.vocab_size,
+                },
+                classify_head: LinearLayer {
+                    weight: vec![0.0_f32; h * cfg.num_classes],
+                    in_features: h,
+                    out_features: cfg.num_classes,
+                },
+                sequence_tag_head: LinearLayer {
+                    weight: vec![0.0_f32; h * cfg.num_sequence_tags],
+                    in_features: h,
+                    out_features: cfg.num_sequence_tags,
+                },
+                rerank_head: LinearLayer {
+                    weight: vec![0.0_f32; h],
+                    in_features: h,
+                    out_features: 1,
+                },
+                classify_temperature: 1.0,
+                anomaly_threshold: 0.75,
+                embedding_space_id: cfg.embedding_space_id.clone(),
+            },
+            config: cfg,
+        })
+    }
+
     fn build_zeroed_for_load_unchecked(cfg: ModelConfig, seed: u64) -> Self {
         let mut rng_state: u64 = seed;
         let mut gen_small = |n: usize, scale: f32| -> Vec<f32> {

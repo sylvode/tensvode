@@ -27,6 +27,24 @@ __device__ __forceinline__ uint16_t tv_pf_f32_to_f16(float f) {
     return h;
 }
 
+__device__ __forceinline__ float tv_pf_fp8_e4m3_to_f32(uint8_t b) {
+    uint32_t sign = ((uint32_t)(b & 0x80u)) << 24u;
+    uint32_t exp = (uint32_t)((b >> 3u) & 0x0Fu);
+    uint32_t mant = (uint32_t)(b & 0x07u);
+    if (exp == 0u) {
+        float mag = (float)mant * 0.001953125f;
+        return (sign != 0u) ? -mag : mag;
+    }
+    if (exp == 15u && mant == 7u) return 0.0f;
+    return __uint_as_float(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+__device__ __forceinline__ float tv_pf_fp4_e2m1_to_f32(uint32_t nib) {
+    uint32_t mag = nib & 0x07u;
+    float v = (mag <= 4u) ? ((float)mag * 0.5f) : (mag == 5u ? 3.0f : (mag == 6u ? 4.0f : 6.0f));
+    return ((nib & 0x08u) != 0u) ? -v : v;
+}
+
 __device__ __forceinline__ float tv_pf_warp_sum(float v) {
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
     v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
@@ -281,6 +299,170 @@ extern "C" __global__ void tv_cuda_gemm_q4_0_tiled(
         }
         __syncthreads();
 
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            float xv = sX[ty][kk];
+            acc0 = fmaf(xv, sW[tx][kk], acc0);
+            acc1 = fmaf(xv, sW[tx + 16u][kk], acc1);
+        }
+        __syncthreads();
+    }
+
+    uint32_t gm = m0 + ty;
+    if (gm < m_len) {
+        uint32_t gn0 = n0 + tx;
+        if (gn0 < n_dim) {
+            if (has_bias != 0u) acc0 += Bias[gn0];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn0;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc0) : acc0;
+        }
+        uint32_t gn1 = n0 + tx + 16u;
+        if (gn1 < n_dim) {
+            if (has_bias != 0u) acc1 += Bias[gn1];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn1;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc1) : acc1;
+        }
+    }
+}
+
+// 5b. Shared-memory tiled FP8 E4M3 GEMM (per-row FP32 scale).
+extern "C" __global__ void tv_cuda_gemm_fp8_tiled(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ W_scales,
+    const float* __restrict__ Bias,
+    float* __restrict__ Y,
+    uint32_t m_len,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t has_bias,
+    uint32_t add_res)
+{
+    __shared__ float sX[16][33];
+    __shared__ float sW[32][33];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tid = ty * 16u + tx;
+    uint32_t m0 = blockIdx.y * 16u;
+    uint32_t n0 = blockIdx.x * 32u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < k_dim; k0 += 32u) {
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            uint32_t rm = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gm = m0 + rm;
+            uint32_t gk = k0 + ck;
+            sX[rm][ck] = (gm < m_len && gk < k_dim)
+                ? X[(uint64_t)gm * (uint64_t)k_dim + gk]
+                : 0.0f;
+        }
+        for (uint32_t i = tid; i < 1024u; i += 256u) {
+            uint32_t rn = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gn = n0 + rn;
+            uint32_t gk = k0 + ck;
+            sW[rn][ck] = (gn < n_dim && gk < k_dim)
+                ? tv_pf_fp8_e4m3_to_f32(W_fp8[(uint64_t)gn * (uint64_t)k_dim + gk])
+                : 0.0f;
+        }
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            float xv = sX[ty][kk];
+            acc0 = fmaf(xv, sW[tx][kk], acc0);
+            acc1 = fmaf(xv, sW[tx + 16u][kk], acc1);
+        }
+        __syncthreads();
+    }
+
+    uint32_t gm = m0 + ty;
+    if (gm < m_len) {
+        uint32_t gn0 = n0 + tx;
+        if (gn0 < n_dim) {
+            acc0 *= W_scales[gn0];
+            if (has_bias != 0u) acc0 += Bias[gn0];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn0;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc0) : acc0;
+        }
+        uint32_t gn1 = n0 + tx + 16u;
+        if (gn1 < n_dim) {
+            acc1 *= W_scales[gn1];
+            if (has_bias != 0u) acc1 += Bias[gn1];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn1;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc1) : acc1;
+        }
+    }
+}
+
+// 5c. Shared-memory tiled Blackwell NVFP4 GEMM (16-elem E2M1 + E4M3 micro-block scale).
+extern "C" __global__ void tv_cuda_gemm_nvfp4_tiled(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ W_scales,
+    const uint2* __restrict__ W_qs,
+    const float* __restrict__ Bias,
+    float* __restrict__ Y,
+    uint32_t m_len,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t blocks16_per_row,
+    uint32_t has_bias,
+    uint32_t add_res)
+{
+    __shared__ float sX[16][33];
+    __shared__ float sW[32][33];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tid = ty * 16u + tx;
+    uint32_t m0 = blockIdx.y * 16u;
+    uint32_t n0 = blockIdx.x * 32u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t b0 = 0u; b0 < blocks16_per_row; b0 += 2u) {
+        uint32_t k0 = b0 * 16u;
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            uint32_t rm = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gm = m0 + rm;
+            uint32_t gk = k0 + ck;
+            sX[rm][ck] = (gm < m_len && gk < k_dim)
+                ? X[(uint64_t)gm * (uint64_t)k_dim + gk]
+                : 0.0f;
+        }
+        // 32 rows * 2 blocks of 16 = 64 blocks -> first 64 threads each unpack 16 weights!
+        if (tid < 64u) {
+            uint32_t rn = tid >> 1u;
+            uint32_t sub_b = tid & 1u;
+            uint32_t gn = n0 + rn;
+            uint32_t b = b0 + sub_b;
+            uint32_t c_base = sub_b * 16u;
+            if (gn < n_dim && b < blocks16_per_row) {
+                uint64_t slot = (uint64_t)gn * (uint64_t)blocks16_per_row + b;
+                float sc = tv_pf_fp8_e4m3_to_f32(W_scales[slot]);
+                uint2 qv = W_qs[slot];
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    sW[rn][c_base + j] = (k0 + c_base + j < k_dim)
+                        ? sc * tv_pf_fp4_e2m1_to_f32((qv.x >> (j * 4u)) & 0x0Fu)
+                        : 0.0f;
+                    sW[rn][c_base + 8u + j] = (k0 + c_base + 8u + j < k_dim)
+                        ? sc * tv_pf_fp4_e2m1_to_f32((qv.y >> (j * 4u)) & 0x0Fu)
+                        : 0.0f;
+                }
+            } else {
+                #pragma unroll
+                for (uint32_t j = 0u; j < 16u; ++j) {
+                    sW[rn][c_base + j] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
         #pragma unroll
         for (uint32_t kk = 0u; kk < 32u; ++kk) {
             float xv = sX[ty][kk];

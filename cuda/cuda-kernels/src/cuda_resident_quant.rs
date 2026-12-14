@@ -1,0 +1,339 @@
+//! Host-side multi-threaded weight packers for `FP8 E4M3FN` and Blackwell `NVFP4` (`E2M1` + `E4M3`
+//! micro-block scale), plus CPU reference decoders for unit-test parity verification.
+
+/// Number of weights per Blackwell NVFP4 micro-block.
+pub const CUDA_NVFP4_BLOCK_ELEMS: usize = 16;
+
+/// Converts an `f32` value into IEEE FP8 `E4M3FN` (no infinity, max finite = 448.0).
+#[must_use]
+pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
+    if !val.is_finite() || val == 0.0 {
+        return 0;
+    }
+    let sign = if val.is_sign_negative() { 0x80_u8 } else { 0 };
+    let abs = val.abs().min(448.0_f32);
+    // Subnormal range: < 2^-6 = 0.015625 (steps of 2^-9 = 0.001953125).
+    if abs < 0.015_625_f32 {
+        let mant = (abs * 512.0_f32).round().clamp(0.0, 7.0) as u8;
+        return if mant == 0 { 0 } else { sign | mant };
+    }
+    let bits = abs.to_bits();
+    let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
+    let frac = bits & 0x007F_FFFF;
+    let mut e = exp_f32 + 7; // E4M3 bias = 7
+    let mut m = ((frac + (1 << 19)) >> 20) as i32; // round to nearest 3-bit mantissa
+    if m >= 8 {
+        m = 0;
+        e += 1;
+    }
+    if e >= 15 {
+        // Max finite E4M3FN is exp=15, mant=6 (448.0); exp=15, mant=7 is NaN.
+        return sign | (15_u8 << 3) | 6_u8;
+    }
+    if e <= 0 {
+        return sign | 1_u8;
+    }
+    sign | ((e as u8) << 3) | (m as u8)
+}
+
+/// Decodes IEEE FP8 `E4M3FN` byte to `f32` (matches GPU `tv_fp8_e4m3_to_f32` bit-for-bit).
+#[must_use]
+pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
+    let sign = u32::from(b & 0x80) << 24;
+    let exp = u32::from((b >> 3) & 0x0F);
+    let mant = u32::from(b & 0x07);
+    if exp == 0 {
+        let mag = (mant as f32) * 0.001_953_125_f32;
+        return if sign != 0 { -mag } else { mag };
+    }
+    if exp == 15 && mant == 7 {
+        return 0.0;
+    }
+    f32::from_bits(sign | ((exp + 120) << 23) | (mant << 20))
+}
+
+/// Quantizes a single `f32` value (pre-scaled into `[-6.0, 6.0]`) to a 4-bit IEEE `E2M1` nibble.
+#[must_use]
+pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
+    let sign = if val.is_sign_negative() { 0x08_u8 } else { 0 };
+    let a = val.abs();
+    // Midpoints between {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}:
+    // {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}
+    let mag: u8 = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a < 5.0 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+/// Decodes a 4-bit IEEE `E2M1` nibble to `f32` (matches GPU `tv_fp4_e2m1_to_f32`).
+#[must_use]
+pub fn fp4_e2m1_to_f32(nib: u8) -> f32 {
+    const TABLE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    let v = TABLE[usize::from(nib & 0x07)];
+    if (nib & 0x08) != 0 { -v } else { v }
+}
+
+/// Multi-threaded transpose + pack of `[in_features, out_features]` FP32 weights into
+/// `[out_features, in_features]` FP8 E4M3FN bytes + `[out_features]` FP32 per-row scales.
+#[must_use]
+pub fn pack_f32_transposed_to_fp8_e4m3(
+    weight_in_out: &[f32],
+    in_features: usize,
+    out_features: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let mut fp8_bytes = vec![0_u8; out_features * in_features];
+    let mut scale_bytes = vec![0_u8; out_features * 4];
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    if workers <= 1 || out_features < 64 {
+        pack_fp8_rows(
+            weight_in_out,
+            in_features,
+            out_features,
+            0,
+            &mut fp8_bytes,
+            &mut scale_bytes,
+        );
+        return (fp8_bytes, scale_bytes);
+    }
+
+    let rows_per_chunk = out_features.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rem_fp8 = fp8_bytes.as_mut_slice();
+        let mut rem_sc = scale_bytes.as_mut_slice();
+        let mut row_start = 0_usize;
+        while row_start < out_features {
+            let take = rows_per_chunk.min(out_features - row_start);
+            let (fp8_chunk, next_fp8) = rem_fp8.split_at_mut(take * in_features);
+            let (sc_chunk, next_sc) = rem_sc.split_at_mut(take * 4);
+            rem_fp8 = next_fp8;
+            rem_sc = next_sc;
+            let rs = row_start;
+            scope.spawn(move || {
+                pack_fp8_rows(
+                    weight_in_out,
+                    in_features,
+                    out_features,
+                    rs,
+                    fp8_chunk,
+                    sc_chunk,
+                );
+            });
+            row_start += take;
+        }
+    });
+
+    (fp8_bytes, scale_bytes)
+}
+
+fn pack_fp8_rows(
+    weight_in_out: &[f32],
+    in_features: usize,
+    out_features: usize,
+    row_start: usize,
+    fp8_chunk: &mut [u8],
+    scale_chunk: &mut [u8],
+) {
+    let num_rows = scale_chunk.len() / 4;
+    let mut row_buf = vec![0.0_f32; in_features];
+    for local_r in 0..num_rows {
+        let r = row_start + local_r;
+        let mut amax = 0.0_f32;
+        for (c, slot) in row_buf.iter_mut().enumerate() {
+            let v = weight_in_out[c * out_features + r];
+            *slot = v;
+            let a = v.abs();
+            if a > amax {
+                amax = a;
+            }
+        }
+        let scale = if amax > 0.0 { amax / 448.0_f32 } else { 0.0 };
+        let inv_scale = if scale > 0.0 { 1.0_f32 / scale } else { 0.0 };
+        scale_chunk[local_r * 4..(local_r + 1) * 4].copy_from_slice(&scale.to_le_bytes());
+        let dst = &mut fp8_chunk[local_r * in_features..(local_r + 1) * in_features];
+        for (c, &v) in row_buf.iter().enumerate() {
+            dst[c] = f32_to_fp8_e4m3(v * inv_scale);
+        }
+    }
+}
+
+/// Multi-threaded transpose + pack of `[in_features, out_features]` FP32 weights into
+/// Blackwell NVFP4 split-array layout:
+/// - `scales`: `[out_features * blocks16_per_row]` `u8` (FP8 E4M3 micro-block scales)
+/// - `qs`: `[out_features * blocks16_per_row * 8]` `u8` (16 packed E2M1 nibbles per block, 8B-aligned `uint2`)
+#[must_use]
+pub fn pack_f32_transposed_to_nvfp4_split(
+    weight_in_out: &[f32],
+    in_features: usize,
+    out_features: usize,
+) -> (Vec<u8>, Vec<u8>) {
+    let blocks_per_row = in_features.div_ceil(CUDA_NVFP4_BLOCK_ELEMS);
+    let mut scales = vec![0_u8; out_features * blocks_per_row];
+    let mut qs = vec![0_u8; out_features * blocks_per_row * 8];
+
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16);
+    if workers <= 1 || out_features < 64 {
+        pack_nvfp4_rows(
+            weight_in_out,
+            in_features,
+            out_features,
+            blocks_per_row,
+            0,
+            &mut scales,
+            &mut qs,
+        );
+        return (scales, qs);
+    }
+
+    let rows_per_chunk = out_features.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut rem_sc = scales.as_mut_slice();
+        let mut rem_qs = qs.as_mut_slice();
+        let mut row_start = 0_usize;
+        while row_start < out_features {
+            let take = rows_per_chunk.min(out_features - row_start);
+            let (sc_chunk, next_sc) = rem_sc.split_at_mut(take * blocks_per_row);
+            let (qs_chunk, next_qs) = rem_qs.split_at_mut(take * blocks_per_row * 8);
+            rem_sc = next_sc;
+            rem_qs = next_qs;
+            let rs = row_start;
+            scope.spawn(move || {
+                pack_nvfp4_rows(
+                    weight_in_out,
+                    in_features,
+                    out_features,
+                    blocks_per_row,
+                    rs,
+                    sc_chunk,
+                    qs_chunk,
+                );
+            });
+            row_start += take;
+        }
+    });
+
+    (scales, qs)
+}
+
+fn pack_nvfp4_rows(
+    weight_in_out: &[f32],
+    in_features: usize,
+    out_features: usize,
+    blocks_per_row: usize,
+    row_start: usize,
+    sc_chunk: &mut [u8],
+    qs_chunk: &mut [u8],
+) {
+    let num_rows = sc_chunk.len() / blocks_per_row;
+    let mut row_buf = vec![0.0_f32; in_features];
+    for local_r in 0..num_rows {
+        let r = row_start + local_r;
+        for (c, slot) in row_buf.iter_mut().enumerate() {
+            *slot = weight_in_out[c * out_features + r];
+        }
+        for b in 0..blocks_per_row {
+            let base = b * CUDA_NVFP4_BLOCK_ELEMS;
+            let mut amax = 0.0_f32;
+            for j in 0..CUDA_NVFP4_BLOCK_ELEMS {
+                let idx = base + j;
+                if idx < in_features {
+                    let a = row_buf[idx].abs();
+                    if a > amax {
+                        amax = a;
+                    }
+                }
+            }
+            let raw_scale = amax / 6.0_f32;
+            let sc_fp8 = f32_to_fp8_e4m3(raw_scale);
+            let eff_scale = fp8_e4m3_to_f32(sc_fp8);
+            let inv_scale = if eff_scale > 0.0 {
+                1.0_f32 / eff_scale
+            } else {
+                0.0
+            };
+            sc_chunk[local_r * blocks_per_row + b] = sc_fp8;
+            let dst_q = &mut qs_chunk
+                [(local_r * blocks_per_row + b) * 8..(local_r * blocks_per_row + b + 1) * 8];
+            for j in 0..8 {
+                let v0 = if base + j * 2 < in_features {
+                    row_buf[base + j * 2] * inv_scale
+                } else {
+                    0.0
+                };
+                let v1 = if base + j * 2 + 1 < in_features {
+                    row_buf[base + j * 2 + 1] * inv_scale
+                } else {
+                    0.0
+                };
+                let n0 = f32_to_fp4_e2m1(v0) & 0x0F;
+                let n1 = f32_to_fp4_e2m1(v1) & 0x0F;
+                dst_q[j] = n0 | (n1 << 4);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp8_e4m3_and_nvfp4_roundtrip_accuracy() {
+        for v in [
+            -448.0_f32, -12.5, -1.0, -0.0625, 0.0, 0.00390625, 0.5, 3.5, 128.0, 448.0,
+        ] {
+            let enc = f32_to_fp8_e4m3(v);
+            let dec = fp8_e4m3_to_f32(enc);
+            let err = (dec - v).abs();
+            assert!(
+                err <= v.abs() * 0.125 + 0.002,
+                "fp8 roundtrip mismatch for {v}: got {dec} (err={err})"
+            );
+        }
+
+        let in_f = 32;
+        let out_f = 8;
+        let mut w = vec![0.0_f32; in_f * out_f];
+        for (i, slot) in w.iter_mut().enumerate() {
+            *slot = ((i as f32 * 0.37).sin()) * 0.8;
+        }
+        let (sc, qs) = pack_f32_transposed_to_nvfp4_split(&w, in_f, out_f);
+        assert_eq!(sc.len(), out_f * 2);
+        assert_eq!(qs.len(), out_f * 2 * 8);
+        let mut max_err = 0.0_f32;
+        for r in 0..out_f {
+            for b in 0..2 {
+                let d = fp8_e4m3_to_f32(sc[r * 2 + b]);
+                for j in 0..8 {
+                    let byte = qs[(r * 2 + b) * 8 + j];
+                    let v0 = fp4_e2m1_to_f32(byte & 0x0F) * d;
+                    let v1 = fp4_e2m1_to_f32(byte >> 4) * d;
+                    let ref0 = w[(b * 16 + j * 2) * out_f + r];
+                    let ref1 = w[(b * 16 + j * 2 + 1) * out_f + r];
+                    max_err = max_err.max((v0 - ref0).abs()).max((v1 - ref1).abs());
+                }
+            }
+        }
+        assert!(max_err < 0.25, "nvfp4 max_err too high: {max_err}");
+    }
+}

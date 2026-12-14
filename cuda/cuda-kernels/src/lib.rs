@@ -1,11 +1,22 @@
 //! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
+pub mod cuda_gguf_kquant;
+pub mod cuda_gguf_kquant_src;
 pub mod cuda_quant_fa;
 pub mod cuda_resident;
 pub mod cuda_resident_prefill;
 pub mod cuda_resident_prefill_src;
+pub mod cuda_resident_quant;
+pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
+pub mod cuda_resident_tp;
+pub use cuda_gguf_kquant::{
+    CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
+    CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,
+    GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0, ggml_cuda_block_layout, ggml_cuda_row_layout,
+};
+pub use cuda_gguf_kquant_src::CUDA_GGUF_KQUANT_SOURCE;
 pub use cuda_quant_fa::{
     CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,
     CudaDeviceExpertMap, CudaExpertKey, CudaQuantKernelSpec, CudaSlotBinding,
@@ -15,7 +26,15 @@ pub use cuda_resident::{
     CUDA_Q4_0_BLOCK_BYTES, CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession,
     CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,
 };
+pub use cuda_resident_quant::{
+    CUDA_NVFP4_BLOCK_ELEMS, f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
+    pack_f32_transposed_to_fp8_e4m3, pack_f32_transposed_to_nvfp4_split,
+};
+pub use cuda_resident_quant_src::CUDA_RESIDENT_QUANT_EXT_SOURCE;
 pub use cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
+pub use cuda_resident_tp::{
+    CUDA_RESIDENT_TP_ALLREDUCE_SOURCE, CudaResidentTpSession, CudaTpAllReduceMode,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};

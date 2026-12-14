@@ -1,6 +1,7 @@
 //! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
 pub mod arch_frontier;
+mod cuda_gguf_wire;
 pub mod hw_autotune;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
@@ -356,25 +357,46 @@ impl EngineBuilder {
         cfg.num_sequence_tags = 9;
         cfg.embedding_space_id = "tv-gguf-imported-emb-v1".to_string();
 
-        let mut canonical_map: BTreeMap<String, Vec<f32>> = BTreeMap::new();
         let mut digest_input = Vec::new();
         digest_input.extend_from_slice(hyperparams.architecture.as_bytes());
         digest_input.extend_from_slice(&(reader.shard_count() as u64).to_le_bytes());
 
         let tensor_names: Vec<String> = reader.tensor_names().map(str::to_string).collect();
-        for name in &tensor_names {
-            let values = reader.read_tensor_f32(name)?;
-            if let Some(info) = reader.tensor_info(name) {
-                digest_input.extend_from_slice(name.as_bytes());
-                digest_input.extend_from_slice(&info.ggml_type.to_le_bytes());
-                digest_input.extend_from_slice(&(info.byte_len as u64).to_le_bytes());
-            }
-            let canonical = normalize_gguf_canonical_name(&canonicalize_weight_name(name));
-            canonical_map.insert(canonical, values);
-        }
 
-        let mut model = HybridSecurityModel::from_config_for_weight_load(cfg, 0x5456_2026_0016)?;
-        model.load_from_hf_weight_map(&canonical_map)?;
+        // Fast zero-FP32-inflation direct GGUF K-Quant CUDA path (avoids 28-56 GB RAM bloat on 7B-14B+ GGUFs).
+        let direct_cuda = if self.backend_override.is_none() {
+            cuda_gguf_wire::try_build_direct_cuda_gguf_session(&reader, &hyperparams, vocab_size)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+
+        let model = if direct_cuda.is_some() {
+            for name in &tensor_names {
+                if let Some(info) = reader.tensor_info(name) {
+                    digest_input.extend_from_slice(name.as_bytes());
+                    digest_input.extend_from_slice(&info.ggml_type.to_le_bytes());
+                    digest_input.extend_from_slice(&(info.byte_len as u64).to_le_bytes());
+                }
+            }
+            HybridSecurityModel::from_config_resident_shell(cfg)?
+        } else {
+            let mut canonical_map: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+            for name in &tensor_names {
+                let values = reader.read_tensor_f32(name)?;
+                if let Some(info) = reader.tensor_info(name) {
+                    digest_input.extend_from_slice(name.as_bytes());
+                    digest_input.extend_from_slice(&info.ggml_type.to_le_bytes());
+                    digest_input.extend_from_slice(&(info.byte_len as u64).to_le_bytes());
+                }
+                let canonical = normalize_gguf_canonical_name(&canonicalize_weight_name(name));
+                canonical_map.insert(canonical, values);
+            }
+            let mut m = HybridSecurityModel::from_config_for_weight_load(cfg, 0x5456_2026_0016)?;
+            m.load_from_hf_weight_map(&canonical_map)?;
+            m
+        };
 
         let sibling_tokenizer = if gguf_path.is_dir() {
             Some(gguf_path.join("tokenizer.json"))
@@ -409,7 +431,52 @@ impl EngineBuilder {
         let mut digest16 = [0_u8; 16];
         digest16.copy_from_slice(&full_digest[..16]);
 
+        if let Some((backend, resident_session)) = direct_cuda {
+            return Ok(self.assemble_engine_with_resident(
+                Arc::new(model),
+                tokenizer,
+                digest16,
+                backend,
+                resident_session,
+            ));
+        }
+
         Ok(self.assemble_engine(Arc::new(model), tokenizer, digest16))
+    }
+
+    fn assemble_engine_with_resident(
+        self,
+        model: Arc<HybridSecurityModel>,
+        tokenizer: Arc<dyn Tokenizer>,
+        weights_digest_128: [u8; 16],
+        backend: Arc<dyn ComputeBackend>,
+        resident_session: Box<dyn tensvode_backend_core::ResidentDecodeSession>,
+    ) -> TensvodeEngine {
+        let kv_stride = model.config.num_kv_heads * model.config.head_dim;
+        let kv_sched = KvCacheScheduler::new(
+            self.kv_pages,
+            self.page_tokens,
+            kv_stride,
+            model.config.has_recurrent_layers(),
+        );
+        let base_key = CacheIsolationKey {
+            isolation_domain: IsolationDomainId::authorized_public(),
+            weights_digest_128,
+            kv_layout_fingerprint: ((kv_stride as u64) << 16) | (self.page_tokens as u64),
+            tokenizer_digest_64: tokenizer.semantic_digest_64(),
+            rope_config_digest_64: model.config.rope_theta.to_bits() as u64,
+            adapter_stack_digest_128: [0_u8; 16],
+        };
+        let runtime = Arc::new(InferenceRuntime::new_with_resident_session(
+            model,
+            tokenizer,
+            backend,
+            kv_sched,
+            base_key,
+            self.worker_threads,
+            resident_session,
+        ));
+        TensvodeEngine::new(runtime)
     }
 
     fn assemble_engine(

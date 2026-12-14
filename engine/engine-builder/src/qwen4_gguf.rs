@@ -218,6 +218,19 @@ pub fn matvec_quantized(mat: &QuantizedGgmlMatrix, x: &[f32]) -> CoreResult<Vec<
         }
     }
 
+    #[cfg(feature = "cuda")]
+    {
+        if tensvode_cuda_core::ggml_cuda_block_layout(mat.ggml_type).is_some() {
+            if let Ok(exec) = tensvode_cuda_core::CudaGgufSlabExecutor::global() {
+                if let Ok(out) =
+                    exec.gemv_ggml(mat.ggml_type, x, &mat.raw_bytes, mat.in_dim, mat.out_dim)
+                {
+                    return Ok(out);
+                }
+            }
+        }
+    }
+
     matvec_quantized_cpu(mat, x)
 }
 
@@ -328,6 +341,26 @@ pub fn moe_top_k_matvec(
         };
         if let Some(Ok(out)) = gpu_res {
             return Ok(out);
+        }
+    }
+
+    #[cfg(feature = "cuda")]
+    {
+        if tensvode_cuda_core::ggml_cuda_block_layout(slab.ggml_type).is_some() {
+            if let Ok(exec) = tensvode_cuda_core::CudaGgufSlabExecutor::global() {
+                if let Ok(out) = exec.moe_topk_weighted(
+                    slab.ggml_type,
+                    x,
+                    &slab.raw_bytes,
+                    slab.num_experts,
+                    expert_ids,
+                    expert_weights,
+                    slab.in_dim,
+                    slab.out_dim,
+                ) {
+                    return Ok(out);
+                }
+            }
         }
     }
 

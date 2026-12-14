@@ -145,6 +145,35 @@ impl InferenceRuntime {
         }
     }
 
+    /// Builds an `InferenceRuntime` with a caller-provided pre-built GPU-resident decode session
+    /// (e.g., direct zero-FP32-inflation GGUF K-Quant CUDA session).
+    #[must_use]
+    pub fn new_with_resident_session(
+        model: Arc<HybridSecurityModel>,
+        tokenizer: Arc<dyn Tokenizer>,
+        backend: Arc<dyn ComputeBackend>,
+        kv_scheduler: KvCacheScheduler,
+        base_cache_key: CacheIsolationKey,
+        worker_threads: usize,
+        resident_session: Box<dyn ResidentDecodeSession>,
+    ) -> Self {
+        let batch_scheduler = default_scheduler_for_model(&model);
+        Self {
+            model,
+            tokenizer,
+            #[cfg(not(test))]
+            backend,
+            #[cfg(test)]
+            backend: Some(backend),
+            resident_session: Some(Mutex::new(resident_session)),
+            kv_scheduler: Mutex::new(kv_scheduler),
+            batch_scheduler: Mutex::new(batch_scheduler),
+            base_cache_key,
+            metrics: Arc::new(RuntimeMetrics::new()),
+            workers: RuntimeWorkerPool::new(worker_threads),
+        }
+    }
+
     /// Replaces the default `ContinuousBatchScheduler` with a custom-configured scheduler.
     #[must_use]
     pub fn with_scheduler(mut self, scheduler: ContinuousBatchScheduler) -> Self {
