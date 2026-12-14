@@ -5,8 +5,8 @@
 //! (FP16 or split-array Q4_0) is loaded once from HBM and reused across 16 prompt tokens, paired
 //! with batched RoPE + KV cache write and causal Split-KV FlashAttention prefill.
 
-/// Maximum prompt tokens processed in one batched CUDA prefill chunk (`B <= 256` for cuBLAS Tensor Cores).
-pub const CUDA_PREFILL_MAX_CHUNK: usize = 256;
+/// Maximum prompt tokens processed in one batched CUDA prefill chunk (`B <= 512` for cuBLAS Tensor Cores).
+pub const CUDA_PREFILL_MAX_CHUNK: usize = 512;
 
 /// Complete SM70-compatible CUDA C++ source for batched multi-token prefill.
 pub const CUDA_RESIDENT_PREFILL_SM70_SOURCE: &str = r#"

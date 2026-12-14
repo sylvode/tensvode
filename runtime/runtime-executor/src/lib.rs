@@ -164,7 +164,12 @@ impl RuntimeExecutor {
             }
         };
 
-        let resident_cap = max_ctx.min(RESIDENT_MAX_SEQ_LEN);
+        let seq_cap = std::env::var("TV_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(RESIDENT_MAX_SEQ_LEN);
+        let resident_cap = max_ctx.min(seq_cap);
         if prompt_slice.len().saturating_add(req.max_new_tokens) > resident_cap {
             return Err(CoreError::Unsupported(
                 "sequence length exceeds resident decode session KV capacity",

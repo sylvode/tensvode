@@ -283,8 +283,9 @@ extern "C" __global__ void tv_cuda_ggml_gemv_dp4a(
     }
 }
 
-// 3. On-GPU GGML -> FP16 matrix dequantizer for cuBLAS Tensor Core prefill of Direct-GGUF models.
-// grid = (ceil((out_dim * in_dim) / 256), 1, 1), block = (256, 1, 1).
+// 3. Zero-division 2D-grid Super-Block GGML -> FP16 matrix dequantizer for cuBLAS Tensor Core
+// prefill and multi-slot continuous batching.
+// grid = (out_dim, ceil(in_dim / 256), 1), block = (256, 1, 1).
 extern "C" __global__ void tv_cuda_ggml_dequant_to_f16(
     const uint8_t* __restrict__ W,
     uint16_t* __restrict__ Out_f16,
@@ -293,86 +294,109 @@ extern "C" __global__ void tv_cuda_ggml_dequant_to_f16(
     uint32_t out_dim,
     uint32_t row_bytes)
 {
-    uint64_t tid = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
-    uint64_t total = (uint64_t)out_dim * (uint64_t)in_dim;
-    if (tid >= total) return;
+    uint32_t row = blockIdx.x;
+    uint32_t b = blockIdx.y;
+    uint32_t off = threadIdx.x;
+    if (row >= out_dim) return;
 
-    uint32_t row = (uint32_t)(tid / in_dim);
-    uint32_t col = (uint32_t)(tid % in_dim);
+    uint32_t col = b * 256u + off;
     const uint8_t* rptr = W + (uint64_t)row * (uint64_t)row_bytes;
+    uint64_t out_idx = (uint64_t)row * (uint64_t)in_dim + (uint64_t)col;
 
-    float v = 0.0f;
     if (ggml_type == 12u) {
-        uint32_t b = col >> 8u;
-        uint32_t off = col & 255u;
+        __shared__ float sh_d[8];
+        __shared__ float sh_m[8];
+        const uint8_t* blk = rptr + (uint64_t)b * 144ULL;
+        if (off < 8u) {
+            float d = tv_kq_read_f16_le(blk);
+            float dmin = tv_kq_read_f16_le(blk + 2u);
+            uint8_t sc, m;
+            tv_get_scale_min_k4(off, blk + 4u, &sc, &m);
+            sh_d[off] = d * (float)sc;
+            sh_m[off] = -(dmin * (float)m);
+        }
+        __syncthreads();
+        if (col >= in_dim) return;
         uint32_t chunk = off >> 6u;
         uint32_t rem = off & 63u;
-        const uint8_t* blk = rptr + (uint64_t)b * 144ULL;
-        float d = tv_kq_read_f16_le(blk);
-        float dmin = tv_kq_read_f16_le(blk + 2u);
-        uint8_t sc, m;
         uint32_t sub = chunk * 2u + (rem >= 32u ? 1u : 0u);
-        tv_get_scale_min_k4(sub, blk + 4u, &sc, &m);
         uint8_t q = blk[16u + chunk * 32u + (rem & 31u)];
         float qv = (rem < 32u) ? (float)(q & 0x0Fu) : (float)(q >> 4u);
-        v = fmaf(d * (float)sc, qv, -(dmin * (float)m));
-    } else if (ggml_type == 13u) {
-        uint32_t b = col >> 8u;
-        uint32_t off = col & 255u;
+        Out_f16[out_idx] = tv_kq_f32_to_f16(fmaf(sh_d[sub], qv, sh_m[sub]));
+        return;
+    }
+    if (ggml_type == 13u) {
+        __shared__ float sh_d[8];
+        __shared__ float sh_m[8];
+        const uint8_t* blk = rptr + (uint64_t)b * 176ULL;
+        if (off < 8u) {
+            float d = tv_kq_read_f16_le(blk);
+            float dmin = tv_kq_read_f16_le(blk + 2u);
+            uint8_t sc, m;
+            tv_get_scale_min_k4(off, blk + 4u, &sc, &m);
+            sh_d[off] = d * (float)sc;
+            sh_m[off] = -(dmin * (float)m);
+        }
+        __syncthreads();
+        if (col >= in_dim) return;
         uint32_t chunk = off >> 6u;
         uint32_t rem = off & 63u;
         uint32_t l = rem & 31u;
-        const uint8_t* blk = rptr + (uint64_t)b * 176ULL;
-        float d = tv_kq_read_f16_le(blk);
-        float dmin = tv_kq_read_f16_le(blk + 2u);
-        uint8_t sc, m;
         uint32_t sub = chunk * 2u + (rem >= 32u ? 1u : 0u);
-        tv_get_scale_min_k4(sub, blk + 4u, &sc, &m);
         uint8_t qh_b = blk[16u + l];
         uint8_t q = blk[48u + chunk * 32u + l];
         uint32_t bit = 1u << sub;
         float qv = (float)(((rem < 32u) ? (q & 0x0Fu) : (q >> 4u)) + (((qh_b & bit) != 0u) ? 16u : 0u));
-        v = fmaf(d * (float)sc, qv, -(dmin * (float)m));
-    } else if (ggml_type == 14u) {
-        uint32_t b = col >> 8u;
-        uint32_t off = col & 255u;
+        Out_f16[out_idx] = tv_kq_f32_to_f16(fmaf(sh_d[sub], qv, sh_m[sub]));
+        return;
+    }
+    if (ggml_type == 14u) {
+        __shared__ float sh_sc[16];
+        const uint8_t* blk = rptr + (uint64_t)b * 210ULL;
+        if (off < 16u) {
+            float d = tv_kq_read_f16_le(blk + 208u);
+            sh_sc[off] = d * (float)((int8_t)blk[192u + off]);
+        }
+        __syncthreads();
+        if (col >= in_dim) return;
         uint32_t half_idx = off >> 7u;
         uint32_t h_off = off & 127u;
         uint32_t quad = h_off >> 5u;
         uint32_t l = h_off & 31u;
-        const uint8_t* blk = rptr + (uint64_t)b * 210ULL;
         const uint8_t* ql = blk + half_idx * 64u;
         const uint8_t* qh = blk + 128u + half_idx * 32u;
-        const uint8_t* sc = blk + 192u + half_idx * 8u;
-        float d = tv_kq_read_f16_le(blk + 208u);
         uint8_t ql_b = ((quad & 1u) == 0u) ? ql[l] : ql[l + 32u];
         uint32_t low4 = (quad < 2u) ? (uint32_t)(ql_b & 0x0Fu) : (uint32_t)(ql_b >> 4u);
         uint32_t hi2 = ((uint32_t)qh[l] >> (quad * 2u)) & 3u;
         int qv = (int)(low4 | (hi2 << 4u)) - 32;
-        uint32_t is = (l >> 4u) + quad * 2u;
-        v = d * (float)((int8_t)sc[is]) * (float)qv;
-    } else if (ggml_type == 8u) {
-        uint32_t b = col >> 5u;
+        uint32_t is = half_idx * 8u + (l >> 4u) + quad * 2u;
+        Out_f16[out_idx] = tv_kq_f32_to_f16(sh_sc[is] * (float)qv);
+        return;
+    }
+    if (col >= in_dim) return;
+    float v = 0.0f;
+    if (ggml_type == 8u) {
+        uint32_t b32 = col >> 5u;
         uint32_t j = col & 31u;
-        const uint8_t* blk = rptr + (uint64_t)b * 34ULL;
+        const uint8_t* blk = rptr + (uint64_t)b32 * 34ULL;
         v = tv_kq_read_f16_le(blk) * (float)((int8_t)blk[2u + j]);
     } else if (ggml_type == 2u) {
-        uint32_t b = col >> 5u;
+        uint32_t b32 = col >> 5u;
         uint32_t j = col & 31u;
-        const uint8_t* blk = rptr + (uint64_t)b * 18ULL;
+        const uint8_t* blk = rptr + (uint64_t)b32 * 18ULL;
         float d = tv_kq_read_f16_le(blk);
         uint8_t p = blk[2u + (j & 15u)];
         int q = (j < 16u) ? ((int)(p & 0x0Fu) - 8) : ((int)(p >> 4u) - 8);
         v = d * (float)q;
     } else if (ggml_type == 1u) {
-        Out_f16[tid] = reinterpret_cast<const uint16_t*>(rptr)[col];
+        Out_f16[out_idx] = reinterpret_cast<const uint16_t*>(rptr)[col];
         return;
     } else if (ggml_type == 30u) {
         v = tv_kq_bf16_to_f32(reinterpret_cast<const uint16_t*>(rptr)[col]);
     } else if (ggml_type == 0u) {
         v = reinterpret_cast<const float*>(rptr)[col];
     }
-    Out_f16[tid] = tv_kq_f32_to_f16(v);
+    Out_f16[out_idx] = tv_kq_f32_to_f16(v);
 }
 
 // 4. Batched GGML embedding lookup for Direct-GGUF prefill (`M` tokens -> `Hidden[M, hidden_dim]`).

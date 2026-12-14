@@ -732,7 +732,7 @@ impl CudaGgufResidentSession {
             "{CUDA_RESIDENT_SM70_SOURCE}\n{CUDA_RESIDENT_QUANT_EXT_SOURCE}\n{CUDA_GGUF_KQUANT_SOURCE}\n{CUDA_GGUF_DP4A_EXT_SOURCE}"
         );
         let compiled =
-            compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v3_dp4a_cublas", sm)?;
+            compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v4_fastdq", sm)?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = GgufResidentFuncs {
             embed_lookup: driver.get_function(module, b"tv_cuda_ggml_embed_lookup\0")?,
@@ -903,13 +903,13 @@ impl CudaGgufResidentSession {
         )?;
         driver.synchronize_stream(stream)?;
 
-        let use_dp4a = !matches!(
+        let use_dp4a = matches!(
             std::env::var("TV_CUDA_KQUANT_DP4A")
                 .unwrap_or_default()
                 .trim()
                 .to_ascii_lowercase()
                 .as_str(),
-            "0" | "false" | "off" | "no"
+            "1" | "true" | "on" | "yes"
         );
 
         let mut session = Self {
@@ -954,6 +954,26 @@ impl CudaGgufResidentSession {
             prefill_state: None,
             batch_pool: None,
         };
+        if !matches!(
+            std::env::var("TV_CUDA_BATCH_PREFILL")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        ) {
+            if let Ok(st) = crate::cuda_gguf_prefill::GgufPrefillState::new(
+                &session.driver,
+                session.stream,
+                session.sm,
+                session.spec.hidden_dim,
+                q_dim,
+                kv_dim,
+                session.spec.ffn_dim,
+            ) {
+                session.prefill_state = Some(st);
+            }
+        }
         if !matches!(
             std::env::var("TV_CUDA_GRAPH").unwrap_or_default().trim(),
             "0" | "false"
@@ -1100,11 +1120,20 @@ impl CudaGgufResidentSession {
             (&raw mut has_b).cast(),
             (&raw mut add_r).cast(),
         ];
+        // Adaptive warp-per-block occupancy so small projections (K/V out=512, Q/O/Down out=3584)
+        // saturate all 132-170 SMs on H100 and RTX 5090 instead of idling half the GPU.
+        let warps: u32 = if w.out_dim <= 1024 {
+            1
+        } else if w.out_dim <= 4096 {
+            2
+        } else {
+            4
+        };
         unsafe {
             self.driver.launch_kernel_raw(
                 self.funcs.ggml_gemv,
-                [(w.out_dim.div_ceil(8)), 1, 1],
-                [32, 8, 1],
+                [w.out_dim.div_ceil(warps), 1, 1],
+                [32, warps, 1],
                 0,
                 self.stream,
                 &mut params,

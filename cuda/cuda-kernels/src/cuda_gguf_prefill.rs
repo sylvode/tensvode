@@ -123,6 +123,12 @@ impl GgufPrefillState {
                 }
             }
         }
+        // Warm up cuBLAS Tensor Core kernel selection during load (not charged to first TTFT).
+        if let Some((ref cb, cb_handle)) = cublas {
+            let _ = cb.gemm_f16_f16_f32_rowmajor(
+                cb_handle, 16, 16, 16, ptrs[11], ptrs[12], ptrs[8], false,
+            );
+        }
         driver.synchronize_stream(stream)?;
         Ok(Self {
             module,
@@ -261,7 +267,6 @@ impl CudaGgufResidentSession {
             let mut in_u = w.in_dim;
             let mut out_u = w.out_dim;
             let mut rb = w.row_bytes;
-            let total = (n as u64) * (k as u64);
             let mut dp: [*mut c_void; 6] = [
                 (&raw mut wp).cast(),
                 (&raw mut dst).cast(),
@@ -273,7 +278,7 @@ impl CudaGgufResidentSession {
             unsafe {
                 self.driver.launch_kernel_raw(
                     self.funcs.ggml_dequant_to_f16,
-                    [(total.div_ceil(256)) as u32, 1, 1],
+                    [w.out_dim, w.in_dim.div_ceil(256), 1],
                     [256, 1, 1],
                     0,
                     self.stream,
