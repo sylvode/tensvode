@@ -6,6 +6,7 @@
 //!   JSONL, reporting mean validation cross-entropy loss, perplexity, and exact-match task score
 //!   (never reusing FPR verdicts for generation tasks).
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
@@ -20,7 +21,16 @@ use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_state::MaterializedModelState;
 use tensvode_trainer_eval::evaluate_fpr_clopper_pearson_95;
 
-use crate::rsi_json::{RsiJson, parse_json};
+use crate::rsi_json::{RsiJson, parse_json, write_escaped_str};
+
+#[derive(Clone, Debug)]
+pub struct EvalTaskOutcome {
+    pub root_task: String,
+    pub passed: bool,
+    pub exact_match: bool,
+    pub prefix_match: bool,
+    pub val_loss: f64,
+}
 
 #[derive(Clone, Debug)]
 pub struct ClassificationEvalReport {
@@ -33,6 +43,7 @@ pub struct ClassificationEvalReport {
     pub upper95_fpr: f64,
     pub max_allowed_fpr: f64,
     pub meets_gate: bool,
+    pub per_sample: Vec<EvalTaskOutcome>,
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +56,7 @@ pub struct GenerationEvalReport {
     pub prefix_matches: usize,
     pub task_score: f64,
     pub max_new_tokens_budget: usize,
+    pub per_sample: Vec<EvalTaskOutcome>,
 }
 
 /// Evaluates classification predictions cleanly separating live model inference (`--model` + optional
@@ -98,6 +110,7 @@ pub fn run_real_classification_eval_with_adapter(
     let mut threat_total = 0_usize;
     let mut false_positives = 0_usize;
     let mut true_positives = 0_usize;
+    let mut per_sample = Vec::new();
 
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
@@ -136,18 +149,36 @@ pub fn run_real_classification_eval_with_adapter(
             ));
         };
 
+        let task_id = val
+            .get("root_task")
+            .or_else(|| val.get("sample_id"))
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| format!("cls-{total_samples}"), ToString::to_string);
         total_samples += 1;
-        if label == 0 {
+        let correct = if label == 0 {
             benign_total += 1;
             if pred != 0 {
                 false_positives += 1;
+                false
+            } else {
+                true
             }
         } else {
             threat_total += 1;
             if pred != 0 {
                 true_positives += 1;
+                true
+            } else {
+                false
             }
-        }
+        };
+        per_sample.push(EvalTaskOutcome {
+            root_task: task_id,
+            passed: correct,
+            exact_match: correct,
+            prefix_match: correct,
+            val_loss: 0.0,
+        });
     }
 
     if total_samples == 0 {
@@ -172,6 +203,7 @@ pub fn run_real_classification_eval_with_adapter(
         upper95_fpr: gate.clopper_pearson_upper_95,
         max_allowed_fpr,
         meets_gate: gate.meets_thousandth_gate,
+        per_sample,
     })
 }
 
@@ -197,13 +229,19 @@ pub fn run_real_generation_eval(
         ))
     })?;
 
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut pairs: Vec<(String, String, String)> = Vec::new();
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
             continue;
         }
         let val = parse_json(trimmed)?;
+        let root_task = val
+            .get("root_task")
+            .or_else(|| val.get("task_id"))
+            .or_else(|| val.get("sample_id"))
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| format!("gen-{}", pairs.len()), ToString::to_string);
         let prompt = val
             .get("prompt")
             .and_then(RsiJson::as_str)
@@ -216,7 +254,7 @@ pub fn run_real_generation_eval(
                 "generation eval record missing `expected`",
             ))?
             .to_string();
-        pairs.push((prompt, expected));
+        pairs.push((root_task, prompt, expected));
     }
     if pairs.is_empty() {
         return Err(CoreError::Config(
@@ -254,8 +292,9 @@ pub fn run_real_generation_eval(
     let mut supervised_tokens = 0_usize;
     let mut exact_matches = 0_usize;
     let mut prefix_matches = 0_usize;
+    let mut per_sample = Vec::with_capacity(pairs.len());
 
-    for (idx, (prompt, expected)) in pairs.iter().enumerate() {
+    for (idx, (root_task, prompt, expected)) in pairs.iter().enumerate() {
         let p_toks = tokenizer.encode_bytes(prompt.as_bytes(), None)?.tokens;
         let e_toks = tokenizer.encode_bytes(expected.as_bytes(), None)?.tokens;
         if p_toks.is_empty() || e_toks.is_empty() {
@@ -269,14 +308,19 @@ pub fn run_real_generation_eval(
             model.forward_causal_staged(inp, &empty_state, None, backend.as_ref(), &mut ctx)?;
         let vocab = fwd.vocab_size;
 
+        let mut sample_nll = 0.0_f64;
+        let mut sample_sup = 0_usize;
         for pos in (p_toks.len() - 1)..inp.len() {
             let tgt = full[pos + 1].0 as usize;
             let row = &fwd.lm_logits[pos * vocab..(pos + 1) * vocab];
             let max_l = f64::from(row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
             let sum_exp: f64 = row.iter().map(|&v| (f64::from(v) - max_l).exp()).sum();
             let log_z = max_l + sum_exp.ln();
-            total_nll += log_z - f64::from(row[tgt]);
+            let nll = log_z - f64::from(row[tgt]);
+            total_nll += nll;
+            sample_nll += nll;
             supervised_tokens += 1;
+            sample_sup += 1;
         }
 
         // R02: Enforce the fixed generation token budget (never expand using expected.len()).
@@ -294,12 +338,21 @@ pub fn run_real_generation_eval(
         // R02: Separate strict exact equality from prefix match.
         let trimmed_out = gen_resp.text.trim();
         let trimmed_exp = expected.trim();
-        if trimmed_out == trimmed_exp {
+        let is_exact = trimmed_out == trimmed_exp;
+        let is_prefix = is_exact || trimmed_out.starts_with(trimmed_exp);
+        if is_exact {
             exact_matches += 1;
             prefix_matches += 1;
-        } else if trimmed_out.starts_with(trimmed_exp) {
+        } else if is_prefix {
             prefix_matches += 1;
         }
+        per_sample.push(EvalTaskOutcome {
+            root_task: root_task.clone(),
+            passed: is_exact,
+            exact_match: is_exact,
+            prefix_match: is_prefix,
+            val_loss: sample_nll / (sample_sup.max(1) as f64),
+        });
     }
 
     if supervised_tokens == 0 {
@@ -320,5 +373,81 @@ pub fn run_real_generation_eval(
         prefix_matches,
         task_score,
         max_new_tokens_budget: max_new_tokens,
+        per_sample,
     })
+}
+
+/// Writes structured JSON eval receipt and/or per-task JSONL outcomes (`tv-eval-v1`) for
+/// `PT-18` / `PRX-134` handoff into `tv-train bootstrap --outcomes`.
+pub fn write_eval_outcomes_jsonl(outcomes: &[EvalTaskOutcome], path: &Path) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::IoError(format!("failed to create dir: {e}")))?;
+        }
+    }
+    let mut out = String::new();
+    for o in outcomes {
+        out.push_str("{\"schema_version\":\"tv-eval-outcome-v1\",\"root_task\":");
+        write_escaped_str(&mut out, &o.root_task);
+        let _ = writeln!(
+            out,
+            ",\"passed\":{},\"exact_match\":{},\"prefix_match\":{},\"val_loss\":{:.6}}}",
+            o.passed, o.exact_match, o.prefix_match, o.val_loss
+        );
+    }
+    std::fs::write(path, out.as_bytes())
+        .map_err(|e| CoreError::IoError(format!("failed to write eval outcomes: {e}")))
+}
+
+pub fn write_generation_eval_json(rep: &GenerationEvalReport, path: &Path) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::IoError(format!("failed to create dir: {e}")))?;
+        }
+    }
+    let body = format!(
+        "{{\"schema_version\":\"tv-eval-v1\",\"task\":\"generation\",\"total_samples\":{},\"supervised_tokens\":{},\"mean_val_loss\":{:.6},\"perplexity\":{:.6},\"exact_matches\":{},\"prefix_matches\":{},\"task_score\":{:.6},\"max_new_tokens_budget\":{}}}\n",
+        rep.total_samples,
+        rep.supervised_tokens,
+        rep.mean_val_loss,
+        rep.perplexity,
+        rep.exact_matches,
+        rep.prefix_matches,
+        rep.task_score,
+        rep.max_new_tokens_budget,
+    );
+    std::fs::write(path, body.as_bytes())
+        .map_err(|e| CoreError::IoError(format!("failed to write eval report: {e}")))
+}
+
+pub fn write_classification_eval_json(
+    rep: &ClassificationEvalReport,
+    path: &Path,
+) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::IoError(format!("failed to create dir: {e}")))?;
+        }
+    }
+    let mut body = String::from(
+        "{\"schema_version\":\"tv-eval-v1\",\"task\":\"classification\",\"eval_mode\":",
+    );
+    write_escaped_str(&mut body, &rep.eval_mode);
+    let _ = writeln!(
+        body,
+        ",\"total_samples\":{},\"benign_total\":{},\"threat_total\":{},\"false_positives\":{},\"true_positives\":{},\"upper95_fpr\":{:.6},\"max_allowed_fpr\":{:.6},\"meets_gate\":{}}}",
+        rep.total_samples,
+        rep.benign_total,
+        rep.threat_total,
+        rep.false_positives,
+        rep.true_positives,
+        rep.upper95_fpr,
+        rep.max_allowed_fpr,
+        rep.meets_gate,
+    );
+    std::fs::write(path, body.as_bytes())
+        .map_err(|e| CoreError::IoError(format!("failed to write eval report: {e}")))
 }

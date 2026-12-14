@@ -170,7 +170,10 @@ fn run_rft_cli(args: &[String]) -> CoreResult<String> {
         args,
         &[
             "--evidence",
+            "--dataset",
             "--out",
+            "--rft-train-out",
+            "--rft-manifest-out",
             "--max-positives-per-task",
             "--backend",
         ],
@@ -219,14 +222,86 @@ fn run_rft_cli(args: &[String]) -> CoreResult<String> {
                 CoreError::ArtifactVerify("failed to write tv-reward-v1 JSONL to --out")
             })?;
         }
+
+        // PT-08: Optional RFT filtered re-training dataset + manifest handoff directly consumable
+        // by `tv-train lora` / `tv-train sft`. Zero positives -> 0 lines written, never bogus candidate!
+        let mut rft_train_written = 0_usize;
+        if let Some(rft_train_out) = extract_opt_str(args, "--rft-train-out")? {
+            let ds_path = extract_opt_str(args, "--dataset")?.ok_or(CoreError::Config(
+                "rft --rft-train-out requires --dataset <prx-trajectory-v1.jsonl>",
+            ))?;
+            let kept_ids: std::collections::BTreeSet<&str> =
+                kept.iter().map(|r| r.evidence_id.as_str()).collect();
+            let kept_rollouts: std::collections::BTreeSet<&str> = evidences
+                .iter()
+                .filter(|e| kept_ids.contains(e.evidence_id.as_str()))
+                .map(|e| e.rollout_id.as_str())
+                .collect();
+            let kept_tasks: std::collections::BTreeSet<&str> =
+                kept.iter().map(|r| r.root_task.as_str()).collect();
+
+            let raw_ds = std::fs::read_to_string(ds_path).map_err(|e| {
+                CoreError::IoError(format!("failed to read RFT --dataset `{ds_path}`: {e}"))
+            })?;
+            let mut filtered_lines = String::new();
+            for line in raw_ds.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let obj = parse_json(trimmed)?;
+                let sid = obj.get("sample_id").and_then(RsiJson::as_str).unwrap_or("");
+                let rid = obj
+                    .get("rollout_id")
+                    .and_then(RsiJson::as_str)
+                    .unwrap_or("");
+                let gid = obj.get("group_id").and_then(RsiJson::as_str).unwrap_or("");
+                let rt = obj.get("root_task").and_then(RsiJson::as_str).unwrap_or("");
+                let matched = (!rid.is_empty() && kept_rollouts.contains(rid))
+                    || (!sid.is_empty() && (kept_rollouts.contains(sid) || kept_ids.contains(sid)))
+                    || (!rt.is_empty() && kept_tasks.contains(rt))
+                    || (!gid.is_empty() && kept_tasks.contains(gid));
+                if matched && !kept.is_empty() {
+                    filtered_lines.push_str(trimmed);
+                    filtered_lines.push('\n');
+                    rft_train_written += 1;
+                }
+            }
+            if rft_train_written > 0 {
+                let out_p = Path::new(rft_train_out);
+                if let Some(parent) = out_p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            CoreError::IoError(format!("failed to create dir: {e}"))
+                        })?;
+                    }
+                }
+                std::fs::write(out_p, filtered_lines.as_bytes()).map_err(|e| {
+                    CoreError::IoError(format!("failed to write --rft-train-out: {e}"))
+                })?;
+                if let Some(man_path) = extract_opt_str(args, "--rft-manifest-out")? {
+                    let sha = tensvode_loader_manifest::sha2::hex_lower(
+                        &tensvode_loader_manifest::sha2::sha256(filtered_lines.as_bytes()),
+                    );
+                    let man_json = format!(
+                        "{{\"schema_version\":\"prx-trajectory-v1\",\"split\":\"train\",\"sample_count\":{rft_train_written},\"dataset_sha256\":\"{sha}\",\"sanitized\":true}}\n"
+                    );
+                    std::fs::write(man_path, man_json.as_bytes()).map_err(|e| {
+                        CoreError::IoError(format!("failed to write --rft-manifest-out: {e}"))
+                    })?;
+                }
+            }
+        }
+
         let eligible_cnt = rewards.iter().filter(|r| r.evidence_valid).count();
         return Ok(format!(
-            "tv-train rft: mode=real-rft schema={} total={} eligible={} invalid={} kept_rft={} group_eligible_grpo={} max_pos_per_task={}",
+            "tv-train rft: mode=real-rft schema={} total={} eligible={} invalid={} kept_rft={} rft_train_written={} group_eligible_grpo={} max_pos_per_task={}",
             SCHEMA_REWARD_V1,
             rewards.len(),
             eligible_cnt,
             summary.quarantined_invalid,
             kept.len(),
+            rft_train_written,
             summary.group_eligible_for_full_grpo,
             max_pos
         ));
@@ -247,6 +322,13 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
         args,
         &[
             "--evidence",
+            "--model",
+            "--dataset",
+            "--save-ckpt",
+            "--steps",
+            "--max-seq-len",
+            "--seed",
+            "--run-id",
             "--clip-delta",
             "--beta-kl",
             "--lr",
@@ -265,6 +347,33 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
         let evidences = load_evidence_jsonl(Path::new(ev_path))?;
         let (rewards, _, summary) =
             evaluate_evidence_batch_for_rft_and_grpo(&evidences, evidences.len().max(1));
+
+        // PT-11 model-backed synchronous GRPO when `--model` + `--dataset` are supplied.
+        if let Some(model_dir) = extract_opt_str(args, "--model")? {
+            let ds_path = extract_opt_str(args, "--dataset")?.ok_or(CoreError::Config(
+                "model-backed GRPO with --model requires --dataset <prx-trajectory-v1.jsonl>",
+            ))?;
+            let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
+            let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
+            let seed = parse_opt_u64_strict(args, "--seed", 42)?;
+            let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("grpo-run");
+            let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+            return run_model_backed_grpo(
+                Path::new(model_dir),
+                Path::new(ds_path),
+                &rewards,
+                summary.quarantined_invalid,
+                clip_delta,
+                beta_kl,
+                lr,
+                steps,
+                max_seq_len,
+                seed,
+                run_id,
+                save_ckpt,
+            );
+        }
+
         let mut actor_logits = vec![0.0_f64, 0.0_f64];
         let mut version = 1_u64;
         let actions: Vec<usize> = rewards
@@ -309,15 +418,461 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn run_model_backed_grpo(
+    model_dir: &Path,
+    dataset_path: &Path,
+    rewards: &[crate::rsi_contracts::RewardRecord],
+    quarantined_invalid: usize,
+    clip_delta: f64,
+    beta_kl: f64,
+    lr: f64,
+    steps: usize,
+    max_seq_len: usize,
+    seed: u64,
+    run_id: &str,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<String> {
+    use std::collections::BTreeMap;
+
+    use tensvode_core_traits::Tokenizer;
+    use tensvode_core_types::ParamId;
+    use tensvode_engine_sdk::{compute_model_identity_receipt, load_local_model_engine};
+    use tensvode_loader_tokenizer::HfJsonTokenizer;
+    use tensvode_optimizer_adamw::{AdamWConfig, AdamWOptimizer};
+    use tensvode_optimizer_core::ShardedParamGrad;
+
+    use crate::rsi_data::ingest_prx_trajectory_jsonl;
+    use crate::rsi_post_train::{
+        clipped_surrogate_and_grad, compute_grpo_group_advantages, exact_kl_and_policy_logit_grad,
+    };
+    use crate::rsi_sft::{
+        TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, build_prx_assistant_sft_mask,
+        compute_backbone_hiddens, l2_diff,
+    };
+
+    if rewards.is_empty() || rewards.iter().any(|r| !r.evidence_valid || !r.eligible_rl) {
+        return Ok(format!(
+            "tv-train grpo: mode=real-grpo-model updated=false skipped_reason=invalid_or_incomplete_group policy_version=1 eligible={} invalid={quarantined_invalid} param_l2_delta=0.000000",
+            rewards.iter().filter(|r| r.evidence_valid).count()
+        ));
+    }
+    let raw_rewards: Vec<f64> = rewards.iter().map(|r| r.total.unwrap_or(0.0)).collect();
+    let Some(advantages) = compute_grpo_group_advantages(&raw_rewards, 1e-8)? else {
+        return Ok(format!(
+            "tv-train grpo: mode=real-grpo-model updated=false skipped_reason=zero_variance_group policy_version=1 eligible={} invalid={quarantined_invalid} param_l2_delta=0.000000",
+            rewards.len()
+        ));
+    };
+
+    let raw_ds = std::fs::read_to_string(dataset_path)
+        .map_err(|e| CoreError::IoError(format!("failed to read GRPO dataset: {e}")))?;
+    let ingest = ingest_prx_trajectory_jsonl(&raw_ds, None, true)?;
+    ingest.require_trainable()?;
+
+    let model_id = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hf-model")
+        .to_string();
+    let receipt = compute_model_identity_receipt(
+        Some(model_dir),
+        &model_id,
+        "hf-grpo-train",
+        None,
+        Some(run_id),
+    )?;
+    let engine = load_local_model_engine(model_dir)?;
+    let model = engine.model();
+    let hidden_dim = model.config.hidden_dim;
+    let vocab_size = model.config.vocab_size;
+
+    let tok_bytes = std::fs::read(model_dir.join("tokenizer.json"))
+        .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
+    let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+    let encode_fn = |text: &str| -> CoreResult<Vec<u32>> {
+        let enc = tokenizer.encode_bytes(text.as_bytes(), None)?;
+        Ok(enc.tokens.into_iter().map(|t| t.0).collect())
+    };
+
+    let mut masked = Vec::new();
+    for s in &ingest.accepted {
+        let m = build_prx_assistant_sft_mask(s, &encode_fn, max_seq_len)?;
+        if m.supervised_tokens > 0 {
+            masked.push(m);
+        }
+    }
+    if masked.is_empty() {
+        return Err(CoreError::Config(
+            "model-backed GRPO dataset produced zero supervised tokens",
+        ));
+    }
+    let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
+    let ref_w = model.heads.lm_head.weight.clone();
+    let mut policy_w = ref_w.clone();
+
+    // Precompute frozen reference & old-policy distributions on supervised positions.
+    struct GrpoMember {
+        h_rows: Vec<f32>,
+        tgts: Vec<usize>,
+        old_logps: Vec<f64>,
+        ref_probs: Vec<Vec<f64>>,
+        advantage: f64,
+    }
+    let mut members = Vec::new();
+    for (idx, &adv) in advantages.iter().enumerate() {
+        let s_idx = idx % masked.len();
+        let sample = &masked[s_idx];
+        let hidden = &cached_hiddens[s_idx];
+        let mut h_rows = Vec::new();
+        let mut tgts = Vec::new();
+        let mut old_logps = Vec::new();
+        let mut ref_probs = Vec::new();
+        let mut logits = vec![0.0_f64; vocab_size];
+        for (t, opt) in sample.target_ids.iter().enumerate() {
+            let Some(tgt) = *opt else {
+                continue;
+            };
+            let h = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
+            h_rows.extend_from_slice(h);
+            tgts.push(tgt);
+            logits.fill(0.0);
+            for (i, &hi) in h.iter().enumerate() {
+                let hf = f64::from(hi);
+                let w_row = &ref_w[i * vocab_size..(i + 1) * vocab_size];
+                for (l, &wv) in logits.iter_mut().zip(w_row.iter()) {
+                    *l += hf * f64::from(wv);
+                }
+            }
+            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum_e = 0.0_f64;
+            let mut probs = vec![0.0_f64; vocab_size];
+            for (p, &l) in probs.iter_mut().zip(logits.iter()) {
+                let e = (l - max_l).exp();
+                *p = e;
+                sum_e += e;
+            }
+            let log_z = max_l + sum_e.ln();
+            old_logps.push(logits[tgt] - log_z);
+            let inv_s = 1.0 / sum_e;
+            for p in &mut probs {
+                *p *= inv_s;
+            }
+            ref_probs.push(probs);
+        }
+        if !tgts.is_empty() {
+            members.push(GrpoMember {
+                h_rows,
+                tgts,
+                old_logps,
+                ref_probs,
+                advantage: adv,
+            });
+        }
+    }
+    let total_valid_tokens: usize = members.iter().map(|m| m.tgts.len()).sum();
+    if total_valid_tokens == 0 {
+        return Err(CoreError::Config(
+            "GRPO members had zero valid action tokens",
+        ));
+    }
+
+    let mut opt = AdamWOptimizer::new(AdamWConfig {
+        weight_decay: 0.0,
+        ..AdamWConfig::default()
+    });
+    let mut policy_version = 1_u64;
+    let mut last_kl = 0.0_f64;
+    let mut last_loss = 0.0_f64;
+    let mut last_clip_frac = 0.0_f64;
+    let inv_tok = 1.0_f64 / (total_valid_tokens as f64);
+
+    for _ in 0..steps {
+        let mut grad_w = vec![0.0_f32; hidden_dim * vocab_size];
+        let mut kl_sum = 0.0_f64;
+        let mut obj_sum = 0.0_f64;
+        let mut clipped_cnt = 0_usize;
+        let mut logits = vec![0.0_f64; vocab_size];
+        let mut probs = vec![0.0_f64; vocab_size];
+
+        for m in &members {
+            for (p_idx, &tgt) in m.tgts.iter().enumerate() {
+                let h = &m.h_rows[p_idx * hidden_dim..(p_idx + 1) * hidden_dim];
+                logits.fill(0.0);
+                for (i, &hi) in h.iter().enumerate() {
+                    let hf = f64::from(hi);
+                    let w_row = &policy_w[i * vocab_size..(i + 1) * vocab_size];
+                    for (l, &wv) in logits.iter_mut().zip(w_row.iter()) {
+                        *l += hf * f64::from(wv);
+                    }
+                }
+                let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut sum_e = 0.0_f64;
+                for (p, &l) in probs.iter_mut().zip(logits.iter()) {
+                    let e = (l - max_l).exp();
+                    *p = e;
+                    sum_e += e;
+                }
+                let log_z = max_l + sum_e.ln();
+                let new_logp = logits[tgt] - log_z;
+                let inv_s = 1.0 / sum_e;
+                for p in &mut probs {
+                    *p *= inv_s;
+                }
+
+                let rho = (new_logp - m.old_logps[p_idx]).exp();
+                let (surr, d_surr_d_rho) = clipped_surrogate_and_grad(rho, m.advantage, clip_delta);
+                if d_surr_d_rho == 0.0 {
+                    clipped_cnt += 1;
+                }
+                let (kl_val, kl_grad) = if beta_kl > 0.0 {
+                    exact_kl_and_policy_logit_grad(&probs, &m.ref_probs[p_idx])?
+                } else {
+                    (0.0, vec![0.0_f64; vocab_size])
+                };
+                kl_sum += kl_val;
+                obj_sum += -surr + beta_kl * kl_val;
+
+                // dL/dz_v = (-d_surr_d_rho * rho * (one_hot(tgt) - p_v) + beta_kl * kl_grad[v]) / total_valid_tokens
+                let coeff = -d_surr_d_rho * rho;
+                for (v, l) in logits.iter_mut().enumerate() {
+                    let dlp = if v == tgt { 1.0 - probs[v] } else { -probs[v] };
+                    *l = (coeff * dlp + beta_kl * kl_grad[v]) * inv_tok;
+                }
+                for (i, &hi) in h.iter().enumerate() {
+                    let hf = f64::from(hi);
+                    let g_row = &mut grad_w[i * vocab_size..(i + 1) * vocab_size];
+                    for (g, &dl) in g_row.iter_mut().zip(logits.iter()) {
+                        *g += (hf * dl) as f32;
+                    }
+                }
+            }
+        }
+        if grad_w.iter().any(|g| !g.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite gradient in model-backed GRPO step (N09)",
+            ));
+        }
+        let mut pg = [ShardedParamGrad {
+            param_id: ParamId(300),
+            shard_groups: 0,
+            weight_decay: false,
+            master_weights: std::mem::take(&mut policy_w),
+            grads: grad_w,
+        }];
+        opt.step(&mut pg, lr)?;
+        policy_w = std::mem::take(&mut pg[0].master_weights);
+        policy_version += 1;
+        last_kl = kl_sum * inv_tok;
+        last_loss = obj_sum * inv_tok;
+        last_clip_frac = (clipped_cnt as f64) * inv_tok;
+    }
+
+    let delta = l2_diff(&ref_w, &policy_w);
+    if let Some(sp) = save_ckpt {
+        let mut weights_map = BTreeMap::new();
+        weights_map.insert(ParamId(300), policy_w);
+        let mut moments = BTreeMap::new();
+        if let Some(m) = opt.states.get(&ParamId(300)) {
+            moments.insert(
+                ParamId(300),
+                tensvode_optimizer_state::ParamMomentState {
+                    exp_avg: m.m.clone(),
+                    exp_avg_sq: m.v.clone(),
+                },
+            );
+        }
+        let rng = tensvode_trainer_rng::TrainerRngSuite::new(seed, steps);
+        let ckpt = VersionedResumeCheckpoint {
+            schema_version: 2,
+            artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+            model_sha256: receipt.base_sha256.clone(),
+            dataset_sha256: ingest.dataset_sha256,
+            seed,
+            run_id: run_id.to_string(),
+            inner: tensvode_trainer_checkpoint::TrainingCheckpoint {
+                global_step: steps as u64,
+                epoch: 0,
+                sampler_cursor: 0,
+                loss_scaler_scale: 1.0,
+                loss_scaler_consecutive_finite: steps as u64,
+                rng_states: tensvode_trainer_checkpoint::TrainingCheckpoint::capture_rng(&rng),
+                master_weights: weights_map,
+                optimizer: tensvode_optimizer_state::OptimizerStateSnapshot {
+                    step_count: opt.step_t,
+                    moments,
+                },
+            },
+        };
+        ckpt.save_atomic(sp)?;
+    }
+
+    Ok(format!(
+        "tv-train grpo: mode=real-grpo-model model={} base_sha256={} updated=true skipped_reason=none policy_version={policy_version} eligible={} invalid={quarantined_invalid} tokens={total_valid_tokens} clip_frac={last_clip_frac:.4} mean_kl={last_kl:.6} loss={last_loss:.6} param_l2_delta={delta:.6}",
+        model_id,
+        &receipt.base_sha256[..12],
+        rewards.len(),
+    ))
+}
+
 fn run_score_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(args, &["--model", "--backend"], &["--demo"])?;
+    validate_known_flags(
+        args,
+        &[
+            "--model",
+            "--adapter",
+            "--dataset",
+            "--max-seq-len",
+            "--out",
+            "--backend",
+        ],
+        &["--demo"],
+    )?;
     let _ = resolve_training_backend(args)?;
+    let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
     if let Some(model_dir) = extract_opt_str(args, "--model")? {
-        let engine = tensvode_engine_sdk::load_local_model_engine(Path::new(model_dir))?;
+        let model_path = Path::new(model_dir);
+        let adapter_path = extract_opt_str(args, "--adapter")?.map(Path::new);
+        let (engine, snap_id) = match adapter_path {
+            Some(adp) => {
+                let (eng, loaded) =
+                    tensvode_engine_sdk::load_hf_engine_with_any_lora(model_path, adp)?;
+                (eng, format!("hf-score-{}", loaded.artifact_id()))
+            }
+            None => (
+                tensvode_engine_sdk::load_local_model_engine(model_path)?,
+                "hf-model-score".to_string(),
+            ),
+        };
         let dist = DistributionSpec::default();
+        if let Some(ds_path) = extract_opt_str(args, "--dataset")? {
+            use tensvode_core_traits::Tokenizer;
+            use tensvode_loader_tokenizer::HfJsonTokenizer;
+
+            let tok_bytes = std::fs::read(model_path.join("tokenizer.json"))
+                .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
+            let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+            let raw = std::fs::read_to_string(ds_path).map_err(|e| {
+                CoreError::IoError(format!("failed to read score --dataset `{ds_path}`: {e}"))
+            })?;
+            let mut total_logp = 0.0_f64;
+            let mut total_nll = 0.0_f64;
+            let mut max_err = 0.0_f64;
+            let mut count = 0_usize;
+            let mut out_jsonl = String::new();
+            let mut last_key = String::new();
+            for line in raw.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let obj = parse_json(trimmed)?;
+                let sid = obj
+                    .get("sample_id")
+                    .or_else(|| obj.get("root_task"))
+                    .and_then(RsiJson::as_str)
+                    .map_or_else(|| format!("seq-{count}"), ToString::to_string);
+                let (inp, tgts) = if let (Some(p), Some(e)) = (
+                    obj.get("prompt").and_then(RsiJson::as_str),
+                    obj.get("expected")
+                        .or_else(|| obj.get("chosen"))
+                        .and_then(RsiJson::as_str),
+                ) {
+                    let pt: Vec<u32> = tokenizer
+                        .encode_bytes(p.as_bytes(), None)?
+                        .tokens
+                        .into_iter()
+                        .map(|t| t.0)
+                        .collect();
+                    let et: Vec<u32> = tokenizer
+                        .encode_bytes(e.as_bytes(), None)?
+                        .tokens
+                        .into_iter()
+                        .map(|t| t.0)
+                        .collect();
+                    let mut full = Vec::with_capacity(pt.len() + et.len());
+                    full.extend_from_slice(&pt);
+                    full.extend_from_slice(&et);
+                    full.truncate(max_seq_len);
+                    if full.len() < 2 {
+                        continue;
+                    }
+                    let inp = full[..full.len() - 1].to_vec();
+                    let mut tgts = vec![None; inp.len()];
+                    for pos in pt.len().saturating_sub(1)..inp.len() {
+                        tgts[pos] = Some(full[pos + 1] as usize);
+                    }
+                    (inp, tgts)
+                } else {
+                    let text = obj
+                        .get("text")
+                        .or_else(|| obj.get("payload"))
+                        .and_then(RsiJson::as_str)
+                        .ok_or(CoreError::Config(
+                            "score --dataset record requires (`prompt`+`expected`) or `text`/`payload`",
+                        ))?;
+                    let mut full: Vec<u32> = tokenizer
+                        .encode_bytes(text.as_bytes(), None)?
+                        .tokens
+                        .into_iter()
+                        .map(|t| t.0)
+                        .collect();
+                    full.truncate(max_seq_len);
+                    if full.len() < 2 {
+                        continue;
+                    }
+                    let inp = full[..full.len() - 1].to_vec();
+                    let tgts = full[1..].iter().map(|&t| Some(t as usize)).collect();
+                    (inp, tgts)
+                };
+                if tgts.iter().all(Option::is_none) {
+                    continue;
+                }
+                let rep = score_frozen_sequence(engine.model(), &snap_id, &inp, &tgts, &dist)?;
+                total_logp += rep.sum_logp_f64;
+                total_nll += rep.mean_nll_f64;
+                if rep.max_fp32_vs_fp64_abs_err > max_err {
+                    max_err = rep.max_fp32_vs_fp64_abs_err;
+                }
+                last_key = rep.cache_key.digest.clone();
+                out_jsonl.push_str("{\"schema_version\":\"tv-score-v1\",\"sample_id\":");
+                write_escaped_str(&mut out_jsonl, &sid);
+                let _ = writeln!(
+                    out_jsonl,
+                    ",\"sum_logp\":{:.6},\"mean_nll\":{:.6},\"max_fp32_fp64_err\":{:.6e},\"cache_key\":\"{}\"}}",
+                    rep.sum_logp_f64,
+                    rep.mean_nll_f64,
+                    rep.max_fp32_vs_fp64_abs_err,
+                    &rep.cache_key.digest[..16],
+                );
+                count += 1;
+            }
+            if count == 0 {
+                return Err(CoreError::Config(
+                    "score --dataset produced zero scorable sequences",
+                ));
+            }
+            if let Some(out_path) = extract_opt_str(args, "--out")? {
+                if let Some(parent) = Path::new(out_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            CoreError::IoError(format!("failed to create score out dir: {e}"))
+                        })?;
+                    }
+                }
+                std::fs::write(out_path, out_jsonl.as_bytes())
+                    .map_err(|e| CoreError::IoError(format!("failed to write score --out: {e}")))?;
+            }
+            return Ok(format!(
+                "tv-train score: mode=real-score-dataset samples={count} sum_logp={total_logp:.6} mean_nll={:.6} max_fp32_fp64_err={max_err:.3e} cache_key={}",
+                total_nll / (count as f64),
+                &last_key[..last_key.len().min(16)],
+            ));
+        }
+
         let rep = score_frozen_sequence(
             engine.model(),
-            "hf-model-score",
+            &snap_id,
             &[1, 2, 3],
             &[None, Some(2), Some(3)],
             &dist,

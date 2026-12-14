@@ -6,6 +6,8 @@ pub mod rsi_advanced_pt;
 pub mod rsi_cli_post_train;
 pub mod rsi_contracts;
 pub mod rsi_cuda_lora;
+pub mod rsi_cuda_lora_multi;
+pub mod rsi_cuda_train;
 pub mod rsi_data;
 pub mod rsi_eval;
 pub mod rsi_export;
@@ -46,11 +48,14 @@ use tensvode_trainer_eval::evaluate_fpr_clopper_pearson_95;
 use tensvode_trainer_loop::HybridTrainerDriver;
 
 use rsi_data::ingest_prx_trajectory_jsonl;
-use rsi_eval::{run_real_classification_eval_with_adapter, run_real_generation_eval};
+use rsi_eval::{
+    run_real_classification_eval_with_adapter, run_real_generation_eval,
+    write_classification_eval_json, write_eval_outcomes_jsonl, write_generation_eval_json,
+};
 use rsi_export::{export_candidate_artifact, verify_exported_candidate};
-use rsi_lora::{RealLoraConfig, run_real_lora_training};
+use rsi_lora::{RealLoraConfig, run_real_lora_training_with_ckpt};
 use rsi_lora_multi::{MultiLayerLoraConfig, run_multilayer_lora_training_with_ckpt};
-use rsi_post_train::{RealDpoConfig, run_real_dpo_training};
+use rsi_post_train::{RealDpoConfig, run_real_dpo_training_with_ckpt};
 use rsi_sft::{RealSftConfig, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, run_real_model_sft};
 
 /// Sole architectural bridge adapting an in-process `TensvodeEngine` + `EvalInspectionApi` into
@@ -595,11 +600,6 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 &["--strict"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
-            if act_be == "cuda" {
-                return Err(CoreError::Unsupported(
-                    "CUDA backward training is currently wired for `lora --target-layer lm_head`; `sft` CUDA backward not yet wired (no silent CPU fallback)",
-                ));
-            }
             let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
             let _total_steps = parse_opt_u64_strict(args, "--total-steps", 8)?;
             let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
@@ -619,14 +619,25 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     seed,
                     run_id: run_id.to_string(),
                 };
-                let rep = run_real_model_sft(
-                    Path::new(model_path),
-                    Path::new(ds),
-                    manifest,
-                    &cfg,
-                    resume,
-                    save,
-                )?;
+                let rep = if act_be == "cuda" {
+                    rsi_cuda_train::run_cuda_sft_training(
+                        Path::new(model_path),
+                        Path::new(ds),
+                        manifest,
+                        &cfg,
+                        resume,
+                        save,
+                    )?
+                } else {
+                    run_real_model_sft(
+                        Path::new(model_path),
+                        Path::new(ds),
+                        manifest,
+                        &cfg,
+                        resume,
+                        save,
+                    )?
+                };
                 let step_status = if rep.steps_executed == 0 {
                     "zero_new_steps"
                 } else {
@@ -684,16 +695,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--max-seq-len",
                     "--seed",
                     "--run-id",
+                    "--resume-ckpt",
+                    "--save-ckpt",
                     "--backend",
                 ],
                 &["--demo", "--strict"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
-            if act_be == "cuda" {
-                return Err(CoreError::Unsupported(
-                    "CUDA backward training is currently wired for `lora --target-layer lm_head`; `dpo` CUDA backward not yet wired (no silent CPU fallback)",
-                ));
-            }
             if has_flag(args, "--demo") {
                 if has_flag(args, "--strict") {
                     return Err(CoreError::Config(
@@ -718,6 +726,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let model_path = extract_opt_str(args, "--model")?.ok_or(CoreError::Config(
                 "real DPO training requires --model <hf-dir> alongside --dataset <pairs.jsonl>",
             ))?;
+            let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
+            let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
             let cfg = RealDpoConfig {
                 beta: parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?,
                 steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
@@ -728,7 +738,23 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     .unwrap_or("dpo-run")
                     .to_string(),
             };
-            let rep = run_real_dpo_training(Path::new(model_path), ds_path, &cfg)?;
+            let rep = if act_be == "cuda" {
+                rsi_cuda_train::run_cuda_dpo_training(
+                    Path::new(model_path),
+                    ds_path,
+                    &cfg,
+                    resume_ckpt,
+                    save_ckpt,
+                )?
+            } else {
+                run_real_dpo_training_with_ckpt(
+                    Path::new(model_path),
+                    ds_path,
+                    &cfg,
+                    resume_ckpt,
+                    save_ckpt,
+                )?
+            };
             Ok(format!(
                 "tv-train dpo: mode=real-dpo requested_backend={req_be} actual_backend={act_be} model={} base_sha256={} ref_frozen={} pairs={} steps={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} param_l2_delta={:.6}",
                 rep.model_id,
@@ -792,11 +818,6 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     .unwrap_or("lora-cand-1")
                     .to_string();
                 if target_layer == "multi" {
-                    if act_be == "cuda" {
-                        return Err(CoreError::Unsupported(
-                            "CUDA backward training is currently wired for `--target-layer lm_head`; multi-layer CUDA backward not yet wired (no silent CPU fallback)",
-                        ));
-                    }
                     let mcfg = MultiLayerLoraConfig {
                         rank,
                         alpha,
@@ -807,15 +828,27 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         run_id,
                         artifact_id,
                     };
-                    let mrep = run_multilayer_lora_training_with_ckpt(
-                        Path::new(model_path),
-                        Path::new(ds),
-                        manifest,
-                        Path::new(out_dir),
-                        &mcfg,
-                        resume_ckpt,
-                        save_ckpt,
-                    )?;
+                    let mrep = if act_be == "cuda" {
+                        rsi_cuda_lora_multi::run_cuda_multilayer_lora_training(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            resume_ckpt,
+                            save_ckpt,
+                        )?
+                    } else {
+                        run_multilayer_lora_training_with_ckpt(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            resume_ckpt,
+                            save_ckpt,
+                        )?
+                    };
                     return Ok(format!(
                         "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} steps={} supervised_tokens={} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
@@ -842,7 +875,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     artifact_id,
                 };
                 let rep = if act_be == "cuda" {
-                    rsi_cuda_lora::run_cuda_lm_head_lora_training(
+                    rsi_cuda_lora::run_cuda_single_lora_training(
                         Path::new(model_path),
                         Path::new(ds),
                         manifest,
@@ -852,12 +885,14 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         save_ckpt,
                     )?
                 } else {
-                    run_real_lora_training(
+                    run_real_lora_training_with_ckpt(
                         Path::new(model_path),
                         Path::new(ds),
                         manifest,
                         Path::new(out_dir),
                         &cfg,
+                        resume_ckpt,
+                        save_ckpt,
                     )?
                 };
                 return Ok(format!(
@@ -953,6 +988,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--adapter",
                     "--fpr-gate",
                     "--max-new-tokens",
+                    "--out",
+                    "--outcomes-out",
                 ],
                 &["--strict", "--demo-fpr"],
             )?;
@@ -960,6 +997,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 let task = extract_opt_str(args, "--task")?.unwrap_or("classification");
                 let model = extract_opt_str(args, "--model")?.map(Path::new);
                 let adapter = extract_opt_str(args, "--adapter")?.map(Path::new);
+                let out_json = extract_opt_str(args, "--out")?.map(Path::new);
+                let outcomes_out = extract_opt_str(args, "--outcomes-out")?.map(Path::new);
                 return match task {
                     "classification" => {
                         let fpr_gate = parse_opt_f64_strict(args, "--fpr-gate", 0.001, Some(0.0))?;
@@ -969,6 +1008,12 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                             adapter,
                             fpr_gate,
                         )?;
+                        if let Some(p) = out_json {
+                            write_classification_eval_json(&rep, p)?;
+                        }
+                        if let Some(p) = outcomes_out {
+                            write_eval_outcomes_jsonl(&rep.per_sample, p)?;
+                        }
                         Ok(format!(
                             "tv-train eval: task=classification eval_mode={} total={} benign_n={} threat_n={} fp={} tp={} upper95_fpr={:.6} fpr_gate={:.6} meets_gate={}",
                             rep.eval_mode,
@@ -988,6 +1033,12 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         ))?;
                         let max_new = parse_opt_usize_strict(args, "--max-new-tokens", 16, 1)?;
                         let rep = run_real_generation_eval(Path::new(ds), m, adapter, max_new)?;
+                        if let Some(p) = out_json {
+                            write_generation_eval_json(&rep, p)?;
+                        }
+                        if let Some(p) = outcomes_out {
+                            write_eval_outcomes_jsonl(&rep.per_sample, p)?;
+                        }
                         Ok(format!(
                             "tv-train eval: task=generation total={} supervised_tokens={} val_loss={:.6} ppl={:.4} exact_matches={} prefix_matches={} budget={} task_score={:.4}",
                             rep.total_samples,
@@ -1073,9 +1124,10 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "capabilities" => {
             let cuda_compiled = cfg!(feature = "cuda");
             let cuda_live = rsi_cuda_lora::is_live_cuda_training_ready();
+            let cuda_sm = rsi_cuda_lora::live_cuda_sm_tag().unwrap_or_else(|| "none".to_string());
             let metal_compiled = cfg!(feature = "metal");
             Ok(format!(
-                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_lora_targets=lm_head metal_feature_compiled={metal_compiled} metal_backward_verified=false formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi metal_feature_compiled={metal_compiled} metal_backward=out_of_scope_v21 gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
             ))
         }
         "--help" | "-h" | "help" => Ok(concat!(

@@ -515,6 +515,25 @@ pub fn multilayer_forward_and_backward(
             matvec_f64(&n1[t], &gqa.q_proj.weight, h_dim, q_dim, &mut q[t]);
             matvec_f64(&n1[t], &gqa.k_proj.weight, h_dim, kv_dim, &mut k[t]);
             matvec_f64(&n1[t], &gqa.v_proj.weight, h_dim, kv_dim, &mut v[t]);
+            if let Some(ref b) = gqa.q_bias {
+                for (dst, &bv) in q[t].iter_mut().zip(b.iter()) {
+                    *dst += f64::from(bv);
+                }
+            }
+            if let Some(ref b) = gqa.k_bias {
+                for (dst, &bv) in k[t].iter_mut().zip(b.iter()) {
+                    *dst += f64::from(bv);
+                }
+            }
+            if let Some(ref b) = gqa.v_bias {
+                for (dst, &bv) in v[t].iter_mut().zip(b.iter()) {
+                    *dst += f64::from(bv);
+                }
+            }
+            if head_dim >= 2 && head_dim % 2 == 0 {
+                apply_rope_token_f64(&mut q[t], t, num_q, head_dim, gqa.rope_theta, false);
+                apply_rope_token_f64(&mut k[t], t, num_kv, head_dim, gqa.rope_theta, false);
+            }
         }
 
         // Causal GQA attention.
@@ -767,6 +786,10 @@ pub fn multilayer_forward_and_backward(
         let mut d_x_prev = vec![vec![0.0_f64; h_dim]; seq_len];
         let mut d_n1 = vec![0.0_f64; h_dim];
         for t in 0..seq_len {
+            if head_dim >= 2 && head_dim % 2 == 0 {
+                apply_rope_token_f64(&mut d_q[t], t, num_q, head_dim, gqa.rope_theta, true);
+                apply_rope_token_f64(&mut d_k[t], t, num_kv, head_dim, gqa.rope_theta, true);
+            }
             matvec_t_f64(&d_q[t], &gqa.q_proj.weight, h_dim, q_dim, &mut d_n1);
             matvec_t_add_f64(&d_k[t], &gqa.k_proj.weight, h_dim, kv_dim, &mut d_n1);
             matvec_t_add_f64(&d_v[t], &gqa.v_proj.weight, h_dim, kv_dim, &mut d_n1);
@@ -897,6 +920,34 @@ fn matvec_t_f64(y: &[f64], w: &[f32], in_d: usize, out_d: usize, out: &mut [f64]
             acc += yi * f64::from(wv);
         }
         *dst = acc;
+    }
+}
+
+fn apply_rope_token_f64(
+    vec: &mut [f64],
+    pos: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rope_theta: f32,
+    is_backward: bool,
+) {
+    let half = head_dim / 2;
+    let theta = f64::from(rope_theta);
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for i in 0..half {
+            let freq = 1.0_f64 / theta.powf((2 * i) as f64 / (head_dim as f64));
+            let (s, c) = ((pos as f64) * freq).sin_cos();
+            let x0 = vec[base + i];
+            let x1 = vec[base + half + i];
+            if is_backward {
+                vec[base + i] = x0 * c + x1 * s;
+                vec[base + half + i] = x1 * c - x0 * s;
+            } else {
+                vec[base + i] = x0 * c - x1 * s;
+                vec[base + half + i] = x1 * c + x0 * s;
+            }
+        }
     }
 }
 

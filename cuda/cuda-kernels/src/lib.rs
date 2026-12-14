@@ -20,6 +20,7 @@ pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
 pub mod cuda_resident_tp;
 pub mod cuda_train_bwd;
+pub mod cuda_train_bwd_src;
 pub use cuda_gguf_kquant::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,

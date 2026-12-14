@@ -1,6 +1,7 @@
-//! Post-Training v2.1 PT-05: Header-free SM70-SM120 CUDA C++ training backward kernels
-//! (`tv_cuda_chunked_ce_fwd_bwd`, `tv_cuda_lora_fwd`, `tv_cuda_lora_bwd_ab_dx`,
-//! `tv_cuda_adamw_step_f32`) with RAII device buffer ownership (`R20`, `R22`).
+//! Post-Training v2.1 PT-04 / PT-05 / PT-10: RAII-managed Volta SM70 through Blackwell SM120
+//! CUDA backward training session (`CudaTrainBackwardSession`) with 19 pure-FP32 NVRTC kernels
+//! covering chunked CE, dense/LoRA matmuls & chain-rule `dX`/`dA`/`dB`, RMSNorm fwd/bwd, SwiGLU
+//! fwd/bwd, RoPE fwd/bwd, deterministic causal GQA fwd/bwd, DPO log-prob scaled bwd, and AdamW.
 
 #![allow(unsafe_code)]
 
@@ -10,206 +11,14 @@ use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
-/// Header-free SM70-SM120 CUDA C++ source for chunked cross-entropy backward, LoRA forward/backward,
-/// and FP32 master-weight AdamW optimization steps.
-pub const CUDA_TRAIN_BACKWARD_SM70_SOURCE: &str = r#"
-typedef unsigned int uint32_t;
-typedef unsigned long long uint64_t;
+pub use crate::cuda_train_bwd_src::CUDA_TRAIN_BACKWARD_SM70_SOURCE;
 
-// 1. Numerically stable chunked Cross-Entropy forward + backward (N01, N17, R22).
-// Processes `chunk_rows` rows at a time without materializing full [B, S, V] logits/grads.
-// targets[r] < 0 denotes a masked position (zero loss contribution, zero gradient).
-extern "C" __global__ void tv_cuda_chunked_ce_fwd_bwd(
-    const float* __restrict__ Logits,
-    const int* __restrict__ Targets,
-    float* __restrict__ GradLogits,
-    float* __restrict__ RowLosses,
-    uint32_t chunk_rows,
-    uint32_t vocab_size,
-    float inv_global_denom)
-{
-    uint32_t r = blockIdx.x;
-    if (r >= chunk_rows) return;
-
-    int tgt = Targets[r];
-    const float* row = Logits + (uint64_t)r * (uint64_t)vocab_size;
-    float* grow = GradLogits + (uint64_t)r * (uint64_t)vocab_size;
-
-    if (tgt < 0 || (uint32_t)tgt >= vocab_size) {
-        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-            grow[v] = 0.0f;
-        }
-        if (threadIdx.x == 0u) RowLosses[r] = 0.0f;
-        return;
-    }
-
-    __shared__ float sh_buf[256];
-    float local_max = -3.402823466e+38f;
-    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        float val = row[v];
-        if (val > local_max) local_max = val;
-    }
-    sh_buf[threadIdx.x] = local_max;
-    __syncthreads();
-    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
-        if (threadIdx.x < s && sh_buf[threadIdx.x + s] > sh_buf[threadIdx.x]) {
-            sh_buf[threadIdx.x] = sh_buf[threadIdx.x + s];
-        }
-        __syncthreads();
-    }
-    float row_max = sh_buf[0];
-
-    float local_sum = 0.0f;
-    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        local_sum += expf(row[v] - row_max);
-    }
-    sh_buf[threadIdx.x] = local_sum;
-    __syncthreads();
-    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
-        if (threadIdx.x < s) sh_buf[threadIdx.x] += sh_buf[threadIdx.x + s];
-        __syncthreads();
-    }
-    float sum_exp = sh_buf[0];
-    float inv_sum = 1.0f / sum_exp;
-
-    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
-        float p = expf(row[v] - row_max) * inv_sum;
-        float g = (v == (uint32_t)tgt) ? (p - 1.0f) : p;
-        grow[v] = g * inv_global_denom;
-    }
-    if (threadIdx.x == 0u) {
-        float log_z = row_max + logf(sum_exp);
-        RowLosses[r] = (log_z - row[(uint32_t)tgt]) * inv_global_denom;
-    }
-}
-
-// 2. Plain LoRA forward Y = X W + s * (X A) B.
-extern "C" __global__ void tv_cuda_lora_fwd(
-    const float* __restrict__ X,
-    const float* __restrict__ W,
-    const float* __restrict__ A,
-    const float* __restrict__ B,
-    float* __restrict__ Y,
-    uint32_t m_rows,
-    uint32_t in_dim,
-    uint32_t out_dim,
-    uint32_t rank,
-    float scaling)
-{
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t row = blockIdx.y;
-    if (col >= out_dim || row >= m_rows) return;
-
-    const float* x_row = X + (uint64_t)row * in_dim;
-    float acc = 0.0f;
-    for (uint32_t i = 0u; i < in_dim; ++i) {
-        acc = fmaf(x_row[i], W[(uint64_t)i * out_dim + col], acc);
-    }
-    for (uint32_t k = 0u; k < rank; ++k) {
-        float xa = 0.0f;
-        for (uint32_t i = 0u; i < in_dim; ++i) {
-            xa = fmaf(x_row[i], A[(uint64_t)i * rank + k], xa);
-        }
-        acc = fmaf(scaling * xa, B[(uint64_t)k * out_dim + col], acc);
-    }
-    Y[(uint64_t)row * out_dim + col] = acc;
-}
-
-// 3. Plain LoRA backward for dA, dB, and dX (Spec §4.1: dX propagates through frozen W + sAB).
-extern "C" __global__ void tv_cuda_lora_bwd_db(
-    const float* __restrict__ X,
-    const float* __restrict__ A,
-    const float* __restrict__ G,
-    float* __restrict__ GradB,
-    uint32_t m_rows,
-    uint32_t in_dim,
-    uint32_t out_dim,
-    uint32_t rank,
-    float scaling)
-{
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t k = blockIdx.y;
-    if (col >= out_dim || k >= rank) return;
-
-    float acc = 0.0f;
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const float* x_row = X + (uint64_t)r * in_dim;
-        float xa = 0.0f;
-        for (uint32_t i = 0u; i < in_dim; ++i) {
-            xa = fmaf(x_row[i], A[(uint64_t)i * rank + k], xa);
-        }
-        acc = fmaf(scaling * xa, G[(uint64_t)r * out_dim + col], acc);
-    }
-    GradB[(uint64_t)k * out_dim + col] += acc;
-}
-
-extern "C" __global__ void tv_cuda_lora_bwd_da(
-    const float* __restrict__ X,
-    const float* __restrict__ B,
-    const float* __restrict__ G,
-    float* __restrict__ GradA,
-    uint32_t m_rows,
-    uint32_t in_dim,
-    uint32_t out_dim,
-    uint32_t rank,
-    float scaling)
-{
-    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t i = blockIdx.y;
-    if (k >= rank || i >= in_dim) return;
-
-    float acc = 0.0f;
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        const float* g_row = G + (uint64_t)r * out_dim;
-        float gbt = 0.0f;
-        for (uint32_t o = 0u; o < out_dim; ++o) {
-            gbt = fmaf(g_row[o], B[(uint64_t)k * out_dim + o], gbt);
-        }
-        acc = fmaf(scaling * X[(uint64_t)r * in_dim + i], gbt, acc);
-    }
-    GradA[(uint64_t)i * rank + k] += acc;
-}
-
-// 4. Fused FP32 master-weight AdamW optimizer update with grad clip multiplier.
-extern "C" __global__ void tv_cuda_adamw_step_f32(
-    float* __restrict__ W,
-    const float* __restrict__ G,
-    float* __restrict__ M,
-    float* __restrict__ V,
-    uint32_t n_elems,
-    float lr,
-    float beta1,
-    float beta2,
-    float eps,
-    float weight_decay,
-    float inv_bc1,
-    float inv_bc2,
-    float clip_scale)
-{
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n_elems) return;
-
-    float g = G[i] * clip_scale;
-    float m = beta1 * M[i] + (1.0f - beta1) * g;
-    float v = beta2 * V[i] + (1.0f - beta2) * (g * g);
-    M[i] = m;
-    V[i] = v;
-
-    float m_hat = m * inv_bc1;
-    float v_hat = v * inv_bc2;
-    float w = W[i];
-    if (weight_decay > 0.0f) {
-        w -= lr * weight_decay * w;
-    }
-    W[i] = w - lr * (m_hat / (sqrtf(v_hat) + eps));
-}
-"#;
-
-/// RAII-managed CUDA backward training session (`PT-05`, `R20`):
-/// guarantees zero leaked modules, streams, or device allocations on partial error or Drop.
+/// RAII-managed CUDA backward training session (`PT-04`, `PT-05`, `PT-10`, `R20`):
+/// guarantees zero leaked modules, streams, or device allocations on partial error or `Drop`.
 pub struct CudaTrainBackwardSession {
     driver: Arc<DynamicCudaDriver>,
     primary_ctx: usize,
+    sm: SmVersion,
     stream: usize,
     module: usize,
     fn_chunked_ce: usize,
@@ -217,7 +26,22 @@ pub struct CudaTrainBackwardSession {
     fn_lora_bwd_db: usize,
     fn_lora_bwd_da: usize,
     fn_adamw_step: usize,
+    fn_matmul: usize,
+    fn_matmul_nt: usize,
+    fn_matmul_tn: usize,
+    fn_lora_bwd_dx: usize,
+    fn_rmsnorm_fwd: usize,
+    fn_rmsnorm_bwd: usize,
+    fn_swiglu_fwd: usize,
+    fn_swiglu_bwd: usize,
+    fn_vec_add: usize,
+    fn_rope: usize,
+    fn_gqa_fwd: usize,
+    fn_gqa_bwd_q: usize,
+    fn_gqa_bwd_kv: usize,
+    fn_logp_scaled_bwd: usize,
     allocations: Vec<u64>,
+    allocated_bytes: usize,
 }
 
 impl CudaTrainBackwardSession {
@@ -229,7 +53,7 @@ impl CudaTrainBackwardSession {
         driver.set_current_context(primary_ctx)?;
         let compiled = compile_cuda_source_to_ptx(
             CUDA_TRAIN_BACKWARD_SM70_SOURCE,
-            "tv_cuda_train_backward_sm70_v1",
+            "tv_cuda_train_backward_sm70_v2",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -240,41 +64,82 @@ impl CudaTrainBackwardSession {
                 return Err(e);
             }
         };
-        let resolve = || -> CoreResult<(usize, usize, usize, usize, usize)> {
-            Ok((
+        let resolve = || -> CoreResult<[usize; 19]> {
+            Ok([
                 driver.get_function(module, b"tv_cuda_chunked_ce_fwd_bwd\0")?,
                 driver.get_function(module, b"tv_cuda_lora_fwd\0")?,
                 driver.get_function(module, b"tv_cuda_lora_bwd_db\0")?,
                 driver.get_function(module, b"tv_cuda_lora_bwd_da\0")?,
                 driver.get_function(module, b"tv_cuda_adamw_step_f32\0")?,
-            ))
+                driver.get_function(module, b"tv_cuda_matmul_f32\0")?,
+                driver.get_function(module, b"tv_cuda_matmul_nt_f32\0")?,
+                driver.get_function(module, b"tv_cuda_matmul_tn_f32\0")?,
+                driver.get_function(module, b"tv_cuda_lora_bwd_dx\0")?,
+                driver.get_function(module, b"tv_cuda_rmsnorm_fwd\0")?,
+                driver.get_function(module, b"tv_cuda_rmsnorm_bwd\0")?,
+                driver.get_function(module, b"tv_cuda_swiglu_fwd\0")?,
+                driver.get_function(module, b"tv_cuda_swiglu_bwd\0")?,
+                driver.get_function(module, b"tv_cuda_vec_add_f32\0")?,
+                driver.get_function(module, b"tv_cuda_rope_f32\0")?,
+                driver.get_function(module, b"tv_cuda_causal_gqa_fwd\0")?,
+                driver.get_function(module, b"tv_cuda_causal_gqa_bwd_q\0")?,
+                driver.get_function(module, b"tv_cuda_causal_gqa_bwd_kv\0")?,
+                driver.get_function(module, b"tv_cuda_logp_scaled_bwd\0")?,
+            ])
         };
-        let (fn_chunked_ce, fn_lora_fwd, fn_lora_bwd_db, fn_lora_bwd_da, fn_adamw_step) =
-            match resolve() {
-                Ok(f) => f,
-                Err(e) => {
-                    driver.destroy_stream(stream);
-                    driver.unload_module(module);
-                    return Err(e);
-                }
-            };
+        let fns = match resolve() {
+            Ok(f) => f,
+            Err(e) => {
+                driver.destroy_stream(stream);
+                driver.unload_module(module);
+                return Err(e);
+            }
+        };
         Ok(Self {
             driver,
             primary_ctx,
+            sm,
             stream,
             module,
-            fn_chunked_ce,
-            fn_lora_fwd,
-            fn_lora_bwd_db,
-            fn_lora_bwd_da,
-            fn_adamw_step,
+            fn_chunked_ce: fns[0],
+            fn_lora_fwd: fns[1],
+            fn_lora_bwd_db: fns[2],
+            fn_lora_bwd_da: fns[3],
+            fn_adamw_step: fns[4],
+            fn_matmul: fns[5],
+            fn_matmul_nt: fns[6],
+            fn_matmul_tn: fns[7],
+            fn_lora_bwd_dx: fns[8],
+            fn_rmsnorm_fwd: fns[9],
+            fn_rmsnorm_bwd: fns[10],
+            fn_swiglu_fwd: fns[11],
+            fn_swiglu_bwd: fns[12],
+            fn_vec_add: fns[13],
+            fn_rope: fns[14],
+            fn_gqa_fwd: fns[15],
+            fn_gqa_bwd_q: fns[16],
+            fn_gqa_bwd_kv: fns[17],
+            fn_logp_scaled_bwd: fns[18],
             allocations: Vec::new(),
+            allocated_bytes: 0,
         })
     }
 
+    #[must_use]
+    pub const fn sm_version(&self) -> SmVersion {
+        self.sm
+    }
+
+    #[must_use]
+    pub const fn allocated_vram_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
     pub fn alloc_managed(&mut self, bytes: usize) -> CoreResult<u64> {
-        let p = self.driver.alloc_device_bytes(bytes.max(256))?;
+        let actual = bytes.max(256);
+        let p = self.driver.alloc_device_bytes(actual)?;
         self.allocations.push(p);
+        self.allocated_bytes = self.allocated_bytes.saturating_add(actual);
         Ok(p)
     }
 
@@ -537,6 +402,661 @@ impl CudaTrainBackwardSession {
         self.driver.synchronize_stream(self.stream)
     }
 
+    /// Launches `tv_cuda_lora_bwd_dx`: exact chain-rule `dX = G W^T + scaling * (G B^T) A^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_lora_bwd_dx(
+        &self,
+        d_w: u64,
+        d_a: u64,
+        d_b: u64,
+        d_g: u64,
+        d_dx: u64,
+        m_rows: u32,
+        in_dim: u32,
+        out_dim: u32,
+        rank: u32,
+        scaling: f32,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || in_dim == 0 || out_dim == 0 || rank == 0 || !scaling.is_finite() {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_lora_bwd_dx launch dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut wp = d_w;
+        let mut ap = d_a;
+        let mut bp = d_b;
+        let mut gp = d_g;
+        let mut dxp = d_dx;
+        let mut mr = m_rows;
+        let mut id = in_dim;
+        let mut od = out_dim;
+        let mut rk = rank;
+        let mut sc = scaling;
+        let mut params: [*mut c_void; 10] = [
+            (&raw mut wp).cast(),
+            (&raw mut ap).cast(),
+            (&raw mut bp).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut dxp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut id).cast(),
+            (&raw mut od).cast(),
+            (&raw mut rk).cast(),
+            (&raw mut sc).cast(),
+        ];
+        let gx = in_dim.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_lora_bwd_dx,
+                [gx, m_rows, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_matmul_f32`: `Y[M,N] = (accum ? Y : 0) + (bias ? bias : 0) + X[M,K] @ W[K,N]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_matmul_f32(
+        &self,
+        d_x: u64,
+        d_w: u64,
+        d_bias_or_zero: u64,
+        d_y: u64,
+        m_rows: u32,
+        k_dim: u32,
+        n_dim: u32,
+        accum: bool,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || k_dim == 0 || n_dim == 0 {
+            return Err(CoreError::Config("invalid tv_cuda_matmul_f32 dimensions"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut wp = d_w;
+        let mut bp = d_bias_or_zero;
+        let mut yp = d_y;
+        let mut mr = m_rows;
+        let mut kd = k_dim;
+        let mut nd = n_dim;
+        let mut ac = u32::from(accum);
+        let mut params: [*mut c_void; 8] = [
+            (&raw mut xp).cast(),
+            (&raw mut wp).cast(),
+            (&raw mut bp).cast(),
+            (&raw mut yp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut kd).cast(),
+            (&raw mut nd).cast(),
+            (&raw mut ac).cast(),
+        ];
+        let gx = n_dim.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_matmul,
+                [gx, m_rows, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_matmul_nt_f32`: `DX[M,K] = (accum ? DX : 0) + G[M,N] @ W[K,N]^T`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_matmul_nt_f32(
+        &self,
+        d_g: u64,
+        d_w: u64,
+        d_dx: u64,
+        m_rows: u32,
+        k_dim: u32,
+        n_dim: u32,
+        accum: bool,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || k_dim == 0 || n_dim == 0 {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_matmul_nt_f32 dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut gp = d_g;
+        let mut wp = d_w;
+        let mut dxp = d_dx;
+        let mut mr = m_rows;
+        let mut kd = k_dim;
+        let mut nd = n_dim;
+        let mut ac = u32::from(accum);
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut gp).cast(),
+            (&raw mut wp).cast(),
+            (&raw mut dxp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut kd).cast(),
+            (&raw mut nd).cast(),
+            (&raw mut ac).cast(),
+        ];
+        let gx = k_dim.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_matmul_nt,
+                [gx, m_rows, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_matmul_tn_f32`: `DW[K,N] = (accum ? DW : 0) + X[M,K]^T @ G[M,N]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_matmul_tn_f32(
+        &self,
+        d_x: u64,
+        d_g: u64,
+        d_dw: u64,
+        m_rows: u32,
+        k_dim: u32,
+        n_dim: u32,
+        accum: bool,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || k_dim == 0 || n_dim == 0 {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_matmul_tn_f32 dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut gp = d_g;
+        let mut dwp = d_dw;
+        let mut mr = m_rows;
+        let mut kd = k_dim;
+        let mut nd = n_dim;
+        let mut ac = u32::from(accum);
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut xp).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut dwp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut kd).cast(),
+            (&raw mut nd).cast(),
+            (&raw mut ac).cast(),
+        ];
+        let gx = n_dim.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_matmul_tn,
+                [gx, k_dim, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_rmsnorm_fwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rmsnorm_fwd(
+        &self,
+        d_x: u64,
+        d_gamma: u64,
+        d_out: u64,
+        d_inv_rms: u64,
+        m_rows: u32,
+        hidden_dim: u32,
+        eps: f32,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || hidden_dim == 0 || !eps.is_finite() {
+            return Err(CoreError::Config("invalid tv_cuda_rmsnorm_fwd dimensions"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut gp = d_gamma;
+        let mut op = d_out;
+        let mut rp = d_inv_rms;
+        let mut mr = m_rows;
+        let mut hd = hidden_dim;
+        let mut ep = eps;
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut xp).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut op).cast(),
+            (&raw mut rp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut hd).cast(),
+            (&raw mut ep).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_rmsnorm_fwd,
+                [m_rows, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_rmsnorm_bwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rmsnorm_bwd(
+        &self,
+        d_x: u64,
+        d_gamma: u64,
+        d_inv_rms: u64,
+        d_dout: u64,
+        d_dx: u64,
+        m_rows: u32,
+        hidden_dim: u32,
+    ) -> CoreResult<()> {
+        if m_rows == 0 || hidden_dim == 0 {
+            return Err(CoreError::Config("invalid tv_cuda_rmsnorm_bwd dimensions"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut gp = d_gamma;
+        let mut rp = d_inv_rms;
+        let mut dop = d_dout;
+        let mut dxp = d_dx;
+        let mut mr = m_rows;
+        let mut hd = hidden_dim;
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut xp).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut rp).cast(),
+            (&raw mut dop).cast(),
+            (&raw mut dxp).cast(),
+            (&raw mut mr).cast(),
+            (&raw mut hd).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_rmsnorm_bwd,
+                [m_rows, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_swiglu_fwd`.
+    pub fn launch_swiglu_fwd(
+        &self,
+        d_gate: u64,
+        d_up: u64,
+        d_act: u64,
+        n_elems: u32,
+    ) -> CoreResult<()> {
+        if n_elems == 0 {
+            return Err(CoreError::Config("invalid tv_cuda_swiglu_fwd length"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut gp = d_gate;
+        let mut up = d_up;
+        let mut ap = d_act;
+        let mut ne = n_elems;
+        let mut params: [*mut c_void; 4] = [
+            (&raw mut gp).cast(),
+            (&raw mut up).cast(),
+            (&raw mut ap).cast(),
+            (&raw mut ne).cast(),
+        ];
+        let gx = n_elems.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_swiglu_fwd,
+                [gx, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_swiglu_bwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_swiglu_bwd(
+        &self,
+        d_gate: u64,
+        d_up: u64,
+        d_dact: u64,
+        d_dgate: u64,
+        d_dup: u64,
+        n_elems: u32,
+    ) -> CoreResult<()> {
+        if n_elems == 0 {
+            return Err(CoreError::Config("invalid tv_cuda_swiglu_bwd length"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut gp = d_gate;
+        let mut up = d_up;
+        let mut dap = d_dact;
+        let mut dgp = d_dgate;
+        let mut dup = d_dup;
+        let mut ne = n_elems;
+        let mut params: [*mut c_void; 6] = [
+            (&raw mut gp).cast(),
+            (&raw mut up).cast(),
+            (&raw mut dap).cast(),
+            (&raw mut dgp).cast(),
+            (&raw mut dup).cast(),
+            (&raw mut ne).cast(),
+        ];
+        let gx = n_elems.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_swiglu_bwd,
+                [gx, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_vec_add_f32`: `Out = A + B` (safe in-place when `d_out == d_a`).
+    pub fn launch_vec_add_f32(
+        &self,
+        d_a: u64,
+        d_b: u64,
+        d_out: u64,
+        n_elems: u32,
+    ) -> CoreResult<()> {
+        if n_elems == 0 {
+            return Err(CoreError::Config("invalid tv_cuda_vec_add_f32 length"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut ap = d_a;
+        let mut bp = d_b;
+        let mut op = d_out;
+        let mut ne = n_elems;
+        let mut params: [*mut c_void; 4] = [
+            (&raw mut ap).cast(),
+            (&raw mut bp).cast(),
+            (&raw mut op).cast(),
+            (&raw mut ne).cast(),
+        ];
+        let gx = n_elems.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_vec_add,
+                [gx, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_rope_f32` (safe in-place when `d_out == d_x`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_rope_f32(
+        &self,
+        d_x: u64,
+        d_out: u64,
+        seq_len: u32,
+        num_heads: u32,
+        head_dim: u32,
+        rope_theta: f32,
+        is_backward: bool,
+    ) -> CoreResult<()> {
+        if seq_len == 0 || num_heads == 0 || head_dim == 0 || head_dim % 2 != 0 {
+            return Err(CoreError::Config("invalid tv_cuda_rope_f32 dimensions"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut op = d_out;
+        let mut sl = seq_len;
+        let mut nh = num_heads;
+        let mut hd = head_dim;
+        let mut rt = rope_theta;
+        let mut bw = u32::from(is_backward);
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut xp).cast(),
+            (&raw mut op).cast(),
+            (&raw mut sl).cast(),
+            (&raw mut nh).cast(),
+            (&raw mut hd).cast(),
+            (&raw mut rt).cast(),
+            (&raw mut bw).cast(),
+        ];
+        let total = seq_len * num_heads * (head_dim / 2);
+        let gx = total.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_rope,
+                [gx, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_causal_gqa_fwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_causal_gqa_fwd(
+        &self,
+        d_q: u64,
+        d_k: u64,
+        d_v: u64,
+        d_probs: u64,
+        d_out: u64,
+        seq_len: u32,
+        num_q: u32,
+        num_kv: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        if seq_len == 0 || num_q == 0 || num_kv == 0 || num_q % num_kv != 0 || head_dim == 0 {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_causal_gqa_fwd dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut qp = d_q;
+        let mut kp = d_k;
+        let mut vp = d_v;
+        let mut pp = d_probs;
+        let mut op = d_out;
+        let mut sl = seq_len;
+        let mut nq = num_q;
+        let mut nkv = num_kv;
+        let mut hd = head_dim;
+        let mut sc = scale;
+        let mut params: [*mut c_void; 10] = [
+            (&raw mut qp).cast(),
+            (&raw mut kp).cast(),
+            (&raw mut vp).cast(),
+            (&raw mut pp).cast(),
+            (&raw mut op).cast(),
+            (&raw mut sl).cast(),
+            (&raw mut nq).cast(),
+            (&raw mut nkv).cast(),
+            (&raw mut hd).cast(),
+            (&raw mut sc).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_gqa_fwd,
+                [seq_len, num_q, 1],
+                [128, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches deterministic two-pass causal GQA backward (`bwd_q` + `bwd_kv`, zero atomics).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_causal_gqa_bwd(
+        &self,
+        d_q: u64,
+        d_k: u64,
+        d_v: u64,
+        d_probs: u64,
+        d_dout: u64,
+        d_dscore: u64,
+        d_dq: u64,
+        d_dk: u64,
+        d_dv: u64,
+        seq_len: u32,
+        num_q: u32,
+        num_kv: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        if seq_len == 0 || num_q == 0 || num_kv == 0 || num_q % num_kv != 0 || head_dim == 0 {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_causal_gqa_bwd dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        {
+            let mut kp = d_k;
+            let mut vp = d_v;
+            let mut pp = d_probs;
+            let mut dop = d_dout;
+            let mut dsp = d_dscore;
+            let mut dqp = d_dq;
+            let mut sl = seq_len;
+            let mut nq = num_q;
+            let mut nkv = num_kv;
+            let mut hd = head_dim;
+            let mut sc = scale;
+            let mut params: [*mut c_void; 11] = [
+                (&raw mut kp).cast(),
+                (&raw mut vp).cast(),
+                (&raw mut pp).cast(),
+                (&raw mut dop).cast(),
+                (&raw mut dsp).cast(),
+                (&raw mut dqp).cast(),
+                (&raw mut sl).cast(),
+                (&raw mut nq).cast(),
+                (&raw mut nkv).cast(),
+                (&raw mut hd).cast(),
+                (&raw mut sc).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    self.fn_gqa_bwd_q,
+                    [seq_len, num_q, 1],
+                    [128, 1, 1],
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        {
+            let mut qp = d_q;
+            let mut pp = d_probs;
+            let mut dop = d_dout;
+            let mut dsp = d_dscore;
+            let mut dkp = d_dk;
+            let mut dvp = d_dv;
+            let mut sl = seq_len;
+            let mut nq = num_q;
+            let mut nkv = num_kv;
+            let mut hd = head_dim;
+            let mut params: [*mut c_void; 10] = [
+                (&raw mut qp).cast(),
+                (&raw mut pp).cast(),
+                (&raw mut dop).cast(),
+                (&raw mut dsp).cast(),
+                (&raw mut dkp).cast(),
+                (&raw mut dvp).cast(),
+                (&raw mut sl).cast(),
+                (&raw mut nq).cast(),
+                (&raw mut nkv).cast(),
+                (&raw mut hd).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    self.fn_gqa_bwd_kv,
+                    [seq_len, num_kv, 1],
+                    [128, 1, 1],
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches `tv_cuda_logp_scaled_bwd`: computes per-row `log p(tgt)` and optional scaled logit grad.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_logp_scaled_bwd(
+        &self,
+        d_logits: u64,
+        d_targets: u64,
+        d_grad_logits_or_zero: u64,
+        d_row_logps: u64,
+        n_rows: u32,
+        vocab_size: u32,
+        upstream_scale: f32,
+    ) -> CoreResult<()> {
+        if n_rows == 0 || vocab_size == 0 || !upstream_scale.is_finite() {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_logp_scaled_bwd dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut lp = d_logits;
+        let mut tp = d_targets;
+        let mut gp = d_grad_logits_or_zero;
+        let mut rp = d_row_logps;
+        let mut nr = n_rows;
+        let mut vs = vocab_size;
+        let mut us = upstream_scale;
+        let mut params: [*mut c_void; 7] = [
+            (&raw mut lp).cast(),
+            (&raw mut tp).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut rp).cast(),
+            (&raw mut nr).cast(),
+            (&raw mut vs).cast(),
+            (&raw mut us).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_logp_scaled_bwd,
+                [n_rows, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
     /// Launches `tv_cuda_adamw_step_f32`: fused FP32 master-weight AdamW step with grad clipping.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_adamw_step_f32(
@@ -618,6 +1138,31 @@ impl CudaTrainBackwardSession {
             self.fn_adamw_step,
         ]
     }
+
+    #[must_use]
+    pub const fn all_kernel_handles(&self) -> [usize; 19] {
+        [
+            self.fn_chunked_ce,
+            self.fn_lora_fwd,
+            self.fn_lora_bwd_db,
+            self.fn_lora_bwd_da,
+            self.fn_adamw_step,
+            self.fn_matmul,
+            self.fn_matmul_nt,
+            self.fn_matmul_tn,
+            self.fn_lora_bwd_dx,
+            self.fn_rmsnorm_fwd,
+            self.fn_rmsnorm_bwd,
+            self.fn_swiglu_fwd,
+            self.fn_swiglu_bwd,
+            self.fn_vec_add,
+            self.fn_rope,
+            self.fn_gqa_fwd,
+            self.fn_gqa_bwd_q,
+            self.fn_gqa_bwd_kv,
+            self.fn_logp_scaled_bwd,
+        ]
+    }
 }
 
 impl Drop for CudaTrainBackwardSession {
@@ -628,5 +1173,42 @@ impl Drop for CudaTrainBackwardSession {
         }
         self.driver.destroy_stream(self.stream);
         self.driver.unload_module(self.module);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CUDA_TRAIN_BACKWARD_SM70_SOURCE;
+
+    #[test]
+    fn sm70_backward_source_is_header_free_pure_fp32_and_contains_all_19_kernels() {
+        let src = CUDA_TRAIN_BACKWARD_SM70_SOURCE;
+        assert!(!src.contains("#include"));
+        assert!(!src.contains("__nv_bfloat16"));
+        assert!(!src.contains("cp.async"));
+        assert!(!src.contains("atomicAdd"));
+        for sym in [
+            "tv_cuda_chunked_ce_fwd_bwd",
+            "tv_cuda_lora_fwd",
+            "tv_cuda_lora_bwd_db",
+            "tv_cuda_lora_bwd_da",
+            "tv_cuda_adamw_step_f32",
+            "tv_cuda_matmul_f32",
+            "tv_cuda_matmul_nt_f32",
+            "tv_cuda_matmul_tn_f32",
+            "tv_cuda_lora_bwd_dx",
+            "tv_cuda_rmsnorm_fwd",
+            "tv_cuda_rmsnorm_bwd",
+            "tv_cuda_swiglu_fwd",
+            "tv_cuda_swiglu_bwd",
+            "tv_cuda_vec_add_f32",
+            "tv_cuda_rope_f32",
+            "tv_cuda_causal_gqa_fwd",
+            "tv_cuda_causal_gqa_bwd_q",
+            "tv_cuda_causal_gqa_bwd_kv",
+            "tv_cuda_logp_scaled_bwd",
+        ] {
+            assert!(src.contains(sym), "missing CUDA kernel symbol: {sym}");
+        }
     }
 }

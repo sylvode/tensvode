@@ -63,6 +63,28 @@ pub fn run_real_lora_training(
     out_dir: &Path,
     cfg: &RealLoraConfig,
 ) -> CoreResult<RealLoraReport> {
+    run_real_lora_training_with_ckpt(
+        model_dir,
+        dataset_path,
+        manifest_path,
+        out_dir,
+        cfg,
+        None,
+        None,
+    )
+}
+
+/// Same as [`run_real_lora_training`] with deterministic `TVCKPT17` checkpoint save/resume
+/// (`--resume-ckpt` / `--save-ckpt`) for both `lm_head` and `gqa_blocks.<last>.o_proj`.
+pub fn run_real_lora_training_with_ckpt(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &RealLoraConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<RealLoraReport> {
     if cfg.rank == 0 || cfg.steps == 0 {
         return Err(CoreError::Config("LoRA --rank and --steps must be >= 1"));
     }
@@ -177,14 +199,63 @@ pub fn run_real_lora_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let mut global_step = 0_u64;
+    let mut sampler_cursor = 0_usize;
+
+    if let Some(rp) = resume_ckpt {
+        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint(
+            rp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+        )?;
+        let a_w =
+            loaded
+                .inner
+                .master_weights
+                .get(&ParamId(100))
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing LoRA A ParamId(100) in TVCKPT17 checkpoint",
+                ))?;
+        let b_w =
+            loaded
+                .inner
+                .master_weights
+                .get(&ParamId(101))
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing LoRA B ParamId(101) in TVCKPT17 checkpoint",
+                ))?;
+        if a_w.len() != branch.lora_a.len() || b_w.len() != branch.lora_b.len() {
+            return Err(CoreError::ArtifactVerify(
+                "LoRA resume checkpoint dimensions do not match model/rank",
+            ));
+        }
+        branch.lora_a.clone_from(a_w);
+        branch.lora_b.clone_from(b_w);
+        global_step = loaded.inner.global_step;
+        sampler_cursor = loaded.inner.sampler_cursor;
+        opt.step_t = loaded.inner.optimizer.step_count;
+        for pid in [ParamId(100), ParamId(101)] {
+            if let Some(mom) = loaded.inner.optimizer.moments.get(&pid) {
+                opt.states.insert(
+                    pid,
+                    tensvode_optimizer_adamw::AdamWMoments {
+                        m: mom.exp_avg.clone(),
+                        v: mom.exp_avg_sq.clone(),
+                    },
+                );
+            }
+        }
+    }
 
     let mut loss_start = 0.0_f64;
     let mut loss_end = 0.0_f64;
+    let mut steps_executed = 0_usize;
 
     if is_last_oproj {
         let cached_oproj = cache_last_gqa_oproj_inputs(model, &masked)?;
-        for step in 0..cfg.steps {
-            let batch = &cached_oproj[step % cached_oproj.len()];
+        while (global_step as usize) < cfg.steps {
+            let batch = &cached_oproj[sampler_cursor % cached_oproj.len()];
+            sampler_cursor += 1;
             let (step_loss, grad_a, grad_b) = last_oproj_lora_loss_and_grads(
                 model,
                 batch,
@@ -193,7 +264,7 @@ pub fn run_real_lora_training(
                 branch.rank,
                 branch.scaling,
             )?;
-            if step == 0 {
+            if steps_executed == 0 {
                 loss_start = step_loss;
             }
             loss_end = step_loss;
@@ -216,6 +287,8 @@ pub fn run_real_lora_training(
             opt.step(&mut pgs, cfg.lr)?;
             branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
             branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+            global_step += 1;
+            steps_executed += 1;
         }
     } else {
         let base_lm = &model.heads.lm_head.weight;
@@ -250,8 +323,9 @@ pub fn run_real_lora_training(
 
         let r = branch.rank;
         let s = f64::from(branch.scaling);
-        for step in 0..cfg.steps {
-            let batch = &sup_samples[step % sup_samples.len()];
+        while (global_step as usize) < cfg.steps {
+            let batch = &sup_samples[sampler_cursor % sup_samples.len()];
+            sampler_cursor += 1;
             let n_pos = batch.tgts.len();
             let inv_n = 1.0_f64 / (n_pos as f64);
 
@@ -329,7 +403,7 @@ pub fn run_real_lora_training(
             }
 
             step_loss *= inv_n;
-            if step == 0 {
+            if steps_executed == 0 {
                 loss_start = step_loss;
             }
             loss_end = step_loss;
@@ -353,7 +427,36 @@ pub fn run_real_lora_training(
             opt.step(&mut pgs, cfg.lr)?;
             branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
             branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+            global_step += 1;
+            steps_executed += 1;
         }
+    }
+
+    if let Some(sp) = save_ckpt {
+        let mut moments = std::collections::BTreeMap::new();
+        for pid in [ParamId(100), ParamId(101)] {
+            if let Some(m) = opt.states.get(&pid) {
+                moments.insert(
+                    pid,
+                    tensvode_optimizer_state::ParamMomentState {
+                        exp_avg: m.m.clone(),
+                        exp_avg_sq: m.v.clone(),
+                    },
+                );
+            }
+        }
+        crate::rsi_cuda_lora::save_lora_resume_checkpoint(
+            sp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+            &cfg.run_id,
+            global_step,
+            sampler_cursor,
+            cfg.seed,
+            vec![(100, branch.lora_a.clone()), (101, branch.lora_b.clone())],
+            moments,
+            opt.step_t,
+        )?;
     }
 
     let lora_a_delta_l2 = l2_diff(&init_a, &branch.lora_a);
@@ -404,7 +507,7 @@ pub fn run_real_lora_training(
         adapter_sha256: bundle.adapter_sha256,
         target_layer: bundle.target_layer,
         rank: bundle.rank,
-        steps_executed: cfg.steps,
+        steps_executed,
         supervised_tokens,
         loss_start,
         loss_end,

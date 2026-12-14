@@ -367,6 +367,18 @@ pub fn run_real_dpo_training(
     dataset_path: &Path,
     cfg: &RealDpoConfig,
 ) -> CoreResult<RealDpoReport> {
+    run_real_dpo_training_with_ckpt(model_dir, dataset_path, cfg, None, None)
+}
+
+/// Real DPO training with optional deterministic `TVCKPT17` checkpoint save/resume (`ParamId(200)`),
+/// exportable directly via `tv-train export --strict --candidate <ckpt> --base-model <hf>` as `tv-head-v1`.
+pub fn run_real_dpo_training_with_ckpt(
+    model_dir: &Path,
+    dataset_path: &Path,
+    cfg: &RealDpoConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<RealDpoReport> {
     if !cfg.beta.is_finite() || cfg.beta <= 0.0 {
         return Err(CoreError::Config("DPO --beta must be finite and > 0"));
     }
@@ -381,6 +393,9 @@ pub fn run_real_dpo_training(
             dataset_path.display()
         ))
     })?;
+    let dataset_sha256 = tensvode_loader_manifest::sha2::hex_lower(
+        &tensvode_loader_manifest::sha2::sha256(raw.as_bytes()),
+    );
     let mut raw_pairs: Vec<(String, String, String)> = Vec::new();
     for line in raw.lines() {
         let t = line.trim();
@@ -566,14 +581,46 @@ pub fn run_real_dpo_training(
         Ok((sum_loss / n, sum_margin / n))
     };
 
-    let (loss_init, mean_margin_before) = eval_fixed_batch(&policy_lm_head)?;
-
     let mut opt = AdamWOptimizer::new(AdamWConfig {
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let mut global_step = 0_u64;
+    if let Some(rp) = resume_ckpt {
+        let loaded = crate::rsi_sft::VersionedResumeCheckpoint::load_verified(
+            rp,
+            Some(&receipt.base_sha256),
+            Some(&dataset_sha256),
+        )?;
+        let Some(rw) = loaded.inner.master_weights.get(&ParamId(200)) else {
+            return Err(CoreError::ArtifactCorrupted(
+                "DPO resume checkpoint missing ParamId(200) policy_lm_head",
+            ));
+        };
+        if rw.len() != policy_lm_head.len() {
+            return Err(CoreError::ArtifactVerify(
+                "DPO resume checkpoint weight shape mismatch",
+            ));
+        }
+        policy_lm_head.clone_from(rw);
+        global_step = loaded.inner.global_step;
+        opt.step_t = loaded.inner.optimizer.step_count;
+        if let Some(mom) = loaded.inner.optimizer.moments.get(&ParamId(200)) {
+            opt.states.insert(
+                ParamId(200),
+                tensvode_optimizer_adamw::AdamWMoments {
+                    m: mom.exp_avg.clone(),
+                    v: mom.exp_avg_sq.clone(),
+                },
+            );
+        }
+    }
+
+    let (loss_init, mean_margin_before) = eval_fixed_batch(&policy_lm_head)?;
+
     let inv_pairs = 1.0_f64 / (pairs.len() as f64);
-    for _step in 0..cfg.steps {
+    let mut steps_executed = 0_usize;
+    while (global_step as usize) < cfg.steps {
         let mut total_grad = vec![0.0_f32; hidden_dim * vocab_size];
         for p in &pairs {
             let (pc, _) = seq_logp_and_grad(
@@ -627,11 +674,51 @@ pub fn run_real_dpo_training(
         }];
         opt.step(&mut pg, cfg.lr)?;
         policy_lm_head = std::mem::take(&mut pg[0].master_weights);
+        global_step += 1;
+        steps_executed += 1;
     }
 
     let (loss_final, mean_margin_after) = eval_fixed_batch(&policy_lm_head)?;
     let reference_sha256_after = weights_sha256_hex(&ref_lm_head);
     let param_l2_delta = l2_diff(&ref_lm_head, &policy_lm_head);
+
+    if let Some(sp) = save_ckpt {
+        let mut weights_map = BTreeMap::new();
+        weights_map.insert(ParamId(200), policy_lm_head);
+        let mut moments = BTreeMap::new();
+        if let Some(m) = opt.states.get(&ParamId(200)) {
+            moments.insert(
+                ParamId(200),
+                tensvode_optimizer_state::ParamMomentState {
+                    exp_avg: m.m.clone(),
+                    exp_avg_sq: m.v.clone(),
+                },
+            );
+        }
+        let rng = tensvode_trainer_rng::TrainerRngSuite::new(cfg.seed, global_step as usize);
+        let ckpt = crate::rsi_sft::VersionedResumeCheckpoint {
+            schema_version: 2,
+            artifact_kind: crate::rsi_sft::TV_CKPT_KIND_RESUME.to_string(),
+            model_sha256: receipt.base_sha256.clone(),
+            dataset_sha256,
+            seed: cfg.seed,
+            run_id: cfg.run_id.clone(),
+            inner: tensvode_trainer_checkpoint::TrainingCheckpoint {
+                global_step,
+                epoch: 0,
+                sampler_cursor: 0,
+                loss_scaler_scale: 1.0,
+                loss_scaler_consecutive_finite: global_step,
+                rng_states: tensvode_trainer_checkpoint::TrainingCheckpoint::capture_rng(&rng),
+                master_weights: weights_map,
+                optimizer: tensvode_optimizer_state::OptimizerStateSnapshot {
+                    step_count: opt.step_t,
+                    moments,
+                },
+            },
+        };
+        ckpt.save_atomic(sp)?;
+    }
 
     Ok(RealDpoReport {
         model_id,
@@ -639,7 +726,7 @@ pub fn run_real_dpo_training(
         reference_sha256_before,
         reference_sha256_after,
         pairs_used: pairs.len(),
-        steps_executed: cfg.steps,
+        steps_executed,
         loss_init,
         loss_final,
         mean_margin_before,

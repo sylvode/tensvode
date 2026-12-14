@@ -42,6 +42,63 @@ pub fn is_live_cuda_training_ready() -> bool {
     ensure_live_cuda_training_available().is_ok()
 }
 
+/// Returns the live NVIDIA GPU SM tag (e.g. `sm_70`, `sm_89`) when CUDA training is live.
+#[must_use]
+pub fn live_cuda_sm_tag() -> Option<String> {
+    #[cfg(feature = "cuda")]
+    {
+        let handle = tensvode_cuda_core::CudaBackendHandle::new_sm80();
+        handle
+            .create_train_backward_session()
+            .ok()
+            .map(|s| s.sm_version().sm_arch_tag())
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        None
+    }
+}
+
+/// Dispatches single-layer CUDA LoRA training across all supported targets
+/// (`lm_head`, `gqa_blocks.last.o_proj`, `gqa_blocks.<last>.o_proj`).
+pub fn run_cuda_single_lora_training(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &RealLoraConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<RealLoraReport> {
+    if cfg.target_layer == "lm_head" {
+        run_cuda_lm_head_lora_training(
+            model_dir,
+            dataset_path,
+            manifest_path,
+            out_dir,
+            cfg,
+            resume_ckpt,
+            save_ckpt,
+        )
+    } else if cfg.target_layer == "gqa_blocks.last.o_proj"
+        || (cfg.target_layer.starts_with("gqa_blocks.") && cfg.target_layer.ends_with(".o_proj"))
+    {
+        crate::rsi_cuda_train::run_cuda_gqa_oproj_lora_training(
+            model_dir,
+            dataset_path,
+            manifest_path,
+            out_dir,
+            cfg,
+            resume_ckpt,
+            save_ckpt,
+        )
+    } else {
+        Err(CoreError::Config(
+            "CUDA LoRA supports `--target-layer lm_head | gqa_blocks.last.o_proj | multi`",
+        ))
+    }
+}
+
 /// Saves a `TVCKPT17` resume checkpoint for LoRA `(A, B)` adapter parameter tensors bound to
 /// `(base_sha256, dataset_sha256, run_id)`.
 #[allow(clippy::too_many_arguments)]
