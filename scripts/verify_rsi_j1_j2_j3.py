@@ -450,6 +450,7 @@ def verify_j2_and_j3(
     tv_train: str,
     hf_model: Path,
     wrong_base: Path | None,
+    backend: str,
     target_layer: str,
     rank: int,
     steps: int,
@@ -497,6 +498,9 @@ def verify_j2_and_j3(
             str(lora_dir_a),
             "--target-layer",
             target_layer,
+            "--backend",
+            backend,
+            "--strict",
             "--rank",
             str(rank),
             "--steps",
@@ -508,6 +512,11 @@ def verify_j2_and_j3(
         ]
     )
     lora_kv = parse_kv_line(lora_proc.stdout)
+    if lora_kv.get("actual_backend") != backend:
+        fail(
+            f"J3.a: expected actual_backend={backend}, got {lora_kv.get('actual_backend')!r} "
+            f"(stdout={lora_proc.stdout})"
+        )
     base_weights_after = sha256_dir_weights(hf_model)
     if base_weights_before != base_weights_after:
         fail("J3.a: base model weights mutated during LoRA training!")
@@ -812,6 +821,12 @@ def main() -> None:
         help="Optional second HF model directory to verify cross-base adapter rejection",
     )
     parser.add_argument(
+        "--backend",
+        choices=("cpu", "cuda"),
+        default="cpu",
+        help="Training backend passed explicitly to tv-train lora (default: cpu)",
+    )
+    parser.add_argument(
         "--target-layer",
         default="gqa_blocks.last.o_proj",
         help="LoRA target layer (default: gqa_blocks.last.o_proj)",
@@ -858,6 +873,7 @@ def main() -> None:
             args.tv_train,
             args.hf_model,
             args.wrong_base_model,
+            args.backend,
             args.target_layer,
             args.rank,
             args.steps,

@@ -24,8 +24,8 @@ use crate::rsi_post_train::{
     clipped_surrogate_and_grad, compute_gae, exact_kl_and_policy_logit_grad,
 };
 use crate::rsi_sft::{
-    MaskedSftSample, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, build_prx_assistant_sft_mask,
-    compute_backbone_hiddens, l2_diff,
+    CheckpointSemanticBinding, MaskedSftSample, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint,
+    build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff,
 };
 
 pub const PARAM_RM_HEAD: ParamId = ParamId(400);
@@ -48,8 +48,14 @@ pub struct RealRmReport {
     pub model_id: String,
     pub base_sha256: String,
     pub backend: String,
+    pub trainable_params: usize,
+    pub forward_dev: String,
+    pub bwd_dev: String,
+    pub opt_dev: String,
     pub pairs_used: usize,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub loss_init: f64,
     pub loss_final: f64,
     pub margin_before: f64,
@@ -74,9 +80,15 @@ pub struct RealPrmReport {
     pub model_id: String,
     pub base_sha256: String,
     pub backend: String,
+    pub trainable_params: usize,
+    pub forward_dev: String,
+    pub bwd_dev: String,
+    pub opt_dev: String,
     pub trajectories_used: usize,
     pub total_step_samples: usize,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub loss_init: f64,
     pub loss_final: f64,
     pub accuracy_after: f64,
@@ -106,8 +118,14 @@ pub struct RealPpoReport {
     pub model_id: String,
     pub base_sha256: String,
     pub backend: String,
+    pub trainable_params: usize,
+    pub forward_dev: String,
+    pub bwd_dev: String,
+    pub opt_dev: String,
     pub tokens: usize,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub actor_loss_init: f64,
     pub actor_loss_final: f64,
     pub critic_loss_init: f64,
@@ -188,12 +206,19 @@ fn save_m5_checkpoint(
     run_id: &str,
     global_step: u64,
     weights: BTreeMap<ParamId, Vec<f32>>,
-    moments: BTreeMap<ParamId, ParamMomentState>,
+    mut moments: BTreeMap<ParamId, ParamMomentState>,
     step_count: u64,
+    binding: &CheckpointSemanticBinding,
 ) -> CoreResult<()> {
+    for (&pid, w) in &weights {
+        moments.entry(pid).or_insert_with(|| ParamMomentState {
+            exp_avg: vec![0.0_f32; w.len()],
+            exp_avg_sq: vec![0.0_f32; w.len()],
+        });
+    }
     let rng = TrainerRngSuite::new(seed, global_step as usize);
     let ckpt = VersionedResumeCheckpoint {
-        schema_version: 2,
+        schema_version: 3,
         artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
         model_sha256: model_sha256.to_string(),
         dataset_sha256: dataset_sha256.to_string(),
@@ -213,7 +238,7 @@ fn save_m5_checkpoint(
             },
         },
     };
-    ckpt.save_atomic(path)
+    ckpt.save_atomic_with_binding(path, binding)
 }
 
 #[cfg(feature = "cuda")]
@@ -349,26 +374,29 @@ pub fn run_real_rm_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let rm_binding = CheckpointSemanticBinding {
+        algorithm: "rm-outcome-head".to_string(),
+        rank: None,
+        alpha_bits: None,
+        registry_digest: hex_lower(&sha256(b"rm.scalar_head")),
+        params: vec![(PARAM_RM_HEAD, "rm.scalar_head".to_string(), head_len)],
+    };
     let mut m_buf = vec![0.0_f32; head_len];
     let mut v_buf = vec![0.0_f32; head_len];
     let mut global_step = 0_u64;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
             rp,
             Some(&receipt.base_sha256),
             Some(&ds_sha),
+            &rm_binding,
         )?;
         let Some(rw) = loaded.inner.master_weights.get(&PARAM_RM_HEAD) else {
             return Err(CoreError::ArtifactCorrupted(
                 "RM resume checkpoint missing ParamId(400) reward head",
             ));
         };
-        if rw.len() != head_len {
-            return Err(CoreError::ArtifactCorrupted(
-                "RM resume checkpoint head shape mismatch",
-            ));
-        }
         head.clone_from(rw);
         global_step = loaded.inner.global_step;
         opt.step_t = loaded.inner.optimizer.step_count;
@@ -384,6 +412,7 @@ pub fn run_real_rm_training(
             );
         }
     }
+    let start_step = global_step;
 
     let init_head = head.clone();
     let eval_rm = |w: &[f32]| -> (f64, f64, f64) {
@@ -483,6 +512,7 @@ pub fn run_real_rm_training(
             weights,
             moments,
             opt.step_t,
+            &rm_binding,
         )?;
     }
 
@@ -490,8 +520,14 @@ pub fn run_real_rm_training(
         model_id,
         base_sha256: receipt.base_sha256,
         backend: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
+        trainable_params: head_len,
+        forward_dev: "cpu".to_string(),
+        bwd_dev: "cpu".to_string(),
+        opt_dev: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
         pairs_used: pairs_h.len(),
+        start_step,
         steps_executed: cfg.steps,
+        end_step: global_step,
         loss_init,
         loss_final,
         margin_before,
@@ -666,26 +702,29 @@ pub fn run_real_prm_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let prm_binding = CheckpointSemanticBinding {
+        algorithm: "prm-causal-head".to_string(),
+        rank: None,
+        alpha_bits: None,
+        registry_digest: hex_lower(&sha256(b"prm.scalar_head")),
+        params: vec![(PARAM_PRM_HEAD, "prm.scalar_head".to_string(), head_len)],
+    };
     let mut m_buf = vec![0.0_f32; head_len];
     let mut v_buf = vec![0.0_f32; head_len];
     let mut global_step = 0_u64;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
             rp,
             Some(&receipt.base_sha256),
             Some(&ds_sha),
+            &prm_binding,
         )?;
         let Some(rw) = loaded.inner.master_weights.get(&PARAM_PRM_HEAD) else {
             return Err(CoreError::ArtifactCorrupted(
                 "PRM resume checkpoint missing ParamId(410) PRM head",
             ));
         };
-        if rw.len() != head_len {
-            return Err(CoreError::ArtifactCorrupted(
-                "PRM resume checkpoint head shape mismatch",
-            ));
-        }
         head.clone_from(rw);
         global_step = loaded.inner.global_step;
         opt.step_t = loaded.inner.optimizer.step_count;
@@ -701,6 +740,7 @@ pub fn run_real_prm_training(
             );
         }
     }
+    let start_step = global_step;
 
     let init_head = head.clone();
     let eval_prm = |w: &[f32]| -> (f64, f64) {
@@ -850,6 +890,7 @@ pub fn run_real_prm_training(
             weights,
             moments,
             opt.step_t,
+            &prm_binding,
         )?;
     }
 
@@ -857,9 +898,15 @@ pub fn run_real_prm_training(
         model_id,
         base_sha256: receipt.base_sha256,
         backend: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
+        trainable_params: head_len,
+        forward_dev: "cpu".to_string(),
+        bwd_dev: "cpu".to_string(),
+        opt_dev: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
         trajectories_used: trajs.len(),
         total_step_samples,
+        start_step,
         steps_executed: cfg.steps,
+        end_step: global_step,
         loss_init,
         loss_final,
         accuracy_after,
@@ -974,6 +1021,24 @@ pub fn run_real_ppo_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    let ppo_binding = CheckpointSemanticBinding {
+        algorithm: "ppo-actor-critic".to_string(),
+        rank: None,
+        alpha_bits: None,
+        registry_digest: hex_lower(&sha256(b"ppo.actor_lm_head,ppo.critic_v_head")),
+        params: vec![
+            (
+                PARAM_PPO_ACTOR,
+                "ppo.actor_lm_head".to_string(),
+                actor_w.len(),
+            ),
+            (
+                PARAM_PPO_CRITIC,
+                "ppo.critic_v_head".to_string(),
+                critic_w.len(),
+            ),
+        ],
+    };
     let mut actor_m = vec![0.0_f32; actor_w.len()];
     let mut actor_v = vec![0.0_f32; actor_w.len()];
     let mut critic_m = vec![0.0_f32; critic_w.len()];
@@ -981,21 +1046,16 @@ pub fn run_real_ppo_training(
     let mut global_step = 0_u64;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
             rp,
             Some(&receipt.base_sha256),
             Some(&ingest.dataset_sha256),
+            &ppo_binding,
         )?;
         if let Some(aw) = loaded.inner.master_weights.get(&PARAM_PPO_ACTOR) {
-            if aw.len() != actor_w.len() {
-                return Err(CoreError::ArtifactCorrupted("PPO actor shape mismatch"));
-            }
             actor_w.clone_from(aw);
         }
         if let Some(cw) = loaded.inner.master_weights.get(&PARAM_PPO_CRITIC) {
-            if cw.len() != critic_w.len() {
-                return Err(CoreError::ArtifactCorrupted("PPO critic shape mismatch"));
-            }
             critic_w.clone_from(cw);
         }
         global_step = loaded.inner.global_step;
@@ -1023,6 +1083,7 @@ pub fn run_real_ppo_training(
             );
         }
     }
+    let start_step = global_step;
 
     let actor_init = actor_w.clone();
     let critic_init = critic_w.clone();
@@ -1232,6 +1293,8 @@ pub fn run_real_ppo_training(
     let actor_l2_delta = l2_diff(&actor_init, &actor_w);
     let critic_l2_delta = l2_diff(&critic_init, &critic_w);
 
+    let trainable_params = usize::from(!cfg.freeze_actor) * actor_w.len()
+        + usize::from(!cfg.freeze_critic) * critic_w.len();
     if let Some(sp) = save_ckpt {
         let mut weights = BTreeMap::new();
         weights.insert(PARAM_PPO_ACTOR, actor_w);
@@ -1275,6 +1338,7 @@ pub fn run_real_ppo_training(
             weights,
             moments,
             opt.step_t,
+            &ppo_binding,
         )?;
     }
 
@@ -1282,8 +1346,14 @@ pub fn run_real_ppo_training(
         model_id,
         base_sha256: receipt.base_sha256,
         backend: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
+        trainable_params,
+        forward_dev: "cpu".to_string(),
+        bwd_dev: "cpu".to_string(),
+        opt_dev: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
         tokens: total_tokens,
+        start_step,
         steps_executed: cfg.steps,
+        end_step: global_step,
         actor_loss_init,
         actor_loss_final,
         critic_loss_init,

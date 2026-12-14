@@ -58,9 +58,13 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     use tensvode_loader_tokenizer::HfJsonTokenizer;
     use tensvode_optimizer_state::ParamMomentState;
 
-    use crate::rsi_cuda_lora::{load_lora_resume_checkpoint, save_lora_resume_checkpoint};
+    use crate::rsi_cuda_lora::{
+        load_lora_resume_checkpoint_bound, save_lora_resume_checkpoint_bound,
+    };
     use crate::rsi_data::ingest_prx_trajectory_jsonl;
-    use crate::rsi_lora_multi::{MultiLayerLoraTarget, TV_LORA_V2_SCHEMA, TargetUpdateStat};
+    use crate::rsi_lora_multi::{
+        MultiLayerLoraTarget, TV_LORA_V2_SCHEMA, TargetUpdateStat, build_multilayer_lora_binding,
+    };
     use crate::rsi_post_train::DeterministicParamRegistry;
     use crate::rsi_sft::{build_prx_assistant_sft_mask, l2_diff};
 
@@ -247,6 +251,7 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     }
 
     let registry = DeterministicParamRegistry::from_canonical_keys(&reg_keys);
+    let ckpt_binding = build_multilayer_lora_binding(cfg, &registry, &targets);
 
     struct InitTargetMoments {
         ma: Vec<f32>,
@@ -267,8 +272,12 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     let mut sampler_cursor = 0_usize;
 
     if let Some(rp) = resume_ckpt {
-        let loaded =
-            load_lora_resume_checkpoint(rp, &receipt_before.base_sha256, &ingest.dataset_sha256)?;
+        let loaded = load_lora_resume_checkpoint_bound(
+            rp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+            &ckpt_binding,
+        )?;
         global_step = loaded.inner.global_step;
         sampler_cursor = loaded.inner.sampler_cursor;
         for (idx, t) in targets.iter_mut().enumerate() {
@@ -290,27 +299,19 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     .ok_or(CoreError::ArtifactCorrupted(
                         "missing multi-LoRA B in CUDA ckpt",
                     ))?;
-            if aw.len() != t.lora_a.len() || bw.len() != t.lora_b.len() {
-                return Err(CoreError::ArtifactVerify(
-                    "CUDA multi-LoRA resume checkpoint dimensions mismatch",
-                ));
-            }
             t.lora_a.clone_from(aw);
             t.lora_b.clone_from(bw);
             if let Some(m) = loaded.inner.optimizer.moments.get(&pid_a) {
-                if m.exp_avg.len() == init_moments[idx].ma.len() {
-                    init_moments[idx].ma.copy_from_slice(&m.exp_avg);
-                    init_moments[idx].va.copy_from_slice(&m.exp_avg_sq);
-                }
+                init_moments[idx].ma.copy_from_slice(&m.exp_avg);
+                init_moments[idx].va.copy_from_slice(&m.exp_avg_sq);
             }
             if let Some(m) = loaded.inner.optimizer.moments.get(&pid_b) {
-                if m.exp_avg.len() == init_moments[idx].mb.len() {
-                    init_moments[idx].mb.copy_from_slice(&m.exp_avg);
-                    init_moments[idx].vb.copy_from_slice(&m.exp_avg_sq);
-                }
+                init_moments[idx].mb.copy_from_slice(&m.exp_avg);
+                init_moments[idx].vb.copy_from_slice(&m.exp_avg_sq);
             }
         }
     }
+    let start_step = global_step;
 
     let mut target_lookup: BTreeMap<(usize, &str), usize> = BTreeMap::new();
     for (idx, t) in targets.iter().enumerate() {
@@ -1276,7 +1277,7 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                 },
             );
         }
-        save_lora_resume_checkpoint(
+        save_lora_resume_checkpoint_bound(
             sp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
@@ -1287,6 +1288,7 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             tensors,
             moments,
             global_step,
+            &ckpt_binding,
         )?;
     }
 
@@ -1352,7 +1354,9 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         bundle_sha256,
         registry_sha256: registry.registry_sha256,
         target_stats,
+        start_step,
         steps_executed,
+        end_step: global_step,
         supervised_tokens,
         diag_loss_before,
         diag_loss_after,

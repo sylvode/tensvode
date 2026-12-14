@@ -30,8 +30,8 @@ use crate::rsi_advanced_pt::{inkling_causal_sconv_fwd_bwd, inkling_situ_fwd_bwd}
 use crate::rsi_data::ingest_prx_trajectory_jsonl;
 use crate::rsi_post_train::{sigmoid_topk_moe_route, softcap_and_deriv};
 use crate::rsi_sft::{
-    TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, build_prx_assistant_sft_mask,
-    compute_backbone_hiddens, l2_diff,
+    CheckpointSemanticBinding, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint,
+    build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff,
 };
 
 pub const PARAM_DDP_HEAD: ParamId = ParamId(600);
@@ -62,20 +62,31 @@ fn save_m4_ckpt(
     global_step: u64,
     weights: BTreeMap<ParamId, Vec<f32>>,
     opt: &AdamWOptimizer,
+    binding: &CheckpointSemanticBinding,
 ) -> CoreResult<()> {
     let mut moments = BTreeMap::new();
-    for (&pid, st) in &opt.states {
-        moments.insert(
-            pid,
-            ParamMomentState {
-                exp_avg: st.m.clone(),
-                exp_avg_sq: st.v.clone(),
-            },
-        );
+    for (&pid, w) in &weights {
+        if let Some(st) = opt.states.get(&pid) {
+            moments.insert(
+                pid,
+                ParamMomentState {
+                    exp_avg: st.m.clone(),
+                    exp_avg_sq: st.v.clone(),
+                },
+            );
+        } else {
+            moments.insert(
+                pid,
+                ParamMomentState {
+                    exp_avg: vec![0.0_f32; w.len()],
+                    exp_avg_sq: vec![0.0_f32; w.len()],
+                },
+            );
+        }
     }
     let rng = TrainerRngSuite::new(seed, global_step as usize);
     let ckpt = VersionedResumeCheckpoint {
-        schema_version: 2,
+        schema_version: 3,
         artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
         model_sha256: model_sha.to_string(),
         dataset_sha256: ds_sha.to_string(),
@@ -95,7 +106,7 @@ fn save_m4_ckpt(
             },
         },
     };
-    ckpt.save_atomic(path)
+    ckpt.save_atomic_with_binding(path, binding)
 }
 
 // =================================================================================================
@@ -143,8 +154,10 @@ pub struct DdpTrainReport {
     pub base_sha256: String,
     pub backend: String,
     pub world_size: usize,
+    pub start_step: u64,
     pub steps_requested: usize,
     pub steps_applied: usize,
+    pub end_step: u64,
     pub steps_skipped_nonfinite: usize,
     pub global_tokens_per_step: usize,
     pub loss_start: f64,
@@ -244,97 +257,123 @@ pub fn run_ddp_training(
         ));
     }
 
-    // Load either a real HF model + PRX dataset OR a deterministic micro-model for standalone DDP tests.
+    // P0-3: never silently fall back to synthetic micro-model when only one of model/dataset is given!
     let (model_id, base_sha, ds_sha, h_dim, v_size, mut init_w, all_h, all_tgts) =
-        if let (Some(mdir), Some(dpath)) = (model_dir, dataset_path) {
-            let raw_ds = std::fs::read_to_string(dpath)
-                .map_err(|e| CoreError::IoError(format!("failed to read DDP dataset: {e}")))?;
-            let ingest = ingest_prx_trajectory_jsonl(&raw_ds, None, true)?;
-            ingest.require_trainable()?;
-            let mid = mdir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("hf-model")
-                .to_string();
-            let rec = compute_model_identity_receipt(
-                Some(mdir),
-                &mid,
-                "hf-ddp-train",
-                None,
-                Some(&cfg.run_id),
-            )?;
-            let engine = load_local_model_engine(mdir)?;
-            let model = engine.model();
-            let tok_bytes = std::fs::read(mdir.join("tokenizer.json"))
-                .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
-            let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
-            let encode_fn = |text: &str| -> CoreResult<Vec<u32>> {
-                let enc = tokenizer.encode_bytes(text.as_bytes(), None)?;
-                Ok(enc.tokens.into_iter().map(|t| t.0).collect())
-            };
-            let mut masked = Vec::new();
-            for s in &ingest.accepted {
-                let m = build_prx_assistant_sft_mask(s, &encode_fn, cfg.max_seq_len)?;
-                if m.supervised_tokens > 0 {
-                    masked.push(m);
-                }
-            }
-            if masked.is_empty() {
+        match (model_dir, dataset_path) {
+            (Some(_), None) => {
                 return Err(CoreError::Config(
-                    "DDP dataset produced zero supervised tokens",
+                    "DDP with --model requires paired --dataset",
                 ));
             }
-            let hiddens = compute_backbone_hiddens(model, &masked)?;
-            let hd = model.config.hidden_dim;
-            let vs = model.config.vocab_size;
-            let mut fh = Vec::new();
-            let mut ft = Vec::new();
-            for (s, h) in masked.iter().zip(hiddens.iter()) {
-                for (t, opt) in s.target_ids.iter().enumerate() {
-                    if let Some(tgt) = *opt {
-                        fh.extend_from_slice(&h[t * hd..(t + 1) * hd]);
-                        ft.push(tgt);
+            (None, Some(_)) => {
+                return Err(CoreError::Config(
+                    "DDP with --dataset requires paired --model",
+                ));
+            }
+            (Some(mdir), Some(dpath)) => {
+                let raw_ds = std::fs::read_to_string(dpath)
+                    .map_err(|e| CoreError::IoError(format!("failed to read DDP dataset: {e}")))?;
+                let ingest = ingest_prx_trajectory_jsonl(&raw_ds, None, true)?;
+                ingest.require_trainable()?;
+                let mid = mdir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("hf-model")
+                    .to_string();
+                let rec = compute_model_identity_receipt(
+                    Some(mdir),
+                    &mid,
+                    "hf-ddp-train",
+                    None,
+                    Some(&cfg.run_id),
+                )?;
+                let engine = load_local_model_engine(mdir)?;
+                let model = engine.model();
+                let tok_bytes = std::fs::read(mdir.join("tokenizer.json")).map_err(|e| {
+                    CoreError::IoError(format!("failed to read tokenizer.json: {e}"))
+                })?;
+                let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+                let encode_fn = |text: &str| -> CoreResult<Vec<u32>> {
+                    let enc = tokenizer.encode_bytes(text.as_bytes(), None)?;
+                    Ok(enc.tokens.into_iter().map(|t| t.0).collect())
+                };
+                let mut masked = Vec::new();
+                for s in &ingest.accepted {
+                    let m = build_prx_assistant_sft_mask(s, &encode_fn, cfg.max_seq_len)?;
+                    if m.supervised_tokens > 0 {
+                        masked.push(m);
                     }
                 }
+                if masked.is_empty() {
+                    return Err(CoreError::Config(
+                        "DDP dataset produced zero supervised tokens",
+                    ));
+                }
+                let hiddens = compute_backbone_hiddens(model, &masked)?;
+                let hd = model.config.hidden_dim;
+                let vs = model.config.vocab_size;
+                let mut fh = Vec::new();
+                let mut ft = Vec::new();
+                for (s, h) in masked.iter().zip(hiddens.iter()) {
+                    for (t, opt) in s.target_ids.iter().enumerate() {
+                        if let Some(tgt) = *opt {
+                            fh.extend_from_slice(&h[t * hd..(t + 1) * hd]);
+                            ft.push(tgt);
+                        }
+                    }
+                }
+                (
+                    mid,
+                    rec.base_sha256,
+                    ingest.dataset_sha256,
+                    hd,
+                    vs,
+                    model.heads.lm_head.weight.clone(),
+                    fh,
+                    ft,
+                )
             }
-            (
-                mid,
-                rec.base_sha256,
-                ingest.dataset_sha256,
-                hd,
-                vs,
-                model.heads.lm_head.weight.clone(),
-                fh,
-                ft,
-            )
-        } else {
-            let hd = 16_usize;
-            let vs = 32_usize;
-            let n_tok = cfg.world_size * 4;
-            let w0 = det_init_vec(hd * vs, cfg.seed, 0.08);
-            let fh = det_init_vec(n_tok * hd, cfg.seed.wrapping_add(17), 0.5);
-            let ft: Vec<usize> = (0..n_tok).map(|i| (i * 5 + 3) % vs).collect();
-            let msha = hex_lower(&sha256(b"ddp-micro-model-v1"));
-            let dsha = hex_lower(&sha256(b"ddp-micro-dataset-v1"));
-            ("ddp-micro-lm".to_string(), msha, dsha, hd, vs, w0, fh, ft)
+            (None, None) => {
+                let hd = 16_usize;
+                let vs = 32_usize;
+                let n_tok = cfg.world_size * 4;
+                let w0 = det_init_vec(hd * vs, cfg.seed, 0.08);
+                let fh = det_init_vec(n_tok * hd, cfg.seed.wrapping_add(17), 0.5);
+                let ft: Vec<usize> = (0..n_tok).map(|i| (i * 5 + 3) % vs).collect();
+                let msha = hex_lower(&sha256(b"ddp-micro-model-v1"));
+                let dsha = hex_lower(&sha256(b"ddp-micro-dataset-v1"));
+                ("ddp-micro-lm".to_string(), msha, dsha, hd, vs, w0, fh, ft)
+            }
         };
+
+    let ddp_binding = CheckpointSemanticBinding {
+        algorithm: "ddp-lm-head".to_string(),
+        rank: None,
+        alpha_bits: None,
+        registry_digest: hex_lower(&sha256(b"ddp.lm_head.weight")),
+        params: vec![(
+            PARAM_DDP_HEAD,
+            "ddp.lm_head.weight".to_string(),
+            init_w.len(),
+        )],
+    };
 
     let mut init_step_t = 0_u64;
     let mut init_global_step = 0_u64;
     let mut init_mom: Option<ParamMomentState> = None;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(rp, Some(&base_sha), Some(&ds_sha))?;
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
+            rp,
+            Some(&base_sha),
+            Some(&ds_sha),
+            &ddp_binding,
+        )?;
         let Some(rw) = loaded.inner.master_weights.get(&PARAM_DDP_HEAD) else {
             return Err(CoreError::ArtifactCorrupted(
                 "DDP resume checkpoint missing ParamId(600)",
             ));
         };
-        if rw.len() != init_w.len() {
-            return Err(CoreError::ArtifactCorrupted(
-                "DDP resume checkpoint parameter length mismatch",
-            ));
-        }
         init_w.clone_from(rw);
         init_global_step = loaded.inner.global_step;
         init_step_t = loaded.inner.optimizer.step_count;
@@ -539,6 +578,7 @@ pub fn run_ddp_training(
         None
     };
 
+    let end_step = init_global_step + outs[0].steps_applied as u64;
     let param_l2_delta = l2_diff(&w_before, &outs[0].w);
     if let Some(sp) = save_ckpt {
         let mut weights = BTreeMap::new();
@@ -549,9 +589,10 @@ pub fn run_ddp_training(
             &ds_sha,
             cfg.seed,
             &cfg.run_id,
-            init_global_step + outs[0].steps_applied as u64,
+            end_step,
             weights,
             &outs[0].opt,
+            &ddp_binding,
         )?;
     }
 
@@ -560,8 +601,10 @@ pub fn run_ddp_training(
         base_sha256: base_sha,
         backend: "cpu-inprocess-ccl".to_string(),
         world_size: world,
+        start_step: init_global_step,
         steps_requested: cfg.steps,
         steps_applied: outs[0].steps_applied,
+        end_step,
         steps_skipped_nonfinite: outs[0].steps_skipped,
         global_tokens_per_step: outs[0].global_tokens,
         loss_start: outs[0].loss_start,
@@ -595,7 +638,9 @@ pub struct InklingTrainReport {
     pub hidden_dim: usize,
     pub seq_len: usize,
     pub rank: usize,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub loss_start: f64,
     pub loss_end: f64,
     pub lora_targets_updated: usize,
@@ -779,6 +824,21 @@ pub fn run_inkling_loop_training(
         format!("inkling-ds-s{seq}-{}", cfg.seed).as_bytes(),
     ));
 
+    let ink_binding = CheckpointSemanticBinding {
+        algorithm: format!("inkling-loop-k{}", cfg.num_loops),
+        rank: Some(r),
+        alpha_bits: Some(cfg.alpha.to_bits()),
+        registry_digest: hex_lower(&sha256(
+            b"inkling.o_proj.a,inkling.o_proj.b,inkling.down_proj.a,inkling.down_proj.b",
+        )),
+        params: vec![
+            (pid_o_a, "inkling.o_proj.lora_a".to_string(), o_a.len()),
+            (pid_o_b, "inkling.o_proj.lora_b".to_string(), o_b.len()),
+            (pid_d_a, "inkling.down_proj.lora_a".to_string(), d_a.len()),
+            (pid_d_b, "inkling.down_proj.lora_b".to_string(), d_b.len()),
+        ],
+    };
+
     let mut opt = AdamWOptimizer::new(AdamWConfig {
         weight_decay: 0.0,
         ..AdamWConfig::default()
@@ -786,7 +846,12 @@ pub fn run_inkling_loop_training(
     let mut global_step = 0_u64;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(rp, Some(&model_sha), Some(&ds_sha))?;
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
+            rp,
+            Some(&model_sha),
+            Some(&ds_sha),
+            &ink_binding,
+        )?;
         for (pid, dst) in [
             (pid_o_a, &mut o_a),
             (pid_o_b, &mut o_b),
@@ -798,11 +863,6 @@ pub fn run_inkling_loop_training(
                     "Inkling resume checkpoint missing LoRA tensor",
                 ));
             };
-            if w.len() != dst.len() {
-                return Err(CoreError::ArtifactCorrupted(
-                    "Inkling resume checkpoint LoRA shape mismatch",
-                ));
-            }
             dst.clone_from(w);
         }
         global_step = loaded.inner.global_step;
@@ -817,6 +877,7 @@ pub fn run_inkling_loop_training(
             );
         }
     }
+    let start_step = global_step;
 
     let init_all: Vec<f32> = o_a
         .iter()
@@ -1104,6 +1165,7 @@ pub fn run_inkling_loop_training(
             global_step,
             weights,
             &opt,
+            &ink_binding,
         )?;
     }
 
@@ -1112,7 +1174,9 @@ pub fn run_inkling_loop_training(
         hidden_dim: d,
         seq_len: seq,
         rank: r,
+        start_step,
         steps_executed: cfg.steps,
+        end_step: global_step,
         loss_start,
         loss_end,
         lora_targets_updated: 2,
@@ -1149,7 +1213,9 @@ pub struct MoeTrainReport {
     pub dropped_tokens: usize,
     pub active_experts_seen: usize,
     pub empty_experts_seen: usize,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub loss_start: f64,
     pub loss_end: f64,
     pub param_l2_delta: f64,
@@ -1226,6 +1292,34 @@ pub fn run_moe_training(
     ));
     let ds_sha = hex_lower(&sha256(format!("moe-ds-t{t_cnt}-{}", cfg.seed).as_bytes()));
 
+    let mut moe_params = Vec::with_capacity(1 + e_cnt * 2);
+    moe_params.push((
+        PARAM_MOE_ROUTER,
+        "moe.router.weight".to_string(),
+        w_router.len(),
+    ));
+    for e in 0..e_cnt {
+        moe_params.push((
+            ParamId(PARAM_MOE_EXPERT_BASE + (e as u32) * 2),
+            format!("moe.experts.{e}.lora_a"),
+            lora_a[e].len(),
+        ));
+        moe_params.push((
+            ParamId(PARAM_MOE_EXPERT_BASE + (e as u32) * 2 + 1),
+            format!("moe.experts.{e}.lora_b"),
+            lora_b[e].len(),
+        ));
+    }
+    let moe_binding = CheckpointSemanticBinding {
+        algorithm: format!("moe-sigmoid-e{e_cnt}-k{}", cfg.top_k),
+        rank: Some(r),
+        alpha_bits: Some(cfg.alpha.to_bits()),
+        registry_digest: hex_lower(&sha256(
+            format!("moe-e{e_cnt}-k{}-d{d}", cfg.top_k).as_bytes(),
+        )),
+        params: moe_params,
+    };
+
     let mut opt = AdamWOptimizer::new(AdamWConfig {
         weight_decay: 0.0,
         ..AdamWConfig::default()
@@ -1233,15 +1327,17 @@ pub fn run_moe_training(
     let mut global_step = 0_u64;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(rp, Some(&model_sha), Some(&ds_sha))?;
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
+            rp,
+            Some(&model_sha),
+            Some(&ds_sha),
+            &moe_binding,
+        )?;
         let Some(wr) = loaded.inner.master_weights.get(&PARAM_MOE_ROUTER) else {
             return Err(CoreError::ArtifactCorrupted(
                 "MoE resume checkpoint missing router weight ParamId(799)",
             ));
         };
-        if wr.len() != w_router.len() {
-            return Err(CoreError::ArtifactCorrupted("MoE router shape mismatch"));
-        }
         w_router.clone_from(wr);
         for e in 0..e_cnt {
             let pa = ParamId(PARAM_MOE_EXPERT_BASE + (e as u32) * 2);
@@ -1265,6 +1361,7 @@ pub fn run_moe_training(
             );
         }
     }
+    let start_step = global_step;
 
     let router_init = w_router.clone();
     let b_init_flat: Vec<f32> = lora_b.iter().flat_map(|v| v.iter().copied()).collect();
@@ -1507,6 +1604,7 @@ pub fn run_moe_training(
             global_step,
             weights,
             &opt,
+            &moe_binding,
         )?;
     }
 
@@ -1518,7 +1616,9 @@ pub fn run_moe_training(
         dropped_tokens: 0,
         active_experts_seen: last_active,
         empty_experts_seen: last_empty,
+        start_step,
         steps_executed: cfg.steps,
+        end_step: global_step,
         loss_start,
         loss_end,
         param_l2_delta,

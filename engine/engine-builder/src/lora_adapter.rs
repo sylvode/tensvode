@@ -668,6 +668,41 @@ fn compute_template_digest(config_dir: Option<&Path>, backend_label: &str) -> Co
     Ok(h.finalize_hex())
 }
 
+fn inspect_safetensors_file_dtype(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let mut len_buf = [0_u8; 8];
+    f.read_exact(&mut len_buf).ok()?;
+    let hdr_len = u64::from_le_bytes(len_buf) as usize;
+    if hdr_len == 0 || hdr_len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let read_len = hdr_len.min(64 * 1024);
+    let mut hdr = vec![0_u8; read_len];
+    f.read_exact(&mut hdr).ok()?;
+    let text = std::str::from_utf8(&hdr).ok()?;
+    let mut found = std::collections::BTreeSet::new();
+    for (needle, label) in [
+        ("\"dtype\":\"F32\"", "F32"),
+        ("\"dtype\":\"BF16\"", "BF16"),
+        ("\"dtype\":\"F16\"", "F16"),
+        ("\"dtype\":\"F8_E4M3\"", "FP8_E4M3"),
+        ("\"dtype\":\"I8\"", "INT8"),
+        ("\"dtype\":\"U8\"", "UINT8"),
+    ] {
+        if text.contains(needle) {
+            found.insert(label);
+        }
+    }
+    if found.len() == 1 {
+        found.into_iter().next().map(ToString::to_string)
+    } else if found.len() > 1 {
+        Some(found.into_iter().collect::<Vec<_>>().join("+"))
+    } else {
+        None
+    }
+}
+
 fn infer_quantization_label(
     path: &Path,
     shards: &[ShardReceiptEntry],
@@ -702,7 +737,16 @@ fn infer_quantization_label(
             return tag.to_string();
         }
     }
+    // P1: Inspect real safetensors binary header dtype BEFORE falling back to config.json,
+    // and never fabricate "FP16" when dtype cannot be determined!
     if let Some(dir) = config_dir {
+        for s in shards {
+            if s.name.ends_with(".safetensors") {
+                if let Some(dt) = inspect_safetensors_file_dtype(&dir.join(&s.name)) {
+                    return dt;
+                }
+            }
+        }
         if let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) {
             if raw.contains("\"bfloat16\"") {
                 return "BF16".to_string();
@@ -714,8 +758,12 @@ fn infer_quantization_label(
                 return "F32".to_string();
             }
         }
+    } else if path.extension().and_then(|s| s.to_str()) == Some("safetensors") {
+        if let Some(dt) = inspect_safetensors_file_dtype(path) {
+            return dt;
+        }
     }
-    "FP16".to_string()
+    "unknown".to_string()
 }
 
 impl EngineBuilder {

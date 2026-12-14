@@ -143,6 +143,67 @@ pub fn save_lora_resume_checkpoint(
     ckpt.save_atomic(path)
 }
 
+/// Saves a `TVCKPT17` schema v3 resume checkpoint for LoRA `(A, B)` adapter parameter tensors
+/// bound to `(base_sha256, dataset_sha256, run_id)` AND full semantic config binding (`P0-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_lora_resume_checkpoint_bound(
+    path: &Path,
+    base_sha256: &str,
+    dataset_sha256: &str,
+    run_id: &str,
+    global_step: u64,
+    sampler_cursor: usize,
+    seed: u64,
+    tensors: Vec<(u32, Vec<f32>)>,
+    moments_in: BTreeMap<ParamId, ParamMomentState>,
+    opt_step_count: u64,
+    binding: &crate::rsi_sft::CheckpointSemanticBinding,
+) -> CoreResult<()> {
+    let mut master_weights = BTreeMap::new();
+    for (id, w) in tensors {
+        master_weights.insert(ParamId(id), w);
+    }
+    let rng = TrainerRngSuite::new(seed, global_step as usize);
+    let ckpt = VersionedResumeCheckpoint {
+        schema_version: 3,
+        artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+        model_sha256: base_sha256.to_string(),
+        dataset_sha256: dataset_sha256.to_string(),
+        seed,
+        run_id: run_id.to_string(),
+        inner: TrainingCheckpoint {
+            global_step,
+            epoch: 0,
+            sampler_cursor,
+            loss_scaler_scale: 1.0,
+            loss_scaler_consecutive_finite: global_step,
+            rng_states: TrainingCheckpoint::capture_rng(&rng),
+            master_weights,
+            optimizer: OptimizerStateSnapshot {
+                step_count: opt_step_count,
+                moments: moments_in,
+            },
+        },
+    };
+    ckpt.save_atomic_with_binding(path, binding)
+}
+
+/// Loads and cryptographically verifies a `TVCKPT17` v3 LoRA resume checkpoint against expected
+/// `(base_sha256, dataset_sha256)` AND semantic config binding (`P0-2`).
+pub fn load_lora_resume_checkpoint_bound(
+    path: &Path,
+    expected_base_sha256: &str,
+    expected_dataset_sha256: &str,
+    expected_binding: &crate::rsi_sft::CheckpointSemanticBinding,
+) -> CoreResult<VersionedResumeCheckpoint> {
+    VersionedResumeCheckpoint::load_verified_with_binding(
+        path,
+        Some(expected_base_sha256),
+        Some(expected_dataset_sha256),
+        expected_binding,
+    )
+}
+
 /// Loads and cryptographically verifies a `TVCKPT17` LoRA resume checkpoint against expected
 /// `(base_sha256, dataset_sha256)`.
 pub fn load_lora_resume_checkpoint(
@@ -278,14 +339,31 @@ pub fn run_cuda_lm_head_lora_training(
         *slot = (u * 2.0 - 1.0) * bound;
     }
 
+    let single_binding = crate::rsi_sft::CheckpointSemanticBinding {
+        algorithm: "lora-single-cuda-lm-head".to_string(),
+        rank: Some(cfg.rank),
+        alpha_bits: Some(cfg.alpha.to_bits()),
+        registry_digest: tensvode_loader_manifest::sha2::hex_lower(
+            &tensvode_loader_manifest::sha2::sha256(b"lm_head"),
+        ),
+        params: vec![
+            (ParamId(1), "lm_head.lora_a".to_string(), lora_a.len()),
+            (ParamId(2), "lm_head.lora_b".to_string(), lora_b.len()),
+        ],
+    };
+
     let mut init_ma = vec![0.0_f32; lora_a.len()];
     let mut init_va = vec![0.0_f32; lora_a.len()];
     let mut init_mb = vec![0.0_f32; lora_b.len()];
     let mut init_vb = vec![0.0_f32; lora_b.len()];
     let mut start_step = 0_u64;
     if let Some(rp) = resume_ckpt {
-        let loaded =
-            load_lora_resume_checkpoint(rp, &receipt_before.base_sha256, &ingest.dataset_sha256)?;
+        let loaded = load_lora_resume_checkpoint_bound(
+            rp,
+            &receipt_before.base_sha256,
+            &ingest.dataset_sha256,
+            &single_binding,
+        )?;
         let a_w = loaded
             .inner
             .master_weights
@@ -503,7 +581,7 @@ pub fn run_cuda_lm_head_lora_training(
                 exp_avg_sq: vb,
             },
         );
-        save_lora_resume_checkpoint(
+        save_lora_resume_checkpoint_bound(
             sp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
@@ -514,6 +592,7 @@ pub fn run_cuda_lm_head_lora_training(
             vec![(1, lora_a.clone()), (2, lora_b.clone())],
             moments,
             target_steps.max(start_step),
+            &single_binding,
         )?;
     }
 

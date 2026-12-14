@@ -202,11 +202,33 @@ pub fn run_real_lora_training_with_ckpt(
     let mut global_step = 0_u64;
     let mut sampler_cursor = 0_usize;
 
+    let single_binding = crate::rsi_sft::CheckpointSemanticBinding {
+        algorithm: "lora-single-v1".to_string(),
+        rank: Some(cfg.rank),
+        alpha_bits: Some(cfg.alpha.to_bits()),
+        registry_digest: tensvode_loader_manifest::sha2::hex_lower(
+            &tensvode_loader_manifest::sha2::sha256(resolved_target.as_bytes()),
+        ),
+        params: vec![
+            (
+                ParamId(100),
+                format!("{resolved_target}.lora_a"),
+                branch.lora_a.len(),
+            ),
+            (
+                ParamId(101),
+                format!("{resolved_target}.lora_b"),
+                branch.lora_b.len(),
+            ),
+        ],
+    };
+
     if let Some(rp) = resume_ckpt {
-        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint(
+        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint_bound(
             rp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
+            &single_binding,
         )?;
         let a_w =
             loaded
@@ -445,7 +467,7 @@ pub fn run_real_lora_training_with_ckpt(
                 );
             }
         }
-        crate::rsi_cuda_lora::save_lora_resume_checkpoint(
+        crate::rsi_cuda_lora::save_lora_resume_checkpoint_bound(
             sp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
@@ -456,6 +478,7 @@ pub fn run_real_lora_training_with_ckpt(
             vec![(100, branch.lora_a.clone()), (101, branch.lora_b.clone())],
             moments,
             opt.step_t,
+            &single_binding,
         )?;
     }
 

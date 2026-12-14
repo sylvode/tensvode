@@ -177,10 +177,37 @@ pub struct MultiLayerLoraReport {
     pub bundle_sha256: String,
     pub registry_sha256: String,
     pub target_stats: Vec<TargetUpdateStat>,
+    pub start_step: u64,
     pub steps_executed: usize,
+    pub end_step: u64,
     pub supervised_tokens: usize,
     pub diag_loss_before: f64,
     pub diag_loss_after: f64,
+}
+
+/// Builds the canonical `P0-2` semantic checkpoint binding for multi-layer LoRA (`tv-lora-v2`),
+/// binding algorithm, rank, alpha bit-pattern, registry SHA-256, and ordered
+/// `(ParamId, canonical_name, shape)` for every target tensor.
+#[must_use]
+pub fn build_multilayer_lora_binding(
+    cfg: &MultiLayerLoraConfig,
+    registry: &DeterministicParamRegistry,
+    targets: &[MultiLayerLoraTarget],
+) -> crate::rsi_sft::CheckpointSemanticBinding {
+    let mut params = Vec::with_capacity(targets.len() * 2);
+    for t in targets {
+        let ka = format!("{}.lora_a", t.canonical_key);
+        let kb = format!("{}.lora_b", t.canonical_key);
+        params.push((registry.key_to_id[&ka], ka, t.lora_a.len()));
+        params.push((registry.key_to_id[&kb], kb, t.lora_b.len()));
+    }
+    crate::rsi_sft::CheckpointSemanticBinding {
+        algorithm: "lora-multi-v2".to_string(),
+        rank: Some(cfg.rank),
+        alpha_bits: Some(cfg.alpha.to_bits()),
+        registry_digest: registry.registry_sha256.clone(),
+        params,
+    }
 }
 
 /// Trains multi-layer LoRA across the last 2 physical GQA layers (both attention `o_proj` AND
@@ -361,6 +388,7 @@ pub fn run_multilayer_lora_training_with_scope(
     }
 
     let registry = DeterministicParamRegistry::from_canonical_keys(&reg_keys);
+    let ckpt_binding = build_multilayer_lora_binding(cfg, &registry, &targets);
     let init_weights: Vec<(Vec<f32>, Vec<f32>)> = targets
         .iter()
         .map(|t| (t.lora_a.clone(), t.lora_b.clone()))
@@ -377,10 +405,11 @@ pub fn run_multilayer_lora_training_with_scope(
     let mut sampler_cursor = 0_usize;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint(
+        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint_bound(
             rp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
+            &ckpt_binding,
         )?;
         global_step = loaded.inner.global_step;
         sampler_cursor = loaded.inner.sampler_cursor;
@@ -398,11 +427,6 @@ pub fn run_multilayer_lora_training_with_scope(
                 .master_weights
                 .get(&pid_b)
                 .ok_or(CoreError::ArtifactCorrupted("missing multi-LoRA B in ckpt"))?;
-            if aw.len() != t.lora_a.len() || bw.len() != t.lora_b.len() {
-                return Err(CoreError::ArtifactVerify(
-                    "multi-LoRA resume checkpoint dimensions mismatch",
-                ));
-            }
             t.lora_a.clone_from(aw);
             t.lora_b.clone_from(bw);
             for pid in [pid_a, pid_b] {
@@ -418,6 +442,7 @@ pub fn run_multilayer_lora_training_with_scope(
             }
         }
     }
+    let start_step = global_step;
 
     let mut steps_executed = 0_usize;
     while (global_step as usize) < cfg.steps {
@@ -484,7 +509,7 @@ pub fn run_multilayer_lora_training_with_scope(
                 }
             }
         }
-        crate::rsi_cuda_lora::save_lora_resume_checkpoint(
+        crate::rsi_cuda_lora::save_lora_resume_checkpoint_bound(
             sp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
@@ -495,6 +520,7 @@ pub fn run_multilayer_lora_training_with_scope(
             tensors,
             moments,
             opt.step_t,
+            &ckpt_binding,
         )?;
     }
 
@@ -563,7 +589,9 @@ pub fn run_multilayer_lora_training_with_scope(
         bundle_sha256,
         registry_sha256: registry.registry_sha256,
         target_stats,
+        start_step,
         steps_executed,
+        end_step: global_step,
         supervised_tokens,
         diag_loss_before,
         diag_loss_after,

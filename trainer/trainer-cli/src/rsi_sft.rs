@@ -28,6 +28,46 @@ use crate::rsi_data::{PrxTrajectorySample, TrajectoryRole, ingest_prx_trajectory
 pub const TV_CKPT_V2_MAGIC: &[u8; 8] = b"TVCKPT17";
 pub const TV_CKPT_KIND_RESUME: &str = "training_resume_checkpoint";
 
+/// Canonical semantic binding embedded in `TVCKPT17` schema v3 checkpoints so cross-config resume
+/// (e.g. `q_proj` -> `o_proj`, layer change, rank/alpha change, algorithm swap, missing param or
+/// missing optimizer moment state) ALWAYS fails closed BEFORE writing any output files (`P0-2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointSemanticBinding {
+    pub algorithm: String,
+    pub rank: Option<usize>,
+    pub alpha_bits: Option<u32>,
+    pub registry_digest: String,
+    /// Ordered `(param_id, canonical_name, expected_len)` tuples for every trainable tensor.
+    pub params: Vec<(ParamId, String, usize)>,
+}
+
+impl CheckpointSemanticBinding {
+    #[must_use]
+    pub fn canonical_descriptor(&self) -> String {
+        let mut out = format!(
+            "alg={}|rank={}|alpha={}|reg={}|params=",
+            self.algorithm,
+            self.rank
+                .map_or_else(|| "none".to_string(), |r| r.to_string()),
+            self.alpha_bits
+                .map_or_else(|| "none".to_string(), |b| format!("{b:08x}")),
+            self.registry_digest,
+        );
+        for (idx, (pid, name, len)) in self.params.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push_str(&format!("{}:{name}:{len}", pid.0));
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn descriptor_sha256(&self) -> String {
+        hex_lower(&sha256(self.canonical_descriptor().as_bytes()))
+    }
+}
+
 /// Versioned training resume checkpoint wrapping [`TrainingCheckpoint`] with model/dataset bindings.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VersionedResumeCheckpoint {
@@ -44,11 +84,34 @@ impl VersionedResumeCheckpoint {
     /// Atomically writes a `TVCKPT17` resume checkpoint to `dst_path` using pure in-memory inner
     /// encoding and a unique same-directory temporary file with `fsync` + parent-dir sync.
     pub fn save_atomic(&self, dst_path: &Path) -> CoreResult<()> {
-        let inner_bytes = self.inner.encode_bytes();
+        self.save_atomic_impl(dst_path, None)
+    }
 
-        let mut buf = Vec::with_capacity(128 + inner_bytes.len());
+    /// Atomically writes a `TVCKPT17` schema v3 resume checkpoint with full semantic config binding
+    /// (`algorithm`, ordered `(param_id, canonical_name, shape)`, `rank`, `alpha`, registry digest).
+    pub fn save_atomic_with_binding(
+        &self,
+        dst_path: &Path,
+        binding: &CheckpointSemanticBinding,
+    ) -> CoreResult<()> {
+        self.save_atomic_impl(dst_path, Some(binding))
+    }
+
+    fn save_atomic_impl(
+        &self,
+        dst_path: &Path,
+        binding: Option<&CheckpointSemanticBinding>,
+    ) -> CoreResult<()> {
+        let inner_bytes = self.inner.encode_bytes();
+        let schema_ver = if binding.is_some() {
+            3_u32
+        } else {
+            self.schema_version
+        };
+
+        let mut buf = Vec::with_capacity(256 + inner_bytes.len());
         buf.extend_from_slice(TV_CKPT_V2_MAGIC);
-        buf.extend_from_slice(&self.schema_version.to_le_bytes());
+        buf.extend_from_slice(&schema_ver.to_le_bytes());
         write_len_str(&mut buf, &self.artifact_kind);
         write_len_str(&mut buf, &self.model_sha256);
         write_len_str(&mut buf, &self.dataset_sha256);
@@ -56,6 +119,9 @@ impl VersionedResumeCheckpoint {
         write_len_str(&mut buf, &self.run_id);
         buf.extend_from_slice(&(inner_bytes.len() as u64).to_le_bytes());
         buf.extend_from_slice(&inner_bytes);
+        if let Some(b) = binding {
+            write_len_str(&mut buf, &b.canonical_descriptor());
+        }
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
 
@@ -110,13 +176,42 @@ impl VersionedResumeCheckpoint {
         expected_model_sha: Option<&str>,
         expected_dataset_sha: Option<&str>,
     ) -> CoreResult<Self> {
+        Self::load_verified_impl(path, expected_model_sha, expected_dataset_sha, None)
+    }
+
+    /// Strictly loads a `TVCKPT17` schema v3 checkpoint and verifies semantic config binding
+    /// (algorithm, ordered parameter names/layers/shapes, rank, alpha, registry digest) plus
+    /// complete parameter & optimizer moment state (`P0-2`).
+    pub fn load_verified_with_binding(
+        path: &Path,
+        expected_model_sha: Option<&str>,
+        expected_dataset_sha: Option<&str>,
+        expected_binding: &CheckpointSemanticBinding,
+    ) -> CoreResult<Self> {
+        Self::load_verified_impl(
+            path,
+            expected_model_sha,
+            expected_dataset_sha,
+            Some(expected_binding),
+        )
+    }
+
+    fn load_verified_impl(
+        path: &Path,
+        expected_model_sha: Option<&str>,
+        expected_dataset_sha: Option<&str>,
+        expected_binding: Option<&CheckpointSemanticBinding>,
+    ) -> CoreResult<Self> {
         let raw = std::fs::read(path).map_err(|e| {
             CoreError::IoError(format!("failed to read checkpoint {}: {e}", path.display()))
         })?;
         if raw.len() >= 8 && &raw[..8] == b"TVCKPT16" {
-            if expected_model_sha.is_some() || expected_dataset_sha.is_some() {
+            if expected_model_sha.is_some()
+                || expected_dataset_sha.is_some()
+                || expected_binding.is_some()
+            {
                 return Err(CoreError::ArtifactVerify(
-                    "legacy TVCKPT16 checkpoint lacks model/dataset identity binding; refusing strict resume",
+                    "legacy TVCKPT16 checkpoint lacks model/dataset/config identity binding; refusing strict resume",
                 ));
             }
             let inner = TrainingCheckpoint::decode_bytes(&raw)?;
@@ -156,11 +251,36 @@ impl VersionedResumeCheckpoint {
         let seed = read_u64(body, &mut pos)?;
         let run_id = read_len_str(body, &mut pos)?;
         let inner_len = read_u64(body, &mut pos)? as usize;
-        if pos.checked_add(inner_len) != Some(body.len()) {
+        let inner_end = pos
+            .checked_add(inner_len)
+            .ok_or(CoreError::ArtifactCorrupted(
+                "truncated TVCKPT17 inner payload",
+            ))?;
+        if inner_end > body.len() {
             return Err(CoreError::ArtifactCorrupted(
                 "truncated TVCKPT17 inner payload",
             ));
         }
+        let inner_slice = &body[pos..inner_end];
+        pos = inner_end;
+
+        let stored_descriptor = if schema_version >= 3 {
+            let desc = read_len_str(body, &mut pos)?;
+            if pos != body.len() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "trailing bytes after TVCKPT17 v3 semantic descriptor",
+                ));
+            }
+            Some(desc)
+        } else {
+            if pos != body.len() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "truncated TVCKPT17 inner payload",
+                ));
+            }
+            None
+        };
+
         if let Some(exp_m) = expected_model_sha {
             if !exp_m.is_empty() && model_sha256 != exp_m {
                 return Err(CoreError::ArtifactVerify(
@@ -175,7 +295,51 @@ impl VersionedResumeCheckpoint {
                 ));
             }
         }
-        let inner = TrainingCheckpoint::decode_bytes(&body[pos..pos + inner_len])?;
+        let inner = TrainingCheckpoint::decode_bytes(inner_slice)?;
+
+        if let Some(exp_b) = expected_binding {
+            let Some(actual_desc) = stored_descriptor.as_deref() else {
+                return Err(CoreError::ArtifactVerify(
+                    "checkpoint lacks v3 semantic config binding (algorithm/targets/rank/alpha); refusing cross-config resume",
+                ));
+            };
+            let exp_desc = exp_b.canonical_descriptor();
+            if actual_desc != exp_desc {
+                return Err(CoreError::ArtifactVerify(
+                    "checkpoint semantic config mismatch (algorithm/target/layer/shape/rank/alpha/registry); refusing cross-config resume",
+                ));
+            }
+            if inner.master_weights.len() != exp_b.params.len() {
+                return Err(CoreError::ArtifactVerify(
+                    "checkpoint parameter count mismatch; refusing resume",
+                ));
+            }
+            for (pid, _name, exp_len) in &exp_b.params {
+                let Some(w) = inner.master_weights.get(pid) else {
+                    return Err(CoreError::ArtifactVerify(
+                        "checkpoint missing expected parameter tensor; refusing resume",
+                    ));
+                };
+                if w.len() != *exp_len {
+                    return Err(CoreError::ArtifactVerify(
+                        "checkpoint parameter tensor length mismatch; refusing resume",
+                    ));
+                }
+                if inner.global_step > 0 && inner.optimizer.step_count > 0 {
+                    let Some(mom) = inner.optimizer.moments.get(pid) else {
+                        return Err(CoreError::ArtifactVerify(
+                            "checkpoint missing optimizer moment state for trainable parameter; refusing resume",
+                        ));
+                    };
+                    if mom.exp_avg.len() != *exp_len || mom.exp_avg_sq.len() != *exp_len {
+                        return Err(CoreError::ArtifactVerify(
+                            "checkpoint optimizer moment length mismatch; refusing resume",
+                        ));
+                    }
+                }
+            }
+        }
+
         Ok(Self {
             schema_version,
             artifact_kind,

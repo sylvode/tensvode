@@ -38,8 +38,19 @@ cd "$REPO_DIR"
 cargo test --locked -p tensvode-cuda-device -p tensvode-cuda-kernels -p tensvode-cuda-core -- --nocapture
 cargo build --release -p tensvode-cli-core -p tensvode-trainer-cli --features "cpu cuda"
 
-echo "=== 3. tv inspect ==="
+echo "=== 3. tv inspect & tv-train capabilities (CUDA live check) ==="
 ./target/release/tv inspect
+CAP_OUT=$(./target/release/tv-train capabilities)
+echo "$CAP_OUT"
+echo "$CAP_OUT" | grep -q "cuda_backward_live_gpu=true" || {
+  echo "ERROR: CUDA live GPU backward not active; refusing GPU acceptance pass" >&2
+  exit 3
+}
+
+if [[ "$RUN_RSI" -eq 1 && -z "$HF_MODEL" ]]; then
+  echo "ERROR: --run-rsi requires explicit --hf-model <dir> (refusing silent skip)" >&2
+  exit 2
+fi
 
 if [[ -n "$HF_MODEL" ]]; then
   echo "=== 4. Resident CUDA FP16 Benchmark ($HF_MODEL) ==="
@@ -57,7 +68,7 @@ if [[ -n "$HF_MODEL" ]]; then
     --temperature 0.0
 
   if [[ "$RUN_RSI" -eq 1 ]]; then
-    echo "=== 6. Full J1/J2/J3 RSI Verification on CUDA ==="
+    echo "=== 6. Full J1/J2/J3 RSI Verification on CUDA (--backend cuda --strict) ==="
     EXTRA_ARGS=()
     if [[ -n "$WRONG_BASE" ]]; then
       EXTRA_ARGS+=(--wrong-base-model "$WRONG_BASE")
@@ -66,10 +77,15 @@ if [[ -n "$HF_MODEL" ]]; then
       --tv ./target/release/tv \
       --tv-train ./target/release/tv-train \
       --hf-model "$HF_MODEL" \
+      --backend cuda \
       --target-layer gqa_blocks.last.o_proj \
       --steps 20 --rank 4 --lr 0.02 \
       "${EXTRA_ARGS[@]}"
+  else
+    echo "[SKIPPED] RSI CUDA training suite (--run-rsi not set)"
   fi
+else
+  echo "[SKIPPED] Real-model CUDA inference & training suites (--hf-model not provided)"
 fi
 
 echo "=== VAST_V100_VERIFY_COMPLETE ==="

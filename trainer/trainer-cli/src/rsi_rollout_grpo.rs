@@ -349,3 +349,184 @@ pub fn run_synchronous_grpo_group_step(
         objective_loss: -(sum_obj * inv_g),
     })
 }
+
+#[derive(Clone, Debug)]
+pub struct VerifiedGrpoPair {
+    pub group_key: String,
+    pub rollout_id: String,
+    pub masked_idx: usize,
+    pub advantage: f64,
+    pub content_sha256: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct VerifiedGrpoBatch {
+    pub pairs: Vec<VerifiedGrpoPair>,
+    pub valid_groups: usize,
+    pub quarantined_groups: usize,
+    pub zero_variance_groups: usize,
+    pub invalid_records: usize,
+    pub skip_reason: Option<&'static str>,
+}
+
+/// P0-1 airtight GRPO reward-to-trajectory matcher shared by CPU and CUDA GRPO trainers:
+/// - Explicitly joins `tv-evidence-v1.rollout_id` against trajectory `rollout_join_key()` (NEVER
+///   circular `idx % masked.len()`!).
+/// - Groups strictly by `(root_task, rollout_group_id, snapshot_id, repo_commit, image_digest,
+///   suite_digest)` so mixed tasks/groups/snapshots/envs can NEVER contaminate one advantage group.
+/// - Quarantines any group with duplicates, invalid/contradictory evidence, missing trajectory,
+///   optional `patch_digest` mismatch, `< 2` members, or zero-supervised-token filtering.
+/// - Sorts groups and members deterministically by `(group_key, rollout_id)` so shuffling either
+///   the evidence file or dataset file produces bit-identical gradients and parameter updates.
+pub fn build_verified_grpo_batch(
+    evidences: &[EvidenceRecord],
+    rewards: &[RewardRecord],
+    trajectories: &[crate::rsi_data::PrxTrajectorySample],
+    masked_by_join_key: &BTreeMap<String, usize>,
+    duplicate_traj_keys: &BTreeSet<String>,
+) -> CoreResult<VerifiedGrpoBatch> {
+    if evidences.len() != rewards.len() {
+        return Err(CoreError::InvalidLayout(
+            "evidences and rewards length mismatch in GRPO batch builder",
+        ));
+    }
+    let mut traj_by_key: BTreeMap<&str, &crate::rsi_data::PrxTrajectorySample> = BTreeMap::new();
+    for tr in trajectories {
+        traj_by_key.insert(tr.rollout_join_key(), tr);
+    }
+
+    type GroupTuple = (String, String, String, String, String, String);
+    let mut grouped: BTreeMap<GroupTuple, Vec<usize>> = BTreeMap::new();
+    for (idx, ev) in evidences.iter().enumerate() {
+        let key = (
+            ev.root_task.clone(),
+            ev.rollout_group_id.clone(),
+            ev.snapshot_id.clone(),
+            ev.repo_commit.clone(),
+            ev.image_digest.clone(),
+            ev.suite_digest.clone(),
+        );
+        grouped.entry(key).or_default().push(idx);
+    }
+
+    let mut pairs = Vec::new();
+    let mut valid_groups = 0_usize;
+    let mut quarantined_groups = 0_usize;
+    let mut zero_variance_groups = 0_usize;
+    let mut invalid_records = rewards.iter().filter(|r| !r.evidence_valid).count();
+    let mut last_quarantine_reason: Option<&'static str> = None;
+
+    for (gkey, member_indices) in grouped {
+        if member_indices.len() < 2 {
+            quarantined_groups += 1;
+            invalid_records += member_indices
+                .iter()
+                .filter(|&&i| rewards[i].evidence_valid)
+                .count();
+            last_quarantine_reason = Some("incomplete_or_mixed_group_lt2");
+            continue;
+        }
+        let mut seen_rollouts = BTreeSet::new();
+        let mut seen_ev_ids = BTreeSet::new();
+        let mut group_bad_reason: Option<&'static str> = None;
+
+        // Pass 1: validate evidence integrity & uniqueness across the entire group first.
+        for &idx in &member_indices {
+            let ev = &evidences[idx];
+            let rw = &rewards[idx];
+            if !seen_ev_ids.insert(ev.evidence_id.as_str()) {
+                group_bad_reason = Some("duplicate_evidence_id_in_group");
+                break;
+            }
+            if !seen_rollouts.insert(ev.rollout_id.as_str()) {
+                group_bad_reason = Some("duplicate_rollout_id_in_group");
+                break;
+            }
+            if !rw.evidence_valid || !rw.eligible_rl || rw.total.is_none() {
+                group_bad_reason = Some("invalid_or_ineligible_evidence_in_group");
+                break;
+            }
+        }
+
+        // Pass 2: join every validated rollout_id 1-to-1 against supervised trajectories.
+        let mut matched_members: Vec<(String, usize, f64, String)> =
+            Vec::with_capacity(member_indices.len());
+        if group_bad_reason.is_none() {
+            for &idx in &member_indices {
+                let ev = &evidences[idx];
+                let rw = &rewards[idx];
+                if duplicate_traj_keys.contains(&ev.rollout_id) {
+                    group_bad_reason = Some("duplicate_trajectory_rollout_id");
+                    break;
+                }
+                let Some(&masked_idx) = masked_by_join_key.get(&ev.rollout_id) else {
+                    group_bad_reason = Some("missing_or_zero_supervised_trajectory_for_rollout_id");
+                    break;
+                };
+                let Some(tr) = traj_by_key.get(ev.rollout_id.as_str()) else {
+                    group_bad_reason = Some("missing_trajectory_metadata_for_rollout_id");
+                    break;
+                };
+                if let Some(t_patch) = tr.patch_digest.as_deref() {
+                    if t_patch != ev.patch_digest {
+                        group_bad_reason =
+                            Some("patch_digest_mismatch_between_evidence_and_trajectory");
+                        break;
+                    }
+                }
+                matched_members.push((
+                    ev.rollout_id.clone(),
+                    masked_idx,
+                    rw.total.unwrap_or(0.0),
+                    tr.content_sha256.clone(),
+                ));
+            }
+        }
+
+        if let Some(reason) = group_bad_reason {
+            quarantined_groups += 1;
+            last_quarantine_reason = Some(reason);
+            continue;
+        }
+
+        // Canonical deterministic ordering by rollout_id -> 100% immune to JSONL shuffling!
+        matched_members.sort_by(|a, b| a.0.cmp(&b.0));
+        let group_rewards: Vec<f64> = matched_members.iter().map(|m| m.2).collect();
+        let Some(advs) = compute_grpo_group_advantages(&group_rewards, 1e-8)? else {
+            zero_variance_groups += 1;
+            continue;
+        };
+        let gkey_str = format!("{}:{}", gkey.0, gkey.1);
+        for ((rollout_id, masked_idx, _, content_sha256), adv) in
+            matched_members.into_iter().zip(advs)
+        {
+            pairs.push(VerifiedGrpoPair {
+                group_key: gkey_str.clone(),
+                rollout_id,
+                masked_idx,
+                advantage: adv,
+                content_sha256,
+            });
+        }
+        valid_groups += 1;
+    }
+
+    let skip_reason = if !pairs.is_empty() {
+        None
+    } else if quarantined_groups > 0 {
+        last_quarantine_reason.or(Some("all_groups_quarantined"))
+    } else if zero_variance_groups > 0 {
+        Some("zero_variance_group")
+    } else {
+        Some("no_eligible_grpo_groups")
+    };
+
+    Ok(VerifiedGrpoBatch {
+        pairs,
+        valid_groups,
+        quarantined_groups,
+        zero_variance_groups,
+        invalid_records,
+        skip_reason,
+    })
+}

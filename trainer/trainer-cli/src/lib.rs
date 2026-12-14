@@ -648,8 +648,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 } else {
                     "updated"
                 };
+                let fwd_dev = if act_be == "cuda" {
+                    "cpu_backbone+gpu_head"
+                } else {
+                    "cpu"
+                };
                 return Ok(format!(
-                    "tv-train sft: mode=real-sft requested_backend={req_be} actual_backend={act_be} step_status={step_status} model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} steps={} global_step={} cursor={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
+                    "tv-train sft: mode=real-sft requested_backend={req_be} actual_backend={act_be} step_status={step_status} model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} start_step={} steps_executed={} end_step={} steps={} global_step={} cursor={} trainable_scope=lm_head_only forward_dev={fwd_dev} bwd_dev={act_be} opt_dev={act_be} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
                     rep.model_id,
                     &rep.base_sha256[..12],
                     rep.accepted_samples,
@@ -659,12 +664,20 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.truncated_tokens,
                     rep.zero_supervised_skipped,
                     rep.total_supervised_tokens,
+                    rep.global_step.saturating_sub(rep.steps_executed as u64),
+                    rep.steps_executed,
+                    rep.global_step,
                     rep.steps_executed,
                     rep.global_step,
                     rep.sampler_cursor,
                     rep.loss_start,
                     rep.loss_end,
                     rep.param_l2_delta,
+                ));
+            }
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict SFT requires --model <hf-dir> and --dataset <prx.jsonl> (refusing micro-regression fallback)",
                 ));
             }
             if let Some(path) = extract_dataset_arg(args)? {
@@ -864,7 +877,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         )?
                     };
                     return Ok(format!(
-                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} steps={} supervised_tokens={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
                         mrep.artifact_id,
                         mrep.base_model_id,
@@ -872,6 +885,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         &mrep.bundle_sha256[..12],
                         mrep.target_stats.len(),
                         scope.grad_checkpoint,
+                        mrep.start_step,
+                        mrep.steps_executed,
+                        mrep.end_step,
                         mrep.steps_executed,
                         mrep.supervised_tokens,
                         mrep.diag_loss_before,
@@ -926,6 +942,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.lora_b_delta_l2,
                 ));
             }
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict LoRA requires --model <hf-dir>, --dataset <prx.jsonl>, and --out <dir> (refusing micro-demo fallback)",
+                ));
+            }
             let cfg = LoraHyperparams {
                 rank: 4,
                 alpha: 8.0,
@@ -942,6 +963,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "qlora" => {
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict LoRA requires --model <hf-dir>, --dataset <prx.jsonl>, and --out <dir> (refusing micro-demo fallback)",
+                ));
+            }
             let cfg = LoraHyperparams {
                 rank: 4,
                 alpha: 8.0,

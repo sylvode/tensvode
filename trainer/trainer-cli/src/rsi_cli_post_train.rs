@@ -105,6 +105,11 @@ pub fn load_evidence_jsonl(path: &Path) -> CoreResult<Vec<EvidenceRecord>> {
             .and_then(|e| e.get("code"))
             .map(|v| json_i32(Some(v), -1))
             .unwrap_or_else(|| json_i32(obj.get("exit_code"), -1));
+        let timed_out = obj
+            .get("exit")
+            .and_then(|e| e.get("timed_out"))
+            .map(|v| json_bool(Some(v), false))
+            .unwrap_or_else(|| json_bool(obj.get("timed_out"), false));
         let outcome_raw = obj
             .get("attestation")
             .and_then(|a| a.get("outcome"))
@@ -113,14 +118,22 @@ pub fn load_evidence_jsonl(path: &Path) -> CoreResult<Vec<EvidenceRecord>> {
             .ok_or(CoreError::ArtifactVerify(
                 "missing attestation.outcome in tv-evidence-v1",
             ))?;
-        let suite_intact = obj
+        // P0-1: fail-closed when `suite_intact` is absent or false (NEVER default missing to true!).
+        let suite_intact_val = obj
             .get("attestation")
-            .map(|a| json_bool(a.get("suite_intact"), true))
-            .unwrap_or(true);
+            .and_then(|a| a.get("suite_intact"))
+            .or_else(|| obj.get("suite_intact"));
+        let suite_intact = matches!(suite_intact_val, Some(RsiJson::Bool(true)));
+        let parsed_outcome = parse_execution_outcome(outcome_raw);
         let outcome = if !suite_intact {
             ExecutionOutcome::TestSuiteTampered
+        } else if timed_out
+            && (parsed_outcome == ExecutionOutcome::AllRequiredPassed || exit_code == 0)
+        {
+            // P0-1: contradictory timed_out=true paired with pass/exit_code=0 -> quarantine!
+            ExecutionOutcome::InfraOrRunnerFailure
         } else {
-            parse_execution_outcome(outcome_raw)
+            parsed_outcome
         };
         let allow_attributed_timeout_zero =
             json_bool(obj.get("allow_attributed_timeout_zero"), false);
@@ -367,6 +380,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
                 return crate::rsi_cuda_grpo::run_cuda_model_backed_grpo(
                     Path::new(model_dir),
                     Path::new(ds_path),
+                    &evidences,
                     &rewards,
                     summary.quarantined_invalid,
                     clip_delta,
@@ -383,6 +397,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
             return run_model_backed_grpo(
                 Path::new(model_dir),
                 Path::new(ds_path),
+                &evidences,
                 &rewards,
                 summary.quarantined_invalid,
                 clip_delta,
@@ -445,6 +460,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
 fn run_model_backed_grpo(
     model_dir: &Path,
     dataset_path: &Path,
+    evidences: &[EvidenceRecord],
     rewards: &[crate::rsi_contracts::RewardRecord],
     quarantined_invalid: usize,
     clip_delta: f64,
@@ -457,7 +473,7 @@ fn run_model_backed_grpo(
     resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<String> {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     use tensvode_core_traits::Tokenizer;
     use tensvode_core_types::ParamId;
@@ -467,26 +483,11 @@ fn run_model_backed_grpo(
     use tensvode_optimizer_core::ShardedParamGrad;
 
     use crate::rsi_data::ingest_prx_trajectory_jsonl;
-    use crate::rsi_post_train::{
-        clipped_surrogate_and_grad, compute_grpo_group_advantages, exact_kl_and_policy_logit_grad,
-    };
+    use crate::rsi_post_train::{clipped_surrogate_and_grad, exact_kl_and_policy_logit_grad};
+    use crate::rsi_rollout_grpo::build_verified_grpo_batch;
     use crate::rsi_sft::{
-        TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, build_prx_assistant_sft_mask,
-        compute_backbone_hiddens, l2_diff,
-    };
-
-    if rewards.is_empty() || rewards.iter().any(|r| !r.evidence_valid || !r.eligible_rl) {
-        return Ok(format!(
-            "tv-train grpo: mode=real-grpo-model updated=false skipped_reason=invalid_or_incomplete_group policy_version=1 eligible={} invalid={quarantined_invalid} param_l2_delta=0.000000",
-            rewards.iter().filter(|r| r.evidence_valid).count()
-        ));
-    }
-    let raw_rewards: Vec<f64> = rewards.iter().map(|r| r.total.unwrap_or(0.0)).collect();
-    let Some(advantages) = compute_grpo_group_advantages(&raw_rewards, 1e-8)? else {
-        return Ok(format!(
-            "tv-train grpo: mode=real-grpo-model updated=false skipped_reason=zero_variance_group policy_version=1 eligible={} invalid={quarantined_invalid} param_l2_delta=0.000000",
-            rewards.len()
-        ));
+        CheckpointSemanticBinding, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint,
+        build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff,
     };
 
     let raw_ds = std::fs::read_to_string(dataset_path)
@@ -520,22 +521,93 @@ fn run_model_backed_grpo(
     };
 
     let mut masked = Vec::new();
+    let mut masked_by_key: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen_traj_keys: BTreeSet<String> = BTreeSet::new();
+    let mut dup_traj_keys: BTreeSet<String> = BTreeSet::new();
     for s in &ingest.accepted {
+        let jkey = s.rollout_join_key().to_string();
+        if !seen_traj_keys.insert(jkey.clone()) {
+            dup_traj_keys.insert(jkey);
+            continue;
+        }
         let m = build_prx_assistant_sft_mask(s, &encode_fn, max_seq_len)?;
         if m.supervised_tokens > 0 {
+            let idx = masked.len();
             masked.push(m);
+            masked_by_key.insert(jkey, idx);
         }
     }
-    if masked.is_empty() {
-        return Err(CoreError::Config(
-            "model-backed GRPO dataset produced zero supervised tokens",
+
+    let verified = build_verified_grpo_batch(
+        evidences,
+        rewards,
+        &ingest.accepted,
+        &masked_by_key,
+        &dup_traj_keys,
+    )?;
+    if verified.pairs.is_empty() {
+        return Ok(format!(
+            "tv-train grpo: mode=real-grpo-model requested_backend=cpu actual_backend=cpu model={model_id} base_sha256={} updated=false skipped_reason={} policy_version=1 valid_groups={} quarantined_groups={} eligible={} invalid={} start_step=0 steps_executed=0 end_step=0 param_l2_delta=0.000000",
+            &receipt.base_sha256[..12],
+            verified
+                .skip_reason
+                .unwrap_or("invalid_or_incomplete_group"),
+            verified.valid_groups,
+            verified.quarantined_groups,
+            rewards.iter().filter(|r| r.evidence_valid).count(),
+            verified.invalid_records.max(quarantined_invalid),
         ));
     }
+
     let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
     let ref_w = model.heads.lm_head.weight.clone();
     let mut policy_w = ref_w.clone();
 
-    // Precompute frozen reference & old-policy distributions on supervised positions.
+    let binding = CheckpointSemanticBinding {
+        algorithm: "grpo-lm-head".to_string(),
+        rank: None,
+        alpha_bits: None,
+        registry_digest: tensvode_loader_manifest::sha2::hex_lower(
+            &tensvode_loader_manifest::sha2::sha256(b"lm_head.weight"),
+        ),
+        params: vec![(ParamId(300), "lm_head.weight".to_string(), policy_w.len())],
+    };
+
+    let mut opt = AdamWOptimizer::new(AdamWConfig {
+        weight_decay: 0.0,
+        ..AdamWConfig::default()
+    });
+    let mut global_step = 0_u64;
+    if let Some(rp) = resume_ckpt {
+        let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
+            rp,
+            Some(&receipt.base_sha256),
+            Some(&ingest.dataset_sha256),
+            &binding,
+        )?;
+        let Some(rw) = loaded.inner.master_weights.get(&ParamId(300)) else {
+            return Err(CoreError::ArtifactCorrupted(
+                "GRPO resume checkpoint missing ParamId(300) policy_w",
+            ));
+        };
+        policy_w.clone_from(rw);
+        global_step = loaded.inner.global_step;
+        opt.step_t = loaded.inner.optimizer.step_count;
+        if let Some(mom) = loaded.inner.optimizer.moments.get(&ParamId(300)) {
+            opt.states.insert(
+                ParamId(300),
+                tensvode_optimizer_adamw::AdamWMoments {
+                    m: mom.exp_avg.clone(),
+                    v: mom.exp_avg_sq.clone(),
+                },
+            );
+        }
+    }
+    let start_step = global_step;
+    let mut policy_version = 1_u64 + global_step;
+
+    // Precompute frozen reference distribution (ref_w) & old-policy logp (loaded policy_w) on
+    // verified, canonically rollout_id-ordered member pairs.
     struct GrpoMember {
         h_rows: Vec<f32>,
         tgts: Vec<usize>,
@@ -543,23 +615,23 @@ fn run_model_backed_grpo(
         ref_probs: Vec<Vec<f64>>,
         advantage: f64,
     }
-    let mut members = Vec::new();
-    for (idx, &adv) in advantages.iter().enumerate() {
-        let s_idx = idx % masked.len();
-        let sample = &masked[s_idx];
-        let hidden = &cached_hiddens[s_idx];
+    let mut members = Vec::with_capacity(verified.pairs.len());
+    for pair in &verified.pairs {
+        let sample = &masked[pair.masked_idx];
+        let hidden = &cached_hiddens[pair.masked_idx];
         let mut h_rows = Vec::new();
         let mut tgts = Vec::new();
         let mut old_logps = Vec::new();
         let mut ref_probs = Vec::new();
         let mut logits = vec![0.0_f64; vocab_size];
-        for (t, opt) in sample.target_ids.iter().enumerate() {
-            let Some(tgt) = *opt else {
+        for (t, opt_t) in sample.target_ids.iter().enumerate() {
+            let Some(tgt) = *opt_t else {
                 continue;
             };
             let h = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
             h_rows.extend_from_slice(h);
             tgts.push(tgt);
+            // Frozen reference probabilities
             logits.fill(0.0);
             for (i, &hi) in h.iter().enumerate() {
                 let hf = f64::from(hi);
@@ -576,13 +648,24 @@ fn run_model_backed_grpo(
                 *p = e;
                 sum_e += e;
             }
-            let log_z = max_l + sum_e.ln();
-            old_logps.push(logits[tgt] - log_z);
             let inv_s = 1.0 / sum_e;
             for p in &mut probs {
                 *p *= inv_s;
             }
             ref_probs.push(probs);
+
+            // Old-policy log-prob evaluated on the starting policy_w for this step
+            logits.fill(0.0);
+            for (i, &hi) in h.iter().enumerate() {
+                let hf = f64::from(hi);
+                let w_row = &policy_w[i * vocab_size..(i + 1) * vocab_size];
+                for (l, &wv) in logits.iter_mut().zip(w_row.iter()) {
+                    *l += hf * f64::from(wv);
+                }
+            }
+            let max_p = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let sum_ep: f64 = logits.iter().map(|&l| (l - max_p).exp()).sum();
+            old_logps.push(logits[tgt] - (max_p + sum_ep.ln()));
         }
         if !tgts.is_empty() {
             members.push(GrpoMember {
@@ -590,7 +673,7 @@ fn run_model_backed_grpo(
                 tgts,
                 old_logps,
                 ref_probs,
-                advantage: adv,
+                advantage: pair.advantage,
             });
         }
     }
@@ -600,42 +683,6 @@ fn run_model_backed_grpo(
             "GRPO members had zero valid action tokens",
         ));
     }
-
-    let mut opt = AdamWOptimizer::new(AdamWConfig {
-        weight_decay: 0.0,
-        ..AdamWConfig::default()
-    });
-    let mut global_step = 0_u64;
-    if let Some(rp) = resume_ckpt {
-        let loaded = VersionedResumeCheckpoint::load_verified(
-            rp,
-            Some(&receipt.base_sha256),
-            Some(&ingest.dataset_sha256),
-        )?;
-        let Some(rw) = loaded.inner.master_weights.get(&ParamId(300)) else {
-            return Err(CoreError::ArtifactCorrupted(
-                "GRPO resume checkpoint missing ParamId(300) policy_w",
-            ));
-        };
-        if rw.len() != policy_w.len() {
-            return Err(CoreError::ArtifactCorrupted(
-                "GRPO resume checkpoint policy_w shape mismatch",
-            ));
-        }
-        policy_w.clone_from(rw);
-        global_step = loaded.inner.global_step;
-        opt.step_t = loaded.inner.optimizer.step_count;
-        if let Some(mom) = loaded.inner.optimizer.moments.get(&ParamId(300)) {
-            opt.states.insert(
-                ParamId(300),
-                tensvode_optimizer_adamw::AdamWMoments {
-                    m: mom.exp_avg.clone(),
-                    v: mom.exp_avg_sq.clone(),
-                },
-            );
-        }
-    }
-    let mut policy_version = 1_u64 + global_step;
     let mut last_kl = 0.0_f64;
     let mut last_loss = 0.0_f64;
     let mut last_clip_frac = 0.0_f64;
@@ -759,14 +806,18 @@ fn run_model_backed_grpo(
                 },
             },
         };
-        ckpt.save_atomic(sp)?;
+        ckpt.save_atomic_with_binding(sp, &binding)?;
     }
 
     Ok(format!(
-        "tv-train grpo: mode=real-grpo-model model={} base_sha256={} updated=true skipped_reason=none policy_version={policy_version} eligible={} invalid={quarantined_invalid} tokens={total_valid_tokens} clip_frac={last_clip_frac:.4} mean_kl={last_kl:.6} loss={last_loss:.6} param_l2_delta={delta:.6}",
+        "tv-train grpo: mode=real-grpo-model requested_backend=cpu actual_backend=cpu model={} base_sha256={} updated=true skipped_reason=none policy_version={policy_version} valid_groups={} quarantined_groups={} eligible={} invalid={} tokens={total_valid_tokens} start_step={start_step} steps_executed={steps} end_step={global_step} trainable_scope=lm_head_only trainable_params={} forward_dev=cpu bwd_dev=cpu opt_dev=cpu clip_frac={last_clip_frac:.4} mean_kl={last_kl:.6} loss={last_loss:.6} param_l2_delta={delta:.6}",
         model_id,
         &receipt.base_sha256[..12],
-        rewards.len(),
+        verified.valid_groups,
+        verified.quarantined_groups,
+        rewards.iter().filter(|r| r.evidence_valid).count(),
+        verified.invalid_records.max(quarantined_invalid),
+        hidden_dim * vocab_size,
     ))
 }
 
@@ -1089,12 +1140,19 @@ fn run_rm_cli(args: &[String]) -> CoreResult<String> {
             extract_opt_str(args, "--save-ckpt")?.map(Path::new),
         )?;
         return Ok(format!(
-            "tv-train rm: mode=real-rm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} pairs={} steps={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} accuracy={:.4} param_l2_delta={:.6}",
+            "tv-train rm: mode=real-rm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} pairs={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=rm_scalar_head trainable_params={} forward_dev={} bwd_dev={} opt_dev={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} accuracy={:.4} param_l2_delta={:.6}",
             rep.backend,
             rep.model_id,
             &rep.base_sha256[..12],
             rep.pairs_used,
+            rep.start_step,
             rep.steps_executed,
+            rep.end_step,
+            rep.steps_executed,
+            rep.trainable_params,
+            rep.forward_dev,
+            rep.bwd_dev,
+            rep.opt_dev,
             rep.loss_init,
             rep.loss_final,
             rep.margin_before,
@@ -1197,13 +1255,20 @@ fn run_prm_cli(args: &[String]) -> CoreResult<String> {
             extract_opt_str(args, "--save-ckpt")?.map(Path::new),
         )?;
         return Ok(format!(
-            "tv-train prm: mode=real-prm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} trajectories={} step_samples={} train_steps={} loss_init={:.6} loss_final={:.6} accuracy={:.4} first_error_step={:?} causal_prefix_exact={} param_l2_delta={:.6}",
+            "tv-train prm: mode=real-prm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} trajectories={} step_samples={} start_step={} steps_executed={} end_step={} train_steps={} trainable_scope=prm_scalar_head trainable_params={} forward_dev={} bwd_dev={} opt_dev={} loss_init={:.6} loss_final={:.6} accuracy={:.4} first_error_step={:?} causal_prefix_exact={} param_l2_delta={:.6}",
             rep.backend,
             rep.model_id,
             &rep.base_sha256[..12],
             rep.trajectories_used,
             rep.total_step_samples,
+            rep.start_step,
             rep.steps_executed,
+            rep.end_step,
+            rep.steps_executed,
+            rep.trainable_params,
+            rep.forward_dev,
+            rep.bwd_dev,
+            rep.opt_dev,
             rep.loss_init,
             rep.loss_final,
             rep.accuracy_after,
@@ -1308,12 +1373,19 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             extract_opt_str(args, "--save-ckpt")?.map(Path::new),
         )?;
         return Ok(format!(
-            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} tokens={} steps={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
+            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} tokens={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=ppo_actor_critic_heads trainable_params={} forward_dev={} bwd_dev={} opt_dev={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
             rep.backend,
             rep.model_id,
             &rep.base_sha256[..12],
             rep.tokens,
+            rep.start_step,
             rep.steps_executed,
+            rep.end_step,
+            rep.steps_executed,
+            rep.trainable_params,
+            rep.forward_dev,
+            rep.bwd_dev,
+            rep.opt_dev,
             rep.actor_loss_init,
             rep.actor_loss_final,
             rep.critic_loss_init,
@@ -1576,9 +1648,37 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
             "--save-ckpt",
             "--backend",
         ],
-        &["--verify-parity"],
+        &["--verify-parity", "--demo", "--strict"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
+    let model_opt = extract_opt_str(args, "--model")?;
+    let ds_opt = extract_opt_str(args, "--dataset")?;
+    let is_demo = has_flag(args, "--demo");
+    let is_strict = has_flag(args, "--strict");
+    if is_strict && is_demo {
+        return Err(CoreError::Config(
+            "strict DDP refuses --demo synthetic mode",
+        ));
+    }
+    // P0-3: `--model` and `--dataset` must be provided as a pair; synthetic micro mode requires explicit `--demo`.
+    match (model_opt, ds_opt) {
+        (Some(_), None) => {
+            return Err(CoreError::Config(
+                "tv-train ddp with --model requires paired --dataset <prx.jsonl>",
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(CoreError::Config(
+                "tv-train ddp with --dataset requires paired --model <hf-dir>",
+            ));
+        }
+        (None, None) if !is_demo => {
+            return Err(CoreError::Config(
+                "tv-train ddp requires paired --model <hf-dir> --dataset <prx.jsonl> (or explicit --demo)",
+            ));
+        }
+        _ => {}
+    }
     let cfg = crate::rsi_m4_trainers::DdpTrainConfig {
         world_size: parse_opt_usize_strict(args, "--world-size", 2, 2)?,
         steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
@@ -1596,22 +1696,29 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
         )?)?,
     };
     let rep = crate::rsi_m4_trainers::run_ddp_training(
-        extract_opt_str(args, "--model")?.map(Path::new),
-        extract_opt_str(args, "--dataset")?.map(Path::new),
+        model_opt.map(Path::new),
+        ds_opt.map(Path::new),
         &cfg,
         extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
         extract_opt_str(args, "--save-ckpt")?.map(Path::new),
     )?;
+    let mode_tag = if model_opt.is_some() {
+        "real-ddp-cpu-ccl"
+    } else {
+        "demo_unverified"
+    };
     let parity_str = rep
         .parity_vs_single_rank_diff
         .map_or_else(|| "none".to_string(), |v| format!("{v:.3e}"));
     Ok(format!(
-        "tv-train ddp: mode=real-ddp requested_backend={req_be} actual_backend={} model={} base_sha256={} world_size={} steps_applied={} steps_skipped_nonfinite={} global_tokens={} loss_start={:.6} loss_end={:.6} max_rank_diff={:.3e} single_rank_parity={parity_str} param_l2_delta={:.6}",
+        "tv-train ddp: mode={mode_tag} requested_backend={req_be} actual_backend={} model={} base_sha256={} world_size={} start_step={} steps_applied={} end_step={} steps_skipped_nonfinite={} global_tokens={} loss_start={:.6} loss_end={:.6} max_rank_diff={:.3e} single_rank_parity={parity_str} param_l2_delta={:.6}",
         rep.backend,
         rep.model_id,
         &rep.base_sha256[..12],
         rep.world_size,
+        rep.start_step,
         rep.steps_applied,
+        rep.end_step,
         rep.steps_skipped_nonfinite,
         rep.global_tokens_per_step,
         rep.loss_start,
@@ -1638,9 +1745,15 @@ fn run_inkling_cli(args: &[String]) -> CoreResult<String> {
             "--save-ckpt",
             "--backend",
         ],
-        &[],
+        &["--strict"],
     )?;
-    let (req_be, act_be) = resolve_training_backend(args)?;
+    let (req_be, _) = resolve_training_backend(args)?;
+    // P0-3: Inkling loop trainer executes on host CPU arrays — NEVER claim CUDA when probed!
+    if req_be == "cuda" {
+        return Err(CoreError::Unsupported(
+            "inkling loop trainer runs on CPU synthetic arrays only (CUDA backward not wired; pass --backend cpu)",
+        ));
+    }
     let cfg = crate::rsi_m4_trainers::InklingTrainConfig {
         num_loops: parse_opt_usize_strict(args, "--loops", 3, 1)?,
         hidden_dim: parse_opt_usize_strict(args, "--hidden-dim", 16, 4)?,
@@ -1660,11 +1773,14 @@ fn run_inkling_cli(args: &[String]) -> CoreResult<String> {
         extract_opt_str(args, "--save-ckpt")?.map(Path::new),
     )?;
     Ok(format!(
-        "tv-train inkling: mode=real-inkling requested_backend={req_be} actual_backend={act_be} loops={} hidden_dim={} seq_len={} rank={} steps={} lora_targets={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
+        "tv-train inkling: mode=synthetic-cpu-inkling requested_backend={req_be} actual_backend=cpu loops={} hidden_dim={} seq_len={} rank={} start_step={} steps_executed={} end_step={} steps={} lora_targets={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
         rep.num_loops,
         rep.hidden_dim,
         rep.seq_len,
         rep.rank,
+        rep.start_step,
+        rep.steps_executed,
+        rep.end_step,
         rep.steps_executed,
         rep.lora_targets_updated,
         rep.loss_start,
@@ -1693,9 +1809,15 @@ fn run_moe_cli(args: &[String]) -> CoreResult<String> {
             "--save-ckpt",
             "--backend",
         ],
-        &[],
+        &["--strict"],
     )?;
-    let (req_be, act_be) = resolve_training_backend(args)?;
+    let (req_be, _) = resolve_training_backend(args)?;
+    // P0-3: MoE trainer executes on host CPU arrays — NEVER claim CUDA when probed!
+    if req_be == "cuda" {
+        return Err(CoreError::Unsupported(
+            "moe trainer runs on CPU synthetic arrays only (CUDA backward not wired; pass --backend cpu)",
+        ));
+    }
     let cfg = crate::rsi_m4_trainers::MoeTrainConfig {
         num_experts: parse_opt_usize_strict(args, "--experts", 4, 2)?,
         top_k: parse_opt_usize_strict(args, "--top-k", 2, 1)?,
@@ -1717,7 +1839,7 @@ fn run_moe_cli(args: &[String]) -> CoreResult<String> {
         extract_opt_str(args, "--save-ckpt")?.map(Path::new),
     )?;
     Ok(format!(
-        "tv-train moe: mode=real-moe requested_backend={req_be} actual_backend={act_be} experts={} top_k={} hidden_dim={} tokens={} dropped_tokens={} active_experts={} empty_experts={} steps={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
+        "tv-train moe: mode=synthetic-cpu-moe requested_backend={req_be} actual_backend=cpu experts={} top_k={} hidden_dim={} tokens={} dropped_tokens={} active_experts={} empty_experts={} start_step={} steps_executed={} end_step={} steps={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
         rep.num_experts,
         rep.top_k,
         rep.hidden_dim,
@@ -1725,6 +1847,9 @@ fn run_moe_cli(args: &[String]) -> CoreResult<String> {
         rep.dropped_tokens,
         rep.active_experts_seen,
         rep.empty_experts_seen,
+        rep.start_step,
+        rep.steps_executed,
+        rep.end_step,
         rep.steps_executed,
         rep.loss_start,
         rep.loss_end,

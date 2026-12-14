@@ -38,10 +38,49 @@ pub struct TrajectoryMessage {
 pub struct PrxTrajectorySample {
     pub schema_version: String,
     pub sample_id: String,
+    pub rollout_id: Option<String>,
+    pub patch_digest: Option<String>,
+    pub content_sha256: String,
     pub task_family: String,
     pub group_id: String,
     pub split: String,
     pub messages: Vec<TrajectoryMessage>,
+}
+
+impl PrxTrajectorySample {
+    /// Canonical join key linking a trajectory sample to a `tv-evidence-v1` `rollout_id`.
+    #[must_use]
+    pub fn rollout_join_key(&self) -> &str {
+        self.rollout_id.as_deref().unwrap_or(&self.sample_id)
+    }
+}
+
+fn compute_messages_content_sha256(messages: &[TrajectoryMessage]) -> String {
+    let mut payload = Vec::new();
+    for m in messages {
+        let role_tag = match m.role {
+            TrajectoryRole::System => b"sys:" as &[u8],
+            TrajectoryRole::User => b"usr:",
+            TrajectoryRole::Assistant => b"ast:",
+            TrajectoryRole::Tool => b"tol:",
+        };
+        payload.extend_from_slice(role_tag);
+        payload.extend_from_slice(m.content.as_bytes());
+        payload.push(0x1f);
+        for tc in &m.tool_calls {
+            payload.extend_from_slice(tc.id.as_bytes());
+            payload.push(b':');
+            payload.extend_from_slice(tc.name.as_bytes());
+            payload.push(b':');
+            payload.extend_from_slice(tc.arguments.as_bytes());
+            payload.push(0x1e);
+        }
+        if let Some(tid) = &m.tool_call_id {
+            payload.extend_from_slice(tid.as_bytes());
+        }
+        payload.push(0x0a);
+    }
+    hex_lower(&sha256(&payload))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -288,11 +327,28 @@ pub fn ingest_prx_trajectory_jsonl(
             }
         };
 
+        let rollout_id = parsed
+            .get("rollout_id")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let patch_digest = parsed
+            .get("patch_digest")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let content_sha256 = compute_messages_content_sha256(&messages);
+
         provisional.push((
             line_no,
             PrxTrajectorySample {
                 schema_version: schema.to_string(),
                 sample_id: sid,
+                rollout_id,
+                patch_digest,
+                content_sha256,
                 task_family: task_family.to_string(),
                 group_id: group_id.to_string(),
                 split: split.to_string(),
