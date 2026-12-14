@@ -26,7 +26,7 @@ pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
         m = 0;
         e += 1;
     }
-    if e >= 15 {
+    if e > 15 || (e == 15 && m >= 7) {
         // Max finite E4M3FN is exp=15, mant=6 (448.0); exp=15, mant=7 is NaN.
         return sign | (15_u8 << 3) | 6_u8;
     }
@@ -300,7 +300,8 @@ mod tests {
     #[test]
     fn fp8_e4m3_and_nvfp4_roundtrip_accuracy() {
         for v in [
-            -448.0_f32, -12.5, -1.0, -0.0625, 0.0, 0.00390625, 0.5, 3.5, 128.0, 448.0,
+            -448.0_f32, -320.0, -256.0, -12.5, -1.0, -0.0625, 0.0, 0.00390625, 0.5, 3.5, 128.0,
+            256.0, 320.0, 384.0, 416.0, 448.0,
         ] {
             let enc = f32_to_fp8_e4m3(v);
             let dec = fp8_e4m3_to_f32(enc);

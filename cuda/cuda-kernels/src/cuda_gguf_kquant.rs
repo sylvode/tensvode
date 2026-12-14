@@ -247,8 +247,11 @@ impl CudaGgufSlabExecutor {
             .first()
             .ok_or(CoreError::Unsupported("no NVIDIA CUDA devices detected"))?;
         let primary_ctx = driver.retain_and_set_primary_context(0)?;
-        let compiled =
-            compile_cuda_source_to_ptx(CUDA_GGUF_KQUANT_SOURCE, "tv_cuda_gguf_kquant_v1", prof.sm)?;
+        let compiled = compile_cuda_source_to_ptx(
+            CUDA_GGUF_KQUANT_SOURCE,
+            "tv_cuda_gguf_kquant_v2_vec128",
+            prof.sm,
+        )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let fn_gemv = driver.get_function(module, b"tv_cuda_ggml_gemv\0")?;
         let fn_moe_weighted = driver.get_function(module, b"tv_cuda_ggml_moe_topk_weighted\0")?;
@@ -707,7 +710,8 @@ impl CudaGgufResidentSession {
         let combined_src = format!(
             "{CUDA_RESIDENT_SM70_SOURCE}\n{CUDA_RESIDENT_QUANT_EXT_SOURCE}\n{CUDA_GGUF_KQUANT_SOURCE}"
         );
-        let compiled = compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v1", sm)?;
+        let compiled =
+            compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v2_vec128", sm)?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = GgufResidentFuncs {
             embed_lookup: driver.get_function(module, b"tv_cuda_ggml_embed_lookup\0")?,

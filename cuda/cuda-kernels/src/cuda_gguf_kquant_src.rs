@@ -127,7 +127,51 @@ __device__ __forceinline__ float tv_dot_q4_k(
     uint32_t in_dim,
     uint32_t lane)
 {
+    uint32_t chunk = lane >> 3u;     // 0..3
+    uint32_t sub = lane & 7u;        // 0..7 (4 bytes = 8 nibbles per lane)
     float acc = 0.0f;
+
+    if ((in_dim & 255u) == 0u) {
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        for (uint32_t b = 0u; b < blocks; ++b) {
+            const uint8_t* blk = row_ptr + (uint64_t)b * 144ULL;
+            float d = tv_kq_read_f16_le(blk);
+            float dmin = tv_kq_read_f16_le(blk + 2u);
+            uint8_t sc0, m0, sc1, m1;
+            tv_get_scale_min_k4(chunk * 2u, blk + 4u, &sc0, &m0);
+            tv_get_scale_min_k4(chunk * 2u + 1u, blk + 4u, &sc1, &m1);
+
+            // 128-byte coalesced load across the 32 lanes (blk + 16 is always 4-byte aligned).
+            const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(blk + 16u);
+            uint32_t q4 = qs32[lane];
+
+            uint32_t base4 = b * 64u + chunk * 16u + sub;
+            float4 x_lo = x4[base4];
+            float4 x_hi = x4[base4 + 8u];
+
+            float q_lo0 = (float)(q4 & 0x0Fu);
+            float q_lo1 = (float)((q4 >> 8u) & 0x0Fu);
+            float q_lo2 = (float)((q4 >> 16u) & 0x0Fu);
+            float q_lo3 = (float)((q4 >> 24u) & 0x0Fu);
+
+            float q_hi0 = (float)((q4 >> 4u) & 0x0Fu);
+            float q_hi1 = (float)((q4 >> 12u) & 0x0Fu);
+            float q_hi2 = (float)((q4 >> 20u) & 0x0Fu);
+            float q_hi3 = (float)((q4 >> 28u) & 0x0Fu);
+
+            float dot_lo = fmaf(q_lo0, x_lo.x, fmaf(q_lo1, x_lo.y, fmaf(q_lo2, x_lo.z, q_lo3 * x_lo.w)));
+            float sum_lo = (x_lo.x + x_lo.y) + (x_lo.z + x_lo.w);
+            float dot_hi = fmaf(q_hi0, x_hi.x, fmaf(q_hi1, x_hi.y, fmaf(q_hi2, x_hi.z, q_hi3 * x_hi.w)));
+            float sum_hi = (x_hi.x + x_hi.y) + (x_hi.z + x_hi.w);
+
+            acc = fmaf(d * (float)sc0, dot_lo, acc);
+            acc = fmaf(-(dmin * (float)m0), sum_lo, acc);
+            acc = fmaf(d * (float)sc1, dot_hi, acc);
+            acc = fmaf(-(dmin * (float)m1), sum_hi, acc);
+        }
+        return tv_kq_warp_sum(acc);
+    }
+
     for (uint32_t b = 0u; b < blocks; ++b) {
         const uint8_t* blk = row_ptr + (uint64_t)b * 144ULL;
         float d = tv_kq_read_f16_le(blk);
@@ -137,17 +181,17 @@ __device__ __forceinline__ float tv_dot_q4_k(
         uint32_t k_base = b * 256u;
 
         #pragma unroll
-        for (uint32_t chunk = 0u; chunk < 4u; ++chunk) {
+        for (uint32_t c = 0u; c < 4u; ++c) {
             uint8_t sc0, m0, sc1, m1;
-            tv_get_scale_min_k4(chunk * 2u, scales, &sc0, &m0);
-            tv_get_scale_min_k4(chunk * 2u + 1u, scales, &sc1, &m1);
+            tv_get_scale_min_k4(c * 2u, scales, &sc0, &m0);
+            tv_get_scale_min_k4(c * 2u + 1u, scales, &sc1, &m1);
             float d1 = d * (float)sc0;
             float min1 = dmin * (float)m0;
             float d2 = d * (float)sc1;
             float min2 = dmin * (float)m1;
 
-            uint8_t q = qs[chunk * 32u + lane];
-            uint32_t idx_lo = k_base + chunk * 64u + lane;
+            uint8_t q = qs[c * 32u + lane];
+            uint32_t idx_lo = k_base + c * 64u + lane;
             uint32_t idx_hi = idx_lo + 32u;
             if (idx_lo < in_dim) {
                 acc = fmaf(fmaf(d1, (float)(q & 0x0Fu), -min1), X[idx_lo], acc);
@@ -167,7 +211,54 @@ __device__ __forceinline__ float tv_dot_q5_k(
     uint32_t in_dim,
     uint32_t lane)
 {
+    uint32_t chunk = lane >> 3u;     // 0..3
+    uint32_t sub = lane & 7u;        // 0..7
     float acc = 0.0f;
+
+    if ((in_dim & 255u) == 0u) {
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        uint32_t u1 = 1u << (chunk * 2u);
+        uint32_t u2 = u1 << 1u;
+        for (uint32_t b = 0u; b < blocks; ++b) {
+            const uint8_t* blk = row_ptr + (uint64_t)b * 176ULL;
+            float d = tv_kq_read_f16_le(blk);
+            float dmin = tv_kq_read_f16_le(blk + 2u);
+            uint8_t sc0, m0, sc1, m1;
+            tv_get_scale_min_k4(chunk * 2u, blk + 4u, &sc0, &m0);
+            tv_get_scale_min_k4(chunk * 2u + 1u, blk + 4u, &sc1, &m1);
+
+            const uint32_t* qh32 = reinterpret_cast<const uint32_t*>(blk + 16u);
+            const uint32_t* qs32 = reinterpret_cast<const uint32_t*>(blk + 48u);
+            uint32_t qh4 = qh32[sub];
+            uint32_t q4 = qs32[lane];
+
+            uint32_t base4 = b * 64u + chunk * 16u + sub;
+            float4 x_lo = x4[base4];
+            float4 x_hi = x4[base4 + 8u];
+
+            float q_lo0 = (float)((q4 & 0x0Fu) + ((((qh4 >> 0u) & u1) != 0u) ? 16u : 0u));
+            float q_lo1 = (float)(((q4 >> 8u) & 0x0Fu) + ((((qh4 >> 8u) & u1) != 0u) ? 16u : 0u));
+            float q_lo2 = (float)(((q4 >> 16u) & 0x0Fu) + ((((qh4 >> 16u) & u1) != 0u) ? 16u : 0u));
+            float q_lo3 = (float)(((q4 >> 24u) & 0x0Fu) + ((((qh4 >> 24u) & u1) != 0u) ? 16u : 0u));
+
+            float q_hi0 = (float)(((q4 >> 4u) & 0x0Fu) + ((((qh4 >> 0u) & u2) != 0u) ? 16u : 0u));
+            float q_hi1 = (float)(((q4 >> 12u) & 0x0Fu) + ((((qh4 >> 8u) & u2) != 0u) ? 16u : 0u));
+            float q_hi2 = (float)(((q4 >> 20u) & 0x0Fu) + ((((qh4 >> 16u) & u2) != 0u) ? 16u : 0u));
+            float q_hi3 = (float)(((q4 >> 28u) & 0x0Fu) + ((((qh4 >> 24u) & u2) != 0u) ? 16u : 0u));
+
+            float dot_lo = fmaf(q_lo0, x_lo.x, fmaf(q_lo1, x_lo.y, fmaf(q_lo2, x_lo.z, q_lo3 * x_lo.w)));
+            float sum_lo = (x_lo.x + x_lo.y) + (x_lo.z + x_lo.w);
+            float dot_hi = fmaf(q_hi0, x_hi.x, fmaf(q_hi1, x_hi.y, fmaf(q_hi2, x_hi.z, q_hi3 * x_hi.w)));
+            float sum_hi = (x_hi.x + x_hi.y) + (x_hi.z + x_hi.w);
+
+            acc = fmaf(d * (float)sc0, dot_lo, acc);
+            acc = fmaf(-(dmin * (float)m0), sum_lo, acc);
+            acc = fmaf(d * (float)sc1, dot_hi, acc);
+            acc = fmaf(-(dmin * (float)m1), sum_hi, acc);
+        }
+        return tv_kq_warp_sum(acc);
+    }
+
     for (uint32_t b = 0u; b < blocks; ++b) {
         const uint8_t* blk = row_ptr + (uint64_t)b * 176ULL;
         float d = tv_kq_read_f16_le(blk);
@@ -178,22 +269,22 @@ __device__ __forceinline__ float tv_dot_q5_k(
         uint32_t k_base = b * 256u;
 
         #pragma unroll
-        for (uint32_t chunk = 0u; chunk < 4u; ++chunk) {
+        for (uint32_t c = 0u; c < 4u; ++c) {
             uint8_t sc0, m0, sc1, m1;
-            tv_get_scale_min_k4(chunk * 2u, scales, &sc0, &m0);
-            tv_get_scale_min_k4(chunk * 2u + 1u, scales, &sc1, &m1);
+            tv_get_scale_min_k4(c * 2u, scales, &sc0, &m0);
+            tv_get_scale_min_k4(c * 2u + 1u, scales, &sc1, &m1);
             float d1 = d * (float)sc0;
             float min1 = dmin * (float)m0;
             float d2 = d * (float)sc1;
             float min2 = dmin * (float)m1;
 
-            uint8_t q = qs[chunk * 32u + lane];
-            uint32_t u1 = 1u << (chunk * 2u);
+            uint8_t q = qs[c * 32u + lane];
+            uint32_t u1 = 1u << (c * 2u);
             uint32_t u2 = u1 << 1u;
             float q_lo = (float)((q & 0x0Fu) + (((qh_byte & u1) != 0u) ? 16u : 0u));
             float q_hi = (float)((q >> 4u)   + (((qh_byte & u2) != 0u) ? 16u : 0u));
 
-            uint32_t idx_lo = k_base + chunk * 64u + lane;
+            uint32_t idx_lo = k_base + c * 64u + lane;
             uint32_t idx_hi = idx_lo + 32u;
             if (idx_lo < in_dim) {
                 acc = fmaf(fmaf(d1, q_lo, -min1), X[idx_lo], acc);
