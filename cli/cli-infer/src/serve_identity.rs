@@ -1,0 +1,186 @@
+//! Serving identity receipts (TV-01 / TV-02 / J1), strict real-model enforcement,
+//! and verifiable LoRA candidate loading (TV-09 / J3).
+
+use std::path::{Path, PathBuf};
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_engine_sdk::{
+    Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine, compute_model_identity_receipt,
+    create_tier0_engine, is_inkling2_loop_gguf, is_qwen4exp_gguf, load_hf_engine_with_lora,
+    load_local_model_engine,
+};
+
+use super::{ServeBackend, ServePdOptions, ServerState, write_json_string};
+
+/// Runtime serving options extending `tv serve` with strict real-model enforcement,
+/// LoRA candidate adapter loading, and J1/J3 run tracking.
+#[derive(Clone, Debug, Default)]
+pub struct ServeRuntimeOptions {
+    pub pd: ServePdOptions,
+    pub adapter_dir: Option<PathBuf>,
+    pub require_real_model: bool,
+    pub run_id: Option<String>,
+}
+
+impl ServeRuntimeOptions {
+    /// Returns true if either `--require-real-model` or `TV_REQUIRE_REAL_MODEL=1` /
+    /// `TV_STRICT_MODEL=1` is active.
+    #[must_use]
+    pub fn strict_real_model(&self) -> bool {
+        self.require_real_model
+            || env_truthy("TV_REQUIRE_REAL_MODEL")
+            || env_truthy("TV_STRICT_MODEL")
+    }
+
+    #[must_use]
+    pub fn effective_run_id(&self) -> Option<String> {
+        self.run_id.clone().or_else(|| {
+            std::env::var("TV_RUN_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        })
+    }
+}
+
+fn env_truthy(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub(super) fn load_serve_backend_and_receipt(
+    model_dir: Option<&Path>,
+    opts: &ServeRuntimeOptions,
+) -> CoreResult<(String, ServeBackend, ModelIdentityReceipt)> {
+    let run_id = opts.effective_run_id();
+    if model_dir.is_none() {
+        if opts.strict_real_model() {
+            return Err(CoreError::Config(
+                "strict/eval mode requires an explicit real --model path; demo tensvode-tier0 rejected",
+            ));
+        }
+        if opts.adapter_dir.is_some() {
+            return Err(CoreError::Config(
+                "--adapter requires an explicit real --model path",
+            ));
+        }
+        let backend = ServeBackend::Tier0(Box::new(create_tier0_engine()));
+        let receipt = compute_model_identity_receipt(
+            None,
+            "tensvode-tier0",
+            "demo-tier0",
+            None,
+            run_id.as_deref(),
+        )?;
+        return Ok(("tensvode-tier0".to_string(), backend, receipt));
+    }
+
+    let path = model_dir.ok_or(CoreError::Config("missing model path"))?;
+    if !path.exists() {
+        return Err(CoreError::IoError(format!(
+            "explicit --model path does not exist: {}",
+            path.display()
+        )));
+    }
+
+    if let Some(adapter_dir) = opts.adapter_dir.as_deref() {
+        let (engine, adapter) = load_hf_engine_with_lora(path, adapter_dir)?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tensvode-local")
+            .to_string();
+        let backend = ServeBackend::Tier0(Box::new(engine));
+        let receipt = compute_model_identity_receipt(
+            Some(path),
+            &id,
+            backend.backend_label(),
+            Some(&adapter),
+            run_id.as_deref(),
+        )?;
+        return Ok((id, backend, receipt));
+    }
+
+    let (id, backend) = if is_qwen4exp_gguf(path) {
+        let engine = Qwen4ExpGgufEngine::open(path)?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("qwen4-35b-a3b")
+            .to_string();
+        (id, ServeBackend::Qwen4(Box::new(engine)))
+    } else if is_inkling2_loop_gguf(path) {
+        let engine = Inkling2GgufEngine::open(path)?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("inkling2-mini")
+            .to_string();
+        (id, ServeBackend::Inkling2(Box::new(engine)))
+    } else {
+        let engine = load_local_model_engine(path)?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("tensvode-local")
+            .to_string();
+        (id, ServeBackend::Tier0(Box::new(engine)))
+    };
+
+    let receipt = compute_model_identity_receipt(
+        Some(path),
+        &id,
+        backend.backend_label(),
+        None,
+        run_id.as_deref(),
+    )?;
+    Ok((id, backend, receipt))
+}
+
+pub(super) fn format_health_json(state: &ServerState) -> String {
+    let mut body = String::from("{\"status\":\"ok\",\"model\":");
+    write_json_string(&mut body, &state.model_id);
+    body.push_str(",\"backend\":");
+    write_json_string(&mut body, state.backend.backend_label());
+    body.push_str(&format!(
+        ",\"is_demo\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"receipt\":{}}}",
+        state.receipt.is_demo,
+        state.batcher.multi_batches_executed(),
+        state.batcher.weight_reads_saved_total(),
+        state.receipt.to_json_string(),
+    ));
+    body
+}
+
+pub(super) fn format_models_json(state: &ServerState) -> String {
+    let ctx = state.backend.context_length();
+    let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
+    write_json_string(&mut body, &state.model_id);
+    body.push_str(&format!(
+        ",\"object\":\"model\",\"owned_by\":\"tensvode\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"tensvode_receipt\":{}}}]}}",
+        state.receipt.is_demo,
+        state.receipt.to_json_string(),
+    ));
+    body
+}
+
+pub(super) fn format_startup_banner(
+    local_addr: std::net::SocketAddr,
+    receipt: &ModelIdentityReceipt,
+    load_ms: f64,
+) -> String {
+    let base_short = &receipt.base_sha256[..receipt.base_sha256.len().min(12)];
+    let adp_short = if receipt.adapter_sha256.is_empty() {
+        "none"
+    } else {
+        &receipt.adapter_sha256[..receipt.adapter_sha256.len().min(12)]
+    };
+    format!(
+        "tensvode OpenAI server listening on http://{local_addr} | model={} | source={} | backend={} | quant={} | is_demo={} | base_sha256={base_short} | adapter_sha256={adp_short} | load_ms={load_ms:.1}",
+        receipt.model_id,
+        receipt.model_source,
+        receipt.backend,
+        receipt.quantization,
+        receipt.is_demo,
+    )
+}

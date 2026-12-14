@@ -13,7 +13,7 @@ Complete command-line, HTTP API, structured decoding, and environment tuning ref
 | `tv rm` | `tv rm <name>` (`tv remove`) | Removes a cached model directory from the local cache. |
 | `tv chat` | `tv chat <alias\|--model path> [--max-tokens N] [--effort none\|low\|medium\|high] [--think-budget N]` | Interactive multi-turn terminal REPL with real-time token streaming, stateful KV prefix reuse, and slash commands (`/help`, `/clear`, `/stats`, `/max`, `/effort`, `/think`, `/exit`). |
 | `tv infer` | `tv infer --model <alias\|path> [--prompt <text>] [--max-tokens N] [--temperature T] [--draft-k K] [--draft-model <dir>]` | Local text generation with TTFT, ITL, and decode throughput metrics. |
-| `tv serve` | `tv serve --model <alias\|path> [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`Qwen4`, `Inkling 2`, and generic models) with prefix caching and incremental tool streaming. |
+| `tv serve` | `tv serve --model <alias\|path> [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--host 127.0.0.1] [--port 8080]` | Multi-threaded OpenAI-compatible HTTP/1.1 + SSE server (`Qwen4`, `Inkling 2`, and generic HF/GGUF models) with prefix caching, incremental tool streaming, cryptographic J1/J3 model identity receipts, and verified LoRA candidate loading. For PRX integration, pass explicit `--port 18080 --model <path> --require-real-model`. |
 | `tv bench` | `tv bench p1p6 [--suite default\|code-tools\|agent-multiturn] --model <path>` | Standardized prose, coding, tool-calling, and multi-turn agent benchmarks. |
 | `tv bench prefill` | `tv bench prefill --model <path> --tokens 2048,4096,20441` | Long-context prefill and decode scaling benchmark. |
 | `tv bench kv` | `tv bench kv` | Local NVMe SSD 4 KiB KV slab read/write and FP4 index scan benchmark. |
@@ -29,8 +29,9 @@ Complete command-line, HTTP API, structured decoding, and environment tuning ref
 
 ### Endpoints
 
-- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`).
-- `GET /v1/models` — Lists loaded model metadata in OpenAI format.
+- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`) including `is_demo` and the full J1/J3 `receipt`.
+- `GET /v1/models` — Lists loaded model metadata in OpenAI format with `is_demo` and `tensvode_receipt`.
+- `GET /v1/tensvode/receipt` — Returns the cryptographic model identity receipt (`model_id`, `model_source`, `is_demo`, `backend`, `quantization`, `base_sha256`, `adapter_sha256`, `adapter_id`, `artifact_id`, `tokenizer_sha256`, `template_sha256`, `run_id`, and sorted `shards` manifest).
 - `POST /v1/chat/completions` — Synchronous JSON or real-time Server-Sent Events (`"stream": true`).
 
 ### Supported Request Parameters
@@ -67,6 +68,8 @@ Responses include `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total
 | `TV_METAL_KV_INT8` | `0` | For dense resident Metal models: set to `1` for INT8 KV cache compression. |
 | `TV_METAL4_NAX` | `auto` | Enabled automatically on Apple10+ / Metal 4 GPUs (M5 Max+) to accelerate prefill dense GEMMs and MoE SGMM via `mpp::tensor_ops::matmul2d`. Set to `0` to force the Metal 3 `simdgroup_half8x8` path for A/B benchmarking. |
 | `TV_INKLING2_PROFILE` | `0` | Set to `1` to print per-tile prefill (`[ink2-prefill]`) and per-step decode (`[ink2-prof]`) GPU hardware timestamps. |
+| `TV_REQUIRE_REAL_MODEL` | `0` | Set to `1` (or pass `--require-real-model` / `TV_STRICT_MODEL=1`) to refuse server readiness when `--model` is omitted (prevents built-in demo `tensvode-tier0` from entering formal PRX evaluations). |
+| `TV_RUN_ID` | unset | Optional experiment run identifier (or pass `--run-id <id>`) echoed in J1/J3 identity receipts for PRX correlation and rollback auditing. |
 
 ### Reasoning & Structured Generation
 

@@ -5,6 +5,7 @@ pub mod hw_autotune;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
+pub mod lora_adapter;
 pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;
@@ -40,6 +41,10 @@ pub use hw_autotune::{
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
 };
+pub use lora_adapter::{
+    LoraAdapterBundle, ModelIdentityReceipt, ShardReceiptEntry, TV_LORA_SCHEMA_VERSION,
+    apply_lora_to_model, compute_model_identity_receipt, resolve_target_linear_mut,
+};
 pub use mobile_probe::{
     MobileExecutionPlan, MobileModelFamily, MobilePlanError, ModelProbeReport,
     RequestedMobileBackend, plan_mobile_execution, probe_local_model, resolve_mobile_backend,
@@ -62,6 +67,7 @@ pub use qwen4_expert_pool::{
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, is_qwen4exp_gguf};
 pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
 pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
+pub use tensvode_engine_registry::PortableScalarBackend;
 pub use tensvode_kv_persist::{
     PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,
 };
@@ -79,8 +85,6 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::{EncodedInput, Tokenizer};
 use tensvode_core_types::{ByteSpan, IsolationDomainId, TokenId};
 use tensvode_engine_core::TensvodeEngine;
-#[cfg(not(feature = "cpu"))]
-use tensvode_engine_registry::PortableScalarBackend;
 use tensvode_kv_core::CacheIsolationKey;
 use tensvode_kv_scheduler::KvCacheScheduler;
 use tensvode_loader_core::load_verified_directory;

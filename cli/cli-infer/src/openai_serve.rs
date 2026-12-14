@@ -17,8 +17,7 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::{CancellationToken, TensvodeEngine};
 use tensvode_engine_sdk::{
-    Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions, create_tier0_engine,
-    is_inkling2_loop_gguf, is_qwen4exp_gguf, load_local_model_engine,
+    Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -1439,10 +1438,13 @@ include!("openai_serve_sse.rs");
 
 #[path = "openai_serve_ext.rs"]
 mod ext;
+#[path = "serve_identity.rs"]
+mod identity;
 
 struct ServerState {
     model_id: String,
     backend: ServeBackend,
+    receipt: ModelIdentityReceipt,
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
@@ -1617,24 +1619,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let mut body = String::from("{\"status\":\"ok\",\"model\":");
-            write_json_string(&mut body, &state.model_id);
-            body.push_str(",\"backend\":");
-            write_json_string(&mut body, state.backend.backend_label());
-            body.push_str(&format!(
-                ",\"multi_batches\":{},\"weight_reads_saved\":{}}}",
-                state.batcher.multi_batches_executed(),
-                state.batcher.weight_reads_saved_total()
-            ));
+            let body = identity::format_health_json(state);
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/models") => {
-            let ctx = state.backend.context_length();
-            let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
-            write_json_string(&mut body, &state.model_id);
-            body.push_str(&format!(
-                ",\"object\":\"model\",\"owned_by\":\"tensvode\",\"context_length\":{ctx},\"max_model_len\":{ctx}}}]}}"
-            ));
+            let body = identity::format_models_json(state);
+            write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
+        }
+        ("GET", "/v1/tensvode/receipt") => {
+            let body = state.receipt.to_json_string();
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/chat/completions") => {
@@ -1905,6 +1898,7 @@ fn serve_on_listener(
 }
 
 pub use ext::{PdServeRole, ServePdOptions};
+pub use identity::ServeRuntimeOptions;
 
 /// Starts the OpenAI-compatible HTTP/1.1 server on `http://{host}:{port}` with one resident
 /// model engine across all requests for automatic multi-turn prefix cache reuse.
@@ -1923,43 +1917,30 @@ pub fn run_cli_serve_with_pd(
     port: u16,
     pd_opts: ServePdOptions,
 ) -> CoreResult<String> {
+    run_cli_serve_with_runtime(
+        model_dir,
+        host,
+        port,
+        ServeRuntimeOptions {
+            pd: pd_opts,
+            ..ServeRuntimeOptions::default()
+        },
+    )
+}
+
+/// Starts the OpenAI-compatible HTTP/1.1 server with full J1/J3 runtime options (strict real-model
+/// enforcement, verified LoRA adapter loading, and cryptographic identity receipts).
+pub fn run_cli_serve_with_runtime(
+    model_dir: Option<&Path>,
+    host: &str,
+    port: u16,
+    opts: ServeRuntimeOptions,
+) -> CoreResult<String> {
     if host.trim().is_empty() {
         return Err(CoreError::Config("expected non-empty --host value"));
     }
     let t_load = Instant::now();
-    let (model_id, backend) = match model_dir {
-        Some(p) if is_qwen4exp_gguf(p) => {
-            let engine = Qwen4ExpGgufEngine::open(p)?;
-            let id = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("qwen4-35b-a3b")
-                .to_string();
-            (id, ServeBackend::Qwen4(Box::new(engine)))
-        }
-        Some(p) if is_inkling2_loop_gguf(p) => {
-            let engine = Inkling2GgufEngine::open(p)?;
-            let id = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("inkling2-mini")
-                .to_string();
-            (id, ServeBackend::Inkling2(Box::new(engine)))
-        }
-        Some(p) => {
-            let engine = load_local_model_engine(p)?;
-            let id = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("tensvode-local")
-                .to_string();
-            (id, ServeBackend::Tier0(Box::new(engine)))
-        }
-        None => (
-            "tensvode-tier0".to_string(),
-            ServeBackend::Tier0(Box::new(create_tier0_engine())),
-        ),
-    };
+    let (model_id, backend, receipt) = identity::load_serve_backend_and_receipt(model_dir, &opts)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
     let listener = TcpListener::bind((host, port))
@@ -1968,13 +1949,15 @@ pub fn run_cli_serve_with_pd(
         .local_addr()
         .map_err(|e| CoreError::IoError(e.to_string()))?;
     eprintln!(
-        "tensvode OpenAI server listening on http://{local_addr} | model={model_id} | load_ms={load_ms:.1}"
+        "{}",
+        identity::format_startup_banner(local_addr, &receipt, load_ms)
     );
 
-    let pd = ext::PdRuntimeTracker::from_options(&pd_opts)?;
+    let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
     let state = Arc::new(ServerState {
         model_id,
         backend,
+        receipt,
         request_counter: AtomicU64::new(0),
         batcher: ext::Qwen4ServeBatcher::from_env(),
         pd,

@@ -1,0 +1,362 @@
+//! TV-08 real single LoRA adapter training on a frozen HuggingFace base model.
+//!
+//! Freezes all base weights (verifying `base_sha256` before == after), trains a real low-rank
+//! `(A, B)` adapter on the target linear layer (`lm_head`) with exact analytical cross-entropy
+//! gradients + AdamW over assistant-only masked PRX trajectories, and saves a cryptographically
+//! bound `tv-lora-v1` adapter bundle loadable directly by `tv serve --model <base> --adapter <dir>`.
+
+use std::path::Path;
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_traits::Tokenizer;
+use tensvode_core_types::ParamId;
+use tensvode_engine_sdk::{
+    LoraAdapterBundle, TV_LORA_SCHEMA_VERSION, compute_model_identity_receipt,
+    load_local_model_engine,
+};
+use tensvode_finetune_core::LoraHyperparams;
+use tensvode_finetune_lora::init_zero_b_lora_branch;
+use tensvode_loader_tokenizer::HfJsonTokenizer;
+use tensvode_optimizer_adamw::{AdamWConfig, AdamWOptimizer};
+use tensvode_optimizer_core::ShardedParamGrad;
+
+use crate::rsi_data::ingest_prx_trajectory_jsonl;
+use crate::rsi_sft::{build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff};
+
+#[derive(Clone, Debug)]
+pub struct RealLoraConfig {
+    pub target_layer: String,
+    pub rank: usize,
+    pub alpha: f32,
+    pub steps: usize,
+    pub max_seq_len: usize,
+    pub lr: f64,
+    pub seed: u64,
+    pub run_id: String,
+    pub artifact_id: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct RealLoraReport {
+    pub artifact_id: String,
+    pub base_model_id: String,
+    pub base_sha256_before: String,
+    pub base_sha256_after: String,
+    pub adapter_sha256: String,
+    pub target_layer: String,
+    pub rank: usize,
+    pub steps_executed: usize,
+    pub supervised_tokens: usize,
+    pub loss_start: f64,
+    pub loss_end: f64,
+    pub lora_a_delta_l2: f64,
+    pub lora_b_delta_l2: f64,
+}
+
+/// Trains a single verified LoRA adapter (`tv-lora-v1`) on a frozen real HuggingFace model
+/// (`SmolLM2-135M-Instruct`, `Qwen2.5-0.5B-Instruct`, etc.) and saves it to `out_dir`.
+pub fn run_real_lora_training(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &RealLoraConfig,
+) -> CoreResult<RealLoraReport> {
+    if cfg.target_layer != "lm_head" {
+        return Err(CoreError::Config(
+            "real LoRA training currently targets `lm_head` (use --target-layer lm_head)",
+        ));
+    }
+    if cfg.rank == 0 || cfg.steps == 0 {
+        return Err(CoreError::Config("LoRA --rank and --steps must be >= 1"));
+    }
+
+    let raw_jsonl = std::fs::read_to_string(dataset_path).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to read dataset {}: {e}",
+            dataset_path.display()
+        ))
+    })?;
+    let ingest = ingest_prx_trajectory_jsonl(&raw_jsonl, manifest_path, true)?;
+    ingest.require_trainable()?;
+
+    let model_id = model_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("hf-model")
+        .to_string();
+    let receipt_before = compute_model_identity_receipt(
+        Some(model_dir),
+        &model_id,
+        "hf-lora-train",
+        None,
+        Some(&cfg.run_id),
+    )?;
+
+    let tok_bytes = std::fs::read(model_dir.join("tokenizer.json"))
+        .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
+    let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+    let encode_fn = |text: &str| -> CoreResult<Vec<u32>> {
+        let enc = tokenizer.encode_bytes(text.as_bytes(), None)?;
+        Ok(enc.tokens.into_iter().map(|t| t.0).collect())
+    };
+
+    let mut masked = Vec::new();
+    let mut supervised_tokens = 0_usize;
+    for s in &ingest.accepted {
+        let m = build_prx_assistant_sft_mask(s, &encode_fn, cfg.max_seq_len)?;
+        if m.supervised_tokens > 0 {
+            supervised_tokens += m.supervised_tokens;
+            masked.push(m);
+        }
+    }
+    if masked.is_empty() {
+        return Err(CoreError::Config(
+            "all accepted samples produced zero supervised assistant tokens",
+        ));
+    }
+
+    let engine = load_local_model_engine(model_dir)?;
+    let model = engine.model();
+    let hidden_dim = model.config.hidden_dim;
+    let vocab_size = model.config.vocab_size;
+    let base_lm = &model.heads.lm_head.weight;
+
+    // 1. Precompute frozen backbone final hidden states & frozen base logits for every supervised pos.
+    let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
+    let mut sup_samples: Vec<CachedSupBatch> = Vec::with_capacity(masked.len());
+    for (sample, hidden) in masked.iter().zip(cached_hiddens.iter()) {
+        let mut h_rows: Vec<f32> = Vec::new();
+        let mut base_logits_rows: Vec<f32> = Vec::new();
+        let mut tgts: Vec<usize> = Vec::new();
+        for (t, tgt_opt) in sample.target_ids.iter().enumerate() {
+            let Some(tgt) = *tgt_opt else {
+                continue;
+            };
+            let h_row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
+            h_rows.extend_from_slice(h_row);
+            // Frozen base logits = h_row * W_base
+            let mut bl = vec![0.0_f32; vocab_size];
+            for (i, &hi) in h_row.iter().enumerate() {
+                let w_row = &base_lm[i * vocab_size..(i + 1) * vocab_size];
+                for (dst, &w) in bl.iter_mut().zip(w_row.iter()) {
+                    *dst += hi * w;
+                }
+            }
+            base_logits_rows.extend_from_slice(&bl);
+            tgts.push(tgt);
+        }
+        sup_samples.push(CachedSupBatch {
+            h_rows,
+            base_logits_rows,
+            tgts,
+        });
+    }
+
+    // 2. Initialize LoRA branch `(A: [hidden_dim, rank], B: [rank, vocab_size] = 0)` seeded deterministically.
+    let lora_hp = LoraHyperparams {
+        rank: cfg.rank,
+        alpha: cfg.alpha,
+        dropout: 0.0,
+        target_modules: vec![cfg.target_layer.clone()],
+    };
+    let mut branch = init_zero_b_lora_branch(&cfg.artifact_id, hidden_dim, vocab_size, &lora_hp);
+    // Mix user seed into A initialization deterministically while keeping B = 0 (exact identity at step 0).
+    if cfg.seed != 0 {
+        let bound = 1.0_f32 / (hidden_dim.max(1) as f32).sqrt();
+        let mut st = cfg.seed ^ 0x5456_4C4F_5241_2026_u64;
+        for v in &mut branch.lora_a {
+            st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = st;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            let u = (((z ^ (z >> 31)) >> 40) as f32) / ((1_u32 << 24) as f32);
+            *v = (u * 2.0 - 1.0) * bound;
+        }
+    }
+    let init_a = branch.lora_a.clone();
+    let init_b = branch.lora_b.clone();
+
+    let mut opt = AdamWOptimizer::new(AdamWConfig {
+        weight_decay: 0.0,
+        ..AdamWConfig::default()
+    });
+
+    let r = branch.rank;
+    let s = f64::from(branch.scaling);
+    let mut loss_start = 0.0_f64;
+    let mut loss_end = 0.0_f64;
+
+    for step in 0..cfg.steps {
+        let batch = &sup_samples[step % sup_samples.len()];
+        let n_pos = batch.tgts.len();
+        let inv_n = 1.0_f64 / (n_pos as f64);
+
+        let mut grad_a = vec![0.0_f32; hidden_dim * r];
+        let mut grad_b = vec![0.0_f32; r * vocab_size];
+        let mut step_loss = 0.0_f64;
+        let mut logits = vec![0.0_f64; vocab_size];
+        let mut low = vec![0.0_f64; r];
+        let mut d_low = vec![0.0_f64; r];
+
+        for p in 0..n_pos {
+            let h_row = &batch.h_rows[p * hidden_dim..(p + 1) * hidden_dim];
+            let bl_row = &batch.base_logits_rows[p * vocab_size..(p + 1) * vocab_size];
+            let tgt = batch.tgts[p];
+
+            // low = h_row * A  ([rank])
+            low.fill(0.0);
+            for (i, &hi) in h_row.iter().enumerate() {
+                let hf = f64::from(hi);
+                let a_row = &branch.lora_a[i * r..(i + 1) * r];
+                for k in 0..r {
+                    low[k] += hf * f64::from(a_row[k]);
+                }
+            }
+
+            // logits = base_logits + s * low * B
+            for (v, &b_val) in bl_row.iter().enumerate() {
+                logits[v] = f64::from(b_val);
+            }
+            for k in 0..r {
+                let sl = s * low[k];
+                let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
+                for (l, &bv) in logits.iter_mut().zip(b_row.iter()) {
+                    *l += sl * f64::from(bv);
+                }
+            }
+
+            // Softmax & cross-entropy loss
+            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut sum_exp = 0.0_f64;
+            for l in &mut logits {
+                *l = (*l - max_l).exp();
+                sum_exp += *l;
+            }
+            let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
+            step_loss += -p_tgt.ln();
+
+            let inv_sum = 1.0 / sum_exp;
+            for (v, l) in logits.iter_mut().enumerate() {
+                let mut d = *l * inv_sum;
+                if v == tgt {
+                    d -= 1.0;
+                }
+                *l = d * inv_n;
+            }
+
+            // d_B[k, v] += (s * low[k]) * d_logits[v]
+            // d_low[k] = s * sum_v d_logits[v] * B[k, v]
+            d_low.fill(0.0);
+            for k in 0..r {
+                let sl = s * low[k];
+                let gb_row = &mut grad_b[k * vocab_size..(k + 1) * vocab_size];
+                let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
+                let mut acc_dl = 0.0_f64;
+                for ((gb, &bv), &dl) in gb_row.iter_mut().zip(b_row.iter()).zip(logits.iter()) {
+                    *gb += (sl * dl) as f32;
+                    acc_dl += dl * f64::from(bv);
+                }
+                d_low[k] = s * acc_dl;
+            }
+
+            // d_A[i, k] += h_row[i] * d_low[k]
+            for (i, &hi) in h_row.iter().enumerate() {
+                let hf = f64::from(hi);
+                let ga_row = &mut grad_a[i * r..(i + 1) * r];
+                for k in 0..r {
+                    ga_row[k] += (hf * d_low[k]) as f32;
+                }
+            }
+        }
+
+        step_loss *= inv_n;
+        if step == 0 {
+            loss_start = step_loss;
+        }
+        loss_end = step_loss;
+
+        let mut pgs = [
+            ShardedParamGrad {
+                param_id: ParamId(100),
+                shard_groups: 0,
+                weight_decay: false,
+                master_weights: std::mem::take(&mut branch.lora_a),
+                grads: grad_a,
+            },
+            ShardedParamGrad {
+                param_id: ParamId(101),
+                shard_groups: 0,
+                weight_decay: false,
+                master_weights: std::mem::take(&mut branch.lora_b),
+                grads: grad_b,
+            },
+        ];
+        opt.step(&mut pgs, cfg.lr)?;
+        branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
+        branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+    }
+
+    let lora_a_delta_l2 = l2_diff(&init_a, &branch.lora_a);
+    let lora_b_delta_l2 = l2_diff(&init_b, &branch.lora_b);
+
+    // 3. Re-verify frozen base weights on disk are 100% untouched.
+    let receipt_after = compute_model_identity_receipt(
+        Some(model_dir),
+        &model_id,
+        "hf-lora-train",
+        None,
+        Some(&cfg.run_id),
+    )?;
+    if receipt_before.base_sha256 != receipt_after.base_sha256 {
+        return Err(CoreError::ArtifactVerify(
+            "frozen base model SHA-256 changed during LoRA training",
+        ));
+    }
+
+    let mut bundle = LoraAdapterBundle {
+        schema_version: TV_LORA_SCHEMA_VERSION.to_string(),
+        artifact_id: cfg.artifact_id.clone(),
+        run_id: cfg.run_id.clone(),
+        base_model_id: model_id.clone(),
+        base_sha256: receipt_after.base_sha256.clone(),
+        tokenizer_sha256: receipt_after.tokenizer_sha256.clone(),
+        target_layer: cfg.target_layer.clone(),
+        in_features: hidden_dim,
+        out_features: vocab_size,
+        rank: cfg.rank,
+        alpha: cfg.alpha,
+        scaling: branch.scaling,
+        train_steps: cfg.steps,
+        train_lr: cfg.lr,
+        train_seed: cfg.seed,
+        dataset_sha256: ingest.dataset_sha256,
+        weights_sha256: String::new(),
+        adapter_sha256: String::new(),
+        lora_a: branch.lora_a,
+        lora_b: branch.lora_b,
+    };
+    bundle.save_to_dir(out_dir)?;
+
+    Ok(RealLoraReport {
+        artifact_id: bundle.artifact_id,
+        base_model_id: model_id,
+        base_sha256_before: receipt_before.base_sha256,
+        base_sha256_after: receipt_after.base_sha256,
+        adapter_sha256: bundle.adapter_sha256,
+        target_layer: bundle.target_layer,
+        rank: bundle.rank,
+        steps_executed: cfg.steps,
+        supervised_tokens,
+        loss_start,
+        loss_end,
+        lora_a_delta_l2,
+        lora_b_delta_l2,
+    })
+}
+
+struct CachedSupBatch {
+    h_rows: Vec<f32>,
+    base_logits_rows: Vec<f32>,
+    tgts: Vec<usize>,
+}

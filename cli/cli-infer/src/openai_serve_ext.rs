@@ -1029,6 +1029,14 @@ mod tests {
                 })
             })),
             request_counter: AtomicU64::new(0),
+            receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+                None,
+                "qwen4-test",
+                "mock",
+                None,
+                None,
+            )
+            .unwrap(),
             batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
             pd: PdRuntimeTracker::disabled(),
         });
@@ -1111,6 +1119,14 @@ mod tests {
                 })
             })),
             request_counter: AtomicU64::new(0),
+            receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+                None,
+                "qwen4-pd-test",
+                "mock",
+                None,
+                None,
+            )
+            .unwrap(),
             batcher: Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
             pd,
         });

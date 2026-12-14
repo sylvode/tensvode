@@ -2,6 +2,15 @@
 //! lora | qlora | distill | prune | eval | export | verify`) and sole architectural adapter bridging
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
+pub mod rsi_data;
+pub mod rsi_eval;
+pub mod rsi_export;
+pub mod rsi_json;
+pub mod rsi_lora;
+pub mod rsi_sft;
+
+use std::path::Path;
+
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::RequestId;
 use tensvode_dataset_core::{DatasetSplit, SecurityTrainingSample};
@@ -21,9 +30,16 @@ use tensvode_finetune_lora::{init_dora_branch, lora_forward_and_backward};
 use tensvode_finetune_preference::dpo_loss_and_grads;
 use tensvode_finetune_qlora::FrozenNf4BaseMatrix;
 use tensvode_finetune_sft::{ChatRole, TokenizedChatTurn, build_multiturn_assistant_sft};
+use tensvode_loader_manifest::sha2::{hex_lower, sha256};
 use tensvode_trainer_config::TrainerConfig;
 use tensvode_trainer_eval::evaluate_fpr_clopper_pearson_95;
 use tensvode_trainer_loop::HybridTrainerDriver;
+
+use rsi_data::ingest_prx_trajectory_jsonl;
+use rsi_eval::{run_real_classification_eval, run_real_generation_eval};
+use rsi_export::{export_candidate_artifact, verify_exported_candidate};
+use rsi_lora::{RealLoraConfig, run_real_lora_training};
+use rsi_sft::{RealSftConfig, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, run_real_model_sft};
 
 /// Sole architectural bridge adapting an in-process `TensvodeEngine` + `EvalInspectionApi` into
 /// `distillation_core::TeacherPredictor` so `distillation-*` never depends on `engine-*`!
@@ -80,31 +96,59 @@ impl TeacherPredictor for EngineSdkTeacherAdapter<'_> {
     }
 }
 
-fn extract_dataset_arg(args: &[String]) -> CoreResult<Option<&str>> {
+fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a str>> {
+    let prefix = format!("{flag}=");
     let mut i = 2_usize;
     while i < args.len() {
-        match args[i].as_str() {
-            "--dataset" | "-d" => {
-                let path = args
-                    .get(i + 1)
-                    .map(String::as_str)
-                    .ok_or(CoreError::Config("missing file path after --dataset"))?;
-                return Ok(Some(path));
+        let a = args[i].as_str();
+        if a == flag {
+            let v = args
+                .get(i + 1)
+                .map(String::as_str)
+                .ok_or(CoreError::Config("missing value after CLI flag"))?;
+            if v.is_empty() {
+                return Err(CoreError::Config("empty value after CLI flag"));
             }
-            flag if flag.starts_with("--dataset=") => {
-                let path = &flag["--dataset=".len()..];
-                if path.is_empty() {
-                    return Err(CoreError::Config("empty file path in --dataset="));
-                }
-                return Ok(Some(path));
+            return Ok(Some(v));
+        }
+        if let Some(v) = a.strip_prefix(&prefix) {
+            if v.is_empty() {
+                return Err(CoreError::Config("empty value after CLI flag="));
             }
-            arg if !arg.starts_with('-') => {
-                return Ok(Some(arg));
-            }
-            _ => {
+            return Ok(Some(v));
+        }
+        i += 1;
+    }
+    Ok(None)
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().skip(2).any(|a| a == flag)
+}
+
+fn extract_dataset_arg(args: &[String]) -> CoreResult<Option<&str>> {
+    if let Some(v) = extract_opt_str(args, "--dataset")? {
+        return Ok(Some(v));
+    }
+    if let Some(v) = extract_opt_str(args, "-d")? {
+        return Ok(Some(v));
+    }
+    let mut i = 2_usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a.starts_with("--") {
+            if !a.contains('=') && !matches!(a, "--training-only" | "--strict" | "--demo-fpr") {
+                i += 2;
+            } else {
                 i += 1;
             }
+            continue;
         }
+        if a.starts_with('-') {
+            i += 2;
+            continue;
+        }
+        return Ok(Some(a));
     }
     Ok(None)
 }
@@ -165,6 +209,7 @@ fn run_jsonl_dataset_training(
     subcmd: &str,
     dataset_path: &str,
     sft_mode: bool,
+    args: &[String],
 ) -> CoreResult<String> {
     let raw = std::fs::read_to_string(dataset_path).map_err(|err| {
         CoreError::IoError(format!("failed to read dataset `{dataset_path}`: {err}"))
@@ -179,6 +224,21 @@ fn run_jsonl_dataset_training(
             "JSONL dataset contained zero valid samples",
         ));
     }
+
+    let dataset_sha256 = hex_lower(&sha256(raw.as_bytes()));
+    let micro_model_sha = hex_lower(&sha256(b"tensvode-micro-driver:v32-h8"));
+    let seed = extract_opt_str(args, "--seed")?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+    let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("micro-run");
+    let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?;
+    let save_ckpt = extract_opt_str(args, "--save-ckpt")?;
+    let explicit_steps = extract_opt_str(args, "--steps")?
+        .map(|s| {
+            s.parse::<usize>()
+                .map_err(|_| CoreError::Config("invalid --steps integer"))
+        })
+        .transpose()?;
 
     let vocab_size = 32_usize;
     let hidden_dim = 8_usize;
@@ -196,7 +256,10 @@ fn run_jsonl_dataset_training(
     }
 
     let epochs = 8_usize;
-    let total_steps = (batches.len() * epochs).max(8) as u64;
+    let target_steps = explicit_steps.unwrap_or(batches.len() * epochs);
+    let total_steps = extract_opt_str(args, "--total-steps")?
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(target_steps.max(8) as u64);
     let cfg = TrainerConfig {
         total_steps,
         warmup_steps: 1,
@@ -204,38 +267,78 @@ fn run_jsonl_dataset_training(
         min_lr: 3e-3,
         ..TrainerConfig::default()
     };
-    let mut driver = HybridTrainerDriver::new(cfg, vocab_size, hidden_dim, 0);
+    let mut driver = HybridTrainerDriver::new(cfg, vocab_size, hidden_dim, seed as usize);
+    let mut sampler_cursor = 0_usize;
+    if let Some(rp) = resume_ckpt {
+        let loaded = VersionedResumeCheckpoint::load_verified(
+            Path::new(rp),
+            Some(&micro_model_sha),
+            Some(&dataset_sha256),
+        )?;
+        driver.restore_from_checkpoint(&loaded.inner);
+        sampler_cursor = loaded.inner.sampler_cursor;
+    }
+
     let mut initial_loss = 0.0_f64;
     let mut final_loss = 0.0_f64;
     let mut steps_executed = 0_usize;
-
-    for epoch in 0..epochs {
-        let mut epoch_loss_sum = 0.0_f64;
-        for (inp, tgts) in &batches {
+    if explicit_steps.is_some() || resume_ckpt.is_some() {
+        while (driver.global_step as usize) < target_steps {
+            let (inp, tgts) = &batches[sampler_cursor % batches.len()];
             let rec = driver.run_step(inp, tgts, &SingleProcessComm)?;
-            epoch_loss_sum += rec.loss;
+            sampler_cursor += 1;
             steps_executed += 1;
+            if steps_executed == 1 {
+                initial_loss = rec.loss;
+            }
+            final_loss = rec.loss;
         }
-        let mean_epoch_loss = epoch_loss_sum / (batches.len() as f64);
-        if epoch == 0 {
-            initial_loss = mean_epoch_loss;
+    } else {
+        for epoch in 0..epochs {
+            let mut epoch_loss_sum = 0.0_f64;
+            for (inp, tgts) in &batches {
+                let rec = driver.run_step(inp, tgts, &SingleProcessComm)?;
+                sampler_cursor += 1;
+                epoch_loss_sum += rec.loss;
+                steps_executed += 1;
+            }
+            let mean_epoch_loss = epoch_loss_sum / (batches.len() as f64);
+            if epoch == 0 {
+                initial_loss = mean_epoch_loss;
+            }
+            if epoch + 1 == epochs {
+                final_loss = mean_epoch_loss;
+            }
         }
-        if epoch + 1 == epochs {
-            final_loss = mean_epoch_loss;
-        }
+    }
+
+    if let Some(sp) = save_ckpt {
+        let epoch_idx = (sampler_cursor / batches.len().max(1)) as u64;
+        let ckpt = VersionedResumeCheckpoint {
+            schema_version: 2,
+            artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+            model_sha256: micro_model_sha,
+            dataset_sha256,
+            seed,
+            run_id: run_id.to_string(),
+            inner: driver.to_checkpoint(epoch_idx, sampler_cursor),
+        };
+        ckpt.save_atomic(Path::new(sp))?;
     }
 
     if sft_mode {
         Ok(format!(
-            "tv-train {subcmd}: dataset={dataset_path} samples={} quarantined={} supervised_tokens={total_supervised_tokens} steps={steps_executed} loss_start={initial_loss:.6} loss_end={final_loss:.6}",
+            "tv-train {subcmd}: mode=micro-regression dataset={dataset_path} samples={} quarantined={} supervised_tokens={total_supervised_tokens} steps={steps_executed} global_step={} cursor={sampler_cursor} loss_start={initial_loss:.6} loss_end={final_loss:.6}",
             report.samples.len(),
-            report.quarantined_line_numbers.len()
+            report.quarantined_line_numbers.len(),
+            driver.global_step,
         ))
     } else {
         Ok(format!(
-            "tv-train {subcmd}: dataset={dataset_path} samples={} quarantined={} steps={steps_executed} loss_start={initial_loss:.6} loss_end={final_loss:.6}",
+            "tv-train {subcmd}: mode=micro-regression dataset={dataset_path} samples={} quarantined={} steps={steps_executed} global_step={} cursor={sampler_cursor} loss_start={initial_loss:.6} loss_end={final_loss:.6}",
             report.samples.len(),
-            report.quarantined_line_numbers.len()
+            report.quarantined_line_numbers.len(),
+            driver.global_step,
         ))
     }
 }
@@ -263,9 +366,22 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 "tv-train {subcmd}: steps=6 loss_start={first:.6} loss_end={last:.6}"
             ))
         }
+        "ingest" => {
+            let ds = extract_dataset_arg(args)?
+                .ok_or(CoreError::Config("tv-train ingest requires --dataset <path>"))?;
+            let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
+            let training_only = has_flag(args, "--training-only");
+            let raw = std::fs::read_to_string(ds)
+                .map_err(|e| CoreError::IoError(format!("failed to read `{ds}`: {e}")))?;
+            let rep = ingest_prx_trajectory_jsonl(&raw, manifest, training_only)?;
+            if training_only {
+                rep.require_trainable()?;
+            }
+            Ok(rep.summary_line(ds))
+        }
         "train" => {
             if let Some(path) = extract_dataset_arg(args)? {
-                return run_jsonl_dataset_training("train", path, false);
+                return run_jsonl_dataset_training("train", path, false, args);
             }
             let cfg = TrainerConfig {
                 total_steps: 10,
@@ -283,12 +399,65 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 last = driver.run_step(&toks, &tgts, &SingleProcessComm)?.loss;
             }
             Ok(format!(
-                "tv-train {subcmd}: steps=6 loss_start={first:.6} loss_end={last:.6}"
+                "tv-train {subcmd}: mode=micro-regression steps=6 loss_start={first:.6} loss_end={last:.6}"
             ))
         }
         "sft" => {
+            if let Some(model_path) = extract_opt_str(args, "--model")? {
+                let ds = extract_dataset_arg(args)?
+                    .ok_or(CoreError::Config("real SFT requires --dataset <prx.jsonl>"))?;
+                let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
+                let steps = extract_opt_str(args, "--steps")?
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(2);
+                let max_seq_len = extract_opt_str(args, "--max-seq-len")?
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(128);
+                let lr = extract_opt_str(args, "--lr")?
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(1e-3);
+                let seed = extract_opt_str(args, "--seed")?
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(42);
+                let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("sft-run");
+                let resume = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
+                let save = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+                let cfg = RealSftConfig {
+                    steps,
+                    max_seq_len,
+                    lr,
+                    seed,
+                    run_id: run_id.to_string(),
+                };
+                let rep = run_real_model_sft(
+                    Path::new(model_path),
+                    Path::new(ds),
+                    manifest,
+                    &cfg,
+                    resume,
+                    save,
+                )?;
+                return Ok(format!(
+                    "tv-train sft: mode=real-sft model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} steps={} global_step={} cursor={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
+                    rep.model_id,
+                    &rep.base_sha256[..12],
+                    rep.accepted_samples,
+                    rep.quarantined_samples,
+                    rep.rejected_samples,
+                    rep.truncated_samples,
+                    rep.truncated_tokens,
+                    rep.zero_supervised_skipped,
+                    rep.total_supervised_tokens,
+                    rep.steps_executed,
+                    rep.global_step,
+                    rep.sampler_cursor,
+                    rep.loss_start,
+                    rep.loss_end,
+                    rep.param_l2_delta,
+                ));
+            }
             if let Some(path) = extract_dataset_arg(args)? {
-                return run_jsonl_dataset_training("sft", path, true);
+                return run_jsonl_dataset_training("sft", path, true, args);
             }
             let turns = [
                 TokenizedChatTurn {
@@ -303,7 +472,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let (inp, tgts) = build_multiturn_assistant_sft(&turns)?;
             let supervised = tgts.iter().filter(|t| t.is_some()).count();
             Ok(format!(
-                "tv-train sft: seq_len={} supervised_assistant_tokens={supervised}",
+                "tv-train sft: mode=micro-regression seq_len={} supervised_assistant_tokens={supervised}",
                 inp.len()
             ))
         }
@@ -315,6 +484,64 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "lora" => {
+            if let Some(model_path) = extract_opt_str(args, "--model")? {
+                let ds = extract_dataset_arg(args)?
+                    .ok_or(CoreError::Config("real LoRA requires --dataset <prx.jsonl>"))?;
+                let out_dir = extract_opt_str(args, "--out")?
+                    .ok_or(CoreError::Config("real LoRA requires --out <adapter-dir>"))?;
+                let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
+                let cfg = RealLoraConfig {
+                    target_layer: extract_opt_str(args, "--target-layer")?
+                        .unwrap_or("lm_head")
+                        .to_string(),
+                    rank: extract_opt_str(args, "--rank")?
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(4),
+                    alpha: extract_opt_str(args, "--alpha")?
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .unwrap_or(8.0),
+                    steps: extract_opt_str(args, "--steps")?
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(6),
+                    max_seq_len: extract_opt_str(args, "--max-seq-len")?
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(128),
+                    lr: extract_opt_str(args, "--lr")?
+                        .and_then(|v| v.parse::<f64>().ok())
+                        .unwrap_or(5e-3),
+                    seed: extract_opt_str(args, "--seed")?
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(42),
+                    run_id: extract_opt_str(args, "--run-id")?
+                        .unwrap_or("lora-run")
+                        .to_string(),
+                    artifact_id: extract_opt_str(args, "--artifact-id")?
+                        .unwrap_or("lora-cand-1")
+                        .to_string(),
+                };
+                let rep = run_real_lora_training(
+                    Path::new(model_path),
+                    Path::new(ds),
+                    manifest,
+                    Path::new(out_dir),
+                    &cfg,
+                )?;
+                return Ok(format!(
+                    "tv-train lora: mode=real-lora artifact_id={} base_model={} base_sha256={} adapter_sha256={} target_layer={} rank={} steps={} supervised_tokens={} loss_start={:.6} loss_end={:.6} lora_a_delta={:.6} lora_b_delta={:.6}",
+                    rep.artifact_id,
+                    rep.base_model_id,
+                    &rep.base_sha256_after[..12],
+                    &rep.adapter_sha256[..12],
+                    rep.target_layer,
+                    rep.rank,
+                    rep.steps_executed,
+                    rep.supervised_tokens,
+                    rep.loss_start,
+                    rep.loss_end,
+                    rep.lora_a_delta_l2,
+                    rep.lora_b_delta_l2,
+                ));
+            }
             let cfg = LoraHyperparams {
                 rank: 4,
                 alpha: 8.0,
@@ -325,7 +552,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let br = init_dora_branch("cli-dora", &w, 8, 8, &cfg)?;
             let (_y, grads) = lora_forward_and_backward(&[0.5; 8], &w, &[1.0; 8], 1, 8, 8, &br)?;
             Ok(format!(
-                "tv-train lora: rank={} d_b_len={}",
+                "tv-train lora: mode=micro-demo rank={} d_b_len={}",
                 br.rank,
                 grads.d_lora_b.len()
             ))
@@ -382,44 +609,120 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "eval" => {
+            if let Some(ds) = extract_dataset_arg(args)? {
+                let task = extract_opt_str(args, "--task")?.unwrap_or("classification");
+                let model = extract_opt_str(args, "--model")?.map(Path::new);
+                let adapter = extract_opt_str(args, "--adapter")?.map(Path::new);
+                return match task {
+                    "classification" => {
+                        let fpr_gate = extract_opt_str(args, "--fpr-gate")?
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .unwrap_or(0.001);
+                        let rep = run_real_classification_eval(Path::new(ds), model, fpr_gate)?;
+                        Ok(format!(
+                            "tv-train eval: task=classification total={} benign_n={} threat_n={} fp={} tp={} upper95_fpr={:.6} fpr_gate={:.6} meets_gate={}",
+                            rep.total_samples,
+                            rep.benign_total,
+                            rep.threat_total,
+                            rep.false_positives,
+                            rep.true_positives,
+                            rep.upper95_fpr,
+                            rep.max_allowed_fpr,
+                            rep.meets_gate,
+                        ))
+                    }
+                    "generation" => {
+                        let m = model.ok_or(CoreError::Config(
+                            "generation eval requires explicit --model <hf-dir>",
+                        ))?;
+                        let max_new = extract_opt_str(args, "--max-new-tokens")?
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .unwrap_or(16);
+                        let rep = run_real_generation_eval(Path::new(ds), m, adapter, max_new)?;
+                        Ok(format!(
+                            "tv-train eval: task=generation total={} supervised_tokens={} val_loss={:.6} ppl={:.4} exact_matches={} task_score={:.4}",
+                            rep.total_samples,
+                            rep.supervised_tokens,
+                            rep.mean_val_loss,
+                            rep.perplexity,
+                            rep.exact_matches,
+                            rep.task_score,
+                        ))
+                    }
+                    _ => Err(CoreError::Config(
+                        "unknown eval --task (expected classification or generation)",
+                    )),
+                };
+            }
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict eval requires --dataset <path> (demo fixed-parameter FPR rejected)",
+                ));
+            }
             let gate = evaluate_fpr_clopper_pearson_95(0, 3000, 0.001)?;
             Ok(format!(
-                "tv-train eval: benign_n={} upper95_fpr={:.6} meets_0.1pct={}",
+                "tv-train eval: mode=demo-fixed benign_n={} upper95_fpr={:.6} meets_0.1pct={}",
                 gate.benign_total, gate.clopper_pearson_upper_95, gate.meets_thousandth_gate
             ))
         }
-        "export" | "verify" => {
-            let ref_engine = create_tier0_engine();
-            let dir = std::env::temp_dir().join("tv_train_cli_export_verify");
-            let _ = std::fs::remove_dir_all(&dir);
-            let tensors = ref_engine.model().collect_named_tensors();
-            let req = ExportRequest {
-                model_family: ref_engine.model_config().arch_id.clone(),
-                key_id: "sylvode-cli-k1".to_string(),
-                embedding_space_id: ref_engine.model_config().embedding_space_id.clone(),
-                classify_temperature: ref_engine.model().heads.classify_temperature,
-                anomaly_threshold: ref_engine.model().heads.anomaly_threshold,
-                signing_seed: [0x5A_u8; 32],
-            };
-            let signed = export_signed_safetensors_directory(&tensors, &req, &dir)?;
-            let rep = verify_exported_artifact_against_reference(
-                &dir,
-                "sylvode-cli-k1",
-                signed.signer_pubkey,
-                &ref_engine,
-                &[b"INFO systemd ok", b"ALERT waf sqli union select"],
-                0.9999,
-            )?;
-            let _ = std::fs::remove_dir_all(&dir);
-            Ok(format!(
-                "tv-train {subcmd}: verified=true cosine={:.6} topk_match={}",
-                rep.min_same_id_embedding_cosine, rep.legacy_topk_exact_match
-            ))
+        "export" => {
+            if let Some(cand) = extract_opt_str(args, "--candidate")? {
+                let out_dir = extract_opt_str(args, "--out")?
+                    .ok_or(CoreError::Config("tv-train export --candidate requires --out <dir>"))?;
+                let base_model = extract_opt_str(args, "--base-model")?.map(Path::new);
+                let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("export-run");
+                let probe = extract_opt_str(args, "--probe")?.unwrap_or("Explain TCP in 3 words.");
+                let rep = export_candidate_artifact(
+                    Path::new(cand),
+                    base_model,
+                    Path::new(out_dir),
+                    run_id,
+                    probe,
+                )?;
+                return Ok(format!(
+                    "tv-train export: mode=candidate artifact_id={} kind={} run_id={} parent_base_sha256={} candidate_sha256={} tolerance={} out={}",
+                    rep.artifact_id,
+                    rep.artifact_kind,
+                    rep.run_id,
+                    &rep.parent_base_sha256[..rep.parent_base_sha256.len().min(12)],
+                    &rep.candidate_sha256[..rep.candidate_sha256.len().min(12)],
+                    rep.tolerance,
+                    rep.out_dir,
+                ));
+            }
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict export requires --candidate <path> --out <dir> (refusing Tier-0 fallback)",
+                ));
+            }
+            run_legacy_tier0_export_verify("export")
+        }
+        "verify" => {
+            if let Some(art) = extract_opt_str(args, "--artifact")? {
+                let base_model = extract_opt_str(args, "--base-model")?.map(Path::new);
+                let ref_cand = extract_opt_str(args, "--reference-candidate")?.map(Path::new);
+                let rep = verify_exported_candidate(Path::new(art), base_model, ref_cand)?;
+                return Ok(format!(
+                    "tv-train verify: mode=candidate verified=true artifact_id={} kind={} candidate_sha256={} max_abs_diff={:.8} tolerance={} probe_exact={}",
+                    rep.artifact_id,
+                    rep.artifact_kind,
+                    &rep.candidate_sha256[..rep.candidate_sha256.len().min(12)],
+                    rep.max_abs_diff,
+                    rep.tolerance,
+                    rep.probe_exact_match,
+                ));
+            }
+            if has_flag(args, "--strict") {
+                return Err(CoreError::Config(
+                    "strict verify requires --artifact <dir> (refusing Tier-0 fallback)",
+                ));
+            }
+            run_legacy_tier0_export_verify("verify")
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: smoke | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | help"
+            ") — subcommands: smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | help"
         )
         .to_string()),
         _ => Ok(format!(
@@ -427,6 +730,39 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         )),
     }
 }
+
+fn run_legacy_tier0_export_verify(subcmd: &str) -> CoreResult<String> {
+    let ref_engine = create_tier0_engine();
+    let dir = std::env::temp_dir().join("tv_train_cli_export_verify");
+    let _ = std::fs::remove_dir_all(&dir);
+    let tensors = ref_engine.model().collect_named_tensors();
+    let req = ExportRequest {
+        model_family: ref_engine.model_config().arch_id.clone(),
+        key_id: "sylvode-cli-k1".to_string(),
+        embedding_space_id: ref_engine.model_config().embedding_space_id.clone(),
+        classify_temperature: ref_engine.model().heads.classify_temperature,
+        anomaly_threshold: ref_engine.model().heads.anomaly_threshold,
+        signing_seed: [0x5A_u8; 32],
+    };
+    let signed = export_signed_safetensors_directory(&tensors, &req, &dir)?;
+    let rep = verify_exported_artifact_against_reference(
+        &dir,
+        "sylvode-cli-k1",
+        signed.signer_pubkey,
+        &ref_engine,
+        &[b"INFO systemd ok", b"ALERT waf sqli union select"],
+        0.9999,
+    )?;
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(format!(
+        "tv-train {subcmd}: mode=tier0-demo verified=true cosine={:.6} topk_match={}",
+        rep.min_same_id_embedding_cosine, rep.legacy_topk_exact_match
+    ))
+}
+
+#[cfg(test)]
+#[path = "rsi_tests.rs"]
+mod rsi_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

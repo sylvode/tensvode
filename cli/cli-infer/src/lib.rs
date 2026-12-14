@@ -5,7 +5,8 @@ pub mod chat_repl;
 pub mod openai_serve;
 pub use chat_repl::run_cli_chat;
 pub use openai_serve::{
-    PdServeRole, ServePdOptions, run_cli_serve_with_options, run_cli_serve_with_pd,
+    PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
+    run_cli_serve_with_pd, run_cli_serve_with_runtime,
 };
 
 use std::path::Path;

@@ -8,9 +8,9 @@ use tensvode_cli_bench::{
     run_prefill_benchmark,
 };
 use tensvode_cli_infer::{
-    PdServeRole, ServePdOptions, run_cli_chat, run_cli_classify_with_model,
+    PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_chat, run_cli_classify_with_model,
     run_cli_embed_with_model, run_cli_infer_with_images, run_cli_infer_with_options,
-    run_cli_redact_with_model, run_cli_rerank_with_model, run_cli_serve_with_pd,
+    run_cli_redact_with_model, run_cli_rerank_with_model, run_cli_serve_with_runtime,
 };
 use tensvode_cli_inspect::run_cli_inspect;
 use tensvode_cli_model::{
@@ -40,6 +40,9 @@ struct SubcommandOptions {
     pd_role: Option<PdServeRole>,
     pd_listen: Option<String>,
     pd_peer: Option<String>,
+    adapter_dir: Option<PathBuf>,
+    require_real_model: bool,
+    run_id: Option<String>,
     positionals: Vec<String>,
 }
 
@@ -171,6 +174,53 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
                 .parse::<f32>()
                 .map_err(|_| CoreError::Config("invalid --temperature float value"))?;
             opts.temperature = Some(parsed);
+            i += 1;
+            continue;
+        }
+        if arg == "--adapter" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --adapter"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty path after --adapter"));
+            }
+            opts.adapter_dir = Some(PathBuf::from(val));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--adapter=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --adapter=",
+                ));
+            }
+            opts.adapter_dir = Some(PathBuf::from(val));
+            i += 1;
+            continue;
+        }
+        if arg == "--require-real-model" {
+            opts.require_real_model = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--run-id" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected value after --run-id"))?;
+            if val.is_empty() {
+                return Err(CoreError::Config("expected non-empty value after --run-id"));
+            }
+            opts.run_id = Some(val.clone());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--run-id=") {
+            if val.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty value after --run-id=",
+                ));
+            }
+            opts.run_id = Some(val.to_string());
             i += 1;
             continue;
         }
@@ -714,17 +764,22 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let host = opts.host.as_deref().unwrap_or("127.0.0.1");
             let port = opts.port.unwrap_or(8080);
-            let pd = ServePdOptions {
-                role: opts.pd_role,
-                pd_listen: opts.pd_listen,
-                pd_peer: opts.pd_peer,
+            let runtime_opts = ServeRuntimeOptions {
+                pd: ServePdOptions {
+                    role: opts.pd_role,
+                    pd_listen: opts.pd_listen,
+                    pd_peer: opts.pd_peer,
+                },
+                adapter_dir: opts.adapter_dir,
+                require_real_model: opts.require_real_model,
+                run_id: opts.run_id,
             };
-            run_cli_serve_with_pd(opts.model_dir.as_deref(), host, port, pd)
+            run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),

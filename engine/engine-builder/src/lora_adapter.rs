@@ -1,0 +1,948 @@
+//! Cryptographic model identity receipts (J1/TV-02) and verifiable LoRA adapter bundles (TV-08/TV-09).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_engine_core::TensvodeEngine;
+use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256, sha256_file};
+use tensvode_loader_safetensors::ParsedSafeTensors;
+use tensvode_loader_tokenizer::HfJsonTokenizer;
+use tensvode_loader_weights::LoadedWeightMap;
+use tensvode_model_config::ModelConfig;
+use tensvode_model_core::HybridSecurityModel;
+use tensvode_model_linear::LinearLayer;
+
+use crate::EngineBuilder;
+
+/// Schema version for on-disk LoRA adapter bundles.
+pub const TV_LORA_SCHEMA_VERSION: &str = "tv-lora-v1";
+
+/// One sorted weight shard entry recorded inside a [`ModelIdentityReceipt`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShardReceiptEntry {
+    pub name: String,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+/// Cryptographic identity receipt for a loaded inference model (J1 / TV-02 / TV-09).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelIdentityReceipt {
+    pub model_id: String,
+    pub model_source: String,
+    pub is_demo: bool,
+    pub backend: String,
+    pub quantization: String,
+    pub base_sha256: String,
+    pub adapter_sha256: String,
+    pub adapter_id: String,
+    pub artifact_id: String,
+    pub tokenizer_sha256: String,
+    pub template_sha256: String,
+    pub run_id: String,
+    pub shards: Vec<ShardReceiptEntry>,
+}
+
+impl ModelIdentityReceipt {
+    /// Serializes this receipt to deterministic compact JSON (pure Rust, zero external deps).
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push('{');
+        push_kv_str(&mut out, "model_id", &self.model_id, true);
+        push_kv_str(&mut out, "model_source", &self.model_source, false);
+        let _ = write!(out, ",\"is_demo\":{}", self.is_demo);
+        push_kv_str(&mut out, "backend", &self.backend, false);
+        push_kv_str(&mut out, "quantization", &self.quantization, false);
+        push_kv_str(&mut out, "base_sha256", &self.base_sha256, false);
+        push_kv_str(&mut out, "adapter_sha256", &self.adapter_sha256, false);
+        push_kv_str(&mut out, "adapter_id", &self.adapter_id, false);
+        push_kv_str(&mut out, "artifact_id", &self.artifact_id, false);
+        push_kv_str(&mut out, "tokenizer_sha256", &self.tokenizer_sha256, false);
+        push_kv_str(&mut out, "template_sha256", &self.template_sha256, false);
+        push_kv_str(&mut out, "run_id", &self.run_id, false);
+        out.push_str(",\"shards\":[");
+        for (idx, shard) in self.shards.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            out.push('{');
+            push_kv_str(&mut out, "name", &shard.name, true);
+            let _ = write!(out, ",\"bytes\":{}", shard.bytes);
+            push_kv_str(&mut out, "sha256", &shard.sha256, false);
+            out.push('}');
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Self-contained, base-bound single-layer LoRA adapter artifact (`tv-lora-v1`, TV-08 / TV-09).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraAdapterBundle {
+    pub schema_version: String,
+    pub artifact_id: String,
+    pub run_id: String,
+    pub base_model_id: String,
+    pub base_sha256: String,
+    pub tokenizer_sha256: String,
+    pub target_layer: String,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub rank: usize,
+    pub alpha: f32,
+    pub scaling: f32,
+    pub train_steps: usize,
+    pub train_lr: f64,
+    pub train_seed: u64,
+    pub dataset_sha256: String,
+    pub weights_sha256: String,
+    pub adapter_sha256: String,
+    pub lora_a: Vec<f32>,
+    pub lora_b: Vec<f32>,
+}
+
+impl LoraAdapterBundle {
+    /// Computes canonical binary encoding of `(lora_a, lora_b)` and refreshes both `weights_sha256`
+    /// and `adapter_sha256`.
+    pub fn recompute_digests(&mut self) -> CoreResult<()> {
+        let expected_a = self
+            .in_features
+            .checked_mul(self.rank)
+            .ok_or(CoreError::InvalidLayout("lora_a size overflow"))?;
+        let expected_b = self
+            .rank
+            .checked_mul(self.out_features)
+            .ok_or(CoreError::InvalidLayout("lora_b size overflow"))?;
+        if self.rank == 0 || self.lora_a.len() != expected_a || self.lora_b.len() != expected_b {
+            return Err(CoreError::InvalidLayout(
+                "LoRA adapter tensor shapes do not match declared dimensions",
+            ));
+        }
+        let bin = self.encode_weights_bytes();
+        self.weights_sha256 = hex_lower(&sha256(&bin));
+        self.adapter_sha256 = self.compute_manifest_digest();
+        Ok(())
+    }
+
+    fn encode_weights_bytes(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(32 + (self.lora_a.len() + self.lora_b.len()) * 4);
+        buf.extend_from_slice(b"TVLORA01");
+        buf.extend_from_slice(&(self.in_features as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.out_features as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.rank as u64).to_le_bytes());
+        for &v in &self.lora_a {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        for &v in &self.lora_b {
+            buf.extend_from_slice(&v.to_bits().to_le_bytes());
+        }
+        buf
+    }
+
+    fn compute_manifest_digest(&self) -> String {
+        let mut h = Sha256Stream::new();
+        for field in [
+            self.schema_version.as_str(),
+            self.artifact_id.as_str(),
+            self.run_id.as_str(),
+            self.base_model_id.as_str(),
+            self.base_sha256.as_str(),
+            self.tokenizer_sha256.as_str(),
+            self.target_layer.as_str(),
+            self.dataset_sha256.as_str(),
+            self.weights_sha256.as_str(),
+        ] {
+            h.update(field.as_bytes());
+            h.update(&[0]);
+        }
+        h.update(&(self.in_features as u64).to_le_bytes());
+        h.update(&(self.out_features as u64).to_le_bytes());
+        h.update(&(self.rank as u64).to_le_bytes());
+        h.update(&self.alpha.to_bits().to_le_bytes());
+        h.update(&self.scaling.to_bits().to_le_bytes());
+        h.finalize_hex()
+    }
+
+    /// Saves the adapter manifest (`tv-adapter-manifest.json`) and binary weights
+    /// (`adapter_weights.bin`) atomically into `out_dir`.
+    pub fn save_to_dir(&mut self, out_dir: &Path) -> CoreResult<()> {
+        self.recompute_digests()?;
+        std::fs::create_dir_all(out_dir).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to create adapter dir {}: {e}",
+                out_dir.display()
+            ))
+        })?;
+        let weights_bytes = self.encode_weights_bytes();
+        atomic_write(&out_dir.join("adapter_weights.bin"), &weights_bytes)?;
+        let manifest_json = self.manifest_json();
+        atomic_write(
+            &out_dir.join("tv-adapter-manifest.json"),
+            manifest_json.as_bytes(),
+        )?;
+        Ok(())
+    }
+
+    /// Loads and cryptographically verifies a `tv-lora-v1` adapter directory.
+    pub fn load_from_dir(adapter_dir: &Path) -> CoreResult<Self> {
+        let manifest_path = adapter_dir.join("tv-adapter-manifest.json");
+        let weights_path = adapter_dir.join("adapter_weights.bin");
+        let raw_manifest = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read adapter manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let raw_weights = std::fs::read(&weights_path).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read adapter weights {}: {e}",
+                weights_path.display()
+            ))
+        })?;
+
+        let fields = parse_flat_json_object(&raw_manifest)?;
+        let schema_version = req_str(&fields, "schema_version")?;
+        if schema_version != TV_LORA_SCHEMA_VERSION {
+            return Err(CoreError::ArtifactVerify(
+                "unsupported LoRA adapter schema_version",
+            ));
+        }
+        let artifact_id = req_str(&fields, "artifact_id")?;
+        let run_id = opt_str(&fields, "run_id");
+        let base_model_id = req_str(&fields, "base_model_id")?;
+        let base_sha256 = req_str(&fields, "base_sha256")?;
+        let tokenizer_sha256 = opt_str(&fields, "tokenizer_sha256");
+        let target_layer = req_str(&fields, "target_layer")?;
+        let in_features = req_usize(&fields, "in_features")?;
+        let out_features = req_usize(&fields, "out_features")?;
+        let rank = req_usize(&fields, "rank")?;
+        let alpha = req_f64(&fields, "alpha")? as f32;
+        let scaling = req_f64(&fields, "scaling")? as f32;
+        let train_steps = opt_usize(&fields, "train_steps").unwrap_or(0);
+        let train_lr = opt_f64(&fields, "train_lr").unwrap_or(0.0);
+        let train_seed = opt_usize(&fields, "train_seed").unwrap_or(0) as u64;
+        let dataset_sha256 = opt_str(&fields, "dataset_sha256");
+        let weights_sha256 = req_str(&fields, "weights_sha256")?;
+        let adapter_sha256 = req_str(&fields, "adapter_sha256")?;
+
+        let actual_weights_sha = hex_lower(&sha256(&raw_weights));
+        if actual_weights_sha != weights_sha256 {
+            return Err(CoreError::ArtifactCorrupted(
+                "LoRA adapter_weights.bin SHA-256 mismatch (tampered or truncated)",
+            ));
+        }
+        if raw_weights.len() < 32 || &raw_weights[..8] != b"TVLORA01" {
+            return Err(CoreError::ArtifactCorrupted(
+                "invalid TVLORA01 binary header",
+            ));
+        }
+        let bin_in = u64::from_le_bytes(raw_weights[8..16].try_into().unwrap_or([0; 8])) as usize;
+        let bin_out = u64::from_le_bytes(raw_weights[16..24].try_into().unwrap_or([0; 8])) as usize;
+        let bin_rank =
+            u64::from_le_bytes(raw_weights[24..32].try_into().unwrap_or([0; 8])) as usize;
+        if bin_in != in_features || bin_out != out_features || bin_rank != rank || rank == 0 {
+            return Err(CoreError::ArtifactCorrupted(
+                "LoRA binary tensor dimensions disagree with manifest",
+            ));
+        }
+        let a_len = in_features
+            .checked_mul(rank)
+            .ok_or(CoreError::ArtifactCorrupted("lora_a len overflow"))?;
+        let b_len = rank
+            .checked_mul(out_features)
+            .ok_or(CoreError::ArtifactCorrupted("lora_b len overflow"))?;
+        let expected_bytes = 32 + (a_len + b_len) * 4;
+        if raw_weights.len() != expected_bytes {
+            return Err(CoreError::ArtifactCorrupted(
+                "LoRA adapter_weights.bin byte length mismatch",
+            ));
+        }
+        let mut pos = 32_usize;
+        let mut lora_a = Vec::with_capacity(a_len);
+        for _ in 0..a_len {
+            let v = f32::from_bits(u32::from_le_bytes([
+                raw_weights[pos],
+                raw_weights[pos + 1],
+                raw_weights[pos + 2],
+                raw_weights[pos + 3],
+            ]));
+            if !v.is_finite() {
+                return Err(CoreError::ArtifactCorrupted("non-finite weight in lora_a"));
+            }
+            lora_a.push(v);
+            pos += 4;
+        }
+        let mut lora_b = Vec::with_capacity(b_len);
+        for _ in 0..b_len {
+            let v = f32::from_bits(u32::from_le_bytes([
+                raw_weights[pos],
+                raw_weights[pos + 1],
+                raw_weights[pos + 2],
+                raw_weights[pos + 3],
+            ]));
+            if !v.is_finite() {
+                return Err(CoreError::ArtifactCorrupted("non-finite weight in lora_b"));
+            }
+            lora_b.push(v);
+            pos += 4;
+        }
+
+        let bundle = Self {
+            schema_version,
+            artifact_id,
+            run_id,
+            base_model_id,
+            base_sha256,
+            tokenizer_sha256,
+            target_layer,
+            in_features,
+            out_features,
+            rank,
+            alpha,
+            scaling,
+            train_steps,
+            train_lr,
+            train_seed,
+            dataset_sha256,
+            weights_sha256,
+            adapter_sha256: adapter_sha256.clone(),
+            lora_a,
+            lora_b,
+        };
+        let expected_adapter_sha = bundle.compute_manifest_digest();
+        if expected_adapter_sha != adapter_sha256 {
+            return Err(CoreError::ArtifactCorrupted(
+                "LoRA manifest adapter_sha256 mismatch (tampered metadata)",
+            ));
+        }
+        Ok(bundle)
+    }
+
+    #[must_use]
+    pub fn manifest_json(&self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push('{');
+        push_kv_str(&mut out, "schema_version", &self.schema_version, true);
+        push_kv_str(&mut out, "artifact_id", &self.artifact_id, false);
+        push_kv_str(&mut out, "run_id", &self.run_id, false);
+        push_kv_str(&mut out, "base_model_id", &self.base_model_id, false);
+        push_kv_str(&mut out, "base_sha256", &self.base_sha256, false);
+        push_kv_str(&mut out, "tokenizer_sha256", &self.tokenizer_sha256, false);
+        push_kv_str(&mut out, "target_layer", &self.target_layer, false);
+        let _ = write!(
+            out,
+            ",\"in_features\":{},\"out_features\":{},\"rank\":{},\"alpha\":{},\"scaling\":{},\"train_steps\":{},\"train_lr\":{},\"train_seed\":{}",
+            self.in_features,
+            self.out_features,
+            self.rank,
+            self.alpha,
+            self.scaling,
+            self.train_steps,
+            self.train_lr,
+            self.train_seed
+        );
+        push_kv_str(&mut out, "dataset_sha256", &self.dataset_sha256, false);
+        push_kv_str(&mut out, "weights_sha256", &self.weights_sha256, false);
+        push_kv_str(&mut out, "adapter_sha256", &self.adapter_sha256, false);
+        out.push('}');
+        out
+    }
+}
+
+/// Applies a verified [`LoraAdapterBundle`] to an in-memory [`HybridSecurityModel`] copy
+/// (`W_eff = W_base + scaling * A * B`) without mutating any base weights on disk.
+pub fn apply_lora_to_model(
+    model: &mut HybridSecurityModel,
+    adapter: &LoraAdapterBundle,
+) -> CoreResult<()> {
+    let layer = resolve_target_linear_mut(model, &adapter.target_layer)?;
+    if layer.in_features != adapter.in_features || layer.out_features != adapter.out_features {
+        return Err(CoreError::ArtifactVerify(
+            "LoRA adapter dimensions do not match target model layer",
+        ));
+    }
+    let in_f = layer.in_features;
+    let out_f = layer.out_features;
+    let r = adapter.rank;
+    let s = f64::from(adapter.scaling);
+    for i in 0..in_f {
+        let a_row = &adapter.lora_a[i * r..(i + 1) * r];
+        let w_row = &mut layer.weight[i * out_f..(i + 1) * out_f];
+        for (o, w_slot) in w_row.iter_mut().enumerate() {
+            let mut acc = 0.0_f64;
+            for k in 0..r {
+                acc += f64::from(a_row[k]) * f64::from(adapter.lora_b[k * out_f + o]);
+            }
+            *w_slot = (f64::from(*w_slot) + s * acc) as f32;
+        }
+    }
+    Ok(())
+}
+
+/// Resolves a named linear projection inside [`HybridSecurityModel`] (`"lm_head"` or
+/// `"gqa_blocks.<idx>.<q_proj|k_proj|v_proj|o_proj>"`).
+pub fn resolve_target_linear_mut<'a>(
+    model: &'a mut HybridSecurityModel,
+    target_layer: &str,
+) -> CoreResult<&'a mut LinearLayer> {
+    if target_layer == "lm_head" {
+        return Ok(&mut model.heads.lm_head);
+    }
+    let rest = target_layer
+        .strip_prefix("gqa_blocks.")
+        .ok_or(CoreError::ArtifactVerify(
+            "unsupported LoRA target_layer name",
+        ))?;
+    let (idx_str, proj) = rest.split_once('.').ok_or(CoreError::ArtifactVerify(
+        "malformed gqa_blocks.<idx>.<proj> target_layer",
+    ))?;
+    let idx = idx_str
+        .parse::<usize>()
+        .map_err(|_| CoreError::ArtifactVerify("invalid gqa_blocks layer index"))?;
+    let block = model
+        .gqa_blocks
+        .get_mut(idx)
+        .ok_or(CoreError::ArtifactVerify(
+            "LoRA target_layer index out of range",
+        ))?;
+    match proj {
+        "q_proj" => Ok(&mut block.1.q_proj),
+        "k_proj" => Ok(&mut block.1.k_proj),
+        "v_proj" => Ok(&mut block.1.v_proj),
+        "o_proj" => Ok(&mut block.1.o_proj),
+        _ => Err(CoreError::ArtifactVerify(
+            "unsupported GQA projection in LoRA target_layer",
+        )),
+    }
+}
+
+/// Computes a deterministic [`ModelIdentityReceipt`] directly from loaded files and config on disk.
+///
+/// Multi-shard directories are sorted lexicographically by relative file name so replacing or
+/// modifying any shard changes `base_sha256` even when the directory name stays identical.
+pub fn compute_model_identity_receipt(
+    model_path: Option<&Path>,
+    model_id: &str,
+    backend_label: &str,
+    adapter: Option<&LoraAdapterBundle>,
+    run_id: Option<&str>,
+) -> CoreResult<ModelIdentityReceipt> {
+    let run_id_str = run_id.unwrap_or("").to_string();
+    let Some(path) = model_path else {
+        let base_sha = hex_lower(&sha256(b"tensvode-tier0-fixture:0x5456_2026_0016"));
+        let tok_sha = hex_lower(&sha256(b"ByteSecurityTokenizer::tier0_micro_1024"));
+        let tpl_sha = hex_lower(&sha256(b"tensvode-tier0-chat-v1"));
+        return Ok(ModelIdentityReceipt {
+            model_id: model_id.to_string(),
+            model_source: "demo-builtin".to_string(),
+            is_demo: true,
+            backend: backend_label.to_string(),
+            quantization: "tier0-demo".to_string(),
+            base_sha256: base_sha,
+            adapter_sha256: adapter.map_or_else(String::new, |a| a.adapter_sha256.clone()),
+            adapter_id: adapter.map_or_else(String::new, |a| a.artifact_id.clone()),
+            artifact_id: adapter.map_or_else(String::new, |a| a.artifact_id.clone()),
+            tokenizer_sha256: tok_sha,
+            template_sha256: tpl_sha,
+            run_id: run_id_str,
+            shards: Vec::new(),
+        });
+    };
+
+    if !path.exists() {
+        return Err(CoreError::IoError(format!(
+            "model path does not exist: {}",
+            path.display()
+        )));
+    }
+
+    let discovered = discover_model_shards(path)?;
+    let model_source = discovered.source;
+    let shard_paths = discovered.shards;
+    let config_dir = discovered.config_dir;
+    let mut shards = Vec::with_capacity(shard_paths.len());
+    let mut base_hasher = Sha256Stream::new();
+    base_hasher.update(model_source.as_bytes());
+    base_hasher.update(&[0]);
+
+    if let Some(cfg_dir) = config_dir.as_deref() {
+        let cfg_path = cfg_dir.join("config.json");
+        if cfg_path.is_file() {
+            let (sz, dig) = sha256_file(&cfg_path).map_err(|e| {
+                CoreError::IoError(format!("failed to hash {}: {e}", cfg_path.display()))
+            })?;
+            base_hasher.update(b"config.json\0");
+            base_hasher.update(&sz.to_le_bytes());
+            base_hasher.update(&dig);
+        }
+    }
+
+    for (rel_name, abs_path) in &shard_paths {
+        let (bytes, dig) = sha256_file(abs_path).map_err(|e| {
+            CoreError::IoError(format!("failed to hash shard {}: {e}", abs_path.display()))
+        })?;
+        let hex = hex_lower(&dig);
+        base_hasher.update(rel_name.as_bytes());
+        base_hasher.update(&[0]);
+        base_hasher.update(&bytes.to_le_bytes());
+        base_hasher.update(&dig);
+        shards.push(ShardReceiptEntry {
+            name: rel_name.clone(),
+            bytes,
+            sha256: hex,
+        });
+    }
+    let base_sha256 = base_hasher.finalize_hex();
+
+    let tokenizer_sha256 = compute_tokenizer_digest(path, config_dir.as_deref(), &base_sha256)?;
+    let template_sha256 = compute_template_digest(config_dir.as_deref(), backend_label)?;
+    let quantization = infer_quantization_label(path, &shards, config_dir.as_deref());
+
+    if let Some(adp) = adapter {
+        if adp.base_sha256 != base_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "LoRA adapter base_sha256 does not match loaded base model",
+            ));
+        }
+    }
+
+    Ok(ModelIdentityReceipt {
+        model_id: model_id.to_string(),
+        model_source,
+        is_demo: false,
+        backend: backend_label.to_string(),
+        quantization,
+        base_sha256,
+        adapter_sha256: adapter.map_or_else(String::new, |a| a.adapter_sha256.clone()),
+        adapter_id: adapter.map_or_else(String::new, |a| a.artifact_id.clone()),
+        artifact_id: adapter.map_or_else(String::new, |a| a.artifact_id.clone()),
+        tokenizer_sha256,
+        template_sha256,
+        run_id: run_id_str,
+        shards,
+    })
+}
+
+struct DiscoveredShards {
+    source: String,
+    shards: Vec<(String, PathBuf)>,
+    config_dir: Option<PathBuf>,
+}
+
+fn discover_model_shards(path: &Path) -> CoreResult<DiscoveredShards> {
+    if path.is_file() {
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("model.bin")
+            .to_string();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let src = if ext == "gguf" {
+            "gguf".to_string()
+        } else if ext == "safetensors" {
+            "safetensors".to_string()
+        } else {
+            return Err(CoreError::Unsupported(
+                "unsupported model file format (expected .gguf or .safetensors)",
+            ));
+        };
+        let parent = path.parent().map(Path::to_path_buf);
+        return Ok(DiscoveredShards {
+            source: src,
+            shards: vec![(name, path.to_path_buf())],
+            config_dir: parent,
+        });
+    }
+
+    let entries = std::fs::read_dir(path).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to read model directory {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut gguf_shards = Vec::new();
+    let mut st_shards = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| CoreError::IoError(e.to_string()))?;
+        if !entry
+            .file_type()
+            .map_err(|e| CoreError::IoError(e.to_string()))?
+            .is_file()
+        {
+            continue;
+        }
+        let p = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        match p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("gguf") => gguf_shards.push((name, p)),
+            Some("safetensors") => st_shards.push((name, p)),
+            _ => {}
+        }
+    }
+    gguf_shards.sort_by(|a, b| a.0.cmp(&b.0));
+    st_shards.sort_by(|a, b| a.0.cmp(&b.0));
+
+    if !gguf_shards.is_empty() {
+        return Ok(DiscoveredShards {
+            source: "gguf".to_string(),
+            shards: gguf_shards,
+            config_dir: Some(path.to_path_buf()),
+        });
+    }
+    if !st_shards.is_empty() {
+        let src = if path.join("tv-manifest.json").is_file() {
+            "verified-artifact".to_string()
+        } else {
+            "hf-safetensors".to_string()
+        };
+        return Ok(DiscoveredShards {
+            source: src,
+            shards: st_shards,
+            config_dir: Some(path.to_path_buf()),
+        });
+    }
+    Err(CoreError::ArtifactCorrupted(
+        "model directory contains no .gguf or .safetensors weight shards",
+    ))
+}
+
+fn compute_tokenizer_digest(
+    path: &Path,
+    config_dir: Option<&Path>,
+    base_sha256: &str,
+) -> CoreResult<String> {
+    if let Some(dir) = config_dir {
+        let tok_json = dir.join("tokenizer.json");
+        if tok_json.is_file() {
+            let (_, dig) = sha256_file(&tok_json).map_err(|e| {
+                CoreError::IoError(format!("failed to hash {}: {e}", tok_json.display()))
+            })?;
+            return Ok(hex_lower(&dig));
+        }
+    }
+    let mut h = Sha256Stream::new();
+    h.update(b"embedded-tokenizer:");
+    h.update(
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    h.update(&[0]);
+    h.update(base_sha256.as_bytes());
+    Ok(h.finalize_hex())
+}
+
+fn compute_template_digest(config_dir: Option<&Path>, backend_label: &str) -> CoreResult<String> {
+    if let Some(dir) = config_dir {
+        let tc = dir.join("tokenizer_config.json");
+        if tc.is_file() {
+            let (_, dig) = sha256_file(&tc)
+                .map_err(|e| CoreError::IoError(format!("failed to hash {}: {e}", tc.display())))?;
+            return Ok(hex_lower(&dig));
+        }
+    }
+    let mut h = Sha256Stream::new();
+    h.update(b"builtin-chat-template:");
+    h.update(backend_label.as_bytes());
+    Ok(h.finalize_hex())
+}
+
+fn infer_quantization_label(
+    path: &Path,
+    shards: &[ShardReceiptEntry],
+    config_dir: Option<&Path>,
+) -> String {
+    let mut probe = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_uppercase();
+    for s in shards {
+        probe.push(' ');
+        probe.push_str(&s.name.to_ascii_uppercase());
+    }
+    for tag in [
+        "UD-Q4_K_M",
+        "UD-Q4_K_XL",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q5_K_M",
+        "Q6_K",
+        "Q8_0",
+        "Q4_0",
+        "IQ4_XS",
+        "NVFP4",
+        "FP16",
+        "BF16",
+        "F16",
+        "F32",
+    ] {
+        if probe.contains(tag) {
+            return tag.to_string();
+        }
+    }
+    if let Some(dir) = config_dir {
+        if let Ok(raw) = std::fs::read_to_string(dir.join("config.json")) {
+            if raw.contains("\"bfloat16\"") {
+                return "BF16".to_string();
+            }
+            if raw.contains("\"float16\"") {
+                return "FP16".to_string();
+            }
+            if raw.contains("\"float32\"") {
+                return "F32".to_string();
+            }
+        }
+    }
+    "FP16".to_string()
+}
+
+impl EngineBuilder {
+    /// Loads a HuggingFace safetensors model directory and overlays a verified [`LoraAdapterBundle`]
+    /// on an in-memory model copy after verifying `base_sha256`, target layer, and dimensions.
+    pub fn build_from_hf_directory_with_lora(
+        self,
+        model_dir: &Path,
+        adapter_dir: &Path,
+    ) -> CoreResult<(TensvodeEngine, LoraAdapterBundle)> {
+        let adapter = LoraAdapterBundle::load_from_dir(adapter_dir)?;
+        let model_id = model_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("hf-model");
+        let base_receipt = compute_model_identity_receipt(
+            Some(model_dir),
+            model_id,
+            "hf-safetensors",
+            None,
+            None,
+        )?;
+        if adapter.base_sha256 != base_receipt.base_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "LoRA adapter base_sha256 does not match target HuggingFace model",
+            ));
+        }
+
+        let config_path = model_dir.join("config.json");
+        let cfg_bytes = std::fs::read(&config_path).map_err(|e| {
+            CoreError::IoError(format!("failed to read {}: {e}", config_path.display()))
+        })?;
+        let cfg = ModelConfig::from_hf_config_json(&cfg_bytes)?;
+        let tok_bytes = std::fs::read(model_dir.join("tokenizer.json"))
+            .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
+        let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
+
+        let mut merged_tensors: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        for shard in &base_receipt.shards {
+            let shard_path = model_dir.join(&shard.name);
+            let shard_bytes = std::fs::read(&shard_path).map_err(|e| {
+                CoreError::IoError(format!("failed to read {}: {e}", shard_path.display()))
+            })?;
+            let parsed = ParsedSafeTensors::parse_and_validate(&shard_bytes)?;
+            let loaded = LoadedWeightMap::from_safetensors(&parsed, &shard_bytes)?;
+            for (k, v) in loaded.tensors {
+                merged_tensors.insert(k, v);
+            }
+        }
+
+        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        model.load_from_hf_weight_map(&merged_tensors)?;
+        apply_lora_to_model(&mut model, &adapter)?;
+
+        // Combine base + adapter digest so KV prefix caches are strictly isolated across adapters.
+        let mut combined = Sha256Stream::new();
+        combined.update(base_receipt.base_sha256.as_bytes());
+        combined.update(b":lora:");
+        combined.update(adapter.adapter_sha256.as_bytes());
+        let full_digest = combined.finalize();
+        let mut digest16 = [0_u8; 16];
+        digest16.copy_from_slice(&full_digest[..16]);
+
+        let engine = self.assemble_engine(Arc::new(model), Arc::new(tokenizer), digest16);
+        Ok((engine, adapter))
+    }
+}
+
+fn atomic_write(dst: &Path, data: &[u8]) -> CoreResult<()> {
+    let tmp = dst.with_extension("tmp");
+    std::fs::write(&tmp, data)
+        .map_err(|e| CoreError::IoError(format!("failed to write {}: {e}", tmp.display())))?;
+    std::fs::rename(&tmp, dst).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to rename {} -> {}: {e}",
+            tmp.display(),
+            dst.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn push_kv_str(out: &mut String, key: &str, val: &str, first: bool) {
+    if !first {
+        out.push(',');
+    }
+    write_json_escaped(out, key);
+    out.push(':');
+    write_json_escaped(out, val);
+}
+
+fn write_json_escaped(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn parse_flat_json_object(raw: &str) -> CoreResult<BTreeMap<String, String>> {
+    let bytes = raw.as_bytes();
+    let mut i = 0_usize;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return Err(CoreError::ArtifactCorrupted(
+            "expected JSON object in adapter manifest",
+        ));
+    }
+    i += 1;
+    let mut map = BTreeMap::new();
+    loop {
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b'}') {
+            break;
+        }
+        let key = parse_json_str(bytes, &mut i)?;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return Err(CoreError::ArtifactCorrupted(
+                "expected ':' in manifest JSON",
+            ));
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        let val = if bytes.get(i) == Some(&b'"') {
+            parse_json_str(bytes, &mut i)?
+        } else {
+            let start = i;
+            while i < bytes.len() && !matches!(bytes[i], b',' | b'}' | b' ' | b'\n' | b'\r' | b'\t')
+            {
+                i += 1;
+            }
+            std::str::from_utf8(&bytes[start..i])
+                .map_err(|_| CoreError::ArtifactCorrupted("non-UTF8 token in manifest JSON"))?
+                .to_string()
+        };
+        map.insert(key, val);
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) == Some(&b',') {
+            i += 1;
+        } else if bytes.get(i) == Some(&b'}') {
+            break;
+        } else {
+            return Err(CoreError::ArtifactCorrupted(
+                "unexpected token in manifest JSON",
+            ));
+        }
+    }
+    Ok(map)
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\n' | b'\r' | b'\t') {
+        *i += 1;
+    }
+}
+
+fn parse_json_str(b: &[u8], i: &mut usize) -> CoreResult<String> {
+    if b.get(*i) != Some(&b'"') {
+        return Err(CoreError::ArtifactCorrupted("expected JSON string"));
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        if c == b'"' {
+            return Ok(out);
+        }
+        if c == b'\\' {
+            if *i >= b.len() {
+                return Err(CoreError::ArtifactCorrupted("unterminated JSON escape"));
+            }
+            let esc = b[*i];
+            *i += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                _ => return Err(CoreError::ArtifactCorrupted("unsupported JSON escape")),
+            }
+        } else {
+            out.push(c as char);
+        }
+    }
+    Err(CoreError::ArtifactCorrupted("unterminated JSON string"))
+}
+
+fn req_str(m: &BTreeMap<String, String>, k: &str) -> CoreResult<String> {
+    m.get(k).cloned().ok_or(CoreError::ArtifactCorrupted(
+        "missing required manifest string",
+    ))
+}
+
+fn opt_str(m: &BTreeMap<String, String>, k: &str) -> String {
+    m.get(k).cloned().unwrap_or_default()
+}
+
+fn req_usize(m: &BTreeMap<String, String>, k: &str) -> CoreResult<usize> {
+    m.get(k)
+        .and_then(|v| v.parse::<usize>().ok())
+        .ok_or(CoreError::ArtifactCorrupted(
+            "missing/invalid manifest usize",
+        ))
+}
+
+fn opt_usize(m: &BTreeMap<String, String>, k: &str) -> Option<usize> {
+    m.get(k).and_then(|v| v.parse::<usize>().ok())
+}
+
+fn req_f64(m: &BTreeMap<String, String>, k: &str) -> CoreResult<f64> {
+    m.get(k)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+        .ok_or(CoreError::ArtifactCorrupted(
+            "missing/invalid manifest float",
+        ))
+}
+
+fn opt_f64(m: &BTreeMap<String, String>, k: &str) -> Option<f64> {
+    m.get(k)
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}

@@ -160,6 +160,14 @@ fn loopback_http_server_serves_health_models_and_chat_completions() {
                 decode_tok_s: 196.0,
             })
         })),
+        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+            None,
+            "qwen4-35b-a3b",
+            "metal-qwen4",
+            None,
+            None,
+        )
+        .unwrap(),
         request_counter: AtomicU64::new(0),
         batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
         pd: ext::PdRuntimeTracker::disabled(),
@@ -304,6 +312,14 @@ fn concurrent_health_responds_immediately_during_slow_generation() {
                 decode_tok_s: 100.0,
             })
         })),
+        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+            None,
+            "qwen4-35b-a3b",
+            "metal-qwen4",
+            None,
+            None,
+        )
+        .unwrap(),
         request_counter: AtomicU64::new(0),
         batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
         pd: ext::PdRuntimeTracker::disabled(),
@@ -533,6 +549,14 @@ fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
     let state = Arc::new(ServerState {
         model_id: "tier0-test".to_string(),
         backend: ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+        receipt: tensvode_engine_sdk::compute_model_identity_receipt(
+            None,
+            "tier0-test",
+            "demo-tier0",
+            None,
+            None,
+        )
+        .unwrap(),
         request_counter: AtomicU64::new(0),
         batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
         pd: ext::PdRuntimeTracker::disabled(),
@@ -553,4 +577,98 @@ fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
         !resp.contains("\"context_length\":500000"),
         "must not report hardcoded 500000 for 32K backend: {resp}"
     );
+    assert!(resp.contains("\"is_demo\":true"));
+    assert!(resp.contains("\"tensvode_receipt\""));
+}
+
+#[test]
+fn tv01_tv02_strict_mode_rejects_demo_invalid_path_errors_and_shard_swap_changes_sha256() {
+    // 1. Strict mode refuses missing --model (demo tensvode-tier0).
+    let strict_opts = ServeRuntimeOptions {
+        require_real_model: true,
+        ..ServeRuntimeOptions::default()
+    };
+    let err = identity::load_serve_backend_and_receipt(None, &strict_opts)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("demo"));
+
+    // 2. Explicit nonexistent --model path must error (never silently fall back to demo).
+    let missing = std::env::temp_dir().join("tv01_nonexistent_model_dir_9999");
+    let err_missing =
+        identity::load_serve_backend_and_receipt(Some(&missing), &ServeRuntimeOptions::default())
+            .err()
+            .unwrap();
+    assert!(err_missing.to_string().contains("does not exist"));
+
+    // 3. Default demo mode succeeds and explicitly marks `is_demo = true`.
+    let (mid, _be, demo_receipt) =
+        identity::load_serve_backend_and_receipt(None, &ServeRuntimeOptions::default()).unwrap();
+    assert_eq!(mid, "tensvode-tier0");
+    assert!(demo_receipt.is_demo);
+    assert_eq!(demo_receipt.model_source, "demo-builtin");
+
+    // 4. Same-name model directory with swapped shard bytes produces different `base_sha256`.
+    let dir = std::env::temp_dir().join(format!("tv02_shard_swap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), b"{\"torch_dtype\":\"float16\"}").unwrap();
+    std::fs::write(dir.join("tokenizer.json"), b"{\"version\":\"1.0\"}").unwrap();
+    std::fs::write(dir.join("model-00001-of-00002.gguf"), b"SHARD_ONE_V1").unwrap();
+    std::fs::write(dir.join("model-00002-of-00002.gguf"), b"SHARD_TWO_V1").unwrap();
+
+    let r1 = tensvode_engine_sdk::compute_model_identity_receipt(
+        Some(&dir),
+        "same-model-name",
+        "metal-qwen4",
+        None,
+        Some("run-j1-a"),
+    )
+    .unwrap();
+    assert!(!r1.is_demo);
+    assert_eq!(r1.shards.len(), 2);
+    assert_eq!(r1.shards[0].name, "model-00001-of-00002.gguf");
+    assert_eq!(r1.shards[1].name, "model-00002-of-00002.gguf");
+    assert_eq!(r1.adapter_sha256, "");
+    assert_eq!(r1.run_id, "run-j1-a");
+
+    // Mutate shard 2 while keeping exact same directory & model name.
+    std::fs::write(dir.join("model-00002-of-00002.gguf"), b"SHARD_TWO_V2").unwrap();
+    let r2 = tensvode_engine_sdk::compute_model_identity_receipt(
+        Some(&dir),
+        "same-model-name",
+        "metal-qwen4",
+        None,
+        Some("run-j1-a"),
+    )
+    .unwrap();
+    assert_ne!(
+        r1.base_sha256, r2.base_sha256,
+        "swapping shard content under identical model name must change base_sha256"
+    );
+    assert_eq!(r1.tokenizer_sha256, r2.tokenizer_sha256);
+
+    // 5. `/v1/tensvode/receipt` endpoint serves complete J1 receipt JSON.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = Arc::new(ServerState {
+        model_id: "same-model-name".to_string(),
+        backend: ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+        receipt: r2.clone(),
+        request_counter: AtomicU64::new(0),
+        batcher: ext::Qwen4ServeBatcher::new(Duration::from_millis(0), 4),
+        pd: ext::PdRuntimeTracker::disabled(),
+    });
+    let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(1)).unwrap());
+    let resp = send_http(
+        addr,
+        "GET /v1/tensvode/receipt HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    srv.join().unwrap();
+    assert!(resp.starts_with("HTTP/1.1 200 OK"));
+    assert!(resp.contains(&r2.base_sha256));
+    assert!(resp.contains("\"is_demo\":false"));
+    assert!(resp.contains("\"run_id\":\"run-j1-a\""));
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
