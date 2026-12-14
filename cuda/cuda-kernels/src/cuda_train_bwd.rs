@@ -41,6 +41,9 @@ pub struct CudaTrainBackwardSession {
     fn_gqa_bwd_kv: usize,
     fn_logp_scaled_bwd: usize,
     fn_grpo_kl_bwd: usize,
+    fn_gqa_flash_fwd: usize,
+    fn_gqa_flash_bwd_dq: usize,
+    fn_gqa_flash_bwd_dkv: usize,
     allocations: Vec<u64>,
     allocated_bytes: usize,
 }
@@ -54,7 +57,7 @@ impl CudaTrainBackwardSession {
         driver.set_current_context(primary_ctx)?;
         let compiled = compile_cuda_source_to_ptx(
             CUDA_TRAIN_BACKWARD_SM70_SOURCE,
-            "tv_cuda_train_backward_sm70_v2",
+            "tv_cuda_train_backward_sm70_v3",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -65,7 +68,7 @@ impl CudaTrainBackwardSession {
                 return Err(e);
             }
         };
-        let resolve = || -> CoreResult<[usize; 20]> {
+        let resolve = || -> CoreResult<[usize; 23]> {
             Ok([
                 driver.get_function(module, b"tv_cuda_chunked_ce_fwd_bwd\0")?,
                 driver.get_function(module, b"tv_cuda_lora_fwd\0")?,
@@ -87,6 +90,9 @@ impl CudaTrainBackwardSession {
                 driver.get_function(module, b"tv_cuda_causal_gqa_bwd_kv\0")?,
                 driver.get_function(module, b"tv_cuda_logp_scaled_bwd\0")?,
                 driver.get_function(module, b"tv_cuda_grpo_kl_bwd\0")?,
+                driver.get_function(module, b"tv_cuda_gqa_flash_fwd\0")?,
+                driver.get_function(module, b"tv_cuda_gqa_flash_bwd_dq\0")?,
+                driver.get_function(module, b"tv_cuda_gqa_flash_bwd_dkv\0")?,
             ])
         };
         let fns = match resolve() {
@@ -123,6 +129,9 @@ impl CudaTrainBackwardSession {
             fn_gqa_bwd_kv: fns[17],
             fn_logp_scaled_bwd: fns[18],
             fn_grpo_kl_bwd: fns[19],
+            fn_gqa_flash_fwd: fns[20],
+            fn_gqa_flash_bwd_dq: fns[21],
+            fn_gqa_flash_bwd_dkv: fns[22],
             allocations: Vec::new(),
             allocated_bytes: 0,
         })
@@ -497,12 +506,13 @@ impl CudaTrainBackwardSession {
             (&raw mut nd).cast(),
             (&raw mut ac).cast(),
         ];
-        let gx = n_dim.div_ceil(256);
+        let gx = n_dim.div_ceil(16);
+        let gy = m_rows.div_ceil(16);
         unsafe {
             self.driver.launch_kernel_raw(
                 self.fn_matmul,
-                [gx, m_rows, 1],
-                [256, 1, 1],
+                [gx, gy, 1],
+                [16, 16, 1],
                 0,
                 self.stream,
                 &mut params,
@@ -545,12 +555,13 @@ impl CudaTrainBackwardSession {
             (&raw mut nd).cast(),
             (&raw mut ac).cast(),
         ];
-        let gx = k_dim.div_ceil(256);
+        let gx = k_dim.div_ceil(16);
+        let gy = m_rows.div_ceil(16);
         unsafe {
             self.driver.launch_kernel_raw(
                 self.fn_matmul_nt,
-                [gx, m_rows, 1],
-                [256, 1, 1],
+                [gx, gy, 1],
+                [16, 16, 1],
                 0,
                 self.stream,
                 &mut params,
@@ -593,12 +604,13 @@ impl CudaTrainBackwardSession {
             (&raw mut nd).cast(),
             (&raw mut ac).cast(),
         ];
-        let gx = n_dim.div_ceil(256);
+        let gx = n_dim.div_ceil(16);
+        let gy = k_dim.div_ceil(16);
         unsafe {
             self.driver.launch_kernel_raw(
                 self.fn_matmul_tn,
-                [gx, k_dim, 1],
-                [256, 1, 1],
+                [gx, gy, 1],
+                [16, 16, 1],
                 0,
                 self.stream,
                 &mut params,
@@ -1013,6 +1025,185 @@ impl CudaTrainBackwardSession {
         self.driver.synchronize_stream(self.stream)
     }
 
+    /// Launches `tv_cuda_gqa_flash_fwd`: FlashAttention-style O(H * S) causal GQA forward storing
+    /// only `Out[S, H_q * D]` and `Lse[H_q, S]` (eliminates O(H * S^2) `Probs`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gqa_flash_fwd(
+        &self,
+        d_q: u64,
+        d_k: u64,
+        d_v: u64,
+        d_out: u64,
+        d_lse: u64,
+        seq_len: u32,
+        num_q: u32,
+        num_kv: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        if seq_len == 0
+            || num_q == 0
+            || num_kv == 0
+            || num_q % num_kv != 0
+            || head_dim == 0
+            || !scale.is_finite()
+        {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_gqa_flash_fwd dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut qp = d_q;
+        let mut kp = d_k;
+        let mut vp = d_v;
+        let mut op = d_out;
+        let mut lp = d_lse;
+        let mut sl = seq_len;
+        let mut nq = num_q;
+        let mut nkv = num_kv;
+        let mut hd = head_dim;
+        let mut sc = scale;
+        let mut params: [*mut c_void; 10] = [
+            (&raw mut qp).cast(),
+            (&raw mut kp).cast(),
+            (&raw mut vp).cast(),
+            (&raw mut op).cast(),
+            (&raw mut lp).cast(),
+            (&raw mut sl).cast(),
+            (&raw mut nq).cast(),
+            (&raw mut nkv).cast(),
+            (&raw mut hd).cast(),
+            (&raw mut sc).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_gqa_flash_fwd,
+                [seq_len, num_q, 1],
+                [64, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
+    /// Launches FlashAttention-style O(H * S) deterministic two-pass causal GQA backward
+    /// (`tv_cuda_gqa_flash_bwd_dq` + `tv_cuda_gqa_flash_bwd_dkv`, zero atomics, zero O(H * S^2)).
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gqa_flash_bwd(
+        &self,
+        d_q: u64,
+        d_k: u64,
+        d_v: u64,
+        d_out: u64,
+        d_lse: u64,
+        d_delta: u64,
+        d_dout: u64,
+        d_dq: u64,
+        d_dk: u64,
+        d_dv: u64,
+        seq_len: u32,
+        num_q: u32,
+        num_kv: u32,
+        head_dim: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        if seq_len == 0
+            || num_q == 0
+            || num_kv == 0
+            || num_q % num_kv != 0
+            || head_dim == 0
+            || !scale.is_finite()
+        {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_gqa_flash_bwd dimensions",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        {
+            let mut qp = d_q;
+            let mut kp = d_k;
+            let mut vp = d_v;
+            let mut op = d_out;
+            let mut lp = d_lse;
+            let mut dop = d_dout;
+            let mut dqp = d_dq;
+            let mut dtp = d_delta;
+            let mut sl = seq_len;
+            let mut nq = num_q;
+            let mut nkv = num_kv;
+            let mut hd = head_dim;
+            let mut sc = scale;
+            let mut params: [*mut c_void; 13] = [
+                (&raw mut qp).cast(),
+                (&raw mut kp).cast(),
+                (&raw mut vp).cast(),
+                (&raw mut op).cast(),
+                (&raw mut lp).cast(),
+                (&raw mut dop).cast(),
+                (&raw mut dqp).cast(),
+                (&raw mut dtp).cast(),
+                (&raw mut sl).cast(),
+                (&raw mut nq).cast(),
+                (&raw mut nkv).cast(),
+                (&raw mut hd).cast(),
+                (&raw mut sc).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    self.fn_gqa_flash_bwd_dq,
+                    [seq_len, num_q, 1],
+                    [64, 1, 1],
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        {
+            let mut qp = d_q;
+            let mut kp = d_k;
+            let mut vp = d_v;
+            let mut lp = d_lse;
+            let mut dtp = d_delta;
+            let mut dop = d_dout;
+            let mut dkp = d_dk;
+            let mut dvp = d_dv;
+            let mut sl = seq_len;
+            let mut nq = num_q;
+            let mut nkv = num_kv;
+            let mut hd = head_dim;
+            let mut sc = scale;
+            let mut params: [*mut c_void; 13] = [
+                (&raw mut qp).cast(),
+                (&raw mut kp).cast(),
+                (&raw mut vp).cast(),
+                (&raw mut lp).cast(),
+                (&raw mut dtp).cast(),
+                (&raw mut dop).cast(),
+                (&raw mut dkp).cast(),
+                (&raw mut dvp).cast(),
+                (&raw mut sl).cast(),
+                (&raw mut nq).cast(),
+                (&raw mut nkv).cast(),
+                (&raw mut hd).cast(),
+                (&raw mut sc).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    self.fn_gqa_flash_bwd_dkv,
+                    [seq_len, num_kv, 1],
+                    [64, 1, 1],
+                    0,
+                    self.stream,
+                    &mut params,
+                )?;
+            }
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
     /// Launches `tv_cuda_logp_scaled_bwd`: computes per-row `log p(tgt)` and optional scaled logit grad.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_logp_scaled_bwd(
@@ -1210,7 +1401,7 @@ impl CudaTrainBackwardSession {
     }
 
     #[must_use]
-    pub const fn all_kernel_handles(&self) -> [usize; 20] {
+    pub const fn all_kernel_handles(&self) -> [usize; 23] {
         [
             self.fn_chunked_ce,
             self.fn_lora_fwd,
@@ -1232,6 +1423,9 @@ impl CudaTrainBackwardSession {
             self.fn_gqa_bwd_kv,
             self.fn_logp_scaled_bwd,
             self.fn_grpo_kl_bwd,
+            self.fn_gqa_flash_fwd,
+            self.fn_gqa_flash_bwd_dq,
+            self.fn_gqa_flash_bwd_dkv,
         ]
     }
 }
@@ -1252,7 +1446,7 @@ mod tests {
     use super::CUDA_TRAIN_BACKWARD_SM70_SOURCE;
 
     #[test]
-    fn sm70_backward_source_is_header_free_pure_fp32_and_contains_all_19_kernels() {
+    fn sm70_backward_source_is_header_free_pure_fp32_and_contains_all_23_kernels() {
         let src = CUDA_TRAIN_BACKWARD_SM70_SOURCE;
         assert!(!src.contains("#include"));
         assert!(!src.contains("__nv_bfloat16"));
@@ -1279,6 +1473,9 @@ mod tests {
             "tv_cuda_causal_gqa_bwd_kv",
             "tv_cuda_logp_scaled_bwd",
             "tv_cuda_grpo_kl_bwd",
+            "tv_cuda_gqa_flash_fwd",
+            "tv_cuda_gqa_flash_bwd_dq",
+            "tv_cuda_gqa_flash_bwd_dkv",
         ] {
             assert!(src.contains(sym), "missing CUDA kernel symbol: {sym}");
         }

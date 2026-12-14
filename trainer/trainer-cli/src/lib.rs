@@ -877,7 +877,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         )?
                     };
                     return Ok(format!(
-                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
                         mrep.artifact_id,
                         mrep.base_model_id,
@@ -890,6 +890,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.end_step,
                         mrep.steps_executed,
                         mrep.supervised_tokens,
+                        mrep.attn_workspace_bytes,
+                        mrep.ce_chunk_tokens,
+                        mrep.peak_vram_alloc_bytes,
+                        mrep.step_ms,
+                        mrep.tok_per_s,
                         mrep.diag_loss_before,
                         mrep.diag_loss_after,
                     ));
@@ -963,9 +968,20 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "qlora" => {
-            if has_flag(args, "--strict") {
-                return Err(CoreError::Config(
-                    "strict LoRA requires --model <hf-dir>, --dataset <prx.jsonl>, and --out <dir> (refusing micro-demo fallback)",
+            validate_known_flags(
+                args,
+                &["--model", "--dataset", "--out", "--backend"],
+                &["--strict", "--demo"],
+            )?;
+            let (req_be, _) = resolve_training_backend(args)?;
+            if extract_opt_str(args, "--model")?.is_some()
+                || extract_opt_str(args, "--dataset")?.is_some()
+                || extract_opt_str(args, "--out")?.is_some()
+                || has_flag(args, "--strict")
+                || req_be == "cuda"
+            {
+                return Err(CoreError::Unsupported(
+                    "real-model / CUDA / --strict QLoRA training is not yet implemented; omit real-model flags or pass --demo for the 16x8 CPU NF4 micro-regression",
                 ));
             }
             let cfg = LoraHyperparams {
@@ -979,7 +995,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let br = tensvode_finetune_lora::init_zero_b_lora_branch("cli-qlora", 16, 8, &cfg);
             let (_y, grads) = nf4.forward_and_backward_qlora(&[0.5; 16], &[1.0; 8], 1, &br)?;
             Ok(format!(
-                "tv-train qlora: nf4_bytes={} dx_len={}",
+                "tv-train qlora: mode=demo_unverified actual_backend=cpu nf4_bytes={} dx_len={}",
                 nf4.compressed_bytes(),
                 grads.d_input.len()
             ))

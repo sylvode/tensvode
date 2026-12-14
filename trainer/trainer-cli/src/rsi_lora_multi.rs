@@ -183,6 +183,11 @@ pub struct MultiLayerLoraReport {
     pub supervised_tokens: usize,
     pub diag_loss_before: f64,
     pub diag_loss_after: f64,
+    pub attn_workspace_bytes: usize,
+    pub ce_chunk_tokens: usize,
+    pub peak_vram_alloc_bytes: usize,
+    pub step_ms: f64,
+    pub tok_per_s: f64,
 }
 
 /// Builds the canonical `P0-2` semantic checkpoint binding for multi-layer LoRA (`tv-lora-v2`),
@@ -595,6 +600,11 @@ pub fn run_multilayer_lora_training_with_scope(
         supervised_tokens,
         diag_loss_before,
         diag_loss_after,
+        attn_workspace_bytes: 0,
+        ce_chunk_tokens: 0,
+        peak_vram_alloc_bytes: 0,
+        step_ms: 0.0,
+        tok_per_s: 0.0,
     })
 }
 

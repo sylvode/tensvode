@@ -98,6 +98,23 @@ pub struct RealPrmReport {
 }
 
 #[derive(Clone, Debug)]
+pub enum PpoRewardSource {
+    /// Verified per-`rollout_id` scalar rewards derived from `tv-evidence-v1`.
+    Evidence {
+        digest_sha256: String,
+        by_rollout_id: BTreeMap<String, f64>,
+    },
+    /// Explicit per-`rollout_id` rewards loaded from `--rewards <jsonl>`.
+    RewardsJsonl {
+        digest_sha256: String,
+        terminal_by_id: BTreeMap<String, f64>,
+        per_action_by_id: BTreeMap<String, Vec<f64>>,
+    },
+    /// Explicit `--demo` fixed rewards (refused under `--strict`, labeled `demo_fixed_unverified`).
+    DemoFixedUnverified,
+}
+
+#[derive(Clone, Debug)]
 pub struct RealPpoConfig {
     pub steps: usize,
     pub lr: f64,
@@ -111,6 +128,7 @@ pub struct RealPpoConfig {
     pub seed: u64,
     pub run_id: String,
     pub use_cuda: bool,
+    pub reward_source: PpoRewardSource,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +136,12 @@ pub struct RealPpoReport {
     pub model_id: String,
     pub base_sha256: String,
     pub backend: String,
+    pub reward_source_label: String,
+    pub reward_digest_sha256: String,
+    pub trajectories_used: usize,
+    pub per_traj_rewards: Vec<f64>,
+    pub first_traj_init_advantages: Vec<f64>,
+    pub first_traj_init_returns: Vec<f64>,
     pub trainable_params: usize,
     pub forward_dev: String,
     pub bwd_dev: String,
@@ -977,40 +1001,117 @@ pub fn run_real_ppo_training(
         Ok(enc.tokens.into_iter().map(|t| t.0).collect())
     };
 
-    let mut masked = Vec::new();
+    // Build supervised masks and verify unique rollout_join_key() per trajectory.
+    let mut keyed_samples: Vec<(String, MaskedSftSample)> = Vec::new();
+    let mut seen_keys = std::collections::BTreeSet::new();
     for s in &ingest.accepted {
+        let jkey = s.rollout_join_key().to_string();
+        if !seen_keys.insert(jkey.clone()) {
+            return Err(CoreError::ArtifactVerify(
+                "duplicate rollout_id/sample_id in PPO dataset; refusing ambiguous reward join",
+            ));
+        }
         let m = build_prx_assistant_sft_mask(s, &encode_fn, cfg.max_seq_len)?;
         if m.supervised_tokens > 0 {
-            masked.push(m);
+            keyed_samples.push((jkey, m));
         }
     }
-    if masked.is_empty() {
+    if keyed_samples.is_empty() {
         return Err(CoreError::Config(
             "real PPO dataset produced zero supervised action tokens",
         ));
     }
+    // Canonical deterministic ordering by rollout_join_key() -> shuffling inputs is bit-invariant!
+    keyed_samples.sort_by(|a, b| a.0.cmp(&b.0));
+    let masked: Vec<MaskedSftSample> = keyed_samples.iter().map(|(_, m)| m.clone()).collect();
     let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
+
+    // P0-4: Resolve explicit external rewards per trajectory & track exact episode boundaries!
+    let (reward_source_label, reward_digest_sha256) = match &cfg.reward_source {
+        PpoRewardSource::Evidence { digest_sha256, .. } => {
+            ("evidence".to_string(), digest_sha256.clone())
+        }
+        PpoRewardSource::RewardsJsonl { digest_sha256, .. } => {
+            ("rewards_jsonl".to_string(), digest_sha256.clone())
+        }
+        PpoRewardSource::DemoFixedUnverified => (
+            "demo_fixed_unverified".to_string(),
+            hex_lower(&sha256(b"demo_fixed_unverified")),
+        ),
+    };
 
     let mut flat_h: Vec<f32> = Vec::new();
     let mut flat_tgts: Vec<usize> = Vec::new();
     let mut token_rewards: Vec<f64> = Vec::new();
-    for (s_idx, (sample, hidden)) in masked.iter().zip(cached_hiddens.iter()).enumerate() {
-        let seq_reward = if s_idx % 2 == 0 { 1.0_f64 } else { -0.5_f64 };
-        let mut last_pos = None;
+    let mut episode_ranges: Vec<(usize, usize)> = Vec::with_capacity(masked.len());
+    let mut per_traj_rewards: Vec<f64> = Vec::with_capacity(masked.len());
+
+    for (s_idx, ((jkey, sample), hidden)) in
+        keyed_samples.iter().zip(cached_hiddens.iter()).enumerate()
+    {
+        let start_tok = flat_tgts.len();
         for (t, opt) in sample.target_ids.iter().enumerate() {
             if let Some(tgt) = *opt {
                 flat_h.extend_from_slice(&hidden[t * h_dim..(t + 1) * h_dim]);
                 flat_tgts.push(tgt);
-                token_rewards.push(0.0);
-                last_pos = Some(token_rewards.len() - 1);
             }
         }
-        if let Some(lp) = last_pos {
-            token_rewards[lp] = seq_reward;
+        let end_tok = flat_tgts.len();
+        let act_len = end_tok - start_tok;
+        if act_len == 0 {
+            continue;
         }
+        let traj_tok_rewards: Vec<f64> = match &cfg.reward_source {
+            PpoRewardSource::Evidence { by_rollout_id, .. } => {
+                let &r = by_rollout_id.get(jkey).ok_or(CoreError::ArtifactVerify(
+                    "PPO trajectory rollout_id missing from verified --evidence rewards",
+                ))?;
+                if !r.is_finite() {
+                    return Err(CoreError::ArtifactVerify("non-finite PPO evidence reward"));
+                }
+                let mut v = vec![0.0_f64; act_len];
+                v[act_len - 1] = r;
+                v
+            }
+            PpoRewardSource::RewardsJsonl {
+                terminal_by_id,
+                per_action_by_id,
+                ..
+            } => {
+                if let Some(seq_r) = per_action_by_id.get(jkey) {
+                    if seq_r.len() != act_len || seq_r.iter().any(|x| !x.is_finite()) {
+                        return Err(CoreError::ArtifactVerify(
+                            "PPO per-action `rewards` length mismatch or non-finite value",
+                        ));
+                    }
+                    seq_r.clone()
+                } else if let Some(&r) = terminal_by_id.get(jkey) {
+                    if !r.is_finite() {
+                        return Err(CoreError::ArtifactVerify("non-finite PPO scalar reward"));
+                    }
+                    let mut v = vec![0.0_f64; act_len];
+                    v[act_len - 1] = r;
+                    v
+                } else {
+                    return Err(CoreError::ArtifactVerify(
+                        "PPO trajectory rollout_id/sample_id missing from --rewards file",
+                    ));
+                }
+            }
+            PpoRewardSource::DemoFixedUnverified => {
+                let r = if s_idx % 2 == 0 { 1.0_f64 } else { -0.5_f64 };
+                let mut v = vec![0.0_f64; act_len];
+                v[act_len - 1] = r;
+                v
+            }
+        };
+        let traj_sum: f64 = traj_tok_rewards.iter().sum();
+        per_traj_rewards.push(traj_sum);
+        token_rewards.extend_from_slice(&traj_tok_rewards);
+        episode_ranges.push((start_tok, end_tok));
     }
     let total_tokens = flat_tgts.len();
-    if total_tokens == 0 {
+    if total_tokens == 0 || episode_ranges.is_empty() {
         return Err(CoreError::Config("real PPO produced zero tokens"));
     }
 
@@ -1088,7 +1189,7 @@ pub fn run_real_ppo_training(
     let actor_init = actor_w.clone();
     let critic_init = critic_w.clone();
 
-    // Compute frozen reference distribution & old_logps on current actor before updates.
+    // Compute frozen reference distribution (ref_w) & old_logps (starting actor_w) before updates.
     let mut old_logps = Vec::with_capacity(total_tokens);
     let mut ref_probs = Vec::with_capacity(total_tokens);
     let mut logits = vec![0.0_f64; v_size];
@@ -1110,13 +1211,23 @@ pub fn run_real_ppo_training(
             *p = e;
             sum_e += e;
         }
-        let log_z = max_l + sum_e.ln();
-        old_logps.push(logits[flat_tgts[t]] - log_z);
         let inv_s = 1.0 / sum_e;
         for p in &mut probs {
             *p *= inv_s;
         }
         ref_probs.push(probs);
+
+        logits.fill(0.0);
+        for (i, &hi) in h.iter().enumerate() {
+            let hf = f64::from(hi);
+            let row = &actor_w[i * v_size..(i + 1) * v_size];
+            for (l, &wv) in logits.iter_mut().zip(row.iter()) {
+                *l += hf * f64::from(wv);
+            }
+        }
+        let max_a = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let sum_ea: f64 = logits.iter().map(|&l| (l - max_a).exp()).sum();
+        old_logps.push(logits[flat_tgts[t]] - (max_a + sum_ea.ln()));
     }
 
     let inv_tok = 1.0_f64 / (total_tokens as f64);
@@ -1125,22 +1236,35 @@ pub fn run_real_ppo_training(
     let mut critic_loss_init = 0.0_f64;
     let mut critic_loss_final = 0.0_f64;
     let mut last_kl = 0.0_f64;
+    let mut first_traj_init_advantages = Vec::new();
+    let mut first_traj_init_returns = Vec::new();
 
     let mut probs_buf = vec![0.0_f64; v_size];
     for step_idx in 0..cfg.steps {
-        // 1. Critic value predictions + exact GAE (N07).
+        // 1. Critic value predictions + strictly per-trajectory isolated GAE (P0-4, N07):
+        //    no cross-trajectory leakage across episode boundaries!
         let values: Vec<f64> = (0..total_tokens)
             .map(|t| dot_head(&critic_w, &flat_h[t * h_dim..(t + 1) * h_dim]))
             .collect();
-        let (advantages, returns) = compute_gae(
-            &token_rewards,
-            &values,
-            0.0,
-            cfg.gamma,
-            cfg.gae_lambda,
-            0.0,
-            1.0,
-        )?;
+        let mut advantages = vec![0.0_f64; total_tokens];
+        let mut returns = vec![0.0_f64; total_tokens];
+        for (ep_idx, &(ep_s, ep_e)) in episode_ranges.iter().enumerate() {
+            let (ep_adv, ep_ret) = compute_gae(
+                &token_rewards[ep_s..ep_e],
+                &values[ep_s..ep_e],
+                0.0,
+                cfg.gamma,
+                cfg.gae_lambda,
+                0.0,
+                1.0,
+            )?;
+            if step_idx == 0 && ep_idx == 0 {
+                first_traj_init_advantages = ep_adv.clone();
+                first_traj_init_returns = ep_ret.clone();
+            }
+            advantages[ep_s..ep_e].copy_from_slice(&ep_adv);
+            returns[ep_s..ep_e].copy_from_slice(&ep_ret);
+        }
 
         // 2. Critic MSE loss & gradient: L_v = 0.5 * mean((V(h) - R)^2)
         let mut critic_loss_sum = 0.0_f64;
@@ -1346,6 +1470,12 @@ pub fn run_real_ppo_training(
         model_id,
         base_sha256: receipt.base_sha256,
         backend: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
+        reward_source_label,
+        reward_digest_sha256,
+        trajectories_used: episode_ranges.len(),
+        per_traj_rewards,
+        first_traj_init_advantages,
+        first_traj_init_returns,
         trainable_params,
         forward_dev: "cpu".to_string(),
         bwd_dev: "cpu".to_string(),
@@ -1362,5 +1492,70 @@ pub fn run_real_ppo_training(
         kl_applied_count: 1,
         actor_l2_delta,
         critic_l2_delta,
+    })
+}
+
+/// Parses a PPO `--rewards <rewards.jsonl>` file mapping each `rollout_id` (or `sample_id`) to
+/// either a terminal scalar `reward` or an explicit per-action `rewards` array (fail-closed on
+/// duplicate keys, missing/non-numeric rewards, or empty file).
+pub fn load_ppo_rewards_jsonl(path: &Path) -> CoreResult<PpoRewardSource> {
+    use tensvode_loader_manifest::sha2::{hex_lower, sha256};
+
+    use crate::rsi_json::{RsiJson, parse_json};
+
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to read PPO --rewards file `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let digest_sha256 = hex_lower(&sha256(raw.as_bytes()));
+    let mut terminal_by_id = BTreeMap::new();
+    let mut per_action_by_id = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj = parse_json(trimmed)?;
+        let key = obj
+            .get("rollout_id")
+            .or_else(|| obj.get("sample_id"))
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "PPO --rewards row missing non-empty `rollout_id` or `sample_id`",
+            ))?
+            .to_string();
+        if terminal_by_id.contains_key(&key) || per_action_by_id.contains_key(&key) {
+            return Err(CoreError::ArtifactVerify(
+                "duplicate rollout_id/sample_id in PPO --rewards file",
+            ));
+        }
+        if let Some(arr) = obj.get("rewards").and_then(RsiJson::as_array) {
+            let mut vals = Vec::with_capacity(arr.len());
+            for el in arr {
+                let v = el.as_f64().ok_or(CoreError::ArtifactVerify(
+                    "PPO --rewards `rewards` array contains non-numeric entry",
+                ))?;
+                vals.push(v);
+            }
+            per_action_by_id.insert(key, vals);
+        } else if let Some(r) = obj.get("reward").and_then(RsiJson::as_f64) {
+            terminal_by_id.insert(key, r);
+        } else {
+            return Err(CoreError::ArtifactVerify(
+                "PPO --rewards row requires finite `reward` or `rewards` array",
+            ));
+        }
+    }
+    if terminal_by_id.is_empty() && per_action_by_id.is_empty() {
+        return Err(CoreError::ArtifactVerify("PPO --rewards JSONL is empty"));
+    }
+    Ok(PpoRewardSource::RewardsJsonl {
+        digest_sha256,
+        terminal_by_id,
+        per_action_by_id,
     })
 }

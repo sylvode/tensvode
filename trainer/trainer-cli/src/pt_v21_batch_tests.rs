@@ -1085,6 +1085,8 @@ fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
         model_dir.to_string_lossy().to_string(),
         "--dataset".into(),
         ds_path.to_string_lossy().to_string(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
         "--steps".into(),
         "3".into(),
         "--lr".into(),
@@ -1094,7 +1096,9 @@ fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
     ])
     .unwrap();
     assert!(
-        ppo_res.contains("mode=real-ppo-model") && ppo_res.contains("kl_applied_count=1"),
+        ppo_res.contains("mode=real-ppo-model")
+            && ppo_res.contains("reward_source=evidence")
+            && ppo_res.contains("kl_applied_count=1"),
         "{ppo_res}"
     );
     let ppo_freeze_actor = execute_tv_train_args(&[
@@ -1104,6 +1108,8 @@ fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
         model_dir.to_string_lossy().to_string(),
         "--dataset".into(),
         ds_path.to_string_lossy().to_string(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
         "--steps".into(),
         "2".into(),
         "--freeze-actor".into(),
@@ -1120,6 +1126,8 @@ fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
         model_dir.to_string_lossy().to_string(),
         "--dataset".into(),
         ds_path.to_string_lossy().to_string(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
         "--steps".into(),
         "2".into(),
         "--freeze-critic".into(),
@@ -1713,6 +1721,223 @@ fn audit_ed6712b_p0_1_p0_2_p0_3_p1_regressions() {
             "cuda".into()
         ])
         .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn audit_v1_1_p0_4_ppo_and_p1_1_qlora_regressions() {
+    use crate::execute_tv_train_args;
+    use crate::rsi_m5_trainers::{
+        PpoRewardSource, RealPpoConfig, load_ppo_rewards_jsonl, run_real_ppo_training,
+    };
+
+    let dir = std::env::temp_dir().join(format!("tv_audit_v11_ppo_qlora_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_dir = dir.join("model");
+    write_synthetic_2layer_hf(&model_dir);
+
+    let make_ppo_cfg = |reward_source: PpoRewardSource| RealPpoConfig {
+        steps: 2,
+        lr: 1e-2,
+        clip_delta: 0.2,
+        beta_kl: 0.05,
+        gamma: 0.99,
+        gae_lambda: 0.95,
+        freeze_actor: false,
+        freeze_critic: false,
+        max_seq_len: 64,
+        seed: 42,
+        run_id: "ppo-v11-test".to_string(),
+        use_cuda: false,
+        reward_source,
+    };
+
+    let line1 = "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s1\",\"rollout_id\":\"ro1\",\"task_family\":\"tf\",\"group_id\":\"g1\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"fix bug\"},{\"role\":\"assistant\",\"content\":\"ok fixed\"}]}\n";
+    let line2 = "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s2\",\"rollout_id\":\"ro2\",\"task_family\":\"tf\",\"group_id\":\"g2\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"check test\"},{\"role\":\"assistant\",\"content\":\"test bad\"}]}\n";
+    let ds_fwd = dir.join("ds_fwd.jsonl");
+    let ds_rev = dir.join("ds_rev.jsonl");
+    std::fs::write(&ds_fwd, format!("{line1}{line2}")).unwrap();
+    std::fs::write(&ds_rev, format!("{line2}{line1}")).unwrap();
+
+    let rew_pos = dir.join("rew_pos.jsonl");
+    let rew_neg = dir.join("rew_neg.jsonl");
+    let rew_rev = dir.join("rew_rev.jsonl");
+    let rew_t2_mut = dir.join("rew_t2_mut.jsonl");
+    std::fs::write(
+        &rew_pos,
+        "{\"rollout_id\":\"ro1\",\"reward\":30.0}\n{\"rollout_id\":\"ro2\",\"reward\":30.0}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &rew_neg,
+        "{\"rollout_id\":\"ro1\",\"reward\":-30.0}\n{\"rollout_id\":\"ro2\",\"reward\":-30.0}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &rew_rev,
+        "{\"rollout_id\":\"ro2\",\"reward\":30.0}\n{\"rollout_id\":\"ro1\",\"reward\":30.0}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &rew_t2_mut,
+        "{\"rollout_id\":\"ro1\",\"reward\":30.0}\n{\"rollout_id\":\"ro2\",\"reward\":-99.0}\n",
+    )
+    .unwrap();
+
+    // 1. Bare `--model --dataset` without `--rewards`/`--evidence`/`--demo` MUST fail closed.
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "ppo".into(),
+            "--model".into(),
+            model_dir.to_string_lossy().to_string(),
+            "--dataset".into(),
+            ds_fwd.to_string_lossy().to_string(),
+        ])
+        .is_err()
+    );
+
+    // 2. Conflicting `--model` + `--trajectory nonexistent` MUST fail closed and write ZERO ckpt!
+    let bogus_ckpt = dir.join("must_not_exist.ckpt");
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "ppo".into(),
+            "--model".into(),
+            model_dir.to_string_lossy().to_string(),
+            "--dataset".into(),
+            ds_fwd.to_string_lossy().to_string(),
+            "--trajectory".into(),
+            dir.join("nonexistent_traj.jsonl")
+                .to_string_lossy()
+                .to_string(),
+            "--save-ckpt".into(),
+            bogus_ckpt.to_string_lossy().to_string(),
+        ])
+        .is_err()
+    );
+    assert!(!bogus_ckpt.exists());
+
+    // 3. `--strict --demo` MUST fail closed.
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "ppo".into(),
+            "--model".into(),
+            model_dir.to_string_lossy().to_string(),
+            "--dataset".into(),
+            ds_fwd.to_string_lossy().to_string(),
+            "--strict".into(),
+            "--demo".into(),
+        ])
+        .is_err()
+    );
+
+    // 4. Positive (+30) vs Negative (-30) real rewards MUST produce DIFFERENT updates & ckpt bytes!
+    let ckpt_pos = dir.join("ppo_pos.ckpt");
+    let ckpt_neg = dir.join("ppo_neg.ckpt");
+    let out_pos = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_fwd.to_string_lossy().to_string(),
+        "--rewards".into(),
+        rew_pos.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--save-ckpt".into(),
+        ckpt_pos.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    let out_neg = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_fwd.to_string_lossy().to_string(),
+        "--rewards".into(),
+        rew_neg.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--save-ckpt".into(),
+        ckpt_neg.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(out_pos.contains("reward_source=rewards"), "{out_pos}");
+    assert!(out_neg.contains("reward_source=rewards"), "{out_neg}");
+    let bytes_pos = std::fs::read(&ckpt_pos).unwrap();
+    let bytes_neg = std::fs::read(&ckpt_neg).unwrap();
+    assert_ne!(
+        bytes_pos, bytes_neg,
+        "P0-4 regression: +30 and -30 rewards produced identical PPO checkpoints!"
+    );
+
+    // 5. Shuffled dataset & rewards MUST produce BIT-IDENTICAL PPO results (order invariance)!
+    let rep_fwd = run_real_ppo_training(
+        &model_dir,
+        &ds_fwd,
+        &make_ppo_cfg(load_ppo_rewards_jsonl(&rew_pos).unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    let rep_rev = run_real_ppo_training(
+        &model_dir,
+        &ds_rev,
+        &make_ppo_cfg(load_ppo_rewards_jsonl(&rew_rev).unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    approx(rep_fwd.actor_loss_final, rep_rev.actor_loss_final, 1e-12);
+    approx(rep_fwd.critic_loss_final, rep_rev.critic_loss_final, 1e-12);
+
+    // 6. Per-trajectory GAE isolation: mutating ro2 reward from +30 to -99 MUST leave ro1's
+    // initial advantages and returns 100% unchanged (diff == 0.0)!
+    let rep_t2_mut = run_real_ppo_training(
+        &model_dir,
+        &ds_fwd,
+        &make_ppo_cfg(load_ppo_rewards_jsonl(&rew_t2_mut).unwrap()),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(!rep_fwd.first_traj_init_advantages.is_empty());
+    assert_eq!(
+        rep_fwd.first_traj_init_advantages,
+        rep_t2_mut.first_traj_init_advantages
+    );
+    assert_eq!(
+        rep_fwd.first_traj_init_returns,
+        rep_t2_mut.first_traj_init_returns
+    );
+    let _ = PpoRewardSource::DemoFixedUnverified;
+
+    // 7. P1-1 QLoRA strict fail-closed guard.
+    assert!(
+        execute_tv_train_args(&[
+            "tv-train".into(),
+            "qlora".into(),
+            "--model".into(),
+            "/nonexistent".into(),
+            "--dataset".into(),
+            "/nonexistent".into(),
+            "--backend".into(),
+            "cuda".into(),
+            "--strict".into(),
+        ])
+        .is_err()
+    );
+    let qlora_demo = execute_tv_train_args(&["tv-train".into(), "qlora".into()]).unwrap();
+    assert!(
+        qlora_demo.contains("mode=demo_unverified") && qlora_demo.contains("actual_backend=cpu"),
+        "{qlora_demo}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

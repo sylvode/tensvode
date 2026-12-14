@@ -200,7 +200,8 @@ extern "C" __global__ void tv_cuda_adamw_step_f32(
     W[i] = w - lr * (m_hat / (sqrtf(v_hat) + eps));
 }
 
-// 6. Dense MatMul forward: Y[M, N] = (accum ? Y : 0) + (Bias ? Bias[col] : 0) + X[M, K] @ W[K, N].
+// 6. 16x16 shared-memory tiled Dense MatMul forward:
+// Y[M, N] = (accum ? Y : 0) + (Bias ? Bias[col] : 0) + X[M, K] @ W[K, N].
 extern "C" __global__ void tv_cuda_matmul_f32(
     const float* __restrict__ X,
     const float* __restrict__ W,
@@ -211,22 +212,41 @@ extern "C" __global__ void tv_cuda_matmul_f32(
     uint32_t n_dim,
     uint32_t accum)
 {
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t row = blockIdx.y;
-    if (col >= n_dim || row >= m_rows) return;
+    __shared__ float As[16][17];
+    __shared__ float Bs[16][17];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t row = blockIdx.y * 16u + ty;
+    uint32_t col = blockIdx.x * 16u + tx;
 
-    float acc = (accum != 0u) ? Y[(uint64_t)row * n_dim + col] : 0.0f;
-    if (Bias != 0) {
-        acc += Bias[col];
+    float acc = 0.0f;
+    for (uint32_t t = 0u; t < k_dim; t += 16u) {
+        uint32_t a_col = t + tx;
+        uint32_t b_row = t + ty;
+        As[ty][tx] = (row < m_rows && a_col < k_dim)
+            ? X[(uint64_t)row * k_dim + a_col]
+            : 0.0f;
+        Bs[ty][tx] = (b_row < k_dim && col < n_dim)
+            ? W[(uint64_t)b_row * n_dim + col]
+            : 0.0f;
+        __syncthreads();
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            acc = fmaf(As[ty][k], Bs[k][tx], acc);
+        }
+        __syncthreads();
     }
-    const float* x_row = X + (uint64_t)row * k_dim;
-    for (uint32_t i = 0u; i < k_dim; ++i) {
-        acc = fmaf(x_row[i], W[(uint64_t)i * n_dim + col], acc);
+    if (row < m_rows && col < n_dim) {
+        uint64_t idx = (uint64_t)row * n_dim + col;
+        float base = (accum != 0u) ? Y[idx] : 0.0f;
+        if (Bias != 0) {
+            base += Bias[col];
+        }
+        Y[idx] = base + acc;
     }
-    Y[(uint64_t)row * n_dim + col] = acc;
 }
 
-// 7. Dense MatMul NT backward: DX[M, K] = (accum ? DX : 0) + G[M, N] @ W[K, N]^T.
+// 7. 16x16 shared-memory tiled Dense MatMul NT backward:
+// DX[M, K] = (accum ? DX : 0) + G[M, N] @ W[K, N]^T.
 extern "C" __global__ void tv_cuda_matmul_nt_f32(
     const float* __restrict__ G,
     const float* __restrict__ W,
@@ -236,20 +256,38 @@ extern "C" __global__ void tv_cuda_matmul_nt_f32(
     uint32_t n_dim,
     uint32_t accum)
 {
-    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t row = blockIdx.y;
-    if (i >= k_dim || row >= m_rows) return;
+    __shared__ float Gs[16][17];
+    __shared__ float Ws[16][17];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t row = blockIdx.y * 16u + ty;
+    uint32_t col = blockIdx.x * 16u + tx;
+    uint32_t w_row = blockIdx.x * 16u + ty;
 
-    const float* g_row = G + (uint64_t)row * n_dim;
-    const float* w_row = W + (uint64_t)i * n_dim;
-    float acc = (accum != 0u) ? DX[(uint64_t)row * k_dim + i] : 0.0f;
-    for (uint32_t c = 0u; c < n_dim; ++c) {
-        acc = fmaf(g_row[c], w_row[c], acc);
+    float acc = 0.0f;
+    for (uint32_t t = 0u; t < n_dim; t += 16u) {
+        uint32_t n_idx = t + tx;
+        Gs[ty][tx] = (row < m_rows && n_idx < n_dim)
+            ? G[(uint64_t)row * n_dim + n_idx]
+            : 0.0f;
+        Ws[ty][tx] = (w_row < k_dim && n_idx < n_dim)
+            ? W[(uint64_t)w_row * n_dim + n_idx]
+            : 0.0f;
+        __syncthreads();
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            acc = fmaf(Gs[ty][k], Ws[tx][k], acc);
+        }
+        __syncthreads();
     }
-    DX[(uint64_t)row * k_dim + i] = acc;
+    if (row < m_rows && col < k_dim) {
+        uint64_t idx = (uint64_t)row * k_dim + col;
+        float base = (accum != 0u) ? DX[idx] : 0.0f;
+        DX[idx] = base + acc;
+    }
 }
 
-// 8. Dense MatMul TN backward: DW[K, N] = (accum ? DW : 0) + X[M, K]^T @ G[M, N].
+// 8. 16x16 shared-memory tiled Dense MatMul TN backward:
+// DW[K, N] = (accum ? DW : 0) + X[M, K]^T @ G[M, N].
 extern "C" __global__ void tv_cuda_matmul_tn_f32(
     const float* __restrict__ X,
     const float* __restrict__ G,
@@ -259,15 +297,34 @@ extern "C" __global__ void tv_cuda_matmul_tn_f32(
     uint32_t n_dim,
     uint32_t accum)
 {
-    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
-    uint32_t i = blockIdx.y;
-    if (col >= n_dim || i >= k_dim) return;
+    __shared__ float Xs[16][17];
+    __shared__ float Gs[16][17];
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t row = blockIdx.y * 16u + ty;
+    uint32_t col = blockIdx.x * 16u + tx;
+    uint32_t x_col = blockIdx.y * 16u + tx;
 
-    float acc = (accum != 0u) ? DW[(uint64_t)i * n_dim + col] : 0.0f;
-    for (uint32_t r = 0u; r < m_rows; ++r) {
-        acc = fmaf(X[(uint64_t)r * k_dim + i], G[(uint64_t)r * n_dim + col], acc);
+    float acc = 0.0f;
+    for (uint32_t t = 0u; t < m_rows; t += 16u) {
+        uint32_t m_idx = t + ty;
+        Xs[ty][tx] = (m_idx < m_rows && x_col < k_dim)
+            ? X[(uint64_t)m_idx * k_dim + x_col]
+            : 0.0f;
+        Gs[ty][tx] = (m_idx < m_rows && col < n_dim)
+            ? G[(uint64_t)m_idx * n_dim + col]
+            : 0.0f;
+        __syncthreads();
+        for (uint32_t r = 0u; r < 16u; ++r) {
+            acc = fmaf(Xs[r][ty], Gs[r][tx], acc);
+        }
+        __syncthreads();
     }
-    DW[(uint64_t)i * n_dim + col] = acc;
+    if (row < k_dim && col < n_dim) {
+        uint64_t idx = (uint64_t)row * n_dim + col;
+        float base = (accum != 0u) ? DW[idx] : 0.0f;
+        DW[idx] = base + acc;
+    }
 }
 
 // 9. Exact LoRA chain-rule dX backward: DX = G W^T + scaling * (G B^T) A^T (Spec §4.1 / PT-04).
@@ -877,6 +934,260 @@ extern "C" __global__ void tv_cuda_grpo_kl_bwd(
         RowMetrics[(uint64_t)r * 3u + 0u] = kl_val;
         RowMetrics[(uint64_t)r * 3u + 1u] = -surr + beta_kl * kl_val;
         RowMetrics[(uint64_t)r * 3u + 2u] = is_clipped;
+    }
+}
+
+// 21. FlashAttention-style O(H * S) tiled causal GQA forward (P1-1: eliminates O(H * S^2) Probs).
+// Stores only Lse[num_q, seq_len] and Out[seq_len, num_q * head_dim]. Block dim MUST be 64.
+extern "C" __global__ void tv_cuda_gqa_flash_fwd(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    float* __restrict__ Out,
+    float* __restrict__ Lse,
+    uint32_t seq_len,
+    uint32_t num_q,
+    uint32_t num_kv,
+    uint32_t head_dim,
+    float scale)
+{
+    uint32_t t = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    if (t >= seq_len || h >= num_q) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t gqa_ratio = num_q / num_kv;
+    uint32_t kvh = h / gqa_ratio;
+    const float* q_vec = Q + ((uint64_t)t * num_q + h) * head_dim;
+    float* out_vec = Out + ((uint64_t)t * num_q + h) * head_dim;
+
+    __shared__ float sh_scores[64];
+    __shared__ float sh_red[64];
+
+    float m_i = -3.402823466e+38f;
+    float l_i = 0.0f;
+
+    for (uint32_t tile_start = 0u; tile_start <= t; tile_start += 64u) {
+        uint32_t s = tile_start + tid;
+        float sc = -3.402823466e+38f;
+        if (s <= t) {
+            const float* k_vec = K + ((uint64_t)s * num_kv + kvh) * head_dim;
+            float dot = 0.0f;
+            for (uint32_t d = 0u; d < head_dim; ++d) {
+                dot = fmaf(q_vec[d], k_vec[d], dot);
+            }
+            sc = dot * scale;
+        }
+        sh_scores[tid] = sc;
+        sh_red[tid] = sc;
+        __syncthreads();
+        for (uint32_t stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride && sh_red[tid + stride] > sh_red[tid]) {
+                sh_red[tid] = sh_red[tid + stride];
+            }
+            __syncthreads();
+        }
+        float tile_max = sh_red[0];
+        float m_new = (tile_max > m_i) ? tile_max : m_i;
+        float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
+
+        float p = (s <= t) ? expf(sh_scores[tid] - m_new) : 0.0f;
+        sh_scores[tid] = p;
+        sh_red[tid] = p;
+        __syncthreads();
+        for (uint32_t stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) sh_red[tid] += sh_red[tid + stride];
+            __syncthreads();
+        }
+        float tile_sum = sh_red[0];
+        l_i = l_i * alpha + tile_sum;
+        m_i = m_new;
+
+        uint32_t tile_len = (t + 1u - tile_start < 64u) ? (t + 1u - tile_start) : 64u;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            float acc = (tile_start == 0u) ? 0.0f : (out_vec[d] * alpha);
+            for (uint32_t j = 0u; j < tile_len; ++j) {
+                acc = fmaf(
+                    sh_scores[j],
+                    V[((uint64_t)(tile_start + j) * num_kv + kvh) * head_dim + d],
+                    acc
+                );
+            }
+            out_vec[d] = acc;
+        }
+        __syncthreads();
+    }
+
+    float inv_l = 1.0f / l_i;
+    for (uint32_t d = tid; d < head_dim; d += 64u) {
+        out_vec[d] *= inv_l;
+    }
+    if (tid == 0u) {
+        Lse[(uint64_t)h * seq_len + t] = m_i + logf(l_i);
+    }
+}
+
+// 22. FlashAttention-style O(H * S) causal GQA backward pass 1:
+// Computes Delta[h, t] = dot(DOut, Out) and DQ[t, h, d] by recomputing p_{t,s} on-the-fly from Lse.
+// Block dim MUST be 64.
+extern "C" __global__ void tv_cuda_gqa_flash_bwd_dq(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const float* __restrict__ Out,
+    const float* __restrict__ Lse,
+    const float* __restrict__ DOut,
+    float* __restrict__ DQ,
+    float* __restrict__ Delta,
+    uint32_t seq_len,
+    uint32_t num_q,
+    uint32_t num_kv,
+    uint32_t head_dim,
+    float scale)
+{
+    uint32_t t = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    if (t >= seq_len || h >= num_q) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t gqa_ratio = num_q / num_kv;
+    uint32_t kvh = h / gqa_ratio;
+    const float* q_vec = Q + ((uint64_t)t * num_q + h) * head_dim;
+    const float* out_vec = Out + ((uint64_t)t * num_q + h) * head_dim;
+    const float* do_vec = DOut + ((uint64_t)t * num_q + h) * head_dim;
+    float* dq_vec = DQ + ((uint64_t)t * num_q + h) * head_dim;
+
+    __shared__ float sh_ds[64];
+    __shared__ float sh_red[64];
+
+    float local_delta = 0.0f;
+    for (uint32_t d = tid; d < head_dim; d += 64u) {
+        local_delta = fmaf(do_vec[d], out_vec[d], local_delta);
+        dq_vec[d] = 0.0f;
+    }
+    sh_red[tid] = local_delta;
+    __syncthreads();
+    for (uint32_t stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) sh_red[tid] += sh_red[tid + stride];
+        __syncthreads();
+    }
+    float delta = sh_red[0];
+    if (tid == 0u) {
+        Delta[(uint64_t)h * seq_len + t] = delta;
+    }
+
+    float lse = Lse[(uint64_t)h * seq_len + t];
+    for (uint32_t tile_start = 0u; tile_start <= t; tile_start += 64u) {
+        uint32_t s = tile_start + tid;
+        if (s <= t) {
+            const float* k_vec = K + ((uint64_t)s * num_kv + kvh) * head_dim;
+            const float* v_vec = V + ((uint64_t)s * num_kv + kvh) * head_dim;
+            float qk = 0.0f;
+            float dp = 0.0f;
+            for (uint32_t d = 0u; d < head_dim; ++d) {
+                qk = fmaf(q_vec[d], k_vec[d], qk);
+                dp = fmaf(do_vec[d], v_vec[d], dp);
+            }
+            float p = expf(qk * scale - lse);
+            sh_ds[tid] = p * (dp - delta) * scale;
+        } else {
+            sh_ds[tid] = 0.0f;
+        }
+        __syncthreads();
+
+        uint32_t tile_len = (t + 1u - tile_start < 64u) ? (t + 1u - tile_start) : 64u;
+        for (uint32_t d = tid; d < head_dim; d += 64u) {
+            float acc = dq_vec[d];
+            for (uint32_t j = 0u; j < tile_len; ++j) {
+                acc = fmaf(
+                    sh_ds[j],
+                    K[((uint64_t)(tile_start + j) * num_kv + kvh) * head_dim + d],
+                    acc
+                );
+            }
+            dq_vec[d] = acc;
+        }
+        __syncthreads();
+    }
+}
+
+// 23. FlashAttention-style O(H * S) deterministic causal GQA backward pass 2 (zero atomics):
+// Computes DK[s, kvh, d] and DV[s, kvh, d] by recomputing p_{t,s} and dS_{t,s} from Lse and Delta.
+// Block dim MUST be 64.
+extern "C" __global__ void tv_cuda_gqa_flash_bwd_dkv(
+    const float* __restrict__ Q,
+    const float* __restrict__ K,
+    const float* __restrict__ V,
+    const float* __restrict__ Lse,
+    const float* __restrict__ Delta,
+    const float* __restrict__ DOut,
+    float* __restrict__ DK,
+    float* __restrict__ DV,
+    uint32_t seq_len,
+    uint32_t num_q,
+    uint32_t num_kv,
+    uint32_t head_dim,
+    float scale)
+{
+    uint32_t s = blockIdx.x;
+    uint32_t kvh = blockIdx.y;
+    if (s >= seq_len || kvh >= num_kv) return;
+
+    uint32_t tid = threadIdx.x;
+    uint32_t gqa_ratio = num_q / num_kv;
+    uint32_t h_start = kvh * gqa_ratio;
+    uint32_t h_end = h_start + gqa_ratio;
+
+    const float* k_vec = K + ((uint64_t)s * num_kv + kvh) * head_dim;
+    const float* v_vec = V + ((uint64_t)s * num_kv + kvh) * head_dim;
+    float* dk_vec = DK + ((uint64_t)s * num_kv + kvh) * head_dim;
+    float* dv_vec = DV + ((uint64_t)s * num_kv + kvh) * head_dim;
+
+    __shared__ float sh_p[64];
+    __shared__ float sh_ds[64];
+
+    for (uint32_t d = tid; d < head_dim; d += 64u) {
+        dk_vec[d] = 0.0f;
+        dv_vec[d] = 0.0f;
+    }
+
+    for (uint32_t h = h_start; h < h_end; ++h) {
+        for (uint32_t tile_start = s; tile_start < seq_len; tile_start += 64u) {
+            uint32_t t = tile_start + tid;
+            if (t < seq_len) {
+                const float* q_vec = Q + ((uint64_t)t * num_q + h) * head_dim;
+                const float* do_vec = DOut + ((uint64_t)t * num_q + h) * head_dim;
+                float qk = 0.0f;
+                float dp = 0.0f;
+                for (uint32_t d = 0u; d < head_dim; ++d) {
+                    qk = fmaf(q_vec[d], k_vec[d], qk);
+                    dp = fmaf(do_vec[d], v_vec[d], dp);
+                }
+                float lse = Lse[(uint64_t)h * seq_len + t];
+                float delta = Delta[(uint64_t)h * seq_len + t];
+                float p = expf(qk * scale - lse);
+                sh_p[tid] = p;
+                sh_ds[tid] = p * (dp - delta) * scale;
+            } else {
+                sh_p[tid] = 0.0f;
+                sh_ds[tid] = 0.0f;
+            }
+            __syncthreads();
+
+            uint32_t tile_len = (seq_len - tile_start < 64u) ? (seq_len - tile_start) : 64u;
+            for (uint32_t d = tid; d < head_dim; d += 64u) {
+                float dk_acc = dk_vec[d];
+                float dv_acc = dv_vec[d];
+                for (uint32_t j = 0u; j < tile_len; ++j) {
+                    uint64_t q_idx = ((uint64_t)(tile_start + j) * num_q + h) * head_dim + d;
+                    dk_acc = fmaf(sh_ds[j], Q[q_idx], dk_acc);
+                    dv_acc = fmaf(sh_p[j], DOut[q_idx], dv_acc);
+                }
+                dk_vec[d] = dk_acc;
+                dv_vec[d] = dv_acc;
+            }
+            __syncthreads();
+        }
     }
 }
 "#;

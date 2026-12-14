@@ -1325,6 +1325,8 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
         &[
             "--model",
             "--dataset",
+            "--evidence",
+            "--rewards",
             "--trajectory",
             "--steps",
             "--clip-delta",
@@ -1339,16 +1341,77 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             "--save-ckpt",
             "--backend",
         ],
-        &["--demo", "--freeze-actor", "--freeze-critic"],
+        &["--demo", "--strict", "--freeze-actor", "--freeze-critic"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.05, None)?;
     let lr = parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?;
+    let is_demo = has_flag(args, "--demo");
+    let is_strict = has_flag(args, "--strict");
+    if is_strict && is_demo {
+        return Err(CoreError::Config("strict PPO refuses --demo fixed rewards"));
+    }
     if let Some(model_dir) = extract_opt_str(args, "--model")? {
+        if extract_opt_str(args, "--trajectory")?.is_some() {
+            return Err(CoreError::Config(
+                "conflicting flags: model-backed PPO uses --evidence <tv-evidence-v1.jsonl> or --rewards <rewards.jsonl>, not offline --trajectory",
+            ));
+        }
         let ds_path = extract_opt_str(args, "--dataset")?.ok_or(CoreError::Config(
             "model-backed ppo with --model requires --dataset <prx-trajectory-v1.jsonl>",
         ))?;
+        let ev_opt = extract_opt_str(args, "--evidence")?;
+        let rew_opt = extract_opt_str(args, "--rewards")?;
+        let reward_source = match (ev_opt, rew_opt, is_demo) {
+            (Some(_), Some(_), _) => {
+                return Err(CoreError::Config(
+                    "conflicting PPO reward sources: pass either --evidence or --rewards, not both",
+                ));
+            }
+            (Some(ev_p), None, _) => {
+                let raw_ev = std::fs::read_to_string(ev_p).map_err(|e| {
+                    CoreError::IoError(format!("failed to read PPO --evidence `{ev_p}`: {e}"))
+                })?;
+                let digest_sha256 = tensvode_loader_manifest::sha2::hex_lower(
+                    &tensvode_loader_manifest::sha2::sha256(raw_ev.as_bytes()),
+                );
+                let evidences = load_evidence_jsonl(Path::new(ev_p))?;
+                let (rewards, _, _) =
+                    evaluate_evidence_batch_for_rft_and_grpo(&evidences, evidences.len().max(1));
+                let mut by_rollout_id = std::collections::BTreeMap::new();
+                for (ev, rw) in evidences.iter().zip(rewards.iter()) {
+                    if !rw.evidence_valid || !rw.eligible_rl {
+                        return Err(CoreError::ArtifactVerify(
+                            "PPO --evidence contains invalid or RL-ineligible record (refusing update)",
+                        ));
+                    }
+                    let Some(tot) = rw.total else {
+                        return Err(CoreError::ArtifactVerify(
+                            "PPO --evidence record missing numeric total reward",
+                        ));
+                    };
+                    if by_rollout_id.insert(ev.rollout_id.clone(), tot).is_some() {
+                        return Err(CoreError::ArtifactVerify(
+                            "duplicate rollout_id in PPO --evidence file",
+                        ));
+                    }
+                }
+                crate::rsi_m5_trainers::PpoRewardSource::Evidence {
+                    digest_sha256,
+                    by_rollout_id,
+                }
+            }
+            (None, Some(rew_p), _) => {
+                crate::rsi_m5_trainers::load_ppo_rewards_jsonl(Path::new(rew_p))?
+            }
+            (None, None, true) => crate::rsi_m5_trainers::PpoRewardSource::DemoFixedUnverified,
+            (None, None, false) => {
+                return Err(CoreError::Config(
+                    "model-backed PPO requires explicit reward source: --evidence <tv-evidence-v1.jsonl> or --rewards <rewards.jsonl> (or explicit --demo without --strict)",
+                ));
+            }
+        };
         let cfg = crate::rsi_m5_trainers::RealPpoConfig {
             steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
             lr,
@@ -1364,6 +1427,7 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
                 .unwrap_or("ppo-run")
                 .to_string(),
             use_cuda: act_be == "cuda",
+            reward_source,
         };
         let rep = crate::rsi_m5_trainers::run_real_ppo_training(
             Path::new(model_dir),
@@ -1372,11 +1436,20 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
             extract_opt_str(args, "--save-ckpt")?.map(Path::new),
         )?;
+        let rew_summary: Vec<String> = rep
+            .per_traj_rewards
+            .iter()
+            .map(|r| format!("{r:.3}"))
+            .collect();
         return Ok(format!(
-            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} tokens={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=ppo_actor_critic_heads trainable_params={} forward_dev={} bwd_dev={} opt_dev={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
+            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} reward_source={} reward_digest={} trajectories={} per_traj_rewards=[{}] tokens={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=ppo_actor_critic_heads trainable_params={} forward_dev={} bwd_dev={} opt_dev={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
             rep.backend,
             rep.model_id,
             &rep.base_sha256[..12],
+            rep.reward_source_label,
+            &rep.reward_digest_sha256[..12],
+            rep.trajectories_used,
+            rew_summary.join(","),
             rep.tokens,
             rep.start_step,
             rep.steps_executed,

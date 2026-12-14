@@ -346,7 +346,7 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         d_q: u64,
         d_k: u64,
         d_v: u64,
-        d_probs: u64,
+        d_lse: u64,
         d_attn_ctx: u64,
         d_x_mid: u64,
         d_n2: u64,
@@ -443,7 +443,7 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             d_q: sess.alloc_managed(max_seq * q_dim * 4)?,
             d_k: sess.alloc_managed(max_seq * kv_dim * 4)?,
             d_v: sess.alloc_managed(max_seq * kv_dim * 4)?,
-            d_probs: sess.alloc_managed(num_q * max_seq * max_seq * 4)?,
+            d_lse: sess.alloc_managed(num_q * max_seq * 4)?,
             d_attn_ctx: sess.alloc_managed(max_seq * q_dim * 4)?,
             d_x_mid: sess.alloc_managed(max_seq * h_dim * 4)?,
             d_n2: sess.alloc_managed(max_seq * h_dim * 4)?,
@@ -492,13 +492,19 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         });
     }
 
+    // P1-1: Chunk LM-head logits + grad_logits to <= 128 MiB and keep attention scratch O(H * S).
+    const LM_HEAD_VRAM_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+    let ce_chunk_tokens = (LM_HEAD_VRAM_BUDGET_BYTES / (2 * v_dim.max(1) * 4))
+        .max(1)
+        .min(max_seq);
+
     // Shared backward scratch buffers on GPU.
     let d_tgts = sess.alloc_managed(max_seq * 4)?;
     let d_fh = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_rf = sess.alloc_managed(max_seq * 4)?;
-    let d_logits = sess.alloc_managed(max_seq * v_dim * 4)?;
-    let d_dlogits = sess.alloc_managed(max_seq * v_dim * 4)?;
-    let d_row_losses = sess.alloc_managed(max_seq * 4)?;
+    let d_logits = sess.alloc_managed(ce_chunk_tokens * v_dim * 4)?;
+    let d_dlogits = sess.alloc_managed(ce_chunk_tokens * v_dim * 4)?;
+    let d_row_losses = sess.alloc_managed(ce_chunk_tokens * 4)?;
     let d_dfh = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dx = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dact = sess.alloc_managed(max_seq * f_dim * 4)?;
@@ -508,15 +514,17 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     let d_tmp_h = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dx_mid = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dattn_ctx = sess.alloc_managed(max_seq * q_dim * 4)?;
-    let d_dscore = sess.alloc_managed(num_q * max_seq * max_seq * 4)?;
+    let d_delta = sess.alloc_managed(num_q * max_seq * 4)?;
     let d_dq = sess.alloc_managed(max_seq * q_dim * 4)?;
     let d_dk = sess.alloc_managed(max_seq * kv_dim * 4)?;
     let d_dv = sess.alloc_managed(max_seq * kv_dim * 4)?;
     let d_dn1 = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dx_prev = sess.alloc_managed(max_seq * h_dim * 4)?;
 
+    let attn_workspace_bytes = (cache_slots + 1) * num_q * max_seq * 4;
+    let peak_vram_alloc_bytes = sess.allocated_vram_bytes();
     let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let mut host_losses = vec![0.0_f32; max_seq];
+    let mut host_losses = vec![0.0_f32; ce_chunk_tokens];
 
     // Helper: runs one GQA+FFN layer forward on GPU (`d_x_in -> d_x_out`), populating `lc`.
     let forward_layer_gpu = |sess: &tensvode_cuda_core::CudaTrainBackwardSession,
@@ -599,12 +607,12 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             lw.rope_theta,
             false,
         )?;
-        sess.launch_causal_gqa_fwd(
+        sess.launch_gqa_flash_fwd(
             lc.d_q,
             lc.d_k,
             lc.d_v,
-            lc.d_probs,
             lc.d_attn_ctx,
+            lc.d_lse,
             seq_len as u32,
             num_q as u32,
             num_kv as u32,
@@ -743,27 +751,49 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             h_dim as u32,
             model.final_norm.eps,
         )?;
-        sess.launch_matmul_f32(
-            d_fh,
-            d_wlm,
-            0,
-            d_logits,
-            seq_len as u32,
-            h_dim as u32,
-            v_dim as u32,
-            false,
-        )?;
-        sess.launch_chunked_ce_fwd_bwd(
-            d_logits,
-            d_tgts,
-            d_dlogits,
-            d_row_losses,
-            seq_len as u32,
-            v_dim as u32,
-            inv_sup,
-        )?;
-        sess.download_f32(d_row_losses, &mut host_losses[..seq_len])?;
-        let loss: f64 = host_losses[..seq_len].iter().map(|&v| f64::from(v)).sum();
+        let mut loss = 0.0_f64;
+        let mut off = 0_usize;
+        while off < seq_len {
+            let chunk = (seq_len - off).min(ce_chunk_tokens);
+            let fh_off = d_fh + ((off * h_dim * 4) as u64);
+            let tgts_off = d_tgts + ((off * 4) as u64);
+            let dfh_off = d_dfh + ((off * h_dim * 4) as u64);
+            sess.launch_matmul_f32(
+                fh_off,
+                d_wlm,
+                0,
+                d_logits,
+                chunk as u32,
+                h_dim as u32,
+                v_dim as u32,
+                false,
+            )?;
+            sess.launch_chunked_ce_fwd_bwd(
+                d_logits,
+                tgts_off,
+                d_dlogits,
+                d_row_losses,
+                chunk as u32,
+                v_dim as u32,
+                inv_sup,
+            )?;
+            sess.download_f32(d_row_losses, &mut host_losses[..chunk])?;
+            for &v in &host_losses[..chunk] {
+                loss += f64::from(v);
+            }
+            if do_backward {
+                sess.launch_matmul_nt_f32(
+                    d_dlogits,
+                    d_wlm,
+                    dfh_off,
+                    chunk as u32,
+                    h_dim as u32,
+                    v_dim as u32,
+                    false,
+                )?;
+            }
+            off += chunk;
+        }
         if !loss.is_finite() {
             return Err(CoreError::NumericalFault(
                 "non-finite CUDA multi-layer LoRA loss (N09 aborted)",
@@ -773,15 +803,6 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             return Ok(loss);
         }
 
-        sess.launch_matmul_nt_f32(
-            d_dlogits,
-            d_wlm,
-            d_dfh,
-            seq_len as u32,
-            h_dim as u32,
-            v_dim as u32,
-            false,
-        )?;
         sess.launch_rmsnorm_bwd(
             top_out,
             d_gf,
@@ -1039,13 +1060,14 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                 )?;
             }
 
-            sess.launch_causal_gqa_bwd(
+            sess.launch_gqa_flash_bwd(
                 lc.d_q,
                 lc.d_k,
                 lc.d_v,
-                lc.d_probs,
+                lc.d_attn_ctx,
+                lc.d_lse,
+                d_delta,
                 d_dattn_ctx,
-                d_dscore,
                 d_dq,
                 d_dk,
                 d_dv,
@@ -1165,10 +1187,13 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     let beta2 = 0.999_f32;
     let eps = 1e-8_f32;
     let mut steps_executed = 0_usize;
+    let mut tokens_processed = 0_usize;
+    let train_t0 = std::time::Instant::now();
 
     while (global_step as usize) < cfg.steps {
         let (x0, tgts_i32, sup_cnt) = &prefix_hiddens[sampler_cursor % prefix_hiddens.len()];
         sampler_cursor += 1;
+        tokens_processed += tgts_i32.len();
         let _ = run_sample_gpu(&sess, x0, tgts_i32, *sup_cnt, true, &mut host_losses)?;
 
         let mut g_sq = 0.0_f64;
@@ -1235,6 +1260,17 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         global_step += 1;
         steps_executed += 1;
     }
+    let train_secs = train_t0.elapsed().as_secs_f64();
+    let step_ms = if steps_executed > 0 {
+        (train_secs * 1_000.0) / (steps_executed as f64)
+    } else {
+        0.0
+    };
+    let tok_per_s = if train_secs > 0.0 {
+        (tokens_processed as f64) / train_secs
+    } else {
+        0.0
+    };
 
     let mut diag_after_sum = 0.0_f64;
     for (x0, tgts_i32, sup_cnt) in &prefix_hiddens {
@@ -1360,6 +1396,11 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         supervised_tokens,
         diag_loss_before,
         diag_loss_after,
+        attn_workspace_bytes,
+        ce_chunk_tokens,
+        peak_vram_alloc_bytes,
+        step_ms,
+        tok_per_s,
     })
 }
 
