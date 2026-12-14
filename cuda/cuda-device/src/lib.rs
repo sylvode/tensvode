@@ -3,10 +3,12 @@
 //! P2P interconnect matrix, and zero-SDK runtime driver probe.
 
 pub mod driver_ffi;
+pub mod nvrtc;
 
 pub use driver_ffi::{
     CUDA_ERROR_NOT_READY, CUDA_SUCCESS, DynamicCudaDriver, probe_cudarc_dynamic_init,
 };
+pub use nvrtc::{CompiledPtxModule, DynamicNvrtc, compile_cuda_source_to_ptx};
 
 use std::path::Path;
 use tensvode_backend_device::{BackendKind, DeviceDescriptor};
@@ -26,14 +28,33 @@ impl SmVersion {
     pub const AMPERE_SM86: Self = Self { major: 8, minor: 6 };
     pub const ADA_SM89: Self = Self { major: 8, minor: 9 };
     pub const HOPPER_SM90: Self = Self { major: 9, minor: 0 };
+    pub const BLACKWELL_SM100: Self = Self {
+        major: 10,
+        minor: 0,
+    };
+    pub const BLACKWELL_SM120: Self = Self {
+        major: 12,
+        minor: 0,
+    };
+
+    #[must_use]
+    pub fn compute_arch_flag(self) -> String {
+        format!("compute_{}{}", self.major, self.minor)
+    }
+
+    #[must_use]
+    pub fn sm_arch_tag(self) -> String {
+        format!("sm_{}{}", self.major, self.minor)
+    }
 }
 
-/// Explicit CI & toolchain track separation between Volta SM70 and SM75/SM80+.
+/// Explicit CI & toolchain track separation between Volta SM70, Turing SM75, SM80+, and Blackwell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CudaGenerationTrack {
     VoltaSm70PinnedCuda12_9,
     TuringSm75Int8TensorCore,
     ModernSm80PlusAsyncMma,
+    BlackwellSm100PlusNvfp4,
 }
 
 /// Multi-GPU peer-to-peer link capability between two `DeviceId`s.
@@ -122,6 +143,7 @@ pub struct CudaDeviceProfile {
     pub has_tensor_cores_fp16: bool,
     pub has_native_bf16: bool,
     pub has_native_fp8: bool,
+    pub has_native_nvfp4: bool,
     pub has_cp_async: bool,
     pub has_tma_wgmma: bool,
 }
@@ -132,6 +154,7 @@ impl CudaDeviceProfile {
         let is_sm80_plus = sm.major >= 8;
         let is_sm89_plus = sm.major > 8 || (sm.major == 8 && sm.minor >= 9);
         let is_sm90_plus = sm.major >= 9;
+        let is_sm100_plus = sm.major >= 10;
         let mut dtypes = vec![DType::FP32, DType::FP16, DType::INT8, DType::INT32];
         if is_sm80_plus {
             dtypes.push(DType::BF16);
@@ -140,7 +163,7 @@ impl CudaDeviceProfile {
             dtypes.push(DType::FP8E4M3);
             dtypes.push(DType::FP8E5M2);
         }
-        let arch_tag = format!("sm_{}{}", sm.major, sm.minor);
+        let arch_tag = sm.sm_arch_tag();
         let (name, max_smem) = match (sm.major, sm.minor) {
             (7, 0) => ("NVIDIA Tesla V100 (Volta SM70)", 96 * 1024),
             (7, 5) => ("NVIDIA T4 (Turing SM75)", 64 * 1024),
@@ -148,12 +171,16 @@ impl CudaDeviceProfile {
             (8, 6) => ("NVIDIA A10 / RTX 3090 (Ampere SM86)", 99 * 1024),
             (8, 9) => ("NVIDIA L40S / RTX 4090 (Ada SM89)", 99 * 1024),
             (9, 0) => ("NVIDIA H100 (Hopper SM90)", 227 * 1024),
+            (10, 0) => ("NVIDIA B200 (Blackwell SM100)", 227 * 1024),
+            (12, 0) => ("NVIDIA RTX 5090 (Blackwell SM120)", 227 * 1024),
             _ => ("NVIDIA CUDA GPU", 48 * 1024),
         };
         let track = if sm == SmVersion::VOLTA_SM70 {
             CudaGenerationTrack::VoltaSm70PinnedCuda12_9
         } else if sm.major == 7 {
             CudaGenerationTrack::TuringSm75Int8TensorCore
+        } else if is_sm100_plus {
+            CudaGenerationTrack::BlackwellSm100PlusNvfp4
         } else {
             CudaGenerationTrack::ModernSm80PlusAsyncMma
         };
@@ -176,6 +203,7 @@ impl CudaDeviceProfile {
             has_tensor_cores_fp16: sm.major >= 7,
             has_native_bf16: is_sm80_plus,
             has_native_fp8: is_sm89_plus,
+            has_native_nvfp4: is_sm100_plus,
             has_cp_async: is_sm80_plus,
             has_tma_wgmma: is_sm90_plus,
         }

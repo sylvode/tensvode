@@ -119,10 +119,16 @@ impl InferenceRuntime {
     ) -> Self {
         let batch_scheduler = default_scheduler_for_model(&model);
         let resident_session =
-            RuntimeExecutor::try_create_resident_session(&model, backend.as_ref())
-                .ok()
-                .flatten()
-                .map(Mutex::new);
+            match RuntimeExecutor::try_create_resident_session(&model, backend.as_ref()) {
+                Ok(sess) => sess.map(Mutex::new),
+                Err(err) => {
+                    eprintln!(
+                        "[tv-resident] backend={} init fell back to non-resident path: {err}",
+                        backend.descriptor().name
+                    );
+                    None
+                }
+            };
         Self {
             model,
             tokenizer,
@@ -169,6 +175,11 @@ impl InferenceRuntime {
             Some(b) => b,
             None => unreachable!("test runtime constructed without hardware backend"),
         }
+    }
+
+    #[must_use]
+    pub fn has_resident_session(&self) -> bool {
+        self.resident_session.is_some()
     }
 
     #[must_use]

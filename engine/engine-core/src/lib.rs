@@ -37,6 +37,21 @@ impl TensvodeEngine {
         self.runtime.model()
     }
 
+    #[must_use]
+    pub fn backend_name(&self) -> &str {
+        &self.runtime.backend().descriptor().name
+    }
+
+    #[must_use]
+    pub fn backend_arch_tag(&self) -> &str {
+        &self.runtime.backend().descriptor().arch_tag
+    }
+
+    #[must_use]
+    pub fn has_resident_session(&self) -> bool {
+        self.runtime.has_resident_session()
+    }
+
     pub fn generate(&self, req: &GenerateRequest) -> CoreResult<GenerateResponse> {
         let cancel = CancellationToken::new();
         self.runtime.generate_streaming(req, &cancel, |_| Ok(()))

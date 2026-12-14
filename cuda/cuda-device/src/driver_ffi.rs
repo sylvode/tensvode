@@ -52,6 +52,17 @@ type CuLaunchKernelFn = unsafe extern "C" fn(
     *mut *mut c_void,
 ) -> c_int;
 type CuGraphLaunchFn = unsafe extern "C" fn(usize, usize) -> c_int;
+type CuDevicePrimaryCtxRetainFn = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
+type CuDevicePrimaryCtxReleaseV2Fn = unsafe extern "C" fn(c_int) -> c_int;
+type CuCtxSetCurrentFn = unsafe extern "C" fn(usize) -> c_int;
+type CuDeviceGetNameFn = unsafe extern "C" fn(*mut c_char, c_int, c_int) -> c_int;
+type CuMemGetInfoV2Fn = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
+type CuMemcpyDtoDAsyncV2Fn = unsafe extern "C" fn(u64, u64, usize, usize) -> c_int;
+type CuStreamBeginCaptureV2Fn = unsafe extern "C" fn(usize, c_uint) -> c_int;
+type CuStreamEndCaptureFn = unsafe extern "C" fn(usize, *mut usize) -> c_int;
+type CuGraphInstantiateWithFlagsFn = unsafe extern "C" fn(*mut usize, usize, u64) -> c_int;
+type CuGraphDestroyFn = unsafe extern "C" fn(usize) -> c_int;
+type CuGraphExecDestroyFn = unsafe extern "C" fn(usize) -> c_int;
 
 /// Dynamically loaded CUDA Driver API table (`Send + Sync`, keeping `Library` alive for the table's lifetime).
 pub struct DynamicCudaDriver {
@@ -82,6 +93,17 @@ pub struct DynamicCudaDriver {
     cu_module_unload: CuModuleUnloadFn,
     cu_launch_kernel: CuLaunchKernelFn,
     cu_graph_launch: CuGraphLaunchFn,
+    cu_device_primary_ctx_retain: Option<CuDevicePrimaryCtxRetainFn>,
+    cu_device_primary_ctx_release: Option<CuDevicePrimaryCtxReleaseV2Fn>,
+    cu_ctx_set_current: Option<CuCtxSetCurrentFn>,
+    cu_device_get_name: Option<CuDeviceGetNameFn>,
+    cu_mem_get_info_v2: Option<CuMemGetInfoV2Fn>,
+    cu_memcpy_dtod_async_v2: Option<CuMemcpyDtoDAsyncV2Fn>,
+    cu_stream_begin_capture_v2: Option<CuStreamBeginCaptureV2Fn>,
+    cu_stream_end_capture: Option<CuStreamEndCaptureFn>,
+    cu_graph_instantiate_with_flags: Option<CuGraphInstantiateWithFlagsFn>,
+    cu_graph_destroy: Option<CuGraphDestroyFn>,
+    cu_graph_exec_destroy: Option<CuGraphExecDestroyFn>,
 }
 
 impl core::fmt::Debug for DynamicCudaDriver {
@@ -159,6 +181,22 @@ impl DynamicCudaDriver {
                 cu_module_unload: load_sym(&lib, b"cuModuleUnload\0")?,
                 cu_launch_kernel: load_sym(&lib, b"cuLaunchKernel\0")?,
                 cu_graph_launch: load_sym(&lib, b"cuGraphLaunch\0")?,
+                cu_device_primary_ctx_retain: load_sym(&lib, b"cuDevicePrimaryCtxRetain\0").ok(),
+                cu_device_primary_ctx_release: load_sym(&lib, b"cuDevicePrimaryCtxRelease_v2\0")
+                    .or_else(|_| load_sym(&lib, b"cuDevicePrimaryCtxRelease\0"))
+                    .ok(),
+                cu_ctx_set_current: load_sym(&lib, b"cuCtxSetCurrent\0").ok(),
+                cu_device_get_name: load_sym(&lib, b"cuDeviceGetName\0").ok(),
+                cu_mem_get_info_v2: load_sym(&lib, b"cuMemGetInfo_v2\0").ok(),
+                cu_memcpy_dtod_async_v2: load_sym(&lib, b"cuMemcpyDtoDAsync_v2\0").ok(),
+                cu_stream_begin_capture_v2: load_sym(&lib, b"cuStreamBeginCapture_v2\0")
+                    .or_else(|_| load_sym(&lib, b"cuStreamBeginCapture\0"))
+                    .ok(),
+                cu_stream_end_capture: load_sym(&lib, b"cuStreamEndCapture\0").ok(),
+                cu_graph_instantiate_with_flags: load_sym(&lib, b"cuGraphInstantiateWithFlags\0")
+                    .ok(),
+                cu_graph_destroy: load_sym(&lib, b"cuGraphDestroy\0").ok(),
+                cu_graph_exec_destroy: load_sym(&lib, b"cuGraphExecDestroy\0").ok(),
                 _lib: lib,
             }
         };
@@ -225,6 +263,9 @@ impl DynamicCudaDriver {
             let mut prof =
                 CudaDeviceProfile::for_architecture(DeviceId(ordinal as u16), sm, vram_gib);
             prof.descriptor.total_memory.0 = total_bytes;
+            if let Some(hw_name) = self.device_name(ordinal as usize) {
+                prof.descriptor.name = format!("{hw_name} ({})", sm.sm_arch_tag());
+            }
             profiles.push(prof);
         }
         Ok(profiles)
@@ -549,6 +590,287 @@ impl DynamicCudaDriver {
             });
         }
         Ok(())
+    }
+
+    /// Queries the hardware device name via `cuDeviceGetName` when supported by the loaded driver.
+    #[must_use]
+    pub fn device_name(&self, ordinal: usize) -> Option<String> {
+        let get_name = self.cu_device_get_name?;
+        let mut dev: c_int = 0;
+        // SAFETY: `dev` is a valid stack output pointer.
+        if unsafe { (self.cu_device_get)(&mut dev, ordinal as c_int) } != CUDA_SUCCESS {
+            return None;
+        }
+        let mut buf = [0_u8; 128];
+        // SAFETY: `buf` is a 128-byte writable NUL-terminated output buffer.
+        if unsafe { get_name(buf.as_mut_ptr().cast(), buf.len() as c_int, dev) } != CUDA_SUCCESS {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        let name = String::from_utf8_lossy(&buf[..end]).trim().to_string();
+        if name.is_empty() { None } else { Some(name) }
+    }
+
+    /// Retains the device primary CUDA context and binds it to the calling thread.
+    /// Required on real NVIDIA drivers before `cuMemAlloc_v2` / `cuStreamCreate` / `cuModuleLoadData`.
+    pub fn retain_and_set_primary_context(&self, ordinal: usize) -> CoreResult<usize> {
+        let Some(retain) = self.cu_device_primary_ctx_retain else {
+            return Ok(0);
+        };
+        let mut dev: c_int = 0;
+        // SAFETY: `dev` receives the CUDA device handle for `ordinal`.
+        if unsafe { (self.cu_device_get)(&mut dev, ordinal as c_int) } != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(ordinal as u16),
+                reason: "cuDeviceGet failed while retaining primary CUDA context",
+            });
+        }
+        let mut ctx: usize = 0;
+        // SAFETY: `ctx` receives the retained primary `CUcontext` handle.
+        let rc = unsafe { retain(&mut ctx, dev) };
+        if rc != CUDA_SUCCESS || ctx == 0 {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(ordinal as u16),
+                reason: "cuDevicePrimaryCtxRetain failed",
+            });
+        }
+        self.set_current_context(ctx)?;
+        Ok(ctx)
+    }
+
+    /// Binds an existing `CUcontext` to the calling OS thread (essential for multi-threaded `tv serve`).
+    pub fn set_current_context(&self, raw_ctx: usize) -> CoreResult<()> {
+        if raw_ctx == 0 {
+            return Ok(());
+        }
+        let Some(set_cur) = self.cu_ctx_set_current else {
+            return Ok(());
+        };
+        // SAFETY: `raw_ctx` is a valid retained primary `CUcontext`.
+        let rc = unsafe { set_cur(raw_ctx) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuCtxSetCurrent failed",
+            });
+        }
+        Ok(())
+    }
+
+    /// Releases a previously retained primary context for `ordinal`.
+    pub fn release_primary_context(&self, ordinal: usize) {
+        let Some(release) = self.cu_device_primary_ctx_release else {
+            return;
+        };
+        let mut dev: c_int = 0;
+        // SAFETY: Releases reference count acquired by `retain_and_set_primary_context`.
+        unsafe {
+            if (self.cu_device_get)(&mut dev, ordinal as c_int) == CUDA_SUCCESS {
+                let _ = release(dev);
+            }
+        }
+    }
+
+    /// Returns `(free_bytes, total_bytes)` on the active CUDA context when supported.
+    #[must_use]
+    pub fn mem_info(&self) -> Option<(usize, usize)> {
+        let mem_info = self.cu_mem_get_info_v2?;
+        let mut free_b: usize = 0;
+        let mut total_b: usize = 0;
+        // SAFETY: Valid stack output pointers.
+        if unsafe { mem_info(&mut free_b, &mut total_b) } == CUDA_SUCCESS {
+            Some((free_b, total_b))
+        } else {
+            None
+        }
+    }
+
+    /// Asynchronous device-to-device byte copy on `raw_stream`.
+    pub fn memcpy_dtod_async(
+        &self,
+        dst_dptr: u64,
+        src_dptr: u64,
+        byte_len: usize,
+        raw_stream: usize,
+    ) -> CoreResult<()> {
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let copy_fn = self.cu_memcpy_dtod_async_v2.ok_or(CoreError::Unsupported(
+            "cuMemcpyDtoDAsync_v2 not exposed by loaded CUDA driver",
+        ))?;
+        // SAFETY: Caller ensures `dst_dptr` and `src_dptr` hold at least `byte_len` device bytes.
+        let rc = unsafe { copy_fn(dst_dptr, src_dptr, byte_len, raw_stream) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuMemcpyDtoDAsync_v2 failed",
+            });
+        }
+        Ok(())
+    }
+
+    /// Loads a persistent PTX or CUBIN module (`ptx_or_cubin` must be NUL-terminated for PTX text).
+    pub fn load_module(&self, ptx_nul: &[u8]) -> CoreResult<usize> {
+        if ptx_nul.is_empty() {
+            return Err(CoreError::InvalidLayout("empty CUDA module image"));
+        }
+        let mut module: usize = 0;
+        // SAFETY: `ptx_nul` points to a valid PTX/CUBIN module image.
+        let rc = unsafe { (self.cu_module_load_data)(&mut module, ptx_nul.as_ptr().cast()) };
+        if rc != CUDA_SUCCESS || module == 0 {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuModuleLoadData failed",
+            });
+        }
+        Ok(module)
+    }
+
+    /// Resolves a kernel symbol (`symbol_nul` must end with `\0`) from a loaded `CUmodule`.
+    pub fn get_function(&self, module: usize, symbol_nul: &[u8]) -> CoreResult<usize> {
+        if module == 0 || !symbol_nul.ends_with(b"\0") {
+            return Err(CoreError::InvalidLayout(
+                "invalid CUDA module handle or non-NUL kernel symbol",
+            ));
+        }
+        let mut func: usize = 0;
+        // SAFETY: `module` is valid and `symbol_nul` is NUL-terminated.
+        let rc =
+            unsafe { (self.cu_module_get_function)(&mut func, module, symbol_nul.as_ptr().cast()) };
+        if rc != CUDA_SUCCESS || func == 0 {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuModuleGetFunction failed",
+            });
+        }
+        Ok(func)
+    }
+
+    /// Unloads a persistent `CUmodule`.
+    pub fn unload_module(&self, module: usize) {
+        if module != 0 {
+            // SAFETY: Releases module returned by `load_module`.
+            unsafe {
+                let _ = (self.cu_module_unload)(module);
+            }
+        }
+    }
+
+    /// Launches a pre-resolved `CUfunction` with arbitrary typed parameter pointers on `raw_stream`.
+    ///
+    /// # Safety
+    /// Every pointer in `kernel_params` must point to a live stack/heap value whose layout matches
+    /// the corresponding kernel parameter in `func` until `cuLaunchKernel` returns.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn launch_kernel_raw(
+        &self,
+        func: usize,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_bytes: u32,
+        raw_stream: usize,
+        kernel_params: &mut [*mut c_void],
+    ) -> CoreResult<()> {
+        // SAFETY: Upheld by caller contract.
+        let rc = unsafe {
+            (self.cu_launch_kernel)(
+                func,
+                grid[0].max(1),
+                grid[1].max(1),
+                grid[2].max(1),
+                block[0].max(1),
+                block[1].max(1),
+                block[2].max(1),
+                shared_bytes,
+                raw_stream,
+                kernel_params.as_mut_ptr(),
+                core::ptr::null_mut(),
+            )
+        };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuLaunchKernel failed",
+            });
+        }
+        Ok(())
+    }
+
+    /// Begins CUDA stream graph capture (`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1`).
+    pub fn stream_begin_capture(&self, raw_stream: usize) -> CoreResult<()> {
+        let begin_fn = self
+            .cu_stream_begin_capture_v2
+            .ok_or(CoreError::Unsupported(
+                "cuStreamBeginCapture_v2 not available",
+            ))?;
+        // SAFETY: Captures subsequent launches on `raw_stream` in thread-local mode.
+        let rc = unsafe { begin_fn(raw_stream, 1) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuStreamBeginCapture_v2 failed",
+            });
+        }
+        Ok(())
+    }
+
+    /// Ends stream capture and returns the captured `CUgraph` handle.
+    pub fn stream_end_capture(&self, raw_stream: usize) -> CoreResult<usize> {
+        let end_fn = self
+            .cu_stream_end_capture
+            .ok_or(CoreError::Unsupported("cuStreamEndCapture not available"))?;
+        let mut graph: usize = 0;
+        // SAFETY: Completes capture on `raw_stream` and writes `CUgraph`.
+        let rc = unsafe { end_fn(raw_stream, &mut graph) };
+        if rc != CUDA_SUCCESS || graph == 0 {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuStreamEndCapture failed",
+            });
+        }
+        Ok(graph)
+    }
+
+    /// Instantiates a captured `CUgraph` into a replayable `CUgraphExec`.
+    pub fn graph_instantiate(&self, raw_graph: usize) -> CoreResult<usize> {
+        let inst_fn = self
+            .cu_graph_instantiate_with_flags
+            .ok_or(CoreError::Unsupported(
+                "cuGraphInstantiateWithFlags not available",
+            ))?;
+        let mut exec: usize = 0;
+        // SAFETY: Instantiates `raw_graph` with default flags = 0.
+        let rc = unsafe { inst_fn(&mut exec, raw_graph, 0) };
+        if rc != CUDA_SUCCESS || exec == 0 {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuGraphInstantiateWithFlags failed",
+            });
+        }
+        Ok(exec)
+    }
+
+    pub fn graph_destroy(&self, raw_graph: usize) {
+        if raw_graph != 0 {
+            if let Some(f) = self.cu_graph_destroy {
+                // SAFETY: Releases `CUgraph`.
+                unsafe {
+                    let _ = f(raw_graph);
+                }
+            }
+        }
+    }
+
+    pub fn graph_exec_destroy(&self, raw_exec: usize) {
+        if raw_exec != 0 {
+            if let Some(f) = self.cu_graph_exec_destroy {
+                // SAFETY: Releases `CUgraphExec`.
+                unsafe {
+                    let _ = f(raw_exec);
+                }
+            }
+        }
     }
 }
 

@@ -4,7 +4,10 @@
 //! clean `CoreError::Unsupported` on driverless hosts, and supporting SM70/SM80/SM90 simulation for CI.
 
 use std::sync::Arc;
-use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
+use tensvode_backend_core::{
+    BackendResidentLayerWeights, BackendResidentSpec, ComputeBackend, ExecutionContext,
+    LogicalOpKind, ResidentDecodeSession,
+};
 use tensvode_backend_device::{CapabilityMaturityTier, DeviceDescriptor, OrthogonalCapabilityAxes};
 use tensvode_core_dtype::DType;
 use tensvode_core_error::{CoreError, CoreResult};
@@ -14,7 +17,8 @@ use tensvode_cuda_device::{
 };
 use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
 use tensvode_cuda_kernels::{
-    PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL, select_pipeline_strategy,
+    CudaResidentDecodeSession, CudaResidentLayerWeightsRef, CudaResidentPrecision,
+    CudaResidentSpec, PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL, select_pipeline_strategy,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -23,6 +27,7 @@ pub struct CudaBackendHandle {
     profile: CudaDeviceProfile,
     axes: OrthogonalCapabilityAxes,
     driver: Option<Arc<DynamicCudaDriver>>,
+    primary_ctx: usize,
     allow_host_simulation: bool,
 }
 
@@ -57,11 +62,14 @@ impl CudaBackendHandle {
                 },
             },
             driver: None,
+            primary_ctx: 0,
             allow_host_simulation: false,
         }
     }
 
-    /// Binds `CudaBackendHandle` directly to a live `DynamicCudaDriver` and device ordinal.
+    /// Binds `CudaBackendHandle` directly to a live `DynamicCudaDriver` and device ordinal,
+    /// retaining and binding the device's primary CUDA context so allocations and launches succeed
+    /// on real NVIDIA hardware (SM70 V100 through SM120 Blackwell).
     pub fn try_from_dynamic_driver(
         driver: Arc<DynamicCudaDriver>,
         ordinal: usize,
@@ -73,6 +81,7 @@ impl CudaBackendHandle {
             .ok_or(CoreError::Unsupported(
                 "requested CUDA device ordinal out of range",
             ))?;
+        let primary_ctx = driver.retain_and_set_primary_context(ordinal)?;
         Ok(Self {
             profile,
             axes: OrthogonalCapabilityAxes {
@@ -82,11 +91,20 @@ impl CudaBackendHandle {
                 maturity_tier: CapabilityMaturityTier::HardwareMeasured,
             },
             driver: Some(driver),
+            primary_ctx,
             allow_host_simulation: false,
         })
     }
 
-    /// Instantiates a specific SM generation (`VOLTA_SM70`, `AMPERE_SM80`, `HOPPER_SM90`) in host-simulated verification mode.
+    /// Exposes the underlying `DynamicCudaDriver` and retained primary `CUcontext` for resident engines.
+    #[must_use]
+    pub fn live_driver_and_ctx(&self) -> Option<(Arc<DynamicCudaDriver>, usize)> {
+        self.driver
+            .as_ref()
+            .map(|d| (Arc::clone(d), self.primary_ctx))
+    }
+
+    /// Instantiates a specific SM generation (`VOLTA_SM70`, `AMPERE_SM80`, `HOPPER_SM90`, `BLACKWELL_SM120`) in host-simulated verification mode.
     #[must_use]
     pub fn new_simulated_for_ci(sm: SmVersion, vram_gib: usize) -> Self {
         Self {
@@ -98,6 +116,7 @@ impl CudaBackendHandle {
                 maturity_tier: CapabilityMaturityTier::CorrectnessVerified,
             },
             driver: None,
+            primary_ctx: 0,
             allow_host_simulation: true,
         }
     }
@@ -172,6 +191,7 @@ impl ComputeBackend for CudaBackendHandle {
         }
 
         if let Some(drv) = &self.driver {
+            drv.set_current_context(self.primary_ctx)?;
             let stream = drv.create_stream()?;
             let da = drv.alloc_device_bytes((a.len() * 4).max(256))?;
             let db = drv.alloc_device_bytes((b.len() * 4).max(256))?;
@@ -231,6 +251,7 @@ impl ComputeBackend for CudaBackendHandle {
         }
 
         if let Some(drv) = &self.driver {
+            drv.set_current_context(self.primary_ctx)?;
             let rows = x.len() / hidden;
             let stream = drv.create_stream()?;
             let dx = drv.alloc_device_bytes((x.len() * 4).max(256))?;
@@ -271,6 +292,95 @@ impl ComputeBackend for CudaBackendHandle {
         let zeros = vec![0.0_f32; x.len()];
         let (_, normed) = cuda_fused_add_rmsnorm_f32(x, &zeros, weight, eps, hidden)?;
         Ok(normed)
+    }
+
+    fn create_resident_decode_session(
+        &self,
+        spec: &BackendResidentSpec,
+        embed_table: &[f32],
+        layers: &[BackendResidentLayerWeights<'_>],
+        final_norm: &[f32],
+        lm_head_w: &[f32],
+    ) -> CoreResult<Option<Box<dyn ResidentDecodeSession>>> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Ok(None);
+        }
+        let Some(drv) = &self.driver else {
+            return Ok(None);
+        };
+        let cuda_spec = CudaResidentSpec {
+            vocab_size: spec.vocab_size,
+            hidden_dim: spec.hidden_dim,
+            num_layers: spec.num_layers,
+            num_q_heads: spec.num_q_heads,
+            num_kv_heads: spec.num_kv_heads,
+            head_dim: spec.head_dim,
+            ffn_dim: spec.ffn_dim,
+            max_seq_len: spec.max_seq_len,
+            rms_eps: spec.rms_eps,
+            rope_theta: spec.rope_theta,
+        };
+        let cuda_layers: Vec<CudaResidentLayerWeightsRef<'_>> = layers
+            .iter()
+            .map(|l| CudaResidentLayerWeightsRef {
+                attn_norm: l.attn_norm,
+                q_w: l.q_w,
+                k_w: l.k_w,
+                v_w: l.v_w,
+                o_w: l.o_w,
+                q_bias: l.q_bias,
+                k_bias: l.k_bias,
+                v_bias: l.v_bias,
+                ffn_norm: l.ffn_norm,
+                gate_w: l.gate_w,
+                up_w: l.up_w,
+                down_w: l.down_w,
+            })
+            .collect();
+        let precision = match std::env::var("TV_CUDA_QUANT")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "q4" | "q4_0" => CudaResidentPrecision::Q4_0,
+            _ => CudaResidentPrecision::Fp16,
+        };
+        let session = CudaResidentDecodeSession::new(
+            Arc::clone(drv),
+            self.primary_ctx,
+            self.profile.sm,
+            cuda_spec,
+            embed_table,
+            &cuda_layers,
+            final_norm,
+            lm_head_w,
+            precision,
+        )?;
+        eprintln!(
+            "[tv-cuda] resident decode active: {} ({}) quant={:?} vram={:.1} MiB compiler={}",
+            self.profile.descriptor.name,
+            self.profile.sm.sm_arch_tag(),
+            precision,
+            session.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
+            session.compiler_used(),
+        );
+        Ok(Some(Box::new(CudaResidentSessionAdapter(session))))
+    }
+}
+
+struct CudaResidentSessionAdapter(CudaResidentDecodeSession);
+
+impl ResidentDecodeSession for CudaResidentSessionAdapter {
+    fn reset_kv(&mut self) {
+        self.0.reset_kv();
+    }
+
+    fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.0.step_token_logits(token_id, pos)
+    }
+
+    fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.0.step_token_argmax(token_id, pos)
     }
 }
 

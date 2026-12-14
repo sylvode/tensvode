@@ -2,11 +2,18 @@
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
 pub mod cuda_quant_fa;
+pub mod cuda_resident;
+pub mod cuda_resident_src;
 pub use cuda_quant_fa::{
     CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,
     CudaDeviceExpertMap, CudaExpertKey, CudaQuantKernelSpec, CudaSlotBinding,
     cuda_quant_fa_kernel_catalog, validate_ptx_module,
 };
+pub use cuda_resident::{
+    CUDA_Q4_0_BLOCK_BYTES, CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession,
+    CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,
+};
+pub use cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};

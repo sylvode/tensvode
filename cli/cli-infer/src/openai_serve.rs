@@ -1269,7 +1269,20 @@ impl ServeBackend {
                     "cpu-inkling2"
                 }
             }
-            Self::Tier0(_) => "tier0-cpu",
+            Self::Tier0(engine) => {
+                if engine.has_resident_session() {
+                    let tag = engine.backend_arch_tag();
+                    if tag.starts_with("sm_") {
+                        "cuda-resident"
+                    } else if tag.starts_with("apple") {
+                        "metal-resident"
+                    } else {
+                        "gpu-resident"
+                    }
+                } else {
+                    "tier0-cpu"
+                }
+            }
             #[cfg(test)]
             Self::Mock(_) => "metal-qwen4",
         }

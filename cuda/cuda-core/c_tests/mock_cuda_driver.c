@@ -59,6 +59,42 @@ int cuDeviceCanAccessPeer(int *canAccessPeer, int dev, int peerDev) {
     return MOCK_CUDA_SUCCESS;
 }
 
+int cuDevicePrimaryCtxRetain(size_t *pctx, int dev) {
+    if (!pctx || dev < 0 || dev >= 2) return 1;
+    *pctx = 0xC700u + (size_t)dev;
+    return MOCK_CUDA_SUCCESS;
+}
+
+int cuDevicePrimaryCtxRelease_v2(int dev) {
+    return (dev >= 0 && dev < 2) ? MOCK_CUDA_SUCCESS : 1;
+}
+
+int cuCtxSetCurrent(size_t ctx) {
+    return (ctx != 0) ? MOCK_CUDA_SUCCESS : 1;
+}
+
+int cuDeviceGetName(char *name, int len, int dev) {
+    if (!name || len <= 0) return 1;
+    const char *src = (dev == 0) ? "Tesla V100-SXM2-32GB" : "NVIDIA A100-SXM4-80GB";
+    strncpy(name, src, (size_t)(len - 1));
+    name[len - 1] = '\0';
+    return MOCK_CUDA_SUCCESS;
+}
+
+int cuMemGetInfo_v2(size_t *free_b, size_t *total_b) {
+    if (!free_b || !total_b) return 1;
+    *total_b = (size_t)32 << 30;
+    *free_b = (size_t)30 << 30;
+    return MOCK_CUDA_SUCCESS;
+}
+
+int cuMemcpyDtoDAsync_v2(uint64_t dstDevice, uint64_t srcDevice, size_t ByteCount, size_t hStream) {
+    (void)hStream;
+    if (!dstDevice || !srcDevice) return 1;
+    memcpy((void *)(uintptr_t)dstDevice, (const void *)(uintptr_t)srcDevice, ByteCount);
+    return MOCK_CUDA_SUCCESS;
+}
+
 int cuMemAlloc_v2(uint64_t *dptr, size_t bytesize) {
     if (!dptr || bytesize == 0) return 1;
     void *p = calloc(1, bytesize);
