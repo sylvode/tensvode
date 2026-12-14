@@ -1,6 +1,6 @@
 # Tensvode Hardware Benchmarks
 
-Authoritative, live-updated performance ledger for Tensvode. Every new verified measurement on local or remote hardware is appended here alongside its date, commit SHA, hardware profile, and runtime configuration.
+Authoritative, live-updated performance ledger for Tensvode. Every verified measurement is separated by workload regime (**Cold Prefill**, **L1 Prefix Cache**, **NVMe SSD KV Cache**, **Pure Autoregressive Decode**, **Speculative Decode**, and **Real-GPU Post-Training**) alongside its date, commit SHA, hardware profile, and runtime configuration. Speedup multipliers are reported **only against same-GPU, same-model baselines** (never cross-GPU ratios).
 
 ---
 
@@ -158,16 +158,16 @@ One unified zero-SDK NVRTC CUDA resident engine (`cuda_resident` + `cuda_gguf_kq
 
 With zero-division 2D-grid `__shared__` GGML dequantization, eager cuBLAS Tensor Core prefill (`CUDA_PREFILL_MAX_CHUNK = 512`), `TV_MAX_SEQ_LEN` resident support, GPU-resident MoE executors (`cuda_inkling2`, `cuda_qwen4`), and GPU Prefix-Cache Multi-Slot Continuous Batching (`B = 1..32`):
 
-#### Resident Sparse MoE Breakthrough (`10x–30x` over `85c1ce5` Slab Baseline)
+#### Resident Sparse MoE Breakthrough (Same-GPU Speedups vs `85c1ce5` Slab Baseline)
 
-| Model | NVIDIA GPU | Decode Throughput | TTFT | VRAM | Speedup vs Baseline |
-| :--- | :--- | :---: | :---: | :---: | :---: |
-| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`135.31 tok/s`** (`7.4 ms/tok`) | `111.0 ms` | `19.74 GiB` | **30.27x** (`4.47 -> 135.31`) |
-| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`131.90 tok/s`** (`7.6 ms/tok`) | `114.8 ms` | `19.74 GiB` | **29.51x** (`4.47 -> 131.90`) |
-| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **H100 80 GB HBM3** (`sm_90`) | **`112.85 tok/s`** (`8.9 ms/tok`) | `136.1 ms` | `19.74 GiB` | **25.25x** decode · **51.65x** TTFT |
-| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 5090 32 GB** (`sm_120`) | **`115.85 tok/s`** (`8.6 ms/tok`) | `119.8 ms` | `15.83 GiB` | **12.63x** (`9.17 -> 115.85`) |
-| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`93.12 tok/s`** (`10.7 ms/tok`) | `156.4 ms` | `15.83 GiB` | **10.15x** (`max_seq = 8192`) |
-| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** (`11.0 ms/tok`) | `154.2 ms` | `16.58 GiB` | **9.94x** (`max_seq = 32768`) |
+| Model | NVIDIA GPU | Decode Throughput | TTFT | VRAM | Same-GPU Speedup vs `85c1ce5` Slab |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **H100 80 GB HBM3** (`sm_90`) | **`112.85 tok/s`** (`8.9 ms/tok`) | `136.1 ms` | `19.74 GiB` | **25.25x** decode (`4.47 -> 112.85`) · **51.65x** TTFT |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`135.31 tok/s`** (`7.4 ms/tok`) | `111.0 ms` | `19.74 GiB` | N/A (no same-GPU `85c1ce5` slab baseline) |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`131.90 tok/s`** (`7.6 ms/tok`) | `114.8 ms` | `19.74 GiB` | N/A (no same-GPU `85c1ce5` slab baseline) |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 5090 32 GB** (`sm_120`) | **`115.85 tok/s`** (`8.6 ms/tok`) | `119.8 ms` | `15.83 GiB` | **12.63x** decode (`9.17 -> 115.85`) |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`93.12 tok/s`** (`10.7 ms/tok`) | `156.4 ms` | `15.83 GiB` | N/A (`max_seq = 8192`; no same-GPU `85c1ce5` slab) |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** (`11.0 ms/tok`) | `154.2 ms` | `16.58 GiB` | N/A (`max_seq = 32768`; no same-GPU `85c1ce5` slab) |
 
 #### `Qwen2.5-7B-Instruct-Q4_K_M` cuBLAS Prefill A/B & Multi-Slot Continuous Batching (`B = 1..32`)
 

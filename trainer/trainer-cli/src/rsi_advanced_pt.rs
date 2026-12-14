@@ -441,3 +441,199 @@ pub fn write_immutable_evidence_bundle(
         .map_err(|e| CoreError::IoError(e.to_string()))?;
     Ok(hex_lower(&sha256(sums.as_bytes())))
 }
+
+/// TV-01: Strict paired outcome with explicit `(root_task, trial_id)` and independent origin cluster.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedPairedOutcome {
+    pub root_task: String,
+    pub trial_id: String,
+    pub origin_cluster: String,
+    pub base_passed: bool,
+    pub cand_passed: bool,
+}
+
+/// TV-01: Bound statistical policy for independent cluster bootstrap decisions.
+#[derive(Clone, Debug)]
+pub struct StrictBootstrapPolicy {
+    pub bootstrap_iters: usize,
+    pub seed: u64,
+    pub min_delta_pp: f64,
+    pub min_independent_clusters: usize,
+    pub reject_duplicate_task_trials: bool,
+}
+
+impl Default for StrictBootstrapPolicy {
+    fn default() -> Self {
+        Self {
+            bootstrap_iters: 10_000,
+            seed: 42,
+            min_delta_pp: 5.0,
+            min_independent_clusters: 20,
+            reject_duplicate_task_trials: true,
+        }
+    }
+}
+
+/// TV-01: Strict independent cluster bootstrap report distinguishing raw records, unique
+/// `(root_task, trial_id)` pairs, unique tasks, and independent origin clusters.
+#[derive(Clone, Debug)]
+pub struct StrictBootstrapReport {
+    pub raw_records: usize,
+    pub duplicate_rows_rejected: usize,
+    pub unique_task_trials: usize,
+    pub unique_tasks: usize,
+    pub independent_clusters: usize,
+    pub min_independent_clusters: usize,
+    pub both_pass: usize,
+    pub cand_only: usize,
+    pub base_only: usize,
+    pub both_fail: usize,
+    pub base_rate: f64,
+    pub cand_rate: f64,
+    pub delta_pp: f64,
+    pub ci95_low_pp: f64,
+    pub ci95_high_pp: f64,
+    pub bootstrap_iters: usize,
+    pub seed: u64,
+    pub meets_cluster_floor: bool,
+    pub meets_gain_threshold: bool,
+    pub blind_gain_proven: bool,
+}
+
+/// TV-01: Deduplicates/rejects repeated `(root_task, trial_id)` rows, maps each task to its
+/// independent `origin_cluster` (optionally overridden by a trusted task manifest), runs
+/// cluster-level bootstrap with equal cluster weighting, and ONLY grants `blind_gain_proven`
+/// when `independent_clusters >= policy.min_independent_clusters` (NEVER raw row count!).
+pub fn evaluate_paired_cluster_bootstrap_strict(
+    outcomes: &[VerifiedPairedOutcome],
+    trusted_origin_map: Option<&BTreeMap<String, String>>,
+    policy: &StrictBootstrapPolicy,
+) -> CoreResult<StrictBootstrapReport> {
+    if outcomes.is_empty() || policy.bootstrap_iters == 0 {
+        return Err(CoreError::Config(
+            "strict paired bootstrap requires non-empty outcomes and bootstrap_iters >= 1",
+        ));
+    }
+    if policy.min_independent_clusters == 0 || !policy.min_delta_pp.is_finite() {
+        return Err(CoreError::Config("invalid strict bootstrap policy"));
+    }
+
+    let mut seen_pairs: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
+    let mut unique_tasks_set: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
+    let mut by_cluster: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut duplicate_rows_rejected = 0_usize;
+    let mut both_pass = 0_usize;
+    let mut cand_only = 0_usize;
+    let mut base_only = 0_usize;
+    let mut both_fail = 0_usize;
+
+    for o in outcomes {
+        let rt = o.root_task.trim();
+        let tr = o.trial_id.trim();
+        if rt.is_empty() || tr.is_empty() {
+            return Err(CoreError::ArtifactVerify(
+                "paired outcome missing non-empty root_task or trial_id",
+            ));
+        }
+        let pair_key = (rt.to_string(), tr.to_string());
+        if !seen_pairs.insert(pair_key) {
+            duplicate_rows_rejected += 1;
+            if policy.reject_duplicate_task_trials {
+                return Err(CoreError::ArtifactVerify(
+                    "duplicate (root_task, trial_id) detected in paired outcomes (refusing inflated sample count)",
+                ));
+            }
+            continue;
+        }
+        let cluster_id = if let Some(map) = trusted_origin_map {
+            map.get(rt).cloned().ok_or(CoreError::ArtifactVerify(
+                "root_task absent from trusted --task-manifest",
+            ))?
+        } else if !o.origin_cluster.trim().is_empty() {
+            o.origin_cluster.trim().to_string()
+        } else {
+            rt.to_string()
+        };
+        unique_tasks_set.insert(rt.to_string());
+        match (o.base_passed, o.cand_passed) {
+            (true, true) => both_pass += 1,
+            (false, true) => cand_only += 1,
+            (true, false) => base_only += 1,
+            (false, false) => both_fail += 1,
+        }
+        let d = (if o.cand_passed { 1.0 } else { 0.0 }) - (if o.base_passed { 1.0 } else { 0.0 });
+        by_cluster.entry(cluster_id).or_default().push(d);
+    }
+
+    let unique_task_trials = seen_pairs.len();
+    if unique_task_trials == 0 {
+        return Err(CoreError::Config("zero unique paired task-trial outcomes"));
+    }
+
+    let n = unique_task_trials as f64;
+    let base_rate = ((both_pass + base_only) as f64) / n;
+    let cand_rate = ((both_pass + cand_only) as f64) / n;
+    let delta_pp = (cand_rate - base_rate) * 100.0;
+
+    // Equal weight per independent cluster so multi-trial single-cluster inflation cannot bias CI.
+    let cluster_means: Vec<f64> = by_cluster
+        .values()
+        .map(|ds| ds.iter().sum::<f64>() / (ds.len().max(1) as f64))
+        .collect();
+    let k = cluster_means.len();
+
+    let (ci95_low_pp, ci95_high_pp) = if k < 2 {
+        // Degenerate single-cluster case: never claim positive statistical significance!
+        (f64::NEG_INFINITY, delta_pp)
+    } else {
+        let mut samples = Vec::with_capacity(policy.bootstrap_iters);
+        let mut st = policy.seed ^ 0x5456_424F_4F54_3231_u64;
+        for _ in 0..policy.bootstrap_iters {
+            let mut sum_m = 0.0_f64;
+            for _ in 0..k {
+                st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let idx = ((z ^ (z >> 31)) as usize) % k;
+                sum_m += cluster_means[idx];
+            }
+            samples.push((sum_m / (k as f64)) * 100.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        let lo_idx = ((policy.bootstrap_iters as f64) * 0.025).floor() as usize;
+        let hi_idx = (((policy.bootstrap_iters as f64) * 0.975).floor() as usize)
+            .min(policy.bootstrap_iters - 1);
+        (samples[lo_idx], samples[hi_idx])
+    };
+
+    let meets_cluster_floor = k >= policy.min_independent_clusters;
+    let meets_gain_threshold =
+        k >= 2 && delta_pp >= policy.min_delta_pp && ci95_low_pp.is_finite() && ci95_low_pp > 0.0;
+    let blind_gain_proven = meets_cluster_floor && meets_gain_threshold;
+
+    Ok(StrictBootstrapReport {
+        raw_records: outcomes.len(),
+        duplicate_rows_rejected,
+        unique_task_trials,
+        unique_tasks: unique_tasks_set.len(),
+        independent_clusters: k,
+        min_independent_clusters: policy.min_independent_clusters,
+        both_pass,
+        cand_only,
+        base_only,
+        both_fail,
+        base_rate,
+        cand_rate,
+        delta_pp,
+        ci95_low_pp,
+        ci95_high_pp,
+        bootstrap_iters: policy.bootstrap_iters,
+        seed: policy.seed,
+        meets_cluster_floor,
+        meets_gain_threshold,
+        blind_gain_proven,
+    })
+}

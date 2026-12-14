@@ -23,6 +23,8 @@ use crate::lora_adapter::{
 
 /// Schema version for on-disk multi-layer LoRA adapter bundles (`tv-lora-v2`).
 pub const TV_LORA_V2_SCHEMA_VERSION: &str = "tv-lora-v2";
+/// Schema version for on-disk deployable LM-head replacement bundles (`tv-head-v1`, TV-12).
+pub const TV_HEAD_V1_SCHEMA_VERSION: &str = "tv-head-v1";
 
 /// One target projection inside a [`MultiLoraAdapterBundle`].
 #[derive(Clone, Debug, PartialEq)]
@@ -56,12 +58,142 @@ pub struct MultiLoraAdapterBundle {
     pub targets: Vec<MultiLoraTargetEntry>,
 }
 
-/// Unified loaded LoRA adapter covering both single-layer (`tv-lora-v1`) and
-/// multi-layer (`tv-lora-v2`) cryptographically verified bundles.
+/// Cryptographically verified LM-head replacement bundle (`tv-head-v1`, TV-12).
+/// Exported by `tv-train export` from real SFT/DPO/GRPO head-only checkpoints and loadable
+/// directly by `tv serve --adapter`, hot-swap stage/activate/rollback, and `tv-train eval`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadV1AdapterBundle {
+    pub schema_version: String,
+    pub artifact_id: String,
+    pub run_id: String,
+    pub base_model_id: String,
+    pub base_sha256: String,
+    pub candidate_sha256: String,
+    pub head_weights: Vec<f32>,
+}
+
+impl HeadV1AdapterBundle {
+    /// Loads and cryptographically verifies a `tv-head-v1` directory (`tv-candidate-manifest.json`
+    /// + `head_weights.bin`).
+    pub fn load_from_dir(artifact_dir: &Path) -> CoreResult<Self> {
+        let manifest_path = artifact_dir.join("tv-candidate-manifest.json");
+        let head_path = artifact_dir.join("head_weights.bin");
+        let raw_manifest = std::fs::read_to_string(&manifest_path).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read tv-head-v1 manifest {}: {e}",
+                manifest_path.display()
+            ))
+        })?;
+        let raw_bin = std::fs::read(&head_path).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read tv-head-v1 weights {}: {e}",
+                head_path.display()
+            ))
+        })?;
+        let root = parse_v2_json(&raw_manifest)?;
+        let kind = req_jstr(&root, "artifact_kind")?;
+        if kind != TV_HEAD_V1_SCHEMA_VERSION {
+            return Err(CoreError::ArtifactVerify(
+                "tv-candidate-manifest.json is not a tv-head-v1 deployable artifact",
+            ));
+        }
+        let artifact_id = req_jstr(&root, "artifact_id")?;
+        let run_id = opt_jstr(&root, "run_id");
+        let base_model_id = req_jstr(&root, "parent_model_id")?;
+        let base_sha256 = req_jstr(&root, "parent_base_sha256")?;
+        let candidate_sha256 = req_jstr(&root, "candidate_sha256")?;
+        let actual_sha = hex_lower(&sha256(&raw_bin));
+        if actual_sha != candidate_sha256 {
+            return Err(CoreError::ArtifactCorrupted(
+                "tv-head-v1 head_weights.bin SHA-256 mismatch (tampered or truncated)",
+            ));
+        }
+        let tensors =
+            root.get("tensors")
+                .and_then(V2Json::as_array)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "tv-head-v1 manifest missing tensors array",
+                ))?;
+        if tensors.len() != 1 {
+            return Err(CoreError::ArtifactCorrupted(
+                "tv-head-v1 deployable bundle requires exactly 1 lm_head tensor",
+            ));
+        }
+        let t0 = &tensors[0];
+        let dtype = req_jstr(t0, "dtype")?;
+        if dtype != "f32" {
+            return Err(CoreError::ArtifactVerify(
+                "unsupported dtype in tv-head-v1 manifest (expected f32)",
+            ));
+        }
+        let shape_arr =
+            t0.get("shape")
+                .and_then(V2Json::as_array)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "tv-head-v1 tensor missing shape",
+                ))?;
+        let n_elems: usize = shape_arr.iter().try_fold(1_usize, |acc, v| {
+            let d = v
+                .as_f64()
+                .filter(|x| *x >= 0.0 && x.fract() == 0.0)
+                .map(|x| x as usize)
+                .ok_or(CoreError::ArtifactCorrupted("invalid tv-head-v1 shape"))?;
+            acc.checked_mul(d)
+                .ok_or(CoreError::ArtifactCorrupted("tv-head-v1 shape overflow"))
+        })?;
+        let expected_bytes = n_elems.checked_mul(4).ok_or(CoreError::ArtifactCorrupted(
+            "tv-head-v1 byte size overflow",
+        ))?;
+        if raw_bin.len() != expected_bytes {
+            return Err(CoreError::ArtifactCorrupted(
+                "tv-head-v1 head_weights.bin length does not match manifest shape",
+            ));
+        }
+        let head_weights = decode_f32_region(&raw_bin, 0, n_elems)?;
+        let expected_tensor_sha = req_jstr(t0, "sha256")?;
+        if f32_slice_sha256_hex(&head_weights) != expected_tensor_sha {
+            return Err(CoreError::ArtifactCorrupted(
+                "tv-head-v1 tensor SHA-256 mismatch",
+            ));
+        }
+        Ok(Self {
+            schema_version: TV_HEAD_V1_SCHEMA_VERSION.to_string(),
+            artifact_id,
+            run_id,
+            base_model_id,
+            base_sha256,
+            candidate_sha256,
+            head_weights,
+        })
+    }
+}
+
+/// Applies a verified [`HeadV1AdapterBundle`] onto an in-memory [`HybridSecurityModel`] copy
+/// by replacing `lm_head.weight` after exact element-count validation (`TV-12`).
+pub fn apply_head_v1_to_model(
+    model: &mut HybridSecurityModel,
+    bundle: &HeadV1AdapterBundle,
+) -> CoreResult<()> {
+    if model.heads.lm_head.weight.len() != bundle.head_weights.len() {
+        return Err(CoreError::ArtifactVerify(
+            "tv-head-v1 weight length does not match base model lm_head dimensions",
+        ));
+    }
+    model
+        .heads
+        .lm_head
+        .weight
+        .copy_from_slice(&bundle.head_weights);
+    Ok(())
+}
+
+/// Unified loaded adapter/head bundle covering single-layer (`tv-lora-v1`), multi-layer
+/// (`tv-lora-v2`), and deployable LM-head (`tv-head-v1`, TV-12) cryptographically verified bundles.
 #[derive(Clone, Debug, PartialEq)]
 pub enum LoadedLoraAdapter {
     V1(LoraAdapterBundle),
     V2(MultiLoraAdapterBundle),
+    HeadV1(HeadV1AdapterBundle),
 }
 
 impl LoadedLoraAdapter {
@@ -70,6 +202,7 @@ impl LoadedLoraAdapter {
         match self {
             Self::V1(b) => &b.schema_version,
             Self::V2(b) => &b.schema_version,
+            Self::HeadV1(b) => &b.schema_version,
         }
     }
 
@@ -78,6 +211,7 @@ impl LoadedLoraAdapter {
         match self {
             Self::V1(b) => &b.artifact_id,
             Self::V2(b) => &b.artifact_id,
+            Self::HeadV1(b) => &b.artifact_id,
         }
     }
 
@@ -86,6 +220,7 @@ impl LoadedLoraAdapter {
         match self {
             Self::V1(b) => &b.adapter_sha256,
             Self::V2(b) => &b.bundle_sha256,
+            Self::HeadV1(b) => &b.candidate_sha256,
         }
     }
 
@@ -94,31 +229,54 @@ impl LoadedLoraAdapter {
         match self {
             Self::V1(b) => &b.base_sha256,
             Self::V2(b) => &b.base_sha256,
+            Self::HeadV1(b) => &b.base_sha256,
         }
     }
 
     #[must_use]
     pub fn target_count(&self) -> usize {
         match self {
-            Self::V1(_) => 1,
+            Self::V1(_) | Self::HeadV1(_) => 1,
             Self::V2(b) => b.targets.len(),
         }
     }
 
-    /// Loads either a `tv-lora-v1` (`tv-adapter-manifest.json`) or `tv-lora-v2`
-    /// (`tv-lora-v2-manifest.json`) bundle from `adapter_dir`, failing closed if absent or invalid.
+    /// Loads a deployable `tv-lora-v2` (`tv-lora-v2-manifest.json`), `tv-lora-v1`
+    /// (`tv-adapter-manifest.json`), or `tv-head-v1` (`tv-candidate-manifest.json` +
+    /// `head_weights.bin`) bundle from `adapter_dir`, failing closed if absent or invalid.
     pub fn load_from_dir(adapter_dir: &Path) -> CoreResult<Self> {
         let v2_manifest = adapter_dir.join("tv-lora-v2-manifest.json");
         let v1_manifest = adapter_dir.join("tv-adapter-manifest.json");
+        let cand_manifest = adapter_dir.join("tv-candidate-manifest.json");
         if v2_manifest.is_file() {
             Ok(Self::V2(MultiLoraAdapterBundle::load_from_dir(
                 adapter_dir,
             )?))
         } else if v1_manifest.is_file() {
             Ok(Self::V1(LoraAdapterBundle::load_from_dir(adapter_dir)?))
+        } else if cand_manifest.is_file() {
+            let raw = std::fs::read_to_string(&cand_manifest).map_err(|e| {
+                CoreError::IoError(format!("failed to read {}: {e}", cand_manifest.display()))
+            })?;
+            let root = parse_v2_json(&raw)?;
+            let kind = req_jstr(&root, "artifact_kind")?;
+            match kind.as_str() {
+                TV_HEAD_V1_SCHEMA_VERSION => Ok(Self::HeadV1(HeadV1AdapterBundle::load_from_dir(
+                    adapter_dir,
+                )?)),
+                "lora-adapter-v2" => Ok(Self::V2(MultiLoraAdapterBundle::load_from_dir(
+                    &adapter_dir.join("adapter"),
+                )?)),
+                "lora-adapter" => Ok(Self::V1(LoraAdapterBundle::load_from_dir(
+                    &adapter_dir.join("adapter"),
+                )?)),
+                _ => Err(CoreError::Unsupported(
+                    "artifact_kind in tv-candidate-manifest.json is not deployable via --adapter (expected tv-lora-v2, tv-lora-v1, or tv-head-v1)",
+                )),
+            }
         } else {
             Err(CoreError::IoError(format!(
-                "failed to read adapter manifest {}/tv-adapter-manifest.json (or tv-lora-v2-manifest.json): No such file or directory",
+                "failed to read adapter manifest {}/tv-adapter-manifest.json (or tv-lora-v2-manifest.json / tv-candidate-manifest.json): No such file or directory",
                 adapter_dir.display()
             )))
         }
@@ -518,6 +676,7 @@ impl EngineBuilder {
         match &adapter {
             LoadedLoraAdapter::V1(v1) => apply_lora_to_model(&mut model, v1)?,
             LoadedLoraAdapter::V2(v2) => apply_multi_lora_to_model(&mut model, v2)?,
+            LoadedLoraAdapter::HeadV1(head) => apply_head_v1_to_model(&mut model, head)?,
         }
 
         let mut combined = Sha256Stream::new();
@@ -767,6 +926,217 @@ fn req_jf64(obj: &V2Json, k: &str) -> CoreResult<f64> {
         .ok_or(CoreError::ArtifactCorrupted(
             "missing/invalid float in tv-lora-v2 manifest",
         ))
+}
+
+/// TV-08: Signed release approval manifest schema version binding eval, bootstrap, candidate,
+/// base model, deploy domain, expiry, and expected generation for production activation.
+pub const TV_RELEASE_APPROVAL_SCHEMA_V1: &str = "tv-release-approval-v1";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseApprovalManifest {
+    pub schema_version: String,
+    pub issuer: String,
+    pub run_id: String,
+    pub deploy_domain: String,
+    pub base_sha256: String,
+    pub candidate_sha256: String,
+    pub eval_digest_sha256: String,
+    pub bootstrap_digest_sha256: String,
+    pub expected_generation: u64,
+    pub issued_at_unix: u64,
+    pub expires_at_unix: u64,
+    pub model_net_gain_proven: bool,
+    pub signature_sha256: String,
+}
+
+impl ReleaseApprovalManifest {
+    #[must_use]
+    pub fn canonical_payload(&self) -> String {
+        format!(
+            "schema={}|issuer={}|run_id={}|domain={}|base={}|cand={}|eval={}|boot={}|gen={}|issued={}|expires={}|gain={}",
+            self.schema_version,
+            self.issuer,
+            self.run_id,
+            self.deploy_domain,
+            self.base_sha256,
+            self.candidate_sha256,
+            self.eval_digest_sha256,
+            self.bootstrap_digest_sha256,
+            self.expected_generation,
+            self.issued_at_unix,
+            self.expires_at_unix,
+            self.model_net_gain_proven,
+        )
+    }
+
+    #[must_use]
+    pub fn compute_mac(&self, secret: &str) -> String {
+        let mut s = Sha256Stream::new();
+        s.update(b"tv-release-approval-mac-v1:");
+        s.update(secret.as_bytes());
+        s.update(b":");
+        s.update(self.canonical_payload().as_bytes());
+        hex_lower(&s.finalize())
+    }
+
+    pub fn sign(&mut self, secret: &str) {
+        self.schema_version = TV_RELEASE_APPROVAL_SCHEMA_V1.to_string();
+        self.signature_sha256 = self.compute_mac(secret);
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> CoreResult<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| CoreError::IoError(e.to_string()))?;
+            }
+        }
+        let body = format!(
+            "{{\"schema_version\":\"{}\",\"issuer\":\"{}\",\"run_id\":\"{}\",\"deploy_domain\":\"{}\",\"base_sha256\":\"{}\",\"candidate_sha256\":\"{}\",\"eval_digest_sha256\":\"{}\",\"bootstrap_digest_sha256\":\"{}\",\"expected_generation\":{},\"issued_at_unix\":{},\"expires_at_unix\":{},\"model_net_gain_proven\":{},\"signature_sha256\":\"{}\"}}\n",
+            self.schema_version,
+            self.issuer,
+            self.run_id,
+            self.deploy_domain,
+            self.base_sha256,
+            self.candidate_sha256,
+            self.eval_digest_sha256,
+            self.bootstrap_digest_sha256,
+            self.expected_generation,
+            self.issued_at_unix,
+            self.expires_at_unix,
+            self.model_net_gain_proven,
+            self.signature_sha256,
+        );
+        std::fs::write(path, body.as_bytes()).map_err(|e| CoreError::IoError(e.to_string()))
+    }
+
+    pub fn load_from_path(path: &Path) -> CoreResult<Self> {
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read release approval {}: {e}",
+                path.display()
+            ))
+        })?;
+        let parsed = parse_v2_json(&raw)?;
+        let req_s = |k: &str| -> CoreResult<String> {
+            parsed
+                .get(k)
+                .and_then(V2Json::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+                .ok_or(CoreError::ArtifactVerify(
+                    "release approval manifest missing required string field",
+                ))
+        };
+        let req_u64 = |k: &str| -> CoreResult<u64> {
+            parsed
+                .get(k)
+                .and_then(V2Json::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .map(|v| v as u64)
+                .ok_or(CoreError::ArtifactVerify(
+                    "release approval manifest missing required integer field",
+                ))
+        };
+        let gain_proven = raw.contains("\"model_net_gain_proven\":true")
+            || raw.contains("\"model_net_gain_proven\": true");
+        let m = Self {
+            schema_version: req_s("schema_version")?,
+            issuer: req_s("issuer")?,
+            run_id: req_s("run_id")?,
+            deploy_domain: req_s("deploy_domain")?,
+            base_sha256: req_s("base_sha256")?,
+            candidate_sha256: req_s("candidate_sha256")?,
+            eval_digest_sha256: req_s("eval_digest_sha256")?,
+            bootstrap_digest_sha256: req_s("bootstrap_digest_sha256")?,
+            expected_generation: req_u64("expected_generation")?,
+            issued_at_unix: req_u64("issued_at_unix")?,
+            expires_at_unix: req_u64("expires_at_unix")?,
+            model_net_gain_proven: gain_proven,
+            signature_sha256: req_s("signature_sha256")?,
+        };
+        if m.schema_version != TV_RELEASE_APPROVAL_SCHEMA_V1 {
+            return Err(CoreError::ArtifactVerify(
+                "unsupported release approval schema_version",
+            ));
+        }
+        Ok(m)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_for_activation(
+        &self,
+        secret: &str,
+        expected_issuer: Option<&str>,
+        expected_domain: &str,
+        live_base_sha256: &str,
+        staged_candidate_sha256: &str,
+        live_generation: u64,
+        now_unix: u64,
+        evidence_dir: Option<&Path>,
+    ) -> CoreResult<()> {
+        if secret.is_empty() {
+            return Err(CoreError::ArtifactVerify(
+                "production activation requires non-empty release approval secret",
+            ));
+        }
+        let expected_sig = self.compute_mac(secret);
+        if self.signature_sha256 != expected_sig {
+            return Err(CoreError::ArtifactVerify(
+                "release approval signature verification failed (unauthorized or tampered)",
+            ));
+        }
+        if let Some(iss) = expected_issuer {
+            if self.issuer != iss {
+                return Err(CoreError::ArtifactVerify(
+                    "release approval issuer not trusted for this environment",
+                ));
+            }
+        }
+        if !self.model_net_gain_proven {
+            return Err(CoreError::ArtifactVerify(
+                "release approval rejected: model_net_gain_proven is false",
+            ));
+        }
+        if self.deploy_domain != expected_domain {
+            return Err(CoreError::ArtifactVerify(
+                "release approval deploy_domain mismatch",
+            ));
+        }
+        if self.base_sha256 != live_base_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "release approval base_sha256 mismatch against live base model",
+            ));
+        }
+        if self.candidate_sha256 != staged_candidate_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "release approval candidate_sha256 mismatch (candidate swap rejected)",
+            ));
+        }
+        if self.expected_generation != live_generation {
+            return Err(CoreError::ArtifactVerify(
+                "release approval expected_generation mismatch (stale or replayed approval)",
+            ));
+        }
+        if now_unix > self.expires_at_unix || self.issued_at_unix > self.expires_at_unix {
+            return Err(CoreError::ArtifactVerify(
+                "release approval expired or invalid validity window",
+            ));
+        }
+        if let Some(ev_dir) = evidence_dir {
+            let boot_p = ev_dir.join("bootstrap.json");
+            let boot_bytes = std::fs::read(&boot_p).map_err(|_| {
+                CoreError::ArtifactVerify("missing bootstrap.json in evidence directory")
+            })?;
+            let actual_boot = hex_lower(&sha256(&boot_bytes));
+            if actual_boot != self.bootstrap_digest_sha256 {
+                return Err(CoreError::ArtifactVerify(
+                    "bootstrap.json digest mismatch against signed release approval",
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

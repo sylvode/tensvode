@@ -95,6 +95,8 @@ struct RawHfTextConfigJson {
     #[serde(default)]
     layer_types: Option<Vec<String>>,
     #[serde(default)]
+    sliding_window: Option<usize>,
+    #[serde(default)]
     num_experts: Option<usize>,
     #[serde(default)]
     num_experts_per_tok: Option<usize>,
@@ -140,6 +142,8 @@ pub struct ModelConfig {
     pub ffn_dim: usize,
     pub num_gqa_layers: usize,
     pub num_recurrent_layers: usize,
+    /// Per-GQA-layer optional sliding window (`TV-05`: `Some(w)` for `sliding_attention`, `None` for full).
+    pub layer_sliding_windows: Vec<Option<usize>>,
     pub max_context_window: u32,
     pub rms_eps: f32,
     pub rope_theta: f32,
@@ -163,6 +167,7 @@ impl ModelConfig {
             ffn_dim: 256,
             num_gqa_layers: 2,
             num_recurrent_layers: 1,
+            layer_sliding_windows: vec![None; 2],
             max_context_window: 512,
             rms_eps: 1e-5,
             rope_theta: 10_000.0,
@@ -186,6 +191,7 @@ impl ModelConfig {
             ffn_dim: 4864,
             num_gqa_layers: 24,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 24],
             max_context_window: 32_768,
             rms_eps: 1e-6,
             rope_theta: 1_000_000.0,
@@ -209,6 +215,7 @@ impl ModelConfig {
             ffn_dim: 8960,
             num_gqa_layers: 28,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 28],
             max_context_window: 32_768,
             rms_eps: 1e-6,
             rope_theta: 1_000_000.0,
@@ -232,6 +239,7 @@ impl ModelConfig {
             ffn_dim: 8192,
             num_gqa_layers: 16,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 16],
             max_context_window: 131_072,
             rms_eps: 1e-5,
             rope_theta: 500_000.0,
@@ -255,6 +263,7 @@ impl ModelConfig {
             ffn_dim: 1152,
             num_gqa_layers: 22,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 22],
             max_context_window: 8192,
             rms_eps: 1e-5,
             rope_theta: 160_000.0,
@@ -279,6 +288,7 @@ impl ModelConfig {
             ffn_dim: 512,
             num_gqa_layers: 10,
             num_recurrent_layers: 30,
+            layer_sliding_windows: vec![None; 10],
             max_context_window: 262_144,
             rms_eps: 1e-6,
             rope_theta: 10_000_000.0,
@@ -339,34 +349,84 @@ impl ModelConfig {
                 ))?;
         let head_dim = src.head_dim.unwrap_or(hidden_size / num_attention_heads);
 
-        let (num_gqa_layers, num_recurrent_layers) = if let Some(layer_types) = &src.layer_types {
+        let effective_model_type = if !raw.top.model_type.is_empty() {
+            raw.top.model_type.as_str()
+        } else {
+            src.model_type.as_str()
+        };
+
+        // TV-05: Parse ordered `layer_types` exhaustively, verify declared layer count equals
+        // constructed layer count, preserve sliding_window per layer, and explicitly reject
+        // unknown or unsupported interleaved layer types instead of silently dropping layers!
+        let (num_gqa_layers, num_recurrent_layers, layer_sliding_windows) = if let Some(
+            layer_types,
+        ) = &src.layer_types
+        {
             if layer_types.is_empty() {
                 let total = src.num_hidden_layers.ok_or(CoreError::Config(
                     "missing num_hidden_layers in config.json",
                 ))?;
-                (total, 0)
+                (total, 0, vec![src.sliding_window; total])
             } else {
-                let full = layer_types
-                    .iter()
-                    .filter(|t| t.as_str() == "full_attention")
-                    .count();
-                let linear = layer_types
-                    .iter()
-                    .filter(|t| t.as_str() == "linear_attention")
-                    .count();
-                (full, linear)
+                if let Some(declared) = src.num_hidden_layers {
+                    if declared != layer_types.len() {
+                        return Err(CoreError::Config(
+                            "config.json layer_types length does not match num_hidden_layers",
+                        ));
+                    }
+                }
+                let mut gqa_windows = Vec::new();
+                let mut linear_cnt = 0_usize;
+                let mut saw_linear = false;
+                let is_dedicated_qwen4 =
+                    matches!(effective_model_type, "qwen4_moe" | "qwen4_moe_text");
+                for lt in layer_types {
+                    match lt.as_str() {
+                        "full_attention" => {
+                            if saw_linear && !is_dedicated_qwen4 {
+                                return Err(CoreError::Unsupported(
+                                    "interleaved linear_attention before full_attention is unsupported on generic HF path",
+                                ));
+                            }
+                            gqa_windows.push(None);
+                        }
+                        "sliding_attention" => {
+                            if saw_linear && !is_dedicated_qwen4 {
+                                return Err(CoreError::Unsupported(
+                                    "interleaved linear_attention before sliding_attention is unsupported on generic HF path",
+                                ));
+                            }
+                            let sw = src.sliding_window.filter(|&w| w > 0).ok_or(
+                                    CoreError::Config(
+                                        "sliding_attention layer requires sliding_window > 0 in config.json",
+                                    ),
+                                )?;
+                            gqa_windows.push(Some(sw));
+                        }
+                        "linear_attention" => {
+                            saw_linear = true;
+                            linear_cnt += 1;
+                        }
+                        _ => {
+                            return Err(CoreError::Unsupported(
+                                "unsupported layer_type in config.json layer_types (refusing silent layer drop)",
+                            ));
+                        }
+                    }
+                }
+                let gqa_cnt = gqa_windows.len();
+                if gqa_cnt + linear_cnt != layer_types.len() {
+                    return Err(CoreError::Config(
+                        "constructed layer count does not match declared layer_types",
+                    ));
+                }
+                (gqa_cnt, linear_cnt, gqa_windows)
             }
         } else {
             let total = src.num_hidden_layers.ok_or(CoreError::Config(
                 "missing num_hidden_layers in config.json",
             ))?;
-            (total, 0)
-        };
-
-        let effective_model_type = if !raw.top.model_type.is_empty() {
-            raw.top.model_type.as_str()
-        } else {
-            src.model_type.as_str()
+            (total, 0, vec![src.sliding_window; total])
         };
 
         let arch_id = match effective_model_type {
@@ -419,6 +479,7 @@ impl ModelConfig {
             ffn_dim,
             num_gqa_layers,
             num_recurrent_layers,
+            layer_sliding_windows,
             max_context_window: src.max_position_embeddings.unwrap_or_else(default_max_pos),
             rms_eps: src.rms_norm_eps.unwrap_or_else(default_rms_eps),
             rope_theta,

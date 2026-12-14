@@ -231,9 +231,68 @@ fn unwrap_openai_schema(val: &JsonVal) -> &JsonVal {
     val
 }
 
+/// TV-20: Explicit declaration of JSON Schema keywords enforced by [`JsonSchemaFsm`].
+/// Any unsupported constraint keyword (`$ref`, `allOf`, `anyOf`, `oneOf`, `not`, `pattern`,
+/// `patternProperties`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`,
+/// `format`, `const`, `if`/`then`/`else`, etc.) is explicitly rejected rather than silently ignored.
+pub const SUPPORTED_JSON_SCHEMA_KEYWORDS: &[&str] = &[
+    "type",
+    "properties",
+    "required",
+    "additionalProperties",
+    "items",
+    "enum",
+    "title",
+    "description",
+    "default",
+    "$schema",
+    "name",
+    "strict",
+    "schema",
+];
+
+const UNSUPPORTED_CONSTRAINT_KEYWORDS: &[&str] = &[
+    "$ref",
+    "$defs",
+    "definitions",
+    "allOf",
+    "anyOf",
+    "oneOf",
+    "not",
+    "pattern",
+    "patternProperties",
+    "minLength",
+    "maxLength",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "minItems",
+    "maxItems",
+    "uniqueItems",
+    "minProperties",
+    "maxProperties",
+    "format",
+    "const",
+    "if",
+    "then",
+    "else",
+    "dependentRequired",
+    "dependentSchemas",
+];
+
 fn compile_schema(val: &JsonVal) -> Result<SchemaNode, String> {
-    if !matches!(val, JsonVal::Obj(_)) {
+    let JsonVal::Obj(top_entries) = val else {
         return Err("schema node must be a JSON object".into());
+    };
+    for (k, _) in top_entries {
+        if UNSUPPORTED_CONSTRAINT_KEYWORDS.contains(&k.as_str()) {
+            return Err(format!(
+                "unsupported JSON Schema constraint keyword `{k}` (supported subset: {})",
+                SUPPORTED_JSON_SCHEMA_KEYWORDS.join(", ")
+            ));
+        }
     }
     let mut ty = match val.get("type") {
         Some(t) => Some(match t.as_str() {

@@ -7,6 +7,7 @@
 
 use core::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
@@ -44,8 +45,10 @@ pub struct CudaTrainBackwardSession {
     fn_gqa_flash_fwd: usize,
     fn_gqa_flash_bwd_dq: usize,
     fn_gqa_flash_bwd_dkv: usize,
+    fn_scale_f32: usize,
     allocations: Vec<u64>,
     allocated_bytes: usize,
+    sync_count: AtomicU64,
 }
 
 impl CudaTrainBackwardSession {
@@ -57,7 +60,7 @@ impl CudaTrainBackwardSession {
         driver.set_current_context(primary_ctx)?;
         let compiled = compile_cuda_source_to_ptx(
             CUDA_TRAIN_BACKWARD_SM70_SOURCE,
-            "tv_cuda_train_backward_sm70_v3",
+            "tv_cuda_train_backward_sm70_v4",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -68,7 +71,7 @@ impl CudaTrainBackwardSession {
                 return Err(e);
             }
         };
-        let resolve = || -> CoreResult<[usize; 23]> {
+        let resolve = || -> CoreResult<[usize; 24]> {
             Ok([
                 driver.get_function(module, b"tv_cuda_chunked_ce_fwd_bwd\0")?,
                 driver.get_function(module, b"tv_cuda_lora_fwd\0")?,
@@ -93,6 +96,7 @@ impl CudaTrainBackwardSession {
                 driver.get_function(module, b"tv_cuda_gqa_flash_fwd\0")?,
                 driver.get_function(module, b"tv_cuda_gqa_flash_bwd_dq\0")?,
                 driver.get_function(module, b"tv_cuda_gqa_flash_bwd_dkv\0")?,
+                driver.get_function(module, b"tv_cuda_scale_f32\0")?,
             ])
         };
         let fns = match resolve() {
@@ -132,8 +136,10 @@ impl CudaTrainBackwardSession {
             fn_gqa_flash_fwd: fns[20],
             fn_gqa_flash_bwd_dq: fns[21],
             fn_gqa_flash_bwd_dkv: fns[22],
+            fn_scale_f32: fns[23],
             allocations: Vec::new(),
             allocated_bytes: 0,
+            sync_count: AtomicU64::new(0),
         })
     }
 
@@ -145,6 +151,19 @@ impl CudaTrainBackwardSession {
     #[must_use]
     pub const fn allocated_vram_bytes(&self) -> usize {
         self.allocated_bytes
+    }
+
+    /// TV-15: Returns the total number of explicit stream synchronizations executed by this session.
+    #[must_use]
+    pub fn sync_count(&self) -> u64 {
+        self.sync_count.load(Ordering::Relaxed)
+    }
+
+    /// TV-15: Synchronizes the CUDA stream at host readback, step error-check, or lifecycle bounds.
+    pub fn sync_stream(&self) -> CoreResult<()> {
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.sync_count.fetch_add(1, Ordering::Relaxed);
+        self.driver.synchronize_stream(self.stream)
     }
 
     pub fn alloc_managed(&mut self, bytes: usize) -> CoreResult<u64> {
@@ -164,7 +183,7 @@ impl CudaTrainBackwardSession {
             core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), core::mem::size_of_val(src))
         };
         self.driver.memcpy_htod_async(d_dst, bytes, self.stream)?;
-        self.driver.synchronize_stream(self.stream)
+        self.sync_stream()
     }
 
     pub fn upload_i32(&self, d_dst: u64, src: &[i32]) -> CoreResult<()> {
@@ -176,7 +195,7 @@ impl CudaTrainBackwardSession {
             core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), core::mem::size_of_val(src))
         };
         self.driver.memcpy_htod_async(d_dst, bytes, self.stream)?;
-        self.driver.synchronize_stream(self.stream)
+        self.sync_stream()
     }
 
     pub fn download_f32(&self, d_src: u64, dst: &mut [f32]) -> CoreResult<()> {
@@ -191,7 +210,7 @@ impl CudaTrainBackwardSession {
             )
         };
         self.driver.memcpy_dtoh_async(bytes, d_src, self.stream)?;
-        self.driver.synchronize_stream(self.stream)
+        self.sync_stream()
     }
 
     pub fn zero_device_f32(&self, d_dst: u64, elems: usize) -> CoreResult<()> {
@@ -200,8 +219,7 @@ impl CudaTrainBackwardSession {
         }
         self.driver.set_current_context(self.primary_ctx)?;
         self.driver
-            .memset_d8_async(d_dst, 0, elems * 4, self.stream)?;
-        self.driver.synchronize_stream(self.stream)
+            .memset_d8_async(d_dst, 0, elems * 4, self.stream)
     }
 
     /// Launches `tv_cuda_chunked_ce_fwd_bwd` on device buffers and synchronizes stream.
@@ -246,7 +264,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_lora_fwd`: `Y = X W + scaling * (X A) B`.
@@ -303,7 +321,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_lora_bwd_db`: accumulates `dB += scaling * (X A)^T G`.
@@ -357,7 +375,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_lora_bwd_da`: accumulates `dA += scaling * X^T (G B^T)`.
@@ -411,7 +429,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_lora_bwd_dx`: exact chain-rule `dX = G W^T + scaling * (G B^T) A^T`.
@@ -468,7 +486,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_matmul_f32`: `Y[M,N] = (accum ? Y : 0) + (bias ? bias : 0) + X[M,K] @ W[K,N]`.
@@ -518,7 +536,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_matmul_nt_f32`: `DX[M,K] = (accum ? DX : 0) + G[M,N] @ W[K,N]^T`.
@@ -567,7 +585,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_matmul_tn_f32`: `DW[K,N] = (accum ? DW : 0) + X[M,K]^T @ G[M,N]`.
@@ -616,7 +634,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_rmsnorm_fwd`.
@@ -661,7 +679,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_rmsnorm_bwd`.
@@ -706,7 +724,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_swiglu_fwd`.
@@ -742,7 +760,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_swiglu_bwd`.
@@ -785,7 +803,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_vec_add_f32`: `Out = A + B` (safe in-place when `d_out == d_a`).
@@ -821,7 +839,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_rope_f32` (safe in-place when `d_out == d_x`).
@@ -868,7 +886,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_causal_gqa_fwd`.
@@ -924,7 +942,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches deterministic two-pass causal GQA backward (`bwd_q` + `bwd_kv`, zero atomics).
@@ -1022,7 +1040,7 @@ impl CudaTrainBackwardSession {
                 )?;
             }
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_gqa_flash_fwd`: FlashAttention-style O(H * S) causal GQA forward storing
@@ -1085,7 +1103,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches FlashAttention-style O(H * S) deterministic two-pass causal GQA backward
@@ -1201,7 +1219,7 @@ impl CudaTrainBackwardSession {
                 )?;
             }
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_logp_scaled_bwd`: computes per-row `log p(tgt)` and optional scaled logit grad.
@@ -1248,7 +1266,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_grpo_kl_bwd`: clipped GRPO surrogate + exact full-vocab reverse KL backward.
@@ -1315,7 +1333,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     /// Launches `tv_cuda_adamw_step_f32`: fused FP32 master-weight AdamW step with grad clipping.
@@ -1386,7 +1404,7 @@ impl CudaTrainBackwardSession {
                 &mut params,
             )?;
         }
-        self.driver.synchronize_stream(self.stream)
+        Ok(())
     }
 
     #[must_use]
@@ -1400,8 +1418,94 @@ impl CudaTrainBackwardSession {
         ]
     }
 
+    /// TV-14: Launches `tv_cuda_scale_f32`: in-place `X[i] *= scale`.
+    pub fn launch_scale_f32(&self, d_x: u64, scale: f32, n_elems: u32) -> CoreResult<()> {
+        if n_elems == 0 || !scale.is_finite() {
+            return Err(CoreError::Config("invalid tv_cuda_scale_f32 arguments"));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut xp = d_x;
+        let mut sc = scale;
+        let mut ne = n_elems;
+        let mut params: [*mut c_void; 3] = [
+            (&raw mut xp).cast(),
+            (&raw mut sc).cast(),
+            (&raw mut ne).cast(),
+        ];
+        let gx = n_elems.div_ceil(256);
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_scale_f32,
+                [gx, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )
+        }
+    }
+
+    /// TV-14: Batched LoRA forward reusing `H = X @ A` ONCE per batch across tiled GEMMs:
+    /// `Y = X W + (scaling * (X A)) B`. Eliminates `out_dim` redundant recomputations of `X A`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_lora_fwd_batched(
+        &self,
+        d_x: u64,
+        d_w: u64,
+        d_a: u64,
+        d_b: u64,
+        d_mid: u64,
+        d_y: u64,
+        m_rows: u32,
+        in_dim: u32,
+        out_dim: u32,
+        rank: u32,
+        scaling: f32,
+    ) -> CoreResult<()> {
+        self.launch_matmul_f32(d_x, d_w, 0, d_y, m_rows, in_dim, out_dim, false)?;
+        self.launch_matmul_f32(d_x, d_a, 0, d_mid, m_rows, in_dim, rank, false)?;
+        self.launch_scale_f32(d_mid, scaling, m_rows * rank)?;
+        self.launch_matmul_f32(d_mid, d_b, 0, d_y, m_rows, rank, out_dim, true)
+    }
+
+    /// TV-14: Batched LoRA backward reusing `H = scaling * (X A)` and `dH = scaling * (G B^T)`
+    /// ONCE per batch across 16x16 tiled GEMMs for `dB`, `dA`, and optional chain-rule `dX`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_lora_bwd_batched(
+        &self,
+        d_x: u64,
+        d_w: u64,
+        d_a: u64,
+        d_b: u64,
+        d_g: u64,
+        d_mid: u64,
+        d_grad_a: u64,
+        d_grad_b: u64,
+        d_dx_or_zero: u64,
+        m_rows: u32,
+        in_dim: u32,
+        out_dim: u32,
+        rank: u32,
+        scaling: f32,
+    ) -> CoreResult<()> {
+        // 1. dB += (scaling * (X A))^T @ G
+        self.launch_matmul_f32(d_x, d_a, 0, d_mid, m_rows, in_dim, rank, false)?;
+        self.launch_scale_f32(d_mid, scaling, m_rows * rank)?;
+        self.launch_matmul_tn_f32(d_mid, d_g, d_grad_b, m_rows, rank, out_dim, true)?;
+        // 2. dH = scaling * (G @ B^T); dA += X^T @ dH
+        self.launch_matmul_nt_f32(d_g, d_b, d_mid, m_rows, rank, out_dim, false)?;
+        self.launch_scale_f32(d_mid, scaling, m_rows * rank)?;
+        self.launch_matmul_tn_f32(d_x, d_mid, d_grad_a, m_rows, in_dim, rank, true)?;
+        // 3. Optional dX = G @ W^T + dH @ A^T
+        if d_dx_or_zero != 0 {
+            self.launch_matmul_nt_f32(d_g, d_w, d_dx_or_zero, m_rows, in_dim, out_dim, false)?;
+            self.launch_matmul_nt_f32(d_mid, d_a, d_dx_or_zero, m_rows, in_dim, rank, true)?;
+        }
+        Ok(())
+    }
+
     #[must_use]
-    pub const fn all_kernel_handles(&self) -> [usize; 23] {
+    pub const fn all_kernel_handles(&self) -> [usize; 24] {
         [
             self.fn_chunked_ce,
             self.fn_lora_fwd,
@@ -1426,6 +1530,7 @@ impl CudaTrainBackwardSession {
             self.fn_gqa_flash_fwd,
             self.fn_gqa_flash_bwd_dq,
             self.fn_gqa_flash_bwd_dkv,
+            self.fn_scale_f32,
         ]
     }
 }
@@ -1433,6 +1538,8 @@ impl CudaTrainBackwardSession {
 impl Drop for CudaTrainBackwardSession {
     fn drop(&mut self) {
         let _ = self.driver.set_current_context(self.primary_ctx);
+        // TV-15: Synchronize stream before freeing any managed device allocations (zero premature free!).
+        let _ = self.driver.synchronize_stream(self.stream);
         for &p in &self.allocations {
             let _ = self.driver.free_device_bytes(p);
         }
@@ -1446,7 +1553,7 @@ mod tests {
     use super::CUDA_TRAIN_BACKWARD_SM70_SOURCE;
 
     #[test]
-    fn sm70_backward_source_is_header_free_pure_fp32_and_contains_all_23_kernels() {
+    fn sm70_backward_source_is_header_free_pure_fp32_and_contains_all_24_kernels() {
         let src = CUDA_TRAIN_BACKWARD_SM70_SOURCE;
         assert!(!src.contains("#include"));
         assert!(!src.contains("__nv_bfloat16"));
@@ -1476,6 +1583,7 @@ mod tests {
             "tv_cuda_gqa_flash_fwd",
             "tv_cuda_gqa_flash_bwd_dq",
             "tv_cuda_gqa_flash_bwd_dkv",
+            "tv_cuda_scale_f32",
         ] {
             assert!(src.contains(sym), "missing CUDA kernel symbol: {sym}");
         }

@@ -16,6 +16,7 @@ mod metal_inkling2_verify_msl;
 pub mod metal_iq4_gpu;
 pub mod metal_kquant_gpu;
 mod metal_loop_nvfp4_msl;
+pub mod metal_lora_train;
 pub mod metal_nvfp4_gpu;
 pub mod metal_q3k_gpu;
 mod metal_qwen4_2tok_msl;
@@ -56,6 +57,10 @@ pub use metal_iq4_gpu::{
 };
 pub use metal_kquant_gpu::{
     gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0, gpu_moe_top_k_gemv_q5_k,
+};
+pub use metal_lora_train::{
+    MSL_TRAIN_BACKWARD_SOURCE, MetalTrainBackwardSession, MetalTrainBuffer,
+    ensure_live_metal_training_session,
 };
 pub use metal_q3k_gpu::{
     gpu_gemv_q2_k, gpu_gemv_q3_k, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,

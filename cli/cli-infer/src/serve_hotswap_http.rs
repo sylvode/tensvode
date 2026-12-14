@@ -16,9 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensvode_core_error::CoreResult;
 use tensvode_engine_sdk::{
-    ModelIdentityReceipt, Qwen4GenerateOptions, compute_model_identity_receipt,
-    compute_model_identity_receipt_with_any_lora, load_hf_engine_with_any_lora,
-    load_local_model_engine,
+    ModelIdentityReceipt, Qwen4GenerateOptions, ReleaseApprovalManifest,
+    compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
+    load_hf_engine_with_any_lora, load_local_model_engine,
 };
 
 use crate::hotswap_manager::{HotSwapSnapshotManager, SnapshotExecutionIdentity};
@@ -48,13 +48,16 @@ fn identity_from_receipt(receipt: &ModelIdentityReceipt) -> SnapshotExecutionIde
     } else {
         vec![receipt.adapter_sha256.clone()]
     };
+    let tenant = std::env::var("TV_TENANT_ID").unwrap_or_else(|_| "default".to_string());
+    let loop_cfg = std::env::var("TV_LOOP_CONFIG").unwrap_or_else(|_| "default".to_string());
     SnapshotExecutionIdentity {
         base_sha256: receipt.base_sha256.clone(),
         adapter_stack,
+        tokenizer_sha256: receipt.tokenizer_sha256.clone(),
         quant_layout: receipt.quantization.clone(),
         template_sha256: receipt.template_sha256.clone(),
-        loop_config: "default".to_string(),
-        isolation_domain: receipt.backend.clone(),
+        loop_config: loop_cfg,
+        isolation_domain: format!("{tenant}:{}", receipt.backend),
     }
 }
 
@@ -326,6 +329,12 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         .manager
         .status()
         .map_err(|e| (500, e.to_string()))?;
+    let require_approval = std::env::var("TV_REQUIRE_RELEASE_APPROVAL")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let approval_path = extract_json_str_field(raw, "approval_manifest_path");
+    let evidence_dir = extract_json_str_field(raw, "evidence_dir");
+
     let snap_id = if let Some(sid) = extract_json_str_field(raw, "snapshot_id") {
         sid
     } else if let Some(adp_dir) = extract_json_str_field(raw, "adapter_dir") {
@@ -344,12 +353,59 @@ fn handle_activate(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
             "activate requires either `snapshot_id` or `adapter_dir`".to_string(),
         ));
     };
+
+    // TV-08: Production activation authorization gate. When `TV_REQUIRE_RELEASE_APPROVAL=1` (or
+    // when an approval manifest is supplied), verify trusted signature, issuer, domain, base/cand
+    // digests, expiry, expected generation, and optional evidence dir BEFORE mutating active ptr!
+    let mut activation_mode = "dev_manual_unverified";
+    if require_approval || approval_path.is_some() {
+        let ap_str = approval_path.ok_or_else(|| {
+            (
+                403,
+                "production activation rejected: missing required `approval_manifest_path`"
+                    .to_string(),
+            )
+        })?;
+        let secret = std::env::var("TV_APPROVAL_SECRET").unwrap_or_default();
+        let expected_domain =
+            std::env::var("TV_DEPLOY_DOMAIN").unwrap_or_else(|_| "prod-default".to_string());
+        let expected_issuer = std::env::var("TV_TRUSTED_ISSUER").ok();
+        let manifest = ReleaseApprovalManifest::load_from_path(Path::new(&ap_str))
+            .map_err(|e| (403, format!("invalid release approval manifest: {e}")))?;
+        let staged_payload = state
+            .hotswap
+            .manager
+            .inspect_snapshot(&snap_id)
+            .ok_or_else(|| (404, format!("staged snapshot `{snap_id}` not found")))?;
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        manifest
+            .verify_for_activation(
+                &secret,
+                expected_issuer.as_deref(),
+                &expected_domain,
+                &state.hotswap.fallback_base.receipt.base_sha256,
+                &staged_payload.receipt.adapter_sha256,
+                cur.active_generation,
+                now_unix,
+                evidence_dir.as_deref().map(Path::new),
+            )
+            .map_err(|e| (403, format!("production activation denied: {e}")))?;
+        activation_mode = "prod_authorized";
+    }
+
     state
         .hotswap
         .manager
         .activate(&snap_id, &cur.active_snapshot_id)
         .map_err(|e| (422, e.to_string()))?;
-    Ok(format_status_json(state))
+    let mut status_json = format_status_json(state);
+    if status_json.ends_with('}') {
+        status_json.pop();
+        status_json.push_str(&format!(",\"activation_mode\":\"{activation_mode}\"}}"));
+    }
+    Ok(status_json)
 }
 
 fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, String)> {

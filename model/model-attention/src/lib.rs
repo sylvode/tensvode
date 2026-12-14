@@ -14,10 +14,46 @@ pub struct GqaAttentionLayer {
     pub q_bias: Option<Vec<f32>>,
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
+    /// TV-06: Optional per-head Q/K RMSNorm weights (`[head_dim]`, e.g., Qwen3).
+    pub q_norm_weight: Option<Vec<f32>>,
+    pub k_norm_weight: Option<Vec<f32>>,
+    pub qk_norm_eps: f32,
+    /// TV-05: Optional causal sliding window (`Some(w)` attends strictly to `[pos - w + 1 ..= pos]`).
+    pub sliding_window: Option<usize>,
     pub num_q_heads: usize,
     pub num_kv_heads: usize,
     pub head_dim: usize,
     pub rope_theta: f32,
+}
+
+fn apply_per_head_rmsnorm(
+    buf: &mut [f32],
+    weight: Option<&[f32]>,
+    seq_len: usize,
+    num_heads: usize,
+    head_dim: usize,
+    eps: f32,
+) -> CoreResult<()> {
+    if let Some(w) = weight {
+        let expected = seq_len.saturating_mul(num_heads).saturating_mul(head_dim);
+        if w.len() != head_dim || buf.len() != expected {
+            return Err(CoreError::InvalidLayout(
+                "per-head Q/K RMSNorm weight or tensor dimension mismatch",
+            ));
+        }
+        for head_vec in buf.chunks_exact_mut(head_dim) {
+            let mean_sq = head_vec
+                .iter()
+                .map(|&v| f64::from(v) * f64::from(v))
+                .sum::<f64>()
+                / (head_dim as f64);
+            let inv_rms = (1.0_f64 / (mean_sq + f64::from(eps)).sqrt()) as f32;
+            for (dst, &gamma) in head_vec.iter_mut().zip(w.iter()) {
+                *dst = (*dst) * inv_rms * gamma;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn add_row_bias(
@@ -66,6 +102,24 @@ impl GqaAttentionLayer {
         add_row_bias(&mut k_raw, self.k_bias.as_deref(), seq_len, kv_dim)?;
         add_row_bias(&mut v_new, self.v_bias.as_deref(), seq_len, kv_dim)?;
 
+        // TV-06: Apply per-head Q/K RMSNorm BEFORE RoPE (Qwen3 canonical order).
+        apply_per_head_rmsnorm(
+            &mut q_raw,
+            self.q_norm_weight.as_deref(),
+            seq_len,
+            self.num_q_heads,
+            self.head_dim,
+            self.qk_norm_eps,
+        )?;
+        apply_per_head_rmsnorm(
+            &mut k_raw,
+            self.k_norm_weight.as_deref(),
+            seq_len,
+            self.num_kv_heads,
+            self.head_dim,
+            self.qk_norm_eps,
+        )?;
+
         let positions: Vec<u32> = (0..seq_len).map(|i| (start_pos + i) as u32).collect();
         let q_rope = apply_rope_with_positions(
             &q_raw,
@@ -102,6 +156,7 @@ impl GqaAttentionLayer {
             self.num_kv_heads,
             self.head_dim,
             causal,
+            self.sliding_window,
         )?;
         Ok((attn, full_k, full_v))
     }
@@ -142,6 +197,7 @@ fn gqa_attention_ref(
     num_kv_heads: usize,
     head_dim: usize,
     causal: bool,
+    sliding_window: Option<usize>,
 ) -> CoreResult<Vec<f32>> {
     if num_kv_heads == 0 || num_q_heads % num_kv_heads != 0 || head_dim == 0 {
         return Err(CoreError::InvalidLayout("invalid GQA head configuration"));
@@ -167,7 +223,8 @@ fn gqa_attention_ref(
             let mut max_score = f64::NEG_INFINITY;
 
             for ki in 0..kv_len {
-                if causal && ki > abs_q_pos {
+                let outside_window = sliding_window.is_some_and(|w| ki + w <= abs_q_pos);
+                if causal && (ki > abs_q_pos || outside_window) {
                     scores.push(f64::NEG_INFINITY);
                     continue;
                 }

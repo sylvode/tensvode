@@ -1,8 +1,8 @@
 # Tensvode (`tv` / `tv-train`)
 
-**High-performance, memory-safe Rust inference and training engine for modern hybrid, MoE, looped, and multimodal models across heterogeneous hardware.**
+**Pure-Rust inference and post-training engine built for verified Apple Silicon Metal and NVIDIA CUDA workloads, with strict fail-closed governance, cryptographic artifact receipts, and a zero-SDK multi-vendor architecture.**
 
-[Website (`sylvode.org`)](https://sylvode.org) · [Quickstart](docs/QUICKSTART.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Security Policy](SECURITY.md) · [License](LICENSE)
+[Website (`sylvode.org`)](https://sylvode.org) · [Capabilities Manifest](docs/CAPABILITIES.json) · [Quickstart](docs/QUICKSTART.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Security Policy](SECURITY.md) · [License](LICENSE)
 
 ---
 
@@ -10,13 +10,11 @@
 
 Tensvode is built from the ground up in pure Rust (Edition 2024, MSRV `1.85.0`, **214 modular crates**) to deliver bare-metal inference throughput without sacrificing memory safety, multi-tenant isolation, or zero-SDK portability.
 
-- **Zero-SDK Compilation, Five-Vendor Runtime Acceleration**: Compiles cleanly on any host with `--no-default-features` (zero CUDA, ROCm, CANN, Level Zero, or mobile SDK required at build time) while dynamically loading native accelerators at runtime:
-  - **Apple Silicon Metal (2.4 – 4.0)**: Single-command-buffer GPU-resident execution compatible across Apple M2 Max (32 GB) through Apple M5 Max (128 GB).
-  - **NVIDIA CUDA**: Runtime `dlopen` Driver API, executable PTX 7.8 kernels, CUDA Graph lease draining, and NCCL collectives.
-  - **Huawei Ascend CANN**: Runtime `dlopen` AscendCL / `aclnn` (Ascend 910A/910B/910C/310P, 512 B HBM alignment) and HCCL collectives.
-  - **AMD ROCm / HIP**: Runtime `dlopen` `libamdhip64` supporting RDNA 4 (`RX 9070 XT`), Ryzen AI Max+ Strix Halo (`gfx1151`, up to 128 GB unified memory), and CDNA 3/4 (`MI300X`–`MI355X`).
-  - **Intel Level Zero / XMX**: Runtime `dlopen` `libze_loader` supporting Arc Battlemage (`Xe2-HPG`) and Core Ultra Lunar Lake / Panther Lake (`Xe2-LPG` / `Xe3-LPG`) unified-memory XMX engines.
-  - **CPU & Mobile**: ARM NEON, x86 AVX2 / AVX-512, BLIS GEMM, plus generational C11 / iOS / Android JNI host bridges.
+- **Zero-SDK Compilation & Explicit Capability Verification** (see machine-readable [docs/CAPABILITIES.json](docs/CAPABILITIES.json) / `tv-train capabilities --json`): Compiles cleanly on any host with `--no-default-features` (zero vendor SDK required at build time):
+  - **Apple Silicon Metal (2.4 – 4.0) [Hardware-Measured]**: Single-command-buffer GPU-resident inference across Apple M2 Max (32 GB) through Apple M5 Max (128 GB), plus native MSL FP32 multi-layer all-7-projection LoRA training (`tv-train lora --backend metal --target-layer multi`).
+  - **NVIDIA CUDA [Hardware-Measured]**: Runtime `dlopen` Driver API & NVRTC (Volta SM70 through Blackwell SM120), CUDA Graph decode, cuBLAS prefill, multi-layer all-7-projection FP32 LoRA training (`tv-lora-v2`, Flash GQA, `--grad-checkpoint`), and chunked SFT/DPO/GRPO (`tv-head-v1`).
+  - **CPU & Mobile [Unit-Verified]**: ARM NEON, x86 AVX2 / AVX-512, BLIS GEMM, CPU multi-layer SFT/DPO LoRA, 4-bit NF4 QLoRA (`tv-train qlora`), and generational C11 / iOS / Android JNI host bridges.
+  - **Ascend CANN / AMD ROCm / Intel Level Zero [Compile / Dynamic-Load Stub]**: Zero-SDK `dlopen` backend crates (`libascendcl`, `libamdhip64`, `libze_loader`) verified at compile/unit level; not hardware-benchmarked in CI.
 - **Native Support for Next-Generation Model Architectures**:
   - **Hybrid Linear + Attention MoE**: Full zero-FP32-expansion sharded GGUF execution for `Qwen4-35B-A3B` (30-layer Gated DeltaNet + 10-layer Partial-RoPE GQA + 256-expert Top-8 MoE + 4-Stream Hyper-Connections + `blk.40` MTP + sparse Top-K indexer).
   - **Looped & Variable-Depth Transformers**: Native execution for `Inkling 2 Mini` / `TML-d24-varloop-research` (24 physical → 48+ looped layers, 5:1 1024-window SWA + global relative bias, 128-expert SITU MoE, native GGML `NVFP4`) and `SenseNova-Loop-9B` (2-Stream mHC Sinkhorn-Knopp).
@@ -26,7 +24,7 @@ Tensvode is built from the ground up in pure Rust (Edition 2024, MSRV `1.85.0`, 
   - Sub-millisecond GPU Blit prefix snapshots across multi-turn coding agent sessions (`99.8%` prefix cache reuse at 32K context).
   - High-throughput NVMe SSD KV persistence (`7.60 GB/s` write, `10.02 GB/s` read default plaintext; optional 8-core parallel ChaCha20-Poly1305 AEAD encryption via `TV_QWEN4_SSD_ENCRYPT=1` at `2.63 GB/s` write / `3.08 GB/s` read).
   - Chunked SHA-256 prefix matching and `CacheBlend` selective recomputation.
-- **Production OpenAI-Compatible Serving (`tv serve`)**: Real-time SSE streaming with incremental `delta.tool_calls`, `reasoning_content`, configurable thinking-token budget (`TV_QWEN4_THINK_BUDGET`), complete JSON Schema finite-state-machine constrained decoding, and multi-slot concurrent scheduling.
+- **Production OpenAI-Compatible Serving (`tv serve`)**: Real-time SSE streaming with incremental `delta.tool_calls`, `reasoning_content`, configurable thinking-token budget (`TV_QWEN4_THINK_BUDGET`), fail-closed JSON Schema subset FSM constrained decoding (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `nullable`; unsupported keywords like `$ref`/`allOf`/`pattern` explicitly rejected), signed release-approval hot-swap activation/rollback (`tv-lora-v1`, `tv-lora-v2`, `tv-head-v1`), and multi-slot concurrent scheduling.
 - **Memory & Multi-Tenant Safety**: Workspace-wide `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `IsolationDomainId` cache partitioning with deterministic zeroization, and zero unsealed `mmap`.
 
 ---

@@ -18,6 +18,39 @@ use crate::rsi_sft::{RealSftConfig, RealSftReport};
 /// Executes real GPU SFT on `lm_head` using `CudaTrainBackwardSession` (`tv_cuda_matmul_f32`,
 /// `tv_cuda_chunked_ce_fwd_bwd`, `tv_cuda_matmul_tn_f32`, `tv_cuda_adamw_step_f32`) with RAII GPU
 /// allocations, finiteness guards (`N09`), and deterministic `TVCKPT17` save/resume (`ParamId(0)`).
+/// TV-16: Plans configurable vocab-chunk rows for logits + grad_logits under a strict VRAM budget
+/// (`TV_CE_CHUNK_BUDGET_MB`, default 256 MiB). Pre-checks BEFORE allocating so oversized vocabularies
+/// or single-row budget overflows fail closed with an explicit required-bytes error.
+pub fn plan_vocab_chunk_rows(
+    max_rows: usize,
+    vocab_size: usize,
+    buffers_per_row: usize,
+    budget_bytes_override: Option<usize>,
+) -> CoreResult<usize> {
+    if max_rows == 0 || vocab_size == 0 || buffers_per_row == 0 {
+        return Err(CoreError::Config("invalid vocab chunk planning dimensions"));
+    }
+    let budget_bytes = budget_bytes_override.unwrap_or_else(|| {
+        std::env::var("TV_CE_CHUNK_BUDGET_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&mb| mb > 0)
+            .map_or(256 * 1024 * 1024, |mb| mb.saturating_mul(1024 * 1024))
+    });
+    let per_row_bytes = vocab_size
+        .checked_mul(4)
+        .and_then(|b| b.checked_mul(buffers_per_row))
+        .ok_or(CoreError::Config(
+            "vocab chunk row byte size overflow (pre-allocation rejected)",
+        ))?;
+    if per_row_bytes > budget_bytes {
+        return Err(CoreError::IoError(format!(
+            "vocab chunk pre-check failed: single row requires {per_row_bytes} bytes ({buffers_per_row}x vocab={vocab_size} fp32) exceeding budget {budget_bytes} bytes"
+        )));
+    }
+    Ok((budget_bytes / per_row_bytes).max(1).min(max_rows))
+}
+
 #[cfg(feature = "cuda")]
 pub fn run_cuda_sft_training(
     model_dir: &Path,
@@ -163,6 +196,7 @@ pub fn run_cuda_sft_training(
         }
     }
 
+    let chunk_rows = plan_vocab_chunk_rows(max_rows, vocab_size, 2, None)?;
     let w_elems = lm_weight.len();
     let d_w = sess.alloc_managed(w_elems * 4)?;
     let d_grad_w = sess.alloc_managed(w_elems * 4)?;
@@ -170,15 +204,15 @@ pub fn run_cuda_sft_training(
     let d_v = sess.alloc_managed(w_elems * 4)?;
     let d_x = sess.alloc_managed(max_rows * hidden_dim * 4)?;
     let d_targets = sess.alloc_managed(max_rows * 4)?;
-    let d_logits = sess.alloc_managed(max_rows * vocab_size * 4)?;
-    let d_grad_logits = sess.alloc_managed(max_rows * vocab_size * 4)?;
-    let d_row_losses = sess.alloc_managed(max_rows * 4)?;
+    let d_logits = sess.alloc_managed(chunk_rows * vocab_size * 4)?;
+    let d_grad_logits = sess.alloc_managed(chunk_rows * vocab_size * 4)?;
+    let d_row_losses = sess.alloc_managed(chunk_rows * 4)?;
 
     sess.upload_f32(d_w, &lm_weight)?;
     sess.upload_f32(d_m, &init_m)?;
     sess.upload_f32(d_v, &init_v)?;
 
-    let mut host_losses = vec![0.0_f32; max_rows];
+    let mut host_losses = vec![0.0_f32; chunk_rows];
     let mut host_grad_w = vec![0.0_f32; w_elems];
     let mut loss_start = 0.0_f64;
     let mut loss_end = 0.0_f64;
@@ -196,42 +230,51 @@ pub fn run_cuda_sft_training(
 
         sess.upload_f32(d_x, h_rows)?;
         sess.upload_i32(d_targets, tgts)?;
-        sess.launch_matmul_f32(
-            d_x,
-            d_w,
-            0,
-            d_logits,
-            n_rows as u32,
-            hidden_dim as u32,
-            vocab_size as u32,
-            false,
-        )?;
-        sess.launch_chunked_ce_fwd_bwd(
-            d_logits,
-            d_targets,
-            d_grad_logits,
-            d_row_losses,
-            n_rows as u32,
-            vocab_size as u32,
-            inv_sup,
-        )?;
-        sess.download_f32(d_row_losses, &mut host_losses[..n_rows])?;
-        let step_loss: f64 = host_losses[..n_rows].iter().map(|&v| f64::from(v)).sum();
+        let mut step_loss = 0.0_f64;
+        let mut off = 0_usize;
+        while off < n_rows {
+            let cur_rows = (n_rows - off).min(chunk_rows);
+            let x_off = d_x + ((off * hidden_dim * 4) as u64);
+            let t_off = d_targets + ((off * 4) as u64);
+            sess.launch_matmul_f32(
+                x_off,
+                d_w,
+                0,
+                d_logits,
+                cur_rows as u32,
+                hidden_dim as u32,
+                vocab_size as u32,
+                false,
+            )?;
+            sess.launch_chunked_ce_fwd_bwd(
+                d_logits,
+                t_off,
+                d_grad_logits,
+                d_row_losses,
+                cur_rows as u32,
+                vocab_size as u32,
+                inv_sup,
+            )?;
+            sess.download_f32(d_row_losses, &mut host_losses[..cur_rows])?;
+            for &v in &host_losses[..cur_rows] {
+                step_loss += f64::from(v);
+            }
+            sess.launch_matmul_tn_f32(
+                x_off,
+                d_grad_logits,
+                d_grad_w,
+                cur_rows as u32,
+                hidden_dim as u32,
+                vocab_size as u32,
+                off > 0,
+            )?;
+            off += cur_rows;
+        }
         if !step_loss.is_finite() {
             return Err(CoreError::NumericalFault(
                 "non-finite CUDA SFT loss detected (N09 step aborted)",
             ));
         }
-
-        sess.launch_matmul_tn_f32(
-            d_x,
-            d_grad_logits,
-            d_grad_w,
-            n_rows as u32,
-            hidden_dim as u32,
-            vocab_size as u32,
-            false,
-        )?;
         sess.download_f32(d_grad_w, &mut host_grad_w)?;
         if host_grad_w.iter().any(|g| !g.is_finite()) {
             return Err(CoreError::NumericalFault(
@@ -588,6 +631,7 @@ pub fn run_cuda_dpo_training(
         ));
     }
 
+    let chunk_rows = plan_vocab_chunk_rows(max_rows, vocab_size, 2, None)?;
     let w_elems = policy_lm_head.len();
     let d_ref_w = sess.alloc_managed(w_elems * 4)?;
     let d_policy_w = sess.alloc_managed(w_elems * 4)?;
@@ -596,16 +640,16 @@ pub fn run_cuda_dpo_training(
     let d_v = sess.alloc_managed(w_elems * 4)?;
     let d_h = sess.alloc_managed(max_rows * hidden_dim * 4)?;
     let d_tgts = sess.alloc_managed(max_rows * 4)?;
-    let d_logits = sess.alloc_managed(max_rows * vocab_size * 4)?;
-    let d_grad_logits = sess.alloc_managed(max_rows * vocab_size * 4)?;
-    let d_row_logps = sess.alloc_managed(max_rows * 4)?;
+    let d_logits = sess.alloc_managed(chunk_rows * vocab_size * 4)?;
+    let d_grad_logits = sess.alloc_managed(chunk_rows * vocab_size * 4)?;
+    let d_row_logps = sess.alloc_managed(chunk_rows * 4)?;
 
     sess.upload_f32(d_ref_w, &ref_lm_head)?;
     sess.upload_f32(d_policy_w, &policy_lm_head)?;
     sess.upload_f32(d_m, &init_m)?;
     sess.upload_f32(d_v, &init_v)?;
 
-    let mut host_logps = vec![0.0_f32; max_rows];
+    let mut host_logps = vec![0.0_f32; chunk_rows];
     let gpu_score_branch = |sess: &tensvode_cuda_core::CudaTrainBackwardSession,
                             d_w_buf: u64,
                             h: &[f32],
@@ -615,27 +659,38 @@ pub fn run_cuda_dpo_training(
         let n = tgts.len();
         sess.upload_f32(d_h, h)?;
         sess.upload_i32(d_tgts, tgts)?;
-        sess.launch_matmul_f32(
-            d_h,
-            d_w_buf,
-            0,
-            d_logits,
-            n as u32,
-            hidden_dim as u32,
-            vocab_size as u32,
-            false,
-        )?;
-        sess.launch_logp_scaled_bwd(
-            d_logits,
-            d_tgts,
-            0,
-            d_row_logps,
-            n as u32,
-            vocab_size as u32,
-            0.0,
-        )?;
-        sess.download_f32(d_row_logps, &mut host_logps[..n])?;
-        Ok(host_logps[..n].iter().map(|&v| f64::from(v)).sum())
+        let mut total_lp = 0.0_f64;
+        let mut off = 0_usize;
+        while off < n {
+            let cur = (n - off).min(chunk_rows);
+            let h_off = d_h + ((off * hidden_dim * 4) as u64);
+            let t_off = d_tgts + ((off * 4) as u64);
+            sess.launch_matmul_f32(
+                h_off,
+                d_w_buf,
+                0,
+                d_logits,
+                cur as u32,
+                hidden_dim as u32,
+                vocab_size as u32,
+                false,
+            )?;
+            sess.launch_logp_scaled_bwd(
+                d_logits,
+                t_off,
+                0,
+                d_row_logps,
+                cur as u32,
+                vocab_size as u32,
+                0.0,
+            )?;
+            sess.download_f32(d_row_logps, &mut host_logps[..cur])?;
+            for &v in &host_logps[..cur] {
+                total_lp += f64::from(v);
+            }
+            off += cur;
+        }
+        Ok(total_lp)
     };
 
     // Frozen reference scoring on GPU.
@@ -701,71 +756,58 @@ pub fn run_cuda_dpo_training(
             )?;
             let out = dpo_loss_and_grads(pc, pr, p.ref_chosen_logp, p.ref_rejected_logp, cfg.beta)?;
 
-            // Chosen branch gradient accumulation on GPU.
-            let nc = p.chosen_tgts.len();
-            sess.upload_f32(d_h, &p.chosen_h)?;
-            sess.upload_i32(d_tgts, &p.chosen_tgts)?;
-            sess.launch_matmul_f32(
-                d_h,
-                d_policy_w,
-                0,
-                d_logits,
-                nc as u32,
-                hidden_dim as u32,
-                vocab_size as u32,
-                false,
-            )?;
-            sess.launch_logp_scaled_bwd(
-                d_logits,
-                d_tgts,
-                d_grad_logits,
-                d_row_logps,
-                nc as u32,
-                vocab_size as u32,
-                (out.d_policy_chosen_logp * inv_pairs) as f32,
-            )?;
-            sess.launch_matmul_tn_f32(
-                d_h,
-                d_grad_logits,
-                d_grad_w,
-                nc as u32,
-                hidden_dim as u32,
-                vocab_size as u32,
-                true,
-            )?;
-
-            // Rejected branch gradient accumulation on GPU.
-            let nr = p.rejected_tgts.len();
-            sess.upload_f32(d_h, &p.rejected_h)?;
-            sess.upload_i32(d_tgts, &p.rejected_tgts)?;
-            sess.launch_matmul_f32(
-                d_h,
-                d_policy_w,
-                0,
-                d_logits,
-                nr as u32,
-                hidden_dim as u32,
-                vocab_size as u32,
-                false,
-            )?;
-            sess.launch_logp_scaled_bwd(
-                d_logits,
-                d_tgts,
-                d_grad_logits,
-                d_row_logps,
-                nr as u32,
-                vocab_size as u32,
-                (out.d_policy_rejected_logp * inv_pairs) as f32,
-            )?;
-            sess.launch_matmul_tn_f32(
-                d_h,
-                d_grad_logits,
-                d_grad_w,
-                nr as u32,
-                hidden_dim as u32,
-                vocab_size as u32,
-                true,
-            )?;
+            // TV-16: Chunked chosen & rejected branch gradient accumulation on GPU.
+            for (h_slice, t_slice, upstream_scale) in [
+                (
+                    p.chosen_h.as_slice(),
+                    p.chosen_tgts.as_slice(),
+                    (out.d_policy_chosen_logp * inv_pairs) as f32,
+                ),
+                (
+                    p.rejected_h.as_slice(),
+                    p.rejected_tgts.as_slice(),
+                    (out.d_policy_rejected_logp * inv_pairs) as f32,
+                ),
+            ] {
+                let nb = t_slice.len();
+                sess.upload_f32(d_h, h_slice)?;
+                sess.upload_i32(d_tgts, t_slice)?;
+                let mut off = 0_usize;
+                while off < nb {
+                    let cur = (nb - off).min(chunk_rows);
+                    let h_off = d_h + ((off * hidden_dim * 4) as u64);
+                    let t_off = d_tgts + ((off * 4) as u64);
+                    sess.launch_matmul_f32(
+                        h_off,
+                        d_policy_w,
+                        0,
+                        d_logits,
+                        cur as u32,
+                        hidden_dim as u32,
+                        vocab_size as u32,
+                        false,
+                    )?;
+                    sess.launch_logp_scaled_bwd(
+                        d_logits,
+                        t_off,
+                        d_grad_logits,
+                        d_row_logps,
+                        cur as u32,
+                        vocab_size as u32,
+                        upstream_scale,
+                    )?;
+                    sess.launch_matmul_tn_f32(
+                        h_off,
+                        d_grad_logits,
+                        d_grad_w,
+                        cur as u32,
+                        hidden_dim as u32,
+                        vocab_size as u32,
+                        true,
+                    )?;
+                    off += cur;
+                }
+            }
         }
 
         sess.download_f32(d_grad_w, &mut host_grad_w)?;

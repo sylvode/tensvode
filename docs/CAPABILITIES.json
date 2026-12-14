@@ -1,0 +1,116 @@
+{
+  "schema_version": "tv-capabilities-v1",
+  "entries": [
+    {
+      "model": "Qwen4-35B-A3B / Inkling-2-Mini / Dense GGUF (Qwen2/Qwen3/Llama/Gemma3)",
+      "device": "Apple Silicon (M2..M5, Metal 3/4)",
+      "operation": "inference_prefill_decode_serve",
+      "format": "GGUF (Q4_0/Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4) & HF SafeTensors",
+      "actual_backend": "metal-resident",
+      "artifact_kind": "gguf_or_hf_safetensors",
+      "loadable_by": ["tv infer", "tv chat", "tv serve", "tv bench"],
+      "verified_level": "hardware_measured",
+      "notes": "Primary verified local inference target; M2 Max & M5 Max measured in docs/BENCHMARKS.md."
+    },
+    {
+      "model": "Dense HF SafeTensors & Direct GGUF (SmolLM2/Qwen2.5/Qwen3/Inkling2/Qwen4)",
+      "device": "NVIDIA CUDA (SM70 V100 .. SM120 Blackwell)",
+      "operation": "inference_prefill_decode_serve",
+      "format": "HF SafeTensors (FP16/Q4_0/Q4_0Dp4a/FP8/NVFP4) & Direct GGUF K-Quant",
+      "actual_backend": "cuda-resident",
+      "artifact_kind": "gguf_or_hf_safetensors",
+      "loadable_by": ["tv infer", "tv serve"],
+      "verified_level": "hardware_measured",
+      "notes": "Zero-SDK runtime NVRTC + cuBLAS prefill; measured on T4/V100/3090/A100/4090/6000Ada/H100/5090/PRO6000."
+    },
+    {
+      "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
+      "device": "NVIDIA CUDA (SM70 V100 / SM80 A100 / SM89 L4+)",
+      "operation": "train_lora_multi_all_layers_all_7_projs",
+      "format": "HF SafeTensors (FP32 compute)",
+      "actual_backend": "cuda",
+      "artifact_kind": "tv-lora-v2",
+      "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
+      "verified_level": "hardware_measured",
+      "notes": "Full 7-proj (q/k/v/o/gate/up/down) GPU forward/backward/AdamW, Flash GQA, batched XA reuse, --grad-checkpoint, TVCKPT17 resume."
+    },
+    {
+      "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
+      "device": "Apple Silicon (M2..M5, --features metal)",
+      "operation": "train_lora_multi_all_layers_all_7_projs",
+      "format": "HF SafeTensors (FP32 compute)",
+      "actual_backend": "metal",
+      "artifact_kind": "tv-lora-v2",
+      "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
+      "verified_level": "hardware_measured",
+      "notes": "Native Apple GPU MSL FP32 forward/Flash GQA/backward/AdamW with batched XA reuse, --grad-checkpoint, TVCKPT17 resume."
+    },
+    {
+      "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
+      "device": "CPU (macOS/Linux)",
+      "operation": "train_sft_dpo_lora_and_qlora_nf4",
+      "format": "HF SafeTensors (FP32 / 4-bit Double-Quant NF4 b=32)",
+      "actual_backend": "cpu",
+      "artifact_kind": "tv-lora-v2",
+      "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
+      "verified_level": "unit_verified",
+      "notes": "SFT (--lora-targets), DPO (--lora-targets), and 4-bit NF4 QLoRA (tv-train qlora) update LoRA A/B with frozen base."
+    },
+    {
+      "model": "Dense HF SafeTensors (GQA)",
+      "device": "CPU / NVIDIA CUDA",
+      "operation": "train_sft_dpo_grpo_lm_head_only",
+      "format": "HF SafeTensors (FP32, configurable vocab chunking)",
+      "actual_backend": "cpu_or_cuda_head",
+      "artifact_kind": "tv-head-v1",
+      "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
+      "verified_level": "hardware_measured",
+      "notes": "LM-head-only SFT/DPO/GRPO export tv-head-v1 (head_weights.bin) now loadable and rollbackable via tv serve --adapter."
+    },
+    {
+      "model": "Dense HF SafeTensors (GQA)",
+      "device": "CPU / NVIDIA CUDA",
+      "operation": "train_rm_prm_ppo_verified_evidence",
+      "format": "HF SafeTensors + PRX Evidence JSONL",
+      "actual_backend": "cpu_or_cuda_head",
+      "artifact_kind": "TVCKPT17",
+      "loadable_by": ["tv-train ppo --resume-ckpt", "tv-train ppo --fork-from-ckpt"],
+      "verified_level": "unit_verified",
+      "notes": "PPO enforces shared GRPO/R12 evidence validation, reward-digest resume binding, and explicit --fork-from-ckpt."
+    },
+    {
+      "model": "GGUF Quantized Base Models",
+      "device": "Any (CPU / Metal / CUDA)",
+      "operation": "train_lora_or_sft_direct_on_gguf",
+      "format": "GGUF",
+      "actual_backend": "none",
+      "artifact_kind": "unsupported",
+      "loadable_by": [],
+      "verified_level": "unsupported",
+      "notes": "Explicitly rejected fail-closed; training requires HF SafeTensors base models."
+    },
+    {
+      "model": "Constrained Decoding (tv serve response_format)",
+      "device": "Any (CPU / Metal / CUDA)",
+      "operation": "json_schema_fsm_constrained_decode",
+      "format": "JSON Schema Supported Subset",
+      "actual_backend": "decode-grammar",
+      "artifact_kind": "runtime_fsm",
+      "loadable_by": ["tv serve"],
+      "verified_level": "unit_verified",
+      "notes": "Supports type, properties, required, additionalProperties, enum, items, nullable, title, description; unsupported keywords ($ref, allOf, pattern, etc.) fail closed."
+    },
+    {
+      "model": "Any Model",
+      "device": "Huawei Ascend CANN / AMD ROCm / Intel Level Zero",
+      "operation": "runtime_dlopen_accelerator_backend",
+      "format": "Dynamic FFI / Compile-Time Zero-SDK",
+      "actual_backend": "cann_rocm_intel_stub",
+      "artifact_kind": "none",
+      "loadable_by": [],
+      "verified_level": "compile_stub",
+      "notes": "Zero-SDK dynamic loader architecture verified at compile/unit level; not hardware-benchmarked in CI."
+    }
+  ]
+}
+

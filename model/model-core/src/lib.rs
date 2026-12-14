@@ -206,7 +206,8 @@ impl HybridSecurityModel {
             hidden_dim: h,
         };
         let mut gqa_blocks = Vec::with_capacity(cfg.num_gqa_layers);
-        for _ in 0..cfg.num_gqa_layers {
+        for layer_i in 0..cfg.num_gqa_layers {
+            let sw = cfg.layer_sliding_windows.get(layer_i).copied().flatten();
             gqa_blocks.push((
                 RmsNormLayer {
                     weight: vec![1.0; h],
@@ -236,6 +237,10 @@ impl HybridSecurityModel {
                     q_bias: None,
                     k_bias: None,
                     v_bias: None,
+                    q_norm_weight: None,
+                    k_norm_weight: None,
+                    qk_norm_eps: cfg.rms_eps,
+                    sliding_window: sw,
                     num_q_heads: cfg.num_q_heads,
                     num_kv_heads: cfg.num_kv_heads,
                     head_dim: cfg.head_dim,
@@ -430,7 +435,8 @@ impl HybridSecurityModel {
         };
 
         let mut gqa_blocks = Vec::with_capacity(cfg.num_gqa_layers);
-        for _ in 0..cfg.num_gqa_layers {
+        for layer_i in 0..cfg.num_gqa_layers {
+            let sw = cfg.layer_sliding_windows.get(layer_i).copied().flatten();
             let n1 = RmsNormLayer {
                 weight: vec![1.0; h],
                 eps: cfg.rms_eps,
@@ -459,6 +465,10 @@ impl HybridSecurityModel {
                 q_bias: None,
                 k_bias: None,
                 v_bias: None,
+                q_norm_weight: None,
+                k_norm_weight: None,
+                qk_norm_eps: cfg.rms_eps,
+                sliding_window: sw,
                 num_q_heads: cfg.num_q_heads,
                 num_kv_heads: cfg.num_kv_heads,
                 head_dim: cfg.head_dim,
@@ -960,6 +970,27 @@ impl HybridSecurityModel {
             attn.k_bias = get_opt(&[&kb_c, &kb_r], kv)?.map(<[f32]>::to_vec);
             attn.v_bias = get_opt(&[&vb_c, &vb_r], kv)?.map(<[f32]>::to_vec);
 
+            // TV-06: Load & enforce per-head Q/K RMSNorm weights (`[head_dim]`).
+            // Required for Qwen3 architectures; loaded & validated whenever present on any model.
+            let qn_c = format!("layers.{i}.attn.q_norm.weight");
+            let qn_r = format!("model.layers.{i}.self_attn.q_norm.weight");
+            let kn_c = format!("layers.{i}.attn.k_norm.weight");
+            let kn_r = format!("model.layers.{i}.self_attn.k_norm.weight");
+            let hd = self.config.head_dim;
+            let require_qk_norm = self
+                .config
+                .arch_id
+                .to_ascii_lowercase()
+                .starts_with("qwen3");
+            if require_qk_norm {
+                attn.q_norm_weight = Some(get_req(&[&qn_c, &qn_r], hd)?.to_vec());
+                attn.k_norm_weight = Some(get_req(&[&kn_c, &kn_r], hd)?.to_vec());
+            } else {
+                attn.q_norm_weight = get_opt(&[&qn_c, &qn_r], hd)?.map(<[f32]>::to_vec);
+                attn.k_norm_weight = get_opt(&[&kn_c, &kn_r], hd)?.map(<[f32]>::to_vec);
+            }
+            attn.qk_norm_eps = self.config.rms_eps;
+
             let n2_c = format!("layers.{i}.ffn.norm.weight");
             let n2_r = format!("model.layers.{i}.post_attention_layernorm.weight");
             n2.weight = get_req(&[&n2_c, &n2_r], h)?.to_vec();
@@ -1158,6 +1189,7 @@ mod tests {
             ffn_dim: 112,
             num_gqa_layers: 2,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 2],
             max_context_window: 512,
             rms_eps: 1e-6,
             rope_theta: 1_000_000.0,
@@ -1179,6 +1211,7 @@ mod tests {
             ffn_dim: 64,
             num_gqa_layers: 2,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 2],
             max_context_window: 512,
             rms_eps: 1e-5,
             rope_theta: 160_000.0,
@@ -1437,6 +1470,7 @@ mod tests {
             ffn_dim: 12,
             num_gqa_layers: 1,
             num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None],
             max_context_window: 64,
             rms_eps: 1e-6,
             rope_theta: 1_000_000.0,

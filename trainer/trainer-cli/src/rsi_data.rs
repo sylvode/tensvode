@@ -39,6 +39,9 @@ pub struct PrxTrajectorySample {
     pub schema_version: String,
     pub sample_id: String,
     pub rollout_id: Option<String>,
+    pub root_task: Option<String>,
+    pub snapshot_id: Option<String>,
+    pub repo_commit: Option<String>,
     pub patch_digest: Option<String>,
     pub content_sha256: String,
     pub task_family: String,
@@ -333,6 +336,25 @@ pub fn ingest_prx_trajectory_jsonl(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let root_task = parsed
+            .get("root_task")
+            .or_else(|| parsed.get("task_id"))
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let snapshot_id = parsed
+            .get("snapshot_id")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let repo_commit = parsed
+            .get("repo_commit")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let patch_digest = parsed
             .get("patch_digest")
             .and_then(RsiJson::as_str)
@@ -347,6 +369,9 @@ pub fn ingest_prx_trajectory_jsonl(
                 schema_version: schema.to_string(),
                 sample_id: sid,
                 rollout_id,
+                root_task,
+                snapshot_id,
+                repo_commit,
                 patch_digest,
                 content_sha256,
                 task_family: task_family.to_string(),

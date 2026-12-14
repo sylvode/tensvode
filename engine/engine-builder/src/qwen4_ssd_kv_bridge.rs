@@ -33,6 +33,7 @@ const ENV_SSD_CACHE_DIR: &str = "TV_QWEN4_SSD_CACHE_DIR";
 const ENV_SSD_CACHE_MAX_PAGES: &str = "TV_QWEN4_SSD_CACHE_MAX_PAGES";
 const ENV_SSD_ENCRYPT: &str = "TV_QWEN4_SSD_ENCRYPT";
 const ENV_SSD_SYNC: &str = "TV_QWEN4_SSD_SYNC";
+const ENV_SSD_KEY_FILE: &str = "TV_QWEN4_SSD_KEY_FILE";
 
 const DEFAULT_MAX_PAGES: usize = 65_536;
 const AEAD_BLOCK_SIZE: usize = 64 * 1024;
@@ -43,6 +44,7 @@ const MAX_AEAD_THREADS: usize = 8;
 const KEY_FILENAME: &str = "slab_key.bin";
 const SLAB_FILENAME: &str = "mflashkv_slab.bin";
 const MANIFEST_FILENAME: &str = "prefix_index.json";
+const ENC_MANIFEST_MAGIC: &[u8; 8] = b"TVMIDX3\0";
 const MANIFEST_VERSION: u32 = 2;
 const BLOCK_FORMAT_VERSION: u32 = 2;
 
@@ -303,7 +305,17 @@ impl Qwen4SsdKvBridge {
         }
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(io_err)?;
-        let key_path = dir.join(KEY_FILENAME);
+        // TV-09: Support external key storage outside the cache directory via `TV_QWEN4_SSD_KEY_FILE`.
+        let key_path = std::env::var(ENV_SSD_KEY_FILE)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| dir.join(KEY_FILENAME), PathBuf::from);
+        if let Some(kp) = key_path.parent() {
+            if !kp.as_os_str().is_empty() {
+                fs::create_dir_all(kp).map_err(io_err)?;
+            }
+        }
         let master_key = if cfg.encrypt {
             Some(load_or_create_master_key(&key_path)?)
         } else if key_path.is_file() {
@@ -765,9 +777,59 @@ impl Qwen4SsdKvBridge {
         );
     }
 
+    /// TV-09: Purges legacy plaintext prefix index & slab files when migrating a cache directory
+    /// to encrypted mode so no unencrypted prefix token IDs remain on disk.
+    pub fn purge_legacy_plaintext_cache(dir: impl AsRef<Path>) -> CoreResult<()> {
+        let d = dir.as_ref();
+        for name in [MANIFEST_FILENAME, "prefix_index.json.tmp", SLAB_FILENAME] {
+            let p = d.join(name);
+            if p.is_file() {
+                fs::remove_file(&p).map_err(io_err)?;
+            }
+        }
+        Ok(())
+    }
+
     fn reload_manifest(&mut self, slab_len: u64) {
-        let Ok(raw) = fs::read_to_string(self.manifest_path()) else {
+        let Ok(raw_bytes) = fs::read(self.manifest_path()) else {
             return;
+        };
+        let raw = if self.config.encrypt {
+            // TV-09: In encrypted mode, ONLY authenticated `TVMIDX3\0` encrypted manifests are
+            // accepted! Plaintext legacy indexes, wrong keys, or corrupted tags are strictly rejected.
+            let Some(ref mk) = self.master_key else {
+                return;
+            };
+            if raw_bytes.len() <= 8 + 16 + 12 + AEAD_TAG_LEN
+                || &raw_bytes[..8] != ENC_MANIFEST_MAGIC
+            {
+                return;
+            }
+            let mut salt = [0_u8; 16];
+            salt.copy_from_slice(&raw_bytes[8..24]);
+            let mut nonce = [0_u8; 12];
+            nonce.copy_from_slice(&raw_bytes[24..36]);
+            let mut subkey = hkdf_sha256_32(mk, &salt, b"tv-qwen4-ssd-manifest-v3");
+            let ct = &raw_bytes[36..raw_bytes.len() - AEAD_TAG_LEN];
+            let mut tag = [0_u8; AEAD_TAG_LEN];
+            tag.copy_from_slice(&raw_bytes[raw_bytes.len() - AEAD_TAG_LEN..]);
+            let opened = aead_open(&subkey, &nonce, &self.model_fp_sha256, ct, &tag);
+            zeroize_bytes(&mut subkey);
+            let Some(pt) = opened else {
+                return;
+            };
+            let Ok(s) = String::from_utf8(pt) else {
+                return;
+            };
+            s
+        } else {
+            if raw_bytes.starts_with(ENC_MANIFEST_MAGIC) {
+                return;
+            }
+            let Ok(s) = String::from_utf8(raw_bytes) else {
+                return;
+            };
+            s
         };
         let Some(parsed) = parse_manifest_json(&raw) else {
             return;
@@ -808,12 +870,45 @@ impl Qwen4SsdKvBridge {
             self.write_seq,
             &self.entries,
         );
-        write_atomic(
-            &self.dir.join("prefix_index.json.tmp"),
-            &self.manifest_path(),
-            json.as_bytes(),
-            self.config.sync_on_write,
-        )
+        let tmp_name = format!(
+            ".prefix_index.{}.{}.tmp",
+            std::process::id(),
+            FALLBACK_ENTROPY_CTR.fetch_add(1, Ordering::Relaxed)
+        );
+        let tmp_path = self.dir.join(tmp_name);
+        if self.config.encrypt {
+            // TV-09: Encrypt & authenticate the entire prefix index in RAM before any byte touches
+            // disk — zero plaintext prefix token IDs ever appear in the index or temp file!
+            let mk = self.master_key.as_ref().ok_or(CoreError::Config(
+                "encrypted SSD KV mode missing master key",
+            ))?;
+            let mut salt = [0_u8; 16];
+            fill_random_bytes(&mut salt)?;
+            let mut nonce = [0_u8; 12];
+            fill_random_bytes(&mut nonce)?;
+            let mut subkey = hkdf_sha256_32(mk, &salt, b"tv-qwen4-ssd-manifest-v3");
+            let (ct, tag) = aead_seal(&subkey, &nonce, &self.model_fp_sha256, json.as_bytes());
+            zeroize_bytes(&mut subkey);
+            let mut envelope = Vec::with_capacity(8 + 16 + 12 + ct.len() + AEAD_TAG_LEN);
+            envelope.extend_from_slice(ENC_MANIFEST_MAGIC);
+            envelope.extend_from_slice(&salt);
+            envelope.extend_from_slice(&nonce);
+            envelope.extend_from_slice(&ct);
+            envelope.extend_from_slice(&tag);
+            write_atomic(
+                &tmp_path,
+                &self.manifest_path(),
+                &envelope,
+                self.config.sync_on_write,
+            )
+        } else {
+            write_atomic(
+                &tmp_path,
+                &self.manifest_path(),
+                json.as_bytes(),
+                self.config.sync_on_write,
+            )
+        }
     }
 }
 

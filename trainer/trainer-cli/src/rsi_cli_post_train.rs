@@ -9,9 +9,8 @@ use std::path::Path;
 use tensvode_core_error::{CoreError, CoreResult};
 
 use crate::rsi_advanced_pt::{
-    PairedTaskOutcome, PpoKlPlacement, ThreeWayReleaseDecision, evaluate_paired_cluster_bootstrap,
-    outcome_rm_pairwise_loss_and_grad, prm_locate_first_error, prm_prefix_causal_scores,
-    run_ppo_actor_critic_step, write_immutable_evidence_bundle,
+    PpoKlPlacement, outcome_rm_pairwise_loss_and_grad, prm_locate_first_error,
+    prm_prefix_causal_scores, run_ppo_actor_critic_step,
 };
 use crate::rsi_contracts::{
     CanonicalSplit, EvidenceRecord, ExecutionOutcome, SCHEMA_EVIDENCE_V1, SCHEMA_REWARD_V1,
@@ -176,7 +175,13 @@ pub fn try_execute_v21_subcommand(subcmd: &str, args: &[String]) -> CoreResult<O
         "ddp" => Ok(Some(run_ddp_cli(args)?)),
         "inkling" => Ok(Some(run_inkling_cli(args)?)),
         "moe" => Ok(Some(run_moe_cli(args)?)),
-        "bootstrap" => Ok(Some(run_bootstrap_cli(args)?)),
+        "pair" => Ok(Some(crate::rsi_cli_eval_release::run_pair_cli(args)?)),
+        "bootstrap" => Ok(Some(crate::rsi_cli_eval_release::run_bootstrap_strict_cli(
+            args,
+        )?)),
+        "release-approve" => Ok(Some(crate::rsi_cli_eval_release::run_release_approve_cli(
+            args,
+        )?)),
         _ => Ok(None),
     }
 }
@@ -1118,6 +1123,11 @@ fn run_rm_cli(args: &[String]) -> CoreResult<String> {
         &["--demo"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
+    if act_be == "metal" {
+        return Err(CoreError::Unsupported(
+            "rm trainer on --backend metal is unsupported (no silent CPU fallback)",
+        ));
+    }
     if let Some(model_dir) = extract_opt_str(args, "--model")? {
         let pairs_path = extract_opt_str(args, "--pairs")?.ok_or(CoreError::Config(
             "model-backed rm with --model requires --pairs <pairs.jsonl>",
@@ -1231,6 +1241,11 @@ fn run_prm_cli(args: &[String]) -> CoreResult<String> {
         &["--demo"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
+    if act_be == "metal" {
+        return Err(CoreError::Unsupported(
+            "prm trainer on --backend metal is unsupported (no silent CPU fallback)",
+        ));
+    }
     let threshold = parse_opt_f64_strict(args, "--threshold", 0.5, Some(0.0))?;
     if let Some(model_dir) = extract_opt_str(args, "--model")? {
         let steps_path = extract_opt_str(args, "--steps")?.ok_or(CoreError::Config(
@@ -1338,12 +1353,18 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             "--seed",
             "--run-id",
             "--resume-ckpt",
+            "--fork-from-ckpt",
             "--save-ckpt",
             "--backend",
         ],
         &["--demo", "--strict", "--freeze-actor", "--freeze-critic"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
+    if act_be == "metal" {
+        return Err(CoreError::Unsupported(
+            "ppo trainer on --backend metal is unsupported (no silent CPU fallback)",
+        ));
+    }
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.05, None)?;
     let lr = parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?;
@@ -1376,30 +1397,10 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
                 let digest_sha256 = tensvode_loader_manifest::sha2::hex_lower(
                     &tensvode_loader_manifest::sha2::sha256(raw_ev.as_bytes()),
                 );
-                let evidences = load_evidence_jsonl(Path::new(ev_p))?;
-                let (rewards, _, _) =
-                    evaluate_evidence_batch_for_rft_and_grpo(&evidences, evidences.len().max(1));
-                let mut by_rollout_id = std::collections::BTreeMap::new();
-                for (ev, rw) in evidences.iter().zip(rewards.iter()) {
-                    if !rw.evidence_valid || !rw.eligible_rl {
-                        return Err(CoreError::ArtifactVerify(
-                            "PPO --evidence contains invalid or RL-ineligible record (refusing update)",
-                        ));
-                    }
-                    let Some(tot) = rw.total else {
-                        return Err(CoreError::ArtifactVerify(
-                            "PPO --evidence record missing numeric total reward",
-                        ));
-                    };
-                    if by_rollout_id.insert(ev.rollout_id.clone(), tot).is_some() {
-                        return Err(CoreError::ArtifactVerify(
-                            "duplicate rollout_id in PPO --evidence file",
-                        ));
-                    }
-                }
+                let records = load_evidence_jsonl(Path::new(ev_p))?;
                 crate::rsi_m5_trainers::PpoRewardSource::Evidence {
                     digest_sha256,
-                    by_rollout_id,
+                    records,
                 }
             }
             (None, Some(rew_p), _) => {
@@ -1429,11 +1430,12 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             use_cuda: act_be == "cuda",
             reward_source,
         };
-        let rep = crate::rsi_m5_trainers::run_real_ppo_training(
+        let rep = crate::rsi_m5_trainers::run_real_ppo_training_ex(
             Path::new(model_dir),
             Path::new(ds_path),
             &cfg,
             extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+            extract_opt_str(args, "--fork-from-ckpt")?.map(Path::new),
             extract_opt_str(args, "--save-ckpt")?.map(Path::new),
         )?;
         let rew_summary: Vec<String> = rep
@@ -1441,13 +1443,18 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             .iter()
             .map(|r| format!("{r:.3}"))
             .collect();
+        let parent_tag = rep
+            .parent_ckpt_sha256
+            .as_deref()
+            .map_or("none", |s| &s[..s.len().min(12)]);
         return Ok(format!(
-            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} reward_source={} reward_digest={} trajectories={} per_traj_rewards=[{}] tokens={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=ppo_actor_critic_heads trainable_params={} forward_dev={} bwd_dev={} opt_dev={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
+            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} reward_source={} reward_digest={} parent_ckpt={} trajectories={} per_traj_rewards=[{}] tokens={} start_step={} steps_executed={} end_step={} steps={} trainable_scope=ppo_actor_critic_heads trainable_params={} forward_dev={} bwd_dev={} opt_dev={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
             rep.backend,
             rep.model_id,
             &rep.base_sha256[..12],
             rep.reward_source_label,
             &rep.reward_digest_sha256[..12],
+            parent_tag,
             rep.trajectories_used,
             rew_summary.join(","),
             rep.tokens,
@@ -1557,153 +1564,6 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
     ))
 }
 
-fn run_bootstrap_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(
-        args,
-        &[
-            "--outcomes",
-            "--out",
-            "--run-id",
-            "--commit",
-            "--scope",
-            "--iterations",
-            "--seed",
-            "--min-delta-pp",
-            "--backend",
-        ],
-        &["--demo"],
-    )?;
-    let _ = resolve_training_backend(args)?;
-    let iterations = parse_opt_usize_strict(args, "--iterations", 10_000, 100)?;
-    let seed = parse_opt_u64_strict(args, "--seed", 42)?;
-    let min_delta_pp = parse_opt_f64_strict(args, "--min-delta-pp", 5.0, None)?;
-    if let Some(outcomes_path) = extract_opt_str(args, "--outcomes")? {
-        let raw = std::fs::read_to_string(outcomes_path)
-            .map_err(|_| CoreError::Config("failed to read --outcomes JSONL file"))?;
-        let mut outcomes = Vec::new();
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let obj = parse_json(trimmed)?;
-            let root_task = required_str(&obj, "root_task")?.to_string();
-            let base_passed = match obj.get("base_passed") {
-                Some(RsiJson::Bool(b)) => *b,
-                _ => {
-                    return Err(CoreError::ArtifactVerify(
-                        "bootstrap outcome missing boolean `base_passed`",
-                    ));
-                }
-            };
-            let cand_passed = match obj.get("cand_passed") {
-                Some(RsiJson::Bool(b)) => *b,
-                _ => {
-                    return Err(CoreError::ArtifactVerify(
-                        "bootstrap outcome missing boolean `cand_passed`",
-                    ));
-                }
-            };
-            outcomes.push(PairedTaskOutcome {
-                root_task,
-                base_passed,
-                cand_passed,
-            });
-        }
-        let rep = evaluate_paired_cluster_bootstrap(&outcomes, iterations, seed, min_delta_pp)?;
-        let mut bundle_info = String::from("none");
-        if let Some(out_root) = extract_opt_str(args, "--out")? {
-            let run_id = extract_opt_str(args, "--run-id")?
-                .ok_or(CoreError::Config(
-                    "bootstrap --out <evidence_dir> requires explicit --run-id <id>",
-                ))?
-                .to_string();
-            let commit_sha = extract_opt_str(args, "--commit")?
-                .unwrap_or("unknown")
-                .to_string();
-            let scope = extract_opt_str(args, "--scope")?
-                .unwrap_or("blind_eval")
-                .to_string();
-            let decision = ThreeWayReleaseDecision {
-                run_id: run_id.clone(),
-                commit_sha,
-                scope,
-                highest_verified_level: if rep.meets_gain_threshold && rep.total_tasks >= 20 {
-                    "BLIND_GAIN_PROVEN".to_string()
-                } else {
-                    "IMPLEMENTATION_VERIFIED_ONLY".to_string()
-                },
-                implementation_ready: true,
-                model_net_gain_proven: rep.meets_gain_threshold && rep.total_tasks >= 20,
-                deploy_ready: false,
-            };
-            let bundle_sha = write_immutable_evidence_bundle(Path::new(out_root), &decision)?;
-            let ev_dir = Path::new(out_root).join(&run_id);
-            let boot_json = format!(
-                "{{\"run_id\":\"{}\",\"decision_sha256\":\"{}\",\"total_tasks\":{},\"clusters\":{},\"both_pass\":{},\"cand_only\":{},\"base_only\":{},\"both_fail\":{},\"base_rate\":{:.6},\"cand_rate\":{:.6},\"delta_pp\":{:.4},\"ci95_low_pp\":{:.4},\"ci95_high_pp\":{:.4},\"bootstrap_iters\":{},\"seed\":{},\"meets_gain_threshold\":{}}}\n",
-                run_id,
-                bundle_sha,
-                rep.total_tasks,
-                rep.clusters,
-                rep.both_pass,
-                rep.cand_only,
-                rep.base_only,
-                rep.both_fail,
-                rep.base_rate,
-                rep.cand_rate,
-                rep.delta_pp,
-                rep.ci95_low_pp,
-                rep.ci95_high_pp,
-                rep.bootstrap_iters,
-                rep.seed,
-                rep.meets_gain_threshold,
-            );
-            std::fs::write(ev_dir.join("bootstrap.json"), boot_json.as_bytes()).map_err(|_| {
-                CoreError::ArtifactVerify("failed to write bootstrap.json into evidence bundle")
-            })?;
-            bundle_info = ev_dir.display().to_string();
-        }
-        return Ok(format!(
-            "tv-train bootstrap: mode=real-bootstrap tasks={} clusters={} both_pass={} cand_only={} base_only={} both_fail={} delta_pp={:.2} ci95=[{:.2},{:.2}] meets_gain={} iters={} evidence={}",
-            rep.total_tasks,
-            rep.clusters,
-            rep.both_pass,
-            rep.cand_only,
-            rep.base_only,
-            rep.both_fail,
-            rep.delta_pp,
-            rep.ci95_low_pp,
-            rep.ci95_high_pp,
-            rep.meets_gain_threshold,
-            rep.bootstrap_iters,
-            bundle_info,
-        ));
-    }
-    if !has_flag(args, "--demo") {
-        return Err(CoreError::Config(
-            "bootstrap requires --outcomes <paired.jsonl> (or explicit --demo)",
-        ));
-    }
-    let outcomes: Vec<PairedTaskOutcome> = (0..20_u32)
-        .map(|i| PairedTaskOutcome {
-            root_task: format!("task-{}", i / 2),
-            base_passed: i < 8,
-            cand_passed: i < 16,
-        })
-        .collect();
-    let rep = evaluate_paired_cluster_bootstrap(&outcomes, iterations, seed, min_delta_pp)?;
-    Ok(format!(
-        "tv-train bootstrap: mode=demo_unverified tasks={} clusters={} delta_pp={:.2} ci95=[{:.2},{:.2}] meets_gain={} iters={}",
-        rep.total_tasks,
-        rep.clusters,
-        rep.delta_pp,
-        rep.ci95_low_pp,
-        rep.ci95_high_pp,
-        rep.meets_gain_threshold,
-        rep.bootstrap_iters,
-    ))
-}
-
 fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
     validate_known_flags(
         args,
@@ -1724,6 +1584,11 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
         &["--verify-parity", "--demo", "--strict"],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
+    if act_be == "metal" {
+        return Err(CoreError::Unsupported(
+            "ddp trainer on --backend metal is unsupported (no silent CPU fallback)",
+        ));
+    }
     let model_opt = extract_opt_str(args, "--model")?;
     let ds_opt = extract_opt_str(args, "--dataset")?;
     let is_demo = has_flag(args, "--demo");
@@ -1821,10 +1686,10 @@ fn run_inkling_cli(args: &[String]) -> CoreResult<String> {
         &["--strict"],
     )?;
     let (req_be, _) = resolve_training_backend(args)?;
-    // P0-3: Inkling loop trainer executes on host CPU arrays — NEVER claim CUDA when probed!
-    if req_be == "cuda" {
+    // P0-3: Inkling loop trainer executes on host CPU arrays — NEVER claim CUDA/Metal when probed!
+    if req_be == "cuda" || req_be == "metal" {
         return Err(CoreError::Unsupported(
-            "inkling loop trainer runs on CPU synthetic arrays only (CUDA backward not wired; pass --backend cpu)",
+            "inkling loop trainer runs on CPU synthetic arrays only (GPU backward not wired; pass --backend cpu)",
         ));
     }
     let cfg = crate::rsi_m4_trainers::InklingTrainConfig {
@@ -1885,10 +1750,10 @@ fn run_moe_cli(args: &[String]) -> CoreResult<String> {
         &["--strict"],
     )?;
     let (req_be, _) = resolve_training_backend(args)?;
-    // P0-3: MoE trainer executes on host CPU arrays — NEVER claim CUDA when probed!
-    if req_be == "cuda" {
+    // P0-3: MoE trainer executes on host CPU arrays — NEVER claim CUDA/Metal when probed!
+    if req_be == "cuda" || req_be == "metal" {
         return Err(CoreError::Unsupported(
-            "moe trainer runs on CPU synthetic arrays only (CUDA backward not wired; pass --backend cpu)",
+            "moe trainer runs on CPU synthetic arrays only (GPU backward not wired; pass --backend cpu)",
         ));
     }
     let cfg = crate::rsi_m4_trainers::MoeTrainConfig {

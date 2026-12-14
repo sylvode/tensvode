@@ -140,11 +140,14 @@ fn sha256_hex_64(data: &[u8]) -> String {
     out
 }
 
-/// Complete serving execution identity bound to every KV / prefix / draft cache entry (Spec §4.4 #4).
+/// Complete serving execution identity bound to every KV / prefix / draft cache entry
+/// (`TV-10`, Spec §4.4 #4): binds base, adapter stack, tokenizer, chat template, quant layout,
+/// loop config, and tenant/isolation domain into a single shared cache isolation digest.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotExecutionIdentity {
     pub base_sha256: String,
     pub adapter_stack: Vec<String>,
+    pub tokenizer_sha256: String,
     pub quant_layout: String,
     pub template_sha256: String,
     pub loop_config: String,
@@ -155,15 +158,34 @@ impl SnapshotExecutionIdentity {
     #[must_use]
     pub fn identity_digest(&self) -> String {
         let joined = format!(
-            "{}|{:?}|{}|{}|{}|{}",
+            "base={}|adp={:?}|tok={}|quant={}|tmpl={}|loop={}|dom={}",
             self.base_sha256,
             self.adapter_stack,
+            self.tokenizer_sha256,
             self.quant_layout,
             self.template_sha256,
             self.loop_config,
             self.isolation_domain
         );
         sha256_hex_64(joined.as_bytes())
+    }
+}
+
+/// TV-19: Explicit snapshot retention & memory budget guarding hot-swap history growth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotSwapMemoryBudget {
+    pub max_snapshots: usize,
+    pub max_history_bytes: usize,
+    pub max_idempotency_keys: usize,
+}
+
+impl Default for HotSwapMemoryBudget {
+    fn default() -> Self {
+        Self {
+            max_snapshots: 4,
+            max_history_bytes: 8 * 1024 * 1024 * 1024, // 8 GiB default cap
+            max_idempotency_keys: 256,
+        }
     }
 }
 
@@ -189,9 +211,15 @@ pub struct HotSwapStatus {
 
 struct ManagerInner<T> {
     active: Arc<ServedSnapshot<T>>,
+    previous_snapshot_id: Option<String>,
+    base_snapshot_id: String,
     staged: Option<Arc<ServedSnapshot<T>>>,
     history: BTreeMap<String, Arc<ServedSnapshot<T>>>,
+    history_bytes: BTreeMap<String, usize>,
+    history_order: Vec<String>,
     applied_idempotency_keys: BTreeMap<String, String>,
+    idempotency_order: Vec<String>,
+    budget: HotSwapMemoryBudget,
     next_generation: u64,
 }
 
@@ -219,15 +247,59 @@ impl<T: Clone> HotSwapSnapshotManager<T> {
         });
         let mut history = BTreeMap::new();
         history.insert(base.snapshot_id.clone(), Arc::clone(&base));
+        let mut history_bytes = BTreeMap::new();
+        history_bytes.insert(base.snapshot_id.clone(), 0);
+        let history_order = vec![base.snapshot_id.clone()];
+        let base_snapshot_id = base.snapshot_id.clone();
         Self {
             inner: RwLock::new(ManagerInner {
                 active: base,
+                previous_snapshot_id: None,
+                base_snapshot_id,
                 staged: None,
                 history,
+                history_bytes,
+                history_order,
                 applied_idempotency_keys: BTreeMap::new(),
+                idempotency_order: Vec::new(),
+                budget: HotSwapMemoryBudget::default(),
                 next_generation: 2,
             }),
         }
+    }
+
+    /// Configures TV-19 snapshot retention & memory budget bounds.
+    pub fn set_memory_budget(&self, budget: HotSwapMemoryBudget) -> CoreResult<()> {
+        if budget.max_snapshots < 2 || budget.max_idempotency_keys == 0 {
+            return Err(CoreError::Config(
+                "HotSwapMemoryBudget requires max_snapshots >= 2 and max_idempotency_keys >= 1",
+            ));
+        }
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| CoreError::HandlePoisoned("HotSwapSnapshotManager write lock poisoned"))?;
+        guard.budget = budget;
+        Ok(())
+    }
+
+    /// Returns total estimated retained bytes across history snapshots (`TV-19`).
+    pub fn retained_history_bytes(&self) -> usize {
+        self.inner
+            .read()
+            .map(|g| g.history_bytes.values().copied().sum())
+            .unwrap_or(0)
+    }
+
+    /// Inspects a staged or historical snapshot payload by ID (`TV-08`).
+    pub fn inspect_snapshot(&self, snapshot_id: &str) -> Option<T> {
+        let guard = self.inner.read().ok()?;
+        if let Some(st) = &guard.staged {
+            if st.snapshot_id == snapshot_id {
+                return Some(st.payload.clone());
+            }
+        }
+        guard.history.get(snapshot_id).map(|s| s.payload.clone())
     }
 
     /// Acquires a read-only `Arc` handle to the current snapshot for the full lifetime of a request.
@@ -315,14 +387,74 @@ impl<T: Clone> HotSwapSnapshotManager<T> {
             identity_digest,
             payload,
         });
+        // TV-10: Refuse staging a candidate with an incompatible tokenizer when base specifies one.
+        if !guard.active.identity.tokenizer_sha256.is_empty()
+            && !staged.identity.tokenizer_sha256.is_empty()
+            && guard.active.identity.tokenizer_sha256 != staged.identity.tokenizer_sha256
+        {
+            return Err(CoreError::ArtifactVerify(
+                "staged candidate tokenizer_sha256 is incompatible with active base model",
+            ));
+        }
         guard.staged = Some(staged);
         guard
             .applied_idempotency_keys
             .insert(idempotency_key.to_string(), snapshot_id.to_string());
+        guard.idempotency_order.push(idempotency_key.to_string());
+        while guard.idempotency_order.len() > guard.budget.max_idempotency_keys {
+            let oldest = guard.idempotency_order.remove(0);
+            guard.applied_idempotency_keys.remove(&oldest);
+        }
         Ok(generation)
     }
 
-    /// Atomically activates the currently staged snapshot.
+    /// TV-19: Stages a candidate snapshot with explicit estimated byte footprint, enforcing
+    /// peak memory budget BEFORE constructing the candidate payload.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_with_bytes<F>(
+        &self,
+        snapshot_id: &str,
+        artifact_id: &str,
+        expected_current_snapshot: &str,
+        idempotency_key: &str,
+        identity: SnapshotExecutionIdentity,
+        estimated_bytes: usize,
+        verify_and_build: F,
+    ) -> CoreResult<u64>
+    where
+        F: FnOnce() -> CoreResult<T>,
+    {
+        {
+            let guard = self.inner.read().map_err(|_| {
+                CoreError::HandlePoisoned("HotSwapSnapshotManager read lock poisoned")
+            })?;
+            if estimated_bytes > guard.budget.max_history_bytes {
+                return Err(CoreError::Config(
+                    "staged candidate exceeds HotSwapMemoryBudget max_history_bytes; preserving active service",
+                ));
+            }
+        }
+        let gen_id = self.stage(
+            snapshot_id,
+            artifact_id,
+            expected_current_snapshot,
+            idempotency_key,
+            identity,
+            verify_and_build,
+        )?;
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| CoreError::HandlePoisoned("HotSwapSnapshotManager write lock poisoned"))?;
+        guard
+            .history_bytes
+            .insert(snapshot_id.to_string(), estimated_bytes);
+        Ok(gen_id)
+    }
+
+    /// Atomically activates the currently staged snapshot and evicts expired history snapshots
+    /// according to `HotSwapMemoryBudget` while ALWAYS retaining active, previous rollbackable,
+    /// and base-g0 snapshots (`TV-19`).
     pub fn activate(&self, snapshot_id: &str, expected_current_snapshot: &str) -> CoreResult<u64> {
         let mut guard = self
             .inner
@@ -344,10 +476,36 @@ impl<T: Clone> HotSwapSnapshotManager<T> {
             ));
         }
         let generation = staged.generation;
-        guard
-            .history
-            .insert(staged.snapshot_id.clone(), Arc::clone(&staged));
+        let prev_id = guard.active.snapshot_id.clone();
+        guard.previous_snapshot_id = Some(prev_id);
+        let sid = staged.snapshot_id.clone();
+        guard.history.insert(sid.clone(), Arc::clone(&staged));
+        guard.history_bytes.entry(sid.clone()).or_insert(0);
+        guard.history_order.retain(|x| x != &sid);
+        guard.history_order.push(sid);
         guard.active = staged;
+
+        // TV-19 eviction: keep active, previous rollbackable, and base_snapshot_id; evict oldest excess.
+        let mut i = 0_usize;
+        while i < guard.history_order.len() {
+            let total_bytes: usize = guard.history_bytes.values().copied().sum();
+            let over_count = guard.history.len() > guard.budget.max_snapshots;
+            let over_bytes = total_bytes > guard.budget.max_history_bytes;
+            if !over_count && !over_bytes {
+                break;
+            }
+            let cand = guard.history_order[i].clone();
+            let pinned = cand == guard.active.snapshot_id
+                || guard.previous_snapshot_id.as_deref() == Some(cand.as_str())
+                || cand == guard.base_snapshot_id;
+            if pinned {
+                i += 1;
+            } else {
+                guard.history_order.remove(i);
+                guard.history.remove(&cand);
+                guard.history_bytes.remove(&cand);
+            }
+        }
         Ok(generation)
     }
 
@@ -406,11 +564,80 @@ mod tests {
         SnapshotExecutionIdentity {
             base_sha256: "a".repeat(64),
             adapter_stack: adapters.iter().map(|s| (*s).to_string()).collect(),
+            tokenizer_sha256: "t".repeat(64),
             quant_layout: "fp32".to_string(),
             template_sha256: "b".repeat(64),
             loop_config: "std".to_string(),
             isolation_domain: "tenant-default".to_string(),
         }
+    }
+
+    #[test]
+    fn tv10_identity_isolation_and_tv19_snapshot_memory_budget_100_swaps() {
+        let base_id = mk_id(&[]);
+        // TV-10: Changing EVERY identity dimension must produce a distinct digest!
+        let mut d_tok = base_id.clone();
+        d_tok.tokenizer_sha256 = "z".repeat(64);
+        assert_ne!(base_id.identity_digest(), d_tok.identity_digest());
+        let mut d_tmpl = base_id.clone();
+        d_tmpl.template_sha256 = "z".repeat(64);
+        assert_ne!(base_id.identity_digest(), d_tmpl.identity_digest());
+        let mut d_dom = base_id.clone();
+        d_dom.isolation_domain = "tenant-b".to_string();
+        assert_ne!(base_id.identity_digest(), d_dom.identity_digest());
+        let mut d_loop = base_id.clone();
+        d_loop.loop_config = "loop-4".to_string();
+        assert_ne!(base_id.identity_digest(), d_loop.identity_digest());
+        let mut d_q = base_id.clone();
+        d_q.quant_layout = "nf4".to_string();
+        assert_ne!(base_id.identity_digest(), d_q.identity_digest());
+
+        let mgr = HotSwapSnapshotManager::new_base("base", "base-art", base_id.clone(), "base");
+        mgr.set_memory_budget(HotSwapMemoryBudget {
+            max_snapshots: 4,
+            max_history_bytes: 512,
+            max_idempotency_keys: 16,
+        })
+        .unwrap();
+
+        // TV-10: Incompatible tokenizer rejected before staging!
+        assert!(
+            mgr.stage("bad-tok", "art-bt", "base", "ik-bt", d_tok, || Ok("bad"))
+                .is_err()
+        );
+
+        // TV-19: Oversized candidate rejected before building while preserving active service!
+        assert!(
+            mgr.stage_with_bytes("huge", "art-h", "base", "ik-h", mk_id(&["H"]), 1024, || Ok(
+                "h"
+            ))
+            .is_err()
+        );
+        assert_eq!(mgr.acquire_request_snapshot().unwrap().snapshot_id, "base");
+
+        // TV-19: 100 sequential swaps stay strictly within max_snapshots & max_history_bytes,
+        // while keeping in-flight handle intact and preserving rollback to previous & base!
+        let inflight_g0 = mgr.acquire_request_snapshot().unwrap();
+        let mut cur = "base".to_string();
+        for i in 0..100_usize {
+            let sid = format!("snap-{i}");
+            let aid = format!("art-{i}");
+            let ik = format!("ik-{i}");
+            mgr.stage_with_bytes(&sid, &aid, &cur, &ik, mk_id(&[&sid]), 128, || Ok("cand"))
+                .unwrap();
+            mgr.activate(&sid, &cur).unwrap();
+            let st = mgr.status().unwrap();
+            assert!(
+                st.history_len <= 4,
+                "history grew unbounded: {}",
+                st.history_len
+            );
+            assert!(mgr.retained_history_bytes() <= 512);
+            cur = sid;
+        }
+        assert_eq!(inflight_g0.payload, "base");
+        assert!(mgr.rollback("snap-98").is_ok());
+        assert!(mgr.rollback("base").is_ok());
     }
 
     #[test]

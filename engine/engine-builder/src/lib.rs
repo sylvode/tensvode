@@ -58,8 +58,10 @@ pub use lora_adapter::{
     apply_lora_to_model, compute_model_identity_receipt, resolve_target_linear_mut,
 };
 pub use lora_v2::{
-    LoadedLoraAdapter, MultiLoraAdapterBundle, MultiLoraTargetEntry, TV_LORA_V2_SCHEMA_VERSION,
-    apply_multi_lora_to_model, compute_model_identity_receipt_with_any_lora,
+    HeadV1AdapterBundle, LoadedLoraAdapter, MultiLoraAdapterBundle, MultiLoraTargetEntry,
+    ReleaseApprovalManifest, TV_HEAD_V1_SCHEMA_VERSION, TV_LORA_V2_SCHEMA_VERSION,
+    TV_RELEASE_APPROVAL_SCHEMA_V1, apply_head_v1_to_model, apply_multi_lora_to_model,
+    compute_model_identity_receipt_with_any_lora,
 };
 pub use mobile_probe::{
     MobileExecutionPlan, MobileModelFamily, MobilePlanError, ModelProbeReport,

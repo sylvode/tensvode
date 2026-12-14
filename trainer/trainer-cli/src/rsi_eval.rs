@@ -26,10 +26,17 @@ use crate::rsi_json::{RsiJson, parse_json, write_escaped_str};
 #[derive(Clone, Debug)]
 pub struct EvalTaskOutcome {
     pub root_task: String,
+    pub trial_id: String,
+    pub origin_cluster: String,
     pub passed: bool,
     pub exact_match: bool,
     pub prefix_match: bool,
     pub val_loss: f64,
+    pub eval_task: String,
+    pub dataset_sha256: String,
+    pub model_sha256: String,
+    pub adapter_sha256: String,
+    pub eval_budget: String,
 }
 
 #[derive(Clone, Debug)]
@@ -96,14 +103,47 @@ pub fn run_real_classification_eval_with_adapter(
         ))
     })?;
 
-    let (engine, eval_mode) = match (model_path, adapter_path) {
-        (Some(m), Some(adp)) => (
-            Some(load_hf_engine_with_any_lora(m, adp)?.0),
-            "live_model_adapter",
+    let dataset_sha256 = tensvode_loader_manifest::sha2::hex_lower(
+        &tensvode_loader_manifest::sha2::sha256(raw.as_bytes()),
+    );
+    let (engine, eval_mode, model_sha256, adapter_sha256) = match (model_path, adapter_path) {
+        (Some(m), Some(adp)) => {
+            let (eng, loaded) = load_hf_engine_with_any_lora(m, adp)?;
+            let base_sha = tensvode_engine_sdk::compute_model_identity_receipt(
+                Some(m),
+                "eval-model",
+                "cpu",
+                None,
+                None,
+            )?
+            .base_sha256;
+            (
+                Some(eng),
+                "live_model_adapter",
+                base_sha,
+                loaded.adapter_sha256().to_string(),
+            )
+        }
+        (Some(m), None) => {
+            let eng = load_local_model_engine(m)?;
+            let base_sha = tensvode_engine_sdk::compute_model_identity_receipt(
+                Some(m),
+                "eval-model",
+                "cpu",
+                None,
+                None,
+            )?
+            .base_sha256;
+            (Some(eng), "live_model", base_sha, "base".to_string())
+        }
+        (None, _) => (
+            None,
+            "prescored_stats",
+            "prescored".to_string(),
+            "prescored".to_string(),
         ),
-        (Some(m), None) => (Some(load_local_model_engine(m)?), "live_model"),
-        (None, _) => (None, "prescored_stats"),
     };
+    let eval_budget = format!("classification:fpr_gate={max_allowed_fpr:.6}");
 
     let mut total_samples = 0_usize;
     let mut benign_total = 0_usize;
@@ -154,6 +194,15 @@ pub fn run_real_classification_eval_with_adapter(
             .or_else(|| val.get("sample_id"))
             .and_then(RsiJson::as_str)
             .map_or_else(|| format!("cls-{total_samples}"), ToString::to_string);
+        let trial_id = val
+            .get("trial_id")
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| "trial-0".to_string(), ToString::to_string);
+        let origin_cluster = val
+            .get("origin_cluster")
+            .or_else(|| val.get("origin_task"))
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| task_id.clone(), ToString::to_string);
         total_samples += 1;
         let correct = if label == 0 {
             benign_total += 1;
@@ -174,10 +223,17 @@ pub fn run_real_classification_eval_with_adapter(
         };
         per_sample.push(EvalTaskOutcome {
             root_task: task_id,
+            trial_id,
+            origin_cluster,
             passed: correct,
             exact_match: correct,
             prefix_match: correct,
             val_loss: 0.0,
+            eval_task: "classification".to_string(),
+            dataset_sha256: dataset_sha256.clone(),
+            model_sha256: model_sha256.clone(),
+            adapter_sha256: adapter_sha256.clone(),
+            eval_budget: eval_budget.clone(),
         });
     }
 
@@ -229,7 +285,10 @@ pub fn run_real_generation_eval(
         ))
     })?;
 
-    let mut pairs: Vec<(String, String, String)> = Vec::new();
+    let dataset_sha256 = tensvode_loader_manifest::sha2::hex_lower(
+        &tensvode_loader_manifest::sha2::sha256(raw.as_bytes()),
+    );
+    let mut pairs: Vec<(String, String, String, String, String)> = Vec::new();
     for raw_line in raw.lines() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -242,6 +301,15 @@ pub fn run_real_generation_eval(
             .or_else(|| val.get("sample_id"))
             .and_then(RsiJson::as_str)
             .map_or_else(|| format!("gen-{}", pairs.len()), ToString::to_string);
+        let trial_id = val
+            .get("trial_id")
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| "trial-0".to_string(), ToString::to_string);
+        let origin_cluster = val
+            .get("origin_cluster")
+            .or_else(|| val.get("origin_task"))
+            .and_then(RsiJson::as_str)
+            .map_or_else(|| root_task.clone(), ToString::to_string);
         let prompt = val
             .get("prompt")
             .and_then(RsiJson::as_str)
@@ -254,7 +322,7 @@ pub fn run_real_generation_eval(
                 "generation eval record missing `expected`",
             ))?
             .to_string();
-        pairs.push((root_task, prompt, expected));
+        pairs.push((root_task, trial_id, origin_cluster, prompt, expected));
     }
     if pairs.is_empty() {
         return Err(CoreError::Config(
@@ -262,10 +330,22 @@ pub fn run_real_generation_eval(
         ));
     }
 
-    let engine = match adapter_path {
-        Some(adp) => load_hf_engine_with_any_lora(model_path, adp)?.0,
-        None => load_local_model_engine(model_path)?,
+    let base_sha256 = tensvode_engine_sdk::compute_model_identity_receipt(
+        Some(model_path),
+        "eval-model",
+        "cpu",
+        None,
+        None,
+    )?
+    .base_sha256;
+    let (engine, adapter_sha256) = match adapter_path {
+        Some(adp) => {
+            let (eng, loaded) = load_hf_engine_with_any_lora(model_path, adp)?;
+            (eng, loaded.adapter_sha256().to_string())
+        }
+        None => (load_local_model_engine(model_path)?, "base".to_string()),
     };
+    let eval_budget = format!("generation:max_new_tokens={max_new_tokens}");
     let tok_bytes = std::fs::read(model_path.join("tokenizer.json"))
         .map_err(|e| CoreError::IoError(format!("failed to read tokenizer.json: {e}")))?;
     let tokenizer = HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?;
@@ -294,7 +374,7 @@ pub fn run_real_generation_eval(
     let mut prefix_matches = 0_usize;
     let mut per_sample = Vec::with_capacity(pairs.len());
 
-    for (idx, (root_task, prompt, expected)) in pairs.iter().enumerate() {
+    for (idx, (root_task, trial_id, origin_cluster, prompt, expected)) in pairs.iter().enumerate() {
         let p_toks = tokenizer.encode_bytes(prompt.as_bytes(), None)?.tokens;
         let e_toks = tokenizer.encode_bytes(expected.as_bytes(), None)?.tokens;
         if p_toks.is_empty() || e_toks.is_empty() {
@@ -348,10 +428,17 @@ pub fn run_real_generation_eval(
         }
         per_sample.push(EvalTaskOutcome {
             root_task: root_task.clone(),
+            trial_id: trial_id.clone(),
+            origin_cluster: origin_cluster.clone(),
             passed: is_exact,
             exact_match: is_exact,
             prefix_match: is_prefix,
             val_loss: sample_nll / (sample_sup.max(1) as f64),
+            eval_task: "generation".to_string(),
+            dataset_sha256: dataset_sha256.clone(),
+            model_sha256: base_sha256.clone(),
+            adapter_sha256: adapter_sha256.clone(),
+            eval_budget: eval_budget.clone(),
         });
     }
 
@@ -390,6 +477,20 @@ pub fn write_eval_outcomes_jsonl(outcomes: &[EvalTaskOutcome], path: &Path) -> C
     for o in outcomes {
         out.push_str("{\"schema_version\":\"tv-eval-outcome-v1\",\"root_task\":");
         write_escaped_str(&mut out, &o.root_task);
+        out.push_str(",\"trial_id\":");
+        write_escaped_str(&mut out, &o.trial_id);
+        out.push_str(",\"origin_cluster\":");
+        write_escaped_str(&mut out, &o.origin_cluster);
+        out.push_str(",\"eval_task\":");
+        write_escaped_str(&mut out, &o.eval_task);
+        out.push_str(",\"dataset_sha256\":");
+        write_escaped_str(&mut out, &o.dataset_sha256);
+        out.push_str(",\"model_sha256\":");
+        write_escaped_str(&mut out, &o.model_sha256);
+        out.push_str(",\"adapter_sha256\":");
+        write_escaped_str(&mut out, &o.adapter_sha256);
+        out.push_str(",\"eval_budget\":");
+        write_escaped_str(&mut out, &o.eval_budget);
         let _ = writeln!(
             out,
             ",\"passed\":{},\"exact_match\":{},\"prefix_match\":{},\"val_loss\":{:.6}}}",
@@ -398,6 +499,310 @@ pub fn write_eval_outcomes_jsonl(outcomes: &[EvalTaskOutcome], path: &Path) -> C
     }
     std::fs::write(path, out.as_bytes())
         .map_err(|e| CoreError::IoError(format!("failed to write eval outcomes: {e}")))
+}
+
+/// TV-02: Report emitted by strict pairing of base and candidate single-side eval outcomes.
+#[derive(Clone, Debug)]
+pub struct EvalPairReport {
+    pub paired_count: usize,
+    pub unique_clusters: usize,
+    pub dataset_sha256: String,
+    pub base_model_sha256: String,
+    pub base_adapter_sha256: String,
+    pub cand_adapter_sha256: String,
+    pub eval_budget: String,
+    pub paired_sha256: String,
+}
+
+fn parse_single_side_eval_outcomes(path: &Path) -> CoreResult<Vec<EvalTaskOutcome>> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        CoreError::IoError(format!(
+            "failed to read eval outcomes {}: {e}",
+            path.display()
+        ))
+    })?;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj = parse_json(trimmed)?;
+        let root_task = obj
+            .get("root_task")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "eval outcome missing non-empty `root_task`",
+            ))?
+            .to_string();
+        let trial_id = obj
+            .get("trial_id")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("trial-0")
+            .to_string();
+        let origin_cluster = obj
+            .get("origin_cluster")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&root_task)
+            .to_string();
+        let passed = match obj.get("passed") {
+            Some(RsiJson::Bool(b)) => *b,
+            _ => {
+                return Err(CoreError::ArtifactVerify(
+                    "eval outcome missing boolean `passed`",
+                ));
+            }
+        };
+        let exact_match = match obj.get("exact_match") {
+            Some(RsiJson::Bool(b)) => *b,
+            _ => passed,
+        };
+        let prefix_match = match obj.get("prefix_match") {
+            Some(RsiJson::Bool(b)) => *b,
+            _ => passed,
+        };
+        let val_loss = obj.get("val_loss").and_then(RsiJson::as_f64).unwrap_or(0.0);
+        let eval_task = obj
+            .get("eval_task")
+            .and_then(RsiJson::as_str)
+            .unwrap_or("unknown")
+            .to_string();
+        let dataset_sha256 = obj
+            .get("dataset_sha256")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "eval outcome missing `dataset_sha256` identity",
+            ))?
+            .to_string();
+        let model_sha256 = obj
+            .get("model_sha256")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "eval outcome missing `model_sha256` identity",
+            ))?
+            .to_string();
+        let adapter_sha256 = obj
+            .get("adapter_sha256")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "eval outcome missing `adapter_sha256` identity",
+            ))?
+            .to_string();
+        let eval_budget = obj
+            .get("eval_budget")
+            .and_then(RsiJson::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(CoreError::ArtifactVerify(
+                "eval outcome missing `eval_budget` environment binding",
+            ))?
+            .to_string();
+        out.push(EvalTaskOutcome {
+            root_task,
+            trial_id,
+            origin_cluster,
+            passed,
+            exact_match,
+            prefix_match,
+            val_loss,
+            eval_task,
+            dataset_sha256,
+            model_sha256,
+            adapter_sha256,
+            eval_budget,
+        });
+    }
+    if out.is_empty() {
+        return Err(CoreError::ArtifactVerify(
+            "single-side eval outcomes file is empty",
+        ));
+    }
+    Ok(out)
+}
+
+/// TV-02: Strictly pairs base and candidate single-side eval JSONL outputs by `(root_task, trial_id)`,
+/// enforcing identical blind dataset SHA-256, identical base `model_sha256`, distinct candidate
+/// adapter (unless `allow_same_model`), identical `eval_budget`, zero duplicate or missing edges,
+/// and zero overlap with any supplied `--train-dataset` tasks.
+pub fn pair_eval_outcomes_strict(
+    base_eval_path: &Path,
+    cand_eval_path: &Path,
+    out_paired_path: &Path,
+    train_dataset_path: Option<&Path>,
+    allow_same_model: bool,
+) -> CoreResult<EvalPairReport> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let base_rows = parse_single_side_eval_outcomes(base_eval_path)?;
+    let cand_rows = parse_single_side_eval_outcomes(cand_eval_path)?;
+
+    let mut train_tasks: BTreeSet<String> = BTreeSet::new();
+    if let Some(tp) = train_dataset_path {
+        let raw_tr = std::fs::read_to_string(tp).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read --train-dataset {}: {e}",
+                tp.display()
+            ))
+        })?;
+        for line in raw_tr.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let obj = parse_json(trimmed)?;
+            for k in ["root_task", "task_id", "sample_id", "group_id"] {
+                if let Some(v) = obj.get(k).and_then(RsiJson::as_str).map(str::trim) {
+                    if !v.is_empty() {
+                        train_tasks.insert(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let first_b = &base_rows[0];
+    let first_c = &cand_rows[0];
+    if first_b.dataset_sha256 != first_c.dataset_sha256 {
+        return Err(CoreError::ArtifactVerify(
+            "paired eval rejected: blind dataset_sha256 mismatch between base and candidate",
+        ));
+    }
+    if first_b.model_sha256 != first_c.model_sha256 {
+        return Err(CoreError::ArtifactVerify(
+            "paired eval rejected: base model_sha256 mismatch between base and candidate",
+        ));
+    }
+    if first_b.eval_budget != first_c.eval_budget || first_b.eval_task != first_c.eval_task {
+        return Err(CoreError::ArtifactVerify(
+            "paired eval rejected: eval_budget or eval_task drift between base and candidate",
+        ));
+    }
+    if !allow_same_model && first_b.adapter_sha256 == first_c.adapter_sha256 {
+        return Err(CoreError::ArtifactVerify(
+            "paired eval rejected: base and candidate share identical adapter_sha256",
+        ));
+    }
+
+    let mut base_map: BTreeMap<(String, String), &EvalTaskOutcome> = BTreeMap::new();
+    for r in &base_rows {
+        if r.dataset_sha256 != first_b.dataset_sha256
+            || r.model_sha256 != first_b.model_sha256
+            || r.adapter_sha256 != first_b.adapter_sha256
+            || r.eval_budget != first_b.eval_budget
+        {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: inconsistent identity or budget within base eval file",
+            ));
+        }
+        let k = (r.root_task.clone(), r.trial_id.clone());
+        if base_map.insert(k, r).is_some() {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: duplicate (root_task, trial_id) edge in base eval",
+            ));
+        }
+    }
+
+    let mut cand_map: BTreeMap<(String, String), &EvalTaskOutcome> = BTreeMap::new();
+    for r in &cand_rows {
+        if r.dataset_sha256 != first_c.dataset_sha256
+            || r.model_sha256 != first_c.model_sha256
+            || r.adapter_sha256 != first_c.adapter_sha256
+            || r.eval_budget != first_c.eval_budget
+        {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: inconsistent identity or budget within candidate eval file",
+            ));
+        }
+        let k = (r.root_task.clone(), r.trial_id.clone());
+        if cand_map.insert(k, r).is_some() {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: duplicate (root_task, trial_id) edge in candidate eval",
+            ));
+        }
+    }
+
+    if base_map.len() != cand_map.len() {
+        return Err(CoreError::ArtifactVerify(
+            "paired eval rejected: missing edge (base and candidate task-trial sets differ in size)",
+        ));
+    }
+
+    let mut out = String::new();
+    let mut clusters: BTreeSet<String> = BTreeSet::new();
+    for (k, b) in &base_map {
+        let Some(c) = cand_map.get(k) else {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: missing or cross-task (root_task, trial_id) edge in candidate eval",
+            ));
+        };
+        if b.origin_cluster != c.origin_cluster {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: origin_cluster mismatch on paired (root_task, trial_id)",
+            ));
+        }
+        if train_tasks.contains(&b.root_task) || train_tasks.contains(&b.origin_cluster) {
+            return Err(CoreError::ArtifactVerify(
+                "paired eval rejected: blind eval task overlaps training dataset",
+            ));
+        }
+        clusters.insert(b.origin_cluster.clone());
+        out.push_str("{\"schema_version\":\"tv-paired-outcome-v1\",\"root_task\":");
+        write_escaped_str(&mut out, &b.root_task);
+        out.push_str(",\"trial_id\":");
+        write_escaped_str(&mut out, &b.trial_id);
+        out.push_str(",\"origin_cluster\":");
+        write_escaped_str(&mut out, &b.origin_cluster);
+        out.push_str(",\"dataset_sha256\":");
+        write_escaped_str(&mut out, &first_b.dataset_sha256);
+        out.push_str(",\"model_sha256\":");
+        write_escaped_str(&mut out, &first_b.model_sha256);
+        out.push_str(",\"base_adapter_sha256\":");
+        write_escaped_str(&mut out, &first_b.adapter_sha256);
+        out.push_str(",\"cand_adapter_sha256\":");
+        write_escaped_str(&mut out, &first_c.adapter_sha256);
+        out.push_str(",\"eval_budget\":");
+        write_escaped_str(&mut out, &first_b.eval_budget);
+        let _ = writeln!(
+            out,
+            ",\"base_passed\":{},\"cand_passed\":{}}}",
+            b.passed, c.passed
+        );
+    }
+
+    if let Some(parent) = out_paired_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CoreError::IoError(format!("failed to create dir: {e}")))?;
+        }
+    }
+    std::fs::write(out_paired_path, out.as_bytes())
+        .map_err(|e| CoreError::IoError(format!("failed to write paired outcomes: {e}")))?;
+    let paired_sha256 = tensvode_loader_manifest::sha2::hex_lower(
+        &tensvode_loader_manifest::sha2::sha256(out.as_bytes()),
+    );
+
+    Ok(EvalPairReport {
+        paired_count: base_map.len(),
+        unique_clusters: clusters.len(),
+        dataset_sha256: first_b.dataset_sha256.clone(),
+        base_model_sha256: first_b.model_sha256.clone(),
+        base_adapter_sha256: first_b.adapter_sha256.clone(),
+        cand_adapter_sha256: first_c.adapter_sha256.clone(),
+        eval_budget: first_b.eval_budget.clone(),
+        paired_sha256,
+    })
 }
 
 pub fn write_generation_eval_json(rep: &GenerationEvalReport, path: &Path) -> CoreResult<()> {

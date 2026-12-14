@@ -641,4 +641,323 @@ mod tests {
         drv.destroy_event(ev);
         drv.destroy_stream(stream);
     }
+
+    #[test]
+    fn tv07_flash_gqa_and_batched_lora_boundary_lengths_gpu_parity() {
+        let handle = CudaBackendHandle::new_sm80();
+        let Ok(mut sess) = handle.create_train_backward_session() else {
+            return;
+        };
+
+        // 1. TV-07: Flash GQA fwd + bwd across tile-boundary lengths S = 63, 64, 65, 127, 128, 129.
+        let num_q = 4_usize;
+        let num_kv = 2_usize;
+        let head_dim = 16_usize;
+        let gqa_ratio = num_q / num_kv;
+        let scale = 1.0_f64 / (head_dim as f64).sqrt();
+        for seq_len in [63_usize, 64, 65, 127, 128, 129] {
+            let q_dim = num_q * head_dim;
+            let kv_dim = num_kv * head_dim;
+            let q: Vec<f32> = (0..seq_len * q_dim)
+                .map(|i| (((i * 17 + 3) % 97) as f32 - 48.0) * 0.02)
+                .collect();
+            let k: Vec<f32> = (0..seq_len * kv_dim)
+                .map(|i| (((i * 29 + 5) % 89) as f32 - 44.0) * 0.02)
+                .collect();
+            let v: Vec<f32> = (0..seq_len * kv_dim)
+                .map(|i| (((i * 41 + 7) % 83) as f32 - 41.0) * 0.02)
+                .collect();
+            let d_o: Vec<f32> = (0..seq_len * q_dim)
+                .map(|i| (((i * 13 + 11) % 79) as f32 - 39.0) * 0.02)
+                .collect();
+
+            let mut ref_o = vec![0.0_f64; seq_len * q_dim];
+            let mut ref_dq = vec![0.0_f64; seq_len * q_dim];
+            let mut ref_dk = vec![0.0_f64; seq_len * kv_dim];
+            let mut ref_dv = vec![0.0_f64; seq_len * kv_dim];
+            for h in 0..num_q {
+                let kvh = h / gqa_ratio;
+                for t in 0..seq_len {
+                    let mut scores = vec![0.0_f64; t + 1];
+                    let mut mx = f64::NEG_INFINITY;
+                    for s in 0..=t {
+                        let mut dot = 0.0_f64;
+                        for d in 0..head_dim {
+                            dot += f64::from(q[t * q_dim + h * head_dim + d])
+                                * f64::from(k[s * kv_dim + kvh * head_dim + d]);
+                        }
+                        scores[s] = dot * scale;
+                        if scores[s] > mx {
+                            mx = scores[s];
+                        }
+                    }
+                    let mut sum_e = 0.0_f64;
+                    for sc in &mut scores {
+                        *sc = (*sc - mx).exp();
+                        sum_e += *sc;
+                    }
+                    for sc in &mut scores {
+                        *sc /= sum_e;
+                    }
+                    for d in 0..head_dim {
+                        let mut acc = 0.0_f64;
+                        for (s, &p) in scores.iter().enumerate() {
+                            acc += p * f64::from(v[s * kv_dim + kvh * head_dim + d]);
+                        }
+                        ref_o[t * q_dim + h * head_dim + d] = acc;
+                    }
+                    let mut d_i = 0.0_f64;
+                    for d in 0..head_dim {
+                        d_i += ref_o[t * q_dim + h * head_dim + d]
+                            * f64::from(d_o[t * q_dim + h * head_dim + d]);
+                    }
+                    for (s, &p) in scores.iter().enumerate() {
+                        let mut dp = 0.0_f64;
+                        for d in 0..head_dim {
+                            let go = f64::from(d_o[t * q_dim + h * head_dim + d]);
+                            ref_dv[s * kv_dim + kvh * head_dim + d] += p * go;
+                            dp += go * f64::from(v[s * kv_dim + kvh * head_dim + d]);
+                        }
+                        let d_sc = p * (dp - d_i) * scale;
+                        for d in 0..head_dim {
+                            ref_dq[t * q_dim + h * head_dim + d] +=
+                                d_sc * f64::from(k[s * kv_dim + kvh * head_dim + d]);
+                            ref_dk[s * kv_dim + kvh * head_dim + d] +=
+                                d_sc * f64::from(q[t * q_dim + h * head_dim + d]);
+                        }
+                    }
+                }
+            }
+
+            let d_q = sess.alloc_managed(seq_len * q_dim * 4).unwrap();
+            let d_k = sess.alloc_managed(seq_len * kv_dim * 4).unwrap();
+            let d_v = sess.alloc_managed(seq_len * kv_dim * 4).unwrap();
+            let d_out = sess.alloc_managed(seq_len * q_dim * 4).unwrap();
+            let d_lse = sess.alloc_managed(num_q * seq_len * 4).unwrap();
+            let d_delta = sess.alloc_managed(num_q * seq_len * 4).unwrap();
+            let d_do = sess.alloc_managed(seq_len * q_dim * 4).unwrap();
+            let d_gq = sess.alloc_managed(seq_len * q_dim * 4).unwrap();
+            let d_gk = sess.alloc_managed(seq_len * kv_dim * 4).unwrap();
+            let d_gv = sess.alloc_managed(seq_len * kv_dim * 4).unwrap();
+            sess.upload_f32(d_q, &q).unwrap();
+            sess.upload_f32(d_k, &k).unwrap();
+            sess.upload_f32(d_v, &v).unwrap();
+            sess.upload_f32(d_do, &d_o).unwrap();
+
+            sess.launch_gqa_flash_fwd(
+                d_q,
+                d_k,
+                d_v,
+                d_out,
+                d_lse,
+                seq_len as u32,
+                num_q as u32,
+                num_kv as u32,
+                head_dim as u32,
+                scale as f32,
+            )
+            .unwrap();
+            sess.launch_gqa_flash_bwd(
+                d_q,
+                d_k,
+                d_v,
+                d_out,
+                d_lse,
+                d_delta,
+                d_do,
+                d_gq,
+                d_gk,
+                d_gv,
+                seq_len as u32,
+                num_q as u32,
+                num_kv as u32,
+                head_dim as u32,
+                scale as f32,
+            )
+            .unwrap();
+
+            let mut gpu_o = vec![0.0_f32; seq_len * q_dim];
+            let mut gpu_dq = vec![0.0_f32; seq_len * q_dim];
+            let mut gpu_dk = vec![0.0_f32; seq_len * kv_dim];
+            let mut gpu_dv = vec![0.0_f32; seq_len * kv_dim];
+            sess.download_f32(d_out, &mut gpu_o).unwrap();
+            sess.download_f32(d_gq, &mut gpu_dq).unwrap();
+            sess.download_f32(d_gk, &mut gpu_dk).unwrap();
+            sess.download_f32(d_gv, &mut gpu_dv).unwrap();
+
+            let max_err = |a: &[f32], b: &[f64]| -> f64 {
+                a.iter()
+                    .zip(b.iter())
+                    .map(|(&x, &y)| (f64::from(x) - y).abs())
+                    .fold(0.0_f64, f64::max)
+            };
+            let eo = max_err(&gpu_o, &ref_o);
+            let edq = max_err(&gpu_dq, &ref_dq);
+            let edk = max_err(&gpu_dk, &ref_dk);
+            let edv = max_err(&gpu_dv, &ref_dv);
+            assert!(
+                eo < 1e-4 && edq < 1e-4 && edk < 1e-4 && edv < 1e-4,
+                "TV-07 Flash GQA mismatch at S={seq_len}: eo={eo:.3e} edq={edq:.3e} edk={edk:.3e} edv={edv:.3e}"
+            );
+        }
+
+        // 2. TV-14: Batched XA/GB^T LoRA fwd + bwd parity across rank = 4, 8, 16, 32.
+        let (rows, in_d, out_d) = (37_usize, 48_usize, 32_usize);
+        let x: Vec<f32> = (0..rows * in_d)
+            .map(|i| (((i * 19 + 3) % 73) as f32 - 36.0) * 0.03)
+            .collect();
+        let w: Vec<f32> = (0..in_d * out_d)
+            .map(|i| (((i * 23 + 7) % 67) as f32 - 33.0) * 0.02)
+            .collect();
+        let g: Vec<f32> = (0..rows * out_d)
+            .map(|i| (((i * 31 + 11) % 61) as f32 - 30.0) * 0.03)
+            .collect();
+        for rank in [4_usize, 8, 16, 32] {
+            let scaling = 2.0_f32 / (rank as f32);
+            let a: Vec<f32> = (0..in_d * rank)
+                .map(|i| (((i * 11 + 5) % 53) as f32 - 26.0) * 0.02)
+                .collect();
+            let b: Vec<f32> = (0..rank * out_d)
+                .map(|i| (((i * 13 + 9) % 59) as f32 - 29.0) * 0.02)
+                .collect();
+            let dx_buf = sess.alloc_managed(rows * in_d * 4).unwrap();
+            let dw_buf = sess.alloc_managed(in_d * out_d * 4).unwrap();
+            let da_buf = sess.alloc_managed(in_d * rank * 4).unwrap();
+            let db_buf = sess.alloc_managed(rank * out_d * 4).unwrap();
+            let dy_bat = sess.alloc_managed(rows * out_d * 4).unwrap();
+            let dy_ref = sess.alloc_managed(rows * out_d * 4).unwrap();
+            let dg_buf = sess.alloc_managed(rows * out_d * 4).unwrap();
+            let dmid = sess.alloc_managed(rows * rank * 4).unwrap();
+            let dga_bat = sess.alloc_managed(in_d * rank * 4).unwrap();
+            let dgb_bat = sess.alloc_managed(rank * out_d * 4).unwrap();
+            let ddx_bat = sess.alloc_managed(rows * in_d * 4).unwrap();
+            let dga_ref = sess.alloc_managed(in_d * rank * 4).unwrap();
+            let dgb_ref = sess.alloc_managed(rank * out_d * 4).unwrap();
+            let ddx_ref = sess.alloc_managed(rows * in_d * 4).unwrap();
+
+            sess.upload_f32(dx_buf, &x).unwrap();
+            sess.upload_f32(dw_buf, &w).unwrap();
+            sess.upload_f32(da_buf, &a).unwrap();
+            sess.upload_f32(db_buf, &b).unwrap();
+            sess.upload_f32(dg_buf, &g).unwrap();
+            sess.upload_f32(dga_bat, &vec![0.0; in_d * rank]).unwrap();
+            sess.upload_f32(dgb_bat, &vec![0.0; rank * out_d]).unwrap();
+            sess.upload_f32(dga_ref, &vec![0.0; in_d * rank]).unwrap();
+            sess.upload_f32(dgb_ref, &vec![0.0; rank * out_d]).unwrap();
+
+            sess.launch_lora_fwd_batched(
+                dx_buf,
+                dw_buf,
+                da_buf,
+                db_buf,
+                dmid,
+                dy_bat,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+            sess.launch_lora_fwd(
+                dx_buf,
+                dw_buf,
+                da_buf,
+                db_buf,
+                dy_ref,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+            sess.launch_lora_bwd_batched(
+                dx_buf,
+                dw_buf,
+                da_buf,
+                db_buf,
+                dg_buf,
+                dmid,
+                dga_bat,
+                dgb_bat,
+                ddx_bat,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+            sess.launch_lora_bwd_db(
+                dx_buf,
+                da_buf,
+                dg_buf,
+                dgb_ref,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+            sess.launch_lora_bwd_da(
+                dx_buf,
+                db_buf,
+                dg_buf,
+                dga_ref,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+            sess.launch_lora_bwd_dx(
+                dw_buf,
+                da_buf,
+                db_buf,
+                dg_buf,
+                ddx_ref,
+                rows as u32,
+                in_d as u32,
+                out_d as u32,
+                rank as u32,
+                scaling,
+            )
+            .unwrap();
+
+            let mut y_bat = vec![0.0_f32; rows * out_d];
+            let mut y_ref = vec![0.0_f32; rows * out_d];
+            let mut ga_bat = vec![0.0_f32; in_d * rank];
+            let mut ga_ref = vec![0.0_f32; in_d * rank];
+            let mut gb_bat = vec![0.0_f32; rank * out_d];
+            let mut gb_ref = vec![0.0_f32; rank * out_d];
+            let mut dx_b = vec![0.0_f32; rows * in_d];
+            let mut dx_r = vec![0.0_f32; rows * in_d];
+            sess.download_f32(dy_bat, &mut y_bat).unwrap();
+            sess.download_f32(dy_ref, &mut y_ref).unwrap();
+            sess.download_f32(dga_bat, &mut ga_bat).unwrap();
+            sess.download_f32(dga_ref, &mut ga_ref).unwrap();
+            sess.download_f32(dgb_bat, &mut gb_bat).unwrap();
+            sess.download_f32(dgb_ref, &mut gb_ref).unwrap();
+            sess.download_f32(ddx_bat, &mut dx_b).unwrap();
+            sess.download_f32(ddx_ref, &mut dx_r).unwrap();
+
+            let cmp = |u: &[f32], v: &[f32]| -> f32 {
+                u.iter()
+                    .zip(v.iter())
+                    .map(|(&p, &q)| (p - q).abs())
+                    .fold(0.0_f32, f32::max)
+            };
+            let ey = cmp(&y_bat, &y_ref);
+            let ega = cmp(&ga_bat, &ga_ref);
+            let egb = cmp(&gb_bat, &gb_ref);
+            let edx = cmp(&dx_b, &dx_r);
+            assert!(
+                ey < 1e-4 && ega < 1e-4 && egb < 1e-4 && edx < 1e-4,
+                "TV-14 batched XA mismatch at rank={rank}: ey={ey:.3e} ega={ega:.3e} egb={egb:.3e} edx={edx:.3e}"
+            );
+        }
+    }
 }

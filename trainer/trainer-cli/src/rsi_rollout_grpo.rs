@@ -474,6 +474,20 @@ pub fn build_verified_grpo_batch(
                         break;
                     }
                 }
+                if let Some(t_root) = tr.root_task.as_deref() {
+                    if t_root != ev.root_task {
+                        group_bad_reason =
+                            Some("root_task_mismatch_between_evidence_and_trajectory");
+                        break;
+                    }
+                }
+                if let Some(t_snap) = tr.snapshot_id.as_deref() {
+                    if t_snap != ev.snapshot_id {
+                        group_bad_reason =
+                            Some("snapshot_id_mismatch_between_evidence_and_trajectory");
+                        break;
+                    }
+                }
                 matched_members.push((
                     ev.rollout_id.clone(),
                     masked_idx,
@@ -529,4 +543,98 @@ pub fn build_verified_grpo_batch(
         invalid_records,
         skip_reason,
     })
+}
+
+/// TV-03: Shared trajectory + evidence validator for model-backed PPO, enforcing the exact same
+/// R12 validity rules, 1-to-1 `rollout_id` uniqueness, and `patch_digest`/`root_task`/`snapshot_id`
+/// /`repo_commit` cross-checks as [`build_verified_grpo_batch`]. Any violation fails closed before
+/// touching weights, optimizer moments, or step counters.
+pub fn validate_ppo_evidence_records(
+    evidences: &[EvidenceRecord],
+    trajectories: &[crate::rsi_data::PrxTrajectorySample],
+) -> CoreResult<BTreeMap<String, f64>> {
+    if evidences.is_empty() {
+        return Err(CoreError::ArtifactVerify(
+            "PPO --evidence contains zero records",
+        ));
+    }
+    let (rewards, _, _) =
+        evaluate_evidence_batch_for_rft_and_grpo(evidences, evidences.len().max(1));
+    let mut traj_by_key: BTreeMap<&str, &crate::rsi_data::PrxTrajectorySample> = BTreeMap::new();
+    for tr in trajectories {
+        let key = tr.rollout_join_key();
+        if traj_by_key.insert(key, tr).is_some() {
+            return Err(CoreError::ArtifactVerify(
+                "duplicate rollout_id/sample_id in PPO trajectories",
+            ));
+        }
+    }
+
+    let mut seen_ev_ids = BTreeSet::new();
+    let mut by_rollout_id = BTreeMap::new();
+    for (ev, rw) in evidences.iter().zip(rewards.iter()) {
+        if !seen_ev_ids.insert(ev.evidence_id.as_str()) {
+            return Err(CoreError::ArtifactVerify(
+                "duplicate evidence_id in PPO --evidence file",
+            ));
+        }
+        if !rw.evidence_valid || !rw.eligible_rl {
+            return Err(CoreError::ArtifactVerify(
+                "PPO --evidence contains invalid, timed-out, tampered, or RL-ineligible record (R12 rejected)",
+            ));
+        }
+        let Some(tot) = rw.total else {
+            return Err(CoreError::ArtifactVerify(
+                "PPO --evidence record missing numeric total reward",
+            ));
+        };
+        if !tot.is_finite() {
+            return Err(CoreError::ArtifactVerify(
+                "non-finite PPO evidence reward rejected",
+            ));
+        }
+        if by_rollout_id.insert(ev.rollout_id.clone(), tot).is_some() {
+            return Err(CoreError::ArtifactVerify(
+                "duplicate rollout_id in PPO --evidence file",
+            ));
+        }
+        if let Some(tr) = traj_by_key.get(ev.rollout_id.as_str()) {
+            if let Some(t_patch) = tr.patch_digest.as_deref() {
+                if t_patch != ev.patch_digest {
+                    return Err(CoreError::ArtifactVerify(
+                        "patch_digest mismatch between PPO trajectory and tv-evidence-v1 (R12 rejected)",
+                    ));
+                }
+            }
+            if let Some(t_root) = tr.root_task.as_deref() {
+                if t_root != ev.root_task {
+                    return Err(CoreError::ArtifactVerify(
+                        "root_task mismatch between PPO trajectory and tv-evidence-v1",
+                    ));
+                }
+            }
+            if let Some(t_snap) = tr.snapshot_id.as_deref() {
+                if t_snap != ev.snapshot_id {
+                    return Err(CoreError::ArtifactVerify(
+                        "snapshot_id mismatch between PPO trajectory and tv-evidence-v1",
+                    ));
+                }
+            }
+            if let Some(t_commit) = tr.repo_commit.as_deref() {
+                if t_commit != ev.repo_commit {
+                    return Err(CoreError::ArtifactVerify(
+                        "repo_commit mismatch between PPO trajectory and tv-evidence-v1",
+                    ));
+                }
+            }
+        }
+    }
+    for key in traj_by_key.keys() {
+        if !by_rollout_id.contains_key(*key) {
+            return Err(CoreError::ArtifactVerify(
+                "PPO trajectory rollout_id missing from verified --evidence records",
+            ));
+        }
+    }
+    Ok(by_rollout_id)
 }

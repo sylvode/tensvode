@@ -186,8 +186,21 @@ pub struct MultiLayerLoraReport {
     pub attn_workspace_bytes: usize,
     pub ce_chunk_tokens: usize,
     pub peak_vram_alloc_bytes: usize,
+    pub requested_grad_ckpt: bool,
+    pub effective_grad_ckpt: bool,
+    pub cuda_sync_count: u64,
+    pub host_rss_bytes: Option<usize>,
     pub step_ms: f64,
     pub tok_per_s: f64,
+}
+
+/// TV-13: Reads current process resident set size (RSS) on Linux (`/proc/self/statm`), or returns
+/// `None` (`unknown`) on platforms where zero-dep RSS probing is unavailable.
+#[must_use]
+pub fn read_current_host_rss_bytes() -> Option<usize> {
+    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: usize = raw.split_whitespace().nth(1)?.parse().ok()?;
+    Some(pages.saturating_mul(4096))
 }
 
 /// Builds the canonical `P0-2` semantic checkpoint binding for multi-layer LoRA (`tv-lora-v2`),
@@ -603,6 +616,10 @@ pub fn run_multilayer_lora_training_with_scope(
         attn_workspace_bytes: 0,
         ce_chunk_tokens: 0,
         peak_vram_alloc_bytes: 0,
+        requested_grad_ckpt: scope.grad_checkpoint,
+        effective_grad_ckpt: scope.grad_checkpoint,
+        cuda_sync_count: 0,
+        host_rss_bytes: read_current_host_rss_bytes(),
         step_ms: 0.0,
         tok_per_s: 0.0,
     })
@@ -836,6 +853,30 @@ pub fn multilayer_forward_and_backward_ex(
     targets: &[MultiLayerLoraTarget],
     grad_checkpoint: bool,
 ) -> CoreResult<(f64, Vec<LoraGradPair>)> {
+    let (mean_nll, grads) = multilayer_forward_and_backward_weighted(
+        model,
+        sample,
+        start_layer,
+        targets,
+        grad_checkpoint,
+        None,
+        true,
+    )?;
+    Ok((mean_nll, grads))
+}
+
+/// Evaluates sequence sum-of-log-probs (`sum_t log P(y_t | x_{<=t})`) and optionally
+/// backpropagates `d(loss)/d(sum_logp) = d_logp_scale` through all active multi-layer LoRA
+/// targets (`TV-23` DPO-LoRA). When `grad_scale_override` is `None`, computes mean NLL & SFT grad.
+pub(crate) fn multilayer_forward_and_backward_weighted(
+    model: &HybridSecurityModel,
+    sample: &MaskedSftSample,
+    start_layer: usize,
+    targets: &[MultiLayerLoraTarget],
+    grad_checkpoint: bool,
+    d_logp_scale: Option<f64>,
+    need_backward: bool,
+) -> CoreResult<(f64, Vec<LoraGradPair>)> {
     let seq_len = sample.input_ids.len();
     let h_dim = model.config.hidden_dim;
     let v_dim = model.config.vocab_size;
@@ -850,7 +891,10 @@ pub fn multilayer_forward_and_backward_ex(
     if sup_count == 0 {
         return Err(CoreError::Config("zero supervised positions in sample"));
     }
-    let inv_sup = 1.0_f64 / (sup_count as f64);
+    let logit_grad_scale = match d_logp_scale {
+        Some(g_logp) => -g_logp,
+        None => 1.0_f64 / (sup_count as f64),
+    };
 
     let mut target_map: BTreeMap<(usize, &str), usize> = BTreeMap::new();
     for (idx, t) in targets.iter().enumerate() {
@@ -915,21 +959,32 @@ pub fn multilayer_forward_and_backward_ex(
         }
         total_loss += (max_l + sum_exp.ln()) - z_tgt;
         let inv_sum = 1.0 / sum_exp;
-        for (v_idx, l) in logits.iter_mut().enumerate() {
-            let mut d = *l * inv_sum;
-            if v_idx == tgt {
-                d -= 1.0;
+        if need_backward {
+            for (v_idx, l) in logits.iter_mut().enumerate() {
+                let mut d = *l * inv_sum;
+                if v_idx == tgt {
+                    d -= 1.0;
+                }
+                *l = d * logit_grad_scale;
             }
-            *l = d * inv_sup;
+            matvec_t_f64(
+                &logits,
+                &model.heads.lm_head.weight,
+                h_dim,
+                v_dim,
+                &mut d_fh,
+            );
+            rmsnorm_bwd_f64(&x[t], &model.final_norm.weight, rf, &d_fh, &mut d_x[t]);
         }
-        matvec_t_f64(
-            &logits,
-            &model.heads.lm_head.weight,
-            h_dim,
-            v_dim,
-            &mut d_fh,
-        );
-        rmsnorm_bwd_f64(&x[t], &model.final_norm.weight, rf, &d_fh, &mut d_x[t]);
+    }
+
+    let scalar_out = if d_logp_scale.is_some() {
+        -total_loss
+    } else {
+        total_loss / (sup_count as f64)
+    };
+    if !need_backward {
+        return Ok((scalar_out, Vec::new()));
     }
 
     // 3. Exact reverse-mode backward from `num_layers - 1` down to `start_layer`.
@@ -1086,7 +1141,7 @@ pub fn multilayer_forward_and_backward_ex(
         }
     }
 
-    Ok((total_loss * inv_sup, grads))
+    Ok((scalar_out, grads))
 }
 
 /// Independently reloads and verifies a `tv-lora-v2` multi-layer adapter bundle from disk

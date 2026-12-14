@@ -387,8 +387,9 @@ pub fn apply_lora_to_model(
     Ok(())
 }
 
-/// Resolves a named linear projection inside [`HybridSecurityModel`] (`"lm_head"` or
-/// `"gqa_blocks.<idx>.<q_proj|k_proj|v_proj|o_proj>"`).
+/// Resolves a named linear projection inside [`HybridSecurityModel`] (`"lm_head"`,
+/// `"gqa_blocks.<idx>.<proj>"`, or HuggingFace canonical `"model.layers.<idx>.self_attn.<proj>"` /
+/// `"model.layers.<idx>.mlp.<proj>"`).
 pub fn resolve_target_linear_mut<'a>(
     model: &'a mut HybridSecurityModel,
     target_layer: &str,
@@ -396,14 +397,24 @@ pub fn resolve_target_linear_mut<'a>(
     if target_layer == "lm_head" {
         return Ok(&mut model.heads.lm_head);
     }
-    let rest = target_layer
-        .strip_prefix("gqa_blocks.")
-        .ok_or(CoreError::ArtifactVerify(
-            "unsupported LoRA target_layer name",
+    let (idx_str, proj) = if let Some(rest) = target_layer.strip_prefix("gqa_blocks.") {
+        rest.split_once('.').ok_or(CoreError::ArtifactVerify(
+            "malformed gqa_blocks.<idx>.<proj> target_layer",
+        ))?
+    } else if let Some(rest) = target_layer.strip_prefix("model.layers.") {
+        let (idx_part, sub) = rest.split_once('.').ok_or(CoreError::ArtifactVerify(
+            "malformed model.layers.<idx>.<submod>.<proj> target_layer",
         ))?;
-    let (idx_str, proj) = rest.split_once('.').ok_or(CoreError::ArtifactVerify(
-        "malformed gqa_blocks.<idx>.<proj> target_layer",
-    ))?;
+        let proj = sub
+            .strip_prefix("self_attn.")
+            .or_else(|| sub.strip_prefix("mlp."))
+            .unwrap_or(sub);
+        (idx_part, proj)
+    } else {
+        return Err(CoreError::ArtifactVerify(
+            "unsupported LoRA target_layer name",
+        ));
+    };
     let idx = idx_str
         .parse::<usize>()
         .map_err(|_| CoreError::ArtifactVerify("invalid gqa_blocks layer index"))?;

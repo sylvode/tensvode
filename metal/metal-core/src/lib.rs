@@ -23,6 +23,10 @@ pub use tensvode_metal_kernels::metal_inkling2_resident::{
     Inkling2ModelUpload, Inkling2PrefixCheckpoint, Inkling2ResidentConfig,
     MetalResidentInkling2Session,
 };
+pub use tensvode_metal_kernels::metal_lora_train::{
+    MSL_TRAIN_BACKWARD_SOURCE, MetalTrainBackwardSession, MetalTrainBuffer,
+    ensure_live_metal_training_session,
+};
 pub use tensvode_metal_kernels::metal_nvfp4_gpu::MetalGpuNvfp4Executor;
 pub use tensvode_metal_kernels::metal_qwen4_indexer::*;
 pub use tensvode_metal_kernels::metal_qwen4_mtp::*;
@@ -127,6 +131,16 @@ impl MetalBackendHandle {
         &self.pso_cache
     }
 
+    /// Creates a live Apple Silicon Metal FP32 LoRA forward/backward/AdamW training session (`TV-18`).
+    pub fn create_train_backward_session(&self) -> CoreResult<MetalTrainBackwardSession> {
+        if self.allow_host_simulation {
+            return Err(CoreError::Unsupported(
+                "Metal training backward session requires live Apple Silicon Metal GPU (host simulation rejected)",
+            ));
+        }
+        MetalTrainBackwardSession::new()
+    }
+
     fn ensure_ready(&self) -> CoreResult<()> {
         if self.axes.is_executable() || self.allow_host_simulation {
             Ok(())
@@ -168,8 +182,16 @@ impl ComputeBackend for MetalBackendHandle {
     }
 
     fn supports_op(&self, _op: LogicalOpKind, dtype: DType, backward: bool) -> bool {
-        if backward || (!self.axes.is_executable() && !self.allow_host_simulation) {
+        if !self.axes.is_executable() && !self.allow_host_simulation {
             return false;
+        }
+        if backward {
+            return !self.allow_host_simulation
+                && cfg!(all(
+                    any(target_os = "macos", target_os = "ios"),
+                    feature = "metal"
+                ))
+                && dtype == DType::FP32;
         }
         self.profile.descriptor.supports_dtype(dtype)
     }

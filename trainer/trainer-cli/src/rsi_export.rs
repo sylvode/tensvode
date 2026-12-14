@@ -900,6 +900,22 @@ fn build_export_manifest_json(
     push_s(&mut out, "schema_version", CANDIDATE_EXPORT_SCHEMA_V1, true);
     push_s(&mut out, "artifact_id", artifact_id, false);
     push_s(&mut out, "artifact_kind", artifact_kind, false);
+    let loadable_by: &[&str] = match artifact_kind {
+        "lora-adapter" | "lora-adapter-v2" | "tv-head-v1" => &[
+            "tv serve --adapter",
+            "tv-train eval --adapter",
+            "tv-train verify",
+        ],
+        _ => &["tv-train verify"],
+    };
+    out.push_str(",\"loadable_by\":[");
+    for (i, consumer) in loadable_by.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_escaped_str(&mut out, consumer);
+    }
+    out.push(']');
     push_s(&mut out, "run_id", run_id, false);
     push_s(&mut out, "parent_model_id", parent_model_id, false);
     push_s(&mut out, "parent_base_sha256", parent_base_sha256, false);

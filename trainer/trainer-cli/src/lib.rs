@@ -2,7 +2,9 @@
 //! lora | qlora | distill | prune | eval | export | verify`) and sole architectural adapter bridging
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
+pub mod capabilities_manifest;
 pub mod rsi_advanced_pt;
+pub mod rsi_cli_eval_release;
 pub mod rsi_cli_post_train;
 pub mod rsi_contracts;
 pub mod rsi_cuda_grpo;
@@ -10,6 +12,7 @@ pub mod rsi_cuda_lora;
 pub mod rsi_cuda_lora_multi;
 pub mod rsi_cuda_train;
 pub mod rsi_data;
+pub mod rsi_dpo_lora;
 pub mod rsi_eval;
 pub mod rsi_export;
 pub mod rsi_json;
@@ -18,7 +21,9 @@ pub mod rsi_lora_attn;
 pub mod rsi_lora_multi;
 pub mod rsi_m4_trainers;
 pub mod rsi_m5_trainers;
+pub mod rsi_metal_lora_multi;
 pub mod rsi_post_train;
+pub mod rsi_qlora;
 pub mod rsi_rollout_grpo;
 pub mod rsi_sft;
 pub mod rsi_templates_scorer;
@@ -235,9 +240,10 @@ pub(crate) fn resolve_training_backend(
             rsi_cuda_lora::ensure_live_cuda_training_available()?;
             Ok(("cuda", "cuda"))
         }
-        "metal" => Err(CoreError::Unsupported(
-            "requested backend `metal` lacks verified training backward kernels (no silent CPU fallback)",
-        )),
+        "metal" => {
+            rsi_metal_lora_multi::ensure_live_metal_training_available()?;
+            Ok(("metal", "metal"))
+        }
         _ => Err(CoreError::Config(
             "unknown --backend value (expected cpu | cuda | metal)",
         )),
@@ -601,8 +607,14 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--resume-ckpt",
                     "--save-ckpt",
                     "--backend",
+                    "--lora-targets",
+                    "--layers",
+                    "--out",
+                    "--rank",
+                    "--alpha",
+                    "--artifact-id",
                 ],
-                &["--strict"],
+                &["--strict", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
@@ -617,6 +629,93 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("sft-run");
                 let resume = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
                 let save = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+                // TV-23: SFT with `--lora-targets` dispatches directly to multi-projection LoRA (`tv-lora-v2`).
+                if let Some(lora_targets) = extract_opt_str(args, "--lora-targets")? {
+                    let out_dir = extract_opt_str(args, "--out")?.ok_or(CoreError::Config(
+                        "SFT --lora-targets requires --out <tv-lora-v2-dir>",
+                    ))?;
+                    let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
+                    let alpha = parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?;
+                    let artifact_id = extract_opt_str(args, "--artifact-id")?
+                        .unwrap_or("sft-lora-cand")
+                        .to_string();
+                    let scope = MultiLayerLoraScope::parse_cli(
+                        extract_opt_str(args, "--layers")?,
+                        Some(lora_targets),
+                        has_flag(args, "--grad-checkpoint"),
+                    )?;
+                    let mcfg = MultiLayerLoraConfig {
+                        rank,
+                        alpha,
+                        steps,
+                        max_seq_len,
+                        lr,
+                        seed,
+                        run_id: run_id.to_string(),
+                        artifact_id,
+                    };
+                    let mrep = match act_be {
+                        "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            &scope,
+                            resume,
+                            save,
+                        )?,
+                        "metal" => {
+                            rsi_metal_lora_multi::run_metal_multilayer_lora_training_with_scope(
+                                Path::new(model_path),
+                                Path::new(ds),
+                                manifest,
+                                Path::new(out_dir),
+                                &mcfg,
+                                &scope,
+                                resume,
+                                save,
+                            )?
+                        }
+                        _ => run_multilayer_lora_training_with_scope(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            &scope,
+                            resume,
+                            save,
+                        )?,
+                    };
+                    let rss_str = mrep
+                        .host_rss_bytes
+                        .map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                    return Ok(format!(
+                        "tv-train sft: mode=real-sft-lora schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        mrep.schema_version,
+                        mrep.artifact_id,
+                        mrep.base_model_id,
+                        &mrep.base_sha256_after[..12],
+                        &mrep.bundle_sha256[..12],
+                        mrep.target_stats.len(),
+                        mrep.requested_grad_ckpt,
+                        mrep.effective_grad_ckpt,
+                        mrep.start_step,
+                        mrep.steps_executed,
+                        mrep.end_step,
+                        mrep.supervised_tokens,
+                        mrep.peak_vram_alloc_bytes,
+                        mrep.cuda_sync_count,
+                        mrep.diag_loss_before,
+                        mrep.diag_loss_after,
+                    ));
+                }
+                if act_be == "metal" {
+                    return Err(CoreError::Unsupported(
+                        "lm-head-only SFT on --backend metal is unsupported; pass --lora-targets <all|csv> --out <dir> for native Metal LoRA SFT",
+                    ));
+                }
                 let cfg = RealSftConfig {
                     steps,
                     max_seq_len,
@@ -716,8 +815,14 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--resume-ckpt",
                     "--save-ckpt",
                     "--backend",
+                    "--lora-targets",
+                    "--layers",
+                    "--out",
+                    "--rank",
+                    "--alpha",
+                    "--artifact-id",
                 ],
-                &["--demo", "--strict"],
+                &["--demo", "--strict", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             if has_flag(args, "--demo") {
@@ -746,6 +851,70 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))?;
             let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
             let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+            // TV-23: DPO with `--lora-targets` trains multi-projection LoRA (`tv-lora-v2`) with frozen reference!
+            if let Some(lora_targets) = extract_opt_str(args, "--lora-targets")? {
+                if act_be != "cpu" {
+                    return Err(CoreError::Unsupported(
+                        "multi-projection DPO-LoRA currently supports --backend cpu (no silent fallback)",
+                    ));
+                }
+                let out_dir = extract_opt_str(args, "--out")?.ok_or(CoreError::Config(
+                    "DPO --lora-targets requires --out <tv-lora-v2-dir>",
+                ))?;
+                let scope = MultiLayerLoraScope::parse_cli(
+                    extract_opt_str(args, "--layers")?,
+                    Some(lora_targets),
+                    has_flag(args, "--grad-checkpoint"),
+                )?;
+                let dcfg = rsi_dpo_lora::RealDpoLoraConfig {
+                    beta: parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?,
+                    rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+                    alpha: parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?,
+                    steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
+                    lr: parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?,
+                    max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+                    seed: parse_opt_u64_strict(args, "--seed", 42)?,
+                    run_id: extract_opt_str(args, "--run-id")?
+                        .unwrap_or("dpo-lora-run")
+                        .to_string(),
+                    artifact_id: extract_opt_str(args, "--artifact-id")?
+                        .unwrap_or("dpo-lora-cand")
+                        .to_string(),
+                };
+                let rep = rsi_dpo_lora::run_real_dpo_lora_training(
+                    Path::new(model_path),
+                    ds_path,
+                    Path::new(out_dir),
+                    &dcfg,
+                    &scope,
+                    resume_ckpt,
+                    save_ckpt,
+                )?;
+                return Ok(format!(
+                    "tv-train dpo: mode=real-dpo-lora schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} model={} base_sha256={} bundle_sha256={} ref_frozen={} targets={} pairs={} start_step={} steps_executed={} end_step={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} param_l2_delta={:.6}",
+                    rep.schema_version,
+                    rep.artifact_id,
+                    rep.model_id,
+                    &rep.base_sha256_after[..12],
+                    &rep.bundle_sha256[..12],
+                    rep.base_sha256_before == rep.base_sha256_after,
+                    rep.target_stats.len(),
+                    rep.pairs_used,
+                    rep.start_step,
+                    rep.steps_executed,
+                    rep.end_step,
+                    rep.loss_init,
+                    rep.loss_final,
+                    rep.mean_margin_before,
+                    rep.mean_margin_after,
+                    rep.param_l2_delta,
+                ));
+            }
+            if act_be == "metal" {
+                return Err(CoreError::Unsupported(
+                    "lm-head-only DPO on --backend metal is unsupported (no silent CPU fallback)",
+                ));
+            }
             let cfg = RealDpoConfig {
                 beta: parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?,
                 steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
@@ -853,8 +1022,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         run_id,
                         artifact_id,
                     };
-                    let mrep = if act_be == "cuda" {
-                        rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
+                    let mrep = match act_be {
+                        "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
                             Path::new(model_path),
                             Path::new(ds),
                             manifest,
@@ -863,9 +1032,20 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                             &scope,
                             resume_ckpt,
                             save_ckpt,
-                        )?
-                    } else {
-                        run_multilayer_lora_training_with_scope(
+                        )?,
+                        "metal" => {
+                            rsi_metal_lora_multi::run_metal_multilayer_lora_training_with_scope(
+                                Path::new(model_path),
+                                Path::new(ds),
+                                manifest,
+                                Path::new(out_dir),
+                                &mcfg,
+                                &scope,
+                                resume_ckpt,
+                                save_ckpt,
+                            )?
+                        }
+                        _ => run_multilayer_lora_training_with_scope(
                             Path::new(model_path),
                             Path::new(ds),
                             manifest,
@@ -874,17 +1054,22 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                             &scope,
                             resume_ckpt,
                             save_ckpt,
-                        )?
+                        )?,
                     };
+                    let rss_str = mrep
+                        .host_rss_bytes
+                        .map_or_else(|| "unknown".to_string(), |b| b.to_string());
                     return Ok(format!(
-                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
                         mrep.artifact_id,
                         mrep.base_model_id,
                         &mrep.base_sha256_after[..12],
                         &mrep.bundle_sha256[..12],
                         mrep.target_stats.len(),
-                        scope.grad_checkpoint,
+                        mrep.requested_grad_ckpt,
+                        mrep.effective_grad_ckpt,
+                        mrep.effective_grad_ckpt,
                         mrep.start_step,
                         mrep.steps_executed,
                         mrep.end_step,
@@ -893,6 +1078,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.attn_workspace_bytes,
                         mrep.ce_chunk_tokens,
                         mrep.peak_vram_alloc_bytes,
+                        mrep.cuda_sync_count,
                         mrep.step_ms,
                         mrep.tok_per_s,
                         mrep.diag_loss_before,
@@ -920,6 +1106,10 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         resume_ckpt,
                         save_ckpt,
                     )?
+                } else if act_be == "metal" {
+                    return Err(CoreError::Unsupported(
+                        "single-layer LoRA on --backend metal requires --target-layer multi (use --layers last-1 --targets o_proj for single-layer Metal LoRA)",
+                    ));
                 } else {
                     run_real_lora_training_with_ckpt(
                         Path::new(model_path),
@@ -970,18 +1160,97 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "qlora" => {
             validate_known_flags(
                 args,
-                &["--model", "--dataset", "--out", "--backend"],
-                &["--strict", "--demo"],
+                &[
+                    "--model",
+                    "--dataset",
+                    "-d",
+                    "--manifest",
+                    "--out",
+                    "--layers",
+                    "--targets",
+                    "--rank",
+                    "--alpha",
+                    "--steps",
+                    "--max-seq-len",
+                    "--lr",
+                    "--seed",
+                    "--run-id",
+                    "--artifact-id",
+                    "--resume-ckpt",
+                    "--save-ckpt",
+                    "--backend",
+                ],
+                &["--strict", "--demo", "--grad-checkpoint"],
             )?;
-            let (req_be, _) = resolve_training_backend(args)?;
-            if extract_opt_str(args, "--model")?.is_some()
-                || extract_opt_str(args, "--dataset")?.is_some()
-                || extract_opt_str(args, "--out")?.is_some()
-                || has_flag(args, "--strict")
-                || req_be == "cuda"
-            {
-                return Err(CoreError::Unsupported(
-                    "real-model / CUDA / --strict QLoRA training is not yet implemented; omit real-model flags or pass --demo for the 16x8 CPU NF4 micro-regression",
+            let (req_be, act_be) = resolve_training_backend(args)?;
+            if let Some(model_path) = extract_opt_str(args, "--model")? {
+                if act_be != "cpu" {
+                    return Err(CoreError::Unsupported(
+                        "real-model 4-bit NF4 QLoRA currently executes on --backend cpu; GPU NF4 dequant training kernels are not yet enabled (no silent CPU fallback)",
+                    ));
+                }
+                let ds = extract_dataset_arg(args)?
+                    .ok_or(CoreError::Config("real QLoRA requires --dataset <prx.jsonl>"))?;
+                let out_dir = extract_opt_str(args, "--out")?
+                    .ok_or(CoreError::Config("real QLoRA requires --out <adapter-dir>"))?;
+                let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
+                let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
+                let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+                let scope = MultiLayerLoraScope::parse_cli(
+                    extract_opt_str(args, "--layers")?,
+                    extract_opt_str(args, "--targets")?,
+                    has_flag(args, "--grad-checkpoint"),
+                )?;
+                let qcfg = MultiLayerLoraConfig {
+                    rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+                    alpha: parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?,
+                    steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
+                    max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+                    lr: parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?,
+                    seed: parse_opt_u64_strict(args, "--seed", 42)?,
+                    run_id: extract_opt_str(args, "--run-id")?
+                        .unwrap_or("qlora-run")
+                        .to_string(),
+                    artifact_id: extract_opt_str(args, "--artifact-id")?
+                        .unwrap_or("qlora-nf4-cand")
+                        .to_string(),
+                };
+                let rep = rsi_qlora::run_real_qlora_training(
+                    Path::new(model_path),
+                    Path::new(ds),
+                    manifest,
+                    Path::new(out_dir),
+                    &qcfg,
+                    &scope,
+                    resume_ckpt,
+                    save_ckpt,
+                )?;
+                let rss_str = rep
+                    .host_rss_bytes
+                    .map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                return Ok(format!(
+                    "tv-train qlora: mode=real-qlora-nf4 schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} quantized_layers={} nf4_base_bytes={} fp32_equiv_bytes={} compression_ratio={:.2}x targets={} start_step={} steps_executed={} end_step={} supervised_tokens={} host_rss_bytes={rss_str} diag_loss_before={:.6} diag_loss_after={:.6}",
+                    rep.schema_version,
+                    rep.artifact_id,
+                    rep.base_model_id,
+                    &rep.base_sha256_after[..12],
+                    &rep.bundle_sha256[..12],
+                    rep.quantized_layers,
+                    rep.nf4_base_bytes,
+                    rep.fp32_equiv_bytes,
+                    rep.compression_ratio,
+                    rep.target_stats.len(),
+                    rep.start_step,
+                    rep.steps_executed,
+                    rep.end_step,
+                    rep.supervised_tokens,
+                    rep.diag_loss_before,
+                    rep.diag_loss_after,
+                ));
+            }
+            if has_flag(args, "--strict") || req_be != "cpu" {
+                return Err(CoreError::Config(
+                    "strict QLoRA requires --model <hf-dir>, --dataset <prx.jsonl>, and --out <dir> on --backend cpu",
                 ));
             }
             let cfg = LoraHyperparams {
@@ -1179,18 +1448,22 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             run_legacy_tier0_export_verify("verify")
         }
         "capabilities" => {
+            if has_flag(args, "--json") {
+                return Ok(capabilities_manifest::render_capabilities_manifest_json());
+            }
             let cuda_compiled = cfg!(feature = "cuda");
             let cuda_live = rsi_cuda_lora::is_live_cuda_training_ready();
             let cuda_sm = rsi_cuda_lora::live_cuda_sm_tag().unwrap_or_else(|| "none".to_string());
             let metal_compiled = cfg!(feature = "metal");
+            let metal_live = rsi_metal_lora_multi::ensure_live_metal_training_available().is_ok();
             Ok(format!(
-                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt) m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward=out_of_scope_v21 gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt) m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward_live_gpu={metal_live} metal_wired_targets=lora:multi(all-layers,all-7-projs,grad-ckpt),sft:lora qlora_nf4=cpu_verified gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
             ))
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | bootstrap | help"
+            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
         )
         .to_string()),
         other => {
@@ -1244,6 +1517,11 @@ mod pt_v21_tests;
 #[cfg(test)]
 #[path = "pt_v21_batch_tests.rs"]
 mod pt_v21_batch_tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+#[path = "audit_v20_tests.rs"]
+mod audit_v20_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

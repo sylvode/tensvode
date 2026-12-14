@@ -14,12 +14,14 @@ REPO_DIR="${TV_REPO_DIR:-$(pwd)}"
 HF_MODEL=""
 WRONG_BASE=""
 RUN_RSI=0
+RUN_RACECHECK=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --hf-model) HF_MODEL="$2"; shift 2 ;;
     --wrong-base-model) WRONG_BASE="$2"; shift 2 ;;
     --run-rsi) RUN_RSI=1; shift ;;
+    --racecheck) RUN_RACECHECK=1; shift ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -81,8 +83,43 @@ if [[ -n "$HF_MODEL" ]]; then
       --target-layer gqa_blocks.last.o_proj \
       --steps 20 --rank 4 --lr 0.02 \
       "${EXTRA_ARGS[@]}"
+
+    echo "=== 7. TV-21 Multi-Layer All-7-Proj CUDA LoRA + Resume + Export/Verify ==="
+    TMP_MULTI=$(mktemp -d)
+    trap 'rm -rf "$TMP_MULTI"' EXIT
+    cat > "$TMP_MULTI/prx.jsonl" <<'JSONL'
+{"schema_version":"prx-trajectory-v1","sample_id":"v21-1","group_id":"grp-1","split":"dev","messages":[{"role":"user","content":"Explain TCP handshake."},{"role":"assistant","content":"SYN, SYN-ACK, ACK establishes TCP."}]}
+{"schema_version":"prx-trajectory-v1","sample_id":"v21-2","group_id":"grp-2","split":"dev","messages":[{"role":"user","content":"Explain UDP."},{"role":"assistant","content":"UDP sends connectionless datagrams."}]}
+JSONL
+    M1=$(./target/release/tv-train lora --strict --backend cuda --model "$HF_MODEL" \
+      --dataset "$TMP_MULTI/prx.jsonl" --target-layer multi --layers last-2 --targets all \
+      --grad-checkpoint --rank 4 --steps 2 --lr 0.005 \
+      --save-ckpt "$TMP_MULTI/multi.ckpt" --out "$TMP_MULTI/adp1")
+    echo "$M1"
+    echo "$M1" | grep -q "actual_backend=cuda" || { echo "ERROR: expected actual_backend=cuda" >&2; exit 4; }
+    echo "$M1" | grep -q "targets=14" || { echo "ERROR: expected 14 targets (2 layers x 7 projs)" >&2; exit 4; }
+    M2=$(./target/release/tv-train lora --strict --backend cuda --model "$HF_MODEL" \
+      --dataset "$TMP_MULTI/prx.jsonl" --target-layer multi --layers last-2 --targets all \
+      --grad-checkpoint --rank 4 --steps 4 --lr 0.005 \
+      --resume-ckpt "$TMP_MULTI/multi.ckpt" --save-ckpt "$TMP_MULTI/multi2.ckpt" --out "$TMP_MULTI/adp2")
+    echo "$M2"
+    echo "$M2" | grep -q "start_step=2 steps_executed=2 end_step=4" || { echo "ERROR: resume step mismatch" >&2; exit 4; }
+    ./target/release/tv-train export --strict --candidate "$TMP_MULTI/adp2" --base-model "$HF_MODEL" --out "$TMP_MULTI/exp"
+    ./target/release/tv-train verify --strict --artifact "$TMP_MULTI/exp" --base-model "$HF_MODEL" --reference-candidate "$TMP_MULTI/adp2"
   else
     echo "[SKIPPED] RSI CUDA training suite (--run-rsi not set)"
+  fi
+
+  if [[ "$RUN_RACECHECK" -eq 1 ]]; then
+    echo "=== 8. TV-07 compute-sanitizer --tool racecheck (Flash GQA + Batched XA LoRA) ==="
+    if command -v compute-sanitizer >/dev/null 2>&1; then
+      compute-sanitizer --tool racecheck --error-exitcode 1 \
+        cargo test --locked -p tensvode-cuda-core --lib \
+        tv07_flash_gqa_and_batched_lora_boundary_lengths_gpu_parity -- --nocapture
+    else
+      echo "ERROR: --racecheck requested but compute-sanitizer not found on PATH" >&2
+      exit 5
+    fi
   fi
 else
   echo "[SKIPPED] Real-model CUDA inference & training suites (--hf-model not provided)"

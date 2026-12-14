@@ -6,15 +6,15 @@
 
 Tensvode uses a **zero-SDK compilation** design. Hardware accelerators are bound dynamically at runtime via `dlopen` (or `objc2-metal` on macOS/iOS), so the full 214-crate workspace compiles and passes static and unit verification on any clean CPU host.
 
-| Platform / Vendor | Crate(s) | Feature Flag | Runtime Binding | Supported Hardware Profiles |
-| :--- | :--- | :---: | :--- | :--- |
-| **Apple Silicon (Metal)** | `metal/metal-*` | `--features "cpu metal"` | `objc2-metal` (pure Metal 2.4–4.0 MSL) | Apple M2 / M3 / M4 / M5 (Max, Ultra, Pro, Base); 32 GB – 128 GB+ unified memory |
-| **NVIDIA CUDA** | `cuda/cuda-*`, `distributed/distributed-nccl` | `--features "cpu cuda"` | Dynamic `libcuda.so.1` & `libnccl.so.2`, PTX 7.8 | Volta SM70 (V100), Ampere SM80+, Hopper SM90, Blackwell |
-| **Huawei Ascend CANN** | `cann/cann-core`, `distributed/distributed-hccl` | `--features "cpu cann"` | Dynamic `libascendcl.so`, `aclnn`, `libhccl.so` | Ascend 910A (32 GB), 910B1–B4 (64 GB Da Vinci V220), 910C (128 GB HBM3), 310P (24 GB) |
-| **AMD ROCm / HIP** | `backend/backend-rocm` | Default / dynamic | Dynamic `libamdhip64.so` | Ryzen AI Max+ 395 Strix Halo (`gfx1151`, up to 128 GB unified memory), RDNA 4 (`RX 9070 XT`, `gfx1200/1201`), CDNA 3 (`MI300X/MI325X`), CDNA 4 (`MI350X/MI355X`) |
-| **Intel Level Zero / XMX** | `backend/backend-intel` | Default / dynamic | Dynamic `libze_loader.so.1` | Core Ultra Lunar Lake (`Xe2-LPG`), Panther Lake (`Xe3-LPG`) unified memory + XMX, Arc Battlemage (`Arc B580/B570`, `Xe2-HPG`), Data Center GPU Max |
-| **CPU SIMD & BLIS** | `cpu/cpu-*` | `--features "cpu"` | Static intrinsics + BLIS microkernels | ARM64 NEON, x86_64 AVX2 / FMA, AVX-512 |
-| **Mobile & C ABI** | `engine/engine-{ffi,ios,android}` | `ios` / `android` | Generational 64-bit C11 / Swift / JNI handles | macOS, Linux, iOS, Android (`aarch64-linux-android`) |
+| Platform / Vendor | Crate(s) | Feature Flag | Runtime Binding | Verification Status | Supported Hardware Profiles |
+| :--- | :--- | :---: | :--- | :---: | :--- |
+| **Apple Silicon (Metal)** | `metal/metal-*` | `--features "cpu metal"` | `objc2-metal` (Metal 2.4–4.0 MSL) | **Hardware-Measured** | Apple M2 / M3 / M4 / M5 (inference + native Metal FP32 LoRA training) |
+| **NVIDIA CUDA** | `cuda/cuda-*`, `distributed/distributed-nccl` | `--features "cpu cuda"` | Dynamic `libcuda.so.1` & `libnvrtc.so` | **Hardware-Measured** | Volta SM70 (V100), Turing SM75 (T4), Ampere SM80/86 (A100/3090), Ada SM89 (L4/4090/6000 Ada), Hopper SM90 (H100), Blackwell SM120 (5090/PRO 6000) |
+| **CPU SIMD & BLIS** | `cpu/cpu-*` | `--features "cpu"` | Static intrinsics + BLIS microkernels | **Unit-Verified** | ARM64 NEON, x86_64 AVX2 / FMA, AVX-512 (inference + SFT/DPO LoRA + 4-bit NF4 QLoRA) |
+| **Huawei Ascend CANN** | `cann/cann-core`, `distributed/distributed-hccl` | `--features "cpu cann"` | Dynamic `libascendcl.so`, `aclnn`, `libhccl.so` | **Compile / Dynamic-Load Stub** | Ascend 910A/910B/910C/310P (compile/ABI-verified; not hardware-benchmarked in CI) |
+| **AMD ROCm / HIP** | `backend/backend-rocm` | Default / dynamic | Dynamic `libamdhip64.so` | **Compile / Dynamic-Load Stub** | RDNA 4 / Strix Halo / CDNA 3–4 (compile/ABI-verified; not hardware-benchmarked in CI) |
+| **Intel Level Zero / XMX** | `backend/backend-intel` | Default / dynamic | Dynamic `libze_loader.so.1` | **Compile / Dynamic-Load Stub** | Lunar Lake / Panther Lake / Arc Battlemage (compile/ABI-verified; not hardware-benchmarked in CI) |
+| **Mobile & C ABI** | `engine/engine-{ffi,ios,android}` | `ios` / `android` | Generational 64-bit C11 / Swift / JNI handles | **Unit-Verified** | macOS, Linux, iOS, Android (`aarch64-linux-android`) |
 
 ---
 

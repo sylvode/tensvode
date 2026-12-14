@@ -564,6 +564,7 @@ impl Qwen4HybridModel {
             ffn_dim: expert_intermediate_dim,
             num_gqa_layers: num_groups,
             num_recurrent_layers: num_groups * 3,
+            layer_sliding_windows: vec![None; num_groups],
             max_context_window: 262_144,
             rms_eps,
             rope_theta,

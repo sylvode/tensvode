@@ -53,6 +53,7 @@ extern "C" __global__ void tv_cuda_chunked_ce_fwd_bwd(
         __syncthreads();
     }
     float row_max = sh_buf[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -585,6 +586,7 @@ extern "C" __global__ void tv_cuda_causal_gqa_fwd(
         __syncthreads();
     }
     float row_max = sh_buf[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     for (uint32_t s = threadIdx.x; s <= t; s += blockDim.x) {
@@ -759,6 +761,7 @@ extern "C" __global__ void tv_cuda_logp_scaled_bwd(
         __syncthreads();
     }
     float row_max = sh_buf[0];
+    __syncthreads();
 
     float local_sum = 0.0f;
     for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -836,6 +839,7 @@ extern "C" __global__ void tv_cuda_grpo_kl_bwd(
         __syncthreads();
     }
     float max_p = sh_buf[0];
+    __syncthreads();
 
     float sum_p_loc = 0.0f;
     for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -848,6 +852,7 @@ extern "C" __global__ void tv_cuda_grpo_kl_bwd(
         __syncthreads();
     }
     float log_zp = max_p + logf(sh_buf[0]);
+    __syncthreads();
 
     // Reference logsumexp + exact reverse KL(P || Q) when beta_kl > 0
     float log_zq = 0.0f;
@@ -867,6 +872,7 @@ extern "C" __global__ void tv_cuda_grpo_kl_bwd(
             __syncthreads();
         }
         float max_q = sh_buf[0];
+        __syncthreads();
 
         float sum_q_loc = 0.0f;
         for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -879,6 +885,7 @@ extern "C" __global__ void tv_cuda_grpo_kl_bwd(
             __syncthreads();
         }
         log_zq = max_q + logf(sh_buf[0]);
+        __syncthreads();
 
         float kl_loc = 0.0f;
         for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
@@ -988,6 +995,7 @@ extern "C" __global__ void tv_cuda_gqa_flash_fwd(
             __syncthreads();
         }
         float tile_max = sh_red[0];
+        __syncthreads();
         float m_new = (tile_max > m_i) ? tile_max : m_i;
         float alpha = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
 
@@ -1000,6 +1008,7 @@ extern "C" __global__ void tv_cuda_gqa_flash_fwd(
             __syncthreads();
         }
         float tile_sum = sh_red[0];
+        __syncthreads();
         l_i = l_i * alpha + tile_sum;
         m_i = m_new;
 
@@ -1188,6 +1197,18 @@ extern "C" __global__ void tv_cuda_gqa_flash_bwd_dkv(
             }
             __syncthreads();
         }
+    }
+}
+
+// 24. In-place FP32 scalar multiply (TV-14: enables batched XA / GB^T reuse across tiled GEMMs).
+extern "C" __global__ void tv_cuda_scale_f32(
+    float* __restrict__ X,
+    float scale,
+    uint32_t n_elems)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < n_elems) {
+        X[idx] *= scale;
     }
 }
 "#;

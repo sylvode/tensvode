@@ -99,10 +99,11 @@ pub struct RealPrmReport {
 
 #[derive(Clone, Debug)]
 pub enum PpoRewardSource {
-    /// Verified per-`rollout_id` scalar rewards derived from `tv-evidence-v1`.
+    /// TV-03: Full `tv-evidence-v1` records validated against trajectory metadata (`patch_digest`,
+    /// `root_task`, `snapshot_id`, `repo_commit`) using the shared R12 validator.
     Evidence {
         digest_sha256: String,
-        by_rollout_id: BTreeMap<String, f64>,
+        records: Vec<crate::rsi_contracts::EvidenceRecord>,
     },
     /// Explicit per-`rollout_id` rewards loaded from `--rewards <jsonl>`.
     RewardsJsonl {
@@ -138,6 +139,7 @@ pub struct RealPpoReport {
     pub backend: String,
     pub reward_source_label: String,
     pub reward_digest_sha256: String,
+    pub parent_ckpt_sha256: Option<String>,
     pub trajectories_used: usize,
     pub per_traj_rewards: Vec<f64>,
     pub first_traj_init_advantages: Vec<f64>,
@@ -951,6 +953,32 @@ pub fn run_real_ppo_training(
     resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<RealPpoReport> {
+    run_real_ppo_training_ex(model_dir, dataset_path, cfg, resume_ckpt, None, save_ckpt)
+}
+
+/// TV-03 / TV-04: Real model-backed PPO with shared R12 trajectory-evidence cross-validation,
+/// strict `TVCKPT17` resume binding (reward source, reward digest, canonical batch digest), and
+/// explicit `--fork-from-ckpt` lineage derivation that preserves the parent checkpoint digest.
+pub fn run_real_ppo_training_ex(
+    model_dir: &Path,
+    dataset_path: &Path,
+    cfg: &RealPpoConfig,
+    resume_ckpt: Option<&Path>,
+    fork_from_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<RealPpoReport> {
+    if resume_ckpt.is_some() && fork_from_ckpt.is_some() {
+        return Err(CoreError::Config(
+            "PPO accepts either --resume-ckpt or --fork-from-ckpt, not both",
+        ));
+    }
+    if let (Some(fp), Some(sp)) = (fork_from_ckpt, save_ckpt) {
+        if fp == sp {
+            return Err(CoreError::Config(
+                "PPO --fork-from-ckpt refuses to overwrite parent checkpoint (choose a distinct --save-ckpt path)",
+            ));
+        }
+    }
     if cfg.steps == 0 || !cfg.lr.is_finite() || cfg.lr <= 0.0 || cfg.beta_kl < 0.0 {
         return Err(CoreError::Config(
             "real PPO requires --steps >= 1, finite --lr > 0, --beta-kl >= 0",
@@ -1026,6 +1054,14 @@ pub fn run_real_ppo_training(
     let masked: Vec<MaskedSftSample> = keyed_samples.iter().map(|(_, m)| m.clone()).collect();
     let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
 
+    // TV-03: Validate evidence records against trajectory metadata BEFORE touching any weights/steps.
+    let validated_ev_rewards: Option<BTreeMap<String, f64>> = match &cfg.reward_source {
+        PpoRewardSource::Evidence { records, .. } => Some(
+            crate::rsi_rollout_grpo::validate_ppo_evidence_records(records, &ingest.accepted)?,
+        ),
+        _ => None,
+    };
+
     // P0-4: Resolve explicit external rewards per trajectory & track exact episode boundaries!
     let (reward_source_label, reward_digest_sha256) = match &cfg.reward_source {
         PpoRewardSource::Evidence { digest_sha256, .. } => {
@@ -1045,6 +1081,7 @@ pub fn run_real_ppo_training(
     let mut token_rewards: Vec<f64> = Vec::new();
     let mut episode_ranges: Vec<(usize, usize)> = Vec::with_capacity(masked.len());
     let mut per_traj_rewards: Vec<f64> = Vec::with_capacity(masked.len());
+    let mut batch_sig_buf = String::new();
 
     for (s_idx, ((jkey, sample), hidden)) in
         keyed_samples.iter().zip(cached_hiddens.iter()).enumerate()
@@ -1062,13 +1099,15 @@ pub fn run_real_ppo_training(
             continue;
         }
         let traj_tok_rewards: Vec<f64> = match &cfg.reward_source {
-            PpoRewardSource::Evidence { by_rollout_id, .. } => {
-                let &r = by_rollout_id.get(jkey).ok_or(CoreError::ArtifactVerify(
+            PpoRewardSource::Evidence { .. } => {
+                let ev_map = validated_ev_rewards
+                    .as_ref()
+                    .ok_or(CoreError::ArtifactVerify(
+                        "missing validated PPO evidence map",
+                    ))?;
+                let &r = ev_map.get(jkey).ok_or(CoreError::ArtifactVerify(
                     "PPO trajectory rollout_id missing from verified --evidence rewards",
                 ))?;
-                if !r.is_finite() {
-                    return Err(CoreError::ArtifactVerify("non-finite PPO evidence reward"));
-                }
                 let mut v = vec![0.0_f64; act_len];
                 v[act_len - 1] = r;
                 v
@@ -1106,6 +1145,10 @@ pub fn run_real_ppo_training(
             }
         };
         let traj_sum: f64 = traj_tok_rewards.iter().sum();
+        let _ = std::fmt::Write::write_fmt(
+            &mut batch_sig_buf,
+            format_args!("{jkey}:{act_len}:{:016x};", traj_sum.to_bits()),
+        );
         per_traj_rewards.push(traj_sum);
         token_rewards.extend_from_slice(&traj_tok_rewards);
         episode_ranges.push((start_tok, end_tok));
@@ -1114,6 +1157,7 @@ pub fn run_real_ppo_training(
     if total_tokens == 0 || episode_ranges.is_empty() {
         return Err(CoreError::Config("real PPO produced zero tokens"));
     }
+    let consumed_batch_digest = hex_lower(&sha256(batch_sig_buf.as_bytes()));
 
     let ref_w = model.heads.lm_head.weight.clone();
     let mut actor_w = ref_w.clone();
@@ -1122,11 +1166,21 @@ pub fn run_real_ppo_training(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
+    // TV-04: Strict PPO semantic binding encodes reward_source, canonical reward digest,
+    // consumed batch digest, and hyperparameters — changing historical reward input breaks strict
+    // resume and requires explicit `--fork-from-ckpt`!
+    let ppo_registry_payload = format!(
+        "ppo.actor_lm_head,ppo.critic_v_head|src={reward_source_label}|batch={consumed_batch_digest}|clip={:016x}|kl={:016x}|gamma={:016x}|lam={:016x}",
+        cfg.clip_delta.to_bits(),
+        cfg.beta_kl.to_bits(),
+        cfg.gamma.to_bits(),
+        cfg.gae_lambda.to_bits(),
+    );
     let ppo_binding = CheckpointSemanticBinding {
-        algorithm: "ppo-actor-critic".to_string(),
+        algorithm: "ppo-actor-critic-v2".to_string(),
         rank: None,
         alpha_bits: None,
-        registry_digest: hex_lower(&sha256(b"ppo.actor_lm_head,ppo.critic_v_head")),
+        registry_digest: hex_lower(&sha256(ppo_registry_payload.as_bytes())),
         params: vec![
             (
                 PARAM_PPO_ACTOR,
@@ -1145,6 +1199,7 @@ pub fn run_real_ppo_training(
     let mut critic_m = vec![0.0_f32; critic_w.len()];
     let mut critic_v = vec![0.0_f32; critic_w.len()];
     let mut global_step = 0_u64;
+    let mut parent_ckpt_sha256: Option<String> = None;
 
     if let Some(rp) = resume_ckpt {
         let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
@@ -1183,6 +1238,32 @@ pub fn run_real_ppo_training(
                 },
             );
         }
+    } else if let Some(fp) = fork_from_ckpt {
+        // Explicit derived run: verify integrity + frozen base model + tensor shapes, record parent digest!
+        let parent_bytes = std::fs::read(fp).map_err(|e| {
+            CoreError::IoError(format!(
+                "failed to read PPO --fork-from-ckpt `{}`: {e}",
+                fp.display()
+            ))
+        })?;
+        parent_ckpt_sha256 = Some(hex_lower(&sha256(&parent_bytes)));
+        let loaded =
+            VersionedResumeCheckpoint::load_verified(fp, Some(&receipt.base_sha256), None)?;
+        let aw = loaded.inner.master_weights.get(&PARAM_PPO_ACTOR).ok_or(
+            CoreError::ArtifactCorrupted("parent PPO ckpt missing actor_lm_head"),
+        )?;
+        let cw = loaded.inner.master_weights.get(&PARAM_PPO_CRITIC).ok_or(
+            CoreError::ArtifactCorrupted("parent PPO ckpt missing critic_v_head"),
+        )?;
+        if aw.len() != actor_w.len() || cw.len() != critic_w.len() {
+            return Err(CoreError::ArtifactVerify(
+                "parent PPO ckpt tensor shape mismatch on --fork-from-ckpt",
+            ));
+        }
+        actor_w.clone_from(aw);
+        critic_w.clone_from(cw);
+        global_step = loaded.inner.global_step;
+        opt.step_t = 0;
     }
     let start_step = global_step;
 
@@ -1472,6 +1553,7 @@ pub fn run_real_ppo_training(
         backend: if cfg.use_cuda { "cuda" } else { "cpu" }.to_string(),
         reward_source_label,
         reward_digest_sha256,
+        parent_ckpt_sha256,
         trajectories_used: episode_ranges.len(),
         per_traj_rewards,
         first_traj_init_advantages,
