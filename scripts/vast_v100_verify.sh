@@ -88,8 +88,8 @@ if [[ -n "$HF_MODEL" ]]; then
     TMP_MULTI=$(mktemp -d)
     trap 'rm -rf "$TMP_MULTI"' EXIT
     cat > "$TMP_MULTI/prx.jsonl" <<'JSONL'
-{"schema_version":"prx-trajectory-v1","sample_id":"v21-1","group_id":"grp-1","split":"dev","messages":[{"role":"user","content":"Explain TCP handshake."},{"role":"assistant","content":"SYN, SYN-ACK, ACK establishes TCP."}]}
-{"schema_version":"prx-trajectory-v1","sample_id":"v21-2","group_id":"grp-2","split":"dev","messages":[{"role":"user","content":"Explain UDP."},{"role":"assistant","content":"UDP sends connectionless datagrams."}]}
+{"schema_version":"prx-trajectory-v1","sample_id":"v21-1","task_family":"net","group_id":"grp-1","split":"train","messages":[{"role":"user","content":"Explain TCP handshake."},{"role":"assistant","content":"SYN, SYN-ACK, ACK establishes TCP."}]}
+{"schema_version":"prx-trajectory-v1","sample_id":"v21-2","task_family":"net","group_id":"grp-2","split":"train","messages":[{"role":"user","content":"Explain UDP."},{"role":"assistant","content":"UDP sends connectionless datagrams."}]}
 JSONL
     M1=$(./target/release/tv-train lora --strict --backend cuda --model "$HF_MODEL" \
       --dataset "$TMP_MULTI/prx.jsonl" --target-layer multi --layers last-2 --targets all \
@@ -113,9 +113,10 @@ JSONL
   if [[ "$RUN_RACECHECK" -eq 1 ]]; then
     echo "=== 8. TV-07 compute-sanitizer --tool racecheck (Flash GQA + Batched XA LoRA) ==="
     if command -v compute-sanitizer >/dev/null 2>&1; then
+      cargo test --locked -p tensvode-cuda-core --lib --no-run
+      RACE_BIN=$(find target/debug -type f -executable -name 'tensvode_cuda_core-*' | head -n 1)
       compute-sanitizer --tool racecheck --error-exitcode 1 \
-        cargo test --locked -p tensvode-cuda-core --lib \
-        tv07_flash_gqa_and_batched_lora_boundary_lengths_gpu_parity -- --nocapture
+        "$RACE_BIN" tv07_flash_gqa_and_batched_lora_boundary_lengths_gpu_parity --nocapture
     else
       echo "ERROR: --racecheck requested but compute-sanitizer not found on PATH" >&2
       exit 5
