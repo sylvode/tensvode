@@ -10,6 +10,7 @@ Authoritative, live-updated performance ledger for Tensvode. Every new verified 
 | :--- | :--- | :--- | :--- | :---: |
 | **Apple M5 Max** | Apple10 GPU + Metal 4 NAX | 128 GB · 614 GB/s | macOS 26.6.2 · Metal 4.0 (`Apple10` + `Metal4`) | `B = 2048` (`metal4_nax=true`) |
 | **Apple M2 Max** | Apple8 GPU | 32 GB · 400 GB/s | macOS · Metal 3.x (`Apple8`) | `B = 1024` (`metal4_nax=false`) |
+| **NVIDIA Tesla V100-SXM2** | Volta `SM70` (80 SMs, FP16 HMMA) | 32 GB HBM2 · 900 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + 8-warp fused decode |
 
 ---
 
@@ -77,12 +78,29 @@ All dense GEMMs (`tv_q4p_gemm64_q8_0/q4_0/f32`, `BM=64, BN=64, BK=32, 4-SG`) and
 
 ---
 
-## 3. Small Dense Resident Metal Models (M5 Max 128 GB)
+## 3. Small Dense Resident GPU Models (Apple Metal & NVIDIA CUDA)
+
+### Apple M5 Max (128 GB · Resident Metal)
 
 | Model | Mode | Decode Throughput | Latency |
 | :--- | :--- | :---: | :---: |
 | **`Qwen2.5-0.5B-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
 | **`SmolLM2-135M-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
+
+### NVIDIA Tesla V100-SXM2-32GB (`SM70` · Zero-SDK NVRTC Resident CUDA, `040aa64`)
+
+Compiled zero-SDK at runtime via `libnvrtc.so` (`sm_70` PTX cached on disk) with single-launch CUDA Graph decode (`graph=true`), 128-byte-coalesced split-array `Q4_0`, fused QKV, fused Gate+Up+SwiGLU, fused `down_proj` residual-add (13 → 8 kernels/layer), and 8-warp GEMV blocks:
+
+| Model | Precision | VRAM | Stage 1 Baseline (`7359462`) | Wave 1 Graph+Q4 (`e0a464b`) | Wave 2 Fused (`040aa64`) | Latency / Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`Qwen2.5-0.5B-Instruct`** | `Q4_0` | `549.5 MiB` | `159.22 tok/s` | `441.32 tok/s` | **`527.85 tok/s`** | **`20.2 ms` TTFT · `1.9 ms/tok` (3.32x)** |
+| **`Qwen2.5-0.5B-Instruct`** | `FP16` | `1,226.7 MiB` | `319.68 tok/s` | `324.60 tok/s` | **`377.35 tok/s`** | `28.5 ms` TTFT · `2.7 ms/tok` (+18.0%) |
+| **`SmolLM2-135M-Instruct`** | `Q4_0` | `171.5 MiB` | `299.39 tok/s` | `449.41 tok/s` | **`501.09 tok/s`** | **`10.6 ms` TTFT · `2.0 ms/tok` (+67.4%)** |
+| **`SmolLM2-135M-Instruct`** | `FP16` | `355.8 MiB` | `383.89 tok/s` | `386.58 tok/s` | **`469.83 tok/s`** | `12.0 ms` TTFT · `2.1 ms/tok` (+22.4%) |
+| **`Qwen2.5-1.5B-Instruct`** | `Q4_0` | `1,330.4 MiB` | — | — | **`235.43 tok/s`** | `48.7 ms` TTFT · `4.2 ms/tok` (`17*23=391`) |
+| **`Qwen2.5-1.5B-Instruct`** | `FP16` | `3,446.4 MiB` | — | — | **`178.84 tok/s`** | `78.1 ms` TTFT · `551 GB/s` eff. HBM2 (`61%` peak) |
+
+> Live `tv serve` on V100 confirmed `backend == receipt.backend == "cuda-resident"` with `is_demo=false` and sorted shard SHA-256 receipts, and `scripts/verify_rsi_j1_j2_j3.py` (`gqa_blocks.29.o_proj` LoRA on `SmolLM2-135M-Instruct`) passed all checks with byte-exact parity against Apple M5 Max Metal (`val_loss 5.1108 → 1.0986`, `ppl 165.81 → 3.00`, `rollback_exact_match=true`).
 
 ---
 
@@ -113,7 +131,8 @@ Verified end-to-end on local Apple M5 Max (`128 GB`) using separate OS processes
 
 | Date (UTC) | Commit | Hardware | Summary of Recorded Results |
 | :--- | :---: | :--- | :--- |
-| 2026-12-14 | `HEAD` | M5 Max 128 GB | **RSI Polish (Attention `o_proj` LoRA + Unified Demo Backend + `verify_rsi_j1_j2_j3.py`)**: Extended real LoRA (`tv-train lora --target-layer gqa_blocks.last.o_proj`) to Transformer attention output projection with finite-difference-verified analytical backprop (`SmolLM2-135M-Instruct` `gqa_blocks.29.o_proj` `val_loss 5.1108 -> 1.0986`, `ppl 165.81 -> 3.00`, exact rollback); unified demo `backend == receipt.backend == "tier0-cpu"`; full 11-check `scripts/verify_rsi_j1_j2_j3.py` passed in `65 s`. |
+| 2026-12-14 | `040aa64` | NVIDIA V100-SXM2 32 GB (`SM70`) | **CUDA SM70 Zero-SDK Resident Bring-up & Wave 2 Fusion**: First real NVIDIA hardware verification via `libnvrtc.so` + single-launch CUDA Graph + 128B-coalesced split `Q4_0` + 8 fused kernels/layer; `Qwen2.5-0.5B` `Q4_0` **`527.85 tok/s`** (`20.2 ms` TTFT, 3.32x over Stage 1, faster than M5 Max Metal), `SmolLM2-135M` `Q4_0` **`501.09 tok/s`** (`10.6 ms` TTFT), `Qwen2.5-1.5B` `Q4_0` **`235.43 tok/s`** / `FP16` **`178.84 tok/s`** (`551 GB/s` HBM2); live `tv serve` (`backend="cuda-resident"`) & full `verify_rsi_j1_j2_j3.py` passed with byte-exact Metal parity. |
+| 2026-12-14 | `eee30c1` | M5 Max 128 GB | **RSI Polish (Attention `o_proj` LoRA + Unified Demo Backend + `verify_rsi_j1_j2_j3.py`)**: Extended real LoRA (`tv-train lora --target-layer gqa_blocks.last.o_proj`) to Transformer attention output projection with finite-difference-verified analytical backprop (`SmolLM2-135M-Instruct` `gqa_blocks.29.o_proj` `val_loss 5.1108 -> 1.0986`, `ppl 165.81 -> 3.00`, exact rollback); unified demo `backend == receipt.backend == "tier0-cpu"`; full 11-check `scripts/verify_rsi_j1_j2_j3.py` passed in `65 s`. |
 | 2026-12-14 | `143a87f` | M5 Max 128 GB | **RSI Closed-Loop (TV-01..TV-10, J1/J2/J3)**: `Inkling-2-Mini` J1 receipt & live tool roundtrip (`0.44 s` QA, `1.18 s` tool call, `0.86 s` follow-up); `SmolLM2-135M-Instruct` frozen-base LoRA (`val_loss 2.2039 -> 0.1376`, `exact_match 0/4 -> 2/4`, separate-process verify `max_abs_diff=0.0`, `100%` exact rollback); 38/38 CLI/trainer unit + negative tests pass. |
 | 2026-12-13 | `41f8d0e` | M5 Max 128 GB + M2 Max 32 GB | **Wave 2**: Inkling-2-Mini peak prefill **`1,600.6 tok/s`** (M5 Max, 28K cold `22.79 s`) / **`384.0 tok/s`** (M2 Max, 25.5K `277.3 tok/s`); Swift-Qwen4-35B-A3B Metal 4 NAX prefill **`565.8 tok/s`** at 8K (+12.6% over NAX=0); 54/54 Metal tests pass for `NAX=1` and `NAX=0`. |
 | 2026-12-13 | `b07d2f1` | M5 Max 128 GB + M2 Max 32 GB | **Wave 1**: 64x64 4-SG + Metal 4 NAX prefill + GPU logits sampling; Inkling-2-Mini `1,417.4 tok/s` (M5 Max, `25.06 s` 28K cold) / `359.7 tok/s` (M2 Max, `91.8 s` 26K cold); zero-LUT bit-ALU decode. |
