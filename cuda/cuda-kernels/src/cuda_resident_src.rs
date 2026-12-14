@@ -1,15 +1,16 @@
 //! Header-free, SM70-safe (Volta V100 through Blackwell SM120) CUDA C++ kernel source
-//! for the GPU-resident Transformer decode session.
+//! for the GPU-resident Transformer decode session (Wave 2 Fused Edition).
 //!
-//! Avoids `#include <cuda_fp16.h>` by using native PTX `cvt.f32.f16` / `cvt.rn.f16.f32` inline
-//! assembly (supported on every NVIDIA GPU since SM53), so dynamic `libnvrtc.so` compiles cleanly
-//! inside minimal containers even without `/usr/local/cuda/include`.
-//!
-//! Dynamic per-token scalars (`token_id`, `pos`) are read from an 8-byte device buffer
-//! `StepState = [token_id, pos]` so the entire multi-layer decode forward pass + argmax can be
-//! captured once into a single replayable CUDA Graph (`cuGraphLaunch`).
+//! Key SM70 optimizations:
+//! - Zero external headers (`cvt.f32.f16` / `cvt.rn.f16.f32` PTX asm) for instant NVRTC compilation.
+//! - 8-warp (256-thread) GEMV blocks for high SM occupancy across V100's 80 SMs.
+//! - Fused QKV GEMV (`Q`, `K`, `V` written to contiguous `d_qkv` in 1 launch).
+//! - Fused Gate+Up+SwiGLU GEMV (reads `d_normed` once, computes `silu(gate)*up` in 1 launch).
+//! - Fused residual-add in `down_proj` (`add_residual=1`) eliminating standalone residual kernels.
+//! - 128-byte-coalesced split-array `Q4_0` GEMV (4 lanes/block = 1 cache line per warp).
+//! - Dynamic `[token_id, pos]` read from 8-byte `StepState` for 100% single-launch CUDA Graphs.
 
-/// Complete SM70-compatible CUDA C++ source for resident dense Transformer inference (FP16 & Q4_0).
+/// Complete SM70-compatible fused CUDA C++ source for resident dense Transformer inference.
 pub const CUDA_RESIDENT_SM70_SOURCE: &str = r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
@@ -38,7 +39,6 @@ __device__ __forceinline__ float tv_warp_sum(float v) {
 }
 
 // 1. Token embedding lookup from resident FP16 embedding table [vocab_size, hidden_dim].
-// Reads `token_id = StepState[0]` so this kernel is 100% CUDA-Graph capturable.
 extern "C" __global__ void tv_cuda_embed_f16(
     const uint16_t* __restrict__ Embed,
     float* __restrict__ Hidden,
@@ -129,20 +129,9 @@ extern "C" __global__ void tv_cuda_add_rmsnorm_1row(
     }
 }
 
-// 4. Residual vector add: Dst[i] += Src[i].
-extern "C" __global__ void tv_cuda_add_vec_f32(
-    float* __restrict__ Dst,
-    const float* __restrict__ Src,
-    uint32_t n)
-{
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid < n) {
-        Dst[gid] += Src[gid];
-    }
-}
-
-// 5. Vectorized FP16 GEMV with optional FP32 bias: Y[n] = W[n, k] * X[k] (+ Bias[n]).
-// Launched with blockDim = (32, 4, 1) -> 4 warps = 4 output rows per block.
+// 4. Vectorized FP16 GEMV with optional bias & optional residual add:
+//    Y[row] = (add_res ? Y[row] : 0) + dot(W[row], X) + (has_bias ? Bias[row] : 0).
+// Launched with blockDim = (32, 8, 1) -> 8 warps = 8 output rows per block.
 extern "C" __global__ void tv_cuda_gemv_f16_bias(
     const float* __restrict__ X,
     const uint16_t* __restrict__ W,
@@ -150,10 +139,11 @@ extern "C" __global__ void tv_cuda_gemv_f16_bias(
     float* __restrict__ Y,
     uint32_t k,
     uint32_t n,
-    uint32_t has_bias)
+    uint32_t has_bias,
+    uint32_t add_res)
 {
     uint32_t lane = threadIdx.x;
-    uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= n) return;
 
     const uint16_t* w_row = W + (uint64_t)row * (uint64_t)k;
@@ -197,15 +187,75 @@ extern "C" __global__ void tv_cuda_gemv_f16_bias(
     float sum = tv_warp_sum(acc);
     if (lane == 0u) {
         if (has_bias != 0u) sum += Bias[row];
+        if (add_res != 0u) sum += Y[row];
         Y[row] = sum;
     }
 }
 
-// 6. 128-byte-coalesced split-array Q4_0 GEMV with 4 lanes per 32-element block:
-//    - W_scales: [n, blocks_per_row] FP16 scales
-//    - W_qs:     [n, blocks_per_row * 4] uint32_t packed nibbles (16 bytes/block, 100% aligned!)
-// Each warp step loads 32 * 4B = 128B contiguous uint32_t words across 8 blocks (100% coalesced
-// single L1/L2 cache line per warp, zero idle lanes even for hidden_dim=576).
+// 5. Fused Gate+Up+SwiGLU FP16 GEMV: reads X once, computes silu(W_gate[row]*X) * (W_up[row]*X).
+// Launched with blockDim = (32, 8, 1) -> 8 warps = 8 output rows per block.
+extern "C" __global__ void tv_cuda_gemv_swiglu_f16(
+    const float* __restrict__ X,
+    const uint16_t* __restrict__ W_gate,
+    const uint16_t* __restrict__ W_up,
+    float* __restrict__ Y,
+    uint32_t k,
+    uint32_t n)
+{
+    uint32_t lane = threadIdx.x;
+    uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n) return;
+
+    const uint16_t* wg_row = W_gate + (uint64_t)row * (uint64_t)k;
+    const uint16_t* wu_row = W_up + (uint64_t)row * (uint64_t)k;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    if ((k & 7u) == 0u) {
+        uint32_t k8 = k >> 3u;
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        const uint4* wg8 = reinterpret_cast<const uint4*>(wg_row);
+        const uint4* wu8 = reinterpret_cast<const uint4*>(wu_row);
+        for (uint32_t idx = lane; idx < k8; idx += 32u) {
+            float4 xa = x4[idx * 2u];
+            float4 xb = x4[idx * 2u + 1u];
+            uint4 gv = wg8[idx];
+            uint4 uv = wu8[idx];
+            acc_g = fmaf(xa.x, tv_f16_to_f32((uint16_t)(gv.x & 0xFFFFu)), acc_g);
+            acc_g = fmaf(xa.y, tv_f16_to_f32((uint16_t)(gv.x >> 16u)), acc_g);
+            acc_g = fmaf(xa.z, tv_f16_to_f32((uint16_t)(gv.y & 0xFFFFu)), acc_g);
+            acc_g = fmaf(xa.w, tv_f16_to_f32((uint16_t)(gv.y >> 16u)), acc_g);
+            acc_g = fmaf(xb.x, tv_f16_to_f32((uint16_t)(gv.z & 0xFFFFu)), acc_g);
+            acc_g = fmaf(xb.y, tv_f16_to_f32((uint16_t)(gv.z >> 16u)), acc_g);
+            acc_g = fmaf(xb.z, tv_f16_to_f32((uint16_t)(gv.w & 0xFFFFu)), acc_g);
+            acc_g = fmaf(xb.w, tv_f16_to_f32((uint16_t)(gv.w >> 16u)), acc_g);
+
+            acc_u = fmaf(xa.x, tv_f16_to_f32((uint16_t)(uv.x & 0xFFFFu)), acc_u);
+            acc_u = fmaf(xa.y, tv_f16_to_f32((uint16_t)(uv.x >> 16u)), acc_u);
+            acc_u = fmaf(xa.z, tv_f16_to_f32((uint16_t)(uv.y & 0xFFFFu)), acc_u);
+            acc_u = fmaf(xa.w, tv_f16_to_f32((uint16_t)(uv.y >> 16u)), acc_u);
+            acc_u = fmaf(xb.x, tv_f16_to_f32((uint16_t)(uv.z & 0xFFFFu)), acc_u);
+            acc_u = fmaf(xb.y, tv_f16_to_f32((uint16_t)(uv.z >> 16u)), acc_u);
+            acc_u = fmaf(xb.z, tv_f16_to_f32((uint16_t)(uv.w & 0xFFFFu)), acc_u);
+            acc_u = fmaf(xb.w, tv_f16_to_f32((uint16_t)(uv.w >> 16u)), acc_u);
+        }
+    } else {
+        for (uint32_t idx = lane; idx < k; idx += 32u) {
+            float xv = X[idx];
+            acc_g = fmaf(xv, tv_f16_to_f32(wg_row[idx]), acc_g);
+            acc_u = fmaf(xv, tv_f16_to_f32(wu_row[idx]), acc_u);
+        }
+    }
+
+    float g = tv_warp_sum(acc_g);
+    float u = tv_warp_sum(acc_u);
+    if (lane == 0u) {
+        Y[row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+// 6. 128-byte-coalesced split-array Q4_0 GEMV with optional bias & optional residual add.
+// Launched with blockDim = (32, 8, 1) -> 8 warps = 8 output rows per block.
 extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     const float* __restrict__ X,
     const uint16_t* __restrict__ W_scales,
@@ -215,10 +265,11 @@ extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     uint32_t k,
     uint32_t n,
     uint32_t blocks_per_row,
-    uint32_t has_bias)
+    uint32_t has_bias,
+    uint32_t add_res)
 {
     uint32_t lane = threadIdx.x;
-    uint32_t row = blockIdx.x * 4u + threadIdx.y;
+    uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= n) return;
 
     const uint16_t* sc_row = W_scales + (uint64_t)row * (uint64_t)blocks_per_row;
@@ -276,12 +327,108 @@ extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     float sum = tv_warp_sum(acc);
     if (lane == 0u) {
         if (has_bias != 0u) sum += Bias[row];
+        if (add_res != 0u) sum += Y[row];
         Y[row] = sum;
     }
 }
 
-// 7. Split-half NeoX RoPE on Q & K + write K & V into resident FP16 KV cache at `pos = StepState[1]`.
-// Launched with grid = (ceil(half_dim/32), num_q_heads, 1), block = (32, 1, 1).
+// 7. Fused Gate+Up+SwiGLU split-array Q4_0 GEMV: reads X once, computes silu(gate)*up in 1 launch.
+// Launched with blockDim = (32, 8, 1) -> 8 warps = 8 output rows per block.
+extern "C" __global__ void tv_cuda_gemv_swiglu_q4_0(
+    const float* __restrict__ X,
+    const uint16_t* __restrict__ Wg_scales,
+    const uint32_t* __restrict__ Wg_qs,
+    const uint16_t* __restrict__ Wu_scales,
+    const uint32_t* __restrict__ Wu_qs,
+    float* __restrict__ Y,
+    uint32_t k,
+    uint32_t n,
+    uint32_t blocks_per_row)
+{
+    uint32_t lane = threadIdx.x;
+    uint32_t row = blockIdx.x * blockDim.y + threadIdx.y;
+    if (row >= n) return;
+
+    const uint16_t* scg = Wg_scales + (uint64_t)row * (uint64_t)blocks_per_row;
+    const uint32_t* qsg = Wg_qs + (uint64_t)row * (uint64_t)blocks_per_row * 4ULL;
+    const uint16_t* scu = Wu_scales + (uint64_t)row * (uint64_t)blocks_per_row;
+    const uint32_t* qsu = Wu_qs + (uint64_t)row * (uint64_t)blocks_per_row * 4ULL;
+    uint32_t total_words = blocks_per_row * 4u;
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+
+    if ((k & 31u) == 0u) {
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        for (uint32_t w_idx = lane; w_idx < total_words; w_idx += 32u) {
+            uint32_t b = w_idx >> 2u;
+            uint32_t sub = w_idx & 3u;
+            float4 x_lo = x4[b * 8u + sub];
+            float4 x_hi = x4[b * 8u + 4u + sub];
+
+            uint32_t wg = qsg[w_idx];
+            float dg = tv_f16_to_f32(scg[b]);
+            float dot_g = fmaf((float)((int)(wg & 0x0Fu) - 8), x_lo.x,
+                          fmaf((float)((int)((wg >> 8u) & 0x0Fu) - 8), x_lo.y,
+                          fmaf((float)((int)((wg >> 16u) & 0x0Fu) - 8), x_lo.z,
+                               (float)((int)((wg >> 24u) & 0x0Fu) - 8) * x_lo.w)));
+            dot_g = fmaf((float)((int)((wg >> 4u) & 0x0Fu) - 8), x_hi.x,
+                    fmaf((float)((int)((wg >> 12u) & 0x0Fu) - 8), x_hi.y,
+                    fmaf((float)((int)((wg >> 20u) & 0x0Fu) - 8), x_hi.z,
+                    fmaf((float)((int)((wg >> 28u) & 0x0Fu) - 8), x_hi.w, dot_g))));
+            acc_g = fmaf(dg, dot_g, acc_g);
+
+            uint32_t wu = qsu[w_idx];
+            float du = tv_f16_to_f32(scu[b]);
+            float dot_u = fmaf((float)((int)(wu & 0x0Fu) - 8), x_lo.x,
+                          fmaf((float)((int)((wu >> 8u) & 0x0Fu) - 8), x_lo.y,
+                          fmaf((float)((int)((wu >> 16u) & 0x0Fu) - 8), x_lo.z,
+                               (float)((int)((wu >> 24u) & 0x0Fu) - 8) * x_lo.w)));
+            dot_u = fmaf((float)((int)((wu >> 4u) & 0x0Fu) - 8), x_hi.x,
+                    fmaf((float)((int)((wu >> 12u) & 0x0Fu) - 8), x_hi.y,
+                    fmaf((float)((int)((wu >> 20u) & 0x0Fu) - 8), x_hi.z,
+                    fmaf((float)((int)((wu >> 28u) & 0x0Fu) - 8), x_hi.w, dot_u))));
+            acc_u = fmaf(du, dot_u, acc_u);
+        }
+    } else {
+        for (uint32_t w_idx = lane; w_idx < total_words; w_idx += 32u) {
+            uint32_t b = w_idx >> 2u;
+            uint32_t sub = w_idx & 3u;
+            uint32_t wg = qsg[w_idx];
+            uint32_t wu = qsu[w_idx];
+            float dg = tv_f16_to_f32(scg[b]);
+            float du = tv_f16_to_f32(scu[b]);
+            uint32_t base_lo = b * 32u + sub * 4u;
+            uint32_t base_hi = base_lo + 16u;
+            float dot_g = 0.0f;
+            float dot_u = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint8_t pg = (uint8_t)((wg >> (j * 8u)) & 0xFFu);
+                uint8_t pu = (uint8_t)((wu >> (j * 8u)) & 0xFFu);
+                if (base_lo + j < k) {
+                    float xl = X[base_lo + j];
+                    dot_g = fmaf((float)((int)(pg & 0x0Fu) - 8), xl, dot_g);
+                    dot_u = fmaf((float)((int)(pu & 0x0Fu) - 8), xl, dot_u);
+                }
+                if (base_hi + j < k) {
+                    float xh = X[base_hi + j];
+                    dot_g = fmaf((float)((int)(pg >> 4u) - 8), xh, dot_g);
+                    dot_u = fmaf((float)((int)(pu >> 4u) - 8), xh, dot_u);
+                }
+            }
+            acc_g = fmaf(dg, dot_g, acc_g);
+            acc_u = fmaf(du, dot_u, acc_u);
+        }
+    }
+
+    float g = tv_warp_sum(acc_g);
+    float u = tv_warp_sum(acc_u);
+    if (lane == 0u) {
+        Y[row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+// 8. Split-half NeoX RoPE on Q & K + write K & V into resident FP16 KV cache at `pos = StepState[1]`.
 extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     float* __restrict__ Q,
     const float* __restrict__ K,
@@ -325,8 +472,7 @@ extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     }
 }
 
-// 8. Split-KV 4-warp online-softmax Flash-Decoding over resident FP16 KV cache (0..=StepState[1]).
-// Launched with grid = (num_q_heads, 1, 1), block = (128, 1, 1) (4 warps per head).
+// 9. Split-KV 4-warp online-softmax Flash-Decoding over resident FP16 KV cache (0..=StepState[1]).
 extern "C" __global__ void tv_cuda_gqa_decode_f16kv(
     const float* __restrict__ Q,
     const uint16_t* __restrict__ K_cache,
@@ -428,20 +574,6 @@ extern "C" __global__ void tv_cuda_gqa_decode_f16kv(
                 Out[q_base + d] = merged[c] * inv_l;
             }
         }
-    }
-}
-
-// 9. Fused SwiGLU: Gate[i] = (Gate[i] / (1 + exp(-Gate[i]))) * Up[i].
-extern "C" __global__ void tv_cuda_silu_mul_f32(
-    float* __restrict__ Gate,
-    const float* __restrict__ Up,
-    uint32_t n)
-{
-    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
-    if (gid < n) {
-        float g = Gate[gid];
-        float silu = g / (1.0f + expf(-g));
-        Gate[gid] = silu * Up[gid];
     }
 }
 

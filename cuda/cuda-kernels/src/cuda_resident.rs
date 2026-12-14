@@ -277,12 +277,12 @@ struct ResidentCudaFuncs {
     embed_f16: usize,
     rmsnorm_1row: usize,
     add_rmsnorm_1row: usize,
-    add_vec_f32: usize,
     gemv_f16_bias: usize,
+    gemv_swiglu_f16: usize,
     gemv_q4_0_bias: usize,
+    gemv_swiglu_q4_0: usize,
     rope_kv_write_f16: usize,
     gqa_decode_f16kv: usize,
-    silu_mul_f32: usize,
     argmax_f32: usize,
 }
 
@@ -296,13 +296,11 @@ struct DeviceWeightMatrix {
 
 struct DeviceLayerBuffers {
     attn_norm: u64,
-    q_w: DeviceWeightMatrix,
-    k_w: DeviceWeightMatrix,
-    v_w: DeviceWeightMatrix,
+    /// Fused `[q_dim + 2 * kv_dim, hidden_dim]` projection.
+    qkv_w: DeviceWeightMatrix,
+    /// Optional fused `[q_dim + 2 * kv_dim]` bias (`0` if Q, K, V all have no bias).
+    qkv_bias: u64,
     o_w: DeviceWeightMatrix,
-    q_bias: u64,
-    k_bias: u64,
-    v_bias: u64,
     ffn_norm: u64,
     gate_w: DeviceWeightMatrix,
     up_w: DeviceWeightMatrix,
@@ -334,14 +332,10 @@ pub struct CudaResidentDecodeSession {
     layers: Vec<DeviceLayerBuffers>,
     d_hidden: u64,
     d_normed: u64,
-    d_q: u64,
-    d_k: u64,
-    d_v: u64,
+    d_qkv: u64,
     d_attn_out: u64,
     d_o_out: u64,
     d_gate: u64,
-    d_up: u64,
-    d_ffn_out: u64,
     d_logits: u64,
     d_argmax: u64,
     graph_exec_logits: usize,
@@ -429,6 +423,40 @@ impl<'a> AllocTracker<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn upload_fused_qkv(
+        &mut self,
+        q_w: &[f32],
+        k_w: &[f32],
+        v_w: &[f32],
+        in_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        precision: CudaResidentPrecision,
+    ) -> CoreResult<DeviceWeightMatrix> {
+        match precision {
+            CudaResidentPrecision::Fp16 => {
+                let mut combined = pack_f32_transposed_to_f16_le(q_w, in_dim, q_dim);
+                combined.extend_from_slice(&pack_f32_transposed_to_f16_le(k_w, in_dim, kv_dim));
+                combined.extend_from_slice(&pack_f32_transposed_to_f16_le(v_w, in_dim, kv_dim));
+                let primary = self.upload_bytes(&combined)?;
+                Ok(DeviceWeightMatrix { primary, aux: 0 })
+            }
+            CudaResidentPrecision::Q4_0 => {
+                let (mut sc, mut qs) = pack_f32_transposed_to_q4_0_split(q_w, in_dim, q_dim);
+                let (sc_k, qs_k) = pack_f32_transposed_to_q4_0_split(k_w, in_dim, kv_dim);
+                let (sc_v, qs_v) = pack_f32_transposed_to_q4_0_split(v_w, in_dim, kv_dim);
+                sc.extend_from_slice(&sc_k);
+                sc.extend_from_slice(&sc_v);
+                qs.extend_from_slice(&qs_k);
+                qs.extend_from_slice(&qs_v);
+                let primary = self.upload_bytes(&sc)?;
+                let aux = self.upload_bytes(&qs)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+        }
+    }
+
     fn free_all(self) {
         for dptr in self.ptrs {
             let _ = self.driver.free_device_bytes(dptr);
@@ -444,7 +472,7 @@ struct UploadedSessionBuffers {
     d_zero_bias: u64,
     d_step_state: u64,
     dev_layers: Vec<DeviceLayerBuffers>,
-    scratch: [u64; 12],
+    scratch: [u64; 8],
 }
 
 impl CudaResidentDecodeSession {
@@ -465,8 +493,11 @@ impl CudaResidentDecodeSession {
         validate_inputs(&spec, embed_table, layers, final_norm, lm_head_w)?;
         driver.set_current_context(primary_ctx)?;
 
-        let compiled =
-            compile_cuda_source_to_ptx(CUDA_RESIDENT_SM70_SOURCE, "tv_cuda_resident_sm70_v2", sm)?;
+        let compiled = compile_cuda_source_to_ptx(
+            CUDA_RESIDENT_SM70_SOURCE,
+            "tv_cuda_resident_sm70_v3_fused",
+            sm,
+        )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = match resolve_resident_funcs(&driver, module) {
             Ok(f) => f,
@@ -505,22 +536,32 @@ impl CudaResidentDecodeSession {
             let mut dev_layers = Vec::with_capacity(layers.len());
             for layer in layers {
                 let attn_norm = alloc.upload_f32(layer.attn_norm)?;
-                let q_w = alloc.upload_linear(layer.q_w, spec.hidden_dim, q_dim, precision)?;
-                let k_w = alloc.upload_linear(layer.k_w, spec.hidden_dim, kv_dim, precision)?;
-                let v_w = alloc.upload_linear(layer.v_w, spec.hidden_dim, kv_dim, precision)?;
+                let qkv_w = alloc.upload_fused_qkv(
+                    layer.q_w,
+                    layer.k_w,
+                    layer.v_w,
+                    spec.hidden_dim,
+                    q_dim,
+                    kv_dim,
+                    precision,
+                )?;
+                let qkv_bias =
+                    if layer.q_bias.is_some() || layer.k_bias.is_some() || layer.v_bias.is_some() {
+                        let mut fused_b = vec![0.0_f32; q_dim + 2 * kv_dim];
+                        if let Some(qb) = layer.q_bias {
+                            fused_b[..q_dim].copy_from_slice(qb);
+                        }
+                        if let Some(kb) = layer.k_bias {
+                            fused_b[q_dim..q_dim + kv_dim].copy_from_slice(kb);
+                        }
+                        if let Some(vb) = layer.v_bias {
+                            fused_b[q_dim + kv_dim..].copy_from_slice(vb);
+                        }
+                        alloc.upload_f32(&fused_b)?
+                    } else {
+                        0
+                    };
                 let o_w = alloc.upload_linear(layer.o_w, q_dim, spec.hidden_dim, precision)?;
-                let q_bias = match layer.q_bias {
-                    Some(b) => alloc.upload_f32(b)?,
-                    None => 0,
-                };
-                let k_bias = match layer.k_bias {
-                    Some(b) => alloc.upload_f32(b)?,
-                    None => 0,
-                };
-                let v_bias = match layer.v_bias {
-                    Some(b) => alloc.upload_f32(b)?,
-                    None => 0,
-                };
                 let ffn_norm = alloc.upload_f32(layer.ffn_norm)?;
                 let gate_w =
                     alloc.upload_linear(layer.gate_w, spec.hidden_dim, spec.ffn_dim, precision)?;
@@ -532,13 +573,9 @@ impl CudaResidentDecodeSession {
                 let v_cache = alloc.alloc_zeroed(kv_cache_bytes)?;
                 dev_layers.push(DeviceLayerBuffers {
                     attn_norm,
-                    q_w,
-                    k_w,
-                    v_w,
+                    qkv_w,
+                    qkv_bias,
                     o_w,
-                    q_bias,
-                    k_bias,
-                    v_bias,
                     ffn_norm,
                     gate_w,
                     up_w,
@@ -551,14 +588,10 @@ impl CudaResidentDecodeSession {
             let scratch = [
                 alloc.alloc_zeroed(spec.hidden_dim * 4)?,
                 alloc.alloc_zeroed(spec.hidden_dim * 4)?,
-                alloc.alloc_zeroed(q_dim * 4)?,
-                alloc.alloc_zeroed(kv_dim * 4)?,
-                alloc.alloc_zeroed(kv_dim * 4)?,
+                alloc.alloc_zeroed((q_dim + 2 * kv_dim) * 4)?,
                 alloc.alloc_zeroed(q_dim * 4)?,
                 alloc.alloc_zeroed(spec.hidden_dim * 4)?,
                 alloc.alloc_zeroed(spec.ffn_dim * 4)?,
-                alloc.alloc_zeroed(spec.ffn_dim * 4)?,
-                alloc.alloc_zeroed(spec.hidden_dim * 4)?,
                 alloc.alloc_zeroed(spec.vocab_size * 4)?,
                 alloc.alloc_zeroed(16)?,
             ];
@@ -609,16 +642,12 @@ impl CudaResidentDecodeSession {
                     layers: dev_layers,
                     d_hidden: s[0],
                     d_normed: s[1],
-                    d_q: s[2],
-                    d_k: s[3],
-                    d_v: s[4],
-                    d_attn_out: s[5],
-                    d_o_out: s[6],
-                    d_gate: s[7],
-                    d_up: s[8],
-                    d_ffn_out: s[9],
-                    d_logits: s[10],
-                    d_argmax: s[11],
+                    d_qkv: s[2],
+                    d_attn_out: s[3],
+                    d_o_out: s[4],
+                    d_gate: s[5],
+                    d_logits: s[6],
+                    d_argmax: s[7],
                     graph_exec_logits: 0,
                     graph_exec_argmax: 0,
                 }
@@ -703,6 +732,7 @@ impl CudaResidentDecodeSession {
         let _ = self.driver.set_current_context(self.primary_ctx);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_linear(
         &self,
         d_x: u64,
@@ -711,6 +741,7 @@ impl CudaResidentDecodeSession {
         d_y: u64,
         k: usize,
         n: usize,
+        add_res: bool,
     ) -> CoreResult<()> {
         let mut x = d_x;
         let mut w_pri = w.primary;
@@ -723,12 +754,13 @@ impl CudaResidentDecodeSession {
         let mut ku = k as u32;
         let mut nu = n as u32;
         let mut has_b = u32::from(d_bias != 0);
-        let grid = [(n.div_ceil(4)) as u32, 1, 1];
-        let block = [32, 4, 1];
+        let mut add_r = u32::from(add_res);
+        let grid = [(n.div_ceil(8)) as u32, 1, 1];
+        let block = [32, 8, 1];
 
         match self.precision {
             CudaResidentPrecision::Fp16 => {
-                let mut params: [*mut c_void; 7] = [
+                let mut params: [*mut c_void; 8] = [
                     (&raw mut x).cast(),
                     (&raw mut w_pri).cast(),
                     (&raw mut b).cast(),
@@ -736,6 +768,7 @@ impl CudaResidentDecodeSession {
                     (&raw mut ku).cast(),
                     (&raw mut nu).cast(),
                     (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
                 ];
                 unsafe {
                     self.driver.launch_kernel_raw(
@@ -751,7 +784,7 @@ impl CudaResidentDecodeSession {
             CudaResidentPrecision::Q4_0 => {
                 let mut w_qs = w.aux;
                 let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
-                let mut params: [*mut c_void; 9] = [
+                let mut params: [*mut c_void; 10] = [
                     (&raw mut x).cast(),
                     (&raw mut w_pri).cast(),
                     (&raw mut w_qs).cast(),
@@ -761,10 +794,81 @@ impl CudaResidentDecodeSession {
                     (&raw mut nu).cast(),
                     (&raw mut bpr).cast(),
                     (&raw mut has_b).cast(),
+                    (&raw mut add_r).cast(),
                 ];
                 unsafe {
                     self.driver.launch_kernel_raw(
                         self.funcs.gemv_q4_0_bias,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+        }
+    }
+
+    fn enqueue_fused_swiglu(
+        &self,
+        d_x: u64,
+        w_gate: DeviceWeightMatrix,
+        w_up: DeviceWeightMatrix,
+        d_y: u64,
+        k: usize,
+        n: usize,
+    ) -> CoreResult<()> {
+        let mut x = d_x;
+        let mut y = d_y;
+        let mut ku = k as u32;
+        let mut nu = n as u32;
+        let grid = [(n.div_ceil(8)) as u32, 1, 1];
+        let block = [32, 8, 1];
+
+        match self.precision {
+            CudaResidentPrecision::Fp16 => {
+                let mut wg = w_gate.primary;
+                let mut wu = w_up.primary;
+                let mut params: [*mut c_void; 6] = [
+                    (&raw mut x).cast(),
+                    (&raw mut wg).cast(),
+                    (&raw mut wu).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_swiglu_f16,
+                        grid,
+                        block,
+                        0,
+                        self.stream,
+                        &mut params,
+                    )
+                }
+            }
+            CudaResidentPrecision::Q4_0 => {
+                let mut wg_s = w_gate.primary;
+                let mut wg_q = w_gate.aux;
+                let mut wu_s = w_up.primary;
+                let mut wu_q = w_up.aux;
+                let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
+                let mut params: [*mut c_void; 9] = [
+                    (&raw mut x).cast(),
+                    (&raw mut wg_s).cast(),
+                    (&raw mut wg_q).cast(),
+                    (&raw mut wu_s).cast(),
+                    (&raw mut wu_q).cast(),
+                    (&raw mut y).cast(),
+                    (&raw mut ku).cast(),
+                    (&raw mut nu).cast(),
+                    (&raw mut bpr).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        self.funcs.gemv_swiglu_q4_0,
                         grid,
                         block,
                         0,
@@ -814,9 +918,12 @@ impl CudaResidentDecodeSession {
         let num_kv_u = self.spec.num_kv_heads as u32;
         let head_dim_u = self.spec.head_dim as u32;
         let kv_dim_u = kv_dim as u32;
-        let ffn_u = self.spec.ffn_dim as u32;
+        let qkv_dim = q_dim + 2 * kv_dim;
+        let d_q = self.d_qkv;
+        let d_k = self.d_qkv + (q_dim as u64) * 4;
+        let d_v = self.d_qkv + ((q_dim + kv_dim) as u64) * 4;
 
-        // 2. Transformer layers.
+        // 2. Transformer layers (8 fused GPU kernels per layer!).
         for layer in &self.layers {
             {
                 let mut x = self.d_hidden;
@@ -843,33 +950,18 @@ impl CudaResidentDecodeSession {
 
             self.enqueue_linear(
                 self.d_normed,
-                layer.q_w,
-                layer.q_bias,
-                self.d_q,
+                layer.qkv_w,
+                layer.qkv_bias,
+                self.d_qkv,
                 self.spec.hidden_dim,
-                q_dim,
-            )?;
-            self.enqueue_linear(
-                self.d_normed,
-                layer.k_w,
-                layer.k_bias,
-                self.d_k,
-                self.spec.hidden_dim,
-                kv_dim,
-            )?;
-            self.enqueue_linear(
-                self.d_normed,
-                layer.v_w,
-                layer.v_bias,
-                self.d_v,
-                self.spec.hidden_dim,
-                kv_dim,
+                qkv_dim,
+                false,
             )?;
 
             {
-                let mut q = self.d_q;
-                let mut k = self.d_k;
-                let mut v = self.d_v;
+                let mut q = d_q;
+                let mut k = d_k;
+                let mut v = d_v;
                 let mut inv = self.d_inv_freqs;
                 let mut kc = layer.k_cache;
                 let mut vc = layer.v_cache;
@@ -904,7 +996,7 @@ impl CudaResidentDecodeSession {
             }
 
             {
-                let mut q = self.d_q;
+                let mut q = d_q;
                 let mut kc = layer.k_cache;
                 let mut vc = layer.v_cache;
                 let mut out = self.d_attn_out;
@@ -943,6 +1035,7 @@ impl CudaResidentDecodeSession {
                 self.d_o_out,
                 q_dim,
                 self.spec.hidden_dim,
+                false,
             )?;
 
             {
@@ -970,71 +1063,24 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            self.enqueue_linear(
+            self.enqueue_fused_swiglu(
                 self.d_normed,
                 layer.gate_w,
-                0,
+                layer.up_w,
                 self.d_gate,
                 self.spec.hidden_dim,
                 self.spec.ffn_dim,
             )?;
-            self.enqueue_linear(
-                self.d_normed,
-                layer.up_w,
-                0,
-                self.d_up,
-                self.spec.hidden_dim,
-                self.spec.ffn_dim,
-            )?;
-            {
-                let mut g = self.d_gate;
-                let mut u = self.d_up;
-                let mut n_u = ffn_u;
-                let mut params: [*mut c_void; 3] = [
-                    (&raw mut g).cast(),
-                    (&raw mut u).cast(),
-                    (&raw mut n_u).cast(),
-                ];
-                unsafe {
-                    self.driver.launch_kernel_raw(
-                        self.funcs.silu_mul_f32,
-                        [(self.spec.ffn_dim.div_ceil(256)) as u32, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        self.stream,
-                        &mut params,
-                    )?;
-                }
-            }
+
             self.enqueue_linear(
                 self.d_gate,
                 layer.down_w,
                 0,
-                self.d_ffn_out,
+                self.d_hidden,
                 self.spec.ffn_dim,
                 self.spec.hidden_dim,
+                true,
             )?;
-
-            {
-                let mut dst = self.d_hidden;
-                let mut src = self.d_ffn_out;
-                let mut n_u = hidden_u;
-                let mut params: [*mut c_void; 3] = [
-                    (&raw mut dst).cast(),
-                    (&raw mut src).cast(),
-                    (&raw mut n_u).cast(),
-                ];
-                unsafe {
-                    self.driver.launch_kernel_raw(
-                        self.funcs.add_vec_f32,
-                        [(self.spec.hidden_dim.div_ceil(256)) as u32, 1, 1],
-                        [256, 1, 1],
-                        0,
-                        self.stream,
-                        &mut params,
-                    )?;
-                }
-            }
         }
 
         // 3. Final RMSNorm + LM Head.
@@ -1067,6 +1113,7 @@ impl CudaResidentDecodeSession {
             self.d_logits,
             self.spec.hidden_dim,
             self.spec.vocab_size,
+            false,
         )
     }
 
@@ -1149,12 +1196,12 @@ fn resolve_resident_funcs(
         embed_f16: driver.get_function(module, b"tv_cuda_embed_f16\0")?,
         rmsnorm_1row: driver.get_function(module, b"tv_cuda_rmsnorm_1row\0")?,
         add_rmsnorm_1row: driver.get_function(module, b"tv_cuda_add_rmsnorm_1row\0")?,
-        add_vec_f32: driver.get_function(module, b"tv_cuda_add_vec_f32\0")?,
         gemv_f16_bias: driver.get_function(module, b"tv_cuda_gemv_f16_bias\0")?,
+        gemv_swiglu_f16: driver.get_function(module, b"tv_cuda_gemv_swiglu_f16\0")?,
         gemv_q4_0_bias: driver.get_function(module, b"tv_cuda_gemv_q4_0_bias\0")?,
+        gemv_swiglu_q4_0: driver.get_function(module, b"tv_cuda_gemv_swiglu_q4_0\0")?,
         rope_kv_write_f16: driver.get_function(module, b"tv_cuda_rope_kv_write_f16\0")?,
         gqa_decode_f16kv: driver.get_function(module, b"tv_cuda_gqa_decode_f16kv\0")?,
-        silu_mul_f32: driver.get_function(module, b"tv_cuda_silu_mul_f32\0")?,
         argmax_f32: driver.get_function(module, b"tv_cuda_argmax_f32\0")?,
     })
 }
@@ -1302,12 +1349,12 @@ mod tests {
             "tv_cuda_embed_f16",
             "tv_cuda_rmsnorm_1row",
             "tv_cuda_add_rmsnorm_1row",
-            "tv_cuda_add_vec_f32",
             "tv_cuda_gemv_f16_bias",
+            "tv_cuda_gemv_swiglu_f16",
             "tv_cuda_gemv_q4_0_bias",
+            "tv_cuda_gemv_swiglu_q4_0",
             "tv_cuda_rope_kv_write_f16",
             "tv_cuda_gqa_decode_f16kv",
-            "tv_cuda_silu_mul_f32",
             "tv_cuda_argmax_f32",
         ] {
             assert!(
