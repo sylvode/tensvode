@@ -227,7 +227,7 @@ pub fn run_cuda_model_backed_grpo(
     let beta2 = 0.999_f32;
     let eps = 1e-8_f32;
 
-    while (global_step as usize) < steps {
+    for _ in 0..steps {
         sess.launch_matmul_f32(
             d_h,
             d_policy_w,
