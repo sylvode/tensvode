@@ -2,9 +2,11 @@
 //! (`SM70` legacy CUDA 12.9 track: FP16 HMMA, NO `cp.async`, NO native BF16) from Ampere/Ada/Hopper (`SM80+`),
 //! P2P interconnect matrix, and zero-SDK runtime driver probe.
 
+pub mod cublas_ffi;
 pub mod driver_ffi;
 pub mod nvrtc;
 
+pub use cublas_ffi::DynamicCublas;
 pub use driver_ffi::{
     CUDA_ERROR_NOT_READY, CUDA_SUCCESS, DynamicCudaDriver, probe_cudarc_dynamic_init,
 };

@@ -15,7 +15,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
+use crate::cuda_gguf_batch::CudaMultiSlotPool;
+use crate::cuda_gguf_dp4a_src::CUDA_GGUF_DP4A_EXT_SOURCE;
 use crate::cuda_gguf_kquant_src::CUDA_GGUF_KQUANT_SOURCE;
+use crate::cuda_gguf_prefill::GgufPrefillState;
 use crate::cuda_resident_quant_src::CUDA_RESIDENT_QUANT_EXT_SOURCE;
 use crate::cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 
@@ -601,66 +604,75 @@ pub struct CudaGgufResidentSpec {
 }
 
 #[derive(Clone, Copy)]
-struct DevGgmlMat {
-    d_ptr: u64,
-    ggml_type: u32,
-    in_dim: u32,
-    out_dim: u32,
-    blocks_per_row: u32,
-    row_bytes: u32,
+pub(crate) struct DevGgmlMat {
+    pub(crate) d_ptr: u64,
+    pub(crate) ggml_type: u32,
+    pub(crate) in_dim: u32,
+    pub(crate) out_dim: u32,
+    pub(crate) blocks_per_row: u32,
+    pub(crate) row_bytes: u32,
 }
 
-struct DevGgufLayer {
-    attn_norm: u64,
-    q_w: DevGgmlMat,
-    k_w: DevGgmlMat,
-    v_w: DevGgmlMat,
-    o_w: DevGgmlMat,
-    q_bias: u64,
-    k_bias: u64,
-    v_bias: u64,
-    ffn_norm: u64,
-    gate_w: DevGgmlMat,
-    up_w: DevGgmlMat,
-    down_w: DevGgmlMat,
-    k_cache: u64,
-    v_cache: u64,
+pub(crate) struct DevGgufLayer {
+    pub(crate) attn_norm: u64,
+    pub(crate) q_w: DevGgmlMat,
+    pub(crate) k_w: DevGgmlMat,
+    pub(crate) v_w: DevGgmlMat,
+    pub(crate) o_w: DevGgmlMat,
+    pub(crate) q_bias: u64,
+    pub(crate) k_bias: u64,
+    pub(crate) v_bias: u64,
+    pub(crate) ffn_norm: u64,
+    pub(crate) gate_w: DevGgmlMat,
+    pub(crate) up_w: DevGgmlMat,
+    pub(crate) down_w: DevGgmlMat,
+    pub(crate) k_cache: u64,
+    pub(crate) v_cache: u64,
 }
 
-struct GgufResidentFuncs {
-    embed_lookup: usize,
-    rmsnorm_1row: usize,
-    add_rmsnorm_1row: usize,
-    ggml_gemv: usize,
-    swiglu_1row: usize,
-    rope_kv_write_f16: usize,
-    gqa_splitkv_part1: usize,
-    gqa_splitkv_reduce: usize,
-    argmax_f32: usize,
+pub(crate) struct GgufResidentFuncs {
+    pub(crate) embed_lookup: usize,
+    pub(crate) rmsnorm_1row: usize,
+    pub(crate) add_rmsnorm_1row: usize,
+    pub(crate) ggml_gemv: usize,
+    pub(crate) quantize_x_q8_1: usize,
+    pub(crate) ggml_gemv_dp4a: usize,
+    pub(crate) ggml_dequant_to_f16: usize,
+    pub(crate) ggml_embed_batch: usize,
+    pub(crate) pack_qkv_batch: usize,
+    pub(crate) swiglu_1row: usize,
+    pub(crate) rope_kv_write_f16: usize,
+    pub(crate) gqa_splitkv_part1: usize,
+    pub(crate) gqa_splitkv_reduce: usize,
+    pub(crate) argmax_f32: usize,
 }
 
 /// Zero-FP32-inflation GPU-resident direct-GGUF CUDA Graph Transformer session supporting
 /// arbitrary per-tensor mixed GGML quantizations (`Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `Q4_0`, `F16`,
-/// `BF16`, `F32`) + Split-KV Flash-Decoding + single-launch CUDA Graphs.
+/// `BF16`, `F32`) + `dp4a` `Q8_1` K-Quant GEMV + cuBLAS Tensor Core prefill + Split-KV Flash-Decoding.
 pub struct CudaGgufResidentSession {
-    driver: Arc<DynamicCudaDriver>,
-    primary_ctx: usize,
-    spec: CudaGgufResidentSpec,
-    stream: usize,
+    pub(crate) driver: Arc<DynamicCudaDriver>,
+    pub(crate) primary_ctx: usize,
+    pub(crate) sm: SmVersion,
+    pub(crate) spec: CudaGgufResidentSpec,
+    pub(crate) stream: usize,
     module: usize,
-    funcs: GgufResidentFuncs,
+    pub(crate) funcs: GgufResidentFuncs,
     compiler_used: String,
     vram_bytes: usize,
     allocations: Vec<u64>,
-    d_embed: DevGgmlMat,
-    d_final_norm: u64,
-    d_lm_head: DevGgmlMat,
-    d_inv_freqs: u64,
-    d_zero_bias: u64,
+    pub(crate) d_embed: DevGgmlMat,
+    pub(crate) d_final_norm: u64,
+    pub(crate) d_lm_head: DevGgmlMat,
+    pub(crate) d_inv_freqs: u64,
+    pub(crate) d_zero_bias: u64,
     d_step_state: u64,
-    layers: Vec<DevGgufLayer>,
+    pub(crate) layers: Vec<DevGgufLayer>,
     d_hidden: u64,
     d_normed: u64,
+    d_xq_qs: u64,
+    d_xq_d: u64,
+    d_xq_s: u64,
     d_q: u64,
     d_k: u64,
     d_v: u64,
@@ -674,8 +686,11 @@ pub struct CudaGgufResidentSession {
     d_split_l: u64,
     d_split_acc: u64,
     split_kv_splits: u32,
+    use_dp4a: bool,
     graph_exec_logits: usize,
     graph_exec_argmax: usize,
+    pub(crate) prefill_state: Option<GgufPrefillState>,
+    pub(crate) batch_pool: Option<CudaMultiSlotPool>,
 }
 
 unsafe impl Send for CudaGgufResidentSession {}
@@ -684,6 +699,12 @@ impl Drop for CudaGgufResidentSession {
     fn drop(&mut self) {
         let _ = self.driver.set_current_context(self.primary_ctx);
         let _ = self.driver.synchronize_stream(self.stream);
+        if let Some(mut bp) = self.batch_pool.take() {
+            bp.destroy(&self.driver);
+        }
+        if let Some(mut pf) = self.prefill_state.take() {
+            pf.destroy(&self.driver);
+        }
         self.driver.graph_exec_destroy(self.graph_exec_argmax);
         self.driver.graph_exec_destroy(self.graph_exec_logits);
         for &p in &self.allocations {
@@ -708,16 +729,21 @@ impl CudaGgufResidentSession {
     ) -> CoreResult<Self> {
         driver.set_current_context(primary_ctx)?;
         let combined_src = format!(
-            "{CUDA_RESIDENT_SM70_SOURCE}\n{CUDA_RESIDENT_QUANT_EXT_SOURCE}\n{CUDA_GGUF_KQUANT_SOURCE}"
+            "{CUDA_RESIDENT_SM70_SOURCE}\n{CUDA_RESIDENT_QUANT_EXT_SOURCE}\n{CUDA_GGUF_KQUANT_SOURCE}\n{CUDA_GGUF_DP4A_EXT_SOURCE}"
         );
         let compiled =
-            compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v2_vec128", sm)?;
+            compile_cuda_source_to_ptx(&combined_src, "tv_cuda_gguf_resident_v3_dp4a_cublas", sm)?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = GgufResidentFuncs {
             embed_lookup: driver.get_function(module, b"tv_cuda_ggml_embed_lookup\0")?,
             rmsnorm_1row: driver.get_function(module, b"tv_cuda_rmsnorm_1row\0")?,
             add_rmsnorm_1row: driver.get_function(module, b"tv_cuda_add_rmsnorm_1row\0")?,
             ggml_gemv: driver.get_function(module, b"tv_cuda_ggml_gemv\0")?,
+            quantize_x_q8_1: driver.get_function(module, b"tv_cuda_quantize_x_q8_1_ggml\0")?,
+            ggml_gemv_dp4a: driver.get_function(module, b"tv_cuda_ggml_gemv_dp4a\0")?,
+            ggml_dequant_to_f16: driver.get_function(module, b"tv_cuda_ggml_dequant_to_f16\0")?,
+            ggml_embed_batch: driver.get_function(module, b"tv_cuda_ggml_embed_batch\0")?,
+            pack_qkv_batch: driver.get_function(module, b"tv_cuda_pack_qkv_batch\0")?,
             swiglu_1row: driver.get_function(module, b"tv_cuda_swiglu_1row\0")?,
             rope_kv_write_f16: driver.get_function(module, b"tv_cuda_rope_kv_write_f16\0")?,
             gqa_splitkv_part1: driver.get_function(module, b"tv_cuda_gqa_splitkv_part1\0")?,
@@ -853,8 +879,12 @@ impl CudaGgufResidentSession {
 
         let split_kv_splits: u32 = if spec.max_seq_len >= 4096 { 32 } else { 16 };
         let split_slots = spec.num_q_heads.saturating_mul(split_kv_splits as usize);
+        let max_q8_blocks = spec.hidden_dim.max(q_dim).max(spec.ffn_dim).div_ceil(32);
         let d_hidden = alloc_zeroed(&mut allocations, &mut vram_bytes, spec.hidden_dim * 4)?;
         let d_normed = alloc_zeroed(&mut allocations, &mut vram_bytes, spec.hidden_dim * 4)?;
+        let d_xq_qs = alloc_zeroed(&mut allocations, &mut vram_bytes, max_q8_blocks * 32)?;
+        let d_xq_d = alloc_zeroed(&mut allocations, &mut vram_bytes, max_q8_blocks * 4)?;
+        let d_xq_s = alloc_zeroed(&mut allocations, &mut vram_bytes, max_q8_blocks * 4)?;
         let d_q = alloc_zeroed(&mut allocations, &mut vram_bytes, q_dim * 4)?;
         let d_k = alloc_zeroed(&mut allocations, &mut vram_bytes, kv_dim * 4)?;
         let d_v = alloc_zeroed(&mut allocations, &mut vram_bytes, kv_dim * 4)?;
@@ -873,9 +903,19 @@ impl CudaGgufResidentSession {
         )?;
         driver.synchronize_stream(stream)?;
 
+        let use_dp4a = !matches!(
+            std::env::var("TV_CUDA_KQUANT_DP4A")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        );
+
         let mut session = Self {
             driver,
             primary_ctx,
+            sm,
             spec,
             stream,
             module,
@@ -892,6 +932,9 @@ impl CudaGgufResidentSession {
             layers: dev_layers,
             d_hidden,
             d_normed,
+            d_xq_qs,
+            d_xq_d,
+            d_xq_s,
             d_q,
             d_k,
             d_v,
@@ -905,8 +948,11 @@ impl CudaGgufResidentSession {
             d_split_l,
             d_split_acc,
             split_kv_splits,
+            use_dp4a,
             graph_exec_logits: 0,
             graph_exec_argmax: 0,
+            prefill_state: None,
+            batch_pool: None,
         };
         if !matches!(
             std::env::var("TV_CUDA_GRAPH").unwrap_or_default().trim(),
@@ -957,6 +1003,36 @@ impl CudaGgufResidentSession {
         exec
     }
 
+    fn enqueue_quantize_x_q8_1(&self, d_x: u64, k: u32) -> CoreResult<()> {
+        if !self.use_dp4a {
+            return Ok(());
+        }
+        let mut x = d_x;
+        let mut xq_qs = self.d_xq_qs;
+        let mut xq_d = self.d_xq_d;
+        let mut xq_s = self.d_xq_s;
+        let mut ku = k;
+        let mut nb = k.div_ceil(32);
+        let mut params: [*mut c_void; 6] = [
+            (&raw mut x).cast(),
+            (&raw mut xq_qs).cast(),
+            (&raw mut xq_d).cast(),
+            (&raw mut xq_s).cast(),
+            (&raw mut ku).cast(),
+            (&raw mut nb).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.funcs.quantize_x_q8_1,
+                [nb, 1, 1],
+                [32, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )
+        }
+    }
+
     fn enqueue_ggml_gemv(
         &self,
         d_x: u64,
@@ -980,6 +1056,37 @@ impl CudaGgufResidentSession {
         let mut rb = w.row_bytes;
         let mut has_b = u32::from(d_bias != 0);
         let mut add_r = u32::from(add_res);
+        if self.use_dp4a {
+            let mut xq_qs = self.d_xq_qs;
+            let mut xq_d = self.d_xq_d;
+            let mut xq_s = self.d_xq_s;
+            let mut params: [*mut c_void; 14] = [
+                (&raw mut x).cast(),
+                (&raw mut xq_qs).cast(),
+                (&raw mut xq_d).cast(),
+                (&raw mut xq_s).cast(),
+                (&raw mut wp).cast(),
+                (&raw mut b).cast(),
+                (&raw mut y).cast(),
+                (&raw mut gt).cast(),
+                (&raw mut in_u).cast(),
+                (&raw mut out_u).cast(),
+                (&raw mut bpr).cast(),
+                (&raw mut rb).cast(),
+                (&raw mut has_b).cast(),
+                (&raw mut add_r).cast(),
+            ];
+            return unsafe {
+                self.driver.launch_kernel_raw(
+                    self.funcs.ggml_gemv_dp4a,
+                    [w.out_dim.div_ceil(4), 1, 1],
+                    [32, 4, 1],
+                    0,
+                    self.stream,
+                    &mut params,
+                )
+            };
+        }
         let mut params: [*mut c_void; 11] = [
             (&raw mut x).cast(),
             (&raw mut wp).cast(),
@@ -1069,6 +1176,7 @@ impl CudaGgufResidentSession {
                 }
             }
 
+            self.enqueue_quantize_x_q8_1(self.d_normed, hidden_u)?;
             self.enqueue_ggml_gemv(self.d_normed, layer.q_w, layer.q_bias, self.d_q, false)?;
             self.enqueue_ggml_gemv(self.d_normed, layer.k_w, layer.k_bias, self.d_k, false)?;
             self.enqueue_ggml_gemv(self.d_normed, layer.v_w, layer.v_bias, self.d_v, false)?;
@@ -1168,6 +1276,7 @@ impl CudaGgufResidentSession {
                 }
             }
 
+            self.enqueue_quantize_x_q8_1(self.d_attn_out, layer.o_w.in_dim)?;
             self.enqueue_ggml_gemv(self.d_attn_out, layer.o_w, 0, self.d_o_out, false)?;
 
             {
@@ -1195,6 +1304,7 @@ impl CudaGgufResidentSession {
                 }
             }
 
+            self.enqueue_quantize_x_q8_1(self.d_normed, hidden_u)?;
             self.enqueue_ggml_gemv(self.d_normed, layer.gate_w, 0, self.d_gate, false)?;
             self.enqueue_ggml_gemv(self.d_normed, layer.up_w, 0, self.d_up, false)?;
 
@@ -1219,6 +1329,7 @@ impl CudaGgufResidentSession {
                 }
             }
 
+            self.enqueue_quantize_x_q8_1(self.d_gate, ffn_u)?;
             self.enqueue_ggml_gemv(self.d_gate, layer.down_w, 0, self.d_hidden, true)?;
         }
 
@@ -1244,6 +1355,7 @@ impl CudaGgufResidentSession {
                 )?;
             }
         }
+        self.enqueue_quantize_x_q8_1(self.d_normed, hidden_u)?;
         self.enqueue_ggml_gemv(self.d_normed, self.d_lm_head, 0, self.d_logits, false)
     }
 

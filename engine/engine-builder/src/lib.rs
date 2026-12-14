@@ -3,6 +3,11 @@
 pub mod arch_frontier;
 mod cuda_gguf_wire;
 pub mod hw_autotune;
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    feature = "cuda"
+))]
+pub(crate) mod inkling2_cuda_wire;
 pub mod inkling2_gguf;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
@@ -11,6 +16,11 @@ pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;
 pub(crate) mod qwen4_agent_cache;
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    feature = "cuda"
+))]
+pub(crate) mod qwen4_cuda_wire;
 pub mod qwen4_expert_async_io;
 pub mod qwen4_expert_les;
 pub mod qwen4_expert_pool;

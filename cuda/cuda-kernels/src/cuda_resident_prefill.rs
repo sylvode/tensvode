@@ -5,7 +5,9 @@
 use core::ffi::c_void;
 
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
+use tensvode_cuda_device::{
+    DynamicCublas, DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx,
+};
 
 use crate::cuda_resident::{
     CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession, CudaResidentPrecision, DeviceWeightMatrix,
@@ -24,11 +26,17 @@ pub(crate) struct CudaPrefillFuncs {
     swiglu_batch: usize,
     rope_kv_write_batch_f16: usize,
     gqa_prefill_causal_f16: usize,
+    f32_to_f16_vec: usize,
+    add_bias_batch: usize,
+    dequant_q4_0_to_f16: usize,
+    dequant_fp8_to_f16: usize,
+    dequant_nvfp4_to_f16: usize,
 }
 
 pub(crate) struct CudaPrefillState {
     module: usize,
     funcs: CudaPrefillFuncs,
+    cublas: Option<(DynamicCublas, usize)>,
     allocations: Vec<u64>,
     d_tok_ids: u64,
     d_hidden: u64,
@@ -38,6 +46,8 @@ pub(crate) struct CudaPrefillState {
     d_o_out: u64,
     d_gate: u64,
     d_up: u64,
+    d_x_f16: u64,
+    d_w_f16_scratch: u64,
 }
 
 impl CudaPrefillState {
@@ -52,7 +62,7 @@ impl CudaPrefillState {
     ) -> CoreResult<Self> {
         let compiled = compile_cuda_source_to_ptx(
             CUDA_RESIDENT_PREFILL_SM70_SOURCE,
-            "tv_cuda_resident_prefill_sm70_v2_fp8_nvfp4",
+            "tv_cuda_resident_prefill_sm70_v3_cublas",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -64,8 +74,28 @@ impl CudaPrefillState {
             }
         };
 
+        let cublas = DynamicCublas::open_system_or_env().ok().and_then(|cb| {
+            cb.create_handle(stream).ok().map(|h| {
+                eprintln!(
+                    "[tv-cuda-prefill] Tensor Core cuBLAS active: {} (chunk B={})",
+                    cb.loaded_path(),
+                    CUDA_PREFILL_MAX_CHUNK
+                );
+                (cb, h)
+            })
+        });
+
         let chunk = CUDA_PREFILL_MAX_CHUNK;
         let qkv_dim = q_dim + 2 * kv_dim;
+        let max_k = hidden_dim.max(q_dim).max(ffn_dim);
+        let max_w_elems = (hidden_dim * qkv_dim)
+            .max(q_dim * hidden_dim)
+            .max(hidden_dim * ffn_dim);
+        let w_scratch_bytes = if cublas.is_some() {
+            max_w_elems.saturating_mul(2)
+        } else {
+            256
+        };
         let sizes = [
             chunk * 4,
             chunk * hidden_dim * 4,
@@ -75,6 +105,8 @@ impl CudaPrefillState {
             chunk * hidden_dim * 4,
             chunk * ffn_dim * 4,
             chunk * ffn_dim * 4,
+            chunk * max_k * 2,
+            w_scratch_bytes,
         ];
         let mut ptrs = Vec::with_capacity(sizes.len());
         for &sz in &sizes {
@@ -102,6 +134,7 @@ impl CudaPrefillState {
         Ok(Self {
             module,
             funcs,
+            cublas,
             d_tok_ids: ptrs[0],
             d_hidden: ptrs[1],
             d_normed: ptrs[2],
@@ -110,11 +143,16 @@ impl CudaPrefillState {
             d_o_out: ptrs[5],
             d_gate: ptrs[6],
             d_up: ptrs[7],
+            d_x_f16: ptrs[8],
+            d_w_f16_scratch: ptrs[9],
             allocations: ptrs,
         })
     }
 
     pub(crate) fn destroy(&mut self, driver: &DynamicCudaDriver) {
+        if let Some((cb, handle)) = self.cublas.take() {
+            cb.destroy_handle(handle);
+        }
         for &dptr in &self.allocations {
             let _ = driver.free_device_bytes(dptr);
         }
@@ -140,6 +178,11 @@ fn resolve_prefill_funcs(
         rope_kv_write_batch_f16: driver
             .get_function(module, b"tv_cuda_rope_kv_write_batch_f16\0")?,
         gqa_prefill_causal_f16: driver.get_function(module, b"tv_cuda_gqa_prefill_causal_f16\0")?,
+        f32_to_f16_vec: driver.get_function(module, b"tv_cuda_f32_to_f16_vec\0")?,
+        add_bias_batch: driver.get_function(module, b"tv_cuda_add_bias_batch\0")?,
+        dequant_q4_0_to_f16: driver.get_function(module, b"tv_cuda_dequant_q4_0_to_f16\0")?,
+        dequant_fp8_to_f16: driver.get_function(module, b"tv_cuda_dequant_fp8_to_f16\0")?,
+        dequant_nvfp4_to_f16: driver.get_function(module, b"tv_cuda_dequant_nvfp4_to_f16\0")?,
     })
 }
 
@@ -225,6 +268,130 @@ impl CudaResidentDecodeSession {
         let mut nu = n as u32;
         let mut has_b = u32::from(d_bias != 0);
         let mut add_r = u32::from(add_res);
+
+        // Fast Tensor Core path via runtime-loaded cuBLAS (`cublasGemmEx` FP16xFP16->FP32).
+        if let Some((ref cb, cb_handle)) = pf.cublas {
+            let mut total_x = (m_len * k) as u32;
+            let mut xf16 = pf.d_x_f16;
+            let mut cast_p: [*mut c_void; 3] = [
+                (&raw mut x).cast(),
+                (&raw mut xf16).cast(),
+                (&raw mut total_x).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    pf.funcs.f32_to_f16_vec,
+                    [total_x.div_ceil(256), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    self.stream,
+                    &mut cast_p,
+                )?;
+            }
+
+            let d_w_f16 = match self.precision {
+                CudaResidentPrecision::Fp16 => w.primary,
+                CudaResidentPrecision::Q4_0 | CudaResidentPrecision::Q4_0Dp4a => {
+                    let mut w_qs = w.aux;
+                    let mut dst_w = pf.d_w_f16_scratch;
+                    let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
+                    let total_words = (n as u64) * (bpr as u64) * 4;
+                    let mut dp: [*mut c_void; 6] = [
+                        (&raw mut w_pri).cast(),
+                        (&raw mut w_qs).cast(),
+                        (&raw mut dst_w).cast(),
+                        (&raw mut ku).cast(),
+                        (&raw mut nu).cast(),
+                        (&raw mut bpr).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            pf.funcs.dequant_q4_0_to_f16,
+                            [(total_words.div_ceil(256)) as u32, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut dp,
+                        )?;
+                    }
+                    pf.d_w_f16_scratch
+                }
+                CudaResidentPrecision::Fp8E4M3 => {
+                    let mut w_sc = w.aux;
+                    let mut dst_w = pf.d_w_f16_scratch;
+                    let total = (n as u64) * (k as u64);
+                    let mut dp: [*mut c_void; 5] = [
+                        (&raw mut w_pri).cast(),
+                        (&raw mut w_sc).cast(),
+                        (&raw mut dst_w).cast(),
+                        (&raw mut ku).cast(),
+                        (&raw mut nu).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            pf.funcs.dequant_fp8_to_f16,
+                            [(total.div_ceil(256)) as u32, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut dp,
+                        )?;
+                    }
+                    pf.d_w_f16_scratch
+                }
+                CudaResidentPrecision::Nvfp4 => {
+                    let mut w_qs = w.aux;
+                    let mut dst_w = pf.d_w_f16_scratch;
+                    let mut bpr = k.div_ceil(CUDA_NVFP4_BLOCK_ELEMS) as u32;
+                    let total_blks = (n as u64) * (bpr as u64);
+                    let mut dp: [*mut c_void; 6] = [
+                        (&raw mut w_pri).cast(),
+                        (&raw mut w_qs).cast(),
+                        (&raw mut dst_w).cast(),
+                        (&raw mut ku).cast(),
+                        (&raw mut nu).cast(),
+                        (&raw mut bpr).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            pf.funcs.dequant_nvfp4_to_f16,
+                            [(total_blks.div_ceil(256)) as u32, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut dp,
+                        )?;
+                    }
+                    pf.d_w_f16_scratch
+                }
+            };
+
+            cb.gemm_f16_f16_f32_rowmajor(
+                cb_handle, m_len, n, k, pf.d_x_f16, d_w_f16, d_y, add_res,
+            )?;
+
+            if d_bias != 0 {
+                let total_y = (m_len * n) as u32;
+                let mut bp: [*mut c_void; 4] = [
+                    (&raw mut y).cast(),
+                    (&raw mut b).cast(),
+                    (&raw mut mu).cast(),
+                    (&raw mut nu).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        pf.funcs.add_bias_batch,
+                        [total_y.div_ceil(256), 1, 1],
+                        [256, 1, 1],
+                        0,
+                        self.stream,
+                        &mut bp,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
         let grid = [(n.div_ceil(32)) as u32, (m_len.div_ceil(16)) as u32, 1];
         let block = [16, 16, 1];
 

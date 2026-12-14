@@ -1,9 +1,17 @@
 //! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
+pub mod cuda_gguf_batch;
+pub mod cuda_gguf_batch_src;
+pub mod cuda_gguf_dp4a_src;
 pub mod cuda_gguf_kquant;
 pub mod cuda_gguf_kquant_src;
+pub mod cuda_gguf_prefill;
+pub mod cuda_inkling2;
+pub mod cuda_inkling2_src;
 pub mod cuda_quant_fa;
+pub mod cuda_qwen4;
+pub mod cuda_qwen4_src;
 pub mod cuda_resident;
 pub mod cuda_resident_prefill;
 pub mod cuda_resident_prefill_src;
@@ -17,11 +25,23 @@ pub use cuda_gguf_kquant::{
     GGML_Q4_K, GGML_Q5_K, GGML_Q6_K, GGML_Q8_0, ggml_cuda_block_layout, ggml_cuda_row_layout,
 };
 pub use cuda_gguf_kquant_src::CUDA_GGUF_KQUANT_SOURCE;
+pub use cuda_inkling2::{
+    CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2LayerUpload,
+    CudaInkling2LoopLayerUpload, CudaResidentInkling2Session,
+};
+pub use cuda_inkling2_src::CUDA_INKLING2_RESIDENT_SOURCE;
 pub use cuda_quant_fa::{
     CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,
     CudaDeviceExpertMap, CudaExpertKey, CudaQuantKernelSpec, CudaSlotBinding,
     cuda_quant_fa_kernel_catalog, validate_ptx_module,
 };
+pub use cuda_qwen4::{
+    CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload,
+    CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload, CudaQwen4MatrixUpload,
+    CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload, CudaResidentQwen4Session,
+    qwen4_cuda_block_layout,
+};
+pub use cuda_qwen4_src::CUDA_QWEN4_RESIDENT_SOURCE;
 pub use cuda_resident::{
     CUDA_Q4_0_BLOCK_BYTES, CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession,
     CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,

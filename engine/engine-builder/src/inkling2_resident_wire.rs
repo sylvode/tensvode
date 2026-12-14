@@ -2,6 +2,10 @@
 //! `MetalResidentInkling2Session` and optional sibling `MetalInkling2DsparkDrafter`
 //! on Apple Silicon Metal.
 
+#[cfg(any(
+    all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
+    not(feature = "cuda")
+))]
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -11,6 +15,10 @@ use std::time::Instant;
 use tensvode_core_error::{CoreError, CoreResult};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_core_types::DeviceId;
+#[cfg(any(
+    all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
+    not(feature = "cuda")
+))]
 use tensvode_loader_gguf::{
     GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_NVFP4, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GgufValue,
     Inkling2LoopMetadata, ShardedGgufReader, decode_ggml_bytes_to_f32, ggml_tensor_byte_len,
@@ -232,7 +240,16 @@ pub(crate) struct ResidentInkling2Driver {
     has_dspark: bool,
 }
 
-#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    feature = "cuda"
+))]
+pub(crate) use crate::inkling2_cuda_wire::CudaResidentInkling2Driver as ResidentInkling2Driver;
+
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    not(feature = "cuda")
+))]
 pub(crate) struct ResidentInkling2Driver {
     session_gate: SessionLeaseGate,
 }
@@ -1312,7 +1329,10 @@ impl ResidentInkling2Driver {
     }
 }
 
-#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    not(feature = "cuda")
+))]
 impl ResidentInkling2Driver {
     pub(crate) fn try_open(
         _model_path: &Path,

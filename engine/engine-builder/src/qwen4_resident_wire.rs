@@ -1794,7 +1794,21 @@ mod imp {
     }
 }
 
-#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    feature = "cuda"
+))]
+mod imp {
+    pub(crate) use crate::qwen4_cuda_wire::{
+        ResidentQwen4CudaDriver as ResidentQwen4MetalDriver,
+        try_build_resident_cuda_driver as try_build_resident_gpu_driver,
+    };
+}
+
+#[cfg(all(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    not(feature = "cuda")
+))]
 mod imp {
     use tensvode_core_error::{CoreError, CoreResult};
     use tensvode_core_types::TokenId;

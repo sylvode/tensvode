@@ -24,7 +24,13 @@ use tensvode_cuda_kernels::{
 };
 pub use tensvode_cuda_kernels::{
     CudaGgufLayerRef as CudaCoreGgufLayerRef, CudaGgufMatrixRef as CudaCoreGgufMatrixRef,
-    CudaGgufResidentSpec as CudaCoreGgufResidentSpec, CudaGgufSlabExecutor, ggml_cuda_block_layout,
+    CudaGgufResidentSpec as CudaCoreGgufResidentSpec, CudaGgufSlabExecutor, CudaInk2MoeQuantKind,
+    CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2LayerUpload,
+    CudaInkling2LoopLayerUpload, CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload,
+    CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload,
+    CudaQwen4MatrixUpload, CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload,
+    CudaResidentInkling2Session, CudaResidentQwen4Session, ggml_cuda_block_layout,
+    qwen4_cuda_block_layout,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -126,7 +132,7 @@ impl CudaBackendHandle {
         let Some(drv) = &self.driver else {
             return Ok(None);
         };
-        let session = CudaGgufResidentSession::new(
+        let mut session = CudaGgufResidentSession::new(
             Arc::clone(drv),
             self.primary_ctx,
             self.profile.sm,
@@ -143,6 +149,7 @@ impl CudaBackendHandle {
             session.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
             session.compiler_used(),
         );
+        session.maybe_run_multislot_benchmark_from_env()?;
         Ok(Some(Box::new(CudaGgufResidentAdapter(session))))
     }
 
@@ -483,6 +490,10 @@ impl ResidentDecodeSession for CudaGgufResidentAdapter {
 
     fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
         self.0.step_token_argmax(token_id, pos)
+    }
+
+    fn prefill_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<()> {
+        self.0.prefill_tokens(token_ids, start_pos)
     }
 }
 

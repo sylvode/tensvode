@@ -5,8 +5,8 @@
 //! (FP16 or split-array Q4_0) is loaded once from HBM and reused across 16 prompt tokens, paired
 //! with batched RoPE + KV cache write and causal Split-KV FlashAttention prefill.
 
-/// Maximum prompt tokens processed in one batched CUDA prefill chunk.
-pub const CUDA_PREFILL_MAX_CHUNK: usize = 64;
+/// Maximum prompt tokens processed in one batched CUDA prefill chunk (`B <= 256` for cuBLAS Tensor Cores).
+pub const CUDA_PREFILL_MAX_CHUNK: usize = 256;
 
 /// Complete SM70-compatible CUDA C++ source for batched multi-token prefill.
 pub const CUDA_RESIDENT_PREFILL_SM70_SOURCE: &str = r#"
@@ -657,6 +657,113 @@ extern "C" __global__ void tv_cuda_gqa_prefill_causal_f16(
             if (d < head_dim) {
                 out_ptr[d] = merged[c] * inv_l;
             }
+        }
+    }
+}
+
+// 9. Vectorized FP32 -> FP16 cast for cuBLAS Tensor Core prefill activations.
+extern "C" __global__ void tv_cuda_f32_to_f16_vec(
+    const float* __restrict__ Src,
+    uint16_t* __restrict__ Dst,
+    uint32_t total)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        Dst[idx] = tv_pf_f32_to_f16(Src[idx]);
+    }
+}
+
+// 10. Batched row-wise bias addition: Y[m, n] += Bias[n].
+extern "C" __global__ void tv_cuda_add_bias_batch(
+    float* __restrict__ Y,
+    const float* __restrict__ Bias,
+    uint32_t m_len,
+    uint32_t n_dim)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = m_len * n_dim;
+    if (idx < total) {
+        Y[idx] += Bias[idx % n_dim];
+    }
+}
+
+// 11. Coalesced split-array Q4_0 -> FP16 dequantizer for cuBLAS Tensor Core prefill.
+// 1 thread per uint32 word (8 weights = 4 lo + 4 hi nibbles).
+extern "C" __global__ void tv_cuda_dequant_q4_0_to_f16(
+    const uint16_t* __restrict__ W_scales,
+    const uint32_t* __restrict__ W_qs,
+    uint16_t* __restrict__ Out_f16,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t blocks_per_row)
+{
+    uint32_t words_per_row = blocks_per_row * 4u;
+    uint64_t tid = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    uint64_t total_words = (uint64_t)n_dim * (uint64_t)words_per_row;
+    if (tid >= total_words) return;
+
+    uint32_t row = (uint32_t)(tid / words_per_row);
+    uint32_t w_idx = (uint32_t)(tid % words_per_row);
+    uint32_t b = w_idx >> 2u;
+    uint32_t sub = w_idx & 3u;
+    float d = tv_pf_f16_to_f32(W_scales[(uint64_t)row * (uint64_t)blocks_per_row + b]);
+    uint32_t word = W_qs[tid];
+    uint64_t row_base = (uint64_t)row * (uint64_t)k_dim;
+    uint32_t c_lo = b * 32u + sub * 4u;
+    uint32_t c_hi = c_lo + 16u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        uint8_t p = (uint8_t)((word >> (j * 8u)) & 0xFFu);
+        if (c_lo + j < k_dim) {
+            Out_f16[row_base + c_lo + j] = tv_pf_f32_to_f16(d * (float)((int)(p & 0x0Fu) - 8));
+        }
+        if (c_hi + j < k_dim) {
+            Out_f16[row_base + c_hi + j] = tv_pf_f32_to_f16(d * (float)((int)(p >> 4u) - 8));
+        }
+    }
+}
+
+// 12. Coalesced FP8 E4M3FN -> FP16 dequantizer for cuBLAS Tensor Core prefill.
+extern "C" __global__ void tv_cuda_dequant_fp8_to_f16(
+    const uint8_t* __restrict__ W_fp8,
+    const float* __restrict__ W_scales,
+    uint16_t* __restrict__ Out_f16,
+    uint32_t k_dim,
+    uint32_t n_dim)
+{
+    uint64_t idx = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    uint64_t total = (uint64_t)n_dim * (uint64_t)k_dim;
+    if (idx >= total) return;
+    uint32_t row = (uint32_t)(idx / k_dim);
+    Out_f16[idx] = tv_pf_f32_to_f16(tv_pf_fp8_e4m3_to_f32(W_fp8[idx]) * W_scales[row]);
+}
+
+// 13. Coalesced Blackwell NVFP4 -> FP16 dequantizer (1 thread per 16-elem micro-block).
+extern "C" __global__ void tv_cuda_dequant_nvfp4_to_f16(
+    const uint8_t* __restrict__ W_scales,
+    const uint2* __restrict__ W_qs,
+    uint16_t* __restrict__ Out_f16,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t blocks16_per_row)
+{
+    uint64_t tid = (uint64_t)blockIdx.x * (uint64_t)blockDim.x + (uint64_t)threadIdx.x;
+    uint64_t total_blks = (uint64_t)n_dim * (uint64_t)blocks16_per_row;
+    if (tid >= total_blks) return;
+
+    uint32_t row = (uint32_t)(tid / blocks16_per_row);
+    uint32_t b = (uint32_t)(tid % blocks16_per_row);
+    float sc = tv_pf_fp8_e4m3_to_f32(W_scales[tid]);
+    uint2 qv = W_qs[tid];
+    uint64_t row_base = (uint64_t)row * (uint64_t)k_dim;
+    uint32_t c0 = b * 16u;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        if (c0 + j < k_dim) {
+            Out_f16[row_base + c0 + j] = tv_pf_f32_to_f16(sc * tv_pf_fp4_e2m1_to_f32((qv.x >> (j * 4u)) & 0x0Fu));
+        }
+        if (c0 + 8u + j < k_dim) {
+            Out_f16[row_base + c0 + 8u + j] = tv_pf_f32_to_f16(sc * tv_pf_fp4_e2m1_to_f32((qv.y >> (j * 4u)) & 0x0Fu));
         }
     }
 }

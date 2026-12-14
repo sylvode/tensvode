@@ -544,7 +544,10 @@ pub(crate) struct Qwen4MoeWeights {
 }
 
 impl Qwen4MoeWeights {
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+    #[cfg(any(
+        all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
+        feature = "cuda"
+    ))]
     pub(crate) fn resident_slabs(
         &self,
     ) -> Option<(
@@ -564,7 +567,10 @@ impl Qwen4MoeWeights {
         }
     }
 
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+    #[cfg(any(
+        all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
+        feature = "cuda"
+    ))]
     #[allow(clippy::type_complexity)]
     pub(crate) fn into_resident_parts(
         self,
