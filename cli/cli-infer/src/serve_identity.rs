@@ -138,28 +138,62 @@ pub(super) fn load_serve_backend_and_receipt(
 }
 
 pub(super) fn format_health_json(state: &ServerState) -> String {
+    let r = &state.receipt;
     let mut body = String::from("{\"status\":\"ok\",\"model\":");
+    write_json_string(&mut body, &state.model_id);
+    body.push_str(",\"model_id\":");
     write_json_string(&mut body, &state.model_id);
     body.push_str(",\"backend\":");
     write_json_string(&mut body, state.backend.backend_label());
+    body.push_str(",\"quantization\":");
+    write_json_string(&mut body, &r.quantization);
+    body.push_str(",\"base_sha256\":");
+    write_json_string(&mut body, &r.base_sha256);
+    body.push_str(",\"adapter_sha256\":");
+    write_json_string(&mut body, &r.adapter_sha256);
+    body.push_str(",\"tokenizer_sha256\":");
+    write_json_string(&mut body, &r.tokenizer_sha256);
+    body.push_str(",\"template_sha256\":");
+    write_json_string(&mut body, &r.template_sha256);
+    body.push_str(",\"run_id\":");
+    write_json_string(&mut body, &r.run_id);
     body.push_str(&format!(
-        ",\"is_demo\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"receipt\":{}}}",
-        state.receipt.is_demo,
+        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"receipt\":{}}}",
+        r.is_demo,
+        r.is_demo,
         state.batcher.multi_batches_executed(),
         state.batcher.weight_reads_saved_total(),
-        state.receipt.to_json_string(),
+        r.to_json_string(),
     ));
     body
 }
 
 pub(super) fn format_models_json(state: &ServerState) -> String {
     let ctx = state.backend.context_length();
+    let r = &state.receipt;
     let mut body = String::from("{\"object\":\"list\",\"data\":[{\"id\":");
     write_json_string(&mut body, &state.model_id);
+    body.push_str(",\"model_id\":");
+    write_json_string(&mut body, &state.model_id);
+    body.push_str(",\"object\":\"model\",\"owned_by\":\"tensvode\",\"backend\":");
+    write_json_string(&mut body, state.backend.backend_label());
+    body.push_str(",\"quantization\":");
+    write_json_string(&mut body, &r.quantization);
+    body.push_str(",\"base_sha256\":");
+    write_json_string(&mut body, &r.base_sha256);
+    body.push_str(",\"adapter_sha256\":");
+    write_json_string(&mut body, &r.adapter_sha256);
+    body.push_str(",\"tokenizer_sha256\":");
+    write_json_string(&mut body, &r.tokenizer_sha256);
+    body.push_str(",\"template_sha256\":");
+    write_json_string(&mut body, &r.template_sha256);
+    body.push_str(",\"run_id\":");
+    write_json_string(&mut body, &r.run_id);
     body.push_str(&format!(
-        ",\"object\":\"model\",\"owned_by\":\"tensvode\",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"tensvode_receipt\":{}}}]}}",
-        state.receipt.is_demo,
-        state.receipt.to_json_string(),
+        ",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"is_demo_model\":{},\"tensvode_receipt\":{}}}]}}",
+        r.is_demo,
+        r.is_demo,
+        r.to_json_string(),
     ));
     body
 }

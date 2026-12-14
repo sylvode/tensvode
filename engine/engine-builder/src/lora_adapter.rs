@@ -54,7 +54,11 @@ impl ModelIdentityReceipt {
         out.push('{');
         push_kv_str(&mut out, "model_id", &self.model_id, true);
         push_kv_str(&mut out, "model_source", &self.model_source, false);
-        let _ = write!(out, ",\"is_demo\":{}", self.is_demo);
+        let _ = write!(
+            out,
+            ",\"is_demo\":{},\"is_demo_model\":{}",
+            self.is_demo, self.is_demo
+        );
         push_kv_str(&mut out, "backend", &self.backend, false);
         push_kv_str(&mut out, "quantization", &self.quantization, false);
         push_kv_str(&mut out, "base_sha256", &self.base_sha256, false);

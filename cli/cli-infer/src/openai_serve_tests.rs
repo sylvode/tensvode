@@ -578,6 +578,8 @@ fn models_endpoint_reports_actual_backend_context_length_not_hardcoded_500k() {
         "must not report hardcoded 500000 for 32K backend: {resp}"
     );
     assert!(resp.contains("\"is_demo\":true"));
+    assert!(resp.contains("\"is_demo_model\":true"));
+    assert!(resp.contains("\"base_sha256\""));
     assert!(resp.contains("\"tensvode_receipt\""));
 }
 
