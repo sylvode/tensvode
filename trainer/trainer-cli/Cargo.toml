@@ -67,3 +67,6 @@ tensvode-model-state.workspace = true
 tensvode-cpu-core = { workspace = true, optional = true }
 tensvode-metal-core = { workspace = true, optional = true }
 tensvode-cuda-core = { workspace = true, optional = true }
+
+[dev-dependencies]
+tensvode-model-config.workspace = true

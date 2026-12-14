@@ -21,6 +21,7 @@ use tensvode_optimizer_adamw::{AdamWConfig, AdamWOptimizer};
 use tensvode_optimizer_core::ShardedParamGrad;
 
 use crate::rsi_data::ingest_prx_trajectory_jsonl;
+use crate::rsi_lora_attn::{cache_last_gqa_oproj_inputs, last_oproj_lora_loss_and_grads};
 use crate::rsi_sft::{build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff};
 
 #[derive(Clone, Debug)]
@@ -62,11 +63,6 @@ pub fn run_real_lora_training(
     out_dir: &Path,
     cfg: &RealLoraConfig,
 ) -> CoreResult<RealLoraReport> {
-    if cfg.target_layer != "lm_head" {
-        return Err(CoreError::Config(
-            "real LoRA training currently targets `lm_head` (use --target-layer lm_head)",
-        ));
-    }
     if cfg.rank == 0 || cfg.steps == 0 {
         return Err(CoreError::Config("LoRA --rank and --steps must be >= 1"));
     }
@@ -120,50 +116,50 @@ pub fn run_real_lora_training(
     let model = engine.model();
     let hidden_dim = model.config.hidden_dim;
     let vocab_size = model.config.vocab_size;
-    let base_lm = &model.heads.lm_head.weight;
 
-    // 1. Precompute frozen backbone final hidden states & frozen base logits for every supervised pos.
-    let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
-    let mut sup_samples: Vec<CachedSupBatch> = Vec::with_capacity(masked.len());
-    for (sample, hidden) in masked.iter().zip(cached_hiddens.iter()) {
-        let mut h_rows: Vec<f32> = Vec::new();
-        let mut base_logits_rows: Vec<f32> = Vec::new();
-        let mut tgts: Vec<usize> = Vec::new();
-        for (t, tgt_opt) in sample.target_ids.iter().enumerate() {
-            let Some(tgt) = *tgt_opt else {
-                continue;
-            };
-            let h_row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
-            h_rows.extend_from_slice(h_row);
-            // Frozen base logits = h_row * W_base
-            let mut bl = vec![0.0_f32; vocab_size];
-            for (i, &hi) in h_row.iter().enumerate() {
-                let w_row = &base_lm[i * vocab_size..(i + 1) * vocab_size];
-                for (dst, &w) in bl.iter_mut().zip(w_row.iter()) {
-                    *dst += hi * w;
-                }
-            }
-            base_logits_rows.extend_from_slice(&bl);
-            tgts.push(tgt);
-        }
-        sup_samples.push(CachedSupBatch {
-            h_rows,
-            base_logits_rows,
-            tgts,
-        });
+    let last_gqa_layer_name = model
+        .gqa_blocks
+        .len()
+        .checked_sub(1)
+        .map(|idx| format!("gqa_blocks.{idx}.o_proj"));
+    let resolved_target = if cfg.target_layer == "gqa_blocks.last.o_proj" {
+        last_gqa_layer_name.clone().ok_or(CoreError::Config(
+            "model has zero GQA blocks for gqa_blocks.last.o_proj",
+        ))?
+    } else {
+        cfg.target_layer.clone()
+    };
+
+    let is_last_oproj = last_gqa_layer_name.as_deref() == Some(resolved_target.as_str());
+    if resolved_target != "lm_head" && !is_last_oproj {
+        return Err(CoreError::Config(
+            "real LoRA training supports `lm_head`, `gqa_blocks.last.o_proj`, or `gqa_blocks.<last>.o_proj`",
+        ));
     }
 
-    // 2. Initialize LoRA branch `(A: [hidden_dim, rank], B: [rank, vocab_size] = 0)` seeded deterministically.
+    let (in_features, out_features) = if is_last_oproj {
+        let last_block = model
+            .gqa_blocks
+            .last()
+            .ok_or(CoreError::Config("missing GQA block"))?;
+        (
+            last_block.1.o_proj.in_features,
+            last_block.1.o_proj.out_features,
+        )
+    } else {
+        (hidden_dim, vocab_size)
+    };
+
+    // Initialize LoRA branch `(A: [in_features, rank], B: [rank, out_features] = 0)`.
     let lora_hp = LoraHyperparams {
         rank: cfg.rank,
         alpha: cfg.alpha,
         dropout: 0.0,
-        target_modules: vec![cfg.target_layer.clone()],
+        target_modules: vec![resolved_target.clone()],
     };
-    let mut branch = init_zero_b_lora_branch(&cfg.artifact_id, hidden_dim, vocab_size, &lora_hp);
-    // Mix user seed into A initialization deterministically while keeping B = 0 (exact identity at step 0).
+    let mut branch = init_zero_b_lora_branch(&cfg.artifact_id, in_features, out_features, &lora_hp);
     if cfg.seed != 0 {
-        let bound = 1.0_f32 / (hidden_dim.max(1) as f32).sqrt();
+        let bound = 1.0_f32 / (in_features.max(1) as f32).sqrt();
         let mut st = cfg.seed ^ 0x5456_4C4F_5241_2026_u64;
         for v in &mut branch.lora_a {
             st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -182,125 +178,186 @@ pub fn run_real_lora_training(
         ..AdamWConfig::default()
     });
 
-    let r = branch.rank;
-    let s = f64::from(branch.scaling);
     let mut loss_start = 0.0_f64;
     let mut loss_end = 0.0_f64;
 
-    for step in 0..cfg.steps {
-        let batch = &sup_samples[step % sup_samples.len()];
-        let n_pos = batch.tgts.len();
-        let inv_n = 1.0_f64 / (n_pos as f64);
-
-        let mut grad_a = vec![0.0_f32; hidden_dim * r];
-        let mut grad_b = vec![0.0_f32; r * vocab_size];
-        let mut step_loss = 0.0_f64;
-        let mut logits = vec![0.0_f64; vocab_size];
-        let mut low = vec![0.0_f64; r];
-        let mut d_low = vec![0.0_f64; r];
-
-        for p in 0..n_pos {
-            let h_row = &batch.h_rows[p * hidden_dim..(p + 1) * hidden_dim];
-            let bl_row = &batch.base_logits_rows[p * vocab_size..(p + 1) * vocab_size];
-            let tgt = batch.tgts[p];
-
-            // low = h_row * A  ([rank])
-            low.fill(0.0);
-            for (i, &hi) in h_row.iter().enumerate() {
-                let hf = f64::from(hi);
-                let a_row = &branch.lora_a[i * r..(i + 1) * r];
-                for k in 0..r {
-                    low[k] += hf * f64::from(a_row[k]);
+    if is_last_oproj {
+        let cached_oproj = cache_last_gqa_oproj_inputs(model, &masked)?;
+        for step in 0..cfg.steps {
+            let batch = &cached_oproj[step % cached_oproj.len()];
+            let (step_loss, grad_a, grad_b) = last_oproj_lora_loss_and_grads(
+                model,
+                batch,
+                &branch.lora_a,
+                &branch.lora_b,
+                branch.rank,
+                branch.scaling,
+            )?;
+            if step == 0 {
+                loss_start = step_loss;
+            }
+            loss_end = step_loss;
+            let mut pgs = [
+                ShardedParamGrad {
+                    param_id: ParamId(100),
+                    shard_groups: 0,
+                    weight_decay: false,
+                    master_weights: std::mem::take(&mut branch.lora_a),
+                    grads: grad_a,
+                },
+                ShardedParamGrad {
+                    param_id: ParamId(101),
+                    shard_groups: 0,
+                    weight_decay: false,
+                    master_weights: std::mem::take(&mut branch.lora_b),
+                    grads: grad_b,
+                },
+            ];
+            opt.step(&mut pgs, cfg.lr)?;
+            branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
+            branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+        }
+    } else {
+        let base_lm = &model.heads.lm_head.weight;
+        let cached_hiddens = compute_backbone_hiddens(model, &masked)?;
+        let mut sup_samples: Vec<CachedSupBatch> = Vec::with_capacity(masked.len());
+        for (sample, hidden) in masked.iter().zip(cached_hiddens.iter()) {
+            let mut h_rows: Vec<f32> = Vec::new();
+            let mut base_logits_rows: Vec<f32> = Vec::new();
+            let mut tgts: Vec<usize> = Vec::new();
+            for (t, tgt_opt) in sample.target_ids.iter().enumerate() {
+                let Some(tgt) = *tgt_opt else {
+                    continue;
+                };
+                let h_row = &hidden[t * hidden_dim..(t + 1) * hidden_dim];
+                h_rows.extend_from_slice(h_row);
+                let mut bl = vec![0.0_f32; vocab_size];
+                for (i, &hi) in h_row.iter().enumerate() {
+                    let w_row = &base_lm[i * vocab_size..(i + 1) * vocab_size];
+                    for (dst, &w) in bl.iter_mut().zip(w_row.iter()) {
+                        *dst += hi * w;
+                    }
                 }
+                base_logits_rows.extend_from_slice(&bl);
+                tgts.push(tgt);
             }
-
-            // logits = base_logits + s * low * B
-            for (v, &b_val) in bl_row.iter().enumerate() {
-                logits[v] = f64::from(b_val);
-            }
-            for k in 0..r {
-                let sl = s * low[k];
-                let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
-                for (l, &bv) in logits.iter_mut().zip(b_row.iter()) {
-                    *l += sl * f64::from(bv);
-                }
-            }
-
-            // Softmax & cross-entropy loss
-            let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let mut sum_exp = 0.0_f64;
-            for l in &mut logits {
-                *l = (*l - max_l).exp();
-                sum_exp += *l;
-            }
-            let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
-            step_loss += -p_tgt.ln();
-
-            let inv_sum = 1.0 / sum_exp;
-            for (v, l) in logits.iter_mut().enumerate() {
-                let mut d = *l * inv_sum;
-                if v == tgt {
-                    d -= 1.0;
-                }
-                *l = d * inv_n;
-            }
-
-            // d_B[k, v] += (s * low[k]) * d_logits[v]
-            // d_low[k] = s * sum_v d_logits[v] * B[k, v]
-            d_low.fill(0.0);
-            for k in 0..r {
-                let sl = s * low[k];
-                let gb_row = &mut grad_b[k * vocab_size..(k + 1) * vocab_size];
-                let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
-                let mut acc_dl = 0.0_f64;
-                for ((gb, &bv), &dl) in gb_row.iter_mut().zip(b_row.iter()).zip(logits.iter()) {
-                    *gb += (sl * dl) as f32;
-                    acc_dl += dl * f64::from(bv);
-                }
-                d_low[k] = s * acc_dl;
-            }
-
-            // d_A[i, k] += h_row[i] * d_low[k]
-            for (i, &hi) in h_row.iter().enumerate() {
-                let hf = f64::from(hi);
-                let ga_row = &mut grad_a[i * r..(i + 1) * r];
-                for k in 0..r {
-                    ga_row[k] += (hf * d_low[k]) as f32;
-                }
-            }
+            sup_samples.push(CachedSupBatch {
+                h_rows,
+                base_logits_rows,
+                tgts,
+            });
         }
 
-        step_loss *= inv_n;
-        if step == 0 {
-            loss_start = step_loss;
-        }
-        loss_end = step_loss;
+        let r = branch.rank;
+        let s = f64::from(branch.scaling);
+        for step in 0..cfg.steps {
+            let batch = &sup_samples[step % sup_samples.len()];
+            let n_pos = batch.tgts.len();
+            let inv_n = 1.0_f64 / (n_pos as f64);
 
-        let mut pgs = [
-            ShardedParamGrad {
-                param_id: ParamId(100),
-                shard_groups: 0,
-                weight_decay: false,
-                master_weights: std::mem::take(&mut branch.lora_a),
-                grads: grad_a,
-            },
-            ShardedParamGrad {
-                param_id: ParamId(101),
-                shard_groups: 0,
-                weight_decay: false,
-                master_weights: std::mem::take(&mut branch.lora_b),
-                grads: grad_b,
-            },
-        ];
-        opt.step(&mut pgs, cfg.lr)?;
-        branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
-        branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+            let mut grad_a = vec![0.0_f32; hidden_dim * r];
+            let mut grad_b = vec![0.0_f32; r * vocab_size];
+            let mut step_loss = 0.0_f64;
+            let mut logits = vec![0.0_f64; vocab_size];
+            let mut low = vec![0.0_f64; r];
+            let mut d_low = vec![0.0_f64; r];
+
+            for p in 0..n_pos {
+                let h_row = &batch.h_rows[p * hidden_dim..(p + 1) * hidden_dim];
+                let bl_row = &batch.base_logits_rows[p * vocab_size..(p + 1) * vocab_size];
+                let tgt = batch.tgts[p];
+
+                low.fill(0.0);
+                for (i, &hi) in h_row.iter().enumerate() {
+                    let hf = f64::from(hi);
+                    let a_row = &branch.lora_a[i * r..(i + 1) * r];
+                    for k in 0..r {
+                        low[k] += hf * f64::from(a_row[k]);
+                    }
+                }
+
+                for (v, &b_val) in bl_row.iter().enumerate() {
+                    logits[v] = f64::from(b_val);
+                }
+                for k in 0..r {
+                    let sl = s * low[k];
+                    let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
+                    for (l, &bv) in logits.iter_mut().zip(b_row.iter()) {
+                        *l += sl * f64::from(bv);
+                    }
+                }
+
+                let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut sum_exp = 0.0_f64;
+                for l in &mut logits {
+                    *l = (*l - max_l).exp();
+                    sum_exp += *l;
+                }
+                let p_tgt = (logits[tgt] / sum_exp).max(1e-12);
+                step_loss += -p_tgt.ln();
+
+                let inv_sum = 1.0 / sum_exp;
+                for (v, l) in logits.iter_mut().enumerate() {
+                    let mut d = *l * inv_sum;
+                    if v == tgt {
+                        d -= 1.0;
+                    }
+                    *l = d * inv_n;
+                }
+
+                d_low.fill(0.0);
+                for k in 0..r {
+                    let sl = s * low[k];
+                    let gb_row = &mut grad_b[k * vocab_size..(k + 1) * vocab_size];
+                    let b_row = &branch.lora_b[k * vocab_size..(k + 1) * vocab_size];
+                    let mut acc_dl = 0.0_f64;
+                    for ((gb, &bv), &dl) in gb_row.iter_mut().zip(b_row.iter()).zip(logits.iter()) {
+                        *gb += (sl * dl) as f32;
+                        acc_dl += dl * f64::from(bv);
+                    }
+                    d_low[k] = s * acc_dl;
+                }
+
+                for (i, &hi) in h_row.iter().enumerate() {
+                    let hf = f64::from(hi);
+                    let ga_row = &mut grad_a[i * r..(i + 1) * r];
+                    for k in 0..r {
+                        ga_row[k] += (hf * d_low[k]) as f32;
+                    }
+                }
+            }
+
+            step_loss *= inv_n;
+            if step == 0 {
+                loss_start = step_loss;
+            }
+            loss_end = step_loss;
+
+            let mut pgs = [
+                ShardedParamGrad {
+                    param_id: ParamId(100),
+                    shard_groups: 0,
+                    weight_decay: false,
+                    master_weights: std::mem::take(&mut branch.lora_a),
+                    grads: grad_a,
+                },
+                ShardedParamGrad {
+                    param_id: ParamId(101),
+                    shard_groups: 0,
+                    weight_decay: false,
+                    master_weights: std::mem::take(&mut branch.lora_b),
+                    grads: grad_b,
+                },
+            ];
+            opt.step(&mut pgs, cfg.lr)?;
+            branch.lora_a = std::mem::take(&mut pgs[0].master_weights);
+            branch.lora_b = std::mem::take(&mut pgs[1].master_weights);
+        }
     }
 
     let lora_a_delta_l2 = l2_diff(&init_a, &branch.lora_a);
     let lora_b_delta_l2 = l2_diff(&init_b, &branch.lora_b);
 
-    // 3. Re-verify frozen base weights on disk are 100% untouched.
     let receipt_after = compute_model_identity_receipt(
         Some(model_dir),
         &model_id,
@@ -321,9 +378,9 @@ pub fn run_real_lora_training(
         base_model_id: model_id.clone(),
         base_sha256: receipt_after.base_sha256.clone(),
         tokenizer_sha256: receipt_after.tokenizer_sha256.clone(),
-        target_layer: cfg.target_layer.clone(),
-        in_features: hidden_dim,
-        out_features: vocab_size,
+        target_layer: resolved_target,
+        in_features,
+        out_features,
         rank: cfg.rank,
         alpha: cfg.alpha,
         scaling: branch.scaling,

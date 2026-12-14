@@ -3049,6 +3049,7 @@ dependencies = [
  "tensvode-loader-manifest",
  "tensvode-loader-tokenizer",
  "tensvode-metal-core",
+ "tensvode-model-config",
  "tensvode-model-core",
  "tensvode-model-state",
  "tensvode-optimizer-adamw",

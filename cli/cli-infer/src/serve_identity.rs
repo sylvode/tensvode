@@ -68,7 +68,7 @@ pub(super) fn load_serve_backend_and_receipt(
         let receipt = compute_model_identity_receipt(
             None,
             "tensvode-tier0",
-            "demo-tier0",
+            backend.backend_label(),
             None,
             run_id.as_deref(),
         )?;

@@ -29,9 +29,9 @@ Complete command-line, HTTP API, structured decoding, and environment tuning ref
 
 ### Endpoints
 
-- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`) including `is_demo` and the full J1/J3 `receipt`.
-- `GET /v1/models` — Lists loaded model metadata in OpenAI format with `is_demo` and `tensvode_receipt`.
-- `GET /v1/tensvode/receipt` — Returns the cryptographic model identity receipt (`model_id`, `model_source`, `is_demo`, `backend`, `quantization`, `base_sha256`, `adapter_sha256`, `adapter_id`, `artifact_id`, `tokenizer_sha256`, `template_sha256`, `run_id`, and sorted `shards` manifest).
+- `GET /health` — Non-blocking liveness and readiness probe (`200 OK`) including `is_demo`, `is_demo_model`, unified `backend` (`backend == receipt.backend`), and the full J1/J3 `receipt`.
+- `GET /v1/models` — Lists loaded model metadata in OpenAI format with `is_demo`, `is_demo_model`, and `tensvode_receipt`.
+- `GET /v1/tensvode/receipt` — Returns the cryptographic model identity receipt (`model_id`, `model_source`, `is_demo`, `is_demo_model`, `backend`, `quantization`, `base_sha256`, `adapter_sha256`, `adapter_id`, `artifact_id`, `tokenizer_sha256`, `template_sha256`, `run_id`, and sorted `shards` manifest).
 - `POST /v1/chat/completions` — Synchronous JSON or real-time Server-Sent Events (`"stream": true`).
 
 ### Supported Request Parameters
@@ -93,3 +93,14 @@ Responses include `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total
 | `TV_CANN_ACL_LIB` | Huawei Ascend CANN | Explicit path to `libascendcl.so` (defaults to `$ASCEND_TOOLKIT_HOME` / `/usr/local/Ascend/...`). |
 | `TV_ROCM_HIP_LIB` | AMD ROCm / HIP | Explicit path to `libamdhip64.so`. |
 | `TV_INTEL_ZE_LIB` | Intel Level Zero | Explicit path to `libze_loader.so.1`. |
+
+---
+
+## 4. `tv-train` RSI Pipeline & Joint J1/J2/J3 Verification
+
+- `tv-train ingest --dataset <prx.jsonl> [--manifest <manifest.json>] --training-only` — Validates `prx-trajectory-v1` schema, roles, tool-call pairing, duplicate IDs, cross-split `group_id` leakage, and optional SHA-256 dataset manifest.
+- `tv-train sft --model <hf-dir> --dataset <prx.jsonl> --steps <N> [--resume-ckpt <file>] [--save-ckpt <file>]` — Real-model assistant-only masked SFT with `TVCKPT17` deterministic resume.
+- `tv-train lora --model <hf-dir> --dataset <prx.jsonl> --out <adapter-dir> [--target-layer lm_head|gqa_blocks.last.o_proj|gqa_blocks.<L>.o_proj] [--rank 4] [--steps 20] [--lr 0.02]` — Frozen-base real LoRA training with exact analytical backpropagation (including Transformer attention output projection `gqa_blocks.<last>.o_proj`), emitting base-bound `tv-lora-v1` bundles (`tv-adapter-manifest.json` + `adapter_weights.bin`).
+- `tv-train export --candidate <adapter-dir> --base-model <hf-dir> --out <export-dir> --strict` and `tv-train verify --artifact <export-dir> --base-model <hf-dir> --reference-candidate <adapter-dir> --strict` — Separate-process export and cryptographic/numerical reload verification.
+- `tv-train eval --task generation|classification --model <hf-dir> [--adapter <adapter-dir>] --dataset <eval.jsonl>` — Independent held-out evaluation.
+- `scripts/verify_rsi_j1_j2_j3.py` — Automated reusable end-to-end J1/J2/J3 verification suite (parameterized via `--tv`, `--tv-train`, `--ink2-model`, `--hf-model`, `--wrong-base-model`, `--target-layer`).

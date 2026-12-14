@@ -603,12 +603,13 @@ fn tv01_tv02_strict_mode_rejects_demo_invalid_path_errors_and_shard_swap_changes
             .unwrap();
     assert!(err_missing.to_string().contains("does not exist"));
 
-    // 3. Default demo mode succeeds and explicitly marks `is_demo = true`.
-    let (mid, _be, demo_receipt) =
+    // 3. Default demo mode succeeds and explicitly marks `is_demo = true` with consistent backend.
+    let (mid, be, demo_receipt) =
         identity::load_serve_backend_and_receipt(None, &ServeRuntimeOptions::default()).unwrap();
     assert_eq!(mid, "tensvode-tier0");
     assert!(demo_receipt.is_demo);
     assert_eq!(demo_receipt.model_source, "demo-builtin");
+    assert_eq!(demo_receipt.backend, be.backend_label());
 
     // 4. Same-name model directory with swapped shard bytes produces different `base_sha256`.
     let dir = std::env::temp_dir().join(format!("tv02_shard_swap_{}", std::process::id()));

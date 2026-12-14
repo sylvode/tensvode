@@ -7,6 +7,7 @@ pub mod rsi_eval;
 pub mod rsi_export;
 pub mod rsi_json;
 pub mod rsi_lora;
+pub mod rsi_lora_attn;
 pub mod rsi_sft;
 
 use std::path::Path;

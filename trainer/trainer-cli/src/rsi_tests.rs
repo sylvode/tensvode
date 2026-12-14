@@ -384,3 +384,82 @@ fn tv07_real_eval_changes_with_0_vs_3_false_positives_and_rejects_empty_or_no_be
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tv08_attention_oproj_lora_analytical_gradients_match_central_finite_differences() {
+    use crate::rsi_lora_attn::{cache_last_gqa_oproj_inputs, last_oproj_lora_loss_and_grads};
+    use crate::rsi_sft::MaskedSftSample;
+    use tensvode_model_config::ModelConfig;
+    use tensvode_model_core::HybridSecurityModel;
+
+    // Tiny 2-layer pure GQA Transformer (no recurrent layers).
+    let mut cfg = ModelConfig::tier0_micro_sec_hybrid();
+    cfg.vocab_size = 32;
+    cfg.hidden_dim = 16;
+    cfg.num_q_heads = 2;
+    cfg.num_kv_heads = 2;
+    cfg.head_dim = 8;
+    cfg.ffn_dim = 24;
+    cfg.num_gqa_layers = 2;
+    cfg.num_recurrent_layers = 0;
+
+    let model = HybridSecurityModel::from_config_deterministic(cfg, 0x1234_5678).unwrap();
+    let sample = MaskedSftSample {
+        sample_id: "fd-test".to_string(),
+        input_ids: vec![1, 5, 9, 12, 3],
+        target_ids: vec![None, None, Some(12), Some(3), Some(7)],
+        supervised_tokens: 3,
+        truncated: false,
+        truncated_tokens: 0,
+    };
+    let batches = cache_last_gqa_oproj_inputs(&model, &[sample]).unwrap();
+    let batch = &batches[0];
+
+    let q_dim = 16_usize;
+    let h_dim = 16_usize;
+    let rank = 2_usize;
+    let scaling = 2.0_f32;
+    let mut lora_a: Vec<f32> = (0..(q_dim * rank))
+        .map(|i| ((i as f32) * 0.13 - 1.5).sin() * 0.25)
+        .collect();
+    let mut lora_b: Vec<f32> = (0..(rank * h_dim))
+        .map(|i| ((i as f32) * 0.19 - 0.7).cos() * 0.25)
+        .collect();
+
+    let (_base_loss, grad_a, grad_b) =
+        last_oproj_lora_loss_and_grads(&model, batch, &lora_a, &lora_b, rank, scaling).unwrap();
+
+    let eps = 1e-3_f32;
+    for idx in [0_usize, 5, 17, 31] {
+        let orig = lora_a[idx];
+        lora_a[idx] = orig + eps;
+        let (lp, _, _) =
+            last_oproj_lora_loss_and_grads(&model, batch, &lora_a, &lora_b, rank, scaling).unwrap();
+        lora_a[idx] = orig - eps;
+        let (lm, _, _) =
+            last_oproj_lora_loss_and_grads(&model, batch, &lora_a, &lora_b, rank, scaling).unwrap();
+        lora_a[idx] = orig;
+        let fd = (lp - lm) / (2.0 * f64::from(eps));
+        assert!(
+            (f64::from(grad_a[idx]) - fd).abs() < 1e-3,
+            "grad_a[{idx}] analytic={} fd={fd}",
+            grad_a[idx]
+        );
+    }
+    for idx in [0_usize, 7, 16, 30] {
+        let orig = lora_b[idx];
+        lora_b[idx] = orig + eps;
+        let (lp, _, _) =
+            last_oproj_lora_loss_and_grads(&model, batch, &lora_a, &lora_b, rank, scaling).unwrap();
+        lora_b[idx] = orig - eps;
+        let (lm, _, _) =
+            last_oproj_lora_loss_and_grads(&model, batch, &lora_a, &lora_b, rank, scaling).unwrap();
+        lora_b[idx] = orig;
+        let fd = (lp - lm) / (2.0 * f64::from(eps));
+        assert!(
+            (f64::from(grad_b[idx]) - fd).abs() < 1e-3,
+            "grad_b[{idx}] analytic={} fd={fd}",
+            grad_b[idx]
+        );
+    }
+}
