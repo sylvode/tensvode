@@ -15,6 +15,7 @@ Authoritative, live-updated performance ledger for Tensvode. Every new verified 
 | **NVIDIA A100-SXM4** | Ampere `SM80` (108 SMs, `cp.async`) | 80 GB HBM2e · 2,039 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + `B=64` prefill |
 | **NVIDIA GeForce RTX 3090** | Ampere `SM86` (82 SMs) | 24 GB GDDR6X · 936 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + Direct K-Quant |
 | **NVIDIA GeForce RTX 4090 (1× / 2×)** | Ada Lovelace `SM89` (128 SMs) | 24 GB GDDR6X · 1,008 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + Multi-GPU P2P `TP=2` |
+| **NVIDIA RTX 6000 Ada Generation** | Ada Lovelace `SM89` (142 SMs) | 48 GB GDDR6 · 960 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 35B & 16B MoE + PT-05 L4 Bwd |
 | **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 35B MoE Resident |
 | **NVIDIA GeForce RTX 5090** | Blackwell `SM120` (170 SMs) | 32 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 16B MoE Resident |
 | **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `SM120` (188 SMs) | 96 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 35B & 16B MoE Resident |
@@ -162,8 +163,10 @@ With zero-division 2D-grid `__shared__` GGML dequantization, eager cuBLAS Tensor
 | Model | NVIDIA GPU | Decode Throughput | TTFT | VRAM | Speedup vs Baseline |
 | :--- | :--- | :---: | :---: | :---: | :---: |
 | **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`135.31 tok/s`** (`7.4 ms/tok`) | `111.0 ms` | `19.74 GiB` | **30.27x** (`4.47 -> 135.31`) |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`131.90 tok/s`** (`7.6 ms/tok`) | `114.8 ms` | `19.74 GiB` | **29.51x** (`4.47 -> 131.90`) |
 | **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **H100 80 GB HBM3** (`sm_90`) | **`112.85 tok/s`** (`8.9 ms/tok`) | `136.1 ms` | `19.74 GiB` | **25.25x** decode · **51.65x** TTFT |
 | **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 5090 32 GB** (`sm_120`) | **`115.85 tok/s`** (`8.6 ms/tok`) | `119.8 ms` | `15.83 GiB` | **12.63x** (`9.17 -> 115.85`) |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 6000 Ada 48 GB** (`sm_89`) | **`93.12 tok/s`** (`10.7 ms/tok`) | `156.4 ms` | `15.83 GiB` | **10.15x** (`max_seq = 8192`) |
 | **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** (`11.0 ms/tok`) | `154.2 ms` | `16.58 GiB` | **9.94x** (`max_seq = 32768`) |
 
 #### `Qwen2.5-7B-Instruct-Q4_K_M` cuBLAS Prefill A/B & Multi-Slot Continuous Batching (`B = 1..32`)
@@ -173,6 +176,16 @@ With zero-division 2D-grid `__shared__` GGML dequantization, eager cuBLAS Tensor
 | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`184.00 tok/s`** (`6.1 ms`) | **`273.3 ms`** | **`1,969.7 ms`** (`151.35 tok/s` dec) | `0.351 ms` | `26.77 / 205.07 / 390.77 /` **`804.61`** (`30.1x`) |
 | **H100 80 GB HBM3** (`sm_90`) | **`156.00 tok/s`** (`7.1 ms`) | `2,003.9 ms ->` **`265.1 ms`** (**7.56x**) | **`1,828.9 ms`** (fastest) | `0.141 ms` | `24.98 / 198.91 / 395.39 /` **`792.10`** (`31.7x`, 99.1%) |
 | **RTX 5090 32 GB** (`sm_120`) | **`191.73 tok/s`** (`56.8 ms`) | `2,379.4 ms ->` **`385.3 ms`** (**6.18x**) | **`3,229.8 ms`** | `0.141 ms` | `23.62 / 177.19 / 342.70 /` **`714.66`** (`30.2x`) |
+| **RTX 6000 Ada 48 GB** (`sm_89`) | **`141.64 tok/s`** (`69.1 ms`) | `2,830.1 ms ->` **`416.7 ms`** (**6.79x**) | **`3,518.3 ms`** (`111.61 tok/s` dec) | `0.218 ms` | `22.77 / 159.97 / 315.88 /` **`608.95`** (`26.7x`) |
+
+#### Post-Training v2.1 Batch L4 Real-GPU CUDA Backward Kernel Verification (`7ad1579`, RTX 6000 Ada `sm_89`)
+
+| Check (`PT-05` / `N01` / `N17` / `R20` / `R22`) | Hardware | Result | Measured Accuracy / Resource |
+| :--- | :--- | :---: | :--- |
+| Zero-SDK NVRTC compilation (`CUDA_TRAIN_BACKWARD_SM70_SOURCE`) | **RTX 6000 Ada 48 GB** (`sm_89`) | **PASS** | All 5 training backward kernels resolved (`chunked_ce`, `lora_fwd/bwd_db/bwd_da`, `adamw_step`) |
+| `tv_cuda_chunked_ce_fwd_bwd` vs CPU FP64 (`[-100, 0, +100]` & masked `-1`) | **RTX 6000 Ada 48 GB** (`sm_89`) | **PASS** | `max_loss_err = 3.099e-6`, `max_grad_err = 1.709e-8`, masked row exact `0.0` |
+| 100-step sustained launch + RAII `Drop` leak check (`R20`) | **RTX 6000 Ada 48 GB** (`sm_89`) | **PASS** | `0.77 ms` for 100 launches, post-Drop `nvidia-smi` VRAM = **`0 MiB`** |
+| `cargo test -p tensvode-trainer-cli --features cuda` on live CUDA host | **RTX 6000 Ada 48 GB** (`sm_89`) | **PASS** | `14 passed; 0 failed` (`2.25s`) |
 
 ---
 
