@@ -160,6 +160,9 @@ pub fn try_execute_v21_subcommand(subcmd: &str, args: &[String]) -> CoreResult<O
         "rm" => Ok(Some(run_rm_cli(args)?)),
         "prm" => Ok(Some(run_prm_cli(args)?)),
         "ppo" => Ok(Some(run_ppo_cli(args)?)),
+        "ddp" => Ok(Some(run_ddp_cli(args)?)),
+        "inkling" => Ok(Some(run_inkling_cli(args)?)),
+        "moe" => Ok(Some(run_moe_cli(args)?)),
         "bootstrap" => Ok(Some(run_bootstrap_cli(args)?)),
         _ => Ok(None),
     }
@@ -324,6 +327,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
             "--evidence",
             "--model",
             "--dataset",
+            "--resume-ckpt",
             "--save-ckpt",
             "--steps",
             "--max-seq-len",
@@ -336,7 +340,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
         ],
         &["--demo"],
     )?;
-    let _ = resolve_training_backend(args)?;
+    let (_req_be, act_be) = resolve_training_backend(args)?;
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.01, None)?;
     if beta_kl < 0.0 {
@@ -357,7 +361,25 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
             let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
             let seed = parse_opt_u64_strict(args, "--seed", 42)?;
             let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("grpo-run");
+            let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
             let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+            if act_be == "cuda" {
+                return crate::rsi_cuda_grpo::run_cuda_model_backed_grpo(
+                    Path::new(model_dir),
+                    Path::new(ds_path),
+                    &rewards,
+                    summary.quarantined_invalid,
+                    clip_delta,
+                    beta_kl,
+                    lr,
+                    steps,
+                    max_seq_len,
+                    seed,
+                    run_id,
+                    resume_ckpt,
+                    save_ckpt,
+                );
+            }
             return run_model_backed_grpo(
                 Path::new(model_dir),
                 Path::new(ds_path),
@@ -370,6 +392,7 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
                 max_seq_len,
                 seed,
                 run_id,
+                resume_ckpt,
                 save_ckpt,
             );
         }
@@ -431,6 +454,7 @@ fn run_model_backed_grpo(
     max_seq_len: usize,
     seed: u64,
     run_id: &str,
+    resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<String> {
     use std::collections::BTreeMap;
@@ -581,7 +605,37 @@ fn run_model_backed_grpo(
         weight_decay: 0.0,
         ..AdamWConfig::default()
     });
-    let mut policy_version = 1_u64;
+    let mut global_step = 0_u64;
+    if let Some(rp) = resume_ckpt {
+        let loaded = VersionedResumeCheckpoint::load_verified(
+            rp,
+            Some(&receipt.base_sha256),
+            Some(&ingest.dataset_sha256),
+        )?;
+        let Some(rw) = loaded.inner.master_weights.get(&ParamId(300)) else {
+            return Err(CoreError::ArtifactCorrupted(
+                "GRPO resume checkpoint missing ParamId(300) policy_w",
+            ));
+        };
+        if rw.len() != policy_w.len() {
+            return Err(CoreError::ArtifactCorrupted(
+                "GRPO resume checkpoint policy_w shape mismatch",
+            ));
+        }
+        policy_w.clone_from(rw);
+        global_step = loaded.inner.global_step;
+        opt.step_t = loaded.inner.optimizer.step_count;
+        if let Some(mom) = loaded.inner.optimizer.moments.get(&ParamId(300)) {
+            opt.states.insert(
+                ParamId(300),
+                tensvode_optimizer_adamw::AdamWMoments {
+                    m: mom.exp_avg.clone(),
+                    v: mom.exp_avg_sq.clone(),
+                },
+            );
+        }
+    }
+    let mut policy_version = 1_u64 + global_step;
     let mut last_kl = 0.0_f64;
     let mut last_loss = 0.0_f64;
     let mut last_clip_frac = 0.0_f64;
@@ -663,6 +717,7 @@ fn run_model_backed_grpo(
         opt.step(&mut pg, lr)?;
         policy_w = std::mem::take(&mut pg[0].master_weights);
         policy_version += 1;
+        global_step += 1;
         last_kl = kl_sum * inv_tok;
         last_loss = obj_sum * inv_tok;
         last_clip_frac = (clipped_cnt as f64) * inv_tok;
@@ -682,7 +737,7 @@ fn run_model_backed_grpo(
                 },
             );
         }
-        let rng = tensvode_trainer_rng::TrainerRngSuite::new(seed, steps);
+        let rng = tensvode_trainer_rng::TrainerRngSuite::new(seed, global_step as usize);
         let ckpt = VersionedResumeCheckpoint {
             schema_version: 2,
             artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
@@ -691,11 +746,11 @@ fn run_model_backed_grpo(
             seed,
             run_id: run_id.to_string(),
             inner: tensvode_trainer_checkpoint::TrainingCheckpoint {
-                global_step: steps as u64,
+                global_step,
                 epoch: 0,
                 sampler_cursor: 0,
                 loss_scaler_scale: 1.0,
-                loss_scaler_consecutive_finite: steps as u64,
+                loss_scaler_consecutive_finite: global_step,
                 rng_states: tensvode_trainer_checkpoint::TrainingCheckpoint::capture_rng(&rng),
                 master_weights: weights_map,
                 optimizer: tensvode_optimizer_state::OptimizerStateSnapshot {
@@ -995,8 +1050,59 @@ pub fn verify_split_registry_jsonl(
 }
 
 fn run_rm_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(args, &["--pairs", "--backend"], &["--demo"])?;
-    let _ = resolve_training_backend(args)?;
+    validate_known_flags(
+        args,
+        &[
+            "--model",
+            "--pairs",
+            "--steps",
+            "--lr",
+            "--max-seq-len",
+            "--seed",
+            "--run-id",
+            "--resume-ckpt",
+            "--save-ckpt",
+            "--backend",
+        ],
+        &["--demo"],
+    )?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
+    if let Some(model_dir) = extract_opt_str(args, "--model")? {
+        let pairs_path = extract_opt_str(args, "--pairs")?.ok_or(CoreError::Config(
+            "model-backed rm with --model requires --pairs <pairs.jsonl>",
+        ))?;
+        let cfg = crate::rsi_m5_trainers::RealRmConfig {
+            steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
+            lr: parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?,
+            max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+            seed: parse_opt_u64_strict(args, "--seed", 42)?,
+            run_id: extract_opt_str(args, "--run-id")?
+                .unwrap_or("rm-run")
+                .to_string(),
+            use_cuda: act_be == "cuda",
+        };
+        let rep = crate::rsi_m5_trainers::run_real_rm_training(
+            Path::new(model_dir),
+            Path::new(pairs_path),
+            &cfg,
+            extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+            extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+        )?;
+        return Ok(format!(
+            "tv-train rm: mode=real-rm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} pairs={} steps={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} accuracy={:.4} param_l2_delta={:.6}",
+            rep.backend,
+            rep.model_id,
+            &rep.base_sha256[..12],
+            rep.pairs_used,
+            rep.steps_executed,
+            rep.loss_init,
+            rep.loss_final,
+            rep.margin_before,
+            rep.margin_after,
+            rep.accuracy_after,
+            rep.param_l2_delta,
+        ));
+    }
     if let Some(path) = extract_opt_str(args, "--pairs")? {
         let raw = std::fs::read_to_string(path)
             .map_err(|_| CoreError::Config("failed to read --pairs JSONL file"))?;
@@ -1049,9 +1155,63 @@ fn run_rm_cli(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_prm_cli(args: &[String]) -> CoreResult<String> {
-    validate_known_flags(args, &["--steps", "--threshold", "--backend"], &["--demo"])?;
-    let _ = resolve_training_backend(args)?;
+    validate_known_flags(
+        args,
+        &[
+            "--model",
+            "--steps",
+            "--train-steps",
+            "--lr",
+            "--threshold",
+            "--max-seq-len",
+            "--seed",
+            "--run-id",
+            "--resume-ckpt",
+            "--save-ckpt",
+            "--backend",
+        ],
+        &["--demo"],
+    )?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
     let threshold = parse_opt_f64_strict(args, "--threshold", 0.5, Some(0.0))?;
+    if let Some(model_dir) = extract_opt_str(args, "--model")? {
+        let steps_path = extract_opt_str(args, "--steps")?.ok_or(CoreError::Config(
+            "model-backed prm with --model requires --steps <prm_steps.jsonl>",
+        ))?;
+        let cfg = crate::rsi_m5_trainers::RealPrmConfig {
+            steps: parse_opt_usize_strict(args, "--train-steps", 4, 1)?,
+            lr: parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?,
+            threshold,
+            max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+            seed: parse_opt_u64_strict(args, "--seed", 42)?,
+            run_id: extract_opt_str(args, "--run-id")?
+                .unwrap_or("prm-run")
+                .to_string(),
+            use_cuda: act_be == "cuda",
+        };
+        let rep = crate::rsi_m5_trainers::run_real_prm_training(
+            Path::new(model_dir),
+            Path::new(steps_path),
+            &cfg,
+            extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+            extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+        )?;
+        return Ok(format!(
+            "tv-train prm: mode=real-prm-model requested_backend={req_be} actual_backend={} model={} base_sha256={} trajectories={} step_samples={} train_steps={} loss_init={:.6} loss_final={:.6} accuracy={:.4} first_error_step={:?} causal_prefix_exact={} param_l2_delta={:.6}",
+            rep.backend,
+            rep.model_id,
+            &rep.base_sha256[..12],
+            rep.trajectories_used,
+            rep.total_step_samples,
+            rep.steps_executed,
+            rep.loss_init,
+            rep.loss_final,
+            rep.accuracy_after,
+            rep.first_error_step,
+            rep.causal_prefix_exact,
+            rep.param_l2_delta,
+        ));
+    }
     if let Some(path) = extract_opt_str(args, "--steps")? {
         let raw = std::fs::read_to_string(path)
             .map_err(|_| CoreError::Config("failed to read --steps JSONL file"))?;
@@ -1098,18 +1258,72 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
     validate_known_flags(
         args,
         &[
+            "--model",
+            "--dataset",
             "--trajectory",
+            "--steps",
             "--clip-delta",
             "--beta-kl",
+            "--gamma",
+            "--gae-lambda",
             "--lr",
+            "--max-seq-len",
+            "--seed",
+            "--run-id",
+            "--resume-ckpt",
+            "--save-ckpt",
             "--backend",
         ],
-        &["--demo"],
+        &["--demo", "--freeze-actor", "--freeze-critic"],
     )?;
-    let _ = resolve_training_backend(args)?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.05, None)?;
-    let lr = parse_opt_f64_strict(args, "--lr", 0.1, Some(0.0))?;
+    let lr = parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?;
+    if let Some(model_dir) = extract_opt_str(args, "--model")? {
+        let ds_path = extract_opt_str(args, "--dataset")?.ok_or(CoreError::Config(
+            "model-backed ppo with --model requires --dataset <prx-trajectory-v1.jsonl>",
+        ))?;
+        let cfg = crate::rsi_m5_trainers::RealPpoConfig {
+            steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
+            lr,
+            clip_delta,
+            beta_kl,
+            gamma: parse_opt_f64_strict(args, "--gamma", 0.99, Some(0.0))?,
+            gae_lambda: parse_opt_f64_strict(args, "--gae-lambda", 0.95, Some(0.0))?,
+            freeze_actor: has_flag(args, "--freeze-actor"),
+            freeze_critic: has_flag(args, "--freeze-critic"),
+            max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+            seed: parse_opt_u64_strict(args, "--seed", 42)?,
+            run_id: extract_opt_str(args, "--run-id")?
+                .unwrap_or("ppo-run")
+                .to_string(),
+            use_cuda: act_be == "cuda",
+        };
+        let rep = crate::rsi_m5_trainers::run_real_ppo_training(
+            Path::new(model_dir),
+            Path::new(ds_path),
+            &cfg,
+            extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+            extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+        )?;
+        return Ok(format!(
+            "tv-train ppo: mode=real-ppo-model requested_backend={req_be} actual_backend={} model={} base_sha256={} tokens={} steps={} actor_loss_init={:.6} actor_loss_final={:.6} critic_loss_init={:.6} critic_loss_final={:.6} mean_kl={:.6} kl_applied_count={} actor_l2_delta={:.6} critic_l2_delta={:.6}",
+            rep.backend,
+            rep.model_id,
+            &rep.base_sha256[..12],
+            rep.tokens,
+            rep.steps_executed,
+            rep.actor_loss_init,
+            rep.actor_loss_final,
+            rep.critic_loss_init,
+            rep.critic_loss_final,
+            rep.mean_kl,
+            rep.kl_applied_count,
+            rep.actor_l2_delta,
+            rep.critic_l2_delta,
+        ));
+    }
     if let Some(path) = extract_opt_str(args, "--trajectory")? {
         let raw = std::fs::read_to_string(path)
             .map_err(|_| CoreError::Config("failed to read --trajectory JSONL file"))?;
@@ -1342,5 +1556,179 @@ fn run_bootstrap_cli(args: &[String]) -> CoreResult<String> {
         rep.ci95_high_pp,
         rep.meets_gain_threshold,
         rep.bootstrap_iters,
+    ))
+}
+
+fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
+    validate_known_flags(
+        args,
+        &[
+            "--model",
+            "--dataset",
+            "--world-size",
+            "--steps",
+            "--lr",
+            "--max-seq-len",
+            "--seed",
+            "--run-id",
+            "--inject-fault",
+            "--resume-ckpt",
+            "--save-ckpt",
+            "--backend",
+        ],
+        &["--verify-parity"],
+    )?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
+    let cfg = crate::rsi_m4_trainers::DdpTrainConfig {
+        world_size: parse_opt_usize_strict(args, "--world-size", 2, 2)?,
+        steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
+        lr: parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?,
+        max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+        seed: parse_opt_u64_strict(args, "--seed", 42)?,
+        run_id: extract_opt_str(args, "--run-id")?
+            .unwrap_or("ddp-run")
+            .to_string(),
+        use_cuda: act_be == "cuda",
+        verify_parity: has_flag(args, "--verify-parity"),
+        inject_fault: crate::rsi_m4_trainers::DdpFaultInjection::parse(extract_opt_str(
+            args,
+            "--inject-fault",
+        )?)?,
+    };
+    let rep = crate::rsi_m4_trainers::run_ddp_training(
+        extract_opt_str(args, "--model")?.map(Path::new),
+        extract_opt_str(args, "--dataset")?.map(Path::new),
+        &cfg,
+        extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+        extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+    )?;
+    let parity_str = rep
+        .parity_vs_single_rank_diff
+        .map_or_else(|| "none".to_string(), |v| format!("{v:.3e}"));
+    Ok(format!(
+        "tv-train ddp: mode=real-ddp requested_backend={req_be} actual_backend={} model={} base_sha256={} world_size={} steps_applied={} steps_skipped_nonfinite={} global_tokens={} loss_start={:.6} loss_end={:.6} max_rank_diff={:.3e} single_rank_parity={parity_str} param_l2_delta={:.6}",
+        rep.backend,
+        rep.model_id,
+        &rep.base_sha256[..12],
+        rep.world_size,
+        rep.steps_applied,
+        rep.steps_skipped_nonfinite,
+        rep.global_tokens_per_step,
+        rep.loss_start,
+        rep.loss_end,
+        rep.max_rank_weight_diff,
+        rep.param_l2_delta,
+    ))
+}
+
+fn run_inkling_cli(args: &[String]) -> CoreResult<String> {
+    validate_known_flags(
+        args,
+        &[
+            "--loops",
+            "--hidden-dim",
+            "--seq-len",
+            "--rank",
+            "--alpha",
+            "--steps",
+            "--lr",
+            "--seed",
+            "--run-id",
+            "--resume-ckpt",
+            "--save-ckpt",
+            "--backend",
+        ],
+        &[],
+    )?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
+    let cfg = crate::rsi_m4_trainers::InklingTrainConfig {
+        num_loops: parse_opt_usize_strict(args, "--loops", 3, 1)?,
+        hidden_dim: parse_opt_usize_strict(args, "--hidden-dim", 16, 4)?,
+        seq_len: parse_opt_usize_strict(args, "--seq-len", 8, 4)?,
+        rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+        alpha: parse_opt_f64_strict(args, "--alpha", 8.0, Some(0.0))? as f32,
+        steps: parse_opt_usize_strict(args, "--steps", 6, 1)?,
+        lr: parse_opt_f64_strict(args, "--lr", 1e-2, Some(0.0))?,
+        seed: parse_opt_u64_strict(args, "--seed", 42)?,
+        run_id: extract_opt_str(args, "--run-id")?
+            .unwrap_or("inkling-run")
+            .to_string(),
+    };
+    let rep = crate::rsi_m4_trainers::run_inkling_loop_training(
+        &cfg,
+        extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+        extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+    )?;
+    Ok(format!(
+        "tv-train inkling: mode=real-inkling requested_backend={req_be} actual_backend={act_be} loops={} hidden_dim={} seq_len={} rank={} steps={} lora_targets={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
+        rep.num_loops,
+        rep.hidden_dim,
+        rep.seq_len,
+        rep.rank,
+        rep.steps_executed,
+        rep.lora_targets_updated,
+        rep.loss_start,
+        rep.loss_end,
+        rep.param_l2_delta,
+        rep.detach_exact_diff,
+    ))
+}
+
+fn run_moe_cli(args: &[String]) -> CoreResult<String> {
+    validate_known_flags(
+        args,
+        &[
+            "--experts",
+            "--top-k",
+            "--hidden-dim",
+            "--tokens",
+            "--rank",
+            "--alpha",
+            "--route-scale",
+            "--steps",
+            "--lr",
+            "--seed",
+            "--run-id",
+            "--resume-ckpt",
+            "--save-ckpt",
+            "--backend",
+        ],
+        &[],
+    )?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
+    let cfg = crate::rsi_m4_trainers::MoeTrainConfig {
+        num_experts: parse_opt_usize_strict(args, "--experts", 4, 2)?,
+        top_k: parse_opt_usize_strict(args, "--top-k", 2, 1)?,
+        hidden_dim: parse_opt_usize_strict(args, "--hidden-dim", 16, 4)?,
+        num_tokens: parse_opt_usize_strict(args, "--tokens", 8, 1)?,
+        rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+        alpha: parse_opt_f64_strict(args, "--alpha", 8.0, Some(0.0))? as f32,
+        route_scale: parse_opt_f64_strict(args, "--route-scale", 2.5, Some(0.0))?,
+        steps: parse_opt_usize_strict(args, "--steps", 6, 1)?,
+        lr: parse_opt_f64_strict(args, "--lr", 1e-2, Some(0.0))?,
+        seed: parse_opt_u64_strict(args, "--seed", 42)?,
+        run_id: extract_opt_str(args, "--run-id")?
+            .unwrap_or("moe-run")
+            .to_string(),
+    };
+    let rep = crate::rsi_m4_trainers::run_moe_training(
+        &cfg,
+        extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+        extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+    )?;
+    Ok(format!(
+        "tv-train moe: mode=real-moe requested_backend={req_be} actual_backend={act_be} experts={} top_k={} hidden_dim={} tokens={} dropped_tokens={} active_experts={} empty_experts={} steps={} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6} detach_exact_diff={:.3e}",
+        rep.num_experts,
+        rep.top_k,
+        rep.hidden_dim,
+        rep.num_tokens,
+        rep.dropped_tokens,
+        rep.active_experts_seen,
+        rep.empty_experts_seen,
+        rep.steps_executed,
+        rep.loss_start,
+        rep.loss_end,
+        rep.param_l2_delta,
+        rep.detach_exact_diff,
     ))
 }

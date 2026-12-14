@@ -40,6 +40,7 @@ pub struct CudaTrainBackwardSession {
     fn_gqa_bwd_q: usize,
     fn_gqa_bwd_kv: usize,
     fn_logp_scaled_bwd: usize,
+    fn_grpo_kl_bwd: usize,
     allocations: Vec<u64>,
     allocated_bytes: usize,
 }
@@ -64,7 +65,7 @@ impl CudaTrainBackwardSession {
                 return Err(e);
             }
         };
-        let resolve = || -> CoreResult<[usize; 19]> {
+        let resolve = || -> CoreResult<[usize; 20]> {
             Ok([
                 driver.get_function(module, b"tv_cuda_chunked_ce_fwd_bwd\0")?,
                 driver.get_function(module, b"tv_cuda_lora_fwd\0")?,
@@ -85,6 +86,7 @@ impl CudaTrainBackwardSession {
                 driver.get_function(module, b"tv_cuda_causal_gqa_bwd_q\0")?,
                 driver.get_function(module, b"tv_cuda_causal_gqa_bwd_kv\0")?,
                 driver.get_function(module, b"tv_cuda_logp_scaled_bwd\0")?,
+                driver.get_function(module, b"tv_cuda_grpo_kl_bwd\0")?,
             ])
         };
         let fns = match resolve() {
@@ -120,6 +122,7 @@ impl CudaTrainBackwardSession {
             fn_gqa_bwd_q: fns[16],
             fn_gqa_bwd_kv: fns[17],
             fn_logp_scaled_bwd: fns[18],
+            fn_grpo_kl_bwd: fns[19],
             allocations: Vec::new(),
             allocated_bytes: 0,
         })
@@ -1057,6 +1060,73 @@ impl CudaTrainBackwardSession {
         self.driver.synchronize_stream(self.stream)
     }
 
+    /// Launches `tv_cuda_grpo_kl_bwd`: clipped GRPO surrogate + exact full-vocab reverse KL backward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_grpo_kl_bwd(
+        &self,
+        d_policy_logits: u64,
+        d_ref_logits: u64,
+        d_targets: u64,
+        d_old_logps: u64,
+        d_advantages: u64,
+        d_grad_logits: u64,
+        d_row_metrics: u64,
+        n_rows: u32,
+        vocab_size: u32,
+        clip_delta: f32,
+        beta_kl: f32,
+        inv_valid_tokens: f32,
+    ) -> CoreResult<()> {
+        if n_rows == 0
+            || vocab_size == 0
+            || !clip_delta.is_finite()
+            || !beta_kl.is_finite()
+            || !inv_valid_tokens.is_finite()
+        {
+            return Err(CoreError::Config(
+                "invalid tv_cuda_grpo_kl_bwd launch arguments",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut plp = d_policy_logits;
+        let mut rlp = d_ref_logits;
+        let mut tp = d_targets;
+        let mut olp = d_old_logps;
+        let mut ap = d_advantages;
+        let mut gp = d_grad_logits;
+        let mut mp = d_row_metrics;
+        let mut nr = n_rows;
+        let mut vs = vocab_size;
+        let mut cd = clip_delta;
+        let mut bk = beta_kl;
+        let mut iv = inv_valid_tokens;
+        let mut params: [*mut c_void; 12] = [
+            (&raw mut plp).cast(),
+            (&raw mut rlp).cast(),
+            (&raw mut tp).cast(),
+            (&raw mut olp).cast(),
+            (&raw mut ap).cast(),
+            (&raw mut gp).cast(),
+            (&raw mut mp).cast(),
+            (&raw mut nr).cast(),
+            (&raw mut vs).cast(),
+            (&raw mut cd).cast(),
+            (&raw mut bk).cast(),
+            (&raw mut iv).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.fn_grpo_kl_bwd,
+                [n_rows, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+        self.driver.synchronize_stream(self.stream)
+    }
+
     /// Launches `tv_cuda_adamw_step_f32`: fused FP32 master-weight AdamW step with grad clipping.
     #[allow(clippy::too_many_arguments)]
     pub fn launch_adamw_step_f32(
@@ -1140,7 +1210,7 @@ impl CudaTrainBackwardSession {
     }
 
     #[must_use]
-    pub const fn all_kernel_handles(&self) -> [usize; 19] {
+    pub const fn all_kernel_handles(&self) -> [usize; 20] {
         [
             self.fn_chunked_ce,
             self.fn_lora_fwd,
@@ -1161,6 +1231,7 @@ impl CudaTrainBackwardSession {
             self.fn_gqa_bwd_q,
             self.fn_gqa_bwd_kv,
             self.fn_logp_scaled_bwd,
+            self.fn_grpo_kl_bwd,
         ]
     }
 }
@@ -1207,6 +1278,7 @@ mod tests {
             "tv_cuda_causal_gqa_bwd_q",
             "tv_cuda_causal_gqa_bwd_kv",
             "tv_cuda_logp_scaled_bwd",
+            "tv_cuda_grpo_kl_bwd",
         ] {
             assert!(src.contains(sym), "missing CUDA kernel symbol: {sym}");
         }

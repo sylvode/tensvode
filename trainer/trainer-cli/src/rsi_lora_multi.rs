@@ -25,6 +25,115 @@ use crate::rsi_sft::{MaskedSftSample, build_prx_assistant_sft_mask, l2_diff};
 
 pub const TV_LORA_V2_SCHEMA: &str = "tv-lora-v2";
 
+/// Supported GQA/FFN linear projections for multi-layer LoRA (`PT-04`).
+pub const ALL_LORA_PROJECTIONS: [&str; 7] = [
+    "q_proj",
+    "k_proj",
+    "v_proj",
+    "o_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultiLayerSelection {
+    LastN(usize),
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiLayerLoraScope {
+    pub layers: MultiLayerSelection,
+    pub target_projs: Vec<String>,
+    pub grad_checkpoint: bool,
+}
+
+impl Default for MultiLayerLoraScope {
+    fn default() -> Self {
+        Self {
+            layers: MultiLayerSelection::LastN(2),
+            target_projs: vec!["o_proj".to_string(), "down_proj".to_string()],
+            grad_checkpoint: false,
+        }
+    }
+}
+
+impl MultiLayerLoraScope {
+    pub fn parse_cli(
+        layers_opt: Option<&str>,
+        targets_opt: Option<&str>,
+        grad_checkpoint: bool,
+    ) -> CoreResult<Self> {
+        let layers = match layers_opt.map(str::trim) {
+            None | Some("") => MultiLayerSelection::LastN(2),
+            Some("all") | Some("ALL") => MultiLayerSelection::All,
+            Some(s) => {
+                let raw_n = s.strip_prefix("last-").unwrap_or(s);
+                let n = raw_n.parse::<usize>().map_err(|_| {
+                    CoreError::Config("invalid --layers value (expected `all`, `last-N`, or `N`)")
+                })?;
+                if n == 0 {
+                    return Err(CoreError::Config("--layers count must be >= 1"));
+                }
+                MultiLayerSelection::LastN(n)
+            }
+        };
+        let target_projs = match targets_opt.map(str::trim) {
+            None | Some("") => vec!["o_proj".to_string(), "down_proj".to_string()],
+            Some("all") | Some("ALL") => ALL_LORA_PROJECTIONS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            Some(csv) => {
+                let mut out = Vec::new();
+                for part in csv.split(',') {
+                    let p = part.trim();
+                    if p.is_empty() {
+                        continue;
+                    }
+                    let canon = match p {
+                        "q" | "q_proj" => "q_proj",
+                        "k" | "k_proj" => "k_proj",
+                        "v" | "v_proj" => "v_proj",
+                        "o" | "o_proj" => "o_proj",
+                        "gate" | "gate_proj" => "gate_proj",
+                        "up" | "up_proj" => "up_proj",
+                        "down" | "down_proj" => "down_proj",
+                        _ => {
+                            return Err(CoreError::Config(
+                                "unknown projection in --targets (expected q,k,v,o,gate,up,down or all)",
+                            ));
+                        }
+                    };
+                    if !out.iter().any(|x| x == canon) {
+                        out.push(canon.to_string());
+                    }
+                }
+                if out.is_empty() {
+                    return Err(CoreError::Config(
+                        "--targets must select at least 1 projection",
+                    ));
+                }
+                out
+            }
+        };
+        Ok(Self {
+            layers,
+            target_projs,
+            grad_checkpoint,
+        })
+    }
+
+    #[must_use]
+    pub fn resolve_start_layer(&self, num_layers: usize) -> usize {
+        match self.layers {
+            MultiLayerSelection::All => 0,
+            MultiLayerSelection::LastN(n) => num_layers.saturating_sub(n.max(1)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct MultiLayerLoraTarget {
     pub layer_idx: usize,
@@ -106,6 +215,32 @@ pub fn run_multilayer_lora_training_with_ckpt(
     resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<MultiLayerLoraReport> {
+    run_multilayer_lora_training_with_scope(
+        model_dir,
+        dataset_path,
+        manifest_path,
+        out_dir,
+        cfg,
+        &MultiLayerLoraScope::default(),
+        resume_ckpt,
+        save_ckpt,
+    )
+}
+
+/// Configurable multi-layer LoRA trainer supporting arbitrary `--layers last-N|all`,
+/// any subset of all 7 GQA/FFN projections (`q/k/v/o/gate/up/down`), optional activation
+/// checkpointing (`--grad-checkpoint`), and deterministic `TVCKPT17` save/resume.
+#[allow(clippy::too_many_arguments)]
+pub fn run_multilayer_lora_training_with_scope(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &MultiLayerLoraConfig,
+    scope: &MultiLayerLoraScope,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<MultiLayerLoraReport> {
     if cfg.rank == 0 || cfg.steps == 0 || !cfg.lr.is_finite() || cfg.lr <= 0.0 {
         return Err(CoreError::Config(
             "multi-layer LoRA requires rank >= 1, steps >= 1, finite lr > 0",
@@ -163,9 +298,9 @@ pub fn run_multilayer_lora_training_with_ckpt(
         ));
     }
 
-    // Target the last 2 physical layers: both attention `o_proj` AND FFN `down_proj` (4 targets).
+    // Build LoRA targets across `start_layer..num_layers` for all requested projections (`q/k/v/o/gate/up/down`).
     let num_layers = model.gqa_blocks.len();
-    let start_layer = num_layers - 2;
+    let start_layer = scope.resolve_start_layer(num_layers);
     let scaling = cfg.alpha / (cfg.rank as f32);
     let mut targets: Vec<MultiLayerLoraTarget> = Vec::new();
     let mut reg_keys: Vec<String> = Vec::new();
@@ -192,37 +327,37 @@ pub fn run_multilayer_lora_training_with_ckpt(
         .take(num_layers)
         .skip(start_layer)
     {
-        let o_key = format!("gqa_blocks.{l}.o_proj");
-        reg_keys.push(format!("{o_key}.lora_a"));
-        reg_keys.push(format!("{o_key}.lora_b"));
-        targets.push(MultiLayerLoraTarget {
-            layer_idx: l,
-            proj_name: "o_proj".to_string(),
-            canonical_key: o_key,
-            in_features: gqa.o_proj.in_features,
-            out_features: gqa.o_proj.out_features,
-            rank: cfg.rank,
-            alpha: cfg.alpha,
-            scaling,
-            lora_a: next_a(gqa.o_proj.in_features, cfg.rank),
-            lora_b: vec![0.0_f32; cfg.rank * gqa.o_proj.out_features],
-        });
-
-        let d_key = format!("gqa_blocks.{l}.down_proj");
-        reg_keys.push(format!("{d_key}.lora_a"));
-        reg_keys.push(format!("{d_key}.lora_b"));
-        targets.push(MultiLayerLoraTarget {
-            layer_idx: l,
-            proj_name: "down_proj".to_string(),
-            canonical_key: d_key,
-            in_features: ffn.down_proj.in_features,
-            out_features: ffn.down_proj.out_features,
-            rank: cfg.rank,
-            alpha: cfg.alpha,
-            scaling,
-            lora_a: next_a(ffn.down_proj.in_features, cfg.rank),
-            lora_b: vec![0.0_f32; cfg.rank * ffn.down_proj.out_features],
-        });
+        for proj in &scope.target_projs {
+            let (in_f, out_f) = match proj.as_str() {
+                "q_proj" => (gqa.q_proj.in_features, gqa.q_proj.out_features),
+                "k_proj" => (gqa.k_proj.in_features, gqa.k_proj.out_features),
+                "v_proj" => (gqa.v_proj.in_features, gqa.v_proj.out_features),
+                "o_proj" => (gqa.o_proj.in_features, gqa.o_proj.out_features),
+                "gate_proj" => (ffn.gate_proj.in_features, ffn.gate_proj.out_features),
+                "up_proj" => (ffn.up_proj.in_features, ffn.up_proj.out_features),
+                "down_proj" => (ffn.down_proj.in_features, ffn.down_proj.out_features),
+                _ => {
+                    return Err(CoreError::Config(
+                        "unsupported projection in MultiLayerLoraScope",
+                    ));
+                }
+            };
+            let ckey = format!("gqa_blocks.{l}.{proj}");
+            reg_keys.push(format!("{ckey}.lora_a"));
+            reg_keys.push(format!("{ckey}.lora_b"));
+            targets.push(MultiLayerLoraTarget {
+                layer_idx: l,
+                proj_name: proj.clone(),
+                canonical_key: ckey,
+                in_features: in_f,
+                out_features: out_f,
+                rank: cfg.rank,
+                alpha: cfg.alpha,
+                scaling,
+                lora_a: next_a(in_f, cfg.rank),
+                lora_b: vec![0.0_f32; cfg.rank * out_f],
+            });
+        }
     }
 
     let registry = DeterministicParamRegistry::from_canonical_keys(&reg_keys);
@@ -288,8 +423,13 @@ pub fn run_multilayer_lora_training_with_ckpt(
     while (global_step as usize) < cfg.steps {
         let sample = &masked[sampler_cursor % masked.len()];
         sampler_cursor += 1;
-        let (_step_loss, grads) =
-            multilayer_forward_and_backward(model, sample, start_layer, &targets)?;
+        let (_step_loss, grads) = multilayer_forward_and_backward_ex(
+            model,
+            sample,
+            start_layer,
+            &targets,
+            scope.grad_checkpoint,
+        )?;
         let mut pgs = Vec::with_capacity(targets.len() * 2);
         for (idx, t) in targets.iter_mut().enumerate() {
             let (ga, gb) = &grads[idx];
@@ -446,6 +586,7 @@ fn eval_multilayer_diag_loss(
 
 struct LayerForwardCache {
     x_in: Vec<Vec<f64>>,
+    n1: Vec<Vec<f64>>,
     r1: Vec<f64>,
     q: Vec<Vec<f64>>,
     k: Vec<Vec<f64>>,
@@ -453,6 +594,7 @@ struct LayerForwardCache {
     attn_probs: Vec<Vec<Vec<f64>>>, // [head][t][0..=t]
     attn_ctx: Vec<Vec<f64>>,
     x_mid: Vec<Vec<f64>>,
+    n2: Vec<Vec<f64>>,
     r2: Vec<f64>,
     gate: Vec<Vec<f64>>,
     up: Vec<Vec<f64>>,
@@ -462,14 +604,199 @@ struct LayerForwardCache {
 
 pub type LoraGradPair = (Vec<f32>, Vec<f32>);
 
+fn forward_one_gqa_layer_f64(
+    model: &HybridSecurityModel,
+    l: usize,
+    x_in: &[Vec<f64>],
+    target_map: &BTreeMap<(usize, &str), usize>,
+    targets: &[MultiLayerLoraTarget],
+) -> (Vec<Vec<f64>>, LayerForwardCache) {
+    let seq_len = x_in.len();
+    let h_dim = model.config.hidden_dim;
+    let num_q = model.config.num_q_heads;
+    let num_kv = model.config.num_kv_heads;
+    let head_dim = model.config.head_dim;
+    let gqa_ratio = (num_q / num_kv.max(1)).max(1);
+    let q_dim = num_q * head_dim;
+    let kv_dim = num_kv * head_dim;
+    let (anorm, gqa, fnorm, ffn) = &model.gqa_blocks[l];
+
+    let q_lora = target_map.get(&(l, "q_proj")).map(|&idx| &targets[idx]);
+    let k_lora = target_map.get(&(l, "k_proj")).map(|&idx| &targets[idx]);
+    let v_lora = target_map.get(&(l, "v_proj")).map(|&idx| &targets[idx]);
+    let o_lora = target_map.get(&(l, "o_proj")).map(|&idx| &targets[idx]);
+    let gate_lora = target_map.get(&(l, "gate_proj")).map(|&idx| &targets[idx]);
+    let up_lora = target_map.get(&(l, "up_proj")).map(|&idx| &targets[idx]);
+    let d_lora = target_map.get(&(l, "down_proj")).map(|&idx| &targets[idx]);
+
+    let mut n1 = vec![vec![0.0_f64; h_dim]; seq_len];
+    let mut r1 = vec![0.0_f64; seq_len];
+    let mut q = vec![vec![0.0_f64; q_dim]; seq_len];
+    let mut k = vec![vec![0.0_f64; kv_dim]; seq_len];
+    let mut v = vec![vec![0.0_f64; kv_dim]; seq_len];
+
+    for t in 0..seq_len {
+        r1[t] = rmsnorm_fwd_f64(&x_in[t], &anorm.weight, anorm.eps, &mut n1[t]);
+        matvec_f64(&n1[t], &gqa.q_proj.weight, h_dim, q_dim, &mut q[t]);
+        if let Some(lora) = q_lora {
+            add_lora_fwd(&n1[t], lora, &mut q[t]);
+        }
+        matvec_f64(&n1[t], &gqa.k_proj.weight, h_dim, kv_dim, &mut k[t]);
+        if let Some(lora) = k_lora {
+            add_lora_fwd(&n1[t], lora, &mut k[t]);
+        }
+        matvec_f64(&n1[t], &gqa.v_proj.weight, h_dim, kv_dim, &mut v[t]);
+        if let Some(lora) = v_lora {
+            add_lora_fwd(&n1[t], lora, &mut v[t]);
+        }
+        if let Some(ref b) = gqa.q_bias {
+            for (dst, &bv) in q[t].iter_mut().zip(b.iter()) {
+                *dst += f64::from(bv);
+            }
+        }
+        if let Some(ref b) = gqa.k_bias {
+            for (dst, &bv) in k[t].iter_mut().zip(b.iter()) {
+                *dst += f64::from(bv);
+            }
+        }
+        if let Some(ref b) = gqa.v_bias {
+            for (dst, &bv) in v[t].iter_mut().zip(b.iter()) {
+                *dst += f64::from(bv);
+            }
+        }
+        if head_dim >= 2 && head_dim % 2 == 0 {
+            apply_rope_token_f64(&mut q[t], t, num_q, head_dim, gqa.rope_theta, false);
+            apply_rope_token_f64(&mut k[t], t, num_kv, head_dim, gqa.rope_theta, false);
+        }
+    }
+
+    let scale = 1.0_f64 / (head_dim as f64).sqrt();
+    let mut attn_probs = vec![vec![Vec::new(); seq_len]; num_q];
+    let mut attn_ctx = vec![vec![0.0_f64; q_dim]; seq_len];
+    for h in 0..num_q {
+        let kvh = h / gqa_ratio;
+        for t in 0..seq_len {
+            let mut scores = vec![0.0_f64; t + 1];
+            let mut max_s = f64::NEG_INFINITY;
+            for s in 0..=t {
+                let mut dot = 0.0_f64;
+                for d in 0..head_dim {
+                    dot += q[t][h * head_dim + d] * k[s][kvh * head_dim + d];
+                }
+                let sc = dot * scale;
+                scores[s] = sc;
+                if sc > max_s {
+                    max_s = sc;
+                }
+            }
+            let mut sum_e = 0.0_f64;
+            for sc in &mut scores {
+                *sc = (*sc - max_s).exp();
+                sum_e += *sc;
+            }
+            for sc in &mut scores {
+                *sc /= sum_e;
+            }
+            for d in 0..head_dim {
+                let mut acc = 0.0_f64;
+                for (s, &p) in scores.iter().enumerate() {
+                    acc += p * v[s][kvh * head_dim + d];
+                }
+                attn_ctx[t][h * head_dim + d] = acc;
+            }
+            attn_probs[h][t] = scores;
+        }
+    }
+
+    let mut x_mid = vec![vec![0.0_f64; h_dim]; seq_len];
+    for t in 0..seq_len {
+        matvec_f64(
+            &attn_ctx[t],
+            &gqa.o_proj.weight,
+            q_dim,
+            h_dim,
+            &mut x_mid[t],
+        );
+        if let Some(lora) = o_lora {
+            add_lora_fwd(&attn_ctx[t], lora, &mut x_mid[t]);
+        }
+        for j in 0..h_dim {
+            x_mid[t][j] += x_in[t][j];
+        }
+    }
+
+    let f_dim = ffn.gate_proj.out_features;
+    let mut n2 = vec![vec![0.0_f64; h_dim]; seq_len];
+    let mut r2 = vec![0.0_f64; seq_len];
+    let mut gate = vec![vec![0.0_f64; f_dim]; seq_len];
+    let mut up = vec![vec![0.0_f64; f_dim]; seq_len];
+    let mut sg = vec![vec![0.0_f64; f_dim]; seq_len];
+    let mut act = vec![vec![0.0_f64; f_dim]; seq_len];
+    let mut x_out = vec![vec![0.0_f64; h_dim]; seq_len];
+
+    for t in 0..seq_len {
+        r2[t] = rmsnorm_fwd_f64(&x_mid[t], &fnorm.weight, fnorm.eps, &mut n2[t]);
+        matvec_f64(&n2[t], &ffn.gate_proj.weight, h_dim, f_dim, &mut gate[t]);
+        if let Some(lora) = gate_lora {
+            add_lora_fwd(&n2[t], lora, &mut gate[t]);
+        }
+        matvec_f64(&n2[t], &ffn.up_proj.weight, h_dim, f_dim, &mut up[t]);
+        if let Some(lora) = up_lora {
+            add_lora_fwd(&n2[t], lora, &mut up[t]);
+        }
+        for f in 0..f_dim {
+            let sig = 1.0 / (1.0 + (-gate[t][f]).exp());
+            sg[t][f] = gate[t][f] * sig;
+            act[t][f] = sg[t][f] * up[t][f];
+        }
+        matvec_f64(&act[t], &ffn.down_proj.weight, f_dim, h_dim, &mut x_out[t]);
+        if let Some(lora) = d_lora {
+            add_lora_fwd(&act[t], lora, &mut x_out[t]);
+        }
+        for j in 0..h_dim {
+            x_out[t][j] += x_mid[t][j];
+        }
+    }
+
+    (
+        x_out,
+        LayerForwardCache {
+            x_in: x_in.to_vec(),
+            n1,
+            r1,
+            q,
+            k,
+            v,
+            attn_probs,
+            attn_ctx,
+            x_mid,
+            n2,
+            r2,
+            gate,
+            up,
+            sg,
+            act,
+        },
+    )
+}
+
 /// Exact multi-layer forward + reverse-mode backward across `start_layer..num_layers`,
-/// propagating gradients through LM head, final RMSNorm, SwiGLU FFN (+ down_proj LoRA),
-/// causal GQA attention (+ o_proj LoRA), Q/K/V projections, input RMSNorm, and residuals!
+/// supporting all 7 GQA/FFN projections (`q/k/v/o/gate/up/down`) with optional activation checkpointing.
 pub fn multilayer_forward_and_backward(
     model: &HybridSecurityModel,
     sample: &MaskedSftSample,
     start_layer: usize,
     targets: &[MultiLayerLoraTarget],
+) -> CoreResult<(f64, Vec<LoraGradPair>)> {
+    multilayer_forward_and_backward_ex(model, sample, start_layer, targets, false)
+}
+
+pub fn multilayer_forward_and_backward_ex(
+    model: &HybridSecurityModel,
+    sample: &MaskedSftSample,
+    start_layer: usize,
+    targets: &[MultiLayerLoraTarget],
+    grad_checkpoint: bool,
 ) -> CoreResult<(f64, Vec<LoraGradPair>)> {
     let seq_len = sample.input_ids.len();
     let h_dim = model.config.hidden_dim;
@@ -487,13 +814,14 @@ pub fn multilayer_forward_and_backward(
     }
     let inv_sup = 1.0_f64 / (sup_count as f64);
 
-    // Map `(layer_idx, proj_name)` -> target index for fast lookup.
     let mut target_map: BTreeMap<(usize, &str), usize> = BTreeMap::new();
     for (idx, t) in targets.iter().enumerate() {
         target_map.insert((t.layer_idx, t.proj_name.as_str()), idx);
     }
 
-    // 1. Embedding lookup + frozen prefix layers `0..start_layer` (if any).
+    // 1. Embedding lookup + forward through all layers.
+    //    When `grad_checkpoint == true`, only boundary `x_in[l]` is retained during forward,
+    //    and each layer's local activations are recomputed during reverse-mode backward!
     let mut x: Vec<Vec<f64>> = Vec::with_capacity(seq_len);
     for &tok_id in &sample.input_ids {
         let tid = (tok_id as usize).min(v_dim - 1);
@@ -501,144 +829,25 @@ pub fn multilayer_forward_and_backward(
         x.push(row.iter().map(|&v| f64::from(v)).collect());
     }
 
-    let mut caches: Vec<LayerForwardCache> = Vec::with_capacity(model.gqa_blocks.len());
-    for (l, (anorm, gqa, fnorm, ffn)) in model.gqa_blocks.iter().enumerate() {
-        let x_in = x.clone();
-        let mut n1 = vec![vec![0.0_f64; h_dim]; seq_len];
-        let mut r1 = vec![0.0_f64; seq_len];
-        let mut q = vec![vec![0.0_f64; q_dim]; seq_len];
-        let mut k = vec![vec![0.0_f64; kv_dim]; seq_len];
-        let mut v = vec![vec![0.0_f64; kv_dim]; seq_len];
-
-        for t in 0..seq_len {
-            r1[t] = rmsnorm_fwd_f64(&x_in[t], &anorm.weight, anorm.eps, &mut n1[t]);
-            matvec_f64(&n1[t], &gqa.q_proj.weight, h_dim, q_dim, &mut q[t]);
-            matvec_f64(&n1[t], &gqa.k_proj.weight, h_dim, kv_dim, &mut k[t]);
-            matvec_f64(&n1[t], &gqa.v_proj.weight, h_dim, kv_dim, &mut v[t]);
-            if let Some(ref b) = gqa.q_bias {
-                for (dst, &bv) in q[t].iter_mut().zip(b.iter()) {
-                    *dst += f64::from(bv);
-                }
+    let mut full_caches: Vec<Option<LayerForwardCache>> =
+        Vec::with_capacity(model.gqa_blocks.len());
+    let mut ckpt_boundaries: Vec<Option<Vec<Vec<f64>>>> =
+        Vec::with_capacity(model.gqa_blocks.len());
+    for l in 0..model.gqa_blocks.len() {
+        let (x_out, cache) = forward_one_gqa_layer_f64(model, l, &x, &target_map, targets);
+        if l >= start_layer {
+            if grad_checkpoint {
+                ckpt_boundaries.push(Some(x));
+                full_caches.push(None);
+            } else {
+                ckpt_boundaries.push(None);
+                full_caches.push(Some(cache));
             }
-            if let Some(ref b) = gqa.k_bias {
-                for (dst, &bv) in k[t].iter_mut().zip(b.iter()) {
-                    *dst += f64::from(bv);
-                }
-            }
-            if let Some(ref b) = gqa.v_bias {
-                for (dst, &bv) in v[t].iter_mut().zip(b.iter()) {
-                    *dst += f64::from(bv);
-                }
-            }
-            if head_dim >= 2 && head_dim % 2 == 0 {
-                apply_rope_token_f64(&mut q[t], t, num_q, head_dim, gqa.rope_theta, false);
-                apply_rope_token_f64(&mut k[t], t, num_kv, head_dim, gqa.rope_theta, false);
-            }
+        } else {
+            ckpt_boundaries.push(None);
+            full_caches.push(None);
         }
-
-        // Causal GQA attention.
-        let scale = 1.0_f64 / (head_dim as f64).sqrt();
-        let mut attn_probs = vec![vec![Vec::new(); seq_len]; num_q];
-        let mut attn_ctx = vec![vec![0.0_f64; q_dim]; seq_len];
-        for h in 0..num_q {
-            let kvh = h / gqa_ratio;
-            for t in 0..seq_len {
-                let mut scores = vec![0.0_f64; t + 1];
-                let mut max_s = f64::NEG_INFINITY;
-                for s in 0..=t {
-                    let mut dot = 0.0_f64;
-                    for d in 0..head_dim {
-                        dot += q[t][h * head_dim + d] * k[s][kvh * head_dim + d];
-                    }
-                    let sc = dot * scale;
-                    scores[s] = sc;
-                    if sc > max_s {
-                        max_s = sc;
-                    }
-                }
-                let mut sum_e = 0.0_f64;
-                for sc in &mut scores {
-                    *sc = (*sc - max_s).exp();
-                    sum_e += *sc;
-                }
-                for sc in &mut scores {
-                    *sc /= sum_e;
-                }
-                for d in 0..head_dim {
-                    let mut acc = 0.0_f64;
-                    for (s, &p) in scores.iter().enumerate() {
-                        acc += p * v[s][kvh * head_dim + d];
-                    }
-                    attn_ctx[t][h * head_dim + d] = acc;
-                }
-                attn_probs[h][t] = scores;
-            }
-        }
-
-        // o_proj (+ optional LoRA) + residual -> x_mid.
-        let o_lora = target_map.get(&(l, "o_proj")).map(|&idx| &targets[idx]);
-        let mut x_mid = vec![vec![0.0_f64; h_dim]; seq_len];
-        for t in 0..seq_len {
-            matvec_f64(
-                &attn_ctx[t],
-                &gqa.o_proj.weight,
-                q_dim,
-                h_dim,
-                &mut x_mid[t],
-            );
-            if let Some(lora) = o_lora {
-                add_lora_fwd(&attn_ctx[t], lora, &mut x_mid[t]);
-            }
-            for j in 0..h_dim {
-                x_mid[t][j] += x_in[t][j];
-            }
-        }
-
-        // RMSNorm2 -> SwiGLU -> down_proj (+ optional LoRA) + residual -> x_out.
-        let f_dim = ffn.gate_proj.out_features;
-        let d_lora = target_map.get(&(l, "down_proj")).map(|&idx| &targets[idx]);
-        let mut n2 = vec![vec![0.0_f64; h_dim]; seq_len];
-        let mut r2 = vec![0.0_f64; seq_len];
-        let mut gate = vec![vec![0.0_f64; f_dim]; seq_len];
-        let mut up = vec![vec![0.0_f64; f_dim]; seq_len];
-        let mut sg = vec![vec![0.0_f64; f_dim]; seq_len];
-        let mut act = vec![vec![0.0_f64; f_dim]; seq_len];
-        let mut x_out = vec![vec![0.0_f64; h_dim]; seq_len];
-
-        for t in 0..seq_len {
-            r2[t] = rmsnorm_fwd_f64(&x_mid[t], &fnorm.weight, fnorm.eps, &mut n2[t]);
-            matvec_f64(&n2[t], &ffn.gate_proj.weight, h_dim, f_dim, &mut gate[t]);
-            matvec_f64(&n2[t], &ffn.up_proj.weight, h_dim, f_dim, &mut up[t]);
-            for f in 0..f_dim {
-                let sig = 1.0 / (1.0 + (-gate[t][f]).exp());
-                sg[t][f] = gate[t][f] * sig;
-                act[t][f] = sg[t][f] * up[t][f];
-            }
-            matvec_f64(&act[t], &ffn.down_proj.weight, f_dim, h_dim, &mut x_out[t]);
-            if let Some(lora) = d_lora {
-                add_lora_fwd(&act[t], lora, &mut x_out[t]);
-            }
-            for j in 0..h_dim {
-                x_out[t][j] += x_mid[t][j];
-            }
-        }
-
         x = x_out;
-        caches.push(LayerForwardCache {
-            x_in,
-            r1,
-            q,
-            k,
-            v,
-            attn_probs,
-            attn_ctx,
-            x_mid,
-            r2,
-            gate,
-            up,
-            sg,
-            act,
-        });
     }
 
     // 2. Final RMSNorm -> LM Head -> exact logsumexp CE loss & d_x.
@@ -694,10 +903,21 @@ pub fn multilayer_forward_and_backward(
     let scale = 1.0_f64 / (head_dim as f64).sqrt();
     for l in (start_layer..model.gqa_blocks.len()).rev() {
         let (ref anorm, ref gqa, ref fnorm, ref ffn) = model.gqa_blocks[l];
-        let c = &caches[l];
+        let recomputed;
+        let c = if let Some(ref cached) = full_caches[l] {
+            cached
+        } else {
+            let boundary = ckpt_boundaries[l]
+                .as_deref()
+                .ok_or(CoreError::InvalidLayout(
+                    "missing activation checkpoint boundary",
+                ))?;
+            recomputed = forward_one_gqa_layer_f64(model, l, boundary, &target_map, targets).1;
+            &recomputed
+        };
         let f_dim = ffn.gate_proj.out_features;
 
-        // 3a. Backward through FFN (+ down_proj LoRA) + residual -> d_x_mid.
+        // 3a. Backward through FFN (+ down_proj / gate_proj / up_proj LoRA) + residual -> d_x_mid.
         let mut d_x_mid = vec![vec![0.0_f64; h_dim]; seq_len];
         let mut d_act = vec![0.0_f64; f_dim];
         let mut d_g = vec![0.0_f64; f_dim];
@@ -717,7 +937,15 @@ pub fn multilayer_forward_and_backward(
                 d_g[f] = d_act[f] * c.up[t][f] * d_silu;
             }
             matvec_t_f64(&d_g, &ffn.gate_proj.weight, h_dim, f_dim, &mut d_n2);
+            if let Some(&tidx) = target_map.get(&(l, "gate_proj")) {
+                let (ref mut ga, ref mut gb) = grads[tidx];
+                add_lora_bwd(&c.n2[t], &d_g, &targets[tidx], ga, gb, &mut d_n2);
+            }
             matvec_t_add_f64(&d_u, &ffn.up_proj.weight, h_dim, f_dim, &mut d_n2);
+            if let Some(&tidx) = target_map.get(&(l, "up_proj")) {
+                let (ref mut ga, ref mut gb) = grads[tidx];
+                add_lora_bwd(&c.n2[t], &d_u, &targets[tidx], ga, gb, &mut d_n2);
+            }
             rmsnorm_bwd_f64(&c.x_mid[t], &fnorm.weight, c.r2[t], &d_n2, &mut d_x_mid[t]);
             for j in 0..h_dim {
                 d_x_mid[t][j] += d_x[t][j];
@@ -747,12 +975,15 @@ pub fn multilayer_forward_and_backward(
             }
         }
 
-        if l == start_layer {
+        let need_qkv_here = l > start_layer
+            || target_map.contains_key(&(l, "q_proj"))
+            || target_map.contains_key(&(l, "k_proj"))
+            || target_map.contains_key(&(l, "v_proj"));
+        if !need_qkv_here {
             break;
         }
 
-        // 3c. Propagate exact `dX` through causal GQA attention + Q/K/V + RMSNorm1 + residual
-        // so physical layer `l - 1` receives exact downstream gradients!
+        // 3c. Propagate exact `dX` through causal GQA attention + RoPE^-1 + Q/K/V (+ LoRA) + RMSNorm1 + residual!
         let mut d_q = vec![vec![0.0_f64; q_dim]; seq_len];
         let mut d_k = vec![vec![0.0_f64; kv_dim]; seq_len];
         let mut d_v = vec![vec![0.0_f64; kv_dim]; seq_len];
@@ -791,14 +1022,30 @@ pub fn multilayer_forward_and_backward(
                 apply_rope_token_f64(&mut d_k[t], t, num_kv, head_dim, gqa.rope_theta, true);
             }
             matvec_t_f64(&d_q[t], &gqa.q_proj.weight, h_dim, q_dim, &mut d_n1);
+            if let Some(&tidx) = target_map.get(&(l, "q_proj")) {
+                let (ref mut ga, ref mut gb) = grads[tidx];
+                add_lora_bwd(&c.n1[t], &d_q[t], &targets[tidx], ga, gb, &mut d_n1);
+            }
             matvec_t_add_f64(&d_k[t], &gqa.k_proj.weight, h_dim, kv_dim, &mut d_n1);
+            if let Some(&tidx) = target_map.get(&(l, "k_proj")) {
+                let (ref mut ga, ref mut gb) = grads[tidx];
+                add_lora_bwd(&c.n1[t], &d_k[t], &targets[tidx], ga, gb, &mut d_n1);
+            }
             matvec_t_add_f64(&d_v[t], &gqa.v_proj.weight, h_dim, kv_dim, &mut d_n1);
-            rmsnorm_bwd_f64(&c.x_in[t], &anorm.weight, c.r1[t], &d_n1, &mut d_x_prev[t]);
-            for j in 0..h_dim {
-                d_x_prev[t][j] += d_x_mid[t][j];
+            if let Some(&tidx) = target_map.get(&(l, "v_proj")) {
+                let (ref mut ga, ref mut gb) = grads[tidx];
+                add_lora_bwd(&c.n1[t], &d_v[t], &targets[tidx], ga, gb, &mut d_n1);
+            }
+            if l > start_layer {
+                rmsnorm_bwd_f64(&c.x_in[t], &anorm.weight, c.r1[t], &d_n1, &mut d_x_prev[t]);
+                for j in 0..h_dim {
+                    d_x_prev[t][j] += d_x_mid[t][j];
+                }
             }
         }
-        d_x = d_x_prev;
+        if l > start_layer {
+            d_x = d_x_prev;
+        }
     }
 
     Ok((total_loss * inv_sup, grads))

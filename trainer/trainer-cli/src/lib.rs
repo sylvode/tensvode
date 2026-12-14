@@ -5,6 +5,7 @@
 pub mod rsi_advanced_pt;
 pub mod rsi_cli_post_train;
 pub mod rsi_contracts;
+pub mod rsi_cuda_grpo;
 pub mod rsi_cuda_lora;
 pub mod rsi_cuda_lora_multi;
 pub mod rsi_cuda_train;
@@ -15,6 +16,8 @@ pub mod rsi_json;
 pub mod rsi_lora;
 pub mod rsi_lora_attn;
 pub mod rsi_lora_multi;
+pub mod rsi_m4_trainers;
+pub mod rsi_m5_trainers;
 pub mod rsi_post_train;
 pub mod rsi_rollout_grpo;
 pub mod rsi_sft;
@@ -54,7 +57,9 @@ use rsi_eval::{
 };
 use rsi_export::{export_candidate_artifact, verify_exported_candidate};
 use rsi_lora::{RealLoraConfig, run_real_lora_training_with_ckpt};
-use rsi_lora_multi::{MultiLayerLoraConfig, run_multilayer_lora_training_with_ckpt};
+use rsi_lora_multi::{
+    MultiLayerLoraConfig, MultiLayerLoraScope, run_multilayer_lora_training_with_scope,
+};
 use rsi_post_train::{RealDpoConfig, run_real_dpo_training_with_ckpt};
 use rsi_sft::{RealSftConfig, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, run_real_model_sft};
 
@@ -779,6 +784,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--manifest",
                     "--out",
                     "--target-layer",
+                    "--layers",
+                    "--targets",
                     "--rank",
                     "--alpha",
                     "--steps",
@@ -791,7 +798,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--save-ckpt",
                     "--backend",
                 ],
-                &["--strict"],
+                &["--strict", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
@@ -818,6 +825,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     .unwrap_or("lora-cand-1")
                     .to_string();
                 if target_layer == "multi" {
+                    let scope = MultiLayerLoraScope::parse_cli(
+                        extract_opt_str(args, "--layers")?,
+                        extract_opt_str(args, "--targets")?,
+                        has_flag(args, "--grad-checkpoint"),
+                    )?;
                     let mcfg = MultiLayerLoraConfig {
                         rank,
                         alpha,
@@ -829,34 +841,37 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         artifact_id,
                     };
                     let mrep = if act_be == "cuda" {
-                        rsi_cuda_lora_multi::run_cuda_multilayer_lora_training(
+                        rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
                             Path::new(model_path),
                             Path::new(ds),
                             manifest,
                             Path::new(out_dir),
                             &mcfg,
+                            &scope,
                             resume_ckpt,
                             save_ckpt,
                         )?
                     } else {
-                        run_multilayer_lora_training_with_ckpt(
+                        run_multilayer_lora_training_with_scope(
                             Path::new(model_path),
                             Path::new(ds),
                             manifest,
                             Path::new(out_dir),
                             &mcfg,
+                            &scope,
                             resume_ckpt,
                             save_ckpt,
                         )?
                     };
                     return Ok(format!(
-                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} steps={} supervised_tokens={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} grad_ckpt={} steps={} supervised_tokens={} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
                         mrep.artifact_id,
                         mrep.base_model_id,
                         &mrep.base_sha256_after[..12],
                         &mrep.bundle_sha256[..12],
                         mrep.target_stats.len(),
+                        scope.grad_checkpoint,
                         mrep.steps_executed,
                         mrep.supervised_tokens,
                         mrep.diag_loss_before,
@@ -1127,13 +1142,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let cuda_sm = rsi_cuda_lora::live_cuda_sm_tag().unwrap_or_else(|| "none".to_string());
             let metal_compiled = cfg!(feature = "metal");
             Ok(format!(
-                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi metal_feature_compiled={metal_compiled} metal_backward=out_of_scope_v21 gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt) m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward=out_of_scope_v21 gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
             ))
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | score | rft | grpo | rm | prm | ppo | bootstrap | help"
+            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | bootstrap | help"
         )
         .to_string()),
         other => {

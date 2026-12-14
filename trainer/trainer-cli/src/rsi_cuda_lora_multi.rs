@@ -1,27 +1,48 @@
-//! Post-Training v2.1 PT-04 / PT-05 / PT-06: Real CUDA Multi-Layer LoRA (`tv-lora-v2`) driver.
+//! Post-Training v2.1 PT-04 / PT-05 / PT-06: Full-Layer & All-Projection CUDA Multi-Layer LoRA
+//! (`tv-lora-v2`) driver with GPU Activation Checkpointing (`--grad-checkpoint`).
 //!
-//! Trains 4 LoRA targets simultaneously across the last 2 physical GQA layers (`o_proj` AND
-//! `down_proj` on both layers) on NVIDIA GPU (Volta SM70 through Blackwell SM120) with:
-//! - Frozen prefix hidden-state caching for layers `0..start_layer`,
-//! - Full GPU forward & exact chain-rule backward through RMSNorm, Q/K/V (+ optional biases),
-//!   RoPE forward & inverse-rotation backward, deterministic causal GQA forward & backward,
-//!   `o_proj` LoRA (`dA`, `dB`, `dX`), SwiGLU FFN, `down_proj` LoRA (`dA`, `dB`, `dX`), final
-//!   RMSNorm, LM head, and masked chunked cross-entropy,
-//! - GPU FP32 master-weight AdamW, finiteness guards (`N09`), and deterministic `TVCKPT17` resume.
+//! Supports arbitrary layer ranges (`--layers last-N|all`), any subset of all 7 GQA/FFN
+//! projections (`q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj`), exact chain-rule
+//! backward through RMSNorm, Q/K/V (+ optional biases), RoPE forward/inverse-rotation backward,
+//! deterministic causal GQA, SwiGLU FFN, final RMSNorm, LM head, masked chunked CE, GPU FP32
+//! AdamW, `N09` finiteness guards, and deterministic `TVCKPT17` save/resume.
 
 use std::path::Path;
 
 use tensvode_core_error::{CoreError, CoreResult};
 
-use crate::rsi_lora_multi::{MultiLayerLoraConfig, MultiLayerLoraReport};
+use crate::rsi_lora_multi::{MultiLayerLoraConfig, MultiLayerLoraReport, MultiLayerLoraScope};
 
-#[cfg(feature = "cuda")]
 pub fn run_cuda_multilayer_lora_training(
     model_dir: &Path,
     dataset_path: &Path,
     manifest_path: Option<&Path>,
     out_dir: &Path,
     cfg: &MultiLayerLoraConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<MultiLayerLoraReport> {
+    run_cuda_multilayer_lora_training_with_scope(
+        model_dir,
+        dataset_path,
+        manifest_path,
+        out_dir,
+        cfg,
+        &MultiLayerLoraScope::default(),
+        resume_ckpt,
+        save_ckpt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "cuda")]
+pub fn run_cuda_multilayer_lora_training_with_scope(
+    model_dir: &Path,
+    dataset_path: &Path,
+    manifest_path: Option<&Path>,
+    out_dir: &Path,
+    cfg: &MultiLayerLoraConfig,
+    scope: &MultiLayerLoraScope,
     resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<MultiLayerLoraReport> {
@@ -75,9 +96,9 @@ pub fn run_cuda_multilayer_lora_training(
     )?;
     let engine = load_local_model_engine(model_dir)?;
     let model = engine.model();
-    if model.gqa_blocks.len() < 2 {
+    if model.gqa_blocks.is_empty() {
         return Err(CoreError::Config(
-            "PT-04 CUDA multi-layer LoRA requires >= 2 physical GQA layers",
+            "PT-04 CUDA multi-layer LoRA requires >= 1 physical GQA layer",
         ));
     }
 
@@ -105,8 +126,9 @@ pub fn run_cuda_multilayer_lora_training(
     }
 
     let num_layers = model.gqa_blocks.len();
-    let start_layer = num_layers - 2;
-    let num_active = 2_usize;
+    let start_layer = scope.resolve_start_layer(num_layers);
+    let num_active = num_layers - start_layer;
+    let use_grad_ckpt = scope.grad_checkpoint || num_active > 2;
     let h_dim = model.config.hidden_dim;
     let v_dim = model.config.vocab_size;
     let num_q = model.config.num_q_heads;
@@ -166,9 +188,9 @@ pub fn run_cuda_multilayer_lora_training(
         prefix_hiddens.push((x, tgts_i32, sample.supervised_tokens));
     }
 
-    // Build deterministic 4-target registry matching CPU `rsi_lora_multi.rs` byte-for-byte.
-    let mut targets: Vec<MultiLayerLoraTarget> = Vec::with_capacity(4);
-    let mut reg_keys: Vec<String> = Vec::with_capacity(8);
+    // Build deterministic target registry across `start_layer..num_layers` & `scope.target_projs`.
+    let mut targets: Vec<MultiLayerLoraTarget> = Vec::new();
+    let mut reg_keys: Vec<String> = Vec::new();
     let mut rng_state = cfg.seed ^ 0x5456_4D4C_4F52_4132_u64;
     let mut next_a = |in_f: usize, r: usize| -> Vec<f32> {
         let bound = 1.0_f32 / (in_f.max(1) as f32).sqrt();
@@ -191,40 +213,41 @@ pub fn run_cuda_multilayer_lora_training(
         .take(num_layers)
         .skip(start_layer)
     {
-        let o_key = format!("gqa_blocks.{l}.o_proj");
-        reg_keys.push(format!("{o_key}.lora_a"));
-        reg_keys.push(format!("{o_key}.lora_b"));
-        targets.push(MultiLayerLoraTarget {
-            layer_idx: l,
-            proj_name: "o_proj".to_string(),
-            canonical_key: o_key,
-            in_features: gqa.o_proj.in_features,
-            out_features: gqa.o_proj.out_features,
-            rank,
-            alpha: cfg.alpha,
-            scaling,
-            lora_a: next_a(gqa.o_proj.in_features, rank),
-            lora_b: vec![0.0_f32; rank * gqa.o_proj.out_features],
-        });
-
-        let d_key = format!("gqa_blocks.{l}.down_proj");
-        reg_keys.push(format!("{d_key}.lora_a"));
-        reg_keys.push(format!("{d_key}.lora_b"));
-        targets.push(MultiLayerLoraTarget {
-            layer_idx: l,
-            proj_name: "down_proj".to_string(),
-            canonical_key: d_key,
-            in_features: ffn.down_proj.in_features,
-            out_features: ffn.down_proj.out_features,
-            rank,
-            alpha: cfg.alpha,
-            scaling,
-            lora_a: next_a(ffn.down_proj.in_features, rank),
-            lora_b: vec![0.0_f32; rank * ffn.down_proj.out_features],
-        });
+        for proj in &scope.target_projs {
+            let (in_f, out_f) = match proj.as_str() {
+                "q_proj" => (gqa.q_proj.in_features, gqa.q_proj.out_features),
+                "k_proj" => (gqa.k_proj.in_features, gqa.k_proj.out_features),
+                "v_proj" => (gqa.v_proj.in_features, gqa.v_proj.out_features),
+                "o_proj" => (gqa.o_proj.in_features, gqa.o_proj.out_features),
+                "gate_proj" => (ffn.gate_proj.in_features, ffn.gate_proj.out_features),
+                "up_proj" => (ffn.up_proj.in_features, ffn.up_proj.out_features),
+                "down_proj" => (ffn.down_proj.in_features, ffn.down_proj.out_features),
+                _ => {
+                    return Err(CoreError::Config(
+                        "unsupported projection in CUDA MultiLayerLoraScope",
+                    ));
+                }
+            };
+            let ckey = format!("gqa_blocks.{l}.{proj}");
+            reg_keys.push(format!("{ckey}.lora_a"));
+            reg_keys.push(format!("{ckey}.lora_b"));
+            targets.push(MultiLayerLoraTarget {
+                layer_idx: l,
+                proj_name: proj.clone(),
+                canonical_key: ckey,
+                in_features: in_f,
+                out_features: out_f,
+                rank,
+                alpha: cfg.alpha,
+                scaling,
+                lora_a: next_a(in_f, rank),
+                lora_b: vec![0.0_f32; rank * out_f],
+            });
+        }
     }
 
     let registry = DeterministicParamRegistry::from_canonical_keys(&reg_keys);
+
     struct InitTargetMoments {
         ma: Vec<f32>,
         va: Vec<f32>,
@@ -289,12 +312,16 @@ pub fn run_cuda_multilayer_lora_training(
         }
     }
 
+    let mut target_lookup: BTreeMap<(usize, &str), usize> = BTreeMap::new();
+    for (idx, t) in targets.iter().enumerate() {
+        target_lookup.insert((t.layer_idx - start_layer, t.proj_name.as_str()), idx);
+    }
+
     let init_weights: Vec<(Vec<f32>, Vec<f32>)> = targets
         .iter()
         .map(|t| (t.lora_a.clone(), t.lora_b.clone()))
         .collect();
 
-    // Device buffers for each active physical layer's frozen weights and forward caches.
     struct LayerGpuWeights {
         d_anorm: u64,
         anorm_eps: f32,
@@ -313,7 +340,6 @@ pub fn run_cuda_multilayer_lora_training(
         d_wdown: u64,
     }
     struct LayerGpuCache {
-        d_x_in: u64,
         d_n1: u64,
         d_r1: u64,
         d_q: u64,
@@ -327,7 +353,6 @@ pub fn run_cuda_multilayer_lora_training(
         d_gate: u64,
         d_up: u64,
         d_act: u64,
-        d_x_out: u64,
     }
     struct TargetGpuState {
         d_a: u64,
@@ -343,7 +368,6 @@ pub fn run_cuda_multilayer_lora_training(
     }
 
     let mut layer_weights = Vec::with_capacity(num_active);
-    let mut layer_caches = Vec::with_capacity(num_active);
     for (anorm, gqa, fnorm, ffn) in model.gqa_blocks.iter().take(num_layers).skip(start_layer) {
         let d_anorm = sess.alloc_managed(anorm.weight.len() * 4)?;
         let d_wq = sess.alloc_managed(gqa.q_proj.weight.len() * 4)?;
@@ -401,8 +425,18 @@ pub fn run_cuda_multilayer_lora_training(
             d_wup,
             d_wdown,
         });
+    }
+
+    // Boundary activations `d_boundaries[0..=num_active]` (`[max_seq, h_dim]` each).
+    // When activation checkpointing is active, only ONE shared `LayerGpuCache` is allocated!
+    let mut d_boundaries = Vec::with_capacity(num_active + 1);
+    for _ in 0..=num_active {
+        d_boundaries.push(sess.alloc_managed(max_seq * h_dim * 4)?);
+    }
+    let cache_slots = if use_grad_ckpt { 1 } else { num_active };
+    let mut layer_caches = Vec::with_capacity(cache_slots);
+    for _ in 0..cache_slots {
         layer_caches.push(LayerGpuCache {
-            d_x_in: sess.alloc_managed(max_seq * h_dim * 4)?,
             d_n1: sess.alloc_managed(max_seq * h_dim * 4)?,
             d_r1: sess.alloc_managed(max_seq * 4)?,
             d_q: sess.alloc_managed(max_seq * q_dim * 4)?,
@@ -416,9 +450,11 @@ pub fn run_cuda_multilayer_lora_training(
             d_gate: sess.alloc_managed(max_seq * f_dim * 4)?,
             d_up: sess.alloc_managed(max_seq * f_dim * 4)?,
             d_act: sess.alloc_managed(max_seq * f_dim * 4)?,
-            d_x_out: sess.alloc_managed(max_seq * h_dim * 4)?,
         });
     }
+
+    let d_ones = sess.alloc_managed(max_seq * 4)?;
+    sess.upload_f32(d_ones, &vec![1.0_f32; max_seq])?;
 
     let d_gf = sess.alloc_managed(model.final_norm.weight.len() * 4)?;
     let d_wlm = sess.alloc_managed(model.heads.lm_head.weight.len() * 4)?;
@@ -468,6 +504,7 @@ pub fn run_cuda_multilayer_lora_training(
     let d_dgate = sess.alloc_managed(max_seq * f_dim * 4)?;
     let d_dup = sess.alloc_managed(max_seq * f_dim * 4)?;
     let d_dn2 = sess.alloc_managed(max_seq * h_dim * 4)?;
+    let d_tmp_h = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dx_mid = sess.alloc_managed(max_seq * h_dim * 4)?;
     let d_dattn_ctx = sess.alloc_managed(max_seq * q_dim * 4)?;
     let d_dscore = sess.alloc_managed(num_q * max_seq * max_seq * 4)?;
@@ -480,7 +517,197 @@ pub fn run_cuda_multilayer_lora_training(
     let attn_scale = 1.0_f32 / (head_dim as f32).sqrt();
     let mut host_losses = vec![0.0_f32; max_seq];
 
-    // Closure executing full 2-layer forward + optional exact reverse-mode backward on GPU.
+    // Helper: runs one GQA+FFN layer forward on GPU (`d_x_in -> d_x_out`), populating `lc`.
+    let forward_layer_gpu = |sess: &tensvode_cuda_core::CudaTrainBackwardSession,
+                             li: usize,
+                             seq_len: usize,
+                             d_x_in: u64,
+                             d_x_out: u64,
+                             lc: &LayerGpuCache|
+     -> CoreResult<()> {
+        let lw = &layer_weights[li];
+        sess.launch_rmsnorm_fwd(
+            d_x_in,
+            lw.d_anorm,
+            lc.d_n1,
+            lc.d_r1,
+            seq_len as u32,
+            h_dim as u32,
+            lw.anorm_eps,
+        )?;
+        // Q/K/V (+ optional LoRA + optional row bias)
+        for (proj, d_w, d_b, d_out, out_d) in [
+            ("q_proj", lw.d_wq, lw.d_bq, lc.d_q, q_dim),
+            ("k_proj", lw.d_wk, lw.d_bk, lc.d_k, kv_dim),
+            ("v_proj", lw.d_wv, lw.d_bv, lc.d_v, kv_dim),
+        ] {
+            if let Some(&tidx) = target_lookup.get(&(li, proj)) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_fwd(
+                    lc.d_n1,
+                    d_w,
+                    gt.d_a,
+                    gt.d_b,
+                    d_out,
+                    seq_len as u32,
+                    h_dim as u32,
+                    out_d as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                if d_b != 0 {
+                    sess.launch_matmul_f32(
+                        d_ones,
+                        d_b,
+                        0,
+                        d_out,
+                        seq_len as u32,
+                        1,
+                        out_d as u32,
+                        true,
+                    )?;
+                }
+            } else {
+                sess.launch_matmul_f32(
+                    lc.d_n1,
+                    d_w,
+                    d_b,
+                    d_out,
+                    seq_len as u32,
+                    h_dim as u32,
+                    out_d as u32,
+                    false,
+                )?;
+            }
+        }
+        sess.launch_rope_f32(
+            lc.d_q,
+            lc.d_q,
+            seq_len as u32,
+            num_q as u32,
+            head_dim as u32,
+            lw.rope_theta,
+            false,
+        )?;
+        sess.launch_rope_f32(
+            lc.d_k,
+            lc.d_k,
+            seq_len as u32,
+            num_kv as u32,
+            head_dim as u32,
+            lw.rope_theta,
+            false,
+        )?;
+        sess.launch_causal_gqa_fwd(
+            lc.d_q,
+            lc.d_k,
+            lc.d_v,
+            lc.d_probs,
+            lc.d_attn_ctx,
+            seq_len as u32,
+            num_q as u32,
+            num_kv as u32,
+            head_dim as u32,
+            attn_scale,
+        )?;
+        if let Some(&tidx) = target_lookup.get(&(li, "o_proj")) {
+            let gt = &gpu_targets[tidx];
+            sess.launch_lora_fwd(
+                lc.d_attn_ctx,
+                lw.d_wo,
+                gt.d_a,
+                gt.d_b,
+                lc.d_x_mid,
+                seq_len as u32,
+                q_dim as u32,
+                h_dim as u32,
+                rank as u32,
+                scaling,
+            )?;
+        } else {
+            sess.launch_matmul_f32(
+                lc.d_attn_ctx,
+                lw.d_wo,
+                0,
+                lc.d_x_mid,
+                seq_len as u32,
+                q_dim as u32,
+                h_dim as u32,
+                false,
+            )?;
+        }
+        sess.launch_vec_add_f32(lc.d_x_mid, d_x_in, lc.d_x_mid, (seq_len * h_dim) as u32)?;
+
+        sess.launch_rmsnorm_fwd(
+            lc.d_x_mid,
+            lw.d_fnorm,
+            lc.d_n2,
+            lc.d_r2,
+            seq_len as u32,
+            h_dim as u32,
+            lw.fnorm_eps,
+        )?;
+        for (proj, d_w, d_out) in [
+            ("gate_proj", lw.d_wgate, lc.d_gate),
+            ("up_proj", lw.d_wup, lc.d_up),
+        ] {
+            if let Some(&tidx) = target_lookup.get(&(li, proj)) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_fwd(
+                    lc.d_n2,
+                    d_w,
+                    gt.d_a,
+                    gt.d_b,
+                    d_out,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+            } else {
+                sess.launch_matmul_f32(
+                    lc.d_n2,
+                    d_w,
+                    0,
+                    d_out,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    false,
+                )?;
+            }
+        }
+        sess.launch_swiglu_fwd(lc.d_gate, lc.d_up, lc.d_act, (seq_len * f_dim) as u32)?;
+        if let Some(&tidx) = target_lookup.get(&(li, "down_proj")) {
+            let gt = &gpu_targets[tidx];
+            sess.launch_lora_fwd(
+                lc.d_act,
+                lw.d_wdown,
+                gt.d_a,
+                gt.d_b,
+                d_x_out,
+                seq_len as u32,
+                f_dim as u32,
+                h_dim as u32,
+                rank as u32,
+                scaling,
+            )?;
+        } else {
+            sess.launch_matmul_f32(
+                lc.d_act,
+                lw.d_wdown,
+                0,
+                d_x_out,
+                seq_len as u32,
+                f_dim as u32,
+                h_dim as u32,
+                false,
+            )?;
+        }
+        sess.launch_vec_add_f32(d_x_out, lc.d_x_mid, d_x_out, (seq_len * h_dim) as u32)
+    };
+
     let run_sample_gpu = |sess: &tensvode_cuda_core::CudaTrainBackwardSession,
                           x0: &[f32],
                           tgts_i32: &[i32],
@@ -490,149 +717,22 @@ pub fn run_cuda_multilayer_lora_training(
      -> CoreResult<f64> {
         let seq_len = tgts_i32.len();
         let inv_sup = 1.0_f32 / (sup_cnt.max(1) as f32);
-        sess.upload_f32(layer_caches[0].d_x_in, x0)?;
+        sess.upload_f32(d_boundaries[0], x0)?;
         sess.upload_i32(d_tgts, tgts_i32)?;
 
         for li in 0..num_active {
-            let lw = &layer_weights[li];
-            let lc = &layer_caches[li];
-            let o_t = &gpu_targets[li * 2];
-            let d_t = &gpu_targets[li * 2 + 1];
-            let cur_x_in = if li == 0 {
-                lc.d_x_in
-            } else {
-                layer_caches[li - 1].d_x_out
-            };
-
-            sess.launch_rmsnorm_fwd(
-                cur_x_in,
-                lw.d_anorm,
-                lc.d_n1,
-                lc.d_r1,
-                seq_len as u32,
-                h_dim as u32,
-                lw.anorm_eps,
+            let cache_idx = if use_grad_ckpt { 0 } else { li };
+            forward_layer_gpu(
+                sess,
+                li,
+                seq_len,
+                d_boundaries[li],
+                d_boundaries[li + 1],
+                &layer_caches[cache_idx],
             )?;
-            sess.launch_matmul_f32(
-                lc.d_n1,
-                lw.d_wq,
-                lw.d_bq,
-                lc.d_q,
-                seq_len as u32,
-                h_dim as u32,
-                q_dim as u32,
-                false,
-            )?;
-            sess.launch_matmul_f32(
-                lc.d_n1,
-                lw.d_wk,
-                lw.d_bk,
-                lc.d_k,
-                seq_len as u32,
-                h_dim as u32,
-                kv_dim as u32,
-                false,
-            )?;
-            sess.launch_matmul_f32(
-                lc.d_n1,
-                lw.d_wv,
-                lw.d_bv,
-                lc.d_v,
-                seq_len as u32,
-                h_dim as u32,
-                kv_dim as u32,
-                false,
-            )?;
-            sess.launch_rope_f32(
-                lc.d_q,
-                lc.d_q,
-                seq_len as u32,
-                num_q as u32,
-                head_dim as u32,
-                lw.rope_theta,
-                false,
-            )?;
-            sess.launch_rope_f32(
-                lc.d_k,
-                lc.d_k,
-                seq_len as u32,
-                num_kv as u32,
-                head_dim as u32,
-                lw.rope_theta,
-                false,
-            )?;
-            sess.launch_causal_gqa_fwd(
-                lc.d_q,
-                lc.d_k,
-                lc.d_v,
-                lc.d_probs,
-                lc.d_attn_ctx,
-                seq_len as u32,
-                num_q as u32,
-                num_kv as u32,
-                head_dim as u32,
-                attn_scale,
-            )?;
-            sess.launch_lora_fwd(
-                lc.d_attn_ctx,
-                lw.d_wo,
-                o_t.d_a,
-                o_t.d_b,
-                lc.d_x_mid,
-                seq_len as u32,
-                q_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
-            sess.launch_vec_add_f32(lc.d_x_mid, cur_x_in, lc.d_x_mid, (seq_len * h_dim) as u32)?;
-
-            sess.launch_rmsnorm_fwd(
-                lc.d_x_mid,
-                lw.d_fnorm,
-                lc.d_n2,
-                lc.d_r2,
-                seq_len as u32,
-                h_dim as u32,
-                lw.fnorm_eps,
-            )?;
-            sess.launch_matmul_f32(
-                lc.d_n2,
-                lw.d_wgate,
-                0,
-                lc.d_gate,
-                seq_len as u32,
-                h_dim as u32,
-                f_dim as u32,
-                false,
-            )?;
-            sess.launch_matmul_f32(
-                lc.d_n2,
-                lw.d_wup,
-                0,
-                lc.d_up,
-                seq_len as u32,
-                h_dim as u32,
-                f_dim as u32,
-                false,
-            )?;
-            sess.launch_swiglu_fwd(lc.d_gate, lc.d_up, lc.d_act, (seq_len * f_dim) as u32)?;
-            sess.launch_lora_fwd(
-                lc.d_act,
-                lw.d_wdown,
-                d_t.d_a,
-                d_t.d_b,
-                lc.d_x_out,
-                seq_len as u32,
-                f_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
-            sess.launch_vec_add_f32(lc.d_x_out, lc.d_x_mid, lc.d_x_out, (seq_len * h_dim) as u32)?;
         }
 
-        let top_out = layer_caches[num_active - 1].d_x_out;
+        let top_out = d_boundaries[num_active];
         sess.launch_rmsnorm_fwd(
             top_out,
             d_gf,
@@ -668,12 +768,10 @@ pub fn run_cuda_multilayer_lora_training(
                 "non-finite CUDA multi-layer LoRA loss (N09 aborted)",
             ));
         }
-
         if !do_backward {
             return Ok(loss);
         }
 
-        // Reverse-mode backward from LM head down through both physical layers.
         sess.launch_matmul_nt_f32(
             d_dlogits,
             d_wlm,
@@ -700,50 +798,68 @@ pub fn run_cuda_multilayer_lora_training(
 
         for li in (0..num_active).rev() {
             let lw = &layer_weights[li];
-            let lc = &layer_caches[li];
-            let o_t = &gpu_targets[li * 2];
-            let d_t = &gpu_targets[li * 2 + 1];
-            let cur_x_in = if li == 0 {
-                lc.d_x_in
-            } else {
-                layer_caches[li - 1].d_x_out
-            };
+            let cache_idx = if use_grad_ckpt { 0 } else { li };
+            let lc = &layer_caches[cache_idx];
+            if use_grad_ckpt {
+                // Recompute layer `li` local activations from saved boundary `d_boundaries[li]`.
+                forward_layer_gpu(
+                    sess,
+                    li,
+                    seq_len,
+                    d_boundaries[li],
+                    d_boundaries[li + 1],
+                    lc,
+                )?;
+            }
 
-            // 1. down_proj (+ LoRA dA, dB, dX) -> SwiGLU -> gate/up -> RMSNorm2 + residual -> d_dx_mid.
-            sess.launch_lora_bwd_db(
-                lc.d_act,
-                d_t.d_a,
-                d_dx,
-                d_t.d_gb,
-                seq_len as u32,
-                f_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
-            sess.launch_lora_bwd_da(
-                lc.d_act,
-                d_t.d_b,
-                d_dx,
-                d_t.d_ga,
-                seq_len as u32,
-                f_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
-            sess.launch_lora_bwd_dx(
-                lw.d_wdown,
-                d_t.d_a,
-                d_t.d_b,
-                d_dx,
-                d_dact,
-                seq_len as u32,
-                f_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
+            // 1. down_proj (+ optional LoRA) -> SwiGLU -> gate_proj/up_proj (+ optional LoRA) -> RMSNorm2 + residual.
+            if let Some(&tidx) = target_lookup.get(&(li, "down_proj")) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_bwd_db(
+                    lc.d_act,
+                    gt.d_a,
+                    d_dx,
+                    gt.d_gb,
+                    seq_len as u32,
+                    f_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_da(
+                    lc.d_act,
+                    gt.d_b,
+                    d_dx,
+                    gt.d_ga,
+                    seq_len as u32,
+                    f_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_dx(
+                    lw.d_wdown,
+                    gt.d_a,
+                    gt.d_b,
+                    d_dx,
+                    d_dact,
+                    seq_len as u32,
+                    f_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+            } else {
+                sess.launch_matmul_nt_f32(
+                    d_dx,
+                    lw.d_wdown,
+                    d_dact,
+                    seq_len as u32,
+                    f_dim as u32,
+                    h_dim as u32,
+                    false,
+                )?;
+            }
             sess.launch_swiglu_bwd(
                 lc.d_gate,
                 lc.d_up,
@@ -752,24 +868,104 @@ pub fn run_cuda_multilayer_lora_training(
                 d_dup,
                 (seq_len * f_dim) as u32,
             )?;
-            sess.launch_matmul_nt_f32(
-                d_dgate,
-                lw.d_wgate,
-                d_dn2,
-                seq_len as u32,
-                h_dim as u32,
-                f_dim as u32,
-                false,
-            )?;
-            sess.launch_matmul_nt_f32(
-                d_dup,
-                lw.d_wup,
-                d_dn2,
-                seq_len as u32,
-                h_dim as u32,
-                f_dim as u32,
-                true,
-            )?;
+
+            if let Some(&tidx) = target_lookup.get(&(li, "gate_proj")) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_bwd_db(
+                    lc.d_n2,
+                    gt.d_a,
+                    d_dgate,
+                    gt.d_gb,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_da(
+                    lc.d_n2,
+                    gt.d_b,
+                    d_dgate,
+                    gt.d_ga,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_dx(
+                    lw.d_wgate,
+                    gt.d_a,
+                    gt.d_b,
+                    d_dgate,
+                    d_dn2,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+            } else {
+                sess.launch_matmul_nt_f32(
+                    d_dgate,
+                    lw.d_wgate,
+                    d_dn2,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    false,
+                )?;
+            }
+
+            if let Some(&tidx) = target_lookup.get(&(li, "up_proj")) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_bwd_db(
+                    lc.d_n2,
+                    gt.d_a,
+                    d_dup,
+                    gt.d_gb,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_da(
+                    lc.d_n2,
+                    gt.d_b,
+                    d_dup,
+                    gt.d_ga,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_dx(
+                    lw.d_wup,
+                    gt.d_a,
+                    gt.d_b,
+                    d_dup,
+                    d_tmp_h,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_vec_add_f32(d_dn2, d_tmp_h, d_dn2, (seq_len * h_dim) as u32)?;
+            } else {
+                sess.launch_matmul_nt_f32(
+                    d_dup,
+                    lw.d_wup,
+                    d_dn2,
+                    seq_len as u32,
+                    h_dim as u32,
+                    f_dim as u32,
+                    true,
+                )?;
+            }
+
             sess.launch_rmsnorm_bwd(
                 lc.d_x_mid,
                 lw.d_fnorm,
@@ -781,47 +977,67 @@ pub fn run_cuda_multilayer_lora_training(
             )?;
             sess.launch_vec_add_f32(d_dx_mid, d_dx, d_dx_mid, (seq_len * h_dim) as u32)?;
 
-            // 2. o_proj (+ LoRA dA, dB, dX).
-            sess.launch_lora_bwd_db(
-                lc.d_attn_ctx,
-                o_t.d_a,
-                d_dx_mid,
-                o_t.d_gb,
-                seq_len as u32,
-                q_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
-            sess.launch_lora_bwd_da(
-                lc.d_attn_ctx,
-                o_t.d_b,
-                d_dx_mid,
-                o_t.d_ga,
-                seq_len as u32,
-                q_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
+            // 2. o_proj (+ optional LoRA).
+            if let Some(&tidx) = target_lookup.get(&(li, "o_proj")) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_bwd_db(
+                    lc.d_attn_ctx,
+                    gt.d_a,
+                    d_dx_mid,
+                    gt.d_gb,
+                    seq_len as u32,
+                    q_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+                sess.launch_lora_bwd_da(
+                    lc.d_attn_ctx,
+                    gt.d_b,
+                    d_dx_mid,
+                    gt.d_ga,
+                    seq_len as u32,
+                    q_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+            }
 
-            if li == 0 {
+            let need_qkv_here = li > 0
+                || target_lookup.contains_key(&(li, "q_proj"))
+                || target_lookup.contains_key(&(li, "k_proj"))
+                || target_lookup.contains_key(&(li, "v_proj"));
+            if !need_qkv_here {
                 break;
             }
 
-            // 3. Propagate exact dX through o_proj (+ LoRA) -> causal GQA -> RoPE^-1 -> Q/K/V -> RMSNorm1 + residual!
-            sess.launch_lora_bwd_dx(
-                lw.d_wo,
-                o_t.d_a,
-                o_t.d_b,
-                d_dx_mid,
-                d_dattn_ctx,
-                seq_len as u32,
-                q_dim as u32,
-                h_dim as u32,
-                rank as u32,
-                scaling,
-            )?;
+            if let Some(&tidx) = target_lookup.get(&(li, "o_proj")) {
+                let gt = &gpu_targets[tidx];
+                sess.launch_lora_bwd_dx(
+                    lw.d_wo,
+                    gt.d_a,
+                    gt.d_b,
+                    d_dx_mid,
+                    d_dattn_ctx,
+                    seq_len as u32,
+                    q_dim as u32,
+                    h_dim as u32,
+                    rank as u32,
+                    scaling,
+                )?;
+            } else {
+                sess.launch_matmul_nt_f32(
+                    d_dx_mid,
+                    lw.d_wo,
+                    d_dattn_ctx,
+                    seq_len as u32,
+                    q_dim as u32,
+                    h_dim as u32,
+                    false,
+                )?;
+            }
+
             sess.launch_causal_gqa_bwd(
                 lc.d_q,
                 lc.d_k,
@@ -856,43 +1072,78 @@ pub fn run_cuda_multilayer_lora_training(
                 lw.rope_theta,
                 true,
             )?;
-            sess.launch_matmul_nt_f32(
-                d_dq,
-                lw.d_wq,
-                d_dn1,
-                seq_len as u32,
-                h_dim as u32,
-                q_dim as u32,
-                false,
-            )?;
-            sess.launch_matmul_nt_f32(
-                d_dk,
-                lw.d_wk,
-                d_dn1,
-                seq_len as u32,
-                h_dim as u32,
-                kv_dim as u32,
-                true,
-            )?;
-            sess.launch_matmul_nt_f32(
-                d_dv,
-                lw.d_wv,
-                d_dn1,
-                seq_len as u32,
-                h_dim as u32,
-                kv_dim as u32,
-                true,
-            )?;
-            sess.launch_rmsnorm_bwd(
-                cur_x_in,
-                lw.d_anorm,
-                lc.d_r1,
-                d_dn1,
-                d_dx_prev,
-                seq_len as u32,
-                h_dim as u32,
-            )?;
-            sess.launch_vec_add_f32(d_dx_prev, d_dx_mid, d_dx, (seq_len * h_dim) as u32)?;
+
+            // Q/K/V backward (+ optional LoRA dA, dB, dX) -> d_dn1
+            sess.zero_device_f32(d_dn1, seq_len * h_dim)?;
+            for (proj, d_w, d_g, out_d) in [
+                ("q_proj", lw.d_wq, d_dq, q_dim),
+                ("k_proj", lw.d_wk, d_dk, kv_dim),
+                ("v_proj", lw.d_wv, d_dv, kv_dim),
+            ] {
+                if let Some(&tidx) = target_lookup.get(&(li, proj)) {
+                    let gt = &gpu_targets[tidx];
+                    sess.launch_lora_bwd_db(
+                        lc.d_n1,
+                        gt.d_a,
+                        d_g,
+                        gt.d_gb,
+                        seq_len as u32,
+                        h_dim as u32,
+                        out_d as u32,
+                        rank as u32,
+                        scaling,
+                    )?;
+                    sess.launch_lora_bwd_da(
+                        lc.d_n1,
+                        gt.d_b,
+                        d_g,
+                        gt.d_ga,
+                        seq_len as u32,
+                        h_dim as u32,
+                        out_d as u32,
+                        rank as u32,
+                        scaling,
+                    )?;
+                    if li > 0 {
+                        sess.launch_lora_bwd_dx(
+                            d_w,
+                            gt.d_a,
+                            gt.d_b,
+                            d_g,
+                            d_tmp_h,
+                            seq_len as u32,
+                            h_dim as u32,
+                            out_d as u32,
+                            rank as u32,
+                            scaling,
+                        )?;
+                        sess.launch_vec_add_f32(d_dn1, d_tmp_h, d_dn1, (seq_len * h_dim) as u32)?;
+                    }
+                } else if li > 0 {
+                    sess.launch_matmul_nt_f32(
+                        d_g,
+                        d_w,
+                        d_dn1,
+                        seq_len as u32,
+                        h_dim as u32,
+                        out_d as u32,
+                        true,
+                    )?;
+                }
+            }
+
+            if li > 0 {
+                sess.launch_rmsnorm_bwd(
+                    d_boundaries[li],
+                    lw.d_anorm,
+                    lc.d_r1,
+                    d_dn1,
+                    d_dx_prev,
+                    seq_len as u32,
+                    h_dim as u32,
+                )?;
+                sess.launch_vec_add_f32(d_dx_prev, d_dx_mid, d_dx, (seq_len * h_dim) as u32)?;
+            }
         }
 
         Ok(loss)
@@ -919,7 +1170,6 @@ pub fn run_cuda_multilayer_lora_training(
         sampler_cursor += 1;
         let _ = run_sample_gpu(&sess, x0, tgts_i32, *sup_cnt, true, &mut host_losses)?;
 
-        // N09 finiteness guard + global L2 gradient norm clip across all 4 targets.
         let mut g_sq = 0.0_f64;
         for (idx, gt) in gpu_targets.iter().enumerate() {
             sess.download_f32(gt.d_ga, &mut host_grad_bufs[idx].0)?;
@@ -985,7 +1235,6 @@ pub fn run_cuda_multilayer_lora_training(
         steps_executed += 1;
     }
 
-    // Fixed diagnostic batch post-update loss on GPU (R15).
     let mut diag_after_sum = 0.0_f64;
     for (x0, tgts_i32, sup_cnt) in &prefix_hiddens {
         diag_after_sum += run_sample_gpu(&sess, x0, tgts_i32, *sup_cnt, false, &mut host_losses)?;
@@ -1110,13 +1359,15 @@ pub fn run_cuda_multilayer_lora_training(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 #[cfg(not(feature = "cuda"))]
-pub fn run_cuda_multilayer_lora_training(
+pub fn run_cuda_multilayer_lora_training_with_scope(
     _model_dir: &Path,
     _dataset_path: &Path,
     _manifest_path: Option<&Path>,
     _out_dir: &Path,
     _cfg: &MultiLayerLoraConfig,
+    _scope: &MultiLayerLoraScope,
     _resume_ckpt: Option<&Path>,
     _save_ckpt: Option<&Path>,
 ) -> CoreResult<MultiLayerLoraReport> {

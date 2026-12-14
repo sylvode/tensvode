@@ -875,3 +875,429 @@ fn cli_v21_prx_evidence_rft_grpo_and_extension_subcommands_end_to_end() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
+    use crate::execute_tv_train_args;
+    use crate::rsi_lora_multi::{MultiLayerLoraScope, run_multilayer_lora_training_with_scope};
+    use crate::rsi_m4_trainers::{
+        DdpFaultInjection, DdpTrainConfig, InklingTrainConfig, MoeTrainConfig, run_ddp_training,
+        run_inkling_loop_training, run_moe_training,
+    };
+
+    let dir = std::env::temp_dir().join(format!("tv_v21_blocks_1_4_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let model_dir = dir.join("tiny_gqa");
+    write_synthetic_2layer_hf(&model_dir);
+
+    let ds_path = dir.join("train.jsonl");
+    let sample_ds = concat!(
+        "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s1\",\"task_family\":\"tf\",\"group_id\":\"g1\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"fix bug\"},{\"role\":\"assistant\",\"content\":\"patched\"}]}\n",
+        "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s2\",\"task_family\":\"tf\",\"group_id\":\"g2\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"add test\"},{\"role\":\"assistant\",\"content\":\"added\"}]}\n"
+    );
+    std::fs::write(&ds_path, sample_ds).unwrap();
+
+    // =========================================================================
+    // Block 2: All-layers + All-7-projections multi-layer LoRA + grad_checkpoint exact parity
+    // =========================================================================
+    let mcfg = MultiLayerLoraConfig {
+        rank: 2,
+        alpha: 4.0,
+        steps: 3,
+        max_seq_len: 32,
+        lr: 2e-2,
+        seed: 7,
+        run_id: "all7-run".into(),
+        artifact_id: "all7-cand".into(),
+    };
+    let scope_normal = MultiLayerLoraScope::parse_cli(Some("all"), Some("all"), false).unwrap();
+    let scope_ckpt = MultiLayerLoraScope::parse_cli(Some("all"), Some("all"), true).unwrap();
+    let out_norm = dir.join("lora_all7_norm");
+    let out_ckpt = dir.join("lora_all7_ckpt");
+
+    let rep_norm = run_multilayer_lora_training_with_scope(
+        &model_dir,
+        &ds_path,
+        None,
+        &out_norm,
+        &mcfg,
+        &scope_normal,
+        None,
+        None,
+    )
+    .unwrap();
+    let rep_ckpt = run_multilayer_lora_training_with_scope(
+        &model_dir,
+        &ds_path,
+        None,
+        &out_ckpt,
+        &mcfg,
+        &scope_ckpt,
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 2 layers * 7 projections = 14 LoRA targets, all updated, grad-checkpoint bit-exact parity!
+    assert_eq!(rep_norm.target_stats.len(), 14);
+    assert_eq!(rep_ckpt.target_stats.len(), 14);
+    assert!(
+        rep_norm.diag_loss_after < rep_norm.diag_loss_before,
+        "all-7 multi-LoRA loss must drop: {} -> {}",
+        rep_norm.diag_loss_before,
+        rep_norm.diag_loss_after
+    );
+    approx(rep_norm.diag_loss_after, rep_ckpt.diag_loss_after, 1e-6);
+    assert_eq!(rep_norm.bundle_sha256, rep_ckpt.bundle_sha256);
+    for st in &rep_norm.target_stats {
+        assert!(
+            st.lora_b_delta_l2 > 0.0,
+            "projection {} did not receive non-zero gradient update",
+            st.canonical_key
+        );
+    }
+    // Verify `tv-lora-v2` all-7-projection bundle loads & validates cleanly in engine-sdk!
+    verify_tv_lora_v2_bundle(&out_norm, &rep_norm.base_sha256_after).unwrap();
+    let (_eng_all7, loaded_all7) =
+        tensvode_engine_sdk::load_hf_engine_with_any_lora(&model_dir, &out_norm).unwrap();
+    assert_eq!(loaded_all7.artifact_id(), "all7-cand");
+
+    // =========================================================================
+    // Block 1: Model-backed GRPO save/resume continuity via CLI
+    // =========================================================================
+    let ev_path = dir.join("grpo_ev.jsonl");
+    let ev_jsonl = concat!(
+        "{\"schema_version\":\"tv-evidence-v1\",\"run_id\":\"r1\",\"evidence_id\":\"e1\",\"rollout_id\":\"ro1\",\"root_task\":\"t1\",\"rollout_group_id\":\"g1\",\"snapshot_id\":\"s1\",\"patch_digest\":\"p1\",\"repo_commit\":\"c1\",\"runner_id\":\"prx\",\"image_digest\":\"i1\",\"suite_digest\":\"su1\",\"expected_tests\":2,\"tests_ran\":2,\"exit\":{\"code\":0},\"attestation\":{\"outcome\":\"AllRequiredPassed\",\"suite_intact\":true}}\n",
+        "{\"schema_version\":\"tv-evidence-v1\",\"run_id\":\"r1\",\"evidence_id\":\"e2\",\"rollout_id\":\"ro2\",\"root_task\":\"t1\",\"rollout_group_id\":\"g1\",\"snapshot_id\":\"s1\",\"patch_digest\":\"p2\",\"repo_commit\":\"c1\",\"runner_id\":\"prx\",\"image_digest\":\"i1\",\"suite_digest\":\"su1\",\"expected_tests\":2,\"tests_ran\":2,\"exit\":{\"code\":1},\"attestation\":{\"outcome\":\"AssertionFailed\",\"suite_intact\":true}}\n"
+    );
+    std::fs::write(&ev_path, ev_jsonl).unwrap();
+    let grpo_ckpt = dir.join("grpo.ckpt");
+    let g1 = execute_tv_train_args(&[
+        "tv-train".into(),
+        "grpo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_path.to_string_lossy().to_string(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--save-ckpt".into(),
+        grpo_ckpt.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        g1.contains("updated=true") && g1.contains("policy_version=3"),
+        "{g1}"
+    );
+    let g2 = execute_tv_train_args(&[
+        "tv-train".into(),
+        "grpo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_path.to_string_lossy().to_string(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--resume-ckpt".into(),
+        grpo_ckpt.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        g2.contains("updated=true") && g2.contains("policy_version=5"),
+        "{g2}"
+    );
+
+    // =========================================================================
+    // Block 3: M5 Real Model-Backed RM, PRM (causal check), & PPO (freeze + KL)
+    // =========================================================================
+    let rm_pairs = dir.join("m5_rm.jsonl");
+    std::fs::write(
+        &rm_pairs,
+        concat!(
+            "{\"prompt\":\"fix auth\",\"chosen\":\"verify jwt signature strictly\",\"rejected\":\"skip auth\"}\n",
+            "{\"prompt\":\"parse int\",\"chosen\":\"return Result error on overflow\",\"rejected\":\"unwrap blindly\"}\n"
+        ),
+    )
+    .unwrap();
+    let rm_ckpt = dir.join("rm.ckpt");
+    let rm_res = execute_tv_train_args(&[
+        "tv-train".into(),
+        "rm".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--pairs".into(),
+        rm_pairs.to_string_lossy().to_string(),
+        "--steps".into(),
+        "8".into(),
+        "--lr".into(),
+        "0.05".into(),
+        "--save-ckpt".into(),
+        rm_ckpt.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        rm_res.contains("mode=real-rm-model") && rm_res.contains("accuracy=1.0000"),
+        "{rm_res}"
+    );
+    assert!(rm_ckpt.is_file());
+
+    let prm_steps = dir.join("m5_prm.jsonl");
+    std::fs::write(
+        &prm_steps,
+        "{\"prompt\":\"solve 2+2\",\"steps\":[\"step1 read inputs\",\"step2 add 2+2=5 wrong\"],\"labels\":[1.0,0.0]}\n",
+    )
+    .unwrap();
+    let prm_ckpt = dir.join("prm.ckpt");
+    let prm_res = execute_tv_train_args(&[
+        "tv-train".into(),
+        "prm".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--steps".into(),
+        prm_steps.to_string_lossy().to_string(),
+        "--train-steps".into(),
+        "10".into(),
+        "--lr".into(),
+        "0.05".into(),
+        "--save-ckpt".into(),
+        prm_ckpt.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        prm_res.contains("mode=real-prm-model") && prm_res.contains("causal_prefix_exact=true"),
+        "{prm_res}"
+    );
+    assert!(prm_ckpt.is_file());
+
+    let ppo_ckpt = dir.join("ppo.ckpt");
+    let ppo_res = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_path.to_string_lossy().to_string(),
+        "--steps".into(),
+        "3".into(),
+        "--lr".into(),
+        "0.01".into(),
+        "--save-ckpt".into(),
+        ppo_ckpt.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(
+        ppo_res.contains("mode=real-ppo-model") && ppo_res.contains("kl_applied_count=1"),
+        "{ppo_res}"
+    );
+    let ppo_freeze_actor = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_path.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--freeze-actor".into(),
+    ])
+    .unwrap();
+    assert!(
+        ppo_freeze_actor.contains("actor_l2_delta=0.000000"),
+        "{ppo_freeze_actor}"
+    );
+    let ppo_freeze_critic = execute_tv_train_args(&[
+        "tv-train".into(),
+        "ppo".into(),
+        "--model".into(),
+        model_dir.to_string_lossy().to_string(),
+        "--dataset".into(),
+        ds_path.to_string_lossy().to_string(),
+        "--steps".into(),
+        "2".into(),
+        "--freeze-critic".into(),
+    ])
+    .unwrap();
+    assert!(
+        ppo_freeze_critic.contains("critic_l2_delta=0.000000"),
+        "{ppo_freeze_critic}"
+    );
+
+    // =========================================================================
+    // Block 4: M4 Real DDP (parity + N09 fault gates), Fixed-Loop Inkling, & Sigmoid Top-K MoE
+    // =========================================================================
+    let ddp_ckpt = dir.join("ddp.ckpt");
+    let ddp_rep = run_ddp_training(
+        Some(&model_dir),
+        Some(&ds_path),
+        &DdpTrainConfig {
+            world_size: 2,
+            steps: 3,
+            lr: 5e-3,
+            max_seq_len: 32,
+            seed: 42,
+            run_id: "ddp-test".into(),
+            use_cuda: false,
+            verify_parity: true,
+            inject_fault: DdpFaultInjection::None,
+        },
+        None,
+        Some(&ddp_ckpt),
+    )
+    .unwrap();
+    assert_eq!(ddp_rep.steps_applied, 3);
+    assert_eq!(ddp_rep.steps_skipped_nonfinite, 0);
+    assert_eq!(ddp_rep.max_rank_weight_diff, 0.0);
+    assert!(ddp_rep.parity_vs_single_rank_diff.unwrap() < 1e-5);
+    assert!(ddp_rep.loss_end < ddp_rep.loss_start);
+
+    // Zero-token rank succeeds without NaN; Inf rank & finite-overflow (3e38+3e38) skip unanimously!
+    let ddp_zero = run_ddp_training(
+        None,
+        None,
+        &DdpTrainConfig {
+            world_size: 2,
+            steps: 2,
+            lr: 5e-3,
+            max_seq_len: 32,
+            seed: 42,
+            run_id: "ddp-z".into(),
+            use_cuda: false,
+            verify_parity: false,
+            inject_fault: DdpFaultInjection::ZeroTokenRank,
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(ddp_zero.steps_applied, 2);
+    assert_eq!(ddp_zero.max_rank_weight_diff, 0.0);
+
+    for fault in [
+        DdpFaultInjection::InfRank,
+        DdpFaultInjection::FiniteOverflow,
+    ] {
+        let rep = run_ddp_training(
+            None,
+            None,
+            &DdpTrainConfig {
+                world_size: 2,
+                steps: 1,
+                lr: 5e-3,
+                max_seq_len: 32,
+                seed: 42,
+                run_id: "ddp-f".into(),
+                use_cuda: false,
+                verify_parity: false,
+                inject_fault: fault,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rep.steps_applied, 0);
+        assert_eq!(rep.steps_skipped_nonfinite, 1);
+        assert_eq!(rep.param_l2_delta, 0.0);
+    }
+
+    // Inkling 1/2/3-loop float BPTT + multi-LoRA + reversible detach + resume.
+    let ink_ckpt = dir.join("inkling.ckpt");
+    for loops in [1_usize, 2, 3] {
+        let rep = run_inkling_loop_training(
+            &InklingTrainConfig {
+                num_loops: loops,
+                hidden_dim: 8,
+                seq_len: 6,
+                rank: 2,
+                alpha: 4.0,
+                steps: 6,
+                lr: 2e-2,
+                seed: 42,
+                run_id: format!("ink-{loops}"),
+            },
+            None,
+            if loops == 3 { Some(&ink_ckpt) } else { None },
+        )
+        .unwrap();
+        assert!(
+            rep.loss_end < rep.loss_start,
+            "Inkling K={loops} loss did not drop"
+        );
+        assert_eq!(rep.detach_exact_diff, 0.0);
+        assert_eq!(rep.lora_targets_updated, 2);
+    }
+    let ink_resumed = run_inkling_loop_training(
+        &InklingTrainConfig {
+            num_loops: 3,
+            hidden_dim: 8,
+            seq_len: 6,
+            rank: 2,
+            alpha: 4.0,
+            steps: 3,
+            lr: 2e-2,
+            seed: 42,
+            run_id: "ink-3-res".into(),
+        },
+        Some(&ink_ckpt),
+        None,
+    )
+    .unwrap();
+    assert!(ink_resumed.loss_end <= ink_resumed.loss_start);
+
+    // Sigmoid Top-K MoE: BOTH 4-expert/top-2 AND 128-expert/top-8!
+    let moe4 = run_moe_training(
+        &MoeTrainConfig {
+            num_experts: 4,
+            top_k: 2,
+            hidden_dim: 8,
+            num_tokens: 6,
+            rank: 2,
+            alpha: 4.0,
+            route_scale: 2.5,
+            steps: 6,
+            lr: 2e-2,
+            seed: 42,
+            run_id: "moe-4e".into(),
+        },
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(moe4.dropped_tokens, 0);
+    assert!(moe4.loss_end < moe4.loss_start);
+    assert_eq!(moe4.detach_exact_diff, 0.0);
+
+    let moe128_ckpt = dir.join("moe128.ckpt");
+    let moe128 = run_moe_training(
+        &MoeTrainConfig {
+            num_experts: 128,
+            top_k: 8,
+            hidden_dim: 8,
+            num_tokens: 4,
+            rank: 2,
+            alpha: 4.0,
+            route_scale: 2.5,
+            steps: 4,
+            lr: 2e-2,
+            seed: 42,
+            run_id: "moe-128e".into(),
+        },
+        None,
+        Some(&moe128_ckpt),
+    )
+    .unwrap();
+    assert_eq!(moe128.dropped_tokens, 0);
+    assert!(
+        moe128.empty_experts_seen > 0,
+        "128e/top-8 on 4 tokens must test empty experts"
+    );
+    assert!(moe128.loss_end < moe128.loss_start);
+    assert_eq!(moe128.detach_exact_diff, 0.0);
+    assert!(moe128_ckpt.is_file());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

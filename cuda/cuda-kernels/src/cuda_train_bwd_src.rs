@@ -726,4 +726,157 @@ extern "C" __global__ void tv_cuda_logp_scaled_bwd(
         }
     }
 }
+
+// 20. Synchronous GRPO clipped surrogate + exact full-vocab reverse KL backward (PT-11, N03, N06).
+// RowMetrics layout: [n_rows, 3] = {kl_val, obj_loss, is_clipped}.
+extern "C" __global__ void tv_cuda_grpo_kl_bwd(
+    const float* __restrict__ PolicyLogits,
+    const float* __restrict__ RefLogits,
+    const int* __restrict__ Targets,
+    const float* __restrict__ OldLogps,
+    const float* __restrict__ Advantages,
+    float* __restrict__ GradLogits,
+    float* __restrict__ RowMetrics,
+    uint32_t n_rows,
+    uint32_t vocab_size,
+    float clip_delta,
+    float beta_kl,
+    float inv_valid_tokens)
+{
+    uint32_t r = blockIdx.x;
+    if (r >= n_rows) return;
+
+    int tgt = Targets[r];
+    const float* prow = PolicyLogits + (uint64_t)r * (uint64_t)vocab_size;
+    const float* qrow = RefLogits + (uint64_t)r * (uint64_t)vocab_size;
+    float* grow = GradLogits + (uint64_t)r * (uint64_t)vocab_size;
+
+    if (tgt < 0 || (uint32_t)tgt >= vocab_size) {
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            grow[v] = 0.0f;
+        }
+        if (threadIdx.x == 0u) {
+            RowMetrics[(uint64_t)r * 3u + 0u] = 0.0f;
+            RowMetrics[(uint64_t)r * 3u + 1u] = 0.0f;
+            RowMetrics[(uint64_t)r * 3u + 2u] = 0.0f;
+        }
+        return;
+    }
+
+    __shared__ float sh_buf[256];
+    // Policy logsumexp
+    float lp_max = -3.402823466e+38f;
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        float val = prow[v];
+        if (val > lp_max) lp_max = val;
+    }
+    sh_buf[threadIdx.x] = lp_max;
+    __syncthreads();
+    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+        if (threadIdx.x < s && sh_buf[threadIdx.x + s] > sh_buf[threadIdx.x]) {
+            sh_buf[threadIdx.x] = sh_buf[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    float max_p = sh_buf[0];
+
+    float sum_p_loc = 0.0f;
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        sum_p_loc += expf(prow[v] - max_p);
+    }
+    sh_buf[threadIdx.x] = sum_p_loc;
+    __syncthreads();
+    for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+        if (threadIdx.x < s) sh_buf[threadIdx.x] += sh_buf[threadIdx.x + s];
+        __syncthreads();
+    }
+    float log_zp = max_p + logf(sh_buf[0]);
+
+    // Reference logsumexp + exact reverse KL(P || Q) when beta_kl > 0
+    float log_zq = 0.0f;
+    float kl_val = 0.0f;
+    if (beta_kl > 0.0f) {
+        float lq_max = -3.402823466e+38f;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            float val = qrow[v];
+            if (val > lq_max) lq_max = val;
+        }
+        sh_buf[threadIdx.x] = lq_max;
+        __syncthreads();
+        for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s && sh_buf[threadIdx.x + s] > sh_buf[threadIdx.x]) {
+                sh_buf[threadIdx.x] = sh_buf[threadIdx.x + s];
+            }
+            __syncthreads();
+        }
+        float max_q = sh_buf[0];
+
+        float sum_q_loc = 0.0f;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            sum_q_loc += expf(qrow[v] - max_q);
+        }
+        sh_buf[threadIdx.x] = sum_q_loc;
+        __syncthreads();
+        for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) sh_buf[threadIdx.x] += sh_buf[threadIdx.x + s];
+            __syncthreads();
+        }
+        log_zq = max_q + logf(sh_buf[0]);
+
+        float kl_loc = 0.0f;
+        for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+            float log_pv = prow[v] - log_zp;
+            float log_qv = qrow[v] - log_zq;
+            float pv = expf(log_pv);
+            kl_loc = fmaf(pv, (log_pv - log_qv), kl_loc);
+        }
+        sh_buf[threadIdx.x] = kl_loc;
+        __syncthreads();
+        for (uint32_t s = blockDim.x >> 1u; s > 0u; s >>= 1u) {
+            if (threadIdx.x < s) sh_buf[threadIdx.x] += sh_buf[threadIdx.x + s];
+            __syncthreads();
+        }
+        kl_val = sh_buf[0];
+    }
+
+    float new_logp = prow[(uint32_t)tgt] - log_zp;
+    float rho = expf(new_logp - OldLogps[r]);
+    float adv = Advantages[r];
+    float lo = 1.0f - clip_delta;
+    float hi = 1.0f + clip_delta;
+    float crho = (rho < lo) ? lo : ((rho > hi) ? hi : rho);
+    float unclipped = rho * adv;
+    float clipped = crho * adv;
+    float surr = unclipped;
+    float d_surr = adv;
+    float is_clipped = 0.0f;
+    if (unclipped > clipped) {
+        surr = clipped;
+        if (rho > lo && rho < hi) {
+            d_surr = adv;
+        } else {
+            d_surr = 0.0f;
+            is_clipped = 1.0f;
+        }
+    }
+
+    float coeff = -d_surr * rho;
+    for (uint32_t v = threadIdx.x; v < vocab_size; v += blockDim.x) {
+        float log_pv = prow[v] - log_zp;
+        float pv = expf(log_pv);
+        float dlp = (v == (uint32_t)tgt) ? (1.0f - pv) : (-pv);
+        float kl_g = 0.0f;
+        if (beta_kl > 0.0f) {
+            float log_qv = qrow[v] - log_zq;
+            kl_g = pv * ((log_pv - log_qv) - kl_val);
+        }
+        grow[v] = (coeff * dlp + beta_kl * kl_g) * inv_valid_tokens;
+    }
+
+    if (threadIdx.x == 0u) {
+        RowMetrics[(uint64_t)r * 3u + 0u] = kl_val;
+        RowMetrics[(uint64_t)r * 3u + 1u] = -surr + beta_kl * kl_val;
+        RowMetrics[(uint64_t)r * 3u + 2u] = is_clipped;
+    }
+}
 "#;
