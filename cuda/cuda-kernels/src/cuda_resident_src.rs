@@ -4,6 +4,10 @@
 //! Avoids `#include <cuda_fp16.h>` by using native PTX `cvt.f32.f16` / `cvt.rn.f16.f32` inline
 //! assembly (supported on every NVIDIA GPU since SM53), so dynamic `libnvrtc.so` compiles cleanly
 //! inside minimal containers even without `/usr/local/cuda/include`.
+//!
+//! Dynamic per-token scalars (`token_id`, `pos`) are read from an 8-byte device buffer
+//! `StepState = [token_id, pos]` so the entire multi-layer decode forward pass + argmax can be
+//! captured once into a single replayable CUDA Graph (`cuGraphLaunch`).
 
 /// Complete SM70-compatible CUDA C++ source for resident dense Transformer inference (FP16 & Q4_0).
 pub const CUDA_RESIDENT_SM70_SOURCE: &str = r#"
@@ -34,15 +38,17 @@ __device__ __forceinline__ float tv_warp_sum(float v) {
 }
 
 // 1. Token embedding lookup from resident FP16 embedding table [vocab_size, hidden_dim].
+// Reads `token_id = StepState[0]` so this kernel is 100% CUDA-Graph capturable.
 extern "C" __global__ void tv_cuda_embed_f16(
     const uint16_t* __restrict__ Embed,
     float* __restrict__ Hidden,
-    uint32_t token_id,
+    const uint32_t* __restrict__ StepState,
     uint32_t vocab_size,
     uint32_t hidden_dim)
 {
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= hidden_dim) return;
+    uint32_t token_id = StepState[0];
     uint32_t row = (token_id < vocab_size) ? token_id : (vocab_size - 1u);
     Hidden[gid] = tv_f16_to_f32(Embed[(uint64_t)row * (uint64_t)hidden_dim + gid]);
 }
@@ -153,21 +159,34 @@ extern "C" __global__ void tv_cuda_gemv_f16_bias(
     const uint16_t* w_row = W + (uint64_t)row * (uint64_t)k;
     float acc = 0.0f;
 
-    if ((k & 3u) == 0u) {
+    if ((k & 7u) == 0u) {
+        uint32_t k8 = k >> 3u;
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        const uint4* w8 = reinterpret_cast<const uint4*>(w_row);
+        for (uint32_t idx = lane; idx < k8; idx += 32u) {
+            uint4 wv = w8[idx];
+            float4 xa = x4[idx * 2u];
+            float4 xb = x4[idx * 2u + 1u];
+            acc = fmaf(xa.x, tv_f16_to_f32((uint16_t)(wv.x & 0xFFFFu)), acc);
+            acc = fmaf(xa.y, tv_f16_to_f32((uint16_t)(wv.x >> 16u)), acc);
+            acc = fmaf(xa.z, tv_f16_to_f32((uint16_t)(wv.y & 0xFFFFu)), acc);
+            acc = fmaf(xa.w, tv_f16_to_f32((uint16_t)(wv.y >> 16u)), acc);
+            acc = fmaf(xb.x, tv_f16_to_f32((uint16_t)(wv.z & 0xFFFFu)), acc);
+            acc = fmaf(xb.y, tv_f16_to_f32((uint16_t)(wv.z >> 16u)), acc);
+            acc = fmaf(xb.z, tv_f16_to_f32((uint16_t)(wv.w & 0xFFFFu)), acc);
+            acc = fmaf(xb.w, tv_f16_to_f32((uint16_t)(wv.w >> 16u)), acc);
+        }
+    } else if ((k & 3u) == 0u) {
         uint32_t k4 = k >> 2u;
         const float4* x4 = reinterpret_cast<const float4*>(X);
         const uint2* w4 = reinterpret_cast<const uint2*>(w_row);
         for (uint32_t idx = lane; idx < k4; idx += 32u) {
             float4 xv = x4[idx];
             uint2 wv = w4[idx];
-            uint16_t h0 = (uint16_t)(wv.x & 0xFFFFu);
-            uint16_t h1 = (uint16_t)(wv.x >> 16u);
-            uint16_t h2 = (uint16_t)(wv.y & 0xFFFFu);
-            uint16_t h3 = (uint16_t)(wv.y >> 16u);
-            acc = fmaf(xv.x, tv_f16_to_f32(h0), acc);
-            acc = fmaf(xv.y, tv_f16_to_f32(h1), acc);
-            acc = fmaf(xv.z, tv_f16_to_f32(h2), acc);
-            acc = fmaf(xv.w, tv_f16_to_f32(h3), acc);
+            acc = fmaf(xv.x, tv_f16_to_f32((uint16_t)(wv.x & 0xFFFFu)), acc);
+            acc = fmaf(xv.y, tv_f16_to_f32((uint16_t)(wv.x >> 16u)), acc);
+            acc = fmaf(xv.z, tv_f16_to_f32((uint16_t)(wv.y & 0xFFFFu)), acc);
+            acc = fmaf(xv.w, tv_f16_to_f32((uint16_t)(wv.y >> 16u)), acc);
         }
     } else {
         for (uint32_t idx = lane; idx < k; idx += 32u) {
@@ -182,11 +201,15 @@ extern "C" __global__ void tv_cuda_gemv_f16_bias(
     }
 }
 
-// 6. Vectorized Q4_0 GEMV with optional FP32 bias: 18-byte blocks (2B FP16 scale + 16B packed nibbles).
-// Launched with blockDim = (32, 4, 1) -> 4 warps = 4 output rows per block.
+// 6. 128-byte-coalesced split-array Q4_0 GEMV with 4 lanes per 32-element block:
+//    - W_scales: [n, blocks_per_row] FP16 scales
+//    - W_qs:     [n, blocks_per_row * 4] uint32_t packed nibbles (16 bytes/block, 100% aligned!)
+// Each warp step loads 32 * 4B = 128B contiguous uint32_t words across 8 blocks (100% coalesced
+// single L1/L2 cache line per warp, zero idle lanes even for hidden_dim=576).
 extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     const float* __restrict__ X,
-    const uint8_t* __restrict__ W,
+    const uint16_t* __restrict__ W_scales,
+    const uint32_t* __restrict__ W_qs,
     const float* __restrict__ Bias,
     float* __restrict__ Y,
     uint32_t k,
@@ -198,41 +221,56 @@ extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     uint32_t row = blockIdx.x * 4u + threadIdx.y;
     if (row >= n) return;
 
-    const uint8_t* row_ptr = W + (uint64_t)row * (uint64_t)blocks_per_row * 18ULL;
+    const uint16_t* sc_row = W_scales + (uint64_t)row * (uint64_t)blocks_per_row;
+    const uint32_t* qs_row = W_qs + (uint64_t)row * (uint64_t)blocks_per_row * 4ULL;
+    uint32_t total_words = blocks_per_row * 4u;
     float acc = 0.0f;
 
-    for (uint32_t b = lane; b < blocks_per_row; b += 32u) {
-        const uint8_t* blk = row_ptr + (uint64_t)b * 18ULL;
-        uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8u);
-        float d = tv_f16_to_f32(d_bits);
-        const uint8_t* qs = blk + 2;
-        uint32_t k_base = b * 32u;
-        float blk_acc = 0.0f;
-        if (k_base + 32u <= k) {
-            #pragma unroll
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                uint8_t packed = qs[j];
-                float q_lo = (float)((int)(packed & 0x0Fu) - 8);
-                float q_hi = (float)((int)(packed >> 4u) - 8);
-                blk_acc = fmaf(q_lo, X[k_base + j], blk_acc);
-                blk_acc = fmaf(q_hi, X[k_base + j + 16u], blk_acc);
-            }
-        } else {
-            for (uint32_t j = 0u; j < 16u; ++j) {
-                uint8_t packed = qs[j];
-                uint32_t i0 = k_base + j;
-                uint32_t i1 = i0 + 16u;
-                if (i0 < k) {
-                    float q_lo = (float)((int)(packed & 0x0Fu) - 8);
-                    blk_acc = fmaf(q_lo, X[i0], blk_acc);
-                }
-                if (i1 < k) {
-                    float q_hi = (float)((int)(packed >> 4u) - 8);
-                    blk_acc = fmaf(q_hi, X[i1], blk_acc);
-                }
-            }
+    if ((k & 31u) == 0u) {
+        const float4* x4 = reinterpret_cast<const float4*>(X);
+        for (uint32_t w_idx = lane; w_idx < total_words; w_idx += 32u) {
+            uint32_t b = w_idx >> 2u;
+            uint32_t sub = w_idx & 3u;
+            uint32_t word = qs_row[w_idx];
+            float d = tv_f16_to_f32(sc_row[b]);
+            float4 x_lo = x4[b * 8u + sub];
+            float4 x_hi = x4[b * 8u + 4u + sub];
+
+            float b0 = (float)((int)(word & 0x0Fu) - 8);
+            float b1 = (float)((int)((word >> 8u) & 0x0Fu) - 8);
+            float b2 = (float)((int)((word >> 16u) & 0x0Fu) - 8);
+            float b3 = (float)((int)((word >> 24u) & 0x0Fu) - 8);
+
+            float h0 = (float)((int)((word >> 4u) & 0x0Fu) - 8);
+            float h1 = (float)((int)((word >> 12u) & 0x0Fu) - 8);
+            float h2 = (float)((int)((word >> 20u) & 0x0Fu) - 8);
+            float h3 = (float)((int)((word >> 28u) & 0x0Fu) - 8);
+
+            float dot = fmaf(b0, x_lo.x, fmaf(b1, x_lo.y, fmaf(b2, x_lo.z, b3 * x_lo.w)));
+            dot = fmaf(h0, x_hi.x, fmaf(h1, x_hi.y, fmaf(h2, x_hi.z, fmaf(h3, x_hi.w, dot))));
+            acc = fmaf(d, dot, acc);
         }
-        acc = fmaf(d, blk_acc, acc);
+    } else {
+        for (uint32_t w_idx = lane; w_idx < total_words; w_idx += 32u) {
+            uint32_t b = w_idx >> 2u;
+            uint32_t sub = w_idx & 3u;
+            uint32_t word = qs_row[w_idx];
+            float d = tv_f16_to_f32(sc_row[b]);
+            uint32_t base_lo = b * 32u + sub * 4u;
+            uint32_t base_hi = base_lo + 16u;
+            float dot = 0.0f;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint8_t packed = (uint8_t)((word >> (j * 8u)) & 0xFFu);
+                if (base_lo + j < k) {
+                    dot = fmaf((float)((int)(packed & 0x0Fu) - 8), X[base_lo + j], dot);
+                }
+                if (base_hi + j < k) {
+                    dot = fmaf((float)((int)(packed >> 4u) - 8), X[base_hi + j], dot);
+                }
+            }
+            acc = fmaf(d, dot, acc);
+        }
     }
 
     float sum = tv_warp_sum(acc);
@@ -242,7 +280,7 @@ extern "C" __global__ void tv_cuda_gemv_q4_0_bias(
     }
 }
 
-// 7. Split-half NeoX RoPE on Q & K + write K & V into resident FP16 KV cache at `pos`.
+// 7. Split-half NeoX RoPE on Q & K + write K & V into resident FP16 KV cache at `pos = StepState[1]`.
 // Launched with grid = (ceil(half_dim/32), num_q_heads, 1), block = (32, 1, 1).
 extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     float* __restrict__ Q,
@@ -251,7 +289,7 @@ extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     const float* __restrict__ InvFreqs,
     uint16_t* __restrict__ K_cache,
     uint16_t* __restrict__ V_cache,
-    uint32_t pos,
+    const uint32_t* __restrict__ StepState,
     uint32_t head_dim,
     uint32_t num_q_heads,
     uint32_t num_kv_heads,
@@ -262,6 +300,7 @@ extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     uint32_t half_dim = head_dim >> 1u;
     if (i >= half_dim || head >= num_q_heads) return;
 
+    uint32_t pos = StepState[1];
     float angle = (float)pos * InvFreqs[i];
     float cs, sn;
     __sincosf(angle, &sn, &cs);
@@ -286,18 +325,18 @@ extern "C" __global__ void tv_cuda_rope_kv_write_f16(
     }
 }
 
-// 8. Split-KV 4-warp online-softmax Flash-Decoding over resident FP16 KV cache (0..=pos).
+// 8. Split-KV 4-warp online-softmax Flash-Decoding over resident FP16 KV cache (0..=StepState[1]).
 // Launched with grid = (num_q_heads, 1, 1), block = (128, 1, 1) (4 warps per head).
 extern "C" __global__ void tv_cuda_gqa_decode_f16kv(
     const float* __restrict__ Q,
     const uint16_t* __restrict__ K_cache,
     const uint16_t* __restrict__ V_cache,
     float* __restrict__ Out,
+    const uint32_t* __restrict__ StepState,
     uint32_t num_q_heads,
     uint32_t gqa_ratio,
     uint32_t head_dim,
-    uint32_t kv_dim,
-    uint32_t pos)
+    uint32_t kv_dim)
 {
     uint32_t qh = blockIdx.x;
     if (qh >= num_q_heads) return;
@@ -312,7 +351,7 @@ extern "C" __global__ void tv_cuda_gqa_decode_f16kv(
 
     uint32_t q_base = qh * head_dim;
     uint32_t kv_head = qh / gqa_ratio;
-    uint32_t kv_len = pos + 1u;
+    uint32_t kv_len = StepState[1] + 1u;
     float scale = rsqrtf((float)head_dim);
     uint32_t num_chunks = (head_dim + 31u) >> 5u;
 

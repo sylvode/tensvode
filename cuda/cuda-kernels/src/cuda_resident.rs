@@ -1,10 +1,10 @@
 //! GPU-resident NVIDIA CUDA autoregressive Transformer decode session (SM70 Volta V100 through
 //! SM120 Blackwell), compiled zero-SDK at runtime via `DynamicNvrtc` (or `nvcc --ptx` fallback).
 //!
-//! Uploads all Transformer weights once as transposed `[out_features, in_features]` FP16 or Q4_0
-//! device buffers, pre-allocates all activation scratch buffers and per-layer FP16 KV caches, and
-//! executes all layers + final RMSNorm + LM head on a single non-blocking CUDA stream per token
-//! with zero per-token allocation and zero intermediate CPU round-trips.
+//! Uploads all Transformer weights once as transposed `[out_features, in_features]` FP16 or
+//! 128B-coalesced split-array `Q4_0` device buffers, pre-allocates all activation scratch buffers
+//! and per-layer FP16 KV caches, and captures the entire multi-layer decode forward pass into
+//! replayable CUDA Graphs (`cuGraphLaunch`) so each generated token executes in a single GPU launch.
 
 #![allow(unsafe_code)]
 
@@ -18,7 +18,7 @@ use crate::cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 
 /// Number of weights per Q4_0 block.
 pub const CUDA_Q4_0_BLOCK_ELEMS: usize = 32;
-/// Byte size of one Q4_0 block (2-byte FP16 scale + 16 packed nibble bytes).
+/// Byte size of one packed Q4_0 block (2-byte FP16 scale + 16 packed nibble bytes).
 pub const CUDA_Q4_0_BLOCK_BYTES: usize = 18;
 
 /// Weight storage precision for resident CUDA linear projections.
@@ -151,69 +151,111 @@ pub fn pack_f32_to_f16_le(src: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Transposes `[in_features, out_features]` FP32 weights into `[out_features, in_features]` FP16 bytes.
+/// Cache-blocked transpose of `[in_features, out_features]` FP32 weights into
+/// `[out_features, in_features]` little-endian FP16 bytes.
 #[must_use]
 pub fn pack_f32_transposed_to_f16_le(
     weight_in_out: &[f32],
     in_features: usize,
     out_features: usize,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(in_features.saturating_mul(out_features).saturating_mul(2));
-    for col in 0..out_features {
-        for row in 0..in_features {
-            let v = weight_in_out[row * out_features + col];
-            out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+    let total = in_features.saturating_mul(out_features);
+    let mut out_u16 = vec![0_u16; total];
+    const TILE: usize = 32;
+    let mut r0 = 0_usize;
+    while r0 < in_features {
+        let r_end = (r0 + TILE).min(in_features);
+        let mut c0 = 0_usize;
+        while c0 < out_features {
+            let c_end = (c0 + TILE).min(out_features);
+            for r in r0..r_end {
+                let src_row = &weight_in_out[r * out_features..];
+                for c in c0..c_end {
+                    out_u16[c * in_features + r] = f32_to_f16_bits(src_row[c]);
+                }
+            }
+            c0 += TILE;
         }
+        r0 += TILE;
     }
-    out
+    let mut bytes = Vec::with_capacity(total.saturating_mul(2));
+    for h in out_u16 {
+        bytes.extend_from_slice(&h.to_le_bytes());
+    }
+    bytes
 }
 
-/// Transposes `[in_features, out_features]` FP32 weights into `[out_features, in_features]` Q4_0 blocks.
+/// Transposes `[in_features, out_features]` FP32 weights into 128B-coalesced split-array `Q4_0`:
+/// - `scales_bytes`: `[out_features, blocks_per_row]` little-endian FP16 scales
+/// - `qs_bytes`: `[out_features, blocks_per_row * 16]` packed nibble bytes (4-byte aligned words)
 #[must_use]
-pub fn pack_f32_transposed_to_q4_0(
+pub fn pack_f32_transposed_to_q4_0_split(
     weight_in_out: &[f32],
     in_features: usize,
     out_features: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, Vec<u8>) {
     if in_features == 0 || out_features == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let blocks_per_row = in_features.div_ceil(CUDA_Q4_0_BLOCK_ELEMS);
-    let mut out = Vec::with_capacity(
+    let mut scales_u16 = vec![0_u16; out_features.saturating_mul(blocks_per_row)];
+    let mut qs_bytes = vec![
+        0_u8;
         out_features
             .saturating_mul(blocks_per_row)
-            .saturating_mul(CUDA_Q4_0_BLOCK_BYTES),
-    );
-    let mut vals = [0.0_f32; CUDA_Q4_0_BLOCK_ELEMS];
+            .saturating_mul(16)
+    ];
 
-    for col in 0..out_features {
-        for b in 0..blocks_per_row {
-            let k_base = b * CUDA_Q4_0_BLOCK_ELEMS;
-            let mut max_abs = 0.0_f32;
-            for (j, slot) in vals.iter_mut().enumerate() {
-                let k = k_base + j;
-                let v = if k < in_features {
-                    weight_in_out[k * out_features + col]
-                } else {
-                    0.0
-                };
-                *slot = v;
-                let a = v.abs();
-                if a > max_abs {
-                    max_abs = a;
+    // Process 1 block of 32 input rows at a time so inner reads stride sequentially over `out_features`!
+    let mut tile_vals = vec![0.0_f32; CUDA_Q4_0_BLOCK_ELEMS * 64];
+    for b in 0..blocks_per_row {
+        let k_base = b * CUDA_Q4_0_BLOCK_ELEMS;
+        let k_len = (in_features - k_base).min(CUDA_Q4_0_BLOCK_ELEMS);
+        let mut c0 = 0_usize;
+        while c0 < out_features {
+            let c_len = (out_features - c0).min(64);
+            for j in 0..k_len {
+                let src = &weight_in_out[(k_base + j) * out_features + c0..];
+                for ci in 0..c_len {
+                    tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = src[ci];
                 }
             }
-            let d = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
-            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
-            out.extend_from_slice(&f32_to_f16_bits(d).to_le_bytes());
-            for j in 0..16 {
-                let q_lo = ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                let q_hi = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                out.push((q_lo & 0x0F) | ((q_hi & 0x0F) << 4));
+            if k_len < CUDA_Q4_0_BLOCK_ELEMS {
+                for ci in 0..c_len {
+                    for j in k_len..CUDA_Q4_0_BLOCK_ELEMS {
+                        tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = 0.0;
+                    }
+                }
             }
+            for ci in 0..c_len {
+                let col = c0 + ci;
+                let vals = &tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS..(ci + 1) * CUDA_Q4_0_BLOCK_ELEMS];
+                let mut max_abs = 0.0_f32;
+                for &v in vals {
+                    let a = v.abs();
+                    if a > max_abs {
+                        max_abs = a;
+                    }
+                }
+                let d = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
+                let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                scales_u16[col * blocks_per_row + b] = f32_to_f16_bits(d);
+                let qs_dst = &mut qs_bytes[(col * blocks_per_row + b) * 16..];
+                for j in 0..16 {
+                    let q_lo = ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    let q_hi = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                    qs_dst[j] = (q_lo & 0x0F) | ((q_hi & 0x0F) << 4);
+                }
+            }
+            c0 += c_len;
         }
     }
-    out
+
+    let mut scales_bytes = Vec::with_capacity(scales_u16.len().saturating_mul(2));
+    for s in scales_u16 {
+        scales_bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    (scales_bytes, qs_bytes)
 }
 
 fn f32_slice_to_le_bytes(slice: &[f32]) -> Vec<u8> {
@@ -244,25 +286,33 @@ struct ResidentCudaFuncs {
     argmax_f32: usize,
 }
 
+#[derive(Clone, Copy)]
+struct DeviceWeightMatrix {
+    /// For FP16: weight buffer. For Q4_0: FP16 scales buffer.
+    primary: u64,
+    /// For FP16: 0. For Q4_0: 4-byte-aligned packed nibble `qs` buffer.
+    aux: u64,
+}
+
 struct DeviceLayerBuffers {
     attn_norm: u64,
-    q_w: u64,
-    k_w: u64,
-    v_w: u64,
-    o_w: u64,
+    q_w: DeviceWeightMatrix,
+    k_w: DeviceWeightMatrix,
+    v_w: DeviceWeightMatrix,
+    o_w: DeviceWeightMatrix,
     q_bias: u64,
     k_bias: u64,
     v_bias: u64,
     ffn_norm: u64,
-    gate_w: u64,
-    up_w: u64,
-    down_w: u64,
+    gate_w: DeviceWeightMatrix,
+    up_w: DeviceWeightMatrix,
+    down_w: DeviceWeightMatrix,
     k_cache: u64,
     v_cache: u64,
 }
 
-/// Persistent GPU-resident CUDA decode session holding all weights, KV cache, and scratch buffers
-/// on a live NVIDIA GPU (`SM70` V100 through `SM120` Blackwell).
+/// Persistent GPU-resident CUDA decode session holding all weights, KV cache, scratch buffers,
+/// and single-launch captured CUDA Graphs on a live NVIDIA GPU (`SM70` V100 through `SM120`).
 pub struct CudaResidentDecodeSession {
     driver: Arc<DynamicCudaDriver>,
     primary_ctx: usize,
@@ -277,11 +327,11 @@ pub struct CudaResidentDecodeSession {
     allocations: Vec<u64>,
     d_embed: u64,
     d_final_norm: u64,
-    d_lm_head: u64,
+    d_lm_head: DeviceWeightMatrix,
     d_inv_freqs: u64,
     d_zero_bias: u64,
+    d_step_state: u64,
     layers: Vec<DeviceLayerBuffers>,
-    // Pre-allocated activation scratch buffers (zero per-token cuMemAlloc!).
     d_hidden: u64,
     d_normed: u64,
     d_q: u64,
@@ -294,16 +344,20 @@ pub struct CudaResidentDecodeSession {
     d_ffn_out: u64,
     d_logits: u64,
     d_argmax: u64,
+    graph_exec_logits: usize,
+    graph_exec_argmax: usize,
 }
 
-// SAFETY: Every GPU pointer/stream/module handle belongs exclusively to this session, and every
-// mutable method re-binds `primary_ctx` to the calling OS thread before issuing CUDA Driver calls.
+// SAFETY: Every GPU pointer/stream/module/graph handle belongs exclusively to this session, and
+// every mutable method re-binds `primary_ctx` to the calling OS thread before CUDA Driver calls.
 unsafe impl Send for CudaResidentDecodeSession {}
 
 impl Drop for CudaResidentDecodeSession {
     fn drop(&mut self) {
         let _ = self.driver.set_current_context(self.primary_ctx);
         let _ = self.driver.synchronize_stream(self.stream);
+        self.driver.graph_exec_destroy(self.graph_exec_argmax);
+        self.driver.graph_exec_destroy(self.graph_exec_logits);
         for &dptr in &self.allocations {
             let _ = self.driver.free_device_bytes(dptr);
         }
@@ -359,12 +413,20 @@ impl<'a> AllocTracker<'a> {
         in_dim: usize,
         out_dim: usize,
         precision: CudaResidentPrecision,
-    ) -> CoreResult<u64> {
-        let encoded = match precision {
-            CudaResidentPrecision::Fp16 => pack_f32_transposed_to_f16_le(w_in_out, in_dim, out_dim),
-            CudaResidentPrecision::Q4_0 => pack_f32_transposed_to_q4_0(w_in_out, in_dim, out_dim),
-        };
-        self.upload_bytes(&encoded)
+    ) -> CoreResult<DeviceWeightMatrix> {
+        match precision {
+            CudaResidentPrecision::Fp16 => {
+                let encoded = pack_f32_transposed_to_f16_le(w_in_out, in_dim, out_dim);
+                let primary = self.upload_bytes(&encoded)?;
+                Ok(DeviceWeightMatrix { primary, aux: 0 })
+            }
+            CudaResidentPrecision::Q4_0 => {
+                let (scales, qs) = pack_f32_transposed_to_q4_0_split(w_in_out, in_dim, out_dim);
+                let primary = self.upload_bytes(&scales)?;
+                let aux = self.upload_bytes(&qs)?;
+                Ok(DeviceWeightMatrix { primary, aux })
+            }
+        }
     }
 
     fn free_all(self) {
@@ -374,8 +436,20 @@ impl<'a> AllocTracker<'a> {
     }
 }
 
+struct UploadedSessionBuffers {
+    d_embed: u64,
+    d_final_norm: u64,
+    d_lm_head: DeviceWeightMatrix,
+    d_inv_freqs: u64,
+    d_zero_bias: u64,
+    d_step_state: u64,
+    dev_layers: Vec<DeviceLayerBuffers>,
+    scratch: [u64; 12],
+}
+
 impl CudaResidentDecodeSession {
-    /// Creates a live GPU-resident CUDA decode session on `driver` / `primary_ctx`.
+    /// Creates a live GPU-resident CUDA decode session on `driver` / `primary_ctx`, capturing
+    /// single-launch CUDA Graphs automatically unless `TV_CUDA_GRAPH=0`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         driver: Arc<DynamicCudaDriver>,
@@ -392,7 +466,7 @@ impl CudaResidentDecodeSession {
         driver.set_current_context(primary_ctx)?;
 
         let compiled =
-            compile_cuda_source_to_ptx(CUDA_RESIDENT_SM70_SOURCE, "tv_cuda_resident_sm70", sm)?;
+            compile_cuda_source_to_ptx(CUDA_RESIDENT_SM70_SOURCE, "tv_cuda_resident_sm70_v2", sm)?;
         let module = driver.load_module(&compiled.ptx_nul)?;
         let funcs = match resolve_resident_funcs(&driver, module) {
             Ok(f) => f,
@@ -409,16 +483,6 @@ impl CudaResidentDecodeSession {
             }
         };
 
-        struct UploadedSessionBuffers {
-            d_embed: u64,
-            d_final_norm: u64,
-            d_lm_head: u64,
-            d_inv_freqs: u64,
-            d_zero_bias: u64,
-            dev_layers: Vec<DeviceLayerBuffers>,
-            scratch: [u64; 12],
-        }
-
         let mut alloc = AllocTracker::new(&driver, stream);
         let init_res = (|| -> CoreResult<UploadedSessionBuffers> {
             let d_embed = alloc.upload_bytes(&pack_f32_to_f16_le(embed_table))?;
@@ -432,6 +496,7 @@ impl CudaResidentDecodeSession {
                 .collect();
             let d_inv_freqs = alloc.upload_f32(&inv_freqs)?;
             let d_zero_bias = alloc.alloc_zeroed(256)?;
+            let d_step_state = alloc.alloc_zeroed(16)?;
 
             let q_dim = spec.q_dim();
             let kv_dim = spec.kv_dim();
@@ -504,24 +569,26 @@ impl CudaResidentDecodeSession {
                 d_lm_head,
                 d_inv_freqs,
                 d_zero_bias,
+                d_step_state,
                 dev_layers,
                 scratch,
             })
         })();
 
-        match init_res {
+        let mut session = match init_res {
             Ok(UploadedSessionBuffers {
                 d_embed,
                 d_final_norm,
                 d_lm_head,
                 d_inv_freqs,
                 d_zero_bias,
+                d_step_state,
                 dev_layers,
                 scratch: s,
             }) => {
                 let vram_bytes = alloc.total_bytes;
                 let allocations = alloc.ptrs;
-                Ok(Self {
+                Self {
                     driver,
                     primary_ctx,
                     sm,
@@ -538,6 +605,7 @@ impl CudaResidentDecodeSession {
                     d_lm_head,
                     d_inv_freqs,
                     d_zero_bias,
+                    d_step_state,
                     layers: dev_layers,
                     d_hidden: s[0],
                     d_normed: s[1],
@@ -551,15 +619,59 @@ impl CudaResidentDecodeSession {
                     d_ffn_out: s[9],
                     d_logits: s[10],
                     d_argmax: s[11],
-                })
+                    graph_exec_logits: 0,
+                    graph_exec_argmax: 0,
+                }
             }
             Err(e) => {
                 alloc.free_all();
                 driver.unload_module(module);
                 driver.destroy_stream(stream);
-                Err(e)
+                return Err(e);
             }
+        };
+
+        let disable_graph = matches!(
+            std::env::var("TV_CUDA_GRAPH")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "0" | "false" | "off" | "no"
+        );
+        if !disable_graph {
+            session.try_capture_decode_graphs();
         }
+        Ok(session)
+    }
+
+    fn try_capture_decode_graphs(&mut self) {
+        if let Ok(exec) = self.capture_graph(false) {
+            self.graph_exec_logits = exec;
+        }
+        if let Ok(exec) = self.capture_graph(true) {
+            self.graph_exec_argmax = exec;
+        }
+    }
+
+    fn capture_graph(&self, include_argmax: bool) -> CoreResult<usize> {
+        self.driver.synchronize_stream(self.stream)?;
+        self.driver.stream_begin_capture(self.stream)?;
+        let enq = self.enqueue_forward_to_logits().and_then(|()| {
+            if include_argmax {
+                self.enqueue_argmax()
+            } else {
+                Ok(())
+            }
+        });
+        let graph = self.driver.stream_end_capture(self.stream)?;
+        if let Err(err) = enq {
+            self.driver.graph_destroy(graph);
+            return Err(err);
+        }
+        let exec = self.driver.graph_instantiate(graph);
+        self.driver.graph_destroy(graph);
+        exec
     }
 
     #[must_use]
@@ -582,22 +694,26 @@ impl CudaResidentDecodeSession {
         &self.compiler_used
     }
 
+    #[must_use]
+    pub const fn cuda_graph_active(&self) -> bool {
+        self.graph_exec_argmax != 0 && self.graph_exec_logits != 0
+    }
+
     pub fn reset_kv(&mut self) {
-        // KV attention reads strictly `0..=pos`, so resetting logical sequence position needs no memset.
         let _ = self.driver.set_current_context(self.primary_ctx);
     }
 
     fn enqueue_linear(
         &self,
         d_x: u64,
-        d_w: u64,
+        w: DeviceWeightMatrix,
         d_bias: u64,
         d_y: u64,
         k: usize,
         n: usize,
     ) -> CoreResult<()> {
         let mut x = d_x;
-        let mut w = d_w;
+        let mut w_pri = w.primary;
         let mut b = if d_bias != 0 {
             d_bias
         } else {
@@ -614,14 +730,13 @@ impl CudaResidentDecodeSession {
             CudaResidentPrecision::Fp16 => {
                 let mut params: [*mut c_void; 7] = [
                     (&raw mut x).cast(),
-                    (&raw mut w).cast(),
+                    (&raw mut w_pri).cast(),
                     (&raw mut b).cast(),
                     (&raw mut y).cast(),
                     (&raw mut ku).cast(),
                     (&raw mut nu).cast(),
                     (&raw mut has_b).cast(),
                 ];
-                // SAFETY: Parameter pointers match `tv_cuda_gemv_f16_bias` signature.
                 unsafe {
                     self.driver.launch_kernel_raw(
                         self.funcs.gemv_f16_bias,
@@ -634,10 +749,12 @@ impl CudaResidentDecodeSession {
                 }
             }
             CudaResidentPrecision::Q4_0 => {
+                let mut w_qs = w.aux;
                 let mut bpr = k.div_ceil(CUDA_Q4_0_BLOCK_ELEMS) as u32;
-                let mut params: [*mut c_void; 8] = [
+                let mut params: [*mut c_void; 9] = [
                     (&raw mut x).cast(),
-                    (&raw mut w).cast(),
+                    (&raw mut w_pri).cast(),
+                    (&raw mut w_qs).cast(),
                     (&raw mut b).cast(),
                     (&raw mut y).cast(),
                     (&raw mut ku).cast(),
@@ -645,7 +762,6 @@ impl CudaResidentDecodeSession {
                     (&raw mut bpr).cast(),
                     (&raw mut has_b).cast(),
                 ];
-                // SAFETY: Parameter pointers match `tv_cuda_gemv_q4_0_bias` signature.
                 unsafe {
                     self.driver.launch_kernel_raw(
                         self.funcs.gemv_q4_0_bias,
@@ -660,28 +776,23 @@ impl CudaResidentDecodeSession {
         }
     }
 
-    fn enqueue_forward_to_logits(&self, token_id: u32, pos: usize) -> CoreResult<()> {
-        if pos >= self.spec.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentDecodeSession position exceeds max_seq_len",
-            ));
-        }
+    fn enqueue_forward_to_logits(&self) -> CoreResult<()> {
         let h = self.spec.hidden_dim as u32;
         let q_dim = self.spec.q_dim();
         let kv_dim = self.spec.kv_dim();
         let mut vocab = self.spec.vocab_size as u32;
-        let mut tok = token_id;
         let mut hidden_u = h;
         let mut eps = self.spec.rms_eps;
+        let mut step_state = self.d_step_state;
 
-        // 1. Embedding lookup.
+        // 1. Embedding lookup reading `token_id = StepState[0]`.
         {
             let mut emb = self.d_embed;
             let mut dst = self.d_hidden;
             let mut params: [*mut c_void; 5] = [
                 (&raw mut emb).cast(),
                 (&raw mut dst).cast(),
-                (&raw mut tok).cast(),
+                (&raw mut step_state).cast(),
                 (&raw mut vocab).cast(),
                 (&raw mut hidden_u).cast(),
             ];
@@ -703,12 +814,10 @@ impl CudaResidentDecodeSession {
         let num_kv_u = self.spec.num_kv_heads as u32;
         let head_dim_u = self.spec.head_dim as u32;
         let kv_dim_u = kv_dim as u32;
-        let pos_u = pos as u32;
         let ffn_u = self.spec.ffn_dim as u32;
 
         // 2. Transformer layers.
         for layer in &self.layers {
-            // Pre-attention RMSNorm.
             {
                 let mut x = self.d_hidden;
                 let mut w = layer.attn_norm;
@@ -732,7 +841,6 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            // Q, K, V projections.
             self.enqueue_linear(
                 self.d_normed,
                 layer.q_w,
@@ -758,7 +866,6 @@ impl CudaResidentDecodeSession {
                 kv_dim,
             )?;
 
-            // RoPE + KV cache write.
             {
                 let mut q = self.d_q;
                 let mut k = self.d_k;
@@ -766,7 +873,7 @@ impl CudaResidentDecodeSession {
                 let mut inv = self.d_inv_freqs;
                 let mut kc = layer.k_cache;
                 let mut vc = layer.v_cache;
-                let mut p_u = pos_u;
+                let mut ss = self.d_step_state;
                 let mut hd_u = head_dim_u;
                 let mut nq_u = num_q_u;
                 let mut nkv_u = num_kv_u;
@@ -778,7 +885,7 @@ impl CudaResidentDecodeSession {
                     (&raw mut inv).cast(),
                     (&raw mut kc).cast(),
                     (&raw mut vc).cast(),
-                    (&raw mut p_u).cast(),
+                    (&raw mut ss).cast(),
                     (&raw mut hd_u).cast(),
                     (&raw mut nq_u).cast(),
                     (&raw mut nkv_u).cast(),
@@ -796,27 +903,26 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            // Split-KV online-softmax Flash-Decoding GQA.
             {
                 let mut q = self.d_q;
                 let mut kc = layer.k_cache;
                 let mut vc = layer.v_cache;
                 let mut out = self.d_attn_out;
+                let mut ss = self.d_step_state;
                 let mut nq_u = num_q_u;
                 let mut gr_u = gqa_ratio;
                 let mut hd_u = head_dim_u;
                 let mut kvd_u = kv_dim_u;
-                let mut p_u = pos_u;
                 let mut params: [*mut c_void; 9] = [
                     (&raw mut q).cast(),
                     (&raw mut kc).cast(),
                     (&raw mut vc).cast(),
                     (&raw mut out).cast(),
+                    (&raw mut ss).cast(),
                     (&raw mut nq_u).cast(),
                     (&raw mut gr_u).cast(),
                     (&raw mut hd_u).cast(),
                     (&raw mut kvd_u).cast(),
-                    (&raw mut p_u).cast(),
                 ];
                 unsafe {
                     self.driver.launch_kernel_raw(
@@ -830,7 +936,6 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            // O projection.
             self.enqueue_linear(
                 self.d_attn_out,
                 layer.o_w,
@@ -840,7 +945,6 @@ impl CudaResidentDecodeSession {
                 self.spec.hidden_dim,
             )?;
 
-            // Fused residual add + pre-FFN RMSNorm.
             {
                 let mut hid = self.d_hidden;
                 let mut delta = self.d_o_out;
@@ -866,7 +970,6 @@ impl CudaResidentDecodeSession {
                 }
             }
 
-            // SwiGLU Gate + Up + fused SiLU*Mul + Down.
             self.enqueue_linear(
                 self.d_normed,
                 layer.gate_w,
@@ -912,7 +1015,6 @@ impl CudaResidentDecodeSession {
                 self.spec.hidden_dim,
             )?;
 
-            // Post-FFN residual add.
             {
                 let mut dst = self.d_hidden;
                 let mut src = self.d_ffn_out;
@@ -968,21 +1070,7 @@ impl CudaResidentDecodeSession {
         )
     }
 
-    /// Runs one autoregressive token step on GPU and copies back the full `[vocab_size]` FP32 logits.
-    pub fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
-        self.driver.set_current_context(self.primary_ctx)?;
-        self.enqueue_forward_to_logits(token_id, pos)?;
-        let mut host_bytes = vec![0_u8; self.spec.vocab_size * 4];
-        self.driver
-            .memcpy_dtoh_async(&mut host_bytes, self.d_logits, self.stream)?;
-        self.driver.synchronize_stream(self.stream)?;
-        Ok(le_bytes_to_f32_vec(&host_bytes))
-    }
-
-    /// Runs one autoregressive token step + GPU argmax, copying back only 4 bytes (`u32` token ID).
-    pub fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
-        self.driver.set_current_context(self.primary_ctx)?;
-        self.enqueue_forward_to_logits(token_id, pos)?;
+    fn enqueue_argmax(&self) -> CoreResult<()> {
         let mut logits = self.d_logits;
         let mut out_tok = self.d_argmax;
         let mut vocab = self.spec.vocab_size as u32;
@@ -999,7 +1087,51 @@ impl CudaResidentDecodeSession {
                 0,
                 self.stream,
                 &mut params,
-            )?;
+            )
+        }
+    }
+
+    fn upload_step_state(&self, token_id: u32, pos: usize) -> CoreResult<()> {
+        if pos >= self.spec.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentDecodeSession position exceeds max_seq_len",
+            ));
+        }
+        let mut buf = [0_u8; 8];
+        buf[0..4].copy_from_slice(&token_id.to_le_bytes());
+        buf[4..8].copy_from_slice(&(pos as u32).to_le_bytes());
+        self.driver
+            .memcpy_htod_async(self.d_step_state, &buf, self.stream)
+    }
+
+    /// Runs one autoregressive token step on GPU and copies back the full `[vocab_size]` FP32 logits.
+    pub fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.upload_step_state(token_id, pos)?;
+        if self.graph_exec_logits != 0 {
+            self.driver
+                .launch_graph_exec(self.graph_exec_logits, self.stream)?;
+        } else {
+            self.enqueue_forward_to_logits()?;
+        }
+        let mut host_bytes = vec![0_u8; self.spec.vocab_size * 4];
+        self.driver
+            .memcpy_dtoh_async(&mut host_bytes, self.d_logits, self.stream)?;
+        self.driver.synchronize_stream(self.stream)?;
+        Ok(le_bytes_to_f32_vec(&host_bytes))
+    }
+
+    /// Runs one autoregressive token step + GPU argmax in a single CUDA Graph launch, copying back
+    /// only 4 bytes (`u32` token ID).
+    pub fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.upload_step_state(token_id, pos)?;
+        if self.graph_exec_argmax != 0 {
+            self.driver
+                .launch_graph_exec(self.graph_exec_argmax, self.stream)?;
+        } else {
+            self.enqueue_forward_to_logits()?;
+            self.enqueue_argmax()?;
         }
         let mut tok_bytes = [0_u8; 4];
         self.driver
@@ -1115,17 +1247,17 @@ mod tests {
     }
 
     #[test]
-    fn f16_and_q4_0_transposed_packing_roundtrip_accurately() {
+    fn f16_and_split_q4_0_transposed_packing_roundtrip_accurately() {
         assert_eq!(f32_to_f16_bits(0.0), 0x0000);
         assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
         assert_eq!(f32_to_f16_bits(-2.0), 0xC000);
 
-        let in_dim = 32;
-        let out_dim = 4;
+        let in_dim = 64;
+        let out_dim = 5;
         let mut w = vec![0.0_f32; in_dim * out_dim];
         for r in 0..in_dim {
             for c in 0..out_dim {
-                w[r * out_dim + c] = ((r as f32 - 16.0) / 16.0) * (0.25 * (c as f32 + 1.0));
+                w[r * out_dim + c] = ((r as f32 - 32.0) / 32.0) * (0.25 * (c as f32 + 1.0));
             }
         }
 
@@ -1140,18 +1272,23 @@ mod tests {
             }
         }
 
-        let packed_q4 = pack_f32_transposed_to_q4_0(&w, in_dim, out_dim);
-        assert_eq!(packed_q4.len(), out_dim * CUDA_Q4_0_BLOCK_BYTES);
+        let (scales, qs) = pack_f32_transposed_to_q4_0_split(&w, in_dim, out_dim);
+        let bpr = in_dim / 32;
+        assert_eq!(scales.len(), out_dim * bpr * 2);
+        assert_eq!(qs.len(), out_dim * bpr * 16);
         for c in 0..out_dim {
-            let blk = &packed_q4[c * 18..(c + 1) * 18];
-            let d = f16_bits_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
-            for j in 0..16 {
-                let p = blk[2 + j];
-                let v0 = d * (((p & 0x0F) as i32 - 8) as f32);
-                let v1 = d * (((p >> 4) as i32 - 8) as f32);
-                let tol = d * 0.55 + 1e-3;
-                assert!((v0 - w[j * out_dim + c]).abs() <= tol);
-                assert!((v1 - w[(j + 16) * out_dim + c]).abs() <= tol);
+            for b in 0..bpr {
+                let s_idx = (c * bpr + b) * 2;
+                let d = f16_bits_to_f32(u16::from_le_bytes([scales[s_idx], scales[s_idx + 1]]));
+                let q_blk = &qs[(c * bpr + b) * 16..(c * bpr + b + 1) * 16];
+                for j in 0..16 {
+                    let p = q_blk[j];
+                    let v0 = d * (((p & 0x0F) as i32 - 8) as f32);
+                    let v1 = d * (((p >> 4) as i32 - 8) as f32);
+                    let tol = d * 0.55 + 1e-3;
+                    assert!((v0 - w[(b * 32 + j) * out_dim + c]).abs() <= tol);
+                    assert!((v1 - w[(b * 32 + j + 16) * out_dim + c]).abs() <= tol);
+                }
             }
         }
     }

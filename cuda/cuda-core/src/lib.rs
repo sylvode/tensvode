@@ -357,10 +357,10 @@ impl ComputeBackend for CudaBackendHandle {
             precision,
         )?;
         eprintln!(
-            "[tv-cuda] resident decode active: {} ({}) quant={:?} vram={:.1} MiB compiler={}",
+            "[tv-cuda] resident decode active: {} quant={:?} graph={} vram={:.1} MiB compiler={}",
             self.profile.descriptor.name,
-            self.profile.sm.sm_arch_tag(),
             precision,
+            session.cuda_graph_active(),
             session.allocated_vram_bytes() as f64 / (1024.0 * 1024.0),
             session.compiler_used(),
         );
