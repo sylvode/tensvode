@@ -19,6 +19,7 @@ pub mod cuda_resident_quant;
 pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
 pub mod cuda_resident_tp;
+pub mod cuda_train_bwd;
 pub use cuda_gguf_kquant::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,
@@ -55,6 +56,7 @@ pub use cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 pub use cuda_resident_tp::{
     CUDA_RESIDENT_TP_ALLREDUCE_SOURCE, CudaResidentTpSession, CudaTpAllReduceMode,
 };
+pub use cuda_train_bwd::{CUDA_TRAIN_BACKWARD_SM70_SOURCE, CudaTrainBackwardSession};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};

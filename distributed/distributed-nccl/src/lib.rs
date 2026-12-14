@@ -61,6 +61,81 @@ pub fn prepare_nccl_device_collective_slice(
     Ok((slice, ticket.epoch()))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DistributedStepVote {
+    pub commit_approved: bool,
+    pub global_tokens: usize,
+    pub reduced_grads: Vec<f32>,
+    pub reject_reason: Option<&'static str>,
+}
+
+/// Two-phase distributed training step vote (`PT-12`, `R19`, `N09`):
+/// 1. Pre-reduction vote: every rank (including zero-token ranks) participates and verifies local finiteness.
+/// 2. Exact single SUM reduction divided ONCE by `global_tokens` (NEVER divided by `world_size`!).
+/// 3. Post-reduction vote: catches finite+finite -> Inf overflow (`3e38 + 3e38`) and forces unanimous rollback.
+pub fn two_phase_distributed_step_vote(
+    per_rank_tokens: &[usize],
+    per_rank_grad_sums: &[&[f32]],
+) -> CoreResult<DistributedStepVote> {
+    if per_rank_tokens.is_empty() || per_rank_tokens.len() != per_rank_grad_sums.len() {
+        return Err(CoreError::InvalidLayout(
+            "per_rank_tokens and per_rank_grad_sums must be non-empty and equal length",
+        ));
+    }
+    let dim = per_rank_grad_sums[0].len();
+    if per_rank_grad_sums.iter().any(|g| g.len() != dim) {
+        return Err(CoreError::InvalidLayout(
+            "mismatched gradient lengths across distributed ranks",
+        ));
+    }
+    // Phase 1: pre-reduction finite check across all ranks.
+    for g in per_rank_grad_sums {
+        if g.iter().any(|v| !v.is_finite()) {
+            return Ok(DistributedStepVote {
+                commit_approved: false,
+                global_tokens: 0,
+                reduced_grads: Vec::new(),
+                reject_reason: Some("pre_reduction_non_finite_gradient"),
+            });
+        }
+    }
+    let global_tokens: usize = per_rank_tokens.iter().sum();
+    if global_tokens == 0 {
+        return Ok(DistributedStepVote {
+            commit_approved: false,
+            global_tokens: 0,
+            reduced_grads: Vec::new(),
+            reject_reason: Some("zero_global_supervised_tokens"),
+        });
+    }
+    // Exact FP32 SUM across ranks (single normalization by global_tokens, never world_size).
+    let mut reduced = vec![0.0_f32; dim];
+    for g in per_rank_grad_sums {
+        for (dst, &v) in reduced.iter_mut().zip(g.iter()) {
+            *dst += v;
+        }
+    }
+    // Phase 2: post-reduction finite check (catches 3e38 + 3e38 -> Inf!).
+    if reduced.iter().any(|v| !v.is_finite()) {
+        return Ok(DistributedStepVote {
+            commit_approved: false,
+            global_tokens,
+            reduced_grads: Vec::new(),
+            reject_reason: Some("post_reduction_fp32_overflow"),
+        });
+    }
+    let inv_d = 1.0_f32 / (global_tokens as f32);
+    for v in &mut reduced {
+        *v *= inv_d;
+    }
+    Ok(DistributedStepVote {
+        commit_approved: true,
+        global_tokens,
+        reduced_grads: reduced,
+        reject_reason: None,
+    })
+}
+
 pub struct NcclCommunicatorStub {
     rank: usize,
     world_size: usize,
@@ -127,6 +202,33 @@ mod tests {
             stub.all_reduce_sum_f32(&[1.0, 2.0]),
             Err(CoreError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn r19_n09_two_phase_distributed_step_vote_handles_uneven_zero_rank_and_overflow() {
+        // N09: Uneven ranks (1, 3) with local sums (2.0, 3.0) -> exact global 5/4 = 1.25.
+        let v_ok = two_phase_distributed_step_vote(&[1, 3], &[&[2.0_f32], &[3.0_f32]]).unwrap();
+        assert!(v_ok.commit_approved && v_ok.global_tokens == 4);
+        assert!((f64::from(v_ok.reduced_grads[0]) - 1.25).abs() <= 1e-6);
+
+        // Zero-token rank participates in barrier with zero gradient contribution.
+        let v_zero = two_phase_distributed_step_vote(&[0, 2], &[&[0.0_f32], &[4.0_f32]]).unwrap();
+        assert!(v_zero.commit_approved && v_zero.global_tokens == 2);
+        assert!((f64::from(v_zero.reduced_grads[0]) - 2.0).abs() <= 1e-6);
+
+        // Post-reduction FP32 overflow (3e38 + 3e38 -> Inf) triggers unanimous rollback.
+        let v_ovf =
+            two_phase_distributed_step_vote(&[2, 2], &[&[3.0e38_f32], &[3.0e38_f32]]).unwrap();
+        assert!(!v_ovf.commit_approved);
+        assert_eq!(v_ovf.reject_reason, Some("post_reduction_fp32_overflow"));
+
+        // Pre-reduction NaN on any rank triggers unanimous rollback.
+        let v_nan = two_phase_distributed_step_vote(&[2, 2], &[&[1.0_f32], &[f32::NAN]]).unwrap();
+        assert!(!v_nan.commit_approved);
+        assert_eq!(
+            v_nan.reject_reason,
+            Some("pre_reduction_non_finite_gradient")
+        );
     }
 
     #[cfg(target_os = "linux")]

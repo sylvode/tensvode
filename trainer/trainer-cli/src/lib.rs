@@ -2,6 +2,8 @@
 //! lora | qlora | distill | prune | eval | export | verify`) and sole architectural adapter bridging
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
+pub mod rsi_advanced_pt;
+pub mod rsi_cli_post_train;
 pub mod rsi_contracts;
 pub mod rsi_data;
 pub mod rsi_eval;
@@ -9,8 +11,12 @@ pub mod rsi_export;
 pub mod rsi_json;
 pub mod rsi_lora;
 pub mod rsi_lora_attn;
+pub mod rsi_lora_multi;
 pub mod rsi_post_train;
+pub mod rsi_rollout_grpo;
 pub mod rsi_sft;
+pub mod rsi_templates_scorer;
+pub mod rsi_train_loop;
 
 use std::path::Path;
 
@@ -42,6 +48,7 @@ use rsi_data::ingest_prx_trajectory_jsonl;
 use rsi_eval::{run_real_classification_eval_with_adapter, run_real_generation_eval};
 use rsi_export::{export_candidate_artifact, verify_exported_candidate};
 use rsi_lora::{RealLoraConfig, run_real_lora_training};
+use rsi_lora_multi::{MultiLayerLoraConfig, run_multilayer_lora_training};
 use rsi_post_train::{RealDpoConfig, run_real_dpo_training};
 use rsi_sft::{RealSftConfig, TV_CKPT_KIND_RESUME, VersionedResumeCheckpoint, run_real_model_sft};
 
@@ -100,7 +107,7 @@ impl TeacherPredictor for EngineSdkTeacherAdapter<'_> {
     }
 }
 
-fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a str>> {
+pub(crate) fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a str>> {
     let prefix = format!("{flag}=");
     let mut found: Option<&'a str> = None;
     let mut i = 2_usize;
@@ -135,7 +142,7 @@ fn extract_opt_str<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a 
     Ok(found)
 }
 
-fn parse_opt_usize_strict(
+pub(crate) fn parse_opt_usize_strict(
     args: &[String],
     flag: &str,
     default: usize,
@@ -157,7 +164,7 @@ fn parse_opt_usize_strict(
     }
 }
 
-fn parse_opt_u64_strict(args: &[String], flag: &str, default: u64) -> CoreResult<u64> {
+pub(crate) fn parse_opt_u64_strict(args: &[String], flag: &str, default: u64) -> CoreResult<u64> {
     match extract_opt_str(args, flag)? {
         None => Ok(default),
         Some(raw) => raw
@@ -166,7 +173,7 @@ fn parse_opt_u64_strict(args: &[String], flag: &str, default: u64) -> CoreResult
     }
 }
 
-fn parse_opt_f64_strict(
+pub(crate) fn parse_opt_f64_strict(
     args: &[String],
     flag: &str,
     default: f64,
@@ -207,7 +214,9 @@ fn parse_opt_f32_strict(
 
 /// Validates `--backend <cpu|cuda|metal>` fail-closed (`PT-01`, `R07`):
 /// an explicit `--backend cuda` or `--backend metal` request NEVER silently falls back to CPU.
-fn resolve_training_backend(args: &[String]) -> CoreResult<(&'static str, &'static str)> {
+pub(crate) fn resolve_training_backend(
+    args: &[String],
+) -> CoreResult<(&'static str, &'static str)> {
     let req = extract_opt_str(args, "--backend")?.unwrap_or("cpu");
     match req.trim().to_ascii_lowercase().as_str() {
         "cpu" => Ok(("cpu", "cpu")),
@@ -227,7 +236,7 @@ fn resolve_training_backend(args: &[String]) -> CoreResult<(&'static str, &'stat
     }
 }
 
-fn validate_known_flags(
+pub(crate) fn validate_known_flags(
     args: &[String],
     allowed_value_flags: &[&str],
     allowed_bool_flags: &[&str],
@@ -271,7 +280,7 @@ fn validate_known_flags(
     Ok(())
 }
 
-fn has_flag(args: &[String], flag: &str) -> bool {
+pub(crate) fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().skip(2).any(|a| a == flag)
 }
 
@@ -747,22 +756,57 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 let out_dir = extract_opt_str(args, "--out")?
                     .ok_or(CoreError::Config("real LoRA requires --out <adapter-dir>"))?;
                 let manifest = extract_opt_str(args, "--manifest")?.map(Path::new);
+                let target_layer = extract_opt_str(args, "--target-layer")?
+                    .unwrap_or("lm_head")
+                    .to_string();
+                let run_id = extract_opt_str(args, "--run-id")?
+                    .unwrap_or("lora-run")
+                    .to_string();
+                let artifact_id = extract_opt_str(args, "--artifact-id")?
+                    .unwrap_or("lora-cand-1")
+                    .to_string();
+                if target_layer == "multi" {
+                    let mcfg = MultiLayerLoraConfig {
+                        rank,
+                        alpha,
+                        steps,
+                        max_seq_len,
+                        lr,
+                        seed,
+                        run_id,
+                        artifact_id,
+                    };
+                    let mrep = run_multilayer_lora_training(
+                        Path::new(model_path),
+                        Path::new(ds),
+                        manifest,
+                        Path::new(out_dir),
+                        &mcfg,
+                    )?;
+                    return Ok(format!(
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} steps={} supervised_tokens={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        mrep.schema_version,
+                        mrep.artifact_id,
+                        mrep.base_model_id,
+                        &mrep.base_sha256_after[..12],
+                        &mrep.bundle_sha256[..12],
+                        mrep.target_stats.len(),
+                        mrep.steps_executed,
+                        mrep.supervised_tokens,
+                        mrep.diag_loss_before,
+                        mrep.diag_loss_after,
+                    ));
+                }
                 let cfg = RealLoraConfig {
-                    target_layer: extract_opt_str(args, "--target-layer")?
-                        .unwrap_or("lm_head")
-                        .to_string(),
+                    target_layer,
                     rank,
                     alpha,
                     steps,
                     max_seq_len,
                     lr,
                     seed,
-                    run_id: extract_opt_str(args, "--run-id")?
-                        .unwrap_or("lora-run")
-                        .to_string(),
-                    artifact_id: extract_opt_str(args, "--artifact-id")?
-                        .unwrap_or("lora-cand-1")
-                        .to_string(),
+                    run_id,
+                    artifact_id,
                 };
                 let rep = run_real_lora_training(
                     Path::new(model_path),
@@ -985,18 +1029,23 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let cuda_compiled = cfg!(feature = "cuda");
             let metal_compiled = cfg!(feature = "metal");
             Ok(format!(
-                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_verified=false metal_feature_compiled={metal_compiled} metal_backward_verified=false formats=tv-lora-v1,tv-head-v1,TVCKPT17"
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_verified=false metal_feature_compiled={metal_compiled} metal_backward_verified=false formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
             ))
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | help"
+            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | export | verify | score | rft | grpo | rm | prm | ppo | bootstrap | help"
         )
         .to_string()),
-        _ => Err(CoreError::Config(
-            "unknown tv-train subcommand; run `tv-train help`",
-        )),
+        other => {
+            if let Some(out) = rsi_cli_post_train::try_execute_v21_subcommand(other, args)? {
+                return Ok(out);
+            }
+            Err(CoreError::Config(
+                "unknown tv-train subcommand; run `tv-train help`",
+            ))
+        }
     }
 }
 
@@ -1036,6 +1085,10 @@ mod rsi_tests;
 #[cfg(test)]
 #[path = "pt_v21_tests.rs"]
 mod pt_v21_tests;
+
+#[cfg(test)]
+#[path = "pt_v21_batch_tests.rs"]
+mod pt_v21_batch_tests;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

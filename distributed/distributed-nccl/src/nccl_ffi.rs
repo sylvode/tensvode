@@ -137,6 +137,59 @@ impl NcclCommGroup {
         self.comms.len()
     }
 
+    /// Executes grouped `ncclAllReduce(SUM, FP32)` over true per-rank GPU device pointers and
+    /// per-rank CUDA streams (`R19`, `S-19`: never passes Rust host `Vec` pointers as GPU memory).
+    pub fn grouped_device_all_reduce_sum_f32(
+        &self,
+        send_device_ptrs: &[u64],
+        recv_device_ptrs: &[u64],
+        count: usize,
+        per_rank_streams: &[usize],
+    ) -> CoreResult<()> {
+        let ws = self.comms.len();
+        if send_device_ptrs.len() != ws
+            || recv_device_ptrs.len() != ws
+            || per_rank_streams.len() != ws
+        {
+            return Err(CoreError::InvalidLayout(
+                "device pointer or stream count != world_size",
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        if send_device_ptrs.contains(&0) || recv_device_ptrs.contains(&0) {
+            return Err(CoreError::InvalidLayout(
+                "null CUDA device pointer rejected before ncclAllReduce",
+            ));
+        }
+        // SAFETY: Caller supplies live per-rank CUDA device pointers and per-rank streams.
+        unsafe {
+            if (self.lib.nccl_group_start)() != NCCL_SUCCESS {
+                return Err(CoreError::Unsupported("ncclGroupStart failed"));
+            }
+            for r in 0..ws {
+                let rc = (self.lib.nccl_all_reduce)(
+                    send_device_ptrs[r] as *const c_void,
+                    recv_device_ptrs[r] as *mut c_void,
+                    count,
+                    NCCL_TYPE_FLOAT32,
+                    NCCL_OP_SUM,
+                    self.comms[r],
+                    per_rank_streams[r],
+                );
+                if rc != NCCL_SUCCESS {
+                    let _ = (self.lib.nccl_group_end)();
+                    return Err(CoreError::Unsupported("ncclAllReduce(device) failed"));
+                }
+            }
+            if (self.lib.nccl_group_end)() != NCCL_SUCCESS {
+                return Err(CoreError::Unsupported("ncclGroupEnd failed"));
+            }
+        }
+        Ok(())
+    }
+
     /// Executes grouped `ncclAllReduce(SUM, FP32)` across all ranks in this group on `raw_streams`.
     pub fn grouped_all_reduce_sum_f32(
         &self,

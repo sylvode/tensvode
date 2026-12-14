@@ -2,8 +2,12 @@
 //! and `tv rerank` local inference & OpenAI-compatible HTTP serving subcommands.
 
 pub mod chat_repl;
+pub mod hotswap_manager;
 pub mod openai_serve;
 pub use chat_repl::run_cli_chat;
+pub use hotswap_manager::{
+    HotSwapSnapshotManager, HotSwapStatus, ServedSnapshot, SnapshotExecutionIdentity,
+};
 pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
     run_cli_serve_with_pd, run_cli_serve_with_runtime,

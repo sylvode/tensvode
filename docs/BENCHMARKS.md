@@ -15,8 +15,9 @@ Authoritative, live-updated performance ledger for Tensvode. Every new verified 
 | **NVIDIA A100-SXM4** | Ampere `SM80` (108 SMs, `cp.async`) | 80 GB HBM2e · 2,039 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + `B=64` prefill |
 | **NVIDIA GeForce RTX 3090** | Ampere `SM86` (82 SMs) | 24 GB GDDR6X · 936 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + Direct K-Quant |
 | **NVIDIA GeForce RTX 4090 (1× / 2×)** | Ada Lovelace `SM89` (128 SMs) | 24 GB GDDR6X · 1,008 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + Multi-GPU P2P `TP=2` |
-| **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + 35B MoE Slab |
-| **NVIDIA GeForce RTX 5090** | Blackwell `SM120` (170 SMs) | 32 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | CUDA Graph + Split-KV + 16B MoE Slab |
+| **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 35B MoE Resident |
+| **NVIDIA GeForce RTX 5090** | Blackwell `SM120` (170 SMs) | 32 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 16B MoE Resident |
+| **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `SM120` (188 SMs) | 96 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | cuBLAS Prefill + Multi-Slot `B=32` + 35B & 16B MoE Resident |
 
 ---
 
@@ -149,8 +150,29 @@ One unified zero-SDK NVRTC CUDA resident engine (`cuda_resident` + `cuda_gguf_kq
 | **`Qwen2.5-7B`** (`Q4_0Dp4a`, Sharded) | **2× RTX 4090** (`TV_CUDA_TP=2`, `PeerCopyAsync`) | **`197.07 tok/s`** (`5.1 ms/tok`, `5,987 MiB` total) | **+26.8%** vs single 4090 (`155.42 tok/s`), faster than single 5090 (`193.55 tok/s`) |
 | **`Qwen2.5-1.5B`** (`Q4_0`, Sharded) | **2× RTX 4090** (`TV_CUDA_TP=2`, `PeerCopyAsync`) | **`336.33 tok/s`** (`3.0 ms/tok`, 56 AllReduces/tok) | 100% character-identical greedy parity vs `TP=1` (`56 tok -> Eos`) |
 | **`Qwen2.5-1.5B`** (`FP16`, Sharded) | **2× RTX 4090** (`TV_CUDA_TP=2`, `PeerCopyAsync`) | **`231.03 tok/s`** (`4.3 ms/tok`, `3,892 MiB` total) | 100% character-identical greedy parity vs `TP=1` (`50 tok -> Eos`) |
-| **`Inkling-2-Mini-UD-Q4_K_M.gguf`** (`16 GB`, 128-Expert `NVFP4`/`Q5_K`/`Q8_0` MoE) | **RTX 5090 32 GB** (`CudaGgufSlabExecutor`, `27.9 GiB` budget) | **`9.17 tok/s`** (`7.99 s` load, `5.47 s` TTFT) | First NVIDIA Blackwell run, exact `7 * 8 = 56` QA |
-| **`Swift-Qwen4-35B-A3B-Q4_K_M.gguf`** (`36.1 GB`, 128-Expert Top-8 Hybrid MoE) | **H100 80 GB HBM3** (`CudaGgufSlabExecutor`, `70.8 GiB` budget) | **`4.47 tok/s`** (`9.43 s` load, `7.03 s` TTFT) | First NVIDIA H100 35B MoE run, exact `7 * 8 = 56` QA |
+| **`Inkling-2-Mini-UD-Q4_K_M.gguf`** (`16 GB`, 128-Expert `NVFP4`/`Q5_K`/`Q8_0` MoE) | **RTX 5090 32 GB** (`CudaGgufSlabExecutor` baseline, `85c1ce5`) | `9.17 tok/s` (`7.99 s` load, `5.47 s` TTFT) | First NVIDIA Blackwell baseline, exact `7 * 8 = 56` QA |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M.gguf`** (`36.1 GB`, 128-Expert Top-8 Hybrid MoE) | **H100 80 GB HBM3** (`CudaGgufSlabExecutor` baseline, `85c1ce5`) | `4.47 tok/s` (`9.43 s` load, `7.03 s` TTFT) | First NVIDIA H100 35B MoE baseline, exact `7 * 8 = 56` QA |
+
+### NVIDIA Wave 2 Resident MoE, cuBLAS Long-Prefill & Multi-Slot Continuous Batching (`56a1c15` / `abec9d6`)
+
+With zero-division 2D-grid `__shared__` GGML dequantization, eager cuBLAS Tensor Core prefill (`CUDA_PREFILL_MAX_CHUNK = 512`), `TV_MAX_SEQ_LEN` resident support, GPU-resident MoE executors (`cuda_inkling2`, `cuda_qwen4`), and GPU Prefix-Cache Multi-Slot Continuous Batching (`B = 1..32`):
+
+#### Resident Sparse MoE Breakthrough (`10x–30x` over `85c1ce5` Slab Baseline)
+
+| Model | NVIDIA GPU | Decode Throughput | TTFT | VRAM | Speedup vs Baseline |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`135.31 tok/s`** (`7.4 ms/tok`) | `111.0 ms` | `19.74 GiB` | **30.27x** (`4.47 -> 135.31`) |
+| **`Swift-Qwen4-35B-A3B-Q4_K_M`** (`36.1 GB`, 40L, 128E Top-8) | **H100 80 GB HBM3** (`sm_90`) | **`112.85 tok/s`** (`8.9 ms/tok`) | `136.1 ms` | `19.74 GiB` | **25.25x** decode · **51.65x** TTFT |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX 5090 32 GB** (`sm_120`) | **`115.85 tok/s`** (`8.6 ms/tok`) | `119.8 ms` | `15.83 GiB` | **12.63x** (`9.17 -> 115.85`) |
+| **`Inkling-2-Mini-UD-Q4_K_M`** (`16 GB`, 48L, 128E MoE) | **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`91.16 tok/s`** (`11.0 ms/tok`) | `154.2 ms` | `16.58 GiB` | **9.94x** (`max_seq = 32768`) |
+
+#### `Qwen2.5-7B-Instruct-Q4_K_M` cuBLAS Prefill A/B & Multi-Slot Continuous Batching (`B = 1..32`)
+
+| NVIDIA GPU | Short Decode (`TTFT`) | 1K Prefill `CUBLAS=0 -> 1` | 4K Prefill (`TV_MAX_SEQ_LEN=8192`) | Prefix Fork | Batch `B=1 / 8 / 16 / 32` (`tok/s`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **RTX PRO 6000 Blackwell 96 GB** (`sm_120`) | **`184.00 tok/s`** (`6.1 ms`) | **`273.3 ms`** | **`1,969.7 ms`** (`151.35 tok/s` dec) | `0.351 ms` | `26.77 / 205.07 / 390.77 /` **`804.61`** (`30.1x`) |
+| **H100 80 GB HBM3** (`sm_90`) | **`156.00 tok/s`** (`7.1 ms`) | `2,003.9 ms ->` **`265.1 ms`** (**7.56x**) | **`1,828.9 ms`** (fastest) | `0.141 ms` | `24.98 / 198.91 / 395.39 /` **`792.10`** (`31.7x`, 99.1%) |
+| **RTX 5090 32 GB** (`sm_120`) | **`191.73 tok/s`** (`56.8 ms`) | `2,379.4 ms ->` **`385.3 ms`** (**6.18x**) | **`3,229.8 ms`** | `0.141 ms` | `23.62 / 177.19 / 342.70 /` **`714.66`** (`30.2x`) |
 
 ---
 

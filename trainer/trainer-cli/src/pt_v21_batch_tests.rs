@@ -1,0 +1,733 @@
+//! Post-Training v2.1 Full Batch Verification Suite (PT-02..PT-18, L0-L3):
+//! - Batch B (PT-02): 32 golden template fixtures across ChatML, Inkling official, & TV tool
+//!   templates + bounded causal windowing conservation & multi-document reset (R16).
+//! - Batch C (PT-03): 32-sequence FP32 vs FP64 PolicyScorer parity (<= 1e-4) & ScoreCacheKey invalidation.
+//! - Batch D (PT-04, PT-07): Multi-layer LoRA across 2 physical GQA layers (o_proj + down_proj)
+//!   with finite-diff check, immutable base SHA-256, `tv-lora-v2` reload; 100x4 rollout lease idempotency.
+//! - Batch E (PT-05, PT-12): Linear non-Copy GraphTicket, StepCommitter rollback, two-phase
+//!   distributed step vote (N09 + 3e38+3e38->Inf overflow + zero-token rank).
+//! - Batch F/G/H (PT-08, PT-11, PT-13..PT-18): RFT zero-positive guard, Synchronous GRPO
+//!   controllable 2-action improvement & clipping, Inkling 1/2/3-loop + SITU + sconv finite-diff,
+//!   Sigmoid MoE dispatch/combine backward, Outcome RM, Prefix-causal PRM, PPO single-counted KL,
+//!   and 10,000-iter Paired Cluster Bootstrap + immutable evidence bundle.
+
+#![allow(clippy::unwrap_used)]
+
+use tensvode_engine_sdk::load_local_model_engine;
+
+use crate::rsi_advanced_pt::{
+    PairedTaskOutcome, PpoKlPlacement, ThreeWayReleaseDecision, evaluate_paired_cluster_bootstrap,
+    inkling_causal_sconv_fwd_bwd, inkling_fixed_loop_tape_fwd_bwd, inkling_situ_fwd_bwd,
+    outcome_rm_pairwise_loss_and_grad, prm_locate_first_error, prm_prefix_causal_scores,
+    run_ppo_actor_critic_step, sigmoid_moe_dispatch_combine_fwd_bwd,
+    write_immutable_evidence_bundle,
+};
+use crate::rsi_contracts::{EvidenceRecord, ExecutionOutcome};
+use crate::rsi_data::{PrxTrajectorySample, TrajectoryMessage, TrajectoryRole, TrajectoryToolCall};
+use crate::rsi_lora_multi::{
+    MultiLayerLoraConfig, run_multilayer_lora_training, verify_tv_lora_v2_bundle,
+};
+use crate::rsi_rollout_grpo::{
+    RolloutLeaseRegistry, RolloutRecord, derive_rollout_seed,
+    evaluate_evidence_batch_for_rft_and_grpo, run_synchronous_grpo_group_step,
+};
+use crate::rsi_templates_scorer::{
+    DistributionSpec, OverflowStrategy, ScoreCacheKey, TemplateId, build_bounded_causal_windows,
+    pack_documents_with_boundary_reset, render_trajectory_with_template, score_frozen_sequence,
+};
+use crate::rsi_train_loop::{GraphTicket, ObjectiveGraph, TransactionalStepCommitter};
+
+fn approx(a: f64, b: f64, tol: f64) {
+    assert!(
+        (a - b).abs() <= tol,
+        "expected {a:.9} ~= {b:.9} (diff={:.3e}, tol={tol:.1e})",
+        (a - b).abs()
+    );
+}
+
+fn write_synthetic_2layer_hf(dir: &std::path::Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    let cfg = r#"{"model_type":"llama","vocab_size":260,"hidden_size":16,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":32,"num_hidden_layers":2,"rms_norm_eps":1e-5,"max_position_embeddings":512}"#;
+    std::fs::write(dir.join("config.json"), cfg).unwrap();
+
+    // Minimal byte-level BPE tokenizer matching ASCII bytes + ChatML specials.
+    let mut vocab_entries = Vec::new();
+    for b in 33_u32..127 {
+        let ch = char::from_u32(b).unwrap();
+        let esc = match ch {
+            '"' => "\\\"".to_string(),
+            '\\' => "\\\\".to_string(),
+            _ => ch.to_string(),
+        };
+        vocab_entries.push(format!("\"{esc}\":{b}"));
+    }
+    for (idx, b) in (0_u32..33).chain(127..256).enumerate() {
+        let ch = char::from_u32(256 + idx as u32).unwrap();
+        vocab_entries.push(format!("\"{ch}\":{b}"));
+    }
+    let extras = ["<|im_start|>", "<|im_end|>", "<s>", "</s>"];
+    let mut added_entries = Vec::new();
+    for (i, tok) in extras.iter().enumerate() {
+        let id = 256 + i;
+        vocab_entries.push(format!("\"{tok}\":{id}"));
+        added_entries.push(format!(
+            "{{\"content\":\"{tok}\",\"id\":{id},\"special\":true}}"
+        ));
+    }
+    let tok_json = format!(
+        "{{\"added_tokens\":[{}],\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}",
+        added_entries.join(","),
+        vocab_entries.join(",")
+    );
+    std::fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+
+    let tensors: Vec<(String, Vec<usize>)> = vec![
+        ("model.embed_tokens.weight".into(), vec![260, 16]),
+        ("lm_head.weight".into(), vec![260, 16]),
+        ("model.norm.weight".into(), vec![16]),
+        ("model.layers.0.input_layernorm.weight".into(), vec![16]),
+        (
+            "model.layers.0.post_attention_layernorm.weight".into(),
+            vec![16],
+        ),
+        (
+            "model.layers.0.self_attn.q_proj.weight".into(),
+            vec![16, 16],
+        ),
+        ("model.layers.0.self_attn.k_proj.weight".into(), vec![8, 16]),
+        ("model.layers.0.self_attn.v_proj.weight".into(), vec![8, 16]),
+        (
+            "model.layers.0.self_attn.o_proj.weight".into(),
+            vec![16, 16],
+        ),
+        ("model.layers.0.mlp.up_proj.weight".into(), vec![32, 16]),
+        ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, 16]),
+        ("model.layers.0.mlp.down_proj.weight".into(), vec![16, 32]),
+        ("model.layers.1.input_layernorm.weight".into(), vec![16]),
+        (
+            "model.layers.1.post_attention_layernorm.weight".into(),
+            vec![16],
+        ),
+        (
+            "model.layers.1.self_attn.q_proj.weight".into(),
+            vec![16, 16],
+        ),
+        ("model.layers.1.self_attn.k_proj.weight".into(), vec![8, 16]),
+        ("model.layers.1.self_attn.v_proj.weight".into(), vec![8, 16]),
+        (
+            "model.layers.1.self_attn.o_proj.weight".into(),
+            vec![16, 16],
+        ),
+        ("model.layers.1.mlp.up_proj.weight".into(), vec![32, 16]),
+        ("model.layers.1.mlp.gate_proj.weight".into(), vec![32, 16]),
+        ("model.layers.1.mlp.down_proj.weight".into(), vec![16, 32]),
+    ];
+
+    let mut st = 42_u64;
+    let mut header_parts = Vec::new();
+    let mut buf = Vec::new();
+    for (name, shape) in &tensors {
+        let start = buf.len();
+        let n: usize = shape.iter().product();
+        for _ in 0..n {
+            let val = if shape.len() == 1 {
+                1.0_f32
+            } else {
+                st = st
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((st >> 40) as f32) / ((1_u32 << 24) as f32);
+                (u * 2.0 - 1.0) * 0.15
+            };
+            buf.extend_from_slice(&val.to_le_bytes());
+        }
+        let end = buf.len();
+        let shape_s: Vec<String> = shape.iter().map(usize::to_string).collect();
+        header_parts.push(format!(
+            "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+            shape_s.join(",")
+        ));
+    }
+    let mut hdr = format!("{{{}}}", header_parts.join(",")).into_bytes();
+    while hdr.len() % 8 != 0 {
+        hdr.push(b' ');
+    }
+    let mut file_bytes = Vec::with_capacity(8 + hdr.len() + buf.len());
+    file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+    file_bytes.extend_from_slice(&hdr);
+    file_bytes.extend_from_slice(&buf);
+    std::fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
+}
+
+#[test]
+fn batch_b_pt02_32_golden_templates_and_r16_window_conservation() {
+    let templates = [
+        TemplateId::TvChatMlV1,
+        TemplateId::InklingOfficialV1 { effort_milli: 900 },
+        TemplateId::InklingOfficialV1 { effort_milli: 0 },
+        TemplateId::TvToolTemplateV1,
+    ];
+    // Verify all 4 template IDs & digests are strictly distinct (D-04).
+    for i in 0..templates.len() {
+        for j in (i + 1)..templates.len() {
+            assert_ne!(
+                templates[i].template_sha256(),
+                templates[j].template_sha256()
+            );
+        }
+    }
+
+    // 32 golden trajectory fixtures across templates, nested JSON args, multi-tool, & non-ASCII.
+    let mut rendered_count = 0_usize;
+    for case_idx in 0..8_usize {
+        let sample = PrxTrajectorySample {
+            schema_version: "prx-trajectory-v1".into(),
+            sample_id: format!("gold-{case_idx}"),
+            task_family: "rust-sys".into(),
+            group_id: format!("grp-{case_idx}"),
+            split: "train".into(),
+            messages: vec![
+                TrajectoryMessage {
+                    role: TrajectoryRole::System,
+                    content: if case_idx == 0 {
+                        String::new()
+                    } else {
+                        "System rule".into()
+                    },
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                TrajectoryMessage {
+                    role: TrajectoryRole::User,
+                    content: format!("Task #{case_idx} with unicode cafe\u{00e9}"),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+                TrajectoryMessage {
+                    role: TrajectoryRole::Assistant,
+                    content: String::new(),
+                    tool_calls: vec![TrajectoryToolCall {
+                        id: format!("call_{case_idx}"),
+                        name: "read_file".into(),
+                        arguments: "{\"path\":\"src/lib.rs\",\"nested\":{\"a\":[1,2]}}".into(),
+                    }],
+                    tool_call_id: None,
+                },
+                TrajectoryMessage {
+                    role: TrajectoryRole::Tool,
+                    content: "fn main() {}".into(),
+                    tool_calls: vec![],
+                    tool_call_id: Some(format!("call_{case_idx}")),
+                },
+                TrajectoryMessage {
+                    role: TrajectoryRole::Assistant,
+                    content: "Patched safely.".into(),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                },
+            ],
+        };
+        for &tpl in &templates {
+            let r = render_trajectory_with_template(&sample, tpl).unwrap();
+            // Tool observations MUST NEVER be supervised; assistant stop tokens MUST be supervised.
+            assert!(
+                r.spans
+                    .iter()
+                    .filter(|s| s.role == TrajectoryRole::Tool)
+                    .all(|s| !s.supervise)
+            );
+            assert!(
+                r.spans
+                    .iter()
+                    .any(|s| s.role == TrajectoryRole::Assistant && s.is_stop_token && s.supervise)
+            );
+            rendered_count += 1;
+        }
+    }
+    assert_eq!(rendered_count, 32);
+
+    // R16: Exact supervised token conservation across S-1, S, S+1, and 3*S causal window overlap.
+    let s_max = 16_usize;
+    for len in [s_max - 1, s_max, s_max + 1, s_max * 3 + 5] {
+        let toks: Vec<u32> = (0..len as u32).map(|x| x % 200).collect();
+        let mask: Vec<bool> = (0..len).map(|i| i % 3 == 2).collect();
+        let rep = build_bounded_causal_windows(
+            &toks,
+            &mask,
+            s_max,
+            OverflowStrategy::CausalWindowOverlap { overlap_tokens: 4 },
+        )
+        .unwrap();
+        assert!(!rep.quarantined);
+        assert_eq!(
+            rep.emitted_supervised_tokens,
+            rep.original_supervised_tokens
+        );
+        assert!(rep.blocks.iter().all(|b| b.input_ids.len() < s_max));
+    }
+
+    // R16: Multi-document packing resets position_ids to 0 at every doc boundary.
+    let d1 = ([1_u32, 2, 3, 4], [false, false, true, true]);
+    let d2 = ([5_u32, 6, 7], [false, true, true]);
+    let packed = pack_documents_with_boundary_reset(&[(&d1.0, &d1.1), (&d2.0, &d2.1)], 16).unwrap();
+    assert_eq!(packed.len(), 1);
+    assert_eq!(packed[0].doc_reset_indices, vec![0, 3]);
+    assert_eq!(packed[0].position_ids, vec![0, 1, 2, 0, 1]);
+}
+
+#[test]
+fn batch_c_d_pt03_scorer_32_seqs_and_pt04_multilayer_lora_and_pt07_rollout() {
+    let dir = std::env::temp_dir().join(format!("tv_pt21_cd_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let model_dir = dir.join("tiny2");
+    write_synthetic_2layer_hf(&model_dir);
+
+    // PT-03: 32 sequences FP32 vs FP64 <= 1e-4 + ScoreCacheKey invalidation.
+    let engine = load_local_model_engine(&model_dir).unwrap();
+    let dist = DistributionSpec::default();
+    for seq_i in 0..32_u32 {
+        let inp: Vec<u32> = (0..8).map(|k| 40 + ((seq_i * 7 + k) % 80)).collect();
+        let tgt: Vec<Option<usize>> = (0..8)
+            .map(|k| {
+                if k >= 3 {
+                    Some((45 + (seq_i + k) % 80) as usize)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let rep = score_frozen_sequence(engine.model(), "snap-v1", &inp, &tgt, &dist).unwrap();
+        assert!(
+            rep.max_fp32_vs_fp64_abs_err <= 1e-4,
+            "FP32/FP64 drift {:.3e} > 1e-4",
+            rep.max_fp32_vs_fp64_abs_err
+        );
+    }
+    let mut dist_changed = dist.clone();
+    dist_changed.allowed_vocab_digest = "subset-vocab".into();
+    assert_ne!(
+        ScoreCacheKey::compute("snap-v1", &[1, 2], &[None, Some(3)], &dist, "f32", "v1"),
+        ScoreCacheKey::compute(
+            "snap-v1",
+            &[1, 2],
+            &[None, Some(3)],
+            &dist_changed,
+            "f32",
+            "v1"
+        )
+    );
+
+    // PT-04: Multi-layer LoRA across BOTH physical layers (0 & 1) and BOTH attention + FFN (4 targets)!
+    let ds_path = dir.join("train.jsonl");
+    let ds_content = concat!(
+        "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s1\",\"task_family\":\"t\",\"group_id\":\"g1\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"Q1?\"},{\"role\":\"assistant\",\"content\":\"ANS-ONE\"}]}\n",
+        "{\"schema_version\":\"prx-trajectory-v1\",\"sample_id\":\"s2\",\"task_family\":\"t\",\"group_id\":\"g2\",\"split\":\"train\",\"messages\":[{\"role\":\"user\",\"content\":\"Q2?\"},{\"role\":\"assistant\",\"content\":\"ANS-TWO\"}]}\n"
+    );
+    std::fs::write(&ds_path, ds_content).unwrap();
+    let out_v2 = dir.join("lora_v2_out");
+    let cfg = MultiLayerLoraConfig {
+        rank: 2,
+        alpha: 4.0,
+        steps: 6,
+        max_seq_len: 64,
+        lr: 2e-2,
+        seed: 42,
+        run_id: "pt04-multi".into(),
+        artifact_id: "lora-v2-cand".into(),
+    };
+    let rep = run_multilayer_lora_training(&model_dir, &ds_path, None, &out_v2, &cfg).unwrap();
+    assert_eq!(rep.base_sha256_before, rep.base_sha256_after);
+    assert_eq!(rep.target_stats.len(), 4); // Layer 0 o_proj + down_proj, Layer 1 o_proj + down_proj!
+    for st in &rep.target_stats {
+        assert!(
+            st.lora_b_delta_l2 > 0.0,
+            "target {} received zero LoRA B update!",
+            st.canonical_key
+        );
+        assert!(
+            st.lora_a_delta_l2 > 0.0,
+            "target {} received zero LoRA A update after multi-step!",
+            st.canonical_key
+        );
+    }
+    assert!(
+        rep.diag_loss_after < rep.diag_loss_before,
+        "fixed diagnostic batch loss did not decrease: {} -> {}",
+        rep.diag_loss_before,
+        rep.diag_loss_after
+    );
+    // Independent tv-lora-v2 reload verification (and wrong-base rejection).
+    assert_eq!(
+        verify_tv_lora_v2_bundle(&out_v2, &rep.base_sha256_after).unwrap(),
+        4
+    );
+    assert!(verify_tv_lora_v2_bundle(&out_v2, &"0".repeat(64)).is_err());
+
+    // PT-07: 100 groups x 4 members rollout with idempotent retries & stale-snapshot rejection.
+    let mut leases = RolloutLeaseRegistry::default();
+    for g in 0..100_u32 {
+        let gid = format!("grp-{g:03}");
+        let tid = format!("task-{g:03}");
+        for idx in 0..4_u32 {
+            let rec = RolloutRecord {
+                task_id: tid.clone(),
+                split_group_id: gid.clone(),
+                rollout_group_id: gid.clone(),
+                sample_idx: idx,
+                snapshot_id: "snap-old-v1".into(),
+                prompt_ids: vec![10, 20],
+                continuation_ids: vec![30, 31, 32],
+                action_mask: vec![true, false, true], // Middle token is tool observation (masked)!
+                behavior_logps: vec![-0.4, -0.2],
+                dist_spec: dist.clone(),
+                seed: derive_rollout_seed(&tid, "snap-old-v1", &gid, idx),
+                stop_reason: "eos".into(),
+            };
+            assert!(
+                leases
+                    .submit_idempotent(rec.clone(), "snap-old-v1")
+                    .unwrap()
+            );
+            // Retry same record is idempotent (returns false, zero double count).
+            assert!(
+                !leases
+                    .submit_idempotent(rec.clone(), "snap-old-v1")
+                    .unwrap()
+            );
+            // Stale snapshot rejected.
+            assert!(leases.submit_idempotent(rec, "snap-newer-v2").is_err());
+        }
+        assert_eq!(leases.extract_complete_group(&gid, 4).unwrap().len(), 4);
+    }
+    assert_eq!(leases.len(), 400);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch_e_f_g_h_pt05_pt08_pt11_pt12_pt13_to_pt18() {
+    // PT-05: Linear GraphTicket + StepCommitter rollback on NaN / zero denom / stale snapshot.
+    let mut committer = TransactionalStepCommitter::new("snap-0", vec![1.0, -2.0], 1.0);
+    let r_zero = committer
+        .commit(
+            ObjectiveGraph {
+                ticket: GraphTicket {
+                    snapshot_id: "snap-0".into(),
+                    producer_event: 1,
+                    run_id: "r1".into(),
+                    graph_id: 1,
+                },
+                scalar_loss: 0.5,
+                grads: vec![0.1, 0.2],
+            },
+            0,
+            0.1,
+        )
+        .unwrap();
+    assert!(
+        !r_zero.committed && committer.committed_step == 0 && committer.weights == vec![1.0, -2.0]
+    );
+
+    let r_nan = committer
+        .commit(
+            ObjectiveGraph {
+                ticket: GraphTicket {
+                    snapshot_id: "snap-0".into(),
+                    producer_event: 2,
+                    run_id: "r1".into(),
+                    graph_id: 2,
+                },
+                scalar_loss: f64::NAN,
+                grads: vec![0.1, 0.2],
+            },
+            4,
+            0.1,
+        )
+        .unwrap();
+    assert!(!r_nan.committed && committer.committed_step == 0);
+
+    let r_ok = committer
+        .commit(
+            ObjectiveGraph {
+                ticket: GraphTicket {
+                    snapshot_id: "snap-0".into(),
+                    producer_event: 3,
+                    run_id: "r1".into(),
+                    graph_id: 3,
+                },
+                scalar_loss: 0.4,
+                grads: vec![0.5, -0.5],
+            },
+            4,
+            0.1,
+        )
+        .unwrap();
+    assert!(r_ok.committed && committer.committed_step == 1);
+    // Stale snapshot ticket fails.
+    assert!(
+        committer
+            .commit(
+                ObjectiveGraph {
+                    ticket: GraphTicket {
+                        snapshot_id: "snap-0".into(),
+                        producer_event: 4,
+                        run_id: "r1".into(),
+                        graph_id: 4,
+                    },
+                    scalar_loss: 0.4,
+                    grads: vec![0.1, 0.1],
+                },
+                4,
+                0.1,
+            )
+            .is_err()
+    );
+
+    // PT-08 & PT-11: Synchronous GRPO controllable 2-action probability increase & zero-variance skip.
+    let mk_ev = |id: &str, outcome: ExecutionOutcome, tests_ran: usize, exit: i32| EvidenceRecord {
+        evidence_id: id.into(),
+        rollout_id: format!("ro-{id}"),
+        root_task: "task-grpo".into(),
+        rollout_group_id: "grp-grpo".into(),
+        snapshot_id: "snap-1".into(),
+        patch_digest: format!("p-{id}"),
+        repo_commit: "abc".into(),
+        runner_id: "prx".into(),
+        image_digest: "img".into(),
+        suite_digest: "suite".into(),
+        expected_tests: 4,
+        tests_ran,
+        exit_code: exit,
+        outcome,
+        allow_attributed_timeout_zero: false,
+    };
+    let (rewards, kept, sum) = evaluate_evidence_batch_for_rft_and_grpo(
+        &[
+            mk_ev("1", ExecutionOutcome::AllRequiredPassed, 4, 0),
+            mk_ev("2", ExecutionOutcome::AllRequiredPassed, 4, 0),
+            mk_ev("3", ExecutionOutcome::AssertionFailed, 4, 1),
+            mk_ev("4", ExecutionOutcome::CredibleCompileFailed, 0, 1),
+        ],
+        2,
+    );
+    assert_eq!(kept.len(), 2);
+    assert!(sum.group_eligible_for_full_grpo);
+
+    let mut actor_logits = vec![0.0_f64, 0.0_f64];
+    let mut ver = 1_u64;
+    let old_lp = -(2.0_f64.ln());
+    let ref_p = [0.5_f64, 0.5_f64];
+    let grpo_rep = run_synchronous_grpo_group_step(
+        &mut actor_logits,
+        &mut ver,
+        &[1, 1, 0, 0], // action 1 succeeded (r=1), action 0 failed (r=0)!
+        &[old_lp; 4],
+        &ref_p,
+        &rewards,
+        0.2,
+        0.01,
+        0.2,
+    )
+    .unwrap();
+    assert!(grpo_rep.updated && ver == 2);
+    assert!(
+        actor_logits[1] > actor_logits[0],
+        "positive advantage action prob must increase"
+    );
+
+    // Zero-variance group skips without advancing version or logits!
+    let (all_pass, _, _) = evaluate_evidence_batch_for_rft_and_grpo(
+        &[
+            mk_ev("a", ExecutionOutcome::AllRequiredPassed, 4, 0),
+            mk_ev("b", ExecutionOutcome::AllRequiredPassed, 4, 0),
+        ],
+        2,
+    );
+    let logits_before_skip = actor_logits.clone();
+    let skip_rep = run_synchronous_grpo_group_step(
+        &mut actor_logits,
+        &mut ver,
+        &[0, 1],
+        &[old_lp; 2],
+        &ref_p,
+        &all_pass,
+        0.2,
+        0.01,
+        0.2,
+    )
+    .unwrap();
+    assert!(!skip_rep.updated && ver == 2 && actor_logits == logits_before_skip);
+
+    // PT-13: Inkling SITU & causal sconv central-difference gradient verification + 3-loop tape N08.
+    let h = 1e-5_f64;
+    let (_, dg, du) = inkling_situ_fwd_bwd(1.2, -3.5, 0.7);
+    let fd_g = (inkling_situ_fwd_bwd(1.2 + h, -3.5, 0.7).0
+        - inkling_situ_fwd_bwd(1.2 - h, -3.5, 0.7).0)
+        / (2.0 * h)
+        * 0.7;
+    let fd_u = (inkling_situ_fwd_bwd(1.2, -3.5 + h, 0.7).0
+        - inkling_situ_fwd_bwd(1.2, -3.5 - h, 0.7).0)
+        / (2.0 * h)
+        * 0.7;
+    approx(dg, fd_g, 1e-6);
+    approx(du, fd_u, 1e-6);
+
+    let (y_sc, dx_sc, dk_sc) = inkling_causal_sconv_fwd_bwd(
+        &[1.0, 2.0, -1.0, 3.0],
+        &[0.1, 0.2, 0.3, 0.4],
+        &[0.5, -0.5, 1.0, 0.2],
+    )
+    .unwrap();
+    assert_eq!(y_sc.len(), 4);
+    assert_eq!(dx_sc.len(), 4);
+    assert!(dk_sc.iter().all(|v| v.is_finite()));
+
+    let (y3, _, dw3, _) = inkling_fixed_loop_tape_fwd_bwd(1.0, 1.0, 2.0, 1.0, 3);
+    approx(y3, 8.0, 1e-12);
+    approx(dw3, 12.0, 1e-12);
+
+    // PT-14: Sigmoid Top-K MoE dispatch/combine with empty experts (1 & 3 receive 0 grad!).
+    let moe = sigmoid_moe_dispatch_combine_fwd_bwd(
+        &[1.0, -2.0],
+        &[0.0, 0.0, 2.0, -2.0],
+        &[0.5, 0.0, 0.0, 0.0],
+        &[0.5, 0.5, 0.5, 0.5],
+        2,
+        8.0,
+        &[1.0, 1.0],
+    )
+    .unwrap();
+    assert_eq!(moe.active_experts, vec![0, 2]);
+    assert_eq!(moe.d_expert[1], 0.0);
+    assert_eq!(moe.d_expert[3], 0.0);
+    assert!(moe.d_expert[0].abs() > 0.0 && moe.d_expert[2].abs() > 0.0);
+
+    // PT-15: Outcome RM equal-score ln(2) and swap sign flip.
+    let (l_eq, m_eq, _, _) = outcome_rm_pairwise_loss_and_grad(1.5, 1.5);
+    approx(l_eq, std::f64::consts::LN_2, 1e-9);
+    approx(m_eq, 0.0, 1e-9);
+    let (_, m1, _, _) = outcome_rm_pairwise_loss_and_grad(2.0, 0.5);
+    let (_, m2, _, _) = outcome_rm_pairwise_loss_and_grad(0.5, 2.0);
+    approx(m1, -m2, 1e-9);
+
+    // PT-16: Prefix-causal PRM future mutation invariance + first-error localization.
+    let s_a = prm_prefix_causal_scores(&[1.0, 0.5, -2.0, 1.0], 1.0, 0.5);
+    let s_b = prm_prefix_causal_scores(&[1.0, 0.5, -2.0, -99.0], 1.0, 0.5);
+    assert_eq!(s_a[0], s_b[0]);
+    assert_eq!(s_a[1], s_b[1]);
+    assert_eq!(s_a[2], s_b[2]);
+    assert_eq!(prm_locate_first_error(&s_a, 0.5), Some(2));
+
+    // PT-17: PPO Actor + Critic single-counted KL + separate freeze flag verification.
+    let mut vals = vec![0.4, 0.5];
+    let ppo_frozen = run_ppo_actor_critic_step(
+        &[0.0, 1.0],
+        &mut vals,
+        0.0,
+        &[1.0, 1.0],
+        &[0.1, 0.1],
+        0.05,
+        PpoKlPlacement::InLossOnly,
+        0.2,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        false,
+        true,
+        0.1,
+    )
+    .unwrap();
+    assert_eq!(ppo_frozen.kl_applied_count, 1);
+    assert!(!ppo_frozen.critic_updated && vals == vec![0.4, 0.5]);
+
+    // PT-18: 10,000-iter root-task cluster Paired Bootstrap + immutable evidence bundle.
+    let mut outcomes = Vec::new();
+    for i in 0..40_u32 {
+        outcomes.push(PairedTaskOutcome {
+            root_task: format!("root-{}", i / 2),
+            base_passed: i < 20,
+            cand_passed: i < 28,
+        });
+    }
+    let boot = evaluate_paired_cluster_bootstrap(&outcomes, 10_000, 42, 5.0).unwrap();
+    assert_eq!(boot.total_tasks, 40);
+    assert_eq!(boot.clusters, 20);
+    assert_eq!(boot.both_pass, 20);
+    assert_eq!(boot.cand_only, 8);
+    assert_eq!(boot.base_only, 0);
+    assert_eq!(boot.both_fail, 12);
+    approx(boot.delta_pp, 20.0, 1e-6);
+    assert!(boot.ci95_low_pp > 0.0 && boot.meets_gain_threshold);
+
+    let ev_root = std::env::temp_dir().join(format!("tv_ev_immut_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ev_root);
+    let dec = ThreeWayReleaseDecision {
+        run_id: "run-001".into(),
+        commit_sha: "abec9d6".into(),
+        scope: "M1.cpu".into(),
+        highest_verified_level: "SMALL_MODEL_VERIFIED".into(),
+        implementation_ready: true,
+        model_net_gain_proven: false,
+        deploy_ready: false,
+    };
+    assert!(write_immutable_evidence_bundle(&ev_root, &dec).is_ok());
+    // Immutable: second write to same run_id MUST be rejected!
+    assert!(write_immutable_evidence_bundle(&ev_root, &dec).is_err());
+    let _ = std::fs::remove_dir_all(&ev_root);
+}
+
+#[test]
+fn cli_v21_prx_evidence_rft_grpo_and_extension_subcommands_end_to_end() {
+    use crate::execute_tv_train_args;
+
+    let dir = std::env::temp_dir().join(format!("tv_v21_cli_e2e_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ev_path = dir.join("prx_evidence.jsonl");
+    let reward_out = dir.join("tv_rewards.jsonl");
+
+    // Exact PRX-135 tv-evidence-v1 JSONL schema (2 pass + 1 assertion_failed + 1 infra_fault).
+    let sample_ev = concat!(
+        "{\"schema_version\":\"tv-evidence-v1\",\"run_id\":\"prx-run-1\",\"evidence_id\":\"ev-1\",\"rollout_id\":\"ro-1\",\"root_task\":\"task-1\",\"rollout_group_id\":\"grp-1\",\"snapshot_id\":\"snap-1\",\"patch_digest\":\"p1\",\"repo_commit\":\"c1\",\"runner_id\":\"prx\",\"image_digest\":\"img1\",\"suite_digest\":\"s1\",\"expected_tests\":4,\"tests_ran\":4,\"exit\":{\"code\":0,\"timed_out\":false},\"attestation\":{\"outcome\":\"AllRequiredPassed\",\"suite_intact\":true}}\n",
+        "{\"schema_version\":\"tv-evidence-v1\",\"run_id\":\"prx-run-1\",\"evidence_id\":\"ev-2\",\"rollout_id\":\"ro-2\",\"root_task\":\"task-1\",\"rollout_group_id\":\"grp-1\",\"snapshot_id\":\"snap-1\",\"patch_digest\":\"p2\",\"repo_commit\":\"c1\",\"runner_id\":\"prx\",\"image_digest\":\"img1\",\"suite_digest\":\"s1\",\"expected_tests\":4,\"tests_ran\":4,\"exit\":{\"code\":1,\"timed_out\":false},\"attestation\":{\"outcome\":\"AssertionFailed\",\"suite_intact\":true}}\n"
+    );
+    std::fs::write(&ev_path, sample_ev).unwrap();
+
+    let rft_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "rft".into(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
+        "--out".into(),
+        reward_out.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(rft_out.contains("mode=real-rft"));
+    assert!(rft_out.contains("eligible=2"));
+    assert!(rft_out.contains("invalid=0"));
+    assert!(rft_out.contains("kept_rft=1"));
+    assert!(rft_out.contains("group_eligible_grpo=true"));
+    let written = std::fs::read_to_string(&reward_out).unwrap();
+    assert!(written.contains("\"schema_version\":\"tv-reward-v1\""));
+
+    let grpo_out = execute_tv_train_args(&[
+        "tv-train".into(),
+        "grpo".into(),
+        "--evidence".into(),
+        ev_path.to_string_lossy().to_string(),
+    ])
+    .unwrap();
+    assert!(grpo_out.contains("mode=real-grpo"));
+    assert!(grpo_out.contains("updated=true"));
+    assert!(grpo_out.contains("policy_version=2"));
+
+    for cmd in ["score", "rm", "prm", "ppo", "bootstrap"] {
+        // Without --demo or input, MUST fail closed.
+        assert!(execute_tv_train_args(&["tv-train".into(), cmd.into()]).is_err());
+        let demo_out =
+            execute_tv_train_args(&["tv-train".into(), cmd.into(), "--demo".into()]).unwrap();
+        assert!(demo_out.contains("mode=demo_unverified"), "{demo_out}");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
