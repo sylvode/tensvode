@@ -1,0 +1,105 @@
+# Tensvode Hardware Benchmarks
+
+Authoritative, live-updated performance ledger for Tensvode. Every new verified measurement on local or remote hardware is appended here alongside its date, commit SHA, hardware profile, and runtime configuration.
+
+---
+
+## Hardware Testbeds
+
+| Machine | SoC / GPU | Unified Memory / Bandwidth | OS / Metal | Default Prefill Tile (`Inkling-2-Mini`) |
+| :--- | :--- | :--- | :--- | :---: |
+| **Apple M5 Max** | Apple10 GPU + Metal 4 NAX | 128 GB · 614 GB/s | macOS 26.6.2 · Metal 4.0 (`Apple10` + `Metal4`) | `B = 2048` (`metal4_nax=true`) |
+| **Apple M2 Max** | Apple8 GPU | 32 GB · 400 GB/s | macOS · Metal 3.x (`Apple8`) | `B = 1024` (`metal4_nax=false`) |
+
+---
+
+## 1. Inkling-2-Mini (`26.4B UD-Q4_K_M`, 48 Effective Layers)
+
+### Prefill & Long-Context Agent Progression (`tv serve`, OpenAI API)
+
+Workload:
+- **Short cold**: ~3.2K prompt tokens (`temp=0.0`, greedy).
+- **28K cold 55-tool**: `28,050` prompt tokens with 55 JSON tool schemas (`temp=0.0`, greedy).
+- **28K cached 55-tool**: `28,044` prompt tokens (`28,025` prefix-cache hit, `99.93%`) with real GPU-logits sampling (`temp=0.70`).
+
+#### Apple M5 Max (128 GB · Metal 4 NAX)
+
+| Metric | Pre-Wave 1 Baseline | Wave 1 (`b07d2f1`) | Wave 2 (`41f8d0e`) | Gain vs Wave 1 / Baseline |
+| :--- | :---: | :---: | :---: | :--- |
+| Peak Prefill (`B = 2048`) | ~650 tok/s | 1,417.4 tok/s (`1445 ms`) | **1,600.6 tok/s** (`1279.5 ms`) | **+12.9%** / **2.46x** |
+| Prefill at 28K Pos (`B = 2048`) | — | 1,024.6 tok/s | **1,109.8 tok/s** | **+8.3%** |
+| 28K Cold 55-Tool TTFT (`28,050` tok) | — | 25.06 s (avg 1,120 tok/s) | **22.79 s** (avg **1,231 tok/s**) | **-9.1%** (-2.27 s) |
+| 28K Cached 55-Tool (`temp=0.70`) | — | 284.5 ms TTFT · 41.87 tok/s | **285.0 ms TTFT · 42.02 tok/s** | Parity + live sampling |
+| 3.2K Cold (`3,236` tok, greedy) | — | — | **2.28 s TTFT · 48.84 tok/s** | `1,502.5 tok/s` first tile |
+
+> Note: On M5 Max (`b07d2f1`), disabling Metal 4 NAX (`TV_METAL4_NAX=0`, 64x64 `simdgroup_half8x8`) measured `992.5 tok/s` at `B=2048`, confirming a **1.43x–1.61x** speedup from Metal 4 NAX + Wave 2 optimizations with bit-equivalent greedy output.
+
+#### Apple M2 Max (32 GB · Metal 3 / Apple8)
+
+| Metric | Pre-Wave 1 Baseline | Wave 1 (`b07d2f1`) | Wave 2 (`41f8d0e`) | Gain vs Wave 1 / Baseline |
+| :--- | :---: | :---: | :---: | :--- |
+| Peak Prefill (`B = 1024`) | 246 tok/s | 359.7 tok/s (`2846 ms`) | **384.0 tok/s** (`2667 ms`) | **+6.8%** / **+56.1%** |
+| Prefill at 25.5K Pos (`B = 1024`) | — | 265.7 tok/s | **277.3 tok/s** (`271.9 tok/s` at 27.6K) | **+4.4%** |
+| Long Cold 55-Tool TTFT | — | 91.8 s (26K, avg 283 tok/s) | **95.65 s** (28,050 tok, avg **293.3 tok/s**) | Higher avg throughput at +2K ctx |
+| 28K Cached 55-Tool (`temp=0.70`) | — | 693.3 ms TTFT · 20.18 tok/s | **694.8 ms TTFT · 19.94 tok/s** | Parity + live sampling |
+| 3.2K Cold (`3,236` tok, greedy) | — | — | **11.58 s TTFT · 24.17 tok/s** | `maxTPTG = 832` on Apple8 |
+
+### Short-Context Decode & Speculative (`dspark`, M5 Max 128 GB)
+
+| Mode | Throughput | Latency / Notes |
+| :--- | :---: | :--- |
+| Resident `NVFP4`/`Q8_0` + GPU `dspark` Spec (`K = 3`, Code Refactor) | **`120.40 tok/s`** | `1.78x` over AR, 100% greedy bit-exact (fits 32 GB Mac) |
+| Single-CmdBuf Resident `NVFP4` + `Q8_0` Pure AR | **`76.43–79.4 tok/s`** | `149–212 ms` TTFT (`557 GB/s` LM head, `16.61 GB` footprint) |
+
+---
+
+## 2. Qwen4-35B-A3B (`UD-Q4_K_M` & `Swift-Qwen4-35B-A3B-Q4_K_M`)
+
+### Wave 2 Prefill Metal 4 NAX A/B (`Swift-Qwen4-35B-A3B-Q4_K_M`, M5 Max 128 GB, `41f8d0e`)
+
+All dense GEMMs (`tv_q4p_gemm64_q8_0/q4_0/f32`, `BM=64, BN=64, BK=32, 4-SG`) and all 8 MoE SGMM kernels (`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K` Gate+Up and Down) run on Metal 4 NAX (`TV_METAL4_NAX=1`) vs 64x64 FP16 `simdgroup_half8x8` (`TV_METAL4_NAX=0`).
+
+| Workload | `TV_METAL4_NAX=0` (FP16 SG-MM) | `TV_METAL4_NAX=1` (Metal 4 NAX) | NAX Speedup |
+| :--- | :---: | :---: | :---: |
+| ~2K Cold (`1,790` prompt tok, `48` gen) | `4.08 s` TTFT (`436.5 tok/s`) · `83.6 tok/s` gen | **`3.78 s` TTFT (`470.6 tok/s`)** · **`84.5 tok/s` gen** | **+7.8%** |
+| ~8K Cold (`7,728` prompt tok, `48` gen) | `15.33 s` TTFT (`502.4 tok/s`) · `78.1 tok/s` gen | **`13.62 s` TTFT (`565.8 tok/s`)** · **`76.2 tok/s` gen** | **+12.6%** |
+
+### Decode, MTP, Long-Context, Prefix Cache & NVMe SSD KV (M5 Max 128 GB)
+
+| Workload | Mode / Configuration | Throughput | Latency / Notes |
+| :--- | :--- | :---: | :--- |
+| Code Repair (`C4`) | `UD-Q4_K_M` + `TV_QWEN4_Q4_FAST=2` + MTP/Suffix | **`212.50 tok/s`** | `4.7 ms/tok` (`189.78 tok/s` bit-exact) |
+| Prose (`P1`) | `UD-Q4_K_M` + `TV_QWEN4_Q4_FAST=2` + `blk.40` MTP | **`154.19 tok/s`** | `6.5 ms/tok` (`140.91 tok/s` bit-exact) |
+| 20,441-tok Context | `B = 256` FA2 + Chunk32 DeltaNet + Split-KV | **`426.03 tok/s` prefill** | **`95.16 tok/s` decode** at 20K context |
+| 32K Multi-Turn Agent (27 turns) | GPU Blit Prefix Cache (L1) | **`99.8%` prefix hit** | `617 ms` TTFT at `32,063` tokens |
+| Cross-Restart SSD KV (Plaintext) | NVMe Extent (`TV_QWEN4_SSD_ENCRYPT=0`) | **`7.60 GB/s` W · `10.02 GB/s` R** | `281.5 ms` cold-restart TTFT (`9.10x` speedup) |
+| Cross-Restart SSD KV (Encrypted) | 8-Core ChaCha20-Poly1305 (`ENCRYPT=1`) | **`2.63 GB/s` W · `3.08 GB/s` R** | `309.2 ms` cold-restart TTFT (`8.28x` speedup) |
+
+---
+
+## 3. Small Dense Resident Metal Models (M5 Max 128 GB)
+
+| Model | Mode | Decode Throughput | Latency |
+| :--- | :--- | :---: | :---: |
+| **`Qwen2.5-0.5B-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
+| **`SmolLM2-135M-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
+
+---
+
+## 4. Microbenchmarks
+
+| Kernel / Primitive | Hardware | Throughput | Accuracy |
+| :--- | :--- | :---: | :--- |
+| Metal 4 NAX `mpp::tensor_ops::matmul2d` (`64x64x32`, FP16 -> FP32) | Apple M5 Max (`Apple10` / `Metal4`) | **`39.5 TFLOPS`** (`2.76x` over `simdgroup_half8x8`) | `max_diff = 1e-6` |
+| `lm_head` Q8_0 GEMV (4 rows/SG, 16 rows/TG) | Apple M5 Max (`614 GB/s` peak) | **`557 GB/s`** (`91%` of peak) | Bit-exact |
+| Batched Q8_0 GEMM (`M = 4..8`, 1 row/SG) | Apple M5 Max | **`552–563 GB/s`** | Bit-exact |
+
+---
+
+## 5. Chronological Verification Log
+
+| Date (UTC) | Commit | Hardware | Summary of Recorded Results |
+| :--- | :---: | :--- | :--- |
+| 2026-12-13 | `41f8d0e` | M5 Max 128 GB + M2 Max 32 GB | **Wave 2**: Inkling-2-Mini peak prefill **`1,600.6 tok/s`** (M5 Max, 28K cold `22.79 s`) / **`384.0 tok/s`** (M2 Max, 25.5K `277.3 tok/s`); Swift-Qwen4-35B-A3B Metal 4 NAX prefill **`565.8 tok/s`** at 8K (+12.6% over NAX=0); 54/54 Metal tests pass for `NAX=1` and `NAX=0`. |
+| 2026-12-13 | `b07d2f1` | M5 Max 128 GB + M2 Max 32 GB | **Wave 1**: 64x64 4-SG + Metal 4 NAX prefill + GPU logits sampling; Inkling-2-Mini `1,417.4 tok/s` (M5 Max, `25.06 s` 28K cold) / `359.7 tok/s` (M2 Max, `91.8 s` 26K cold); zero-LUT bit-ALU decode. |
+| 2026-12-12 | `v0.1.0` | M5 Max 128 GB | Initial verified Qwen4-35B-A3B (`212.50 tok/s` C4, `154.19 tok/s` P1, `426.03 tok/s` 20K prefill, `7.60/10.02 GB/s` SSD KV), Inkling-2-Mini (`120.40 tok/s` dspark, `79.4 tok/s` AR), Qwen2.5-0.5B (`502.55 tok/s`), SmolLM2-135M (`673.95 tok/s`). |

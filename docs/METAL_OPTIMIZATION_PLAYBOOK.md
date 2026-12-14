@@ -1,8 +1,9 @@
 # Apple Silicon Metal Optimization Playbook
 
 Empirically verified kernel design, memory-bandwidth, and verification rules for Tensvode's
-Apple Silicon Metal backends (compatible from Apple8 / M2 Max 32 GB through Metal 4 / M5 Max 128 GB;
-pure Metal 2.4/3.0 with zero `bfloat` and zero Apple9-only features).
+Apple Silicon Metal backends (compatible from Apple8 / M2 Max 32 GB through Metal 4 NAX / M5 Max
+128 GB; pure Metal 2.4/3.0 baseline with runtime Metal 4.0 `mpp::tensor_ops::matmul2d` upgrade
+on Apple10+ GPUs).
 
 ## 1. Shared Primitive Composition
 
@@ -45,6 +46,25 @@ All resident and batched verification shader libraries compose
      `pos_cache = u32::MAX`, and filter with `k_pos <= pos_m && (pos_m - k_pos) < window_limit`.
    - Allocate short-conv history rings with `hist_stride = (n_conv - 1) + MAX_VERIFY_BATCH` so
      speculative verification writes `[hlen..hlen + M]` without touching committed `[0..hlen]`.
+7. **Metal 4 Neural Accelerators (NAX) runtime path (`compile_with_optional_metal4_nax`)**:
+   - Check `supportsFamily(1010)` (`Apple10`) && `supportsFamily(5002)` (`Metal4`), compile with
+     `MTLLanguageVersion4_0` (`0x40000`), and include `<metal_tensor>` plus
+     `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>` behind `#ifdef TV_USE_METAL4_NAX`.
+   - Always specify `matmul2d_descriptor::mode::multiply_accumulate` (default `mode::multiply`
+     overwrites the accumulator on every `K` tile).
+   - Use `_Pragma("clang loop unroll(full)")` (never `#pragma`) inside preprocessor `#define`
+     macros; iterate `cT.get_multidimensional_index(i)` (`[col_n, row_m]`) directly in registers
+     to eliminate epilogue threadgroup SRAM (`8 KB` total TG SRAM, `39.5 TFLOPS` on M5 Max).
+8. **Apple Metal TBAA strict-aliasing & Apple8 register pressure**:
+   - Never alias `threadgroup half` and `threadgroup float` storage around `simdgroup_load/store`;
+     keep a dedicated small `threadgroup float tg_ep[...]` epilogue staging tile.
+   - In `64x64` 4-SG `simdgroup_half8x8` tiles, stream `bj` column-by-column inside the `nj` loop
+     to keep register pressure low on Apple8 (M2 Max `maxTPTG = 832`).
+   - Store high-bandwidth MoE prefill scratch (`moe_hidden`, `moe_down_parts`) as `half` to cut
+     intermediate DRAM traffic in half (`10.75 GB/tile` saved on `B = 2048`).
+   - For single-token decode GEMV (`M = 1`), prefer pure bit-ALU NVFP4 decode (`ink2_decode_ue4m3`
+     + `ink2_decode_fp4x8`) over divergent constant-table LUT gathers to avoid constant-cache
+     serialization across lanes.
 
 ## 3. Diagnostic & Anti-Vacuous-Pass Discipline
 

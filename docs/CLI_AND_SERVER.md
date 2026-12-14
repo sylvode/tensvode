@@ -65,6 +65,8 @@ Responses include `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total
 | `TV_QWEN4_MAX_SEQ_LEN` | `32768` | Maximum sequence length budget for paged KV allocation (grows dynamically in 4,096-token pages). |
 | `TV_METAL_QUANT` | `fp16` | For dense HuggingFace/GGUF models: set to `q4` for `Q4_0` resident Metal execution. |
 | `TV_METAL_KV_INT8` | `0` | For dense resident Metal models: set to `1` for INT8 KV cache compression. |
+| `TV_METAL4_NAX` | `auto` | Enabled automatically on Apple10+ / Metal 4 GPUs (M5 Max+) to accelerate prefill dense GEMMs and MoE SGMM via `mpp::tensor_ops::matmul2d`. Set to `0` to force the Metal 3 `simdgroup_half8x8` path for A/B benchmarking. |
+| `TV_INKLING2_PROFILE` | `0` | Set to `1` to print per-tile prefill (`[ink2-prefill]`) and per-step decode (`[ink2-prof]`) GPU hardware timestamps. |
 
 ### Reasoning & Structured Generation
 
