@@ -10,7 +10,11 @@ Authoritative, live-updated performance ledger for Tensvode. Every new verified 
 | :--- | :--- | :--- | :--- | :---: |
 | **Apple M5 Max** | Apple10 GPU + Metal 4 NAX | 128 GB · 614 GB/s | macOS 26.6.2 · Metal 4.0 (`Apple10` + `Metal4`) | `B = 2048` (`metal4_nax=true`) |
 | **Apple M2 Max** | Apple8 GPU | 32 GB · 400 GB/s | macOS · Metal 3.x (`Apple8`) | `B = 1024` (`metal4_nax=false`) |
-| **NVIDIA Tesla V100-SXM2** | Volta `SM70` (80 SMs, FP16 HMMA) | 32 GB HBM2 · 900 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + 8-warp fused decode |
+| **NVIDIA Tesla V100-SXM2** | Volta `SM70` (80 SMs, FP16 HMMA) | 32 GB HBM2 · 900 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + `B=64` tiled prefill |
+| **NVIDIA A100-SXM4** | Ampere `SM80` (108 SMs, `cp.async`) | 80 GB HBM2e · 2,039 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + `B=64` tiled prefill |
+| **NVIDIA GeForce RTX 4090** | Ada Lovelace `SM89` (128 SMs) | 24 GB GDDR6X · 1,008 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + `B=64` tiled prefill |
+| **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 (`nvrtc` Zero-SDK) | CUDA Graph + `B=64` tiled prefill |
+| **NVIDIA GeForce RTX 5090** | Blackwell `SM120` (170 SMs) | 32 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 (`nvrtc` Zero-SDK) | CUDA Graph + `B=64` tiled prefill |
 
 ---
 
@@ -102,6 +106,26 @@ Compiled zero-SDK at runtime via `libnvrtc.so` (`sm_70` PTX cached on disk) with
 
 > Live `tv serve` on V100 confirmed `backend == receipt.backend == "cuda-resident"` with `is_demo=false` and sorted shard SHA-256 receipts, and `scripts/verify_rsi_j1_j2_j3.py` (`gqa_blocks.29.o_proj` LoRA on `SmolLM2-135M-Instruct`) passed all checks with byte-exact parity against Apple M5 Max Metal (`val_loss 5.1108 → 1.0986`, `ppl 165.81 → 3.00`, `rollback_exact_match=true`).
 
+### Batched Tiled GPU Prefill A/B (`B = 64`, `1f6a4af`, Tesla V100-SXM2-32GB, ~1K Prompt)
+
+| Model & Precision | `TV_CUDA_BATCH_PREFILL=0` TTFT | `TV_CUDA_BATCH_PREFILL=1` TTFT | Prefill Speedup | Greedy Output Parity |
+| :--- | :---: | :---: | :---: | :---: |
+| **`SmolLM2-135M-Instruct`** (`Q4_0`) | `12,813.4 ms` | **`374.5 ms`** | **34.2x** | 100% Bit-Exact |
+| **`SmolLM2-135M-Instruct`** (`FP16`) | `12,980.5 ms` | **`851.9 ms`** | **15.2x** | 100% Bit-Exact |
+| **`Qwen2.5-0.5B-Instruct`** (`Q4_0`) | `9,157.7 ms` | **`564.3 ms`** | **16.2x** | 100% Bit-Exact |
+| **`Qwen2.5-1.5B-Instruct`** (`Q4_0`) | `18,732.1 ms` | **`1,394.7 ms`** | **13.4x** | 100% Bit-Exact |
+| **`Qwen2.5-1.5B-Instruct`** (`FP16`) | `21,052.6 ms` | **`1,639.1 ms`** | **12.8x** | 100% Bit-Exact |
+
+### Cross-Generation NVIDIA CUDA Leaderboard (`SM70` → `SM120`, Zero-SDK NVRTC + CUDA Graph + `B=64` Prefill, `1f6a4af`)
+
+| NVIDIA GPU (Arch) | `SmolLM2-135M` `Q4_0` | `Qwen2.5-0.5B` `Q4_0` (Short / 1K TTFT) | `Qwen2.5-1.5B` `Q4_0` (Short / 1K TTFT) | `Qwen2.5-1.5B` `FP16` (Decode / Eff. BW) |
+| :--- | :---: | :---: | :---: | :---: |
+| **RTX 5090 32 GB** (`sm_120`, Blackwell) | — | **`1,126.61 tok/s`** (`9.5 ms`) / **`278.5 ms`** | **`618.38 tok/s`** (`19.9 ms`) / **`685.3 ms`** | **`375.67 tok/s`** (**`1,157 GB/s`**) |
+| **RTX 4090 24 GB** (`sm_89`, Ada) | **`938.75 tok/s`** (`6.4 ms`) | **`836.54 tok/s`** (`11.1 ms`) / **`326.4 ms`** | **`510.82 tok/s`** (`23.4 ms`) / **`780.4 ms`** | **`239.03 tok/s`** (`736 GB/s`) |
+| **H100 80 GB HBM3** (`sm_90`, Hopper) | **`571.93 tok/s`** (`7.4 ms`) | **`616.25 tok/s`** (`12.4 ms`) / **`379.3 ms`** | **`346.80 tok/s`** (`25.0 ms`) / **`843.2 ms`** | **`339.91 tok/s`** (**`1,047 GB/s`**) |
+| **Tesla V100-SXM2 32 GB** (`sm_70`, Volta) | **`501.09 tok/s`** (`10.6 ms`) | **`527.85 tok/s`** (`20.2 ms`) / **`564.3 ms`** | **`235.43 tok/s`** (`48.7 ms`) / **`1,394.7 ms`** | **`178.84 tok/s`** (`551 GB/s`) |
+| **A100-SXM4 80 GB** (`sm_80`, Ampere) | `448.5 ms` (1K TTFT) | **`467.81 tok/s`** (`18.4 ms`) / **`558.0 ms`** | **`225.66 tok/s`** (`36.8 ms`) / **`1,243.9 ms`** | **`248.25 tok/s`** (`765 GB/s`) |
+
 ---
 
 ## 4. Microbenchmarks
@@ -131,6 +155,7 @@ Verified end-to-end on local Apple M5 Max (`128 GB`) using separate OS processes
 
 | Date (UTC) | Commit | Hardware | Summary of Recorded Results |
 | :--- | :---: | :--- | :--- |
+| 2026-12-14 | `1f6a4af` | NVIDIA V100 (`SM70`) + A100 (`SM80`) + RTX 4090 (`SM89`) + H100 (`SM90`) + RTX 5090 (`SM120`) | **5-Generation NVIDIA CUDA Sweep + `B=64` Batched Tiled Prefill**: V100 1K prefill **12.8x–34.2x faster** (`374.5 ms` SmolLM2 Q4, `564.3 ms` Qwen2.5-0.5B Q4, `1,394.7 ms` Qwen2.5-1.5B Q4) with 100% bit-exact greedy parity; Blackwell **RTX 5090 (`sm_120`)** hit **`1,126.61 tok/s`** (`Qwen2.5-0.5B` Q4, `0.9 ms/tok`), **`618.38 tok/s`** (`Qwen2.5-1.5B` Q4), **`375.67 tok/s`** (`1,157 GB/s` FP16); Ada **RTX 4090 (`sm_89`)** **`938.75 tok/s`** (`SmolLM2` Q4) / **`836.54 tok/s`** (`Qwen2.5-0.5B` Q4); Hopper **H100 (`sm_90`)** **`616.25 tok/s`** (`Qwen2.5-0.5B` Q4) / **`339.91 tok/s`** (`1,047 GB/s` FP16); Ampere **A100 (`sm_80`)** **`467.81 tok/s`** (`Qwen2.5-0.5B` Q4) / **`248.25 tok/s`** (`Qwen2.5-1.5B` FP16). |
 | 2026-12-14 | `040aa64` | NVIDIA V100-SXM2 32 GB (`SM70`) | **CUDA SM70 Zero-SDK Resident Bring-up & Wave 2 Fusion**: First real NVIDIA hardware verification via `libnvrtc.so` + single-launch CUDA Graph + 128B-coalesced split `Q4_0` + 8 fused kernels/layer; `Qwen2.5-0.5B` `Q4_0` **`527.85 tok/s`** (`20.2 ms` TTFT, 3.32x over Stage 1, faster than M5 Max Metal), `SmolLM2-135M` `Q4_0` **`501.09 tok/s`** (`10.6 ms` TTFT), `Qwen2.5-1.5B` `Q4_0` **`235.43 tok/s`** / `FP16` **`178.84 tok/s`** (`551 GB/s` HBM2); live `tv serve` (`backend="cuda-resident"`) & full `verify_rsi_j1_j2_j3.py` passed with byte-exact Metal parity. |
 | 2026-12-14 | `eee30c1` | M5 Max 128 GB | **RSI Polish (Attention `o_proj` LoRA + Unified Demo Backend + `verify_rsi_j1_j2_j3.py`)**: Extended real LoRA (`tv-train lora --target-layer gqa_blocks.last.o_proj`) to Transformer attention output projection with finite-difference-verified analytical backprop (`SmolLM2-135M-Instruct` `gqa_blocks.29.o_proj` `val_loss 5.1108 -> 1.0986`, `ppl 165.81 -> 3.00`, exact rollback); unified demo `backend == receipt.backend == "tier0-cpu"`; full 11-check `scripts/verify_rsi_j1_j2_j3.py` passed in `65 s`. |
 | 2026-12-14 | `143a87f` | M5 Max 128 GB | **RSI Closed-Loop (TV-01..TV-10, J1/J2/J3)**: `Inkling-2-Mini` J1 receipt & live tool roundtrip (`0.44 s` QA, `1.18 s` tool call, `0.86 s` follow-up); `SmolLM2-135M-Instruct` frozen-base LoRA (`val_loss 2.2039 -> 0.1376`, `exact_match 0/4 -> 2/4`, separate-process verify `max_abs_diff=0.0`, `100%` exact rollback); 38/38 CLI/trainer unit + negative tests pass. |
