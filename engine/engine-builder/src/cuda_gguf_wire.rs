@@ -9,12 +9,14 @@ use tensvode_backend_core::{ComputeBackend, ResidentDecodeSession};
 use tensvode_core_error::CoreResult;
 use tensvode_loader_gguf::{GgufModelHyperparams, ShardedGgufReader};
 
+pub(crate) type DirectCudaGgufSession = (Arc<dyn ComputeBackend>, Box<dyn ResidentDecodeSession>);
+
 #[cfg(feature = "cuda")]
 pub(crate) fn try_build_direct_cuda_gguf_session(
     reader: &ShardedGgufReader,
     hp: &GgufModelHyperparams,
     vocab_size: usize,
-) -> CoreResult<Option<(Arc<dyn ComputeBackend>, Box<dyn ResidentDecodeSession>)>> {
+) -> CoreResult<Option<DirectCudaGgufSession>> {
     use tensvode_cuda_core::{
         CudaBackendHandle, CudaCoreGgufLayerRef, CudaCoreGgufMatrixRef, CudaCoreGgufResidentSpec,
         ggml_cuda_block_layout,
@@ -205,6 +207,6 @@ pub(crate) fn try_build_direct_cuda_gguf_session(
     _reader: &ShardedGgufReader,
     _hp: &GgufModelHyperparams,
     _vocab_size: usize,
-) -> CoreResult<Option<(Arc<dyn ComputeBackend>, Box<dyn ResidentDecodeSession>)>> {
+) -> CoreResult<Option<DirectCudaGgufSession>> {
     Ok(None)
 }
