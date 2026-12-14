@@ -127,6 +127,172 @@ impl HybridSecurityModel {
         Ok(Self::build_deterministic_unchecked(cfg, effective_seed))
     }
 
+    /// Fast zero-initialized model skeleton for immediate external weight loading (HF safetensors
+    /// or GGUF), avoiding billions of throwaway PRNG floats on large models while keeping small
+    /// auxiliary security heads deterministically initialized.
+    pub fn from_config_for_weight_load(cfg: ModelConfig, seed: u64) -> CoreResult<Self> {
+        Self::validate_config(&cfg)?;
+        let effective_seed = if seed == 0 { 0x5456_2026_0016 } else { seed };
+        Ok(Self::build_zeroed_for_load_unchecked(cfg, effective_seed))
+    }
+
+    fn build_zeroed_for_load_unchecked(cfg: ModelConfig, seed: u64) -> Self {
+        let mut rng_state: u64 = seed;
+        let mut gen_small = |n: usize, scale: f32| -> Vec<f32> {
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                rng_state ^= rng_state << 13;
+                rng_state ^= rng_state >> 7;
+                rng_state ^= rng_state << 17;
+                let unit = ((rng_state % 20_001) as f32 / 10_000.0) - 1.0;
+                v.push(unit * scale);
+            }
+            v
+        };
+        let h = cfg.hidden_dim;
+        let q_dim = cfg.num_q_heads * cfg.head_dim;
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let ffn = cfg.ffn_dim;
+
+        let embedding = TokenEmbedding {
+            table: vec![0.0_f32; cfg.vocab_size * h],
+            vocab_size: cfg.vocab_size,
+            hidden_dim: h,
+        };
+        let mut gqa_blocks = Vec::with_capacity(cfg.num_gqa_layers);
+        for _ in 0..cfg.num_gqa_layers {
+            gqa_blocks.push((
+                RmsNormLayer {
+                    weight: vec![1.0; h],
+                    eps: cfg.rms_eps,
+                },
+                GqaAttentionLayer {
+                    q_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * q_dim],
+                        in_features: h,
+                        out_features: q_dim,
+                    },
+                    k_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * kv_dim],
+                        in_features: h,
+                        out_features: kv_dim,
+                    },
+                    v_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * kv_dim],
+                        in_features: h,
+                        out_features: kv_dim,
+                    },
+                    o_proj: LinearLayer {
+                        weight: vec![0.0_f32; q_dim * h],
+                        in_features: q_dim,
+                        out_features: h,
+                    },
+                    q_bias: None,
+                    k_bias: None,
+                    v_bias: None,
+                    num_q_heads: cfg.num_q_heads,
+                    num_kv_heads: cfg.num_kv_heads,
+                    head_dim: cfg.head_dim,
+                    rope_theta: cfg.rope_theta,
+                },
+                RmsNormLayer {
+                    weight: vec![1.0; h],
+                    eps: cfg.rms_eps,
+                },
+                SwiGluFfn {
+                    gate_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * ffn],
+                        in_features: h,
+                        out_features: ffn,
+                    },
+                    up_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * ffn],
+                        in_features: h,
+                        out_features: ffn,
+                    },
+                    down_proj: LinearLayer {
+                        weight: vec![0.0_f32; ffn * h],
+                        in_features: ffn,
+                        out_features: h,
+                    },
+                },
+            ));
+        }
+        let mut recurrent_blocks = Vec::with_capacity(cfg.num_recurrent_layers);
+        for _ in 0..cfg.num_recurrent_layers {
+            recurrent_blocks.push((
+                RmsNormLayer {
+                    weight: vec![1.0; h],
+                    eps: cfg.rms_eps,
+                },
+                LinearRecurrentLayer {
+                    in_proj_weight: vec![0.0_f32; h * h],
+                    out_proj_weight: vec![0.0_f32; h * h],
+                    decay: vec![0.85; h],
+                    hidden_dim: h,
+                },
+                RmsNormLayer {
+                    weight: vec![1.0; h],
+                    eps: cfg.rms_eps,
+                },
+                SwiGluFfn {
+                    gate_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * ffn],
+                        in_features: h,
+                        out_features: ffn,
+                    },
+                    up_proj: LinearLayer {
+                        weight: vec![0.0_f32; h * ffn],
+                        in_features: h,
+                        out_features: ffn,
+                    },
+                    down_proj: LinearLayer {
+                        weight: vec![0.0_f32; ffn * h],
+                        in_features: ffn,
+                        out_features: h,
+                    },
+                },
+            ));
+        }
+        let final_norm = RmsNormLayer {
+            weight: vec![1.0; h],
+            eps: cfg.rms_eps,
+        };
+        let heads = SecurityTaskHeads {
+            lm_head: LinearLayer {
+                weight: vec![0.0_f32; h * cfg.vocab_size],
+                in_features: h,
+                out_features: cfg.vocab_size,
+            },
+            classify_head: LinearLayer {
+                weight: gen_small(h * cfg.num_classes, 0.1),
+                in_features: h,
+                out_features: cfg.num_classes,
+            },
+            sequence_tag_head: LinearLayer {
+                weight: gen_small(h * cfg.num_sequence_tags, 0.1),
+                in_features: h,
+                out_features: cfg.num_sequence_tags,
+            },
+            rerank_head: LinearLayer {
+                weight: gen_small(h, 0.1),
+                in_features: h,
+                out_features: 1,
+            },
+            classify_temperature: 1.0,
+            anomaly_threshold: 0.75,
+            embedding_space_id: cfg.embedding_space_id.clone(),
+        };
+        Self {
+            config: cfg,
+            embedding,
+            gqa_blocks,
+            recurrent_blocks,
+            final_norm,
+            heads,
+        }
+    }
+
     fn validate_config(cfg: &ModelConfig) -> CoreResult<()> {
         if cfg.vocab_size == 0 {
             return Err(CoreError::Config("vocab_size must be > 0"));

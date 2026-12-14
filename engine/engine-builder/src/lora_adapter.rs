@@ -763,7 +763,7 @@ impl EngineBuilder {
             }
         }
 
-        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        let mut model = HybridSecurityModel::from_config_for_weight_load(cfg, 0x5456_2026_0016)?;
         model.load_from_hf_weight_map(&merged_tensors)?;
         apply_lora_to_model(&mut model, &adapter)?;
 

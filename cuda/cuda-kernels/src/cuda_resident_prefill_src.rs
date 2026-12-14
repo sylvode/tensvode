@@ -1,0 +1,481 @@
+//! Header-free, SM70-safe (Volta V100 through Blackwell SM120) CUDA C++ kernel source
+//! for batched multi-token GPU prefill (`B <= 64`) in `CudaResidentDecodeSession`.
+//!
+//! Uses shared-memory tiled GEMMs (`TILE_M = 16, TILE_N = 32, TILE_K = 32`) so each weight matrix
+//! (FP16 or split-array Q4_0) is loaded once from HBM and reused across 16 prompt tokens, paired
+//! with batched RoPE + KV cache write and causal Split-KV FlashAttention prefill.
+
+/// Maximum prompt tokens processed in one batched CUDA prefill chunk.
+pub const CUDA_PREFILL_MAX_CHUNK: usize = 64;
+
+/// Complete SM70-compatible CUDA C++ source for batched multi-token prefill.
+pub const CUDA_RESIDENT_PREFILL_SM70_SOURCE: &str = r#"
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+
+__device__ __forceinline__ float tv_pf_f16_to_f32(uint16_t h) {
+    float f;
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
+    return f;
+}
+
+__device__ __forceinline__ uint16_t tv_pf_f32_to_f16(float f) {
+    uint16_t h;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+    return h;
+}
+
+__device__ __forceinline__ float tv_pf_warp_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    return v;
+}
+
+// 1. Batched FP16 embedding lookup: Hidden[m, h] = Embed[TokenIds[m], h].
+extern "C" __global__ void tv_cuda_embed_batch_f16(
+    const uint16_t* __restrict__ Embed,
+    float* __restrict__ Hidden,
+    const uint32_t* __restrict__ TokenIds,
+    uint32_t m_len,
+    uint32_t vocab_size,
+    uint32_t hidden_dim)
+{
+    uint32_t h = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t m = blockIdx.y;
+    if (h >= hidden_dim || m >= m_len) return;
+    uint32_t tok = TokenIds[m];
+    uint32_t row = (tok < vocab_size) ? tok : (vocab_size - 1u);
+    Hidden[(uint64_t)m * (uint64_t)hidden_dim + h] =
+        tv_pf_f16_to_f32(Embed[(uint64_t)row * (uint64_t)hidden_dim + h]);
+}
+
+// 2. Batched RMSNorm: grid = (M, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tv_cuda_rmsnorm_batch(
+    const float* __restrict__ X,
+    const float* __restrict__ W,
+    float* __restrict__ Y,
+    uint32_t hidden,
+    float eps)
+{
+    __shared__ float warp_sums[8];
+    uint32_t m = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5u;
+
+    const float* x_row = X + (uint64_t)m * (uint64_t)hidden;
+    float* y_row = Y + (uint64_t)m * (uint64_t)hidden;
+
+    float sq = 0.0f;
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        float v = x_row[i];
+        sq = fmaf(v, v, sq);
+    }
+    float w_sq = tv_pf_warp_sum(sq);
+    if (lane == 0u) warp_sums[warp_id] = w_sq;
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        float v = (lane < 8u) ? warp_sums[lane] : 0.0f;
+        float tot = tv_pf_warp_sum(v);
+        if (lane == 0u) warp_sums[0] = rsqrtf(tot / (float)hidden + eps);
+    }
+    __syncthreads();
+
+    float inv_rms = warp_sums[0];
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        y_row[i] = x_row[i] * inv_rms * W[i];
+    }
+}
+
+// 3. Batched fused residual add + RMSNorm: grid = (M, 1, 1), block = (256, 1, 1).
+extern "C" __global__ void tv_cuda_add_rmsnorm_batch(
+    float* __restrict__ Hidden,
+    const float* __restrict__ Delta,
+    const float* __restrict__ W,
+    float* __restrict__ Y,
+    uint32_t hidden,
+    float eps)
+{
+    __shared__ float warp_sums[8];
+    uint32_t m = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5u;
+
+    float* h_row = Hidden + (uint64_t)m * (uint64_t)hidden;
+    const float* d_row = Delta + (uint64_t)m * (uint64_t)hidden;
+    float* y_row = Y + (uint64_t)m * (uint64_t)hidden;
+
+    float sq = 0.0f;
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        float v = h_row[i] + d_row[i];
+        h_row[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    float w_sq = tv_pf_warp_sum(sq);
+    if (lane == 0u) warp_sums[warp_id] = w_sq;
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        float v = (lane < 8u) ? warp_sums[lane] : 0.0f;
+        float tot = tv_pf_warp_sum(v);
+        if (lane == 0u) warp_sums[0] = rsqrtf(tot / (float)hidden + eps);
+    }
+    __syncthreads();
+
+    float inv_rms = warp_sums[0];
+    for (uint32_t i = tid; i < hidden; i += 256u) {
+        y_row[i] = h_row[i] * inv_rms * W[i];
+    }
+}
+
+// 4. Shared-memory tiled FP16 GEMM: Y[M, N] = X[M, K] * W[N, K]^T (+ Bias) (+ Y if add_res).
+// Tile: BM=16, BN=32, BK=32; blockDim = (16, 16, 1) -> each thread computes 2 N outputs.
+extern "C" __global__ void tv_cuda_gemm_f16_tiled(
+    const float* __restrict__ X,
+    const uint16_t* __restrict__ W,
+    const float* __restrict__ Bias,
+    float* __restrict__ Y,
+    uint32_t m_len,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t has_bias,
+    uint32_t add_res)
+{
+    __shared__ float sX[16][33];
+    __shared__ float sW[32][33];
+
+    uint32_t tx = threadIdx.x; // 0..15 (along N half)
+    uint32_t ty = threadIdx.y; // 0..15 (along M)
+    uint32_t tid = ty * 16u + tx; // 0..255
+
+    uint32_t m0 = blockIdx.y * 16u;
+    uint32_t n0 = blockIdx.x * 32u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t k0 = 0u; k0 < k_dim; k0 += 32u) {
+        // Load sX[16][32]: 512 floats by 256 threads -> 2 loads/thread.
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            uint32_t rm = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gm = m0 + rm;
+            uint32_t gk = k0 + ck;
+            sX[rm][ck] = (gm < m_len && gk < k_dim)
+                ? X[(uint64_t)gm * (uint64_t)k_dim + gk]
+                : 0.0f;
+        }
+        // Load sW[32][32]: 1024 fp16 values by 256 threads -> 4 loads/thread.
+        for (uint32_t i = tid; i < 1024u; i += 256u) {
+            uint32_t rn = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gn = n0 + rn;
+            uint32_t gk = k0 + ck;
+            sW[rn][ck] = (gn < n_dim && gk < k_dim)
+                ? tv_pf_f16_to_f32(W[(uint64_t)gn * (uint64_t)k_dim + gk])
+                : 0.0f;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            float xv = sX[ty][kk];
+            acc0 = fmaf(xv, sW[tx][kk], acc0);
+            acc1 = fmaf(xv, sW[tx + 16u][kk], acc1);
+        }
+        __syncthreads();
+    }
+
+    uint32_t gm = m0 + ty;
+    if (gm < m_len) {
+        uint32_t gn0 = n0 + tx;
+        if (gn0 < n_dim) {
+            if (has_bias != 0u) acc0 += Bias[gn0];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn0;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc0) : acc0;
+        }
+        uint32_t gn1 = n0 + tx + 16u;
+        if (gn1 < n_dim) {
+            if (has_bias != 0u) acc1 += Bias[gn1];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn1;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc1) : acc1;
+        }
+    }
+}
+
+// 5. Shared-memory tiled split-array Q4_0 GEMM: dequantizes each 32-element block ONCE into
+// shared memory `sW[32][33]` and reuses it across 16 prompt tokens!
+extern "C" __global__ void tv_cuda_gemm_q4_0_tiled(
+    const float* __restrict__ X,
+    const uint16_t* __restrict__ W_scales,
+    const uint32_t* __restrict__ W_qs,
+    const float* __restrict__ Bias,
+    float* __restrict__ Y,
+    uint32_t m_len,
+    uint32_t k_dim,
+    uint32_t n_dim,
+    uint32_t blocks_per_row,
+    uint32_t has_bias,
+    uint32_t add_res)
+{
+    __shared__ float sX[16][33];
+    __shared__ float sW[32][33];
+
+    uint32_t tx = threadIdx.x;
+    uint32_t ty = threadIdx.y;
+    uint32_t tid = ty * 16u + tx;
+
+    uint32_t m0 = blockIdx.y * 16u;
+    uint32_t n0 = blockIdx.x * 32u;
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    for (uint32_t b = 0u; b < blocks_per_row; ++b) {
+        uint32_t k0 = b * 32u;
+        for (uint32_t i = tid; i < 512u; i += 256u) {
+            uint32_t rm = i >> 5u;
+            uint32_t ck = i & 31u;
+            uint32_t gm = m0 + rm;
+            uint32_t gk = k0 + ck;
+            sX[rm][ck] = (gm < m_len && gk < k_dim)
+                ? X[(uint64_t)gm * (uint64_t)k_dim + gk]
+                : 0.0f;
+        }
+        // Dequantize 32 rows * 1 Q4_0 block (128 uint32 words) by first 128 threads -> 8 floats/thread!
+        if (tid < 128u) {
+            uint32_t rn = tid >> 2u;   // 0..31
+            uint32_t sub = tid & 3u;   // 0..3 (each word holds 4 lo + 4 hi nibbles)
+            uint32_t gn = n0 + rn;
+            if (gn < n_dim) {
+                float d = tv_pf_f16_to_f32(W_scales[(uint64_t)gn * (uint64_t)blocks_per_row + b]);
+                uint32_t word = W_qs[((uint64_t)gn * (uint64_t)blocks_per_row + b) * 4ULL + sub];
+                uint32_t c_lo = sub * 4u;
+                uint32_t c_hi = c_lo + 16u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    uint8_t packed = (uint8_t)((word >> (j * 8u)) & 0xFFu);
+                    sW[rn][c_lo + j] = (k0 + c_lo + j < k_dim)
+                        ? d * (float)((int)(packed & 0x0Fu) - 8)
+                        : 0.0f;
+                    sW[rn][c_hi + j] = (k0 + c_hi + j < k_dim)
+                        ? d * (float)((int)(packed >> 4u) - 8)
+                        : 0.0f;
+                }
+            } else {
+                uint32_t c_lo = sub * 4u;
+                uint32_t c_hi = c_lo + 16u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    sW[rn][c_lo + j] = 0.0f;
+                    sW[rn][c_hi + j] = 0.0f;
+                }
+            }
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (uint32_t kk = 0u; kk < 32u; ++kk) {
+            float xv = sX[ty][kk];
+            acc0 = fmaf(xv, sW[tx][kk], acc0);
+            acc1 = fmaf(xv, sW[tx + 16u][kk], acc1);
+        }
+        __syncthreads();
+    }
+
+    uint32_t gm = m0 + ty;
+    if (gm < m_len) {
+        uint32_t gn0 = n0 + tx;
+        if (gn0 < n_dim) {
+            if (has_bias != 0u) acc0 += Bias[gn0];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn0;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc0) : acc0;
+        }
+        uint32_t gn1 = n0 + tx + 16u;
+        if (gn1 < n_dim) {
+            if (has_bias != 0u) acc1 += Bias[gn1];
+            uint64_t idx = (uint64_t)gm * (uint64_t)n_dim + gn1;
+            Y[idx] = (add_res != 0u) ? (Y[idx] + acc1) : acc1;
+        }
+    }
+}
+
+// 6. Batched SwiGLU elementwise: Gate[i] = silu(Gate[i]) * Up[i].
+extern "C" __global__ void tv_cuda_swiglu_batch(
+    float* __restrict__ Gate,
+    const float* __restrict__ Up,
+    uint32_t total)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < total) {
+        float g = Gate[idx];
+        Gate[idx] = (g / (1.0f + expf(-g))) * Up[idx];
+    }
+}
+
+// 7. Batched NeoX RoPE on QKV[M, qkv_dim] + write rotated K & V into FP16 KV cache.
+// grid = (ceil(half_dim/32), num_q_heads, M), block = (32, 1, 1).
+extern "C" __global__ void tv_cuda_rope_kv_write_batch_f16(
+    float* __restrict__ QKV,
+    const float* __restrict__ InvFreqs,
+    uint16_t* __restrict__ K_cache,
+    uint16_t* __restrict__ V_cache,
+    uint32_t start_pos,
+    uint32_t head_dim,
+    uint32_t num_q_heads,
+    uint32_t num_kv_heads,
+    uint32_t q_dim,
+    uint32_t kv_dim,
+    uint32_t qkv_dim)
+{
+    uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t head = blockIdx.y;
+    uint32_t m = blockIdx.z;
+    uint32_t half_dim = head_dim >> 1u;
+    if (i >= half_dim || head >= num_q_heads) return;
+
+    uint32_t pos = start_pos + m;
+    float angle = (float)pos * InvFreqs[i];
+    float cs, sn;
+    __sincosf(angle, &sn, &cs);
+
+    float* row = QKV + (uint64_t)m * (uint64_t)qkv_dim;
+    float* q_ptr = row + head * head_dim;
+    float q0 = q_ptr[i];
+    float q1 = q_ptr[half_dim + i];
+    q_ptr[i] = q0 * cs - q1 * sn;
+    q_ptr[half_dim + i] = q1 * cs + q0 * sn;
+
+    if (head < num_kv_heads) {
+        uint32_t kv_off = head * head_dim;
+        const float* k_ptr = row + q_dim + kv_off;
+        const float* v_ptr = row + q_dim + kv_dim + kv_off;
+        float k0 = k_ptr[i];
+        float k1 = k_ptr[half_dim + i];
+        float rk0 = k0 * cs - k1 * sn;
+        float rk1 = k1 * cs + k0 * sn;
+        uint64_t cache_base = (uint64_t)pos * (uint64_t)kv_dim + (uint64_t)kv_off;
+        K_cache[cache_base + i] = tv_pf_f32_to_f16(rk0);
+        K_cache[cache_base + half_dim + i] = tv_pf_f32_to_f16(rk1);
+        V_cache[cache_base + i] = tv_pf_f32_to_f16(v_ptr[i]);
+        V_cache[cache_base + half_dim + i] = tv_pf_f32_to_f16(v_ptr[half_dim + i]);
+    }
+}
+
+// 8. Batched causal Split-KV 4-warp online-softmax FlashAttention prefill over 0..=(start_pos + m).
+// grid = (num_q_heads, M, 1), block = (128, 1, 1).
+extern "C" __global__ void tv_cuda_gqa_prefill_causal_f16(
+    const float* __restrict__ QKV,
+    const uint16_t* __restrict__ K_cache,
+    const uint16_t* __restrict__ V_cache,
+    float* __restrict__ Out,
+    uint32_t start_pos,
+    uint32_t num_q_heads,
+    uint32_t gqa_ratio,
+    uint32_t head_dim,
+    uint32_t q_dim,
+    uint32_t kv_dim,
+    uint32_t qkv_dim)
+{
+    uint32_t qh = blockIdx.x;
+    uint32_t m = blockIdx.y;
+    if (qh >= num_q_heads) return;
+
+    __shared__ float sm_m[4];
+    __shared__ float sm_l[4];
+    __shared__ float sm_acc[4 * 256];
+
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5u;
+
+    const float* q_ptr = QKV + (uint64_t)m * (uint64_t)qkv_dim + qh * head_dim;
+    uint32_t kv_head = qh / gqa_ratio;
+    uint32_t kv_len = start_pos + m + 1u;
+    float scale = rsqrtf((float)head_dim);
+    uint32_t num_chunks = (head_dim + 31u) >> 5u;
+
+    float q_reg[8];
+    float acc_reg[8];
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+        uint32_t d = c * 32u + lane;
+        q_reg[c] = (d < head_dim) ? q_ptr[d] : 0.0f;
+        acc_reg[c] = 0.0f;
+    }
+
+    float m_w = -3.402823466e+38f;
+    float l_w = 0.0f;
+
+    for (uint32_t t = warp_id; t < kv_len; t += 4u) {
+        uint64_t kv_base = (uint64_t)t * (uint64_t)kv_dim + (uint64_t)(kv_head * head_dim);
+        float dot = 0.0f;
+        for (uint32_t c = 0u; c < num_chunks; ++c) {
+            uint32_t d = c * 32u + lane;
+            if (d < head_dim) {
+                dot = fmaf(q_reg[c], tv_pf_f16_to_f32(K_cache[kv_base + d]), dot);
+            }
+        }
+        float score = tv_pf_warp_sum(dot) * scale;
+        float m_new = fmaxf(m_w, score);
+        float alpha = (t == warp_id) ? 0.0f : expf(m_w - m_new);
+        float beta = expf(score - m_new);
+        l_w = l_w * alpha + beta;
+        for (uint32_t c = 0u; c < num_chunks; ++c) {
+            uint32_t d = c * 32u + lane;
+            if (d < head_dim) {
+                acc_reg[c] = fmaf(beta, tv_pf_f16_to_f32(V_cache[kv_base + d]), acc_reg[c] * alpha);
+            }
+        }
+        m_w = m_new;
+    }
+
+    if (lane == 0u) {
+        sm_m[warp_id] = m_w;
+        sm_l[warp_id] = l_w;
+    }
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+        uint32_t d = c * 32u + lane;
+        if (d < head_dim) {
+            sm_acc[warp_id * 256u + d] = acc_reg[c];
+        }
+    }
+    __syncthreads();
+
+    if (warp_id == 0u) {
+        float m_global = -3.402823466e+38f;
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            if (sm_l[g] > 0.0f) m_global = fmaxf(m_global, sm_m[g]);
+        }
+        float l_total = 0.0f;
+        float merged[8];
+        for (uint32_t c = 0u; c < num_chunks; ++c) merged[c] = 0.0f;
+        for (uint32_t g = 0u; g < 4u; ++g) {
+            if (sm_l[g] > 0.0f) {
+                float w_g = expf(sm_m[g] - m_global);
+                l_total += sm_l[g] * w_g;
+                for (uint32_t c = 0u; c < num_chunks; ++c) {
+                    uint32_t d = c * 32u + lane;
+                    if (d < head_dim) {
+                        merged[c] = fmaf(w_g, sm_acc[g * 256u + d], merged[c]);
+                    }
+                }
+            }
+        }
+        float inv_l = (l_total > 0.0f) ? (1.0f / l_total) : 0.0f;
+        float* out_ptr = Out + (uint64_t)m * (uint64_t)q_dim + qh * head_dim;
+        for (uint32_t c = 0u; c < num_chunks; ++c) {
+            uint32_t d = c * 32u + lane;
+            if (d < head_dim) {
+                out_ptr[d] = merged[c] * inv_l;
+            }
+        }
+    }
+}
+"#;

@@ -318,7 +318,7 @@ impl EngineBuilder {
         let mut digest16 = [0_u8; 16];
         digest16.copy_from_slice(&full_digest[..16]);
 
-        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        let mut model = HybridSecurityModel::from_config_for_weight_load(cfg, 0x5456_2026_0016)?;
         model.load_from_hf_weight_map(&merged_tensors)?;
         Ok(self.assemble_engine(Arc::new(model), Arc::new(tokenizer), digest16))
     }
@@ -373,7 +373,7 @@ impl EngineBuilder {
             canonical_map.insert(canonical, values);
         }
 
-        let mut model = HybridSecurityModel::from_config_deterministic(cfg, 0x5456_2026_0016)?;
+        let mut model = HybridSecurityModel::from_config_for_weight_load(cfg, 0x5456_2026_0016)?;
         model.load_from_hf_weight_map(&canonical_map)?;
 
         let sibling_tokenizer = if gguf_path.is_dir() {

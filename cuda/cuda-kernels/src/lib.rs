@@ -3,6 +3,8 @@
 
 pub mod cuda_quant_fa;
 pub mod cuda_resident;
+pub mod cuda_resident_prefill;
+pub mod cuda_resident_prefill_src;
 pub mod cuda_resident_src;
 pub use cuda_quant_fa::{
     CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,

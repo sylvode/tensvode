@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
+use crate::cuda_resident_prefill::CudaPrefillState;
 use crate::cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 
 /// Number of weights per Q4_0 block.
@@ -151,7 +152,7 @@ pub fn pack_f32_to_f16_le(src: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Cache-blocked transpose of `[in_features, out_features]` FP32 weights into
+/// Multi-threaded cache-blocked transpose of `[in_features, out_features]` FP32 weights into
 /// `[out_features, in_features]` little-endian FP16 bytes.
 #[must_use]
 pub fn pack_f32_transposed_to_f16_le(
@@ -160,32 +161,53 @@ pub fn pack_f32_transposed_to_f16_le(
     out_features: usize,
 ) -> Vec<u8> {
     let total = in_features.saturating_mul(out_features);
-    let mut out_u16 = vec![0_u16; total];
-    const TILE: usize = 32;
-    let mut r0 = 0_usize;
-    while r0 < in_features {
-        let r_end = (r0 + TILE).min(in_features);
-        let mut c0 = 0_usize;
-        while c0 < out_features {
-            let c_end = (c0 + TILE).min(out_features);
-            for r in r0..r_end {
-                let src_row = &weight_in_out[r * out_features..];
-                for c in c0..c_end {
-                    out_u16[c * in_features + r] = f32_to_f16_bits(src_row[c]);
+    let mut bytes = vec![0_u8; total.saturating_mul(2)];
+    if total == 0 {
+        return bytes;
+    }
+    let row_bytes = in_features.saturating_mul(2);
+    let threads = if total >= 262_144 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4)
+            .min(out_features.max(1))
+    } else {
+        1
+    };
+    let cols_per_thread = out_features.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (tid, chunk) in bytes.chunks_mut(cols_per_thread * row_bytes).enumerate() {
+            let c_start = tid * cols_per_thread;
+            let c_count = chunk.len() / row_bytes;
+            s.spawn(move || {
+                const TILE: usize = 32;
+                let mut r0 = 0_usize;
+                while r0 < in_features {
+                    let r_end = (r0 + TILE).min(in_features);
+                    let mut lc0 = 0_usize;
+                    while lc0 < c_count {
+                        let lc_end = (lc0 + TILE).min(c_count);
+                        for r in r0..r_end {
+                            let src_row = &weight_in_out[r * out_features + c_start..];
+                            for (lc, &val) in src_row.iter().enumerate().take(lc_end).skip(lc0) {
+                                let bits = f32_to_f16_bits(val).to_le_bytes();
+                                let off = lc * row_bytes + r * 2;
+                                chunk[off] = bits[0];
+                                chunk[off + 1] = bits[1];
+                            }
+                        }
+                        lc0 += TILE;
+                    }
+                    r0 += TILE;
                 }
-            }
-            c0 += TILE;
+            });
         }
-        r0 += TILE;
-    }
-    let mut bytes = Vec::with_capacity(total.saturating_mul(2));
-    for h in out_u16 {
-        bytes.extend_from_slice(&h.to_le_bytes());
-    }
+    });
     bytes
 }
 
-/// Transposes `[in_features, out_features]` FP32 weights into 128B-coalesced split-array `Q4_0`:
+/// Multi-threaded transpose of `[in_features, out_features]` FP32 weights into 128B-coalesced
+/// split-array `Q4_0`:
 /// - `scales_bytes`: `[out_features, blocks_per_row]` little-endian FP16 scales
 /// - `qs_bytes`: `[out_features, blocks_per_row * 16]` packed nibble bytes (4-byte aligned words)
 #[must_use]
@@ -198,63 +220,82 @@ pub fn pack_f32_transposed_to_q4_0_split(
         return (Vec::new(), Vec::new());
     }
     let blocks_per_row = in_features.div_ceil(CUDA_Q4_0_BLOCK_ELEMS);
-    let mut scales_u16 = vec![0_u16; out_features.saturating_mul(blocks_per_row)];
-    let mut qs_bytes = vec![
-        0_u8;
-        out_features
-            .saturating_mul(blocks_per_row)
-            .saturating_mul(16)
-    ];
+    let sc_row_bytes = blocks_per_row.saturating_mul(2);
+    let qs_row_bytes = blocks_per_row.saturating_mul(16);
+    let mut scales_bytes = vec![0_u8; out_features.saturating_mul(sc_row_bytes)];
+    let mut qs_bytes = vec![0_u8; out_features.saturating_mul(qs_row_bytes)];
 
-    // Process 1 block of 32 input rows at a time so inner reads stride sequentially over `out_features`!
-    let mut tile_vals = vec![0.0_f32; CUDA_Q4_0_BLOCK_ELEMS * 64];
-    for b in 0..blocks_per_row {
-        let k_base = b * CUDA_Q4_0_BLOCK_ELEMS;
-        let k_len = (in_features - k_base).min(CUDA_Q4_0_BLOCK_ELEMS);
-        let mut c0 = 0_usize;
-        while c0 < out_features {
-            let c_len = (out_features - c0).min(64);
-            for j in 0..k_len {
-                let src = &weight_in_out[(k_base + j) * out_features + c0..];
-                for ci in 0..c_len {
-                    tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = src[ci];
-                }
-            }
-            if k_len < CUDA_Q4_0_BLOCK_ELEMS {
-                for ci in 0..c_len {
-                    for j in k_len..CUDA_Q4_0_BLOCK_ELEMS {
-                        tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = 0.0;
+    let total = in_features.saturating_mul(out_features);
+    let threads = if total >= 262_144 {
+        std::thread::available_parallelism()
+            .map(|n| n.get().clamp(1, 8))
+            .unwrap_or(4)
+            .min(out_features.max(1))
+    } else {
+        1
+    };
+    let cols_per_thread = out_features.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (tid, (sc_chunk, qs_chunk)) in scales_bytes
+            .chunks_mut(cols_per_thread * sc_row_bytes)
+            .zip(qs_bytes.chunks_mut(cols_per_thread * qs_row_bytes))
+            .enumerate()
+        {
+            let c_start = tid * cols_per_thread;
+            let c_count = sc_chunk.len() / sc_row_bytes;
+            s.spawn(move || {
+                let mut tile_vals = vec![0.0_f32; CUDA_Q4_0_BLOCK_ELEMS * 64];
+                for b in 0..blocks_per_row {
+                    let k_base = b * CUDA_Q4_0_BLOCK_ELEMS;
+                    let k_len = (in_features - k_base).min(CUDA_Q4_0_BLOCK_ELEMS);
+                    let mut lc0 = 0_usize;
+                    while lc0 < c_count {
+                        let c_len = (c_count - lc0).min(64);
+                        for j in 0..k_len {
+                            let src = &weight_in_out[(k_base + j) * out_features + c_start + lc0..];
+                            for ci in 0..c_len {
+                                tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = src[ci];
+                            }
+                        }
+                        if k_len < CUDA_Q4_0_BLOCK_ELEMS {
+                            for ci in 0..c_len {
+                                for j in k_len..CUDA_Q4_0_BLOCK_ELEMS {
+                                    tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS + j] = 0.0;
+                                }
+                            }
+                        }
+                        for ci in 0..c_len {
+                            let lc = lc0 + ci;
+                            let vals = &tile_vals
+                                [ci * CUDA_Q4_0_BLOCK_ELEMS..(ci + 1) * CUDA_Q4_0_BLOCK_ELEMS];
+                            let mut max_abs = 0.0_f32;
+                            for &v in vals {
+                                let a = v.abs();
+                                if a > max_abs {
+                                    max_abs = a;
+                                }
+                            }
+                            let d = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
+                            let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
+                            let d_le = f32_to_f16_bits(d).to_le_bytes();
+                            let sc_off = lc * sc_row_bytes + b * 2;
+                            sc_chunk[sc_off] = d_le[0];
+                            sc_chunk[sc_off + 1] = d_le[1];
+                            let qs_dst = &mut qs_chunk[lc * qs_row_bytes + b * 16..];
+                            for j in 0..16 {
+                                let q_lo =
+                                    ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
+                                let q_hi = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32
+                                    + 8) as u8;
+                                qs_dst[j] = (q_lo & 0x0F) | ((q_hi & 0x0F) << 4);
+                            }
+                        }
+                        lc0 += c_len;
                     }
                 }
-            }
-            for ci in 0..c_len {
-                let col = c0 + ci;
-                let vals = &tile_vals[ci * CUDA_Q4_0_BLOCK_ELEMS..(ci + 1) * CUDA_Q4_0_BLOCK_ELEMS];
-                let mut max_abs = 0.0_f32;
-                for &v in vals {
-                    let a = v.abs();
-                    if a > max_abs {
-                        max_abs = a;
-                    }
-                }
-                let d = if max_abs > 0.0 { max_abs / 7.0 } else { 0.0 };
-                let inv_d = if d > 0.0 { 1.0 / d } else { 0.0 };
-                scales_u16[col * blocks_per_row + b] = f32_to_f16_bits(d);
-                let qs_dst = &mut qs_bytes[(col * blocks_per_row + b) * 16..];
-                for j in 0..16 {
-                    let q_lo = ((vals[j] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                    let q_hi = ((vals[j + 16] * inv_d).round().clamp(-8.0, 7.0) as i32 + 8) as u8;
-                    qs_dst[j] = (q_lo & 0x0F) | ((q_hi & 0x0F) << 4);
-                }
-            }
-            c0 += c_len;
+            });
         }
-    }
-
-    let mut scales_bytes = Vec::with_capacity(scales_u16.len().saturating_mul(2));
-    for s in scales_u16 {
-        scales_bytes.extend_from_slice(&s.to_le_bytes());
-    }
+    });
     (scales_bytes, qs_bytes)
 }
 
@@ -287,49 +328,49 @@ struct ResidentCudaFuncs {
 }
 
 #[derive(Clone, Copy)]
-struct DeviceWeightMatrix {
+pub(crate) struct DeviceWeightMatrix {
     /// For FP16: weight buffer. For Q4_0: FP16 scales buffer.
-    primary: u64,
+    pub(crate) primary: u64,
     /// For FP16: 0. For Q4_0: 4-byte-aligned packed nibble `qs` buffer.
-    aux: u64,
+    pub(crate) aux: u64,
 }
 
-struct DeviceLayerBuffers {
-    attn_norm: u64,
+pub(crate) struct DeviceLayerBuffers {
+    pub(crate) attn_norm: u64,
     /// Fused `[q_dim + 2 * kv_dim, hidden_dim]` projection.
-    qkv_w: DeviceWeightMatrix,
+    pub(crate) qkv_w: DeviceWeightMatrix,
     /// Optional fused `[q_dim + 2 * kv_dim]` bias (`0` if Q, K, V all have no bias).
-    qkv_bias: u64,
-    o_w: DeviceWeightMatrix,
-    ffn_norm: u64,
-    gate_w: DeviceWeightMatrix,
-    up_w: DeviceWeightMatrix,
-    down_w: DeviceWeightMatrix,
-    k_cache: u64,
-    v_cache: u64,
+    pub(crate) qkv_bias: u64,
+    pub(crate) o_w: DeviceWeightMatrix,
+    pub(crate) ffn_norm: u64,
+    pub(crate) gate_w: DeviceWeightMatrix,
+    pub(crate) up_w: DeviceWeightMatrix,
+    pub(crate) down_w: DeviceWeightMatrix,
+    pub(crate) k_cache: u64,
+    pub(crate) v_cache: u64,
 }
 
 /// Persistent GPU-resident CUDA decode session holding all weights, KV cache, scratch buffers,
 /// and single-launch captured CUDA Graphs on a live NVIDIA GPU (`SM70` V100 through `SM120`).
 pub struct CudaResidentDecodeSession {
-    driver: Arc<DynamicCudaDriver>,
-    primary_ctx: usize,
-    sm: SmVersion,
-    precision: CudaResidentPrecision,
-    spec: CudaResidentSpec,
-    stream: usize,
+    pub(crate) driver: Arc<DynamicCudaDriver>,
+    pub(crate) primary_ctx: usize,
+    pub(crate) sm: SmVersion,
+    pub(crate) precision: CudaResidentPrecision,
+    pub(crate) spec: CudaResidentSpec,
+    pub(crate) stream: usize,
     module: usize,
     funcs: ResidentCudaFuncs,
     compiler_used: String,
     vram_bytes: usize,
     allocations: Vec<u64>,
-    d_embed: u64,
+    pub(crate) d_embed: u64,
     d_final_norm: u64,
     d_lm_head: DeviceWeightMatrix,
-    d_inv_freqs: u64,
-    d_zero_bias: u64,
+    pub(crate) d_inv_freqs: u64,
+    pub(crate) d_zero_bias: u64,
     d_step_state: u64,
-    layers: Vec<DeviceLayerBuffers>,
+    pub(crate) layers: Vec<DeviceLayerBuffers>,
     d_hidden: u64,
     d_normed: u64,
     d_qkv: u64,
@@ -340,6 +381,7 @@ pub struct CudaResidentDecodeSession {
     d_argmax: u64,
     graph_exec_logits: usize,
     graph_exec_argmax: usize,
+    pub(crate) prefill_state: Option<CudaPrefillState>,
 }
 
 // SAFETY: Every GPU pointer/stream/module/graph handle belongs exclusively to this session, and
@@ -350,6 +392,9 @@ impl Drop for CudaResidentDecodeSession {
     fn drop(&mut self) {
         let _ = self.driver.set_current_context(self.primary_ctx);
         let _ = self.driver.synchronize_stream(self.stream);
+        if let Some(mut pf) = self.prefill_state.take() {
+            pf.destroy(&self.driver);
+        }
         self.driver.graph_exec_destroy(self.graph_exec_argmax);
         self.driver.graph_exec_destroy(self.graph_exec_logits);
         for &dptr in &self.allocations {
@@ -650,6 +695,7 @@ impl CudaResidentDecodeSession {
                     d_argmax: s[7],
                     graph_exec_logits: 0,
                     graph_exec_argmax: 0,
+                    prefill_state: None,
                 }
             }
             Err(e) => {

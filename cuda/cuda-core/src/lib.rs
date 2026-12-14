@@ -382,6 +382,10 @@ impl ResidentDecodeSession for CudaResidentSessionAdapter {
     fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
         self.0.step_token_argmax(token_id, pos)
     }
+
+    fn prefill_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<()> {
+        self.0.prefill_tokens(token_ids, start_pos)
+    }
 }
 
 #[cfg(test)]
