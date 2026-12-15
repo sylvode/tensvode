@@ -1,5 +1,12 @@
 //! Host-side multi-threaded weight packers for `FP8 E4M3FN` and Blackwell `NVFP4` (`E2M1` + `E4M3`
-//! micro-block scale), plus CPU reference decoders for unit-test parity verification.
+//! micro-block scale), SM90/SM100 dispatch-plan packing bridge, plus CPU reference decoders.
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_cuda_device::SmVersion;
+
+use crate::cuda_sm90_sm100_tc::{
+    CudaQuantMode, TensorCoreDispatchPlan, select_tensor_core_tier, validate_tc_dispatch_for_sm,
+};
 
 /// Number of weights per Blackwell NVFP4 micro-block.
 pub const CUDA_NVFP4_BLOCK_ELEMS: usize = 16;
@@ -293,7 +300,64 @@ fn pack_nvfp4_rows(
     }
 }
 
+/// Packed quantized weight buffers paired with their validated SM Tensor Core dispatch plan.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PackedQuantizedTensorPlan {
+    pub dispatch: TensorCoreDispatchPlan,
+    pub primary_bytes: Vec<u8>,
+    pub scale_bytes: Vec<u8>,
+    pub in_features: usize,
+    pub out_features: usize,
+    pub tensor_scale: f32,
+}
+
+/// Selects and validates the SM Tensor Core dispatch plan for `(sm, quant)` and packs an
+/// `[in_features, out_features]` FP32 weight matrix into the matching FP8 E4M3FN or NVFP4
+/// transposed device upload layout.
+pub fn pack_weight_for_sm_dispatch(
+    weight_in_out: &[f32],
+    in_features: usize,
+    out_features: usize,
+    sm: SmVersion,
+    quant: CudaQuantMode,
+) -> CoreResult<PackedQuantizedTensorPlan> {
+    if in_features == 0
+        || out_features == 0
+        || weight_in_out.len() != in_features.saturating_mul(out_features)
+    {
+        return Err(CoreError::InvalidLayout(
+            "pack_weight_for_sm_dispatch matrix shape mismatch",
+        ));
+    }
+    let dispatch = select_tensor_core_tier(u32::from(sm.major), u32::from(sm.minor), quant);
+    validate_tc_dispatch_for_sm(sm, &dispatch, None)?;
+    let (primary_bytes, scale_bytes) = match quant {
+        CudaQuantMode::Fp8E4M3 => {
+            pack_f32_transposed_to_fp8_e4m3(weight_in_out, in_features, out_features)
+        }
+        CudaQuantMode::Nvfp4 => {
+            let (scales, qs) =
+                pack_f32_transposed_to_nvfp4_split(weight_in_out, in_features, out_features);
+            (qs, scales)
+        }
+        _ => {
+            return Err(CoreError::Unsupported(
+                "pack_weight_for_sm_dispatch supports Fp8E4M3 and Nvfp4 quant modes",
+            ));
+        }
+    };
+    Ok(PackedQuantizedTensorPlan {
+        dispatch,
+        primary_bytes,
+        scale_bytes,
+        in_features,
+        out_features,
+        tensor_scale: 1.0,
+    })
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -336,5 +400,29 @@ mod tests {
             }
         }
         assert!(max_err < 0.25, "nvfp4 max_err too high: {max_err}");
+
+        let fp8_plan = pack_weight_for_sm_dispatch(
+            &w,
+            in_f,
+            out_f,
+            SmVersion::HOPPER_SM90,
+            CudaQuantMode::Fp8E4M3,
+        )
+        .unwrap();
+        assert!(fp8_plan.dispatch.uses_native_tensor_core);
+        assert_eq!(fp8_plan.primary_bytes.len(), in_f * out_f);
+        assert_eq!(fp8_plan.scale_bytes.len(), out_f * 4);
+
+        let nv4_v100 = pack_weight_for_sm_dispatch(
+            &w,
+            in_f,
+            out_f,
+            SmVersion::VOLTA_SM70,
+            CudaQuantMode::Nvfp4,
+        )
+        .unwrap();
+        assert!(!nv4_v100.dispatch.uses_native_tensor_core);
+        assert_eq!(nv4_v100.primary_bytes.len(), out_f * 2 * 8);
+        assert_eq!(nv4_v100.scale_bytes.len(), out_f * 2);
     }
 }

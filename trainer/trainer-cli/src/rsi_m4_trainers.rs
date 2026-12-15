@@ -39,7 +39,7 @@ pub const PARAM_INKLING_BASE: u32 = 700;
 pub const PARAM_MOE_ROUTER: ParamId = ParamId(799);
 pub const PARAM_MOE_EXPERT_BASE: u32 = 800;
 
-fn det_init_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
+pub(crate) fn det_init_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut out = Vec::with_capacity(len);
     for _ in 0..len {
@@ -53,7 +53,7 @@ fn det_init_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn save_m4_ckpt(
+pub(crate) fn save_m4_ckpt(
     path: &Path,
     model_sha: &str,
     ds_sha: &str,
@@ -126,10 +126,10 @@ impl DdpFaultInjection {
         match raw.map(str::trim) {
             None | Some("") | Some("none") => Ok(Self::None),
             Some("zero_rank") => Ok(Self::ZeroTokenRank),
-            Some("inf_rank") => Ok(Self::InfRank),
+            Some("inf_rank") | Some("non_finite_rank") => Ok(Self::InfRank),
             Some("finite_overflow") => Ok(Self::FiniteOverflow),
             _ => Err(CoreError::Config(
-                "invalid --inject-fault (expected none|zero_rank|inf_rank|finite_overflow)",
+                "invalid --inject-fault (expected none|zero_rank|inf_rank|non_finite_rank|finite_overflow)",
             )),
         }
     }
@@ -167,7 +167,7 @@ pub struct DdpTrainReport {
     pub param_l2_delta: f64,
 }
 
-fn compute_unnorm_lm_head_ce(
+pub(crate) fn compute_unnorm_lm_head_ce(
     h_rows: &[f32],
     tgts: &[usize],
     w: &[f32],
@@ -215,20 +215,55 @@ fn compute_unnorm_lm_head_ce(
     (loss_sum, grad)
 }
 
-/// Probes whether `libnccl.so.2` is present on the host (fail-closed for CUDA DDP when absent).
-fn host_has_nccl_runtime() -> bool {
-    if let Ok(p) = std::env::var("TV_NCCL_LIB") {
-        if Path::new(&p).is_file() {
-            return true;
-        }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_ddp_single_rank_parity(
+    w_before: &[f32],
+    w_rank0: &[f32],
+    all_h: &[f32],
+    all_tgts: &[usize],
+    h_dim: usize,
+    v_size: usize,
+    steps: usize,
+    lr: f64,
+    init_step_t: u64,
+    init_mom: Option<ParamMomentState>,
+) -> CoreResult<f64> {
+    let mut sw = w_before.to_vec();
+    let mut sopt = AdamWOptimizer::new(AdamWConfig {
+        weight_decay: 0.0,
+        ..AdamWConfig::default()
+    });
+    sopt.step_t = init_step_t;
+    if let Some(m) = init_mom {
+        sopt.states.insert(
+            PARAM_DDP_HEAD,
+            tensvode_optimizer_adamw::AdamWMoments {
+                m: m.exp_avg,
+                v: m.exp_avg_sq,
+            },
+        );
     }
-    [
-        "/usr/lib/x86_64-linux-gnu/libnccl.so.2",
-        "/usr/local/cuda/lib64/libnccl.so.2",
-        "/usr/lib/aarch64-linux-gnu/libnccl.so.2",
-    ]
-    .iter()
-    .any(|p| Path::new(p).is_file())
+    let inv_g = (1.0_f64 / (all_tgts.len() as f64)) as f32;
+    for _ in 0..steps {
+        let (_, mut sg) = compute_unnorm_lm_head_ce(all_h, all_tgts, &sw, h_dim, v_size);
+        for v in &mut sg {
+            *v *= inv_g;
+        }
+        let mut pg = [ShardedParamGrad {
+            param_id: PARAM_DDP_HEAD,
+            shard_groups: 0,
+            weight_decay: false,
+            master_weights: std::mem::take(&mut sw),
+            grads: sg,
+        }];
+        sopt.step(&mut pg, lr)?;
+        sw = std::mem::take(&mut pg[0].master_weights);
+    }
+    Ok(w_rank0
+        .iter()
+        .zip(sw.iter())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).abs())
+        .fold(0.0_f64, f64::max))
 }
 
 /// PT-12: Real multi-rank DDP training with exact `N09` two-phase post-reduction finiteness voting,
@@ -241,20 +276,34 @@ pub fn run_ddp_training(
     resume_ckpt: Option<&Path>,
     save_ckpt: Option<&Path>,
 ) -> CoreResult<DdpTrainReport> {
+    let mesh_cfg = crate::rsi_cuda_ddp::CudaDistributedMeshConfig::from_world_size(cfg.world_size)?;
+    run_ddp_training_with_mesh(model_dir, dataset_path, cfg, &mesh_cfg, resume_ckpt, save_ckpt)
+}
+
+/// PT-12: Multi-rank DDP training parameterized by an explicit 3D/EP [`CudaDistributedMeshConfig`].
+pub fn run_ddp_training_with_mesh(
+    model_dir: Option<&Path>,
+    dataset_path: Option<&Path>,
+    cfg: &DdpTrainConfig,
+    mesh_cfg: &crate::rsi_cuda_ddp::CudaDistributedMeshConfig,
+    resume_ckpt: Option<&Path>,
+    save_ckpt: Option<&Path>,
+) -> CoreResult<DdpTrainReport> {
     if cfg.world_size < 2 || cfg.steps == 0 || !cfg.lr.is_finite() || cfg.lr <= 0.0 {
         return Err(CoreError::Config(
             "DDP requires --world-size >= 2, --steps >= 1, and finite --lr > 0",
         ));
     }
+    let _ = mesh_cfg.validate()?;
     if cfg.use_cuda {
-        if !host_has_nccl_runtime() {
-            return Err(CoreError::Unsupported(
-                "CUDA DDP requires multi-GPU NCCL runtime (libnccl.so.2 not found; fail-closed)",
-            ));
-        }
-        return Err(CoreError::Unsupported(
-            "multi-GPU CUDA NCCL DDP requires >= 2 live NVIDIA GPUs with synchronized NCCL communicator (single-host fail-closed)",
-        ));
+        return crate::rsi_cuda_ddp::run_cuda_nccl_ddp_training(
+            model_dir,
+            dataset_path,
+            cfg,
+            mesh_cfg,
+            resume_ckpt,
+            save_ckpt,
+        );
     }
 
     // P0-3: never silently fall back to synthetic micro-model when only one of model/dataset is given!
@@ -535,45 +584,18 @@ pub fn run_ddp_training(
 
     // Optional single-rank mathematical parity verification (`DDP_world_N == single_rank`).
     let parity_diff = if cfg.verify_parity && cfg.inject_fault == DdpFaultInjection::None {
-        let mut sw = w_before.clone();
-        let mut sopt = AdamWOptimizer::new(AdamWConfig {
-            weight_decay: 0.0,
-            ..AdamWConfig::default()
-        });
-        sopt.step_t = init_step_t;
-        if let Some(m) = init_mom {
-            sopt.states.insert(
-                PARAM_DDP_HEAD,
-                tensvode_optimizer_adamw::AdamWMoments {
-                    m: m.exp_avg,
-                    v: m.exp_avg_sq,
-                },
-            );
-        }
-        let inv_g = (1.0_f64 / (all_tgts.len() as f64)) as f32;
-        for _ in 0..cfg.steps {
-            let (_, mut sg) = compute_unnorm_lm_head_ce(&all_h, &all_tgts, &sw, h_dim, v_size);
-            for v in &mut sg {
-                *v *= inv_g;
-            }
-            let mut pg = [ShardedParamGrad {
-                param_id: PARAM_DDP_HEAD,
-                shard_groups: 0,
-                weight_decay: false,
-                master_weights: std::mem::take(&mut sw),
-                grads: sg,
-            }];
-            sopt.step(&mut pg, cfg.lr)?;
-            sw = std::mem::take(&mut pg[0].master_weights);
-        }
-        let mut md = 0.0_f64;
-        for (&a, &b) in outs[0].w.iter().zip(sw.iter()) {
-            let d = (f64::from(a) - f64::from(b)).abs();
-            if d > md {
-                md = d;
-            }
-        }
-        Some(md)
+        Some(verify_ddp_single_rank_parity(
+            &w_before,
+            &outs[0].w,
+            &all_h,
+            &all_tgts,
+            h_dim,
+            v_size,
+            cfg.steps,
+            cfg.lr,
+            init_step_t,
+            init_mom,
+        )?)
     } else {
         None
     };

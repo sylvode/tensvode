@@ -22,6 +22,7 @@ pub mod cuda_resident_quant;
 pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
 pub mod cuda_resident_tp;
+pub mod cuda_sm90_sm100_tc;
 pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;
 pub mod cuda_train_qlora;
@@ -51,8 +52,8 @@ pub use cuda_quant_fa::{
 pub use cuda_qwen4::{
     CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload,
     CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload, CudaQwen4MatrixUpload,
-    CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload, CudaResidentQwen4Session,
-    qwen4_cuda_block_layout,
+    CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload, CudaQwen4PrefixSnapshot,
+    CudaResidentQwen4Session, qwen4_cuda_block_layout,
 };
 pub use cuda_qwen4_src::CUDA_QWEN4_RESIDENT_SOURCE;
 pub use cuda_resident::{
@@ -64,13 +65,20 @@ pub use cuda_resident_1m::{
     initial_cuda_kv_capacity_for_1m, next_growing_cuda_kv_capacity,
 };
 pub use cuda_resident_quant::{
-    CUDA_NVFP4_BLOCK_ELEMS, f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
-    pack_f32_transposed_to_fp8_e4m3, pack_f32_transposed_to_nvfp4_split,
+    CUDA_NVFP4_BLOCK_ELEMS, PackedQuantizedTensorPlan, f32_to_fp4_e2m1, f32_to_fp8_e4m3,
+    fp4_e2m1_to_f32, fp8_e4m3_to_f32, pack_f32_transposed_to_fp8_e4m3,
+    pack_f32_transposed_to_nvfp4_split, pack_weight_for_sm_dispatch,
 };
 pub use cuda_resident_quant_src::CUDA_RESIDENT_QUANT_EXT_SOURCE;
 pub use cuda_resident_src::CUDA_RESIDENT_SM70_SOURCE;
 pub use cuda_resident_tp::{
     CUDA_RESIDENT_TP_ALLREDUCE_SOURCE, CudaResidentTpSession, CudaTpAllReduceMode,
+};
+pub use cuda_sm90_sm100_tc::{
+    CUDA_SM90_FP8_TC_SOURCE, CUDA_SM100_NVFP4_TC_SOURCE, CudaQuantMode, Sm90Sm100KernelCatalog,
+    Sm90Sm100KernelSpec, SmTensorCoreTier, TC_KV_CONTEXT_BASELINE_1M, TcGemmParityReport,
+    TensorCoreDispatchPlan, select_tensor_core_tier, validate_guarded_cuda_source_for_sm,
+    validate_tc_dispatch_for_sm, verify_fp8_tc_gemm_parity, verify_nvfp4_tc_gemm_parity,
 };
 pub use cuda_train_bwd::{CUDA_TRAIN_BACKWARD_SM70_SOURCE, CudaTrainBackwardSession};
 pub use cuda_train_qlora::{

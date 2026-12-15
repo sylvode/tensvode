@@ -66,6 +66,7 @@ pub struct ChatCompletionRequest {
     pub stop: Vec<String>,
     pub enable_thinking: Option<bool>,
     pub tensvode_isolation_domain: Option<String>,
+    pub priority: i32,
 }
 
 impl ChatCompletionRequest {
@@ -289,6 +290,12 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let priority = root
+        .get("priority")
+        .or_else(|| root.get("tensvode_priority"))
+        .and_then(JsonValue::as_f64)
+        .filter(|n| n.is_finite())
+        .map_or(0, |n| n.clamp(-1000.0, 1000.0) as i32);
 
     Ok(ChatCompletionRequest {
         model,
@@ -308,6 +315,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         stop,
         enable_thinking,
         tensvode_isolation_domain,
+        priority,
     })
 }
 
@@ -838,6 +846,8 @@ impl ServeBackend {
 
 include!("openai_serve_sse.rs");
 
+#[path = "continuous_batch.rs"]
+pub mod continuous_batch;
 #[path = "openai_serve_ext.rs"]
 mod ext;
 #[path = "serve_component_http.rs"]
@@ -858,6 +868,36 @@ struct ServerState {
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
+}
+
+impl ServerState {
+    pub(super) fn batch_scheduler(&self) -> &Arc<continuous_batch::ContinuousBatchScheduler> {
+        &self.compose_hotswap.batch_scheduler
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_batch_scheduler(
+        mut self,
+        scheduler: Arc<continuous_batch::ContinuousBatchScheduler>,
+    ) -> Self {
+        self.compose_hotswap.batch_scheduler = scheduler;
+        self
+    }
+}
+
+fn extract_shared_prefix(messages: &[ChatMessage], tools: &[JsonValue]) -> String {
+    let mut out = String::new();
+    for m in messages.iter().filter(|m| m.role == "system" && !m.content.trim().is_empty()) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(m.content.trim());
+    }
+    for t in tools {
+        out.push('\n');
+        out.push_str(&t.to_json_string());
+    }
+    out
 }
 
 struct HttpRequest {
@@ -1107,6 +1147,30 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .compose_hotswap
                 .observe_isolated_prefix(&compose_prov, &prompt);
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let est_prompt_tokens = continuous_batch::estimate_prompt_tokens(&prompt);
+            let mut slot_guard = match state.batch_scheduler().submit_request(
+                continuous_batch::BatchRequestSpec {
+                    request_id: req_seq,
+                    isolation_domain: compose_prov.isolation_domain_id,
+                    shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
+                    prompt_tokens: est_prompt_tokens,
+                    max_new_tokens: chat_req.max_tokens,
+                    priority: chat_req.priority,
+                    wait_timeout: None,
+                },
+            ) {
+                Ok(guard) => guard,
+                Err(err) => {
+                    let status = err.http_status();
+                    let reason = if status == 429 {
+                        "Too Many Requests"
+                    } else {
+                        "Internal Server Error"
+                    };
+                    write_json_error(&mut stream, status, reason, &err.to_string(), err.error_code());
+                    return;
+                }
+            };
             eprintln!(
                 "[tv-serve] req={req_seq} start stream={} msgs={} tools={} prompt_bytes={} max_tokens={} temp={:.2}",
                 chat_req.stream,
@@ -1168,7 +1232,17 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     first_content_ms: None,
                     write_failed: false,
                 };
-                let mut on_delta = |delta: &str| -> CoreResult<()> { emitter.push_delta(delta) };
+                let mut prefill_recorded = false;
+                let mut on_delta = |delta: &str| -> CoreResult<()> {
+                    if !delta.is_empty() {
+                        if !prefill_recorded {
+                            slot_guard.record_prefill_complete(est_prompt_tokens);
+                            prefill_recorded = true;
+                        }
+                        slot_guard.record_decode_step(1);
+                    }
+                    emitter.push_delta(delta)
+                };
                 let gen_res = snap.backend.generate_with_callback_and_domain(
                     &prompt,
                     &chat_req.image_urls,
@@ -1178,7 +1252,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     Some(&mut on_delta),
                 );
                 let metrics = match gen_res {
-                    Ok(out) => out,
+                    Ok(out) => {
+                        slot_guard.reconcile_completion(out.prompt_tokens, out.completion_tokens);
+                        slot_guard.mark_completed();
+                        out
+                    }
                     Err(e) => {
                         eprintln!("[tv-serve] req={req_seq} error={e}");
                         emitter.stop_heartbeat();
@@ -1237,7 +1315,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     req_seq,
                     compose_prov.isolation_domain_id,
                 ) {
-                    Ok(out) => out,
+                    Ok(out) => {
+                        slot_guard.reconcile_completion(out.prompt_tokens, out.completion_tokens);
+                        slot_guard.mark_completed();
+                        out
+                    }
                     Err(e) => {
                         write_json_error(
                             &mut stream,

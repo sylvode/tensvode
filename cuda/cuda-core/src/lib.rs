@@ -17,15 +17,20 @@ use tensvode_cuda_device::{
 };
 use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
 pub use tensvode_cuda_kernels::{
-    CudaBaseMatrix, CudaGgufLayerRef as CudaCoreGgufLayerRef,
-    CudaGgufMatrixRef as CudaCoreGgufMatrixRef, CudaGgufResidentSpec as CudaCoreGgufResidentSpec,
-    CudaGgufSlabExecutor, CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload,
-    CudaInkling2LayerUpload, CudaInkling2LoopLayerUpload, CudaQwen4AttnUpload, CudaQwen4Config,
+    CUDA_SM90_FP8_TC_SOURCE, CUDA_SM100_NVFP4_TC_SOURCE, CudaBaseMatrix,
+    CudaGgufLayerRef as CudaCoreGgufLayerRef, CudaGgufMatrixRef as CudaCoreGgufMatrixRef,
+    CudaGgufResidentSpec as CudaCoreGgufResidentSpec, CudaGgufSlabExecutor, CudaInk2MoeQuantKind,
+    CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2LayerUpload,
+    CudaInkling2LoopLayerUpload, CudaQuantMode, CudaQwen4AttnUpload, CudaQwen4Config,
     CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload, CudaQwen4HcUpload,
     CudaQwen4LayerUpload, CudaQwen4MatrixUpload, CudaQwen4ModelUpload, CudaQwen4MoeUpload,
-    CudaQwen4PleUpload, CudaResidentInkling2Session, CudaResidentQwen4Session,
-    CudaTrainBackwardSession, CudaTrainPrecision, CudaTrainQloraExt, f32_to_bf16_bits,
-    f32_to_f16_bits, ggml_cuda_block_layout, qwen4_cuda_block_layout,
+    CudaQwen4PleUpload, CudaQwen4PrefixSnapshot, CudaResidentInkling2Session,
+    CudaResidentQwen4Session, CudaTrainBackwardSession, CudaTrainPrecision, CudaTrainQloraExt,
+    PackedQuantizedTensorPlan, Sm90Sm100KernelCatalog, Sm90Sm100KernelSpec, SmTensorCoreTier,
+    TC_KV_CONTEXT_BASELINE_1M, TcGemmParityReport, TensorCoreDispatchPlan, f32_to_bf16_bits,
+    f32_to_f16_bits, ggml_cuda_block_layout, pack_weight_for_sm_dispatch, qwen4_cuda_block_layout,
+    select_tensor_core_tier, validate_guarded_cuda_source_for_sm, validate_tc_dispatch_for_sm,
+    verify_fp8_tc_gemm_parity, verify_nvfp4_tc_gemm_parity,
 };
 use tensvode_cuda_kernels::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,

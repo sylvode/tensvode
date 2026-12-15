@@ -11,6 +11,7 @@ pub mod rsi_advanced_pt;
 pub mod rsi_cli_eval_release;
 pub mod rsi_cli_post_train;
 pub mod rsi_contracts;
+pub mod rsi_cuda_ddp;
 pub mod rsi_cuda_grpo;
 pub mod rsi_cuda_lora;
 pub mod rsi_cuda_lora_multi;
@@ -619,10 +620,18 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--alpha",
                     "--artifact-id",
                     "--precision",
+                    "--world-size",
+                    "--dp-size",
+                    "--tp-size",
+                    "--cp-size",
+                    "--ep-size",
+                    "--dist-rank",
+                    "--nccl-unique-id",
                 ],
                 &["--strict", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
+            let mesh_cfg = rsi_cuda_ddp::CudaDistributedMeshConfig::parse_cli_with_rank_flag(args, 1, 1, "--dist-rank")?;
             let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
             let _total_steps = parse_opt_u64_strict(args, "--total-steps", 8)?;
             let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
@@ -664,6 +673,30 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         artifact_id,
                         precision,
                     };
+                    if mesh_cfg.world_size >= 2 {
+                        if act_be != "cuda" {
+                            return Err(CoreError::Unsupported(
+                                "multi-GPU --world-size >= 2 SFT-LoRA requires --backend cuda with NCCL",
+                            ));
+                        }
+                        let drep = rsi_cuda_ddp::run_cuda_multi_gpu_lora_ddp(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            &scope,
+                            &mesh_cfg,
+                            resume,
+                            save,
+                        )?;
+                        let mrep = &drep.inner;
+                        let rss_str = mrep.host_rss_bytes.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                        return Ok(format!(
+                            "tv-train sft: mode=real-sft-lora-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={:.3e} nccl_allreduce_calls={} precision={} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                            mrep.schema_version, drep.world_size, mesh_cfg.dp_size, mesh_cfg.cp_size, mesh_cfg.tp_size, mesh_cfg.ep_size, mesh_cfg.context_baseline_tokens, drep.max_rank_adapter_diff, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.diag_loss_before, mrep.diag_loss_after,
+                        ));
+                    }
                     let mrep = match act_be {
                         "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
                             Path::new(model_path),
@@ -721,6 +754,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.cuda_sync_count,
                         mrep.diag_loss_before,
                         mrep.diag_loss_after,
+                    ));
+                }
+                if mesh_cfg.world_size >= 2 {
+                    return Err(CoreError::Config(
+                        "multi-GPU --world-size >= 2 SFT requires --lora-targets <all|csv> --out <dir> (or use `tv-train ddp`)",
                     ));
                 }
                 if act_be == "metal" {
@@ -784,6 +822,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.loss_start,
                     rep.loss_end,
                     rep.param_l2_delta,
+                ));
+            }
+            if mesh_cfg.world_size >= 2 {
+                return Err(CoreError::Unsupported(
+                    "multi-GPU --world-size >= 2 SFT requires --backend cuda --model <hf-dir> --dataset <prx.jsonl> --lora-targets <all|csv> --out <dir>",
                 ));
             }
             if has_flag(args, "--strict") {
@@ -993,10 +1036,18 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--save-ckpt",
                     "--backend",
                     "--precision",
+                    "--world-size",
+                    "--dp-size",
+                    "--tp-size",
+                    "--cp-size",
+                    "--ep-size",
+                    "--dist-rank",
+                    "--nccl-unique-id",
                 ],
                 &["--strict", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
+            let mesh_cfg = rsi_cuda_ddp::CudaDistributedMeshConfig::parse_cli_with_rank_flag(args, 1, 1, "--dist-rank")?;
             let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
             let alpha = parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?;
             let steps = parse_opt_usize_strict(args, "--steps", 6, 1)?;
@@ -1040,6 +1091,30 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         artifact_id,
                         precision,
                     };
+                    if mesh_cfg.world_size >= 2 {
+                        if act_be != "cuda" {
+                            return Err(CoreError::Unsupported(
+                                "multi-GPU --world-size >= 2 LoRA requires --backend cuda with NCCL",
+                            ));
+                        }
+                        let drep = rsi_cuda_ddp::run_cuda_multi_gpu_lora_ddp(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &mcfg,
+                            &scope,
+                            &mesh_cfg,
+                            resume_ckpt,
+                            save_ckpt,
+                        )?;
+                        let mrep = &drep.inner;
+                        let rss_str = mrep.host_rss_bytes.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                        return Ok(format!(
+                            "tv-train lora: mode=real-lora-multi-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={:.3e} nccl_allreduce_calls={} precision={} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
+                            mrep.schema_version, drep.world_size, mesh_cfg.dp_size, mesh_cfg.cp_size, mesh_cfg.tp_size, mesh_cfg.ep_size, mesh_cfg.context_baseline_tokens, drep.max_rank_adapter_diff, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.steps_executed, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.attn_workspace_bytes, mrep.ce_chunk_tokens, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.step_ms, mrep.tok_per_s, mrep.diag_loss_before, mrep.diag_loss_after,
+                        ));
+                    }
                     let mrep = match act_be {
                         "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
                             Path::new(model_path),
@@ -1105,6 +1180,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.diag_loss_after,
                     ));
                 }
+                if mesh_cfg.world_size >= 2 {
+                    return Err(CoreError::Config(
+                        "multi-GPU --world-size >= 2 LoRA requires --target-layer multi",
+                    ));
+                }
                 let cfg = RealLoraConfig {
                     target_layer,
                     rank,
@@ -1155,6 +1235,11 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.loss_end,
                     rep.lora_a_delta_l2,
                     rep.lora_b_delta_l2,
+                ));
+            }
+            if mesh_cfg.world_size >= 2 {
+                return Err(CoreError::Unsupported(
+                    "multi-GPU --world-size >= 2 LoRA requires --backend cuda --model <hf-dir> --dataset <prx.jsonl> --target-layer multi --out <dir>",
                 ));
             }
             if has_flag(args, "--strict") {
@@ -1536,10 +1621,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             let cuda_compiled = cfg!(feature = "cuda");
             let cuda_live = rsi_cuda_lora::is_live_cuda_training_ready();
             let cuda_sm = rsi_cuda_lora::live_cuda_sm_tag().unwrap_or_else(|| "none".to_string());
+            let (cuda_drv_ok, cuda_gpu_count, nccl_live) = rsi_cuda_ddp::probe_live_cuda_nccl_status();
+            let cuda_multi_gpu_ddp_ready = cuda_compiled && cuda_live && cuda_drv_ok && cuda_gpu_count >= 2 && nccl_live;
             let metal_compiled = cfg!(feature = "metal");
             let metal_live = rsi_metal_lora_multi::ensure_live_metal_training_available().is_ok();
             Ok(format!(
-                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt) m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward_live_gpu={metal_live} metal_wired_targets=lora:multi(all-layers,all-7-projs,grad-ckpt),sft:lora qlora_nf4=cpu_verified gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
+                "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_gpu_count={cuda_gpu_count} nccl_runtime_live={nccl_live} cuda_multi_gpu_ddp_ready={cuda_multi_gpu_ddp_ready} context_baseline={} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,ddp:nccl,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt,nccl-ddp),sft:lora-multi-nccl-ddp,modular:nccl m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward_live_gpu={metal_live} metal_wired_targets=lora:multi(all-layers,all-7-projs,grad-ckpt),sft:lora qlora_nf4=cpu_verified gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17",
+                rsi_cuda_ddp::DEFAULT_CONTEXT_BASELINE_TOKENS,
             ))
         }
         "recover" => recover_cli::run_recover_cli(args),
@@ -1723,5 +1811,87 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tv_train_cli_ddp_nccl_multi_gpu_mesh_and_capabilities_honesty() {
+        let cap = execute_tv_train_args(&["tv-train".into(), "capabilities".into()]).unwrap();
+        assert!(cap.contains("cuda_gpu_count="), "{cap}");
+        assert!(cap.contains("nccl_runtime_live="), "{cap}");
+        assert!(cap.contains("cuda_multi_gpu_ddp_ready="), "{cap}");
+        assert!(cap.contains("context_baseline=1048576"), "{cap}");
+        assert!(cap.contains("ddp:nccl"), "{cap}");
+        assert!(cap.contains("modular:nccl"), "{cap}");
+
+        // CPU DDP with 3D mesh + ExpertParallelEngine flags succeeds with zero rank divergence.
+        let ddp_cpu = execute_tv_train_args(&[
+            "tv-train".into(),
+            "ddp".into(),
+            "--demo".into(),
+            "--backend".into(),
+            "cpu".into(),
+            "--world-size".into(),
+            "2".into(),
+            "--dp-size".into(),
+            "2".into(),
+            "--ep-size".into(),
+            "2".into(),
+            "--steps".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        assert!(ddp_cpu.contains("world_size=2"), "{ddp_cpu}");
+        assert!(ddp_cpu.contains("dp=2 cp=1 tp=1 ep=2"), "{ddp_cpu}");
+        assert!(ddp_cpu.contains("ctx_baseline=1048576"), "{ddp_cpu}");
+        assert!(ddp_cpu.contains("max_rank_diff=0.000e0"), "{ddp_cpu}");
+
+        // Invalid 3D mesh product MUST fail closed.
+        let bad_mesh = execute_tv_train_args(&[
+            "tv-train".into(),
+            "ddp".into(),
+            "--demo".into(),
+            "--backend".into(),
+            "cpu".into(),
+            "--world-size".into(),
+            "4".into(),
+            "--dp-size".into(),
+            "2".into(),
+            "--tp-size".into(),
+            "1".into(),
+        ]);
+        assert!(bad_mesh.is_err(), "expected invalid 3D mesh error: {bad_mesh:?}");
+
+        // CUDA multi-GPU DDP MUST fail closed without --features cuda or live GPUs/NCCL.
+        let ddp_cuda = execute_tv_train_args(&[
+            "tv-train".into(),
+            "ddp".into(),
+            "--demo".into(),
+            "--backend".into(),
+            "cuda".into(),
+            "--world-size".into(),
+            "2".into(),
+        ]);
+        assert!(
+            matches!(ddp_cuda, Err(CoreError::Unsupported(_))),
+            "expected fail-closed CUDA error: {ddp_cuda:?}"
+        );
+
+        // Multi-GPU LoRA on CPU or without CUDA binary MUST fail closed (never silently single-rank).
+        let lora_cpu_2 = execute_tv_train_args(&[
+            "tv-train".into(),
+            "lora".into(),
+            "--backend".into(),
+            "cpu".into(),
+            "--world-size".into(),
+            "2".into(),
+            "--rank".into(),
+            "4".into(),
+            "--dist-rank".into(),
+            "0".into(),
+        ]);
+        assert!(
+            matches!(lora_cpu_2, Err(CoreError::Unsupported(_))),
+            "expected fail-closed multi-GPU LoRA error: {lora_cpu_2:?}"
+        );
     }
 }

@@ -1567,6 +1567,12 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
             "--model",
             "--dataset",
             "--world-size",
+            "--dp-size",
+            "--tp-size",
+            "--cp-size",
+            "--ep-size",
+            "--rank",
+            "--nccl-unique-id",
             "--steps",
             "--lr",
             "--max-seq-len",
@@ -1613,8 +1619,9 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
         }
         _ => {}
     }
+    let mesh_cfg = crate::rsi_cuda_ddp::CudaDistributedMeshConfig::parse_cli(args, 2, 2)?;
     let cfg = crate::rsi_m4_trainers::DdpTrainConfig {
-        world_size: parse_opt_usize_strict(args, "--world-size", 2, 2)?,
+        world_size: mesh_cfg.world_size,
         steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
         lr: parse_opt_f64_strict(args, "--lr", 5e-3, Some(0.0))?,
         max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
@@ -1629,27 +1636,33 @@ fn run_ddp_cli(args: &[String]) -> CoreResult<String> {
             "--inject-fault",
         )?)?,
     };
-    let rep = crate::rsi_m4_trainers::run_ddp_training(
+    let rep = crate::rsi_m4_trainers::run_ddp_training_with_mesh(
         model_opt.map(Path::new),
         ds_opt.map(Path::new),
         &cfg,
+        &mesh_cfg,
         extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
         extract_opt_str(args, "--save-ckpt")?.map(Path::new),
     )?;
-    let mode_tag = if model_opt.is_some() {
-        "real-ddp-cpu-ccl"
-    } else {
-        "demo_unverified"
+    let mode_tag = match (act_be == "cuda", model_opt.is_some()) {
+        (true, true) => "real-ddp-cuda-nccl",
+        (false, true) => "real-ddp-cpu-ccl",
+        (_, false) => "demo_unverified",
     };
     let parity_str = rep
         .parity_vs_single_rank_diff
         .map_or_else(|| "none".to_string(), |v| format!("{v:.3e}"));
     Ok(format!(
-        "tv-train ddp: mode={mode_tag} requested_backend={req_be} actual_backend={} model={} base_sha256={} world_size={} start_step={} steps_applied={} end_step={} steps_skipped_nonfinite={} global_tokens={} loss_start={:.6} loss_end={:.6} max_rank_diff={:.3e} single_rank_parity={parity_str} param_l2_delta={:.6}",
+        "tv-train ddp: mode={mode_tag} requested_backend={req_be} actual_backend={} model={} base_sha256={} world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} start_step={} steps_applied={} end_step={} steps_skipped_nonfinite={} global_tokens={} loss_start={:.6} loss_end={:.6} max_rank_diff={:.3e} single_rank_parity={parity_str} param_l2_delta={:.6}",
         rep.backend,
         rep.model_id,
         &rep.base_sha256[..12],
         rep.world_size,
+        mesh_cfg.dp_size,
+        mesh_cfg.cp_size,
+        mesh_cfg.tp_size,
+        mesh_cfg.ep_size,
+        mesh_cfg.context_baseline_tokens,
         rep.start_step,
         rep.steps_applied,
         rep.end_step,

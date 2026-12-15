@@ -706,3 +706,382 @@ fn resident_tier0_defaults_to_1m_context_baseline() {
         assert_eq!(ext::resolve_tier0_context_length(false), 32_768);
     }
 }
+
+#[test]
+fn continuous_batch_concurrent_backpressure_raii_drop_and_panic_cleanup() {
+    use continuous_batch::{
+        BatchRequestSpec, CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig,
+        ContinuousBatchScheduler,
+    };
+    let sched = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
+        max_batch_slots: 2,
+        prefill_chunk_tokens: 512,
+        context_baseline_tokens: CONTEXT_BASELINE_TOKENS_1M,
+        kv_budget_tokens: 1_000,
+        max_queue_depth: 16,
+        enable_preemption: false,
+    }));
+    let dom = IsolationDomainId::authorized_public();
+    let peak_slots = Arc::new(AtomicU64::new(0));
+    let peak_kv = Arc::new(AtomicU64::new(0));
+    let bar = Arc::new(std::sync::Barrier::new(6));
+
+    let handles: Vec<_> = (0..6_u64)
+        .map(|i| {
+            let (sc, ps, pk, b) = (
+                Arc::clone(&sched),
+                Arc::clone(&peak_slots),
+                Arc::clone(&peak_kv),
+                Arc::clone(&bar),
+            );
+            thread::spawn(move || {
+                b.wait();
+                let mut g = sc
+                    .submit_request(BatchRequestSpec {
+                        request_id: i,
+                        isolation_domain: dom,
+                        shared_prefix: "shared-sys".into(),
+                        prompt_tokens: 300,
+                        max_new_tokens: 150,
+                        priority: 0,
+                        wait_timeout: None,
+                    })
+                    .unwrap();
+                let s = sc.snapshot();
+                ps.fetch_max(s.active_slots as u64, Ordering::Relaxed);
+                pk.fetch_max(s.active_kv_tokens as u64, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(12));
+                g.reconcile_completion(300, 4);
+                g.mark_completed();
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(peak_slots.load(Ordering::Relaxed) <= 2);
+    assert!(peak_kv.load(Ordering::Relaxed) <= 1_000);
+    let snap = sched.snapshot();
+    assert_eq!(snap.active_slots, 0);
+    assert_eq!(snap.active_kv_tokens, 0);
+    assert_eq!(snap.queued_requests, 0);
+    assert_eq!(snap.completed_requests, 6);
+    assert_eq!(snap.aborted_requests, 0);
+    assert!(snap.mean_queue_wait_ms > 0.0);
+
+    let sc_panic = Arc::clone(&sched);
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _g = sc_panic
+            .submit_request(BatchRequestSpec {
+                request_id: 99,
+                isolation_domain: dom,
+                shared_prefix: "panic-test".into(),
+                prompt_tokens: 400,
+                max_new_tokens: 100,
+                priority: 0,
+                wait_timeout: None,
+            })
+            .unwrap();
+        assert_eq!(sc_panic.snapshot().active_slots, 1);
+        assert_eq!(sc_panic.snapshot().active_kv_tokens, 500);
+        panic!("simulated handler panic");
+    }));
+    assert!(unwound.is_err());
+    let after = sched.snapshot();
+    assert_eq!(after.active_slots, 0);
+    assert_eq!(after.active_kv_tokens, 0);
+    assert_eq!(after.aborted_requests, 1);
+}
+
+#[test]
+fn continuous_batch_isolation_prefix_scoping_and_priority_preemption() {
+    use continuous_batch::{
+        BatchAdmissionError, BatchRequestSpec, CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig,
+        ContinuousBatchScheduler,
+    };
+    let sched = Arc::new(ContinuousBatchScheduler::new(
+        ContinuousBatchConfig::default(),
+    ));
+    let dom_a = IsolationDomainId::try_private(101).unwrap();
+    let dom_b = IsolationDomainId::try_private(202).unwrap();
+    let make = |id, dom, pfx: &str, prompt, max_new, prio| BatchRequestSpec {
+        request_id: id,
+        isolation_domain: dom,
+        shared_prefix: pfx.to_string(),
+        prompt_tokens: prompt,
+        max_new_tokens: max_new,
+        priority: prio,
+        wait_timeout: None,
+    };
+
+    let mut a1 = sched
+        .submit_request(make(1, dom_a, "  Rust reviewer.\r\n", 128, 32, 0))
+        .unwrap();
+    let mut a2 = sched
+        .submit_request(make(2, dom_a, "Rust reviewer.", 128, 32, 0))
+        .unwrap();
+    let mut b1 = sched
+        .submit_request(make(3, dom_b, "Rust reviewer.", 128, 32, 0))
+        .unwrap();
+    assert!(!a1.prefix_cache_hit() && a1.shared_prefix_group_size() == 1);
+    assert!(a2.prefix_cache_hit() && a2.shared_prefix_group_size() == 2);
+    assert_eq!(a1.prefix_hash(), a2.prefix_hash());
+    assert!(!b1.prefix_cache_hit() && b1.shared_prefix_group_size() == 1);
+    assert_ne!(a1.prefix_hash(), b1.prefix_hash());
+    assert_eq!(sched.snapshot().prefix_cache_hits, 1);
+    a1.mark_completed();
+    a2.mark_completed();
+    b1.mark_completed();
+    drop((a1, a2, b1));
+
+    let ps = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
+        max_batch_slots: 1,
+        prefill_chunk_tokens: 512,
+        context_baseline_tokens: CONTEXT_BASELINE_TOKENS_1M,
+        kv_budget_tokens: 1_024,
+        max_queue_depth: 1,
+        enable_preemption: true,
+    }));
+    let pub_dom = IsolationDomainId::authorized_public();
+    let mut low = ps
+        .submit_request(make(10, pub_dom, "bg", 600, 200, 0))
+        .unwrap();
+    let mut high = ps
+        .submit_request(make(11, pub_dom, "fg", 400, 200, 10))
+        .unwrap();
+    assert!(low.is_preempted());
+    assert!(!high.is_preempted());
+    let full = ps
+        .submit_request(make(12, pub_dom, "q", 200, 100, 0))
+        .err()
+        .unwrap();
+    assert!(matches!(full, BatchAdmissionError::QueueFull { .. }));
+    assert_eq!(full.http_status(), 429);
+
+    let mid = ps.snapshot();
+    assert_eq!(mid.active_slots, 1);
+    assert_eq!(mid.active_kv_tokens, 600);
+    assert_eq!(mid.preempted_requests, 1);
+    assert_eq!(mid.queued_requests, 1);
+    assert_eq!(mid.rejected_requests, 1);
+
+    let reacquire_thread = thread::spawn(move || {
+        assert!(low.wait_reacquire().unwrap());
+        assert!(!low.is_preempted());
+        low.mark_completed();
+    });
+    thread::sleep(Duration::from_millis(10));
+    high.mark_completed();
+    drop(high);
+    reacquire_thread.join().unwrap();
+
+    let end = ps.snapshot();
+    assert_eq!(end.active_slots, 0);
+    assert_eq!(end.active_kv_tokens, 0);
+    assert_eq!(end.queued_requests, 0);
+    assert_eq!(end.completed_requests, 2);
+}
+
+#[test]
+fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
+    use continuous_batch::{
+        CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig, ContinuousBatchScheduler,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let release = Arc::new(AtomicBool::new(false));
+    let in_flight_bg = Arc::clone(&in_flight);
+    let release_bg = Arc::clone(&release);
+
+    let scheduler = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
+        max_batch_slots: 2,
+        prefill_chunk_tokens: 512,
+        context_baseline_tokens: CONTEXT_BASELINE_TOKENS_1M,
+        kv_budget_tokens: 2_048,
+        max_queue_depth: 16,
+        enable_preemption: true,
+    }));
+    let state = Arc::new(
+        ServerState::new_state(
+            "qwen4-batch-test".into(),
+            None,
+            ServeBackend::Mock(Box::new(move |prompt, _max_tokens, _temp| {
+                if prompt.contains("HOLD_SLOT") {
+                    in_flight_bg.fetch_add(1, Ordering::AcqRel);
+                    let dl = Instant::now() + Duration::from_secs(3);
+                    while !release_bg.load(Ordering::Acquire) && Instant::now() < dl {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(BackendGenerateOutput {
+                    text: "ok".into(),
+                    prompt_tokens: 1_024,
+                    completion_tokens: 4,
+                    restored_prefix: 0,
+                    finish_reason: "stop",
+                    ttft_ms: 4.0,
+                    itl_ms: 2.0,
+                    decode_tok_s: 250.0,
+                })
+            })),
+            tensvode_engine_sdk::compute_model_identity_receipt(
+                None,
+                "qwen4-batch-test",
+                "metal-qwen4",
+                None,
+                None,
+            )
+            .unwrap(),
+            ext::PdRuntimeTracker::disabled(),
+        )
+        .with_batch_scheduler(scheduler),
+    );
+    // 2 concurrent holds + 1 /batch/status + 1 /metrics + 1 cross-domain + 1 over-budget + 1 final /batch/status + 1 final /metrics = 8
+    let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(8)).unwrap());
+
+    let post_chat = |body: String| {
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let req_a1 = post_chat(
+        r#"{"messages":[{"role":"system","content":"Shared agent policy"},{"role":"user","content":"HOLD_SLOT 1"}],"max_tokens":64,"tensvode_isolation_domain":"tenant-a"}"#.into(),
+    );
+    let req_a2 = post_chat(
+        r#"{"messages":[{"role":"system","content":"Shared agent policy"},{"role":"user","content":"HOLD_SLOT 2"}],"max_tokens":64,"tensvode_isolation_domain":"tenant-a"}"#.into(),
+    );
+    let c1 = thread::spawn(move || send_http(addr, &req_a1));
+    let c2 = thread::spawn(move || send_http(addr, &req_a2));
+
+    let t0 = Instant::now();
+    while in_flight.load(Ordering::Acquire) < 2 && t0.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(in_flight.load(Ordering::Acquire), 2);
+
+    // Inspect live /v1/tensvode/batch/status and /metrics while both slots are active.
+    let status_live = send_http(
+        addr,
+        "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(status_live.starts_with("HTTP/1.1 200 OK"));
+    let (_, status_json) = status_live.split_once("\r\n\r\n").unwrap();
+    let parsed_live = parse_json(status_json).unwrap();
+    assert_eq!(
+        parsed_live
+            .get("context_baseline_tokens")
+            .and_then(JsonValue::as_usize),
+        Some(1_048_576)
+    );
+    assert_eq!(
+        parsed_live.get("active_slots").and_then(JsonValue::as_usize),
+        Some(2)
+    );
+    assert_eq!(
+        parsed_live
+            .get("prefix_cache_hits")
+            .and_then(JsonValue::as_usize),
+        Some(1)
+    );
+    assert_eq!(
+        parsed_live
+            .get("active_slot_summaries")
+            .and_then(JsonValue::as_array)
+            .map(<[JsonValue]>::len),
+        Some(2)
+    );
+
+    let metrics_live = send_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(metrics_live.starts_with("HTTP/1.1 200 OK"));
+    assert!(metrics_live.contains("Content-Type: text/plain; version=0.0.4"));
+    assert!(metrics_live.contains("tensvode_batch_active_slots 2\n"));
+    assert!(metrics_live.contains("tensvode_batch_context_baseline_tokens 1048576\n"));
+    assert!(metrics_live.contains("tensvode_batch_prefix_hits_total 1\n"));
+
+    release.store(true, Ordering::Release);
+    assert!(c1.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+    assert!(c2.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+
+    // Cross-domain request with identical system prompt must NOT register a prefix cache hit.
+    let cross = send_http(
+        addr,
+        &post_chat(
+            r#"{"messages":[{"role":"system","content":"Shared agent policy"},{"role":"user","content":"hello"}],"max_tokens":64,"tensvode_isolation_domain":"tenant-b"}"#.into(),
+        ),
+    );
+    assert!(cross.starts_with("HTTP/1.1 200 OK"));
+
+    // Over-budget request fails closed with HTTP 429 and exact budget + 1M baseline details.
+    let over = send_http(
+        addr,
+        &post_chat(
+            r#"{"messages":[{"role":"user","content":"too big"}],"max_tokens":4096}"#.into(),
+        ),
+    );
+    assert!(
+        over.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "expected 429, got: {over}"
+    );
+    assert!(over.contains("kv_budget_exceeded"));
+    assert!(over.contains("1048576"));
+
+    // Final status & metrics confirm zero leaked slots/KV tokens and accurate counters.
+    let status_end = send_http(
+        addr,
+        "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let (_, end_json) = status_end.split_once("\r\n\r\n").unwrap();
+    let parsed_end = parse_json(end_json).unwrap();
+    assert_eq!(
+        parsed_end.get("active_slots").and_then(JsonValue::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        parsed_end
+            .get("active_kv_tokens")
+            .and_then(JsonValue::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        parsed_end
+            .get("completed_requests")
+            .and_then(JsonValue::as_usize),
+        Some(3)
+    );
+    assert_eq!(
+        parsed_end
+            .get("rejected_requests")
+            .and_then(JsonValue::as_usize),
+        Some(1)
+    );
+    assert_eq!(
+        parsed_end
+            .get("prefix_cache_hits")
+            .and_then(JsonValue::as_usize),
+        Some(1)
+    );
+    assert!(
+        parsed_end
+            .get("total_prefill_chunks")
+            .and_then(JsonValue::as_usize)
+            .unwrap()
+            >= 6
+    );
+    assert_eq!(
+        parsed_end
+            .get("total_decode_steps")
+            .and_then(JsonValue::as_usize),
+        Some(12)
+    );
+
+    let metrics_end = send_http(addr, "GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    assert!(metrics_end.contains("tensvode_batch_active_slots 0\n"));
+    assert!(metrics_end.contains("tensvode_batch_kv_tokens_used 0\n"));
+    assert!(metrics_end.contains("tensvode_batch_prefill_chunks_total "));
+    assert!(metrics_end.contains("tensvode_batch_decode_steps_total 12\n"));
+    assert!(metrics_end.contains("tensvode_batch_preemptions_total 0\n"));
+
+    assert_eq!(srv.join().unwrap(), 8);
+}

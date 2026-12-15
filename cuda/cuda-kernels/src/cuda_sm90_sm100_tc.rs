@@ -1,0 +1,743 @@
+//! SM90 (Hopper WGMMA FP8 E4M3) & SM100/SM120 (Blackwell NVFP4 block-scaled MMA)
+//! native Tensor Core dispatch, header-free multi-arch NVRTC CUDA/PTX sources, SM guard
+//! validation, and CPU reference numerical parity verification.
+
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_types::DeviceId;
+use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};
+
+use crate::cuda_resident::CudaResidentPrecision;
+use crate::cuda_resident_quant::{
+    CUDA_NVFP4_BLOCK_ELEMS, f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
+    pack_f32_transposed_to_fp8_e4m3, pack_f32_transposed_to_nvfp4_split,
+};
+
+/// Mandatory 1M context baseline (`1,048,576` tokens) used for KV page alignment validation.
+pub const TC_KV_CONTEXT_BASELINE_1M: usize = 1_048_576;
+
+/// Hardware Tensor Core generation tier selected for CUDA linear/GEMM dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SmTensorCoreTier {
+    Sm70VoltaFp16,
+    Sm80AmpereBf16,
+    Sm89AdaFp8,
+    Sm90HopperWgmmaFp8,
+    Sm100BlackwellTcgen05Nvfp4,
+}
+
+/// Quantization mode requested for CUDA Tensor Core dispatch planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CudaQuantMode {
+    Fp16,
+    Bf16,
+    Q4_0,
+    Q4_0Dp4a,
+    Fp8E4M3,
+    Nvfp4,
+}
+
+impl From<CudaResidentPrecision> for CudaQuantMode {
+    fn from(value: CudaResidentPrecision) -> Self {
+        match value {
+            CudaResidentPrecision::Fp16 => Self::Fp16,
+            CudaResidentPrecision::Q4_0 => Self::Q4_0,
+            CudaResidentPrecision::Q4_0Dp4a => Self::Q4_0Dp4a,
+            CudaResidentPrecision::Fp8E4M3 => Self::Fp8E4M3,
+            CudaResidentPrecision::Nvfp4 => Self::Nvfp4,
+        }
+    }
+}
+
+/// Deterministic Tensor Core tile geometry, shared-memory staging, 1M KV alignment,
+/// and SM-guarded fallback plan produced by [`select_tensor_core_tier`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TensorCoreDispatchPlan {
+    pub tier: SmTensorCoreTier,
+    pub quant: CudaQuantMode,
+    pub sm_major: u32,
+    pub sm_minor: u32,
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub block_threads: u32,
+    pub shared_mem_staging_bytes: usize,
+    pub kv_context_baseline_tokens: usize,
+    pub kv_page_align_tokens: usize,
+    pub kv_tma_align_bytes: usize,
+    pub uses_native_tensor_core: bool,
+    pub kernel_symbol: &'static str,
+    pub fallback_reason: Option<&'static str>,
+}
+
+/// Selects the highest safe Tensor Core execution tier for `(sm_major, sm_minor, quant)`.
+/// Never schedules SM90 WGMMA or SM100 NVFP4 native instructions onto pre-Hopper/pre-Blackwell SMs.
+#[must_use]
+pub const fn select_tensor_core_tier(
+    sm_major: u32,
+    sm_minor: u32,
+    quant: CudaQuantMode,
+) -> TensorCoreDispatchPlan {
+    let sm_code = sm_major * 10 + sm_minor;
+    let kv_tma_align_bytes = if sm_code >= 90 { 128 } else if sm_code >= 80 { 64 } else { 32 };
+    let kv_page_align_tokens = if sm_code >= 90 { 128 } else { 64 };
+    let base_tier = if sm_code >= 90 {
+        SmTensorCoreTier::Sm90HopperWgmmaFp8
+    } else if sm_code >= 89 {
+        SmTensorCoreTier::Sm89AdaFp8
+    } else if sm_code >= 80 {
+        SmTensorCoreTier::Sm80AmpereBf16
+    } else {
+        SmTensorCoreTier::Sm70VoltaFp16
+    };
+    let amp_or_volta = if sm_code >= 80 {
+        SmTensorCoreTier::Sm80AmpereBf16
+    } else {
+        SmTensorCoreTier::Sm70VoltaFp16
+    };
+
+    let (tier, tile_m, tile_n, tile_k, block_threads, smem, native, symbol, fallback) = match quant
+    {
+        CudaQuantMode::Nvfp4 if sm_major >= 10 => (
+            SmTensorCoreTier::Sm100BlackwellTcgen05Nvfp4,
+            64, 64, 64, 128, 18_432, true, "tv_cuda_sm100_gemm_nvfp4_tc", None,
+        ),
+        CudaQuantMode::Nvfp4 => (
+            base_tier,
+            16, 16, 16, 256, 4_096, false, "tv_cuda_sm100_gemm_nvfp4_tc",
+            Some("pre-Blackwell SM lacks native NVFP4 TC; using guarded register-decoded path"),
+        ),
+        CudaQuantMode::Fp8E4M3 if sm_code >= 90 => (
+            SmTensorCoreTier::Sm90HopperWgmmaFp8,
+            64, 64, 32, 128, 16_384, true, "tv_cuda_sm90_gemm_fp8_e4m3_tc", None,
+        ),
+        CudaQuantMode::Fp8E4M3 if sm_code >= 89 => (
+            SmTensorCoreTier::Sm89AdaFp8,
+            16, 8, 32, 128, 8_192, true, "tv_cuda_sm90_gemm_fp8_e4m3_tc", None,
+        ),
+        CudaQuantMode::Fp8E4M3 => (
+            base_tier,
+            16, 16, 32, 256, 4_096, false, "tv_cuda_sm90_gemm_fp8_e4m3_tc",
+            Some("pre-Ada SM lacks native FP8 TC; using guarded pure-ALU FP8 fallback"),
+        ),
+        CudaQuantMode::Bf16 if sm_code >= 80 => (
+            SmTensorCoreTier::Sm80AmpereBf16,
+            16, 8, 16, 128, 8_192, true, "tv_cuda_gemm_bf16_tc", None,
+        ),
+        CudaQuantMode::Bf16 => (
+            SmTensorCoreTier::Sm70VoltaFp16,
+            16, 16, 16, 128, 4_096, false, "tv_cuda_gemm_fp16_hmma",
+            Some("SM70/SM75 lacks native BF16 TC; falling back to FP16/FP32"),
+        ),
+        CudaQuantMode::Fp16 if sm_code >= 80 => (
+            SmTensorCoreTier::Sm80AmpereBf16,
+            16, 8, 16, 128, 8_192, true, "tv_cuda_gemm_fp16_hmma", None,
+        ),
+        CudaQuantMode::Fp16 => (
+            SmTensorCoreTier::Sm70VoltaFp16,
+            16, 16, 16, 128, 4_096, true, "tv_cuda_gemm_fp16_hmma", None,
+        ),
+        CudaQuantMode::Q4_0 | CudaQuantMode::Q4_0Dp4a => (
+            amp_or_volta,
+            1, 8, 32, 256, 2_048, false, "tv_cuda_gemv_q4_0_dp4a_bias",
+            Some("Q4_0 executes via dequant/dp4a CUDA cores"),
+        ),
+    };
+
+    TensorCoreDispatchPlan {
+        tier, quant, sm_major, sm_minor, tile_m, tile_n, tile_k, block_threads,
+        shared_mem_staging_bytes: smem,
+        kv_context_baseline_tokens: TC_KV_CONTEXT_BASELINE_1M,
+        kv_page_align_tokens, kv_tma_align_bytes,
+        uses_native_tensor_core: native,
+        kernel_symbol: symbol,
+        fallback_reason: fallback,
+    }
+}
+
+/// Header-free multi-arch CUDA C++ + inline PTX source for SM90 Hopper FP8 E4M3FN Tensor Core
+/// GEMM (`wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3`), with SM89 Ada
+/// (`mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32`), SM70–SM86 pure-ALU FP8 fallback,
+/// per-channel / per-block scale epilogue, and residual add.
+pub const CUDA_SM90_FP8_TC_SOURCE: &str = r#"
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+typedef unsigned long long uint64_t;
+
+__device__ __forceinline__ float tv_sm90_fp8_e4m3_to_f32(uint8_t b) {
+    uint32_t s = ((uint32_t)(b & 0x80u)) << 24u, e = (uint32_t)((b >> 3u) & 0x0Fu), m = (uint32_t)(b & 0x07u);
+    if (e == 0u) { float v = (float)m * 0.001953125f; return (s != 0u) ? -v : v; }
+    if (e == 15u && m == 7u) return 0.0f;
+    return __uint_as_float(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+__device__ __forceinline__ uint64_t tv_wgmma_desc(const void* p, uint32_t sbo) {
+    uint32_t a;
+    asm("{ .reg .u64 u; cvta.to.shared.u64 u, %1; cvt.u32.u64 %0, u; }\n" : "=r"(a) : "l"(p));
+    return (uint64_t)((a & 0x3FFFFu) >> 4u) | (1ULL << 16u) | (((uint64_t)((sbo & 0x3FFFFu) >> 4u)) << 32u);
+}
+#endif
+
+extern "C" __global__ void tv_cuda_sm90_gemm_fp8_e4m3_tc(
+    const uint8_t* __restrict__ A_fp8, const uint8_t* __restrict__ B_fp8,
+    const float* __restrict__ A_scales, const float* __restrict__ B_scales,
+    const float* __restrict__ Residual, float* __restrict__ C_f32,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t block_k, uint32_t add_residual)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    __shared__ __align__(128) uint8_t sa[2048u];
+    __shared__ __align__(128) uint8_t sb[2048u];
+    uint32_t tid = threadIdx.x, warp = tid >> 5u, lane = tid & 31u;
+    uint32_t tm = blockIdx.y * 64u, tn = blockIdx.x * 64u;
+    uint32_t nkb = block_k ? ((K + block_k - 1u) / block_k) : 1u, kstep = block_k ? block_k : K;
+    float tot[32], d[32];
+    #pragma unroll
+    for (uint32_t i = 0u; i < 32u; ++i) { tot[i] = 0.0f; d[i] = 0.0f; }
+    uint64_t da = tv_wgmma_desc(sa, 256u), db = tv_wgmma_desc(sb, 256u);
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        uint32_t ks = kb * kstep, ke = (ks + kstep < K) ? (ks + kstep) : K;
+        #pragma unroll
+        for (uint32_t i = 0u; i < 32u; ++i) d[i] = 0.0f;
+        for (uint32_t k0 = ks; k0 < ke; k0 += 32u) {
+            for (uint32_t idx = tid; idx < 2048u; idx += 128u) {
+                uint32_t r = idx >> 5u, gk = k0 + (idx & 31u);
+                sa[idx] = (tm + r < M && gk < ke) ? A_fp8[(uint64_t)(tm + r) * K + gk] : 0u;
+                sb[idx] = (tn + r < N && gk < ke) ? B_fp8[(uint64_t)(tn + r) * K + gk] : 0u;
+            }
+            __syncthreads();
+            asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+            asm volatile(
+                "wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3 "
+                "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"
+                "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, %33, 1, 1, 1;\n"
+                : "+f"(d[0]),"+f"(d[1]),"+f"(d[2]),"+f"(d[3]),"+f"(d[4]),"+f"(d[5]),"+f"(d[6]),"+f"(d[7]),
+                  "+f"(d[8]),"+f"(d[9]),"+f"(d[10]),"+f"(d[11]),"+f"(d[12]),"+f"(d[13]),"+f"(d[14]),"+f"(d[15]),
+                  "+f"(d[16]),"+f"(d[17]),"+f"(d[18]),"+f"(d[19]),"+f"(d[20]),"+f"(d[21]),"+f"(d[22]),"+f"(d[23]),
+                  "+f"(d[24]),"+f"(d[25]),"+f"(d[26]),"+f"(d[27]),"+f"(d[28]),"+f"(d[29]),"+f"(d[30]),"+f"(d[31])
+                : "l"(da), "l"(db));
+            asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+            asm volatile("wgmma.wait_group.sync.aligned 0;\n" ::: "memory");
+            __syncthreads();
+        }
+        uint32_t cp = (lane & 3u) * 2u;
+        #pragma unroll
+        for (uint32_t ng = 0u; ng < 8u; ++ng) {
+            uint32_t c0 = tn + ng * 8u + cp, c1 = c0 + 1u;
+            float s0 = (c0 < N) ? B_scales[block_k ? ((uint64_t)c0 * nkb + kb) : c0] : 0.0f;
+            float s1 = (c1 < N) ? B_scales[block_k ? ((uint64_t)c1 * nkb + kb) : c1] : 0.0f;
+            tot[ng*4u+0u] = fmaf(d[ng*4u+0u], s0, tot[ng*4u+0u]); tot[ng*4u+1u] = fmaf(d[ng*4u+1u], s1, tot[ng*4u+1u]);
+            tot[ng*4u+2u] = fmaf(d[ng*4u+2u], s0, tot[ng*4u+2u]); tot[ng*4u+3u] = fmaf(d[ng*4u+3u], s1, tot[ng*4u+3u]);
+        }
+    }
+    uint32_t r0 = tm + warp * 16u + (lane >> 2u), r1 = r0 + 8u, cp = (lane & 3u) * 2u;
+    float a0s = (r0 < M) ? A_scales[r0] : 0.0f, a1s = (r1 < M) ? A_scales[r1] : 0.0f;
+    #pragma unroll
+    for (uint32_t ng = 0u; ng < 8u; ++ng) {
+        uint32_t c0 = tn + ng * 8u + cp, c1 = c0 + 1u;
+        if (r0 < M && c0 < N) { uint64_t o = (uint64_t)r0 * N + c0; C_f32[o] = tot[ng*4u+0u]*a0s + (add_residual ? Residual[o] : 0.0f); }
+        if (r0 < M && c1 < N) { uint64_t o = (uint64_t)r0 * N + c1; C_f32[o] = tot[ng*4u+1u]*a0s + (add_residual ? Residual[o] : 0.0f); }
+        if (r1 < M && c0 < N) { uint64_t o = (uint64_t)r1 * N + c0; C_f32[o] = tot[ng*4u+2u]*a1s + (add_residual ? Residual[o] : 0.0f); }
+        if (r1 < M && c1 < N) { uint64_t o = (uint64_t)r1 * N + c1; C_f32[o] = tot[ng*4u+3u]*a1s + (add_residual ? Residual[o] : 0.0f); }
+    }
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, grp = lane >> 2u, tin = lane & 3u;
+    uint32_t m0 = (blockIdx.y * 4u + warp) * 16u, n0 = blockIdx.x * 8u;
+    uint32_t nkb = block_k ? ((K + block_k - 1u) / block_k) : 1u, kstep = block_k ? block_k : K;
+    float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+    for (uint32_t kb = 0u; kb < nkb; ++kb) {
+        uint32_t ks = kb * kstep, ke = (ks + kstep < K) ? (ks + kstep) : K;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        for (uint32_t k0 = ks; k0 < ke; k0 += 32u) {
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, b0 = 0u, b1 = 0u;
+            uint32_t ra0 = m0 + grp, ra1 = ra0 + 8u, rb = n0 + grp;
+            for (uint32_t j = 0u; j < 4u; ++j) {
+                uint32_t kl = k0 + tin * 4u + j, kh = kl + 16u;
+                if (ra0 < M && kl < ke) a0 |= ((uint32_t)A_fp8[(uint64_t)ra0 * K + kl]) << (j * 8u);
+                if (ra1 < M && kl < ke) a1 |= ((uint32_t)A_fp8[(uint64_t)ra1 * K + kl]) << (j * 8u);
+                if (ra0 < M && kh < ke) a2 |= ((uint32_t)A_fp8[(uint64_t)ra0 * K + kh]) << (j * 8u);
+                if (ra1 < M && kh < ke) a3 |= ((uint32_t)A_fp8[(uint64_t)ra1 * K + kh]) << (j * 8u);
+                if (rb < N && kl < ke)  b0 |= ((uint32_t)B_fp8[(uint64_t)rb * K + kl]) << (j * 8u);
+                if (rb < N && kh < ke)  b1 |= ((uint32_t)B_fp8[(uint64_t)rb * K + kh]) << (j * 8u);
+            }
+            asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
+                : "+f"(d0),"+f"(d1),"+f"(d2),"+f"(d3) : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1));
+        }
+        uint32_t c0 = n0 + tin * 2u, c1 = c0 + 1u;
+        float s0 = (c0 < N) ? B_scales[block_k ? ((uint64_t)c0 * nkb + kb) : c0] : 0.0f;
+        float s1 = (c1 < N) ? B_scales[block_k ? ((uint64_t)c1 * nkb + kb) : c1] : 0.0f;
+        t0 = fmaf(d0, s0, t0); t1 = fmaf(d1, s1, t1); t2 = fmaf(d2, s0, t2); t3 = fmaf(d3, s1, t3);
+    }
+    uint32_t r0 = m0 + grp, r1 = r0 + 8u, c0 = n0 + tin * 2u, c1 = c0 + 1u;
+    float a0s = (r0 < M) ? A_scales[r0] : 0.0f, a1s = (r1 < M) ? A_scales[r1] : 0.0f;
+    if (r0 < M && c0 < N) { uint64_t o = (uint64_t)r0 * N + c0; C_f32[o] = t0 * a0s + (add_residual ? Residual[o] : 0.0f); }
+    if (r0 < M && c1 < N) { uint64_t o = (uint64_t)r0 * N + c1; C_f32[o] = t1 * a0s + (add_residual ? Residual[o] : 0.0f); }
+    if (r1 < M && c0 < N) { uint64_t o = (uint64_t)r1 * N + c0; C_f32[o] = t2 * a1s + (add_residual ? Residual[o] : 0.0f); }
+    if (r1 < M && c1 < N) { uint64_t o = (uint64_t)r1 * N + c1; C_f32[o] = t3 * a1s + (add_residual ? Residual[o] : 0.0f); }
+#else
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+    const uint8_t* ar = A_fp8 + (uint64_t)row * K; const uint8_t* br = B_fp8 + (uint64_t)col * K;
+    float tot = 0.0f;
+    if (block_k) {
+        uint32_t nkb = (K + block_k - 1u) / block_k;
+        for (uint32_t kb = 0u; kb < nkb; ++kb) {
+            uint32_t k0 = kb * block_k, k1 = (k0 + block_k < K) ? (k0 + block_k) : K;
+            float acc = 0.0f;
+            for (uint32_t k = k0; k < k1; ++k) acc = fmaf(tv_sm90_fp8_e4m3_to_f32(ar[k]), tv_sm90_fp8_e4m3_to_f32(br[k]), acc);
+            tot = fmaf(acc, B_scales[(uint64_t)col * nkb + kb], tot);
+        }
+    } else {
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < K; ++k) acc = fmaf(tv_sm90_fp8_e4m3_to_f32(ar[k]), tv_sm90_fp8_e4m3_to_f32(br[k]), acc);
+        tot = acc * B_scales[col];
+    }
+    uint64_t o = (uint64_t)row * N + col;
+    C_f32[o] = tot * A_scales[row] + (add_residual ? Residual[o] : 0.0f);
+#endif
+}
+"#;
+
+/// Header-free multi-arch CUDA C++ + inline PTX source for SM100/SM120 Blackwell NVFP4
+/// (`E2M1` + `E4M3` micro-block scale, block=16) Tensor Core GEMM with dual-level scaling
+/// and SM70–SM90 register-decoded fallback.
+pub const CUDA_SM100_NVFP4_TC_SOURCE: &str = r#"
+typedef unsigned char uint8_t;
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+typedef unsigned long long uint64_t;
+
+__device__ __forceinline__ float tv_sm100_fp8_e4m3_to_f32(uint8_t b) {
+    uint32_t s = ((uint32_t)(b & 0x80u)) << 24u, e = (uint32_t)((b >> 3u) & 0x0Fu), m = (uint32_t)(b & 0x07u);
+    if (e == 0u) { float v = (float)m * 0.001953125f; return (s != 0u) ? -v : v; }
+    if (e == 15u && m == 7u) return 0.0f;
+    return __uint_as_float(s | ((e + 120u) << 23u) | (m << 20u));
+}
+
+__device__ __forceinline__ float tv_sm100_fp4_e2m1_to_f32(uint32_t nib) {
+    uint32_t mag = nib & 0x07u;
+    float v = (mag <= 4u) ? ((float)mag * 0.5f) : ((mag == 5u) ? 3.0f : ((mag == 6u) ? 4.0f : 6.0f));
+    return ((nib & 0x08u) != 0u) ? -v : v;
+}
+
+extern "C" __global__ void tv_cuda_sm100_gemm_nvfp4_tc(
+    const uint8_t* __restrict__ A_qs, const uint8_t* __restrict__ A_scales,
+    const uint8_t* __restrict__ B_qs, const uint8_t* __restrict__ B_scales,
+    float tensor_scale_a, float tensor_scale_b,
+    const float* __restrict__ Residual, float* __restrict__ C_f32,
+    uint32_t M, uint32_t N, uint32_t K, uint32_t add_residual)
+{
+    uint32_t blocks16 = (K + 15u) >> 4u, row_qb = blocks16 * 8u;
+    float dual_ts = tensor_scale_a * tensor_scale_b;
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5u, grp = lane >> 2u, tin = lane & 3u;
+    uint32_t m0 = (blockIdx.y * 4u + warp) * 16u, n0 = blockIdx.x * 8u;
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    for (uint32_t b0 = 0u; b0 < blocks16; b0 += 4u) {
+        uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, blo = 0u, bhi = 0u, sfa = 0u, sfb = 0u;
+        uint32_t ra0 = m0 + grp, ra1 = ra0 + 8u, rb = n0 + grp, olo = b0 * 8u + tin * 4u, ohi = olo + 16u;
+        for (uint32_t j = 0u; j < 4u; ++j) {
+            if (ra0 < M && olo + j < row_qb) a0 |= ((uint32_t)A_qs[(uint64_t)ra0 * row_qb + olo + j]) << (j * 8u);
+            if (ra1 < M && olo + j < row_qb) a1 |= ((uint32_t)A_qs[(uint64_t)ra1 * row_qb + olo + j]) << (j * 8u);
+            if (ra0 < M && ohi + j < row_qb) a2 |= ((uint32_t)A_qs[(uint64_t)ra0 * row_qb + ohi + j]) << (j * 8u);
+            if (ra1 < M && ohi + j < row_qb) a3 |= ((uint32_t)A_qs[(uint64_t)ra1 * row_qb + ohi + j]) << (j * 8u);
+            if (rb < N && olo + j < row_qb)  blo |= ((uint32_t)B_qs[(uint64_t)rb * row_qb + olo + j]) << (j * 8u);
+            if (rb < N && ohi + j < row_qb)  bhi |= ((uint32_t)B_qs[(uint64_t)rb * row_qb + ohi + j]) << (j * 8u);
+            if (b0 + j < blocks16) {
+                if (ra0 < M) sfa |= ((uint32_t)A_scales[(uint64_t)ra0 * blocks16 + b0 + j]) << (j * 8u);
+                if (rb < N)  sfb |= ((uint32_t)B_scales[(uint64_t)rb * blocks16 + b0 + j]) << (j * 8u);
+            }
+        }
+        uint16_t bid = (uint16_t)tin, tl = (uint16_t)lane;
+        asm volatile(
+            "mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3 "
+            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{%11,%12},{%13},{%14,%15};\n"
+            : "+f"(d0),"+f"(d1),"+f"(d2),"+f"(d3)
+            : "r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(blo),"r"(bhi),
+              "r"(sfa),"h"(bid),"h"(tl),"r"(sfb),"h"(bid),"h"(tl));
+    }
+    uint32_t r0 = m0 + grp, r1 = r0 + 8u, c0 = n0 + tin * 2u, c1 = c0 + 1u;
+    if (r0 < M && c0 < N) { uint64_t o = (uint64_t)r0 * N + c0; C_f32[o] = d0 * dual_ts + (add_residual ? Residual[o] : 0.0f); }
+    if (r0 < M && c1 < N) { uint64_t o = (uint64_t)r0 * N + c1; C_f32[o] = d1 * dual_ts + (add_residual ? Residual[o] : 0.0f); }
+    if (r1 < M && c0 < N) { uint64_t o = (uint64_t)r1 * N + c0; C_f32[o] = d2 * dual_ts + (add_residual ? Residual[o] : 0.0f); }
+    if (r1 < M && c1 < N) { uint64_t o = (uint64_t)r1 * N + c1; C_f32[o] = d3 * dual_ts + (add_residual ? Residual[o] : 0.0f); }
+#else
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y, col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+    const uint8_t* aq = A_qs + (uint64_t)row * row_qb; const uint8_t* as_r = A_scales + (uint64_t)row * blocks16;
+    const uint8_t* bq = B_qs + (uint64_t)col * row_qb; const uint8_t* bs_r = B_scales + (uint64_t)col * blocks16;
+    float tot = 0.0f;
+    for (uint32_t b = 0u; b < blocks16; ++b) {
+        float sc = tv_sm100_fp8_e4m3_to_f32(as_r[b]) * tv_sm100_fp8_e4m3_to_f32(bs_r[b]);
+        uint32_t bk = b * 16u; float dot = 0.0f;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            uint8_t pa = aq[b * 8u + j], pb = bq[b * 8u + j];
+            if (bk + j * 2u < K) dot = fmaf(tv_sm100_fp4_e2m1_to_f32(pa & 0x0Fu), tv_sm100_fp4_e2m1_to_f32(pb & 0x0Fu), dot);
+            if (bk + j * 2u + 1u < K) dot = fmaf(tv_sm100_fp4_e2m1_to_f32(pa >> 4u), tv_sm100_fp4_e2m1_to_f32(pb >> 4u), dot);
+        }
+        tot = fmaf(sc, dot, tot);
+    }
+    uint64_t o = (uint64_t)row * N + col;
+    C_f32[o] = tot * dual_ts + (add_residual ? Residual[o] : 0.0f);
+#endif
+}
+"#;
+
+/// Descriptor for one SM90/SM100 Tensor Core kernel in [`Sm90Sm100KernelCatalog`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sm90Sm100KernelSpec {
+    pub symbol: &'static str,
+    pub quant: CudaQuantMode,
+    pub native_min_sm: SmVersion,
+    pub fallback_min_sm: SmVersion,
+    pub block_threads: u32,
+    pub shared_mem_bytes: usize,
+    pub cuda_source: &'static str,
+    pub raw_native_ptx_probe: &'static str,
+}
+
+const RAW_SM90_FP8_PTX_PROBE: &str = ".version 8.3\n.target sm_90a\n.address_size 64\n\
+.visible .entry tv_cuda_sm90_gemm_fp8_e4m3_tc() {\n\
+    wgmma.fence.sync.aligned;\n    wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3;\n    ret;\n}";
+
+const RAW_SM100_NVFP4_PTX_PROBE: &str = ".version 8.7\n.target sm_100a\n.address_size 64\n\
+.visible .entry tv_cuda_sm100_gemm_nvfp4_tc() {\n\
+    mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3;\n    ret;\n}";
+
+static SM90_SM100_KERNEL_SPECS: [Sm90Sm100KernelSpec; 2] = [
+    Sm90Sm100KernelSpec {
+        symbol: "tv_cuda_sm90_gemm_fp8_e4m3_tc",
+        quant: CudaQuantMode::Fp8E4M3,
+        native_min_sm: SmVersion::HOPPER_SM90,
+        fallback_min_sm: SmVersion::VOLTA_SM70,
+        block_threads: 128,
+        shared_mem_bytes: 16_384,
+        cuda_source: CUDA_SM90_FP8_TC_SOURCE,
+        raw_native_ptx_probe: RAW_SM90_FP8_PTX_PROBE,
+    },
+    Sm90Sm100KernelSpec {
+        symbol: "tv_cuda_sm100_gemm_nvfp4_tc",
+        quant: CudaQuantMode::Nvfp4,
+        native_min_sm: SmVersion::BLACKWELL_SM100,
+        fallback_min_sm: SmVersion::VOLTA_SM70,
+        block_threads: 128,
+        shared_mem_bytes: 18_432,
+        cuda_source: CUDA_SM100_NVFP4_TC_SOURCE,
+        raw_native_ptx_probe: RAW_SM100_NVFP4_PTX_PROBE,
+    },
+];
+
+/// Catalog of multi-arch SM90 Hopper FP8 and SM100/SM120 Blackwell NVFP4 Tensor Core kernels.
+#[derive(Clone, Copy, Debug)]
+pub struct Sm90Sm100KernelCatalog {
+    entries: &'static [Sm90Sm100KernelSpec],
+}
+
+impl Default for Sm90Sm100KernelCatalog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sm90Sm100KernelCatalog {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { entries: &SM90_SM100_KERNEL_SPECS }
+    }
+
+    #[must_use]
+    pub const fn entries(&self) -> &'static [Sm90Sm100KernelSpec] {
+        self.entries
+    }
+
+    #[must_use]
+    pub fn find_by_symbol(&self, symbol: &str) -> Option<&'static Sm90Sm100KernelSpec> {
+        self.entries.iter().find(|e| e.symbol == symbol)
+    }
+
+    #[must_use]
+    pub fn select_for_quant(&self, quant: CudaQuantMode) -> Option<&'static Sm90Sm100KernelSpec> {
+        self.entries.iter().find(|e| e.quant == quant)
+    }
+}
+
+/// Validates that a [`TensorCoreDispatchPlan`] (and optional raw PTX payload) obeys SM capability
+/// guards, opt-in shared-memory limits, and 1M context KV page alignment.
+pub fn validate_tc_dispatch_for_sm(
+    sm: SmVersion,
+    plan: &TensorCoreDispatchPlan,
+    raw_ptx: Option<&str>,
+) -> CoreResult<()> {
+    if let Some(ptx) = raw_ptx {
+        if (ptx.contains("tcgen05.") || ptx.contains("kind::mxf4nvf4") || ptx.contains(".target sm_100") || ptx.contains(".target sm_120"))
+            && sm < SmVersion::BLACKWELL_SM100
+        {
+            return Err(CoreError::Unsupported("raw SM100/SM120 Blackwell NVFP4 PTX rejected on pre-Blackwell SM"));
+        }
+        if (ptx.contains("wgmma.") || ptx.contains(".target sm_90")) && sm < SmVersion::HOPPER_SM90 {
+            return Err(CoreError::Unsupported("raw SM90 Hopper WGMMA PTX rejected on pre-Hopper SM"));
+        }
+        if (ptx.contains("e4m3.e4m3") || ptx.contains(".target sm_89")) && sm < SmVersion::ADA_SM89 {
+            return Err(CoreError::Unsupported("raw SM89 Ada FP8 MMA PTX rejected on pre-Ada SM"));
+        }
+    }
+    if plan.kv_context_baseline_tokens < TC_KV_CONTEXT_BASELINE_1M
+        || plan.kv_page_align_tokens == 0
+        || plan.kv_context_baseline_tokens % plan.kv_page_align_tokens != 0
+    {
+        return Err(CoreError::InvalidLayout("TensorCoreDispatchPlan violates 1M context KV page alignment"));
+    }
+    let min_tier_sm = match plan.tier {
+        SmTensorCoreTier::Sm70VoltaFp16 => SmVersion::VOLTA_SM70,
+        SmTensorCoreTier::Sm80AmpereBf16 => SmVersion::AMPERE_SM80,
+        SmTensorCoreTier::Sm89AdaFp8 => SmVersion::ADA_SM89,
+        SmTensorCoreTier::Sm90HopperWgmmaFp8 => SmVersion::HOPPER_SM90,
+        SmTensorCoreTier::Sm100BlackwellTcgen05Nvfp4 => SmVersion::BLACKWELL_SM100,
+    };
+    if sm < min_tier_sm {
+        return Err(CoreError::Unsupported("TensorCoreDispatchPlan tier requires a newer SM architecture"));
+    }
+    if plan.uses_native_tensor_core {
+        let min_q = match plan.quant {
+            CudaQuantMode::Nvfp4 => SmVersion::BLACKWELL_SM100,
+            CudaQuantMode::Fp8E4M3 => SmVersion::ADA_SM89,
+            CudaQuantMode::Bf16 => SmVersion::AMPERE_SM80,
+            _ => SmVersion::VOLTA_SM70,
+        };
+        if sm < min_q {
+            return Err(CoreError::Unsupported("native Tensor Core quant mode unsupported on target SM"));
+        }
+    }
+    let profile = CudaDeviceProfile::for_architecture(DeviceId(0), sm, 16);
+    if plan.shared_mem_staging_bytes > profile.max_shared_mem_per_block_optin {
+        return Err(CoreError::ResourceExhausted("TensorCoreDispatchPlan shared-memory staging exceeds SM opt-in limit"));
+    }
+    Ok(())
+}
+
+/// Validates that a multi-arch NVRTC CUDA C++ source is header-free and guards SM90/SM100 PTX.
+pub fn validate_guarded_cuda_source_for_sm(sm: SmVersion, cuda_source: &str) -> CoreResult<()> {
+    if sm < SmVersion::VOLTA_SM70 {
+        return Err(CoreError::Unsupported("Tensvode CUDA kernels require SM70+ Volta or newer"));
+    }
+    if cuda_source.contains("#include") {
+        return Err(CoreError::ArtifactVerify("NVRTC CUDA source must be header-free (no #include)"));
+    }
+    if cuda_source.contains("wgmma.") && !(cuda_source.contains("__CUDA_ARCH__ >= 900") && cuda_source.contains("#else")) {
+        return Err(CoreError::ArtifactVerify("SM90 wgmma PTX must be guarded by __CUDA_ARCH__ >= 900 with #else"));
+    }
+    if cuda_source.contains("kind::mxf4nvf4") && !(cuda_source.contains("__CUDA_ARCH__ >= 1000") && cuda_source.contains("#else")) {
+        return Err(CoreError::ArtifactVerify("SM100 NVFP4 PTX must be guarded by __CUDA_ARCH__ >= 1000 with #else"));
+    }
+    Ok(())
+}
+
+/// Numerical parity summary comparing quantized Tensor Core GEMM against FP64-accumulated FP32.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TcGemmParityReport {
+    pub max_abs_err: f32,
+    pub mean_abs_err: f32,
+    pub relative_l2_err: f32,
+    pub max_rel_l2_limit: f32,
+    pub elements_checked: usize,
+}
+
+fn fp64_reference_gemm(a: &[f32], w: &[f32], m: usize, k: usize, n: usize) -> CoreResult<Vec<f32>> {
+    if m == 0 || k == 0 || n == 0 || a.len() != m.saturating_mul(k) || w.len() != k.saturating_mul(n) {
+        return Err(CoreError::InvalidLayout("GEMM parity dimensions or buffer lengths invalid"));
+    }
+    let mut out = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0_f64;
+            for p in 0..k {
+                acc += f64::from(a[r * k + p]) * f64::from(w[p * n + c]);
+            }
+            out[r * n + c] = acc as f32;
+        }
+    }
+    Ok(out)
+}
+
+fn score_parity(approx: &[f32], reference: &[f32], max_rel_l2: f32, msg: &'static str) -> CoreResult<TcGemmParityReport> {
+    let (mut max_abs, mut sum_abs, mut diff_sq, mut ref_sq) = (0.0_f32, 0.0_f64, 0.0_f64, 0.0_f64);
+    for (&y, &r) in approx.iter().zip(reference.iter()) {
+        let d = (f64::from(y) - f64::from(r)).abs();
+        max_abs = max_abs.max(d as f32);
+        sum_abs += d;
+        diff_sq += d * d;
+        ref_sq += f64::from(r) * f64::from(r);
+    }
+    let rel_l2 = if ref_sq > 0.0 { (diff_sq.sqrt() / ref_sq.sqrt()) as f32 } else { diff_sq.sqrt() as f32 };
+    if !rel_l2.is_finite() || rel_l2 > max_rel_l2 {
+        return Err(CoreError::NumericalFault(msg));
+    }
+    Ok(TcGemmParityReport {
+        max_abs_err: max_abs,
+        mean_abs_err: (sum_abs / (reference.len().max(1) as f64)) as f32,
+        relative_l2_err: rel_l2,
+        max_rel_l2_limit: max_rel_l2,
+        elements_checked: reference.len(),
+    })
+}
+
+/// CPU reference parity verifier for SM90 FP8 E4M3FN Tensor Core GEMM against FP64 reference.
+pub fn verify_fp8_tc_gemm_parity(
+    a_f32: &[f32], w_in_out_f32: &[f32], m: usize, k: usize, n: usize, max_rel_l2: f32,
+) -> CoreResult<TcGemmParityReport> {
+    let c_ref = fp64_reference_gemm(a_f32, w_in_out_f32, m, k, n)?;
+    let (w_fp8, w_scale_bytes) = pack_f32_transposed_to_fp8_e4m3(w_in_out_f32, k, n);
+    let w_scales: Vec<f32> = w_scale_bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+    let (mut a_fp8, mut a_scales) = (vec![0_u8; m * k], vec![0.0_f32; m]);
+    for r in 0..m {
+        let row = &a_f32[r * k..(r + 1) * k];
+        let amax = row.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        let sc = if amax > 0.0 { amax / 448.0_f32 } else { 0.0 };
+        let inv = if sc > 0.0 { 1.0_f32 / sc } else { 0.0 };
+        a_scales[r] = sc;
+        for (p, &v) in row.iter().enumerate() {
+            a_fp8[r * k + p] = f32_to_fp8_e4m3(v * inv);
+        }
+    }
+    let mut c_fp8 = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0_f32;
+            for p in 0..k {
+                acc = fp8_e4m3_to_f32(a_fp8[r * k + p]).mul_add(fp8_e4m3_to_f32(w_fp8[c * k + p]), acc);
+            }
+            c_fp8[r * n + c] = acc * a_scales[r] * w_scales[c];
+        }
+    }
+    score_parity(&c_fp8, &c_ref, max_rel_l2, "FP8 E4M3 Tensor Core GEMM parity error exceeded threshold")
+}
+
+/// CPU reference parity verifier for SM100/SM120 Blackwell NVFP4 (`E2M1` + `E4M3` micro-block
+/// scale, block=16) dual-level Tensor Core GEMM against FP64 reference.
+pub fn verify_nvfp4_tc_gemm_parity(
+    a_f32: &[f32], w_in_out_f32: &[f32], m: usize, k: usize, n: usize, max_rel_l2: f32,
+) -> CoreResult<TcGemmParityReport> {
+    let c_ref = fp64_reference_gemm(a_f32, w_in_out_f32, m, k, n)?;
+    let blocks16 = k.div_ceil(CUDA_NVFP4_BLOCK_ELEMS);
+    let (w_scales, w_qs) = pack_f32_transposed_to_nvfp4_split(w_in_out_f32, k, n);
+    let a_amax = a_f32.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+    let tensor_scale_a = if a_amax > 0.0 { (a_amax / (6.0_f32 * 448.0_f32)).max(1.0_f32 / 64.0_f32) } else { 1.0_f32 };
+    let inv_ta = 1.0_f32 / tensor_scale_a;
+    let (mut a_scales, mut a_qs) = (vec![0_u8; m * blocks16], vec![0_u8; m * blocks16 * 8]);
+    for r in 0..m {
+        for b in 0..blocks16 {
+            let base = b * CUDA_NVFP4_BLOCK_ELEMS;
+            let mut blk_amax = 0.0_f32;
+            for j in 0..CUDA_NVFP4_BLOCK_ELEMS {
+                if base + j < k { blk_amax = blk_amax.max((a_f32[r * k + base + j] * inv_ta).abs()); }
+            }
+            let sc_fp8 = f32_to_fp8_e4m3(blk_amax / 6.0_f32);
+            let eff = fp8_e4m3_to_f32(sc_fp8);
+            let inv = if eff > 0.0 { 1.0_f32 / eff } else { 0.0 };
+            a_scales[r * blocks16 + b] = sc_fp8;
+            let dst = &mut a_qs[(r * blocks16 + b) * 8..(r * blocks16 + b + 1) * 8];
+            for j in 0..8 {
+                let v0 = if base + j * 2 < k { a_f32[r * k + base + j * 2] * inv_ta * inv } else { 0.0 };
+                let v1 = if base + j * 2 + 1 < k { a_f32[r * k + base + j * 2 + 1] * inv_ta * inv } else { 0.0 };
+                dst[j] = (f32_to_fp4_e2m1(v0) & 0x0F) | ((f32_to_fp4_e2m1(v1) & 0x0F) << 4);
+            }
+        }
+    }
+    let mut c_nvfp4 = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut total = 0.0_f32;
+            for b in 0..blocks16 {
+                let sc = fp8_e4m3_to_f32(a_scales[r * blocks16 + b]) * fp8_e4m3_to_f32(w_scales[c * blocks16 + b]);
+                let (ao, bo, bk) = ((r * blocks16 + b) * 8, (c * blocks16 + b) * 8, b * 16);
+                let mut dot = 0.0_f32;
+                for j in 0..8 {
+                    let (pa, pb) = (a_qs[ao + j], w_qs[bo + j]);
+                    if bk + j * 2 < k { dot = fp4_e2m1_to_f32(pa & 0x0F).mul_add(fp4_e2m1_to_f32(pb & 0x0F), dot); }
+                    if bk + j * 2 + 1 < k { dot = fp4_e2m1_to_f32(pa >> 4).mul_add(fp4_e2m1_to_f32(pb >> 4), dot); }
+                }
+                total = sc.mul_add(dot, total);
+            }
+            c_nvfp4[r * n + c] = total * tensor_scale_a;
+        }
+    }
+    score_parity(&c_nvfp4, &c_ref, max_rel_l2, "NVFP4 Tensor Core GEMM parity error exceeded threshold")
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sm_tier_selection_and_guard_validator_enforce_sm70_through_sm120_rules() {
+        let catalog = Sm90Sm100KernelCatalog::new();
+        assert_eq!(catalog.entries().len(), 2);
+        let fp8 = catalog.find_by_symbol("tv_cuda_sm90_gemm_fp8_e4m3_tc").unwrap();
+        let nv4 = catalog.find_by_symbol("tv_cuda_sm100_gemm_nvfp4_tc").unwrap();
+        for sm in [
+            SmVersion::VOLTA_SM70, SmVersion::AMPERE_SM80, SmVersion::ADA_SM89,
+            SmVersion::HOPPER_SM90, SmVersion::BLACKWELL_SM100, SmVersion::BLACKWELL_SM120,
+        ] {
+            validate_guarded_cuda_source_for_sm(sm, fp8.cuda_source).unwrap();
+            validate_guarded_cuda_source_for_sm(sm, nv4.cuda_source).unwrap();
+        }
+        assert!(fp8.cuda_source.contains("wgmma.fence.sync.aligned"));
+        assert!(fp8.cuda_source.contains("wgmma.mma_async.sync.aligned.m64n64k32.f32.e4m3.e4m3"));
+        assert!(fp8.cuda_source.contains("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32"));
+        assert!(nv4.cuda_source.contains("mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3"));
+
+        let p70 = select_tensor_core_tier(7, 0, CudaQuantMode::Fp8E4M3);
+        assert_eq!(p70.tier, SmTensorCoreTier::Sm70VoltaFp16);
+        assert!(!p70.uses_native_tensor_core && p70.fallback_reason.is_some());
+        validate_tc_dispatch_for_sm(SmVersion::VOLTA_SM70, &p70, None).unwrap();
+        assert!(validate_tc_dispatch_for_sm(SmVersion::VOLTA_SM70, &p70, Some(fp8.raw_native_ptx_probe)).is_err());
+        assert!(validate_tc_dispatch_for_sm(SmVersion::VOLTA_SM70, &p70, Some(nv4.raw_native_ptx_probe)).is_err());
+
+        let p89 = select_tensor_core_tier(8, 9, CudaQuantMode::Fp8E4M3);
+        assert_eq!(p89.tier, SmTensorCoreTier::Sm89AdaFp8);
+        assert!(p89.uses_native_tensor_core);
+        validate_tc_dispatch_for_sm(SmVersion::ADA_SM89, &p89, None).unwrap();
+        assert!(validate_tc_dispatch_for_sm(SmVersion::ADA_SM89, &p89, Some(fp8.raw_native_ptx_probe)).is_err());
+
+        let p90 = select_tensor_core_tier(9, 0, CudaQuantMode::Fp8E4M3);
+        assert_eq!(p90.tier, SmTensorCoreTier::Sm90HopperWgmmaFp8);
+        assert_eq!((p90.tile_m, p90.tile_n, p90.tile_k), (64, 64, 32));
+        validate_tc_dispatch_for_sm(SmVersion::HOPPER_SM90, &p90, Some(fp8.raw_native_ptx_probe)).unwrap();
+        assert!(validate_tc_dispatch_for_sm(SmVersion::HOPPER_SM90, &p90, Some(nv4.raw_native_ptx_probe)).is_err());
+
+        for (maj, min, sm) in [(10, 0, SmVersion::BLACKWELL_SM100), (12, 0, SmVersion::BLACKWELL_SM120)] {
+            let p_nv4 = select_tensor_core_tier(maj, min, CudaQuantMode::Nvfp4);
+            assert_eq!(p_nv4.tier, SmTensorCoreTier::Sm100BlackwellTcgen05Nvfp4);
+            assert!(p_nv4.uses_native_tensor_core && p_nv4.kv_context_baseline_tokens == TC_KV_CONTEXT_BASELINE_1M);
+            validate_tc_dispatch_for_sm(sm, &p_nv4, Some(nv4.raw_native_ptx_probe)).unwrap();
+        }
+    }
+
+    #[test]
+    fn fp8_and_nvfp4_cpu_reference_gemm_parity_meets_strict_bounds() {
+        let gen_mat = |mut seed: u64, len: usize| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = seed;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    ((z >> 40) as f32 / ((1_u32 << 24) as f32)) * 2.0 - 1.0
+                })
+                .collect()
+        };
+        for (m, k, n) in [(16_usize, 64_usize, 32_usize), (7, 48, 19)] {
+            let a = gen_mat(12_345, m * k);
+            let w = gen_mat(67_890, k * n);
+            let fp8_rep = verify_fp8_tc_gemm_parity(&a, &w, m, k, n, 0.045).unwrap();
+            assert_eq!(fp8_rep.elements_checked, m * n);
+            let nv4_rep = verify_nvfp4_tc_gemm_parity(&a, &w, m, k, n, 0.18).unwrap();
+            assert_eq!(nv4_rep.elements_checked, m * n);
+            assert!(fp8_rep.relative_l2_err < nv4_rep.relative_l2_err);
+        }
+    }
+}

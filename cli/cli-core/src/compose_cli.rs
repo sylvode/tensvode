@@ -16,7 +16,8 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 use tensvode_core_types::TokenId;
 use tensvode_engine_builder::{
     ArtifactReadiness, PortableScalarBackend, Qwen4ExpGgufEngine, Qwen4MemoryMode,
-    StrictArtifactBinder, inspect_model_path, is_qwen4exp_gguf, preflight_qwen4_gguf_strict,
+    StrictArtifactBinder, auto_adapt_model_path, inspect_model_path, is_qwen4exp_gguf,
+    preflight_qwen4_gguf_strict, supported_families_to_canonical_json,
 };
 use tensvode_engine_plan::{
     CompileOptions, CpuGraphPlanExecutor, ZeroInitWritebackRuntime, apply_patch_set,
@@ -36,7 +37,7 @@ use crate::component_cli::{
     verify_materialized_component_bundle,
 };
 
-/// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify> ...`.
+/// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify|families|adapt> ...`.
 pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
     let sub = args.get(2).map(String::as_str).unwrap_or("help");
     match sub {
@@ -48,16 +49,43 @@ pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
         "apply" => run_compose_apply(args),
         "undo" => run_compose_undo(args),
         "verify" => run_verify(args),
+        "families" => run_families(args),
+        "adapt" => run_adapt(args),
         _ => Err(CoreError::Config(
-            "tv compose requires subcommand: inspect | validate | diff | compile | compare | apply | undo | verify",
+            "tv compose requires subcommand: inspect | validate | diff | compile | compare | apply | undo | verify | families | adapt",
         )),
     }
 }
 
 fn flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].as_str())
+    let eq = format!("{flag}=");
+    for i in 0..args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if let Some(v) = args[i].strip_prefix(&eq) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn run_families(args: &[String]) -> CoreResult<String> {
+    let out = flag_val(args, "--out");
+    let json = supported_families_to_canonical_json();
+    write_optional_out(out, &json)?;
+    Ok(json)
+}
+
+fn run_adapt(args: &[String]) -> CoreResult<String> {
+    let input = flag_val(args, "--input")
+        .or_else(|| flag_val(args, "--model"))
+        .ok_or(CoreError::Config("tv compose adapt requires --input <path>"))?;
+    let out = flag_val(args, "--out");
+    let report = auto_adapt_model_path(Path::new(input))?;
+    let json = report.to_canonical_json();
+    write_optional_out(out, &json)?;
+    Ok(json)
 }
 
 fn write_optional_out(out_path: Option<&str>, content: &str) -> CoreResult<()> {
@@ -1205,6 +1233,41 @@ mod fail_closed_tests {
             .is_err()
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tv_compose_families_and_adapt_cli_subcommands() {
+        use crate::component_cli::build_test_qwen4_gguf;
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let fam_out = execute_tv_compose(&sv(&["tv", "compose", "families"])).unwrap();
+        let fam_doc = parse_json_doc(&fam_out).unwrap();
+        assert_eq!(fam_doc.get("family_count").and_then(DocValue::as_usize), Some(10));
+        assert_eq!(
+            fam_doc.get("baseline_context_tokens").and_then(DocValue::as_usize),
+            Some(1_048_576)
+        );
+
+        let base = std::env::temp_dir().join(format!("tv_compose_adapt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let model_dir = base.join("qwen4_model");
+        let _ = build_test_qwen4_gguf(&model_dir, 2, 32, 16, 8, 2, 16, 0.0);
+        let out_json = base.join("adapt_report.json");
+        let adapt_out = execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "adapt",
+            "--input",
+            model_dir.to_str().unwrap(),
+            "--out",
+            out_json.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(out_json.is_file());
+        let doc = parse_json_doc(&adapt_out).unwrap();
+        assert_eq!(doc.get("family").and_then(DocValue::as_str), Some("qwen4exp"));
+        assert_eq!(doc.get("preflight_ok").and_then(DocValue::as_bool), Some(true));
+        assert_eq!(doc.get("baseline_context_tokens").and_then(DocValue::as_usize), Some(1_048_576));
         let _ = fs::remove_dir_all(&base);
     }
 }

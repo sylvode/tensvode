@@ -30,7 +30,8 @@ use tensvode_runtime_lifecycle::{
 };
 
 use super::{
-    ServerState, parse_json, write_http_response, write_json_error, write_json_string,
+    ServerState, continuous_batch::ContinuousBatchScheduler, parse_json, write_http_response,
+    write_json_error, write_json_string,
 };
 
 /// Active compose provenance pinned once per inference request (`B2.09`).
@@ -84,6 +85,7 @@ pub(super) struct LiveComposeHotSwap {
     last_staged_token_id: RwLock<Option<String>>,
     snapshot_digests: RwLock<BTreeMap<String, String>>,
     isolated_prefix_hits: RwLock<BTreeMap<(String, String), usize>>,
+    pub(super) batch_scheduler: Arc<ContinuousBatchScheduler>,
 }
 
 impl LiveComposeHotSwap {
@@ -130,6 +132,7 @@ impl LiveComposeHotSwap {
             last_staged_token_id: RwLock::new(None),
             snapshot_digests: RwLock::new(snap_map),
             isolated_prefix_hits: RwLock::new(BTreeMap::new()),
+            batch_scheduler: Arc::new(ContinuousBatchScheduler::from_env()),
         }
     }
 
@@ -263,6 +266,22 @@ pub(super) fn try_handle_compose_route(
 ) -> bool {
     let clean_path = path.split('?').next().unwrap_or(path);
     match (method, clean_path) {
+        ("GET", "/v1/tensvode/batch/status") => {
+            let json = state.batch_scheduler().snapshot().to_json();
+            write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+            true
+        }
+        ("GET", "/metrics") => {
+            let prom = state.batch_scheduler().snapshot().to_prometheus_text();
+            write_http_response(
+                stream,
+                200,
+                "OK",
+                "text/plain; version=0.0.4",
+                prom.as_bytes(),
+            );
+            true
+        }
         ("GET", "/v1/tensvode/compose/status") => {
             handle_status(stream, state, None);
             true

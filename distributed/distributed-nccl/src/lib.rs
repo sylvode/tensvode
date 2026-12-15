@@ -4,7 +4,7 @@
 
 pub mod nccl_ffi;
 
-pub use nccl_ffi::{DynamicNcclLibrary, NcclCommGroup, NcclRankCommunicator};
+pub use nccl_ffi::{DynamicNcclLibrary, NcclCommGroup, NcclRankCommunicator, NcclUniqueId};
 
 use std::path::Path;
 use tensvode_core_error::{CoreError, CoreResult};
@@ -229,6 +229,239 @@ mod tests {
             v_nan.reject_reason,
             Some("pre_reduction_non_finite_gradient")
         );
+    }
+
+    #[test]
+    fn nccl_unique_id_hex_roundtrip_and_strict_validation() {
+        let mut raw = [0_u8; NcclUniqueId::BYTE_LEN];
+        for (i, slot) in raw.iter_mut().enumerate() {
+            *slot = ((i * 37 + 11) & 0xff) as u8;
+        }
+        let uid = NcclUniqueId { internal: raw };
+        let hex = uid.to_hex();
+        assert_eq!(hex.len(), 256);
+        let decoded = NcclUniqueId::from_hex(&hex).unwrap();
+        assert_eq!(decoded, uid);
+        // Uppercase + surrounding whitespace tolerated cleanly.
+        let decoded_upper = NcclUniqueId::from_hex(&format!("  {} \n", hex.to_uppercase())).unwrap();
+        assert_eq!(decoded_upper, uid);
+        // Invalid length and non-hex characters rejected fail-closed.
+        assert!(matches!(
+            NcclUniqueId::from_hex("abcd"),
+            Err(CoreError::Config(_))
+        ));
+        let mut bad_hex = hex.clone();
+        bad_hex.replace_range(0..1, "z");
+        assert!(matches!(
+            NcclUniqueId::from_hex(&bad_hex),
+            Err(CoreError::Config(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dynamic_nccl_optional_bootstrap_and_device_min_u32_f64_collectives_and_null_rejection() {
+        use std::process::Command;
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "tv_nccl_ext_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let shared_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let shared_flag = if cfg!(target_os = "macos") {
+            "-dynamiclib"
+        } else {
+            "-shared"
+        };
+
+        // 1. Minimal mock WITHOUT ncclGetUniqueId / ncclCommInitRank must still open cleanly!
+        let min_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("c_tests/mock_nccl_driver.c");
+        let min_lib_path = tmp.join(format!("libtv_mock_nccl_min.{shared_ext}"));
+        let st_min = Command::new("cc")
+            .args([shared_flag, "-fPIC", "-std=c11", "-O2"])
+            .arg(&min_src)
+            .arg("-o")
+            .arg(&min_lib_path)
+            .status()
+            .unwrap();
+        assert!(st_min.success(), "failed to compile minimal mock NCCL lib");
+        let min_lib = Arc::new(DynamicNcclLibrary::open_from_path(&min_lib_path).unwrap());
+        assert!(!min_lib.has_unique_id_bootstrap());
+        assert!(matches!(
+            min_lib.get_unique_id(),
+            Err(CoreError::Unsupported(_))
+        ));
+        let dummy_uid = NcclUniqueId { internal: [7_u8; 128] };
+        assert!(matches!(
+            NcclCommGroup::init_rank_with_unique_id(Arc::clone(&min_lib), 2, 0, dummy_uid),
+            Err(CoreError::Unsupported(_))
+        ));
+
+        // 2. Full mock WITH ncclGetUniqueId, ncclCommInitRank, SUM FP32/FP64, and MIN UINT32!
+        let full_c = r#"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef struct { char internal[128]; } ncclUniqueId;
+typedef struct { int rank; int world_size; } MockComm;
+typedef struct { const void *s; void *r; size_t cnt; int dt; int op; } Pending;
+static int g_in = 0, g_n = 0;
+static Pending g_p[16];
+int ncclGetVersion(int *v) { *v = 22803; return 0; }
+int ncclGetUniqueId(ncclUniqueId *id) {
+    for (int i = 0; i < 128; ++i) id->internal[i] = (char)((i * 13 + 5) & 0xff);
+    return 0;
+}
+int ncclCommInitAll(size_t *comms, int ndev, const int *devs) {
+    (void)devs;
+    for (int i = 0; i < ndev; ++i) {
+        MockComm *c = (MockComm *)calloc(1, sizeof(MockComm));
+        c->rank = i; c->world_size = ndev;
+        comms[i] = (size_t)(uintptr_t)c;
+    }
+    return 0;
+}
+int ncclCommInitRank(size_t *comm, int nranks, ncclUniqueId id, int rank) {
+    (void)id;
+    if (!comm || nranks <= 0 || rank < 0 || rank >= nranks) return 1;
+    MockComm *c = (MockComm *)calloc(1, sizeof(MockComm));
+    c->rank = rank; c->world_size = nranks;
+    *comm = (size_t)(uintptr_t)c;
+    return 0;
+}
+int ncclCommDestroy(size_t comm) { if (comm) free((void *)(uintptr_t)comm); return 0; }
+int ncclGroupStart(void) { g_in = 1; g_n = 0; return 0; }
+int ncclGroupEnd(void) {
+    if (!g_in) return 1;
+    g_in = 0;
+    if (g_n > 0) {
+        size_t cnt = g_p[0].cnt; int dt = g_p[0].dt; int op = g_p[0].op;
+        if (dt == 7 && op == 0) {
+            for (size_t j = 0; j < cnt; ++j) {
+                float acc = 0.0f;
+                for (int r = 0; r < g_n; ++r) acc += ((const float *)g_p[r].s)[j];
+                for (int r = 0; r < g_n; ++r) ((float *)g_p[r].r)[j] = acc;
+            }
+        } else if (dt == 8 && op == 0) {
+            for (size_t j = 0; j < cnt; ++j) {
+                double acc = 0.0;
+                for (int r = 0; r < g_n; ++r) acc += ((const double *)g_p[r].s)[j];
+                for (int r = 0; r < g_n; ++r) ((double *)g_p[r].r)[j] = acc;
+            }
+        } else if (dt == 3 && op == 3) {
+            for (size_t j = 0; j < cnt; ++j) {
+                uint32_t mn = 0xffffffffu;
+                for (int r = 0; r < g_n; ++r) {
+                    uint32_t v = ((const uint32_t *)g_p[r].s)[j];
+                    if (v < mn) mn = v;
+                }
+                for (int r = 0; r < g_n; ++r) ((uint32_t *)g_p[r].r)[j] = mn;
+            }
+        }
+    }
+    g_n = 0;
+    return 0;
+}
+int ncclAllReduce(const void *s, void *r, size_t cnt, int dt, int op, size_t c, size_t st) {
+    (void)c; (void)st;
+    if (!s || !r) return 1;
+    if (g_in) { g_p[g_n++] = (Pending){s, r, cnt, dt, op}; return 0; }
+    return 1;
+}
+int ncclAllGather(const void *s, void *r, size_t cnt, int dt, size_t c, size_t st) {
+    (void)s; (void)r; (void)cnt; (void)dt; (void)c; (void)st; return 0;
+}
+int ncclReduceScatter(const void *s, void *r, size_t cnt, int dt, int op, size_t c, size_t st) {
+    (void)s; (void)r; (void)cnt; (void)dt; (void)op; (void)c; (void)st; return 0;
+}
+"#;
+        let full_c_path = tmp.join("mock_nccl_full.c");
+        let full_lib_path = tmp.join(format!("libtv_mock_nccl_full.{shared_ext}"));
+        std::fs::write(&full_c_path, full_c).unwrap();
+        let st_full = Command::new("cc")
+            .args([shared_flag, "-fPIC", "-std=c11", "-O2"])
+            .arg(&full_c_path)
+            .arg("-o")
+            .arg(&full_lib_path)
+            .status()
+            .unwrap();
+        assert!(st_full.success(), "failed to compile full mock NCCL lib");
+
+        let full_lib = Arc::new(DynamicNcclLibrary::open_from_path(&full_lib_path).unwrap());
+        assert!(full_lib.has_unique_id_bootstrap());
+        let uid = full_lib.get_unique_id().unwrap();
+        assert_eq!(NcclUniqueId::from_hex(&uid.to_hex()).unwrap(), uid);
+
+        // Multi-node single-rank bootstrap via init_rank_with_unique_id
+        let rn = NcclCommGroup::init_rank_with_unique_id(Arc::clone(&full_lib), 4, 2, uid).unwrap();
+        assert_eq!(rn.world_size(), 4);
+        assert_eq!(rn.local_rank_count(), 1);
+        assert_eq!(rn.rank_handle(0, 0).rank(), 2);
+        assert!(matches!(
+            NcclCommGroup::init_rank_with_unique_id(Arc::clone(&full_lib), 4, 4, uid),
+            Err(CoreError::Config(_))
+        ));
+
+        // 2-rank grouped device AllReduce tests (SUM FP64 + MIN UINT32 + null/length rejection)
+        let grp = NcclCommGroup::init_all(full_lib, 2).unwrap();
+        assert_eq!(grp.world_size(), 2);
+        assert_eq!(grp.local_rank_count(), 2);
+
+        // Null pointer rejection on MIN u32 and SUM f64
+        assert!(matches!(
+            grp.grouped_device_all_reduce_min_u32(&[0, 1], &[2, 3], &[0, 0]),
+            Err(CoreError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            grp.grouped_device_all_reduce_min_u32(&[1, 2], &[3, 0], &[0, 0]),
+            Err(CoreError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            grp.grouped_device_all_reduce_sum_f64(&[0, 1], &[2, 3], 2, &[0, 0]),
+            Err(CoreError::InvalidLayout(_))
+        ));
+        assert!(matches!(
+            grp.grouped_device_all_reduce_sum_f64(&[1], &[2, 3], 2, &[0, 0]),
+            Err(CoreError::InvalidLayout(_))
+        ));
+
+        // Live mock pointer execution for FP64 SUM and UINT32 MIN
+        let s_f64_0 = [1.5_f64, 3.0_f64];
+        let s_f64_1 = [2.25_f64, 5.0_f64];
+        let mut r_f64_0 = [0.0_f64; 2];
+        let mut r_f64_1 = [0.0_f64; 2];
+        grp.grouped_device_all_reduce_sum_f64(
+            &[s_f64_0.as_ptr() as u64, s_f64_1.as_ptr() as u64],
+            &[r_f64_0.as_mut_ptr() as u64, r_f64_1.as_mut_ptr() as u64],
+            2,
+            &[0, 0],
+        )
+        .unwrap();
+        assert_eq!(r_f64_0, [3.75_f64, 8.0_f64]);
+        assert_eq!(r_f64_1, [3.75_f64, 8.0_f64]);
+
+        let v_u32_0 = 1_u32;
+        let v_u32_1 = 0_u32;
+        let mut o_u32_0 = 9_u32;
+        let mut o_u32_1 = 9_u32;
+        grp.grouped_device_all_reduce_min_u32(
+            &[(&raw const v_u32_0) as u64, (&raw const v_u32_1) as u64],
+            &[(&raw mut o_u32_0) as u64, (&raw mut o_u32_1) as u64],
+            &[0, 0],
+        )
+        .unwrap();
+        assert_eq!(o_u32_0, 0);
+        assert_eq!(o_u32_1, 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(target_os = "linux")]

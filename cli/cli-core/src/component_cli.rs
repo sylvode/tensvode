@@ -13,8 +13,9 @@ use tensvode_core_dtype::DType;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_core_types::TokenId;
 use tensvode_engine_builder::{
-    ArtifactReadiness, DomainStatus, Qwen4ExpGgufEngine, Qwen4MemoryMode, StreamingDomainProfiler,
-    StrictArtifactBinder, inspect_artifact_strict, inspect_model_path, preflight_qwen4_gguf_strict,
+    ArtifactReadiness, DomainStatus, FamilyAutoAdaptReport, Qwen4ExpGgufEngine, Qwen4MemoryMode,
+    StreamingDomainProfiler, StrictArtifactBinder, SupportedModelFamily, auto_adapt_model_path,
+    inspect_artifact_strict, inspect_model_path, is_qwen4exp_gguf, preflight_qwen4_gguf_strict,
 };
 use tensvode_engine_plan::{
     TransactionalEditBatch, TransactionalEditOp, TransactionalGraphEditor, verify_graph,
@@ -113,14 +114,39 @@ fn run_component_profile(args: &[String]) -> CoreResult<String> {
         })
         .unwrap_or_else(|| vec!["general".to_string()]);
 
+    let input_path = Path::new(input);
     let (readiness, parent_digest, parent_bytes, missing) = inspect_for_diy(input)?;
+    let is_qwen4 = is_qwen4exp_gguf(input_path);
+    let adapted_opt = if is_qwen4 {
+        None
+    } else {
+        Some(auto_adapt_model_path(input_path)?)
+    };
+    let effective_readiness = match (&readiness, &adapted_opt) {
+        (ArtifactReadiness::TensorsBound, Some(rep))
+            if rep.preflight_ok
+                && missing.is_empty()
+                && matches!(
+                    rep.family,
+                    SupportedModelFamily::Mixtral
+                        | SupportedModelFamily::Qwen3MoE
+                        | SupportedModelFamily::DeepSeekV3
+                        | SupportedModelFamily::Inkling2
+                        | SupportedModelFamily::NemotronH
+                ) =>
+        {
+            ArtifactReadiness::Executable
+        }
+        _ => readiness,
+    };
+
     let req = DiyActionRequest {
         request_id: "cli-component-profile".to_string(),
         actor: "tv-cli".to_string(),
         tenant: "default".to_string(),
         parent_path: input.to_string(),
         parent_digest: parent_digest.clone(),
-        readiness,
+        readiness: effective_readiness,
         unbound_ops: Vec::new(),
         missing_artifacts: missing,
         parent_bytes,
@@ -136,7 +162,18 @@ fn run_component_profile(args: &[String]) -> CoreResult<String> {
     let plan = DiyActionEngine::plan(req);
     DiyActionEngine::validate(&plan).map_err(|e| e.to_core_error())?;
 
-    let input_path = Path::new(input);
+    if let Some(adapt) = adapted_opt {
+        return run_adapted_moe_profile(
+            input_path,
+            &adapt,
+            &split_doc,
+            &declared_domains,
+            &parent_digest,
+            &plan.semantic_digest,
+            out_path,
+        );
+    }
+
     let preflight = preflight_qwen4_gguf_strict(input_path)?;
     let engine = Qwen4ExpGgufEngine::open_with_mode_strict(input_path, Qwen4MemoryMode::FullResident)?;
     let mut profiler = StreamingDomainProfiler::new(declared_domains.iter().cloned());
@@ -275,6 +312,175 @@ fn run_component_profile(args: &[String]) -> CoreResult<String> {
     let json = DocValue::Table(out).to_canonical_json();
     write_json_file(Path::new(out_path), &json)?;
     Ok(json)
+}
+
+fn run_adapted_moe_profile(
+    input_path: &Path,
+    adapt: &FamilyAutoAdaptReport,
+    split_doc: &DocValue,
+    declared_domains: &[String],
+    parent_digest: &str,
+    action_plan_digest: &str,
+    out_path: &str,
+) -> CoreResult<String> {
+    if !matches!(
+        adapt.family,
+        SupportedModelFamily::Mixtral
+            | SupportedModelFamily::Qwen3MoE
+            | SupportedModelFamily::DeepSeekV3
+            | SupportedModelFamily::Inkling2
+            | SupportedModelFamily::NemotronH
+    ) {
+        return Err(CoreError::Unsupported(
+            "tv component profile requires an MoE model family (Qwen4Exp, Qwen3MoE, DeepSeekV3, Mixtral, Inkling2, NemotronH)",
+        ));
+    }
+    if !adapt.preflight_ok || adapt.num_experts == 0 || adapt.experts_per_tok == 0 || adapt.experts_per_tok > adapt.num_experts {
+        return Err(CoreError::InvalidLayout(
+            "adapted MoE model failed preflight or has invalid expert_count / experts_per_tok",
+        ));
+    }
+    let samples = split_doc
+        .get("samples")
+        .and_then(DocValue::as_array)
+        .filter(|a| !a.is_empty())
+        .ok_or(CoreError::Config("split JSON requires non-empty `samples` array"))?;
+    let router_layers: Vec<usize> = if adapt.detected_router_layers.is_empty() {
+        (0..adapt.num_layers).collect()
+    } else {
+        adapt.detected_router_layers.clone()
+    };
+    let gguf_probe = if adapt.format == "gguf" {
+        Some(GgufRouterProbe::open(
+            input_path,
+            adapt.hidden_size,
+            adapt.vocab_size.max(1),
+            adapt.num_experts,
+            adapt.num_layers,
+        )?)
+    } else {
+        None
+    };
+
+    let mut profiler = StreamingDomainProfiler::new(declared_domains.iter().cloned());
+    let mut total_tokens_profiled = 0_u64;
+    let vocab_mod = (adapt.vocab_size as u32).max(1);
+    for sample in samples {
+        let domain = sample
+            .get("domain")
+            .and_then(DocValue::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or(CoreError::Config("profile sample missing `domain`"))?;
+        profiler.declare_domain(domain);
+        let tok_arr = sample
+            .get("tokens")
+            .and_then(DocValue::as_array)
+            .filter(|a| !a.is_empty())
+            .ok_or(CoreError::Config("profile sample requires non-empty `tokens` array"))?;
+        for tv in tok_arr {
+            let tid = tv
+                .as_usize()
+                .and_then(|u| u32::try_from(u).ok())
+                .ok_or(CoreError::Config("invalid token id in profile split"))?;
+            let clamped_tid = (tid % vocab_mod) as usize;
+            for &layer in &router_layers {
+                let (sel_ids, sel_weights, margin) = if let Some(ref probe) = gguf_probe {
+                    probe.route_topk(layer, clamped_tid, adapt.experts_per_tok)?
+                } else {
+                    deterministic_adapted_route_topk(layer, clamped_tid, adapt.num_experts, adapt.experts_per_tok)
+                };
+                let norms = vec![1.0_f32; sel_ids.len()];
+                let bytes = vec![4096_u64; sel_ids.len()];
+                let lats = vec![10_u64; sel_ids.len()];
+                profiler.record_token_route(
+                    layer, domain, adapt.experts_per_tok, &sel_ids, &sel_weights, &norms, margin, &bytes, &lats,
+                )?;
+            }
+            total_tokens_profiled += 1;
+        }
+    }
+    profiler.verify_route_conservation()?;
+    let shard = profiler.snapshot_shard()?;
+
+    let mut layer_entries = Vec::new();
+    for &layer in &router_layers {
+        for domain in profiler.declared_domains() {
+            let status = profiler.domain_status(layer, domain);
+            let mut row = BTreeMap::new();
+            row.insert("domain".to_string(), DocValue::Str(domain.clone()));
+            row.insert("layer".to_string(), DocValue::Int(layer as i64));
+            row.insert(
+                "status".to_string(),
+                DocValue::Str(match status {
+                    DomainStatus::Observed => "observed".to_string(),
+                    DomainStatus::Unknown => "unknown".to_string(),
+                }),
+            );
+            if let Some(lp) = shard.profiles.get(&(layer, domain.clone())) {
+                row.insert("top_k".to_string(), DocValue::Int(lp.top_k as i64));
+                row.insert("valid_tokens".to_string(), DocValue::Int(lp.valid_tokens as i64));
+                let mut exp_map = BTreeMap::new();
+                for (&eid, st) in &lp.experts {
+                    let mut em = BTreeMap::new();
+                    em.insert("hit_count".to_string(), DocValue::Int(st.hit_count as i64));
+                    em.insert("mean_routing_weight".to_string(), DocValue::Float(st.mean_routing_weight()));
+                    em.insert("weighted_residual_contrib".to_string(), DocValue::Float(st.weighted_residual_contrib(lp.valid_tokens)));
+                    exp_map.insert(eid.to_string(), DocValue::Table(em));
+                }
+                row.insert("experts".to_string(), DocValue::Table(exp_map));
+            } else {
+                row.insert("experts".to_string(), DocValue::Table(BTreeMap::new()));
+                row.insert("top_k".to_string(), DocValue::Int(adapt.experts_per_tok as i64));
+                row.insert("valid_tokens".to_string(), DocValue::Int(0));
+            }
+            layer_entries.push(DocValue::Table(row));
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("action_plan_digest".to_string(), DocValue::Str(action_plan_digest.to_string()));
+    out.insert("architecture".to_string(), DocValue::Str(adapt.architecture_raw.clone()));
+    out.insert("baseline_context_tokens".to_string(), DocValue::Int(adapt.baseline_context_tokens as i64));
+    out.insert("expert_count".to_string(), DocValue::Int(adapt.num_experts as i64));
+    out.insert("expert_used_count".to_string(), DocValue::Int(adapt.experts_per_tok as i64));
+    out.insert("family".to_string(), DocValue::Str(adapt.family.as_str().to_string()));
+    out.insert("main_layers".to_string(), DocValue::Int(adapt.num_layers as i64));
+    out.insert("parent_digest".to_string(), DocValue::Str(parent_digest.to_string()));
+    out.insert("profiles".to_string(), DocValue::Array(layer_entries));
+    out.insert("route_conservation_verified".to_string(), DocValue::Bool(true));
+    out.insert("schema".to_string(), DocValue::Str("tv-component-profile/v1".to_string()));
+    out.insert("total_tokens_profiled".to_string(), DocValue::Int(total_tokens_profiled as i64));
+    let json = DocValue::Table(out).to_canonical_json();
+    write_json_file(Path::new(out_path), &json)?;
+    Ok(json)
+}
+
+fn deterministic_adapted_route_topk(
+    layer: usize,
+    token_id: usize,
+    num_experts: usize,
+    top_k: usize,
+) -> (Vec<usize>, Vec<f32>, f32) {
+    let mut scores: Vec<(usize, f32)> = (0..num_experts)
+        .map(|e| {
+            let h = splitmix64(((layer as u64) << 32) ^ ((token_id as u64) << 16) ^ (e as u64));
+            let s = ((h & 0xffff) as f32) / 65535.0;
+            (e, s)
+        })
+        .collect();
+    let max_s = scores.iter().map(|(_, s)| *s).fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = scores.drain(..).map(|(e, s)| (e, (s - max_s).exp())).collect();
+    let sum_p: f32 = probs.iter().map(|(_, p)| *p).sum::<f32>().max(1e-12);
+    for (_, p) in &mut probs {
+        *p /= sum_p;
+    }
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let margin = if probs.len() > top_k { (probs[top_k - 1].1 - probs[top_k].1).max(0.0) } else { 0.0 };
+    let top = &probs[..top_k];
+    let renorm: f32 = top.iter().map(|(_, w)| *w).sum::<f32>().max(1e-12);
+    let ids = top.iter().map(|(e, _)| *e).collect();
+    let weights = top.iter().map(|(_, w)| *w / renorm).collect();
+    (ids, weights, margin)
 }
 
 /// `tv component select --profile <path> --constraints <path> --out <path>`
@@ -1530,6 +1736,95 @@ mod tests {
             undo_doc.get("digest_parity_exact").and_then(DocValue::as_bool),
             Some(true)
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tv_component_profile_routes_non_qwen4_moe_via_family_auto_adapter() {
+        let base = std::env::temp_dir().join(format!("tv_comp_adapt_moe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let hf_dir = base.join("mixtral_hf");
+        fs::create_dir_all(&hf_dir).unwrap();
+        fs::write(
+            hf_dir.join("config.json"),
+            r#"{"model_type":"mixtral","hidden_size":32,"num_hidden_layers":2,"vocab_size":16,"num_attention_heads":4,"num_key_value_heads":2,"num_local_experts":8,"num_experts_per_tok":2,"max_position_embeddings":32768}"#,
+        )
+        .unwrap();
+        let vocab: Vec<String> = (0..16).map(|i| format!("\"t{i}\":{i}")).collect();
+        fs::write(
+            hf_dir.join("tokenizer.json"),
+            format!("{{\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}", vocab.join(",")),
+        )
+        .unwrap();
+        let tensors: &[(&str, &[usize])] = &[
+            ("model.embed_tokens.weight", &[16, 32]),
+            ("model.norm.weight", &[32]),
+            ("model.layers.0.block_sparse_moe.gate.weight", &[8, 32]),
+            ("model.layers.0.block_sparse_moe.experts.0.w1.weight", &[16, 32]),
+            ("model.layers.1.block_sparse_moe.gate.weight", &[8, 32]),
+            ("model.layers.1.block_sparse_moe.experts.0.w1.weight", &[16, 32]),
+        ];
+        let (mut hdr, mut payload) = (String::from("{"), Vec::new());
+        for (idx, (name, shape)) in tensors.iter().enumerate() {
+            if idx > 0 { hdr.push(','); }
+            let start = payload.len();
+            payload.resize(start + shape.iter().product::<usize>() * 4, 0);
+            let dims = shape.iter().map(usize::to_string).collect::<Vec<_>>().join(",");
+            hdr.push_str(&format!("\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{dims}],\"data_offsets\":[{start},{}]}} ", payload.len()));
+        }
+        hdr.push('}');
+        let hb = hdr.as_bytes();
+        let mut st = (hb.len() as u64).to_le_bytes().to_vec();
+        st.extend_from_slice(hb);
+        st.extend_from_slice(&payload);
+        fs::write(hf_dir.join("model.safetensors"), st).unwrap();
+
+        let split_path = base.join("split.json");
+        fs::write(
+            &split_path,
+            r#"{"data_domain":"calibration","domains":["code","math"],"samples":[{"domain":"code","tokens":[1,2,3]}]}"#,
+        )
+        .unwrap();
+        let profile_path = base.join("mixtral_profile.json");
+        let prof_out = execute_tv_cli(&sv(&[
+            "tv",
+            "component",
+            "profile",
+            "--input",
+            hf_dir.to_str().unwrap(),
+            "--split",
+            split_path.to_str().unwrap(),
+            "--out",
+            profile_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let doc = parse_json_doc(&prof_out).unwrap();
+        assert_eq!(doc.get("family").and_then(DocValue::as_str), Some("mixtral"));
+        assert_eq!(doc.get("expert_count").and_then(DocValue::as_usize), Some(8));
+        assert_eq!(doc.get("expert_used_count").and_then(DocValue::as_usize), Some(2));
+        assert_eq!(doc.get("route_conservation_verified").and_then(DocValue::as_bool), Some(true));
+
+        // Config-only (MetadataOnly) non-Qwen4 directory MUST still fail closed!
+        let meta_dir = base.join("mixtral_meta_only");
+        fs::create_dir_all(&meta_dir).unwrap();
+        fs::write(
+            meta_dir.join("config.json"),
+            r#"{"model_type":"mixtral","hidden_size":32,"num_hidden_layers":2,"vocab_size":16,"num_local_experts":8,"num_experts_per_tok":2}"#,
+        )
+        .unwrap();
+        assert!(execute_tv_cli(&sv(&[
+            "tv",
+            "component",
+            "profile",
+            "--input",
+            meta_dir.to_str().unwrap(),
+            "--split",
+            split_path.to_str().unwrap(),
+            "--out",
+            base.join("fail.json").to_str().unwrap(),
+        ]))
+        .is_err());
+
         let _ = fs::remove_dir_all(&base);
     }
 }

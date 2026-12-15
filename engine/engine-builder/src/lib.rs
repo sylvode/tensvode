@@ -4,6 +4,7 @@ pub mod arch_frontier;
 pub mod artifact_binder;
 pub mod compose_importers;
 mod cuda_gguf_wire;
+pub mod family_auto_adapter;
 pub mod hw_autotune;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
@@ -57,6 +58,7 @@ pub use artifact_binder::{
 pub use compose_importers::{
     UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
 };
+pub use family_auto_adapter::*;
 pub use arch_frontier::{
     DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
     gemma3_gqa_decode_step,

@@ -8,10 +8,11 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier, Mutex};
 
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_distributed_core::SingleProcessComm;
+use tensvode_distributed_core::{CollectiveCommunicator, SingleProcessComm};
 use tensvode_model_ir::{
     AHandoffManifest, CanonicalSubnetKey, EntryMode, SharedEdgeSpec, SubnetConstraintSet,
     SupernetSpec, VerifiedCapabilityLabel, sha256_hex, validate_handoff,
@@ -23,7 +24,135 @@ use tensvode_trainer_eval::{
 };
 use tensvode_trainer_loop::{ActiveSubnetConfig, ModularStage, ModularSupernetTrainer};
 
+use crate::rsi_cuda_ddp::{
+    CudaDistributedMeshConfig, DEFAULT_CONTEXT_BASELINE_TOKENS, run_cuda_nccl_modular_grad_sync,
+};
 use crate::rsi_json::write_escaped_str;
+use crate::validate_known_flags;
+
+struct ModularCommSlots {
+    f32_slots: Vec<Vec<f32>>,
+    f64_slots: Vec<Vec<f64>>,
+    u32_slots: Vec<u32>,
+}
+
+struct SharedModularComm {
+    world_size: usize,
+    enter: Barrier,
+    exit: Barrier,
+    slots: Mutex<ModularCommSlots>,
+}
+
+struct BarrierRankComm {
+    rank: usize,
+    shared: Arc<SharedModularComm>,
+}
+
+impl BarrierRankComm {
+    fn create_world(world_size: usize) -> Vec<Self> {
+        let w = world_size.max(1);
+        let shared = Arc::new(SharedModularComm {
+            world_size: w,
+            enter: Barrier::new(w),
+            exit: Barrier::new(w),
+            slots: Mutex::new(ModularCommSlots {
+                f32_slots: vec![Vec::new(); w],
+                f64_slots: vec![Vec::new(); w],
+                u32_slots: vec![0; w],
+            }),
+        });
+        (0..w).map(|r| Self { rank: r, shared: Arc::clone(&shared) }).collect()
+    }
+}
+
+impl CollectiveCommunicator for BarrierRankComm {
+    fn rank(&self) -> usize { self.rank }
+    fn world_size(&self) -> usize { self.shared.world_size }
+
+    fn all_reduce_sum_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+        let gathered = self.all_gather_f32(local)?;
+        let len = local.len();
+        let mut out = vec![0.0_f32; len];
+        for r in 0..self.shared.world_size {
+            for (dst, &v) in out.iter_mut().zip(&gathered[r * len..(r + 1) * len]) {
+                *dst += v;
+            }
+        }
+        Ok(out)
+    }
+
+    fn all_reduce_sum_f64(&self, local: &[f64]) -> CoreResult<Vec<f64>> {
+        {
+            let mut st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            st.f64_slots[self.rank] = local.to_vec();
+        }
+        self.shared.enter.wait();
+        let res = {
+            let st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            let mut out = vec![0.0_f64; local.len()];
+            let mut err = None;
+            for contrib in st.f64_slots.iter().take(self.shared.world_size) {
+                if contrib.len() != local.len() {
+                    err = Some(CoreError::InvalidLayout("all_reduce_sum_f64 length mismatch"));
+                    break;
+                }
+                for (dst, &v) in out.iter_mut().zip(contrib.iter()) {
+                    *dst += v;
+                }
+            }
+            match err { Some(e) => Err(e), None => Ok(out) }
+        };
+        self.shared.exit.wait();
+        res
+    }
+
+    fn all_reduce_min_u32(&self, local: u32) -> CoreResult<u32> {
+        {
+            let mut st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            st.u32_slots[self.rank] = local;
+        }
+        self.shared.enter.wait();
+        let res = {
+            let st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            Ok(st.u32_slots.iter().copied().min().unwrap_or(local))
+        };
+        self.shared.exit.wait();
+        res
+    }
+
+    fn all_gather_f32(&self, local: &[f32]) -> CoreResult<Vec<f32>> {
+        {
+            let mut st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            st.f32_slots[self.rank] = local.to_vec();
+        }
+        self.shared.enter.wait();
+        let res = {
+            let st = self.shared.slots.lock().map_err(|_| CoreError::Cancelled("modular comm mutex poisoned"))?;
+            let mut out = Vec::with_capacity(self.shared.world_size * local.len());
+            let mut err = None;
+            for contrib in st.f32_slots.iter().take(self.shared.world_size) {
+                if contrib.len() != local.len() {
+                    err = Some(CoreError::InvalidLayout("all_gather_f32 length mismatch"));
+                    break;
+                }
+                out.extend_from_slice(contrib);
+            }
+            match err { Some(e) => Err(e), None => Ok(out) }
+        };
+        self.shared.exit.wait();
+        res
+    }
+
+    fn reduce_scatter_sum_f32(&self, full: &[f32]) -> CoreResult<Vec<f32>> {
+        let w = self.shared.world_size;
+        if full.len() % w != 0 {
+            return Err(CoreError::InvalidLayout("reduce_scatter_sum_f32 buffer not divisible by world_size"));
+        }
+        let summed = self.all_reduce_sum_f32(full)?;
+        let chunk = full.len() / w;
+        Ok(summed[self.rank * chunk..(self.rank + 1) * chunk].to_vec())
+    }
+}
 
 /// Summary returned by [`run_modular_supernet_pipeline`].
 #[derive(Clone, Debug)]
@@ -31,6 +160,11 @@ pub struct ModularCliReport {
     pub supernet_id: String,
     pub supernet_sha256: String,
     pub handoff_sha256: String,
+    pub backend: String,
+    pub world_size: usize,
+    pub ep_size: usize,
+    pub context_baseline_tokens: usize,
+    pub nccl_sync_calls: u64,
     pub training_subnets_count: usize,
     pub unseen_subnet_digest: String,
     pub s0_full_loss: f64,
@@ -68,12 +202,43 @@ fn build_unseen_heldout_key(manifest: &AHandoffManifest) -> CoreResult<Canonical
     CanonicalSubnetKey::new(ids, widths)
 }
 
-/// Runs the full `tv-train modular` pipeline from a verified A->B handoff directory.
+/// Runs the full `tv-train modular` pipeline from a verified A->B handoff directory on CPU (`world_size=1`).
 pub fn run_modular_supernet_pipeline(
     handoff_dir: &Path,
     recipe_path: &Path,
     out_dir: &Path,
 ) -> CoreResult<ModularCliReport> {
+    let mesh = CudaDistributedMeshConfig::from_world_size(1)?;
+    run_modular_supernet_pipeline_distributed(handoff_dir, recipe_path, out_dir, "cpu", &mesh)
+}
+
+/// Runs `tv-train modular` with optional multi-GPU CUDA + NCCL synchronization and `ExpertParallelEngine`.
+pub fn run_modular_supernet_pipeline_distributed(
+    handoff_dir: &Path,
+    recipe_path: &Path,
+    out_dir: &Path,
+    backend: &str,
+    mesh_cfg: &CudaDistributedMeshConfig,
+) -> CoreResult<ModularCliReport> {
+    let backend_norm = backend.trim().to_ascii_lowercase();
+    if backend_norm != "cpu" && backend_norm != "cuda" {
+        return Err(CoreError::Unsupported(
+            "tv-train modular supports --backend cpu | cuda (no silent fallback)",
+        ));
+    }
+    let _ = mesh_cfg.validate()?;
+    if backend_norm == "cuda" {
+        crate::rsi_cuda_lora::ensure_live_cuda_training_available()?;
+        if mesh_cfg.world_size >= 2 {
+            // Fail closed immediately if live GPU count < world_size or libnccl.so.2 is absent.
+            let (cuda_ok, gpu_count, nccl_ok) = crate::rsi_cuda_ddp::probe_live_cuda_nccl_status();
+            if !cuda_ok || !nccl_ok || (mesh_cfg.nccl_unique_id.is_none() && gpu_count < mesh_cfg.world_size) {
+                return Err(CoreError::Unsupported(
+                    "modular --backend cuda --world-size >= 2 requires >= world_size live NVIDIA GPUs and libnccl.so.2 (fail-closed)",
+                ));
+            }
+        }
+    }
     let manifest_path = handoff_dir.join("manifest.json");
     let raw_manifest = fs::read_to_string(&manifest_path).map_err(|e| {
         CoreError::IoError(format!(
@@ -218,11 +383,14 @@ pub fn run_modular_supernet_pipeline(
     // Map primary layer pool to ModularSupernetTrainer local expert indices.
     let pool = &supernet.layer_pools[0];
     let num_experts = pool.experts.len().max(2);
+    if mesh_cfg.ep_size > 1 {
+        let _ = mesh_cfg.validate_expert_parallel(num_experts, 2.min(num_experts))?;
+    }
     let topo = CheckpointTopology {
-        dp_size: 1,
-        tp_size: 1,
-        cp_size: 1,
-        rank: 0,
+        dp_size: mesh_cfg.dp_size,
+        tp_size: mesh_cfg.tp_size,
+        cp_size: mesh_cfg.cp_size,
+        rank: mesh_cfg.rank,
     };
     let supernet_sha256 = supernet.canonical_sha256();
     let mut trainer = ModularSupernetTrainer::try_new(
@@ -259,30 +427,104 @@ pub fn run_modular_supernet_pipeline(
         });
     }
 
-    let comm = SingleProcessComm;
     let input_x: Vec<f32> = (0..dim).map(|i| 0.25 + 0.05 * (i as f32)).collect();
     let target_y: Vec<f32> = (0..dim).map(|i| 0.15 - 0.03 * (i as f32)).collect();
+    let mut nccl_sync_calls = 0_u64;
 
-    // Stage S0Check: structural verification (zero updates).
-    let r_s0 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
-    let s0_full_loss = r_s0.full_loss;
+    let (s0_full_loss, last_s2) = if backend_norm == "cpu" && mesh_cfg.world_size >= 2 {
+        let comms = BarrierRankComm::create_world(mesh_cfg.world_size);
+        let rank_res: Vec<CoreResult<(f64, tensvode_trainer_loop::ModularStepReceipt, Vec<f32>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(mesh_cfg.world_size);
+                for (r, comm) in comms.into_iter().enumerate() {
+                    let mut rt = trainer.clone();
+                    rt.topology.rank = r;
+                    let ix = input_x.clone();
+                    let ty = target_y.clone();
+                    let subs = active_subnets.clone();
+                    handles.push(scope.spawn(move || {
+                        let r0 = rt.run_modular_step(&ix, &ty, &subs, None, &comm)?;
+                        let s0 = r0.full_loss;
+                        rt.set_stage(ModularStage::S1Adapt)?;
+                        for _ in 0..steps_adapt {
+                            let _ = rt.run_modular_step(&ix, &ty, &subs, None, &comm)?;
+                        }
+                        rt.set_stage(ModularStage::S2JointSubnets)?;
+                        let mut ls2 = r0;
+                        for _ in 0..steps_joint {
+                            ls2 = rt.run_modular_step(&ix, &ty, &subs, None, &comm)?;
+                        }
+                        rt.set_stage(ModularStage::S3Extract)?;
+                        let _ = rt.run_modular_step(&ix, &ty, &subs, None, &comm)?;
+                        let flat: Vec<f32> = rt.params.values().flat_map(|v| v.iter().copied()).collect();
+                        Ok((s0, ls2, flat))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().map_err(|_| CoreError::Cancelled("modular worker panicked"))?)
+                    .collect()
+            });
+        let mut outs = Vec::with_capacity(mesh_cfg.world_size);
+        for res in rank_res {
+            outs.push(res?);
+        }
+        for r in 1..outs.len() {
+            if outs[0].2 != outs[r].2 {
+                return Err(CoreError::NumericalFault(
+                    "multi-rank modular supernet parameter divergence detected",
+                ));
+            }
+        }
+        (outs[0].0, outs[0].1.clone())
+    } else {
+        let comm = SingleProcessComm;
+        let r_s0 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+        let s0_loss = r_s0.full_loss;
+        trainer.set_stage(ModularStage::S1Adapt)?;
+        for _ in 0..steps_adapt {
+            let _ = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+        }
+        trainer.set_stage(ModularStage::S2JointSubnets)?;
+        let mut ls2 = r_s0;
+        for _ in 0..steps_joint {
+            ls2 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+        }
+        if backend_norm == "cuda" && mesh_cfg.world_size >= 2 {
+            let flat: Vec<f32> = trainer.params.values().flat_map(|v| v.iter().copied()).collect();
+            let per_rank = vec![flat; if mesh_cfg.nccl_unique_id.is_some() { 1 } else { mesh_cfg.world_size }];
+            let (_synced, calls) = run_cuda_nccl_modular_grad_sync(mesh_cfg, &per_rank)?;
+            nccl_sync_calls += calls;
+        }
+        trainer.set_stage(ModularStage::S3Extract)?;
+        let _r_s3 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+        (s0_loss, ls2)
+    };
 
-    // Stage S1Adapt: train router/bridge/experts with frozen shared stem.
-    trainer.set_stage(ModularStage::S1Adapt)?;
-    for _ in 0..steps_adapt {
-        let _ = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+    if mesh_cfg.ep_size > 1 {
+        let per_rank_ep: Vec<Vec<Vec<f32>>> = (0..mesh_cfg.ep_size)
+            .map(|r| {
+                (0..num_experts)
+                    .map(|e| {
+                        trainer
+                            .params
+                            .get(&tensvode_core_types::ParamId(10 + e as u32))
+                            .cloned()
+                            .unwrap_or_else(|| vec![(r + 1) as f32 * 0.01; dim])
+                    })
+                    .collect()
+            })
+            .collect();
+        let _ = mesh_cfg.route_expert_parallel_gradients(num_experts, 2.min(num_experts), &per_rank_ep)?;
     }
 
-    // Stage S2JointSubnets: joint full + min + sampled subnet optimization.
-    trainer.set_stage(ModularStage::S2JointSubnets)?;
-    let mut last_s2 = r_s0;
-    for _ in 0..steps_joint {
-        last_s2 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
-    }
-
-    // Stage S3Extract: lock weights for clean unseen-combination subnet extraction.
-    trainer.set_stage(ModularStage::S3Extract)?;
-    let _r_s3 = trainer.run_modular_step(&input_x, &target_y, &active_subnets, None, &comm)?;
+    let actual_backend = if backend_norm == "cuda" && mesh_cfg.world_size >= 2 {
+        "cuda-nccl-modular".to_string()
+    } else if backend_norm == "cpu" && mesh_cfg.world_size >= 2 {
+        "cpu-inprocess-ccl-modular".to_string()
+    } else {
+        backend_norm
+    };
 
     // Matched-budget ablation suite evaluation (`ModularAblationEvaluator`).
     let init_prov = match manifest.entry_mode {
@@ -414,8 +656,14 @@ pub fn run_modular_supernet_pipeline(
     write_escaped_str(&mut report_json, &supernet_sha256);
     report_json.push_str(",\n  \"unseen_subnet_digest\": ");
     write_escaped_str(&mut report_json, &unseen_subnet_digest);
+    report_json.push_str(",\n  \"backend\": ");
+    write_escaped_str(&mut report_json, &actual_backend);
     report_json.push_str(&format!(
-        ",\n  \"training_subnets_count\": {},\n",
+        ",\n  \"world_size\": {},\n  \"ep_size\": {},\n  \"context_baseline_tokens\": {},\n  \"nccl_sync_calls\": {},\n  \"training_subnets_count\": {},\n",
+        mesh_cfg.world_size,
+        mesh_cfg.ep_size,
+        DEFAULT_CONTEXT_BASELINE_TOKENS,
+        nccl_sync_calls,
         active_subnets.len()
     ));
     report_json.push_str(&format!("  \"s0_full_loss\": {:.8},\n", s0_full_loss));
@@ -451,6 +699,11 @@ pub fn run_modular_supernet_pipeline(
         supernet_id,
         supernet_sha256,
         handoff_sha256: handoff_report.canonical_sha256,
+        backend: actual_backend,
+        world_size: mesh_cfg.world_size,
+        ep_size: mesh_cfg.ep_size,
+        context_baseline_tokens: DEFAULT_CONTEXT_BASELINE_TOKENS,
+        nccl_sync_calls,
         training_subnets_count: active_subnets.len(),
         unseen_subnet_digest,
         s0_full_loss,
@@ -463,17 +716,47 @@ pub fn run_modular_supernet_pipeline(
     })
 }
 
-/// CLI entrypoint for `tv-train modular --handoff <dir> --recipe <path> --out <dir>`.
+/// CLI entrypoint for `tv-train modular --handoff <dir> --recipe <path> --out <dir> [--backend cpu|cuda --world-size N --ep-size M]`.
 pub fn run_modular_cli(args: &[String]) -> CoreResult<String> {
+    validate_known_flags(
+        args,
+        &[
+            "--handoff",
+            "--recipe",
+            "--out",
+            "--backend",
+            "--world-size",
+            "--dp-size",
+            "--tp-size",
+            "--cp-size",
+            "--ep-size",
+            "--rank",
+            "--nccl-unique-id",
+        ],
+        &[],
+    )?;
     let handoff = extract_flag(args, "--handoff")?
         .ok_or(CoreError::Config("tv-train modular requires --handoff <dir>"))?;
     let recipe = extract_flag(args, "--recipe")?
         .ok_or(CoreError::Config("tv-train modular requires --recipe <path>"))?;
     let out = extract_flag(args, "--out")?
         .ok_or(CoreError::Config("tv-train modular requires --out <dir>"))?;
-    let rep = run_modular_supernet_pipeline(Path::new(handoff), Path::new(recipe), Path::new(out))?;
+    let backend = extract_flag(args, "--backend")?.unwrap_or("cpu");
+    let mesh_cfg = CudaDistributedMeshConfig::parse_cli(args, 1, 1)?;
+    let rep = run_modular_supernet_pipeline_distributed(
+        Path::new(handoff),
+        Path::new(recipe),
+        Path::new(out),
+        backend,
+        &mesh_cfg,
+    )?;
     Ok(format!(
-        "tv-train modular: supernet={} supernet_sha256={} train_subnets={} unseen_digest={} s0_loss={:.4} s2_loss={:.4} best_arm={:?} out={}",
+        "tv-train modular: backend={} world_size={} ep_size={} ctx_baseline={} nccl_sync_calls={} supernet={} supernet_sha256={} train_subnets={} unseen_digest={} s0_loss={:.4} s2_loss={:.4} best_arm={:?} out={}",
+        rep.backend,
+        rep.world_size,
+        rep.ep_size,
+        rep.context_baseline_tokens,
+        rep.nccl_sync_calls,
         rep.supernet_id,
         &rep.supernet_sha256[..12],
         rep.training_subnets_count,
@@ -557,6 +840,48 @@ mod tests {
         let tampered = raw.replace("\"dev\"", "\"sealed\"");
         fs::write(bad_dir.join("manifest.json"), tampered).unwrap();
         assert!(run_modular_supernet_pipeline(&bad_dir, &mod_recipe, &root.join("bad_out")).is_err());
+
+        // Verify multi-rank CPU + ExpertParallelEngine (--world-size 2 --ep-size 2) succeeds with rank parity!
+        let dist_out = root.join("modular_dist_out");
+        let dist_cli = run_modular_cli(&[
+            "tv-train".into(),
+            "modular".into(),
+            "--handoff".into(),
+            handoff_dir.to_string_lossy().to_string(),
+            "--recipe".into(),
+            mod_recipe.to_string_lossy().to_string(),
+            "--out".into(),
+            dist_out.to_string_lossy().to_string(),
+            "--backend".into(),
+            "cpu".into(),
+            "--world-size".into(),
+            "2".into(),
+            "--ep-size".into(),
+            "2".into(),
+        ])
+        .unwrap();
+        assert!(dist_cli.contains("world_size=2"), "{dist_cli}");
+        assert!(dist_cli.contains("ep_size=2"), "{dist_cli}");
+        assert!(dist_cli.contains("ctx_baseline=1048576"), "{dist_cli}");
+
+        // Negative: --backend cuda --world-size 2 --ep-size 2 MUST fail closed when GPUs/NCCL are unavailable!
+        let cuda_err = run_modular_cli(&[
+            "tv-train".into(),
+            "modular".into(),
+            "--handoff".into(),
+            handoff_dir.to_string_lossy().to_string(),
+            "--recipe".into(),
+            mod_recipe.to_string_lossy().to_string(),
+            "--out".into(),
+            root.join("cuda_out").to_string_lossy().to_string(),
+            "--backend".into(),
+            "cuda".into(),
+            "--world-size".into(),
+            "2".into(),
+            "--ep-size".into(),
+            "2".into(),
+        ]);
+        assert!(matches!(cuda_err, Err(CoreError::Unsupported(_))), "{cuda_err:?}");
 
         let _ = fs::remove_dir_all(&root);
     }

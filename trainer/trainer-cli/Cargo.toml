@@ -17,7 +17,7 @@ workspace = true
 default = ["cpu"]
 cpu = ["dep:tensvode-cpu-core", "tensvode-export-verify/cpu", "tensvode-engine-sdk/cpu"]
 metal = ["dep:tensvode-metal-core", "tensvode-export-verify/metal", "tensvode-engine-sdk/metal"]
-cuda = ["dep:tensvode-cuda-core", "tensvode-export-verify/cuda", "tensvode-engine-sdk/cuda"]
+cuda = ["dep:tensvode-cuda-core", "dep:tensvode-cuda-device", "tensvode-export-verify/cuda", "tensvode-engine-sdk/cuda"]
 
 [dependencies]
 tensvode-core-types.workspace = true
@@ -42,6 +42,7 @@ tensvode-finetune-qlora.workspace = true
 tensvode-finetune-sft.workspace = true
 tensvode-finetune-preference.workspace = true
 tensvode-distributed-core.workspace = true
+tensvode-distributed-nccl.workspace = true
 tensvode-distributed-ccl.workspace = true
 tensvode-distributed-ddp.workspace = true
 tensvode-distillation-core.workspace = true
@@ -74,6 +75,7 @@ tensvode-model-state.workspace = true
 tensvode-cpu-core = { workspace = true, optional = true }
 tensvode-metal-core = { workspace = true, optional = true }
 tensvode-cuda-core = { workspace = true, optional = true }
+tensvode-cuda-device = { workspace = true, optional = true }
 
 [dev-dependencies]
 tensvode-model-config.workspace = true

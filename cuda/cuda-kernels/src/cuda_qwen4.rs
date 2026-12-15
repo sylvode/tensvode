@@ -151,6 +151,118 @@ pub struct CudaQwen4ModelUpload {
     pub output_weight: CudaQwen4MatrixUpload,
 }
 
+#[derive(Clone, Debug)]
+enum CudaQwen4AttnSnapshot {
+    DeltaNet {
+        conv_hist: Vec<u8>,
+        state: Vec<u8>,
+    },
+    FullAttn {
+        k_prefix: Vec<u8>,
+        v_prefix: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CudaQwen4LayerSnapshot {
+    ple_conv_hist: Option<Vec<u8>>,
+    attn: CudaQwen4AttnSnapshot,
+}
+
+/// Host-side bit-exact prefix snapshot of a `CudaResidentQwen4Session` holding all per-layer
+/// FullAttn FP16 K/V prefix slices (`[0..prefix_len]`), DeltaNet recurrent states & Conv1d
+/// histories, PLE dilated Conv1d histories, `conv_step`, and tenant `domain_id` isolation tag.
+pub struct CudaQwen4PrefixSnapshot {
+    pub prefix_len: usize,
+    pub conv_step: u32,
+    pub domain_id: u64,
+    layers: Vec<CudaQwen4LayerSnapshot>,
+    zeroized: bool,
+}
+
+impl core::fmt::Debug for CudaQwen4PrefixSnapshot {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CudaQwen4PrefixSnapshot")
+            .field("prefix_len", &self.prefix_len)
+            .field("conv_step", &self.conv_step)
+            .field("domain_id", &self.domain_id)
+            .field("layer_count", &self.layers.len())
+            .field("approx_bytes", &self.approx_bytes())
+            .field("zeroized", &self.zeroized)
+            .finish()
+    }
+}
+
+impl CudaQwen4PrefixSnapshot {
+    /// Explicitly zeroes all snapshot buffers in place so evicted or dropped snapshots leave
+    /// zero residual tenant activations in host memory.
+    pub fn zeroize_now(&mut self) {
+        if self.zeroized {
+            return;
+        }
+        for layer in &mut self.layers {
+            if let Some(ple) = &mut layer.ple_conv_hist {
+                ple.fill(0);
+            }
+            match &mut layer.attn {
+                CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state } => {
+                    conv_hist.fill(0);
+                    state.fill(0);
+                }
+                CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix } => {
+                    k_prefix.fill(0);
+                    v_prefix.fill(0);
+                }
+            }
+        }
+        self.zeroized = true;
+    }
+
+    /// Returns total snapshot payload bytes across all layers.
+    #[must_use]
+    pub fn approx_bytes(&self) -> usize {
+        self.layers.iter().fold(0_usize, |acc, l| {
+            let ple_b = l.ple_conv_hist.as_ref().map_or(0, Vec::len);
+            let attn_b = match &l.attn {
+                CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state } => {
+                    conv_hist.len().saturating_add(state.len())
+                }
+                CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix } => {
+                    k_prefix.len().saturating_add(v_prefix.len())
+                }
+            };
+            acc.saturating_add(ple_b).saturating_add(attn_b)
+        })
+    }
+
+    /// Returns the number of captured decoder layers.
+    #[must_use]
+    pub fn layer_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    /// Validates that this snapshot is non-zeroized and belongs strictly to `expected_domain_id`.
+    pub fn validate_domain_and_active(&self, expected_domain_id: u64) -> CoreResult<()> {
+        if self.domain_id != expected_domain_id {
+            return Err(CoreError::ArtifactVerify(
+                "cross-domain Qwen4 CUDA prefix snapshot restore denied",
+            ));
+        }
+        if self.zeroized {
+            return Err(CoreError::InvalidLayout(
+                "cannot restore zeroized Qwen4 CUDA prefix snapshot",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CudaQwen4PrefixSnapshot {
+    fn drop(&mut self) {
+        self.zeroize_now();
+    }
+}
+
 fn f32_slice_to_le(vals: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vals.len() * 4);
     for &v in vals {
@@ -708,6 +820,193 @@ impl CudaResidentQwen4Session {
         }
         self.driver.synchronize_stream(self.stream)?;
         self.conv_step = 0;
+        Ok(())
+    }
+
+    fn kv_prefix_strides(&self, prefix_len: usize) -> CoreResult<(usize, usize, usize)> {
+        let head_stride = self
+            .cfg
+            .max_seq_len
+            .checked_mul(self.cfg.full_attn_head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV head stride overflow"))?;
+        let slice_bytes = prefix_len
+            .checked_mul(self.cfg.full_attn_head_dim)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV prefix slice overflow"))?;
+        let total_bytes = self
+            .cfg
+            .full_attn_kv_heads
+            .checked_mul(slice_bytes)
+            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV snapshot size overflow"))?;
+        Ok((head_stride, slice_bytes, total_bytes))
+    }
+
+    /// Captures a bit-exact host snapshot of the active `[0..prefix_len]` FullAttn FP16 K/V
+    /// slices, all DeltaNet recurrent states & Conv1d histories, all PLE Conv1d histories, and
+    /// `conv_step`, tagged with `domain_id` for strict multi-tenant isolation.
+    pub fn capture_prefix_snapshot(
+        &self,
+        prefix_len: usize,
+        domain_id: u64,
+    ) -> CoreResult<CudaQwen4PrefixSnapshot> {
+        if prefix_len == 0 || prefix_len > self.cfg.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 CUDA snapshot prefix_len out of range",
+            ));
+        }
+        let conv_step = u32::try_from(self.conv_step)
+            .map_err(|_| CoreError::InvalidLayout("Qwen4 CUDA conv_step exceeds u32"))?;
+        let (head_stride, slice_bytes, total_kv_bytes) = self.kv_prefix_strides(prefix_len)?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut snap_layers = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let ple_conv_hist = match &layer.ple {
+                Some(p) => {
+                    let mut buf = vec![0_u8; p.conv_hist_bytes];
+                    self.driver
+                        .memcpy_dtoh_async(&mut buf, p.conv_hist, self.stream)?;
+                    Some(buf)
+                }
+                None => None,
+            };
+            let attn = match &layer.attn {
+                DevQ4Attn::DeltaNet(dn) => {
+                    let (mut conv_hist, mut state) =
+                        (vec![0_u8; dn.conv_hist_bytes], vec![0_u8; dn.state_bytes]);
+                    self.driver
+                        .memcpy_dtoh_async(&mut conv_hist, dn.conv_hist, self.stream)?;
+                    self.driver
+                        .memcpy_dtoh_async(&mut state, dn.state, self.stream)?;
+                    CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state }
+                }
+                DevQ4Attn::FullAttn(fa) => {
+                    let (mut k_prefix, mut v_prefix) =
+                        (vec![0_u8; total_kv_bytes], vec![0_u8; total_kv_bytes]);
+                    if slice_bytes > 0 {
+                        for kvh in 0..self.cfg.full_attn_kv_heads {
+                            let (dev_off, host_off) =
+                                ((kvh * head_stride) as u64, kvh * slice_bytes);
+                            self.driver.memcpy_dtoh_async(
+                                &mut k_prefix[host_off..host_off + slice_bytes],
+                                fa.k_cache + dev_off,
+                                self.stream,
+                            )?;
+                            self.driver.memcpy_dtoh_async(
+                                &mut v_prefix[host_off..host_off + slice_bytes],
+                                fa.v_cache + dev_off,
+                                self.stream,
+                            )?;
+                        }
+                    }
+                    CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix }
+                }
+            };
+            snap_layers.push(CudaQwen4LayerSnapshot {
+                ple_conv_hist,
+                attn,
+            });
+        }
+        self.driver.synchronize_stream(self.stream)?;
+        Ok(CudaQwen4PrefixSnapshot {
+            prefix_len,
+            conv_step,
+            domain_id,
+            layers: snap_layers,
+            zeroized: false,
+        })
+    }
+
+    /// Restores a previously captured prefix snapshot into GPU VRAM after verifying `domain_id`,
+    /// layer count, and exact buffer byte lengths. Resets session state cleanly before uploading
+    /// all layer KV/DeltaNet/PLE buffers and restoring `conv_step`.
+    pub fn restore_prefix_snapshot(
+        &mut self,
+        snap: &CudaQwen4PrefixSnapshot,
+        domain_id: u64,
+    ) -> CoreResult<()> {
+        snap.validate_domain_and_active(domain_id)?;
+        if snap.prefix_len == 0 || snap.prefix_len > self.cfg.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 CUDA snapshot prefix_len exceeds session max_seq_len",
+            ));
+        }
+        if snap.layers.len() != self.layers.len() {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 CUDA snapshot layer count mismatch",
+            ));
+        }
+        let (head_stride, slice_bytes, expected_kv_bytes) =
+            self.kv_prefix_strides(snap.prefix_len)?;
+        for (layer, snap_l) in self.layers.iter().zip(snap.layers.iter()) {
+            let ple_ok = match (&layer.ple, &snap_l.ple_conv_hist) {
+                (Some(p), Some(buf)) => buf.len() == p.conv_hist_bytes,
+                (None, None) => true,
+                _ => false,
+            };
+            if !ple_ok {
+                return Err(CoreError::InvalidLayout(
+                    "Qwen4 CUDA snapshot PLE layout mismatch",
+                ));
+            }
+            let attn_ok = match (&layer.attn, &snap_l.attn) {
+                (
+                    DevQ4Attn::DeltaNet(dn),
+                    CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state },
+                ) => conv_hist.len() == dn.conv_hist_bytes && state.len() == dn.state_bytes,
+                (
+                    DevQ4Attn::FullAttn(_),
+                    CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix },
+                ) => k_prefix.len() == expected_kv_bytes && v_prefix.len() == expected_kv_bytes,
+                _ => false,
+            };
+            if !attn_ok {
+                return Err(CoreError::InvalidLayout(
+                    "Qwen4 CUDA snapshot attention layout mismatch",
+                ));
+            }
+        }
+
+        self.reset_state()?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        for (layer, snap_l) in self.layers.iter().zip(snap.layers.iter()) {
+            if let (Some(p), Some(buf)) = (&layer.ple, &snap_l.ple_conv_hist) {
+                self.driver
+                    .memcpy_htod_async(p.conv_hist, buf, self.stream)?;
+            }
+            match (&layer.attn, &snap_l.attn) {
+                (
+                    DevQ4Attn::DeltaNet(dn),
+                    CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state },
+                ) => {
+                    self.driver
+                        .memcpy_htod_async(dn.conv_hist, conv_hist, self.stream)?;
+                    self.driver
+                        .memcpy_htod_async(dn.state, state, self.stream)?;
+                }
+                (
+                    DevQ4Attn::FullAttn(fa),
+                    CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix },
+                ) if slice_bytes > 0 => {
+                    for kvh in 0..self.cfg.full_attn_kv_heads {
+                        let (dev_off, host_off) = ((kvh * head_stride) as u64, kvh * slice_bytes);
+                        self.driver.memcpy_htod_async(
+                            fa.k_cache + dev_off,
+                            &k_prefix[host_off..host_off + slice_bytes],
+                            self.stream,
+                        )?;
+                        self.driver.memcpy_htod_async(
+                            fa.v_cache + dev_off,
+                            &v_prefix[host_off..host_off + slice_bytes],
+                            self.stream,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.driver.synchronize_stream(self.stream)?;
+        self.conv_step = snap.conv_step as usize;
         Ok(())
     }
 
@@ -1490,6 +1789,52 @@ mod tests {
                 CUDA_QWEN4_RESIDENT_SOURCE.contains(sym),
                 "missing Qwen4 CUDA kernel {sym}"
             );
+        }
+    }
+
+    #[test]
+    fn cuda_qwen4_prefix_snapshot_enforces_domain_guard_and_zeroization() {
+        let mut snap = CudaQwen4PrefixSnapshot {
+            prefix_len: 24,
+            conv_step: 24,
+            domain_id: 42,
+            layers: vec![
+                CudaQwen4LayerSnapshot {
+                    ple_conv_hist: Some(vec![0xAA; 64]),
+                    attn: CudaQwen4AttnSnapshot::DeltaNet {
+                        conv_hist: vec![0xBB; 32],
+                        state: vec![0xCC; 128],
+                    },
+                },
+                CudaQwen4LayerSnapshot {
+                    ple_conv_hist: None,
+                    attn: CudaQwen4AttnSnapshot::FullAttn {
+                        k_prefix: vec![0xDD; 96],
+                        v_prefix: vec![0xEE; 96],
+                    },
+                },
+            ],
+            zeroized: false,
+        };
+        assert_eq!(snap.layer_count(), 2);
+        assert_eq!(snap.approx_bytes(), 64 + 32 + 128 + 96 + 96);
+        assert!(snap.validate_domain_and_active(42).is_ok());
+        assert!(snap.validate_domain_and_active(99).is_err());
+
+        snap.zeroize_now();
+        assert!(snap.validate_domain_and_active(42).is_err());
+        assert!(
+            snap.layers[0]
+                .ple_conv_hist
+                .as_ref()
+                .is_some_and(|b| b.iter().all(|&v| v == 0))
+        );
+        match &snap.layers[1].attn {
+            CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix } => {
+                assert!(k_prefix.iter().all(|&v| v == 0));
+                assert!(v_prefix.iter().all(|&v| v == 0));
+            }
+            CudaQwen4AttnSnapshot::DeltaNet { .. } => unreachable!(),
         }
     }
 }
