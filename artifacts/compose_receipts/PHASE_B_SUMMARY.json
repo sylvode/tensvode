@@ -1,0 +1,132 @@
+{
+  "batches": {
+    "B1": {
+      "bugs_found_and_fixed": [
+        "capabilities_manifest.rs synced with docs/CAPABILITIES.json"
+      ],
+      "scope": "CPU unit, contract, 9-stage compiler, 14 ComposeErrorCode exit codes, autodiff tape, scheduler, lifecycle, CLI, trainer-cli (25/25)",
+      "status": "PASS"
+    },
+    "B2": {
+      "cli_checks": {
+        "identity_parity_compare": "max_hidden_abs_diff=0.0, max_logit_abs_diff=0.0",
+        "inkling2_fixed_set_loop_passes_rejected": "E_DEPTH_UNSUPPORTED (exit=16)",
+        "metal_kernels_tests": "PASS",
+        "qwen4_skip_lm_head_metal": "skipped_lm_head=true, lm_head_gemv_calls=0"
+      },
+      "host": "Apple Silicon M5 Max 128GB (macOS, Metal)",
+      "real_models_inspected": {
+        "Inkling-2-Mini-UD-Q4_K_M": {
+          "base_sha256_prefix": "78fcedcf93c5d1bf",
+          "family": "inkling2_fixed",
+          "hidden_dim": 2304,
+          "max_context_len": 1048576,
+          "metal_decode_tok_s": 60.21,
+          "vocab_size": 201024
+        },
+        "Qwen2.5-0.5B-Instruct": {
+          "base_sha256_prefix": "78df38686ea8fbc3",
+          "family": "dense_hf",
+          "hidden_dim": 896,
+          "max_context_len": 1048576,
+          "vocab_size": 151936
+        },
+        "Qwen4-35B-A3B-UD-Q4_K_M": {
+          "base_sha256_prefix": "d37d19099ff3c2ee",
+          "family": "qwen4_production",
+          "hidden_dim": 2048,
+          "max_context_len": 1048576,
+          "vocab_size": 248320
+        },
+        "SmolLM2-135M-Instruct": {
+          "base_sha256_prefix": "0980d1b3e6a74e1f",
+          "family": "dense_hf",
+          "hidden_dim": 576,
+          "max_context_len": 1048576,
+          "vocab_size": 49152
+        },
+        "Swift-Qwen4-35B-A3B-Q4_K_M": {
+          "family": "qwen4_production",
+          "metal_resident_decode_tok_s": 86.75
+        }
+      },
+      "status": "PASS"
+    },
+    "B3": {
+      "cross_os_digest_parity_macos_vs_linux": "bit-exact (base_sha256=0980d1b3e6a74e1f..., semantic_digest=0216b0db0be23fd6...)",
+      "cuda_kernels_tests": "17/17 PASS",
+      "cuda_serve_chat_tok_s": 975.9,
+      "cuda_serve_truthful_backend": "cuda-resident (F25)",
+      "host": "Vast.ai instance 66009602 (4x NVIDIA RTX 3090 sm_86, CUDA 12.6, 128 vCPUs) \u2014 DESTROYED after run (0 remaining, $0.20 spend)",
+      "linux_compose_matrix_integration": "2/2 PASS",
+      "multi_gpu_tp3_dynamic_kv_4200_tokens_1m_baseline": {
+        "decode_tok_s": 118.71,
+        "status": "PASS",
+        "two_phase_atomic_kv_grow": true
+      },
+      "multi_gpu_tp3_parity_vs_single_gpu": "bit-exact output match",
+      "multi_gpu_tp3_smollm2_tok_s": 106.9,
+      "single_gpu_smollm2_tok_s": 972.9,
+      "status": "PASS"
+    },
+    "B4": {
+      "bugs_found_and_fixed": [
+        "Excluded secret TV_* env vars from EnvSnapshot so signing secrets never perturb semantic_digest"
+      ],
+      "cross_split_leakage_rejection": "E_WEIGHT_DIGEST (exit=14)",
+      "export_verify_max_abs_diff": 0.0,
+      "external_real_varloop_gguf": "BLOCKED (no external Inkling2 VarLoop GGUF weights locally available; synthetic VarLoop state isolation & depth lock verified in unit/integration tests)",
+      "extract_lm_head_gemv_calls": 0,
+      "scope": "tv-train compose {extract,train,export,verify} + process-restart resume + anti-leakage + HMAC-SHA256 approval",
+      "status": "PASS",
+      "train_loss_curve": {
+        "after_12_steps": 0.1691,
+        "after_resume_24_steps": 0.081,
+        "eval_accuracy": 1.0,
+        "start": 1.4036
+      }
+    },
+    "B5": {
+      "bugs_found_and_fixed": [
+        "Aligned serve_hotswap_http.rs base_content_sha256 with inspect_model_path canonical digest"
+      ],
+      "chat_with_isolation_domain_tok_s": 350.92,
+      "external_prod_prx_trajectories": "BLOCKED (external production PRX trajectories not provided; synthetic multi-episode tv-decision-step-v1 trajectories verified end-to-end)",
+      "raw_activation_endpoint": "HTTP 404 (forbidden by contract)",
+      "rollback_to_base_g0": "HTTP 200 (generation 1->2)",
+      "scope": "Live tv serve HTTP /v1/tensvode/compose/{status,stage,activate,rollback} + tensvode_isolation_domain + zero raw activation endpoint",
+      "stale_generation_activate": "HTTP 409 E_STALE_SNAPSHOT",
+      "status": "PASS",
+      "valid_smollm2_stage_and_activate": "HTTP 200 (generation 0->1, total_history_memory_bytes=1548, zero base duplication)",
+      "wrong_model_stage": "HTTP 409 E_WEIGHT_DIGEST"
+    },
+    "B6": {
+      "scope": "Final cross-batch integration, Gate S0 lock, and manifest audit",
+      "status": "PASS"
+    }
+  },
+  "branch": "next",
+  "candidate_sha_0": "b4e0038d570e771a09609b14cafbe0b1714b98a7",
+  "candidate_sha_1": "dd7056c",
+  "context_baseline_tokens": 1048576,
+  "gate_s0": {
+    "android_aarch64_check": "PASS",
+    "clippy_d_warnings": "PASS",
+    "dep_dag_edges": 1204,
+    "dep_dag_violations": 0,
+    "feature_matrix": [
+      "no-default-features",
+      "cpu",
+      "cpu metal",
+      "cpu cuda",
+      "cpu cann"
+    ],
+    "max_modified_rs_lines": 1810,
+    "max_new_rs_lines": 1048,
+    "msrv_1_85_1": "PASS",
+    "source_limit_errors": 0,
+    "status": "PASS",
+    "workspace_crates": 216
+  },
+  "schema": "tv-compose-verification-summary/v1"
+}

@@ -15,5 +15,5 @@
       1180
     ]
   ],
-  "verification_status": "NOT_RUN"
+  "verification_status": "VERIFIED_SYNTHETIC_AND_UNIT (real external Inkling2 VarLoop GGUF weights: BLOCKED_EXTERNAL_ARTIFACT)"
 }

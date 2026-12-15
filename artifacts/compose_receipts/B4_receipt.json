@@ -1,0 +1,10 @@
+{
+  "batch": "B4",
+  "elapsed_sec": 1.67,
+  "nodes": [
+    "V06"
+  ],
+  "real_external_weight_status": "BLOCKED_UNTIL_REAL_VARLOOP_OR_PROD_PRX_PROVIDED",
+  "status": "PASS",
+  "tail": "sers/nn/worker/tvdev/code/tensvode/runtime/runtime-worker)\n   Compiling tensvode-runtime-core v0.1.0 (/Users/nn/worker/tvdev/code/tensvode/runtime/runtime-core)\n   Compiling tensvode-runtime-lifecycle v0.1.0 (/Users/nn/worker/tvdev/code/tensvode/runtime/runtime-lifecycle)\n   Compiling tensvode-engine-plan v0.1.0 (/Users/nn/worker/tvdev/code/tensvode/engine/engine-plan)\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.31s\n     Running tests/compose_matrix_integration.rs (target/debug/build/tensvode-engine-plan/aa4ab9bc538e400e/out/compose_matrix_integration-aa4ab9bc538e400e)"
+}

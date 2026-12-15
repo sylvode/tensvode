@@ -1,0 +1,10 @@
+{
+  "batch": "B1",
+  "elapsed_sec": 4.64,
+  "nodes": [
+    "V01",
+    "V02"
+  ],
+  "status": "PASS",
+  "tail": "d-6dbbd69a78753743)\n     Running unittests src/lib.rs (target/debug/build/tensvode-model-ir/fdd8c31c43a88d08/out/tensvode_model_ir-fdd8c31c43a88d08)\n     Running unittests src/lib.rs (target/debug/build/tensvode-runtime-lifecycle/022fb54e575fddfb/out/tensvode_runtime_lifecycle-022fb54e575fddfb)\n     Running unittests src/lib.rs (target/debug/build/tensvode-runtime-scheduler/4660eaf02ac03cb9/out/tensvode_runtime_scheduler-4660eaf02ac03cb9)\n   Doc-tests tensvode_autodiff_tape\n   Doc-tests tensvode_core_config\n   Doc-tests tensvode_core_error\n   Doc-tests tensvode_distillation_feature\n   Doc-tests tensvode_engine_plan\n   Doc-tests tensvode_model_graph\n   Doc-tests tensvode_model_head\n   Doc-tests tensvode_model_ir\n   Doc-tests tensvode_runtime_lifecycle\n   Doc-tests tensvode_runtime_scheduler"
+}

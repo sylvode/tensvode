@@ -1,0 +1,22 @@
+{
+  "batch": "B3",
+  "cross_os_digest_parity_macos_vs_linux": "bit-exact (base_sha256=0980d1b3e6a74e1f..., semantic_digest=0216b0db0be23fd6...)",
+  "cuda_kernels_tests": "17/17 PASS",
+  "cuda_serve_chat_tok_s": 975.9,
+  "cuda_serve_truthful_backend": "cuda-resident (F25)",
+  "host": "Vast.ai instance 66009602 (4x NVIDIA RTX 3090 sm_86, CUDA 12.6, 128 vCPUs) \u2014 DESTROYED after run (0 remaining, $0.20 spend)",
+  "linux_compose_matrix_integration": "2/2 PASS",
+  "multi_gpu_tp3_dynamic_kv_4200_tokens_1m_baseline": {
+    "decode_tok_s": 118.71,
+    "status": "PASS",
+    "two_phase_atomic_kv_grow": true
+  },
+  "multi_gpu_tp3_parity_vs_single_gpu": "bit-exact output match",
+  "multi_gpu_tp3_smollm2_tok_s": 106.9,
+  "nodes": [
+    "V04",
+    "V05"
+  ],
+  "single_gpu_smollm2_tok_s": 972.9,
+  "status": "PASS"
+}

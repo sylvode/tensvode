@@ -14,5 +14,5 @@
       684
     ]
   ],
-  "verification_status": "NOT_RUN"
+  "verification_status": "VERIFIED_SYNTHETIC_END_TO_END (external production PRX trajectories: BLOCKED_EXTERNAL_ARTIFACT)"
 }

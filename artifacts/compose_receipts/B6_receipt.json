@@ -1,0 +1,10 @@
+{
+  "batch": "B6",
+  "elapsed_sec": 0.12,
+  "nodes": [
+    "V08"
+  ],
+  "real_external_weight_status": "READY_LOCAL_MODELS",
+  "status": "PASS",
+  "tail": "iler`\nwarning: unused field `repository` in `workspace.package`\n   --> Cargo.toml:229:1\n    |\n229 | repository = \"https://github.com/sylvode/tensvode\"\n    | ^^^^^^^^^^\n    |\n    = note: `cargo::unused_workspace_package_fields` is set to `warn` by default\nhelp: consider removing the field `workspace.package.repository`\nwarning: workspace (manifest) generated 45 warnings\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.09s\n     Running tests/compose_matrix_integration.rs (target/debug/build/tensvode-engine-plan/aa4ab9bc538e400e/out/compose_matrix_integration-aa4ab9bc538e400e)"
+}

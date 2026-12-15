@@ -1,0 +1,9 @@
+{
+  "batch": "B2",
+  "elapsed_sec": 0.18,
+  "nodes": [
+    "V03"
+  ],
+  "status": "PASS",
+  "tail": "vode-trainer-profiler`\nwarning: unused field `repository` in `workspace.package`\n   --> Cargo.toml:229:1\n    |\n229 | repository = \"https://github.com/sylvode/tensvode\"\n    | ^^^^^^^^^^\n    |\n    = note: `cargo::unused_workspace_package_fields` is set to `warn` by default\nhelp: consider removing the field `workspace.package.repository`\nwarning: workspace (manifest) generated 45 warnings\n    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.08s\n     Running unittests src/lib.rs (target/debug/build/tensvode-metal-kernels/be09f8449aa23a38/out/tensvode_metal_kernels-be09f8449aa23a38)"
+}
