@@ -12,11 +12,38 @@ use tensvode_core_types::TokenId;
 
 use crate::qwen4_resident_wire::{ResidentQwen4MetalDriver, ResidentRunContext};
 
+/// Computes the longest common prefix length strictly within the prefill slices (`len - 1`)
+/// across a concurrent batch of prompts so Paged KV + GDN recurrent state can be snapshotted
+/// once at the shared boundary and blitted to all sibling slots in `< 1 ms`.
+#[must_use]
+pub fn compute_batch_shared_prefix_len(prompt_id_lists: &[Vec<TokenId>]) -> usize {
+    if prompt_id_lists.len() < 2 {
+        return 0;
+    }
+    let min_prefill = prompt_id_lists
+        .iter()
+        .map(|p| p.len().saturating_sub(1))
+        .min()
+        .unwrap_or(0);
+    let first = &prompt_id_lists[0];
+    let mut lcp = 0_usize;
+    while lcp < min_prefill {
+        let tok = first[lcp];
+        if prompt_id_lists[1..].iter().all(|p| p[lcp] == tok) {
+            lcp += 1;
+        } else {
+            break;
+        }
+    }
+    lcp
+}
+
 /// Per-request output produced by `Qwen4ExpGgufEngine::generate_concurrent_batch_greedy`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Qwen4SlotOutput {
     pub request_idx: usize,
     pub prompt_tokens: usize,
+    pub restored_prefix_tokens: usize,
     pub text: String,
     pub generated_tokens: Vec<TokenId>,
     pub cancelled: bool,
@@ -24,13 +51,15 @@ pub struct Qwen4SlotOutput {
     pub decode_ms: f64,
 }
 
-/// Telemetry & outputs from a true cross-request shared-weight batched decode run (`T09`).
+/// Telemetry & outputs from a true cross-request shared-weight batched decode run (`T09`, `P2`).
 #[derive(Clone, Debug)]
 pub struct Qwen4MultiSlotBatchReport {
     pub outputs: Vec<Qwen4SlotOutput>,
     pub total_batch_forwards: usize,
     pub multi_request_batch_forwards: usize,
     pub weight_reads_saved: usize,
+    pub total_restored_prefix_tokens: usize,
+    pub prefill_ms: f64,
     pub decode_ms: f64,
     pub aggregate_tok_s: f64,
     pub executed_on_metal_gpu: bool,
@@ -63,6 +92,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
     struct LiveGpuSlot {
         request_idx: usize,
         prompt_tokens: usize,
+        restored_prefix_tokens: usize,
         max_new: usize,
         gpu_slot: Qwen4GpuSlotState,
         prev_tokens: Vec<u32>,
@@ -73,6 +103,11 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
         finish_reason: &'static str,
         decode_ms: f64,
     }
+
+    let t_prefill = Instant::now();
+    let shared_lcp = compute_batch_shared_prefix_len(prompt_id_lists);
+    let extra_boundary = (shared_lcp >= 16).then_some(shared_lcp);
+    let mut total_restored_prefix_tokens = 0_usize;
 
     let mut live_slots: Vec<LiveGpuSlot> = Vec::with_capacity(prompt_id_lists.len());
     for (idx, prompt_ids) in prompt_id_lists.iter().enumerate() {
@@ -85,23 +120,18 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
             .alloc_gpu_slot((idx + 1) as u64)
             .map_err(|e| CoreError::IoError(format!("alloc_gpu_slot: {e}")))?;
 
-        // Prefill prompt[0..L-1] in active session and blit isolated state into this request's slot.
-        st.session.reset_state();
-        st.prev_tokens.clear();
-        let prefill_len = prompt_ids.len().saturating_sub(1);
-        for (pos, &tok) in prompt_ids[..prefill_len].iter().enumerate() {
-            let has_ple = crate::qwen4_resident_wire::prepare_step_inputs_into(&mut st, ctx, tok)?;
-            let crate::qwen4_resident_wire::ResidentQwen4State {
-                session,
-                emb_scratch,
-                ple_scratch,
-                ..
-            } = &mut *st;
-            let ple_slice = has_ple.then_some(ple_scratch.as_slice());
-            session
-                .step_token_prefill_only(emb_scratch, ple_slice, pos)
-                .map_err(|e| CoreError::IoError(format!("multi-slot prefill: {e}")))?;
-        }
+        // Reuse shared Paged KV + GDN recurrent state snapshots across concurrent requests
+        // and execute Metal 4 NAX chunk-16 batched prefill only for the uncached suffix (`P2`).
+        let (prefill_len, restored_prefix) =
+            crate::qwen4_agent_cache::metal_hooks::prefill_with_prefix_cache_and_boundary(
+                &mut st,
+                ctx,
+                prompt_ids,
+                extra_boundary,
+            )?;
+        total_restored_prefix_tokens =
+            total_restored_prefix_tokens.saturating_add(restored_prefix);
+
         st.session
             .save_active_to_slot(&mut gpu_slot, prefill_len)
             .map_err(|e| CoreError::IoError(format!("save_active_to_slot: {e}")))?;
@@ -109,6 +139,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
         live_slots.push(LiveGpuSlot {
             request_idx: idx,
             prompt_tokens: prompt_ids.len(),
+            restored_prefix_tokens: restored_prefix,
             max_new: slot_max,
             gpu_slot,
             prev_tokens: slot_prev_tokens,
@@ -120,6 +151,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
             decode_ms: 0.0,
         });
     }
+    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 
     let t_decode = Instant::now();
     let mut decode_step = 0_usize;
@@ -232,6 +264,7 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
         outputs.push(Qwen4SlotOutput {
             request_idx: s.request_idx,
             prompt_tokens: s.prompt_tokens,
+            restored_prefix_tokens: s.restored_prefix_tokens,
             text,
             generated_tokens: s.generated,
             cancelled: s.cancelled,
@@ -245,6 +278,8 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
         total_batch_forwards,
         multi_request_batch_forwards,
         weight_reads_saved,
+        total_restored_prefix_tokens,
+        prefill_ms,
         decode_ms,
         aggregate_tok_s,
         executed_on_metal_gpu: true,
@@ -263,4 +298,21 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
     Err(CoreError::Unsupported(
         "Qwen4 multi-slot Metal batch requires macOS with feature = \"metal\"",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_prefix_len_finds_exact_lcp_across_concurrent_prompts() {
+        let p0: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 10, 11].into_iter().map(TokenId).collect();
+        let p1: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 20, 21, 22]
+            .into_iter()
+            .map(TokenId)
+            .collect();
+        let p2: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 30].into_iter().map(TokenId).collect();
+        assert_eq!(compute_batch_shared_prefix_len(&[p0, p1, p2]), 6);
+        assert_eq!(compute_batch_shared_prefix_len(&[]), 0);
+    }
 }

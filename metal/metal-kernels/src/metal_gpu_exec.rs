@@ -1029,6 +1029,26 @@ kernel void tv_msl_gemv_q4_0_simd(
         device: &ProtocolObject<dyn MTLDevice>,
         msl_source: &str,
     ) -> CoreResult<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        let caps = crate::metal_apple_plan::AppleHardwareCapabilities::from_metal_device(device);
+        // On Apple9 (M3/M4) and Apple10+Metal4 (M5+ / macOS 26+), compile using the highest
+        // supported Metal language version first so the GPU compiler emits Apple9/10 dynamic
+        // caching & native bfloat codegen, seamlessly falling back to default options on M1/M2.
+        if caps.supports_metal4 && std::env::var("TV_METAL4_CODEGEN").ok().as_deref() != Some("0") {
+            if let Ok(lib) = compile_library_metal4(device, msl_source) {
+                return Ok(lib);
+            }
+        } else if caps.supports_native_bfloat {
+            let ns_src = NSString::from_str(msl_source);
+            let opts = objc2_metal::MTLCompileOptions::new();
+            // MTLLanguageVersion3_1 = (3 << 16) | 1 = 0x30001.
+            // SAFETY: `setLanguageVersion:` is a standard MTLCompileOptions setter.
+            unsafe {
+                let _: () = msg_send![&*opts, setLanguageVersion: 0x30001_usize];
+            }
+            if let Ok(lib) = device.newLibraryWithSource_options_error(&ns_src, Some(&opts)) {
+                return Ok(lib);
+            }
+        }
         let ns_src = NSString::from_str(msl_source);
         device
             .newLibraryWithSource_options_error(&ns_src, None)
@@ -1038,6 +1058,32 @@ kernel void tv_msl_gemv_q4_0_simd(
                 }
                 CoreError::ArtifactCorrupted("MTLLibrary MSL source compilation failed")
             })
+    }
+
+    /// Compiles `msl_source` with tier-aware Apple Silicon defines (`TV_APPLE_TIER`,
+    /// `TV_USE_APPLE9_BFLOAT`, and optional Metal 4 language version on Apple10/M5+),
+    /// automatically falling back to standard MSL on M1/M2.
+    pub(crate) fn compile_with_apple_tier(
+        device: &ProtocolObject<dyn MTLDevice>,
+        msl_source: &str,
+    ) -> CoreResult<Retained<ProtocolObject<dyn MTLLibrary>>> {
+        let caps = crate::metal_apple_plan::AppleHardwareCapabilities::from_metal_device(device);
+        if caps.supports_metal4_nax {
+            let mut m4 = String::with_capacity(msl_source.len() + 96);
+            m4.push_str("#define TV_APPLE_TIER 10\n#define TV_USE_APPLE9_BFLOAT 1\n");
+            m4.push_str(msl_source);
+            if let Ok(lib) = compile_library_metal4(device, &m4) {
+                return Ok(lib);
+            }
+        } else if caps.supports_native_bfloat {
+            let mut m3 = String::with_capacity(msl_source.len() + 96);
+            m3.push_str("#define TV_APPLE_TIER 9\n#define TV_USE_APPLE9_BFLOAT 1\n");
+            m3.push_str(msl_source);
+            if let Ok(lib) = compile_library(device, &m3) {
+                return Ok(lib);
+            }
+        }
+        compile_library(device, msl_source)
     }
 
     pub(crate) fn compile_library_metal4(

@@ -11,6 +11,17 @@ use tensvode_core_dtype::DType;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_metal_device::{AppleGpuFamily, MetalDeviceProfile, probe_native_metal_profile};
 use tensvode_metal_fusion::metal_fused_residual_rmsnorm_f32;
+pub use tensvode_metal_kernels::metal_apple_plan::{
+    APPLE_PLAN_CONTEXT_BASELINE_1M, AppleHardwareCapabilities, AppleSiliconGpuTier,
+    AppleUnifiedMemoryPlan, MemoryPlanRequest,
+};
+pub use tensvode_metal_kernels::metal_sparse_kv_pool::{
+    MetalSparseVirtualKvPool, SparseKvBackingMode, SparseKvPoolConfig,
+};
+pub use tensvode_metal_kernels::metal_weight_repack::{
+    RepackedQ40Matrix, RepackedQ4KMatrix, repack_q4_0_for_apple_simd, repack_q4_k_for_apple_simd,
+    unpack_q4_k_simd_to_ggml,
+};
 pub use tensvode_metal_kernels::metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
     FrozenSlotBinding,

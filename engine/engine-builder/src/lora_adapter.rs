@@ -500,10 +500,25 @@ pub fn compute_model_identity_receipt(
     }
 
     for (rel_name, abs_path) in &shard_paths {
-        let (bytes, dig) = sha256_file(abs_path).map_err(|e| {
-            CoreError::IoError(format!("failed to hash shard {}: {e}", abs_path.display()))
-        })?;
-        let hex = hex_lower(&dig);
+        let meta_len = std::fs::metadata(abs_path).map(|m| m.len()).unwrap_or(0);
+        let (bytes, dig, hex) = if meta_len >= 64 * 1024 * 1024 {
+            let (sz, hex_str) = tensvode_model_ir::content_sha256_with_sidecar(abs_path)?;
+            let mut raw_dig = [0_u8; 32];
+            if hex_str.len() == 64 {
+                for (i, slot) in raw_dig.iter_mut().enumerate() {
+                    if let Ok(b) = u8::from_str_radix(&hex_str[i * 2..i * 2 + 2], 16) {
+                        *slot = b;
+                    }
+                }
+            }
+            (sz, raw_dig, hex_str)
+        } else {
+            let (sz, raw_dig) = sha256_file(abs_path).map_err(|e| {
+                CoreError::IoError(format!("failed to hash shard {}: {e}", abs_path.display()))
+            })?;
+            let hex_str = hex_lower(&raw_dig);
+            (sz, raw_dig, hex_str)
+        };
         base_hasher.update(rel_name.as_bytes());
         base_hasher.update(&[0]);
         base_hasher.update(&bytes.to_le_bytes());

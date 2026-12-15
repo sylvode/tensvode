@@ -211,13 +211,19 @@ impl Qwen4ServeBatcher {
                     self.weight_reads_saved_total
                         .fetch_add(rep.weight_reads_saved as u64, Ordering::Relaxed);
                     eprintln!(
-                        "[tv-serve-batch] slots={} agg_tok_s={:.2} weight_reads_saved={} decode_ms={:.1}",
+                        "[tv-serve-batch] slots={} agg_tok_s={:.2} weight_reads_saved={} restored_prefix={} prefill_ms={:.1} decode_ms={:.1}",
                         refs.len(),
                         rep.aggregate_tok_s,
                         rep.weight_reads_saved,
+                        rep.total_restored_prefix_tokens,
+                        rep.prefill_ms,
                         rep.decode_ms
                     );
-                    let prefill_ms = (elapsed_ms - rep.decode_ms).max(0.0);
+                    let prefill_ms = if rep.prefill_ms > 0.0 {
+                        rep.prefill_ms
+                    } else {
+                        (elapsed_ms - rep.decode_ms).max(0.0)
+                    };
                     let mut out = Vec::with_capacity(rep.outputs.len());
                     for slot in rep.outputs {
                         let gen_n = slot.generated_tokens.len();
@@ -236,7 +242,7 @@ impl Qwen4ServeBatcher {
                             text: slot.text,
                             prompt_tokens: slot.prompt_tokens,
                             completion_tokens: gen_n,
-                            restored_prefix: 0,
+                            restored_prefix: slot.restored_prefix_tokens,
                             finish_reason: slot.finish_reason,
                             ttft_ms: prefill_ms,
                             itl_ms: itl,

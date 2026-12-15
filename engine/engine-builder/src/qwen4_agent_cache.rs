@@ -1304,6 +1304,18 @@ pub(crate) mod metal_hooks {
         ctx: &ResidentRunContext<'_>,
         prompt_ids: &[TokenId],
     ) -> CoreResult<(usize, usize)> {
+        prefill_with_prefix_cache_and_boundary(st, ctx, prompt_ids, None)
+    }
+
+    /// Executes prefix cache lookup/restore with an optional explicit shared-batch boundary
+    /// (`extra_boundary`, e.g., longest common prefix across concurrent multislot requests)
+    /// so subsequent concurrent slots reuse both Paged KV and GDN recurrent state in one GPU blit.
+    pub(crate) fn prefill_with_prefix_cache_and_boundary(
+        st: &mut ResidentQwen4State,
+        ctx: &ResidentRunContext<'_>,
+        prompt_ids: &[TokenId],
+        extra_boundary: Option<usize>,
+    ) -> CoreResult<(usize, usize)> {
         let prefix_len_total = prompt_ids.len().saturating_sub(1);
         let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
         let cache_on = prefix_cache_enabled();
@@ -1338,13 +1350,17 @@ pub(crate) mod metal_hooks {
         let mut cur_pos = restored_prefix;
 
         if cache_on {
-            for candidate in [
+            let mut candidates: Vec<usize> = [
                 find_reusable_prefix_boundary(&prompt_u32, im_end_id),
                 find_second_to_last_im_end_boundary(&prompt_u32, im_end_id),
+                extra_boundary.filter(|&b| b >= MIN_PREFIX_MATCH_LEN && b <= prefix_len_total),
             ]
             .into_iter()
             .flatten()
-            {
+            .collect();
+            candidates.sort_unstable();
+            candidates.dedup();
+            for candidate in candidates {
                 if candidate > cur_pos && candidate <= prefix_len_total {
                     prefill_token_slice(
                         st,

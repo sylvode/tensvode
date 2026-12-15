@@ -15,15 +15,21 @@ pub struct Qwen4GpuSlotState {
     v_cache: Vec<MtlBuf>,
     k_scales: Vec<Option<MtlBuf>>,
     v_scales: Vec<Option<MtlBuf>>,
+    kv_num_heads: usize,
+    kv_head_dim: usize,
+    kv_max_seq_len: usize,
+    kv_elem_bytes: usize,
     pub pos: usize,
     pub conv_step: usize,
     pub slot_epoch: u64,
 }
 
 impl Qwen4GpuSlotState {
-    /// Explicitly zeroizes every GPU state buffer owned by this slot before release.
+    /// Explicitly zeroizes every touched GPU state buffer owned by this slot before release.
+    /// For sparse/demand-paged 1M KV buffers, wipes only the `[0..pos]` active token slice per
+    /// KV head so zero tenant data survives without faulting untouched virtual pages.
     pub fn zeroize_all(&mut self) {
-        let wipe = |bufs: &[MtlBuf]| {
+        let wipe_full = |bufs: &[MtlBuf]| {
             for b in bufs {
                 let len = b.length();
                 if len > 0 {
@@ -35,17 +41,53 @@ impl Qwen4GpuSlotState {
                 }
             }
         };
-        wipe(&self.dn_conv_hist);
-        wipe(&self.dn_state);
-        wipe(&self.ple_conv_hist);
-        wipe(&self.k_cache);
-        wipe(&self.v_cache);
-        for b in self.k_scales.iter().chain(self.v_scales.iter()).flatten() {
-            let len = b.length();
-            if len > 0 {
-                // SAFETY: `b` is a StorageModeShared MTLBuffer owned exclusively by this slot.
-                unsafe {
-                    core::ptr::write_bytes(b.contents().as_ptr().cast::<u8>(), 0, len);
+        wipe_full(&self.dn_conv_hist);
+        wipe_full(&self.dn_state);
+        wipe_full(&self.ple_conv_hist);
+
+        let active_rows = self.pos.min(self.kv_max_seq_len);
+        let row_bytes = self.kv_head_dim.saturating_mul(self.kv_elem_bytes);
+        let head_stride_bytes = self.kv_max_seq_len.saturating_mul(row_bytes);
+        let active_bytes_per_head = active_rows.saturating_mul(row_bytes);
+        if active_bytes_per_head > 0 && head_stride_bytes > 0 {
+            for b in self.k_cache.iter().chain(self.v_cache.iter()) {
+                let cap = b.length();
+                for kvh in 0..self.kv_num_heads {
+                    let off = kvh.saturating_mul(head_stride_bytes);
+                    let end = off.saturating_add(active_bytes_per_head);
+                    if end <= cap {
+                        // SAFETY: `[off..end]` is strictly within StorageModeShared `b`.
+                        unsafe {
+                            core::ptr::write_bytes(
+                                b.contents().as_ptr().cast::<u8>().add(off),
+                                0,
+                                active_bytes_per_head,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let active_scale_bytes = active_rows.saturating_mul(core::mem::size_of::<f32>());
+        let scale_head_stride = self
+            .kv_max_seq_len
+            .saturating_mul(core::mem::size_of::<f32>());
+        if active_scale_bytes > 0 && scale_head_stride > 0 {
+            for b in self.k_scales.iter().chain(self.v_scales.iter()).flatten() {
+                let cap = b.length();
+                for kvh in 0..self.kv_num_heads {
+                    let off = kvh.saturating_mul(scale_head_stride);
+                    let end = off.saturating_add(active_scale_bytes);
+                    if end <= cap {
+                        // SAFETY: `[off..end]` is strictly within StorageModeShared `b`.
+                        unsafe {
+                            core::ptr::write_bytes(
+                                b.contents().as_ptr().cast::<u8>().add(off),
+                                0,
+                                active_scale_bytes,
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -82,17 +124,26 @@ impl MetalResidentQwen4Session {
                     dn_state.push(alloc_zeroed_buf(&self.device, dn.state_bytes.max(16))?);
                 }
                 GpuAttnLayer::FullAttn(fa) => {
-                    k_cache.push(alloc_zeroed_buf(&self.device, fa.kv_cache_bytes.max(16))?);
-                    v_cache.push(alloc_zeroed_buf(&self.device, fa.kv_cache_bytes.max(16))?);
+                    // Use OS lazy-zeroed shared Metal buffers for large 256K/1M KV allocations so
+                    // untouched tail pages never fault physical unified memory or trigger swap.
+                    use crate::metal_gpu_exec::imp::alloc_shared_buffer;
+                    k_cache.push(
+                        alloc_shared_buffer(&self.device, fa.kv_cache_bytes.max(16))
+                            .map_err(|e| format!("alloc slot k_cache: {e}"))?,
+                    );
+                    v_cache.push(
+                        alloc_shared_buffer(&self.device, fa.kv_cache_bytes.max(16))
+                            .map_err(|e| format!("alloc slot v_cache: {e}"))?,
+                    );
                     if fa.kv_scales_bytes > 0 {
-                        k_scales.push(Some(alloc_zeroed_buf(
-                            &self.device,
-                            fa.kv_scales_bytes.max(16),
-                        )?));
-                        v_scales.push(Some(alloc_zeroed_buf(
-                            &self.device,
-                            fa.kv_scales_bytes.max(16),
-                        )?));
+                        k_scales.push(Some(
+                            alloc_shared_buffer(&self.device, fa.kv_scales_bytes.max(16))
+                                .map_err(|e| format!("alloc slot k_scales: {e}"))?,
+                        ));
+                        v_scales.push(Some(
+                            alloc_shared_buffer(&self.device, fa.kv_scales_bytes.max(16))
+                                .map_err(|e| format!("alloc slot v_scales: {e}"))?,
+                        ));
                     } else {
                         k_scales.push(None);
                         v_scales.push(None);
@@ -100,6 +151,12 @@ impl MetalResidentQwen4Session {
                 }
             }
         }
+        let kv_elem_bytes = match self.kv_mode {
+            crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Fp16 => 2,
+            crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Int8
+            | crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Fp8E4m3
+            | crate::metal_qwen4_kv_sparse_wire::KvStorageMode::Int4 => 1,
+        };
         Ok(Qwen4GpuSlotState {
             dn_conv_hist,
             dn_state,
@@ -108,28 +165,33 @@ impl MetalResidentQwen4Session {
             v_cache,
             k_scales,
             v_scales,
+            kv_num_heads: self.config.full_attn_kv_heads,
+            kv_head_dim: self.config.full_attn_head_dim,
+            kv_max_seq_len: self.config.max_seq_len,
+            kv_elem_bytes,
             pos: 0,
             conv_step: 0,
             slot_epoch,
         })
     }
 
-    /// Blits the active session's KV, DeltaNet, and PLE conv state into an isolated `slot` in one
-    /// GPU `MTLBlitCommandEncoder` command buffer.
+    /// Blits the active session's KV (`0..pos` per head), DeltaNet, and PLE conv state into an
+    /// isolated `slot` in one GPU `MTLBlitCommandEncoder` command buffer.
     pub fn save_active_to_slot(
         &self,
         slot: &mut Qwen4GpuSlotState,
         pos: usize,
     ) -> Result<(), String> {
-        self.blit_session_and_slot(slot, true)?;
+        self.blit_session_and_slot(slot, pos, true)?;
         slot.pos = pos;
         slot.conv_step = self.conv_step;
         Ok(())
     }
 
-    /// Blits an isolated `slot`'s KV, DeltaNet, and PLE conv state back into the active session.
+    /// Blits an isolated `slot`'s KV (`0..slot.pos` per head), DeltaNet, and PLE conv state back
+    /// into the active session.
     pub fn restore_slot_to_active(&mut self, slot: &Qwen4GpuSlotState) -> Result<(), String> {
-        self.blit_session_and_slot(slot, false)?;
+        self.blit_session_and_slot(slot, slot.pos, false)?;
         self.conv_step = slot.conv_step;
         Ok(())
     }
@@ -137,6 +199,7 @@ impl MetalResidentQwen4Session {
     fn blit_session_and_slot(
         &self,
         slot: &Qwen4GpuSlotState,
+        active_pos: usize,
         active_to_slot: bool,
     ) -> Result<(), String> {
         let cmd_buf = self
@@ -147,22 +210,31 @@ impl MetalResidentQwen4Session {
         let blit: Option<Retained<AnyObject>> = unsafe { msg_send![&*cmd_buf, blitCommandEncoder] };
         let blit = blit.ok_or_else(|| "failed to create MTLBlitCommandEncoder".to_string())?;
 
-        let copy_pair = |src: &MtlBuf, dst: &MtlBuf, bytes: usize| {
+        let copy_range = |src: &MtlBuf, dst: &MtlBuf, offset: usize, bytes: usize| {
             if bytes == 0 {
                 return;
             }
-            // SAFETY: both `src` and `dst` are valid MTLBuffers with at least `bytes` length.
+            // SAFETY: both `src` and `dst` are valid MTLBuffers with at least `offset + bytes`.
             unsafe {
                 let _: () = msg_send![
                     &*blit,
                     copyFromBuffer: &**src,
-                    sourceOffset: 0_usize,
+                    sourceOffset: offset,
                     toBuffer: &**dst,
-                    destinationOffset: 0_usize,
+                    destinationOffset: offset,
                     size: bytes
                 ];
             }
         };
+
+        let active_rows = active_pos.min(slot.kv_max_seq_len);
+        let row_bytes = slot.kv_head_dim.saturating_mul(slot.kv_elem_bytes);
+        let head_stride = slot.kv_max_seq_len.saturating_mul(row_bytes);
+        let active_kv_bytes = active_rows.saturating_mul(row_bytes);
+        let scale_head_stride = slot
+            .kv_max_seq_len
+            .saturating_mul(core::mem::size_of::<f32>());
+        let active_scale_bytes = active_rows.saturating_mul(core::mem::size_of::<f32>());
 
         let mut dn_i = 0_usize;
         let mut ple_i = 0_usize;
@@ -170,41 +242,51 @@ impl MetalResidentQwen4Session {
         for layer in &self.layers {
             if let Some(ple) = &layer.ple {
                 if active_to_slot {
-                    copy_pair(&ple.conv_hist, &slot.ple_conv_hist[ple_i], ple.conv_hist_bytes);
+                    copy_range(&ple.conv_hist, &slot.ple_conv_hist[ple_i], 0, ple.conv_hist_bytes);
                 } else {
-                    copy_pair(&slot.ple_conv_hist[ple_i], &ple.conv_hist, ple.conv_hist_bytes);
+                    copy_range(&slot.ple_conv_hist[ple_i], &ple.conv_hist, 0, ple.conv_hist_bytes);
                 }
                 ple_i += 1;
             }
             match &layer.attn {
                 GpuAttnLayer::DeltaNet(dn) => {
                     if active_to_slot {
-                        copy_pair(&dn.conv_hist, &slot.dn_conv_hist[dn_i], dn.conv_hist_bytes);
-                        copy_pair(&dn.state, &slot.dn_state[dn_i], dn.state_bytes);
+                        copy_range(&dn.conv_hist, &slot.dn_conv_hist[dn_i], 0, dn.conv_hist_bytes);
+                        copy_range(&dn.state, &slot.dn_state[dn_i], 0, dn.state_bytes);
                     } else {
-                        copy_pair(&slot.dn_conv_hist[dn_i], &dn.conv_hist, dn.conv_hist_bytes);
-                        copy_pair(&slot.dn_state[dn_i], &dn.state, dn.state_bytes);
+                        copy_range(&slot.dn_conv_hist[dn_i], &dn.conv_hist, 0, dn.conv_hist_bytes);
+                        copy_range(&slot.dn_state[dn_i], &dn.state, 0, dn.state_bytes);
                     }
                     dn_i += 1;
                 }
                 GpuAttnLayer::FullAttn(fa) => {
-                    if active_to_slot {
-                        copy_pair(&fa.k_cache, &slot.k_cache[fa_i], fa.kv_cache_bytes);
-                        copy_pair(&fa.v_cache, &slot.v_cache[fa_i], fa.kv_cache_bytes);
-                        if let (Some(src), Some(dst)) = (&fa.k_scales, &slot.k_scales[fa_i]) {
-                            copy_pair(src, dst, fa.kv_scales_bytes);
-                        }
-                        if let (Some(src), Some(dst)) = (&fa.v_scales, &slot.v_scales[fa_i]) {
-                            copy_pair(src, dst, fa.kv_scales_bytes);
-                        }
-                    } else {
-                        copy_pair(&slot.k_cache[fa_i], &fa.k_cache, fa.kv_cache_bytes);
-                        copy_pair(&slot.v_cache[fa_i], &fa.v_cache, fa.kv_cache_bytes);
-                        if let (Some(src), Some(dst)) = (&slot.k_scales[fa_i], &fa.k_scales) {
-                            copy_pair(src, dst, fa.kv_scales_bytes);
-                        }
-                        if let (Some(src), Some(dst)) = (&slot.v_scales[fa_i], &fa.v_scales) {
-                            copy_pair(src, dst, fa.kv_scales_bytes);
+                    if active_kv_bytes > 0 {
+                        for kvh in 0..slot.kv_num_heads {
+                            let off = kvh.saturating_mul(head_stride);
+                            let sc_off = kvh.saturating_mul(scale_head_stride);
+                            if active_to_slot {
+                                copy_range(&fa.k_cache, &slot.k_cache[fa_i], off, active_kv_bytes);
+                                copy_range(&fa.v_cache, &slot.v_cache[fa_i], off, active_kv_bytes);
+                                if let (Some(src), Some(dst)) = (&fa.k_scales, &slot.k_scales[fa_i])
+                                {
+                                    copy_range(src, dst, sc_off, active_scale_bytes);
+                                }
+                                if let (Some(src), Some(dst)) = (&fa.v_scales, &slot.v_scales[fa_i])
+                                {
+                                    copy_range(src, dst, sc_off, active_scale_bytes);
+                                }
+                            } else {
+                                copy_range(&slot.k_cache[fa_i], &fa.k_cache, off, active_kv_bytes);
+                                copy_range(&slot.v_cache[fa_i], &fa.v_cache, off, active_kv_bytes);
+                                if let (Some(src), Some(dst)) = (&slot.k_scales[fa_i], &fa.k_scales)
+                                {
+                                    copy_range(src, dst, sc_off, active_scale_bytes);
+                                }
+                                if let (Some(src), Some(dst)) = (&slot.v_scales[fa_i], &fa.v_scales)
+                                {
+                                    copy_range(src, dst, sc_off, active_scale_bytes);
+                                }
+                            }
                         }
                     }
                     fa_i += 1;

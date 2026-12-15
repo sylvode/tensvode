@@ -24,6 +24,7 @@ pub(crate) mod qwen4_agent_cache;
     feature = "cuda"
 ))]
 pub(crate) mod qwen4_cuda_wire;
+pub mod qwen4_dflash_wire;
 pub mod qwen4_expert_async_io;
 pub mod qwen4_expert_les;
 pub mod qwen4_expert_pool;

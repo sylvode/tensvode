@@ -1867,6 +1867,7 @@ dependencies = [
  "tensvode-core-types",
  "tensvode-cpu-core",
  "tensvode-cuda-core",
+ "tensvode-decode-dflash",
  "tensvode-engine-core",
  "tensvode-engine-plan",
  "tensvode-engine-registry",

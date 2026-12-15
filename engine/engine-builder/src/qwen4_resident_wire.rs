@@ -585,6 +585,23 @@ mod imp {
                                         &mut st, ctx, &prompt_u32, cur_tok, pos, max_tokens, eos, &mut generated_tokens, &mut emitted_bytes, &mut on_delta,
                                     )?
                                 };
+                            } else if temperature <= 0.0 && max_tokens >= 2 {
+                                let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
+                                let (reason, _new_pos) =
+                                    crate::qwen4_dflash_wire::metal_spec::run_external_spec_greedy_decode(
+                                        &mut st,
+                                        ctx,
+                                        &prompt_u32,
+                                        cur_tok,
+                                        pos,
+                                        max_tokens,
+                                        eos,
+                                        &opts.stop_sequences,
+                                        &mut generated_tokens,
+                                        &mut emitted_bytes,
+                                        &mut on_delta,
+                                    )?;
+                                finish_reason = reason;
                             } else {
                                 while generated_tokens.len() < max_tokens {
                                     let next_id =
