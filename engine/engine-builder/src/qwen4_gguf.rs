@@ -882,9 +882,15 @@ impl Qwen4ExpGgufEngine {
 
         let output_hc = read_optional_1d_f32(&reader, "output_hc.weight")?;
         let mut output_hc_module = HcModuleWeights::try_from_reader_head(&reader)?;
-        let output_norm = read_optional_1d_f32(&reader, "output_norm.weight")?.ok_or(
-            CoreError::ArtifactCorrupted("strict qwen4exp GGUF missing output_norm.weight"),
-        )?;
+        let output_norm = match read_optional_1d_f32(&reader, "output_norm.weight")? {
+            Some(v) => v,
+            None if output_hc_module.is_some() => vec![1.0_f32; preflight.hidden_dim],
+            None => {
+                return Err(CoreError::ArtifactCorrupted(
+                    "strict qwen4exp GGUF missing output_norm.weight or output_hc_norm.weight",
+                ));
+            }
+        };
         let mut output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "output.weight")?;
         let mtp_predictor = if preflight.nextn_predict_layers > 0 {
             Some(Qwen4NativeMtpPredictor::try_from_reader_strict(
