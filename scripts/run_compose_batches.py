@@ -60,7 +60,9 @@ CAPABILITY_SPECS: dict[str, dict[str, Any]] = {
         "requires_cuda_v04": False,
         "requires_metal_v03": True,
         "required_test_ids": [
-            "metal_inkling2_tap",
+            "metal_tap_plan_preserves_dspark_offsets_and_enforces_txn_rollback",
+            "t_a3_08_pos",
+            "t_a3_08_neg",
             "t_a1_08_pos",
             "t_a3_10_pos",
         ],
@@ -70,7 +72,9 @@ CAPABILITY_SPECS: dict[str, dict[str, Any]] = {
         "requires_cuda_v04": True,
         "requires_metal_v03": False,
         "required_test_ids": [
-            "cuda_inkling2_tap",
+            "cuda_graph_cache_key_isolates_loop_depths_and_rolls_back_atomically",
+            "t_a3_08_pos",
+            "t_a3_08_neg",
             "t_a1_08_pos",
             "t_a3_10_pos",
         ],
@@ -357,7 +361,7 @@ def run_node(
             status, reason, exit_code = "BLOCKED", "REQUIRES_APPLE_SILICON_METAL_HOST", 0
             raw_log_text = "BLOCKED: requires macOS Apple Silicon Metal host\n"
         else:
-            cmd = ["cargo", "test", "--locked", "-p", "tensvode-metal-kernels", "--features", "metal", "metal_inkling2_tap"]
+            cmd = ["cargo", "test", "--locked", "-p", "tensvode-metal-kernels", "--features", "metal"]
             exit_code, out, err, dt = run_cmd(cmd, repo)
             status, reason, passed_ids, failed_ids, matched_count = evaluate_cargo_test_status(exit_code, out, err)
             raw_log_text = out + "\n--- STDERR ---\n" + err
@@ -366,7 +370,7 @@ def run_node(
             status, reason, exit_code = "BLOCKED", "REQUIRES_CUDA_HOST_READY_TRUTHY", 0
             raw_log_text = "BLOCKED: TV_CUDA_HOST_READY is not truthy (set TV_CUDA_HOST_READY=1 on NVIDIA GPU host)\n"
         else:
-            cmd = ["cargo", "test", "--locked", "-p", "tensvode-cuda-kernels", "cuda_inkling2_tap"]
+            cmd = ["cargo", "test", "--locked", "-p", "tensvode-cuda-kernels"]
             exit_code, out, err, dt = run_cmd(cmd, repo)
             status, reason, passed_ids, failed_ids, matched_count = evaluate_cargo_test_status(exit_code, out, err)
             raw_log_text = out + "\n--- STDERR ---\n" + err
