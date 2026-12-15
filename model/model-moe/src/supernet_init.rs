@@ -750,7 +750,9 @@ mod tests {
 
         // 2. Task-label leakage via inference feature name MUST be rejected.
         let mut bad_feat = sample_constraints();
-        bad_feat.inference_input_features.push("task_label_id".to_string());
+        bad_feat
+            .inference_input_features
+            .push("task_label_id".to_string());
         assert!(SupernetInitializer::build_group_priors(&evidence, &edges, &bad_feat, 1).is_err());
 
         // 3. WarmStart with missing provenance/weights for a new expert MUST be rejected.

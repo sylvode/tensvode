@@ -1062,7 +1062,7 @@ impl ReleaseApprovalManifest {
             self.model_net_gain_proven,
             self.signature_sha256,
         );
-        std::fs::write(path, body.as_bytes()).map_err(|e| CoreError::IoError(e.to_string()))
+        atomic_write(path, body.as_bytes())
     }
 
     pub fn load_from_path(path: &Path) -> CoreResult<Self> {
@@ -1280,6 +1280,69 @@ mod tests {
         bytes[0] ^= 0xFF;
         std::fs::write(&wp, bytes).unwrap();
         assert!(MultiLoraAdapterBundle::load_from_dir(&dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn tv22_concurrent_lora_v2_save_to_same_dir_never_collides() {
+        let dir =
+            std::env::temp_dir().join(format!("tv_lora_v2_concurrent_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_bundle = |tag: usize| MultiLoraAdapterBundle {
+            schema_version: TV_LORA_V2_SCHEMA_VERSION.to_string(),
+            artifact_id: format!("concurrent-{tag}"),
+            run_id: format!("run-{tag}"),
+            magnitude_mode: "plain_lora".to_string(),
+            base_model_id: "tier0".to_string(),
+            base_sha256: "b".repeat(64),
+            tokenizer_sha256: "c".repeat(64),
+            registry_sha256: "d".repeat(64),
+            weights_sha256: String::new(),
+            bundle_sha256: String::new(),
+            targets: vec![MultiLoraTargetEntry {
+                canonical_key: "gqa_blocks.0.o_proj".into(),
+                layer_idx: 0,
+                in_features: 8,
+                out_features: 8,
+                rank: 2,
+                alpha: 4.0,
+                scaling: 2.0,
+                lora_a_sha256: String::new(),
+                lora_b_sha256: String::new(),
+                lora_a: vec![0.1_f32 + (tag as f32) * 0.01; 16],
+                lora_b: vec![0.2_f32; 16],
+            }],
+        };
+
+        let mut handles = Vec::new();
+        for tid in 0..8_usize {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for iter in 0..12_usize {
+                    let mut b = make_bundle(tid * 100 + iter);
+                    b.save_to_dir(&d)
+                        .expect("concurrent atomic save must succeed");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("writer thread must not panic");
+        }
+        // Final state must have zero leftover .tmp.* files and a valid loadable bundle.
+        let leftover_tmp: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp."))
+            .collect();
+        assert!(
+            leftover_tmp.is_empty(),
+            "expected zero leftover temp files, found {leftover_tmp:?}"
+        );
+        assert!(dir.join("lora_v2_weights.bin").is_file());
+        assert!(dir.join("tv-lora-v2-manifest.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -7,18 +7,54 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::net::TcpStream;
-use std::sync::RwLock;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
+use tensvode_core_error::CoreResult;
 use tensvode_engine_sdk::{
     ArtifactReadiness, BackendTarget, DiyActionEngine, DiyActionKind, DiyActionPlan,
-    DiyActionReceipt, DiyActionRequest, DiyErrorCode,
+    DiyActionReceipt, DiyActionRequest,
 };
-use tensvode_model_ir::sha256_hex;
 
 use super::{
     JsonValue, ServerState, parse_json, write_http_response, write_json_error, write_json_string,
 };
+
+/// Bound concrete job executor callback producing a verified on-disk output artifact path
+/// and optional rollback digest.
+pub(super) type ComponentJobExecutor =
+    Arc<dyn Fn(&DiyActionPlan) -> CoreResult<(PathBuf, Option<String>)> + Send + Sync>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobStatus {
+    Planned,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl JobStatus {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    const fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+
+    const fn submit_http_status(self) -> (u16, &'static str) {
+        match self {
+            Self::Planned | Self::Completed | Self::Cancelled => (202, "Accepted"),
+            Self::Failed => (422, "Unprocessable Entity"),
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct JobRecord {
@@ -27,7 +63,7 @@ struct JobRecord {
     idempotency_key: String,
     plan_id: String,
     semantic_digest: String,
-    status: String,
+    status: JobStatus,
     receipt: DiyActionReceipt,
 }
 
@@ -48,7 +84,7 @@ impl JobRecord {
         out.push_str(",\"semantic_digest\":");
         write_json_string(&mut out, &self.semantic_digest);
         out.push_str(",\"status\":");
-        write_json_string(&mut out, &self.status);
+        write_json_string(&mut out, self.status.as_str());
         out.push_str(",\"tenant\":");
         write_json_string(&mut out, &self.tenant);
         out.push('}');
@@ -61,6 +97,7 @@ pub(super) struct ComponentJobStore {
     next_seq: AtomicU64,
     jobs: RwLock<BTreeMap<String, JobRecord>>,
     idempotency_index: RwLock<BTreeMap<(String, String), (String, String)>>, // (tenant, key) -> (job_id, digest)
+    executor: RwLock<Option<ComponentJobExecutor>>,
 }
 
 impl ComponentJobStore {
@@ -69,6 +106,14 @@ impl ComponentJobStore {
             next_seq: AtomicU64::new(1),
             jobs: RwLock::new(BTreeMap::new()),
             idempotency_index: RwLock::new(BTreeMap::new()),
+            executor: RwLock::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_executor(&self, exec: ComponentJobExecutor) {
+        if let Ok(mut guard) = self.executor.write() {
+            *guard = Some(exec);
         }
     }
 }
@@ -365,6 +410,7 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
     };
 
     let plan_src = parsed.get("plan").unwrap_or(&parsed);
+    let is_plan_only = is_plan_only_request(&parsed) || is_plan_only_request(plan_src);
     let req = match parse_diy_request_from_json(plan_src) {
         Ok(r) => r,
         Err(e) => {
@@ -374,16 +420,7 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
     };
     let plan = DiyActionEngine::plan(req);
     if let Err(err) = DiyActionEngine::validate(&plan) {
-        let status = err.http_status();
-        let reason = match status {
-            403 => "Forbidden",
-            409 => "Conflict",
-            422 => "Unprocessable Entity",
-            429 => "Too Many Requests",
-            _ => "Bad Request",
-        };
-        let err_json = err.to_canonical_json();
-        write_http_response(stream, status, reason, "application/json", err_json.as_bytes());
+        write_diy_error_response(stream, &err);
         return;
     }
 
@@ -427,44 +464,79 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
             }
         };
         if let Some(rec) = jobs_guard.get(existing_id) {
+            let (code, reason) = rec.status.submit_http_status();
             let json = rec.to_canonical_json();
-            write_http_response(stream, 202, "Accepted", "application/json", json.as_bytes());
+            write_http_response(stream, code, reason, "application/json", json.as_bytes());
             return;
         }
     }
 
-    let seq = state.component_jobs.next_seq.fetch_add(1, Ordering::Relaxed);
-    let job_id = format!("job-{seq}-{}", &plan.semantic_digest[..8]);
-    let receipt = match DiyActionEngine::execute_with(&plan, |p| {
-        let out_digest = sha256_hex(format!("job:{job_id}:{}", p.semantic_digest).as_bytes());
-        Ok((out_digest, Some(p.request.parent_digest.clone())))
-    }) {
-        Ok(r) => r,
-        Err(e) => {
-            let status = if e.code == DiyErrorCode::ReadinessBlocked {
-                422
-            } else {
-                e.http_status()
-            };
-            let err_json = e.to_canonical_json();
-            write_http_response(
-                stream,
-                status,
-                "Unprocessable Entity",
-                "application/json",
-                err_json.as_bytes(),
-            );
+    let bound_executor = state
+        .component_jobs
+        .executor
+        .read()
+        .ok()
+        .and_then(|g| g.clone());
+
+    if !is_plan_only {
+        // Validate parent_path exists and is readable BEFORE accepting/running any job.
+        if let Err(err) = DiyActionEngine::validate_parent_path_readable(&plan) {
+            write_diy_error_response(stream, &err);
             return;
+        }
+        // Reject executable artifact actions when no concrete executor is bound (never fake `completed`).
+        if bound_executor.is_none() && plan.request.kind.requires_executable_artifact() {
+            let msg = format!(
+                "no concrete job executor bound for action `{}`; pass mode=\"plan\" for a read-only planned preview",
+                plan.request.kind.name()
+            );
+            write_json_error(stream, 501, "Not Implemented", &msg, "executor_unbound");
+            return;
+        }
+    }
+
+    let seq = state
+        .component_jobs
+        .next_seq
+        .fetch_add(1, Ordering::Relaxed);
+    let job_id = format!("job-{seq}-{}", &plan.semantic_digest[..8]);
+
+    let (status, receipt) = if is_plan_only {
+        match DiyActionEngine::planned_receipt(&plan) {
+            Ok(r) => (JobStatus::Planned, r),
+            Err(err) => {
+                write_diy_error_response(stream, &err);
+                return;
+            }
+        }
+    } else if let Some(exec) = bound_executor {
+        match DiyActionEngine::execute_with_verified_artifact(&plan, |p| exec(p)) {
+            Ok(r) => (JobStatus::Completed, r),
+            Err(err) => {
+                let failed = DiyActionEngine::failed_receipt(&plan, *err);
+                (JobStatus::Failed, failed)
+            }
+        }
+    } else {
+        // Non-artifact metadata/planning action (`inspect`, `component.select`) with no bound
+        // executor: persist as `"planned"` (never `"completed"`, never synthetic output_digest).
+        match DiyActionEngine::planned_receipt(&plan) {
+            Ok(r) => (JobStatus::Planned, r),
+            Err(err) => {
+                write_diy_error_response(stream, &err);
+                return;
+            }
         }
     };
 
+    let (http_code, http_reason) = status.submit_http_status();
     let rec = JobRecord {
         job_id: job_id.clone(),
         tenant,
         idempotency_key: idem_key.to_string(),
         plan_id: plan.plan_id,
         semantic_digest: plan.semantic_digest.clone(),
-        status: "completed".to_string(),
+        status,
         receipt,
     };
     let json = rec.to_canonical_json();
@@ -472,7 +544,47 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
         jobs_guard.insert(job_id.clone(), rec);
         idem_guard.insert(idx_key, (job_id, plan.semantic_digest));
     }
-    write_http_response(stream, 202, "Accepted", "application/json", json.as_bytes());
+    write_http_response(
+        stream,
+        http_code,
+        http_reason,
+        "application/json",
+        json.as_bytes(),
+    );
+}
+
+fn is_plan_only_request(obj: &JsonValue) -> bool {
+    obj.get("mode")
+        .and_then(JsonValue::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("plan") || m.eq_ignore_ascii_case("preview"))
+        || obj
+            .get("plan_only")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+        || obj
+            .get("dry_run")
+            .and_then(JsonValue::as_bool)
+            .unwrap_or(false)
+}
+
+fn write_diy_error_response(stream: &mut TcpStream, err: &tensvode_engine_sdk::DiyActionError) {
+    let status = err.http_status();
+    let reason = match status {
+        403 => "Forbidden",
+        409 => "Conflict",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Bad Request",
+    };
+    let err_json = err.to_canonical_json();
+    write_http_response(
+        stream,
+        status,
+        reason,
+        "application/json",
+        err_json.as_bytes(),
+    );
 }
 
 fn handle_get_job(job_id: &str, stream: &mut TcpStream, state: &ServerState) {
@@ -508,11 +620,266 @@ fn handle_cancel_job(job_id: &str, stream: &mut TcpStream, state: &ServerState) 
     };
     match guard.get_mut(job_id) {
         Some(rec) => {
-            rec.status = "cancelled".to_string();
-            rec.receipt.status = "cancelled".to_string();
+            if rec.status.is_terminal() || rec.receipt.is_terminal() {
+                let msg = format!(
+                    "cannot cancel job `{job_id}` in terminal state `{}`",
+                    rec.status.as_str()
+                );
+                write_json_error(stream, 409, "Conflict", &msg, "job_state_conflict");
+                return;
+            }
+            if let Err(err) = rec.receipt.try_cancel(job_id) {
+                write_json_error(stream, 409, "Conflict", &err.reason, "job_state_conflict");
+                return;
+            }
+            rec.status = JobStatus::Cancelled;
             let json = rec.to_canonical_json();
             write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
         }
         None => write_json_error(stream, 404, "Not Found", "job_id not found", "not_found"),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tv12_http_tests {
+    use super::*;
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use tensvode_engine_sdk::{compute_model_identity_receipt, create_tier0_engine};
+    use tensvode_model_ir::sha256_hex;
+
+    use crate::openai_serve::{ServeBackend, ext, serve_on_listener};
+
+    fn make_state() -> Arc<ServerState> {
+        let receipt = compute_model_identity_receipt(
+            None,
+            "tier0-tv12",
+            "tier0-cpu",
+            None,
+            Some("tv12-test"),
+        )
+        .unwrap();
+        Arc::new(ServerState::new_state(
+            "tier0-tv12".to_string(),
+            None,
+            ServeBackend::Tier0(Box::new(create_tier0_engine())),
+            receipt,
+            ext::PdRuntimeTracker::disabled(),
+        ))
+    }
+
+    fn http_call(state: &Arc<ServerState>, method: &str, path: &str, body: &str) -> (u16, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st = Arc::clone(state);
+        let srv = std::thread::spawn(move || {
+            let _ = serve_on_listener(&listener, st, Some(1));
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let raw_req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        client.write_all(raw_req.as_bytes()).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        srv.join().unwrap();
+        let status = resp
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body_part = resp
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, b)| b)
+            .to_string();
+        (status, body_part)
+    }
+
+    #[test]
+    fn tv12_nonexistent_parent_unbound_executor_real_artifact_and_immutable_terminal_states() {
+        let base = std::env::temp_dir().join(format!("tv12_http_jobs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let work_dir = base.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        let parent_file = base.join("parent_model.gguf");
+        fs::write(&parent_file, b"PARENT_GGUF_BYTES_V1").unwrap();
+        let missing_parent = base.join("nonexistent_parent.gguf");
+
+        let state = make_state();
+
+        // 1. Nonexistent parent_path -> rejected (HTTP 422), work dir remains empty, never `completed`.
+        let missing_job = format!(
+            r#"{{"idempotency_key":"tv12-missing","plan":{{"tenant":"t1","parent_path":"{}","parent_digest":"{}","readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":true}}}}}}"#,
+            missing_parent.display(),
+            "a".repeat(64)
+        );
+        let (st_missing, body_missing) = http_call(&state, "POST", "/v1/jobs", &missing_job);
+        assert_eq!(
+            st_missing, 422,
+            "expected 422 for missing parent: {body_missing}"
+        );
+        assert!(!body_missing.contains("\"completed\""));
+        assert_eq!(fs::read_dir(&work_dir).unwrap().count(), 0);
+
+        // 2. Existing parent_path with NO bound executor -> rejected (HTTP 501), never `completed`.
+        let unbound_job = format!(
+            r#"{{"idempotency_key":"tv12-unbound","plan":{{"tenant":"t1","parent_path":"{}","parent_digest":"{}","readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":true}}}}}}"#,
+            parent_file.display(),
+            "a".repeat(64)
+        );
+        let (st_unbound, body_unbound) = http_call(&state, "POST", "/v1/jobs", &unbound_job);
+        assert_eq!(
+            st_unbound, 501,
+            "expected 501 for unbound executor: {body_unbound}"
+        );
+        assert!(!body_unbound.contains("\"completed\""));
+
+        // 3. Explicit plan-only preview request -> HTTP 202 with status `"planned"` and null digest;
+        //    non-terminal `"planned"` CAN transition to `"cancelled"`, and second cancel returns 409!
+        let preview_job = format!(
+            r#"{{"idempotency_key":"tv12-plan-only","mode":"plan","plan":{{"tenant":"t1","parent_path":"{}","parent_digest":"{}","readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":true}}}}}}"#,
+            missing_parent.display(),
+            "a".repeat(64)
+        );
+        let (st_prev, body_prev) = http_call(&state, "POST", "/v1/jobs", &preview_job);
+        assert_eq!(st_prev, 202, "expected 202 for plan preview: {body_prev}");
+        let prev_json = parse_json(&body_prev).unwrap();
+        assert_eq!(
+            prev_json.get("status").and_then(JsonValue::as_str),
+            Some("planned")
+        );
+        assert_eq!(
+            prev_json
+                .get("receipt")
+                .and_then(|r| r.get("output_digest")),
+            Some(&JsonValue::Null)
+        );
+        let prev_id = prev_json
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let (st_c1, body_c1) = http_call(&state, "POST", &format!("/v1/jobs/{prev_id}/cancel"), "");
+        assert_eq!(
+            st_c1, 200,
+            "cancelling planned job should succeed: {body_c1}"
+        );
+        assert!(body_c1.contains("\"status\":\"cancelled\""));
+        let (st_c2, _) = http_call(&state, "POST", &format!("/v1/jobs/{prev_id}/cancel"), "");
+        assert_eq!(
+            st_c2, 409,
+            "cancelling already-cancelled job must return 409"
+        );
+
+        // 4. Bind a real executor writing concrete bytes to disk -> `completed` with REAL SHA-256!
+        let out_artifact = work_dir.join("child_materialized.gguf");
+        let artifact_bytes = b"TV12_CONCRETE_ON_DISK_ARTIFACT_CONTENT_9876543210";
+        let expected_sha = sha256_hex(artifact_bytes);
+        let out_for_exec = out_artifact.clone();
+        state.component_jobs.set_executor(Arc::new(move |plan| {
+            fs::write(&out_for_exec, artifact_bytes)
+                .map_err(|e| tensvode_core_error::CoreError::IoError(e.to_string()))?;
+            Ok((
+                out_for_exec.clone(),
+                Some(plan.request.parent_digest.clone()),
+            ))
+        }));
+
+        let real_job = format!(
+            r#"{{"idempotency_key":"tv12-real-exec","plan":{{"tenant":"t1","parent_path":"{}","parent_digest":"{}","readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":true}}}}}}"#,
+            parent_file.display(),
+            "b".repeat(64)
+        );
+        let (st_real, body_real) = http_call(&state, "POST", "/v1/jobs", &real_job);
+        assert_eq!(st_real, 202, "real executor job failed: {body_real}");
+        let real_json = parse_json(&body_real).unwrap();
+        let real_id = real_json
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            real_json.get("status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            real_json
+                .get("receipt")
+                .and_then(|r| r.get("output_digest"))
+                .and_then(JsonValue::as_str),
+            Some(expected_sha.as_str()),
+            "output_digest must match REAL on-disk file SHA-256"
+        );
+        assert!(out_artifact.is_file());
+
+        // 5. Cancelling a `completed` job MUST return HTTP 409 and state MUST remain `completed`!
+        let (st_cancel_done, body_cancel_done) =
+            http_call(&state, "POST", &format!("/v1/jobs/{real_id}/cancel"), "");
+        assert_eq!(
+            st_cancel_done, 409,
+            "cancelling completed job must return 409: {body_cancel_done}"
+        );
+        let (st_poll, body_poll) = http_call(&state, "GET", &format!("/v1/jobs/{real_id}"), "");
+        assert_eq!(st_poll, 200);
+        let poll_json = parse_json(&body_poll).unwrap();
+        assert_eq!(
+            poll_json.get("status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            poll_json
+                .get("receipt")
+                .and_then(|r| r.get("status"))
+                .and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            poll_json
+                .get("receipt")
+                .and_then(|r| r.get("output_digest"))
+                .and_then(JsonValue::as_str),
+            Some(expected_sha.as_str())
+        );
+
+        // 6. Bound executor returning a nonexistent output path -> transitions to terminal `failed`
+        //    (never `completed`), and cancelling `failed` returns HTTP 409!
+        let missing_out = work_dir.join("never_written.gguf");
+        state
+            .component_jobs
+            .set_executor(Arc::new(move |_plan| Ok((missing_out.clone(), None))));
+        let fail_job = format!(
+            r#"{{"idempotency_key":"tv12-empty-out","plan":{{"tenant":"t1","parent_path":"{}","parent_digest":"{}","readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":false}}}}}}"#,
+            parent_file.display(),
+            "c".repeat(64)
+        );
+        let (st_fail, body_fail) = http_call(&state, "POST", "/v1/jobs", &fail_job);
+        assert_eq!(
+            st_fail, 422,
+            "missing artifact output must fail: {body_fail}"
+        );
+        let fail_json = parse_json(&body_fail).unwrap();
+        assert_eq!(
+            fail_json.get("status").and_then(JsonValue::as_str),
+            Some("failed")
+        );
+        let fail_id = fail_json
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+        let (st_cancel_fail, _) =
+            http_call(&state, "POST", &format!("/v1/jobs/{fail_id}/cancel"), "");
+        assert_eq!(st_cancel_fail, 409);
+        let (st_poll_fail, body_poll_fail) =
+            http_call(&state, "GET", &format!("/v1/jobs/{fail_id}"), "");
+        assert_eq!(st_poll_fail, 200);
+        assert!(body_poll_fail.contains("\"status\":\"failed\""));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

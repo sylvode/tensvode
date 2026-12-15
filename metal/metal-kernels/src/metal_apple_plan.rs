@@ -185,7 +185,9 @@ impl AppleUnifiedMemoryPlan {
         let fits_in_working_set = usable_budget_bytes > reserved_static_bytes;
         let available_kv_bytes = usable_budget_bytes.saturating_sub(reserved_static_bytes);
 
-        let target_ctx = req.target_context_tokens.max(APPLE_PLAN_CONTEXT_BASELINE_1M);
+        let target_ctx = req
+            .target_context_tokens
+            .max(APPLE_PLAN_CONTEXT_BASELINE_1M);
         let full_1m_kv_bytes = req.kv_bytes_per_token.saturating_mul(target_ctx as u64);
 
         let dense_kv_tokens_capacity = available_kv_bytes
@@ -249,7 +251,8 @@ mod tests {
 
     #[test]
     fn apple_memory_plan_respects_1m_baseline_and_tiers() {
-        let m5_max = AppleHardwareCapabilities::synthetic(AppleSiliconGpuTier::Apple10M5Plus, 96, true);
+        let m5_max =
+            AppleHardwareCapabilities::synthetic(AppleSiliconGpuTier::Apple10M5Plus, 96, true);
         assert!(m5_max.supports_metal4_nax);
         assert!(m5_max.supports_native_bfloat);
         assert!(m5_max.supports_sparse_virtual_kv);
@@ -267,7 +270,10 @@ mod tests {
             },
         );
         assert!(plan.fits_in_working_set);
-        assert_eq!(plan.virtual_sparse_context_tokens, APPLE_PLAN_CONTEXT_BASELINE_1M);
+        assert_eq!(
+            plan.virtual_sparse_context_tokens,
+            APPLE_PLAN_CONTEXT_BASELINE_1M
+        );
         assert!(plan.dense_kv_tokens_capacity >= 1_048_576);
         assert!(!plan.requires_paged_or_quant_kv_for_1m);
         assert_eq!(plan.recommended_max_concurrent_slots, 8);

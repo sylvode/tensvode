@@ -2,9 +2,9 @@
 
 #![allow(unsafe_code)]
 
+use super::{CudaInk2MoeQuantKind, CudaResidentInkling2Session, GpuInk2LoopLayer};
 use core::ffi::c_void;
 use tensvode_core_error::CoreResult;
-use super::{CudaInk2MoeQuantKind, CudaResidentInkling2Session, GpuInk2LoopLayer};
 
 impl CudaResidentInkling2Session {
     #[allow(clippy::too_many_arguments)]

@@ -361,12 +361,8 @@ pub(super) fn compute_model_fingerprint(
     vocab_size: usize,
 ) -> u64 {
     let weight_digest = compute_weight_content_digest_hex(reader, arch, main_layers, vocab_size);
-    let identity = crate::qwen4_pool_parity::ExpertPoolIdentity::new(
-        weight_digest,
-        "none",
-        1,
-        "default",
-    );
+    let identity =
+        crate::qwen4_pool_parity::ExpertPoolIdentity::new(weight_digest, "none", 1, "default");
     identity.derive_fingerprint_u64()
 }
 
@@ -446,6 +442,8 @@ pub struct Qwen4MoeLayerTrace {
     pub expert_output_l2_norms: Vec<f32>,
     pub router_margin_gap: f32,
     pub layer_output: Vec<f32>,
+    /// L2 norm of the post-layer hidden residual state after Attention + MoE combine.
+    pub layer_hidden_norm: f32,
 }
 
 /// Executes a streaming MoE layer via `ExpertScheduler` (or falls back to direct resident path),
@@ -462,7 +460,7 @@ pub(super) fn run_moe_layer_streaming_aware_masked(
     scheduler: Option<&mut ExpertScheduler>,
     allowed_source_ids: Option<&[usize]>,
     strict_shared: bool,
-    mut trace_out: Option<&mut Qwen4MoeLayerTrace>,
+    trace_out: Option<&mut Qwen4MoeLayerTrace>,
 ) -> CoreResult<Vec<f32>> {
     let router_logits = matvec_quantized(&moe.router, x)?;
     let (expert_ids, expert_weights) =
@@ -525,11 +523,7 @@ pub(super) fn run_moe_layer_streaming_aware_masked(
                 let down_unweighted =
                     dispatch_moe_slab_matvec(reader, &moe.down_exps, &act, &[eid], &[1.0])?;
                 if need_expert_norms {
-                    let l2 = down_unweighted
-                        .iter()
-                        .map(|&v| v * v)
-                        .sum::<f32>()
-                        .sqrt();
+                    let l2 = down_unweighted.iter().map(|&v| v * v).sum::<f32>().sqrt();
                     expert_norms.push(l2);
                 }
                 for (o, &dv) in acc.iter_mut().zip(down_unweighted.iter()) {
@@ -588,7 +582,7 @@ pub(super) fn run_moe_layer_streaming_aware_masked(
         }
     }
 
-    if let Some(tr) = trace_out.as_deref_mut() {
+    if let Some(tr) = trace_out {
         tr.layer_idx = layer_idx;
         tr.selected_expert_ids = expert_ids;
         tr.selected_expert_weights = expert_weights;
@@ -900,20 +894,20 @@ impl super::Qwen4ExpGgufEngine {
         self.is_resident_gpu_active()
     }
 
-    /// Streams a token sequence through all main layers and records exact per-layer, per-domain
-    /// MoE routing statistics directly into a [`crate::qwen4_domain_profile::StreamingDomainProfiler`] (`A2.02`).
+    /// Streams a token sequence through all main layers via [`crate::qwen4_gguf::Qwen4CpuEvalSession`]
+    /// and records exact per-layer, per-domain MoE routing statistics directly into a
+    /// [`crate::qwen4_domain_profile::StreamingDomainProfiler`] (`A2.02`, `TV-03`, `TV-04`).
     pub fn profile_domain_tokens(
         &self,
         domain: &str,
         tokens: &[tensvode_core_types::TokenId],
         profiler: &mut crate::qwen4_domain_profile::StreamingDomainProfiler,
     ) -> CoreResult<usize> {
-        let mut layer_states = self.init_layer_states();
+        let mut session = self.new_stateful_cpu_session()?;
         let mut profiled_tokens = 0_usize;
         for (pos, &tok) in tokens.iter().enumerate() {
             let t0 = std::time::Instant::now();
-            let (_logits, _hidden, traces) =
-                self.forward_token_with_layer_traces(tok, pos, &mut layer_states)?;
+            let (_observed, traces) = session.step_token_observed_with_traces(tok, pos, false)?;
             let step_us = t0.elapsed().as_micros() as u64;
             let per_layer_us = if traces.is_empty() {
                 0
@@ -922,15 +916,12 @@ impl super::Qwen4ExpGgufEngine {
             };
             let per_exp_us = per_layer_us / (self.top_k.max(1) as u64);
             for trace in &traces {
-                let bytes_per_expert = self
-                    .layers
-                    .get(trace.layer_idx)
-                    .map_or(0_u64, |l| {
-                        let g = l.moe.gate_exps.single_expert_bytes();
-                        let u = l.moe.up_exps.single_expert_bytes();
-                        let d = l.moe.down_exps.single_expert_bytes();
-                        g.saturating_add(u).saturating_add(d)
-                    });
+                let bytes_per_expert = self.layers.get(trace.layer_idx).map_or(0_u64, |l| {
+                    let g = l.moe.gate_exps.single_expert_bytes();
+                    let u = l.moe.up_exps.single_expert_bytes();
+                    let d = l.moe.down_exps.single_expert_bytes();
+                    g.saturating_add(u).saturating_add(d)
+                });
                 profiler.record_from_layer_trace(
                     domain,
                     self.top_k,

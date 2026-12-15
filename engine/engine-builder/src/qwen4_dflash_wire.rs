@@ -269,7 +269,9 @@ pub(crate) mod metal_spec {
             let ple_slice = has_ple.then_some(ple_scratch.as_slice());
             let next_id = session
                 .step_token_argmax(emb_scratch, ple_slice, pos)
-                .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session fast step: {e}")))?;
+                .map_err(|e| {
+                    CoreError::IoError(format!("MetalResidentQwen4Session fast step: {e}"))
+                })?;
             pos += 1;
             let next_tok = TokenId(next_id);
             if next_tok == eos {

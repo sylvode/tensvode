@@ -95,12 +95,18 @@ impl PrxTvEvidenceRow {
     #[must_use]
     pub fn to_canonical_json(&self) -> String {
         let mut m = BTreeMap::new();
-        m.insert("attempt".to_string(), DocValue::Int(i64::from(self.attempt)));
+        m.insert(
+            "attempt".to_string(),
+            DocValue::Int(i64::from(self.attempt)),
+        );
         m.insert(
             "evidence_id".to_string(),
             DocValue::Str(self.evidence_id.clone()),
         );
-        m.insert("exit_code".to_string(), DocValue::Int(i64::from(self.exit_code)));
+        m.insert(
+            "exit_code".to_string(),
+            DocValue::Int(i64::from(self.exit_code)),
+        );
         m.insert(
             "expected_tests".to_string(),
             DocValue::Int(self.expected_tests as i64),
@@ -150,7 +156,8 @@ impl PrxTvEvidenceRow {
         );
         m.insert(
             "signal".to_string(),
-            self.signal.map_or(DocValue::Null, |s| DocValue::Int(i64::from(s))),
+            self.signal
+                .map_or(DocValue::Null, |s| DocValue::Int(i64::from(s))),
         );
         m.insert(
             "snapshot_id".to_string(),
@@ -165,9 +172,15 @@ impl PrxTvEvidenceRow {
             "suite_digest".to_string(),
             DocValue::Str(self.suite_digest.clone()),
         );
-        m.insert("suite_intact".to_string(), DocValue::Bool(self.suite_intact));
+        m.insert(
+            "suite_intact".to_string(),
+            DocValue::Bool(self.suite_intact),
+        );
         m.insert("tenant".to_string(), DocValue::Str(self.tenant.clone()));
-        m.insert("tests_ran".to_string(), DocValue::Int(self.tests_ran as i64));
+        m.insert(
+            "tests_ran".to_string(),
+            DocValue::Int(self.tests_ran as i64),
+        );
         DocValue::Table(m).to_canonical_json()
     }
 }
@@ -205,9 +218,9 @@ const KNOWN_EVIDENCE_FIELDS: &[&str] = &[
 pub fn parse_prx_tv_evidence_json_strict(raw: &str) -> CoreResult<PrxTvEvidenceRow> {
     reject_duplicate_json_keys(raw)?;
     let doc = parse_json_doc(raw)?;
-    let map = doc
-        .as_table()
-        .ok_or(CoreError::ArtifactVerify("B03: evidence row must be JSON object"))?;
+    let map = doc.as_table().ok_or(CoreError::ArtifactVerify(
+        "B03: evidence row must be JSON object",
+    ))?;
     let known: BTreeSet<&str> = KNOWN_EVIDENCE_FIELDS.iter().copied().collect();
     for k in map.keys() {
         if !known.contains(k.as_str()) {
@@ -412,7 +425,13 @@ pub fn guard_evidence_jsonl_outcome(
         .or_else(|| obj.get("oom_attributed"))
         .and_then(as_bool)
         .unwrap_or(false);
-    apply_b01_b02_outcome_guard(repo_clean, exit_code, signal, oom_attributed, parsed_outcome)
+    apply_b01_b02_outcome_guard(
+        repo_clean,
+        exit_code,
+        signal,
+        oom_attributed,
+        parsed_outcome,
+    )
 }
 
 /// Signed full-coverage split registry enforcing `B07` & `R01` (rejects ANY unregistered
@@ -602,8 +621,14 @@ pub fn export_run_isolated_rft_positives(
         }
 
         let mut row_doc = BTreeMap::new();
-        row_doc.insert("attempt".to_string(), DocValue::Int(i64::from(cand.key.attempt)));
-        row_doc.insert("completion".to_string(), DocValue::Str(cand.completion.clone()));
+        row_doc.insert(
+            "attempt".to_string(),
+            DocValue::Int(i64::from(cand.key.attempt)),
+        );
+        row_doc.insert(
+            "completion".to_string(),
+            DocValue::Str(cand.completion.clone()),
+        );
         row_doc.insert("prompt".to_string(), DocValue::Str(cand.prompt.clone()));
         row_doc.insert("reward".to_string(), DocValue::Float(1.0));
         row_doc.insert(
@@ -657,7 +682,10 @@ pub fn export_run_isolated_rft_positives(
         "quarantined_sealed".to_string(),
         DocValue::Int(quarantined_sealed as i64),
     );
-    manifest.insert("rows".to_string(), DocValue::Int(exported_lines.len() as i64));
+    manifest.insert(
+        "rows".to_string(),
+        DocValue::Int(exported_lines.len() as i64),
+    );
     manifest.insert("run_id".to_string(), DocValue::Str(run_id.to_string()));
     manifest.insert(
         "schema_version".to_string(),
@@ -894,6 +922,7 @@ pub struct ObservedTrialRow {
     pub success: Option<bool>,
     pub status: String,
     pub evidence_ref: String,
+    pub evidence_sha256: Option<String>,
     pub runner: String,
     pub proposer: String,
     pub sealed_leak_marker: bool,
@@ -914,6 +943,7 @@ pub struct IndependentStatsReviewReport {
     pub seed: u64,
     pub min_delta_pp: f64,
     pub min_clusters: usize,
+    pub evidence_verified_on_disk: bool,
     pub meets_gain_threshold: bool,
     pub verdict: String,
 }
@@ -927,6 +957,10 @@ impl IndependentStatsReviewReport {
             DocValue::Int(self.bootstrap_iters as i64),
         );
         m.insert(
+            "evidence_verified_on_disk".to_string(),
+            DocValue::Bool(self.evidence_verified_on_disk),
+        );
+        m.insert(
             "meets_gain_threshold".to_string(),
             DocValue::Bool(self.meets_gain_threshold),
         );
@@ -934,7 +968,10 @@ impl IndependentStatsReviewReport {
             "min_clusters".to_string(),
             DocValue::Int(self.min_clusters as i64),
         );
-        m.insert("min_delta_pp".to_string(), DocValue::Float(self.min_delta_pp));
+        m.insert(
+            "min_delta_pp".to_string(),
+            DocValue::Float(self.min_delta_pp),
+        );
         m.insert(
             "project_clusters".to_string(),
             DocValue::Int(self.project_clusters as i64),
@@ -978,17 +1015,7 @@ impl IndependentStatsReviewReport {
     }
 }
 
-/// Executes `B2.06` full bidirectional trial reconciliation and paired cluster bootstrap (`B08`–`B10`).
-///
-/// Strictly rejects:
-/// - Self-review (`reviewer == runner` or `reviewer == proposer`).
-/// - Sealed leakage markers (`B10`).
-/// - `skipped` status or missing boolean success (`B10`).
-/// - Missing raw evidence reference (`evidence_ref`).
-/// - Missing expected trial (B09), duplicate row, or extra unexpected row (`expected != actual`).
-///
-/// Computes BOTH explicitly named `row_weighted_delta_pp` AND `project_equal_weight_delta_pp`
-/// with matched 10,000-resample fixed-seed paired cluster bootstrap 95% CIs (`B08`).
+/// Executes `B2.06` full bidirectional trial reconciliation and paired cluster bootstrap (`B08`–`B10`, `TV-11`).
 pub fn evaluate_independent_review(
     expected_trials: &[ExpectedTrialKey],
     observed_rows: &[ObservedTrialRow],
@@ -997,6 +1024,124 @@ pub fn evaluate_independent_review(
     seed: u64,
     min_delta_pp: f64,
     min_clusters: usize,
+) -> CoreResult<IndependentStatsReviewReport> {
+    evaluate_independent_review_with_evidence(
+        expected_trials,
+        observed_rows,
+        reviewer,
+        bootstrap_iters,
+        seed,
+        min_delta_pp,
+        min_clusters,
+        None,
+    )
+}
+
+fn looks_like_disk_path(ev_ref: &str) -> bool {
+    let s = ev_ref.trim();
+    if s.starts_with("file://") || s.starts_with('/') || s.starts_with("./") || s.starts_with("../")
+    {
+        return true;
+    }
+    if s.contains("://") {
+        return false;
+    }
+    matches!(
+        Path::new(s)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("json" | "jsonl" | "txt" | "log" | "bin" | "sha256" | "tvrec" | "tvmodw")
+    )
+}
+
+fn verify_row_evidence_on_disk(
+    r: &ObservedTrialRow,
+    evidence_root: Option<&Path>,
+) -> CoreResult<bool> {
+    let ev_ref = r.evidence_ref.trim();
+    let expected_sha = r
+        .evidence_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let Some(root) = evidence_root {
+        let raw_path = ev_ref.strip_prefix("file://").unwrap_or(ev_ref);
+        let p = Path::new(raw_path);
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            for c in p.components() {
+                if matches!(
+                    c,
+                    std::path::Component::ParentDir | std::path::Component::Prefix(_)
+                ) {
+                    return Err(CoreError::ArtifactVerify(
+                        "EVIDENCE_PATH_INVALID: path traversal rejected in evidence_ref",
+                    ));
+                }
+            }
+            root.join(p)
+        };
+        if !full.is_file() {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_MISSING: referenced evidence file does not exist on disk",
+            ));
+        }
+        let bytes = fs::read(&full)
+            .map_err(|e| CoreError::IoError(format!("read evidence {}: {e}", full.display())))?;
+        let actual_sha = sha256_hex(&bytes);
+        let exp = expected_sha.ok_or(CoreError::ArtifactVerify(
+            "EVIDENCE_DIGEST_MISSING: on-disk evidence verification requires evidence_sha256",
+        ))?;
+        if actual_sha != exp {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_DIGEST_MISMATCH: on-disk evidence SHA-256 disagrees with row evidence_sha256",
+            ));
+        }
+        return Ok(true);
+    }
+
+    if looks_like_disk_path(ev_ref) {
+        let raw_path = ev_ref.strip_prefix("file://").unwrap_or(ev_ref);
+        let full = Path::new(raw_path);
+        if !full.is_file() {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_MISSING: referenced filesystem evidence file does not exist on disk",
+            ));
+        }
+        let bytes = fs::read(full)
+            .map_err(|e| CoreError::IoError(format!("read evidence {}: {e}", full.display())))?;
+        if let Some(exp) = expected_sha {
+            if sha256_hex(&bytes) != exp {
+                return Err(CoreError::ArtifactVerify(
+                    "EVIDENCE_DIGEST_MISMATCH: filesystem evidence SHA-256 mismatch",
+                ));
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+
+    Ok(false)
+}
+
+/// Strict `B2.06` + `TV-11` independent review requiring `status == "completed"`, non-empty
+/// independent `runner`/`proposer`/`reviewer`, exact bidirectional set match, and real on-disk
+/// evidence SHA-256 verification before permitting `CONFIRMED_GAIN` (emits `UNVERIFIED_STATS_ONLY`
+/// when invoked purely on inline numbers without disk evidence verification).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_independent_review_with_evidence(
+    expected_trials: &[ExpectedTrialKey],
+    observed_rows: &[ObservedTrialRow],
+    reviewer: &str,
+    bootstrap_iters: usize,
+    seed: u64,
+    min_delta_pp: f64,
+    min_clusters: usize,
+    evidence_root: Option<&Path>,
 ) -> CoreResult<IndependentStatsReviewReport> {
     let rev = reviewer.trim();
     if rev.is_empty() || expected_trials.is_empty() || bootstrap_iters == 0 || min_clusters == 0 {
@@ -1023,6 +1168,7 @@ pub fn evaluate_independent_review(
     }
 
     let mut observed_map: BTreeMap<ExpectedTrialKey, bool> = BTreeMap::new();
+    let mut all_evidence_verified = !observed_rows.is_empty();
     for r in observed_rows {
         // B10: sealed leakage marker rejection!
         if r.sealed_leak_marker {
@@ -1030,10 +1176,11 @@ pub fn evaluate_independent_review(
                 "HOLDOUT_EXPOSED (B10): sealed leakage marker detected in review rows",
             ));
         }
-        // B10: skipped status or missing success rejection!
-        if r.status.trim().eq_ignore_ascii_case("skipped") || r.success.is_none() {
+        // TV-11: STRICTLY require `status == "completed"` and non-None `success`!
+        let status_norm = r.status.trim().to_ascii_lowercase();
+        if status_norm != "completed" || r.success.is_none() {
             return Err(CoreError::ArtifactVerify(
-                "RECEIPT_INCOMPLETE (B10): skipped or missing-outcome trial row rejected",
+                "RECEIPT_INCOMPLETE (TV-11): only status=='completed' rows with boolean success are admitted",
             ));
         }
         if r.evidence_ref.trim().is_empty() {
@@ -1041,11 +1188,22 @@ pub fn evaluate_independent_review(
                 "RECEIPT_INCOMPLETE: missing raw evidence_ref on trial row",
             ));
         }
-        // Self-review prohibition!
-        if rev == r.runner.trim() || rev == r.proposer.trim() {
+        // TV-11: STRICTLY require non-empty runner and proposer identities + independent reviewer!
+        let runner = r.runner.trim();
+        let proposer = r.proposer.trim();
+        if runner.is_empty() || proposer.is_empty() {
+            return Err(CoreError::ArtifactVerify(
+                "RECEIPT_INCOMPLETE (TV-11): missing runner/executor_id or proposer identity on trial row",
+            ));
+        }
+        if rev == runner || rev == proposer {
             return Err(CoreError::ArtifactVerify(
                 "SELF_REVIEW: reviewer cannot equal runner or proposer",
             ));
+        }
+        // TV-11: Verify disk evidence file & SHA-256 when evidence_root or disk path is supplied!
+        if !verify_row_evidence_on_disk(r, evidence_root)? {
+            all_evidence_verified = false;
         }
         let key = ExpectedTrialKey {
             project: r.project.clone(),
@@ -1171,13 +1329,14 @@ pub fn evaluate_independent_review(
     let rw_lo = rw_samples[lo_idx];
     let rw_hi = rw_samples[hi_idx];
 
-    let meets_gain_threshold = k >= min_clusters
-        && project_equal_weight_delta_pp >= min_delta_pp
-        && eq_lo > 0.0;
-    let verdict = if meets_gain_threshold {
-        "CONFIRMED_GAIN".to_string()
+    let stats_pass =
+        k >= min_clusters && project_equal_weight_delta_pp >= min_delta_pp && eq_lo > 0.0;
+    let (meets_gain_threshold, verdict) = if !all_evidence_verified {
+        (false, "UNVERIFIED_STATS_ONLY".to_string())
+    } else if stats_pass {
+        (true, "CONFIRMED_GAIN".to_string())
     } else {
-        "NO_CONFIRMED_GAIN".to_string()
+        (false, "NO_CONFIRMED_GAIN".to_string())
     };
 
     Ok(IndependentStatsReviewReport {
@@ -1194,12 +1353,13 @@ pub fn evaluate_independent_review(
         seed,
         min_delta_pp,
         min_clusters,
+        evidence_verified_on_disk: all_evidence_verified,
         meets_gain_threshold,
         verdict,
     })
 }
 
-/// CLI entrypoint for `tv-train review-stats --expected <path> --rows <path> --reviewer <id> --out <path>`.
+/// CLI entrypoint for `tv-train review-stats --expected <path> --rows <path> --reviewer <id> [--evidence-root <dir>] --out <path>`.
 pub fn run_review_stats_cli(args: &[String]) -> CoreResult<String> {
     let expected_path = extract_opt_str(args, "--expected")?.ok_or(CoreError::Config(
         "tv-train review-stats requires --expected <jsonl|json>",
@@ -1210,6 +1370,7 @@ pub fn run_review_stats_cli(args: &[String]) -> CoreResult<String> {
     let reviewer = extract_opt_str(args, "--reviewer")?.ok_or(CoreError::Config(
         "tv-train review-stats requires --reviewer <id>",
     ))?;
+    let evidence_root = extract_opt_str(args, "--evidence-root")?.map(Path::new);
     let out_path = extract_opt_str(args, "--out")?;
     let iters = extract_opt_str(args, "--iterations")?
         .and_then(|s| s.parse::<usize>().ok())
@@ -1226,7 +1387,7 @@ pub fn run_review_stats_cli(args: &[String]) -> CoreResult<String> {
 
     let expected = load_expected_trials(Path::new(expected_path))?;
     let rows = load_observed_trial_rows(Path::new(rows_path))?;
-    let report = evaluate_independent_review(
+    let report = evaluate_independent_review_with_evidence(
         &expected,
         &rows,
         reviewer,
@@ -1234,6 +1395,7 @@ pub fn run_review_stats_cli(args: &[String]) -> CoreResult<String> {
         seed,
         min_delta_pp,
         min_clusters,
+        evidence_root,
     )?;
     let json = report.to_canonical_json();
     if let Some(op) = out_path {
@@ -1285,12 +1447,15 @@ fn load_expected_trials(path: &Path) -> CoreResult<Vec<ExpectedTrialKey>> {
         let root_task = o
             .get("root_task")
             .and_then(DocValue::as_str)
-            .ok_or(CoreError::ArtifactVerify("expected trial missing root_task"))?
+            .ok_or(CoreError::ArtifactVerify(
+                "expected trial missing root_task",
+            ))?
             .to_string();
         let seed = o
             .get("seed")
             .and_then(DocValue::as_usize)
-            .ok_or(CoreError::ArtifactVerify("expected trial missing seed"))? as u64;
+            .ok_or(CoreError::ArtifactVerify("expected trial missing seed"))?
+            as u64;
         let arm = o
             .get("arm")
             .and_then(DocValue::as_str)
@@ -1320,10 +1485,10 @@ fn load_observed_trial_rows(path: &Path) -> CoreResult<Vec<ObservedTrialRow>> {
             .and_then(DocValue::as_str)
             .ok_or(CoreError::ArtifactVerify("observed row missing root_task"))?
             .to_string();
-        let seed = o
-            .get("seed")
-            .and_then(DocValue::as_usize)
-            .ok_or(CoreError::ArtifactVerify("observed row missing seed"))? as u64;
+        let seed =
+            o.get("seed")
+                .and_then(DocValue::as_usize)
+                .ok_or(CoreError::ArtifactVerify("observed row missing seed"))? as u64;
         let arm = o
             .get("arm")
             .and_then(DocValue::as_str)
@@ -1333,20 +1498,29 @@ fn load_observed_trial_rows(path: &Path) -> CoreResult<Vec<ObservedTrialRow>> {
         let status = o
             .get("status")
             .and_then(DocValue::as_str)
-            .unwrap_or("completed")
+            .ok_or(CoreError::ArtifactVerify(
+                "RECEIPT_INCOMPLETE (TV-11): observed row missing required status",
+            ))?
             .to_string();
         let evidence_ref = o
             .get("evidence_ref")
             .and_then(DocValue::as_str)
             .unwrap_or("")
             .to_string();
+        let evidence_sha256 = o
+            .get("evidence_sha256")
+            .and_then(DocValue::as_str)
+            .map(ToOwned::to_owned);
         let runner = o
             .get("runner")
+            .or_else(|| o.get("runner_id"))
+            .or_else(|| o.get("executor_id"))
             .and_then(DocValue::as_str)
             .unwrap_or("")
             .to_string();
         let proposer = o
             .get("proposer")
+            .or_else(|| o.get("proposer_id"))
             .and_then(DocValue::as_str)
             .unwrap_or("")
             .to_string();
@@ -1362,6 +1536,7 @@ fn load_observed_trial_rows(path: &Path) -> CoreResult<Vec<ObservedTrialRow>> {
             success,
             status,
             evidence_ref,
+            evidence_sha256,
             runner,
             proposer,
             sealed_leak_marker,
@@ -1371,420 +1546,5 @@ fn load_observed_trial_rows(path: &Path) -> CoreResult<Vec<ObservedTrialRow>> {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use crate::rsi_contracts::normalized_task_digest;
-
-    fn mk_registry(secret: &[u8]) -> SignedSplitRegistry {
-        let entries = vec![
-            SplitRegistryEntry {
-                split_group_id: "grp-tr-1".to_string(),
-                source_id: "repo-a".to_string(),
-                repo_commit: "abc123".to_string(),
-                root_task: "task-1".to_string(),
-                normalized_digest: normalized_task_digest("fix rust parser"),
-                split: CanonicalSplit::Train,
-                derived_from_patch: None,
-            },
-            SplitRegistryEntry {
-                split_group_id: "grp-val-1".to_string(),
-                source_id: "repo-b".to_string(),
-                repo_commit: "def456".to_string(),
-                root_task: "task-val".to_string(),
-                normalized_digest: normalized_task_digest("validate json"),
-                split: CanonicalSplit::Validation,
-                derived_from_patch: None,
-            },
-            SplitRegistryEntry {
-                split_group_id: "grp-sealed-1".to_string(),
-                source_id: "repo-c".to_string(),
-                repo_commit: "789abc".to_string(),
-                root_task: "task-sealed".to_string(),
-                normalized_digest: normalized_task_digest("blind holdout task"),
-                split: CanonicalSplit::SealedTest,
-                derived_from_patch: None,
-            },
-        ];
-        SignedSplitRegistry::build_signed(&entries, secret).unwrap()
-    }
-
-    fn mk_evidence(
-        rollout_id: &str,
-        root_task: &str,
-        group: &str,
-        split: &str,
-        outcome: &str,
-        exit_code: i32,
-        repo_clean: bool,
-    ) -> PrxTvEvidenceRow {
-        PrxTvEvidenceRow {
-            schema_version: SCHEMA_EVIDENCE_V1.to_string(),
-            evidence_id: format!("ev-{rollout_id}"),
-            tenant: "t1".to_string(),
-            run_id: "run-1".to_string(),
-            root_task: root_task.to_string(),
-            split_group_id: group.to_string(),
-            rollout_id: rollout_id.to_string(),
-            rollout_group_id: group.to_string(),
-            attempt: 0,
-            sample_id: format!("samp-{rollout_id}"),
-            snapshot_id: "snap-001".to_string(),
-            split: split.to_string(),
-            patch_digest: sha256_hex(rollout_id.as_bytes()),
-            repo_commit: "70ab8dc".to_string(),
-            runner_id: "runner-1".to_string(),
-            image_digest: "img-sha".to_string(),
-            suite_digest: "suite-sha".to_string(),
-            repo_clean,
-            suite_intact: true,
-            exit_code,
-            signal: None,
-            oom_attributed: false,
-            expected_tests: 4,
-            tests_ran: if exit_code == 0 { 4 } else { 4 },
-            outcome: outcome.to_string(),
-        }
-    }
-
-    #[test]
-    fn t_b2_01_pos() {
-        let secret = b"prx-tv-split-secret";
-        let reg = mk_registry(secret);
-        let base = std::env::temp_dir().join(format!("tv_b201_pos_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-
-        // B03: Bidirectional JSON roundtrip byte-exact.
-        let ev_pos = mk_evidence("r-pos", "task-1", "grp-tr-1", "train", "all_required_passed", 0, true);
-        let ev_neg = mk_evidence("r-neg", "task-1", "grp-tr-1", "train", "assertion_failed", 1, true);
-        let ev_sealed = mk_evidence(
-            "r-seal",
-            "task-sealed",
-            "grp-sealed-1",
-            "sealed_test",
-            "all_required_passed",
-            0,
-            true,
-        );
-        let json_pos = ev_pos.to_canonical_json();
-        let reparsed = parse_prx_tv_evidence_json_strict(&json_pos).unwrap();
-        assert_eq!(reparsed, ev_pos);
-        assert_eq!(reparsed.to_canonical_json(), json_pos);
-
-        // B04 + B05 + B07: same root with 1 positive + 1 negative + 1 sealed -> exports exact 1 positive!
-        let rollouts = vec![
-            RolloutExportCandidate {
-                key: ev_pos.join_key(),
-                split_group_id: "grp-tr-1".to_string(),
-                prompt: "fix parser".to_string(),
-                completion: "patch ok".to_string(),
-            },
-            RolloutExportCandidate {
-                key: ev_neg.join_key(),
-                split_group_id: "grp-tr-1".to_string(),
-                prompt: "fix parser".to_string(),
-                completion: "patch fail".to_string(),
-            },
-            RolloutExportCandidate {
-                key: ev_sealed.join_key(),
-                split_group_id: "grp-sealed-1".to_string(),
-                prompt: "secret blind".to_string(),
-                completion: "secret answer".to_string(),
-            },
-        ];
-        let rcpt = export_run_isolated_rft_positives(
-            &base,
-            "run-1",
-            &rollouts,
-            &[ev_pos, ev_neg.clone(), ev_sealed],
-            &reg,
-            secret,
-        )
-        .unwrap();
-        assert_eq!(rcpt.exported_rows, 1);
-        assert_eq!(rcpt.negatives_excluded, 1);
-        assert_eq!(rcpt.quarantined_sealed, 1);
-        let written = fs::read_to_string(base.join("run-1/positives.jsonl")).unwrap();
-        assert!(!written.contains("secret blind"));
-        assert_eq!(written.lines().count(), 1);
-
-        // B06: All-negative rerun in fresh run-isolated dir publishes fresh empty manifest (rows=0)!
-        let mut ev_neg_r2 = ev_neg;
-        ev_neg_r2.run_id = "run-2".to_string();
-        let roll_r2 = vec![RolloutExportCandidate {
-            key: ev_neg_r2.join_key(),
-            split_group_id: "grp-tr-1".to_string(),
-            prompt: "fix parser".to_string(),
-            completion: "patch fail".to_string(),
-        }];
-        let rcpt2 = export_run_isolated_rft_positives(
-            &base,
-            "run-2",
-            &roll_r2,
-            &[ev_neg_r2],
-            &reg,
-            secret,
-        )
-        .unwrap();
-        assert_eq!(rcpt2.exported_rows, 0);
-        let man2 = fs::read_to_string(base.join("run-2/export_manifest.json")).unwrap();
-        assert!(man2.contains("\"rows\":0"));
-        assert!(fs::read_to_string(base.join("run-2/positives.jsonl")).unwrap().is_empty());
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn t_b2_01_neg() {
-        let secret = b"prx-tv-split-secret";
-        let reg = mk_registry(secret);
-
-        // B01: repo_clean=false MUST quarantine (never reward=1!).
-        let dirty = mk_evidence("r-dirty", "task-1", "grp-tr-1", "train", "all_required_passed", 0, false);
-        let rew_dirty = evaluate_prx_tv_evidence(&dirty);
-        assert!(!rew_dirty.evidence_valid);
-        assert_eq!(rew_dirty.total, None);
-        assert!(!rew_dirty.eligible_rft);
-
-        // B02: exit 137 or signal 9 without attributed OOM -> quarantine (reward=None, NEVER 0 or 1!).
-        let mut sig9 = mk_evidence("r-137", "task-1", "grp-tr-1", "train", "assertion_failed", 137, true);
-        sig9.signal = Some(9);
-        sig9.oom_attributed = false;
-        let rew_137 = evaluate_prx_tv_evidence(&sig9);
-        assert!(!rew_137.evidence_valid);
-        assert_eq!(rew_137.total, None);
-
-        // B03: unknown field, duplicate key, or missing snapshot_id rejected!
-        let valid_json = dirty.to_canonical_json();
-        let unknown_field = valid_json.replacen('{', r#"{"sneaky_extra":1,"#, 1);
-        assert!(parse_prx_tv_evidence_json_strict(&unknown_field).is_err());
-        let dup_key = valid_json.replacen('{', r#"{"tenant":"t1","#, 1);
-        assert!(parse_prx_tv_evidence_json_strict(&dup_key).is_err());
-        let missing_snap = valid_json.replace("\"snapshot_id\":\"snap-001\",", "");
-        assert!(parse_prx_tv_evidence_json_strict(&missing_snap).is_err());
-
-        // B07: unregistered root_task rejected!
-        assert!(reg.lookup_verified("unregistered-root", "grp-tr-1", "train").is_err());
-        // B06: refusing overwrite of existing run_id directory!
-        let base = std::env::temp_dir().join(format!("tv_b201_neg_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("run-dup")).unwrap();
-        assert!(export_run_isolated_rft_positives(&base, "run-dup", &[], &[], &reg, secret).is_err());
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn t_a4_01_pos() {
-        let secret = b"a401-secret";
-        let reg = mk_registry(secret);
-        let s1 = A4DecisionStep {
-            step_id: "s1".to_string(),
-            episode_id: "ep1".to_string(),
-            root_task: "task-1".to_string(),
-            split_group_id: "grp-tr-1".to_string(),
-            split: "train".to_string(),
-            prompt_text: "state 1".to_string(),
-            candidate_actions: vec!["edit_fn_a".to_string(), "run_cargo_test".to_string()],
-            chosen_index: 1,
-            outcome_reward: 1.0,
-            next_step_id: Some("s2".to_string()),
-        };
-        let s2 = A4DecisionStep {
-            step_id: "s2".to_string(),
-            episode_id: "ep1".to_string(),
-            root_task: "task-1".to_string(),
-            split_group_id: "grp-tr-1".to_string(),
-            split: "train".to_string(),
-            prompt_text: "state 2".to_string(),
-            candidate_actions: vec!["finish".to_string(), "retry".to_string()],
-            chosen_index: 0,
-            outcome_reward: 1.0,
-            next_step_id: None,
-        };
-        let ds_fwd = join_and_canonicalize_decision_dataset(&[s1.clone(), s2.clone()], &reg, secret, 16).unwrap();
-        // Order-invariant: reversed input rows yield identical canonical dataset & digest!
-        let ds_rev = join_and_canonicalize_decision_dataset(&[s2, s1.clone()], &reg, secret, 16).unwrap();
-        assert_eq!(ds_fwd.dataset_digest, ds_rev.dataset_digest);
-        assert_eq!(ds_fwd.rows[0].next_step_id.as_deref(), Some("s2"));
-        assert!(ds_fwd.rows[0].next_prompt_digest.is_some());
-
-        // Permutation-equivariant action encoding: swapping candidate_actions keeps same embedding for same action!
-        let mut s1_perm = s1;
-        s1_perm.candidate_actions.swap(0, 1);
-        s1_perm.chosen_index = 0; // Still "run_cargo_test"!
-        s1_perm.next_step_id = None;
-        let ds_p = join_and_canonicalize_decision_dataset(&[s1_perm], &reg, secret, 16).unwrap();
-        assert_eq!(ds_p.rows[0].chosen_embedding, ds_fwd.rows[0].chosen_embedding);
-    }
-
-    #[test]
-    fn t_a4_01_neg() {
-        let secret = b"a401-secret";
-        let reg = mk_registry(secret);
-        // 1. Cross-split edge rejected!
-        let s_tr = A4DecisionStep {
-            step_id: "s1".to_string(),
-            episode_id: "ep1".to_string(),
-            root_task: "task-1".to_string(),
-            split_group_id: "grp-tr-1".to_string(),
-            split: "train".to_string(),
-            prompt_text: "state 1".to_string(),
-            candidate_actions: vec!["a".to_string()],
-            chosen_index: 0,
-            outcome_reward: 1.0,
-            next_step_id: Some("s_val".to_string()),
-        };
-        let s_val = A4DecisionStep {
-            step_id: "s_val".to_string(),
-            episode_id: "ep1".to_string(),
-            root_task: "task-val".to_string(),
-            split_group_id: "grp-val-1".to_string(),
-            split: "validation".to_string(),
-            prompt_text: "state val".to_string(),
-            candidate_actions: vec!["b".to_string()],
-            chosen_index: 0,
-            outcome_reward: 1.0,
-            next_step_id: None,
-        };
-        assert!(join_and_canonicalize_decision_dataset(&[s_tr.clone(), s_val], &reg, secret, 8).is_err());
-
-        // 2. Missing next_step_id target rejected!
-        assert!(join_and_canonicalize_decision_dataset(&[s_tr], &reg, secret, 8).is_err());
-
-        // 3. Sealed split rejected!
-        let s_sealed = A4DecisionStep {
-            step_id: "s_seal".to_string(),
-            episode_id: "ep_s".to_string(),
-            root_task: "task-sealed".to_string(),
-            split_group_id: "grp-sealed-1".to_string(),
-            split: "sealed_test".to_string(),
-            prompt_text: "blind".to_string(),
-            candidate_actions: vec!["a".to_string()],
-            chosen_index: 0,
-            outcome_reward: 1.0,
-            next_step_id: None,
-        };
-        assert!(join_and_canonicalize_decision_dataset(&[s_sealed], &reg, secret, 8).is_err());
-    }
-
-    fn build_20_cluster_195_row_b08_counterexample() -> (Vec<ExpectedTrialKey>, Vec<ObservedTrialRow>) {
-        // Exact 20-cluster 195-row counterexample (Spec §10.5):
-        // - Cluster p00: 100 rows, +50 net gains -> mean = 0.50
-        // - Cluster p01: 20 rows, +4 net gains -> mean = 0.20
-        // - Clusters p02..p16 (15 clusters): 4 rows each = 60 rows, 0 net gains -> mean = 0.00
-        // - Clusters p17..p19 (3 clusters): 5 rows each = 15 rows, 0 net gains -> mean = 0.00
-        // Totals: 20 clusters, 195 paired rows, 54/195 = 27.6923 pp row-weighted vs 0.70/20 = 3.5000 pp project-equal!
-        let mut expected = Vec::new();
-        let mut observed = Vec::new();
-        let mut add_cluster = |proj: &str, rows: usize, pos_gains: usize| {
-            for i in 0..rows {
-                let root = format!("{proj}-task-{i}");
-                let cand_ok = i < pos_gains;
-                for (arm, ok) in [("control", false), ("candidate", cand_ok)] {
-                    expected.push(ExpectedTrialKey {
-                        project: proj.to_string(),
-                        root_task: root.clone(),
-                        seed: 42,
-                        arm: arm.to_string(),
-                    });
-                    observed.push(ObservedTrialRow {
-                        project: proj.to_string(),
-                        root_task: root.clone(),
-                        seed: 42,
-                        arm: arm.to_string(),
-                        success: Some(ok),
-                        status: "completed".to_string(),
-                        evidence_ref: format!("ev://{proj}/{i}/{arm}"),
-                        runner: "runner-bot".to_string(),
-                        proposer: "autopilot-bot".to_string(),
-                        sealed_leak_marker: false,
-                    });
-                }
-            }
-        };
-        add_cluster("p00", 100, 50);
-        add_cluster("p01", 20, 4);
-        for c in 2..17 {
-            add_cluster(&format!("p{c:02}"), 4, 0);
-        }
-        for c in 17..20 {
-            add_cluster(&format!("p{c:02}"), 5, 0);
-        }
-        (expected, observed)
-    }
-
-    #[test]
-    fn t_b2_06_pos() {
-        let (expected, observed) = build_20_cluster_195_row_b08_counterexample();
-        let rep = evaluate_independent_review(&expected, &observed, "independent-verifier", 10_000, 42, 5.0, 20).unwrap();
-        assert_eq!(rep.project_clusters, 20);
-        assert_eq!(rep.total_paired_rows, 195);
-        // Reproduces exact 27.69 pp row-weighted vs 3.50 pp project-equal-weight!
-        assert!(
-            (rep.row_weighted_delta_pp - 27.69230769).abs() < 0.01,
-            "row_weighted_delta_pp={}",
-            rep.row_weighted_delta_pp
-        );
-        assert!(
-            (rep.project_equal_weight_delta_pp - 3.50).abs() < 1e-6,
-            "project_equal_weight_delta_pp={}",
-            rep.project_equal_weight_delta_pp
-        );
-        // Project-equal CI brackets 3.50 pp (NOT 27.69 pp!), and fails 5.0 pp threshold!
-        assert!(rep.project_equal_weight_ci95_low_pp <= rep.project_equal_weight_delta_pp);
-        assert!(rep.project_equal_weight_delta_pp <= rep.project_equal_weight_ci95_high_pp);
-        assert!(!rep.meets_gain_threshold);
-    }
-
-    #[test]
-    fn t_b2_06_neg() {
-        let (expected, observed) = build_20_cluster_195_row_b08_counterexample();
-
-        // 1. B09: Missing expected trial row rejected!
-        assert!(
-            evaluate_independent_review(&expected, &observed[1..], "independent-verifier", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-
-        // 2. Duplicate row rejected!
-        let mut dup = observed.clone();
-        dup.push(observed[0].clone());
-        assert!(
-            evaluate_independent_review(&expected, &dup, "independent-verifier", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-
-        // 3. Self-review (reviewer == runner OR proposer) rejected!
-        assert!(
-            evaluate_independent_review(&expected, &observed, "runner-bot", 1000, 42, 0.0, 1).is_err()
-        );
-        assert!(
-            evaluate_independent_review(&expected, &observed, "autopilot-bot", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-
-        // 4. B10: Sealed leakage marker rejected!
-        let mut leak = observed.clone();
-        leak[0].sealed_leak_marker = true;
-        assert!(
-            evaluate_independent_review(&expected, &leak, "independent-verifier", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-
-        // 5. B10: `skipped` status rejected!
-        let mut skipped = observed.clone();
-        skipped[0].status = "skipped".to_string();
-        assert!(
-            evaluate_independent_review(&expected, &skipped, "independent-verifier", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-
-        // 6. Missing raw evidence_ref rejected!
-        let mut no_ev = observed;
-        no_ev[0].evidence_ref.clear();
-        assert!(
-            evaluate_independent_review(&expected, &no_ev, "independent-verifier", 1000, 42, 0.0, 1)
-                .is_err()
-        );
-    }
-}
+#[path = "evidence_b01_b10_tests.rs"]
+mod tests;

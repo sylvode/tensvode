@@ -367,9 +367,9 @@ impl TracedModelGraph {
         }
         let mut total = 0_usize;
         for b in slot_max_bytes.values() {
-            total = total
-                .checked_add(*b)
-                .ok_or(CoreError::ResourceExhausted("workspace byte budget overflow"))?;
+            total = total.checked_add(*b).ok_or(CoreError::ResourceExhausted(
+                "workspace byte budget overflow",
+            ))?;
         }
         Ok((plan, total))
     }

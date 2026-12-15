@@ -86,7 +86,9 @@ impl QuantLayoutId {
         }
         (num_elements / blk)
             .checked_mul(self.block_bytes())
-            .ok_or(CoreError::InvalidLayout("QuantLayoutId byte length overflow"))
+            .ok_or(CoreError::InvalidLayout(
+                "QuantLayoutId byte length overflow",
+            ))
     }
 }
 
@@ -519,7 +521,9 @@ pub fn eval_expert_forward_reference(
     x: &[f32],
 ) -> CoreResult<Vec<f32>> {
     if x.len() != hidden_dim {
-        return Err(CoreError::InvalidLayout("x length mismatch with hidden_dim"));
+        return Err(CoreError::InvalidLayout(
+            "x length mismatch with hidden_dim",
+        ));
     }
     let up_w = decode_quant_layout_to_f32(layout, up_bytes, inter_dim * hidden_dim)?;
     let down_w = decode_quant_layout_to_f32(layout, down_bytes, hidden_dim * inter_dim)?;
@@ -604,7 +608,8 @@ mod tests {
             assert_eq!(transcode_q4_0_gguf_to_tv(&gguf_bytes).unwrap(), tv_bytes);
 
             let decoded =
-                decode_quant_layout_to_f32(QuantLayoutId::GgufQ4_0SplitV1, &gguf_bytes, 32).unwrap();
+                decode_quant_layout_to_f32(QuantLayoutId::GgufQ4_0SplitV1, &gguf_bytes, 32)
+                    .unwrap();
             for j in 0..32_usize {
                 let mut basis_j = [0.0_f32; 32];
                 basis_j[j] = 1.0_f32;
@@ -686,7 +691,10 @@ mod tests {
         )
         .unwrap();
         for (&a, &b) in ref_out.iter().zip(narrow_out.iter()) {
-            assert!((a - b).abs() < 1e-5, "SwiGLU masked vs narrowed mismatch: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-5,
+                "SwiGLU masked vs narrowed mismatch: {a} vs {b}"
+            );
         }
 
         // 3. ReLU-squared same-layout channel narrowing on F32Row matches masked reference identically!
@@ -738,7 +746,10 @@ mod tests {
         )
         .unwrap();
         for (&a, &b) in relu_ref.iter().zip(relu_narrow.iter()) {
-            assert!((a - b).abs() < 1e-5, "ReLU^2 masked vs narrowed mismatch: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-5,
+                "ReLU^2 masked vs narrowed mismatch: {a} vs {b}"
+            );
         }
 
         // 4. Explicit dequant -> narrow -> requant allows cross-block selection and reports error!

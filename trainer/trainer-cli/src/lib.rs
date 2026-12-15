@@ -5,8 +5,11 @@
 pub mod capabilities_manifest;
 pub mod compose_train;
 pub mod evidence_b01_b10;
+pub mod handoff_cli;
+pub mod modular_ablation;
 pub mod modular_cli;
 pub mod recover_cli;
+pub mod recover_model_io;
 pub mod rsi_advanced_pt;
 pub mod rsi_cli_eval_release;
 pub mod rsi_cli_post_train;
@@ -33,6 +36,7 @@ pub mod rsi_rollout_grpo;
 pub mod rsi_sft;
 pub mod rsi_templates_scorer;
 pub mod rsi_train_loop;
+pub mod shard_schedule;
 
 use std::path::Path;
 
@@ -632,6 +636,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             let mesh_cfg = rsi_cuda_ddp::CudaDistributedMeshConfig::parse_cli_with_rank_flag(args, 1, 1, "--dist-rank")?;
+            let _ = mesh_cfg.require_dp_only("sft")?;
             let steps = parse_opt_usize_strict(args, "--steps", 2, 1)?;
             let _total_steps = parse_opt_u64_strict(args, "--total-steps", 8)?;
             let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
@@ -692,9 +697,10 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         )?;
                         let mrep = &drep.inner;
                         let rss_str = mrep.host_rss_bytes.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                        let diff_str = drep.max_rank_adapter_diff.map_or_else(|| "unverified".to_string(), |v| format!("{v:.3e}"));
                         return Ok(format!(
-                            "tv-train sft: mode=real-sft-lora-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={:.3e} nccl_allreduce_calls={} precision={} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
-                            mrep.schema_version, drep.world_size, mesh_cfg.dp_size, mesh_cfg.cp_size, mesh_cfg.tp_size, mesh_cfg.ep_size, mesh_cfg.context_baseline_tokens, drep.max_rank_adapter_diff, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.diag_loss_before, mrep.diag_loss_after,
+                            "tv-train sft: mode=real-sft-lora-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp requested_topology={} actual_topology={} world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={diff_str} nccl_allreduce_calls={} precision={} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.diag_loss_before, mrep.diag_loss_after,
                         ));
                     }
                     let mrep = match act_be {
@@ -1048,6 +1054,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             let mesh_cfg = rsi_cuda_ddp::CudaDistributedMeshConfig::parse_cli_with_rank_flag(args, 1, 1, "--dist-rank")?;
+            let _ = mesh_cfg.require_dp_only("lora")?;
             let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
             let alpha = parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?;
             let steps = parse_opt_usize_strict(args, "--steps", 6, 1)?;
@@ -1110,9 +1117,10 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         )?;
                         let mrep = &drep.inner;
                         let rss_str = mrep.host_rss_bytes.map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                        let diff_str = drep.max_rank_adapter_diff.map_or_else(|| "unverified".to_string(), |v| format!("{v:.3e}"));
                         return Ok(format!(
-                            "tv-train lora: mode=real-lora-multi-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={:.3e} nccl_allreduce_calls={} precision={} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
-                            mrep.schema_version, drep.world_size, mesh_cfg.dp_size, mesh_cfg.cp_size, mesh_cfg.tp_size, mesh_cfg.ep_size, mesh_cfg.context_baseline_tokens, drep.max_rank_adapter_diff, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.steps_executed, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.attn_workspace_bytes, mrep.ce_chunk_tokens, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.step_ms, mrep.tok_per_s, mrep.diag_loss_before, mrep.diag_loss_after,
+                            "tv-train lora: mode=real-lora-multi-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp requested_topology={} actual_topology={} world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={diff_str} nccl_allreduce_calls={} precision={} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
+                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.steps_executed, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.attn_workspace_bytes, mrep.ce_chunk_tokens, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.step_ms, mrep.tok_per_s, mrep.diag_loss_before, mrep.diag_loss_after,
                         ));
                     }
                     let mrep = match act_be {
@@ -1823,7 +1831,7 @@ mod tests {
         assert!(cap.contains("ddp:nccl"), "{cap}");
         assert!(cap.contains("modular:nccl"), "{cap}");
 
-        // CPU DDP with 3D mesh + ExpertParallelEngine flags succeeds with zero rank divergence.
+        // TV-28: Valid pure DP (`--dp-size 2`, tp=1, cp=1, ep=1) reports exact requested == actual!
         let ddp_cpu = execute_tv_train_args(&[
             "tv-train".into(),
             "ddp".into(),
@@ -1834,16 +1842,41 @@ mod tests {
             "2".into(),
             "--dp-size".into(),
             "2".into(),
-            "--ep-size".into(),
-            "2".into(),
             "--steps".into(),
             "2".into(),
         ])
         .unwrap();
         assert!(ddp_cpu.contains("world_size=2"), "{ddp_cpu}");
-        assert!(ddp_cpu.contains("dp=2 cp=1 tp=1 ep=2"), "{ddp_cpu}");
+        assert!(ddp_cpu.contains("dp=2 cp=1 tp=1 ep=1"), "{ddp_cpu}");
+        assert!(
+            ddp_cpu.contains("requested_topology=world=2,dp=2,cp=1,tp=1,ep=1 actual_topology=world=2,dp=2,cp=1,tp=1,ep=1"),
+            "{ddp_cpu}"
+        );
         assert!(ddp_cpu.contains("ctx_baseline=1048576"), "{ddp_cpu}");
         assert!(ddp_cpu.contains("max_rank_diff=0.000e0"), "{ddp_cpu}");
+
+        // TV-28: Requesting --tp-size 2, --cp-size 2, or --ep-size 2 on ddp / lora / sft MUST fail closed!
+        for flag in ["--tp-size", "--cp-size", "--ep-size"] {
+            for sub in ["ddp", "lora", "sft"] {
+                let mut cmd = vec!["tv-train".into(), sub.into()];
+                if sub == "ddp" {
+                    cmd.push("--demo".into());
+                }
+                cmd.extend([
+                    "--backend".into(),
+                    "cpu".into(),
+                    "--world-size".into(),
+                    "2".into(),
+                    flag.into(),
+                    "2".into(),
+                ]);
+                let res = execute_tv_train_args(&cmd);
+                assert!(
+                    matches!(res, Err(CoreError::Unsupported(_))),
+                    "{sub} {flag}=2 must fail closed: {res:?}"
+                );
+            }
+        }
 
         // Invalid 3D mesh product MUST fail closed.
         let bad_mesh = execute_tv_train_args(&[
@@ -1859,7 +1892,10 @@ mod tests {
             "--tp-size".into(),
             "1".into(),
         ]);
-        assert!(bad_mesh.is_err(), "expected invalid 3D mesh error: {bad_mesh:?}");
+        assert!(
+            bad_mesh.is_err(),
+            "expected invalid 3D mesh error: {bad_mesh:?}"
+        );
 
         // CUDA multi-GPU DDP MUST fail closed without --features cuda or live GPUs/NCCL.
         let ddp_cuda = execute_tv_train_args(&[

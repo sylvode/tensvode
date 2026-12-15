@@ -135,6 +135,24 @@ impl ServerState {
         }
     }
 
+    pub(super) fn qwen4_cache_context_digest(
+        &self,
+        snap: &LiveSnapshotPayload,
+        compose_prov: &super::compose_http::RequestComposeProvenance,
+    ) -> String {
+        let base_sha = if snap.receipt.base_sha256.is_empty() {
+            self.compose_hotswap.base_content_sha256.as_str()
+        } else {
+            snap.receipt.base_sha256.as_str()
+        };
+        compose_prov.qwen4_cache_context_digest(
+            &self.model_id,
+            base_sha,
+            &snap.receipt.adapter_sha256,
+        )
+    }
+
+    #[allow(dead_code)]
     pub(super) fn generate_batched_or_single(
         &self,
         prompt: &str,
@@ -160,6 +178,18 @@ impl ServerState {
         domain: tensvode_core_types::IsolationDomainId,
     ) -> CoreResult<BackendGenerateOutput> {
         let snap = self.active_payload();
+        self.generate_batched_or_single_on_snap(&snap, prompt, images, opts, req_seq, domain)
+    }
+
+    pub(super) fn generate_batched_or_single_on_snap(
+        &self,
+        snap: &Arc<LiveSnapshotPayload>,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+        domain: tensvode_core_types::IsolationDomainId,
+    ) -> CoreResult<BackendGenerateOutput> {
         if let ServeBackend::Qwen4(engine) = &snap.backend {
             if engine.is_metal_multislot_ready()
                 && ext::Qwen4ServeBatcher::is_eligible(opts, images)

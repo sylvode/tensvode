@@ -168,7 +168,7 @@ impl ModuleRegistry {
     pub fn register_experimental(
         &mut self,
         record: ModuleLineageRecord,
-    ) -> Result<String, DiyActionError> {
+    ) -> Result<String, Box<DiyActionError>> {
         let req_id = format!("reg-{}", record.module_id);
         if record.module_id.trim().is_empty()
             || record.domain.trim().is_empty()
@@ -176,7 +176,7 @@ impl ModuleRegistry {
             || record.device.trim().is_empty()
             || record.proposer.trim().is_empty()
         {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "module_id, domain, task, device, and proposer must be non-empty",
                 "module.metadata",
@@ -184,12 +184,12 @@ impl ModuleRegistry {
                 record.module_id,
                 req_id,
                 None,
-            ));
+            )));
         }
         if !is_valid_sha256_hex(&record.artifact_digest)
             || !is_valid_sha256_hex(&record.evidence_digest)
         {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "artifact_digest and evidence_digest must be 64-char lowercase SHA-256 hex",
                 "module.digests",
@@ -200,10 +200,10 @@ impl ModuleRegistry {
                 ),
                 req_id,
                 None,
-            ));
+            )));
         }
         if record.state == ModuleLifecycleState::ProductionApproved {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::PowerRevoked),
                 "unreviewed experimental artifacts cannot be auto-promoted to production on registration",
                 "module.state",
@@ -211,10 +211,10 @@ impl ModuleRegistry {
                 record.state.as_str(),
                 req_id,
                 Some(record.artifact_digest),
-            ));
+            )));
         }
         if record.state == ModuleLifecycleState::Rejected && record.rejection_reasons.is_empty() {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ReceiptIncomplete),
                 "rejected modules must preserve explicit rejection_reasons",
                 "module.rejection_reasons",
@@ -222,10 +222,10 @@ impl ModuleRegistry {
                 "[]",
                 req_id,
                 Some(record.artifact_digest),
-            ));
+            )));
         }
         if self.records.contains_key(&record.artifact_digest) {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ParentDependency),
                 "cannot overwrite existing artifact_digest in immutable lineage DAG",
                 "module.artifact_digest",
@@ -233,12 +233,12 @@ impl ModuleRegistry {
                 record.artifact_digest.clone(),
                 req_id,
                 Some(record.artifact_digest),
-            ));
+            )));
         }
 
         if let Some(ref parent) = record.parent_digest {
             if !is_valid_sha256_hex(parent) {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::InvalidRequest,
                     "parent_digest must be valid 64-char lowercase SHA-256 hex",
                     "module.parent_digest",
@@ -246,10 +246,10 @@ impl ModuleRegistry {
                     parent.clone(),
                     req_id,
                     None,
-                ));
+                )));
             }
             if parent == &record.artifact_digest {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Compose(tensvode_core_error::ComposeErrorCode::GraphCycle),
                     "self-referential parent_digest creates lineage cycle",
                     "module.parent_digest",
@@ -257,10 +257,10 @@ impl ModuleRegistry {
                     parent.clone(),
                     req_id,
                     Some(record.artifact_digest),
-                ));
+                )));
             }
             let Some(parent_rec) = self.records.get(parent) else {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Research(ResearchErrorCode::ParentDependency),
                     "parent_digest does not exist in ModuleRegistry",
                     "module.parent_digest",
@@ -268,10 +268,10 @@ impl ModuleRegistry {
                     parent.clone(),
                     req_id,
                     Some(record.artifact_digest),
-                ));
+                )));
             };
             if parent_rec.state == ModuleLifecycleState::Revoked {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Research(ResearchErrorCode::ArtifactRevoked),
                     "cannot derive child module from a revoked parent artifact",
                     "module.parent_digest",
@@ -279,10 +279,10 @@ impl ModuleRegistry {
                     parent.clone(),
                     req_id,
                     Some(parent.clone()),
-                ));
+                )));
             }
             if record.generation <= parent_rec.generation {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Compose(tensvode_core_error::ComposeErrorCode::GraphCycle),
                     "child generation must strictly exceed parent generation",
                     "module.generation",
@@ -290,7 +290,7 @@ impl ModuleRegistry {
                     record.generation.to_string(),
                     req_id,
                     Some(parent.clone()),
-                ));
+                )));
             }
             // Walk ancestors to verify strict DAG acyclicity.
             let mut cur = parent_rec.parent_digest.as_deref();
@@ -298,7 +298,7 @@ impl ModuleRegistry {
             visited.insert(parent.as_str());
             while let Some(anc) = cur {
                 if anc == record.artifact_digest || !visited.insert(anc) {
-                    return Err(DiyActionError::new(
+                    return Err(Box::new(DiyActionError::new(
                         DiyErrorCode::Compose(tensvode_core_error::ComposeErrorCode::GraphCycle),
                         "lineage DAG cycle detected while validating parent_digest",
                         "module.parent_digest",
@@ -306,7 +306,7 @@ impl ModuleRegistry {
                         anc.to_string(),
                         req_id,
                         Some(record.artifact_digest),
-                    ));
+                    )));
                 }
                 cur = self
                     .records
@@ -334,10 +334,13 @@ impl ModuleRegistry {
         reviewer: &str,
         accepted: bool,
         reasons: Vec<String>,
-    ) -> Result<(), DiyActionError> {
-        let req_id = format!("review-{}", &artifact_digest[..artifact_digest.len().min(12)]);
+    ) -> Result<(), Box<DiyActionError>> {
+        let req_id = format!(
+            "review-{}",
+            &artifact_digest[..artifact_digest.len().min(12)]
+        );
         let Some(rec) = self.records.get_mut(artifact_digest) else {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "artifact_digest not found in ModuleRegistry",
                 "artifact_digest",
@@ -345,10 +348,10 @@ impl ModuleRegistry {
                 artifact_digest,
                 req_id,
                 None,
-            ));
+            )));
         };
         if rec.state == ModuleLifecycleState::Revoked {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ArtifactRevoked),
                 "cannot review a revoked artifact",
                 "module.state",
@@ -356,10 +359,10 @@ impl ModuleRegistry {
                 "revoked",
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         if reviewer.trim().is_empty() || reviewer.trim() == rec.proposer.trim() {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::SelfReview),
                 "independent reviewer must differ from module proposer",
                 "reviewer",
@@ -367,14 +370,14 @@ impl ModuleRegistry {
                 reviewer,
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         if accepted {
             rec.state = ModuleLifecycleState::ReviewedCandidate;
             rec.reviewed_by = Some(reviewer.trim().to_string());
         } else {
             if reasons.is_empty() {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Research(ResearchErrorCode::ReceiptIncomplete),
                     "rejecting a candidate requires at least one explicit rejection reason",
                     "reasons",
@@ -382,7 +385,7 @@ impl ModuleRegistry {
                     "[]",
                     req_id,
                     Some(artifact_digest.to_string()),
-                ));
+                )));
             }
             rec.state = ModuleLifecycleState::Rejected;
             rec.reviewed_by = Some(reviewer.trim().to_string());
@@ -398,10 +401,13 @@ impl ModuleRegistry {
         artifact_digest: &str,
         approver: &str,
         approval_digest: &str,
-    ) -> Result<(), DiyActionError> {
-        let req_id = format!("promote-{}", &artifact_digest[..artifact_digest.len().min(12)]);
+    ) -> Result<(), Box<DiyActionError>> {
+        let req_id = format!(
+            "promote-{}",
+            &artifact_digest[..artifact_digest.len().min(12)]
+        );
         let Some(rec) = self.records.get_mut(artifact_digest) else {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "artifact_digest not found in ModuleRegistry",
                 "artifact_digest",
@@ -409,10 +415,10 @@ impl ModuleRegistry {
                 artifact_digest,
                 req_id,
                 None,
-            ));
+            )));
         };
         if rec.state == ModuleLifecycleState::Revoked {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ArtifactRevoked),
                 "revoked artifact cannot be promoted to production",
                 "module.state",
@@ -420,10 +426,10 @@ impl ModuleRegistry {
                 "revoked",
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         if rec.state != ModuleLifecycleState::ReviewedCandidate {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::PowerRevoked),
                 "only independently reviewed candidates may be promoted to production",
                 "module.state",
@@ -431,10 +437,10 @@ impl ModuleRegistry {
                 rec.state.as_str(),
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         if approver.trim().is_empty() || approver.trim() == rec.proposer.trim() {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::SelfReview),
                 "production approver must differ from module proposer",
                 "approver",
@@ -442,10 +448,10 @@ impl ModuleRegistry {
                 approver,
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         if !is_valid_sha256_hex(approval_digest) {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ReceiptIncomplete),
                 "production promotion requires a 64-hex approval_digest",
                 "approval_digest",
@@ -453,7 +459,7 @@ impl ModuleRegistry {
                 approval_digest,
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         rec.state = ModuleLifecycleState::ProductionApproved;
         rec.approval_digest = Some(approval_digest.to_string());
@@ -465,10 +471,13 @@ impl ModuleRegistry {
         &mut self,
         artifact_digest: &str,
         reason: &str,
-    ) -> Result<Vec<String>, DiyActionError> {
-        let req_id = format!("revoke-{}", &artifact_digest[..artifact_digest.len().min(12)]);
+    ) -> Result<Vec<String>, Box<DiyActionError>> {
+        let req_id = format!(
+            "revoke-{}",
+            &artifact_digest[..artifact_digest.len().min(12)]
+        );
         if reason.trim().is_empty() {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "revocation requires a non-empty reason",
                 "reason",
@@ -476,10 +485,10 @@ impl ModuleRegistry {
                 "<empty>",
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         let Some(rec) = self.records.get_mut(artifact_digest) else {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "artifact_digest not found for revocation",
                 "artifact_digest",
@@ -487,7 +496,7 @@ impl ModuleRegistry {
                 artifact_digest,
                 req_id,
                 None,
-            ));
+            )));
         };
         rec.state = ModuleLifecycleState::Revoked;
         rec.rejection_reasons.push(format!("revoked: {reason}"));
@@ -531,12 +540,7 @@ impl ModuleRegistry {
         };
         self.index
             .get(&key)
-            .map(|digests| {
-                digests
-                    .iter()
-                    .filter_map(|d| self.records.get(d))
-                    .collect()
-            })
+            .map(|digests| digests.iter().filter_map(|d| self.records.get(d)).collect())
             .unwrap_or_default()
     }
 
@@ -548,13 +552,16 @@ impl ModuleRegistry {
 
     /// Returns the complete ordered ancestor lineage from generation 0 root to `artifact_digest`,
     /// proving earlier generations remain intact and replayable.
-    pub fn lineage_chain(&self, artifact_digest: &str) -> Result<Vec<&ModuleLineageRecord>, DiyActionError> {
+    pub fn lineage_chain(
+        &self,
+        artifact_digest: &str,
+    ) -> Result<Vec<&ModuleLineageRecord>, Box<DiyActionError>> {
         let mut chain = Vec::new();
         let mut cur = Some(artifact_digest);
         let mut visited = BTreeSet::new();
         while let Some(d) = cur {
             if !visited.insert(d) {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Compose(tensvode_core_error::ComposeErrorCode::GraphCycle),
                     "cycle encountered while traversing lineage chain",
                     "lineage",
@@ -562,10 +569,10 @@ impl ModuleRegistry {
                     d,
                     "lineage_chain",
                     Some(d.to_string()),
-                ));
+                )));
             }
             let Some(rec) = self.records.get(d) else {
-                return Err(DiyActionError::new(
+                return Err(Box::new(DiyActionError::new(
                     DiyErrorCode::Research(ResearchErrorCode::ParentDependency),
                     "missing lineage node",
                     "artifact_digest",
@@ -573,7 +580,7 @@ impl ModuleRegistry {
                     d,
                     "lineage_chain",
                     None,
-                ));
+                )));
             };
             chain.push(rec);
             cur = rec.parent_digest.as_deref();
@@ -588,10 +595,10 @@ impl ModuleRegistry {
         &self,
         artifact_digest: &str,
         next_experiment_tag: &str,
-    ) -> Result<A1ReentrySpec, DiyActionError> {
+    ) -> Result<A1ReentrySpec, Box<DiyActionError>> {
         let req_id = format!("reenter-{next_experiment_tag}");
         if next_experiment_tag.trim().is_empty() {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::InvalidRequest,
                 "next_experiment_tag must be non-empty",
                 "next_experiment_tag",
@@ -599,10 +606,10 @@ impl ModuleRegistry {
                 "<empty>",
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         let Some(rec) = self.records.get(artifact_digest) else {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ParentDependency),
                 "source artifact_digest not registered",
                 "artifact_digest",
@@ -610,13 +617,13 @@ impl ModuleRegistry {
                 artifact_digest,
                 req_id,
                 None,
-            ));
+            )));
         };
         if matches!(
             rec.state,
             ModuleLifecycleState::Revoked | ModuleLifecycleState::Rejected
         ) {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Research(ResearchErrorCode::ArtifactRevoked),
                 "revoked or rejected modules cannot re-enter A1 as active parents",
                 "module.state",
@@ -624,7 +631,7 @@ impl ModuleRegistry {
                 rec.state.as_str(),
                 req_id,
                 Some(artifact_digest.to_string()),
-            ));
+            )));
         }
         let chain = self.lineage_chain(artifact_digest)?;
         let ancestor_chain: Vec<String> = chain.iter().map(|r| r.artifact_digest.clone()).collect();

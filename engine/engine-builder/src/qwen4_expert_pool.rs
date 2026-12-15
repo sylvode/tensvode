@@ -1288,10 +1288,9 @@ impl ExpertPool {
         expected_slot_generation: u64,
         metrics: &mut ExpertStreamingMetrics,
     ) -> CoreResult<bool> {
-        let slot = self
-            .slots
-            .get(slot_idx)
-            .ok_or(CoreError::InvalidLayout("retire_slot_fenced slot out of range"))?;
+        let slot = self.slots.get(slot_idx).ok_or(CoreError::InvalidLayout(
+            "retire_slot_fenced slot out of range",
+        ))?;
         if slot.generation != expected_slot_generation {
             return Err(CoreError::InvalidLayout(
                 "stale slot generation retire rejected",

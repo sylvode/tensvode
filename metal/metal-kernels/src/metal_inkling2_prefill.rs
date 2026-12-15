@@ -907,7 +907,6 @@ impl MetalResidentInkling2Session {
             self.maybe_capture_p_tap(p_state, encoder, visit, &sc.ffn_normed, batch_m, true);
         }
     }
-
 }
 
 #[path = "metal_inkling2_prefill_layer.rs"]

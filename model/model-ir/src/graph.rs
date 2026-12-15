@@ -798,12 +798,16 @@ impl GraphSpec {
             obj.get(k)
                 .and_then(DocValue::as_str)
                 .map(ToOwned::to_owned)
-                .ok_or(CoreError::Config("missing required string field in GraphSpec JSON"))
+                .ok_or(CoreError::Config(
+                    "missing required string field in GraphSpec JSON",
+                ))
         };
         let req_usize = |obj: &DocValue, k: &str| -> CoreResult<usize> {
             obj.get(k)
                 .and_then(DocValue::as_usize)
-                .ok_or(CoreError::Config("missing required unsigned integer in GraphSpec JSON"))
+                .ok_or(CoreError::Config(
+                    "missing required unsigned integer in GraphSpec JSON",
+                ))
         };
         let str_list = |obj: &DocValue, k: &str| -> Vec<String> {
             obj.get(k)
@@ -860,7 +864,10 @@ impl GraphSpec {
                 "TokenIds" => SemanticTag::TokenIds,
                 "Embedding" => SemanticTag::Embedding,
                 other => SemanticTag::LoopMessage {
-                    channel: other.strip_prefix("LoopMessage:").unwrap_or(other).to_string(),
+                    channel: other
+                        .strip_prefix("LoopMessage:")
+                        .unwrap_or(other)
+                        .to_string(),
                 },
             };
             let norm_stage = match v
@@ -895,15 +902,16 @@ impl GraphSpec {
                     .map(ToOwned::to_owned),
             })
         };
-        let parse_port_map = |obj: &DocValue, key: &str| -> CoreResult<BTreeMap<String, PortSpec>> {
-            let mut out = BTreeMap::new();
-            if let Some(tbl) = obj.get(key).and_then(DocValue::as_table) {
-                for (k, v) in tbl {
-                    out.insert(k.clone(), parse_port(v)?);
+        let parse_port_map =
+            |obj: &DocValue, key: &str| -> CoreResult<BTreeMap<String, PortSpec>> {
+                let mut out = BTreeMap::new();
+                if let Some(tbl) = obj.get(key).and_then(DocValue::as_table) {
+                    for (k, v) in tbl {
+                        out.insert(k.clone(), parse_port(v)?);
+                    }
                 }
-            }
-            Ok(out)
-        };
+                Ok(out)
+            };
         let mut nodes = Vec::new();
         if let Some(arr) = doc.get("nodes").and_then(DocValue::as_array) {
             for nv in arr {
@@ -941,15 +949,18 @@ impl GraphSpec {
         let mut weights = Vec::new();
         if let Some(arr) = doc.get("weights").and_then(DocValue::as_array) {
             for wv in arr {
-                let slice_bounds = wv.get("slice_bounds").and_then(DocValue::as_array).and_then(|a| {
-                    if a.len() == 2 {
-                        let lo = a[0].as_usize().or_else(|| a[0].as_str()?.parse().ok())?;
-                        let hi = a[1].as_usize().or_else(|| a[1].as_str()?.parse().ok())?;
-                        Some((lo, hi))
-                    } else {
-                        None
-                    }
-                });
+                let slice_bounds = wv
+                    .get("slice_bounds")
+                    .and_then(DocValue::as_array)
+                    .and_then(|a| {
+                        if a.len() == 2 {
+                            let lo = a[0].as_usize().or_else(|| a[0].as_str()?.parse().ok())?;
+                            let hi = a[1].as_usize().or_else(|| a[1].as_str()?.parse().ok())?;
+                            Some((lo, hi))
+                        } else {
+                            None
+                        }
+                    });
                 let shard_axis = wv
                     .get("shard_axis")
                     .and_then(|v| v.as_usize().or_else(|| v.as_str()?.parse().ok()));
@@ -959,19 +970,28 @@ impl GraphSpec {
                     tensor_key: req_str(wv, "tensor_key")?,
                     slice_bounds,
                     shard_axis,
-                    transpose: wv.get("transpose").and_then(DocValue::as_bool).unwrap_or(false),
+                    transpose: wv
+                        .get("transpose")
+                        .and_then(DocValue::as_bool)
+                        .unwrap_or(false),
                     ggml_or_nf4_layout: wv
                         .get("layout")
                         .and_then(DocValue::as_str)
                         .unwrap_or("F32")
                         .to_string(),
-                    block_elems: wv.get("block_elems").and_then(DocValue::as_usize).unwrap_or(1),
+                    block_elems: wv
+                        .get("block_elems")
+                        .and_then(DocValue::as_usize)
+                        .unwrap_or(1),
                     alias_group: wv
                         .get("alias_group")
                         .and_then(DocValue::as_str)
                         .map(ToOwned::to_owned),
                     provenance: WeightProvenance::Artifact,
-                    trainable: wv.get("trainable").and_then(DocValue::as_bool).unwrap_or(false),
+                    trainable: wv
+                        .get("trainable")
+                        .and_then(DocValue::as_bool)
+                        .unwrap_or(false),
                 });
             }
         }

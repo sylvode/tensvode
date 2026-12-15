@@ -8,16 +8,16 @@ use tensvode_loader_gguf::{
 const GGML_TYPE_Q4_0: u32 = 2;
 const GGML_TYPE_Q2_K: u32 = 10;
 const GGML_TYPE_Q3_K: u32 = 11;
+use super::ResidentBuildParams;
+use crate::qwen4_gguf::{
+    QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4LayerWeights, Qwen4MixerWeights,
+};
+use crate::qwen4_math::{HcModuleWeights, PleLayerWeights};
 use tensvode_metal_core::{
     Qwen4AttnUpload, Qwen4DeltaNetUpload, Qwen4ExpertTensorSpec, Qwen4FullAttnUpload,
     Qwen4HcUpload, Qwen4LayerUpload, Qwen4MoEUpload, Qwen4ModelUpload, Qwen4PleUpload,
     Qwen4QuantKind, Qwen4QuantMatrixSpec, Qwen4ResidentConfig, repack_q8_0_to_q4_0,
 };
-use crate::qwen4_gguf::{
-    QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4LayerWeights, Qwen4MixerWeights,
-};
-use crate::qwen4_math::{HcModuleWeights, PleLayerWeights};
-use super::ResidentBuildParams;
 
 fn map_direct_quant_kind(ggml_type: u32) -> Option<Qwen4QuantKind> {
     match ggml_type {
@@ -42,8 +42,7 @@ fn matrix_is_compatible(
         return false;
     }
     if let Some(kind) = map_direct_quant_kind(mat.ggml_type) {
-        return kind.expected_matrix_bytes(mat.out_dim, mat.in_dim)
-            == Some(mat.raw_bytes.len());
+        return kind.expected_matrix_bytes(mat.out_dim, mat.in_dim) == Some(mat.raw_bytes.len());
     }
     matches!(mat.ggml_type, GGML_TYPE_F16 | GGML_TYPE_BF16)
 }
@@ -286,20 +285,17 @@ pub(crate) fn check_resident_eligibility(
             moe_spec.num_experts,
             moe_spec.expert_ffn_dim,
             params.hidden_dim,
-        )
-            || !slab_is_compatible(
-                up_s,
-                moe_spec.num_experts,
-                moe_spec.expert_ffn_dim,
-                params.hidden_dim,
-            )
-            || !slab_is_compatible(
-                down_s,
-                moe_spec.num_experts,
-                params.hidden_dim,
-                moe_spec.expert_ffn_dim,
-            )
-            || !matrix_is_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
+        ) || !slab_is_compatible(
+            up_s,
+            moe_spec.num_experts,
+            moe_spec.expert_ffn_dim,
+            params.hidden_dim,
+        ) || !slab_is_compatible(
+            down_s,
+            moe_spec.num_experts,
+            params.hidden_dim,
+            moe_spec.expert_ffn_dim,
+        ) || !matrix_is_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
             || !matrix_is_compatible(su, moe_spec.shared_ffn_dim, params.hidden_dim)
             || !matrix_is_compatible(sd, params.hidden_dim, moe_spec.shared_ffn_dim)
         {
@@ -404,9 +400,7 @@ fn matrix_to_quant_spec_with_q4(
     })
 }
 
-pub(crate) fn matrix_to_quant_spec(
-    mat: QuantizedGgmlMatrix,
-) -> CoreResult<Qwen4QuantMatrixSpec> {
+pub(crate) fn matrix_to_quant_spec(mat: QuantizedGgmlMatrix) -> CoreResult<Qwen4QuantMatrixSpec> {
     matrix_to_quant_spec_with_q4(mat, q4_fast_mode() >= 1)
 }
 
@@ -479,9 +473,7 @@ const fn quant_kind_to_ggml(kind: Qwen4QuantKind) -> u32 {
     }
 }
 
-pub(crate) fn slab_to_expert_spec(
-    slab: QuantizedGgmlMoeSlab,
-) -> CoreResult<Qwen4ExpertTensorSpec> {
+pub(crate) fn slab_to_expert_spec(slab: QuantizedGgmlMoeSlab) -> CoreResult<Qwen4ExpertTensorSpec> {
     let kind = map_direct_quant_kind(slab.ggml_type).ok_or(CoreError::InvalidLayout(
         "unsupported MoE expert slab quantization format for MetalResidentQwen4Session",
     ))?;
@@ -680,8 +672,8 @@ pub(crate) fn build_model_upload(
             .into_resident_parts()
             .ok_or(CoreError::InvalidLayout("MoE slabs not resident"))?;
         let router_w = matrix_to_f32_vec(router)?;
-        let shexp_gate_inp = shexp_gate_inp_opt
-            .ok_or(CoreError::InvalidLayout("MoE missing shared_gate_inp"))?;
+        let shexp_gate_inp =
+            shexp_gate_inp_opt.ok_or(CoreError::InvalidLayout("MoE missing shared_gate_inp"))?;
         let gate_exps = slab_to_expert_spec(gate_s)?;
         let up_exps = slab_to_expert_spec(up_s)?;
         let down_exps = slab_to_expert_spec(down_s)?;
@@ -741,4 +733,3 @@ pub(crate) fn build_model_upload(
         total_bytes,
     ))
 }
-

@@ -41,6 +41,13 @@ pub use op_registry::{
     TV_GRAPH_DIGEST_V2_DOMAIN, WeightByteBinding, canonical_semantic_digest_v2,
     validate_topological_order, verify_graph_spec,
 };
+pub use plan::{
+    ActionKind, BackendCaps, BackendSelection, BackendTarget, ComposeCacheNamespace,
+    ComposeOverlayBundle, ControlVector, DEFAULT_CONTEXT_BASELINE_1M, DecisionStepRecord,
+    EnvCategory, EnvSnapshot, ExecutionPlan, HaltPolicySpec, HeadBundle, HeadTensorEntry,
+    LegalActionLattice, NativeRegionPlan, PlanReceipt, ResidentGpuBackend, TrainingPlan,
+    TrainingTier,
+};
 pub use splice::{
     SpliceCompatibilityReport, SpliceMismatch, SplicePortContract, SpliceVerdict,
     evaluate_splice_compatibility, verify_homologous_reinsertion, verify_same_family_replacement,
@@ -49,13 +56,6 @@ pub use supernet::{
     CanonicalSubnetKey, ConflictSet, ExpertSlotSpec, LayerExpertPool, LegalSubnetIndex,
     SampledSubnet, SharedEdgeSpec, SubnetConfig, SubnetConstraintSet, SupernetSpec,
     TV_SUPERNET_SCHEMA_V1, VerifiedCapabilityLabel,
-};
-pub use plan::{
-    ActionKind, BackendCaps, BackendSelection, BackendTarget, ComposeCacheNamespace,
-    ComposeOverlayBundle, ControlVector, DEFAULT_CONTEXT_BASELINE_1M, DecisionStepRecord,
-    EnvCategory, EnvSnapshot, ExecutionPlan, HaltPolicySpec, HeadBundle, HeadTensorEntry,
-    LegalActionLattice, NativeRegionPlan, PlanReceipt, ResidentGpuBackend, TrainingPlan,
-    TrainingTier,
 };
 
 use std::collections::BTreeMap;
@@ -180,8 +180,11 @@ impl GraphDiffReport {
     /// Computes deterministic structural diff between two [`GraphSpec`] instances.
     #[must_use]
     pub fn diff(base: &GraphSpec, candidate: &GraphSpec) -> Self {
-        let base_nodes: BTreeMap<&str, &NodeSpec> =
-            base.nodes.iter().map(|n| (n.stable_id.as_str(), n)).collect();
+        let base_nodes: BTreeMap<&str, &NodeSpec> = base
+            .nodes
+            .iter()
+            .map(|n| (n.stable_id.as_str(), n))
+            .collect();
         let cand_nodes: BTreeMap<&str, &NodeSpec> = candidate
             .nodes
             .iter()

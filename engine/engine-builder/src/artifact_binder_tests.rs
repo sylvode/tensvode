@@ -9,17 +9,16 @@ use tensvode_loader_gguf::{
 };
 use tensvode_model_ir::sha256_hex;
 
-use super::{ArtifactReadiness, StrictArtifactBinder, bind_artifact_strict, inspect_artifact_strict};
+use super::{
+    ArtifactReadiness, StrictArtifactBinder, bind_artifact_strict, inspect_artifact_strict,
+};
 
 static TEST_NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn unique_tmp(tag: &str) -> PathBuf {
     let n = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "tensvode_a1_02_{tag}_{}_{}",
-        std::process::id(),
-        n
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("tensvode_a1_02_{tag}_{}_{}", std::process::id(), n));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -247,7 +246,11 @@ fn t_a1_02_neg() {
     let hf_bad_tok = root.join("hf_bad_tok");
     fs::create_dir_all(&hf_bad_tok).unwrap();
     build_valid_hf_fixture(&hf_bad_tok);
-    fs::write(hf_bad_tok.join("tokenizer.json"), make_hf_tokenizer_json(64)).unwrap();
+    fs::write(
+        hf_bad_tok.join("tokenizer.json"),
+        make_hf_tokenizer_json(64),
+    )
+    .unwrap();
     assert!(bind_artifact_strict(&hf_bad_tok).is_err());
 
     let hf_swapped = root.join("hf_swapped");

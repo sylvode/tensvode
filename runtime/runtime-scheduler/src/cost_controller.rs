@@ -275,7 +275,8 @@ impl LearnedLinearPolicy {
     }
 
     fn score(&self, profile: &CompiledSubnetProfile, signals: &PreInferenceSignals) -> f64 {
-        let est_ms = profile.estimate_latency_ms(signals.prompt_tokens, signals.requested_max_tokens);
+        let est_ms =
+            profile.estimate_latency_ms(signals.prompt_tokens, signals.requested_max_tokens);
         let lat_ratio = (est_ms as f64) / (signals.latency_budget_ms.max(1) as f64);
         let mem_ratio = (profile.subnet.estimated_memory_bytes as f64)
             / (signals.memory_budget_bytes.max(1) as f64);
@@ -393,7 +394,10 @@ impl CostController {
                     "provide valid compiled subnet metadata",
                 )));
             }
-            if profiles.insert(p.subnet.subnet_id.clone(), p.clone()).is_some() {
+            if profiles
+                .insert(p.subnet.subnet_id.clone(), p.clone())
+                .is_some()
+            {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::PortSemantics,
                     "",
@@ -439,7 +443,11 @@ impl CostController {
                 }
             }
             CostPolicy::RuleBased(rb) => {
-                for sid in [&rb.fast_subnet_id, &rb.balanced_subnet_id, &rb.quality_subnet_id] {
+                for sid in [
+                    &rb.fast_subnet_id,
+                    &rb.balanced_subnet_id,
+                    &rb.quality_subnet_id,
+                ] {
                     if !profiles.contains_key(sid) {
                         return Err(CoreError::compose(ComposeDiagnostic::new(
                             ComposeErrorCode::ValueUnknown,
@@ -574,7 +582,8 @@ impl CostController {
                         let is_better = match best {
                             None => true,
                             Some((best_s, best_id)) => {
-                                s > best_s || ((s - best_s).abs() <= f64::EPSILON && id.as_str() < best_id)
+                                s > best_s
+                                    || ((s - best_s).abs() <= f64::EPSILON && id.as_str() < best_id)
                             }
                         };
                         if is_better {
@@ -626,7 +635,9 @@ pub fn compare_cost_policies(
     max_decision_budget_ms: u64,
 ) -> CoreResult<Vec<PolicyComparisonReport>> {
     if workload.is_empty() {
-        return Err(CoreError::Config("compare_cost_policies requires non-empty workload"));
+        return Err(CoreError::Config(
+            "compare_cost_policies requires non-empty workload",
+        ));
     }
     let mut seen_names = BTreeSet::new();
     let mut reports = Vec::with_capacity(policies.len());
@@ -685,11 +696,9 @@ mod tests {
         quality: f64,
         domains: &[&str],
     ) -> CompiledSubnetProfile {
-        let key = CanonicalSubnetKey::new(
-            BTreeMap::from([(0, expert_ids)]),
-            BTreeMap::from([(0, 64)]),
-        )
-        .unwrap();
+        let key =
+            CanonicalSubnetKey::new(BTreeMap::from([(0, expert_ids)]), BTreeMap::from([(0, 64)]))
+                .unwrap();
         CompiledSubnetProfile {
             subnet: SubnetConfig {
                 subnet_id: id.to_string(),
@@ -814,7 +823,10 @@ mod tests {
         // RuleBased & LearnedLinear adapt dynamically without falling back, achieving higher quality!
         assert_eq!(reports[1].fallback_count, 0);
         assert_eq!(reports[1].decisions[0].selected_subnet_id, "subnet-fast");
-        assert_eq!(reports[1].decisions[1].selected_subnet_id, "subnet-balanced");
+        assert_eq!(
+            reports[1].decisions[1].selected_subnet_id,
+            "subnet-balanced"
+        );
         assert_eq!(reports[1].decisions[2].selected_subnet_id, "subnet-quality");
         assert!(reports[2].mean_expected_quality >= reports[0].mean_expected_quality);
 
@@ -829,10 +841,12 @@ mod tests {
         let timeout_dec = ctrl.select(&workload[2], 12).unwrap();
         assert!(timeout_dec.used_fallback);
         assert_eq!(timeout_dec.selected_subnet_id, "subnet-fast");
-        assert!(timeout_dec
-            .fallback_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("controller_timeout")));
+        assert!(
+            timeout_dec
+                .fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("controller_timeout"))
+        );
     }
 
     #[test]
@@ -854,10 +868,12 @@ mod tests {
 
         // 2. Policy declaring a post-inference / future signal rejected!
         let mut leaky_policy = LearnedLinearPolicy::default_pre_infer();
-        leaky_policy.signal_descriptors.push(PolicySignalDescriptor {
-            name: "future_output_tokens".to_string(),
-            scope: SignalScope::PostInferenceForbidden,
-        });
+        leaky_policy
+            .signal_descriptors
+            .push(PolicySignalDescriptor {
+                name: "future_output_tokens".to_string(),
+                scope: SignalScope::PostInferenceForbidden,
+            });
         assert_eq!(
             CostController::new(
                 profiles.clone(),

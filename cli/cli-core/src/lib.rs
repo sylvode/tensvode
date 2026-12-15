@@ -3,6 +3,8 @@
 
 pub mod component_cli;
 pub(crate) mod component_gguf_rewrite;
+pub(crate) mod component_safety;
+pub(crate) mod component_txn;
 pub mod compose_cli;
 
 use std::path::{Path, PathBuf};

@@ -130,8 +130,12 @@ impl GatedLowRankBridge {
             let val = u * 2.0 - 1.0;
             if val.abs() < 0.05 { 0.25 } else { val }
         };
-        let v_mat: Vec<f32> = (0..rank * src_dim).map(|_| next_signed() * v_scale).collect();
-        let u_mat: Vec<f32> = (0..dst_dim * rank).map(|_| next_signed() * u_scale).collect();
+        let v_mat: Vec<f32> = (0..rank * src_dim)
+            .map(|_| next_signed() * v_scale)
+            .collect();
+        let u_mat: Vec<f32> = (0..dst_dim * rank)
+            .map(|_| next_signed() * u_scale)
+            .collect();
         Ok(Self {
             src_dim,
             dst_dim,
@@ -391,7 +395,9 @@ pub fn evaluate_bridge_controls(
     )?;
     random_bridge_model.gate = 0.5_f32;
 
-    let eval_one = |variant: BridgeEvalVariant, model: &GatedLowRankBridge| -> CoreResult<BridgeVariantScore> {
+    let eval_one = |variant: BridgeEvalVariant,
+                    model: &GatedLowRankBridge|
+     -> CoreResult<BridgeVariantScore> {
         let mse_of = |rows: &[(Vec<f32>, Vec<f32>, Vec<f32>)]| -> CoreResult<f64> {
             let mut sum = 0.0_f64;
             for (hb, hs, tgt) in rows {
@@ -506,13 +512,25 @@ mod tests {
         );
 
         let transfer = vec![(h_base.clone(), h_src.clone(), target.clone())];
-        let retained = vec![(vec![0.1, 0.2, 0.3, 0.4], vec![0.0; 5], vec![0.1, 0.2, 0.3, 0.4])];
+        let retained = vec![(
+            vec![0.1, 0.2, 0.3, 0.4],
+            vec![0.0; 5],
+            vec![0.1, 0.2, 0.3, 0.4],
+        )];
         let report = evaluate_bridge_controls(&transfer, &retained, &align, &bridge, 99).unwrap();
         assert_eq!(report.no_bridge.variant, BridgeEvalVariant::NoBridge);
-        assert_eq!(report.random_bridge.variant, BridgeEvalVariant::RandomBridge);
-        assert_eq!(report.learned_bridge.variant, BridgeEvalVariant::LearnedBridge);
+        assert_eq!(
+            report.random_bridge.variant,
+            BridgeEvalVariant::RandomBridge
+        );
+        assert_eq!(
+            report.learned_bridge.variant,
+            BridgeEvalVariant::LearnedBridge
+        );
         assert!(report.learned_bridge.transfer_domain_mse < report.no_bridge.transfer_domain_mse);
-        assert!(report.learned_bridge.transfer_domain_mse < report.random_bridge.transfer_domain_mse);
+        assert!(
+            report.learned_bridge.transfer_domain_mse < report.random_bridge.transfer_domain_mse
+        );
         assert_eq!(report.no_bridge.retained_domain_mse, 0.0);
     }
 
@@ -541,6 +559,10 @@ mod tests {
 
         // 3. Silent length truncation (delta.len() != h_base.len()) rejected!
         assert!(bridge.apply_delta(&h_base, &[0.1, 0.2, 0.3]).is_err());
-        assert!(bridge.apply_delta(&[0.1, 0.2, 0.3], &[0.1, 0.2, 0.3, 0.4]).is_err());
+        assert!(
+            bridge
+                .apply_delta(&[0.1, 0.2, 0.3], &[0.1, 0.2, 0.3, 0.4])
+                .is_err()
+        );
     }
 }

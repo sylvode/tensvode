@@ -1233,7 +1233,6 @@ mod imp {
                     msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
             }
         }
-
     }
 }
 

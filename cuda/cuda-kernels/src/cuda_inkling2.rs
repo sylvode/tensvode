@@ -1260,7 +1260,6 @@ impl CudaResidentInkling2Session {
             )
         }
     }
-
 }
 
 #[path = "cuda_inkling2_layer.rs"]

@@ -1,13 +1,13 @@
 //! Per-layer tiled Metal prefill encoding for `MetalResidentInkling2Session`.
 
-use core::ffi::c_void;
-use objc2::msg_send;
-use objc2::runtime::AnyObject;
+use super::super::imp::{GpuInk2LoopLayer, MetalResidentInkling2Session, memory_barrier};
+use super::prefill_state::*;
 use crate::metal_gpu_exec::imp::MtlSize;
 use crate::metal_inkling2_resident_types::{Ink2MoeQuantKind, MAX_INK2_RES_BLOCKS};
 use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
-use super::super::imp::{GpuInk2LoopLayer, MetalResidentInkling2Session, memory_barrier};
-use super::prefill_state::*;
+use core::ffi::c_void;
+use objc2::msg_send;
+use objc2::runtime::AnyObject;
 
 impl MetalResidentInkling2Session {
     #[allow(clippy::too_many_arguments)]

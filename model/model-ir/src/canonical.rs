@@ -9,8 +9,8 @@ use std::time::UNIX_EPOCH;
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_loader_manifest::ed25519::{ed25519_public_key, ed25519_sign, ed25519_verify};
-use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, hmac_sha256, sha256, sha256_file};
 use tensvode_loader_manifest::hex_decode_exact;
+use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, hmac_sha256, sha256, sha256_file};
 
 use crate::TV_COMPOSE_APPROVAL_SCHEMA_V1;
 
@@ -457,16 +457,18 @@ mod tests {
 
         let mut tampered = parsed.clone();
         tampered.approved_by = "attacker".to_string();
-        assert!(tampered
-            .verify(
-                &manifest.bundle_sha256,
-                &manifest.base_content_sha256,
-                &manifest.graph_semantic_digest,
-                1_750_000_000,
-                Some(secret),
-                Some(&pk),
-            )
-            .is_err());
+        assert!(
+            tampered
+                .verify(
+                    &manifest.bundle_sha256,
+                    &manifest.base_content_sha256,
+                    &manifest.graph_semantic_digest,
+                    1_750_000_000,
+                    Some(secret),
+                    Some(&pk),
+                )
+                .is_err()
+        );
     }
 
     #[test]

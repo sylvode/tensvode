@@ -1038,9 +1038,7 @@ impl LoopDepthPolicy {
                 default_passes,
                 allowed_depths,
             } => {
-                if allowed_depths.is_empty()
-                    || allowed_depths.contains(&0)
-                    || *default_passes == 0
+                if allowed_depths.is_empty() || allowed_depths.contains(&0) || *default_passes == 0
                 {
                     return Err(CoreError::compose(
                         tensvode_core_error::ComposeDiagnostic::new(
@@ -1508,7 +1506,9 @@ mod tests {
         assert_eq!(s_mini.visit_count(), 48);
         assert_eq!(s_mini.depth_cfg, 3);
         assert_eq!(
-            mini.resolve_checked_schedule(3).unwrap().physical_pass_pairs(),
+            mini.resolve_checked_schedule(3)
+                .unwrap()
+                .physical_pass_pairs(),
             mini.checked_execution_schedule(3).unwrap()
         );
         assert_eq!(mini.execution_schedule(3).len(), 48);

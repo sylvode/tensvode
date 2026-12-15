@@ -231,6 +231,19 @@ pub fn build_multilayer_lora_binding(
     registry: &DeterministicParamRegistry,
     targets: &[MultiLayerLoraTarget],
 ) -> crate::rsi_sft::CheckpointSemanticBinding {
+    build_multilayer_lora_binding_with_shard(cfg, registry, targets, None)
+}
+
+/// Builds the canonical `P0-2` + `TV-23` semantic checkpoint binding for multi-layer LoRA,
+/// optionally binding `(world_size, shard_policy_version, remainder_policy)` into the checkpoint
+/// descriptor so cross-topology resume fails closed unless explicitly re-sharded.
+#[must_use]
+pub fn build_multilayer_lora_binding_with_shard(
+    cfg: &MultiLayerLoraConfig,
+    registry: &DeterministicParamRegistry,
+    targets: &[MultiLayerLoraTarget],
+    shard: Option<(usize, u32, crate::shard_schedule::RemainderPolicy)>,
+) -> crate::rsi_sft::CheckpointSemanticBinding {
     let mut params = Vec::with_capacity(targets.len() * 2);
     for t in targets {
         let ka = format!("{}.lora_a", t.canonical_key);
@@ -238,8 +251,12 @@ pub fn build_multilayer_lora_binding(
         params.push((registry.key_to_id[&ka], ka, t.lora_a.len()));
         params.push((registry.key_to_id[&kb], kb, t.lora_b.len()));
     }
+    let algorithm = match shard {
+        Some((ws, ver, rem)) => format!("lora-multi-v2:shard_v{ver}:ws={ws}:rem={}", rem.as_str()),
+        None => "lora-multi-v2".to_string(),
+    };
     crate::rsi_sft::CheckpointSemanticBinding {
-        algorithm: "lora-multi-v2".to_string(),
+        algorithm,
         rank: Some(cfg.rank),
         alpha_bits: Some(cfg.alpha.to_bits()),
         registry_digest: registry.registry_sha256.clone(),

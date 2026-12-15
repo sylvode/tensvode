@@ -1,15 +1,14 @@
 //! Per-layer single-token Metal decode encoding for `MetalResidentInkling2Session`.
 
+use super::imp::{GpuInk2LoopLayer, MetalResidentInkling2Session, memory_barrier};
+use crate::metal_gpu_exec::imp::MtlSize;
+use crate::metal_inkling2_resident_types::{
+    Ink2AttnParams, Ink2MoeDownPostParams, Ink2MoeGateUpParams, Ink2MoeQuantKind, Ink2QRClipParams,
+    Ink2RouterSelectParams, Ink2ShortConvKParams, Ink2ShortConvVParams, Ink2WoPostConvParams,
+};
 use core::ffi::c_void;
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
-use crate::metal_gpu_exec::imp::MtlSize;
-use crate::metal_inkling2_resident_types::{
-    Ink2AttnParams, Ink2MoeDownPostParams, Ink2MoeGateUpParams, Ink2MoeQuantKind,
-    Ink2QRClipParams, Ink2RouterSelectParams, Ink2ShortConvKParams, Ink2ShortConvVParams,
-    Ink2WoPostConvParams,
-};
-use super::imp::{GpuInk2LoopLayer, MetalResidentInkling2Session, memory_barrier};
 
 impl MetalResidentInkling2Session {
     #[allow(clippy::too_many_arguments)]
@@ -372,8 +371,10 @@ impl MetalResidentInkling2Session {
             let _: () = msg_send![encoder, setBuffer: &*layer.attn_k_conv, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.k_dyn, offset: 0_usize, atIndex: 2_usize];
             let _: () = msg_send![encoder, setBuffer: &*slot.k_conv_hist, offset: 0_usize, atIndex: 3_usize];
-            let _: () = msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
-            let _: () = msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 5_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*slot.k_cache, offset: 0_usize, atIndex: 4_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*slot.pos_cache, offset: 0_usize, atIndex: 5_usize];
             let _: () = msg_send![
                 encoder,
                 setBytes: core::ptr::from_ref(&sc_k_p).cast::<c_void>(),
@@ -389,7 +390,8 @@ impl MetalResidentInkling2Session {
             let _: () = msg_send![encoder, setBuffer: &*layer.attn_v_conv, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.v_dyn, offset: 0_usize, atIndex: 2_usize];
             let _: () = msg_send![encoder, setBuffer: &*slot.v_conv_hist, offset: 0_usize, atIndex: 3_usize];
-            let _: () = msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 4_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*slot.v_cache, offset: 0_usize, atIndex: 4_usize];
             let _: () = msg_send![
                 encoder,
                 setBytes: core::ptr::from_ref(&sc_v_p).cast::<c_void>(),
@@ -479,7 +481,8 @@ impl MetalResidentInkling2Session {
                     length: core::mem::size_of::<Ink2AttnParams>(),
                     atIndex: 9_usize
                 ];
-                let _: () = msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg256];
+                let _: () =
+                    msg_send![encoder, dispatchThreadgroups: tg_q, threadsPerThreadgroup: tptg256];
             }
         }
         memory_barrier(encoder);
@@ -520,8 +523,7 @@ impl MetalResidentInkling2Session {
         };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.psos.wo_q8_postconv_res];
+            let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.wo_q8_postconv_res];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.attn_out, offset: 0_usize, atIndex: 0_usize];
             let _: () =
                 msg_send![encoder, setBuffer: &*layer.wo, offset: 0_usize, atIndex: 1_usize];
@@ -535,7 +537,8 @@ impl MetalResidentInkling2Session {
                 length: core::mem::size_of::<Ink2WoPostConvParams>(),
                 atIndex: 6_usize
             ];
-            let _: () = msg_send![encoder, dispatchThreadgroups: tg_wo, threadsPerThreadgroup: tptg32x4];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg_wo, threadsPerThreadgroup: tptg32x4];
         }
         memory_barrier(encoder);
 
@@ -551,15 +554,7 @@ impl MetalResidentInkling2Session {
                 &self.scratch.ffn_in,
             );
             memory_barrier(encoder);
-            self.encode_loop_control_batch(
-                encoder,
-                &self.scratch.ffn_in,
-                0,
-                3 * n_embd,
-                ll,
-                3,
-                1,
-            );
+            self.encode_loop_control_batch(encoder, &self.scratch.ffn_in, 0, 3 * n_embd, ll, 3, 1);
             self.encode_rmsnorm(
                 encoder,
                 &self.scratch.ffn_in,
@@ -615,8 +610,7 @@ impl MetalResidentInkling2Session {
         };
         // SAFETY: active encoder; buffers remain alive past completion.
         unsafe {
-            let _: () =
-                msg_send![encoder, setComputePipelineState: &*self.psos.router_select_topk];
+            let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.router_select_topk];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.router_logits, offset: 0_usize, atIndex: 0_usize];
             let _: () =
                 msg_send![encoder, setBuffer: &**bias_buf, offset: 0_usize, atIndex: 1_usize];
@@ -673,7 +667,8 @@ impl MetalResidentInkling2Session {
                 length: core::mem::size_of::<Ink2MoeGateUpParams>(),
                 atIndex: 5_usize
             ];
-            let _: () = msg_send![encoder, dispatchThreadgroups: tg_gu, threadsPerThreadgroup: tptg32x2];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg_gu, threadsPerThreadgroup: tptg32x2];
         }
         memory_barrier(encoder);
 
@@ -711,7 +706,8 @@ impl MetalResidentInkling2Session {
         unsafe {
             let _: () = msg_send![encoder, setComputePipelineState: &**dn_pso];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.moe_hidden, offset: 0_usize, atIndex: 0_usize];
-            let _: () = msg_send![encoder, setBuffer: &*layer.ffn_down, offset: 0_usize, atIndex: 1_usize];
+            let _: () =
+                msg_send![encoder, setBuffer: &*layer.ffn_down, offset: 0_usize, atIndex: 1_usize];
             let _: () = msg_send![encoder, setBuffer: &*layer.ffn_down_scales, offset: 0_usize, atIndex: 2_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_ids, offset: 0_usize, atIndex: 3_usize];
             let _: () = msg_send![encoder, setBuffer: &*self.scratch.exp_weights, offset: 0_usize, atIndex: 4_usize];
@@ -725,7 +721,8 @@ impl MetalResidentInkling2Session {
                 length: core::mem::size_of::<Ink2MoeDownPostParams>(),
                 atIndex: 9_usize
             ];
-            let _: () = msg_send![encoder, dispatchThreadgroups: tg_dn, threadsPerThreadgroup: tptg32x2];
+            let _: () =
+                msg_send![encoder, dispatchThreadgroups: tg_dn, threadsPerThreadgroup: tptg32x2];
         }
         memory_barrier(encoder);
     }

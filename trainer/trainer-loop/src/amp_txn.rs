@@ -71,7 +71,9 @@ impl PerParamActiveTracker {
         let slot = self
             .local_hits
             .get_mut(&pid)
-            .ok_or(CoreError::InvalidLayout("unregistered ParamId in PerParamActiveTracker"))?;
+            .ok_or(CoreError::InvalidLayout(
+                "unregistered ParamId in PerParamActiveTracker",
+            ))?;
         *slot = true;
         Ok(())
     }
@@ -230,7 +232,9 @@ impl ActiveStepAdamW {
                 .get(&pid)
                 .ok_or(CoreError::InvalidLayout("missing active parameter grad"))?;
             if w.len() != g.len() {
-                return Err(CoreError::InvalidLayout("active weight/grad length mismatch"));
+                return Err(CoreError::InvalidLayout(
+                    "active weight/grad length mismatch",
+                ));
             }
             if g.iter().any(|x| !x.is_finite()) {
                 return Err(CoreError::NumericalFault(
@@ -469,19 +473,31 @@ mod tests {
                 ..AdamWConfig::default()
             });
             let mut tracker = PerParamActiveTracker::new(&[p_active, p_unhit, p_frozen]);
-            tracker.mark_frozen(p_frozen, &params[&p_frozen], None).unwrap();
+            tracker
+                .mark_frozen(p_frozen, &params[&p_frozen], None)
+                .unwrap();
             let scaler = DynamicLossScaler {
                 scale: 65_536.0,
                 growth_interval,
                 consecutive_finite_steps: 199, // Next finite step is step 200 growth boundary!
                 ..DynamicLossScaler::default()
             };
-            (params, opt, tracker, scaler, TrainerRngSuite::new(77, 0), 199_u64, 199_usize)
+            (
+                params,
+                opt,
+                tracker,
+                scaler,
+                TrainerRngSuite::new(77, 0),
+                199_u64,
+                199_usize,
+            )
         };
 
         // Branch A: grows scale at step 200; Branch B: delayed growth control (interval = 201).
-        let (mut pa, mut opt_a, mut tr_a, mut sc_a, mut rng_a, mut st_a, mut cur_a) = make_state(200);
-        let (mut pb, mut opt_b, mut tr_b, mut sc_b, mut rng_b, mut st_b, mut cur_b) = make_state(201);
+        let (mut pa, mut opt_a, mut tr_a, mut sc_a, mut rng_a, mut st_a, mut cur_a) =
+            make_state(200);
+        let (mut pb, mut opt_b, mut tr_b, mut sc_b, mut rng_b, mut st_b, mut cur_b) =
+            make_state(201);
 
         tr_a.begin_step();
         tr_a.mark_hit(p_active).unwrap();
@@ -489,17 +505,46 @@ mod tests {
         tr_b.mark_hit(p_active).unwrap();
 
         let out_a = execute_amp_step_transaction(
-            16, &grads, &mut pa, &wd_flags, &mut opt_a, &mut tr_a, &mut sc_a, &mut rng_a,
-            &mut st_a, &mut cur_a, 200, 1e-2, 100.0, &SingleProcessComm,
-        ).unwrap();
+            16,
+            &grads,
+            &mut pa,
+            &wd_flags,
+            &mut opt_a,
+            &mut tr_a,
+            &mut sc_a,
+            &mut rng_a,
+            &mut st_a,
+            &mut cur_a,
+            200,
+            1e-2,
+            100.0,
+            &SingleProcessComm,
+        )
+        .unwrap();
         let out_b = execute_amp_step_transaction(
-            16, &grads, &mut pb, &wd_flags, &mut opt_b, &mut tr_b, &mut sc_b, &mut rng_b,
-            &mut st_b, &mut cur_b, 200, 1e-2, 100.0, &SingleProcessComm,
-        ).unwrap();
+            16,
+            &grads,
+            &mut pb,
+            &wd_flags,
+            &mut opt_b,
+            &mut tr_b,
+            &mut sc_b,
+            &mut rng_b,
+            &mut st_b,
+            &mut cur_b,
+            200,
+            1e-2,
+            100.0,
+            &SingleProcessComm,
+        )
+        .unwrap();
 
         // Exact step-200 norm & weight parity between growing branch and delayed-growth control!
         assert_eq!(out_a.action, AmpStepAction::CommitOptimizerStep);
-        assert_eq!(out_a.clipped_grad_norm.to_bits(), out_b.clipped_grad_norm.to_bits());
+        assert_eq!(
+            out_a.clipped_grad_norm.to_bits(),
+            out_b.clipped_grad_norm.to_bits()
+        );
         assert_eq!(pa, pb);
         assert_eq!(out_a.published_next_scale, 131_072.0);
         assert_eq!(out_b.published_next_scale, 65_536.0);
@@ -507,7 +552,10 @@ mod tests {
         // Unhit expert has ZERO weight decay, ZERO Adam m/v state, active_step == 0!
         assert_eq!(
             pa[&p_unhit].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            init_params[&p_unhit].iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+            init_params[&p_unhit]
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
         );
         assert!(!opt_a.moments.contains_key(&p_unhit));
         assert_eq!(tr_a.active_step(p_unhit), 0);
@@ -528,7 +576,9 @@ mod tests {
         let mut params = orig_params.clone();
         let mut opt = ActiveStepAdamW::new(AdamWConfig::default());
         let mut tracker = PerParamActiveTracker::new(&[p_active, p_frozen]);
-        tracker.mark_frozen(p_frozen, &params[&p_frozen], None).unwrap();
+        tracker
+            .mark_frozen(p_frozen, &params[&p_frozen], None)
+            .unwrap();
         let mut scaler = DynamicLossScaler::default();
         let mut rng = TrainerRngSuite::new(9, 0);
         let mut step = 10_u64;
@@ -539,9 +589,22 @@ mod tests {
         tracker.mark_hit(p_active).unwrap();
         let nan_grads = BTreeMap::from([(p_active, vec![f32::NAN, 0.1, 0.2, 0.3])]);
         let ovf = execute_amp_step_transaction(
-            8, &nan_grads, &mut params, &wd_flags, &mut opt, &mut tracker, &mut scaler, &mut rng,
-            &mut step, &mut cursor, 44, 1e-2, 1.0, &SingleProcessComm,
-        ).unwrap();
+            8,
+            &nan_grads,
+            &mut params,
+            &wd_flags,
+            &mut opt,
+            &mut tracker,
+            &mut scaler,
+            &mut rng,
+            &mut step,
+            &mut cursor,
+            44,
+            1e-2,
+            1.0,
+            &SingleProcessComm,
+        )
+        .unwrap();
         assert_eq!(ovf.action, AmpStepAction::SkipDueToOverflow);
         assert_eq!(scaler.scale, 32_768.0);
         assert_eq!(params, orig_params);
@@ -554,9 +617,22 @@ mod tests {
         let scale_before_empty = scaler.scale;
         let good_grads = BTreeMap::from([(p_active, vec![0.1_f32; 4])]);
         let empty = execute_amp_step_transaction(
-            0, &good_grads, &mut params, &wd_flags, &mut opt, &mut tracker, &mut scaler, &mut rng,
-            &mut step, &mut cursor, 48, 1e-2, 1.0, &SingleProcessComm,
-        ).unwrap();
+            0,
+            &good_grads,
+            &mut params,
+            &wd_flags,
+            &mut opt,
+            &mut tracker,
+            &mut scaler,
+            &mut rng,
+            &mut step,
+            &mut cursor,
+            48,
+            1e-2,
+            1.0,
+            &SingleProcessComm,
+        )
+        .unwrap();
         assert_eq!(empty.action, AmpStepAction::ZeroDenominatorBypass);
         assert_eq!(scaler.scale, scale_before_empty);
         assert_eq!(params, orig_params);
@@ -565,9 +641,24 @@ mod tests {
 
         // 3. Frozen parameter drift is immediately blocked!
         params.get_mut(&p_frozen).unwrap()[0] += 1e-5;
-        assert!(execute_amp_step_transaction(
-            8, &good_grads, &mut params, &wd_flags, &mut opt, &mut tracker, &mut scaler, &mut rng,
-            &mut step, &mut cursor, 48, 1e-2, 1.0, &SingleProcessComm,
-        ).is_err());
+        assert!(
+            execute_amp_step_transaction(
+                8,
+                &good_grads,
+                &mut params,
+                &wd_flags,
+                &mut opt,
+                &mut tracker,
+                &mut scaler,
+                &mut rng,
+                &mut step,
+                &mut cursor,
+                48,
+                1e-2,
+                1.0,
+                &SingleProcessComm,
+            )
+            .is_err()
+        );
     }
 }

@@ -168,7 +168,11 @@ impl<T> HotSwapOverlayManager<T> {
     /// Initializes manager at generation `0` with immutable `base-g0` rollback anchor in the
     /// `"default"` tenant and isolation domain.
     #[must_use]
-    pub fn new(base_g0_id: impl Into<String>, base_sha256: impl Into<String>, payload: Arc<T>) -> Self {
+    pub fn new(
+        base_g0_id: impl Into<String>,
+        base_sha256: impl Into<String>,
+        payload: Arc<T>,
+    ) -> Self {
         let sha = base_sha256.into();
         Self::new_scoped(base_g0_id, sha.clone(), sha, "default", "default", payload)
     }
@@ -631,7 +635,9 @@ impl<T> HotSwapOverlayManager<T> {
         reason: &str,
     ) -> CoreResult<OverlayHotSwapStatus> {
         if reason.trim().is_empty() {
-            return Err(CoreError::Config("rollback_cas requires a non-empty reason"));
+            return Err(CoreError::Config(
+                "rollback_cas requires a non-empty reason",
+            ));
         }
         let mut guard = self
             .inner

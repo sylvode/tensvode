@@ -47,7 +47,9 @@ pub fn canonicalize_expert_combo(ids: &[usize]) -> CoreResult<Vec<usize>> {
     let mut set = BTreeSet::new();
     for &id in ids {
         if !set.insert(id) {
-            return Err(CoreError::Config("duplicate expert ID in subnet combination"));
+            return Err(CoreError::Config(
+                "duplicate expert ID in subnet combination",
+            ));
         }
     }
     Ok(set.into_iter().collect())
@@ -145,14 +147,18 @@ impl LegalSubnetSampler {
         tail_policy: TailBatchPolicy,
     ) -> CoreResult<Self> {
         if world_size == 0 || rank >= world_size {
-            return Err(CoreError::Config("invalid rank / world_size in LegalSubnetSampler"));
+            return Err(CoreError::Config(
+                "invalid rank / world_size in LegalSubnetSampler",
+            ));
         }
         if dataset_len == 0 {
             return Err(CoreError::Config("dataset_len must be >= 1"));
         }
         let top_k = max_subnet.top_k;
         if min_subnet.top_k != top_k {
-            return Err(CoreError::Config("min_subnet top_k must match max_subnet top_k"));
+            return Err(CoreError::Config(
+                "min_subnet top_k must match max_subnet top_k",
+            ));
         }
 
         let max_set: BTreeSet<usize> = max_subnet.expert_ids.iter().copied().collect();
@@ -248,11 +254,15 @@ impl LegalSubnetSampler {
         let max_set: BTreeSet<usize> = self.max_subnet.expert_ids.iter().copied().collect();
         let set: BTreeSet<usize> = canon.iter().copied().collect();
         if !set.is_subset(&max_set) {
-            return Err(CoreError::Config("candidate subnet contains out-of-pool expert"));
+            return Err(CoreError::Config(
+                "candidate subnet contains out-of-pool expert",
+            ));
         }
         for &p in &self.protected_experts {
             if !set.contains(&p) {
-                return Err(CoreError::Config("candidate subnet missing protected expert"));
+                return Err(CoreError::Config(
+                    "candidate subnet missing protected expert",
+                ));
             }
         }
         if self.heldout_canonical.contains(&canon) {
@@ -304,7 +314,8 @@ impl LegalSubnetSampler {
         {
             self.state.epoch += 1;
             self.state.data_cursor = 0;
-            self.permutation = build_perm(self.dataset_len, self.state.synced_seed, self.state.epoch);
+            self.permutation =
+                build_perm(self.dataset_len, self.state.synced_seed, self.state.epoch);
         }
 
         let cursor_before = self.state.data_cursor;
@@ -564,33 +575,39 @@ mod tests {
 
         // 2. Missing protected expert rejected
         let no_prot = SubnetSpec::try_new("no_prot", &[0, 4], 2).unwrap();
-        assert!(LegalSubnetSampler::try_new(
-            max_s.clone(),
-            no_prot,
-            pool.clone(),
-            &[2],
-            &[],
-            10,
-            1,
-            0,
-            1,
-            TailBatchPolicy::ExplicitCountedPad,
-        ).is_err());
+        assert!(
+            LegalSubnetSampler::try_new(
+                max_s.clone(),
+                no_prot,
+                pool.clone(),
+                &[2],
+                &[],
+                10,
+                1,
+                0,
+                1,
+                TailBatchPolicy::ExplicitCountedPad,
+            )
+            .is_err()
+        );
 
         // 3. Reversed-order heldout combination leakage rejected!
         let leaked_pool = vec![SubnetSpec::try_new("leaked", &[7, 2], 2).unwrap()];
-        assert!(LegalSubnetSampler::try_new(
-            max_s.clone(),
-            min_s.clone(),
-            leaked_pool,
-            &[2],
-            &[vec![2, 7]],
-            10,
-            1,
-            0,
-            1,
-            TailBatchPolicy::ExplicitCountedPad,
-        ).is_err());
+        assert!(
+            LegalSubnetSampler::try_new(
+                max_s.clone(),
+                min_s.clone(),
+                leaked_pool,
+                &[2],
+                &[vec![2, 7]],
+                10,
+                1,
+                0,
+                1,
+                TailBatchPolicy::ExplicitCountedPad,
+            )
+            .is_err()
+        );
 
         let sampler = LegalSubnetSampler::try_new(
             max_s.clone(),

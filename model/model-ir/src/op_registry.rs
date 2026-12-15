@@ -184,7 +184,9 @@ impl OpRegistry {
     /// Resolves a registered operator matching both `op` name and `version`.
     #[must_use]
     pub fn lookup(&self, op: &str, version: u32) -> Option<&RegisteredOpSpec> {
-        self.ops.get(op).filter(|spec| spec.supports_version(version))
+        self.ops
+            .get(op)
+            .filter(|spec| spec.supports_version(version))
     }
 
     /// Returns whether an operator name exists in this catalog.
@@ -231,7 +233,10 @@ impl WeightByteBinding {
             "dtype".to_string(),
             DocValue::Str(format!("{:?}", self.dtype)),
         );
-        m.insert("layout_id".to_string(), DocValue::Str(self.layout_id.clone()));
+        m.insert(
+            "layout_id".to_string(),
+            DocValue::Str(self.layout_id.clone()),
+        );
         m.insert("param_id".to_string(), DocValue::Str(self.param_id.clone()));
         if let Some(axis) = self.shard_axis {
             m.insert("shard_axis".to_string(), DocValue::Int(axis as i64));
@@ -264,7 +269,10 @@ impl SurgeryMapDigestRef {
             DocValue::Str(self.digest_sha256.clone()),
         );
         m.insert("map_id".to_string(), DocValue::Str(self.map_id.clone()));
-        m.insert("version".to_string(), DocValue::Int(i64::from(self.version)));
+        m.insert(
+            "version".to_string(),
+            DocValue::Int(i64::from(self.version)),
+        );
         DocValue::Table(m)
     }
 }
@@ -293,7 +301,12 @@ impl GraphDigestBinding {
         m.insert("node_state_refs".to_string(), DocValue::Table(srefs));
         m.insert(
             "surgery_maps".to_string(),
-            DocValue::Array(self.surgery_maps.iter().map(SurgeryMapDigestRef::to_doc).collect()),
+            DocValue::Array(
+                self.surgery_maps
+                    .iter()
+                    .map(SurgeryMapDigestRef::to_doc)
+                    .collect(),
+            ),
         );
         if let Some(ref tmpl) = self.template_sha256 {
             m.insert("template_sha256".to_string(), DocValue::Str(tmpl.clone()));
@@ -318,10 +331,7 @@ impl GraphDigestBinding {
 #[must_use]
 pub fn canonical_semantic_digest_v2(spec: &GraphSpec, binding: &GraphDigestBinding) -> String {
     let mut root = BTreeMap::new();
-    root.insert(
-        "binding".to_string(),
-        binding.to_doc(),
-    );
+    root.insert("binding".to_string(), binding.to_doc());
     root.insert(
         "domain".to_string(),
         DocValue::Str(TV_GRAPH_DIGEST_V2_DOMAIN.to_string()),
@@ -335,14 +345,14 @@ pub fn canonical_semantic_digest_v2(spec: &GraphSpec, binding: &GraphDigestBindi
 mod tests {
     use super::*;
     use crate::TV_COMPOSE_SCHEMA_V1;
-    use crate::graph::{DimExpr, PortSpec, RegionKind, WeightRef};
-    use tensvode_core_error::ComposeErrorCode;
     use crate::canonical::sha256_hex;
     use crate::graph::{
         ComposeFamilyId, MissingPolicy, NodeSpec, NormStage, ObserverSpec, PosEncodingSpec,
         RegionSpec, RollbackStrategy, SemanticTag, StateKind, StateSpec, TokenSelector,
         VerifiedGraph, WeightProvenance,
     };
+    use crate::graph::{DimExpr, PortSpec, RegionKind, WeightRef};
+    use tensvode_core_error::ComposeErrorCode;
 
     fn make_port(dtype: DType, dim: usize, tag: SemanticTag, norm: NormStage) -> PortSpec {
         PortSpec {
@@ -359,8 +369,18 @@ mod tests {
 
     fn sample_graph_and_binding() -> (GraphSpec, GraphDigestBinding) {
         let hidden_port = make_port(DType::FP32, 16, SemanticTag::Hidden, NormStage::PostNorm);
-        let tok_port = make_port(DType::INT32, 16, SemanticTag::TokenIds, NormStage::Unnormalized);
-        let logit_port = make_port(DType::FP32, 32, SemanticTag::Logits, NormStage::Unnormalized);
+        let tok_port = make_port(
+            DType::INT32,
+            16,
+            SemanticTag::TokenIds,
+            NormStage::Unnormalized,
+        );
+        let logit_port = make_port(
+            DType::FP32,
+            32,
+            SemanticTag::Logits,
+            NormStage::Unnormalized,
+        );
 
         let graph = GraphSpec {
             schema: TV_COMPOSE_SCHEMA_V1.to_string(),
@@ -402,7 +422,10 @@ mod tests {
                     output_ports: BTreeMap::from([("h1".to_string(), hidden_port.clone())]),
                     input_ports: BTreeMap::from([("h0".to_string(), hidden_port.clone())]),
                     params: vec!["layer.0.w".to_string()],
-                    effects: vec!["state_read:kv.0".to_string(), "state_write:kv.0".to_string()],
+                    effects: vec![
+                        "state_read:kv.0".to_string(),
+                        "state_write:kv.0".to_string(),
+                    ],
                 },
                 NodeSpec {
                     stable_id: "lm_head".to_string(),
@@ -515,10 +538,7 @@ mod tests {
             }],
             tokenizer_sha256: Some(sha256_hex(b"tok-v1")),
             template_sha256: Some(sha256_hex(b"tmpl-v1")),
-            node_state_refs: BTreeMap::from([(
-                "layer.0".to_string(),
-                vec!["kv.0".to_string()],
-            )]),
+            node_state_refs: BTreeMap::from([("layer.0".to_string(), vec!["kv.0".to_string()])]),
             surgery_maps: vec![SurgeryMapDigestRef {
                 map_id: "map.l0".to_string(),
                 version: 1,
@@ -559,40 +579,93 @@ mod tests {
 
         let (graph, binding) = sample_graph_and_binding();
         let verified = VerifiedGraph::verify_and_seal(graph.clone()).unwrap();
-        assert_eq!(verified.topological_order(), &["embed", "layer.0", "lm_head"]);
-        assert_eq!(verified.semantic_digest(), graph.canonical_semantic_digest());
+        assert_eq!(
+            verified.topological_order(),
+            &["embed", "layer.0", "lm_head"]
+        );
+        assert_eq!(
+            verified.semantic_digest(),
+            graph.canonical_semantic_digest()
+        );
 
         let base_g_digest = graph.canonical_semantic_digest();
         let base_v2_digest = graph.canonical_semantic_digest_v2(&binding);
 
+        type GraphMutation = (&'static str, Box<dyn FnOnce(&mut GraphSpec)>);
+        type BindingMutation = (&'static str, Box<dyn FnOnce(&mut GraphDigestBinding)>);
+
         // Mutate every single semantic field of GraphSpec and verify digest invalidation.
-        let mut graph_mutations: Vec<(&str, Box<dyn FnOnce(&mut GraphSpec)>)> = vec![
-            ("schema", Box::new(|g| g.schema = "tv-compose/v99".to_string())),
+        let mut graph_mutations: Vec<GraphMutation> = vec![
+            (
+                "schema",
+                Box::new(|g| g.schema = "tv-compose/v99".to_string()),
+            ),
             ("opset", Box::new(|g| g.opset = 2)),
             ("family", Box::new(|g| g.family = ComposeFamilyId::DenseHf)),
-            ("model_name", Box::new(|g| g.model_name = "mutated".to_string())),
+            (
+                "model_name",
+                Box::new(|g| g.model_name = "mutated".to_string()),
+            ),
             ("hidden_dim", Box::new(|g| g.hidden_dim = 32)),
             ("vocab_size", Box::new(|g| g.vocab_size = 64)),
-            ("max_context_len", Box::new(|g| g.max_context_len = 2_097_152)),
+            (
+                "max_context_len",
+                Box::new(|g| g.max_context_len = 2_097_152),
+            ),
             (
                 "inputs.port",
-                Box::new(|g| g.inputs.get_mut("token_ids").unwrap().layout = "col_major".to_string()),
+                Box::new(|g| {
+                    g.inputs.get_mut("token_ids").unwrap().layout = "col_major".to_string()
+                }),
             ),
             (
                 "outputs.port",
                 Box::new(|g| g.outputs.get_mut("lm_logits").unwrap().dtype = DType::FP16),
             ),
-            ("weight.param_id", Box::new(|g| g.weights[0].param_id = "embed.w2".to_string())),
-            ("weight.artifact_sha256", Box::new(|g| g.weights[0].artifact_sha256 = sha256_hex(b"x"))),
-            ("weight.tensor_key", Box::new(|g| g.weights[0].tensor_key = "other.key".to_string())),
-            ("weight.slice_bounds", Box::new(|g| g.weights[0].slice_bounds = Some((0, 256)))),
-            ("weight.shard_axis", Box::new(|g| g.weights[0].shard_axis = Some(1))),
-            ("weight.transpose", Box::new(|g| g.weights[0].transpose = true)),
-            ("weight.layout", Box::new(|g| g.weights[0].ggml_or_nf4_layout = "Q4_K".to_string())),
-            ("weight.block_elems", Box::new(|g| g.weights[0].block_elems = 32)),
-            ("weight.alias_group", Box::new(|g| g.weights[0].alias_group = Some("ag.other".to_string()))),
-            ("weight.provenance", Box::new(|g| g.weights[0].provenance = WeightProvenance::TiedAlias)),
-            ("weight.trainable", Box::new(|g| g.weights[0].trainable = true)),
+            (
+                "weight.param_id",
+                Box::new(|g| g.weights[0].param_id = "embed.w2".to_string()),
+            ),
+            (
+                "weight.artifact_sha256",
+                Box::new(|g| g.weights[0].artifact_sha256 = sha256_hex(b"x")),
+            ),
+            (
+                "weight.tensor_key",
+                Box::new(|g| g.weights[0].tensor_key = "other.key".to_string()),
+            ),
+            (
+                "weight.slice_bounds",
+                Box::new(|g| g.weights[0].slice_bounds = Some((0, 256))),
+            ),
+            (
+                "weight.shard_axis",
+                Box::new(|g| g.weights[0].shard_axis = Some(1)),
+            ),
+            (
+                "weight.transpose",
+                Box::new(|g| g.weights[0].transpose = true),
+            ),
+            (
+                "weight.layout",
+                Box::new(|g| g.weights[0].ggml_or_nf4_layout = "Q4_K".to_string()),
+            ),
+            (
+                "weight.block_elems",
+                Box::new(|g| g.weights[0].block_elems = 32),
+            ),
+            (
+                "weight.alias_group",
+                Box::new(|g| g.weights[0].alias_group = Some("ag.other".to_string())),
+            ),
+            (
+                "weight.provenance",
+                Box::new(|g| g.weights[0].provenance = WeightProvenance::TiedAlias),
+            ),
+            (
+                "weight.trainable",
+                Box::new(|g| g.weights[0].trainable = true),
+            ),
             (
                 "source_digests.tokenizer",
                 Box::new(|g| {
@@ -607,23 +680,51 @@ mod tests {
                         .insert("template_sha256".to_string(), sha256_hex(b"tmpl2"));
                 }),
             ),
-            ("node.stable_id", Box::new(|g| g.nodes[1].stable_id = "layer.0.alt".to_string())),
-            ("node.op", Box::new(|g| g.nodes[1].op = "Attention".to_string())),
+            (
+                "node.stable_id",
+                Box::new(|g| g.nodes[1].stable_id = "layer.0.alt".to_string()),
+            ),
+            (
+                "node.op",
+                Box::new(|g| g.nodes[1].op = "Attention".to_string()),
+            ),
             ("node.op_version", Box::new(|g| g.nodes[1].op_version = 2)),
-            ("node.physical_layer", Box::new(|g| g.nodes[1].physical_layer = Some(2))),
-            ("node.region_id", Box::new(|g| g.nodes[1].region_id = "other_reg".to_string())),
-            ("node.inputs", Box::new(|g| g.nodes[1].inputs.push("extra".to_string()))),
-            ("node.outputs", Box::new(|g| g.nodes[1].outputs.push("extra_out".to_string()))),
+            (
+                "node.physical_layer",
+                Box::new(|g| g.nodes[1].physical_layer = Some(2)),
+            ),
+            (
+                "node.region_id",
+                Box::new(|g| g.nodes[1].region_id = "other_reg".to_string()),
+            ),
+            (
+                "node.inputs",
+                Box::new(|g| g.nodes[1].inputs.push("extra".to_string())),
+            ),
+            (
+                "node.outputs",
+                Box::new(|g| g.nodes[1].outputs.push("extra_out".to_string())),
+            ),
             (
                 "node.input_ports",
-                Box::new(|g| g.nodes[1].input_ports.get_mut("h0").unwrap().norm_stage = NormStage::PreNorm),
+                Box::new(|g| {
+                    g.nodes[1].input_ports.get_mut("h0").unwrap().norm_stage = NormStage::PreNorm
+                }),
             ),
             (
                 "node.output_ports",
-                Box::new(|g| g.nodes[1].output_ports.get_mut("h1").unwrap().device = "cuda".to_string()),
+                Box::new(|g| {
+                    g.nodes[1].output_ports.get_mut("h1").unwrap().device = "cuda".to_string()
+                }),
             ),
-            ("node.params", Box::new(|g| g.nodes[1].params.push("extra.w".to_string()))),
-            ("node.effects", Box::new(|g| g.nodes[1].effects.push("kv_write".to_string()))),
+            (
+                "node.params",
+                Box::new(|g| g.nodes[1].params.push("extra.w".to_string())),
+            ),
+            (
+                "node.effects",
+                Box::new(|g| g.nodes[1].effects.push("kv_write".to_string())),
+            ),
             (
                 "node.attrs",
                 Box::new(|g| {
@@ -632,7 +733,10 @@ mod tests {
                         .insert("kv_heads".to_string(), "8".to_string());
                 }),
             ),
-            ("region.region_id", Box::new(|g| g.regions[0].region_id = "r2".to_string())),
+            (
+                "region.region_id",
+                Box::new(|g| g.regions[0].region_id = "r2".to_string()),
+            ),
             (
                 "region.kind",
                 Box::new(|g| {
@@ -641,18 +745,38 @@ mod tests {
                     };
                 }),
             ),
-            ("region.node_ids", Box::new(|g| { let _ = g.regions[0].node_ids.pop(); })),
-            ("region.state_ids", Box::new(|g| g.regions[0].state_ids.clear())),
-            ("state.state_id", Box::new(|g| g.states[0].state_id = "kv.9".to_string())),
-            ("state.kind", Box::new(|g| g.states[0].kind = StateKind::DeltaNetRecurrent)),
+            (
+                "region.node_ids",
+                Box::new(|g| {
+                    let _ = g.regions[0].node_ids.pop();
+                }),
+            ),
+            (
+                "region.state_ids",
+                Box::new(|g| g.regions[0].state_ids.clear()),
+            ),
+            (
+                "state.state_id",
+                Box::new(|g| g.states[0].state_id = "kv.9".to_string()),
+            ),
+            (
+                "state.kind",
+                Box::new(|g| g.states[0].kind = StateKind::DeltaNetRecurrent),
+            ),
             ("state.slot_index", Box::new(|g| g.states[0].slot_index = 1)),
-            ("state.readers", Box::new(|g| g.states[0].readers.push("lm_head".to_string()))),
+            (
+                "state.readers",
+                Box::new(|g| g.states[0].readers.push("lm_head".to_string())),
+            ),
             ("state.writers", Box::new(|g| g.states[0].writers.clear())),
             (
                 "state.rollback_strategy",
                 Box::new(|g| g.states[0].rollback_strategy = RollbackStrategy::ColdReplay),
             ),
-            ("observer.site", Box::new(|g| g.observers[0].site_selector = "layer.0.ffn.out".to_string())),
+            (
+                "observer.site",
+                Box::new(|g| g.observers[0].site_selector = "layer.0.ffn.out".to_string()),
+            ),
         ];
         for (label, mutate) in graph_mutations.drain(..) {
             let mut g = graph.clone();
@@ -665,27 +789,68 @@ mod tests {
         }
 
         // Mutate every field of external GraphDigestBinding and verify v2 digest invalidation.
-        let mut binding_mutations: Vec<(&str, Box<dyn FnOnce(&mut GraphDigestBinding)>)> = vec![
-            ("wb.param_id", Box::new(|b| b.weight_bindings[0].param_id = "p2".to_string())),
-            ("wb.shard_id", Box::new(|b| b.weight_bindings[0].shard_id = "shard2".to_string())),
-            ("wb.byte_offset", Box::new(|b| b.weight_bindings[0].byte_offset = 8192)),
-            ("wb.byte_len", Box::new(|b| b.weight_bindings[0].byte_len = 2048)),
-            ("wb.slice_bounds", Box::new(|b| b.weight_bindings[0].slice_bounds = Some((0, 128)))),
-            ("wb.shard_axis", Box::new(|b| b.weight_bindings[0].shard_axis = Some(0))),
-            ("wb.dtype", Box::new(|b| b.weight_bindings[0].dtype = DType::BF16)),
-            ("wb.layout_id", Box::new(|b| b.weight_bindings[0].layout_id = "q4k_v1".to_string())),
-            ("wb.content_sha256", Box::new(|b| b.weight_bindings[0].content_sha256 = sha256_hex(b"other"))),
-            ("tokenizer_sha256", Box::new(|b| b.tokenizer_sha256 = Some(sha256_hex(b"tok-v2")))),
-            ("template_sha256", Box::new(|b| b.template_sha256 = Some(sha256_hex(b"tmpl-v2")))),
+        let mut binding_mutations: Vec<BindingMutation> = vec![
+            (
+                "wb.param_id",
+                Box::new(|b| b.weight_bindings[0].param_id = "p2".to_string()),
+            ),
+            (
+                "wb.shard_id",
+                Box::new(|b| b.weight_bindings[0].shard_id = "shard2".to_string()),
+            ),
+            (
+                "wb.byte_offset",
+                Box::new(|b| b.weight_bindings[0].byte_offset = 8192),
+            ),
+            (
+                "wb.byte_len",
+                Box::new(|b| b.weight_bindings[0].byte_len = 2048),
+            ),
+            (
+                "wb.slice_bounds",
+                Box::new(|b| b.weight_bindings[0].slice_bounds = Some((0, 128))),
+            ),
+            (
+                "wb.shard_axis",
+                Box::new(|b| b.weight_bindings[0].shard_axis = Some(0)),
+            ),
+            (
+                "wb.dtype",
+                Box::new(|b| b.weight_bindings[0].dtype = DType::BF16),
+            ),
+            (
+                "wb.layout_id",
+                Box::new(|b| b.weight_bindings[0].layout_id = "q4k_v1".to_string()),
+            ),
+            (
+                "wb.content_sha256",
+                Box::new(|b| b.weight_bindings[0].content_sha256 = sha256_hex(b"other")),
+            ),
+            (
+                "tokenizer_sha256",
+                Box::new(|b| b.tokenizer_sha256 = Some(sha256_hex(b"tok-v2"))),
+            ),
+            (
+                "template_sha256",
+                Box::new(|b| b.template_sha256 = Some(sha256_hex(b"tmpl-v2"))),
+            ),
             (
                 "node_state_refs",
                 Box::new(|b| {
-                    b.node_state_refs
-                        .insert("layer.0".to_string(), vec!["kv.0".to_string(), "kv.1".to_string()]);
+                    b.node_state_refs.insert(
+                        "layer.0".to_string(),
+                        vec!["kv.0".to_string(), "kv.1".to_string()],
+                    );
                 }),
             ),
-            ("surgery_map.map_id", Box::new(|b| b.surgery_maps[0].map_id = "map.l1".to_string())),
-            ("surgery_map.version", Box::new(|b| b.surgery_maps[0].version = 2)),
+            (
+                "surgery_map.map_id",
+                Box::new(|b| b.surgery_maps[0].map_id = "map.l1".to_string()),
+            ),
+            (
+                "surgery_map.version",
+                Box::new(|b| b.surgery_maps[0].version = 2),
+            ),
             (
                 "surgery_map.digest",
                 Box::new(|b| b.surgery_maps[0].digest_sha256 = sha256_hex(b"surgery-map-v2")),
@@ -738,7 +903,9 @@ mod tests {
 
         // 3. Missing weight ref.
         let mut g_missing_w = base.clone();
-        g_missing_w.nodes[1].params.push("nonexistent.weight".to_string());
+        g_missing_w.nodes[1]
+            .params
+            .push("nonexistent.weight".to_string());
         for res in [
             VerifiedGraph::verify_and_seal(g_missing_w.clone()),
             VerifiedGraph::from_verified_parts(
@@ -763,7 +930,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_out.compose_code(), Some(ComposeErrorCode::ValueUnknown));
-        assert!(err_out.to_string().contains("ghost_output"), "err={err_out}");
+        assert!(
+            err_out.to_string().contains("ghost_output"),
+            "err={err_out}"
+        );
 
         // 5. Dangling region node.
         let mut g_reg = base.clone();
@@ -817,12 +987,17 @@ mod tests {
             trainable: true, // conflicts with embed.weight trainable=false in ag.embed!
         });
         let err_alias = VerifiedGraph::verify_and_seal(g_ro_alias).unwrap_err();
-        assert_eq!(err_alias.compose_code(), Some(ComposeErrorCode::WeightAlias));
+        assert_eq!(
+            err_alias.compose_code(),
+            Some(ComposeErrorCode::WeightAlias)
+        );
         assert!(err_alias.to_string().contains("embed.weight.alias_mut"));
 
         // 9. Dangling state reference on node.
         let mut g_st_ref = base.clone();
-        g_st_ref.nodes[1].effects.push("state_read:kv.missing".to_string());
+        g_st_ref.nodes[1]
+            .effects
+            .push("state_read:kv.missing".to_string());
         let err_st_ref = VerifiedGraph::verify_and_seal(g_st_ref).unwrap_err();
         assert_eq!(
             err_st_ref.compose_code(),
@@ -836,7 +1011,10 @@ mod tests {
             vec!["lm_head".into(), "layer.0".into(), "embed".into()],
         )
         .unwrap_err();
-        assert_eq!(err_forged.compose_code(), Some(ComposeErrorCode::GraphCycle));
+        assert_eq!(
+            err_forged.compose_code(),
+            Some(ComposeErrorCode::GraphCycle)
+        );
 
         // 11. Deserialized JSON always produces unverified GraphSpec and cannot bypass verification.
         let mut g_bad_json = base;
@@ -844,7 +1022,10 @@ mod tests {
         let raw_json = g_bad_json.to_canonical_json();
         let unverified = GraphSpec::from_json_str(&raw_json).unwrap();
         let err_deser = VerifiedGraph::verify_and_seal(unverified).unwrap_err();
-        assert_eq!(err_deser.compose_code(), Some(ComposeErrorCode::PortSemantics));
+        assert_eq!(
+            err_deser.compose_code(),
+            Some(ComposeErrorCode::PortSemantics)
+        );
         assert!(err_deser.to_string().contains("layer.0"));
     }
 }

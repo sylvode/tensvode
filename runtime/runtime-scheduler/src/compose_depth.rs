@@ -50,7 +50,9 @@ pub fn resolve_visit_coordinates(
             None,
             Some("loop_geometry".to_string()),
             "depth_cfg >= 1 and loop_start <= loop_end <= total_physical_layers",
-            format!("loop=[{loop_start},{loop_end}) depth={depth_cfg} total={total_physical_layers}"),
+            format!(
+                "loop=[{loop_start},{loop_end}) depth={depth_cfg} total={total_physical_layers}"
+            ),
             "declare valid non-empty loop geometry and positive depth_cfg",
         )));
     }
@@ -329,7 +331,10 @@ impl DepthControllerConfig {
                 None,
                 Some("isolation_domain".to_string()),
                 "non-empty plan_digest and isolation_domain",
-                format!("plan={:?} domain={:?}", self.plan_digest, self.isolation_domain),
+                format!(
+                    "plan={:?} domain={:?}",
+                    self.plan_digest, self.isolation_domain
+                ),
                 "scope DepthSessionController to an explicit plan_digest and isolation_domain",
             )));
         }
@@ -424,10 +429,7 @@ impl DepthControllerConfig {
                 None,
                 Some("routing_budget".to_string()),
                 "positive max_routing_steps and max_budget_ms",
-                format!(
-                    "steps={} ms={}",
-                    self.max_routing_steps, self.max_budget_ms
-                ),
+                format!("steps={} ms={}", self.max_routing_steps, self.max_budget_ms),
                 "declare positive routing step and latency budget limits",
             )));
         }
@@ -659,8 +661,7 @@ impl DepthSessionController {
     #[must_use]
     pub fn lookup_state_slot(&self, seq_id: SeqId, key: &DepthStateSlotKey) -> Option<&[f32]> {
         let sess = self.sessions.get(&seq_id.0)?;
-        if key.isolation_domain != sess.isolation_domain
-            || key.depth_cfg != sess.lock.locked_passes
+        if key.isolation_domain != sess.isolation_domain || key.depth_cfg != sess.lock.locked_passes
         {
             return None;
         }
@@ -748,7 +749,10 @@ impl DepthSessionController {
                     next_steps, self.config.max_routing_steps
                 )
             } else {
-                format!("timeout_budget_reached:{}>{}", next_ms, self.config.max_budget_ms)
+                format!(
+                    "timeout_budget_reached:{}>{}",
+                    next_ms, self.config.max_budget_ms
+                )
             };
             return Ok(DepthStepOutcome {
                 seq_id,
@@ -802,14 +806,19 @@ impl DepthSessionController {
     where
         F: FnOnce(&str, &str) -> CoreResult<()>,
     {
-        if new_depth == 0 || new_depth < self.config.min_passes || new_depth > self.config.max_passes
+        if new_depth == 0
+            || new_depth < self.config.min_passes
+            || new_depth > self.config.max_passes
         {
             return Err(CoreError::compose(ComposeDiagnostic::new(
                 ComposeErrorCode::DepthUnsupported,
                 &self.config.plan_digest,
                 Some(format!("session.{seq_id:?}")),
                 Some("new_depth".to_string()),
-                format!("depth in [{}, {}]", self.config.min_passes, self.config.max_passes),
+                format!(
+                    "depth in [{}, {}]",
+                    self.config.min_passes, self.config.max_passes
+                ),
                 new_depth.to_string(),
                 "target depth exceeds controller bounds",
             )));
@@ -949,7 +958,7 @@ mod tests {
                 plan_digest: "planA".to_string(),
                 loop_passes: 2
             }]
-            .len(),
+                .len(),
             2
         );
 
@@ -978,9 +987,11 @@ mod tests {
             .cold_replay_to_depth(5)
             .unwrap();
         assert_eq!(epoch, 1);
-        assert!(sched
-            .validate_step_control(SeqId(1), &bad_ctrl, &lattice)
-            .is_ok());
+        assert!(
+            sched
+                .validate_step_control(SeqId(1), &bad_ctrl, &lattice)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1058,10 +1069,11 @@ mod tests {
         assert!(o3.fallback_activated);
         assert_eq!(o3.applied_depth, 1);
         assert_eq!(o3.applied_action, ActionKind::HaltLoop);
-        assert!(o3
-            .fallback_reason
-            .as_deref()
-            .is_some_and(|r| r.contains("timeout_budget_reached")));
+        assert!(
+            o3.fallback_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("timeout_budget_reached"))
+        );
     }
 
     #[test]
@@ -1142,13 +1154,18 @@ mod tests {
             pass: 0,
             state_kind: "kv".to_string(),
         };
-        assert!(ctrl.lookup_state_slot(SeqId(7), &wrong_domain_key).is_none());
+        assert!(
+            ctrl.lookup_state_slot(SeqId(7), &wrong_domain_key)
+                .is_none()
+        );
 
         // 6. Failed cold replay keeps old session lock, depth, and state 100% intact!
         let old_digest = ctrl.session_state_digest(SeqId(7)).unwrap();
         let err_replay = ctrl
             .switch_depth_with_cold_replay_checked(SeqId(7), 2, |_, _| {
-                Err(CoreError::ResourceExhausted("simulated replay allocation failure"))
+                Err(CoreError::ResourceExhausted(
+                    "simulated replay allocation failure",
+                ))
             })
             .unwrap_err();
         assert!(matches!(err_replay, CoreError::ResourceExhausted(_)));

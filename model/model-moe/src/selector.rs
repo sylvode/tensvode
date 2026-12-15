@@ -176,14 +176,10 @@ impl ExpertSelectionInputs {
             let mut seen = BTreeSet::new();
             for &id in &self.mtp_required_experts {
                 if id >= e {
-                    return Err(CoreError::Config(
-                        "mtp_required_experts ID out of range",
-                    ));
+                    return Err(CoreError::Config("mtp_required_experts ID out of range"));
                 }
                 if !seen.insert(id) {
-                    return Err(CoreError::Config(
-                        "duplicate ID in mtp_required_experts",
-                    ));
+                    return Err(CoreError::Config("duplicate ID in mtp_required_experts"));
                 }
             }
         }
@@ -355,11 +351,9 @@ pub fn select_retain_set(
         0
     };
     for &id in &selected {
-        total_bytes = total_bytes
-            .checked_add(inputs.expert_bytes[id])
-            .ok_or(CoreError::ResourceExhausted(
-                "retained expert storage byte count overflow",
-            ))?;
+        total_bytes = total_bytes.checked_add(inputs.expert_bytes[id]).ok_or(
+            CoreError::ResourceExhausted("retained expert storage byte count overflow"),
+        )?;
     }
     if let Some(cap) = constraints.memory_cap_bytes {
         if total_bytes > cap {
@@ -590,7 +584,10 @@ mod tests {
             }
             // Verify every group satisfies min_per_group.
             for group in &constraints.groups {
-                let kept_in_group = group.iter().filter(|id| res_a.new_to_old.contains(id)).count();
+                let kept_in_group = group
+                    .iter()
+                    .filter(|id| res_a.new_to_old.contains(id))
+                    .count();
                 assert!(kept_in_group >= constraints.min_per_group);
             }
         }
@@ -606,16 +603,7 @@ mod tests {
         assert_eq!(wc.new_to_old, vec![0, 2, 4, 7]);
         assert_eq!(
             wc.old_to_new,
-            vec![
-                Some(0),
-                None,
-                Some(1),
-                None,
-                Some(2),
-                None,
-                None,
-                Some(3)
-            ]
+            vec![Some(0), None, Some(1), None, Some(2), None, None, Some(3)]
         );
     }
 

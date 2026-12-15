@@ -234,7 +234,10 @@ pub fn plan_aligned_storage(
         let eff_size = align_up(spec.byte_len, eff_align)?;
 
         // Pick a free slot whose previous lifetime ended strictly BEFORE `step`.
-        let chosen = if let Some(pos) = free_slots.iter().position(|&(_, _, prev_end)| prev_end < step) {
+        let chosen = if let Some(pos) = free_slots
+            .iter()
+            .position(|&(_, _, prev_end)| prev_end < step)
+        {
             let (slot_id, prev_tid, prev_end) = free_slots.remove(pos);
             reuse_audits.push(BufferReuseAudit {
                 slot_id,
@@ -285,7 +288,9 @@ pub fn plan_aligned_storage(
         let offset = align_up(cursor, align)?;
         cursor = offset
             .checked_add(aligned_size)
-            .ok_or(CoreError::ResourceExhausted("total workspace byte overflow"))?;
+            .ok_or(CoreError::ResourceExhausted(
+                "total workspace byte overflow",
+            ))?;
         slot_offsets.insert(slot_id, (offset, aligned_size, align));
     }
 
@@ -406,8 +411,13 @@ pub fn verify_storage_plan_safety(
                     ComposeErrorCode::StateIncompatible,
                     "",
                     Some(format!("slot.{slot_id}")),
-                    Some(format!("tensor.{}->tensor.{}", prev.tensor_id, next.tensor_id)),
-                    format!("slot reuse strictly after read/event completion (step > {prev_req_end})"),
+                    Some(format!(
+                        "tensor.{}->tensor.{}",
+                        prev.tensor_id, next.tensor_id
+                    )),
+                    format!(
+                        "slot reuse strictly after read/event completion (step > {prev_req_end})"
+                    ),
                     format!(
                         "premature reuse of slot {slot_id} at step {next_start} while tensor {} live until {prev_req_end}",
                         prev.tensor_id
@@ -535,20 +545,31 @@ mod tests {
         // 1. Duplicate output ValueId.
         let mut g_dup = TracedModelGraph::new();
         g_dup.record_op(LogicalOpKind::MatMul, &[1, 2], 10).unwrap();
-        g_dup.record_op(LogicalOpKind::RmsNorm, &[10, 3], 10).unwrap();
+        g_dup
+            .record_op(LogicalOpKind::RmsNorm, &[10, 3], 10)
+            .unwrap();
         assert!(g_dup.plan_static_workspace_slots().is_err());
 
         // 2. Forward reference (acyclic, but consumer at step 0 reads tensor produced at step 1).
         let mut g_fwd = TracedModelGraph::new();
-        g_fwd.record_op(LogicalOpKind::RmsNorm, &[11, 3], 12).unwrap();
+        g_fwd
+            .record_op(LogicalOpKind::RmsNorm, &[11, 3], 12)
+            .unwrap();
         g_fwd.record_op(LogicalOpKind::MatMul, &[1, 2], 11).unwrap();
         assert_eq!(
-            g_fwd.plan_static_workspace_slots().unwrap_err().compose_code(),
+            g_fwd
+                .plan_static_workspace_slots()
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::ValueUnknown)
         );
         assert_eq!(
             g_fwd
-                .plan_workspace_bytes(&[12], &BTreeMap::new(), &BTreeMap::from([(11, 64), (12, 64)]))
+                .plan_workspace_bytes(
+                    &[12],
+                    &BTreeMap::new(),
+                    &BTreeMap::from([(11, 64), (12, 64)])
+                )
                 .unwrap_err()
                 .compose_code(),
             Some(ComposeErrorCode::ValueUnknown)
@@ -556,17 +577,25 @@ mod tests {
 
         // 3. Multi-node cycle.
         let mut g_cyc = TracedModelGraph::new();
-        g_cyc.record_op(LogicalOpKind::MatMul, &[20, 2], 10).unwrap();
-        g_cyc.record_op(LogicalOpKind::RmsNorm, &[10, 3], 20).unwrap();
+        g_cyc
+            .record_op(LogicalOpKind::MatMul, &[20, 2], 10)
+            .unwrap();
+        g_cyc
+            .record_op(LogicalOpKind::RmsNorm, &[10, 3], 20)
+            .unwrap();
         assert_eq!(
-            g_cyc.plan_static_workspace_slots().unwrap_err().compose_code(),
+            g_cyc
+                .plan_static_workspace_slots()
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::GraphCycle)
         );
 
         // 4. Missing byte size AND zero byte size rejected (never silently defaulted to 0 B!).
         let mut g_ok = TracedModelGraph::new();
         g_ok.record_op(LogicalOpKind::MatMul, &[1, 2], 10).unwrap();
-        g_ok.record_op(LogicalOpKind::RmsNorm, &[10, 3], 11).unwrap();
+        g_ok.record_op(LogicalOpKind::RmsNorm, &[10, 3], 11)
+            .unwrap();
         g_ok.record_op(LogicalOpKind::SwiGLU, &[11], 12).unwrap();
         assert_eq!(
             g_ok.plan_workspace_bytes(&[12], &BTreeMap::new(), &BTreeMap::from([(10, 64)]))
@@ -586,13 +615,39 @@ mod tests {
         );
 
         let full_specs = BTreeMap::from([
-            (10, TensorStorageSpec { tensor_id: 10, byte_len: 64, alignment: 64 }),
-            (11, TensorStorageSpec { tensor_id: 11, byte_len: 64, alignment: 64 }),
-            (12, TensorStorageSpec { tensor_id: 12, byte_len: 64, alignment: 64 }),
+            (
+                10,
+                TensorStorageSpec {
+                    tensor_id: 10,
+                    byte_len: 64,
+                    alignment: 64,
+                },
+            ),
+            (
+                11,
+                TensorStorageSpec {
+                    tensor_id: 11,
+                    byte_len: 64,
+                    alignment: 64,
+                },
+            ),
+            (
+                12,
+                TensorStorageSpec {
+                    tensor_id: 12,
+                    byte_len: 64,
+                    alignment: 64,
+                },
+            ),
         ]);
-        let missing_specs = BTreeMap::from([
-            (10, TensorStorageSpec { tensor_id: 10, byte_len: 64, alignment: 64 }),
-        ]);
+        let missing_specs = BTreeMap::from([(
+            10,
+            TensorStorageSpec {
+                tensor_id: 10,
+                byte_len: 64,
+                alignment: 64,
+            },
+        )]);
         assert_eq!(
             plan_aligned_storage(&g_ok, &[1, 2, 3], &[12], &missing_specs, &[], 64)
                 .unwrap_err()

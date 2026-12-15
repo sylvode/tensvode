@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_engine_builder::{
@@ -113,9 +113,7 @@ impl DiyErrorCode {
     #[must_use]
     pub const fn http_status(self) -> u16 {
         match self {
-            Self::Compose(
-                ComposeErrorCode::StaleSnapshot | ComposeErrorCode::EnvUnpinned,
-            ) => 409,
+            Self::Compose(ComposeErrorCode::StaleSnapshot | ComposeErrorCode::EnvUnpinned) => 409,
             Self::Compose(ComposeErrorCode::BudgetExceeded) => 429,
             Self::Compose(_) => 422,
             Self::Research(r) => r.http_status(),
@@ -259,7 +257,9 @@ impl DiyActionError {
                 CoreError::InvalidLayout("MAP_NOT_BIJECTIVE: expert retain map is not bijective")
             }
             DiyErrorCode::Research(ResearchErrorCode::ParentDependency) => {
-                CoreError::ArtifactVerify("PARENT_DEPENDENCY: standalone component depends on parent")
+                CoreError::ArtifactVerify(
+                    "PARENT_DEPENDENCY: standalone component depends on parent",
+                )
             }
             DiyErrorCode::Research(ResearchErrorCode::HoldoutExposed) => {
                 CoreError::ArtifactVerify("HOLDOUT_EXPOSED: sealed/holdout data domain blocked")
@@ -273,9 +273,9 @@ impl DiyActionError {
             DiyErrorCode::Research(ResearchErrorCode::ProviderUnknown) => {
                 CoreError::Unsupported("PROVIDER_UNKNOWN: execution provider state unknown")
             }
-            DiyErrorCode::Research(ResearchErrorCode::SelfReview) => {
-                CoreError::ArtifactVerify("SELF_REVIEW: reviewer must differ from runner and proposer")
-            }
+            DiyErrorCode::Research(ResearchErrorCode::SelfReview) => CoreError::ArtifactVerify(
+                "SELF_REVIEW: reviewer must differ from runner and proposer",
+            ),
             DiyErrorCode::Research(ResearchErrorCode::PowerRevoked) => {
                 CoreError::ArtifactVerify("POWER_REVOKED: authorization grant revoked")
             }
@@ -285,7 +285,9 @@ impl DiyActionError {
             DiyErrorCode::ReadinessBlocked => CoreError::Config(
                 "E_ARTIFACT_READINESS_BLOCKED: MetadataOnly or unbound ops cannot execute",
             ),
-            DiyErrorCode::InvalidRequest => CoreError::Config("E_INVALID_REQUEST: invalid DIY request"),
+            DiyErrorCode::InvalidRequest => {
+                CoreError::Config("E_INVALID_REQUEST: invalid DIY request")
+            }
         }
     }
 
@@ -668,7 +670,11 @@ impl DiyActionPlan {
         push_json_str(&mut out, self.request.kind.name());
         out.push_str(",\"plan_id\":");
         push_json_str(&mut out, &self.plan_id);
-        let _ = write!(out, ",\"plan_revision\":{},\"preview\":", self.plan_revision);
+        let _ = write!(
+            out,
+            ",\"plan_revision\":{},\"preview\":",
+            self.plan_revision
+        );
         out.push_str(&self.preview.to_canonical_json());
         out.push_str(",\"schema\":");
         push_json_str(&mut out, &self.schema);
@@ -693,6 +699,34 @@ pub struct DiyActionReceipt {
 }
 
 impl DiyActionReceipt {
+    /// Returns `true` when this receipt is in an immutable terminal state
+    /// (`completed`, `failed`, or `cancelled`).
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.status.as_str(), "completed" | "failed" | "cancelled")
+    }
+
+    /// Transitions a non-terminal receipt to `cancelled`. Terminal states (`completed`,
+    /// `failed`, `cancelled`) are strictly immutable and return HTTP `409 Conflict`.
+    pub fn try_cancel(&mut self, request_id: impl Into<String>) -> Result<(), Box<DiyActionError>> {
+        if self.is_terminal() {
+            return Err(Box::new(DiyActionError::new(
+                DiyErrorCode::Compose(ComposeErrorCode::StaleSnapshot),
+                format!(
+                    "cannot cancel receipt `{}` in terminal state `{}`",
+                    self.receipt_id, self.status
+                ),
+                "receipt.status",
+                "planned | queued | running",
+                self.status.clone(),
+                request_id,
+                Some(self.receipt_id.clone()),
+            )));
+        }
+        self.status = "cancelled".to_string();
+        Ok(())
+    }
+
     #[must_use]
     pub fn to_canonical_json(&self) -> String {
         let mut out = String::with_capacity(384);
@@ -929,18 +963,16 @@ impl DiyActionEngine {
                 reference_path,
                 candidate_path,
                 ..
-            } => {
-                if reference_path.trim().is_empty() || candidate_path.trim().is_empty() {
-                    blocking.push(DiyActionError::new(
-                        DiyErrorCode::InvalidRequest,
-                        "compare requires non-empty reference_path and candidate_path",
-                        "action.compare",
-                        "both reference_path and candidate_path",
-                        format!("ref={reference_path:?} cand={candidate_path:?}"),
-                        &req.request_id,
-                        Some(semantic_digest.clone()),
-                    ));
-                }
+            } if reference_path.trim().is_empty() || candidate_path.trim().is_empty() => {
+                blocking.push(DiyActionError::new(
+                    DiyErrorCode::InvalidRequest,
+                    "compare requires non-empty reference_path and candidate_path",
+                    "action.compare",
+                    "both reference_path and candidate_path",
+                    format!("ref={reference_path:?} cand={candidate_path:?}"),
+                    &req.request_id,
+                    Some(semantic_digest.clone()),
+                ));
             }
             _ => {}
         }
@@ -976,10 +1008,10 @@ impl DiyActionEngine {
     }
 
     /// Validates that a compiled [`DiyActionPlan`] is executable (zero blocking diagnostics).
-    pub fn validate(plan: &DiyActionPlan) -> Result<(), DiyActionError> {
+    pub fn validate(plan: &DiyActionPlan) -> Result<(), Box<DiyActionError>> {
         let recomputed = plan.request.semantic_digest();
         if recomputed != plan.semantic_digest {
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::Compose(ComposeErrorCode::WeightDigest),
                 "plan semantic_digest does not match request payload",
                 "plan.semantic_digest",
@@ -987,13 +1019,13 @@ impl DiyActionEngine {
                 plan.semantic_digest.clone(),
                 &plan.request.request_id,
                 Some(plan.plan_id.clone()),
-            ));
+            )));
         }
         if !plan.preview.can_execute {
             if let Some(first) = plan.preview.blocking_diagnostics.first() {
-                return Err(first.clone());
+                return Err(Box::new(first.clone()));
             }
-            return Err(DiyActionError::new(
+            return Err(Box::new(DiyActionError::new(
                 DiyErrorCode::ReadinessBlocked,
                 "plan is marked non-executable",
                 "preview.can_execute",
@@ -1001,23 +1033,217 @@ impl DiyActionEngine {
                 "false",
                 &plan.request.request_id,
                 Some(plan.plan_id.clone()),
-            ));
+            )));
         }
         Ok(())
     }
 
+    /// Validates that `plan.request.parent_path` exists and is readable on disk when required
+    /// by an executable action or explicitly supplied by the caller.
+    pub fn validate_parent_path_readable(plan: &DiyActionPlan) -> Result<(), Box<DiyActionError>> {
+        let raw = plan.request.parent_path.trim();
+        if raw.is_empty() {
+            if plan.request.kind.requires_executable_artifact() {
+                return Err(Box::new(DiyActionError::new(
+                    DiyErrorCode::ReadinessBlocked,
+                    format!(
+                        "action `{}` requires an existing readable parent_path on disk",
+                        plan.request.kind.name()
+                    ),
+                    "parent_path",
+                    "existing readable file or directory",
+                    "<empty>",
+                    &plan.request.request_id,
+                    Some(plan.plan_id.clone()),
+                )));
+            }
+            return Ok(());
+        }
+        let path = Path::new(raw);
+        let meta = std::fs::metadata(path).map_err(|e| {
+            Box::new(DiyActionError::new(
+                DiyErrorCode::ReadinessBlocked,
+                format!("parent_path `{raw}` does not exist or is unreadable: {e}"),
+                "parent_path",
+                "existing readable file or directory",
+                raw,
+                &plan.request.request_id,
+                Some(plan.plan_id.clone()),
+            ))
+        })?;
+        let readable = if meta.is_dir() {
+            std::fs::read_dir(path).is_ok()
+        } else if meta.is_file() {
+            std::fs::File::open(path).is_ok()
+        } else {
+            false
+        };
+        if !readable {
+            return Err(Box::new(DiyActionError::new(
+                DiyErrorCode::ReadinessBlocked,
+                format!("parent_path `{raw}` is not readable"),
+                "parent_path",
+                "readable file or directory",
+                raw,
+                &plan.request.request_id,
+                Some(plan.plan_id.clone()),
+            )));
+        }
+        Ok(())
+    }
+
+    /// Computes a verified SHA-256 digest from actual bytes on disk at `path`.
+    /// For a regular file, returns the exact SHA-256 of its non-empty bytes.
+    /// For a directory, walks all regular files in deterministic sorted relative-path order,
+    /// rejecting empty directories and hashing real file bytes.
+    pub fn compute_artifact_sha256(path: &Path) -> CoreResult<String> {
+        let meta = std::fs::metadata(path).map_err(|_| {
+            CoreError::ArtifactVerify("output artifact path does not exist or is unreadable")
+        })?;
+        if meta.is_file() {
+            let bytes = std::fs::read(path).map_err(|e| {
+                CoreError::IoError(format!("read artifact {}: {e}", path.display()))
+            })?;
+            if bytes.is_empty() {
+                return Err(CoreError::ArtifactVerify(
+                    "output artifact file is empty (0 bytes)",
+                ));
+            }
+            return Ok(sha256_hex(&bytes));
+        }
+        if meta.is_dir() {
+            let mut rel_files: Vec<(String, PathBuf)> = Vec::new();
+            collect_dir_files_recursive(path, path, &mut rel_files)?;
+            if rel_files.is_empty() {
+                return Err(CoreError::ArtifactVerify(
+                    "output artifact directory is empty (no files written)",
+                ));
+            }
+            rel_files.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut manifest = Vec::with_capacity(rel_files.len().saturating_mul(96));
+            manifest.extend_from_slice(b"tv-artifact-dir-sha256/v1\n");
+            for (rel, full) in rel_files {
+                let bytes = std::fs::read(&full).map_err(|e| {
+                    CoreError::IoError(format!("read artifact {}: {e}", full.display()))
+                })?;
+                let file_sha = sha256_hex(&bytes);
+                let line = format!("{rel}\t{}\t{file_sha}\n", bytes.len());
+                manifest.extend_from_slice(line.as_bytes());
+            }
+            return Ok(sha256_hex(&manifest));
+        }
+        Err(CoreError::ArtifactVerify(
+            "output artifact path is neither a regular file nor a directory",
+        ))
+    }
+
+    /// Creates a non-terminal `"planned"` receipt for read-only / preview plans without
+    /// fabricating `"completed"` status or synthetic output digests.
+    pub fn planned_receipt(plan: &DiyActionPlan) -> Result<DiyActionReceipt, Box<DiyActionError>> {
+        Self::validate(plan)?;
+        let receipt_seed = format!("{}|{}|planned", plan.plan_id, plan.semantic_digest);
+        let receipt_id = format!("rcpt-{}", &sha256_hex(receipt_seed.as_bytes())[..16]);
+        Ok(DiyActionReceipt {
+            schema: TV_DIY_ACTION_SCHEMA_V1.to_string(),
+            receipt_id,
+            plan_id: plan.plan_id.clone(),
+            semantic_digest: plan.semantic_digest.clone(),
+            status: "planned".to_string(),
+            output_digest: None,
+            rollback_digest: None,
+            error: None,
+        })
+    }
+
+    /// Creates a terminal immutable `"failed"` receipt preserving the structured diagnostic.
+    #[must_use]
+    pub fn failed_receipt(plan: &DiyActionPlan, err: DiyActionError) -> DiyActionReceipt {
+        let receipt_seed = format!(
+            "{}|{}|failed|{}",
+            plan.plan_id,
+            plan.semantic_digest,
+            err.code.code_str()
+        );
+        let receipt_id = format!("rcpt-{}", &sha256_hex(receipt_seed.as_bytes())[..16]);
+        DiyActionReceipt {
+            schema: TV_DIY_ACTION_SCHEMA_V1.to_string(),
+            receipt_id,
+            plan_id: plan.plan_id.clone(),
+            semantic_digest: plan.semantic_digest.clone(),
+            status: "failed".to_string(),
+            output_digest: None,
+            rollback_digest: None,
+            error: Some(err),
+        }
+    }
+
+    /// Executes a preflight-validated plan whose runner writes a real artifact to disk,
+    /// verifies that `parent_path` exists and is readable before running, verifies the written
+    /// output artifact exists on disk, computes its real content SHA-256 from written bytes,
+    /// and ONLY transitions to `"completed"` after verification succeeds.
+    pub fn execute_with_verified_artifact<F>(
+        plan: &DiyActionPlan,
+        runner: F,
+    ) -> Result<DiyActionReceipt, Box<DiyActionError>>
+    where
+        F: FnOnce(&DiyActionPlan) -> CoreResult<(PathBuf, Option<String>)>,
+    {
+        Self::validate(plan)?;
+        Self::validate_parent_path_readable(plan)?;
+        let (artifact_path, rollback_digest) = runner(plan).map_err(|err| {
+            Box::new(DiyActionError::from_core_error(
+                &err,
+                &plan.request.request_id,
+            ))
+        })?;
+        let output_digest = Self::compute_artifact_sha256(&artifact_path).map_err(|err| {
+            Box::new(DiyActionError::from_core_error(
+                &err,
+                &plan.request.request_id,
+            ))
+        })?;
+        let receipt_seed = format!(
+            "{}|{}|{}",
+            plan.plan_id, plan.semantic_digest, output_digest
+        );
+        let receipt_id = format!("rcpt-{}", &sha256_hex(receipt_seed.as_bytes())[..16]);
+        Ok(DiyActionReceipt {
+            schema: TV_DIY_ACTION_SCHEMA_V1.to_string(),
+            receipt_id,
+            plan_id: plan.plan_id.clone(),
+            semantic_digest: plan.semantic_digest.clone(),
+            status: "completed".to_string(),
+            output_digest: Some(output_digest),
+            rollback_digest,
+            error: None,
+        })
+    }
+
     /// Executes a preflight-validated plan, producing a signed deterministic [`DiyActionReceipt`].
-    /// Strictly rejects `MetadataOnly` artifacts, unbound operators, or any blocking diagnostic.
+    /// Strictly rejects `MetadataOnly` artifacts, unbound operators, any blocking diagnostic,
+    /// or non-SHA-256 output digests. Callers producing disk artifacts should prefer
+    /// [`Self::execute_with_verified_artifact`] to verify written bytes on disk.
     pub fn execute_with<F>(
         plan: &DiyActionPlan,
         runner: F,
-    ) -> Result<DiyActionReceipt, DiyActionError>
+    ) -> Result<DiyActionReceipt, Box<DiyActionError>>
     where
         F: FnOnce(&DiyActionPlan) -> CoreResult<(String, Option<String>)>,
     {
         Self::validate(plan)?;
         match runner(plan) {
             Ok((output_digest, rollback_digest)) => {
+                if !is_valid_sha256_hex(&output_digest) {
+                    return Err(Box::new(DiyActionError::new(
+                        DiyErrorCode::Research(ResearchErrorCode::ReceiptIncomplete),
+                        "runner returned invalid or empty output_digest (expected 64-hex SHA-256)",
+                        "receipt.output_digest",
+                        "64 lowercase hex characters",
+                        output_digest,
+                        &plan.request.request_id,
+                        Some(plan.plan_id.clone()),
+                    )));
+                }
                 let receipt_seed = format!(
                     "{}|{}|{}",
                     plan.plan_id, plan.semantic_digest, output_digest
@@ -1034,12 +1260,43 @@ impl DiyActionEngine {
                     error: None,
                 })
             }
-            Err(err) => Err(DiyActionError::from_core_error(
+            Err(err) => Err(Box::new(DiyActionError::from_core_error(
                 &err,
                 &plan.request.request_id,
-            )),
+            ))),
         }
     }
+}
+
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn collect_dir_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> CoreResult<()> {
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| CoreError::IoError(format!("read dir {}: {e}", dir.display())))?;
+    for entry_res in entries {
+        let entry = entry_res
+            .map_err(|e| CoreError::IoError(format!("read entry {}: {e}", dir.display())))?;
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)
+            .map_err(|e| CoreError::IoError(format!("stat {}: {e}", path.display())))?;
+        if meta.is_dir() {
+            collect_dir_files_recursive(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
 }
 
 fn estimate_preview_envelope(
@@ -1243,17 +1500,26 @@ mod tests {
         assert_eq!(p_sdk.semantic_digest, p_cli.semantic_digest);
         assert_eq!(p_sdk.semantic_digest, p_http.semantic_digest);
         assert_eq!(p_sdk.plan_id, p_cli.plan_id);
-        assert_eq!(p_sdk.preview.estimated_output_bytes, p_http.preview.estimated_output_bytes);
-        assert_eq!(p_sdk.preview.inverse_patch_bytes, p_cli.preview.inverse_patch_bytes);
+        assert_eq!(
+            p_sdk.preview.estimated_output_bytes,
+            p_http.preview.estimated_output_bytes
+        );
+        assert_eq!(
+            p_sdk.preview.inverse_patch_bytes,
+            p_cli.preview.inverse_patch_bytes
+        );
         assert_eq!(p_sdk.preview.rollback_scope, p_http.preview.rollback_scope);
 
-        let receipt = DiyActionEngine::execute_with(&p_sdk, |_| {
-            Ok(("b".repeat(64), Some("c".repeat(64))))
-        })
-        .unwrap();
+        let receipt =
+            DiyActionEngine::execute_with(&p_sdk, |_| Ok(("b".repeat(64), Some("c".repeat(64)))))
+                .unwrap();
         assert_eq!(receipt.status, "completed");
         assert_eq!(receipt.semantic_digest, p_sdk.semantic_digest);
-        assert!(receipt.to_canonical_json().contains("\"status\":\"completed\""));
+        assert!(
+            receipt
+                .to_canonical_json()
+                .contains("\"status\":\"completed\"")
+        );
 
         // Invalid selection produces identical error code & field_path across all 3 surfaces.
         let mut bad_sdk = sample_exec_req("sdk-bad", "rust-sdk");
@@ -1269,7 +1535,10 @@ mod tests {
         }
         let e_sdk = DiyActionEngine::validate(&DiyActionEngine::plan(bad_sdk)).unwrap_err();
         let e_http = DiyActionEngine::validate(&DiyActionEngine::plan(bad_http)).unwrap_err();
-        assert_eq!(e_sdk.code, DiyErrorCode::Research(ResearchErrorCode::MapNotBijective));
+        assert_eq!(
+            e_sdk.code,
+            DiyErrorCode::Research(ResearchErrorCode::MapNotBijective)
+        );
         assert_eq!(e_sdk.code, e_http.code);
         assert_eq!(e_sdk.field_path, e_http.field_path);
         assert_eq!(e_sdk.exit_code(), 30);
@@ -1280,7 +1549,8 @@ mod tests {
         // 1. MetadataOnly artifact (config-only dir) MUST return can_execute=false and reject execution!
         let mut meta_only = sample_exec_req("req-meta", "ui");
         meta_only.readiness = ArtifactReadiness::MetadataOnly;
-        meta_only.missing_artifacts = vec!["missing weight shards (.safetensors / .gguf)".to_string()];
+        meta_only.missing_artifacts =
+            vec!["missing weight shards (.safetensors / .gguf)".to_string()];
         meta_only.kind = DiyActionKind::Materialize {
             output_format: "gguf_v3".to_string(),
             include_inverse: true,
@@ -1292,10 +1562,8 @@ mod tests {
             plan_meta.preview.blocking_diagnostics[0].code,
             DiyErrorCode::ReadinessBlocked
         );
-        let exec_err = DiyActionEngine::execute_with(&plan_meta, |_| {
-            Ok(("d".repeat(64), None))
-        })
-        .unwrap_err();
+        let exec_err =
+            DiyActionEngine::execute_with(&plan_meta, |_| Ok(("d".repeat(64), None))).unwrap_err();
         assert_eq!(exec_err.code, DiyErrorCode::ReadinessBlocked);
         assert_eq!(exec_err.http_status(), 422);
 
@@ -1326,5 +1594,101 @@ mod tests {
             plan_sealed.preview.blocking_diagnostics[0].http_status(),
             403
         );
+    }
+
+    #[test]
+    fn tv12_verified_artifact_execution_rejects_missing_paths_and_locks_terminal_receipts() {
+        let base = std::env::temp_dir().join(format!("tv12_diy_sdk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let parent_file = base.join("parent.gguf");
+        std::fs::write(&parent_file, b"GGUF_PARENT_PAYLOAD_V1").unwrap();
+
+        // 1. Nonexistent parent_path MUST be rejected before runner executes.
+        let mut missing_parent = sample_exec_req("tv12-missing", "http");
+        missing_parent.parent_path = base
+            .join("does_not_exist.gguf")
+            .to_string_lossy()
+            .into_owned();
+        missing_parent.kind = DiyActionKind::Materialize {
+            output_format: "gguf_v3".to_string(),
+            include_inverse: true,
+        };
+        let plan_missing = DiyActionEngine::plan(missing_parent);
+        let mut ran = false;
+        let err = DiyActionEngine::execute_with_verified_artifact(&plan_missing, |_| {
+            ran = true;
+            Ok((base.join("out.gguf"), None))
+        })
+        .unwrap_err();
+        assert!(!ran, "runner must not execute when parent_path is missing");
+        assert_eq!(err.code, DiyErrorCode::ReadinessBlocked);
+        assert_eq!(err.http_status(), 422);
+
+        // 2. Runner claiming an output path that does not exist (or empty dir) MUST fail.
+        let mut valid_req = sample_exec_req("tv12-valid", "http");
+        valid_req.parent_path = parent_file.to_string_lossy().into_owned();
+        valid_req.kind = DiyActionKind::Materialize {
+            output_format: "gguf_v3".to_string(),
+            include_inverse: false,
+        };
+        let plan_valid = DiyActionEngine::plan(valid_req);
+        let empty_dir = base.join("empty_out_dir");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        let empty_err = DiyActionEngine::execute_with_verified_artifact(&plan_valid, |_| {
+            Ok((empty_dir.clone(), None))
+        })
+        .unwrap_err();
+        assert_eq!(empty_err.http_status(), 422);
+
+        // 3. Real runner writing concrete bytes -> completed with REAL file SHA-256!
+        let out_file = base.join("materialized.gguf");
+        let payload = b"TV12_REAL_MATERIALIZED_GGUF_BYTES_0123456789";
+        let expected_sha = sha256_hex(payload);
+        let mut completed = DiyActionEngine::execute_with_verified_artifact(&plan_valid, |p| {
+            std::fs::write(&out_file, payload).unwrap();
+            Ok((out_file.clone(), Some(p.request.parent_digest.clone())))
+        })
+        .unwrap();
+        assert_eq!(completed.status, "completed");
+        assert_eq!(
+            completed.output_digest.as_deref(),
+            Some(expected_sha.as_str())
+        );
+        assert!(completed.is_terminal());
+
+        // 4. Terminal states (`completed`, `failed`, `cancelled`) are strictly immutable!
+        let cancel_err = completed.try_cancel("tv12-cancel-completed").unwrap_err();
+        assert_eq!(cancel_err.http_status(), 409);
+        assert_eq!(completed.status, "completed");
+
+        let mut planned = DiyActionEngine::planned_receipt(&plan_valid).unwrap();
+        assert_eq!(planned.status, "planned");
+        assert_eq!(planned.output_digest, None);
+        assert!(!planned.is_terminal());
+        planned.try_cancel("tv12-cancel-planned").unwrap();
+        assert_eq!(planned.status, "cancelled");
+        assert!(planned.is_terminal());
+        assert_eq!(
+            planned
+                .try_cancel("tv12-cancel-again")
+                .unwrap_err()
+                .http_status(),
+            409
+        );
+
+        let mut failed = DiyActionEngine::failed_receipt(&plan_valid, *empty_err);
+        assert_eq!(failed.status, "failed");
+        assert!(failed.is_terminal());
+        assert_eq!(
+            failed
+                .try_cancel("tv12-cancel-failed")
+                .unwrap_err()
+                .http_status(),
+            409
+        );
+        assert_eq!(failed.status, "failed");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

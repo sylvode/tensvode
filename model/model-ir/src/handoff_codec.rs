@@ -7,9 +7,9 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 
 use crate::canonical::{canonical_doc_sha256, sha256_hex};
 use crate::handoff::{
-    AHandoffManifest, DataRole, EntryMode, EvidenceKind, HandoffComponentRef,
-    HandoffConstraints, HandoffEvidence, HandoffIdentity, HandoffQualityGate, HandoffStatus,
-    HandoffSurgeryMapRef, HandoffTrainingSpec, TV_HANDOFF_FIXTURE_SCHEMA_V1, TV_HANDOFF_SCHEMA_V1,
+    AHandoffManifest, DataRole, EntryMode, EvidenceKind, HandoffComponentRef, HandoffConstraints,
+    HandoffEvidence, HandoffIdentity, HandoffQualityGate, HandoffStatus, HandoffSurgeryMapRef,
+    HandoffTrainingSpec, TV_HANDOFF_FIXTURE_SCHEMA_V1, TV_HANDOFF_SCHEMA_V1,
 };
 
 /// Scans raw JSON text and rejects any object containing duplicate keys (matching `check_contracts.py`).
@@ -263,9 +263,7 @@ impl AHandoffManifest {
                 self.constraints
                     .coupled_groups
                     .iter()
-                    .map(|g| {
-                        DocValue::Array(g.iter().map(|&x| DocValue::Int(x as i64)).collect())
-                    })
+                    .map(|g| DocValue::Array(g.iter().map(|&x| DocValue::Int(x as i64)).collect()))
                     .collect(),
             ),
         );
@@ -360,7 +358,10 @@ impl AHandoffManifest {
             "engine_version".to_string(),
             DocValue::Str(self.identity.engine_version.clone()),
         );
-        id.insert("family".to_string(), DocValue::Str(self.identity.family.clone()));
+        id.insert(
+            "family".to_string(),
+            DocValue::Str(self.identity.family.clone()),
+        );
         id.insert(
             "graph_semantic_digest".to_string(),
             DocValue::Str(self.identity.graph_semantic_digest.clone()),
@@ -385,7 +386,10 @@ impl AHandoffManifest {
             "template_digest".to_string(),
             DocValue::Str(self.identity.template_digest.clone()),
         );
-        id.insert("tenant".to_string(), DocValue::Str(self.identity.tenant.clone()));
+        id.insert(
+            "tenant".to_string(),
+            DocValue::Str(self.identity.tenant.clone()),
+        );
         id.insert(
             "tokenizer_sha256".to_string(),
             DocValue::Str(self.identity.tokenizer_sha256.clone()),
@@ -505,7 +509,10 @@ impl AHandoffManifest {
             "isolated_reload_match".to_string(),
             DocValue::Bool(self.quality.isolated_reload_match),
         );
-        q.insert("mask_match".to_string(), DocValue::Bool(self.quality.mask_match));
+        q.insert(
+            "mask_match".to_string(),
+            DocValue::Bool(self.quality.mask_match),
+        );
         q.insert(
             "nonzero_hits".to_string(),
             DocValue::Int(self.quality.nonzero_hits as i64),
@@ -592,7 +599,10 @@ impl AHandoffManifest {
             "unrecovered_digest".to_string(),
             DocValue::Str(self.unrecovered_digest.clone()),
         );
-        m.insert("version".to_string(), DocValue::Int(i64::from(self.version)));
+        m.insert(
+            "version".to_string(),
+            DocValue::Int(i64::from(self.version)),
+        );
         DocValue::Table(m)
     }
 
@@ -750,21 +760,21 @@ impl AHandoffManifest {
     }
 
     fn parse_production_doc(doc: &DocValue) -> CoreResult<Self> {
-        let id_doc = doc
-            .get("identity")
-            .ok_or(CoreError::Config("missing `identity` section in handoff JSON"))?;
-        let ev_doc = doc
-            .get("evidence")
-            .ok_or(CoreError::Config("missing `evidence` section in handoff JSON"))?;
-        let cons_doc = doc
-            .get("constraints")
-            .ok_or(CoreError::Config("missing `constraints` section in handoff JSON"))?;
-        let tr_doc = doc
-            .get("training")
-            .ok_or(CoreError::Config("missing `training` section in handoff JSON"))?;
-        let q_doc = doc
-            .get("quality")
-            .ok_or(CoreError::Config("missing `quality` section in handoff JSON"))?;
+        let id_doc = doc.get("identity").ok_or(CoreError::Config(
+            "missing `identity` section in handoff JSON",
+        ))?;
+        let ev_doc = doc.get("evidence").ok_or(CoreError::Config(
+            "missing `evidence` section in handoff JSON",
+        ))?;
+        let cons_doc = doc.get("constraints").ok_or(CoreError::Config(
+            "missing `constraints` section in handoff JSON",
+        ))?;
+        let tr_doc = doc.get("training").ok_or(CoreError::Config(
+            "missing `training` section in handoff JSON",
+        ))?;
+        let q_doc = doc.get("quality").ok_or(CoreError::Config(
+            "missing `quality` section in handoff JSON",
+        ))?;
 
         let mut components = Vec::new();
         if let Some(arr) = doc.get("components").and_then(DocValue::as_array) {
@@ -817,8 +827,9 @@ impl AHandoffManifest {
                         let mut out = Vec::with_capacity(vals.len());
                         for x in vals {
                             out.push(
-                                x.as_usize()
-                                    .ok_or(CoreError::Config("channel index must be unsigned int"))?,
+                                x.as_usize().ok_or(CoreError::Config(
+                                    "channel index must be unsigned int",
+                                ))?,
                             );
                         }
                         channel_indices.push(out);
@@ -856,9 +867,9 @@ impl AHandoffManifest {
         let mut mutex_pairs = Vec::new();
         if let Some(marr) = cons_doc.get("mutex_pairs").and_then(DocValue::as_array) {
             for pair in marr {
-                let items = pair
-                    .as_array()
-                    .ok_or(CoreError::Config("mutex_pairs entry must be 2-element array"))?;
+                let items = pair.as_array().ok_or(CoreError::Config(
+                    "mutex_pairs entry must be 2-element array",
+                ))?;
                 if items.len() != 2 {
                     return Err(CoreError::Config("mutex_pairs entry must have 2 elements"));
                 }
@@ -963,38 +974,42 @@ impl AHandoffManifest {
     }
 }
 
-/// Validates an [`AHandoffManifest`] against all formal A->B admission rules (`A4.10`, Spec §8.1).
-
 fn req_str(doc: &DocValue, key: &str) -> CoreResult<String> {
     doc.get(key)
         .and_then(DocValue::as_str)
         .map(ToOwned::to_owned)
-        .ok_or(CoreError::Config("missing required string field in handoff JSON"))
+        .ok_or(CoreError::Config(
+            "missing required string field in handoff JSON",
+        ))
 }
 
 fn req_bool(doc: &DocValue, key: &str) -> CoreResult<bool> {
     doc.get(key)
         .and_then(DocValue::as_bool)
-        .ok_or(CoreError::Config("missing required bool field in handoff JSON"))
+        .ok_or(CoreError::Config(
+            "missing required bool field in handoff JSON",
+        ))
 }
 
 fn req_u64(doc: &DocValue, key: &str) -> CoreResult<u64> {
     doc.get(key)
         .and_then(DocValue::as_i64)
         .and_then(|v| u64::try_from(v).ok())
-        .ok_or(CoreError::Config("missing required unsigned integer in handoff JSON"))
+        .ok_or(CoreError::Config(
+            "missing required unsigned integer in handoff JSON",
+        ))
 }
 
 fn req_usize(doc: &DocValue, key: &str) -> CoreResult<usize> {
     doc.get(key)
         .and_then(DocValue::as_usize)
-        .ok_or(CoreError::Config("missing required usize field in handoff JSON"))
+        .ok_or(CoreError::Config(
+            "missing required usize field in handoff JSON",
+        ))
 }
 
 fn parse_str_array(doc: &DocValue, key: &str) -> Vec<String> {
-    doc.get(key)
-        .map(parse_str_array_val)
-        .unwrap_or_default()
+    doc.get(key).map(parse_str_array_val).unwrap_or_default()
 }
 
 fn parse_str_array_val(val: &DocValue) -> Vec<String> {
@@ -1011,13 +1026,14 @@ fn parse_usize_array(doc: &DocValue, key: &str) -> CoreResult<Vec<usize>> {
     let arr = doc
         .get(key)
         .and_then(DocValue::as_array)
-        .ok_or(CoreError::Config("missing required integer array in handoff JSON"))?;
+        .ok_or(CoreError::Config(
+            "missing required integer array in handoff JSON",
+        ))?;
     let mut out = Vec::with_capacity(arr.len());
     for v in arr {
-        out.push(
-            v.as_usize()
-                .ok_or(CoreError::Config("expected unsigned integer in handoff array"))?,
-        );
+        out.push(v.as_usize().ok_or(CoreError::Config(
+            "expected unsigned integer in handoff array",
+        ))?);
     }
     Ok(out)
 }
@@ -1036,4 +1052,3 @@ fn parse_data_roles(doc: &DocValue, key: &str) -> CoreResult<Vec<DataRole>> {
     }
     Ok(out)
 }
-

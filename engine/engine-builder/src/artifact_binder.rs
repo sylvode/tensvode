@@ -328,8 +328,9 @@ impl StrictArtifactBinder {
         let reader = match reader_res {
             Ok(r) => r,
             Err(_) => {
-                missing_reasons
-                    .push("full GGUF payload bounds validation failed; header-only view".to_string());
+                missing_reasons.push(
+                    "full GGUF payload bounds validation failed; header-only view".to_string(),
+                );
                 ShardedGgufReader::open_header_only(path)?
             }
         };
@@ -350,7 +351,8 @@ impl StrictArtifactBinder {
         let (shards, aggregate_content_sha256) = hash_all_shards_streaming(&shard_paths, &reader)?;
         let (tok_opt, tok_vocab_opt) = extract_gguf_real_tokenizer_digest(&reader, path)?;
         if tok_opt.is_none() {
-            missing_reasons.push("missing real tokenizer (no embedded tokens or tokenizer.json)".to_string());
+            missing_reasons
+                .push("missing real tokenizer (no embedded tokens or tokenizer.json)".to_string());
         }
         let chat_template_sha256 = gguf_meta_str(meta, "tokenizer.chat_template")
             .filter(|s| !s.is_empty())
@@ -472,13 +474,16 @@ impl StrictArtifactBinder {
             ))?;
         let num_layers = gguf_meta_usize(meta, &format!("{arch}.block_count"))
             .filter(|&v| v > 0)
-            .ok_or(CoreError::Config("GGUF missing positive <arch>.block_count"))?;
-        let declared_context_len = gguf_meta_usize(meta, &format!("{arch}.context_length"));
-        let vocab_size = gguf_vocab_size(&reader, &arch)
-            .filter(|&v| v > 0)
             .ok_or(CoreError::Config(
-                "GGUF missing positive vocab_size from metadata or token_embd.weight",
+                "GGUF missing positive <arch>.block_count",
             ))?;
+        let declared_context_len = gguf_meta_usize(meta, &format!("{arch}.context_length"));
+        let vocab_size =
+            gguf_vocab_size(&reader, &arch)
+                .filter(|&v| v > 0)
+                .ok_or(CoreError::Config(
+                    "GGUF missing positive vocab_size from metadata or token_embd.weight",
+                ))?;
 
         // 3. Verify every tensor span in every shard with checked arithmetic and zero overlap.
         let mut shard_file_lens = Vec::with_capacity(ordered_shards.len());
@@ -528,10 +533,9 @@ impl StrictArtifactBinder {
                 ));
             }
             let byte_len_u64 = loc.byte_len as u64;
-            let end_off = loc
-                .file_byte_offset
-                .checked_add(byte_len_u64)
-                .ok_or(CoreError::ArtifactCorrupted("GGUF tensor end offset overflow"))?;
+            let end_off = loc.file_byte_offset.checked_add(byte_len_u64).ok_or(
+                CoreError::ArtifactCorrupted("GGUF tensor end offset overflow"),
+            )?;
             if end_off > shard_file_lens[loc.shard_idx] {
                 return Err(CoreError::ArtifactCorrupted(
                     "GGUF tensor byte span extends past shard EOF (truncated shard)",
@@ -554,7 +558,8 @@ impl StrictArtifactBinder {
         }
 
         // 4. Compute full streaming SHA-256 of EVERY shard (not just shard 0!).
-        let (shards, aggregate_content_sha256) = hash_all_shards_streaming(&ordered_shards, &reader)?;
+        let (shards, aggregate_content_sha256) =
+            hash_all_shards_streaming(&ordered_shards, &reader)?;
 
         // 5. Verify required core weights (embedding, final norm, and layer router/weights).
         verify_gguf_required_weights(&reader, &arch, hidden_dim, num_layers, vocab_size)?;
@@ -683,7 +688,8 @@ impl StrictArtifactBinder {
         let mut missing_reasons = Vec::new();
         let shard_files = discover_safetensors_in_dir(dir)?;
         if shard_files.is_empty() {
-            missing_reasons.push("config-only directory: zero .safetensors shards present".to_string());
+            missing_reasons
+                .push("config-only directory: zero .safetensors shards present".to_string());
         }
 
         // Check optional model.safetensors.index.json shard completeness.
@@ -840,15 +846,24 @@ impl StrictArtifactBinder {
             )));
         }
 
-        let hidden_dim = parsed.hidden_dim.filter(|&v| v > 0).ok_or(CoreError::Config(
-            "HF config.json missing positive hidden_size",
-        ))?;
-        let num_layers = parsed.num_layers.filter(|&v| v > 0).ok_or(CoreError::Config(
-            "HF config.json missing positive num_hidden_layers",
-        ))?;
-        let vocab_size = parsed.vocab_size.filter(|&v| v > 0).ok_or(CoreError::Config(
-            "HF config.json missing positive vocab_size",
-        ))?;
+        let hidden_dim = parsed
+            .hidden_dim
+            .filter(|&v| v > 0)
+            .ok_or(CoreError::Config(
+                "HF config.json missing positive hidden_size",
+            ))?;
+        let num_layers = parsed
+            .num_layers
+            .filter(|&v| v > 0)
+            .ok_or(CoreError::Config(
+                "HF config.json missing positive num_hidden_layers",
+            ))?;
+        let vocab_size = parsed
+            .vocab_size
+            .filter(|&v| v > 0)
+            .ok_or(CoreError::Config(
+                "HF config.json missing positive vocab_size",
+            ))?;
 
         let shard_files = discover_safetensors_in_dir(dir)?;
         if shard_files.is_empty() {
@@ -941,11 +956,11 @@ impl StrictArtifactBinder {
         // Cross-check index weight_map against actually bound tensors.
         if let Some(ref wm) = expected_weight_map {
             for (tensor_name, declared_shard) in wm {
-                let bound = bound_tensors.get(tensor_name).ok_or(
-                    CoreError::ArtifactCorrupted(
+                let bound = bound_tensors
+                    .get(tensor_name)
+                    .ok_or(CoreError::ArtifactCorrupted(
                         "tensor declared in safetensors index missing from shards",
-                    ),
-                )?;
+                    ))?;
                 let actual_name = bound
                     .shard_path
                     .file_name()
@@ -1066,13 +1081,8 @@ pub fn bind_artifact_strict(path: &Path) -> CoreResult<BoundArtifact> {
     StrictArtifactBinder::new().bind_artifact_strict(path)
 }
 
-
 #[path = "artifact_shard_verify.rs"]
 mod artifact_shard_verify;
-pub(crate) use artifact_shard_verify::{
-    discover_all_gguf_shards, extract_gguf_embedded_tokenizer_full_sha256,
-    hash_all_shards_streaming, parse_hf_config_fields,
-};
 use artifact_shard_verify::{
     aggregate_hashes_from_paths, classify_gguf_family, discover_gguf_files_in_dir,
     discover_safetensors_in_dir, extract_gguf_real_tokenizer_digest,
@@ -1081,6 +1091,10 @@ use artifact_shard_verify::{
     inspect_safetensors_shard_headers, is_family_executable, path_model_name,
     tokenizer_vocab_compatible, validate_safetensors_shard_strict, verify_gguf_required_weights,
     verify_gguf_split_completeness, verify_hf_required_weights,
+};
+pub(crate) use artifact_shard_verify::{
+    discover_all_gguf_shards, extract_gguf_embedded_tokenizer_full_sha256,
+    hash_all_shards_streaming, parse_hf_config_fields,
 };
 
 #[cfg(test)]

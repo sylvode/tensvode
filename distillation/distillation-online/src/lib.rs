@@ -204,11 +204,8 @@ pub fn run_online_distillation_step_masked(
             .iter()
             .map(|c| c.teacher_valid)
             .sum::<usize>();
-    let global_hard_count = local_hard
-        + peer_rank_counts
-            .iter()
-            .map(|c| c.hard_valid)
-            .sum::<usize>();
+    let global_hard_count =
+        local_hard + peer_rank_counts.iter().map(|c| c.hard_valid).sum::<usize>();
     let global_feature_count = local_feature
         + peer_rank_counts
             .iter()
@@ -242,33 +239,32 @@ pub fn run_online_distillation_step_masked(
     }
 
     // Validate hidden feature targets explicitly whenever feature objective is active!
-    let feature_pair: Option<(&[f32], &[f32], usize)> = if cfg.alpha_feature > 0.0
-        && global_feature_count > 0
-    {
-        match (taps.final_norm_hidden.as_deref(), student_final_hidden) {
-            (Some(th), Some(sh))
-                if !th.is_empty() && th.len() == sh.len() && th.len() % step_len == 0 =>
-            {
-                if th.iter().any(|v| !v.is_finite()) || sh.iter().any(|v| !v.is_finite()) {
-                    return Err(CoreError::NumericalFault(
-                        "non-finite hidden features in online distillation",
-                    ));
+    let feature_pair: Option<(&[f32], &[f32], usize)> =
+        if cfg.alpha_feature > 0.0 && global_feature_count > 0 {
+            match (taps.final_norm_hidden.as_deref(), student_final_hidden) {
+                (Some(th), Some(sh))
+                    if !th.is_empty() && th.len() == sh.len() && th.len() % step_len == 0 =>
+                {
+                    if th.iter().any(|v| !v.is_finite()) || sh.iter().any(|v| !v.is_finite()) {
+                        return Err(CoreError::NumericalFault(
+                            "non-finite hidden features in online distillation",
+                        ));
+                    }
+                    Some((th, sh, th.len() / step_len))
                 }
-                Some((th, sh, th.len() / step_len))
-            }
-            _ => {
-                if masks.feature_requirement == ObjectiveRequirement::Required {
-                    return Err(CoreError::InvalidLayout(
-                        "missing or mismatched hidden feature targets for active feature loss",
-                    ));
+                _ => {
+                    if masks.feature_requirement == ObjectiveRequirement::Required {
+                        return Err(CoreError::InvalidLayout(
+                            "missing or mismatched hidden feature targets for active feature loss",
+                        ));
+                    }
+                    skipped_optional.push("feature_missing_buffer");
+                    None
                 }
-                skipped_optional.push("feature_missing_buffer");
-                None
             }
-        }
-    } else {
-        None
-    };
+        } else {
+            None
+        };
 
     let any_active = (cfg.alpha_kl > 0.0 && global_teacher_count > 0)
         || (cfg.alpha_hard_ce > 0.0 && global_hard_count > 0)
@@ -561,11 +557,27 @@ mod tests {
             sp[i] += eps;
             sm[i] -= eps;
             let lp = run_online_distillation_step(
-                &MockTeacher, b"PURE_KD", &tap_spec, &sp, None, &[None, None], &pure_kd_cfg,
-            ).unwrap().total_loss;
+                &MockTeacher,
+                b"PURE_KD",
+                &tap_spec,
+                &sp,
+                None,
+                &[None, None],
+                &pure_kd_cfg,
+            )
+            .unwrap()
+            .total_loss;
             let lm = run_online_distillation_step(
-                &MockTeacher, b"PURE_KD", &tap_spec, &sm, None, &[None, None], &pure_kd_cfg,
-            ).unwrap().total_loss;
+                &MockTeacher,
+                b"PURE_KD",
+                &tap_spec,
+                &sm,
+                None,
+                &[None, None],
+                &pure_kd_cfg,
+            )
+            .unwrap()
+            .total_loss;
             let fd = (lp - lm) / (2.0 * f64::from(eps));
             assert!((res.d_student_logits[i] - fd).abs() < 1e-3, "idx={i}");
         }
@@ -634,17 +646,20 @@ mod tests {
             hard_ce_requirement: ObjectiveRequirement::Required,
             feature_requirement: ObjectiveRequirement::Optional,
         };
-        assert!(run_online_distillation_step_masked(
-            &MockTeacher,
-            b"REQ",
-            &tap_spec,
-            &s_logits,
-            None,
-            &[None, None],
-            &req_missing,
-            &[],
-            &cfg,
-        ).is_err());
+        assert!(
+            run_online_distillation_step_masked(
+                &MockTeacher,
+                b"REQ",
+                &tap_spec,
+                &s_logits,
+                None,
+                &[None, None],
+                &req_missing,
+                &[],
+                &cfg,
+            )
+            .is_err()
+        );
 
         // 2. Missing hidden feature buffer when alpha_feature > 0.0 & Required MUST be rejected (not silent 0)!
         let feat_cfg = DistillationConfig {
@@ -653,15 +668,18 @@ mod tests {
             alpha_hard_ce: 0.0,
             alpha_feature: 0.5,
         };
-        assert!(run_online_distillation_step(
-            &MockTeacher,
-            b"FEAT",
-            &tap_spec,
-            &s_logits,
-            None, // missing student hidden!
-            &[None, None],
-            &feat_cfg,
-        ).is_err());
+        assert!(
+            run_online_distillation_step(
+                &MockTeacher,
+                b"FEAT",
+                &tap_spec,
+                &s_logits,
+                None, // missing student hidden!
+                &[None, None],
+                &feat_cfg,
+            )
+            .is_err()
+        );
 
         // 3. All denominators == 0 -> zero_denominator_noop == true, ZERO state mutations,
         //    and verify_zero_denom_no_mutation rejects any illegal mutation!

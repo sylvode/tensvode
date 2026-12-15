@@ -223,13 +223,8 @@ pub fn execute_step_with_tap_budget(
     let available = available_sites_for_model(model);
 
     // 1. Pre-execution budget & site check BEFORE running model or allocating tap buffers!
-    let budget_plan = TapBudgetPlanner::plan(
-        requests,
-        &available,
-        tokens.len(),
-        valid_tokens,
-        limits,
-    )?;
+    let budget_plan =
+        TapBudgetPlanner::plan(requests, &available, tokens.len(), valid_tokens, limits)?;
 
     let mut ctx = ExecutionContext::eager();
     if !budget_plan.probes_enabled || budget_plan.active_observers.is_empty() {
@@ -516,7 +511,10 @@ mod tests {
         let c1 = &rep_enabled.captures[1];
         assert_eq!(c1.observer_id, "obs_epi");
         assert_eq!(c1.selected_tokens, 1);
-        assert_eq!(c1.data_f32, staged_enabled.final_hidden[2 * h_dim..3 * h_dim]);
+        assert_eq!(
+            c1.data_f32,
+            staged_enabled.final_hidden[2 * h_dim..3 * h_dim]
+        );
         assert_eq!(
             rep_enabled.telemetry.extra_readback_bytes,
             c0.readback_bytes + c1.readback_bytes
@@ -634,7 +632,10 @@ mod tests {
             true,
         )
         .unwrap_err();
-        assert_eq!(err_port.compose_code(), Some(ComposeErrorCode::ValueUnknown));
+        assert_eq!(
+            err_port.compose_code(),
+            Some(ComposeErrorCode::ValueUnknown)
+        );
         assert_eq!(committed_state.materialized_len, 0);
     }
 }

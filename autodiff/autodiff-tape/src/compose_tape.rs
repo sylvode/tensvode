@@ -226,7 +226,11 @@ impl ComposeTapeCheckpoint {
         for (k, vals) in &self.params {
             pm.insert(
                 k.clone(),
-                DocValue::Array(vals.iter().map(|&v| DocValue::Float(f64::from(v))).collect()),
+                DocValue::Array(
+                    vals.iter()
+                        .map(|&v| DocValue::Float(f64::from(v)))
+                        .collect(),
+                ),
             );
         }
         let mut root = BTreeMap::new();
@@ -239,7 +243,10 @@ impl ComposeTapeCheckpoint {
             DocValue::Str(self.graph_semantic_digest.clone()),
         );
         root.insert("params".to_string(), DocValue::Table(pm));
-        root.insert("plan_digest".to_string(), DocValue::Str(self.plan_digest.clone()));
+        root.insert(
+            "plan_digest".to_string(),
+            DocValue::Str(self.plan_digest.clone()),
+        );
         root.insert("step".to_string(), DocValue::Int(self.step as i64));
         fs::write(path, DocValue::Table(root).to_canonical_json())
             .map_err(|e| CoreError::IoError(format!("write ckpt {}: {e}", path.display())))
@@ -288,7 +295,9 @@ impl ComposeTapeCheckpoint {
             doc.get(k)
                 .and_then(DocValue::as_str)
                 .map(ToOwned::to_owned)
-                .ok_or(CoreError::ArtifactCorrupted("missing field in compose checkpoint"))
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing field in compose checkpoint",
+                ))
         };
         let graph_semantic_digest = req_str("graph_semantic_digest")?;
         let plan_digest = req_str("plan_digest")?;
@@ -307,15 +316,18 @@ impl ComposeTapeCheckpoint {
                     "graph={expected_graph_digest} plan={} sig={expected_ckpt_sig}",
                     expected_plan_digest.unwrap_or("*")
                 ),
-                format!("graph={graph_semantic_digest} plan={plan_digest} sig={checkpoint_signature}"),
+                format!(
+                    "graph={graph_semantic_digest} plan={plan_digest} sig={checkpoint_signature}"
+                ),
                 "resume only from a checkpoint bound to the exact same VerifiedGraph & TrainingPlan",
             )));
         }
-        let step = doc
-            .get("step")
-            .and_then(DocValue::as_usize)
-            .ok_or(CoreError::ArtifactCorrupted("missing step in compose checkpoint"))?
-            as u64;
+        let step =
+            doc.get("step")
+                .and_then(DocValue::as_usize)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing step in compose checkpoint",
+                ))? as u64;
         let params_tbl = doc
             .get("params")
             .and_then(DocValue::as_table)
@@ -366,7 +378,10 @@ mod tests {
             .zip(d_y.iter())
             .map(|((&a, &b), &g)| ((a - b) / (2.0 * eps)) * g)
             .sum();
-        assert!((d_gate - fd_gate).abs() < 1e-3, "d_gate={d_gate} fd={fd_gate}");
+        assert!(
+            (d_gate - fd_gate).abs() < 1e-3,
+            "d_gate={d_gate} fd={fd_gate}"
+        );
         assert_eq!(d_x.len(), 3);
         assert_eq!(d_w.len(), 9);
 
@@ -383,6 +398,12 @@ mod tests {
         let v = vec![0.6, -0.4, 0.2, 0.7];
         let d_o = vec![1.0, -0.5, 0.25, 0.75];
         let (o, dq, dk, dv) = scaled_dot_attention_fwd_bwd(&q, &k, &v, 2, 2, &d_o).unwrap();
-        assert!(o.iter().chain(&dq).chain(&dk).chain(&dv).all(|x| x.is_finite()));
+        assert!(
+            o.iter()
+                .chain(&dq)
+                .chain(&dk)
+                .chain(&dv)
+                .all(|x| x.is_finite())
+        );
     }
 }

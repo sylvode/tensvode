@@ -671,6 +671,7 @@ pub struct Qwen4ExpGgufEngine {
     resident_gpu: Option<ResidentQwen4MetalDriver>,
     memory_mode: Qwen4MemoryMode,
     strict_shared: bool,
+    degraded_warnings: Vec<String>,
     expert_mask: Option<crate::qwen4_surgery::ExpertLayerMask>,
     model_fingerprint: u64,
     expert_scheduler: Mutex<Option<ExpertScheduler>>,
@@ -755,17 +756,28 @@ impl Qwen4ExpGgufEngine {
             .and_then(|v| v.first().copied())
             .unwrap_or(1.0_f32);
 
+        let mut degraded_warnings = Vec::new();
+        let ple_row_elems = ple_embd.as_ref().map_or(0, |spec| spec.row_elems);
+        if ple_config.is_some() && ple_embd.is_none() {
+            degraded_warnings.push(
+                "degraded_ple: qwen4exp.ple.* declared in metadata but per_layer_token_embd.weight is missing"
+                    .to_string(),
+            );
+        }
         let mut layers = Vec::with_capacity(main_layers);
         for layer_idx in 0..main_layers {
             layers.push(load_qwen4_layer(
                 &reader,
                 layer_idx,
                 hidden_dim,
+                hc_streams,
                 num_q_heads,
                 num_kv_heads,
                 head_dim,
                 ple_config.as_ref(),
+                ple_row_elems,
                 memory_mode,
+                &mut degraded_warnings,
             )?);
         }
 
@@ -828,6 +840,7 @@ impl Qwen4ExpGgufEngine {
             resident_gpu,
             memory_mode,
             strict_shared: false,
+            degraded_warnings,
             expert_mask: None,
             model_fingerprint,
             expert_scheduler: Mutex::new(expert_scheduler),
@@ -835,11 +848,29 @@ impl Qwen4ExpGgufEngine {
         })
     }
 
-    /// Strict fail-closed loader (`A1.10`, `A2.08`): runs [`crate::qwen4_surgery::preflight_qwen4_gguf_strict`],
+    /// Strict fail-closed loader (`A1.10`, `A2.08`, `TV-13`): runs [`crate::qwen4_surgery::preflight_qwen4_gguf_strict`],
     /// requires explicit `expert_count`, `expert_used_count`, real tokenizer, complete shared expert
-    /// branch (`ffn_gate_inp_shexp` length == `H`), real `hc_streams`, and strict MTP verification
-    /// when `nextn_predict_layers > 0`.
+    /// branch (`ffn_gate_inp_shexp` length == `H`), complete PLE tensors when PLE is declared,
+    /// real `hc_streams`, and strict MTP verification when `nextn_predict_layers > 0`.
     pub fn open_with_mode_strict(path: &Path, memory_mode: Qwen4MemoryMode) -> CoreResult<Self> {
+        Self::open_with_mode_strict_inner(path, memory_mode, true)
+    }
+
+    /// Strict fail-closed CPU loader that retains all host layer weights and never moves them
+    /// into a GPU-resident session, enabling stateful CPU evaluation, masking, and layer tracing
+    /// even on Metal/CUDA hosts (`TV-03`, `TV-04`, `TV-18`).
+    pub fn open_with_mode_strict_cpu(
+        path: &Path,
+        memory_mode: Qwen4MemoryMode,
+    ) -> CoreResult<Self> {
+        Self::open_with_mode_strict_inner(path, memory_mode, false)
+    }
+
+    fn open_with_mode_strict_inner(
+        path: &Path,
+        memory_mode: Qwen4MemoryMode,
+        allow_resident_gpu: bool,
+    ) -> CoreResult<Self> {
         let t_load = Instant::now();
         let preflight = crate::qwen4_surgery::preflight_qwen4_gguf_strict(path)?;
         let open_path = crate::qwen4_surgery::resolve_sharded_gguf_path(path);
@@ -857,26 +888,28 @@ impl Qwen4ExpGgufEngine {
         ))?;
         let ple_embd =
             StreamingEmbeddingSpec::from_reader(&reader, "per_layer_token_embd.weight", 0)?;
-        let ple_config = PleConfig::from_metadata(
-            reader.metadata(),
-            ple_embd.as_ref().map_or(0, |spec| spec.row_elems),
-        );
+        let ple_row_elems = ple_embd.as_ref().map_or(0, |spec| spec.row_elems);
+        let ple_config = PleConfig::from_metadata(reader.metadata(), ple_row_elems);
         let ple_embd_scale = read_optional_1d_f32(&reader, "per_layer_token_embd.scale")?
             .and_then(|v| v.first().copied())
             .unwrap_or(1.0_f32);
 
+        let mut degraded_warnings = Vec::new();
         let mut layers = Vec::with_capacity(preflight.main_layers);
         for layer_idx in 0..preflight.main_layers {
             layers.push(load_qwen4_layer_checked(
                 &reader,
                 layer_idx,
                 preflight.hidden_dim,
+                preflight.components.hc_streams,
                 hyperparams.head_count,
                 hyperparams.head_count_kv,
                 hyperparams.head_dim,
                 ple_config.as_ref(),
+                ple_row_elems,
                 memory_mode,
                 true,
+                &mut degraded_warnings,
             )?);
         }
 
@@ -919,12 +952,16 @@ impl Qwen4ExpGgufEngine {
             ple_embd.as_ref(),
             ple_config.as_ref(),
         );
-        let resident_gpu = try_build_resident_gpu_driver(
-            &resident_params,
-            &mut layers,
-            &mut output_hc_module,
-            &mut output_head,
-        )?;
+        let resident_gpu = if allow_resident_gpu {
+            try_build_resident_gpu_driver(
+                &resident_params,
+                &mut layers,
+                &mut output_hc_module,
+                &mut output_head,
+            )?
+        } else {
+            None
+        };
         let model_fingerprint = compute_model_fingerprint(
             &reader,
             &hyperparams.architecture,
@@ -967,11 +1004,27 @@ impl Qwen4ExpGgufEngine {
             resident_gpu,
             memory_mode,
             strict_shared: true,
+            degraded_warnings,
             expert_mask: None,
             model_fingerprint,
             expert_scheduler: Mutex::new(expert_scheduler),
             load_ms: t_load.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    /// Returns any explicit degradation notices recorded during non-strict loading (`TV-13`).
+    #[must_use]
+    pub fn degraded_warnings(&self) -> &[String] {
+        &self.degraded_warnings
+    }
+
+    /// Creates a persistent stateful CPU evaluation session preserving KV cache, Gated DeltaNet
+    /// recurrent + conv1d states, and PLE rolling history across tokens (`TV-03`, `TV-04`).
+    ///
+    /// Fails closed with `CoreError::Unsupported` when host layers were moved into a GPU-resident
+    /// session (`TV-18`) rather than silently running 0 layers.
+    pub fn new_stateful_cpu_session(&self) -> CoreResult<Qwen4CpuEvalSession<'_>> {
+        Qwen4CpuEvalSession::new(self)
     }
 
     /// Configures optional pre-selection logical expert masking (`A1.10`).
@@ -1103,6 +1156,7 @@ impl Qwen4ExpGgufEngine {
             ple_config: self.ple_config.as_ref(),
             ple_embd_scale: self.ple_embd_scale,
             load_ms: self.load_ms,
+            model_fingerprint: self.model_fingerprint,
         }
     }
 
@@ -1539,7 +1593,7 @@ impl Qwen4ExpGgufEngine {
         self.forward_token_compose_hidden_traced(token, pos, layer_states, compute_logits, None)
     }
 
-    fn forward_token_compose_hidden_traced(
+    pub(crate) fn forward_token_compose_hidden_traced(
         &self,
         token: TokenId,
         pos: usize,
@@ -1547,6 +1601,20 @@ impl Qwen4ExpGgufEngine {
         compute_logits: bool,
         mut layer_traces: Option<&mut Vec<Qwen4MoeLayerTrace>>,
     ) -> CoreResult<Qwen4ComposeHiddenOutput> {
+        if self.is_resident_gpu_active()
+            || self.layers.is_empty()
+            || self.layers.len() != self.main_layers
+        {
+            return Err(CoreError::Unsupported(
+                "Qwen4 host CPU forward/compose/trace unavailable when host layers were moved to GPU-resident session (open with open_with_mode_strict_cpu, TV_QWEN4_CPU_REF=1, or StreamingExperts32Gb)",
+            ));
+        }
+        if layer_states.len() != self.layers.len() {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 layer_states length does not match loaded main_layers",
+            ));
+        }
+
         let base_emb = self.token_embd.lookup_row(&self.reader, token.0)?;
         if base_emb.len() != self.hidden_dim {
             return Err(CoreError::InvalidLayout(
@@ -1571,6 +1639,25 @@ impl Qwen4ExpGgufEngine {
             self.layers.iter().zip(layer_states.iter_mut()).enumerate()
         {
             // 1) Per-Layer Embedding (PLE) residual injection (exact n-gram PLE or synthetic fallback)
+            if self.strict_shared
+                && self
+                    .ple_config
+                    .as_ref()
+                    .is_some_and(|cfg| cfg.is_ple_layer(layer_idx))
+                && (self.ple_embd.is_none() || layer.ple.is_none())
+            {
+                return Err(CoreError::compose(
+                    tensvode_core_error::ComposeDiagnostic::new(
+                        tensvode_core_error::ComposeErrorCode::WeightDigest,
+                        "",
+                        Some(format!("blk.{layer_idx}")),
+                        Some(format!("blk.{layer_idx}.ple_key.weight")),
+                        "loaded PLE weights and per_layer_token_embd.weight for declared PLE layer",
+                        "missing PLE weights at strict inference time",
+                        "ensure strict preflight validates all required PLE tensors",
+                    ),
+                ));
+            }
             if let (Some(ple_cfg), Some(ple_spec), Some(ple_weights)) =
                 (&self.ple_config, &self.ple_embd, &layer.ple)
             {
@@ -1672,6 +1759,7 @@ impl Qwen4ExpGgufEngine {
                 expert_output_l2_norms: Vec::new(),
                 router_margin_gap: 0.0,
                 layer_output: Vec::new(),
+                layer_hidden_norm: 0.0,
             };
             let capture_trace = layer_traces.is_some();
             let y_ffn = {
@@ -1691,13 +1779,16 @@ impl Qwen4ExpGgufEngine {
                     capture_trace.then_some(&mut single_trace),
                 )?
             };
-            if let Some(traces) = layer_traces.as_deref_mut() {
-                traces.push(single_trace);
-            }
             if let Some(inj) = &ffn_inject {
                 build_hc_combine(&mut streams, &y_ffn, inj);
             } else {
                 scatter_hc_streams(&mut streams, &y_ffn, layer.ffn_hc_out.as_deref());
+            }
+            if let Some(traces) = layer_traces.as_deref_mut() {
+                let post_layer = mix_hc_streams(&streams, None);
+                single_trace.layer_hidden_norm =
+                    post_layer.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                traces.push(single_trace);
             }
         }
 
@@ -1742,8 +1833,10 @@ impl Qwen4ExpGgufEngine {
 
 #[path = "qwen4_gguf_state.rs"]
 mod qwen4_gguf_state;
-pub use qwen4_gguf_state::Qwen4ComposeHiddenOutput;
 pub(crate) use qwen4_gguf_state::*;
+pub use qwen4_gguf_state::{
+    Qwen4ComposeHiddenOutput, Qwen4CpuEvalSession, Qwen4ObservedLayerRoute, Qwen4ObservedStep,
+};
 
 #[cfg(test)]
 #[path = "qwen4_gguf_tests.rs"]

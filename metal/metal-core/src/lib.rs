@@ -15,13 +15,6 @@ pub use tensvode_metal_kernels::metal_apple_plan::{
     APPLE_PLAN_CONTEXT_BASELINE_1M, AppleHardwareCapabilities, AppleSiliconGpuTier,
     AppleUnifiedMemoryPlan, MemoryPlanRequest,
 };
-pub use tensvode_metal_kernels::metal_sparse_kv_pool::{
-    MetalSparseVirtualKvPool, SparseKvBackingMode, SparseKvPoolConfig,
-};
-pub use tensvode_metal_kernels::metal_weight_repack::{
-    RepackedQ40Matrix, RepackedQ4KMatrix, repack_q4_0_for_apple_simd, repack_q4_k_for_apple_simd,
-    unpack_q4_k_simd_to_ggml,
-};
 pub use tensvode_metal_kernels::metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
     FrozenSlotBinding,
@@ -46,6 +39,13 @@ pub use tensvode_metal_kernels::metal_qwen4_indexer::*;
 pub use tensvode_metal_kernels::metal_qwen4_mtp::*;
 pub use tensvode_metal_kernels::metal_qwen4_prefix_cache::*;
 pub use tensvode_metal_kernels::metal_qwen4_resident::*;
+pub use tensvode_metal_kernels::metal_sparse_kv_pool::{
+    MetalSparseVirtualKvPool, SparseKvBackingMode, SparseKvPoolConfig,
+};
+pub use tensvode_metal_kernels::metal_weight_repack::{
+    RepackedQ4KMatrix, RepackedQ40Matrix, repack_q4_0_for_apple_simd, repack_q4_k_for_apple_simd,
+    unpack_q4_k_simd_to_ggml,
+};
 pub use tensvode_metal_kernels::{
     KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,
     gpu_gated_deltanet_step_f32, gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,

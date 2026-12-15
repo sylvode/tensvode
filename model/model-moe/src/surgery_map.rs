@@ -317,7 +317,10 @@ pub fn route_physical_softmax_first(
     softmax_first_canonical(&surviving, surgery.k)
 }
 
-fn softmax_first_canonical(surviving_asc: &[(usize, f32)], k: usize) -> CoreResult<Vec<(usize, f32)>> {
+fn softmax_first_canonical(
+    surviving_asc: &[(usize, f32)],
+    k: usize,
+) -> CoreResult<Vec<(usize, f32)>> {
     if surviving_asc.len() < k || k == 0 {
         return Err(CoreError::Config(
             "surviving expert count smaller than top-k",
@@ -597,7 +600,8 @@ mod tests {
         let bias8 = [0.0_f32, 1.0, 0.4, 0.9, 0.4, 0.5, 0.2, 0.1];
         let compact_bias4 = [0.0_f32, 0.4, 0.4, 0.1];
         let sig_masked = route_masked_sigmoid_bias(&logits8, &bias8, 5.0, &round1).unwrap();
-        let sig_phys = route_physical_sigmoid_bias(&compact4, &compact_bias4, 5.0, &round1).unwrap();
+        let sig_phys =
+            route_physical_sigmoid_bias(&compact4, &compact_bias4, 5.0, &round1).unwrap();
         assert_eq!(sig_masked, sig_phys);
         let weight_sum: f32 = sig_phys.iter().map(|(_, w)| *w).sum();
         assert!((weight_sum - 5.0).abs() < 1e-5);
@@ -651,22 +655,54 @@ mod tests {
         let logits8 = [1.2_f32, 9.0, 2.5, 8.0, 2.5, 7.0, 6.0, 3.0];
         let illegal_post = simulate_illegal_post_topk_pruning(&logits8, &round1);
         assert!(illegal_post.is_empty()); // Both top-2 (1, 3) were eliminated!
-        assert!(verify_pre_selection_route_contract(&logits8, &illegal_post, &round1, 1e-6).is_err());
+        assert!(
+            verify_pre_selection_route_contract(&logits8, &illegal_post, &round1, 1e-6).is_err()
+        );
 
         // Duplicate IDs rejected.
         assert!(
-            SurgeryMap::from_new_to_old(0, 8, 2, vec![0, 2, 2, 7], vec![2], Vec::new(), true, "a", "a")
-                .is_err()
+            SurgeryMap::from_new_to_old(
+                0,
+                8,
+                2,
+                vec![0, 2, 2, 7],
+                vec![2],
+                Vec::new(),
+                true,
+                "a",
+                "a"
+            )
+            .is_err()
         );
         // Out-of-range ID rejected.
         assert!(
-            SurgeryMap::from_new_to_old(0, 8, 2, vec![0, 2, 4, 8], vec![2], Vec::new(), true, "a", "a")
-                .is_err()
+            SurgeryMap::from_new_to_old(
+                0,
+                8,
+                2,
+                vec![0, 2, 4, 8],
+                vec![2],
+                Vec::new(),
+                true,
+                "a",
+                "a"
+            )
+            .is_err()
         );
         // Missing protected ID rejected.
         assert!(
-            SurgeryMap::from_new_to_old(0, 8, 2, vec![0, 4, 7], vec![2], Vec::new(), true, "a", "a")
-                .is_err()
+            SurgeryMap::from_new_to_old(
+                0,
+                8,
+                2,
+                vec![0, 4, 7],
+                vec![2],
+                Vec::new(),
+                true,
+                "a",
+                "a"
+            )
+            .is_err()
         );
         // Non-bijective old_to_new rejected.
         let mut corrupt = round1.clone();

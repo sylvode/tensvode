@@ -154,6 +154,8 @@ pub struct DdpTrainReport {
     pub base_sha256: String,
     pub backend: String,
     pub world_size: usize,
+    pub requested_topology: crate::shard_schedule::DistributedTopologySpec,
+    pub actual_topology: crate::shard_schedule::DistributedTopologySpec,
     pub start_step: u64,
     pub steps_requested: usize,
     pub steps_applied: usize,
@@ -163,6 +165,7 @@ pub struct DdpTrainReport {
     pub loss_start: f64,
     pub loss_end: f64,
     pub max_rank_weight_diff: f64,
+    pub max_rank_weight_diff_verified: Option<f64>,
     pub parity_vs_single_rank_diff: Option<f64>,
     pub param_l2_delta: f64,
 }
@@ -277,7 +280,14 @@ pub fn run_ddp_training(
     save_ckpt: Option<&Path>,
 ) -> CoreResult<DdpTrainReport> {
     let mesh_cfg = crate::rsi_cuda_ddp::CudaDistributedMeshConfig::from_world_size(cfg.world_size)?;
-    run_ddp_training_with_mesh(model_dir, dataset_path, cfg, &mesh_cfg, resume_ckpt, save_ckpt)
+    run_ddp_training_with_mesh(
+        model_dir,
+        dataset_path,
+        cfg,
+        &mesh_cfg,
+        resume_ckpt,
+        save_ckpt,
+    )
 }
 
 /// PT-12: Multi-rank DDP training parameterized by an explicit 3D/EP [`CudaDistributedMeshConfig`].
@@ -294,7 +304,14 @@ pub fn run_ddp_training_with_mesh(
             "DDP requires --world-size >= 2, --steps >= 1, and finite --lr > 0",
         ));
     }
-    let _ = mesh_cfg.validate()?;
+    // TV-28: DDP implements Data Parallelism only; strictly fail closed on tp/cp/ep > 1!
+    let requested_topology = mesh_cfg.requested_topology_spec();
+    let actual_topology = mesh_cfg.require_dp_only("ddp")?;
+    if actual_topology.world_size != cfg.world_size {
+        return Err(CoreError::Config(
+            "DDP mesh world_size disagrees with cfg.world_size",
+        ));
+    }
     if cfg.use_cuda {
         return crate::rsi_cuda_ddp::run_cuda_nccl_ddp_training(
             model_dir,
@@ -396,7 +413,11 @@ pub fn run_ddp_training_with_mesh(
         };
 
     let ddp_binding = CheckpointSemanticBinding {
-        algorithm: "ddp-lm-head".to_string(),
+        algorithm: format!(
+            "ddp-lm-head:shard_v{}:ws={}:rem=pad_masked",
+            crate::shard_schedule::SHARD_POLICY_VERSION,
+            cfg.world_size
+        ),
         rank: None,
         alpha_bits: None,
         registry_digest: hex_lower(&sha256(b"ddp.lm_head.weight")),
@@ -455,8 +476,12 @@ pub fn run_ddp_training_with_mesh(
         steps_applied: usize,
         steps_skipped: usize,
         global_tokens: usize,
+        global_parity: crate::shard_schedule::GlobalRankParityReport,
     }
 
+    let base_sha_ref = base_sha.as_str();
+    let ds_sha_ref = ds_sha.as_str();
+    let binding_ref = &ddp_binding;
     let rank_outputs: Vec<CoreResult<RankOut>> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(world);
         for (rank_id, comm) in comms.into_iter().enumerate() {
@@ -544,8 +569,36 @@ pub fn run_ddp_training_with_mesh(
                     w = std::mem::take(&mut pg[0].master_weights);
                     steps_applied += 1;
                 }
-                // Barrier before returning so all ranks complete cleanly before checkpoint commit.
-                let _ = comm.all_reduce_min_u32(1)?;
+                // TV-22: Compute global cross-rank weight consistency via collectives across ALL ranks!
+                let global_parity =
+                    crate::shard_schedule::compute_global_weight_consistency_with_comm(&w, &comm)?;
+                let end_step_r = init_global_step + steps_applied as u64;
+                // TV-22: Global rank 0 ONLY writes checkpoint + broadcasts commit status via MIN u32!
+                if let Some(sp) = save_ckpt {
+                    let rid = cfg.run_id.as_str();
+                    let seed_v = cfg.seed;
+                    let w_ref = &w;
+                    let opt_ref = &opt;
+                    let _ = crate::shard_schedule::execute_rank0_atomic_publish_with_comm(
+                        rank_id,
+                        &comm,
+                        || {
+                            let mut weights = BTreeMap::new();
+                            weights.insert(PARAM_DDP_HEAD, w_ref.clone());
+                            save_m4_ckpt(
+                                sp,
+                                base_sha_ref,
+                                ds_sha_ref,
+                                seed_v,
+                                rid,
+                                end_step_r,
+                                weights,
+                                opt_ref,
+                                binding_ref,
+                            )
+                        },
+                    )?;
+                }
                 Ok(RankOut {
                     w,
                     opt,
@@ -554,6 +607,7 @@ pub fn run_ddp_training_with_mesh(
                     steps_applied,
                     steps_skipped,
                     global_tokens,
+                    global_parity,
                 })
             }));
         }
@@ -571,16 +625,8 @@ pub fn run_ddp_training_with_mesh(
         outs.push(r?);
     }
 
-    // Verify all ranks stayed bit-synchronized!
-    let mut max_rank_diff = 0.0_f64;
-    for r in 1..world {
-        for (&a, &b) in outs[0].w.iter().zip(outs[r].w.iter()) {
-            let d = (f64::from(a) - f64::from(b)).abs();
-            if d > max_rank_diff {
-                max_rank_diff = d;
-            }
-        }
-    }
+    let verified_max_diff = outs[0].global_parity.max_rank_weight_diff;
+    let max_rank_diff = verified_max_diff.unwrap_or(f64::NAN);
 
     // Optional single-rank mathematical parity verification (`DDP_world_N == single_rank`).
     let parity_diff = if cfg.verify_parity && cfg.inject_fault == DdpFaultInjection::None {
@@ -602,27 +648,15 @@ pub fn run_ddp_training_with_mesh(
 
     let end_step = init_global_step + outs[0].steps_applied as u64;
     let param_l2_delta = l2_diff(&w_before, &outs[0].w);
-    if let Some(sp) = save_ckpt {
-        let mut weights = BTreeMap::new();
-        weights.insert(PARAM_DDP_HEAD, outs[0].w.clone());
-        save_m4_ckpt(
-            sp,
-            &base_sha,
-            &ds_sha,
-            cfg.seed,
-            &cfg.run_id,
-            end_step,
-            weights,
-            &outs[0].opt,
-            &ddp_binding,
-        )?;
-    }
+    let _ = &outs[0].opt;
 
     Ok(DdpTrainReport {
         model_id,
         base_sha256: base_sha,
         backend: "cpu-inprocess-ccl".to_string(),
         world_size: world,
+        requested_topology,
+        actual_topology,
         start_step: init_global_step,
         steps_requested: cfg.steps,
         steps_applied: outs[0].steps_applied,
@@ -632,6 +666,7 @@ pub fn run_ddp_training_with_mesh(
         loss_start: outs[0].loss_start,
         loss_end: outs[0].loss_end,
         max_rank_weight_diff: max_rank_diff,
+        max_rank_weight_diff_verified: verified_max_diff,
         parity_vs_single_rank_diff: parity_diff,
         param_l2_delta,
     })

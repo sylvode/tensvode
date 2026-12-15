@@ -59,7 +59,8 @@ impl SparseKvPoolConfig {
 struct PhysicalKvTile {
     data: Vec<u8>,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    metal_buf: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>>,
+    metal_buf:
+        Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLBuffer>>>,
 }
 
 impl Drop for PhysicalKvTile {
@@ -94,7 +95,8 @@ pub struct MetalSparseVirtualKvPool {
     tiles: Vec<PhysicalKvTile>,
     active_tokens: usize,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    metal_device: Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>>,
+    metal_device:
+        Option<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLDevice>>>,
 }
 
 impl MetalSparseVirtualKvPool {
@@ -320,7 +322,10 @@ mod tests {
         let hw = AppleHardwareCapabilities::synthetic(AppleSiliconGpuTier::Apple10M5Plus, 64, true);
         let cfg = SparseKvPoolConfig::for_1m_baseline(1024, 64 * 1024 * 1024);
         let mut pool = MetalSparseVirtualKvPool::new(cfg, &hw).unwrap();
-        assert_eq!(pool.backing_mode(), SparseKvBackingMode::Metal4SparseVirtual);
+        assert_eq!(
+            pool.backing_mode(),
+            SparseKvBackingMode::Metal4SparseVirtual
+        );
         assert_eq!(pool.physical_bytes_committed(), 0);
         assert_eq!(pool.virtual_capacity_bytes(), 1_048_576_u64 * 1024);
 

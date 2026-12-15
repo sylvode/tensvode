@@ -8,8 +8,7 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 
 use crate::canonical::canonical_doc_sha256;
 use crate::handoff::{
-    AHandoffManifest, DataRole, EntryMode, is_valid_sha256_hex, 
-    validate_handoff,
+    AHandoffManifest, DataRole, EntryMode, is_valid_sha256_hex, validate_handoff,
 };
 
 /// Schema identifier for canonical B1 supernet specifications.
@@ -248,7 +247,11 @@ impl LegalSubnetIndex {
         }
 
         // Bounded deterministic xorshift64* rejection sampling.
-        let mut rng = if seed == 0 { 0x9e37_79b9_7f4a_7c15 } else { seed };
+        let mut rng = if seed == 0 {
+            0x9e37_79b9_7f4a_7c15
+        } else {
+            seed
+        };
         let mut rejected = 0_usize;
         let mut last_conflict: Option<ConflictSet> = None;
 
@@ -333,7 +336,9 @@ impl LegalSubnetIndex {
             if attempt + 1 == max_attempts && results.is_empty() {
                 return Err(last_conflict.unwrap_or(ConflictSet {
                     layer_index: None,
-                    reasons: vec!["no legal non-heldout subnet found within sampling budget".to_string()],
+                    reasons: vec![
+                        "no legal non-heldout subnet found within sampling budget".to_string(),
+                    ],
                     conflicting_expert_ids: Vec::new(),
                 }));
             }
@@ -575,7 +580,8 @@ impl SupernetSpec {
             all_edges.push((src.as_str(), dst.as_str()));
         }
         for se in &self.shared_edges {
-            if !node_set.contains(se.from_node.as_str()) || !node_set.contains(se.to_node.as_str()) {
+            if !node_set.contains(se.from_node.as_str()) || !node_set.contains(se.to_node.as_str())
+            {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::ValueUnknown,
                     &self.parent_digest,
@@ -632,7 +638,10 @@ impl SupernetSpec {
                     &self.parent_digest,
                     Some(format!("layer.{}", pool.layer_index)),
                     Some("width_child".to_string()),
-                    format!("positive multiple of width_block_align={}", self.constraints.width_block_align),
+                    format!(
+                        "positive multiple of width_block_align={}",
+                        self.constraints.width_block_align
+                    ),
                     pool.width_child.to_string(),
                     "align child channel width to width_block_align",
                 )));
@@ -653,7 +662,10 @@ impl SupernetSpec {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
                         ComposeErrorCode::ValueUnknown,
                         &self.parent_digest,
-                        Some(format!("layer.{}.e{}", pool.layer_index, exp.original_expert_id)),
+                        Some(format!(
+                            "layer.{}.e{}",
+                            pool.layer_index, exp.original_expert_id
+                        )),
                         Some("tensor_keys".to_string()),
                         "complete expert tensor closure",
                         "[]",
@@ -668,7 +680,10 @@ impl SupernetSpec {
                         return Err(CoreError::compose(ComposeDiagnostic::new(
                             ComposeErrorCode::StaleSnapshot,
                             &self.parent_digest,
-                            Some(format!("layer.{}.e{}", pool.layer_index, exp.original_expert_id)),
+                            Some(format!(
+                                "layer.{}.e{}",
+                                pool.layer_index, exp.original_expert_id
+                            )),
                             Some(format!("capability_label:{}", lbl.label)),
                             "verified capability label with causal ablation and SHA-256 evidence",
                             format!(
@@ -684,8 +699,10 @@ impl SupernetSpec {
         }
 
         // 3. Verify baseline constraint satisfiability & compile LegalSubnetIndex.
-        let mandatory = build_minimal_mandatory_selection(self).map_err(|c| conflict_to_err(&self.parent_digest, c))?;
-        let _ = validate_candidate_subnet(self, &mandatory).map_err(|c| conflict_to_err(&self.parent_digest, c))?;
+        let mandatory = build_minimal_mandatory_selection(self)
+            .map_err(|c| conflict_to_err(&self.parent_digest, c))?;
+        let _ = validate_candidate_subnet(self, &mandatory)
+            .map_err(|c| conflict_to_err(&self.parent_digest, c))?;
 
         let max_subnet = validate_candidate_subnet(self, &max_ids)
             .map_err(|c| conflict_to_err(&self.parent_digest, c))?;
@@ -801,7 +818,9 @@ fn build_minimal_mandatory_selection(
             if !pool_set.contains(id) {
                 return Err(ConflictSet {
                     layer_index: Some(l),
-                    reasons: vec![format!("required/protected expert {id} missing from layer {l} pool")],
+                    reasons: vec![format!(
+                        "required/protected expert {id} missing from layer {l} pool"
+                    )],
                     conflicting_expert_ids: vec![*id],
                 });
             }
@@ -1090,11 +1109,10 @@ mod tests {
                 has_causal_ablation: true,
             }],
         )]);
-        let heldout = vec![CanonicalSubnetKey::new(
-            BTreeMap::from([(0, vec![2, 7])]),
-            BTreeMap::from([(0, 3)]),
-        )
-        .unwrap()];
+        let heldout = vec![
+            CanonicalSubnetKey::new(BTreeMap::from([(0, vec![2, 7])]), BTreeMap::from([(0, 3)]))
+                .unwrap(),
+        ];
 
         let (supernet, index) = SupernetSpec::from_handoff(
             &handoff,
@@ -1128,12 +1146,16 @@ mod tests {
         assert!(index.is_heldout(&reversed, &widths).unwrap());
 
         // Legal check passes for `[0, 2]` and rejects dropping protected `2` (`[0, 7]`).
-        assert!(reloaded_idx
-            .is_legal_subnet(&reloaded, &BTreeMap::from([(0, vec![0, 2])]))
-            .is_ok());
-        assert!(reloaded_idx
-            .is_legal_subnet(&reloaded, &BTreeMap::from([(0, vec![0, 7])]))
-            .is_err());
+        assert!(
+            reloaded_idx
+                .is_legal_subnet(&reloaded, &BTreeMap::from([(0, vec![0, 2])]))
+                .is_ok()
+        );
+        assert!(
+            reloaded_idx
+                .is_legal_subnet(&reloaded, &BTreeMap::from([(0, vec![0, 7])]))
+                .is_err()
+        );
 
         // Bounded deterministic sampling yields non-heldout legal subnets and excludes `[2, 7]`.
         let sampled = reloaded_idx
@@ -1142,16 +1164,22 @@ mod tests {
         assert!(!sampled.is_empty());
         for s in &sampled {
             assert!(!reloaded_idx.heldout_keys.contains(&s.config.key));
-            assert!(reloaded_idx
-                .is_legal_subnet(&reloaded, &s.config.key.per_layer_sorted_original_ids)
-                .is_ok());
+            assert!(
+                reloaded_idx
+                    .is_legal_subnet(&reloaded, &s.config.key.per_layer_sorted_original_ids)
+                    .is_ok()
+            );
         }
     }
 
     #[test]
     fn t_b1_01_neg_rejects_cross_version_map_cycle_unverified_label_sealed_role_and_conflicts() {
         let base_handoff = sample_production_handoff();
-        let nodes = vec!["embed".to_string(), "layer.0".to_string(), "lm_head".to_string()];
+        let nodes = vec![
+            "embed".to_string(),
+            "layer.0".to_string(),
+            "lm_head".to_string(),
+        ];
         let edges = vec![
             ("embed".to_string(), "layer.0".to_string()),
             ("layer.0".to_string(), "lm_head".to_string()),
@@ -1160,18 +1188,20 @@ mod tests {
         // 1. Cross-version map rejected.
         let mut cross_ver = base_handoff.clone();
         cross_ver.maps[0].schema_version = 2;
-        assert!(SupernetSpec::from_handoff(
-            &cross_ver,
-            "sn-xver",
-            sample_shared_edges(),
-            nodes.clone(),
-            edges.clone(),
-            &BTreeMap::new(),
-            sample_constraints(),
-            Vec::new(),
-            true,
-        )
-        .is_err());
+        assert!(
+            SupernetSpec::from_handoff(
+                &cross_ver,
+                "sn-xver",
+                sample_shared_edges(),
+                nodes.clone(),
+                edges.clone(),
+                &BTreeMap::new(),
+                sample_constraints(),
+                Vec::new(),
+                true,
+            )
+            .is_err()
+        );
 
         // 2. Cyclic topology rejected with GraphCycle.
         let cyclic_edges = vec![
@@ -1205,34 +1235,38 @@ mod tests {
                 has_causal_ablation: false,
             }],
         )]);
-        assert!(SupernetSpec::from_handoff(
-            &base_handoff,
-            "sn-unver",
-            sample_shared_edges(),
-            nodes.clone(),
-            edges.clone(),
-            &bad_labels,
-            sample_constraints(),
-            Vec::new(),
-            true,
-        )
-        .is_err());
+        assert!(
+            SupernetSpec::from_handoff(
+                &base_handoff,
+                "sn-unver",
+                sample_shared_edges(),
+                nodes.clone(),
+                edges.clone(),
+                &bad_labels,
+                sample_constraints(),
+                Vec::new(),
+                true,
+            )
+            .is_err()
+        );
 
         // 4. Non-compliant `Sealed` data role rejected!
         let mut sealed_handoff = base_handoff.clone();
         sealed_handoff.data_roles.push(DataRole::Sealed);
-        assert!(SupernetSpec::from_handoff(
-            &sealed_handoff,
-            "sn-sealed",
-            sample_shared_edges(),
-            nodes.clone(),
-            edges.clone(),
-            &BTreeMap::new(),
-            sample_constraints(),
-            Vec::new(),
-            true,
-        )
-        .is_err());
+        assert!(
+            SupernetSpec::from_handoff(
+                &sealed_handoff,
+                "sn-sealed",
+                sample_shared_edges(),
+                nodes.clone(),
+                edges.clone(),
+                &BTreeMap::new(),
+                sample_constraints(),
+                Vec::new(),
+                true,
+            )
+            .is_err()
+        );
 
         // 5. Unsatisfiable constraint conflict: required experts (0, 2) are ALSO mutex!
         let mut unsat = sample_constraints();

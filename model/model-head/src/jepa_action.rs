@@ -488,9 +488,11 @@ mod tests {
         let frozen_enc =
             StopGradTargetEncoder::try_new(3, 3, TargetEncoderMode::Frozen, 11).unwrap();
         let mut frozen_copy = frozen_enc.clone();
-        assert!(!frozen_copy
-            .step_ema_from_online(&[2.0; 9], &[1.0; 3])
-            .unwrap());
+        assert!(
+            !frozen_copy
+                .step_ema_from_online(&[2.0; 9], &[1.0; 3])
+                .unwrap()
+        );
         assert_eq!(frozen_copy.proj, frozen_enc.proj); // Frozen target encoder stays bit-identical!
 
         // Ground truth dynamics: s_{t+1} = s_t + B * a_t
@@ -539,7 +541,11 @@ mod tests {
         // EMA update moves target encoder slightly toward online weights
         let mut online_p = tgt_enc.proj.clone();
         online_p[0] += 0.1;
-        assert!(tgt_enc.step_ema_from_online(&online_p, &tgt_enc.bias.clone()).unwrap());
+        assert!(
+            tgt_enc
+                .step_ema_from_online(&online_p, &tgt_enc.bias.clone())
+                .unwrap()
+        );
         assert_eq!(tgt_enc.ema_updates, 1);
 
         let report = jepa.evaluate_controls(&transitions, &tgt_enc).unwrap();
@@ -553,7 +559,9 @@ mod tests {
         // 1. Double-temperature calibrated probabilities rejected by verification guard!
         let raw = RawActionScores::try_new(vec![2.0, 0.0]).unwrap();
         let double_temp_probs = calibrate_once(&raw, 4.0).unwrap(); // T*T = 4.0 instead of T = 2.0
-        assert!(verify_single_temperature_calibration(&raw, double_temp_probs.as_slice(), 2.0).is_err());
+        assert!(
+            verify_single_temperature_calibration(&raw, double_temp_probs.as_slice(), 2.0).is_err()
+        );
 
         // 2. Wrong delta length or site mismatch rejected WITHOUT mutating hidden!
         let site_a = WritebackSiteId {
@@ -568,9 +576,15 @@ mod tests {
         };
         let orig_hidden = vec![1.0_f32, 2.0, 3.0, 4.0];
         let mut h = orig_hidden.clone();
-        assert!(apply_validated_gated_writeback(&mut h, &[0.1, 0.2, 0.3], 0.5, &site_a, &site_a).is_err());
+        assert!(
+            apply_validated_gated_writeback(&mut h, &[0.1, 0.2, 0.3], 0.5, &site_a, &site_a)
+                .is_err()
+        );
         assert_eq!(h, orig_hidden);
-        assert!(apply_validated_gated_writeback(&mut h, &[0.1, 0.2, 0.3, 0.4], 0.5, &site_a, &site_b).is_err());
+        assert!(
+            apply_validated_gated_writeback(&mut h, &[0.1, 0.2, 0.3, 0.4], 0.5, &site_a, &site_b)
+                .is_err()
+        );
         assert_eq!(h, orig_hidden);
 
         // 3. Future/successor leak rejected by JEPA trainer & validator!
@@ -613,6 +627,9 @@ mod tests {
             successor_trajectory_id: 99, // wrong trajectory!
             ..future_outcome_leak
         };
-        assert!(jepa.train_transition_step(&cross_traj_successor, &enc, 0.05).is_err());
+        assert!(
+            jepa.train_transition_step(&cross_traj_successor, &enc, 0.05)
+                .is_err()
+        );
     }
 }

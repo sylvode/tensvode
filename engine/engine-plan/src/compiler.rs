@@ -108,7 +108,9 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                     params: vec![format!("head_param:{head_id}")],
                     effects: vec!["read_only".to_string()],
                 });
-                cloned.outputs.insert(output_name.clone(), output_port.clone());
+                cloned
+                    .outputs
+                    .insert(output_name.clone(), output_port.clone());
             }
             PatchOp::ReplaceNode {
                 target_node_id,
@@ -240,7 +242,9 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                                 Some(region_id.clone()),
                                 Some("passes".to_string()),
                                 if *varying {
-                                    format!("one of {allowed_passes:?} in [{min_passes}, {max_passes}]")
+                                    format!(
+                                        "one of {allowed_passes:?} in [{min_passes}, {max_passes}]"
+                                    )
                                 } else {
                                     format!("fixed depth {default_passes}")
                                 },
@@ -347,7 +351,10 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                     )));
                 }
                 let mut attrs = BTreeMap::new();
-                attrs.insert("source_model_sha256".to_string(), source_model_sha256.clone());
+                attrs.insert(
+                    "source_model_sha256".to_string(),
+                    source_model_sha256.clone(),
+                );
                 attrs.insert("source_site".to_string(), source_site.clone());
                 attrs.insert("target_site".to_string(), target_site.clone());
                 attrs.insert("rank".to_string(), rank.to_string());
@@ -378,7 +385,10 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                     outputs: vec![out_val],
                     output_ports: out_ports,
                     input_ports: BTreeMap::new(),
-                    params: vec![format!("bridge_u:{bridge_id}"), format!("bridge_v:{bridge_id}")],
+                    params: vec![
+                        format!("bridge_u:{bridge_id}"),
+                        format!("bridge_v:{bridge_id}"),
+                    ],
                     effects: vec!["cross_bridge".to_string()],
                 });
             }
@@ -566,7 +576,9 @@ pub fn verify_graph(spec: &GraphSpec) -> CoreResult<VerifiedGraph> {
             )));
         }
         let kind_key = format!("{:?}", st.kind);
-        if let Some(prev_id) = writer_slot_owner.insert((st.slot_index, kind_key.clone()), st.state_id.clone()) {
+        if let Some(prev_id) =
+            writer_slot_owner.insert((st.slot_index, kind_key.clone()), st.state_id.clone())
+        {
             if prev_id != st.state_id {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::StateIncompatible,
@@ -574,7 +586,10 @@ pub fn verify_graph(spec: &GraphSpec) -> CoreResult<VerifiedGraph> {
                     None,
                     Some(st.state_id.clone()),
                     "exclusive (slot_index, state_kind) ownership",
-                    format!("slot {} ({kind_key}) already owned by {prev_id}", st.slot_index),
+                    format!(
+                        "slot {} ({kind_key}) already owned by {prev_id}",
+                        st.slot_index
+                    ),
                     "allocate distinct slot indices for distinct loop passes or layers",
                 )));
             }
@@ -645,14 +660,16 @@ pub fn compile_inference(
     let sem_digest = verified.semantic_digest();
 
     // Resolve explicit backend selection without silent fallback when `allow_fallback == false`
-    let (effective_backend, fallback_occurred) = resolve_backend(
-        opts.backend_selection,
-        &opts.available_backends,
-        sem_digest,
-    )?;
+    let (effective_backend, fallback_occurred) =
+        resolve_backend(opts.backend_selection, &opts.available_backends, sem_digest)?;
 
     // Check cross-hardware support matrix (§7.5)
-    enforce_backend_matrix(spec, &effective_backend, opts.backend_selection.target, sem_digest)?;
+    enforce_backend_matrix(
+        spec,
+        &effective_backend,
+        opts.backend_selection.target,
+        sem_digest,
+    )?;
 
     // Validate requested loop depth override if supplied
     let mut session_loop_passes = None;
@@ -708,7 +725,10 @@ pub fn compile_inference(
                 sem_digest,
                 Some(obs.id.clone()),
                 Some(obs.site_selector.clone()),
-                format!("0 < max_single_bytes <= max_total_bytes ({})", obs.max_total_bytes),
+                format!(
+                    "0 < max_single_bytes <= max_total_bytes ({})",
+                    obs.max_total_bytes
+                ),
                 obs.max_single_bytes.to_string(),
                 "set observer max_single_bytes within max_total_bytes",
             )));
@@ -738,7 +758,10 @@ pub fn compile_inference(
                 sem_digest,
                 Some(obs.id.clone()),
                 Some("total_tap_bytes".to_string()),
-                format!("<= {} bytes", opts.max_total_tap_bytes.min(obs.max_total_bytes)),
+                format!(
+                    "<= {} bytes",
+                    opts.max_total_tap_bytes.min(obs.max_total_bytes)
+                ),
                 format!("{total_tap_bytes} bytes"),
                 "reduce number of active observers or raise compile tap byte budget",
             )));
@@ -950,12 +973,14 @@ pub fn compile_training(
     }
 
     // Check whether T2 contains custom graph nodes (writeback, cross bridge, or Repeat shared weights) (`F31`)
-    let has_custom_grad_nodes = spec.nodes.iter().any(|n| {
-        n.op == "ZeroInitGatedWriteback" || n.op == "CrossModelBridge"
-    }) || spec
-        .regions
+    let has_custom_grad_nodes = spec
+        .nodes
         .iter()
-        .any(|r| matches!(r.kind, RegionKind::Repeat { .. }));
+        .any(|n| n.op == "ZeroInitGatedWriteback" || n.op == "CrossModelBridge")
+        || spec
+            .regions
+            .iter()
+            .any(|r| matches!(r.kind, RegionKind::Repeat { .. }));
 
     let is_gpu = requested_backend.starts_with("cuda") || requested_backend.starts_with("metal");
     if requested_tier == TrainingTier::T2Differentiable && has_custom_grad_nodes && is_gpu {
@@ -999,7 +1024,11 @@ pub fn compile_training(
         .as_bytes(),
     );
     let checkpoint_signature = sha256_hex(
-        format!("ckpt-sig-v1|{}|{}|{:?}", sem_digest, plan_digest, shared_alias_groups).as_bytes(),
+        format!(
+            "ckpt-sig-v1|{}|{}|{:?}",
+            sem_digest, plan_digest, shared_alias_groups
+        )
+        .as_bytes(),
     );
 
     Ok(TrainingPlan {

@@ -135,10 +135,7 @@ pub fn inspect_model_path(
     ))
 }
 
-fn inspect_inkling2_gguf(
-    path: &Path,
-    env: &EnvSnapshot,
-) -> CoreResult<(ArtifactIndex, GraphSpec)> {
+fn inspect_inkling2_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIndex, GraphSpec)> {
     let reader = ShardedGgufReader::open(path)?;
     let meta = reader.inkling2_loop_metadata()?;
     let family = if meta.loop_varying {
@@ -327,12 +324,18 @@ fn inspect_generic_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactI
         })
         .unwrap_or_else(|| "unknown".to_string());
     let family = match arch.as_str() {
-        "sensenova_loop" | "qwen3_5_text" => {
-            ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::SenseNovaLoop)
+        "sensenova_loop" | "qwen3_5_text" => ComposeFamilyId::Generic(
+            tensvode_model_config::loop_models::GenericModelFamily::SenseNovaLoop,
+        ),
+        "gemma3" => {
+            ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Gemma3)
         }
-        "gemma3" => ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Gemma3),
-        "mistral" => ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Mistral),
-        "qwen3moe" => ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Qwen3MoE),
+        "mistral" => ComposeFamilyId::Generic(
+            tensvode_model_config::loop_models::GenericModelFamily::Mistral,
+        ),
+        "qwen3moe" => ComposeFamilyId::Generic(
+            tensvode_model_config::loop_models::GenericModelFamily::Qwen3MoE,
+        ),
         _ => ComposeFamilyId::DenseGgufDirect,
     };
     let hp_opt = reader.extract_model_hyperparams().ok();
@@ -572,7 +575,10 @@ pub fn build_graph_spec_for_artifact(
                 inputs: vec!["prelude.out".to_string()],
                 outputs: vec!["loop.pass_end".to_string(), "loop.msg".to_string()],
                 output_ports: BTreeMap::from([
-                    ("loop.pass_end".to_string(), hidden_port(NormStage::PostNorm)),
+                    (
+                        "loop.pass_end".to_string(),
+                        hidden_port(NormStage::PostNorm),
+                    ),
                     (
                         "loop.msg".to_string(),
                         PortSpec {
@@ -605,7 +611,10 @@ pub fn build_graph_spec_for_artifact(
                     format!("{loop_end}..{}", source.num_layers),
                 )]),
                 inputs: vec!["loop.pass_end".to_string()],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::from([(
                     "epilogue.post_mix_norm".to_string(),
                     hidden_port(NormStage::PostMixNorm),
@@ -765,7 +774,10 @@ pub fn build_graph_spec_for_artifact(
                         .to_string(),
                 )]),
                 inputs: vec!["token_ids".to_string()],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::new(),
                 input_ports: BTreeMap::new(),
                 params: Vec::new(),
@@ -839,7 +851,10 @@ pub fn build_graph_spec_for_artifact(
                 physical_layer: None,
                 attrs: BTreeMap::new(),
                 inputs: vec![prev],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::from([(
                     "epilogue.post_mix_norm".to_string(),
                     hidden_port(NormStage::PostMixNorm),
@@ -869,7 +884,10 @@ pub fn build_graph_spec_for_artifact(
                     format!("family `{}` supports inspect only in v0.3", other.as_str()),
                 )]),
                 inputs: vec!["token_ids".to_string()],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::new(),
                 input_ports: BTreeMap::new(),
                 params: Vec::new(),

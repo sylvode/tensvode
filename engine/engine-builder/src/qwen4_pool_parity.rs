@@ -191,17 +191,19 @@ pub(crate) fn validate_qwen4_layer_weights_moe_uniformity(
 ) -> CoreResult<Qwen4MoeUniformSpec> {
     let mut descs = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
-        let desc = layer.moe.upload_descriptor(idx).ok_or(
-            CoreError::InvalidLayout(
+        let desc = layer
+            .moe
+            .upload_descriptor(idx)
+            .ok_or(CoreError::InvalidLayout(
                 "CUDA/resident MoE preflight requires resident slabs and shared expert matrices",
-            ),
-        )?;
+            ))?;
         descs.push(desc);
     }
     validate_qwen4_cuda_moe_preflight(&descs, hidden_dim, top_k)
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use std::fs;
     use std::path::PathBuf;
@@ -240,7 +242,13 @@ mod tests {
         }
     }
 
-    fn valid_layer_desc(layer_idx: usize, e: usize, eff: usize, sff: usize, h: usize) -> LayerMoeUploadDescriptor {
+    fn valid_layer_desc(
+        layer_idx: usize,
+        e: usize,
+        eff: usize,
+        sff: usize,
+        h: usize,
+    ) -> LayerMoeUploadDescriptor {
         LayerMoeUploadDescriptor {
             layer_idx,
             router_in_dim: h,
@@ -364,14 +372,23 @@ mod tests {
             .expect("lease gen2");
 
         // Retire generation 1 while old request is STILL in flight: old request MUST keep its payload!
-        let evicted = pool.retire_generation(1, &mut metrics).expect("retire gen1");
-        assert_eq!(evicted, 0, "pinned old-generation slot must not be evicted while in flight");
+        let evicted = pool
+            .retire_generation(1, &mut metrics)
+            .expect("retire gen1");
         assert_eq!(
-            pool.get_payload(lease_old).expect("old payload still intact").gate[0],
+            evicted, 0,
+            "pinned old-generation slot must not be evicted while in flight"
+        );
+        assert_eq!(
+            pool.get_payload(lease_old)
+                .expect("old payload still intact")
+                .gate[0],
             0x11
         );
         assert_eq!(
-            pool.get_payload(lease_new).expect("new payload intact").gate[0],
+            pool.get_payload(lease_new)
+                .expect("new payload intact")
+                .gate[0],
             0x99
         );
 
@@ -422,19 +439,39 @@ mod tests {
             .expect("publish k0");
 
         // Atomic ready-batch acquire [k0 (present), k1 (missing)] MUST fail & leak 0 leases!
-        assert!(pool.acquire_ready_batch_atomic(&[k0, k1], &mut metrics).is_err());
+        assert!(
+            pool.acquire_ready_batch_atomic(&[k0, k1], &mut metrics)
+                .is_err()
+        );
         assert_eq!(pool.total_active_leases(), 0);
 
         // Atomic load-batch for 3 slots in a 2-slot pool MUST fail on the 3rd slot and roll back slots 0 & 1 -> 0 in-flight bytes!
         assert!(
-            pool.begin_load_batch_atomic(&[(k1, 96), (k2, 96), (ExpertKey { model_fingerprint: fp1, layer_idx: 1, expert_id: 3 }, 96)], false, &mut metrics)
-                .is_err()
+            pool.begin_load_batch_atomic(
+                &[
+                    (k1, 96),
+                    (k2, 96),
+                    (
+                        ExpertKey {
+                            model_fingerprint: fp1,
+                            layer_idx: 1,
+                            expert_id: 3
+                        },
+                        96
+                    )
+                ],
+                false,
+                &mut metrics
+            )
+            .is_err()
         );
         assert_eq!(pool.in_flight_bytes(), 0);
         assert_eq!(pool.total_active_leases(), 0);
 
         // 2. Stale/late retire MUST be rejected and NEVER evict a newer generation!
-        let t_g1 = pool.begin_load(k1, 96, false, &mut metrics).expect("load gen1");
+        let t_g1 = pool
+            .begin_load(k1, 96, false, &mut metrics)
+            .expect("load gen1");
         let old_slot_idx = t_g1.slot_idx;
         let old_slot_gen = t_g1.generation;
         pool.publish_complete(t_g1, payload_of(0x31, 32), false, &mut metrics)
@@ -442,7 +479,11 @@ mod tests {
 
         let id2 = ExpertPoolIdentity::new("w2", "m2", 2, "dom1");
         let fp2 = pool.rotate_snapshot_identity(id2).expect("rotate gen2");
-        assert_eq!(pool.retire_generation(1, &mut metrics).expect("retire gen1"), 1);
+        assert_eq!(
+            pool.retire_generation(1, &mut metrics)
+                .expect("retire gen1"),
+            1
+        );
 
         // Load a gen2 expert (which reuses the freed physical slot with a bumped slot generation).
         let k_g2 = ExpertKey {
@@ -450,7 +491,9 @@ mod tests {
             layer_idx: 0,
             expert_id: 1,
         };
-        let t_g2 = pool.begin_load(k_g2, 96, false, &mut metrics).expect("load gen2");
+        let t_g2 = pool
+            .begin_load(k_g2, 96, false, &mut metrics)
+            .expect("load gen2");
         pool.publish_complete(t_g2, payload_of(0x42, 32), false, &mut metrics)
             .expect("publish gen2");
 

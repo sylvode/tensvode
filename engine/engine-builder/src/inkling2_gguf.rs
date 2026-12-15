@@ -623,7 +623,7 @@ impl Inkling2GgufEngine {
     }
 
     fn alloc_slot_states(&self) -> Vec<SlotKvConvState> {
-        if self.resident_gpu.is_some() {
+        if self.resident_gpu.is_some() || self.layers.len() < self.meta.block_count {
             return Vec::new();
         }
         let n_slots = self.effective_layer_count();
@@ -693,6 +693,16 @@ impl Inkling2GgufEngine {
         slots: &mut [SlotKvConvState],
         compute_logits: bool,
     ) -> CoreResult<Vec<f32>> {
+        if self.is_resident_gpu_active() || self.layers.len() < self.meta.block_count {
+            return Err(CoreError::Unsupported(
+                "Inkling2 host CPU forward is unavailable when GPU-resident session is active (re-open with TV_INKLING2_CPU=1)",
+            ));
+        }
+        if slots.len() < self.effective_layer_count() {
+            return Err(CoreError::InvalidLayout(
+                "Inkling2 slot state buffer shorter than effective_layer_count",
+            ));
+        }
         let n_embd = self.meta.embedding_length;
         let start = self.meta.loop_start;
         let end = self.meta.loop_end;
@@ -784,6 +794,9 @@ impl Inkling2GgufEngine {
 
     /// Public composition step executing `token_id` on a fresh or caller-managed chat session
     /// with 4-site host tap collection and optional LM-head skipping (`C10`, `F07`).
+    ///
+    /// Fails closed with `CoreError::Unsupported` when host layers were moved to a GPU-resident
+    /// session (`TV-18`) rather than indexing empty CPU layer slabs or slots.
     pub fn compose_step_token(
         &self,
         session: &mut Inkling2ChatSession,
@@ -792,6 +805,11 @@ impl Inkling2GgufEngine {
         need_logits: bool,
         collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
     ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
+        if self.is_resident_gpu_active() || self.layers.len() < self.meta.block_count {
+            return Err(CoreError::Unsupported(
+                "Inkling2 compose_step_token host tap trace is unavailable when GPU-resident session is active (re-open with TV_INKLING2_CPU=1)",
+            ));
+        }
         let out = self.forward_token_with_compose_taps(
             token_id,
             session.pos,
@@ -808,7 +826,7 @@ impl Inkling2GgufEngine {
     /// Composition-aware host forward step exposing all 4 canonical Inkling 2 sites (`prelude.out`,
     /// `loop.pass_end`, `loop.msg`, `epilogue.post_mix_norm`), zero-init gated writeback,
     /// decoupled `need_final_hidden` vs `need_logits`, and atomic KV/tap rollback on overflow
-    /// (`A1.09`, `C10`, `F07`).
+    /// (`A1.09`, `C10`, `F07`, `TV-18`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_token_with_compose_taps(
         &self,
@@ -820,6 +838,16 @@ impl Inkling2GgufEngine {
         need_logits: bool,
         mut collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
     ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
+        if self.is_resident_gpu_active() || self.layers.len() < self.meta.block_count {
+            return Err(CoreError::Unsupported(
+                "Inkling2 host compose tap trace is unavailable when GPU-resident session is active (re-open with TV_INKLING2_CPU=1)",
+            ));
+        }
+        if slots.len() < self.effective_layer_count() {
+            return Err(CoreError::InvalidLayout(
+                "Inkling2 slot state buffer shorter than effective_layer_count",
+            ));
+        }
         let slots_backup = slots.to_vec();
         let col_snap = collector
             .as_deref()
@@ -1003,7 +1031,11 @@ impl Inkling2GgufEngine {
                     }
                 }
                 (
-                    if need_final_hidden { Some(normed) } else { None },
+                    if need_final_hidden {
+                        Some(normed)
+                    } else {
+                        None
+                    },
                     Some(lg),
                     1_u64,
                 )
@@ -1022,7 +1054,10 @@ impl Inkling2GgufEngine {
             lm_head_gemv_calls,
             metadata: std::collections::BTreeMap::from([
                 ("loop_passes".to_string(), self.meta.loop_count.to_string()),
-                ("loop_varying".to_string(), self.meta.loop_varying.to_string()),
+                (
+                    "loop_varying".to_string(),
+                    self.meta.loop_varying.to_string(),
+                ),
             ]),
         })
     }
@@ -1604,7 +1639,6 @@ impl Inkling2GgufEngine {
         *guard = Some((mmproj_path, Arc::clone(&enc)));
         Ok(enc)
     }
-
 }
 
 #[path = "inkling2_gguf_generate.rs"]

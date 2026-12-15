@@ -222,7 +222,9 @@ pub fn export_standalone_bundle(
     generation: u64,
 ) -> CoreResult<(StandaloneBundleManifest, InversePatchBundle)> {
     if parent_shards.is_empty() {
-        return Err(CoreError::Config("export_standalone_bundle requires >= 1 parent shard"));
+        return Err(CoreError::Config(
+            "export_standalone_bundle requires >= 1 parent shard",
+        ));
     }
 
     // Snapshot parent shard metadata, tensor ordering, digest, and (if SelfContained) removed slabs
@@ -250,7 +252,11 @@ pub fn export_standalone_bundle(
         };
         let mut tnames: Vec<(u64, String)> = reader
             .tensor_names()
-            .filter_map(|n| reader.tensor_info(n).map(|loc| (loc.file_byte_offset, n.to_string())))
+            .filter_map(|n| {
+                reader
+                    .tensor_info(n)
+                    .map(|loc| (loc.file_byte_offset, n.to_string()))
+            })
             .collect();
         tnames.sort_unstable_by_key(|(off, _)| *off);
         let ordered_names: Vec<String> = tnames.into_iter().map(|(_, n)| n).collect();
@@ -294,9 +300,11 @@ pub fn export_standalone_bundle(
                 let Some(old_to_new) = layer_old_to_new.get(&layer) else {
                     continue;
                 };
-                let loc = reader.tensor_info(name).ok_or(CoreError::ArtifactCorrupted(
-                    "parent tensor missing while building SelfContained inverse patch",
-                ))?;
+                let loc = reader
+                    .tensor_info(name)
+                    .ok_or(CoreError::ArtifactCorrupted(
+                        "parent tensor missing while building SelfContained inverse patch",
+                    ))?;
                 let mut entries = Vec::new();
                 let mut slab_bytes_val = 0_usize;
                 for (orig_id, mapped) in old_to_new.iter().enumerate() {
@@ -431,9 +439,8 @@ pub fn verify_isolated_bundle(
     }
     let manifest_json_path = bundle_dir.join("bundle_manifest.json");
     if manifest_json_path.is_file() {
-        let raw_json = fs::read_to_string(&manifest_json_path).map_err(|e| {
-            CoreError::IoError(format!("failed reading bundle_manifest.json: {e}"))
-        })?;
+        let raw_json = fs::read_to_string(&manifest_json_path)
+            .map_err(|e| CoreError::IoError(format!("failed reading bundle_manifest.json: {e}")))?;
         if let Some(parent_p) = forbidden_parent_path {
             let parent_str = parent_p.to_string_lossy();
             if !parent_str.is_empty() && raw_json.contains(parent_str.as_ref()) {
@@ -454,7 +461,9 @@ pub fn verify_isolated_bundle(
         let old_to_new = manifest
             .layer_old_to_new
             .get(&layer)
-            .ok_or(CoreError::ArtifactVerify("missing layer in layer_old_to_new"))?;
+            .ok_or(CoreError::ArtifactVerify(
+                "missing layer in layer_old_to_new",
+            ))?;
         verify_bijective_maps(new_to_old, old_to_new)?;
     }
 
@@ -464,7 +473,9 @@ pub fn verify_isolated_bundle(
     for fname in &manifest.shard_files {
         let sp = bundle_dir.join(fname);
         if !sp.is_file() {
-            return Err(CoreError::ArtifactVerify("missing shard file in isolated bundle"));
+            return Err(CoreError::ArtifactVerify(
+                "missing shard file in isolated bundle",
+            ));
         }
         let f_len = fs::metadata(&sp)
             .map_err(|e| CoreError::IoError(format!("failed stating shard {}: {e}", sp.display())))?
@@ -488,22 +499,30 @@ pub fn verify_isolated_bundle(
         &manifest.layer_new_to_old,
     );
     if verified_cache_bust_digest != manifest.cache_bust_digest {
-        return Err(CoreError::ArtifactVerify("bundle cache_bust_digest mismatch"));
+        return Err(CoreError::ArtifactVerify(
+            "bundle cache_bust_digest mismatch",
+        ));
     }
 
     // 4. Reload cleanly with ShardedGgufReader and verify exact payload_bytes vs file_bytes.
     let reader = ShardedGgufReader::open(bundle_dir)?;
     if reader.shard_count() != manifest.shard_files.len() {
-        return Err(CoreError::ArtifactVerify("isolated reload shard_count mismatch"));
+        return Err(CoreError::ArtifactVerify(
+            "isolated reload shard_count mismatch",
+        ));
     }
     let mut actual_payload_bytes = 0_u64;
     for name in reader.tensor_names() {
         let loc = reader
             .tensor_info(name)
-            .ok_or(CoreError::ArtifactCorrupted("missing tensor during isolated verify"))?;
+            .ok_or(CoreError::ArtifactCorrupted(
+                "missing tensor during isolated verify",
+            ))?;
         actual_payload_bytes = actual_payload_bytes
             .checked_add(loc.byte_len as u64)
-            .ok_or(CoreError::ArtifactCorrupted("bundle payload_bytes overflow"))?;
+            .ok_or(CoreError::ArtifactCorrupted(
+                "bundle payload_bytes overflow",
+            ))?;
     }
     if actual_payload_bytes != manifest.payload_bytes || actual_file_bytes != manifest.file_bytes {
         return Err(CoreError::ArtifactVerify(
@@ -548,7 +567,9 @@ pub fn apply_inverse_patch_to_restore(
         let old_to_new = inverse
             .layer_old_to_new
             .get(&layer)
-            .ok_or(CoreError::ArtifactVerify("missing layer_old_to_new in inverse patch"))?;
+            .ok_or(CoreError::ArtifactVerify(
+                "missing layer_old_to_new in inverse patch",
+            ))?;
         verify_bijective_maps(new_to_old, old_to_new)?;
     }
 
@@ -631,18 +652,18 @@ pub fn apply_inverse_patch_to_restore(
                 }
 
                 for name in &spec.tensor_names {
-                    let child_loc = child_reader
-                        .tensor_info(name)
-                        .ok_or(CoreError::ArtifactCorrupted(
-                            "child bundle missing expected tensor during inverse restore",
-                        ))?;
-                    if let Some(removed_info) = removed_map.get(name.as_str()) {
-                        let old_to_new = inverse
-                            .layer_old_to_new
-                            .get(&removed_info.layer)
+                    let child_loc =
+                        child_reader
+                            .tensor_info(name)
                             .ok_or(CoreError::ArtifactCorrupted(
-                                "missing layer reverse map during restore",
+                                "child bundle missing expected tensor during inverse restore",
                             ))?;
+                    if let Some(removed_info) = removed_map.get(name.as_str()) {
+                        let old_to_new = inverse.layer_old_to_new.get(&removed_info.layer).ok_or(
+                            CoreError::ArtifactCorrupted(
+                                "missing layer reverse map during restore",
+                            ),
+                        )?;
                         let removed_by_id: BTreeMap<usize, &[u8]> = removed_info
                             .removed_entries
                             .iter()
@@ -652,8 +673,10 @@ pub fn apply_inverse_patch_to_restore(
                         let slab_len = removed_info.slab_bytes;
                         let mut restored_raw =
                             Vec::with_capacity(inverse.orig_expert_count * slab_len);
-                        for (orig_id, &mapped_slot) in
-                            old_to_new.iter().enumerate().take(inverse.orig_expert_count)
+                        for (orig_id, &mapped_slot) in old_to_new
+                            .iter()
+                            .enumerate()
+                            .take(inverse.orig_expert_count)
                         {
                             if let Some(child_slot) = mapped_slot {
                                 let start = child_slot * slab_len;
@@ -704,10 +727,12 @@ pub fn apply_inverse_patch_to_restore(
                         dst_path.display()
                     ))
                 })?;
-                f.write_all(&bytes)
-                    .map_err(|e| CoreError::IoError(format!("failed writing restored shard: {e}")))?;
-                f.sync_all()
-                    .map_err(|e| CoreError::IoError(format!("failed fsyncing restored shard: {e}")))?;
+                f.write_all(&bytes).map_err(|e| {
+                    CoreError::IoError(format!("failed writing restored shard: {e}"))
+                })?;
+                f.sync_all().map_err(|e| {
+                    CoreError::IoError(format!("failed fsyncing restored shard: {e}"))
+                })?;
                 let d = sha256_file_hex(&dst_path)?;
                 digest_input.push_str(&format!("{}:{d}\n", spec.filename));
                 restored_shards.push(dst_path);
@@ -732,11 +757,16 @@ pub fn apply_inverse_patch_to_restore(
     }
 }
 
-fn build_bijective_old_to_new(orig_e: usize, new_to_old: &[usize]) -> CoreResult<Vec<Option<usize>>> {
+fn build_bijective_old_to_new(
+    orig_e: usize,
+    new_to_old: &[usize],
+) -> CoreResult<Vec<Option<usize>>> {
     let mut old_to_new = vec![None; orig_e];
     for (slot, &old_id) in new_to_old.iter().enumerate() {
         if old_id >= orig_e || old_to_new[old_id].is_some() {
-            return Err(CoreError::Config("invalid or duplicate new_to_old expert ID"));
+            return Err(CoreError::Config(
+                "invalid or duplicate new_to_old expert ID",
+            ));
         }
         old_to_new[old_id] = Some(slot);
     }
@@ -747,15 +777,21 @@ fn verify_bijective_maps(new_to_old: &[usize], old_to_new: &[Option<usize>]) -> 
     let mut seen = BTreeSet::new();
     for (slot, &old_id) in new_to_old.iter().enumerate() {
         if old_id >= old_to_new.len() || !seen.insert(old_id) {
-            return Err(CoreError::ArtifactVerify("invalid or duplicate ID in new_to_old"));
+            return Err(CoreError::ArtifactVerify(
+                "invalid or duplicate ID in new_to_old",
+            ));
         }
         if old_to_new[old_id] != Some(slot) {
-            return Err(CoreError::ArtifactVerify("old_to_new is not bijective inverse"));
+            return Err(CoreError::ArtifactVerify(
+                "old_to_new is not bijective inverse",
+            ));
         }
     }
     let some_cnt = old_to_new.iter().filter(|x| x.is_some()).count();
     if some_cnt != new_to_old.len() {
-        return Err(CoreError::ArtifactVerify("old_to_new contains extra entries"));
+        return Err(CoreError::ArtifactVerify(
+            "old_to_new contains extra entries",
+        ));
     }
     Ok(())
 }
@@ -834,7 +870,10 @@ mod tests {
                 name.to_string(),
                 parent_reader.read_tensor_raw_bytes(name).unwrap(),
             );
-            orig_tensors_f32.insert(name.to_string(), parent_reader.read_tensor_f32(name).unwrap());
+            orig_tensors_f32.insert(
+                name.to_string(),
+                parent_reader.read_tensor_f32(name).unwrap(),
+            );
         }
         drop(parent_reader);
 
@@ -872,16 +911,25 @@ mod tests {
         let restore_receipt =
             apply_inverse_patch_to_restore(&child_dir, &inverse, None, &restored_dir).unwrap();
         assert_eq!(restore_receipt.restored_expert_count, 8);
-        assert_eq!(restore_receipt.restored_tensor_count, orig_tensors_raw.len());
+        assert_eq!(
+            restore_receipt.restored_tensor_count,
+            orig_tensors_raw.len()
+        );
 
         // Reload restored GGUF and verify EVERY tensor matches original parent byte-for-byte & f32!
         let restored_reader = ShardedGgufReader::open(&restored_dir).unwrap();
         assert_eq!(restored_reader.tensor_count(), orig_tensors_raw.len());
         for (name, expected_raw) in &orig_tensors_raw {
             let actual_raw = restored_reader.read_tensor_raw_bytes(name).unwrap();
-            assert_eq!(&actual_raw, expected_raw, "restored raw bytes mismatch for {name}");
+            assert_eq!(
+                &actual_raw, expected_raw,
+                "restored raw bytes mismatch for {name}"
+            );
             let actual_f32 = restored_reader.read_tensor_f32(name).unwrap();
-            assert_eq!(actual_f32, orig_tensors_f32[name], "restored f32 mismatch for {name}");
+            assert_eq!(
+                actual_f32, orig_tensors_f32[name],
+                "restored f32 mismatch for {name}"
+            );
         }
 
         let _ = fs::remove_dir_all(&root);

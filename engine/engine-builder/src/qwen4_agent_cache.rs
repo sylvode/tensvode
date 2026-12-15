@@ -57,6 +57,11 @@ pub struct Qwen4GenerateOptions {
     pub json_grammar: bool,
     pub json_schema: Option<String>,
     pub think_budget_tokens: Option<usize>,
+    /// Explicit per-request tenant isolation domain ID for GPU prefix cache scoping (`TV-26`).
+    pub isolation_domain_id: Option<u64>,
+    /// Immutable cache context binding `(model_digest, active_snapshot_digest, active_plan_digest)`.
+    /// When set, prefix cache entries must match both `isolation_domain_id` and this context digest.
+    pub cache_context_digest: Option<String>,
 }
 
 impl Default for Qwen4GenerateOptions {
@@ -81,7 +86,21 @@ impl Qwen4GenerateOptions {
             json_grammar: false,
             json_schema: None,
             think_budget_tokens: None,
+            isolation_domain_id: None,
+            cache_context_digest: None,
         }
+    }
+
+    /// Binds an explicit per-request isolation domain and immutable cache context digest (`TV-26`).
+    #[must_use]
+    pub fn with_cache_isolation(
+        mut self,
+        domain_id: u64,
+        context_digest: impl Into<String>,
+    ) -> Self {
+        self.isolation_domain_id = Some(domain_id);
+        self.cache_context_digest = Some(context_digest.into());
+        self
     }
 
     /// Returns the effective repetition penalty, reading `TV_QWEN4_REP_PENALTY` when `1.0`.
@@ -364,12 +383,14 @@ pub(crate) fn find_second_to_last_im_end_boundary(
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-struct PrefixCacheEntry {
-    domain_id: u64,
-    tokens: Vec<u32>,
-    prev_tokens_tail: Vec<u32>,
-    snapshot: Qwen4PrefixSnapshot,
-    last_use_tick: u64,
+impl crate::qwen4_prefix_cache::PrefixSnapshotHandle for Qwen4PrefixSnapshot {
+    fn approx_bytes(&self) -> usize {
+        self.approx_bytes()
+    }
+
+    fn zeroize_snapshot(&mut self) {
+        self.zeroize_now();
+    }
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -380,13 +401,12 @@ fn isolation_domain_from_raw(domain_id: u64) -> IsolationDomainId {
     }
 }
 
-/// Bounded LRU cache of GPU hybrid prefix snapshots with strict tenant domain isolation,
-/// explicit buffer zeroization on eviction or drop, and optional L2 MFlashKV 4 KiB encrypted
-/// NVMe SSD + LMCache `ChunkedTokenDatabase` persistence (`TV_QWEN4_SSD_CACHE_DIR`).
+/// Bounded LRU cache of GPU hybrid prefix snapshots with strict `(domain_id, context_digest)`
+/// isolation, real byte-budget eviction (`TV-26`), explicit buffer zeroization on eviction/drop,
+/// and optional L2 MFlashKV 4 KiB encrypted NVMe SSD persistence (`TV_QWEN4_SSD_CACHE_DIR`).
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) struct Qwen4PrefixLruCache {
-    entries: Vec<PrefixCacheEntry>,
-    tick: u64,
+    l1: crate::qwen4_prefix_cache::BoundedPrefixLruCache<Qwen4PrefixSnapshot>,
     ssd_bridge: Option<Qwen4SsdKvBridge>,
 }
 
@@ -397,170 +417,117 @@ impl Qwen4PrefixLruCache {
         let env_snap = tensvode_model_ir::EnvSnapshot::capture_from_process();
         let fp = format!("qwen4exp-resident-v2-{}", &env_snap.digest[..16]);
         Self {
-            entries: Vec::with_capacity(MAX_PREFIX_SNAPSHOTS),
-            tick: 0,
+            l1: crate::qwen4_prefix_cache::BoundedPrefixLruCache::new(),
             ssd_bridge: Qwen4SsdKvBridge::open_from_env(&fp),
         }
     }
 
-    /// Finds the longest exact contiguous prefix snapshot belonging strictly to `domain_id`
-    /// with `MIN_PREFIX_MATCH_LEN <= entry.tokens.len() < prompt_ids.len()`.
+    /// Finds the longest exact contiguous prefix snapshot belonging strictly to
+    /// `(domain_id, context_digest)` with `MIN_PREFIX_MATCH_LEN <= matched < prompt_ids.len()`.
     pub(crate) fn find_best_prefix(
         &mut self,
         domain_id: u64,
+        context_digest: &str,
         prompt_ids: &[u32],
     ) -> Option<(&Qwen4PrefixSnapshot, &[u32], usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let len = entry.tokens.len();
-            if entry.domain_id == domain_id
-                && len >= MIN_PREFIX_MATCH_LEN
-                && len < prompt_ids.len()
-                && best.is_none_or(|(_, bl)| len > bl)
-                && prompt_ids.starts_with(&entry.tokens)
-            {
-                best = Some((idx, len));
-            }
-        }
-        let (idx, _) = best?;
-        self.tick = self.tick.saturating_add(1);
-        let entry = &mut self.entries[idx];
-        entry.last_use_tick = self.tick;
-        Some((
-            &entry.snapshot,
-            entry.prev_tokens_tail.as_slice(),
-            entry.tokens.len(),
-        ))
+        self.l1
+            .find_best_prefix(domain_id, context_digest, prompt_ids)
     }
 
     /// Checks L1 GPU/RAM LRU first; on miss (or when L2 encrypted NVMe SSD holds a longer
-    /// exact contiguous prefix across process restarts), decrypts from MFlashKV 4 KiB NVMe slab
-    /// and promotes the restored `Qwen4PrefixSnapshot` into L1.
+    /// exact contiguous prefix across process restarts for the default unswapped model context),
+    /// decrypts from MFlashKV 4 KiB NVMe slab and promotes into L1.
     pub(crate) fn find_best_prefix_tiered(
         &mut self,
         session: &MetalResidentQwen4Session,
         domain_id: u64,
+        context_digest: &str,
+        allow_l2_ssd: bool,
         prompt_ids: &[u32],
     ) -> Option<(&Qwen4PrefixSnapshot, &[u32], usize)> {
         let l1_best_len = self
-            .entries
-            .iter()
-            .filter(|e| {
-                e.domain_id == domain_id
-                    && e.tokens.len() >= MIN_PREFIX_MATCH_LEN
-                    && e.tokens.len() < prompt_ids.len()
-                    && prompt_ids.starts_with(&e.tokens)
-            })
-            .map(|e| e.tokens.len())
-            .max()
-            .unwrap_or(0);
+            .l1
+            .longest_match_len(domain_id, context_digest, prompt_ids);
 
-        if let Some(bridge) = self.ssd_bridge.as_mut() {
-            let tok_ids: Vec<TokenId> = prompt_ids.iter().map(|&t| TokenId(t)).collect();
-            if let Ok(Some((ssd_len, mut raw))) = bridge
-                .lookup_and_load_longest_prefix(isolation_domain_from_raw(domain_id), &tok_ids)
-            {
-                if ssd_len > l1_best_len && ssd_len < prompt_ids.len() {
-                    let imported = session.import_prefix_snapshot_bytes(domain_id, &raw);
-                    raw.fill(0);
-                    if let Ok(snap) = imported {
-                        let tail_start = ssd_len.saturating_sub(8);
-                        let tail = prompt_ids[tail_start..ssd_len].to_vec();
-                        let st = bridge.stats();
-                        let mode = if st.encrypted { "aead" } else { "plain" };
-                        eprintln!(
-                            "[tv-ssd-kv] L2 MFlashKV NVMe hit ({mode}): restored {ssd_len}/{} tokens in {:.2} ms ({:.1} MB/s, domain={domain_id})",
-                            prompt_ids.len(),
-                            st.last_restore_ms,
-                            st.last_restore_mb_s,
-                        );
-                        self.insert_l1_only(domain_id, prompt_ids[..ssd_len].to_vec(), tail, snap);
+        if allow_l2_ssd {
+            if let Some(bridge) = self.ssd_bridge.as_mut() {
+                let tok_ids: Vec<TokenId> = prompt_ids.iter().map(|&t| TokenId(t)).collect();
+                if let Ok(Some((ssd_len, mut raw))) = bridge
+                    .lookup_and_load_longest_prefix(isolation_domain_from_raw(domain_id), &tok_ids)
+                {
+                    if ssd_len > l1_best_len && ssd_len < prompt_ids.len() {
+                        let imported = session.import_prefix_snapshot_bytes(domain_id, &raw);
+                        raw.fill(0);
+                        if let Ok(snap) = imported {
+                            let tail_start = ssd_len.saturating_sub(8);
+                            let tail = prompt_ids[tail_start..ssd_len].to_vec();
+                            let st = bridge.stats();
+                            let mode = if st.encrypted { "aead" } else { "plain" };
+                            eprintln!(
+                                "[tv-ssd-kv] L2 MFlashKV NVMe hit ({mode}): restored {ssd_len}/{} tokens in {:.2} ms ({:.1} MB/s, domain={domain_id})",
+                                prompt_ids.len(),
+                                st.last_restore_ms,
+                                st.last_restore_mb_s,
+                            );
+                            self.l1.insert(
+                                domain_id,
+                                context_digest.to_string(),
+                                prompt_ids[..ssd_len].to_vec(),
+                                tail,
+                                snap,
+                            );
+                        }
+                    } else {
+                        raw.fill(0);
                     }
-                } else {
-                    raw.fill(0);
                 }
             }
         }
 
-        self.find_best_prefix(domain_id, prompt_ids)
-    }
-
-    fn insert_l1_only(
-        &mut self,
-        domain_id: u64,
-        tokens: Vec<u32>,
-        prev_tokens_tail: Vec<u32>,
-        snapshot: Qwen4PrefixSnapshot,
-    ) {
-        self.tick = self.tick.saturating_add(1);
-        let now = self.tick;
-        for entry in &mut self.entries {
-            if entry.domain_id == domain_id && entry.tokens == tokens {
-                entry.snapshot.zeroize_now();
-                entry.snapshot = snapshot;
-                entry.prev_tokens_tail = prev_tokens_tail;
-                entry.last_use_tick = now;
-                return;
-            }
-        }
-        if self.entries.len() >= MAX_PREFIX_SNAPSHOTS {
-            if let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_use_tick)
-            {
-                let mut evicted = self.entries.swap_remove(evict_idx);
-                evicted.snapshot.zeroize_now();
-            }
-        }
-        self.entries.push(PrefixCacheEntry {
-            domain_id,
-            tokens,
-            prev_tokens_tail,
-            snapshot,
-            last_use_tick: now,
-        });
+        self.find_best_prefix(domain_id, context_digest, prompt_ids)
     }
 
     /// Inserts a snapshot into the bounded LRU cache (and write-through persists to MFlashKV
-    /// 4 KiB encrypted NVMe slab when `TV_QWEN4_SSD_CACHE_DIR` is enabled), explicitly calling
-    /// `zeroize_now()` on any replaced or evicted snapshot.
+    /// 4 KiB encrypted NVMe slab when `allow_l2_ssd && TV_QWEN4_SSD_CACHE_DIR` is enabled),
+    /// explicitly calling `zeroize_now()` on any replaced or evicted snapshot.
     pub(crate) fn insert(
         &mut self,
         domain_id: u64,
+        context_digest: String,
+        allow_l2_ssd: bool,
         tokens: Vec<u32>,
         prev_tokens_tail: Vec<u32>,
         snapshot: Qwen4PrefixSnapshot,
     ) {
-        if let Some(bridge) = self.ssd_bridge.as_mut() {
-            if let Ok(mut raw) = snapshot.export_bytes() {
-                let tok_ids: Vec<TokenId> = tokens.iter().map(|&t| TokenId(t)).collect();
-                if let Ok(pages) =
-                    bridge.persist_snapshot(isolation_domain_from_raw(domain_id), &tok_ids, &raw)
-                {
-                    let st = bridge.stats();
-                    let mode = if st.encrypted { "aead" } else { "plain" };
-                    eprintln!(
-                        "[tv-ssd-kv] L2 MFlashKV persisted {} tokens ({pages} x 4 KiB pages, {mode}) in {:.2} ms ({:.1} MB/s)",
-                        tokens.len(),
-                        st.last_persist_ms,
-                        st.last_persist_mb_s,
-                    );
+        if allow_l2_ssd {
+            if let Some(bridge) = self.ssd_bridge.as_mut() {
+                if let Ok(mut raw) = snapshot.export_bytes() {
+                    let tok_ids: Vec<TokenId> = tokens.iter().map(|&t| TokenId(t)).collect();
+                    if let Ok(pages) = bridge.persist_snapshot(
+                        isolation_domain_from_raw(domain_id),
+                        &tok_ids,
+                        &raw,
+                    ) {
+                        let st = bridge.stats();
+                        let mode = if st.encrypted { "aead" } else { "plain" };
+                        eprintln!(
+                            "[tv-ssd-kv] L2 MFlashKV persisted {} tokens ({pages} x 4 KiB pages, {mode}) in {:.2} ms ({:.1} MB/s)",
+                            tokens.len(),
+                            st.last_persist_ms,
+                            st.last_persist_mb_s,
+                        );
+                    }
+                    raw.fill(0);
                 }
-                raw.fill(0);
             }
         }
-        self.insert_l1_only(domain_id, tokens, prev_tokens_tail, snapshot);
-    }
-}
-
-#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-impl Drop for Qwen4PrefixLruCache {
-    fn drop(&mut self) {
-        for entry in &mut self.entries {
-            entry.snapshot.zeroize_now();
-        }
+        self.l1.insert(
+            domain_id,
+            context_digest,
+            tokens,
+            prev_tokens_tail,
+            snapshot,
+        );
     }
 }
 
@@ -1230,10 +1197,12 @@ pub(crate) fn select_constrained_token(
 pub(crate) mod metal_hooks {
     use super::{
         MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, SPECULATIVE_STOP_CHUNK,
-        StreamingToolJsonValidator, active_isolation_domain_id, apply_presence_frequency_penalties,
-        apply_repetition_penalty, find_reusable_prefix_boundary,
-        find_second_to_last_im_end_boundary, prefix_cache_enabled, sample_token_with_top_p_min_p,
-        select_constrained_token, trim_at_stop_sequence,
+        StreamingToolJsonValidator, apply_presence_frequency_penalties, apply_repetition_penalty,
+        find_reusable_prefix_boundary, find_second_to_last_im_end_boundary, prefix_cache_enabled,
+        sample_token_with_top_p_min_p, select_constrained_token, trim_at_stop_sequence,
+    };
+    use crate::qwen4_prefix_cache::{
+        default_model_context_digest, resolve_prefix_cache_scope, strict_serve_isolation_enabled,
     };
     use crate::qwen4_resident_wire::{
         ResidentQwen4State, ResidentRunContext, prepare_step_inputs_into,
@@ -1303,8 +1272,9 @@ pub(crate) mod metal_hooks {
         st: &mut ResidentQwen4State,
         ctx: &ResidentRunContext<'_>,
         prompt_ids: &[TokenId],
+        opts: &Qwen4GenerateOptions,
     ) -> CoreResult<(usize, usize)> {
-        prefill_with_prefix_cache_and_boundary(st, ctx, prompt_ids, None)
+        prefill_with_prefix_cache_and_boundary(st, ctx, prompt_ids, None, opts)
     }
 
     /// Executes prefix cache lookup/restore with an optional explicit shared-batch boundary
@@ -1315,27 +1285,44 @@ pub(crate) mod metal_hooks {
         ctx: &ResidentRunContext<'_>,
         prompt_ids: &[TokenId],
         extra_boundary: Option<usize>,
+        opts: &Qwen4GenerateOptions,
     ) -> CoreResult<(usize, usize)> {
         let prefix_len_total = prompt_ids.len().saturating_sub(1);
         let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
-        let cache_on = prefix_cache_enabled();
-        let domain_id = active_isolation_domain_id();
+        let default_digest = default_model_context_digest(ctx.model_fingerprint);
+        let scope = resolve_prefix_cache_scope(
+            opts,
+            &default_digest,
+            prefix_cache_enabled(),
+            strict_serve_isolation_enabled(),
+        );
+        let allow_l2_ssd = scope
+            .as_ref()
+            .is_some_and(|sc| sc.context_digest == default_digest);
         let mut restored_prefix = 0_usize;
 
-        if cache_on && prefix_len_total >= MIN_PREFIX_MATCH_LEN {
-            let ResidentQwen4State {
-                session,
-                prev_tokens,
-                prefix_cache,
-                ..
-            } = &mut *st;
-            if let Some((snap, cached_prev, matched_len)) =
-                prefix_cache.find_best_prefix_tiered(session, domain_id, &prompt_u32)
-            {
-                if session.restore_prefix_snapshot(snap, domain_id).is_ok() {
-                    prev_tokens.clear();
-                    prev_tokens.extend_from_slice(cached_prev);
-                    restored_prefix = matched_len;
+        if let Some(ref sc) = scope {
+            if prefix_len_total >= MIN_PREFIX_MATCH_LEN {
+                let ResidentQwen4State {
+                    session,
+                    prev_tokens,
+                    prefix_cache,
+                    ..
+                } = &mut *st;
+                if let Some((snap, cached_prev, matched_len)) = prefix_cache
+                    .find_best_prefix_tiered(
+                        session,
+                        sc.domain_id,
+                        &sc.context_digest,
+                        allow_l2_ssd,
+                        &prompt_u32,
+                    )
+                {
+                    if session.restore_prefix_snapshot(snap, sc.domain_id).is_ok() {
+                        prev_tokens.clear();
+                        prev_tokens.extend_from_slice(cached_prev);
+                        restored_prefix = matched_len;
+                    }
                 }
             }
         }
@@ -1349,7 +1336,7 @@ pub(crate) mod metal_hooks {
         let im_end_id = ctx.tokenizer.eos_token().0;
         let mut cur_pos = restored_prefix;
 
-        if cache_on {
+        if let Some(ref sc) = scope {
             let mut candidates: Vec<usize> = [
                 find_reusable_prefix_boundary(&prompt_u32, im_end_id),
                 find_second_to_last_im_end_boundary(&prompt_u32, im_end_id),
@@ -1370,9 +1357,11 @@ pub(crate) mod metal_hooks {
                         use_batch,
                     )?;
                     cur_pos = candidate;
-                    if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, domain_id) {
+                    if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, sc.domain_id) {
                         st.prefix_cache.insert(
-                            domain_id,
+                            sc.domain_id,
+                            sc.context_digest.clone(),
+                            allow_l2_ssd,
                             prompt_u32[..candidate].to_vec(),
                             st.prev_tokens.clone(),
                             snap,
@@ -1392,20 +1381,21 @@ pub(crate) mod metal_hooks {
             )?;
         }
 
-        if cache_on
-            && prefix_len_total >= 48
-            && prefix_len_total >= restored_prefix.saturating_add(32)
-        {
-            if let Ok(snap) = st
-                .session
-                .capture_prefix_snapshot(prefix_len_total, domain_id)
-            {
-                st.prefix_cache.insert(
-                    domain_id,
-                    prompt_u32[..prefix_len_total].to_vec(),
-                    st.prev_tokens.clone(),
-                    snap,
-                );
+        if let Some(ref sc) = scope {
+            if prefix_len_total >= 48 && prefix_len_total >= restored_prefix.saturating_add(32) {
+                if let Ok(snap) = st
+                    .session
+                    .capture_prefix_snapshot(prefix_len_total, sc.domain_id)
+                {
+                    st.prefix_cache.insert(
+                        sc.domain_id,
+                        sc.context_digest.clone(),
+                        allow_l2_ssd,
+                        prompt_u32[..prefix_len_total].to_vec(),
+                        st.prev_tokens.clone(),
+                        snap,
+                    );
+                }
             }
         }
 
@@ -1641,6 +1631,38 @@ mod tests {
         assert_eq!(turn2_warm.generated_tokens, turn2_cold.generated_tokens);
         assert_eq!(turn2_warm.text, turn2_cold.text);
         assert_eq!(turn2_warm.finish_reason, turn2_cold.finish_reason);
+
+        // TV-26: Explicit per-request isolation_domain_id and cache_context_digest scoping.
+        let opts_a1 = Qwen4GenerateOptions::new(4, 0.0).with_cache_isolation(101, "ctx-snap-v1");
+        let opts_a2 = Qwen4GenerateOptions::new(4, 0.0).with_cache_isolation(101, "ctx-snap-v1");
+        let opts_other_dom =
+            Qwen4GenerateOptions::new(4, 0.0).with_cache_isolation(202, "ctx-snap-v1");
+        let opts_other_ctx =
+            Qwen4GenerateOptions::new(4, 0.0).with_cache_isolation(101, "ctx-snap-v2");
+
+        let r1 = warm_engine.generate_with_options(&turn1, &opts_a1).unwrap();
+        assert_eq!(r1.restored_prefix, 0);
+        let r_same = warm_engine.generate_with_options(&turn2, &opts_a2).unwrap();
+        let r_dom = warm_engine
+            .generate_with_options(&turn2, &opts_other_dom)
+            .unwrap();
+        let r_ctx = warm_engine
+            .generate_with_options(&turn2, &opts_other_ctx)
+            .unwrap();
+        if warm_engine.is_resident_gpu_active() {
+            assert!(
+                r_same.restored_prefix >= MIN_PREFIX_MATCH_LEN,
+                "same (domain, context_digest) must hit prefix cache"
+            );
+            assert_eq!(
+                r_dom.restored_prefix, 0,
+                "different isolation_domain_id must miss prefix cache"
+            );
+            assert_eq!(
+                r_ctx.restored_prefix, 0,
+                "different cache_context_digest must miss prefix cache"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

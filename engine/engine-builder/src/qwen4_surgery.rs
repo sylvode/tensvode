@@ -136,18 +136,6 @@ fn read_meta_usize_strict(metadata: &BTreeMap<String, GgufValue>, key: &str) -> 
     }
 }
 
-/// Fail-closed preflight inspection for real and synthetic `qwen4exp` GGUF artifacts (`A1.10`, `A2.08`).
-///
-/// Enforces:
-/// - Explicit `general.architecture == "qwen4exp"`, `block_count`, `nextn` in `{0, 1}`, `M = block_count - nextn > 0`.
-/// - Explicit positive `expert_count` and `expert_used_count` (`1 <= k <= E`, never silently defaulting).
-/// - Explicit `embedding_length`, real embedded tokenizer matching `token_embd.weight` vocab (no byte fallback),
-///   and `output_norm.weight`.
-/// - Per-layer complete 4-piece routed MoE (`ffn_gate_inp`, `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`)
-///   and complete 4-piece shared expert (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`,
-///   `ffn_gate_inp_shexp` with length == `hidden_dim`).
-/// - Real derived `hc_streams` from metadata/tensors (never hardcoded `4`).
-/// - Strict MTP verification via [`Qwen4NativeMtpPredictor::try_from_reader_strict`] whenever `nextn > 0`.
 /// Resolves a GGUF artifact path for multi-shard opening: if `path` is an individual shard
 /// file following the `*-NNNNN-of-MMMMM.gguf` split naming convention, returns its parent
 /// directory so [`ShardedGgufReader::open`] loads every shard in the split set.
@@ -169,6 +157,19 @@ pub(crate) fn resolve_sharded_gguf_path(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Fail-closed preflight inspection for real and synthetic `qwen4exp` GGUF artifacts (`A1.10`, `A2.08`).
+///
+/// Enforces:
+/// - Explicit `general.architecture == "qwen4exp"`, `block_count`, `nextn` in `{0, 1}`, `M = block_count - nextn > 0`.
+/// - Explicit positive `expert_count` and `expert_used_count` (`1 <= k <= E`, never silently defaulting).
+/// - Explicit `embedding_length`, real embedded tokenizer matching `token_embd.weight` vocab (no byte fallback),
+///   and `output_norm.weight`.
+/// - Per-layer complete 4-piece routed MoE (`ffn_gate_inp`, `ffn_gate_exps`, `ffn_up_exps`, `ffn_down_exps`)
+///   and complete 4-piece shared expert (`ffn_gate_shexp`, `ffn_up_shexp`, `ffn_down_shexp`,
+///   `ffn_gate_inp_shexp` with length == `hidden_dim`).
+/// - Real derived `hc_streams` from metadata/tensors (never hardcoded `4`).
+/// - Strict MTP verification via [`Qwen4NativeMtpPredictor::try_from_reader_strict`] whenever `nextn > 0`.
+/// - Strict PLE audit across metadata and tensors (`TV-13`).
 pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflightReport> {
     let open_path = resolve_sharded_gguf_path(path);
     let reader = ShardedGgufReader::open(&open_path)?;
@@ -292,7 +293,18 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
 
     let mut hc_present = reader.tensor_info("output_hc.weight").is_some()
         || reader.tensor_info("output_hc_norm.weight").is_some();
-    let mut ple_layers = 0_usize;
+    // Joint metadata + tensor-name strict PLE audit (`TV-13`).
+    let ple_audit = crate::qwen4_math::audit_qwen4_ple(
+        &reader,
+        main_layers,
+        hidden_dim,
+        hc_streams,
+        vocab_size,
+    );
+    if let Some(first_issue) = ple_audit.issues.first() {
+        return Err(first_issue.to_core_error());
+    }
+    let ple_layers = ple_audit.ple_layers.len();
     let mut gdn_layers = 0_usize;
     let mut gqa_layers = 0_usize;
     let mut moe_only_layers = 0_usize;
@@ -301,27 +313,30 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
 
     for l in 0..main_layers {
         let p = format!("blk.{l}");
-        if reader.tensor_info(&format!("{p}.hc_attn_norm.weight")).is_some()
-            || reader.tensor_info(&format!("{p}.attn_hc_in.weight")).is_some()
+        if reader
+            .tensor_info(&format!("{p}.hc_attn_norm.weight"))
+            .is_some()
+            || reader
+                .tensor_info(&format!("{p}.attn_hc_in.weight"))
+                .is_some()
         {
             hc_present = true;
-        }
-        if reader.tensor_info(&format!("{p}.ple_inp_gate.weight")).is_some()
-            || reader.tensor_info(&format!("{p}.inp_gate.weight")).is_some()
-        {
-            ple_layers += 1;
         }
 
         // Mixer classification & partial-tensor rejection.
         let has_ssm_out = reader.tensor_info(&format!("{p}.ssm_out.weight")).is_some();
-        let has_qkv = reader.tensor_info(&format!("{p}.attn_qkv.weight")).is_some()
+        let has_qkv = reader
+            .tensor_info(&format!("{p}.attn_qkv.weight"))
+            .is_some()
             || reader
                 .tensor_info(&format!("{p}.attn_qkv_gate.weight"))
                 .is_some();
         let has_q = reader.tensor_info(&format!("{p}.attn_q.weight")).is_some();
         let has_k = reader.tensor_info(&format!("{p}.attn_k.weight")).is_some();
         let has_v = reader.tensor_info(&format!("{p}.attn_v.weight")).is_some();
-        let has_o = reader.tensor_info(&format!("{p}.attn_output.weight")).is_some();
+        let has_o = reader
+            .tensor_info(&format!("{p}.attn_output.weight"))
+            .is_some();
         if has_ssm_out || has_qkv {
             if !(has_ssm_out && has_qkv) {
                 return Err(CoreError::ArtifactCorrupted(
@@ -523,7 +538,10 @@ pub fn run_qwen4_mtp_verified_generation(
             let source_id = mtp_source_map
                 .and_then(|m| m.get(eid as usize).copied())
                 .map_or(eid, |s| s as u32);
-            *receipt.expert_hits_by_source_id.entry(source_id).or_insert(0) += 1;
+            *receipt
+                .expert_hits_by_source_id
+                .entry(source_id)
+                .or_insert(0) += 1;
         }
         let draft_logits = engine.compute_logits_pub(&head_in)?;
         let draft_tok = argmax_logits(&draft_logits);
@@ -578,9 +596,30 @@ pub fn run_qwen4_mtp_verified_generation(
     Ok((generated, receipt))
 }
 
+/// Validates that both logical and physical layer traces are non-empty and match
+/// `expected_layer_count > 0` (`TV-18`: prevents 0-layer empty traces on non-empty models
+/// from silently passing parity comparison).
+pub fn validate_qwen4_trace_counts(
+    expected_layer_count: usize,
+    logical_trace_len: usize,
+    physical_trace_len: usize,
+) -> CoreResult<()> {
+    if expected_layer_count == 0 {
+        return Err(CoreError::InvalidLayout(
+            "Qwen4 trace comparison requires expected_layer_count > 0",
+        ));
+    }
+    if logical_trace_len != expected_layer_count || physical_trace_len != expected_layer_count {
+        return Err(CoreError::InvalidLayout(
+            "Qwen4 logical vs physical layer trace count mismatch or empty 0-layer trace on non-empty model",
+        ));
+    }
+    Ok(())
+}
+
 /// Verifies exact layer-by-layer routing ID (mapped back to parent source IDs), routing weights,
 /// layer outputs, final logits, and optional MTP draft parity between a logically masked parent
-/// GGUF and a physically rewritten child GGUF (`A1.10`, `A2.08`).
+/// GGUF and a physically rewritten child GGUF (`A1.10`, `A2.08`, `TV-18`).
 pub fn verify_logical_vs_physical_qwen4_parity(
     parent_path: &Path,
     child_path: &Path,
@@ -591,11 +630,20 @@ pub fn verify_logical_vs_physical_qwen4_parity(
         return Err(CoreError::Config("probe_tokens must be non-empty"));
     }
     let mask = ExpertLayerMask::from_rewrite_plan(plan)?;
+    // Open with strict CPU layer retention so layer-by-layer traces are ALWAYS executed across
+    // all main layers even on Metal/CUDA hosts (`TV-18`).
     let mut parent =
-        Qwen4ExpGgufEngine::open_with_mode_strict(parent_path, Qwen4MemoryMode::FullResident)?;
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(parent_path, Qwen4MemoryMode::FullResident)?;
     parent.set_expert_mask(Some(mask.clone()));
     let child =
-        Qwen4ExpGgufEngine::open_with_mode_strict(child_path, Qwen4MemoryMode::FullResident)?;
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(child_path, Qwen4MemoryMode::FullResident)?;
+
+    let expected_layer_count = parent.main_layer_count();
+    if expected_layer_count == 0 || child.main_layer_count() != expected_layer_count {
+        return Err(CoreError::InvalidLayout(
+            "parent vs child expected main_layer_count mismatch or zero layers",
+        ));
+    }
 
     let mut parent_states = parent.init_layer_states_pub();
     let mut child_states = child.init_layer_states_pub();
@@ -612,9 +660,10 @@ pub fn verify_logical_vs_physical_qwen4_parity(
             parent.forward_token_with_layer_traces(tok, pos, &mut parent_states)?;
         let (c_logits, c_hidden, c_traces) =
             child.forward_token_with_layer_traces(tok, pos, &mut child_states)?;
-        if p_traces.len() != c_traces.len() || p_logits.len() != c_logits.len() {
+        validate_qwen4_trace_counts(expected_layer_count, p_traces.len(), c_traces.len())?;
+        if p_logits.len() != c_logits.len() {
             return Err(CoreError::InvalidLayout(
-                "parent vs child trace/logit count mismatch",
+                "parent vs child logit count mismatch",
             ));
         }
         checked_layers = p_traces.len();
@@ -723,5 +772,6 @@ pub fn verify_logical_vs_physical_qwen4_parity(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 #[path = "qwen4_surgery_tests.rs"]
 mod tests;

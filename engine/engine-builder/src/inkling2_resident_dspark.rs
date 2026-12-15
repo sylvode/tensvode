@@ -219,7 +219,10 @@ pub(super) fn f32_to_f16_bits(val: f32) -> u16 {
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-pub(super) fn read_tensor_as_f16_bytes(reader: &ShardedGgufReader, name: &str) -> CoreResult<Vec<u8>> {
+pub(super) fn read_tensor_as_f16_bytes(
+    reader: &ShardedGgufReader,
+    name: &str,
+) -> CoreResult<Vec<u8>> {
     let loc = reader
         .tensor_info(name)
         .ok_or(CoreError::ArtifactCorrupted(
@@ -345,10 +348,12 @@ pub(super) fn read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-pub(super) fn try_read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult<Option<Vec<f32>>> {
+pub(super) fn try_read_f32_vec(
+    reader: &ShardedGgufReader,
+    name: &str,
+) -> CoreResult<Option<Vec<f32>>> {
     if reader.tensor_info(name).is_none() {
         return Ok(None);
     }
     Ok(Some(read_f32_vec(reader, name)?))
 }
-

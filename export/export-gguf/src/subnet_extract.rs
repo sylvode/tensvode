@@ -89,12 +89,16 @@ impl TrainedSupernetPool {
             || self.experts.len() < self.top_k
             || self.e_original_parent < self.experts.len()
         {
-            return Err(CoreError::Config("invalid TrainedSupernetPool configuration"));
+            return Err(CoreError::Config(
+                "invalid TrainedSupernetPool configuration",
+            ));
         }
-        let hf = self
-            .hidden_dim
-            .checked_mul(self.intermediate_dim)
-            .ok_or(CoreError::InvalidLayout("TrainedSupernetPool shape overflow"))?;
+        let hf =
+            self.hidden_dim
+                .checked_mul(self.intermediate_dim)
+                .ok_or(CoreError::InvalidLayout(
+                    "TrainedSupernetPool shape overflow",
+                ))?;
         let mut seen = BTreeSet::new();
         for exp in &self.experts {
             if exp.source_id >= self.e_original_parent || !seen.insert(exp.source_id) {
@@ -156,7 +160,8 @@ impl TrainedSupernetPool {
         if active_source_ids.len() < self.top_k {
             return Err(CoreError::Config("active_source_ids length < top_k"));
         }
-        let mut active_exps: Vec<&TrainedSupernetExpert> = Vec::with_capacity(active_source_ids.len());
+        let mut active_exps: Vec<&TrainedSupernetExpert> =
+            Vec::with_capacity(active_source_ids.len());
         let mut seen = BTreeSet::new();
         for &sid in active_source_ids {
             if !seen.insert(sid) {
@@ -170,7 +175,13 @@ impl TrainedSupernetPool {
             active_exps.push(exp);
         }
         active_exps.sort_unstable_by_key(|e| e.source_id);
-        eval_experts_token(&active_exps, self.shared_expert.as_ref(), self.top_k, self.hidden_dim, x)
+        eval_experts_token(
+            &active_exps,
+            self.shared_expert.as_ref(),
+            self.top_k,
+            self.hidden_dim,
+            x,
+        )
     }
 }
 
@@ -211,7 +222,13 @@ impl IsolatedSubnetRuntime {
         }
         let mut refs: Vec<&TrainedSupernetExpert> = self.experts.iter().collect();
         refs.sort_unstable_by_key(|e| e.source_id);
-        eval_experts_token(&refs, self.shared_expert.as_ref(), self.top_k, self.hidden_dim, x)
+        eval_experts_token(
+            &refs,
+            self.shared_expert.as_ref(),
+            self.top_k,
+            self.hidden_dim,
+            x,
+        )
     }
 }
 
@@ -273,7 +290,9 @@ pub fn extract_subnet_bundle(
             .experts
             .iter()
             .find(|e| e.source_id == sid)
-            .ok_or(CoreError::Config("requested source_id missing from supernet pool"))?;
+            .ok_or(CoreError::Config(
+                "requested source_id missing from supernet pool",
+            ))?;
         old_to_new[sid] = Some(slot);
         selected_experts.push(exp);
     }
@@ -356,10 +375,26 @@ pub fn extract_subnet_bundle(
     );
 
     let l = pool.layer_index;
-    writer.add_f32_tensor(format!("blk.{l}.ffn_gate_inp.weight"), vec![h, e_sub], &router_flat)?;
-    writer.add_f32_tensor(format!("blk.{l}.ffn_gate_exps.weight"), vec![h, f, e_sub], &gate_flat)?;
-    writer.add_f32_tensor(format!("blk.{l}.ffn_up_exps.weight"), vec![h, f, e_sub], &up_flat)?;
-    writer.add_f32_tensor(format!("blk.{l}.ffn_down_exps.weight"), vec![f, h, e_sub], &down_flat)?;
+    writer.add_f32_tensor(
+        format!("blk.{l}.ffn_gate_inp.weight"),
+        vec![h, e_sub],
+        &router_flat,
+    )?;
+    writer.add_f32_tensor(
+        format!("blk.{l}.ffn_gate_exps.weight"),
+        vec![h, f, e_sub],
+        &gate_flat,
+    )?;
+    writer.add_f32_tensor(
+        format!("blk.{l}.ffn_up_exps.weight"),
+        vec![h, f, e_sub],
+        &up_flat,
+    )?;
+    writer.add_f32_tensor(
+        format!("blk.{l}.ffn_down_exps.weight"),
+        vec![f, h, e_sub],
+        &down_flat,
+    )?;
 
     if let Some(sh) = &pool.shared_expert {
         writer.add_f32_tensor(
@@ -491,7 +526,9 @@ pub fn reload_isolated_subnet(
             .iter()
             .map(|v| match v {
                 GgufValue::U32(id) => Ok(*id as usize),
-                _ => Err(CoreError::ArtifactCorrupted("invalid source_expert_ids entry")),
+                _ => Err(CoreError::ArtifactCorrupted(
+                    "invalid source_expert_ids entry",
+                )),
             })
             .collect::<CoreResult<Vec<_>>>()?,
         _ => {
@@ -504,7 +541,9 @@ pub fn reload_isolated_subnet(
     let mut old_to_new = vec![None; e_orig_parent];
     for (slot, &sid) in source_ids.iter().enumerate() {
         if sid >= e_orig_parent || old_to_new[sid].is_some() {
-            return Err(CoreError::ArtifactCorrupted("invalid source_expert_ids in bundle"));
+            return Err(CoreError::ArtifactCorrupted(
+                "invalid source_expert_ids in bundle",
+            ));
         }
         old_to_new[sid] = Some(slot);
     }
@@ -527,7 +566,9 @@ pub fn reload_isolated_subnet(
 
     let hp = reader.extract_model_hyperparams()?;
     let h = hp.embedding_length;
-    let f = hp.expert_feed_forward_length.unwrap_or(hp.feed_forward_length);
+    let f = hp
+        .expert_feed_forward_length
+        .unwrap_or(hp.feed_forward_length);
     let top_k = hp.expert_used_count.ok_or(CoreError::ArtifactCorrupted(
         "missing expert_used_count in subnet GGUF",
     ))?;
@@ -561,7 +602,8 @@ pub fn reload_isolated_subnet(
             gate_proj: reader.read_tensor_f32(&shared_name)?,
             up_proj: reader.read_tensor_f32(&format!("blk.{l}.ffn_up_shexp.weight"))?,
             down_proj: reader.read_tensor_f32(&format!("blk.{l}.ffn_down_shexp.weight"))?,
-            shared_expert_gate: reader.read_tensor_f32(&format!("blk.{l}.ffn_gate_inp_shexp.weight"))?,
+            shared_expert_gate: reader
+                .read_tensor_f32(&format!("blk.{l}.ffn_gate_inp_shexp.weight"))?,
         })
     } else {
         None
@@ -612,7 +654,9 @@ pub fn reinsert_subnet_experts_into_target(
     let mut seen = BTreeSet::new();
     for &sid in reinsert_source_ids {
         if !seen.insert(sid) {
-            return Err(CoreError::Config("duplicate source_id in reinsert_source_ids"));
+            return Err(CoreError::Config(
+                "duplicate source_id in reinsert_source_ids",
+            ));
         }
         let donor = extracted
             .experts
@@ -644,7 +688,9 @@ fn canonical_id_set(ids: &[usize]) -> CoreResult<Vec<usize>> {
     let mut sorted = ids.to_vec();
     sorted.sort_unstable();
     if sorted.windows(2).any(|w| w[0] == w[1]) {
-        return Err(CoreError::Config("duplicate expert ID in subnet combination"));
+        return Err(CoreError::Config(
+            "duplicate expert ID in subnet combination",
+        ));
     }
     Ok(sorted)
 }
@@ -708,14 +754,7 @@ fn eval_experts_token(
     Ok((out, routes))
 }
 
-fn eval_swiglu(
-    gate: &[f32],
-    up: &[f32],
-    down: &[f32],
-    h: usize,
-    f: usize,
-    x: &[f32],
-) -> Vec<f32> {
+fn eval_swiglu(gate: &[f32], up: &[f32], down: &[f32], h: usize, f: usize, x: &[f32]) -> Vec<f32> {
     let mut act = vec![0.0_f32; f];
     for ch in 0..f {
         let g = dot(&gate[ch * h..(ch + 1) * h], x);
@@ -862,7 +901,10 @@ mod tests {
         let isolated_out = reloaded.forward_token(&x).unwrap();
         assert_eq!(isolated_out.1, expected_unseen.1);
         for (&a, &b) in isolated_out.0.iter().zip(expected_unseen.0.iter()) {
-            assert!((a - b).abs() < 1e-6, "isolated subnet parity mismatch: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-6,
+                "isolated subnet parity mismatch: {a} vs {b}"
+            );
         }
 
         // Cross-combination re-insertion: splice reloaded expert 7 into another pool [0, 2, 4, 7]
@@ -890,7 +932,11 @@ mod tests {
         let mut hidden_teacher = build_trained_pool(0.0);
         hidden_teacher.teacher_access_attached = true;
         assert!(extract_subnet_bundle(&hidden_teacher, &[2, 7], &root.join("n2"), true).is_err());
-        assert!(hidden_teacher.forward_token_subnet(&[1.0, 0.0, 0.0, 0.0], &[2, 7]).is_err());
+        assert!(
+            hidden_teacher
+                .forward_token_subnet(&[1.0, 0.0, 0.0, 0.0], &[2, 7])
+                .is_err()
+        );
 
         // 3. Missing heldout/unseen combination coverage MUST be rejected.
         let mut no_heldout = build_trained_pool(0.0);

@@ -303,10 +303,26 @@ impl Qwen4NativeMtpPredictor {
             ));
         }
         if sparse_count == 4 {
-            let r = mtp.ffn.moe_router.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp router"))?;
-            let g = mtp.ffn.gate_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp gate_exps"))?;
-            let u = mtp.ffn.up_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp up_exps"))?;
-            let d = mtp.ffn.down_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp down_exps"))?;
+            let r = mtp
+                .ffn
+                .moe_router
+                .as_ref()
+                .ok_or(CoreError::ArtifactCorrupted("missing mtp router"))?;
+            let g = mtp
+                .ffn
+                .gate_exps
+                .as_ref()
+                .ok_or(CoreError::ArtifactCorrupted("missing mtp gate_exps"))?;
+            let u = mtp
+                .ffn
+                .up_exps
+                .as_ref()
+                .ok_or(CoreError::ArtifactCorrupted("missing mtp up_exps"))?;
+            let d = mtp
+                .ffn
+                .down_exps
+                .as_ref()
+                .ok_or(CoreError::ArtifactCorrupted("missing mtp down_exps"))?;
             if r.in_dim != hidden_dim
                 || r.out_dim != expected_expert_count
                 || g.num_experts != expected_expert_count
@@ -337,7 +353,11 @@ impl Qwen4NativeMtpPredictor {
             ));
         }
         if shared_count == 4 {
-            let sgi = mtp.ffn.shared_gate_inp.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp shared_gate_inp"))?;
+            let sgi = mtp
+                .ffn
+                .shared_gate_inp
+                .as_ref()
+                .ok_or(CoreError::ArtifactCorrupted("missing mtp shared_gate_inp"))?;
             if sgi.len() != hidden_dim {
                 return Err(CoreError::InvalidLayout(
                     "strict MTP ffn_gate_inp_shexp length mismatch with hidden_dim",
@@ -386,6 +406,7 @@ impl Qwen4NativeMtpPredictor {
     /// Runs the MTP body with optional pre-selection logical expert mask and returns
     /// `(head_input, h_nextn, routed_expert_hits)` so callers can project through either untied
     /// `output.weight` or tied `token_embd.weight` and audit exact sparse MTP expert hits (`A2.08`).
+    #[allow(clippy::type_complexity)]
     pub fn forward_hidden_with_expert_trace(
         &self,
         token_embed: &[f32],
@@ -455,13 +476,13 @@ impl Qwen4NativeMtpPredictor {
                 .collect();
             matvec_quantized(&self.eh_proj, &fused)?
         } else {
-            let h_target_len = self
-                .eh_proj
-                .in_dim
-                .checked_sub(e_norm.len())
-                .ok_or(CoreError::InvalidLayout(
-                    "MTP eh_proj input dimension smaller than token embedding",
-                ))?;
+            let h_target_len =
+                self.eh_proj
+                    .in_dim
+                    .checked_sub(e_norm.len())
+                    .ok_or(CoreError::InvalidLayout(
+                        "MTP eh_proj input dimension smaller than token embedding",
+                    ))?;
             let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, h_target_len, rms_eps)?;
             let mut concat = Vec::with_capacity(self.eh_proj.in_dim);
             concat.extend_from_slice(&e_norm);
@@ -475,9 +496,7 @@ impl Qwen4NativeMtpPredictor {
             }
         }
         let x_ffn = optional_rms_norm(&h, self.ffn.ffn_norm.as_deref(), rms_eps);
-        if let Some(y_ffn) =
-            self.run_ffn_or_moe_traced(&x_ffn, allowed_source_ids, &mut hits)?
-        {
+        if let Some(y_ffn) = self.run_ffn_or_moe_traced(&x_ffn, allowed_source_ids, &mut hits)? {
             for (dst, &delta) in h.iter_mut().zip(y_ffn.iter()) {
                 *dst += delta;
             }
@@ -1040,8 +1059,11 @@ impl Qwen4NativeMtpPredictor {
                 && down_exps.out_dim == x.len()
             {
                 let router_logits = matvec_quantized(router, x)?;
-                let (expert_ids, expert_weights) =
-                    select_top_k_softmax_first_masked(&router_logits, self.top_k, allowed_source_ids);
+                let (expert_ids, expert_weights) = select_top_k_softmax_first_masked(
+                    &router_logits,
+                    self.top_k,
+                    allowed_source_ids,
+                );
                 for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
                     expert_hits.push((eid, weight));
                     let gate = moe_top_k_matvec(gate_exps, x, &[eid], &[1.0])?;

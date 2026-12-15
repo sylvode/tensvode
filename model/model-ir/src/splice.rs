@@ -93,11 +93,7 @@ fn state_protocol_family(proto: &str) -> &str {
     proto.split(':').next().unwrap_or(proto)
 }
 
-fn check_unknown_fields(
-    side: &str,
-    c: &SplicePortContract,
-    mismatches: &mut Vec<SpliceMismatch>,
-) {
+fn check_unknown_fields(side: &str, c: &SplicePortContract, mismatches: &mut Vec<SpliceMismatch>) {
     let mut push_unknown = |dim: &str, reason: &str| {
         mismatches.push(SpliceMismatch {
             dimension: format!("{side}.{dim}"),
@@ -111,11 +107,7 @@ fn check_unknown_fields(
     if c.family.is_none() || matches!(c.family, Some(ComposeFamilyId::ExternalOpaque(_))) {
         push_unknown("family", "unknown or opaque model family fails closed");
     }
-    if c.shape.is_empty()
-        || c.shape
-            .iter()
-            .any(|d| matches!(d, DimExpr::Static(0)))
-    {
+    if c.shape.is_empty() || c.shape.iter().any(|d| matches!(d, DimExpr::Static(0))) {
         push_unknown("shape", "empty or zero-dimension shape fails closed");
     }
     if c.dtype.is_none() {
@@ -134,7 +126,10 @@ fn check_unknown_fields(
         push_unknown("norm_stage", "unknown normalization stage fails closed");
     }
     if c.rope_config.is_none() {
-        push_unknown("rope_config", "unknown position encoding config fails closed");
+        push_unknown(
+            "rope_config",
+            "unknown position encoding config fails closed",
+        );
     }
     if c.residual_stream.trim().is_empty() {
         push_unknown("residual_stream", "unknown residual stream fails closed");
@@ -202,8 +197,9 @@ pub fn evaluate_splice_compatibility(
             source_value: format!("{:?}", source.semantic_tag),
             target_value: format!("{:?}", target.semantic_tag),
             required_action: SpliceVerdict::Unsupported,
-            reason: "cannot connect tensors with different semantic meanings even when shapes match"
-                .to_string(),
+            reason:
+                "cannot connect tensors with different semantic meanings even when shapes match"
+                    .to_string(),
         });
     }
 
@@ -263,14 +259,13 @@ pub fn evaluate_splice_compatibility(
 
     // 7. State protocol check.
     if source.state_protocol != target.state_protocol {
-        let state_verdict =
-            if state_protocol_family(&source.state_protocol)
-                == state_protocol_family(&target.state_protocol)
-            {
-                SpliceVerdict::ReplayRequired
-            } else {
-                SpliceVerdict::Unsupported
-            };
+        let state_verdict = if state_protocol_family(&source.state_protocol)
+            == state_protocol_family(&target.state_protocol)
+        {
+            SpliceVerdict::ReplayRequired
+        } else {
+            SpliceVerdict::Unsupported
+        };
         verdict = verdict.combine(state_verdict);
         mismatches.push(SpliceMismatch {
             dimension: "state_protocol".to_string(),
@@ -330,8 +325,9 @@ pub fn evaluate_splice_compatibility(
             source_value: format!("{}:{}", source.quant_spec, source.layout_id),
             target_value: format!("{}:{}", target.quant_spec, target.layout_id),
             required_action: SpliceVerdict::AdapterRequired,
-            reason: "quantization or memory layout mismatch requires explicit dequantize/repack adapter"
-                .to_string(),
+            reason:
+                "quantization or memory layout mismatch requires explicit dequantize/repack adapter"
+                    .to_string(),
         });
     }
 

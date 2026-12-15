@@ -57,9 +57,7 @@ struct ExpertTraceVectors {
 
 impl SupernetExpert {
     pub fn validate(&self, expected_hidden: usize) -> CoreResult<()> {
-        if self.hidden_dim == 0
-            || self.intermediate_dim == 0
-            || self.hidden_dim != expected_hidden
+        if self.hidden_dim == 0 || self.intermediate_dim == 0 || self.hidden_dim != expected_hidden
         {
             return Err(CoreError::InvalidLayout(
                 "SupernetExpert hidden_dim or intermediate_dim invalid",
@@ -209,11 +207,13 @@ impl SupernetMoeLayer {
                 "SupernetMoeLayer top_k exceeds expert pool size",
             ));
         }
-        let expected_router = self
-            .experts
-            .len()
-            .checked_mul(self.hidden_dim)
-            .ok_or(CoreError::InvalidLayout("SupernetMoeLayer router size overflow"))?;
+        let expected_router =
+            self.experts
+                .len()
+                .checked_mul(self.hidden_dim)
+                .ok_or(CoreError::InvalidLayout(
+                    "SupernetMoeLayer router size overflow",
+                ))?;
         if self.router_weight.len() != expected_router
             || self.router_weight.iter().any(|v| !v.is_finite())
         {

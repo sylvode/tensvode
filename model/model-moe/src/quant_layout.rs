@@ -68,7 +68,9 @@ impl QuantLayoutId {
         }
         (num_elements / blk_elems)
             .checked_mul(self.block_bytes())
-            .ok_or(CoreError::InvalidLayout("QuantLayoutId byte length overflow"))
+            .ok_or(CoreError::InvalidLayout(
+                "QuantLayoutId byte length overflow",
+            ))
     }
 }
 
@@ -228,7 +230,9 @@ pub fn deserialize_tv_q4_0_blocks(bytes: &[u8]) -> CoreResult<Vec<Q4_0Block>> {
 pub fn decode_gguf_q4_0_split(bytes: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
     let expected = QuantLayoutId::GgufQ4_0SplitV1.checked_byte_len(num_elements)?;
     if bytes.len() != expected {
-        return Err(CoreError::InvalidLayout("GgufQ4_0SplitV1 byte length mismatch"));
+        return Err(CoreError::InvalidLayout(
+            "GgufQ4_0SplitV1 byte length mismatch",
+        ));
     }
     let mut out = vec![0.0_f32; num_elements];
     for (b, chunk) in bytes.chunks_exact(Q4_0_BLOCK_BYTES).enumerate() {
@@ -512,7 +516,9 @@ fn decode_layout_to_f32(layout: QuantLayoutId, bytes: &[u8], elems: usize) -> Co
         QuantLayoutId::TvQ4_0AdjacentV1 => {
             let blocks = deserialize_tv_q4_0_blocks(bytes)?;
             if blocks.len() * Q4_0_BLOCK_SIZE != elems {
-                return Err(CoreError::InvalidLayout("TvQ4_0AdjacentV1 element mismatch"));
+                return Err(CoreError::InvalidLayout(
+                    "TvQ4_0AdjacentV1 element mismatch",
+                ));
             }
             let mut out = vec![0.0_f32; elems];
             for (b, blk) in blocks.iter().enumerate() {
@@ -541,7 +547,9 @@ fn encode_f32_to_layout(layout: QuantLayoutId, values: &[f32]) -> CoreResult<Vec
         }
         QuantLayoutId::TvQ4_0AdjacentV1 => {
             if values.len() % Q4_0_BLOCK_SIZE != 0 {
-                return Err(CoreError::InvalidLayout("TvQ4_0AdjacentV1 requires 32-aligned values"));
+                return Err(CoreError::InvalidLayout(
+                    "TvQ4_0AdjacentV1 requires 32-aligned values",
+                ));
             }
             let blocks: Vec<Q4_0Block> = values
                 .chunks_exact(Q4_0_BLOCK_SIZE)

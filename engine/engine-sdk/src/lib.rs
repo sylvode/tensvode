@@ -15,6 +15,7 @@ pub use module_registry::{
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
     ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, ExpertLayerMask,
     Inkling2StrictSession, NemotronHLatentMoeLayer, StreamingDomainProfiler, StrictArtifactBinder,
@@ -22,21 +23,6 @@ pub use tensvode_engine_builder::{
     inspect_artifact_strict, inspect_model_path, inspect_nemotron_h_artifact,
     preflight_qwen4_gguf_strict, verify_logical_vs_physical_qwen4_parity,
 };
-pub use tensvode_engine_plan::{
-    CompileOptions, CpuGraphPlanExecutor, HybridCpuExecutor, HybridExecutionPlan, StepTxnExecutor,
-    TransactionalEditBatch, TransactionalGraphEditor, ZeroInitWritebackRuntime, apply_patch_set,
-    compile_inference, compile_training, edit_ops, tap_runtime, verify_graph,
-    verify_runtime_bundle,
-};
-pub use tensvode_model_ir::{
-    AHandoffManifest, BackendSelection, BackendTarget, ComponentCutValidator, ComponentManifest,
-    ComposeApprovalManifest, ComposeFamilyId, ComposeOverlayBundle, EnvSnapshot, ExecutionPlan,
-    GraphDiffReport, GraphSpec, HeadBundle, LegalSubnetIndex, OpRegistry, PatchOp, PatchSet,
-    PlanExecutor, PlanReceipt, ResidentGpuBackend, StepInputs, StepOutputs, SupernetSpec,
-    TV_COMPOSE_SCHEMA_V1, TrainingPlan, TrainingTier, VerifiedGraph,
-    evaluate_splice_compatibility, validate_handoff,
-};
-pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
     AudioEncoderConfig, AudioGgufEncoder, DecodedRgbImage, DeepSeekMlaConfig, EncodedAudioTokens,
     EncodedVideoTokens, EncodedVisionTokens, ExecutionBackendKind, ExpertPool, ExpertScheduler,
@@ -60,7 +46,21 @@ pub use tensvode_engine_builder::{
     resolve_target_linear_mut,
 };
 use tensvode_engine_core::TensvodeEngine;
+pub use tensvode_engine_plan::{
+    CompileOptions, CpuGraphPlanExecutor, HybridCpuExecutor, HybridExecutionPlan, StepTxnExecutor,
+    TransactionalEditBatch, TransactionalGraphEditor, ZeroInitWritebackRuntime, apply_patch_set,
+    compile_inference, compile_training, edit_ops, tap_runtime, verify_graph,
+    verify_runtime_bundle,
+};
 use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};
+pub use tensvode_model_ir::{
+    AHandoffManifest, BackendSelection, BackendTarget, ComponentCutValidator, ComponentManifest,
+    ComposeApprovalManifest, ComposeFamilyId, ComposeOverlayBundle, EnvSnapshot, ExecutionPlan,
+    GraphDiffReport, GraphSpec, HeadBundle, LegalSubnetIndex, OpRegistry, PatchOp, PatchSet,
+    PlanExecutor, PlanReceipt, ResidentGpuBackend, StepInputs, StepOutputs, SupernetSpec,
+    TV_COMPOSE_SCHEMA_V1, TrainingPlan, TrainingTier, VerifiedGraph, evaluate_splice_compatibility,
+    validate_handoff,
+};
 
 /// Local offline evaluation & export verification inspection handle.
 /// Architectural invariant: `server-*` NEVER depends on `engine-sdk` or mounts this API.

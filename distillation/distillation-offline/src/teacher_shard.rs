@@ -185,7 +185,9 @@ impl TeacherShardV2 {
                 let expected_pos = span_start
                     .checked_add(idx as u32)
                     .and_then(|v| v.checked_add(rec.prediction_offset))
-                    .ok_or(CoreError::InvalidLayout("TVTKDST2 position offset overflow"))?;
+                    .ok_or(CoreError::InvalidLayout(
+                        "TVTKDST2 position offset overflow",
+                    ))?;
                 if pos.position_index != expected_pos {
                     return Err(CoreError::ArtifactCorrupted(
                         "TVTKDST2 misaligned position_index vs valid_token_span + prediction_offset",
@@ -246,18 +248,19 @@ impl TeacherShardV2 {
     }
 
     /// Verifies SHA-256 integrity, optional expected checksum, wire structure, and semantic invariants.
-    pub fn deserialize_verified(
-        raw: &[u8],
-        expected_sha256_hex: Option<&str>,
-    ) -> CoreResult<Self> {
+    pub fn deserialize_verified(raw: &[u8], expected_sha256_hex: Option<&str>) -> CoreResult<Self> {
         if raw.len() < 8 + 32 || &raw[..8] != TEACHER_SHARD_V2_MAGIC {
-            return Err(CoreError::ArtifactCorrupted("invalid TVTKDST2 magic or header"));
+            return Err(CoreError::ArtifactCorrupted(
+                "invalid TVTKDST2 magic or header",
+            ));
         }
         let payload_end = raw.len() - 32;
         let stored_digest = &raw[payload_end..];
         let actual_digest = sha256_bytes(&raw[..payload_end]);
         if stored_digest != actual_digest.as_slice() {
-            return Err(CoreError::ArtifactVerify("TVTKDST2 SHA-256 checksum mismatch"));
+            return Err(CoreError::ArtifactVerify(
+                "TVTKDST2 SHA-256 checksum mismatch",
+            ));
         }
         if let Some(exp_hex) = expected_sha256_hex {
             if hex_lower(&actual_digest) != exp_hex {
@@ -359,9 +362,7 @@ fn validate_position_target(
             "TVTKDST2 K out of range (must be 1..=65535 and match log_probs len)",
         ));
     }
-    if !pos.tail_residual_mass.is_finite()
-        || !(0.0..=1.0).contains(&pos.tail_residual_mass)
-    {
+    if !pos.tail_residual_mass.is_finite() || !(0.0..=1.0).contains(&pos.tail_residual_mass) {
         return Err(CoreError::InvalidLayout(
             "TVTKDST2 tail_residual_mass must be finite in [0, 1]",
         ));
@@ -464,8 +465,7 @@ pub fn evaluate_offline_position_kl_and_grad(
             .map(|&i| shifted(i).exp())
             .sum::<f64>()
             .ln();
-        let log_q_tail =
-            (f64::from(max_tail) - f64::from(max_z)) / temperature + tail_norm - log_z;
+        let log_q_tail = (f64::from(max_tail) - f64::from(max_z)) / temperature + tail_norm - log_z;
         kl += pos.tail_residual_mass * (pos.tail_residual_mass.ln() - log_q_tail);
         for &i in &tail_indices {
             grad[i] -= pos.tail_residual_mass * (shifted(i) - tail_norm).exp();
@@ -479,8 +479,8 @@ pub fn evaluate_offline_position_kl_and_grad(
 }
 
 fn write_str(buf: &mut Vec<u8>, s: &str) -> CoreResult<()> {
-    let len = u32::try_from(s.len())
-        .map_err(|_| CoreError::InvalidLayout("TVTKDST2 string too long"))?;
+    let len =
+        u32::try_from(s.len()).map_err(|_| CoreError::InvalidLayout("TVTKDST2 string too long"))?;
     buf.extend_from_slice(&len.to_le_bytes());
     buf.extend_from_slice(s.as_bytes());
     Ok(())
@@ -546,21 +546,80 @@ fn read_str(raw: &[u8], off: &mut usize, end: usize) -> CoreResult<String> {
 /// Pure-Rust FIPS 180-4 SHA-256 digest (zero external dependencies).
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
-        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1,
-        0x923f_82a4, 0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3,
-        0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786,
-        0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
-        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147,
-        0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13,
-        0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-        0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
-        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a,
-        0x5b9c_ca4f, 0x682e_6ff3, 0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208,
-        0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
     ];
     let mut h: [u32; 8] = [
-        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a, 0x510e_527f, 0x9b05_688c,
-        0x1f83_d9ab, 0x5be0_cd19,
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(data.len() + 72);
@@ -654,12 +713,11 @@ mod tests {
                 .iter()
                 .map(|&x| f64::from(x) * inv_t)
                 .fold(f64::NEG_INFINITY, f64::max);
-            let lse = m
-                + row
-                    .iter()
-                    .map(|&x| (f64::from(x) * inv_t - m).exp())
-                    .sum::<f64>()
-                    .ln();
+            let lse = m + row
+                .iter()
+                .map(|&x| (f64::from(x) * inv_t - m).exp())
+                .sum::<f64>()
+                .ln();
             let lp: Vec<f64> = row.iter().map(|&x| f64::from(x) * inv_t - lse).collect();
             let p: Vec<f64> = lp.iter().map(|&v| v.exp()).collect();
             (lp, p)
@@ -691,12 +749,22 @@ mod tests {
         let s_logits_0 = [0.6_f32, -0.3, 1.1, 0.4, -0.8];
 
         // 1. Dense TeacherShardV2 roundtrips with SHA-256 and matches online dense KL/grad!
-        let pos0_dense =
-            TeacherPositionTargetV2::from_logits(11, &t_logits_0, 5, temp, TeacherTargetMode::Dense)
-                .unwrap();
-        let pos1_dense =
-            TeacherPositionTargetV2::from_logits(12, &t_logits_1, 5, temp, TeacherTargetMode::Dense)
-                .unwrap();
+        let pos0_dense = TeacherPositionTargetV2::from_logits(
+            11,
+            &t_logits_0,
+            5,
+            temp,
+            TeacherTargetMode::Dense,
+        )
+        .unwrap();
+        let pos1_dense = TeacherPositionTargetV2::from_logits(
+            12,
+            &t_logits_1,
+            5,
+            temp,
+            TeacherTargetMode::Dense,
+        )
+        .unwrap();
         let shard = TeacherShardV2 {
             teacher_model_digest: "sha256:teacher-model-v1".to_string(),
             tokenizer_digest: "sha256:tok-v1".to_string(),
@@ -741,7 +809,11 @@ mod tests {
             TeacherTargetMode::TopKWithExplicitTailMass,
         )
         .unwrap();
-        let top_mass: f64 = pos0_topk.log_probs.iter().map(|&lp| f64::from(lp).exp()).sum();
+        let top_mass: f64 = pos0_topk
+            .log_probs
+            .iter()
+            .map(|&lp| f64::from(lp).exp())
+            .sum();
         assert!((top_mass + pos0_topk.tail_residual_mass - 1.0).abs() < 1e-6);
         let (sp_kl, sp_grad) = evaluate_offline_position_kl_and_grad(
             &pos0_topk,
@@ -807,14 +879,16 @@ mod tests {
 
         // 5. Out-of-range K >= 65536 rejected
         let big_logits = vec![0.0_f32; 65_536];
-        assert!(TeacherPositionTargetV2::from_logits(
-            0,
-            &big_logits,
-            65_536,
-            1.0,
-            TeacherTargetMode::TopKWithExplicitTailMass,
-        )
-        .is_err());
+        assert!(
+            TeacherPositionTargetV2::from_logits(
+                0,
+                &big_logits,
+                65_536,
+                1.0,
+                TeacherTargetMode::TopKWithExplicitTailMass,
+            )
+            .is_err()
+        );
 
         // 6. Corrupted byte fails SHA-256 verification!
         let (mut raw, sha) = make_shard(base_pos).serialize_signed().unwrap();

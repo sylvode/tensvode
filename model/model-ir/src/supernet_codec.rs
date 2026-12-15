@@ -33,7 +33,9 @@ impl SupernetSpec {
                 l.to_string(),
                 DocValue::Array(
                     grps.iter()
-                        .map(|g| DocValue::Array(g.iter().map(|&x| DocValue::Int(x as i64)).collect()))
+                        .map(|g| {
+                            DocValue::Array(g.iter().map(|&x| DocValue::Int(x as i64)).collect())
+                        })
                         .collect(),
                 ),
             );
@@ -61,10 +63,19 @@ impl SupernetSpec {
             "memory_cap_bytes".to_string(),
             DocValue::Int(self.constraints.memory_cap_bytes as i64),
         );
-        cons.insert("min_k".to_string(), DocValue::Int(self.constraints.min_k as i64));
+        cons.insert(
+            "min_k".to_string(),
+            DocValue::Int(self.constraints.min_k as i64),
+        );
         cons.insert("mutex_pairs".to_string(), DocValue::Table(mx_tbl));
-        cons.insert("protected".to_string(), map_u_vec(&self.constraints.protected));
-        cons.insert("required".to_string(), map_u_vec(&self.constraints.required));
+        cons.insert(
+            "protected".to_string(),
+            map_u_vec(&self.constraints.protected),
+        );
+        cons.insert(
+            "required".to_string(),
+            map_u_vec(&self.constraints.required),
+        );
         cons.insert(
             "state_protocol".to_string(),
             DocValue::Str(self.constraints.state_protocol.clone()),
@@ -125,7 +136,9 @@ impl SupernetSpec {
                                                         let mut cm = BTreeMap::new();
                                                         cm.insert(
                                                             "evidence_sha256".to_string(),
-                                                            DocValue::Str(c.evidence_sha256.clone()),
+                                                            DocValue::Str(
+                                                                c.evidence_sha256.clone(),
+                                                            ),
                                                         );
                                                         cm.insert(
                                                             "has_causal_ablation".to_string(),
@@ -187,11 +200,17 @@ impl SupernetSpec {
                             ),
                         );
                         pm.insert("k".to_string(), DocValue::Int(p.k as i64));
-                        pm.insert("layer_index".to_string(), DocValue::Int(p.layer_index as i64));
+                        pm.insert(
+                            "layer_index".to_string(),
+                            DocValue::Int(p.layer_index as i64),
+                        );
                         pm.insert(
                             "new_to_old".to_string(),
                             DocValue::Array(
-                                p.new_to_old.iter().map(|&v| DocValue::Int(v as i64)).collect(),
+                                p.new_to_old
+                                    .iter()
+                                    .map(|&v| DocValue::Int(v as i64))
+                                    .collect(),
                             ),
                         );
                         pm.insert(
@@ -214,7 +233,10 @@ impl SupernetSpec {
                             "shared_expert_preserved".to_string(),
                             DocValue::Bool(p.shared_expert_preserved),
                         );
-                        pm.insert("width_child".to_string(), DocValue::Int(p.width_child as i64));
+                        pm.insert(
+                            "width_child".to_string(),
+                            DocValue::Int(p.width_child as i64),
+                        );
                         DocValue::Table(pm)
                     })
                     .collect(),
@@ -282,7 +304,10 @@ impl SupernetSpec {
                     .collect(),
             ),
         );
-        m.insert("version".to_string(), DocValue::Int(i64::from(self.version)));
+        m.insert(
+            "version".to_string(),
+            DocValue::Int(i64::from(self.version)),
+        );
         DocValue::Table(m)
     }
 
@@ -330,21 +355,25 @@ impl SupernetSpec {
                 .as_array()
                 .ok_or(CoreError::Config("expected integer array in supernet JSON"))?;
             arr.iter()
-                .map(|x| x.as_usize().ok_or(CoreError::Config("expected unsigned integer")))
+                .map(|x| {
+                    x.as_usize()
+                        .ok_or(CoreError::Config("expected unsigned integer"))
+                })
                 .collect()
         };
-        let parse_layer_vec_map = |d: &DocValue, k: &str| -> CoreResult<BTreeMap<usize, Vec<usize>>> {
-            let mut out = BTreeMap::new();
-            if let Some(tbl) = d.get(k).and_then(DocValue::as_table) {
-                for (lk, lv) in tbl {
-                    let layer = lk
-                        .parse::<usize>()
-                        .map_err(|_| CoreError::Config("invalid layer key in supernet JSON"))?;
-                    out.insert(layer, parse_u_vec(lv)?);
+        let parse_layer_vec_map =
+            |d: &DocValue, k: &str| -> CoreResult<BTreeMap<usize, Vec<usize>>> {
+                let mut out = BTreeMap::new();
+                if let Some(tbl) = d.get(k).and_then(DocValue::as_table) {
+                    for (lk, lv) in tbl {
+                        let layer = lk
+                            .parse::<usize>()
+                            .map_err(|_| CoreError::Config("invalid layer key in supernet JSON"))?;
+                        out.insert(layer, parse_u_vec(lv)?);
+                    }
                 }
-            }
-            Ok(out)
-        };
+                Ok(out)
+            };
 
         let mut data_roles = Vec::new();
         for rv in doc
@@ -352,7 +381,9 @@ impl SupernetSpec {
             .and_then(DocValue::as_array)
             .ok_or(CoreError::Config("missing data_roles"))?
         {
-            let s = rv.as_str().ok_or(CoreError::Config("data_role must be string"))?;
+            let s = rv
+                .as_str()
+                .ok_or(CoreError::Config("data_role must be string"))?;
             data_roles.push(DataRole::parse(s)?);
         }
 
@@ -418,9 +449,10 @@ impl SupernetSpec {
                     DocValue::Null => old_to_new.push(None),
                     DocValue::Int(i) if *i < 0 => old_to_new.push(None),
                     DocValue::Int(i) => {
-                        old_to_new.push(Some(usize::try_from(*i).map_err(|_| {
-                            CoreError::Config("invalid old_to_new entry")
-                        })?));
+                        old_to_new.push(Some(
+                            usize::try_from(*i)
+                                .map_err(|_| CoreError::Config("invalid old_to_new entry"))?,
+                        ));
                     }
                     _ => return Err(CoreError::Config("invalid old_to_new entry")),
                 }
@@ -504,8 +536,12 @@ impl SupernetSpec {
                         return Err(CoreError::Config("mutex pair must have length 2"));
                     }
                     pairs.push((
-                        arr[0].as_usize().ok_or(CoreError::Config("invalid mutex id"))?,
-                        arr[1].as_usize().ok_or(CoreError::Config("invalid mutex id"))?,
+                        arr[0]
+                            .as_usize()
+                            .ok_or(CoreError::Config("invalid mutex id"))?,
+                        arr[1]
+                            .as_usize()
+                            .ok_or(CoreError::Config("invalid mutex id"))?,
                     ));
                 }
                 mutex_pairs.insert(l, pairs);
@@ -518,10 +554,9 @@ impl SupernetSpec {
                     .parse::<usize>()
                     .map_err(|_| CoreError::Config("invalid layer key in coupled_groups"))?;
                 let mut groups = Vec::new();
-                for g in lv
-                    .as_array()
-                    .ok_or(CoreError::Config("coupled_groups layer entry must be array"))?
-                {
+                for g in lv.as_array().ok_or(CoreError::Config(
+                    "coupled_groups layer entry must be array",
+                ))? {
                     groups.push(parse_u_vec(g)?);
                 }
                 coupled_groups.insert(l, groups);
@@ -581,4 +616,3 @@ impl SupernetSpec {
         Ok((spec, index))
     }
 }
-

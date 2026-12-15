@@ -1066,7 +1066,11 @@ impl HybridSecurityModel {
             let normed = n1.forward(&x, backend, ctx)?;
             next_tid += 1;
             let n1_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[cur_tid], n1_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::RmsNorm,
+                &[cur_tid],
+                n1_tid,
+            )?;
 
             let (attn_out, fk, fv) = attn.forward_with_kv(
                 &normed,
@@ -1080,7 +1084,11 @@ impl HybridSecurityModel {
             )?;
             next_tid += 1;
             let attn_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::Attention, &[n1_tid], attn_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::Attention,
+                &[n1_tid],
+                attn_tid,
+            )?;
 
             for (dst, &a) in x.iter_mut().zip(attn_out.iter()) {
                 *dst += a;
@@ -1096,12 +1104,20 @@ impl HybridSecurityModel {
             let normed2 = n2.forward(&x, backend, ctx)?;
             next_tid += 1;
             let n2_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[add1_tid], n2_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::RmsNorm,
+                &[add1_tid],
+                n2_tid,
+            )?;
 
             let ffn_out = ffn.forward(&normed2, seq_len, backend, ctx)?;
             next_tid += 1;
             let ffn_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::SwiGLU, &[n2_tid], ffn_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::SwiGLU,
+                &[n2_tid],
+                ffn_tid,
+            )?;
 
             for (dst, &f) in x.iter_mut().zip(ffn_out.iter()) {
                 *dst += f;
@@ -1144,7 +1160,11 @@ impl HybridSecurityModel {
             let normed = n1.forward(&x, backend, ctx)?;
             next_tid += 1;
             let n1_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[cur_tid], n1_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::RmsNorm,
+                &[cur_tid],
+                n1_tid,
+            )?;
 
             let (rec_out, traj) =
                 rec.forward_staged(&normed, seq_len, &base_state.recurrent_h[i], backend, ctx)?;
@@ -1170,12 +1190,20 @@ impl HybridSecurityModel {
             let normed2 = n2.forward(&x, backend, ctx)?;
             next_tid += 1;
             let n2_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[add1_tid], n2_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::RmsNorm,
+                &[add1_tid],
+                n2_tid,
+            )?;
 
             let ffn_out = ffn.forward(&normed2, seq_len, backend, ctx)?;
             next_tid += 1;
             let ffn_tid = next_tid;
-            ctx.notify_op(tensvode_backend_core::LogicalOpKind::SwiGLU, &[n2_tid], ffn_tid)?;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::SwiGLU,
+                &[n2_tid],
+                ffn_tid,
+            )?;
 
             for (dst, &f) in x.iter_mut().zip(ffn_out.iter()) {
                 *dst += f;

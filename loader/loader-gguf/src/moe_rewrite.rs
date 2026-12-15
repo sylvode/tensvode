@@ -15,10 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tensvode_core_error::{CoreError, CoreResult};
 
-use crate::digest::{Sha256, sha256_hex};
-use crate::kquants::{
-    GGML_TYPE_F32, GGML_TYPE_Q4_0, ggml_tensor_byte_len, ggml_type_block_spec,
-};
+use crate::digest::{Sha256, sha256_file_hex, sha256_hex};
+use crate::kquants::{GGML_TYPE_F32, GGML_TYPE_Q4_0, ggml_tensor_byte_len, ggml_type_block_spec};
 use crate::sharded::ShardedGgufReader;
 use crate::{
     GgufV3Writer, GgufValue, encode_q4_0_blocks, gguf_value_as_usize, write_gguf_str,
@@ -42,6 +40,11 @@ pub struct LayerExpertRetainSpec {
 pub struct MoeRewritePlan {
     pub target_expert_count: usize,
     pub layer_specs: BTreeMap<usize, LayerExpertRetainSpec>,
+    /// Optional explicit inverse (`old_id -> new_id`) mappings per layer; when non-empty,
+    /// every routed MoE layer MUST have an exact bijective inverse matching `new_to_old` (`TV-05`).
+    pub old_to_new_maps: BTreeMap<usize, BTreeMap<usize, usize>>,
+    /// Optional expected SHA-256 digest of the input parent GGUF shard set (`TV-05`).
+    pub expected_parent_digest_hex: Option<String>,
     /// Optional explicit sparse MTP layer index (`blk.M.*`).
     pub mtp_layer: Option<usize>,
     /// Bounded streaming copy chunk size in bytes (never buffers entire multi-GB models).
@@ -61,12 +64,125 @@ impl MoeRewritePlan {
         Self {
             target_expert_count,
             layer_specs,
+            old_to_new_maps: BTreeMap::new(),
+            expected_parent_digest_hex: None,
             mtp_layer: None,
             chunk_bytes: 256 * 1024,
             output_prefix: "model".to_string(),
             max_shard_payload_bytes: None,
         }
     }
+
+    /// Attaches an explicit expected parent GGUF digest that must match before writing any bytes.
+    #[must_use]
+    pub fn with_expected_parent_digest(mut self, digest_hex: impl Into<String>) -> Self {
+        self.expected_parent_digest_hex = Some(digest_hex.into());
+        self
+    }
+
+    /// Attaches explicit per-layer `old_to_new` inverse maps verified for exact bijection.
+    #[must_use]
+    pub fn with_old_to_new_maps(mut self, maps: BTreeMap<usize, BTreeMap<usize, usize>>) -> Self {
+        self.old_to_new_maps = maps;
+        self
+    }
+}
+
+/// Computes the canonical `tensvode-artifact-content-v1` aggregate SHA-256 hex digest over
+/// `input_shards` (matching `inspect_artifact_strict` / `bind_artifact_strict`).
+pub fn compute_parent_shards_digest_hex(input_shards: &[PathBuf]) -> CoreResult<String> {
+    if input_shards.is_empty() {
+        return Err(CoreError::Config(
+            "compute_parent_shards_digest_hex requires >= 1 input shard",
+        ));
+    }
+    let mut ordered: Vec<(String, &PathBuf)> = input_shards
+        .iter()
+        .map(|p| {
+            let rel = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("shard.gguf")
+                .to_string();
+            (rel, p)
+        })
+        .collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut agg = Sha256::new();
+    agg.update(b"tensvode-artifact-content-v1\n");
+    for (rel_name, path) in ordered {
+        let len = fs::metadata(path)
+            .map_err(|e| CoreError::IoError(format!("stat shard {}: {e}", path.display())))?
+            .len();
+        let hex = sha256_file_hex(path)?;
+        agg.update(rel_name.as_bytes());
+        agg.update(b"\0");
+        agg.update(&len.to_le_bytes());
+        agg.update(hex.as_bytes());
+        agg.update(b"\n");
+    }
+    Ok(agg.finalize_hex())
+}
+
+/// Builds the exact bijective inverse map (`old_expert_id -> new_expert_id`) for `new_to_old`.
+pub fn build_old_to_new_map(
+    new_to_old: &[usize],
+    orig_expert_count: usize,
+) -> CoreResult<BTreeMap<usize, usize>> {
+    let mut inv = BTreeMap::new();
+    for (new_id, &old_id) in new_to_old.iter().enumerate() {
+        if old_id >= orig_expert_count {
+            return Err(CoreError::Config(
+                "LayerExpertRetainSpec expert ID out of range for orig_expert_count",
+            ));
+        }
+        if inv.insert(old_id, new_id).is_some() {
+            return Err(CoreError::Config(
+                "LayerExpertRetainSpec duplicate original expert ID in new_to_old",
+            ));
+        }
+    }
+    Ok(inv)
+}
+
+fn verify_expected_parent_digest(
+    ordered_shards: &[&PathBuf],
+    expected_hex: &str,
+) -> CoreResult<()> {
+    let expected = expected_hex.trim().to_ascii_lowercase();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(CoreError::ArtifactVerify(
+            "MoeRewritePlan expected_parent_digest_hex must be a 64-character SHA-256 hex string",
+        ));
+    }
+    let owned: Vec<PathBuf> = ordered_shards.iter().map(|p| (*p).clone()).collect();
+    let canonical = compute_parent_shards_digest_hex(&owned)?;
+    if canonical == expected {
+        return Ok(());
+    }
+    // Also accept bundle-export `{filename}:{sha256}\n` aggregate or single-shard file SHA-256.
+    let mut bundle_input = String::new();
+    let mut single_hex: Option<String> = None;
+    for p in ordered_shards {
+        let fname = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("shard.gguf");
+        let fh = sha256_file_hex(p)?;
+        if ordered_shards.len() == 1 {
+            single_hex = Some(fh.clone());
+        }
+        bundle_input.push_str(&format!("{fname}:{fh}\n"));
+    }
+    if sha256_hex(bundle_input.as_bytes()) == expected
+        || single_hex.as_deref() == Some(expected.as_str())
+    {
+        return Ok(());
+    }
+    Err(CoreError::ArtifactVerify(
+        "MoeRewritePlan expected_parent_digest_hex mismatch against input GGUF shards",
+    ))
 }
 
 /// Per-tensor audit entry recorded in [`RewriteManifest`].
@@ -355,7 +471,9 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
     write_byte_fault_limit: Option<u64>,
 ) -> CoreResult<RewriteManifest> {
     if input_shards.is_empty() {
-        return Err(CoreError::Config("rewrite_gguf_moe_sharded requires >= 1 input shard"));
+        return Err(CoreError::Config(
+            "rewrite_gguf_moe_sharded requires >= 1 input shard",
+        ));
     }
     if plan.chunk_bytes == 0 || plan.output_prefix.trim().is_empty() {
         return Err(CoreError::Config(
@@ -375,7 +493,10 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         }
         let single = ShardedGgufReader::open(path)?;
         let meta = single.metadata().clone();
-        let split_no = meta.get("split.no").and_then(gguf_value_as_usize).unwrap_or(0);
+        let split_no = meta
+            .get("split.no")
+            .and_then(gguf_value_as_usize)
+            .unwrap_or(0);
         if let Some(sc) = meta.get("split.count").and_then(gguf_value_as_usize) {
             if sc == 0 {
                 return Err(CoreError::ArtifactCorrupted("invalid split.count == 0"));
@@ -396,7 +517,11 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         };
         let mut tnames: Vec<(u64, String)> = single
             .tensor_names()
-            .filter_map(|n| single.tensor_info(n).map(|loc| (loc.file_byte_offset, n.to_string())))
+            .filter_map(|n| {
+                single
+                    .tensor_info(n)
+                    .map(|loc| (loc.file_byte_offset, n.to_string()))
+            })
             .collect();
         tnames.sort_unstable_by_key(|(off, _)| *off);
         shard_summaries.push(SourceShardSummary {
@@ -408,7 +533,11 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         });
     }
 
-    shard_summaries.sort_by(|a, b| a.split_no.cmp(&b.split_no).then_with(|| a.path.cmp(&b.path)));
+    shard_summaries.sort_by(|a, b| {
+        a.split_no
+            .cmp(&b.split_no)
+            .then_with(|| a.path.cmp(&b.path))
+    });
     let expected_splits = declared_split_count.unwrap_or(shard_summaries.len());
     if shard_summaries.len() != expected_splits {
         return Err(CoreError::ArtifactCorrupted(
@@ -434,7 +563,9 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         } else {
             for (k, v) in &summary.metadata {
                 if !k.starts_with("split.") {
-                    merged_metadata.entry(k.clone()).or_insert_with(|| v.clone());
+                    merged_metadata
+                        .entry(k.clone())
+                        .or_insert_with(|| v.clone());
                 }
             }
         }
@@ -466,7 +597,9 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         .get(&expert_count_key)
         .and_then(gguf_value_as_usize)
         .filter(|&v| v > 0)
-        .ok_or(CoreError::Config("missing positive <arch>.expert_count in GGUF"))?;
+        .ok_or(CoreError::Config(
+            "missing positive <arch>.expert_count in GGUF",
+        ))?;
     let expert_used_count = merged_metadata
         .get(&expert_used_key)
         .and_then(gguf_value_as_usize)
@@ -484,25 +617,81 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         ));
     }
 
-    // Validate all layer retain specs.
+    // Validate expected parent digest BEFORE touching out_dir or writing any bytes (`TV-05`).
+    if let Some(ref expected_digest) = plan.expected_parent_digest_hex {
+        let ordered_paths: Vec<&PathBuf> = shard_summaries.iter().map(|s| &s.path).collect();
+        verify_expected_parent_digest(&ordered_paths, expected_digest)?;
+    }
+
+    // Discover EVERY routed MoE layer present in the input GGUF (main + MTP if present) (`TV-05`).
+    let mut discovered_moe_layers = BTreeSet::new();
+    for name in &all_tensor_names {
+        if let Some((layer, _suffix)) = parse_moe_expert_tensor_layer(name) {
+            discovered_moe_layers.insert(layer);
+        }
+    }
+    if discovered_moe_layers.is_empty() {
+        return Err(CoreError::ArtifactCorrupted(
+            "input GGUF contains zero routed MoE layers to rewrite",
+        ));
+    }
+    for &layer in &discovered_moe_layers {
+        if !plan.layer_specs.contains_key(&layer) {
+            return Err(CoreError::Config(
+                "MoeRewritePlan missing layer_spec for routed MoE layer present in input GGUF",
+            ));
+        }
+    }
+    for &layer in plan.layer_specs.keys() {
+        if !discovered_moe_layers.contains(&layer) {
+            return Err(CoreError::Config(
+                "MoeRewritePlan specifies unknown layer index not present as a routed MoE layer in input GGUF",
+            ));
+        }
+    }
+
+    // Validate all layer retain specs, protected sets, and optional explicit inverse maps (`TV-05`).
+    if !plan.old_to_new_maps.is_empty() {
+        for &layer in &discovered_moe_layers {
+            if !plan.old_to_new_maps.contains_key(&layer) {
+                return Err(CoreError::Config(
+                    "MoeRewritePlan old_to_new_maps missing entry for routed MoE layer",
+                ));
+            }
+        }
+        for &layer in plan.old_to_new_maps.keys() {
+            if !discovered_moe_layers.contains(&layer) {
+                return Err(CoreError::Config(
+                    "MoeRewritePlan old_to_new_maps contains unknown layer index",
+                ));
+            }
+        }
+    }
     for (&layer, spec) in &plan.layer_specs {
-        if spec.layer != layer || spec.new_to_old.len() != new_expert_count {
+        if spec.layer != layer
+            || spec.new_to_old.len() != new_expert_count
+            || spec.new_to_old.len() < expert_used_count
+        {
             return Err(CoreError::Config(
                 "LayerExpertRetainSpec layer index or new_to_old length mismatch",
             ));
         }
-        let mut seen = BTreeSet::new();
-        for &old_id in &spec.new_to_old {
-            if old_id >= orig_expert_count || !seen.insert(old_id) {
+        let expected_inv = build_old_to_new_map(&spec.new_to_old, orig_expert_count)?;
+        if let Some(provided_inv) = plan.old_to_new_maps.get(&layer) {
+            if provided_inv != &expected_inv {
                 return Err(CoreError::Config(
-                    "LayerExpertRetainSpec invalid or duplicate original expert ID",
+                    "LayerExpertRetainSpec old_to_new map is not an exact bijection with new_to_old",
                 ));
             }
         }
+        let mut seen_protected = BTreeSet::new();
         for &pid in &spec.protected {
-            if pid >= orig_expert_count || !seen.contains(&pid) {
+            if pid >= orig_expert_count
+                || !expected_inv.contains_key(&pid)
+                || !seen_protected.insert(pid)
+            {
                 return Err(CoreError::Config(
-                    "LayerExpertRetainSpec missing or invalid protected expert ID",
+                    "LayerExpertRetainSpec missing, duplicate, or invalid protected expert ID",
                 ));
             }
         }
@@ -517,9 +706,13 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         let block_count = merged_metadata
             .get(&block_count_key)
             .and_then(gguf_value_as_usize)
-            .ok_or(CoreError::Config("missing <arch>.block_count for nextn MTP check"))?;
+            .ok_or(CoreError::Config(
+                "missing <arch>.block_count for nextn MTP check",
+            ))?;
         if block_count <= nextn {
-            return Err(CoreError::Config("block_count must exceed nextn_predict_layers"));
+            return Err(CoreError::Config(
+                "block_count must exceed nextn_predict_layers",
+            ));
         }
         let mtp_idx = plan.mtp_layer.unwrap_or(block_count - nextn);
         let eh_proj = format!("blk.{mtp_idx}.nextn.eh_proj.weight");
@@ -553,52 +746,55 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         let reader = &single_readers[src_shard_idx];
         let mut list = Vec::with_capacity(summary.tensor_names.len());
         for name in &summary.tensor_names {
-            let loc = reader.tensor_info(name).ok_or(CoreError::ArtifactCorrupted(
-                "tensor disappeared from shard index",
-            ))?;
+            let loc = reader
+                .tensor_info(name)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "tensor disappeared from shard index",
+                ))?;
             if let Some((layer, _suffix)) = parse_moe_expert_tensor_layer(name) {
-                if let Some(spec) = plan.layer_specs.get(&layer) {
-                    let (slab_bytes, _) = checked_expert_slab_span(
+                let spec = plan.layer_specs.get(&layer).ok_or(CoreError::Config(
+                    "routed MoE tensor layer missing from MoeRewritePlan layer_specs",
+                ))?;
+                let (slab_bytes, _) = checked_expert_slab_span(
+                    &loc.dims,
+                    loc.ggml_type,
+                    loc.byte_len,
+                    orig_expert_count,
+                    0,
+                )?;
+                // Validate every retained expert offset with checked arithmetic.
+                for &old_id in &spec.new_to_old {
+                    let _ = checked_expert_slab_span(
                         &loc.dims,
                         loc.ggml_type,
                         loc.byte_len,
                         orig_expert_count,
-                        0,
+                        old_id,
                     )?;
-                    // Validate every retained expert offset with checked arithmetic.
-                    for &old_id in &spec.new_to_old {
-                        let _ = checked_expert_slab_span(
-                            &loc.dims,
-                            loc.ggml_type,
-                            loc.byte_len,
-                            orig_expert_count,
-                            old_id,
-                        )?;
-                    }
-                    let mut new_dims = loc.dims.clone();
-                    if let Some(last) = new_dims.last_mut() {
-                        *last = new_expert_count;
-                    }
-                    let new_byte_len = slab_bytes
-                        .checked_mul(new_expert_count)
-                        .ok_or(CoreError::InvalidLayout("rewritten tensor byte overflow"))?;
-                    list.push(PlannedTensorWrite {
-                        name: name.clone(),
-                        orig_dims: loc.dims.clone(),
-                        new_dims,
-                        ggml_type: loc.ggml_type,
-                        rel_offset: 0,
-                        byte_len: new_byte_len,
-                        rewritten_expert_axis: true,
-                        copy_spec: TensorCopySpec::ExpertSlabs {
-                            src_shard_idx,
-                            src_tensor_abs_offset: loc.file_byte_offset,
-                            slab_bytes,
-                            old_expert_ids: spec.new_to_old.clone(),
-                        },
-                    });
-                    continue;
                 }
+                let mut new_dims = loc.dims.clone();
+                if let Some(last) = new_dims.last_mut() {
+                    *last = new_expert_count;
+                }
+                let new_byte_len = slab_bytes
+                    .checked_mul(new_expert_count)
+                    .ok_or(CoreError::InvalidLayout("rewritten tensor byte overflow"))?;
+                list.push(PlannedTensorWrite {
+                    name: name.clone(),
+                    orig_dims: loc.dims.clone(),
+                    new_dims,
+                    ggml_type: loc.ggml_type,
+                    rel_offset: 0,
+                    byte_len: new_byte_len,
+                    rewritten_expert_axis: true,
+                    copy_spec: TensorCopySpec::ExpertSlabs {
+                        src_shard_idx,
+                        src_tensor_abs_offset: loc.file_byte_offset,
+                        slab_bytes,
+                        old_expert_ids: spec.new_to_old.clone(),
+                    },
+                });
+                continue;
             }
             list.push(PlannedTensorWrite {
                 name: name.clone(),
@@ -698,17 +894,24 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
             let len_u64 = t.byte_len as u64;
             cur_rel = cur_rel
                 .checked_add(len_u64)
-                .ok_or(CoreError::InvalidLayout("output shard data section overflow"))?;
+                .ok_or(CoreError::InvalidLayout(
+                    "output shard data section overflow",
+                ))?;
             payload_bytes = payload_bytes
                 .checked_add(len_u64)
-                .ok_or(CoreError::InvalidLayout("output shard payload_bytes overflow"))?;
+                .ok_or(CoreError::InvalidLayout(
+                    "output shard payload_bytes overflow",
+                ))?;
         }
 
         let header_bytes = serialize_shard_header(&shard_meta, &tensors, alignment)?;
         let data_section_offset = header_bytes.len() as u64;
-        let expected_file_bytes = data_section_offset
-            .checked_add(cur_rel)
-            .ok_or(CoreError::InvalidLayout("output shard total file size overflow"))?;
+        let expected_file_bytes =
+            data_section_offset
+                .checked_add(cur_rel)
+                .ok_or(CoreError::InvalidLayout(
+                    "output shard total file size overflow",
+                ))?;
 
         planned_shards.push(PlannedOutputShard {
             split_no,
@@ -734,7 +937,11 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
         ))
     })?;
     let nonce = STAGING_NONCE.fetch_add(1, Ordering::Relaxed);
-    let staging_dir = out_dir.join(format!(".staging_moe_rewrite_{}_{}", std::process::id(), nonce));
+    let staging_dir = out_dir.join(format!(
+        ".staging_moe_rewrite_{}_{}",
+        std::process::id(),
+        nonce
+    ));
     fs::create_dir_all(&staging_dir).map_err(|e| {
         CoreError::IoError(format!(
             "failed creating staging dir {}: {e}",
@@ -928,6 +1135,13 @@ pub(crate) fn rewrite_gguf_moe_sharded_internal(
                     "staged GGUF tensor metadata mismatch on reload",
                 ));
             }
+            if parse_moe_expert_tensor_layer(name).is_some()
+                && loc.dims.last().copied() != Some(new_expert_count)
+            {
+                return Err(CoreError::ArtifactCorrupted(
+                    "staged GGUF routed MoE tensor expert axis does not match new_expert_count",
+                ));
+            }
         }
         drop(verify_reader);
 
@@ -1067,7 +1281,9 @@ fn write_checked(
 ) -> CoreResult<()> {
     let next = written_budget
         .checked_add(bytes.len() as u64)
-        .ok_or(CoreError::IoError("write byte counter overflow".to_string()))?;
+        .ok_or(CoreError::IoError(
+            "write byte counter overflow".to_string(),
+        ))?;
     if let Some(limit) = fault_limit {
         if next > limit {
             return Err(CoreError::IoError(
@@ -1179,7 +1395,8 @@ pub fn build_synthetic_sharded_qwen4_gguf(
         let mut router = Vec::with_capacity(cfg.hidden_dim * cfg.expert_count);
         for e in 0..cfg.expert_count {
             for h in 0..cfg.hidden_dim {
-                let v = ((e as f32 + 1.0) * 0.13) + ((h % 7) as f32 - 3.0) * 0.02 + (l as f32) * 0.05;
+                let v =
+                    ((e as f32 + 1.0) * 0.13) + ((h % 7) as f32 - 3.0) * 0.02 + (l as f32) * 0.05;
                 router.push(v);
             }
         }
@@ -1440,7 +1657,9 @@ mod tests {
         let removed = vec![1_usize, 3, 5, 6];
         let mut expected_gate_l0 = Vec::new();
         let mut removed_gate_slabs = Vec::new();
-        let loc_gate_l0 = parent_reader.tensor_info("blk.0.ffn_gate_exps.weight").unwrap();
+        let loc_gate_l0 = parent_reader
+            .tensor_info("blk.0.ffn_gate_exps.weight")
+            .unwrap();
         for &e in &keep {
             let (slab_len, slab_off) = checked_expert_slab_span(
                 &loc_gate_l0.dims,
@@ -1515,7 +1734,9 @@ mod tests {
         assert_eq!(hp.nextn_predict_layers, Some(1));
 
         // Verify exact tensor shapes & slab bytes for [0, 2, 4, 7].
-        let child_gate_loc = child_reader.tensor_info("blk.0.ffn_gate_exps.weight").unwrap();
+        let child_gate_loc = child_reader
+            .tensor_info("blk.0.ffn_gate_exps.weight")
+            .unwrap();
         assert_eq!(child_gate_loc.dims, vec![64, 32, 4]);
         let child_gate_bytes = child_reader
             .read_tensor_raw_bytes("blk.0.ffn_gate_exps.weight")
@@ -1524,20 +1745,29 @@ mod tests {
         // Zero reference to removed expert slabs [1, 3, 5, 6].
         for rem in &removed_gate_slabs {
             assert!(
-                !child_gate_bytes.windows(rem.len()).any(|w| w == rem.as_slice()),
+                !child_gate_bytes
+                    .windows(rem.len())
+                    .any(|w| w == rem.as_slice()),
                 "removed expert slab leaked into rewritten child GGUF"
             );
         }
         assert_eq!(
-            child_reader.tensor_info("blk.2.ffn_down_exps.weight").unwrap().dims,
+            child_reader
+                .tensor_info("blk.2.ffn_down_exps.weight")
+                .unwrap()
+                .dims,
             vec![32, 64, 4]
         );
         assert_eq!(
-            child_reader.read_tensor_raw_bytes("blk.0.ffn_gate_shexp.weight").unwrap(),
+            child_reader
+                .read_tensor_raw_bytes("blk.0.ffn_gate_shexp.weight")
+                .unwrap(),
             shared_orig
         );
         assert_eq!(
-            child_reader.read_tensor_raw_bytes("blk.2.nextn.eh_proj.weight").unwrap(),
+            child_reader
+                .read_tensor_raw_bytes("blk.2.nextn.eh_proj.weight")
+                .unwrap(),
             mtp_eh_orig
         );
 
@@ -1574,10 +1804,11 @@ mod tests {
         assert!(
             rewrite_gguf_moe_sharded_internal(&shard_paths, &out_trunc, &plan, Some(1024)).is_err()
         );
-        let published_count = fs::read_dir(&out_trunc)
-            .map(|rd| rd.count())
-            .unwrap_or(0);
-        assert_eq!(published_count, 0, "truncated write must publish zero files");
+        let published_count = fs::read_dir(&out_trunc).map(|rd| rd.count()).unwrap_or(0);
+        assert_eq!(
+            published_count, 0,
+            "truncated write must publish zero files"
+        );
 
         // 3. Truncated source shard (tensor payload exceeds file bounds) fails without publishing.
         let bad_dir = root.join("corrupt_src");
@@ -1622,6 +1853,124 @@ mod tests {
         let out_mis = root.join("out_misalign");
         assert!(rewrite_gguf_moe_sharded(&[mis_p0, mis_p1], &out_mis, &plan).is_err());
         assert!(!out_mis.join("rewrite_manifest.json").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tv05_incomplete_or_invalid_surgery_plan_fails_with_zero_output_bytes() {
+        let root = unique_tmp("tv05_strict_plan");
+        let parent_dir = root.join("parent");
+        let cfg = SyntheticQwen4Config::default(); // layers 0, 1 (main) + layer 2 (MTP)
+        let shard_paths = build_synthetic_sharded_qwen4_gguf(&parent_dir, &cfg).unwrap();
+        let valid_parent_digest = compute_parent_shards_digest_hex(&shard_paths).unwrap();
+
+        let make_valid_specs = || {
+            let mut specs = BTreeMap::new();
+            for l in 0..3 {
+                specs.insert(
+                    l,
+                    LayerExpertRetainSpec {
+                        layer: l,
+                        new_to_old: vec![0, 2, 4, 7],
+                        protected: vec![2],
+                    },
+                );
+            }
+            specs
+        };
+
+        // 1. Missing main layer 1 in surgery map MUST fail BEFORE creating out_dir / writing bytes.
+        let mut missing_l1 = make_valid_specs();
+        missing_l1.remove(&1);
+        let out_missing_l1 = root.join("out_missing_l1");
+        assert!(
+            rewrite_gguf_moe_sharded(
+                &shard_paths,
+                &out_missing_l1,
+                &MoeRewritePlan::new(4, missing_l1)
+            )
+            .is_err()
+        );
+        assert!(
+            !out_missing_l1.exists(),
+            "missing layer 1 must fail before creating output directory or writing any bytes"
+        );
+
+        // 2. Duplicate expert ID in new_to_old -> rejected with zero bytes written.
+        let mut dup_specs = make_valid_specs();
+        dup_specs.get_mut(&0).unwrap().new_to_old = vec![0, 2, 2, 7];
+        let out_dup = root.join("out_dup");
+        assert!(
+            rewrite_gguf_moe_sharded(&shard_paths, &out_dup, &MoeRewritePlan::new(4, dup_specs))
+                .is_err()
+        );
+        assert!(!out_dup.exists());
+
+        // 3. Out-of-range expert ID -> rejected with zero bytes written.
+        let mut oor_specs = make_valid_specs();
+        oor_specs.get_mut(&1).unwrap().new_to_old = vec![0, 2, 4, 99];
+        let out_oor = root.join("out_oor");
+        assert!(
+            rewrite_gguf_moe_sharded(&shard_paths, &out_oor, &MoeRewritePlan::new(4, oor_specs))
+                .is_err()
+        );
+        assert!(!out_oor.exists());
+
+        // 4. Protected expert omitted from new_to_old -> rejected with zero bytes written.
+        let mut bad_prot = make_valid_specs();
+        bad_prot.get_mut(&0).unwrap().protected = vec![3];
+        let out_prot = root.join("out_prot");
+        assert!(
+            rewrite_gguf_moe_sharded(&shard_paths, &out_prot, &MoeRewritePlan::new(4, bad_prot))
+                .is_err()
+        );
+        assert!(!out_prot.exists());
+
+        // 5. Wrong inverse old_to_new map -> rejected with zero bytes written.
+        let mut bad_inv_maps = BTreeMap::new();
+        for l in 0..3 {
+            let mut inv = build_old_to_new_map(&[0, 2, 4, 7], 8).unwrap();
+            if l == 1 {
+                inv.insert(7, 0); // corrupt inverse bijection!
+            }
+            bad_inv_maps.insert(l, inv);
+        }
+        let plan_bad_inv =
+            MoeRewritePlan::new(4, make_valid_specs()).with_old_to_new_maps(bad_inv_maps);
+        let out_bad_inv = root.join("out_bad_inv");
+        assert!(rewrite_gguf_moe_sharded(&shard_paths, &out_bad_inv, &plan_bad_inv).is_err());
+        assert!(!out_bad_inv.exists());
+
+        // 6. Wrong parent digest -> rejected with zero bytes written.
+        let plan_bad_digest =
+            MoeRewritePlan::new(4, make_valid_specs()).with_expected_parent_digest("0".repeat(64));
+        let out_bad_digest = root.join("out_bad_digest");
+        assert!(rewrite_gguf_moe_sharded(&shard_paths, &out_bad_digest, &plan_bad_digest).is_err());
+        assert!(!out_bad_digest.exists());
+
+        // 7. Valid digest + exact bijective old_to_new + full layer coverage succeeds.
+        let mut good_inv_maps = BTreeMap::new();
+        for l in 0..3 {
+            good_inv_maps.insert(l, build_old_to_new_map(&[0, 2, 4, 7], 8).unwrap());
+        }
+        let good_plan = MoeRewritePlan::new(4, make_valid_specs())
+            .with_expected_parent_digest(&valid_parent_digest)
+            .with_old_to_new_maps(good_inv_maps);
+        let out_good = root.join("out_good");
+        let manifest = rewrite_gguf_moe_sharded(&shard_paths, &out_good, &good_plan).unwrap();
+        assert_eq!(manifest.new_expert_count, 4);
+        let r = ShardedGgufReader::open(&out_good).unwrap();
+        for l in 0..3 {
+            assert_eq!(
+                r.tensor_info(&format!("blk.{l}.ffn_gate_exps.weight"))
+                    .unwrap()
+                    .dims
+                    .last()
+                    .copied(),
+                Some(4)
+            );
+        }
 
         let _ = fs::remove_dir_all(&root);
     }

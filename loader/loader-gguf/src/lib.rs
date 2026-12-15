@@ -15,6 +15,7 @@ pub mod moe_rewrite;
 pub mod sharded;
 pub mod tokenizer;
 
+pub use digest::{Sha256, bytes_to_hex, sha256_file_hex, sha256_hex};
 pub use kquants::{
     BLOCK_NVFP4_BYTES, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I8, GGML_TYPE_I32,
     GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
@@ -27,7 +28,6 @@ pub use kquants::{
     ggml_tensor_byte_len, ggml_type_block_size, ggml_type_block_spec, ue4m3_to_f32,
 };
 pub use kquants_dot::{dot_ggml_row_f32, gemv_ggml_parallel_into};
-pub use digest::{Sha256, bytes_to_hex, sha256_file_hex, sha256_hex};
 pub use moe_rewrite::{
     LayerExpertRetainSpec, MoeRewritePlan, RewriteManifest, RewriteShardRecord,
     RewriteTensorRecord, SyntheticQwen4Config, build_synthetic_sharded_qwen4_gguf,

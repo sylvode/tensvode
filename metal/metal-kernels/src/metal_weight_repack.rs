@@ -394,7 +394,9 @@ mod tests {
                 raw[base + 16 + q] = (((b * 7 + q * 3) & 0x0F) | (((q * 5) & 0x0F) << 4)) as u8;
             }
         }
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 19) as f32 - 9.0) * 0.05).collect();
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
+            .collect();
         let ref_y = gpu_gemv_q4_k(&x, &raw, in_dim, out_dim).unwrap();
         let rep = repack_q4_k_for_apple_simd(&raw, out_dim, in_dim).unwrap();
         let rep_y = gpu_repacked_q4k_gemv_f32(&rep, &x).unwrap();

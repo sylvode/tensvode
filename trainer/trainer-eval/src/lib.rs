@@ -4,8 +4,8 @@
 
 pub mod modular_ablation;
 pub use modular_ablation::{
-    AblationArm, AblationArmRecord, BudgetComparisonView, CausalAblationVerdict,
-    DataExposureSpec, InitProvenance, ModularAblationEvaluator, ModularAblationSuiteReport,
+    AblationArm, AblationArmRecord, BudgetComparisonView, CausalAblationVerdict, DataExposureSpec,
+    InitProvenance, ModularAblationEvaluator, ModularAblationSuiteReport,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

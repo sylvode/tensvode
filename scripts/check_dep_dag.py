@@ -5,7 +5,13 @@ import argparse
 import json
 import subprocess
 import sys
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        from pip._vendor import tomli as tomllib  # type: ignore[no-redef]
 
 # Domain ordering ranks (higher rank may depend on allowed lower/peer domains; never reverse)
 SUBSYSTEM_DOMAIN = {

@@ -1113,7 +1113,6 @@ impl MetalResidentInkling2Session {
                 msg_send![encoder, dispatchThreadgroups: tg_m, threadsPerThreadgroup: tptg256];
         }
     }
-
 }
 
 #[path = "metal_inkling2_verify_layer.rs"]

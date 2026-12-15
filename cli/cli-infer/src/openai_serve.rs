@@ -27,10 +27,10 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
 #[path = "openai_serve_json.rs"]
 mod openai_serve_json;
+use openai_serve_json::parse_tool_call_json;
 pub use openai_serve_json::{
     JsonValue, ParsedAssistantOutput, parse_assistant_output, parse_json, write_json_string,
 };
-use openai_serve_json::parse_tool_call_json;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallSpec {
@@ -67,10 +67,12 @@ pub struct ChatCompletionRequest {
     pub enable_thinking: Option<bool>,
     pub tensvode_isolation_domain: Option<String>,
     pub priority: i32,
+    pub queue_timeout_ms: Option<u64>,
 }
 
 impl ChatCompletionRequest {
-    /// Converts parsed OpenAI request parameters into `Qwen4GenerateOptions`.
+    /// Converts parsed OpenAI request parameters into `Qwen4GenerateOptions`, propagating
+    /// any explicit `tensvode_isolation_domain` into `isolation_domain_id`.
     #[must_use]
     pub fn to_qwen4_options(&self) -> Qwen4GenerateOptions {
         let mut opts = Qwen4GenerateOptions::new(self.max_tokens.max(1), self.temperature);
@@ -82,7 +84,23 @@ impl ChatCompletionRequest {
         opts.json_grammar = self.json_grammar;
         opts.json_schema = self.json_schema.clone();
         opts.stop_sequences = self.stop.clone();
+        if let Some(ref dom) = self.tensvode_isolation_domain {
+            opts.isolation_domain_id =
+                Some(compose_http::derive_isolation_domain_id("default", dom).raw());
+        }
         opts
+    }
+
+    /// Converts parsed OpenAI request parameters into `Qwen4GenerateOptions` with explicit
+    /// per-request isolation domain and immutable cache context digest (`TV-26`).
+    #[must_use]
+    pub fn to_qwen4_options_with_isolation(
+        &self,
+        domain_id: IsolationDomainId,
+        cache_context_digest: impl Into<String>,
+    ) -> Qwen4GenerateOptions {
+        self.to_qwen4_options()
+            .with_cache_isolation(domain_id.raw(), cache_context_digest)
     }
 }
 
@@ -296,6 +314,11 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .and_then(JsonValue::as_f64)
         .filter(|n| n.is_finite())
         .map_or(0, |n| n.clamp(-1000.0, 1000.0) as i32);
+    let queue_timeout_ms = root
+        .get("queue_timeout_ms")
+        .or_else(|| root.get("tensvode_queue_timeout_ms"))
+        .and_then(JsonValue::as_usize)
+        .map(|v| v as u64);
 
     Ok(ChatCompletionRequest {
         model,
@@ -316,6 +339,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         enable_thinking,
         tensvode_isolation_domain,
         priority,
+        queue_timeout_ms,
     })
 }
 
@@ -622,15 +646,32 @@ fn append_usage_and_metrics(out: &mut String, m: &BackendGenerateOutput) {
 type MockBackendFn =
     Box<dyn Fn(&str, usize, f32) -> CoreResult<BackendGenerateOutput> + Send + Sync>;
 
+#[cfg(test)]
+type MockBackendOptsFn = Box<
+    dyn Fn(&str, &Qwen4GenerateOptions, IsolationDomainId) -> CoreResult<BackendGenerateOutput>
+        + Send
+        + Sync,
+>;
+
 enum ServeBackend {
     Qwen4(Box<Qwen4ExpGgufEngine>),
     Inkling2(Box<Inkling2GgufEngine>),
     Tier0(Box<TensvodeEngine>),
     #[cfg(test)]
     Mock(MockBackendFn),
+    #[cfg(test)]
+    MockWithOpts(MockBackendOptsFn),
 }
 
 impl ServeBackend {
+    /// Counts prompt tokens for KV admission control (`TV-25`).
+    /// Uses the conservative upper bound `prompt.len().max(1)` (1 UTF-8 byte = 1 token,
+    /// which is exact for Tier0's byte-level tokenizer and guaranteed >= BPE token count
+    /// for Qwen4/Inkling2) — NEVER dividing bytes by 4.
+    fn count_prompt_tokens(&self, prompt: &str) -> usize {
+        continuous_batch::conservative_prompt_token_upper_bound(prompt)
+    }
+
     fn backend_label(&self) -> &'static str {
         match self {
             Self::Qwen4(engine) => match engine.resident_backend_kind() {
@@ -656,7 +697,7 @@ impl ServeBackend {
                 }
             }
             #[cfg(test)]
-            Self::Mock(_) => "metal-qwen4",
+            Self::Mock(_) | Self::MockWithOpts(_) => "metal-qwen4",
         }
     }
 
@@ -666,7 +707,7 @@ impl ServeBackend {
             Self::Qwen4(engine) => engine.effective_max_seq_len(),
             Self::Tier0(engine) => ext::resolve_tier0_context_length(engine.has_resident_session()),
             #[cfg(test)]
-            Self::Mock(_) => 32_768,
+            Self::Mock(_) | Self::MockWithOpts(_) => 32_768,
         }
     }
 
@@ -681,7 +722,7 @@ impl ServeBackend {
         self.generate_with_callback_and_domain(prompt, images, opts, req_seq, domain, None)
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(dead_code, clippy::type_complexity)]
     fn generate_with_callback(
         &self,
         prompt: &str,
@@ -712,9 +753,21 @@ impl ServeBackend {
     ) -> CoreResult<BackendGenerateOutput> {
         match self {
             Self::Qwen4(engine) => {
+                let effective_opts = if opts.isolation_domain_id == Some(domain.raw())
+                    && opts.cache_context_digest.is_some()
+                {
+                    opts.clone()
+                } else {
+                    let fallback_ctx = opts
+                        .cache_context_digest
+                        .clone()
+                        .unwrap_or_else(|| format!("domain:{}", domain.raw()));
+                    opts.clone()
+                        .with_cache_isolation(domain.raw(), fallback_ctx)
+                };
                 let r = match on_delta {
-                    Some(cb) => engine.generate_with_callback(prompt, opts, cb)?,
-                    None => engine.generate_with_options(prompt, opts)?,
+                    Some(cb) => engine.generate_with_callback(prompt, &effective_opts, cb)?,
+                    None => engine.generate_with_options(prompt, &effective_opts)?,
                 };
                 Ok(BackendGenerateOutput {
                     text: r.text,
@@ -730,6 +783,9 @@ impl ServeBackend {
             Self::Inkling2(engine) => {
                 let mut ink_opts = opts.clone();
                 ink_opts.max_tokens = ink_opts.max_tokens.max(1);
+                if ink_opts.isolation_domain_id.is_none() {
+                    ink_opts.isolation_domain_id = Some(domain.raw());
+                }
                 let r = match on_delta {
                     Some(cb) => {
                         if images.is_empty() {
@@ -840,20 +896,30 @@ impl ServeBackend {
                 }
                 Ok(out)
             }
+            #[cfg(test)]
+            Self::MockWithOpts(func) => {
+                let out = func(prompt, opts, domain)?;
+                if let Some(cb) = on_delta {
+                    if !out.text.is_empty() {
+                        cb(&out.text)?;
+                    }
+                }
+                Ok(out)
+            }
         }
     }
 }
 
 include!("openai_serve_sse.rs");
 
-#[path = "continuous_batch.rs"]
-pub mod continuous_batch;
-#[path = "openai_serve_ext.rs"]
-mod ext;
 #[path = "serve_component_http.rs"]
 mod component_http;
 #[path = "serve_compose_http.rs"]
 mod compose_http;
+#[path = "continuous_batch.rs"]
+pub mod continuous_batch;
+#[path = "openai_serve_ext.rs"]
+mod ext;
 #[path = "serve_hotswap_http.rs"]
 mod hotswap_http;
 #[path = "serve_identity.rs"]
@@ -887,7 +953,10 @@ impl ServerState {
 
 fn extract_shared_prefix(messages: &[ChatMessage], tools: &[JsonValue]) -> String {
     let mut out = String::new();
-    for m in messages.iter().filter(|m| m.role == "system" && !m.content.trim().is_empty()) {
+    for m in messages
+        .iter()
+        .filter(|m| m.role == "system" && !m.content.trim().is_empty())
+    {
         if !out.is_empty() {
             out.push_str("\n\n");
         }
@@ -1147,30 +1216,37 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .compose_hotswap
                 .observe_isolated_prefix(&compose_prov, &prompt);
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let est_prompt_tokens = continuous_batch::estimate_prompt_tokens(&prompt);
-            let mut slot_guard = match state.batch_scheduler().submit_request(
-                continuous_batch::BatchRequestSpec {
-                    request_id: req_seq,
-                    isolation_domain: compose_prov.isolation_domain_id,
-                    shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
-                    prompt_tokens: est_prompt_tokens,
-                    max_new_tokens: chat_req.max_tokens,
-                    priority: chat_req.priority,
-                    wait_timeout: None,
-                },
-            ) {
-                Ok(guard) => guard,
-                Err(err) => {
-                    let status = err.http_status();
-                    let reason = if status == 429 {
-                        "Too Many Requests"
-                    } else {
-                        "Internal Server Error"
-                    };
-                    write_json_error(&mut stream, status, reason, &err.to_string(), err.error_code());
-                    return;
-                }
-            };
+            let prompt_tokens = snap.backend.count_prompt_tokens(&prompt);
+            let mut slot_guard =
+                match state
+                    .batch_scheduler()
+                    .submit_request(continuous_batch::BatchRequestSpec {
+                        request_id: req_seq,
+                        isolation_domain: compose_prov.isolation_domain_id,
+                        shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
+                        prompt_tokens,
+                        max_new_tokens: chat_req.max_tokens,
+                        priority: chat_req.priority,
+                        wait_timeout: chat_req.queue_timeout_ms.map(Duration::from_millis),
+                    }) {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        let status = err.http_status();
+                        let reason = if status == 429 {
+                            "Too Many Requests"
+                        } else {
+                            "Internal Server Error"
+                        };
+                        write_json_error(
+                            &mut stream,
+                            status,
+                            reason,
+                            &err.to_string(),
+                            err.error_code(),
+                        );
+                        return;
+                    }
+                };
             eprintln!(
                 "[tv-serve] req={req_seq} start stream={} msgs={} tools={} prompt_bytes={} max_tokens={} temp={:.2}",
                 chat_req.stream,
@@ -1186,7 +1262,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .map_or(0, |d| d.as_secs());
             let model_name = chat_req.model.as_deref().unwrap_or(&state.model_id);
             let has_tools = !chat_req.tools.is_empty();
-            let gen_opts = chat_req.to_qwen4_options();
+            let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
+            let gen_opts = chat_req.to_qwen4_options_with_isolation(
+                compose_prov.isolation_domain_id,
+                cache_ctx_digest,
+            );
 
             if chat_req.stream {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: tv-prefill\n\n";
@@ -1236,7 +1316,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 let mut on_delta = |delta: &str| -> CoreResult<()> {
                     if !delta.is_empty() {
                         if !prefill_recorded {
-                            slot_guard.record_prefill_complete(est_prompt_tokens);
+                            slot_guard.record_prefill_complete(prompt_tokens);
                             prefill_recorded = true;
                         }
                         slot_guard.record_decode_step(1);
@@ -1253,8 +1333,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 );
                 let metrics = match gen_res {
                     Ok(out) => {
-                        slot_guard.reconcile_completion(out.prompt_tokens, out.completion_tokens);
-                        slot_guard.mark_completed();
+                        slot_guard.settle_completion(
+                            out.prompt_tokens,
+                            out.completion_tokens,
+                            out.restored_prefix,
+                        );
                         out
                     }
                     Err(e) => {
@@ -1308,7 +1391,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 emitter.finish(&parsed, &metrics);
             } else {
-                let metrics = match state.generate_batched_or_single_in_domain(
+                let metrics = match state.generate_batched_or_single_on_snap(
+                    &snap,
                     &prompt,
                     &chat_req.image_urls,
                     &gen_opts,
@@ -1316,8 +1400,11 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     compose_prov.isolation_domain_id,
                 ) {
                     Ok(out) => {
-                        slot_guard.reconcile_completion(out.prompt_tokens, out.completion_tokens);
-                        slot_guard.mark_completed();
+                        slot_guard.settle_completion(
+                            out.prompt_tokens,
+                            out.completion_tokens,
+                            out.restored_prefix,
+                        );
                         out
                     }
                     Err(e) => {

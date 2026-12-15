@@ -55,7 +55,11 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         llm_cfg
             .and_then(|c| c.get(key))
             .and_then(DocValue::as_usize)
-            .or_else(|| text_cfg.and_then(|c| c.get(key)).and_then(DocValue::as_usize))
+            .or_else(|| {
+                text_cfg
+                    .and_then(|c| c.get(key))
+                    .and_then(DocValue::as_usize)
+            })
             .or_else(|| doc.get(key).and_then(DocValue::as_usize))
     };
 
@@ -87,9 +91,7 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         match model_type.as_str() {
             "deepseek_v3" => ComposeFamilyId::DeepSeekMla,
             "modernbert" => ComposeFamilyId::ModernBert,
-            "qwen3_moe" | "qwen3_5_moe" => {
-                ComposeFamilyId::Generic(GenericModelFamily::Qwen3MoE)
-            }
+            "qwen3_moe" | "qwen3_5_moe" => ComposeFamilyId::Generic(GenericModelFamily::Qwen3MoE),
             "gemma3" | "gemma3_text" => ComposeFamilyId::Generic(GenericModelFamily::Gemma3),
             "mistral" => ComposeFamilyId::Generic(GenericModelFamily::Mistral),
             "qwen4_moe" | "qwen4_hybrid" | "qwen4exp" => ComposeFamilyId::Qwen4Reference,
@@ -168,7 +170,8 @@ pub(super) fn extract_gguf_real_tokenizer_digest(
     reader: &ShardedGgufReader,
     path: &Path,
 ) -> CoreResult<(Option<String>, Option<usize>)> {
-    if let Some((digest, vocab_len)) = extract_gguf_embedded_tokenizer_full_sha256(reader.metadata())
+    if let Some((digest, vocab_len)) =
+        extract_gguf_embedded_tokenizer_full_sha256(reader.metadata())
     {
         return Ok((Some(digest), Some(vocab_len)));
     }
@@ -190,8 +193,8 @@ pub(super) fn extract_hf_real_tokenizer_digest(
     if !tok_path.is_file() {
         return Ok((None, None));
     }
-    let bytes = fs::read(&tok_path)
-        .map_err(|e| CoreError::IoError(format!("read tokenizer.json: {e}")))?;
+    let bytes =
+        fs::read(&tok_path).map_err(|e| CoreError::IoError(format!("read tokenizer.json: {e}")))?;
     let tok = HfJsonTokenizer::from_tokenizer_json_bytes(&bytes)?;
     let vocab_size = tok.vocab_size();
     let digest = sha256_hex(&bytes);
@@ -332,12 +335,9 @@ pub(super) fn verify_hf_required_weights(
         "model.final_norm.weight",
         "norm.weight",
     ];
-    let norm = norm_candidates
-        .iter()
-        .find_map(|k| tensors.get(*k))
-        .ok_or(CoreError::ArtifactCorrupted(
-            "HF artifact missing required final norm weight",
-        ))?;
+    let norm = norm_candidates.iter().find_map(|k| tensors.get(*k)).ok_or(
+        CoreError::ArtifactCorrupted("HF artifact missing required final norm weight"),
+    )?;
     if norm.dims != vec![hidden_dim] {
         return Err(CoreError::ArtifactCorrupted(
             "HF final norm weight shape disagrees with config hidden_size",
@@ -400,16 +400,17 @@ pub(super) fn validate_safetensors_shard_strict(
         let raw = fs::read(path)
             .map_err(|e| CoreError::IoError(format!("read safetensors {}: {e}", path.display())))?;
         let parsed = ParsedSafeTensors::parse_and_validate(&raw)?;
-        let data_base = 8_u64
-            .checked_add(parsed.header_len as u64)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors data_base overflow"))?;
+        let data_base =
+            8_u64
+                .checked_add(parsed.header_len as u64)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors data_base overflow",
+                ))?;
         let mut out = Vec::with_capacity(parsed.entries.len());
         for ent in parsed.entries.values() {
-            let file_offset = data_base
-                .checked_add(ent.data_start as u64)
-                .ok_or(CoreError::ArtifactCorrupted(
-                    "SafeTensors file_offset overflow",
-                ))?;
+            let file_offset = data_base.checked_add(ent.data_start as u64).ok_or(
+                CoreError::ArtifactCorrupted("SafeTensors file_offset overflow"),
+            )?;
             let byte_len = (ent.data_end - ent.data_start) as u64;
             let end_off = file_offset
                 .checked_add(byte_len)
@@ -445,7 +446,9 @@ pub(super) fn validate_safetensors_shard_strict(
     }
     let data_base = 8_u64
         .checked_add(hdr_len_u64)
-        .ok_or(CoreError::ArtifactCorrupted("SafeTensors data_base overflow"))?;
+        .ok_or(CoreError::ArtifactCorrupted(
+            "SafeTensors data_base overflow",
+        ))?;
     if data_base > file_len {
         return Err(CoreError::ArtifactCorrupted(
             "SafeTensors header extends past shard EOF",
@@ -457,11 +460,9 @@ pub(super) fn validate_safetensors_shard_strict(
     let hdr_str = std::str::from_utf8(&hdr_bytes)
         .map_err(|_| CoreError::ArtifactCorrupted("non-UTF-8 SafeTensors header"))?;
     let doc = parse_json_doc(hdr_str)?;
-    let table = doc
-        .as_table()
-        .ok_or(CoreError::ArtifactCorrupted(
-            "SafeTensors header must be JSON object",
-        ))?;
+    let table = doc.as_table().ok_or(CoreError::ArtifactCorrupted(
+        "SafeTensors header must be JSON object",
+    ))?;
 
     let mut out = Vec::new();
     let mut intervals: Vec<(u64, u64)> = Vec::new();
@@ -469,28 +470,28 @@ pub(super) fn validate_safetensors_shard_strict(
         if name == "__metadata__" {
             continue;
         }
-        let dt_str = val
-            .get("dtype")
-            .and_then(DocValue::as_str)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors tensor missing dtype"))?;
+        let dt_str =
+            val.get("dtype")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors tensor missing dtype",
+                ))?;
         let dtype = parse_safetensors_dtype_str(dt_str)?;
-        let shape_arr = val
-            .get("shape")
-            .and_then(DocValue::as_array)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors tensor missing shape"))?;
+        let shape_arr =
+            val.get("shape")
+                .and_then(DocValue::as_array)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors tensor missing shape",
+                ))?;
         let mut dims = Vec::with_capacity(shape_arr.len());
         for d in shape_arr {
-            dims.push(
-                d.as_usize()
-                    .ok_or(CoreError::ArtifactCorrupted("invalid SafeTensors shape dim"))?,
-            );
+            dims.push(d.as_usize().ok_or(CoreError::ArtifactCorrupted(
+                "invalid SafeTensors shape dim",
+            ))?);
         }
-        let offs = val
-            .get("data_offsets")
-            .and_then(DocValue::as_array)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors tensor missing data_offsets",
-            ))?;
+        let offs = val.get("data_offsets").and_then(DocValue::as_array).ok_or(
+            CoreError::ArtifactCorrupted("SafeTensors tensor missing data_offsets"),
+        )?;
         if offs.len() != 2 {
             return Err(CoreError::ArtifactCorrupted(
                 "SafeTensors data_offsets must have length 2",
@@ -511,7 +512,9 @@ pub(super) fn validate_safetensors_shard_strict(
             .ok_or(CoreError::ArtifactCorrupted("SafeTensors element overflow"))?;
         let expected_bytes = (numel as u64)
             .checked_mul(dtype.element_bytes() as u64)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors byte size overflow"))?;
+            .ok_or(CoreError::ArtifactCorrupted(
+                "SafeTensors byte size overflow",
+            ))?;
         if end < start || (end - start) != expected_bytes {
             return Err(CoreError::ArtifactCorrupted(
                 "SafeTensors data_offsets mismatch with checked shape*dtype",
@@ -663,7 +666,9 @@ pub(super) fn verify_gguf_split_completeness(shard_paths: &[PathBuf]) -> CoreRes
         let split_no = gguf_meta_usize(meta, "split.no");
         if let Some(sc) = gguf_meta_usize(meta, "split.count") {
             if sc == 0 {
-                return Err(CoreError::ArtifactCorrupted("invalid GGUF split.count == 0"));
+                return Err(CoreError::ArtifactCorrupted(
+                    "invalid GGUF split.count == 0",
+                ));
             }
             if let Some(prev) = declared_split_count {
                 if prev != sc {
@@ -768,7 +773,11 @@ pub(super) fn aggregate_hashes_from_paths(entries: &[(String, PathBuf)]) -> Core
     Ok(agg.finalize_hex())
 }
 
-pub(super) fn hash_file_range_sha256(path: &Path, offset: u64, byte_len: u64) -> CoreResult<String> {
+pub(super) fn hash_file_range_sha256(
+    path: &Path,
+    offset: u64,
+    byte_len: u64,
+) -> CoreResult<String> {
     use std::io::{Seek, SeekFrom};
     let mut f = File::open(path)
         .map_err(|e| CoreError::IoError(format!("open {}: {e}", path.display())))?;

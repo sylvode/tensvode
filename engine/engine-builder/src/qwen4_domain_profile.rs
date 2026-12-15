@@ -636,6 +636,7 @@ impl StreamingDomainProfiler {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -719,14 +720,7 @@ mod tests {
         for s in items {
             profiler
                 .record_token_route(
-                    s.layer,
-                    s.domain,
-                    2,
-                    &s.ids,
-                    &s.weights,
-                    &s.norms,
-                    s.margin,
-                    &s.bytes,
+                    s.layer, s.domain, 2, &s.ids, &s.weights, &s.norms, s.margin, &s.bytes,
                     &s.latency,
                 )
                 .expect("record valid route");
@@ -854,7 +848,10 @@ mod tests {
         );
 
         // 4. Unsampled domains MUST remain DomainStatus::Unknown — NEVER zero importance!
-        assert_eq!(profiler.domain_status(0, "unsampled_legal"), DomainStatus::Unknown);
+        assert_eq!(
+            profiler.domain_status(0, "unsampled_legal"),
+            DomainStatus::Unknown
+        );
         assert_eq!(profiler.domain_status(0, "math"), DomainStatus::Unknown);
         assert_eq!(profiler.domain_status(1, "code"), DomainStatus::Unknown);
         assert_eq!(

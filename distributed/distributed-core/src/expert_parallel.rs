@@ -57,13 +57,13 @@ impl DistributedStepFault {
             } => CoreError::IoError(format!(
                 "distributed all-to-all comm interrupted at stage `{stage}` ({src_rank} -> {dst_rank})"
             )),
-            Self::LocalComputeFault { rank, expert_id } => CoreError::InvalidLayout(if rank == usize::MAX
-                && expert_id == u32::MAX
-            {
-                "local expert execution fault"
-            } else {
-                "distributed local expert compute fault triggered full-cluster rollback"
-            }),
+            Self::LocalComputeFault { rank, expert_id } => {
+                CoreError::InvalidLayout(if rank == usize::MAX && expert_id == u32::MAX {
+                    "local expert execution fault"
+                } else {
+                    "distributed local expert compute fault triggered full-cluster rollback"
+                })
+            }
             Self::FinalSyncFailed { failed_rank } => CoreError::IoError(format!(
                 "distributed final cross-rank synchronization failed on rank {failed_rank}"
             )),
@@ -644,10 +644,7 @@ impl ExpertParallelEngine {
     }
 
     /// Step 1: All-to-all variable-length routed token count exchange across ranks.
-    pub fn exchange_token_counts(
-        &self,
-        batches: &[RankLocalBatch],
-    ) -> CoreResult<EpCountExchange> {
+    pub fn exchange_token_counts(&self, batches: &[RankLocalBatch]) -> CoreResult<EpCountExchange> {
         let _ = self.validate_batches(batches)?;
         let world = self.owner_map.ep_world_size();
         let mut send_counts = vec![vec![0_usize; world]; world];
@@ -871,35 +868,42 @@ impl ExpertParallelEngine {
 
         // Gather contributions back to `(source_rank, local_token_idx)` and sort by
         // `(source_expert_id, k_slot)` for rank-count-invariant deterministic accumulation!
-        let mut token_contribs: Vec<Vec<Vec<(u32, usize, f32, Vec<f32>)>>> = plan
+        #[derive(Clone)]
+        struct TokenExpertContrib {
+            source_expert_id: u32,
+            k_slot: usize,
+            router_weight: f32,
+            output: Vec<f32>,
+        }
+        type RankTokenContribs = Vec<Vec<TokenExpertContrib>>;
+
+        let mut token_contribs: Vec<RankTokenContribs> = plan
             .tokens_per_source_rank
             .iter()
             .map(|&n_tok| vec![Vec::new(); n_tok])
             .collect();
 
         for (perm_idx, entry) in plan.permutation.iter().enumerate() {
-            let out_vec = by_perm[perm_idx]
-                .take()
-                .ok_or(CoreError::InvalidLayout(
-                    "missing expert output for permutation entry during EP combine",
-                ))?;
-            token_contribs[entry.source_rank][entry.local_token_idx].push((
-                entry.source_expert_id,
-                entry.k_slot,
-                entry.router_weight,
-                out_vec,
-            ));
+            let out_vec = by_perm[perm_idx].take().ok_or(CoreError::InvalidLayout(
+                "missing expert output for permutation entry during EP combine",
+            ))?;
+            token_contribs[entry.source_rank][entry.local_token_idx].push(TokenExpertContrib {
+                source_expert_id: entry.source_expert_id,
+                k_slot: entry.k_slot,
+                router_weight: entry.router_weight,
+                output: out_vec,
+            });
         }
 
         let mut per_rank_outputs = Vec::with_capacity(world);
         for rank_toks in token_contribs {
             let mut rank_out_vecs = Vec::with_capacity(rank_toks.len());
             for mut contribs in rank_toks {
-                contribs.sort_by_key(|(eid, k_slot, _, _)| (*eid, *k_slot));
+                contribs.sort_by_key(|c| (c.source_expert_id, c.k_slot));
                 let mut acc = vec![0.0_f64; plan.hidden_dim];
-                for (_, _, weight, vec_y) in contribs {
-                    let wf = f64::from(weight);
-                    for (dst, &val) in acc.iter_mut().zip(vec_y.iter()) {
+                for contrib in contribs {
+                    let wf = f64::from(contrib.router_weight);
+                    for (dst, &val) in acc.iter_mut().zip(contrib.output.iter()) {
                         *dst += wf * f64::from(val);
                     }
                 }
@@ -1241,7 +1245,11 @@ mod tests {
         }
         // Invalid padding token [2] stays exact zero.
         assert!(flat_ep4[2].iter().all(|&v| v == 0.0));
-        assert!(tx_4.committed_states().iter().all(|s| s.committed_epoch == 1));
+        assert!(
+            tx_4.committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 1)
+        );
     }
 
     #[test]
@@ -1282,7 +1290,11 @@ mod tests {
             div_err.compose_code(),
             Some(ComposeErrorCode::StateIncompatible)
         );
-        assert!(tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.committed_tokens == 0));
+        assert!(
+            tx.committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.committed_tokens == 0)
+        );
 
         // 1b) Comm interruption during variable dispatch -> ALL ranks abort with zero committed state!
         let ok_batches = make_batches(0x1001);
@@ -1299,7 +1311,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(comm_err, CoreError::IoError(_)));
-        assert!(tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.committed_tokens == 0));
+        assert!(
+            tx.committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.committed_tokens == 0)
+        );
 
         // 1c) Local expert compute failure on rank 3 -> ALL ranks abort with zero committed state!
         let local_err = tx
@@ -1316,7 +1332,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(local_err, CoreError::NumericalFault(_)));
-        assert!(tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.committed_tokens == 0));
+        assert!(
+            tx.committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.committed_tokens == 0)
+        );
 
         // 1d) Final sync failure AFTER combine -> ZERO ranks commit!
         let sync_err = tx
@@ -1328,7 +1348,11 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(sync_err, CoreError::IoError(_)));
-        assert!(tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.committed_tokens == 0));
+        assert!(
+            tx.committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.committed_tokens == 0)
+        );
         assert_eq!(tx.rollback_count(), 4);
 
         // 2) TP atomic rollback on rank divergence, comm interruption, and final sync failure!
@@ -1345,7 +1369,12 @@ mod tests {
             tp_div.compose_code(),
             Some(ComposeErrorCode::StateIncompatible)
         );
-        assert!(tp_tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.last_output.is_empty()));
+        assert!(
+            tp_tx
+                .committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.last_output.is_empty())
+        );
 
         let tp_sync = tp_tx
             .execute_step(
@@ -1357,7 +1386,12 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(tp_sync, CoreError::IoError(_)));
-        assert!(tp_tx.committed_states().iter().all(|s| s.committed_epoch == 0 && s.last_output.is_empty()));
+        assert!(
+            tp_tx
+                .committed_states()
+                .iter()
+                .all(|s| s.committed_epoch == 0 && s.last_output.is_empty())
+        );
         assert_eq!(tp_tx.rollback_count(), 2);
     }
 }

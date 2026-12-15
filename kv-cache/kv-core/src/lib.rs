@@ -407,15 +407,9 @@ mod tests {
             "full_kv+short_conv",
         )
         .unwrap();
-        let key_other_proto = ComposeIsolationKey::new(
-            "tenant-a",
-            dom_a,
-            "snap-v1",
-            "plan-v1",
-            1,
-            "swa_ring+gdn",
-        )
-        .unwrap();
+        let key_other_proto =
+            ComposeIsolationKey::new("tenant-a", dom_a, "snap-v1", "plan-v1", 1, "swa_ring+gdn")
+                .unwrap();
 
         // Zero depth and empty identity fields fail closed.
         assert_eq!(
@@ -472,6 +466,9 @@ mod tests {
             .unwrap();
         assert_eq!(store.invalidate_bucket("tenant-a", dom_a, Some(1)), 1);
         assert!(store.lookup_prefix(&key_d1, &prefix).is_none());
-        assert_eq!(store.lookup_prefix(&key_d2, &prefix).unwrap().page_id, PageId(8));
+        assert_eq!(
+            store.lookup_prefix(&key_d2, &prefix).unwrap().page_id,
+            PageId(8)
+        );
     }
 }

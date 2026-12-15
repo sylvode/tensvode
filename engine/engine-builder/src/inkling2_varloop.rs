@@ -625,6 +625,7 @@ pub struct VarLoopStepOutput {
 pub struct Inkling2VarLoopRuntime {
     config: Inkling2VarLoopConfig,
     swa_rings: BTreeMap<LoopStateSlotKey, SwaRingBuffer>,
+    #[allow(clippy::type_complexity)]
     global_kv: BTreeMap<LoopStateSlotKey, (Vec<Vec<f32>>, Vec<Vec<f32>>)>,
     active_depth: Option<usize>,
     committed_prefix: Vec<u32>,
@@ -741,7 +742,10 @@ impl Inkling2VarLoopRuntime {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::StateIncompatible,
                     "",
-                    Some(format!("layer.{}.pass.{}", incoming.physical_layer, incoming.pass)),
+                    Some(format!(
+                        "layer.{}.pass.{}",
+                        incoming.physical_layer, incoming.pass
+                    )),
                     Some(format!("{:?}", incoming.state_kind)),
                     format!("active session depth_cfg={d}"),
                     format!("depth_cfg={}", incoming.depth_cfg),
@@ -848,17 +852,20 @@ impl Inkling2VarLoopRuntime {
         let probe_sched = self.config.resolve_checked_schedule(1)?;
         let mut h = probe.embed_token(token_id);
         let mut attn_res_blocks: Vec<Vec<f32>> = Vec::new();
-        for visit in probe_sched
-            .visits
-            .iter()
-            .take(self.config.core_end)
-        {
-            let key = visit.state_slot_key(if self.config.is_global_attn_layer(visit.physical_layer) {
-                LoopStateKind::KvCache
-            } else {
-                LoopStateKind::ShortConv
-            });
-            h = probe.run_layer(visit.physical_layer, key, &h, &mut attn_res_blocks, visit.visit_index);
+        for visit in probe_sched.visits.iter().take(self.config.core_end) {
+            let key =
+                visit.state_slot_key(if self.config.is_global_attn_layer(visit.physical_layer) {
+                    LoopStateKind::KvCache
+                } else {
+                    LoopStateKind::ShortConv
+                });
+            h = probe.run_layer(
+                visit.physical_layer,
+                key,
+                &h,
+                &mut attn_res_blocks,
+                visit.visit_index,
+            );
         }
         let pass1_logits = probe.project_logits(&h);
         let target_passes = policy.select_passes(&pass1_logits).target_passes;
@@ -939,7 +946,10 @@ impl Inkling2VarLoopRuntime {
             }
 
             // Transition out of final loop pass into coda.
-            if !visit.in_loop_core && prev_pass.is_some() && visit.physical_layer == self.config.core_end {
+            if !visit.in_loop_core
+                && prev_pass.is_some()
+                && visit.physical_layer == self.config.core_end
+            {
                 let finished_pass = prev_pass.unwrap_or(0);
                 if finished_pass == 0 {
                     let p1 = self.project_logits(&h);
@@ -981,7 +991,7 @@ impl Inkling2VarLoopRuntime {
         // Final virtual layer tap & epilogue post-mix-norm tap (triggers rollback if overflowing!).
         self.maybe_collect_tap(sched.visit_count(), &h, &mut mtp_taps);
         let mut post_norm = rms_norm(&h, 1e-6);
-        if let Some(col) = collector.as_deref_mut() {
+        if let Some(col) = collector {
             col.maybe_apply_writeback(SITE_EPILOGUE_POST_MIX_NORM, &mut post_norm);
             col.record_site(
                 SITE_EPILOGUE_POST_MIX_NORM,

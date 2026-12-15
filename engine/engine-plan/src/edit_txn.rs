@@ -1,12 +1,14 @@
 //! Transactional batch graph edits (`TransactionalEditBatch`), consumer rewiring,
 //! idempotency ledger, atomic clone-and-verify commit, and exact inverse generation (`A3.01`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use tensvode_core_config::DocValue;
+use tensvode_core_config::{DocValue, parse_json_doc};
+use tensvode_core_dtype::DType;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_model_ir::{
-    GraphSpec, NodeSpec, ObserverSpec, PortSpec, StateSpec, VerifiedGraph, WeightRef,
+    GraphSpec, MissingPolicy, NodeSpec, ObserverSpec, PortSpec, RegionKind, RegionSpec,
+    RollbackStrategy, StateKind, StateSpec, TokenSelector, VerifiedGraph, WeightRef,
     canonical_doc_sha256,
 };
 
@@ -34,8 +36,14 @@ impl ConsumerRewire {
             "consumer_node_id".to_string(),
             DocValue::Str(self.consumer_node_id.clone()),
         );
-        m.insert("new_input".to_string(), DocValue::Str(self.new_input.clone()));
-        m.insert("old_input".to_string(), DocValue::Str(self.old_input.clone()));
+        m.insert(
+            "new_input".to_string(),
+            DocValue::Str(self.new_input.clone()),
+        );
+        m.insert(
+            "old_input".to_string(),
+            DocValue::Str(self.old_input.clone()),
+        );
         DocValue::Table(m)
     }
 }
@@ -47,6 +55,18 @@ pub struct RegionMembershipSlot {
     pub node_pos: usize,
 }
 
+impl RegionMembershipSlot {
+    fn to_doc(&self) -> DocValue {
+        let mut m = BTreeMap::new();
+        m.insert("node_pos".to_string(), DocValue::Int(self.node_pos as i64));
+        m.insert(
+            "region_id".to_string(),
+            DocValue::Str(self.region_id.clone()),
+        );
+        DocValue::Table(m)
+    }
+}
+
 /// Exact weight slot preserved for bit-exact inverse restoration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedWeightEntry {
@@ -54,11 +74,95 @@ pub struct IndexedWeightEntry {
     pub weight: WeightRef,
 }
 
+impl IndexedWeightEntry {
+    fn to_doc(&self) -> DocValue {
+        let mut m = BTreeMap::new();
+        m.insert("index".to_string(), DocValue::Int(self.index as i64));
+        m.insert("weight".to_string(), self.weight.to_doc());
+        DocValue::Table(m)
+    }
+}
+
 /// Exact state slot preserved for bit-exact inverse restoration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedStateEntry {
     pub index: usize,
     pub state: StateSpec,
+}
+
+impl IndexedStateEntry {
+    fn to_doc(&self) -> DocValue {
+        let mut m = BTreeMap::new();
+        m.insert("index".to_string(), DocValue::Int(self.index as i64));
+        m.insert("state".to_string(), self.state.to_doc());
+        DocValue::Table(m)
+    }
+}
+
+fn node_spec_to_doc(node: &NodeSpec) -> DocValue {
+    let mut m = BTreeMap::new();
+    m.insert(
+        "attrs".to_string(),
+        DocValue::Table(
+            node.attrs
+                .iter()
+                .map(|(k, v)| (k.clone(), DocValue::Str(v.clone())))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "effects".to_string(),
+        DocValue::Array(node.effects.iter().cloned().map(DocValue::Str).collect()),
+    );
+    m.insert(
+        "input_ports".to_string(),
+        DocValue::Table(
+            node.input_ports
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_doc()))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "inputs".to_string(),
+        DocValue::Array(node.inputs.iter().cloned().map(DocValue::Str).collect()),
+    );
+    m.insert("op".to_string(), DocValue::Str(node.op.clone()));
+    m.insert(
+        "op_version".to_string(),
+        DocValue::Int(i64::from(node.op_version)),
+    );
+    m.insert(
+        "output_ports".to_string(),
+        DocValue::Table(
+            node.output_ports
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_doc()))
+                .collect(),
+        ),
+    );
+    m.insert(
+        "outputs".to_string(),
+        DocValue::Array(node.outputs.iter().cloned().map(DocValue::Str).collect()),
+    );
+    m.insert(
+        "params".to_string(),
+        DocValue::Array(node.params.iter().cloned().map(DocValue::Str).collect()),
+    );
+    m.insert(
+        "physical_layer".to_string(),
+        node.physical_layer
+            .map_or(DocValue::Null, |l| DocValue::Int(l as i64)),
+    );
+    m.insert(
+        "region_id".to_string(),
+        DocValue::Str(node.region_id.clone()),
+    );
+    m.insert(
+        "stable_id".to_string(),
+        DocValue::Str(node.stable_id.clone()),
+    );
+    DocValue::Table(m)
 }
 
 /// Atomic graph mutation operation inside [`TransactionalEditBatch`] (`A3.01`).
@@ -110,6 +214,13 @@ pub enum TransactionalEditOp {
 }
 
 impl TransactionalEditOp {
+    /// Produces a complete canonical [`DocValue`] committing to EVERY semantic field of this
+    /// operation (including all 12 `NodeSpec` fields, ports, indices, weights, states, observers).
+    #[must_use]
+    pub fn to_canonical_doc(&self) -> DocValue {
+        self.to_doc()
+    }
+
     fn to_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
         match self {
@@ -122,48 +233,36 @@ impl TransactionalEditOp {
                 new_states,
             } => {
                 m.insert("kind".to_string(), DocValue::Str("AddNode".to_string()));
-                m.insert("node_id".to_string(), DocValue::Str(node.stable_id.clone()));
-                m.insert("op".to_string(), DocValue::Str(node.op.clone()));
-                m.insert("op_version".to_string(), DocValue::Int(i64::from(node.op_version)));
+                m.insert("node".to_string(), node_spec_to_doc(node));
                 m.insert(
-                    "inputs".to_string(),
-                    DocValue::Array(node.inputs.iter().cloned().map(DocValue::Str).collect()),
+                    "insert_index".to_string(),
+                    insert_index.map_or(DocValue::Null, |idx| DocValue::Int(idx as i64)),
                 );
-                m.insert(
-                    "outputs".to_string(),
-                    DocValue::Array(node.outputs.iter().cloned().map(DocValue::Str).collect()),
-                );
-                m.insert(
-                    "params".to_string(),
-                    DocValue::Array(node.params.iter().cloned().map(DocValue::Str).collect()),
-                );
-                m.insert(
-                    "effects".to_string(),
-                    DocValue::Array(node.effects.iter().cloned().map(DocValue::Str).collect()),
-                );
-                if let Some(idx) = insert_index {
-                    m.insert("insert_index".to_string(), DocValue::Int(*idx as i64));
-                }
                 m.insert(
                     "rewires".to_string(),
-                    DocValue::Array(rewire_consumers.iter().map(ConsumerRewire::to_doc).collect()),
+                    DocValue::Array(
+                        rewire_consumers
+                            .iter()
+                            .map(ConsumerRewire::to_doc)
+                            .collect(),
+                    ),
                 );
                 m.insert(
                     "region_slots".to_string(),
                     DocValue::Array(
                         region_slots
                             .iter()
-                            .map(|r| DocValue::Str(format!("{}:{}", r.region_id, r.node_pos)))
+                            .map(RegionMembershipSlot::to_doc)
                             .collect(),
                     ),
                 );
                 m.insert(
-                    "weights".to_string(),
-                    DocValue::Array(new_weights.iter().map(|w| w.weight.to_doc()).collect()),
+                    "new_weights".to_string(),
+                    DocValue::Array(new_weights.iter().map(IndexedWeightEntry::to_doc).collect()),
                 );
                 m.insert(
-                    "states".to_string(),
-                    DocValue::Array(new_states.iter().map(|s| s.state.to_doc()).collect()),
+                    "new_states".to_string(),
+                    DocValue::Array(new_states.iter().map(IndexedStateEntry::to_doc).collect()),
                 );
             }
             Self::ReplaceNode {
@@ -179,38 +278,40 @@ impl TransactionalEditOp {
                     "target_node_id".to_string(),
                     DocValue::Str(target_node_id.clone()),
                 );
-                if let Some(old_op) = expected_old_op {
-                    m.insert("expected_old_op".to_string(), DocValue::Str(old_op.clone()));
-                }
                 m.insert(
-                    "replacement_id".to_string(),
-                    DocValue::Str(replacement.stable_id.clone()),
+                    "expected_old_op".to_string(),
+                    expected_old_op
+                        .as_ref()
+                        .map_or(DocValue::Null, |s| DocValue::Str(s.clone())),
                 );
+                m.insert("replacement".to_string(), node_spec_to_doc(replacement));
                 m.insert(
-                    "replacement_op".to_string(),
-                    DocValue::Str(replacement.op.clone()),
-                );
-                m.insert(
-                    "replacement_attrs".to_string(),
-                    DocValue::Table(
-                        replacement
-                            .attrs
+                    "rewires".to_string(),
+                    DocValue::Array(
+                        rewire_consumers
                             .iter()
-                            .map(|(k, v)| (k.clone(), DocValue::Str(v.clone())))
+                            .map(ConsumerRewire::to_doc)
                             .collect(),
                     ),
                 );
                 m.insert(
-                    "rewires".to_string(),
-                    DocValue::Array(rewire_consumers.iter().map(ConsumerRewire::to_doc).collect()),
-                );
-                m.insert(
                     "upsert_weights".to_string(),
-                    DocValue::Array(upsert_weights.iter().map(|w| w.weight.to_doc()).collect()),
+                    DocValue::Array(
+                        upsert_weights
+                            .iter()
+                            .map(IndexedWeightEntry::to_doc)
+                            .collect(),
+                    ),
                 );
                 m.insert(
                     "remove_weight_ids".to_string(),
-                    DocValue::Array(remove_weight_ids.iter().cloned().map(DocValue::Str).collect()),
+                    DocValue::Array(
+                        remove_weight_ids
+                            .iter()
+                            .cloned()
+                            .map(DocValue::Str)
+                            .collect(),
+                    ),
                 );
             }
             Self::RemoveNode {
@@ -225,20 +326,40 @@ impl TransactionalEditOp {
                     "target_node_id".to_string(),
                     DocValue::Str(target_node_id.clone()),
                 );
-                if let Some(old_op) = expected_old_op {
-                    m.insert("expected_old_op".to_string(), DocValue::Str(old_op.clone()));
-                }
+                m.insert(
+                    "expected_old_op".to_string(),
+                    expected_old_op
+                        .as_ref()
+                        .map_or(DocValue::Null, |s| DocValue::Str(s.clone())),
+                );
                 m.insert(
                     "rewires".to_string(),
-                    DocValue::Array(rewire_consumers.iter().map(ConsumerRewire::to_doc).collect()),
+                    DocValue::Array(
+                        rewire_consumers
+                            .iter()
+                            .map(ConsumerRewire::to_doc)
+                            .collect(),
+                    ),
                 );
                 m.insert(
                     "remove_weight_ids".to_string(),
-                    DocValue::Array(remove_weight_ids.iter().cloned().map(DocValue::Str).collect()),
+                    DocValue::Array(
+                        remove_weight_ids
+                            .iter()
+                            .cloned()
+                            .map(DocValue::Str)
+                            .collect(),
+                    ),
                 );
                 m.insert(
                     "remove_state_ids".to_string(),
-                    DocValue::Array(remove_state_ids.iter().cloned().map(DocValue::Str).collect()),
+                    DocValue::Array(
+                        remove_state_ids
+                            .iter()
+                            .cloned()
+                            .map(DocValue::Str)
+                            .collect(),
+                    ),
                 );
             }
             Self::RewireConsumers { rewires } => {
@@ -260,16 +381,20 @@ impl TransactionalEditOp {
                     DocValue::Str("AttachObserver".to_string()),
                 );
                 m.insert("observer".to_string(), observer.to_doc());
-                if let Some(idx) = insert_index {
-                    m.insert("insert_index".to_string(), DocValue::Int(*idx as i64));
-                }
+                m.insert(
+                    "insert_index".to_string(),
+                    insert_index.map_or(DocValue::Null, |idx| DocValue::Int(idx as i64)),
+                );
             }
             Self::DetachObserver { observer_id } => {
                 m.insert(
                     "kind".to_string(),
                     DocValue::Str("DetachObserver".to_string()),
                 );
-                m.insert("observer_id".to_string(), DocValue::Str(observer_id.clone()));
+                m.insert(
+                    "observer_id".to_string(),
+                    DocValue::Str(observer_id.clone()),
+                );
             }
             Self::UpdateNodeAttrs {
                 target_node_id,
@@ -293,7 +418,8 @@ impl TransactionalEditOp {
                             .map(|(k, v)| {
                                 (
                                     k.clone(),
-                                    v.as_ref().map_or(DocValue::Null, |s| DocValue::Str(s.clone())),
+                                    v.as_ref()
+                                        .map_or(DocValue::Null, |s| DocValue::Str(s.clone())),
                                 )
                             })
                             .collect(),
@@ -346,11 +472,14 @@ pub struct TransactionalEditBatch {
 }
 
 impl TransactionalEditBatch {
-    /// Computes canonical SHA-256 over the full batch payload (excluding nothing semantic)
-    /// for idempotency conflict detection.
+    /// Produces the full canonical [`DocValue`] over `expected_parent_digest` and every op.
     #[must_use]
-    pub fn payload_digest(&self) -> String {
+    pub fn to_canonical_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
+        m.insert(
+            "digest_codec".to_string(),
+            DocValue::Str("tv-edit-txn-payload/v2".to_string()),
+        );
         m.insert(
             "expected_parent_digest".to_string(),
             DocValue::Str(self.expected_parent_digest.clone()),
@@ -359,7 +488,14 @@ impl TransactionalEditBatch {
             "ops".to_string(),
             DocValue::Array(self.ops.iter().map(TransactionalEditOp::to_doc).collect()),
         );
-        canonical_doc_sha256(&DocValue::Table(m))
+        DocValue::Table(m)
+    }
+
+    /// Computes canonical SHA-256 over the full batch payload (excluding nothing semantic)
+    /// for idempotency conflict detection.
+    #[must_use]
+    pub fn payload_digest(&self) -> String {
+        canonical_doc_sha256(&self.to_canonical_doc())
     }
 }
 
@@ -370,7 +506,98 @@ pub struct InverseEditBatch {
     pub original_operation_id: String,
     pub parent_digest_before: String,
     pub result_digest_after: String,
+    pub inverse_digest: String,
     pub undo_batch: TransactionalEditBatch,
+}
+
+impl InverseEditBatch {
+    #[must_use]
+    fn new(
+        original_operation_id: String,
+        parent_digest_before: String,
+        result_digest_after: String,
+        undo_batch: TransactionalEditBatch,
+    ) -> Self {
+        let mut batch = Self {
+            original_operation_id,
+            parent_digest_before,
+            result_digest_after,
+            inverse_digest: String::new(),
+            undo_batch,
+        };
+        batch.inverse_digest = batch.compute_digest();
+        batch
+    }
+
+    /// Computes the canonical SHA-256 integrity digest over all semantic fields of this inverse.
+    #[must_use]
+    pub fn compute_digest(&self) -> String {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "digest_codec".to_string(),
+            DocValue::Str("tv-edit-inverse/v1".to_string()),
+        );
+        m.insert(
+            "original_operation_id".to_string(),
+            DocValue::Str(self.original_operation_id.clone()),
+        );
+        m.insert(
+            "parent_digest_before".to_string(),
+            DocValue::Str(self.parent_digest_before.clone()),
+        );
+        m.insert(
+            "result_digest_after".to_string(),
+            DocValue::Str(self.result_digest_after.clone()),
+        );
+        m.insert(
+            "undo_operation_id".to_string(),
+            DocValue::Str(self.undo_batch.operation_id.clone()),
+        );
+        m.insert(
+            "undo_payload_digest".to_string(),
+            DocValue::Str(self.undo_batch.payload_digest()),
+        );
+        canonical_doc_sha256(&DocValue::Table(m))
+    }
+
+    /// Verifies that `inverse_digest` matches the canonical contents of this inverse batch and
+    /// that `undo_batch.expected_parent_digest == result_digest_after`.
+    pub fn verify_integrity(&self) -> CoreResult<()> {
+        if self.original_operation_id.trim().is_empty()
+            || self.parent_digest_before.trim().is_empty()
+            || self.result_digest_after.trim().is_empty()
+            || self.undo_batch.operation_id.trim().is_empty()
+            || self.inverse_digest.trim().is_empty()
+        {
+            return Err(CoreError::ArtifactCorrupted(
+                "InverseEditBatch contains empty required digest or operation identifier",
+            ));
+        }
+        if self.undo_batch.expected_parent_digest != self.result_digest_after {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                &self.result_digest_after,
+                Some(self.undo_batch.operation_id.clone()),
+                Some("expected_parent_digest".to_string()),
+                &self.result_digest_after,
+                &self.undo_batch.expected_parent_digest,
+                "inverse undo_batch expected_parent_digest must match result_digest_after",
+            )));
+        }
+        let recomputed = self.compute_digest();
+        if self.inverse_digest != recomputed {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::WeightDigest,
+                &self.result_digest_after,
+                Some(self.undo_batch.operation_id.clone()),
+                Some("inverse_digest".to_string()),
+                recomputed,
+                &self.inverse_digest,
+                "inverse batch digest mismatch (tampered or corrupted inverse)",
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// Stored idempotency ledger entry.
@@ -439,7 +666,9 @@ impl TransactionalGraphEditor {
     /// completely untouched.
     pub fn apply_batch(&mut self, batch: &TransactionalEditBatch) -> CoreResult<EditTxnReceipt> {
         if batch.operation_id.trim().is_empty() {
-            return Err(CoreError::Config("TransactionalEditBatch.operation_id cannot be empty"));
+            return Err(CoreError::Config(
+                "TransactionalEditBatch.operation_id cannot be empty",
+            ));
         }
         let payload_digest = batch.payload_digest();
 
@@ -494,16 +723,16 @@ impl TransactionalGraphEditor {
         let new_digest = sealed.semantic_digest().to_string();
 
         inverse_ops_forward_order.reverse();
-        let inverse = InverseEditBatch {
-            original_operation_id: batch.operation_id.clone(),
-            parent_digest_before: parent_digest.clone(),
-            result_digest_after: new_digest.clone(),
-            undo_batch: TransactionalEditBatch {
+        let inverse = InverseEditBatch::new(
+            batch.operation_id.clone(),
+            parent_digest.clone(),
+            new_digest.clone(),
+            TransactionalEditBatch {
                 expected_parent_digest: new_digest.clone(),
                 operation_id: format!("undo:{}", batch.operation_id),
                 ops: inverse_ops_forward_order,
             },
-        };
+        );
 
         // 5. Atomic commit: swap verified graph and record idempotency entry.
         self.current = sealed;
@@ -528,9 +757,403 @@ impl TransactionalGraphEditor {
     }
 
     /// Applies an emitted [`InverseEditBatch`] transactionally to undo a prior edit.
+    ///
+    /// Verifies the inverse integrity digest, ledger consistency (when original op is in the
+    /// ledger), current edited graph validity & digest, AND verifies that applying the inverse on
+    /// a private clone restores the exact `parent_digest_before` BEFORE committing anything.
+    /// On ANY error, pre-undo graph state and idempotency ledger remain completely untouched.
     pub fn apply_inverse(&mut self, inverse: &InverseEditBatch) -> CoreResult<EditTxnReceipt> {
-        self.apply_batch(&inverse.undo_batch)
+        inverse.verify_integrity()?;
+        let undo_batch = &inverse.undo_batch;
+        let undo_payload_digest = undo_batch.payload_digest();
+
+        // 1. Safe idempotent replay if this exact undo was already committed.
+        if let Some(existing) = self.idempotency_ledger.get(&undo_batch.operation_id) {
+            if existing.payload_digest == undo_payload_digest
+                && existing.parent_digest == inverse.result_digest_after
+                && existing.result_digest == inverse.parent_digest_before
+            {
+                return Ok(EditTxnReceipt {
+                    operation_id: existing.operation_id.clone(),
+                    parent_digest: existing.parent_digest.clone(),
+                    new_digest: existing.result_digest.clone(),
+                    replayed_idempotently: true,
+                    inverse: existing.inverse.clone(),
+                });
+            }
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                self.current.semantic_digest(),
+                Some(undo_batch.operation_id.clone()),
+                Some("operation_id".to_string()),
+                existing.payload_digest.clone(),
+                undo_payload_digest,
+                "undo operation_id was already committed with a different inverse payload",
+            )));
+        }
+
+        // 2. If the original forward op is recorded in this editor's ledger, verify exact parity!
+        if let Some(orig) = self.idempotency_ledger.get(&inverse.original_operation_id) {
+            if orig.inverse.inverse_digest != inverse.inverse_digest
+                || orig.parent_digest != inverse.parent_digest_before
+                || orig.result_digest != inverse.result_digest_after
+            {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::WeightDigest,
+                    self.current.semantic_digest(),
+                    Some(inverse.original_operation_id.clone()),
+                    Some("inverse_digest".to_string()),
+                    orig.inverse.inverse_digest.clone(),
+                    inverse.inverse_digest.clone(),
+                    "inverse does not match the authoritative inverse recorded at commit time",
+                )));
+            }
+        }
+
+        // 3. Verify the actual edited graph integrity and CAS digest BEFORE running undo ops!
+        if self.current.spec().nodes.is_empty() {
+            return Err(CoreError::ArtifactCorrupted(
+                "current edited graph has zero nodes; refusing undo",
+            ));
+        }
+        let recomputed_current = self.current.spec().semantic_digest();
+        let current_digest = self.current.semantic_digest().to_string();
+        if recomputed_current != current_digest {
+            return Err(CoreError::ArtifactCorrupted(
+                "current edited graph failed semantic digest self-verification before undo",
+            ));
+        }
+        if current_digest != inverse.result_digest_after {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                &current_digest,
+                Some(undo_batch.operation_id.clone()),
+                Some("result_digest_after".to_string()),
+                &inverse.result_digest_after,
+                &current_digest,
+                "edited graph digest does not match inverse.result_digest_after",
+            )));
+        }
+
+        // 4. Execute undo ops on a private clone and verify full restored graph + exact digest!
+        let mut working = self.current.spec().clone();
+        let mut reapply_ops_forward_order: Vec<TransactionalEditOp> =
+            Vec::with_capacity(undo_batch.ops.len());
+        for op in &undo_batch.ops {
+            let inv = apply_single_op_on_clone(&mut working, op, &current_digest)?;
+            reapply_ops_forward_order.push(inv);
+        }
+        let sealed = VerifiedGraph::verify_and_seal(working)?;
+        let restored_digest = sealed.semantic_digest().to_string();
+        if restored_digest != inverse.parent_digest_before {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                &restored_digest,
+                Some(undo_batch.operation_id.clone()),
+                Some("parent_digest_before".to_string()),
+                &inverse.parent_digest_before,
+                &restored_digest,
+                "undo did not restore exact parent_digest_before; pre-undo state kept intact",
+            )));
+        }
+
+        reapply_ops_forward_order.reverse();
+        let reapply_inverse = InverseEditBatch::new(
+            undo_batch.operation_id.clone(),
+            current_digest.clone(),
+            restored_digest.clone(),
+            TransactionalEditBatch {
+                expected_parent_digest: restored_digest.clone(),
+                operation_id: format!("undo:{}", undo_batch.operation_id),
+                ops: reapply_ops_forward_order,
+            },
+        );
+
+        // 5. Atomic commit only after exact restored digest parity is proven.
+        self.current = sealed;
+        self.idempotency_ledger.insert(
+            undo_batch.operation_id.clone(),
+            IdempotencyEntry {
+                operation_id: undo_batch.operation_id.clone(),
+                payload_digest: undo_payload_digest,
+                parent_digest: current_digest.clone(),
+                result_digest: restored_digest.clone(),
+                inverse: reapply_inverse.clone(),
+            },
+        );
+
+        Ok(EditTxnReceipt {
+            operation_id: undo_batch.operation_id.clone(),
+            parent_digest: current_digest,
+            new_digest: restored_digest,
+            replayed_idempotently: false,
+            inverse: reapply_inverse,
+        })
     }
+
+    /// Independently verifies an external edited [`GraphSpec`] and applies `inverse`, rejecting
+    /// empty/corrupted graphs or tampered inverses while guaranteeing exact pre-edit digest parity.
+    pub fn undo_edited_graph(
+        edited_spec: &GraphSpec,
+        inverse: &InverseEditBatch,
+    ) -> CoreResult<VerifiedGraph> {
+        inverse.verify_integrity()?;
+        if edited_spec.nodes.is_empty() {
+            return Err(CoreError::ArtifactCorrupted(
+                "edited graph has zero nodes; cannot apply undo",
+            ));
+        }
+        let verified_edited = VerifiedGraph::verify_and_seal(edited_spec.clone())?;
+        if verified_edited.semantic_digest() != inverse.result_digest_after {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                verified_edited.semantic_digest(),
+                Some(inverse.undo_batch.operation_id.clone()),
+                Some("result_digest_after".to_string()),
+                &inverse.result_digest_after,
+                verified_edited.semantic_digest(),
+                "edited graph digest does not match inverse.result_digest_after",
+            )));
+        }
+        let mut editor = Self::new(verified_edited);
+        let receipt = editor.apply_inverse(inverse)?;
+        if receipt.new_digest != inverse.parent_digest_before {
+            return Err(CoreError::ArtifactCorrupted(
+                "undo did not restore original parent_digest_before",
+            ));
+        }
+        Ok(editor.current)
+    }
+
+    /// Parses and verifies serialized edited graph JSON before applying `inverse`.
+    pub fn undo_edited_graph_json(
+        edited_json: &str,
+        inverse: &InverseEditBatch,
+    ) -> CoreResult<VerifiedGraph> {
+        if edited_json.trim().is_empty() {
+            return Err(CoreError::ArtifactCorrupted(
+                "edited graph JSON is empty; cannot apply undo",
+            ));
+        }
+        let spec = parse_graph_spec_with_metadata(edited_json)?;
+        Self::undo_edited_graph(&spec, inverse)
+    }
+}
+
+fn parse_dtype_label(s: &str) -> CoreResult<DType> {
+    match s {
+        "FP32" => Ok(DType::FP32),
+        "FP16" => Ok(DType::FP16),
+        "BF16" => Ok(DType::BF16),
+        "FP8E4M3" => Ok(DType::FP8E4M3),
+        "FP8E5M2" => Ok(DType::FP8E5M2),
+        "INT8" => Ok(DType::INT8),
+        "INT32" => Ok(DType::INT32),
+        _ => Err(CoreError::ArtifactCorrupted(
+            "unknown DType in edited graph JSON",
+        )),
+    }
+}
+
+fn parse_token_selector_label(s: &str) -> CoreResult<TokenSelector> {
+    if s == "LastValid" {
+        return Ok(TokenSelector::LastValid);
+    }
+    if s == "MeanPool" {
+        return Ok(TokenSelector::MeanPool);
+    }
+    if let Some(inner) = s
+        .strip_prefix("Range { ")
+        .and_then(|r| r.strip_suffix(" }"))
+    {
+        let mut start = None;
+        let mut end = None;
+        for part in inner.split(", ") {
+            if let Some(v) = part.strip_prefix("start: ") {
+                start = v.parse::<usize>().ok();
+            } else if let Some(v) = part.strip_prefix("end: ") {
+                end = v.parse::<usize>().ok();
+            }
+        }
+        if let (Some(start), Some(end)) = (start, end) {
+            return Ok(TokenSelector::Range { start, end });
+        }
+    }
+    Err(CoreError::ArtifactCorrupted(
+        "unsupported TokenSelector in edited graph JSON",
+    ))
+}
+
+fn parse_graph_spec_with_metadata(raw: &str) -> CoreResult<GraphSpec> {
+    let mut spec = GraphSpec::from_json_str(raw)?;
+    let doc = parse_json_doc(raw)?;
+    let str_list = |obj: &DocValue, k: &str| -> Vec<String> {
+        obj.get(k)
+            .and_then(DocValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+
+    if let Some(arr) = doc.get("regions").and_then(DocValue::as_array) {
+        let mut regions = Vec::with_capacity(arr.len());
+        for rv in arr {
+            let region_id = rv
+                .get("region_id")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted("region missing region_id"))?
+                .to_string();
+            let kind_str = rv
+                .get("kind")
+                .and_then(DocValue::as_str)
+                .unwrap_or("Sequence");
+            let kind = if kind_str == "Sequence" {
+                RegionKind::Sequence
+            } else {
+                return Err(CoreError::ArtifactCorrupted(
+                    "unsupported RegionKind in edited graph JSON",
+                ));
+            };
+            regions.push(RegionSpec {
+                region_id,
+                kind,
+                node_ids: str_list(rv, "node_ids"),
+                state_ids: str_list(rv, "state_ids"),
+            });
+        }
+        spec.regions = regions;
+    }
+
+    if let Some(arr) = doc.get("states").and_then(DocValue::as_array) {
+        let mut states = Vec::with_capacity(arr.len());
+        for sv in arr {
+            let state_id = sv
+                .get("state_id")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted("state missing state_id"))?
+                .to_string();
+            let kind_str = sv
+                .get("kind")
+                .and_then(DocValue::as_str)
+                .unwrap_or("FullKv");
+            let kind = match kind_str {
+                "FullKv" => StateKind::FullKv,
+                "PosTable" => StateKind::PosTable,
+                "DeltaNetRecurrent" => StateKind::DeltaNetRecurrent,
+                "PleNgram" => StateKind::PleNgram,
+                _ => {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "unsupported StateKind in edited graph JSON",
+                    ));
+                }
+            };
+            let rollback_strategy = match sv
+                .get("rollback_strategy")
+                .and_then(DocValue::as_str)
+                .unwrap_or("SnapshotRestore")
+            {
+                "TwoPhaseShadowBuffer" => RollbackStrategy::TwoPhaseShadowBuffer,
+                "SnapshotRestore" => RollbackStrategy::SnapshotRestore,
+                "ColdReplay" => RollbackStrategy::ColdReplay,
+                _ => {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "unsupported RollbackStrategy in edited graph JSON",
+                    ));
+                }
+            };
+            let slot_index = sv
+                .get("slot_index")
+                .and_then(DocValue::as_usize)
+                .unwrap_or(0);
+            states.push(StateSpec {
+                state_id,
+                kind,
+                slot_index,
+                readers: str_list(sv, "readers"),
+                writers: str_list(sv, "writers"),
+                rollback_strategy,
+            });
+        }
+        spec.states = states;
+    }
+
+    if let Some(arr) = doc.get("observers").and_then(DocValue::as_array) {
+        let mut observers = Vec::with_capacity(arr.len());
+        for ov in arr {
+            let id = ov
+                .get("id")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted("observer missing id"))?
+                .to_string();
+            let site_selector = ov
+                .get("site_selector")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "observer missing site_selector",
+                ))?
+                .to_string();
+            let port = ov
+                .get("port")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted("observer missing port"))?
+                .to_string();
+            let dtype =
+                parse_dtype_label(ov.get("dtype").and_then(DocValue::as_str).unwrap_or("FP32"))?;
+            let token_selector = parse_token_selector_label(
+                ov.get("token_selector")
+                    .and_then(DocValue::as_str)
+                    .unwrap_or("LastValid"),
+            )?;
+            let on_missing = match ov
+                .get("on_missing")
+                .and_then(DocValue::as_str)
+                .unwrap_or("Error")
+            {
+                "Error" => MissingPolicy::Error,
+                "Skip" => MissingPolicy::Skip,
+                _ => {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "unsupported MissingPolicy in edited graph JSON",
+                    ));
+                }
+            };
+            let max_single_bytes = ov
+                .get("max_single_bytes")
+                .and_then(DocValue::as_usize)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "observer missing max_single_bytes",
+                ))?;
+            let max_total_bytes = ov
+                .get("max_total_bytes")
+                .and_then(DocValue::as_usize)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "observer missing max_total_bytes",
+                ))?;
+            let retention = ov
+                .get("retention")
+                .and_then(DocValue::as_str)
+                .unwrap_or("step")
+                .to_string();
+            observers.push(ObserverSpec {
+                id,
+                site_selector,
+                port,
+                channels: str_list(ov, "channels"),
+                token_selector,
+                dtype,
+                retention,
+                max_single_bytes,
+                max_total_bytes,
+                on_missing,
+            });
+        }
+        spec.observers = observers;
+    }
+
+    Ok(spec)
 }
 
 fn apply_rewires(
@@ -706,7 +1329,10 @@ fn apply_single_op_on_clone(
                 }
             }
             if replacement.stable_id != *target_node_id
-                && spec.nodes.iter().any(|n| n.stable_id == replacement.stable_id)
+                && spec
+                    .nodes
+                    .iter()
+                    .any(|n| n.stable_id == replacement.stable_id)
             {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::GraphCycle,
@@ -732,13 +1358,14 @@ fn apply_single_op_on_clone(
             }
 
             // Record exact old weight state for bit-exact inverse.
+            let mut inv_removed_weights: Vec<IndexedWeightEntry> = Vec::new();
             let mut inv_upsert_weights: Vec<IndexedWeightEntry> = Vec::new();
             let mut inv_remove_weight_ids: Vec<String> = Vec::new();
 
             for rm_id in remove_weight_ids {
                 if let Some(w_idx) = spec.weights.iter().position(|w| w.param_id == *rm_id) {
                     let removed = spec.weights.remove(w_idx);
-                    inv_upsert_weights.push(IndexedWeightEntry {
+                    inv_removed_weights.push(IndexedWeightEntry {
                         index: w_idx,
                         weight: removed,
                     });
@@ -762,6 +1389,9 @@ fn apply_single_op_on_clone(
                     spec.weights.insert(insert_pos, entry.weight.clone());
                 }
             }
+            // Re-insert removed weights in reverse removal order so exact vector positions restore.
+            inv_removed_weights.reverse();
+            inv_upsert_weights.extend(inv_removed_weights);
 
             let inv_rewires = apply_rewires(spec, rewire_consumers, graph_digest)?;
 
@@ -879,7 +1509,9 @@ fn apply_single_op_on_clone(
                     "cannot attach duplicate observer id",
                 )));
             }
-            let pos = insert_index.unwrap_or(spec.observers.len()).min(spec.observers.len());
+            let pos = insert_index
+                .unwrap_or(spec.observers.len())
+                .min(spec.observers.len());
             spec.observers.insert(pos, observer.clone());
             Ok(TransactionalEditOp::DetachObserver {
                 observer_id: observer.id.clone(),
@@ -938,24 +1570,33 @@ fn apply_single_op_on_clone(
                     )));
                 }
             }
-            let mut inv_set = BTreeMap::new();
-            let mut inv_remove = Vec::new();
+            let touched_keys: BTreeSet<&String> =
+                set_attrs.keys().chain(remove_attrs.iter()).collect();
+            let pre_snapshot: BTreeMap<String, Option<String>> = touched_keys
+                .iter()
+                .map(|k| ((*k).clone(), node.attrs.get(*k).cloned()))
+                .collect();
             for (k, v) in set_attrs {
-                match node.attrs.insert(k.clone(), v.clone()) {
-                    Some(prev) => {
-                        inv_set.insert(k.clone(), prev);
-                    }
-                    None => inv_remove.push(k.clone()),
-                }
+                node.attrs.insert(k.clone(), v.clone());
             }
             for k in remove_attrs {
-                if let Some(prev) = node.attrs.remove(k) {
-                    inv_set.insert(k.clone(), prev);
+                node.attrs.remove(k);
+            }
+            let mut inv_expected = BTreeMap::new();
+            let mut inv_set = BTreeMap::new();
+            let mut inv_remove = Vec::new();
+            for (k, prev) in pre_snapshot {
+                inv_expected.insert(k.clone(), node.attrs.get(&k).cloned());
+                match prev {
+                    Some(old_val) => {
+                        inv_set.insert(k, old_val);
+                    }
+                    None => inv_remove.push(k),
                 }
             }
             Ok(TransactionalEditOp::UpdateNodeAttrs {
                 target_node_id: target_node_id.clone(),
-                expected_old_attrs: BTreeMap::new(),
+                expected_old_attrs: inv_expected,
                 set_attrs: inv_set,
                 remove_attrs: inv_remove,
             })
@@ -964,10 +1605,14 @@ fn apply_single_op_on_clone(
             add_outputs,
             remove_outputs,
         } => {
-            let mut inv_add = BTreeMap::new();
-            let mut inv_remove = Vec::new();
+            let touched_keys: BTreeSet<&String> =
+                remove_outputs.iter().chain(add_outputs.keys()).collect();
+            let pre_snapshot: BTreeMap<String, Option<PortSpec>> = touched_keys
+                .iter()
+                .map(|k| ((*k).clone(), spec.outputs.get(*k).cloned()))
+                .collect();
             for rm in remove_outputs {
-                let Some(old_port) = spec.outputs.remove(rm) else {
+                if spec.outputs.remove(rm).is_none() {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
                         ComposeErrorCode::ValueUnknown,
                         graph_digest,
@@ -977,15 +1622,23 @@ fn apply_single_op_on_clone(
                         rm,
                         "only remove declared graph outputs",
                     )));
-                };
-                inv_add.insert(rm.clone(), old_port);
+                }
             }
             for (k, port) in add_outputs {
-                match spec.outputs.insert(k.clone(), port.clone()) {
-                    Some(prev) => {
-                        inv_add.insert(k.clone(), prev);
+                spec.outputs.insert(k.clone(), port.clone());
+            }
+            let mut inv_add = BTreeMap::new();
+            let mut inv_remove = Vec::new();
+            for (k, prev) in pre_snapshot {
+                match prev {
+                    Some(old_port) => {
+                        inv_add.insert(k, old_port);
                     }
-                    None => inv_remove.push(k.clone()),
+                    None => {
+                        if spec.outputs.contains_key(&k) {
+                            inv_remove.push(k);
+                        }
+                    }
                 }
             }
             Ok(TransactionalEditOp::SetOutputs {
@@ -997,413 +1650,5 @@ fn apply_single_op_on_clone(
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use tensvode_core_dtype::DType;
-    use tensvode_model_ir::{
-        ComposeFamilyId, DimExpr, MissingPolicy, NormStage, PosEncodingSpec, RegionKind,
-        RegionSpec, SemanticTag, TV_COMPOSE_SCHEMA_V1, TokenSelector, WeightProvenance, sha256_hex,
-    };
-
-    fn hidden_port(dim: usize) -> PortSpec {
-        PortSpec {
-            dtype: DType::FP32,
-            shape: vec![DimExpr::Static(dim)],
-            layout: "row_major".to_string(),
-            device: "cpu".to_string(),
-            semantic_tag: SemanticTag::Hidden,
-            pos_encoding: PosEncodingSpec::None,
-            norm_stage: NormStage::PostNorm,
-            quant_scale: None,
-        }
-    }
-
-    fn base_verified_graph() -> VerifiedGraph {
-        let hp = hidden_port(16);
-        let logit_p = PortSpec {
-            dtype: DType::FP32,
-            shape: vec![DimExpr::Static(32)],
-            layout: "row_major".to_string(),
-            device: "cpu".to_string(),
-            semantic_tag: SemanticTag::Logits,
-            pos_encoding: PosEncodingSpec::None,
-            norm_stage: NormStage::Unnormalized,
-            quant_scale: None,
-        };
-        let tok_p = PortSpec {
-            dtype: DType::INT32,
-            shape: vec![DimExpr::Static(16)],
-            layout: "row_major".to_string(),
-            device: "cpu".to_string(),
-            semantic_tag: SemanticTag::TokenIds,
-            pos_encoding: PosEncodingSpec::None,
-            norm_stage: NormStage::Unnormalized,
-            quant_scale: None,
-        };
-        let spec = GraphSpec {
-            schema: TV_COMPOSE_SCHEMA_V1.to_string(),
-            opset: 1,
-            family: ComposeFamilyId::MicroSecHybrid,
-            model_name: "txn-fixture".to_string(),
-            hidden_dim: 16,
-            vocab_size: 32,
-            max_context_len: 1_048_576,
-            inputs: BTreeMap::from([("token_ids".to_string(), tok_p)]),
-            outputs: BTreeMap::from([("lm_logits".to_string(), logit_p.clone())]),
-            nodes: vec![
-                NodeSpec {
-                    stable_id: "embed".to_string(),
-                    op: "Embedding".to_string(),
-                    op_version: 1,
-                    region_id: "backbone".to_string(),
-                    physical_layer: Some(0),
-                    attrs: BTreeMap::new(),
-                    inputs: vec!["token_ids".to_string()],
-                    outputs: vec!["h0".to_string()],
-                    output_ports: BTreeMap::from([("h0".to_string(), hp.clone())]),
-                    input_ports: BTreeMap::new(),
-                    params: vec!["embed.w".to_string()],
-                    effects: Vec::new(),
-                },
-                NodeSpec {
-                    stable_id: "ffn.0".to_string(),
-                    op: "SwiGluFfn".to_string(),
-                    op_version: 1,
-                    region_id: "backbone".to_string(),
-                    physical_layer: Some(0),
-                    attrs: BTreeMap::from([("tag".to_string(), "orig".to_string())]),
-                    inputs: vec!["h0".to_string()],
-                    outputs: vec!["h1".to_string()],
-                    output_ports: BTreeMap::from([("h1".to_string(), hp.clone())]),
-                    input_ports: BTreeMap::from([("h0".to_string(), hp.clone())]),
-                    params: vec!["ffn.0.w".to_string()],
-                    effects: Vec::new(),
-                },
-                NodeSpec {
-                    stable_id: "lm_head".to_string(),
-                    op: "LmHead".to_string(),
-                    op_version: 1,
-                    region_id: "epilogue".to_string(),
-                    physical_layer: None,
-                    attrs: BTreeMap::new(),
-                    inputs: vec!["h1".to_string()],
-                    outputs: vec!["lm_logits".to_string()],
-                    output_ports: BTreeMap::from([("lm_logits".to_string(), logit_p)]),
-                    input_ports: BTreeMap::from([("h1".to_string(), hp)]),
-                    params: vec!["lm_head.w".to_string()],
-                    effects: vec!["read_only".to_string()],
-                },
-            ],
-            regions: vec![
-                RegionSpec {
-                    region_id: "backbone".to_string(),
-                    kind: RegionKind::Sequence,
-                    node_ids: vec!["embed".to_string(), "ffn.0".to_string()],
-                    state_ids: Vec::new(),
-                },
-                RegionSpec {
-                    region_id: "epilogue".to_string(),
-                    kind: RegionKind::Sequence,
-                    node_ids: vec!["lm_head".to_string()],
-                    state_ids: Vec::new(),
-                },
-            ],
-            states: Vec::new(),
-            weights: vec![
-                WeightRef {
-                    param_id: "embed.w".to_string(),
-                    artifact_sha256: sha256_hex(b"embed"),
-                    tensor_key: "embed.weight".to_string(),
-                    slice_bounds: None,
-                    shard_axis: None,
-                    transpose: false,
-                    ggml_or_nf4_layout: "F32".to_string(),
-                    block_elems: 1,
-                    alias_group: None,
-                    provenance: WeightProvenance::Artifact,
-                    trainable: false,
-                },
-                WeightRef {
-                    param_id: "ffn.0.w".to_string(),
-                    artifact_sha256: sha256_hex(b"ffn0"),
-                    tensor_key: "ffn.0.weight".to_string(),
-                    slice_bounds: None,
-                    shard_axis: None,
-                    transpose: false,
-                    ggml_or_nf4_layout: "F32".to_string(),
-                    block_elems: 1,
-                    alias_group: None,
-                    provenance: WeightProvenance::Artifact,
-                    trainable: true,
-                },
-                WeightRef {
-                    param_id: "lm_head.w".to_string(),
-                    artifact_sha256: sha256_hex(b"lm"),
-                    tensor_key: "lm_head.weight".to_string(),
-                    slice_bounds: None,
-                    shard_axis: None,
-                    transpose: false,
-                    ggml_or_nf4_layout: "F32".to_string(),
-                    block_elems: 1,
-                    alias_group: None,
-                    provenance: WeightProvenance::Artifact,
-                    trainable: false,
-                },
-            ],
-            observers: Vec::new(),
-            source_digests: BTreeMap::from([("base_content_sha256".to_string(), sha256_hex(b"b"))]),
-        };
-        VerifiedGraph::verify_and_seal(spec).unwrap()
-    }
-
-    #[test]
-    fn t_a3_01_pos() {
-        let initial = base_verified_graph();
-        let orig_digest = initial.semantic_digest().to_string();
-        let orig_spec = initial.spec().clone();
-        let mut editor = TransactionalGraphEditor::new(initial);
-        let hp = hidden_port(16);
-
-        // Edit 1: insert RmsNorm node after `ffn.0` and rewire `lm_head`.
-        let b1 = TransactionalEditBatch {
-            expected_parent_digest: orig_digest.clone(),
-            operation_id: "op-1-insert-norm".to_string(),
-            ops: vec![TransactionalEditOp::AddNode {
-                node: NodeSpec {
-                    stable_id: "norm.extra".to_string(),
-                    op: "RmsNorm".to_string(),
-                    op_version: 1,
-                    region_id: "backbone".to_string(),
-                    physical_layer: Some(0),
-                    attrs: BTreeMap::new(),
-                    inputs: vec!["h1".to_string()],
-                    outputs: vec!["h1_norm".to_string()],
-                    output_ports: BTreeMap::from([("h1_norm".to_string(), hp.clone())]),
-                    input_ports: BTreeMap::from([("h1".to_string(), hp.clone())]),
-                    params: vec!["norm.extra.w".to_string()],
-                    effects: Vec::new(),
-                },
-                insert_index: Some(2),
-                rewire_consumers: vec![ConsumerRewire {
-                    consumer_node_id: "lm_head".to_string(),
-                    old_input: "h1".to_string(),
-                    new_input: "h1_norm".to_string(),
-                }],
-                region_slots: vec![RegionMembershipSlot {
-                    region_id: "backbone".to_string(),
-                    node_pos: 2,
-                }],
-                new_weights: vec![IndexedWeightEntry {
-                    index: 2,
-                    weight: WeightRef {
-                        param_id: "norm.extra.w".to_string(),
-                        artifact_sha256: sha256_hex(b"norm-extra"),
-                        tensor_key: "norm.extra.weight".to_string(),
-                        slice_bounds: None,
-                        shard_axis: None,
-                        transpose: false,
-                        ggml_or_nf4_layout: "F32".to_string(),
-                        block_elems: 1,
-                        alias_group: None,
-                        provenance: WeightProvenance::Artifact,
-                        trainable: true,
-                    },
-                }],
-                new_states: Vec::new(),
-            }],
-        };
-        let r1 = editor.apply_batch(&b1).unwrap();
-        assert!(!r1.replayed_idempotently);
-        assert_ne!(r1.new_digest, orig_digest);
-
-        // Idempotent replay with same operation_id + identical payload returns existing digest!
-        let r1_replay = editor.apply_batch(&b1).unwrap();
-        assert!(r1_replay.replayed_idempotently);
-        assert_eq!(r1_replay.new_digest, r1.new_digest);
-
-        // Edit 2: replace `ffn.0` with updated SwiGluFfn weight + attr.
-        let mut repl = editor
-            .current_graph()
-            .spec()
-            .nodes
-            .iter()
-            .find(|n| n.stable_id == "ffn.0")
-            .unwrap()
-            .clone();
-        repl.attrs.insert("tag".to_string(), "v2".to_string());
-        let b2 = TransactionalEditBatch {
-            expected_parent_digest: r1.new_digest.clone(),
-            operation_id: "op-2-replace-ffn".to_string(),
-            ops: vec![TransactionalEditOp::ReplaceNode {
-                target_node_id: "ffn.0".to_string(),
-                expected_old_op: Some("SwiGluFfn".to_string()),
-                replacement: repl,
-                rewire_consumers: Vec::new(),
-                upsert_weights: vec![IndexedWeightEntry {
-                    index: 1,
-                    weight: WeightRef {
-                        param_id: "ffn.0.w".to_string(),
-                        artifact_sha256: sha256_hex(b"ffn0-v2"),
-                        tensor_key: "ffn.0.weight.v2".to_string(),
-                        slice_bounds: None,
-                        shard_axis: None,
-                        transpose: false,
-                        ggml_or_nf4_layout: "F32".to_string(),
-                        block_elems: 1,
-                        alias_group: None,
-                        provenance: WeightProvenance::Artifact,
-                        trainable: true,
-                    },
-                }],
-                remove_weight_ids: Vec::new(),
-            }],
-        };
-        let r2 = editor.apply_batch(&b2).unwrap();
-        assert_ne!(r2.new_digest, r1.new_digest);
-
-        // Edit 3: attach observer + update node attr.
-        let b3 = TransactionalEditBatch {
-            expected_parent_digest: r2.new_digest.clone(),
-            operation_id: "op-3-obs-attr".to_string(),
-            ops: vec![
-                TransactionalEditOp::AttachObserver {
-                    observer: ObserverSpec {
-                        id: "obs.h1".to_string(),
-                        site_selector: "layer.0.ffn.out".to_string(),
-                        port: "h1".to_string(),
-                        channels: Vec::new(),
-                        token_selector: TokenSelector::LastValid,
-                        dtype: DType::FP32,
-                        retention: "step".to_string(),
-                        max_single_bytes: 1024,
-                        max_total_bytes: 4096,
-                        on_missing: MissingPolicy::Error,
-                    },
-                    insert_index: None,
-                },
-                TransactionalEditOp::UpdateNodeAttrs {
-                    target_node_id: "ffn.0".to_string(),
-                    expected_old_attrs: BTreeMap::from([("tag".to_string(), Some("v2".to_string()))]),
-                    set_attrs: BTreeMap::from([("tag".to_string(), "v3".to_string())]),
-                    remove_attrs: Vec::new(),
-                },
-            ],
-        };
-        let r3 = editor.apply_batch(&b3).unwrap();
-        assert_ne!(r3.new_digest, r2.new_digest);
-
-        // Reverse-order undo (3 -> 2 -> 1) MUST restore exact original canonical semantic digest!
-        let u3 = editor.apply_inverse(&r3.inverse).unwrap();
-        assert_eq!(u3.new_digest, r2.new_digest);
-        let u2 = editor.apply_inverse(&r2.inverse).unwrap();
-        assert_eq!(u2.new_digest, r1.new_digest);
-        let u1 = editor.apply_inverse(&r1.inverse).unwrap();
-        assert_eq!(u1.new_digest, orig_digest);
-        assert_eq!(editor.current_graph().spec(), &orig_spec);
-    }
-
-    #[test]
-    fn t_a3_01_neg() {
-        let initial = base_verified_graph();
-        let orig_digest = initial.semantic_digest().to_string();
-        let orig_spec = initial.spec().clone();
-        let mut editor = TransactionalGraphEditor::new(initial);
-
-        // 1. Mid-batch failure: op 1 succeeds on clone, op 2 fails (missing consumer / invalid op) ->
-        //    original graph, weights, and idempotency ledger MUST remain 100% untouched!
-        let failing_batch = TransactionalEditBatch {
-            expected_parent_digest: orig_digest.clone(),
-            operation_id: "op-mid-fail".to_string(),
-            ops: vec![
-                TransactionalEditOp::UpdateNodeAttrs {
-                    target_node_id: "ffn.0".to_string(),
-                    expected_old_attrs: BTreeMap::new(),
-                    set_attrs: BTreeMap::from([("tag".to_string(), "mutated".to_string())]),
-                    remove_attrs: Vec::new(),
-                },
-                TransactionalEditOp::RewireConsumers {
-                    rewires: vec![ConsumerRewire {
-                        consumer_node_id: "nonexistent_consumer".to_string(),
-                        old_input: "h1".to_string(),
-                        new_input: "h0".to_string(),
-                    }],
-                },
-            ],
-        };
-        assert_eq!(
-            editor.apply_batch(&failing_batch).unwrap_err().compose_code(),
-            Some(ComposeErrorCode::ValueUnknown)
-        );
-        assert_eq!(editor.current_digest(), orig_digest);
-        assert_eq!(editor.current_graph().spec(), &orig_spec);
-        assert_eq!(editor.idempotency_len(), 0);
-
-        // 2. Final verify failure (unregistered op inserted in batch) rolls back clone completely!
-        let mut bad_node = orig_spec.nodes[1].clone();
-        bad_node.op = "BogusUnregisteredOp".to_string();
-        let bad_verify_batch = TransactionalEditBatch {
-            expected_parent_digest: orig_digest.clone(),
-            operation_id: "op-bad-verify".to_string(),
-            ops: vec![TransactionalEditOp::ReplaceNode {
-                target_node_id: "ffn.0".to_string(),
-                expected_old_op: Some("SwiGluFfn".to_string()),
-                replacement: bad_node,
-                rewire_consumers: Vec::new(),
-                upsert_weights: Vec::new(),
-                remove_weight_ids: Vec::new(),
-            }],
-        };
-        assert_eq!(
-            editor
-                .apply_batch(&bad_verify_batch)
-                .unwrap_err()
-                .compose_code(),
-            Some(ComposeErrorCode::PortSemantics)
-        );
-        assert_eq!(editor.current_digest(), orig_digest);
-        assert_eq!(editor.idempotency_len(), 0);
-
-        // 3. Same operation_id with DIFFERENT payload returns conflict error!
-        let valid_batch = TransactionalEditBatch {
-            expected_parent_digest: orig_digest.clone(),
-            operation_id: "op-idem-key".to_string(),
-            ops: vec![TransactionalEditOp::UpdateNodeAttrs {
-                target_node_id: "ffn.0".to_string(),
-                expected_old_attrs: BTreeMap::new(),
-                set_attrs: BTreeMap::from([("tag".to_string(), "v1".to_string())]),
-                remove_attrs: Vec::new(),
-            }],
-        };
-        let committed = editor.apply_batch(&valid_batch).unwrap();
-        let conflicting_batch = TransactionalEditBatch {
-            expected_parent_digest: orig_digest,
-            operation_id: "op-idem-key".to_string(),
-            ops: vec![TransactionalEditOp::UpdateNodeAttrs {
-                target_node_id: "ffn.0".to_string(),
-                expected_old_attrs: BTreeMap::new(),
-                set_attrs: BTreeMap::from([("tag".to_string(), "different".to_string())]),
-                remove_attrs: Vec::new(),
-            }],
-        };
-        assert_eq!(
-            editor
-                .apply_batch(&conflicting_batch)
-                .unwrap_err()
-                .compose_code(),
-            Some(ComposeErrorCode::StaleSnapshot)
-        );
-        assert_eq!(editor.current_digest(), committed.new_digest);
-
-        // 4. Stale expected_parent_digest rejected!
-        let stale_batch = TransactionalEditBatch {
-            expected_parent_digest: "0000_stale_digest".to_string(),
-            operation_id: "op-stale".to_string(),
-            ops: Vec::new(),
-        };
-        assert_eq!(
-            editor.apply_batch(&stale_batch).unwrap_err().compose_code(),
-            Some(ComposeErrorCode::StaleSnapshot)
-        );
-    }
-}
+#[path = "edit_txn_tests.rs"]
+mod tests;

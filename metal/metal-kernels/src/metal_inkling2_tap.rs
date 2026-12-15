@@ -73,7 +73,9 @@ impl MetalInk2TapPlan {
             + self.num_physical_layers.saturating_sub(self.loop_end);
         let v0 = self.loop_start.saturating_sub(1);
         let v1 = self.loop_start + core_len.saturating_sub(1);
-        let v2 = self.loop_start + self.loop_passes.saturating_sub(1) * core_len + core_len.saturating_sub(1);
+        let v2 = self.loop_start
+            + self.loop_passes.saturating_sub(1) * core_len
+            + core_len.saturating_sub(1);
         [v0, v1.min(total_visits), v2.min(total_visits), total_visits]
     }
 

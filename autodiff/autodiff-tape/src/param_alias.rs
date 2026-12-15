@@ -229,9 +229,10 @@ impl ParamAliasTable {
                 "already registered",
             ));
         }
-        let src_entry = self.entries.get(&source_param).cloned().ok_or_else(|| {
-            alias_err(source_param, "registered source ParamId", "unregistered")
-        })?;
+        let src_entry =
+            self.entries.get(&source_param).cloned().ok_or_else(|| {
+                alias_err(source_param, "registered source ParamId", "unregistered")
+            })?;
         let src_weights = storage
             .get(&src_entry.canonical_storage_id)
             .ok_or_else(|| {
@@ -477,7 +478,9 @@ impl AliasAwareGradCollector {
         beta1: f32,
     ) -> CoreResult<usize> {
         if !lr.is_finite() || lr <= 0.0 || !beta1.is_finite() || !(0.0..1.0).contains(&beta1) {
-            return Err(CoreError::Config("invalid lr or beta1 for alias optimizer step"));
+            return Err(CoreError::Config(
+                "invalid lr or beta1 for alias optimizer step",
+            ));
         }
         let updates = self.finalize_updates();
         let mut updated_groups = 0_usize;
@@ -632,8 +635,12 @@ mod tests {
         // Register shared parameter across 2 alias handles (e.g. 2 passes / subnets sharing one group)
         let p_shared_a = ParamId(10);
         let p_shared_b = ParamId(11);
-        table.register_shared(p_shared_a, "repeat_block_w", 4).unwrap();
-        table.register_shared(p_shared_b, "repeat_block_w", 4).unwrap();
+        table
+            .register_shared(p_shared_a, "repeat_block_w", 4)
+            .unwrap();
+        table
+            .register_shared(p_shared_b, "repeat_block_w", 4)
+            .unwrap();
         assert_eq!(table.canonical_id(p_shared_b), Some(p_shared_a));
 
         // Upstream trainable owned parameter + downstream frozen parameter
@@ -659,7 +666,9 @@ mod tests {
 
         // Clone p_shared_a into independent p_clone (ParamId(20))
         let p_clone = ParamId(20);
-        table.clone_parameter(p_shared_a, p_clone, &mut weights).unwrap();
+        table
+            .clone_parameter(p_shared_a, p_clone, &mut weights)
+            .unwrap();
         assert_eq!(weights[&p_clone], w_shared);
         assert_eq!(table.canonical_id(p_clone), Some(p_clone));
 
@@ -710,7 +719,10 @@ mod tests {
 
         // Check analytical gradient on p_up against finite differences through frozen layer!
         let updates = collector.finalize_updates();
-        let up_upd = updates.iter().find(|u| u.canonical_param_id == p_up).unwrap();
+        let up_upd = updates
+            .iter()
+            .find(|u| u.canonical_param_id == p_up)
+            .unwrap();
         let eval_chain = |wu: &[f32]| -> f64 {
             let mut hh = [0.0_f64; 2];
             for o in 0..2 {

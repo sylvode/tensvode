@@ -12,8 +12,9 @@
 //!    mismatched GPU SM architecture or unsupported hardware precision claims.
 
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
-use tensvode_cuda_device::SmVersion;
+use tensvode_cuda_device::{DynamicCudaDriver, SmVersion};
 
+use crate::PTX_TV_MATMUL_F32_NUL;
 use crate::cuda_resident::CudaResidentPrecision;
 
 /// Recorded failure when releasing a staged or retired device pointer on its owning `CUcontext`.
@@ -302,6 +303,15 @@ impl CudaStepControlCoordinator {
     }
 }
 
+/// Execution mode distinguishing host-only unit tests from genuine live NVIDIA CUDA GPU
+/// hardware execution (`TV-16`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeviceExecutionMode {
+    #[default]
+    HostUnitOnly,
+    LiveNvidiaGpu,
+}
+
 /// Actual compute backend that produced a CUDA execution receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CudaActualBackend {
@@ -320,12 +330,18 @@ pub struct CudaLayerDiff {
     pub finite: bool,
 }
 
-/// Structured native CUDA execution receipt (`A3.08`).
+/// Structured native CUDA execution receipt carrying explicit live-device execution proof
+/// (`A3.08`, `TV-16`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CudaExecutionReceipt {
     pub device_name: String,
     pub sm_version: SmVersion,
     pub precision: CudaResidentPrecision,
+    pub execution_mode: DeviceExecutionMode,
+    pub live_device_probe_ok: bool,
+    pub live_kernel_launches: u64,
+    pub numerical_max_abs_diff: Option<f64>,
+    pub world_gpu_count: usize,
     pub kernel_dispatches: u64,
     pub actual_backend: CudaActualBackend,
     pub layer_diffs: Vec<CudaLayerDiff>,
@@ -334,6 +350,201 @@ pub struct CudaExecutionReceipt {
     pub tap_rollback_clean: bool,
     pub event_fences: u64,
     pub step_control: Option<CudaStepControlFrame>,
+}
+
+/// Canonical alias for [`CudaExecutionReceipt`] carrying live-GPU release eligibility checks (`TV-16`).
+pub type CudaDeviceReceipt = CudaExecutionReceipt;
+
+impl CudaExecutionReceipt {
+    /// Constructs an explicitly tagged host-only unit receipt that can NEVER qualify for live
+    /// NVIDIA CUDA GPU release promotion (`TV-16`).
+    #[must_use]
+    pub fn host_unit_only(
+        sm_version: SmVersion,
+        precision: CudaResidentPrecision,
+        tap_rollback_clean: bool,
+    ) -> Self {
+        Self {
+            device_name: "host-unit-only-no-cuda-gpu".to_string(),
+            sm_version,
+            precision,
+            execution_mode: DeviceExecutionMode::HostUnitOnly,
+            live_device_probe_ok: false,
+            live_kernel_launches: 0,
+            numerical_max_abs_diff: None,
+            world_gpu_count: 0,
+            kernel_dispatches: 0,
+            actual_backend: CudaActualBackend::SimulatedStub,
+            layer_diffs: Vec::new(),
+            bytes_transferred: 0,
+            lm_head_invocations: 0,
+            tap_rollback_clean,
+            event_fences: 0,
+            step_control: None,
+        }
+    }
+
+    /// Returns `true` ONLY when this receipt proves genuine live NVIDIA CUDA GPU execution:
+    /// `execution_mode == LiveNvidiaGpu`, `live_device_probe_ok == true`,
+    /// `live_kernel_launches > 0`, a finite non-negative `numerical_max_abs_diff`,
+    /// `world_gpu_count >= 1`, real NVIDIA backend/name, non-zero dispatches, and clean rollback.
+    #[must_use]
+    pub fn is_release_eligible_for_cuda_gpu(&self) -> bool {
+        self.execution_mode == DeviceExecutionMode::LiveNvidiaGpu
+            && self.live_device_probe_ok
+            && self.live_kernel_launches > 0
+            && matches!(self.numerical_max_abs_diff, Some(d) if d.is_finite() && d >= 0.0)
+            && self.world_gpu_count >= 1
+            && self.actual_backend == CudaActualBackend::NvidiaCudaGpu
+            && !cuda_name_looks_simulated(&self.device_name)
+            && self.kernel_dispatches > 0
+            && self.tap_rollback_clean
+    }
+
+    /// Returns `true` iff this receipt satisfies single-GPU (`V04`, `world_gpu_count >= 1`)
+    /// live CUDA GPU release eligibility.
+    #[must_use]
+    pub fn is_release_eligible_for_v04_single_gpu(&self) -> bool {
+        self.is_release_eligible_for_cuda_gpu() && self.world_gpu_count >= 1
+    }
+
+    /// Returns `true` iff this receipt satisfies multi-GPU (`V05`, `world_gpu_count >= 2`)
+    /// live CUDA GPU release eligibility.
+    #[must_use]
+    pub fn is_release_eligible_for_v05_multi_gpu(&self) -> bool {
+        self.is_release_eligible_for_cuda_gpu() && self.world_gpu_count >= 2
+    }
+}
+
+/// Probes the live NVIDIA CUDA driver on the host and returns `(live_device_probe_ok, world_gpu_count)`.
+/// Returns `(false, 0)` on driverless hosts or when zero CUDA devices are visible.
+#[must_use]
+pub fn probe_live_cuda_world_gpu_count() -> (bool, usize) {
+    let Ok(drv) = DynamicCudaDriver::open_system_or_env() else {
+        return (false, 0);
+    };
+    match drv.enumerate_device_profiles() {
+        Ok(profiles) if !profiles.is_empty() => (true, profiles.len()),
+        _ => (false, 0),
+    }
+}
+
+/// Executes a real H2D -> PTX `cuLaunchKernel` (`tv_gemm_splitk_f32`) -> D2H matmul on live NVIDIA
+/// hardware, computes FP64 reference numerical parity, and returns a [`CudaDeviceReceipt`].
+/// Fails closed with `CoreError::Unsupported` when no live NVIDIA CUDA driver/GPU is attached.
+pub fn execute_verified_cuda_matmul_receipt(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> CoreResult<CudaDeviceReceipt> {
+    if m == 0
+        || k == 0
+        || n == 0
+        || a.len() != m.saturating_mul(k)
+        || b.len() != k.saturating_mul(n)
+    {
+        return Err(CoreError::InvalidLayout(
+            "execute_verified_cuda_matmul_receipt dimension mismatch",
+        ));
+    }
+    let drv = DynamicCudaDriver::open_system_or_env()?;
+    let profiles = drv.enumerate_device_profiles()?;
+    let world_gpu_count = profiles.len();
+    let profile = profiles.first().ok_or(CoreError::Unsupported(
+        "no live NVIDIA CUDA GPU available for verified execution receipt",
+    ))?;
+    let device_name = drv
+        .device_name(0)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| profile.descriptor.name.clone());
+    let primary_ctx = drv.retain_and_set_primary_context(0)?;
+    drv.set_current_context(primary_ctx)?;
+
+    let a_bytes: Vec<u8> = a.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = b.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let out_bytes_len = m * n * 4;
+    let stream = drv.create_stream()?;
+    let event = drv.create_event()?;
+
+    let mut guard = StagedAllocationGuard::new(|ctx, ptr| {
+        let _ = drv.set_current_context(ctx);
+        drv.free_device_bytes(ptr)
+    });
+    let exec_res = (|| -> CoreResult<Vec<f32>> {
+        let da = drv.alloc_device_bytes(a_bytes.len().max(256))?;
+        guard.register(0, primary_ctx, da);
+        let db = drv.alloc_device_bytes(b_bytes.len().max(256))?;
+        guard.register(0, primary_ctx, db);
+        let dc = drv.alloc_device_bytes(out_bytes_len.max(256))?;
+        guard.register(0, primary_ctx, dc);
+
+        drv.memset_d8_async(dc, 0, out_bytes_len, stream)?;
+        drv.memcpy_htod_async(da, &a_bytes, stream)?;
+        drv.memcpy_htod_async(db, &b_bytes, stream)?;
+        drv.launch_ptx_kernel_3ptr_dims(
+            PTX_TV_MATMUL_F32_NUL,
+            b"tv_gemm_splitk_f32\0",
+            (m * n).div_ceil(128) as u32,
+            128,
+            0,
+            stream,
+            da,
+            db,
+            dc,
+            m as u32,
+            k as u32,
+            n as u32,
+            0.0,
+        )?;
+        let mut host_out = vec![0_u8; out_bytes_len];
+        drv.memcpy_dtoh_async(&mut host_out, dc, stream)?;
+        drv.record_event(event, stream)?;
+        drv.synchronize_stream(stream)?;
+        Ok(host_out
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    })();
+
+    let free_errs = guard.rollback_now();
+    drv.destroy_event(event);
+    drv.destroy_stream(stream);
+    let gpu_out = exec_res?;
+
+    let mut ref_out = vec![0.0_f32; m * n];
+    for r in 0..m {
+        for c in 0..n {
+            let mut acc = 0.0_f64;
+            for p in 0..k {
+                acc += f64::from(a[r * k + p]) * f64::from(b[p * n + c]);
+            }
+            ref_out[r * n + c] = acc as f32;
+        }
+    }
+    let layer_diff = compute_cuda_layer_diff(0, 0, &gpu_out, &ref_out)?;
+    let max_abs_diff = f64::from(layer_diff.max_abs_diff);
+    let bytes_transferred = (a_bytes.len() + b_bytes.len() + out_bytes_len) as u64;
+
+    Ok(CudaDeviceReceipt {
+        device_name,
+        sm_version: profile.sm,
+        precision: CudaResidentPrecision::Fp16,
+        execution_mode: DeviceExecutionMode::LiveNvidiaGpu,
+        live_device_probe_ok: true,
+        live_kernel_launches: 1,
+        numerical_max_abs_diff: Some(max_abs_diff),
+        world_gpu_count,
+        kernel_dispatches: 1,
+        actual_backend: CudaActualBackend::NvidiaCudaGpu,
+        layer_diffs: vec![layer_diff],
+        bytes_transferred,
+        lm_head_invocations: 0,
+        tap_rollback_clean: free_errs.is_empty(),
+        event_fences: 1,
+        step_control: None,
+    })
 }
 
 /// Hardware & authenticity policy for verifying a [`CudaExecutionReceipt`].
@@ -346,6 +557,7 @@ pub struct CudaReceiptExpectation {
     pub min_event_fences: u64,
     pub max_allowed_abs_diff: f32,
     pub require_clean_rollback: bool,
+    pub min_world_gpu_count: usize,
 }
 
 impl Default for CudaReceiptExpectation {
@@ -358,6 +570,7 @@ impl Default for CudaReceiptExpectation {
             min_event_fences: 1,
             max_allowed_abs_diff: 1e-2,
             require_clean_rollback: true,
+            min_world_gpu_count: 1,
         }
     }
 }
@@ -410,7 +623,11 @@ pub fn compute_cuda_layer_diff(
     let cosine_similarity = if !finite {
         f32::NAN
     } else if denom == 0.0 {
-        if max_abs_diff == 0.0 { 1.0_f32 } else { 0.0_f32 }
+        if max_abs_diff == 0.0 {
+            1.0_f32
+        } else {
+            0.0_f32
+        }
     } else {
         (dot / denom).clamp(-1.0, 1.0) as f32
     };
@@ -434,12 +651,36 @@ fn cuda_name_looks_simulated(name: &str) -> bool {
 }
 
 /// Strictly validates that `receipt` represents genuine native NVIDIA CUDA GPU execution
-/// and rejects CPU simulation, zero-kernel dispatch, SM architecture mismatches, impossible
-/// SM+precision claims, dirty rollback flags, or numerical faults (`A3.08`).
+/// and rejects host-only unit runs, failed device probes, zero live kernel launches, missing
+/// numerical parity measurements, insufficient GPU counts (`V04` vs `V05`), CPU simulation,
+/// SM architecture mismatches, impossible SM+precision claims, dirty rollback flags, or numerical
+/// faults (`A3.08`, `TV-16`).
 pub fn verify_cuda_receipt_authentic(
     receipt: &CudaExecutionReceipt,
     expectation: &CudaReceiptExpectation,
 ) -> CoreResult<()> {
+    if receipt.execution_mode != DeviceExecutionMode::LiveNvidiaGpu {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::BackendFallback,
+            "",
+            Some("cuda_device_receipt".to_string()),
+            Some("execution_mode".to_string()),
+            "LiveNvidiaGpu",
+            format!("{:?}", receipt.execution_mode),
+            "host-only unit tests must never be promoted as live NVIDIA CUDA GPU verification",
+        )));
+    }
+    if !receipt.live_device_probe_ok {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::BackendCap,
+            "",
+            Some("cuda_device_receipt".to_string()),
+            Some("live_device_probe_ok".to_string()),
+            "true",
+            "false",
+            "probe a live NVIDIA CUDA device before certifying GPU execution",
+        )));
+    }
     if receipt.actual_backend != CudaActualBackend::NvidiaCudaGpu {
         return Err(CoreError::compose(ComposeDiagnostic::new(
             ComposeErrorCode::BackendFallback,
@@ -463,6 +704,17 @@ pub fn verify_cuda_receipt_authentic(
         )));
     }
     let min_dispatches = expectation.min_kernel_dispatches.max(1);
+    if receipt.live_kernel_launches < min_dispatches {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::BackendCap,
+            "",
+            Some("cuda_device_receipt".to_string()),
+            Some("live_kernel_launches".to_string()),
+            format!(">= {min_dispatches}"),
+            receipt.live_kernel_launches.to_string(),
+            "record real live cuLaunchKernel launches; zero-launch receipts cannot pass GPU promotion",
+        )));
+    }
     if receipt.kernel_dispatches < min_dispatches {
         return Err(CoreError::compose(ComposeDiagnostic::new(
             ComposeErrorCode::BackendCap,
@@ -472,6 +724,18 @@ pub fn verify_cuda_receipt_authentic(
             format!(">= {min_dispatches}"),
             receipt.kernel_dispatches.to_string(),
             "record real cuLaunchKernel dispatches; zero-kernel receipts cannot pass GPU verification",
+        )));
+    }
+    let min_world_gpus = expectation.min_world_gpu_count.max(1);
+    if receipt.world_gpu_count < min_world_gpus {
+        return Err(CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::BackendCap,
+            "",
+            Some("cuda_device_receipt".to_string()),
+            Some("world_gpu_count".to_string()),
+            format!(">= {min_world_gpus}"),
+            receipt.world_gpu_count.to_string(),
+            "single-GPU V04 requires >= 1 GPU and multi-GPU V05 requires >= 2 live NVIDIA GPUs",
         )));
     }
     if receipt.event_fences < expectation.min_event_fences {
@@ -515,7 +779,10 @@ pub fn verify_cuda_receipt_authentic(
             "",
             Some("cuda_device_receipt".to_string()),
             Some("precision".to_string()),
-            format!("precision supported on {}", receipt.sm_version.sm_arch_tag()),
+            format!(
+                "precision supported on {}",
+                receipt.sm_version.sm_arch_tag()
+            ),
             format!(
                 "{:?} on {}",
                 receipt.precision,
@@ -548,6 +815,17 @@ pub fn verify_cuda_receipt_authentic(
             "rollback staged CUDA allocations and taps cleanly before advancing state",
         )));
     }
+    match receipt.numerical_max_abs_diff {
+        Some(max_diff)
+            if max_diff.is_finite()
+                && max_diff >= 0.0
+                && max_diff <= f64::from(expectation.max_allowed_abs_diff) => {}
+        _ => {
+            return Err(CoreError::NumericalFault(
+                "CUDA execution receipt missing or out-of-tolerance numerical_max_abs_diff",
+            ));
+        }
+    }
     for diff in &receipt.layer_diffs {
         if !diff.finite
             || !diff.max_abs_diff.is_finite()
@@ -575,12 +853,19 @@ mod tests {
         name: &str,
         sm: SmVersion,
         precision: CudaResidentPrecision,
-    ) -> CudaExecutionReceipt {
+        world_gpu_count: usize,
+    ) -> CudaDeviceReceipt {
         let diff = compute_cuda_layer_diff(0, 0, &[2.0, -1.0002, 0.5], &[2.0, -1.0, 0.5]).unwrap();
-        CudaExecutionReceipt {
+        let max_abs_diff = f64::from(diff.max_abs_diff);
+        CudaDeviceReceipt {
             device_name: name.to_string(),
             sm_version: sm,
             precision,
+            execution_mode: DeviceExecutionMode::LiveNvidiaGpu,
+            live_device_probe_ok: true,
+            live_kernel_launches: 64,
+            numerical_max_abs_diff: Some(max_abs_diff),
+            world_gpu_count,
             kernel_dispatches: 64,
             actual_backend: CudaActualBackend::NvidiaCudaGpu,
             layer_diffs: vec![diff],
@@ -600,17 +885,23 @@ mod tests {
 
     #[test]
     fn t_a3_08_pos() {
-        // 1) Authentic per-device CUDA receipts pass strict verification on Volta, Ada, and Blackwell.
+        // 1) Authentic live-GPU CUDA receipts pass strict release eligibility & verification
+        //    on Volta (single-GPU V04), Ada (single-GPU V04), and Blackwell (multi-GPU V05).
         let v100 = sample_cuda_receipt(
             "Tesla V100-SXM2-32GB",
             SmVersion::VOLTA_SM70,
             CudaResidentPrecision::Fp16,
+            1,
         );
+        assert!(v100.is_release_eligible_for_cuda_gpu());
+        assert!(v100.is_release_eligible_for_v04_single_gpu());
+        assert!(!v100.is_release_eligible_for_v05_multi_gpu());
         verify_cuda_receipt_authentic(
             &v100,
             &CudaReceiptExpectation {
                 expected_sm: Some(SmVersion::VOLTA_SM70),
                 expected_precision: Some(CudaResidentPrecision::Fp16),
+                min_world_gpu_count: 1,
                 ..CudaReceiptExpectation::default()
             },
         )
@@ -620,15 +911,59 @@ mod tests {
             "NVIDIA L40S",
             SmVersion::ADA_SM89,
             CudaResidentPrecision::Fp8E4M3,
+            1,
         );
+        assert!(l40.is_release_eligible_for_cuda_gpu());
         verify_cuda_receipt_authentic(&l40, &CudaReceiptExpectation::default()).unwrap();
 
         let b200 = sample_cuda_receipt(
             "NVIDIA B200",
             SmVersion::BLACKWELL_SM100,
             CudaResidentPrecision::Nvfp4,
+            8,
         );
-        verify_cuda_receipt_authentic(&b200, &CudaReceiptExpectation::default()).unwrap();
+        assert!(b200.is_release_eligible_for_cuda_gpu());
+        assert!(b200.is_release_eligible_for_v05_multi_gpu());
+        verify_cuda_receipt_authentic(
+            &b200,
+            &CudaReceiptExpectation {
+                min_world_gpu_count: 2,
+                ..CudaReceiptExpectation::default()
+            },
+        )
+        .unwrap();
+
+        // Explicit host-unit receipt MUST NOT claim GPU release eligibility; live execution
+        // probe runs on real CUDA hardware if present, otherwise fails closed with Unsupported.
+        let host_receipt = CudaDeviceReceipt::host_unit_only(
+            SmVersion::VOLTA_SM70,
+            CudaResidentPrecision::Fp16,
+            true,
+        );
+        assert_eq!(
+            host_receipt.execution_mode,
+            DeviceExecutionMode::HostUnitOnly
+        );
+        assert!(!host_receipt.is_release_eligible_for_cuda_gpu());
+        let (probe_ok, world_gpus) = probe_live_cuda_world_gpu_count();
+        match execute_verified_cuda_matmul_receipt(
+            &[1.0, 2.0, 3.0, 4.0],
+            &[5.0, 6.0, 7.0, 8.0],
+            2,
+            2,
+            2,
+        ) {
+            Ok(live_receipt) => {
+                assert!(probe_ok && world_gpus >= 1);
+                assert!(live_receipt.is_release_eligible_for_cuda_gpu());
+                assert!(live_receipt.live_kernel_launches > 0);
+                verify_cuda_receipt_authentic(&live_receipt, &CudaReceiptExpectation::default())
+                    .unwrap();
+            }
+            Err(err) => {
+                assert!(!probe_ok || world_gpus == 0 || matches!(err, CoreError::Unsupported(_)));
+            }
+        }
 
         // 2) StagedAllocationGuard commits cleanly when all ranks succeed, and releases EVERY
         //    allocated pointer across ALL ranks when final sync fails (zero leaks!).
@@ -645,7 +980,10 @@ mod tests {
             let committed = guard.commit_and_disarm();
             assert_eq!(committed.len(), 4);
         }
-        assert!(freed.is_empty(), "committed guard must not free committed pointers");
+        assert!(
+            freed.is_empty(),
+            "committed guard must not free committed pointers"
+        );
 
         // Mid-sync failure on rank 1 after allocating pointers on ranks 0 and 1:
         let mut freed_on_abort: Vec<(usize, u64)> = Vec::new();
@@ -711,12 +1049,85 @@ mod tests {
             "Tesla V100-SXM2-32GB",
             SmVersion::VOLTA_SM70,
             CudaResidentPrecision::Fp16,
+            1,
         );
         let exp = CudaReceiptExpectation::default();
+
+        // 0a) HostUnitOnly receipt MUST be STRICTLY REJECTED for real GPU release promotion.
+        let mut host_only = base.clone();
+        host_only.execution_mode = DeviceExecutionMode::HostUnitOnly;
+        assert!(!host_only.is_release_eligible_for_cuda_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&host_only, &exp)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendFallback)
+        );
+
+        // 0b) Zero live kernel launches MUST be STRICTLY REJECTED even if kernel_dispatches > 0.
+        let mut zero_live = base.clone();
+        zero_live.live_kernel_launches = 0;
+        assert!(!zero_live.is_release_eligible_for_cuda_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&zero_live, &exp)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
+
+        // 0c) Failed live device probe MUST be STRICTLY REJECTED.
+        let mut no_probe = base.clone();
+        no_probe.live_device_probe_ok = false;
+        assert!(!no_probe.is_release_eligible_for_cuda_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&no_probe, &exp)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
+
+        // 0d) Missing or NaN numerical_max_abs_diff MUST be STRICTLY REJECTED.
+        let mut no_diff = base.clone();
+        no_diff.numerical_max_abs_diff = None;
+        assert!(!no_diff.is_release_eligible_for_cuda_gpu());
+        assert!(matches!(
+            verify_cuda_receipt_authentic(&no_diff, &exp),
+            Err(CoreError::NumericalFault(_))
+        ));
+        let mut nan_diff = base.clone();
+        nan_diff.numerical_max_abs_diff = Some(f64::NAN);
+        assert!(!nan_diff.is_release_eligible_for_cuda_gpu());
+        assert!(matches!(
+            verify_cuda_receipt_authentic(&nan_diff, &exp),
+            Err(CoreError::NumericalFault(_))
+        ));
+
+        // 0e) world_gpu_count == 0 fails V04; single-GPU world_gpu_count == 1 fails multi-GPU V05.
+        let mut zero_gpu = base.clone();
+        zero_gpu.world_gpu_count = 0;
+        assert!(!zero_gpu.is_release_eligible_for_cuda_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&zero_gpu, &exp)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
+        let v05_exp = CudaReceiptExpectation {
+            min_world_gpu_count: 2,
+            ..exp.clone()
+        };
+        assert!(!base.is_release_eligible_for_v05_multi_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&base, &v05_exp)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendCap)
+        );
 
         // 1) CPU simulation masquerading as CUDA GPU MUST be rejected.
         let mut cpu_fake = base.clone();
         cpu_fake.actual_backend = CudaActualBackend::CpuReferenceFallback;
+        assert!(!cpu_fake.is_release_eligible_for_cuda_gpu());
         assert_eq!(
             verify_cuda_receipt_authentic(&cpu_fake, &exp)
                 .unwrap_err()
@@ -727,6 +1138,7 @@ mod tests {
         // 2) Zero kernel dispatches MUST be rejected.
         let mut zero_k = base.clone();
         zero_k.kernel_dispatches = 0;
+        assert!(!zero_k.is_release_eligible_for_cuda_gpu());
         assert_eq!(
             verify_cuda_receipt_authentic(&zero_k, &exp)
                 .unwrap_err()

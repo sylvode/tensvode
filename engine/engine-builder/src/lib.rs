@@ -5,6 +5,8 @@ pub mod artifact_binder;
 pub mod compose_importers;
 mod cuda_gguf_wire;
 pub mod family_auto_adapter;
+pub(crate) mod family_preflight;
+pub(crate) mod family_preflight_layers;
 pub mod hw_autotune;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
@@ -12,9 +14,9 @@ pub mod hw_autotune;
 ))]
 pub(crate) mod inkling2_cuda_wire;
 pub mod inkling2_gguf;
+pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_strict;
 pub mod inkling2_tap;
-pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
 pub mod lora_adapter;
 pub mod lora_v2;
@@ -42,6 +44,14 @@ pub mod qwen4_mtp;
 pub(crate) mod qwen4_mtp_wire;
 pub mod qwen4_multislot_wire;
 pub mod qwen4_pool_parity;
+#[cfg_attr(
+    not(any(
+        all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
+        feature = "cuda"
+    )),
+    allow(dead_code)
+)]
+pub(crate) mod qwen4_prefix_cache;
 pub(crate) mod qwen4_resident_wire;
 pub mod qwen4_slot_scheduler;
 pub mod qwen4_ssd_kv_bridge;
@@ -51,6 +61,10 @@ pub mod sensenova_loop;
 pub mod vision_gguf;
 pub mod vision_image;
 pub mod vision_mmproj;
+pub use arch_frontier::{
+    DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
+    gemma3_gqa_decode_step,
+};
 pub use artifact_binder::{
     ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, BoundShardInfo, BoundTensorRecord,
     StrictArtifactBinder, bind_artifact_strict, inspect_artifact_strict,
@@ -59,14 +73,13 @@ pub use compose_importers::{
     UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
 };
 pub use family_auto_adapter::*;
-pub use arch_frontier::{
-    DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
-    gemma3_gqa_decode_step,
-};
 pub use hw_autotune::{
     AppleGpuProfile, AppleGpuTier, AppleSiliconGen, HardwareProfile, Qwen4AutoTuneConfig,
     classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,
     resolve_qwen4_autotune,
+};
+pub use inkling2_gguf::{
+    Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
 };
 pub use inkling2_strict::{
     Inkling2ColdReplayReceipt, Inkling2StrictSession, Inkling2StrictStepOutput,
@@ -76,9 +89,6 @@ pub use inkling2_tap::{
     Inkling2ComposeStepOutput, Inkling2HostTapCollector, Inkling2SiteWriteback,
     SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_MSG, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT,
     TapCollectorSnapshot,
-};
-pub use inkling2_gguf::{
-    Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
 };
 pub use lora_adapter::{
     LoraAdapterBundle, ModelIdentityReceipt, ShardReceiptEntry, TV_LORA_SCHEMA_VERSION,
@@ -118,17 +128,20 @@ pub use qwen4_expert_pool::{
     ReclaimOutcome, ReclaimPolicy, StreamingScratchBuffers, ggml_type_name,
     quant_backend_support_matrix,
 };
-pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, is_qwen4exp_gguf};
-pub use qwen4_mtp::{MtpExecutionReceipt, Qwen4MtpKind, Qwen4MtpStats, Qwen4NativeMtpPredictor};
-pub use qwen4_surgery::{
-    ExpertLayerMask, Qwen4ComponentBreakdown, Qwen4ParityReport, Qwen4StrictPreflightReport,
-    preflight_qwen4_gguf_strict, run_qwen4_mtp_verified_generation,
-    verify_logical_vs_physical_qwen4_parity,
+pub use qwen4_gguf::{
+    Qwen4CpuEvalSession, Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode,
+    Qwen4ObservedLayerRoute, Qwen4ObservedStep, is_qwen4exp_gguf,
 };
+pub use qwen4_mtp::{MtpExecutionReceipt, Qwen4MtpKind, Qwen4MtpStats, Qwen4NativeMtpPredictor};
 pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
 pub use qwen4_pool_parity::{
     ExpertPoolIdentity, LayerMoeUploadDescriptor, Qwen4MoeUniformSpec,
     validate_qwen4_cuda_moe_preflight,
+};
+pub use qwen4_surgery::{
+    ExpertLayerMask, Qwen4ComponentBreakdown, Qwen4ParityReport, Qwen4StrictPreflightReport,
+    preflight_qwen4_gguf_strict, run_qwen4_mtp_verified_generation, validate_qwen4_trace_counts,
+    verify_logical_vs_physical_qwen4_parity,
 };
 pub use tensvode_engine_registry::PortableScalarBackend;
 pub use tensvode_kv_persist::{

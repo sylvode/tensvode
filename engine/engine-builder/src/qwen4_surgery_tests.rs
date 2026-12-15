@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensvode_core_types::TokenId;
 use tensvode_loader_gguf::moe_rewrite::{
-    LayerExpertRetainSpec, MoeRewritePlan, SyntheticQwen4Config, build_synthetic_sharded_qwen4_gguf,
-    rewrite_gguf_moe_sharded,
+    LayerExpertRetainSpec, MoeRewritePlan, SyntheticQwen4Config,
+    build_synthetic_sharded_qwen4_gguf, rewrite_gguf_moe_sharded,
 };
 use tensvode_loader_gguf::{GGML_TYPE_F32, GGML_TYPE_Q4_0, GgufV3Writer, ShardedGgufReader};
 
@@ -18,10 +18,8 @@ static TEST_NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let n = TEST_NONCE.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "tv_qwen4_surgery_{tag}_{}_{n}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("tv_qwen4_surgery_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
@@ -124,16 +122,16 @@ fn t_a1_10_pos() {
     }
     let mut plan = MoeRewritePlan::new(4, layer_specs);
     plan.mtp_layer = Some(2);
-    let manifest =
-        rewrite_gguf_moe_sharded(&shards, &out_dir, &plan).expect("physical rewrite");
+    let manifest = rewrite_gguf_moe_sharded(&shards, &out_dir, &plan).expect("physical rewrite");
     assert_eq!(manifest.orig_expert_count, 8);
     assert_eq!(manifest.new_expert_count, 4);
     let child_shard0 = out_dir.join(&manifest.shards[0].filename);
 
     // 3. Exact parity between logically masked parent and physically rewritten child.
     let probe_tokens = [TokenId(1), TokenId(5), TokenId(9)];
-    let parity = verify_logical_vs_physical_qwen4_parity(&shards[0], &child_shard0, &plan, &probe_tokens)
-        .expect("logical mask vs physical rewrite exact parity");
+    let parity =
+        verify_logical_vs_physical_qwen4_parity(&shards[0], &child_shard0, &plan, &probe_tokens)
+            .expect("logical mask vs physical rewrite exact parity");
     assert_eq!(parity.checked_tokens, 3);
     assert_eq!(parity.checked_layers, 2);
     assert!(parity.max_router_weight_abs_diff < 1e-6);
@@ -252,9 +250,8 @@ fn t_a2_08_pos() {
     // 1. Verify sparse MTP execution receipt on parent and exact greedy parity with target-only decode.
     let prompt = [TokenId(2), TokenId(7)];
     let max_new = 5;
-    let (mtp_tokens, receipt) =
-        run_qwen4_mtp_verified_generation(&parent, &prompt, max_new, None)
-            .expect("verified MTP generation");
+    let (mtp_tokens, receipt) = run_qwen4_mtp_verified_generation(&parent, &prompt, max_new, None)
+        .expect("verified MTP generation");
     assert!(receipt.mtp_loaded);
     assert_eq!(receipt.mtp_kind, Qwen4MtpKind::SparseAndShared);
     assert!(receipt.drafted_tokens > 0);
@@ -413,4 +410,578 @@ fn t_a2_08_neg() {
     );
 
     let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn tv13_qwen4_strict_ple_detects_missing_ple_tensors_and_reports_exact_ple_layer_count() {
+    use crate::artifact_binder::ArtifactReadiness;
+    use crate::family_auto_adapter::auto_adapt_model_path;
+
+    let base_dir = temp_test_dir("tv13_ple_strict");
+    let full_dir = crate::qwen4_resident_wire::tests::write_full_hc_ple_qwen4exp("tv13_full");
+    let full_gguf = full_dir.join("qwen4-full-hc-ple.gguf");
+
+    // 1. Valid full HC + PLE + fused QKV fixture reports exact 1 PLE layer across strict preflight
+    //    and family_auto_adapter, and CPU resident vs streaming max diff == 0.
+    let pre = preflight_qwen4_gguf_strict(&full_gguf).expect("valid full HC+PLE preflight");
+    assert_eq!(pre.main_layers, 2);
+    assert_eq!(
+        pre.components.ple_layers, 1,
+        "full HC + PLE fixture must report exactly 1 PLE layer"
+    );
+    assert_eq!(pre.components.hc_streams, 4);
+    assert!(pre.components.hc_present);
+
+    let adapt_ok = auto_adapt_model_path(&full_gguf).expect("family_auto_adapter valid full PLE");
+    assert!(
+        adapt_ok.preflight_ok,
+        "valid full HC+PLE fixture must pass family_auto_adapter: {:?}",
+        adapt_ok.missing_tensors
+    );
+
+    let cpu_res =
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&full_gguf, Qwen4MemoryMode::FullResident)
+            .expect("strict CPU full resident");
+    let cpu_stream = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+        &full_gguf,
+        Qwen4MemoryMode::StreamingExperts32Gb,
+    )
+    .expect("strict CPU streaming");
+    let mut s_res = cpu_res.new_stateful_cpu_session().unwrap();
+    let mut s_str = cpu_stream.new_stateful_cpu_session().unwrap();
+    let mut max_diff = 0.0_f32;
+    for (pos, &tok) in [TokenId(1), TokenId(2), TokenId(3)].iter().enumerate() {
+        let a = s_res.step_token_observed(tok, pos, true).unwrap();
+        let b = s_str.step_token_observed(tok, pos, true).unwrap();
+        for (&la, &lb) in a
+            .lm_logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(b.lm_logits.as_ref().unwrap().iter())
+        {
+            max_diff = max_diff.max((la - lb).abs());
+        }
+    }
+    assert_eq!(
+        max_diff, 0.0,
+        "CPU resident vs streaming logits max diff must be 0"
+    );
+
+    // 2. Deleting blk.1.ple_key.weight (or ANY required PLE tensor) MUST fail strict preflight,
+    //    open_with_mode_strict, and family_auto_adapter with exact tensor localization!
+    for required_ple_tensor in [
+        "blk.1.ple_key.weight",
+        "blk.1.ple_value.weight",
+        "blk.1.ple_norm_key.weight",
+        "blk.1.ple_norm_query.weight",
+        "blk.1.ple_norm_conv.weight",
+        "blk.1.ple_conv1d.weight",
+        "per_layer_token_embd.weight",
+    ] {
+        let mut_path = base_dir.join(format!(
+            "missing_{}.gguf",
+            required_ple_tensor.replace('.', "_")
+        ));
+        clone_single_shard_with_mutation(
+            &full_gguf,
+            &mut_path,
+            Some(required_ple_tensor),
+            None,
+            None,
+        );
+
+        let pre_err = preflight_qwen4_gguf_strict(&mut_path)
+            .expect_err("strict preflight must reject missing PLE tensor");
+        let pre_msg = pre_err.to_string();
+        assert!(
+            pre_msg.contains(required_ple_tensor),
+            "strict preflight error must name exact missing tensor `{required_ple_tensor}`, got: {pre_msg}"
+        );
+
+        let open_err =
+            Qwen4ExpGgufEngine::open_with_mode_strict(&mut_path, Qwen4MemoryMode::FullResident)
+                .expect_err("open_with_mode_strict must reject missing PLE tensor");
+        assert!(
+            open_err.to_string().contains(required_ple_tensor),
+            "open_with_mode_strict error must name `{required_ple_tensor}`, got: {open_err}"
+        );
+
+        let adapt_rep = auto_adapt_model_path(&mut_path).expect("auto_adapt_model_path");
+        assert!(
+            !adapt_rep.preflight_ok,
+            "family_auto_adapter must fail preflight when `{required_ple_tensor}` is missing"
+        );
+        assert_eq!(
+            adapt_rep.readiness,
+            ArtifactReadiness::MetadataOnly,
+            "incomplete PLE model must not be Executable or TensorsBound"
+        );
+        assert!(
+            adapt_rep
+                .missing_tensors
+                .iter()
+                .any(|m| m.contains(required_ple_tensor)),
+            "family_auto_adapter missing_tensors must name `{required_ple_tensor}`, got: {:?}",
+            adapt_rep.missing_tensors
+        );
+    }
+
+    // 3. Non-strict open_with_mode records explicit degradation when blk.1.ple_key.weight is missing.
+    let degraded_path = base_dir.join("missing_blk_1_ple_key_weight.gguf");
+    let non_strict =
+        Qwen4ExpGgufEngine::open_with_mode(&degraded_path, Qwen4MemoryMode::StreamingExperts32Gb)
+            .expect("non-strict open succeeds with explicit degradation record");
+    assert!(
+        non_strict
+            .degraded_warnings()
+            .iter()
+            .any(|w| w.contains("blk.1") && w.contains("ple_key.weight")),
+        "non-strict open must record explicit PLE degradation warning, got: {:?}",
+        non_strict.degraded_warnings()
+    );
+
+    let _ = fs::remove_dir_all(&full_dir);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+fn encode_f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let frac = bits & 0x007F_FFFF;
+    if exp == 0 {
+        return sign;
+    }
+    if exp == 255 {
+        return sign | 0x7C00 | if frac != 0 { 1 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7C00;
+    }
+    if new_exp <= 0 {
+        return sign;
+    }
+    sign | ((new_exp as u16) << 10) | ((frac >> 13) as u16)
+}
+
+fn pack_matrix_bytes(vals: &[f32], ggml_type: u32) -> Vec<u8> {
+    if ggml_type == tensvode_loader_gguf::GGML_TYPE_F16 {
+        let mut out = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            out.extend_from_slice(&encode_f32_to_f16_bits(v).to_le_bytes());
+        }
+        out
+    } else {
+        let mut out = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Writes a 2-layer F32 or F16 `qwen4exp` GGUF fixture with FullAttn GQA + 8-expert MoE
+/// designed to test stateful multi-token attention (`I -> -I`), `final_hidden` sensitivity to
+/// `output_norm` (`1 -> 2`) without logits, and exact layer-2 routing (`[6,7]`, `[0,1]`, `[2,3]`).
+fn write_stateful_qwen4_fixture(
+    path: &Path,
+    ggml_type: u32,
+    q_proj_sign: f32,
+    output_norm_scale: f32,
+) {
+    let h = 8_usize;
+    let qh = 2_usize;
+    let kvh = 2_usize;
+    let hd = 4_usize;
+    let vocab = 8_usize;
+    let exps = 8_usize;
+    let top_k = 2_usize;
+    let ffn_d = 4_usize;
+
+    let mut w = GgufV3Writer::new();
+    w.add_metadata(
+        "general.architecture",
+        tensvode_loader_gguf::GgufValue::Str("qwen4exp".into()),
+    );
+    w.add_metadata(
+        "qwen4exp.block_count",
+        tensvode_loader_gguf::GgufValue::U32(2),
+    );
+    w.add_metadata(
+        "qwen4exp.embedding_length",
+        tensvode_loader_gguf::GgufValue::U32(h as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.attention.head_count",
+        tensvode_loader_gguf::GgufValue::U32(qh as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.attention.head_count_kv",
+        tensvode_loader_gguf::GgufValue::U32(kvh as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.attention.key_length",
+        tensvode_loader_gguf::GgufValue::U32(hd as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.rope.dimension_count",
+        tensvode_loader_gguf::GgufValue::U32(2),
+    );
+    w.add_metadata(
+        "qwen4exp.rope.freq_base",
+        tensvode_loader_gguf::GgufValue::F32(1_000_000.0),
+    );
+    w.add_metadata(
+        "qwen4exp.attention.layer_norm_rms_epsilon",
+        tensvode_loader_gguf::GgufValue::F32(1e-6),
+    );
+    w.add_metadata(
+        "qwen4exp.expert_feed_forward_length",
+        tensvode_loader_gguf::GgufValue::U32(ffn_d as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.expert_count",
+        tensvode_loader_gguf::GgufValue::U32(exps as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.expert_used_count",
+        tensvode_loader_gguf::GgufValue::U32(top_k as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.context_length",
+        tensvode_loader_gguf::GgufValue::U32(128),
+    );
+    let toks: Vec<_> = (0..vocab)
+        .map(|i| tensvode_loader_gguf::GgufValue::Str(format!("t{i}")))
+        .collect();
+    w.add_metadata(
+        "tokenizer.ggml.tokens",
+        tensvode_loader_gguf::GgufValue::Array(toks),
+    );
+
+    // Token embeddings: strongly separated non-orthogonal/distinct patterns so:
+    // tok 1 peaks strongly on dims (6, 7); tok 2 on dims (0, 1); tok 3 on dims (2, 3).
+    // Include strong amplitude (6.0) on non-rotary dims (2, 3, 6, 7) and rotary dims (0, 1, 4, 5)
+    // so Q*K inner product flips sign cleanly when Q is negated!
+    let mut emb = vec![0.0_f32; vocab * h];
+    // tok 1 -> strong positive on (6, 7)
+    emb[h + 6] = 6.0;
+    emb[h + 7] = 5.5;
+    emb[h + 2] = 0.5;
+    // tok 2 -> strong positive on (0, 1)
+    emb[2 * h] = 6.0;
+    emb[2 * h + 1] = 5.5;
+    emb[2 * h + 4] = 0.5;
+    // tok 3 -> strong positive on (2, 3)
+    emb[3 * h + 2] = 6.0;
+    emb[3 * h + 3] = 5.5;
+    emb[3 * h + 6] = 0.5;
+    for t in [0, 4, 5, 6, 7] {
+        emb[t * h + (t % h)] = 2.0;
+    }
+    w.add_raw_tensor(
+        "token_embd.weight",
+        vec![h, vocab],
+        ggml_type,
+        pack_matrix_bytes(&emb, ggml_type),
+    )
+    .unwrap();
+    w.add_f32_tensor("output_norm.weight", vec![h], &vec![output_norm_scale; h])
+        .unwrap();
+
+    // Identity-like output LM head [H, V]
+    let mut lm_head = vec![0.0_f32; vocab * h];
+    for r in 0..vocab {
+        lm_head[r * h + r] = 1.0;
+    }
+    w.add_raw_tensor(
+        "output.weight",
+        vec![h, vocab],
+        ggml_type,
+        pack_matrix_bytes(&lm_head, ggml_type),
+    )
+    .unwrap();
+
+    let mut eye_h = vec![0.0_f32; h * h];
+    let mut scaled_q = vec![0.0_f32; h * h];
+    let mut zero_h = vec![0.0_f32; h * h];
+    let mut scaled_o = vec![0.0_f32; h * h];
+    for i in 0..h {
+        eye_h[i * h + i] = 1.0;
+        scaled_q[i * h + i] = q_proj_sign * 4.0;
+        scaled_o[i * h + i] = 4.0;
+    }
+    let _ = &mut zero_h;
+
+    for l in 0..2_usize {
+        let p = format!("blk.{l}");
+        w.add_f32_tensor(format!("{p}.attn_norm.weight"), vec![h], &vec![1.0; h])
+            .unwrap();
+        w.add_f32_tensor(format!("{p}.ffn_norm.weight"), vec![h], &vec![1.0; h])
+            .unwrap();
+
+        let (wq, wo) = if l == 0 {
+            (&scaled_q, &scaled_o)
+        } else {
+            (&zero_h, &zero_h)
+        };
+        w.add_raw_tensor(
+            format!("{p}.attn_q.weight"),
+            vec![h, h],
+            ggml_type,
+            pack_matrix_bytes(wq, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.attn_k.weight"),
+            vec![h, h],
+            ggml_type,
+            pack_matrix_bytes(&eye_h, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.attn_v.weight"),
+            vec![h, h],
+            ggml_type,
+            pack_matrix_bytes(&eye_h, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.attn_output.weight"),
+            vec![h, h],
+            ggml_type,
+            pack_matrix_bytes(wo, ggml_type),
+        )
+        .unwrap();
+
+        // Identity router [H, E=8]: expert e gets score x_ffn[e].
+        w.add_raw_tensor(
+            format!("{p}.ffn_gate_inp.weight"),
+            vec![h, exps],
+            ggml_type,
+            pack_matrix_bytes(&eye_h, ggml_type),
+        )
+        .unwrap();
+
+        // Small deterministic expert & shared weights so attention residual controls layer-1 routing cleanly.
+        let exp_gu = vec![0.01_f32; exps * ffn_d * h];
+        let exp_dn = vec![0.01_f32; exps * h * ffn_d];
+        w.add_raw_tensor(
+            format!("{p}.ffn_gate_exps.weight"),
+            vec![h, ffn_d, exps],
+            ggml_type,
+            pack_matrix_bytes(&exp_gu, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.ffn_up_exps.weight"),
+            vec![h, ffn_d, exps],
+            ggml_type,
+            pack_matrix_bytes(&exp_gu, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.ffn_down_exps.weight"),
+            vec![ffn_d, h, exps],
+            ggml_type,
+            pack_matrix_bytes(&exp_dn, ggml_type),
+        )
+        .unwrap();
+
+        let sh_gu = vec![0.01_f32; ffn_d * h];
+        let sh_dn = vec![0.01_f32; h * ffn_d];
+        w.add_raw_tensor(
+            format!("{p}.ffn_gate_shexp.weight"),
+            vec![h, ffn_d],
+            ggml_type,
+            pack_matrix_bytes(&sh_gu, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.ffn_up_shexp.weight"),
+            vec![h, ffn_d],
+            ggml_type,
+            pack_matrix_bytes(&sh_gu, ggml_type),
+        )
+        .unwrap();
+        w.add_raw_tensor(
+            format!("{p}.ffn_down_shexp.weight"),
+            vec![ffn_d, h],
+            ggml_type,
+            pack_matrix_bytes(&sh_dn, ggml_type),
+        )
+        .unwrap();
+        w.add_f32_tensor(
+            format!("{p}.ffn_gate_inp_shexp.weight"),
+            vec![h],
+            &vec![0.0; h],
+        )
+        .unwrap();
+    }
+
+    fs::write(path, w.serialize().unwrap()).unwrap();
+}
+
+#[test]
+fn tv03_tv04_stateful_cpu_session_detects_negated_q_output_norm_and_exact_f32_f16_routing() {
+    use crate::qwen4_domain_profile::StreamingDomainProfiler;
+
+    let base_dir = temp_test_dir("tv03_tv04_stateful");
+    for (label, ggml_type) in [
+        ("f32", GGML_TYPE_F32),
+        ("f16", tensvode_loader_gguf::GGML_TYPE_F16),
+    ] {
+        let pos_q_path = base_dir.join(format!("pos_q_{label}.gguf"));
+        let neg_q_path = base_dir.join(format!("neg_q_{label}.gguf"));
+        let norm2_path = base_dir.join(format!("norm2_{label}.gguf"));
+        write_stateful_qwen4_fixture(&pos_q_path, ggml_type, 1.0, 1.0);
+        write_stateful_qwen4_fixture(&neg_q_path, ggml_type, -1.0, 1.0);
+        write_stateful_qwen4_fixture(&norm2_path, ggml_type, 1.0, 2.0);
+
+        let eng_pos = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+            &pos_q_path,
+            Qwen4MemoryMode::FullResident,
+        )
+        .unwrap();
+        let eng_neg = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+            &neg_q_path,
+            Qwen4MemoryMode::FullResident,
+        )
+        .unwrap();
+        let eng_norm2 = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+            &norm2_path,
+            Qwen4MemoryMode::FullResident,
+        )
+        .unwrap();
+
+        let seq = [TokenId(1), TokenId(2), TokenId(3)];
+        let mut s_pos = eng_pos.new_stateful_cpu_session().unwrap();
+        let mut s_neg = eng_neg.new_stateful_cpu_session().unwrap();
+
+        let mut pos_steps = Vec::new();
+        let mut neg_steps = Vec::new();
+        for (pos, &tok) in seq.iter().enumerate() {
+            pos_steps.push(s_pos.step_token_observed(tok, pos, true).unwrap());
+            neg_steps.push(s_neg.step_token_observed(tok, pos, true).unwrap());
+        }
+
+        // (a1) Token 0 (`pos = 0`): 1-key softmax weight == 1.0 regardless of Q -> matches!
+        let t0_diff = pos_steps[0]
+            .final_hidden
+            .iter()
+            .zip(neg_steps[0].final_hidden.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            t0_diff < 1e-6,
+            "{label}: token 0 should match under Q -> -Q, got diff={t0_diff}"
+        );
+
+        // (a2) Token 1 (`[1, 2]`): stateful KV cache makes Q -> -Q diverge cleanly!
+        let t1_hidden_diff = pos_steps[1]
+            .final_hidden
+            .iter()
+            .zip(neg_steps[1].final_hidden.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let t1_logit_diff = pos_steps[1]
+            .lm_logits
+            .as_ref()
+            .unwrap()
+            .iter()
+            .zip(neg_steps[1].lm_logits.as_ref().unwrap().iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            t1_hidden_diff > 0.1 && t1_logit_diff > 0.1,
+            "{label}: stateful [1, 2] MUST diverge under Q -> -Q (hidden_diff={t1_hidden_diff}, logit_diff={t1_logit_diff})"
+        );
+
+        // (a3) Sequence `[1, 2, 3]`: layer-1 routing matches `[6, 7]`, `[0, 1]`, `[2, 3]` on +I
+        //      and diverges on -I!
+        assert_eq!(pos_steps[0].layer_routes[1].expert_ids, vec![6, 7]);
+        assert_eq!(pos_steps[1].layer_routes[1].expert_ids, vec![0, 1]);
+        assert_eq!(pos_steps[2].layer_routes[1].expert_ids, vec![2, 3]);
+        assert_ne!(
+            pos_steps[2].layer_routes[1].expert_ids, neg_steps[2].layer_routes[1].expert_ids,
+            "{label}: Q -> -Q MUST diverge in layer-1 routing on [1, 2, 3]"
+        );
+
+        // (b) Changing final norm `1 -> 2` diverges in `final_hidden` even when `need_logits == false`!
+        let mut s_n1 = eng_pos.new_stateful_cpu_session().unwrap();
+        let mut s_n2 = eng_norm2.new_stateful_cpu_session().unwrap();
+        let step_n1 = s_n1.step_token_observed(TokenId(1), 0, false).unwrap();
+        let step_n2 = s_n2.step_token_observed(TokenId(1), 0, false).unwrap();
+        assert!(step_n1.lm_logits.is_none());
+        assert!(step_n2.lm_logits.is_none());
+        let norm_diff = step_n1
+            .final_hidden
+            .iter()
+            .zip(step_n2.final_hidden.iter())
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            norm_diff > 0.5,
+            "{label}: output_norm 1->2 MUST diverge in final_hidden even with need_logits=false (diff={norm_diff})"
+        );
+
+        // (c) `profile_domain_tokens` shares the exact same stateful trajectory as `Qwen4CpuEvalSession`.
+        let mut profiler = StreamingDomainProfiler::new(["eval".to_string()]);
+        let count = eng_pos
+            .profile_domain_tokens("eval", &seq, &mut profiler)
+            .unwrap();
+        assert_eq!(count, 3);
+        let l1_prof = profiler.profile(1, "eval").unwrap();
+        assert_eq!(l1_prof.valid_tokens, 3);
+        for eid in [6_usize, 7, 0, 1, 2, 3] {
+            assert_eq!(
+                l1_prof.experts.get(&eid).map(|s| s.hit_count),
+                Some(1),
+                "{label}: profile_domain_tokens must match stateful layer-1 route hits for expert {eid}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn tv18_zero_layer_trace_rejected_and_resident_gpu_engine_blocks_empty_host_session() {
+    // 1. 0-layer trace on a non-empty model MUST NEVER pass equality!
+    assert!(validate_qwen4_trace_counts(2, 0, 0).is_err());
+    assert!(validate_qwen4_trace_counts(2, 2, 0).is_err());
+    assert!(validate_qwen4_trace_counts(2, 0, 2).is_err());
+    assert!(validate_qwen4_trace_counts(0, 0, 0).is_err());
+    assert!(validate_qwen4_trace_counts(2, 2, 2).is_ok());
+
+    // 2. When host layers are moved into a GPU-resident session, CPU stateful session &
+    //    profile_domain_tokens MUST return explicit `CoreError::Unsupported` (never 0 layers!).
+    let full_dir = crate::qwen4_resident_wire::tests::write_full_hc_ple_qwen4exp("tv18_resident");
+    let full_gguf = full_dir.join("qwen4-full-hc-ple.gguf");
+    let eng = Qwen4ExpGgufEngine::open_with_mode_strict(&full_gguf, Qwen4MemoryMode::FullResident)
+        .unwrap();
+    if eng.is_resident_gpu_active() {
+        let sess_err = eng.new_stateful_cpu_session().err().unwrap();
+        assert!(
+            matches!(sess_err, CoreError::Unsupported(_)),
+            "GPU-resident engine must fail new_stateful_cpu_session with Unsupported, got {sess_err:?}"
+        );
+        let mut profiler = crate::qwen4_domain_profile::StreamingDomainProfiler::new(["d"]);
+        let prof_err = eng
+            .profile_domain_tokens("d", &[TokenId(1)], &mut profiler)
+            .unwrap_err();
+        assert!(
+            matches!(prof_err, CoreError::Unsupported(_)),
+            "GPU-resident engine must fail profile_domain_tokens with Unsupported, got {prof_err:?}"
+        );
+    } else {
+        // On CPU-only build, host layers are retained and stateful session returns all 2 layers.
+        let mut sess = eng.new_stateful_cpu_session().unwrap();
+        let step = sess.step_token_observed(TokenId(1), 0, false).unwrap();
+        assert_eq!(step.layer_routes.len(), 2);
+    }
+
+    let _ = fs::remove_dir_all(&full_dir);
 }

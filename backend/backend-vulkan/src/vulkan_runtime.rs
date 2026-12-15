@@ -286,6 +286,17 @@ struct VkSlotMeta {
     lru_tick: u64,
 }
 
+struct BatchPinUploadUndo {
+    slot_idx: usize,
+    new_key: ExpertSlotKey,
+    prev_key: Option<ExpertSlotKey>,
+    prev_key_digest: u64,
+    prev_generation: u64,
+    prev_lru_tick: u64,
+    prev_pending_reclaim: bool,
+    prev_bytes: Vec<u8>,
+}
+
 enum BatchPinUndo {
     Hit {
         slot_idx: usize,
@@ -293,16 +304,7 @@ enum BatchPinUndo {
         prev_lru_tick: u64,
         prev_pending_reclaim: bool,
     },
-    Upload {
-        slot_idx: usize,
-        new_key: ExpertSlotKey,
-        prev_key: Option<ExpertSlotKey>,
-        prev_key_digest: u64,
-        prev_generation: u64,
-        prev_lru_tick: u64,
-        prev_pending_reclaim: bool,
-        prev_bytes: Vec<u8>,
-    },
+    Upload(Box<BatchPinUploadUndo>),
 }
 
 /// Bounded Vulkan physical expert slot table (`0..max_slots`) with content/surgery/domain-scoped
@@ -541,7 +543,7 @@ impl VulkanDeviceExpertMap {
                 self.key_to_slot.insert(key.clone(), victim);
                 self.bind_uploads = self.bind_uploads.saturating_add(1);
 
-                undo_log.push(BatchPinUndo::Upload {
+                undo_log.push(BatchPinUndo::Upload(Box::new(BatchPinUploadUndo {
                     slot_idx: victim,
                     new_key: key.clone(),
                     prev_key,
@@ -550,7 +552,7 @@ impl VulkanDeviceExpertMap {
                     prev_lru_tick,
                     prev_pending_reclaim,
                     prev_bytes,
-                });
+                })));
                 tokens.push(SlotLeaseToken {
                     slot_id: victim as u32,
                     key_digest: digest,
@@ -576,16 +578,17 @@ impl VulkanDeviceExpertMap {
                         slot.lru_tick = prev_lru_tick;
                         slot.pending_reclaim = prev_pending_reclaim;
                     }
-                    BatchPinUndo::Upload {
-                        slot_idx,
-                        new_key,
-                        prev_key,
-                        prev_key_digest,
-                        prev_generation,
-                        prev_lru_tick,
-                        prev_pending_reclaim,
-                        prev_bytes,
-                    } => {
+                    BatchPinUndo::Upload(upload) => {
+                        let BatchPinUploadUndo {
+                            slot_idx,
+                            new_key,
+                            prev_key,
+                            prev_key_digest,
+                            prev_generation,
+                            prev_lru_tick,
+                            prev_pending_reclaim,
+                            prev_bytes,
+                        } = *upload;
                         self.key_to_slot.remove(&new_key);
                         let off = slot_idx * self.slot_stride_bytes;
                         self.slab[off..off + self.slot_stride_bytes].copy_from_slice(&prev_bytes);
@@ -1246,8 +1249,14 @@ mod tests {
         let (reclaimed_now, deferred) = map.notify_memory_pressure();
         assert_eq!(reclaimed_now, 0);
         assert_eq!(deferred, 2);
-        assert_eq!(map.read_slot_with_lease(lease_old).unwrap(), w_v1.as_slice());
-        assert_eq!(map.read_slot_with_lease(lease_new).unwrap(), w_v2.as_slice());
+        assert_eq!(
+            map.read_slot_with_lease(lease_old).unwrap(),
+            w_v1.as_slice()
+        );
+        assert_eq!(
+            map.read_slot_with_lease(lease_new).unwrap(),
+            w_v2.as_slice()
+        );
 
         // Retiring both leases completes deferred reclaim cleanly.
         map.retire_with_lease(lease_old).unwrap();
@@ -1346,11 +1355,17 @@ mod tests {
         assert_eq!(single.active_in_flight_leases(), 1);
         assert_eq!(single.slot_generation(0), Some(3));
         assert_eq!(single.slot_key(0), Some(&k1));
-        assert_eq!(single.read_slot_with_lease(tok_gen3).unwrap(), good_b.as_slice());
+        assert_eq!(
+            single.read_slot_with_lease(tok_gen3).unwrap(),
+            good_b.as_slice()
+        );
 
         // Reading with stale gen-2 lease is also rejected.
         assert_eq!(
-            single.read_slot_with_lease(tok_gen2).unwrap_err().compose_code(),
+            single
+                .read_slot_with_lease(tok_gen2)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::StaleSnapshot)
         );
 
@@ -1361,7 +1376,10 @@ mod tests {
 
         // Duplicate retire of gen-3 token is also rejected cleanly.
         assert_eq!(
-            single.retire_with_lease(tok_gen3).unwrap_err().compose_code(),
+            single
+                .retire_with_lease(tok_gen3)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::StaleSnapshot)
         );
         assert_eq!(single.rejected_stale_retires(), 2);

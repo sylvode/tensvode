@@ -4,6 +4,10 @@
 use std::collections::BTreeMap;
 
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use tensvode_cuda_device::SmVersion;
+
+use crate::cuda_device_receipt::{CudaActualBackend, CudaDeviceReceipt, DeviceExecutionMode};
+use crate::cuda_resident::CudaResidentPrecision;
 
 /// CUDA Graph cache isolation key ensuring changing plan or loop depth NEVER replays a stale graph.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -59,7 +63,8 @@ impl CudaInkling2TapPlan {
     }
 }
 
-/// Two-phase state, KV/slot, and graph-epoch coordinator for CUDA Inkling 2 sessions (`C12`/`A3.08`).
+/// Two-phase state, KV/slot, live-device proof, and graph-epoch coordinator for CUDA Inkling 2
+/// sessions (`C12`/`A3.08`/`TV-16`).
 #[derive(Clone, Debug, Default)]
 pub struct CudaInkling2TxnCoordinator {
     pub committed_pos: usize,
@@ -73,6 +78,11 @@ pub struct CudaInkling2TxnCoordinator {
     pub accumulated_tap_bytes: usize,
     pub rollback_count: u64,
     pub last_rollback_clean: bool,
+    pub execution_mode: DeviceExecutionMode,
+    pub live_device_probe_ok: bool,
+    pub live_kernel_launches: u64,
+    pub numerical_max_abs_diff: Option<f64>,
+    pub world_gpu_count: usize,
 }
 
 impl CudaInkling2TxnCoordinator {
@@ -182,6 +192,63 @@ impl CudaInkling2TxnCoordinator {
             && self.accumulated_tap_bytes == 0
             && (self.rollback_count == 0 || self.last_rollback_clean)
     }
+
+    /// Records verified live NVIDIA GPU execution metrics on this coordinator (`TV-16`).
+    /// Transitions `execution_mode` to [`DeviceExecutionMode::LiveNvidiaGpu`] ONLY when a live
+    /// device probe succeeded, at least one kernel launch occurred, and `world_gpu_count >= 1`.
+    pub fn record_live_gpu_execution(
+        &mut self,
+        live_device_probe_ok: bool,
+        launches: u64,
+        numerical_max_abs_diff: Option<f64>,
+        world_gpu_count: usize,
+    ) {
+        self.live_device_probe_ok = live_device_probe_ok;
+        self.live_kernel_launches = self.live_kernel_launches.saturating_add(launches);
+        self.numerical_max_abs_diff = numerical_max_abs_diff;
+        self.world_gpu_count = world_gpu_count;
+        if live_device_probe_ok && self.live_kernel_launches > 0 && world_gpu_count >= 1 {
+            self.execution_mode = DeviceExecutionMode::LiveNvidiaGpu;
+        } else {
+            self.execution_mode = DeviceExecutionMode::HostUnitOnly;
+        }
+    }
+
+    /// Emits a structured [`CudaDeviceReceipt`] reflecting whether this coordinator executed on
+    /// real live NVIDIA GPU hardware or strictly in host-only unit mode (`TV-16`).
+    #[must_use]
+    pub fn build_device_receipt(
+        &self,
+        device_name: impl Into<String>,
+        sm_version: SmVersion,
+        precision: CudaResidentPrecision,
+    ) -> CudaDeviceReceipt {
+        if self.execution_mode != DeviceExecutionMode::LiveNvidiaGpu {
+            return CudaDeviceReceipt::host_unit_only(
+                sm_version,
+                precision,
+                self.is_rollback_clean(),
+            );
+        }
+        CudaDeviceReceipt {
+            device_name: device_name.into(),
+            sm_version,
+            precision,
+            execution_mode: DeviceExecutionMode::LiveNvidiaGpu,
+            live_device_probe_ok: self.live_device_probe_ok,
+            live_kernel_launches: self.live_kernel_launches,
+            numerical_max_abs_diff: self.numerical_max_abs_diff,
+            world_gpu_count: self.world_gpu_count,
+            kernel_dispatches: self.live_kernel_launches,
+            actual_backend: CudaActualBackend::NvidiaCudaGpu,
+            layer_diffs: Vec::new(),
+            bytes_transferred: self.accumulated_tap_bytes as u64,
+            lm_head_invocations: self.lm_head_gemv_calls,
+            tap_rollback_clean: self.is_rollback_clean(),
+            event_fences: self.graph_rebuilds.max(1),
+            step_control: None,
+        }
+    }
 }
 
 /// RAII transactional staging guard for CUDA Inkling 2 steps (`A3.08`).
@@ -228,6 +295,7 @@ impl Drop for CudaInkling2TapStageGuard<'_> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::cuda_device_receipt::{CudaReceiptExpectation, verify_cuda_receipt_authentic};
 
     #[test]
     fn cuda_graph_cache_key_isolates_loop_depths_and_rolls_back_atomically() {
@@ -252,5 +320,67 @@ mod tests {
         coord.rollback();
         assert_eq!(coord.committed_pos, 0);
         assert_eq!(coord.lm_head_gemv_calls, 0);
+
+        // TV-16: Host-only unit execution MUST NOT claim live CUDA GPU release eligibility.
+        assert_eq!(coord.execution_mode, DeviceExecutionMode::HostUnitOnly);
+        let host_receipt = coord.build_device_receipt(
+            "Tesla V100-SXM2-32GB",
+            SmVersion::VOLTA_SM70,
+            CudaResidentPrecision::Fp16,
+        );
+        assert_eq!(
+            host_receipt.execution_mode,
+            DeviceExecutionMode::HostUnitOnly
+        );
+        assert_eq!(host_receipt.live_kernel_launches, 0);
+        assert!(!host_receipt.is_release_eligible_for_cuda_gpu());
+        assert_eq!(
+            verify_cuda_receipt_authentic(&host_receipt, &CudaReceiptExpectation::default())
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::BackendFallback)
+        );
+
+        // Recording zero live launches keeps coordinator strictly HostUnitOnly.
+        coord.record_live_gpu_execution(true, 0, Some(1e-5), 1);
+        assert_eq!(coord.execution_mode, DeviceExecutionMode::HostUnitOnly);
+        assert!(
+            !coord
+                .build_device_receipt(
+                    "Tesla V100-SXM2-32GB",
+                    SmVersion::VOLTA_SM70,
+                    CudaResidentPrecision::Fp16
+                )
+                .is_release_eligible_for_cuda_gpu()
+        );
+
+        // Live single-GPU (V04) passes single-GPU release gate and fails multi-GPU (V05) gate.
+        coord.record_live_gpu_execution(true, 12, Some(2e-4), 1);
+        let v04_receipt = coord.build_device_receipt(
+            "Tesla V100-SXM2-32GB",
+            SmVersion::VOLTA_SM70,
+            CudaResidentPrecision::Fp16,
+        );
+        assert!(v04_receipt.is_release_eligible_for_cuda_gpu());
+        assert!(v04_receipt.is_release_eligible_for_v04_single_gpu());
+        assert!(!v04_receipt.is_release_eligible_for_v05_multi_gpu());
+        verify_cuda_receipt_authentic(&v04_receipt, &CudaReceiptExpectation::default()).unwrap();
+
+        // Live multi-GPU (V05, world_gpu_count >= 2) passes both V04 and V05 gates.
+        coord.record_live_gpu_execution(true, 12, Some(2e-4), 2);
+        let v05_receipt = coord.build_device_receipt(
+            "NVIDIA H100 80GB HBM3",
+            SmVersion::HOPPER_SM90,
+            CudaResidentPrecision::Fp8E4M3,
+        );
+        assert!(v05_receipt.is_release_eligible_for_v05_multi_gpu());
+        verify_cuda_receipt_authentic(
+            &v05_receipt,
+            &CudaReceiptExpectation {
+                min_world_gpu_count: 2,
+                ..CudaReceiptExpectation::default()
+            },
+        )
+        .unwrap();
     }
 }

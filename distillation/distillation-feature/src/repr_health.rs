@@ -290,7 +290,9 @@ pub fn evaluate_paired_repr_health(
         let valid_count = valid_rows.len();
         let d = cap.activations.first().map_or(0, Vec::len);
         if d == 0 {
-            return Err(CoreError::InvalidLayout("site capture has zero channel dim"));
+            return Err(CoreError::InvalidLayout(
+                "site capture has zero channel dim",
+            ));
         }
 
         let activation_energy = if valid_count == 0 {
@@ -330,11 +332,8 @@ pub fn evaluate_paired_repr_health(
             (dead as f64) / (d as f64)
         };
 
-        let (cov_eigs, eff_rank, cov_trace) = exact_centered_covariance_spectrum(
-            &valid_rows,
-            cfg.max_gram_dim,
-            cfg.max_gram_work,
-        )?;
+        let (cov_eigs, eff_rank, cov_trace) =
+            exact_centered_covariance_spectrum(&valid_rows, cfg.max_gram_dim, cfg.max_gram_work)?;
 
         let grad_norm = match cap.gradients {
             Some(grads) => {

@@ -19,9 +19,7 @@ use tensvode_core_types::DeviceId;
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     not(feature = "cuda")
 ))]
-use tensvode_loader_gguf::{
-    GGML_TYPE_BF16, GGML_TYPE_F16, GgufValue, decode_ggml_bytes_to_f32,
-};
+use tensvode_loader_gguf::{GGML_TYPE_BF16, GGML_TYPE_F16, GgufValue, decode_ggml_bytes_to_f32};
 #[cfg(any(
     all(any(target_os = "macos", target_os = "ios"), feature = "metal"),
     not(feature = "cuda")

@@ -5,10 +5,10 @@
 //! - Exact Gated DeltaNet recurrent step with modulo K/V head mapping and post-norm sigmoid gate
 //! - Softmax-before-TopK sparse MoE expert routing
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_loader_gguf::{GgufValue, ShardedGgufReader};
+use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use tensvode_loader_gguf::{GgufValue, ShardedGgufReader, ggml_tensor_byte_len};
 
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, dot_f32, matvec_quantized, read_optional_1d_f32, rms_norm_f32,
@@ -303,13 +303,14 @@ pub(crate) struct PleConfig {
 
 impl PleConfig {
     /// Extracts PLE N-gram configuration from GGUF metadata. Returns `None` when
-    /// `qwen4exp.ple.layers` is absent or empty.
+    /// both `qwen4exp.ple.layers` and `qwen4exp.ple_layer_indices` are absent or empty.
     #[must_use]
     pub(crate) fn from_metadata(
         metadata: &BTreeMap<String, GgufValue>,
         fallback_head_dim: usize,
     ) -> Option<Self> {
-        let layers_u64 = metadata_u64_array(metadata, "qwen4exp.ple.layers")?;
+        let layers_u64 = metadata_u64_array(metadata, "qwen4exp.ple.layers")
+            .or_else(|| metadata_u64_array(metadata, "qwen4exp.ple_layer_indices"))?;
         if layers_u64.is_empty() {
             return None;
         }
@@ -407,6 +408,458 @@ pub(crate) fn compute_ple_ngram_rows(
     rows
 }
 
+/// Structured localization of a missing or shape/dtype-corrupted Qwen4 PLE item (`TV-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Qwen4PleIssue {
+    pub layer: Option<usize>,
+    pub tensor_name: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl Qwen4PleIssue {
+    pub(crate) fn to_core_error(&self) -> CoreError {
+        CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::WeightDigest,
+            "",
+            self.layer.map(|l| format!("blk.{l}")),
+            Some(self.tensor_name.clone()),
+            self.expected.clone(),
+            self.actual.clone(),
+            "restore missing or invalid Qwen4 PLE tensor/metadata before strict load",
+        ))
+    }
+
+    pub(crate) fn to_missing_entry(&self) -> String {
+        match self.layer {
+            Some(l) => format!(
+                "blk.{l}: ple ({}: expected {}, got {})",
+                self.tensor_name, self.expected, self.actual
+            ),
+            None => format!(
+                "global: ple ({}: expected {}, got {})",
+                self.tensor_name, self.expected, self.actual
+            ),
+        }
+    }
+}
+
+/// Joint metadata + tensor-name audit result for Qwen4 Per-Layer Embeddings (`TV-13`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Qwen4PleAudit {
+    pub ple_layers: Vec<usize>,
+    pub issues: Vec<Qwen4PleIssue>,
+}
+
+const PLE_LAYER_TENSOR_SUFFIXES: &[&str] = &[
+    "ple_key.weight",
+    "ple_value.weight",
+    "ple_norm_key.weight",
+    "ple_norm_query.weight",
+    "ple_norm_conv.weight",
+    "ple_conv1d.weight",
+];
+
+fn check_ggml_tensor_layout(
+    loc: &tensvode_loader_gguf::ShardedTensorLocation,
+) -> Result<(), String> {
+    if loc.dims.is_empty() || loc.dims.contains(&0) {
+        return Err(format!("invalid dims {:?}", loc.dims));
+    }
+    let row_bytes = ggml_tensor_byte_len(loc.ggml_type, loc.dims[0])
+        .map_err(|e| format!("unsupported or invalid ggml_type {}: {e}", loc.ggml_type))?;
+    let outer: usize = loc.dims[1..]
+        .iter()
+        .copied()
+        .try_fold(1_usize, usize::checked_mul)
+        .ok_or_else(|| "dimension product overflow".to_string())?;
+    let expected_bytes = row_bytes
+        .checked_mul(outer)
+        .ok_or_else(|| "byte length overflow".to_string())?;
+    if loc.byte_len != expected_bytes {
+        return Err(format!(
+            "byte_len {} != expected {} for ggml_type {} dims {:?}",
+            loc.byte_len, expected_bytes, loc.ggml_type, loc.dims
+        ));
+    }
+    Ok(())
+}
+
+/// Jointly discovers declared PLE layers from BOTH GGUF metadata (`qwen4exp.ple.*` /
+/// `qwen4exp.ple_layer_indices` / `qwen4exp.embedding_length_per_layer_input`) and actual
+/// tensor names (`per_layer_token_embd.weight`, `blk.<L>.ple_*`), then verifies EVERY
+/// accompanying PLE tensor, dtype, and shape (`TV-13`).
+#[must_use]
+pub(crate) fn audit_qwen4_ple(
+    reader: &ShardedGgufReader,
+    main_layers: usize,
+    hidden_dim: usize,
+    hc_streams: usize,
+    vocab_size: usize,
+) -> Qwen4PleAudit {
+    let meta = reader.metadata();
+    let has_ple_metadata = meta.keys().any(|k| {
+        k.starts_with("qwen4exp.ple.")
+            || k == "qwen4exp.ple_layer_indices"
+            || k == "qwen4exp.embedding_length_per_layer_input"
+    });
+
+    let mut meta_layers = BTreeSet::new();
+    for key in ["qwen4exp.ple.layers", "qwen4exp.ple_layer_indices"] {
+        if let Some(arr) = metadata_u64_array(meta, key) {
+            for v in arr {
+                if let Ok(idx) = usize::try_from(v) {
+                    meta_layers.insert(idx);
+                }
+            }
+        }
+    }
+
+    let mut tensor_layers = BTreeSet::new();
+    for name in reader.tensor_names() {
+        if let Some(rest) = name.strip_prefix("blk.") {
+            if let Some((l_str, suffix)) = rest.split_once('.') {
+                if let Ok(layer_idx) = l_str.parse::<usize>() {
+                    if PLE_LAYER_TENSOR_SUFFIXES.contains(&suffix)
+                        || matches!(suffix, "ple_inp_gate.weight" | "inp_gate.weight")
+                    {
+                        tensor_layers.insert(layer_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    let ple_embd_loc = reader.tensor_info("per_layer_token_embd.weight");
+    let mut joint_layers: BTreeSet<usize> = meta_layers.union(&tensor_layers).copied().collect();
+
+    // Legacy synthetic fallback table: ONLY `per_layer_token_embd.weight` with no `qwen4exp.ple.*`
+    // metadata and no `blk.*.ple_*` tensors, shaped `[ple_per_layer * main_layers, vocab_size]`.
+    let is_legacy_table_only = !has_ple_metadata
+        && joint_layers.is_empty()
+        && ple_embd_loc.is_some_and(|loc| {
+            loc.dims.len() == 2
+                && main_layers > 0
+                && vocab_size > 0
+                && loc.dims[1] == vocab_size
+                && loc.dims[0] > 0
+                && loc.dims[0] % main_layers == 0
+                && check_ggml_tensor_layout(loc).is_ok()
+        });
+    if is_legacy_table_only
+        || (!has_ple_metadata && joint_layers.is_empty() && ple_embd_loc.is_none())
+    {
+        return Qwen4PleAudit::default();
+    }
+
+    let mut issues = Vec::new();
+    let fallback_row_elems = ple_embd_loc
+        .and_then(|loc| loc.dims.first().copied())
+        .unwrap_or(0);
+    let ple_cfg = PleConfig::from_metadata(meta, fallback_row_elems);
+
+    if ple_cfg.is_none() {
+        let missing_keys: Vec<&str> = [
+            ("qwen4exp.ple.layers", !meta_layers.is_empty()),
+            (
+                "qwen4exp.ple.ngram_size",
+                metadata_usize(meta, "qwen4exp.ple.ngram_size").is_some_and(|v| v >= 2),
+            ),
+            (
+                "qwen4exp.ple.heads_per_ngram",
+                metadata_usize(meta, "qwen4exp.ple.heads_per_ngram").is_some_and(|v| v > 0),
+            ),
+            (
+                "qwen4exp.ple.conv_kernel",
+                metadata_usize(meta, "qwen4exp.ple.conv_kernel").is_some_and(|v| v > 0),
+            ),
+            (
+                "qwen4exp.ple.eos_token_id",
+                metadata_i64(meta, "qwen4exp.ple.eos_token_id").is_some(),
+            ),
+            (
+                "qwen4exp.ple.layer_multipliers",
+                metadata_u64_array(meta, "qwen4exp.ple.layer_multipliers")
+                    .is_some_and(|a| !a.is_empty()),
+            ),
+            (
+                "qwen4exp.ple.head_offsets",
+                metadata_u64_array(meta, "qwen4exp.ple.head_offsets")
+                    .is_some_and(|a| !a.is_empty()),
+            ),
+            (
+                "qwen4exp.ple.head_vocab_sizes",
+                metadata_u64_array(meta, "qwen4exp.ple.head_vocab_sizes")
+                    .is_some_and(|a| !a.is_empty() && !a.contains(&0)),
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(k, ok)| (!ok).then_some(k))
+        .collect();
+        let key_desc = if missing_keys.is_empty() {
+            "qwen4exp.ple.*".to_string()
+        } else {
+            missing_keys.join(", ")
+        };
+        issues.push(Qwen4PleIssue {
+            layer: None,
+            tensor_name: key_desc,
+            expected: "complete valid qwen4exp.ple.* metadata".to_string(),
+            actual: "missing or invalid PLE metadata".to_string(),
+        });
+    }
+
+    if joint_layers.is_empty() {
+        issues.push(Qwen4PleIssue {
+            layer: None,
+            tensor_name: "qwen4exp.ple.layers".to_string(),
+            expected: "at least one PLE layer index in [0..main_layers)".to_string(),
+            actual: "empty PLE layer set while PLE metadata/table is present".to_string(),
+        });
+    }
+
+    for &l in &joint_layers {
+        if l >= main_layers {
+            issues.push(Qwen4PleIssue {
+                layer: Some(l),
+                tensor_name: format!("blk.{l}.ple_*"),
+                expected: format!("layer index < main_layers ({main_layers})"),
+                actual: format!("out-of-range PLE layer index {l}"),
+            });
+        }
+        if !meta_layers.is_empty() && !meta_layers.contains(&l) {
+            issues.push(Qwen4PleIssue {
+                layer: Some(l),
+                tensor_name: format!("blk.{l}.ple_*"),
+                expected: format!("layer {l} declared in qwen4exp.ple.layers ({meta_layers:?})"),
+                actual: format!("undeclared PLE tensors present on blk.{l}"),
+            });
+        }
+    }
+
+    // Validate per_layer_token_embd.weight table.
+    let mut verified_ple_row_elems: Option<usize> = None;
+    match ple_embd_loc {
+        None => {
+            issues.push(Qwen4PleIssue {
+                layer: None,
+                tensor_name: "per_layer_token_embd.weight".to_string(),
+                expected: "2D [ple_head_dim, table_rows] embedding table".to_string(),
+                actual: "missing".to_string(),
+            });
+        }
+        Some(loc) => {
+            if let Err(reason) = check_ggml_tensor_layout(loc) {
+                issues.push(Qwen4PleIssue {
+                    layer: None,
+                    tensor_name: "per_layer_token_embd.weight".to_string(),
+                    expected: "valid GGML 2D PLE embedding table".to_string(),
+                    actual: reason,
+                });
+            } else if loc.dims.len() != 2 {
+                issues.push(Qwen4PleIssue {
+                    layer: None,
+                    tensor_name: "per_layer_token_embd.weight".to_string(),
+                    expected: "2D [ple_head_dim, table_rows]".to_string(),
+                    actual: format!("{:?}", loc.dims),
+                });
+            } else {
+                let (row_elems, table_rows) = (loc.dims[0], loc.dims[1]);
+                verified_ple_row_elems = Some(row_elems);
+                if let Some(ref cfg) = ple_cfg {
+                    if cfg.head_dim > 0 && row_elems != cfg.head_dim {
+                        issues.push(Qwen4PleIssue {
+                            layer: None,
+                            tensor_name: "per_layer_token_embd.weight".to_string(),
+                            expected: format!("dim[0] == ple_head_dim ({})", cfg.head_dim),
+                            actual: format!("{:?}", loc.dims),
+                        });
+                    }
+                    let min_rows = cfg
+                        .head_offsets
+                        .iter()
+                        .zip(cfg.head_vocab_sizes.iter())
+                        .take(cfg.n_heads)
+                        .map(|(&off, &sz)| off.saturating_add(sz))
+                        .max()
+                        .unwrap_or(0);
+                    if (table_rows as u64) < min_rows {
+                        issues.push(Qwen4PleIssue {
+                            layer: None,
+                            tensor_name: "per_layer_token_embd.weight".to_string(),
+                            expected: format!(
+                                "dim[1] >= {min_rows} (max head_offset + head_vocab_size)"
+                            ),
+                            actual: format!("dim[1] == {table_rows}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let hc_dim = hc_streams.max(1).saturating_mul(hidden_dim);
+    let expected_ple_in_dim = ple_cfg.as_ref().and_then(|cfg| {
+        let hd = verified_ple_row_elems.unwrap_or(cfg.head_dim);
+        (hd > 0).then(|| cfg.n_heads.saturating_mul(hd))
+    });
+    let expected_conv_k = ple_cfg.as_ref().map(|c| c.conv_kernel);
+
+    // Check EVERY required accompanying PLE tensor + dtype + shape on EVERY declared PLE layer.
+    for &l in &joint_layers {
+        let prefix = format!("blk.{l}");
+        let key_name = format!("{prefix}.ple_key.weight");
+        let val_name = format!("{prefix}.ple_value.weight");
+        let nk_name = format!("{prefix}.ple_norm_key.weight");
+        let nq_name = format!("{prefix}.ple_norm_query.weight");
+        let nc_name = format!("{prefix}.ple_norm_conv.weight");
+        let conv_name = format!("{prefix}.ple_conv1d.weight");
+
+        // 1) ple_key.weight: 2D [ple_in_dim, hc_dim]
+        match reader.tensor_info(&key_name) {
+            None => issues.push(Qwen4PleIssue {
+                layer: Some(l),
+                tensor_name: key_name,
+                expected: match expected_ple_in_dim {
+                    Some(id) => format!("2D [{id}, {hc_dim}]"),
+                    None => format!("2D [ple_in_dim, {hc_dim}]"),
+                },
+                actual: "missing".to_string(),
+            }),
+            Some(loc) => {
+                if let Err(reason) = check_ggml_tensor_layout(loc) {
+                    issues.push(Qwen4PleIssue {
+                        layer: Some(l),
+                        tensor_name: key_name,
+                        expected: "valid GGML 2D ple_key.weight".to_string(),
+                        actual: reason,
+                    });
+                } else if loc.dims.len() != 2
+                    || (hc_dim > 0 && loc.dims[1] != hc_dim)
+                    || expected_ple_in_dim.is_some_and(|id| loc.dims[0] != id)
+                {
+                    issues.push(Qwen4PleIssue {
+                        layer: Some(l),
+                        tensor_name: key_name,
+                        expected: match expected_ple_in_dim {
+                            Some(id) => format!("2D [{id}, {hc_dim}]"),
+                            None => format!("2D [ple_in_dim, {hc_dim}]"),
+                        },
+                        actual: format!("{:?}", loc.dims),
+                    });
+                }
+            }
+        }
+
+        // 2) ple_value.weight: 2D [ple_in_dim, hidden_dim]
+        match reader.tensor_info(&val_name) {
+            None => issues.push(Qwen4PleIssue {
+                layer: Some(l),
+                tensor_name: val_name,
+                expected: match expected_ple_in_dim {
+                    Some(id) => format!("2D [{id}, {hidden_dim}]"),
+                    None => format!("2D [ple_in_dim, {hidden_dim}]"),
+                },
+                actual: "missing".to_string(),
+            }),
+            Some(loc) => {
+                if let Err(reason) = check_ggml_tensor_layout(loc) {
+                    issues.push(Qwen4PleIssue {
+                        layer: Some(l),
+                        tensor_name: val_name,
+                        expected: "valid GGML 2D ple_value.weight".to_string(),
+                        actual: reason,
+                    });
+                } else if loc.dims.len() != 2
+                    || (hidden_dim > 0 && loc.dims[1] != hidden_dim)
+                    || expected_ple_in_dim.is_some_and(|id| loc.dims[0] != id)
+                {
+                    issues.push(Qwen4PleIssue {
+                        layer: Some(l),
+                        tensor_name: val_name,
+                        expected: match expected_ple_in_dim {
+                            Some(id) => format!("2D [{id}, {hidden_dim}]"),
+                            None => format!("2D [ple_in_dim, {hidden_dim}]"),
+                        },
+                        actual: format!("{:?}", loc.dims),
+                    });
+                }
+            }
+        }
+
+        // 3-5) ple_norm_key, ple_norm_query, ple_norm_conv: 1D [hc_dim]
+        for norm_name in [nk_name, nq_name, nc_name] {
+            match reader.tensor_info(&norm_name) {
+                None => issues.push(Qwen4PleIssue {
+                    layer: Some(l),
+                    tensor_name: norm_name,
+                    expected: format!("1D [{hc_dim}]"),
+                    actual: "missing".to_string(),
+                }),
+                Some(loc) => {
+                    if let Err(reason) = check_ggml_tensor_layout(loc) {
+                        issues.push(Qwen4PleIssue {
+                            layer: Some(l),
+                            tensor_name: norm_name,
+                            expected: format!("valid GGML 1D [{hc_dim}]"),
+                            actual: reason,
+                        });
+                    } else if loc.dims.len() != 1 || (hc_dim > 0 && loc.dims[0] != hc_dim) {
+                        issues.push(Qwen4PleIssue {
+                            layer: Some(l),
+                            tensor_name: norm_name,
+                            expected: format!("1D [{hc_dim}]"),
+                            actual: format!("{:?}", loc.dims),
+                        });
+                    }
+                }
+            }
+        }
+
+        // 6) ple_conv1d.weight: [conv_kernel, hc_dim] or 1D [conv_kernel * hc_dim]
+        match reader.tensor_info(&conv_name) {
+            None => issues.push(Qwen4PleIssue {
+                layer: Some(l),
+                tensor_name: conv_name,
+                expected: match expected_conv_k {
+                    Some(k) => format!("[{k}, {hc_dim}]"),
+                    None => format!("[conv_kernel, {hc_dim}]"),
+                },
+                actual: "missing".to_string(),
+            }),
+            Some(loc) => {
+                if let Err(reason) = check_ggml_tensor_layout(loc) {
+                    issues.push(Qwen4PleIssue {
+                        layer: Some(l),
+                        tensor_name: conv_name,
+                        expected: "valid GGML ple_conv1d.weight".to_string(),
+                        actual: reason,
+                    });
+                } else if let Some(k) = expected_conv_k {
+                    let expected_elems = k.saturating_mul(hc_dim);
+                    let shape_ok = (loc.dims == [k, hc_dim])
+                        || (loc.dims.len() == 1 && loc.dims[0] == expected_elems);
+                    if hc_dim > 0 && !shape_ok {
+                        issues.push(Qwen4PleIssue {
+                            layer: Some(l),
+                            tensor_name: conv_name,
+                            expected: format!("[{k}, {hc_dim}]"),
+                            actual: format!("{:?}", loc.dims),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Keep valid layers sorted.
+    joint_layers.retain(|&l| l < main_layers);
+    Qwen4PleAudit {
+        ple_layers: joint_layers.into_iter().collect(),
+        issues,
+    }
+}
+
 /// Weights for a Layer-1 (or configured) Per-Layer Embedding (PLE) block.
 #[derive(Clone, Debug)]
 pub(crate) struct PleLayerWeights {
@@ -421,39 +874,119 @@ pub(crate) struct PleLayerWeights {
 }
 
 impl PleLayerWeights {
-    /// Loads all PLE projection, norm, and conv1d weights for `layer_idx`, returning `Ok(None)`
-    /// if `blk.{layer_idx}.ple_key.weight` is absent.
-    pub(crate) fn try_from_reader(
+    /// Strictly loads ALL 6 required PLE weights for `layer_idx`, failing closed with exact
+    /// layer & tensor localization if ANY tensor is missing or dimension-mismatched (`TV-13`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_reader_strict(
         reader: &ShardedGgufReader,
         layer_idx: usize,
         conv_kernel: usize,
         ngram_size: usize,
-    ) -> CoreResult<Option<Self>> {
+        expected_ple_in_dim: usize,
+        hidden_dim: usize,
+        hc_dim: usize,
+    ) -> CoreResult<Self> {
         let prefix = format!("blk.{layer_idx}");
-        let Some(key) =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ple_key.weight"))?
-        else {
-            return Ok(None);
+        let missing_err = |tensor_name: String, expected: String| {
+            CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::WeightDigest,
+                "",
+                Some(prefix.clone()),
+                Some(tensor_name),
+                expected,
+                "missing",
+                "restore missing Qwen4 PLE tensor before strict load",
+            ))
         };
-        let value =
-            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ple_value.weight"))?;
-        let norm_key = read_optional_1d_f32(reader, &format!("{prefix}.ple_norm_key.weight"))?
-            .ok_or(CoreError::ArtifactCorrupted(
-                "PLE layer missing ple_norm_key.weight",
-            ))?;
-        let norm_query = read_optional_1d_f32(reader, &format!("{prefix}.ple_norm_query.weight"))?
-            .ok_or(CoreError::ArtifactCorrupted(
-                "PLE layer missing ple_norm_query.weight",
-            ))?;
-        let norm_conv = read_optional_1d_f32(reader, &format!("{prefix}.ple_norm_conv.weight"))?
-            .ok_or(CoreError::ArtifactCorrupted(
-                "PLE layer missing ple_norm_conv.weight",
-            ))?;
-        let conv1d = read_optional_1d_f32(reader, &format!("{prefix}.ple_conv1d.weight"))?.ok_or(
-            CoreError::ArtifactCorrupted("PLE layer missing ple_conv1d.weight"),
-        )?;
+        let shape_err = |tensor_name: String, expected: String, actual: String| {
+            CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                "",
+                Some(prefix.clone()),
+                Some(tensor_name),
+                expected,
+                actual,
+                "verify Qwen4 PLE tensor shape matches model dimensions",
+            ))
+        };
 
-        Ok(Some(Self {
+        let key_name = format!("{prefix}.ple_key.weight");
+        let key = QuantizedGgmlMatrix::try_from_reader(reader, &key_name)?.ok_or_else(|| {
+            missing_err(
+                key_name.clone(),
+                format!("2D [{expected_ple_in_dim}, {hc_dim}]"),
+            )
+        })?;
+        if (expected_ple_in_dim > 0 && key.in_dim != expected_ple_in_dim) || key.out_dim != hc_dim {
+            return Err(shape_err(
+                key_name,
+                format!("2D [{expected_ple_in_dim}, {hc_dim}]"),
+                format!("2D [{}, {}]", key.in_dim, key.out_dim),
+            ));
+        }
+
+        let val_name = format!("{prefix}.ple_value.weight");
+        let value = QuantizedGgmlMatrix::try_from_reader(reader, &val_name)?.ok_or_else(|| {
+            missing_err(
+                val_name.clone(),
+                format!("2D [{expected_ple_in_dim}, {hidden_dim}]"),
+            )
+        })?;
+        if (expected_ple_in_dim > 0 && value.in_dim != expected_ple_in_dim)
+            || value.out_dim != hidden_dim
+        {
+            return Err(shape_err(
+                val_name,
+                format!("2D [{expected_ple_in_dim}, {hidden_dim}]"),
+                format!("2D [{}, {}]", value.in_dim, value.out_dim),
+            ));
+        }
+
+        let nk_name = format!("{prefix}.ple_norm_key.weight");
+        let norm_key = read_optional_1d_f32(reader, &nk_name)?
+            .ok_or_else(|| missing_err(nk_name.clone(), format!("1D [{hc_dim}]")))?;
+        if norm_key.len() != hc_dim {
+            return Err(shape_err(
+                nk_name,
+                format!("1D [{hc_dim}]"),
+                format!("1D [{}]", norm_key.len()),
+            ));
+        }
+
+        let nq_name = format!("{prefix}.ple_norm_query.weight");
+        let norm_query = read_optional_1d_f32(reader, &nq_name)?
+            .ok_or_else(|| missing_err(nq_name.clone(), format!("1D [{hc_dim}]")))?;
+        if norm_query.len() != hc_dim {
+            return Err(shape_err(
+                nq_name,
+                format!("1D [{hc_dim}]"),
+                format!("1D [{}]", norm_query.len()),
+            ));
+        }
+
+        let nc_name = format!("{prefix}.ple_norm_conv.weight");
+        let norm_conv = read_optional_1d_f32(reader, &nc_name)?
+            .ok_or_else(|| missing_err(nc_name.clone(), format!("1D [{hc_dim}]")))?;
+        if norm_conv.len() != hc_dim {
+            return Err(shape_err(
+                nc_name,
+                format!("1D [{hc_dim}]"),
+                format!("1D [{}]", norm_conv.len()),
+            ));
+        }
+
+        let conv_name = format!("{prefix}.ple_conv1d.weight");
+        let conv1d = read_optional_1d_f32(reader, &conv_name)?
+            .ok_or_else(|| missing_err(conv_name.clone(), format!("[{conv_kernel}, {hc_dim}]")))?;
+        if conv1d.len() != conv_kernel.saturating_mul(hc_dim) {
+            return Err(shape_err(
+                conv_name,
+                format!("[{conv_kernel}, {hc_dim}]"),
+                format!("{} elements", conv1d.len()),
+            ));
+        }
+
+        Ok(Self {
             key,
             value,
             norm_key,
@@ -462,7 +995,7 @@ impl PleLayerWeights {
             conv1d,
             conv_kernel,
             ngram_size,
-        }))
+        })
     }
 
     /// Returns total resident byte size of this PLE layer module.

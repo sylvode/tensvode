@@ -103,6 +103,7 @@ pub(crate) struct ResidentRunContext<'a> {
     pub ple_config: Option<&'a PleConfig>,
     pub ple_embd_scale: f32,
     pub load_ms: f64,
+    pub model_fingerprint: u64,
 }
 
 pub(crate) type DeltaCallback<'a> =
@@ -138,9 +139,7 @@ mod imp {
 
     use tensvode_core_error::{CoreError, CoreResult};
     use tensvode_core_types::TokenId;
-    use tensvode_loader_gguf::{
-        ShardedGgufReader, decode_ggml_bytes_to_f32, ggml_tensor_byte_len,
-    };
+    use tensvode_loader_gguf::{ShardedGgufReader, decode_ggml_bytes_to_f32, ggml_tensor_byte_len};
     use tensvode_metal_core::{
         MetalBackendHandle, MetalResidentQwen4Session, Qwen4ResidentConfig, Qwen4SparseIndexerGpu,
     };
@@ -331,7 +330,7 @@ mod imp {
             };
 
             let (mut pos, restored_prefix) =
-                metal_hooks::prefill_with_prefix_cache(&mut st, ctx, prompt_ids)?;
+                metal_hooks::prefill_with_prefix_cache(&mut st, ctx, prompt_ids, opts)?;
 
             let eos = ctx.tokenizer.eos_token();
             let use_json = opts.effective_json_grammar();

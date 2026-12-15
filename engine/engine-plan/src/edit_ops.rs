@@ -14,9 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
-use tensvode_model_ir::{
-    NodeSpec, ObserverSpec, OpRegistry, PortSpec, WeightRef,
-};
+use tensvode_model_ir::{NodeSpec, ObserverSpec, OpRegistry, PortSpec, WeightRef};
 
 use crate::edit_txn::{
     ConsumerRewire, EditTxnReceipt, IndexedWeightEntry, RegionMembershipSlot,
@@ -766,9 +764,9 @@ mod tests {
     use tensvode_engine_registry::PortableScalarBackend;
     use tensvode_model_core::HybridSecurityModel;
     use tensvode_model_ir::{
-        ComposeFamilyId, DimExpr, GraphSpec, MissingPolicy, NormStage, PosEncodingSpec,
-        RegionKind, RegionSpec, RollbackStrategy, SemanticTag, StateKind, StateSpec,
-        TV_COMPOSE_SCHEMA_V1, TokenSelector, VerifiedGraph, WeightProvenance, sha256_hex,
+        ComposeFamilyId, DimExpr, GraphSpec, MissingPolicy, NormStage, PosEncodingSpec, RegionKind,
+        RegionSpec, RollbackStrategy, SemanticTag, StateKind, StateSpec, TV_COMPOSE_SCHEMA_V1,
+        TokenSelector, VerifiedGraph, WeightProvenance, sha256_hex,
     };
 
     use crate::compiler::CompileOptions;
@@ -866,7 +864,10 @@ mod tests {
                     output_ports: BTreeMap::from([("h_attn".to_string(), hp.clone())]),
                     input_ports: BTreeMap::from([("h0".to_string(), hp.clone())]),
                     params: vec!["attn.0.w".to_string()],
-                    effects: vec!["state_read:kv.0".to_string(), "state_write:kv.0".to_string()],
+                    effects: vec![
+                        "state_read:kv.0".to_string(),
+                        "state_write:kv.0".to_string(),
+                    ],
                 },
                 NodeSpec {
                     stable_id: "ffn.stateless".to_string(),
@@ -972,14 +973,9 @@ mod tests {
                 b.edited_operators.insert(k.clone(), o.clone());
                 b.edited_node_ids.insert(k.clone());
             }
-            let plan = HybridExecutionPlan::compile(
-                v,
-                None,
-                &CompileOptions::default(),
-                &registry,
-                &b,
-            )
-            .unwrap();
+            let plan =
+                HybridExecutionPlan::compile(v, None, &CompileOptions::default(), &registry, &b)
+                    .unwrap();
             let mut exec = HybridCpuExecutor::new(
                 v.clone(),
                 plan,
@@ -1168,12 +1164,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!editor_bp1
-            .current_graph()
-            .spec()
-            .nodes
-            .iter()
-            .any(|n| n.stable_id == "ffn.stateless"));
+        assert!(
+            !editor_bp1
+                .current_graph()
+                .spec()
+                .nodes
+                .iter()
+                .any(|n| n.stable_id == "ffn.stateless")
+        );
 
         let mut editor_bp2 = TransactionalGraphEditor::new(base_v.clone());
         bypass_node(
@@ -1189,12 +1187,14 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(!editor_bp2
-            .current_graph()
-            .spec()
-            .nodes
-            .iter()
-            .any(|n| n.stable_id == "attn.0"));
+        assert!(
+            !editor_bp2
+                .current_graph()
+                .spec()
+                .nodes
+                .iter()
+                .any(|n| n.stable_id == "attn.0")
+        );
 
         let mut editor_bp3 = TransactionalGraphEditor::new(base_v);
         bypass_node(

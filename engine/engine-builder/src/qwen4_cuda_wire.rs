@@ -22,16 +22,19 @@ use tensvode_loader_gguf::{
 };
 
 use crate::qwen4_agent_cache::{
-    MAX_PREFIX_SNAPSHOTS, MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, active_isolation_domain_id,
-    apply_presence_frequency_penalties, apply_repetition_penalty, find_reusable_prefix_boundary,
-    find_second_to_last_im_end_boundary, prefix_cache_enabled, sample_token_with_top_p_min_p,
-    trim_at_stop_sequence,
+    MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, apply_presence_frequency_penalties,
+    apply_repetition_penalty, find_reusable_prefix_boundary, find_second_to_last_im_end_boundary,
+    prefix_cache_enabled, sample_token_with_top_p_min_p, trim_at_stop_sequence,
 };
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4GenerateReport, Qwen4LayerWeights,
     Qwen4MemoryMode, Qwen4MixerWeights,
 };
 use crate::qwen4_math::{HcModuleWeights, PleLayerWeights, compute_ple_ngram_rows};
+use crate::qwen4_prefix_cache::{
+    BoundedPrefixLruCache, PrefixSnapshotHandle, default_model_context_digest,
+    resolve_prefix_cache_scope, strict_serve_isolation_enabled,
+};
 use crate::qwen4_resident_wire::{
     DeltaCallback, ResidentBuildParams, ResidentRunContext, emit_decoded_delta,
 };
@@ -49,108 +52,48 @@ struct EmbeddingLayout {
     row_bytes: usize,
 }
 
-trait ZeroizablePrefixSnapshot {
-    fn zeroize_snapshot(&mut self);
-}
+impl PrefixSnapshotHandle for CudaQwen4PrefixSnapshot {
+    fn approx_bytes(&self) -> usize {
+        self.approx_bytes()
+    }
 
-impl ZeroizablePrefixSnapshot for CudaQwen4PrefixSnapshot {
     fn zeroize_snapshot(&mut self) {
         self.zeroize_now();
     }
 }
 
-struct CudaPrefixCacheEntry<S> {
-    domain_id: u64,
-    tokens: Vec<u32>,
-    prev_tokens: Vec<u32>,
-    snapshot: S,
-    last_use_tick: u64,
+/// Probed NVIDIA CUDA device SM architecture and effective TP degree (`TV-29`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProbedCudaResidentMeta {
+    pub sm_major: u8,
+    pub sm_minor: u8,
+    pub effective_tp_size: u16,
 }
 
-/// Bounded per-session LRU cache of Qwen4 CUDA prefix snapshots with strict tenant `domain_id`
-/// isolation and explicit zeroization on replacement, eviction, and drop.
-struct CudaPrefixCache<S: ZeroizablePrefixSnapshot = CudaQwen4PrefixSnapshot> {
-    entries: Vec<CudaPrefixCacheEntry<S>>,
-    tick: u64,
-}
-
-impl<S: ZeroizablePrefixSnapshot> CudaPrefixCache<S> {
-    fn new() -> Self {
+impl ProbedCudaResidentMeta {
+    #[must_use]
+    pub(crate) const fn new(sm_major: u8, sm_minor: u8, effective_tp_size: u16) -> Self {
         Self {
-            entries: Vec::with_capacity(MAX_PREFIX_SNAPSHOTS),
-            tick: 0,
+            sm_major,
+            sm_minor,
+            effective_tp_size: if effective_tp_size == 0 {
+                1
+            } else {
+                effective_tp_size
+            },
         }
     }
 
-    /// Finds the longest exact contiguous cached prefix belonging strictly to `domain_id` with
-    /// `MIN_PREFIX_MATCH_LEN <= matched_len < prompt_ids.len()`.
-    fn find_best_prefix(&mut self, domain_id: u64, prompt_ids: &[u32]) -> Option<(&S, &[u32], usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for (idx, entry) in self.entries.iter().enumerate() {
-            let len = entry.tokens.len();
-            if entry.domain_id == domain_id
-                && len >= MIN_PREFIX_MATCH_LEN
-                && len < prompt_ids.len()
-                && best.is_none_or(|(_, bl)| len > bl)
-                && prompt_ids.starts_with(&entry.tokens)
-            {
-                best = Some((idx, len));
-            }
-        }
-        let (idx, _) = best?;
-        self.tick = self.tick.saturating_add(1);
-        let entry = &mut self.entries[idx];
-        entry.last_use_tick = self.tick;
-        Some((
-            &entry.snapshot,
-            entry.prev_tokens.as_slice(),
-            entry.tokens.len(),
-        ))
+    #[must_use]
+    pub(crate) const fn sm_arch(self) -> u16 {
+        (self.sm_major as u16) * 10 + (self.sm_minor as u16)
     }
 
-    fn insert(
-        &mut self,
-        domain_id: u64,
-        tokens: Vec<u32>,
-        prev_tokens: Vec<u32>,
-        snapshot: S,
-    ) {
-        self.tick = self.tick.saturating_add(1);
-        let now = self.tick;
-        for entry in &mut self.entries {
-            if entry.domain_id == domain_id && entry.tokens == tokens {
-                entry.snapshot.zeroize_snapshot();
-                entry.snapshot = snapshot;
-                entry.prev_tokens = prev_tokens;
-                entry.last_use_tick = now;
-                return;
-            }
-        }
-        if self.entries.len() >= MAX_PREFIX_SNAPSHOTS {
-            if let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_use_tick)
-            {
-                let mut evicted = self.entries.swap_remove(evict_idx);
-                evicted.snapshot.zeroize_snapshot();
-            }
-        }
-        self.entries.push(CudaPrefixCacheEntry {
-            domain_id,
-            tokens,
-            prev_tokens,
-            snapshot,
-            last_use_tick: now,
-        });
-    }
-}
-
-impl<S: ZeroizablePrefixSnapshot> Drop for CudaPrefixCache<S> {
-    fn drop(&mut self) {
-        for entry in &mut self.entries {
-            entry.snapshot.zeroize_snapshot();
+    #[must_use]
+    pub(crate) const fn to_resident_backend_kind(self) -> tensvode_model_ir::ResidentGpuBackend {
+        tensvode_model_ir::ResidentGpuBackend::Cuda {
+            sm: self.sm_arch(),
+            tp: self.effective_tp_size,
         }
     }
 }
@@ -158,7 +101,7 @@ impl<S: ZeroizablePrefixSnapshot> Drop for CudaPrefixCache<S> {
 struct CudaQwen4State {
     session: CudaResidentQwen4Session,
     prev_tokens: Vec<u32>,
-    prefix_cache: CudaPrefixCache,
+    prefix_cache: BoundedPrefixLruCache<CudaQwen4PrefixSnapshot>,
     token_embd_layout: Option<EmbeddingLayout>,
     ple_embd_layout: Option<EmbeddingLayout>,
     token_embd_cache: HashMap<u32, Vec<f32>>,
@@ -173,6 +116,7 @@ pub(crate) struct ResidentQwen4CudaDriver {
     state: Mutex<CudaQwen4State>,
     resident_bytes: usize,
     max_seq_len: usize,
+    probed_meta: ProbedCudaResidentMeta,
 }
 
 impl std::fmt::Debug for ResidentQwen4CudaDriver {
@@ -180,6 +124,7 @@ impl std::fmt::Debug for ResidentQwen4CudaDriver {
         f.debug_struct("ResidentQwen4CudaDriver")
             .field("resident_bytes", &self.resident_bytes)
             .field("max_seq_len", &self.max_seq_len)
+            .field("probed_meta", &self.probed_meta)
             .finish()
     }
 }
@@ -609,10 +554,22 @@ pub(crate) fn try_build_resident_cuda_driver(
         ) else {
             return Ok(None);
         };
-        if !slab_compatible(gate_s, moe_spec.num_experts, moe_spec.expert_ffn_dim, params.hidden_dim)
-            || !slab_compatible(up_s, moe_spec.num_experts, moe_spec.expert_ffn_dim, params.hidden_dim)
-            || !slab_compatible(down_s, moe_spec.num_experts, params.hidden_dim, moe_spec.expert_ffn_dim)
-            || !matrix_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
+        if !slab_compatible(
+            gate_s,
+            moe_spec.num_experts,
+            moe_spec.expert_ffn_dim,
+            params.hidden_dim,
+        ) || !slab_compatible(
+            up_s,
+            moe_spec.num_experts,
+            moe_spec.expert_ffn_dim,
+            params.hidden_dim,
+        ) || !slab_compatible(
+            down_s,
+            moe_spec.num_experts,
+            params.hidden_dim,
+            moe_spec.expert_ffn_dim,
+        ) || !matrix_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
             || !matrix_compatible(su, moe_spec.shared_ffn_dim, params.hidden_dim)
             || !matrix_compatible(sd, params.hidden_dim, moe_spec.shared_ffn_dim)
         {
@@ -818,11 +775,12 @@ pub(crate) fn try_build_resident_cuda_driver(
         session.compiler_used(),
     );
 
+    let probed_meta = ProbedCudaResidentMeta::new(sm.major, sm.minor, 1);
     Ok(Some(ResidentQwen4CudaDriver {
         state: Mutex::new(CudaQwen4State {
             session,
             prev_tokens: Vec::new(),
-            prefix_cache: CudaPrefixCache::new(),
+            prefix_cache: BoundedPrefixLruCache::new(),
             token_embd_layout: None,
             ple_embd_layout: None,
             token_embd_cache: HashMap::new(),
@@ -833,6 +791,7 @@ pub(crate) fn try_build_resident_cuda_driver(
         }),
         resident_bytes,
         max_seq_len,
+        probed_meta,
     }))
 }
 
@@ -867,7 +826,7 @@ impl ResidentQwen4CudaDriver {
 
     #[must_use]
     pub(crate) fn resident_backend_kind(&self) -> tensvode_model_ir::ResidentGpuBackend {
-        tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 70, tp: 1 }
+        self.probed_meta.to_resident_backend_kind()
     }
 
     #[must_use]
@@ -957,24 +916,31 @@ impl ResidentQwen4CudaDriver {
         };
         let prefix_len_total = prompt_ids.len().saturating_sub(1);
         let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
-        let cache_on = prefix_cache_enabled();
-        let domain_id = active_isolation_domain_id();
+        let default_digest = default_model_context_digest(ctx.model_fingerprint);
+        let scope = resolve_prefix_cache_scope(
+            opts,
+            &default_digest,
+            prefix_cache_enabled(),
+            strict_serve_isolation_enabled(),
+        );
         let mut restored_prefix = 0_usize;
 
-        if cache_on && prefix_len_total >= MIN_PREFIX_MATCH_LEN {
-            let CudaQwen4State {
-                session,
-                prev_tokens,
-                prefix_cache,
-                ..
-            } = &mut *st;
-            if let Some((snap, cached_prev, matched_len)) =
-                prefix_cache.find_best_prefix(domain_id, &prompt_u32)
-            {
-                if session.restore_prefix_snapshot(snap, domain_id).is_ok() {
-                    prev_tokens.clear();
-                    prev_tokens.extend_from_slice(cached_prev);
-                    restored_prefix = matched_len;
+        if let Some(ref sc) = scope {
+            if prefix_len_total >= MIN_PREFIX_MATCH_LEN {
+                let CudaQwen4State {
+                    session,
+                    prev_tokens,
+                    prefix_cache,
+                    ..
+                } = &mut *st;
+                if let Some((snap, cached_prev, matched_len)) =
+                    prefix_cache.find_best_prefix(sc.domain_id, &sc.context_digest, &prompt_u32)
+                {
+                    if session.restore_prefix_snapshot(snap, sc.domain_id).is_ok() {
+                        prev_tokens.clear();
+                        prev_tokens.extend_from_slice(cached_prev);
+                        restored_prefix = matched_len;
+                    }
                 }
             }
         }
@@ -988,7 +954,7 @@ impl ResidentQwen4CudaDriver {
         let im_end_id = eos.0;
         let mut cur_pos = restored_prefix;
 
-        if cache_on {
+        if let Some(ref sc) = scope {
             let mut candidates: Vec<usize> = [
                 find_reusable_prefix_boundary(&prompt_u32, im_end_id),
                 find_second_to_last_im_end_boundary(&prompt_u32, im_end_id),
@@ -1002,10 +968,11 @@ impl ResidentQwen4CudaDriver {
                 if candidate > cur_pos && candidate <= prefix_len_total {
                     prefill_token_slice(&mut st, ctx, &prompt_ids[cur_pos..candidate], cur_pos)?;
                     cur_pos = candidate;
-                    if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, domain_id) {
+                    if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, sc.domain_id) {
                         let prev_copy = st.prev_tokens.clone();
                         st.prefix_cache.insert(
-                            domain_id,
+                            sc.domain_id,
+                            sc.context_digest.clone(),
                             prompt_u32[..candidate].to_vec(),
                             prev_copy,
                             snap,
@@ -1025,21 +992,21 @@ impl ResidentQwen4CudaDriver {
             cur_pos = prefix_len_total;
         }
 
-        if cache_on
-            && prefix_len_total >= 48
-            && prefix_len_total >= restored_prefix.saturating_add(32)
-        {
-            if let Ok(snap) = st
-                .session
-                .capture_prefix_snapshot(prefix_len_total, domain_id)
-            {
-                let prev_copy = st.prev_tokens.clone();
-                st.prefix_cache.insert(
-                    domain_id,
-                    prompt_u32[..prefix_len_total].to_vec(),
-                    prev_copy,
-                    snap,
-                );
+        if let Some(ref sc) = scope {
+            if prefix_len_total >= 48 && prefix_len_total >= restored_prefix.saturating_add(32) {
+                if let Ok(snap) = st
+                    .session
+                    .capture_prefix_snapshot(prefix_len_total, sc.domain_id)
+                {
+                    let prev_copy = st.prev_tokens.clone();
+                    st.prefix_cache.insert(
+                        sc.domain_id,
+                        sc.context_digest.clone(),
+                        prompt_u32[..prefix_len_total].to_vec(),
+                        prev_copy,
+                        snap,
+                    );
+                }
             }
         }
         st.session.flush_stream()?;
@@ -1184,24 +1151,30 @@ impl ResidentQwen4CudaDriver {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::qwen4_agent_cache::MAX_PREFIX_SNAPSHOTS;
 
     struct DummySnap {
         payload: Vec<u8>,
     }
 
-    impl ZeroizablePrefixSnapshot for DummySnap {
+    impl PrefixSnapshotHandle for DummySnap {
+        fn approx_bytes(&self) -> usize {
+            self.payload.len()
+        }
+
         fn zeroize_snapshot(&mut self) {
             self.payload.fill(0);
         }
     }
 
     #[test]
-    fn cuda_prefix_cache_selects_longest_domain_match_and_evicts_lru() {
-        let mut cache: CudaPrefixCache<DummySnap> = CudaPrefixCache::new();
+    fn cuda_prefix_cache_selects_longest_domain_and_context_match_and_evicts_lru() {
+        let mut cache: BoundedPrefixLruCache<DummySnap> = BoundedPrefixLruCache::new();
         let short: Vec<u32> = (1..=16).collect();
         let longer: Vec<u32> = (1..=24).collect();
         cache.insert(
             7,
+            "ctx-v1".into(),
             short.clone(),
             vec![15, 16],
             DummySnap {
@@ -1210,6 +1183,7 @@ mod tests {
         );
         cache.insert(
             7,
+            "ctx-v1".into(),
             longer.clone(),
             vec![23, 24],
             DummySnap {
@@ -1218,6 +1192,7 @@ mod tests {
         );
         cache.insert(
             99,
+            "ctx-v1".into(),
             longer.clone(),
             vec![23, 24],
             DummySnap {
@@ -1227,21 +1202,24 @@ mod tests {
 
         let mut query = longer.clone();
         query.push(100);
-        let (snap, prev, len) = cache.find_best_prefix(7, &query).unwrap();
+        let (snap, prev, len) = cache.find_best_prefix(7, "ctx-v1", &query).unwrap();
         assert_eq!(len, 24);
         assert_eq!(prev, &[23, 24]);
         assert_eq!(snap.payload[0], 2);
 
         // Tenant isolation: domain 8 cannot match domain 7 or 99 prefixes.
-        assert!(cache.find_best_prefix(8, &query).is_none());
+        assert!(cache.find_best_prefix(8, "ctx-v1", &query).is_none());
+        // Context digest isolation: switching plan/snapshot/adapter context misses cleanly.
+        assert!(cache.find_best_prefix(7, "ctx-v2", &query).is_none());
         // Exact full-length prompt (no remaining last token) must not match.
-        assert!(cache.find_best_prefix(7, &short).is_none());
+        assert!(cache.find_best_prefix(7, "ctx-v1", &short).is_none());
 
         // Fill past MAX_PREFIX_SNAPSHOTS and ensure bounded LRU capacity.
         for d in 10..20_u64 {
             let toks: Vec<u32> = (100..120).map(|x| x + d as u32).collect();
             cache.insert(
                 d,
+                "ctx-v1".into(),
                 toks,
                 vec![1],
                 DummySnap {
@@ -1249,6 +1227,45 @@ mod tests {
                 },
             );
         }
-        assert_eq!(cache.entries.len(), MAX_PREFIX_SNAPSHOTS);
+        assert_eq!(cache.len(), MAX_PREFIX_SNAPSHOTS);
+    }
+
+    #[test]
+    fn tv29_probed_cuda_resident_meta_reports_exact_sm_and_tp() {
+        let sm70_tp1 = ProbedCudaResidentMeta::new(7, 0, 1);
+        let sm80_tp1 = ProbedCudaResidentMeta::new(8, 0, 1);
+        let sm89_tp1 = ProbedCudaResidentMeta::new(8, 9, 1);
+        let sm90_tp2 = ProbedCudaResidentMeta::new(9, 0, 2);
+        let sm120_tp4 = ProbedCudaResidentMeta::new(12, 0, 4);
+
+        assert_eq!(
+            sm70_tp1.to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 70, tp: 1 }
+        );
+        assert_eq!(
+            sm80_tp1.to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 80, tp: 1 }
+        );
+        assert_eq!(
+            sm89_tp1.to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 89, tp: 1 }
+        );
+        assert_eq!(
+            sm90_tp2.to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 90, tp: 2 }
+        );
+        assert_eq!(
+            sm120_tp4.to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 120, tp: 4 }
+        );
+        assert_eq!(
+            sm90_tp2.to_resident_backend_kind().effective_label(),
+            "cuda-sm90-tp2"
+        );
+        // Zero TP degree is safely normalized to 1.
+        assert_eq!(
+            ProbedCudaResidentMeta::new(9, 0, 0).to_resident_backend_kind(),
+            tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 90, tp: 1 }
+        );
     }
 }

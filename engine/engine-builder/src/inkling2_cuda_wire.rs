@@ -27,6 +27,8 @@ struct CudaInkling2Inner {
 pub(crate) struct CudaResidentInkling2Driver {
     session_gate: SessionLeaseGate,
     inner: Mutex<CudaInkling2Inner>,
+    sm_arch: u16,
+    effective_tp_size: u16,
 }
 
 fn read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult<Vec<f32>> {
@@ -340,6 +342,7 @@ impl CudaResidentInkling2Driver {
             session.compiler_used(),
         );
 
+        let sm_arch = u16::from(sm.major) * 10 + u16::from(sm.minor);
         Ok(Some(Self {
             session_gate: SessionLeaseGate::new(),
             inner: Mutex::new(CudaInkling2Inner {
@@ -348,6 +351,8 @@ impl CudaResidentInkling2Driver {
                 last_first_token: None,
                 max_seq_len,
             }),
+            sm_arch,
+            effective_tp_size: 1,
         }))
     }
 
@@ -358,7 +363,10 @@ impl CudaResidentInkling2Driver {
 
     #[must_use]
     pub(crate) fn resident_backend_kind(&self) -> tensvode_model_ir::ResidentGpuBackend {
-        tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 70, tp: 1 }
+        tensvode_model_ir::ResidentGpuBackend::Cuda {
+            sm: self.sm_arch,
+            tp: self.effective_tp_size,
+        }
     }
 
     pub(crate) fn acquire_session_lease(&self) -> CoreResult<SessionLeaseGuard<'_>> {

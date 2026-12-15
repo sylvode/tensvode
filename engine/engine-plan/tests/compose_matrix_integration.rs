@@ -100,7 +100,10 @@ fn sample_valid_graph(family: ComposeFamilyId) -> GraphSpec {
                 physical_layer: Some(1),
                 attrs: BTreeMap::new(),
                 inputs: vec!["h0".to_string()],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::new(),
                 input_ports: BTreeMap::from([("h0".to_string(), h_port)]),
                 params: Vec::new(),
@@ -292,9 +295,14 @@ fn all_fourteen_compose_error_codes_are_deterministically_triggered() {
     .unwrap();
     let v_wb = verify_graph(&g_wb).unwrap();
     assert_eq!(
-        compile_training(&v_wb, TrainingTier::T2Differentiable, "cuda", &["wb0.gate".to_string()])
-            .unwrap_err()
-            .compose_code(),
+        compile_training(
+            &v_wb,
+            TrainingTier::T2Differentiable,
+            "cuda",
+            &["wb0.gate".to_string()]
+        )
+        .unwrap_err()
+        .compose_code(),
         Some(ComposeErrorCode::BackendCap)
     );
 
@@ -328,7 +336,9 @@ fn all_fourteen_compose_error_codes_are_deterministically_triggered() {
     let e1 = EnvSnapshot::from_iter([("TV_ROPE_YARN", "1")]);
     let e2 = EnvSnapshot::from_iter([("TV_ROPE_YARN", "0")]);
     assert_eq!(
-        e1.verify_pinned_against(&e2, "g").unwrap_err().compose_code(),
+        e1.verify_pinned_against(&e2, "g")
+            .unwrap_err()
+            .compose_code(),
         Some(ComposeErrorCode::EnvUnpinned)
     );
 
@@ -338,9 +348,17 @@ fn all_fourteen_compose_error_codes_are_deterministically_triggered() {
     // 23: E_STALE_SNAPSHOT (runtime bundle mismatch & expired approval)
     let ov = ComposeOverlayBundle::base_g0(sha256_hex(b"base"), "wrong_graph");
     assert_eq!(
-        verify_runtime_bundle(&ov, &sha256_hex(b"base"), "right_graph", None, 100, None, None)
-            .unwrap_err()
-            .compose_code(),
+        verify_runtime_bundle(
+            &ov,
+            &sha256_hex(b"base"),
+            "right_graph",
+            None,
+            100,
+            None,
+            None
+        )
+        .unwrap_err()
+        .compose_code(),
         Some(ComposeErrorCode::StaleSnapshot)
     );
     let mut app = ComposeApprovalManifest {
@@ -377,7 +395,8 @@ fn all_fourteen_compose_error_codes_are_deterministically_triggered() {
 fn f01_multi_node_cycle_in_traced_graph_and_f10_explicit_blocked_receipt_and_toml_json_parity() {
     use tensvode_backend_core::{LogicalOpKind, OpRecorder};
     let mut tg = TracedModelGraph::new();
-    tg.record_op(LogicalOpKind::ElementwiseAdd, &[20], 10).unwrap();
+    tg.record_op(LogicalOpKind::ElementwiseAdd, &[20], 10)
+        .unwrap();
     tg.record_op(LogicalOpKind::RmsNorm, &[10], 20).unwrap();
     assert_eq!(
         tg.validate_ssa_dag().unwrap_err().compose_code(),

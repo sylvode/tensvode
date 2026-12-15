@@ -829,16 +829,18 @@ impl CudaResidentQwen4Session {
             .max_seq_len
             .checked_mul(self.cfg.full_attn_head_dim)
             .and_then(|v| v.checked_mul(2))
-            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV head stride overflow"))?;
+            .ok_or(CoreError::InvalidLayout(
+                "Qwen4 CUDA KV head stride overflow",
+            ))?;
         let slice_bytes = prefix_len
             .checked_mul(self.cfg.full_attn_head_dim)
             .and_then(|v| v.checked_mul(2))
-            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV prefix slice overflow"))?;
-        let total_bytes = self
-            .cfg
-            .full_attn_kv_heads
-            .checked_mul(slice_bytes)
-            .ok_or(CoreError::InvalidLayout("Qwen4 CUDA KV snapshot size overflow"))?;
+            .ok_or(CoreError::InvalidLayout(
+                "Qwen4 CUDA KV prefix slice overflow",
+            ))?;
+        let total_bytes = self.cfg.full_attn_kv_heads.checked_mul(slice_bytes).ok_or(
+            CoreError::InvalidLayout("Qwen4 CUDA KV snapshot size overflow"),
+        )?;
         Ok((head_stride, slice_bytes, total_bytes))
     }
 
@@ -950,10 +952,9 @@ impl CudaResidentQwen4Session {
                 ));
             }
             let attn_ok = match (&layer.attn, &snap_l.attn) {
-                (
-                    DevQ4Attn::DeltaNet(dn),
-                    CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state },
-                ) => conv_hist.len() == dn.conv_hist_bytes && state.len() == dn.state_bytes,
+                (DevQ4Attn::DeltaNet(dn), CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state }) => {
+                    conv_hist.len() == dn.conv_hist_bytes && state.len() == dn.state_bytes
+                }
                 (
                     DevQ4Attn::FullAttn(_),
                     CudaQwen4AttnSnapshot::FullAttn { k_prefix, v_prefix },
@@ -975,10 +976,7 @@ impl CudaResidentQwen4Session {
                     .memcpy_htod_async(p.conv_hist, buf, self.stream)?;
             }
             match (&layer.attn, &snap_l.attn) {
-                (
-                    DevQ4Attn::DeltaNet(dn),
-                    CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state },
-                ) => {
+                (DevQ4Attn::DeltaNet(dn), CudaQwen4AttnSnapshot::DeltaNet { conv_hist, state }) => {
                     self.driver
                         .memcpy_htod_async(dn.conv_hist, conv_hist, self.stream)?;
                     self.driver

@@ -66,7 +66,9 @@ impl DomainExpertProfile {
     /// Validates numeric finiteness and internal count invariants.
     pub fn validate(&self) -> CoreResult<()> {
         if self.domain.trim().is_empty() {
-            return Err(CoreError::Config("DomainExpertProfile requires non-empty domain"));
+            return Err(CoreError::Config(
+                "DomainExpertProfile requires non-empty domain",
+            ));
         }
         if !self.mean_weight.is_finite()
             || !self.mean_output_norm.is_finite()
@@ -125,22 +127,28 @@ impl DomainExpertProfile {
         if !self.sampled && !other.sampled {
             return Ok(self.clone());
         }
-        let valid_tokens = self
-            .valid_tokens
-            .checked_add(other.valid_tokens)
-            .ok_or(CoreError::NumericalFault("valid_tokens overflow in profile merge"))?;
+        let valid_tokens =
+            self.valid_tokens
+                .checked_add(other.valid_tokens)
+                .ok_or(CoreError::NumericalFault(
+                    "valid_tokens overflow in profile merge",
+                ))?;
         let hits = self
             .hits
             .checked_add(other.hits)
             .ok_or(CoreError::NumericalFault("hits overflow in profile merge"))?;
-        let bytes_read = self
-            .bytes_read
-            .checked_add(other.bytes_read)
-            .ok_or(CoreError::NumericalFault("bytes_read overflow in profile merge"))?;
-        let latency_us = self
-            .latency_us
-            .checked_add(other.latency_us)
-            .ok_or(CoreError::NumericalFault("latency_us overflow in profile merge"))?;
+        let bytes_read =
+            self.bytes_read
+                .checked_add(other.bytes_read)
+                .ok_or(CoreError::NumericalFault(
+                    "bytes_read overflow in profile merge",
+                ))?;
+        let latency_us =
+            self.latency_us
+                .checked_add(other.latency_us)
+                .ok_or(CoreError::NumericalFault(
+                    "latency_us overflow in profile merge",
+                ))?;
 
         let mean_weight = if hits == 0 {
             0.0
@@ -422,7 +430,9 @@ pub fn bootstrap_mean_ci(
         ));
     }
     if resamples == 0 {
-        return Err(CoreError::Config("bootstrap_mean_ci requires resamples >= 1"));
+        return Err(CoreError::Config(
+            "bootstrap_mean_ci requires resamples >= 1",
+        ));
     }
     if !confidence_level.is_finite() || confidence_level <= 0.0 || confidence_level >= 1.0 {
         return Err(CoreError::Config(
@@ -552,7 +562,12 @@ pub fn compute_pairwise_interaction(
                 - single_b.per_sample_deltas[i]
         })
         .collect();
-    let ci = bootstrap_mean_ci(&sample_interactions, bootstrap_resamples, confidence_level, seed)?;
+    let ci = bootstrap_mean_ci(
+        &sample_interactions,
+        bootstrap_resamples,
+        confidence_level,
+        seed,
+    )?;
 
     Ok(PairwiseInteractionReport {
         domain: single_a.domain.clone(),
@@ -678,9 +693,12 @@ pub fn assign_attribution_label(
             let reroute = evidence.reroute_ablation.as_ref().ok_or(CoreError::Config(
                 "NecessaryInContext forbids frequency-only stats: missing RerouteAblation",
             ))?;
-            let control = evidence.random_matched_control.as_ref().ok_or(CoreError::Config(
-                "NecessaryInContext requires RandomMatchedControl",
-            ))?;
+            let control = evidence
+                .random_matched_control
+                .as_ref()
+                .ok_or(CoreError::Config(
+                    "NecessaryInContext requires RandomMatchedControl",
+                ))?;
             if fixed.kind != CausalInterventionKind::FixedRouteZero
                 || reroute.kind != CausalInterventionKind::RerouteAblation
                 || control.kind != CausalInterventionKind::RandomMatchedControl
@@ -705,7 +723,8 @@ pub fn assign_attribution_label(
                 .zip(control.per_sample_deltas.iter())
                 .map(|(r, c)| r - c)
                 .collect();
-            let ci = bootstrap_mean_ci(&excess_samples, bootstrap_resamples, confidence_level, seed)?;
+            let ci =
+                bootstrap_mean_ci(&excess_samples, bootstrap_resamples, confidence_level, seed)?;
             let excess_fixed = d_fixed - d_ctrl;
             let excess_reroute = d_reroute - d_ctrl;
             if excess_fixed <= evidence.significance_threshold
@@ -729,9 +748,12 @@ pub fn assign_attribution_label(
             let keep = evidence.keep_only.as_ref().ok_or(CoreError::Config(
                 "SufficientSubset forbids frequency-only stats: missing KeepOnly intervention",
             ))?;
-            let control = evidence.random_matched_control.as_ref().ok_or(CoreError::Config(
-                "SufficientSubset requires equal-budget RandomMatchedControl",
-            ))?;
+            let control = evidence
+                .random_matched_control
+                .as_ref()
+                .ok_or(CoreError::Config(
+                    "SufficientSubset requires equal-budget RandomMatchedControl",
+                ))?;
             if keep.kind != CausalInterventionKind::KeepOnly
                 || control.kind != CausalInterventionKind::RandomMatchedControl
             {
@@ -753,9 +775,15 @@ pub fn assign_attribution_label(
                 .zip(keep.per_sample_deltas.iter())
                 .map(|(c, k)| c - k)
                 .collect();
-            let ci = bootstrap_mean_ci(&advantage_samples, bootstrap_resamples, confidence_level, seed)?;
+            let ci = bootstrap_mean_ci(
+                &advantage_samples,
+                bootstrap_resamples,
+                confidence_level,
+                seed,
+            )?;
             let advantage = keep.intervened_score - control.intervened_score;
-            if advantage <= evidence.significance_threshold || ci.lower <= evidence.significance_threshold
+            if advantage <= evidence.significance_threshold
+                || ci.lower <= evidence.significance_threshold
             {
                 return Err(CoreError::Config(
                     "KeepOnly subset does not significantly outperform random matched subset",
@@ -771,9 +799,12 @@ pub fn assign_attribution_label(
             })
         }
         AttributionLabel::Recoverable => {
-            let reinsert = evidence.reinsert_recovery.as_ref().ok_or(CoreError::Config(
-                "Recoverable forbids frequency-only stats: missing ReinsertRecovery evidence",
-            ))?;
+            let reinsert = evidence
+                .reinsert_recovery
+                .as_ref()
+                .ok_or(CoreError::Config(
+                    "Recoverable forbids frequency-only stats: missing ReinsertRecovery evidence",
+                ))?;
             let ablation = evidence
                 .reroute_ablation
                 .as_ref()
@@ -810,12 +841,18 @@ pub fn assign_attribution_label(
             })
         }
         AttributionLabel::Transferable => {
-            let controls = evidence.transfer_controls.as_ref().ok_or(CoreError::Config(
-                "Transferable forbids frequency-only stats: missing TransferControlEvidence",
-            ))?;
-            let random_ctrl = evidence.random_matched_control.as_ref().ok_or(CoreError::Config(
-                "Transferable requires RandomMatchedControl",
-            ))?;
+            let controls = evidence
+                .transfer_controls
+                .as_ref()
+                .ok_or(CoreError::Config(
+                    "Transferable forbids frequency-only stats: missing TransferControlEvidence",
+                ))?;
+            let random_ctrl = evidence
+                .random_matched_control
+                .as_ref()
+                .ok_or(CoreError::Config(
+                    "Transferable requires RandomMatchedControl",
+                ))?;
             if random_ctrl.kind != CausalInterventionKind::RandomMatchedControl {
                 return Err(CoreError::Config(
                     "mismatched CausalInterventionKind for RandomMatchedControl",
@@ -887,14 +924,12 @@ mod tests {
         acc.observe_token(true, 0.6, 2.0, &[expert_id, 4], 0.35, 1024, 40)
             .unwrap();
         // Token 1: unselected -> contrib=0.0
-        acc.observe_token(false, 0.0, 0.0, &[], 0.15, 0, 5)
-            .unwrap();
+        acc.observe_token(false, 0.0, 0.0, &[], 0.15, 0, 5).unwrap();
         // Token 2: selected, w=-0.4, norm=3.0 -> contrib=1.2
         acc.observe_token(true, -0.4, 3.0, &[expert_id, 7], 0.40, 1024, 45)
             .unwrap();
         // Token 3: unselected -> contrib=0.0
-        acc.observe_token(false, 0.0, 0.0, &[], 0.10, 0, 5)
-            .unwrap();
+        acc.observe_token(false, 0.0, 0.0, &[], 0.10, 0, 5).unwrap();
         acc.finalize().unwrap()
     }
 
@@ -1020,24 +1055,14 @@ mod tests {
         assert_eq!(v_nec.label, AttributionLabel::NecessaryInContext);
         assert!(v_nec.excess_over_control.unwrap() > 0.05);
 
-        let v_rec = assign_attribution_label(
-            AttributionLabel::Recoverable,
-            &ev_necessary,
-            200,
-            0.95,
-            99,
-        )
-        .unwrap();
+        let v_rec =
+            assign_attribution_label(AttributionLabel::Recoverable, &ev_necessary, 200, 0.95, 99)
+                .unwrap();
         assert_eq!(v_rec.label, AttributionLabel::Recoverable);
 
-        let v_tr = assign_attribution_label(
-            AttributionLabel::Transferable,
-            &ev_necessary,
-            200,
-            0.95,
-            99,
-        )
-        .unwrap();
+        let v_tr =
+            assign_attribution_label(AttributionLabel::Transferable, &ev_necessary, 200, 0.95, 99)
+                .unwrap();
         assert_eq!(v_tr.label, AttributionLabel::Transferable);
 
         let ev_suff = AttributionEvidence {
@@ -1051,14 +1076,9 @@ mod tests {
             transfer_controls: None,
             significance_threshold: 0.05,
         };
-        let v_suff = assign_attribution_label(
-            AttributionLabel::SufficientSubset,
-            &ev_suff,
-            200,
-            0.95,
-            99,
-        )
-        .unwrap();
+        let v_suff =
+            assign_attribution_label(AttributionLabel::SufficientSubset, &ev_suff, 200, 0.95, 99)
+                .unwrap();
         assert_eq!(v_suff.label, AttributionLabel::SufficientSubset);
     }
 
@@ -1136,7 +1156,9 @@ mod tests {
             intervened_score: 0.65,
             per_sample_deltas: vec![0.25, 0.25, 0.25],
         };
-        assert!(compute_pairwise_interaction(&m_fixed, &m_reroute, &m_joint, 100, 0.95, 7).is_err());
+        assert!(
+            compute_pairwise_interaction(&m_fixed, &m_reroute, &m_joint, 100, 0.95, 7).is_err()
+        );
 
         // NecessaryInContext without random matched control MUST be rejected.
         let no_control = AttributionEvidence {

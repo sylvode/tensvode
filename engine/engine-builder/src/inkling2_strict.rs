@@ -14,9 +14,7 @@ use tensvode_model_config::loop_models::{
 use tensvode_model_ir::ObservedTensor;
 
 use crate::inkling2_tap::Inkling2HostTapCollector;
-use crate::inkling2_varloop::{
-    Inkling2VarLoopConfig, Inkling2VarLoopRuntime, VarLoopStepOutput,
-};
+use crate::inkling2_varloop::{Inkling2VarLoopConfig, Inkling2VarLoopRuntime, VarLoopStepOutput};
 
 /// Result of one strictly validated Inkling-2 step including step-delta observed tensors ONLY
 /// (never cumulative tensors leaked from earlier steps).
@@ -203,9 +201,7 @@ mod tests {
     use tensvode_backend_core::DType;
     use tensvode_model_ir::{MissingPolicy, ObserverSpec, TokenSelector};
 
-    use crate::inkling2_tap::{
-        SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT,
-    };
+    use crate::inkling2_tap::{SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT};
 
     fn make_observer(id: &str, site: &str, max_single: usize, max_total: usize) -> ObserverSpec {
         ObserverSpec {
@@ -284,7 +280,10 @@ mod tests {
         let out_back_d1 = sess.step_token(next_tok, None).unwrap();
         let out_fresh_d1 = fresh_d1.step_token(next_tok, None).unwrap();
         assert_eq!(out_back_d1.step.logits, out_fresh_d1.step.logits);
-        assert_eq!(out_back_d1.state_fingerprint, out_fresh_d1.state_fingerprint);
+        assert_eq!(
+            out_back_d1.state_fingerprint,
+            out_fresh_d1.state_fingerprint
+        );
 
         // 3. Atomic tap overflow rollback at final layer + step-delta (no cumulative leakage!).
         // hidden_dim = 16 -> 64 bytes per tap. At depth=1 we have:
@@ -349,7 +348,10 @@ mod tests {
         let mut mini_rt = Inkling2VarLoopRuntime::new(mini_cfg).unwrap();
         assert_eq!(
             mini_rt
-                .forward_adaptive(7, &crate::inkling2_varloop::VarLoopAdaptivePolicy::default())
+                .forward_adaptive(
+                    7,
+                    &crate::inkling2_varloop::VarLoopAdaptivePolicy::default()
+                )
                 .unwrap_err()
                 .compose_code(),
             Some(ComposeErrorCode::DepthUnsupported)

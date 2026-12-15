@@ -1,7 +1,7 @@
 //! Zero-dependency JSON parser/serializer and assistant reasoning/tool-call parser for `tv serve`.
 
-use std::fmt::Write;
 use super::{MAX_JSON_DEPTH, ToolCallSpec, ext};
+use std::fmt::Write;
 
 /// Order-preserving JSON value for OpenAI request parsing and deterministic tool rendering.
 #[derive(Clone, Debug, PartialEq)]
@@ -351,7 +351,6 @@ impl JsonParser<'_> {
 
 // --- OpenAI Chat Request & Qwen4 Chat+Tools Template Renderer ---
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedAssistantOutput {
     pub content: String,
@@ -618,4 +617,3 @@ pub(super) fn parse_tool_call_json(raw: &str, idx: usize) -> Option<ToolCallSpec
 }
 
 // --- OpenAI JSON & SSE Response Formatting ---
-

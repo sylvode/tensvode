@@ -67,9 +67,9 @@ impl NemotronHConfig {
     /// (or `text_config`) accurately without colliding `n_group` with Mamba2 `n_groups`.
     pub fn from_json_str(raw: &str) -> CoreResult<Self> {
         let root = parse_json(raw)?;
-        let root_obj = root
-            .as_object()
-            .ok_or(CoreError::Config("Nemotron-H config root must be a JSON object"))?;
+        let root_obj = root.as_object().ok_or(CoreError::Config(
+            "Nemotron-H config root must be a JSON object",
+        ))?;
         let has_vision_config = root_obj.contains_key("vision_config");
         let llm = root_obj
             .get("llm_config")
@@ -115,17 +115,22 @@ impl NemotronHConfig {
         }
 
         // MoE routing group count (`n_group`) is STRICTLY distinct from Mamba2 `n_groups`!
-        let n_group = llm
-            .get("n_group")
-            .and_then(JsonValue::as_usize)
-            .unwrap_or(1)
-            .max(1);
-        let topk_group = llm
-            .get("topk_group")
-            .and_then(JsonValue::as_usize)
-            .unwrap_or(1)
-            .max(1);
-        if topk_group > n_group || !n_routed_experts.is_multiple_of(n_group) {
+        let n_group = match llm.get("n_group").and_then(JsonValue::as_usize) {
+            Some(0) => {
+                return Err(CoreError::Config("invalid Nemotron-H MoE n_group == 0"));
+            }
+            Some(v) => v,
+            None => 1,
+        };
+        let topk_group = match llm.get("topk_group").and_then(JsonValue::as_usize) {
+            Some(0) => {
+                return Err(CoreError::Config("invalid Nemotron-H MoE topk_group == 0"));
+            }
+            Some(v) => v,
+            None => 1,
+        };
+        #[allow(clippy::manual_is_multiple_of)]
+        if n_group == 0 || topk_group > n_group || n_routed_experts % n_group != 0 {
             return Err(CoreError::Config(
                 "invalid Nemotron-H MoE n_group / topk_group configuration",
             ));
@@ -157,7 +162,10 @@ impl NemotronHConfig {
             .or_else(|| llm.get("num_nextn_predict_layers"))
             .or_else(|| llm.get("mtp_layers"))
             .or_else(|| llm.get("nextn_predict_layers"))
-            .and_then(|v| v.as_usize().or_else(|| v.as_array().map(<[JsonValue]>::len)))
+            .and_then(|v| {
+                v.as_usize()
+                    .or_else(|| v.as_array().map(<[JsonValue]>::len))
+            })
             .unwrap_or(0);
 
         let declared_context_len = llm
@@ -169,8 +177,7 @@ impl NemotronHConfig {
                     .and_then(JsonValue::as_usize)
             });
 
-        let has_mamba_layers =
-            hybrid_override_pattern.contains('M') || mamba_n_groups.is_some();
+        let has_mamba_layers = hybrid_override_pattern.contains('M') || mamba_n_groups.is_some();
 
         Ok(Self {
             model_type,
@@ -903,5 +910,6 @@ fn parse_json(src: &str) -> CoreResult<JsonValue> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 #[path = "nemotron_h_tests.rs"]
 mod tests;

@@ -984,7 +984,11 @@ mod tests {
                 scatter_add_rows_fwd_bwd(&sc_src, &wm, &sc_dst, 2, 2, &sc_dout).unwrap();
             let lp: f64 = op.iter().zip(&sc_dout).map(|(a, b)| a * b).sum();
             let lm: f64 = om.iter().zip(&sc_dout).map(|(a, b)| a * b).sum();
-            assert_close_fd(d_sc_w[i], (lp - lm) / (2.0 * eps), &format!("scatter w[{i}]"));
+            assert_close_fd(
+                d_sc_w[i],
+                (lp - lm) / (2.0 * eps),
+                &format!("scatter w[{i}]"),
+            );
         }
         assert_eq!(d_sc_src.len(), sc_src.len());
 
@@ -992,32 +996,51 @@ mod tests {
         let lb_z = vec![1.5, 0.1, -0.4, 0.8, -0.9, 1.8, 0.4, -0.2]; // [2, 4]
         let lb_allowed = [true, true, true, false];
         let lb_valid = [true, true];
-        let lb = load_balance_aux_loss_and_grad(&lb_z, &lb_allowed, &lb_valid, 2, 4, 2, 0.05)
-            .unwrap();
+        let lb =
+            load_balance_aux_loss_and_grad(&lb_z, &lb_allowed, &lb_valid, 2, 4, 2, 0.05).unwrap();
         for i in 0..lb_z.len() {
             let (mut zp, mut zm) = (lb_z.clone(), lb_z.clone());
             zp[i] += eps;
             zm[i] -= eps;
             // Verify routing does not flip across eps so discrete f_e stays fixed
             let t = i / 4;
-            check_routing_stability(&zp[t * 4..(t + 1) * 4], &zm[t * 4..(t + 1) * 4], &lb_allowed, 2)
-                .unwrap();
-            let lp =
-                load_balance_aux_loss_and_grad(&zp, &lb_allowed, &lb_valid, 2, 4, 2, 0.05)
-                    .unwrap()
-                    .loss;
-            let lm =
-                load_balance_aux_loss_and_grad(&zm, &lb_allowed, &lb_valid, 2, 4, 2, 0.05)
-                    .unwrap()
-                    .loss;
-            assert_close_fd(lb.d_router_logits[i], (lp - lm) / (2.0 * eps), &format!("lb[{i}]"));
+            check_routing_stability(
+                &zp[t * 4..(t + 1) * 4],
+                &zm[t * 4..(t + 1) * 4],
+                &lb_allowed,
+                2,
+            )
+            .unwrap();
+            let lp = load_balance_aux_loss_and_grad(&zp, &lb_allowed, &lb_valid, 2, 4, 2, 0.05)
+                .unwrap()
+                .loss;
+            let lm = load_balance_aux_loss_and_grad(&zm, &lb_allowed, &lb_valid, 2, 4, 2, 0.05)
+                .unwrap()
+                .loss;
+            assert_close_fd(
+                lb.d_router_logits[i],
+                (lp - lm) / (2.0 * eps),
+                &format!("lb[{i}]"),
+            );
         }
 
         // 7. Full routed + shared branch + alias aggregation backward vs FD
         let exp_list = vec![
-            (ParamId(100), vec![0.4, 0.5, 0.3, 0.6], vec![0.2, 0.5, 0.4, -0.3]),
-            (ParamId(100), vec![0.4, 0.5, 0.3, 0.6], vec![0.2, 0.5, 0.4, -0.3]), // aliased!
-            (ParamId(101), vec![0.6, 0.2, 0.5, 0.4], vec![-0.1, 0.7, 0.3, 0.5]),
+            (
+                ParamId(100),
+                vec![0.4, 0.5, 0.3, 0.6],
+                vec![0.2, 0.5, 0.4, -0.3],
+            ),
+            (
+                ParamId(100),
+                vec![0.4, 0.5, 0.3, 0.6],
+                vec![0.2, 0.5, 0.4, -0.3],
+            ), // aliased!
+            (
+                ParamId(101),
+                vec![0.6, 0.2, 0.5, 0.4],
+                vec![-0.1, 0.7, 0.3, 0.5],
+            ),
         ];
         let sh_up = vec![0.5, 0.3, 0.4, 0.7];
         let sh_dn = vec![0.3, -0.2, 0.6, 0.4];
@@ -1056,23 +1079,62 @@ mod tests {
             xp[i] += eps;
             xm[i] -= eps;
             let yp = moe_layer_with_shared_fwd_bwd(
-                &xp, &layer_z, &[true, true, true], &[true], &exp_list, ParamId(200),
-                &sh_up, &sh_dn, &layer_g, 1, 2, 2, 2, pol,
-            ).unwrap().y_total;
+                &xp,
+                &layer_z,
+                &[true, true, true],
+                &[true],
+                &exp_list,
+                ParamId(200),
+                &sh_up,
+                &sh_dn,
+                &layer_g,
+                1,
+                2,
+                2,
+                2,
+                pol,
+            )
+            .unwrap()
+            .y_total;
             let ym = moe_layer_with_shared_fwd_bwd(
-                &xm, &layer_z, &[true, true, true], &[true], &exp_list, ParamId(200),
-                &sh_up, &sh_dn, &layer_g, 1, 2, 2, 2, pol,
-            ).unwrap().y_total;
+                &xm,
+                &layer_z,
+                &[true, true, true],
+                &[true],
+                &exp_list,
+                ParamId(200),
+                &sh_up,
+                &sh_dn,
+                &layer_g,
+                1,
+                2,
+                2,
+                2,
+                pol,
+            )
+            .unwrap()
+            .y_total;
             let lp: f64 = yp.iter().zip(&layer_g).map(|(a, b)| a * b).sum();
             let lm: f64 = ym.iter().zip(&layer_g).map(|(a, b)| a * b).sum();
-            assert_close_fd(mb.d_x_total[i], (lp - lm) / (2.0 * eps), &format!("shared_moe dx[{i}]"));
+            assert_close_fd(
+                mb.d_x_total[i],
+                (lp - lm) / (2.0 * eps),
+                &format!("shared_moe dx[{i}]"),
+            );
         }
 
         // 8. Multi-root VJP over AutodiffTape
         let mut tape = AutodiffTape::new();
         let vx = tape.leaf(vec![1.5, -2.0], true);
         let vy = tape.push_node(vec![3.0, -4.0], true, TapeOp::Scale { a: vx, factor: 2.0 });
-        let vz = tape.push_node(vec![-4.5, 6.0], true, TapeOp::Scale { a: vx, factor: -3.0 });
+        let vz = tape.push_node(
+            vec![-4.5, 6.0],
+            true,
+            TapeOp::Scale {
+                a: vx,
+                factor: -3.0,
+            },
+        );
         let gs = multi_root_vjp(&tape, &[(vy, vec![1.0, 2.0]), (vz, vec![0.5, -1.0])]).unwrap();
         // dL/dx = 2.0 * [1.0, 2.0] + (-3.0) * [0.5, -1.0] = [0.5, 7.0]
         assert_close_fd(gs.get(vx).unwrap()[0], 0.5, "multi_root[0]");
@@ -1082,8 +1144,16 @@ mod tests {
     #[test]
     fn t_b1_05_neg() {
         let exp_list = vec![
-            (ParamId(100), vec![0.4, 0.5, 0.3, 0.6], vec![0.2, 0.5, 0.4, -0.3]),
-            (ParamId(101), vec![0.6, 0.2, 0.5, 0.4], vec![-0.1, 0.7, 0.3, 0.5]),
+            (
+                ParamId(100),
+                vec![0.4, 0.5, 0.3, 0.6],
+                vec![0.2, 0.5, 0.4, -0.3],
+            ),
+            (
+                ParamId(101),
+                vec![0.6, 0.2, 0.5, 0.4],
+                vec![-0.1, 0.7, 0.3, 0.5],
+            ),
         ];
         // 1. Reject double averaging (already_globally_normalized + divide_by_world_size)
         let bad_norm = MoeSharedBranchNormPolicy {
@@ -1093,10 +1163,25 @@ mod tests {
             shared_branch_scale: 1.0,
             require_shared_grad_when_active: true,
         };
-        assert!(moe_layer_with_shared_fwd_bwd(
-            &[0.5, 0.6], &[1.0, 0.2], &[true, true], &[true], &exp_list,
-            ParamId(200), &[0.5; 4], &[0.5; 4], &[1.0, 1.0], 1, 2, 2, 1, bad_norm,
-        ).is_err());
+        assert!(
+            moe_layer_with_shared_fwd_bwd(
+                &[0.5, 0.6],
+                &[1.0, 0.2],
+                &[true, true],
+                &[true],
+                &exp_list,
+                ParamId(200),
+                &[0.5; 4],
+                &[0.5; 4],
+                &[1.0, 1.0],
+                1,
+                2,
+                2,
+                1,
+                bad_norm,
+            )
+            .is_err()
+        );
 
         // 2. Reject missing shared branch gradient when shared path is active (dead zero shared branch)
         let strict_shared = MoeSharedBranchNormPolicy {
@@ -1106,16 +1191,44 @@ mod tests {
             shared_branch_scale: 1.0,
             require_shared_grad_when_active: true,
         };
-        assert!(moe_layer_with_shared_fwd_bwd(
-            &[0.5, 0.6], &[1.0, 0.2], &[true, true], &[true], &exp_list,
-            ParamId(200), &[-1.0; 4], &[0.5; 4], &[1.0, 1.0], 1, 2, 2, 1, strict_shared,
-        ).is_err());
+        assert!(
+            moe_layer_with_shared_fwd_bwd(
+                &[0.5, 0.6],
+                &[1.0, 0.2],
+                &[true, true],
+                &[true],
+                &exp_list,
+                ParamId(200),
+                &[-1.0; 4],
+                &[0.5; 4],
+                &[1.0, 1.0],
+                1,
+                2,
+                2,
+                1,
+                strict_shared,
+            )
+            .is_err()
+        );
 
         // 3. Empty valid target mask produces should_update=false & guard rejects update!
         let empty = moe_layer_with_shared_fwd_bwd(
-            &[0.5, 0.6], &[1.0, 0.2], &[true, true], &[false], &exp_list,
-            ParamId(200), &[0.5; 4], &[0.5; 4], &[1.0, 1.0], 1, 2, 2, 1, strict_shared,
-        ).unwrap();
+            &[0.5, 0.6],
+            &[1.0, 0.2],
+            &[true, true],
+            &[false],
+            &exp_list,
+            ParamId(200),
+            &[0.5; 4],
+            &[0.5; 4],
+            &[1.0, 1.0],
+            1,
+            2,
+            2,
+            1,
+            strict_shared,
+        )
+        .unwrap();
         assert!(!empty.should_update);
         assert!(guard_non_empty_target_update(&empty).is_err());
 

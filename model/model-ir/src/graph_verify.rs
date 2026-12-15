@@ -388,9 +388,7 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
             }
         }
         if let Some(ref ag) = w.alias_group {
-            if let Some(&(prev_sha, prev_trainable)) =
-                alias_group_state.get(ag.as_str())
-            {
+            if let Some(&(prev_sha, prev_trainable)) = alias_group_state.get(ag.as_str()) {
                 if prev_sha != w.artifact_sha256 {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
                         ComposeErrorCode::WeightDigest,
@@ -409,7 +407,10 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
                         Some(w.param_id.clone()),
                         Some(ag.clone()),
                         format!("uniform trainable={prev_trainable} across alias_group `{ag}`"),
-                        format!("trainable={} conflicts with shared read-only/writable group", w.trainable),
+                        format!(
+                            "trainable={} conflicts with shared read-only/writable group",
+                            w.trainable
+                        ),
                         "clone weight before mutating a shared read-only alias group",
                     )));
                 }
@@ -478,7 +479,12 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
         if let Some(&prod_idx) = value_producer.get(out_name.as_str()) {
             let producer = &spec.nodes[prod_idx];
             if let Some(actual_port) = producer.output_ports.get(out_name) {
-                actual_port.check_compatible(expected_port, &digest, &producer.stable_id, out_name)?;
+                actual_port.check_compatible(
+                    expected_port,
+                    &digest,
+                    &producer.stable_id,
+                    out_name,
+                )?;
             }
         } else if !spec.inputs.contains_key(out_name) {
             return Err(CoreError::compose(ComposeDiagnostic::new(
@@ -519,7 +525,10 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
                     None,
                     Some(st.state_id.clone()),
                     "exclusive (slot_index, state_kind) ownership",
-                    format!("slot {} ({kind_key}) already owned by {prev_id}", st.slot_index),
+                    format!(
+                        "slot {} ({kind_key}) already owned by {prev_id}",
+                        st.slot_index
+                    ),
                     "allocate distinct slot indices for distinct state entries",
                 )));
             }
@@ -608,7 +617,10 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
                         Some(node.stable_id.clone()),
                         Some(sid.to_string()),
                         "authorized mutable state writer",
-                        format!("node `{}` lacks write ownership for `{sid}`", node.stable_id),
+                        format!(
+                            "node `{}` lacks write ownership for `{sid}`",
+                            node.stable_id
+                        ),
                         "grant explicit write ownership in StateSpec.writers and remove read_only",
                     )));
                 }
@@ -642,18 +654,17 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
                         Some(node.stable_id.clone()),
                         Some(sid.to_string()),
                         "authorized state reader",
-                        format!("node `{}` not listed in StateSpec readers/writers", node.stable_id),
+                        format!(
+                            "node `{}` not listed in StateSpec readers/writers",
+                            node.stable_id
+                        ),
                         "register the node in StateSpec.readers",
                     )));
                 }
             }
         }
         if let Some(raw_refs) = node.attrs.get("state_refs") {
-            for sid in raw_refs
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            for sid in raw_refs.split(',').map(str::trim).filter(|s| !s.is_empty()) {
                 if !state_by_id.contains_key(sid) {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
                         ComposeErrorCode::StateIncompatible,
@@ -801,7 +812,10 @@ pub fn validate_topological_order(spec: &GraphSpec, topo_order: &[String]) -> Co
                         &digest,
                         Some(node.stable_id.clone()),
                         Some(inp.clone()),
-                        format!("producer `{src_id}` ordered before consumer `{}`", node.stable_id),
+                        format!(
+                            "producer `{src_id}` ordered before consumer `{}`",
+                            node.stable_id
+                        ),
                         format!("producer pos {src_pos} >= consumer pos {dst_pos}"),
                         "supply a valid topological order from Kahn's algorithm",
                     )));
@@ -811,4 +825,3 @@ pub fn validate_topological_order(spec: &GraphSpec, topo_order: &[String]) -> Co
     }
     Ok(())
 }
-

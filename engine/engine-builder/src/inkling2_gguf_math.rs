@@ -304,4 +304,99 @@ mod tests {
         }
         assert!(has_exact_repeat_loop(&looped));
     }
+
+    #[test]
+    fn tv18_inkling2_empty_host_layers_compose_returns_unsupported_without_panicking() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_ink2_tv18_empty_layers_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny_ink2.gguf");
+        let mut w = tensvode_loader_gguf::GgufV3Writer::new();
+        w.add_metadata(
+            "general.architecture",
+            tensvode_loader_gguf::GgufValue::Str("inkling2_loop".into()),
+        );
+        w.add_metadata(
+            "tokenizer.ggml.tokens",
+            tensvode_loader_gguf::GgufValue::Array(vec![
+                tensvode_loader_gguf::GgufValue::Str("a".into()),
+                tensvode_loader_gguf::GgufValue::Str("b".into()),
+            ]),
+        );
+        w.add_f32_tensor("token_embd.weight", vec![4, 2], &[0.1; 8])
+            .unwrap();
+        std::fs::write(&gguf_path, w.serialize().unwrap()).unwrap();
+
+        let reader = tensvode_loader_gguf::ShardedGgufReader::open(&gguf_path).unwrap();
+        let tokenizer: std::sync::Arc<dyn tensvode_core_traits::Tokenizer> =
+            std::sync::Arc::new(reader.extract_embedded_tokenizer().unwrap());
+        let meta = tensvode_loader_gguf::Inkling2LoopMetadata {
+            block_count: 4,
+            context_length: 1_048_576,
+            embedding_length: 4,
+            feed_forward_length: 4,
+            expert_feed_forward_length: 4,
+            expert_count: 4,
+            expert_used_count: 2,
+            head_count: vec![1; 4],
+            head_count_kv: vec![1; 4],
+            key_length: 4,
+            value_length: 4,
+            rms_norm_eps: 1e-6,
+            sliding_window: 4,
+            sliding_window_pattern: vec![true; 4],
+            relative_length: 4,
+            relative_extent: 4,
+            qk_clip: 10.0,
+            relative_clip: 10.0,
+            log_scale_floor: 1,
+            log_scale_alpha: 0.0,
+            shortconv_l_cache: 2,
+            loop_start: 1,
+            loop_end: 3,
+            loop_count: 2,
+            loop_gate_rank: 2,
+            loop_varying: false,
+            attn_res_block_size: 2,
+            final_logit_softcapping: 0.0,
+            expert_weights_scale: 1.0,
+            situ_beta: 0.0,
+            situ_linear_beta: 0.0,
+            vocab_size: 2,
+            vocab_size_unpadded: 2,
+        };
+
+        // Simulates host-slab release when GPU-resident Inkling2 session takes ownership of weights.
+        let engine = Inkling2GgufEngine {
+            engine_id: 999_001,
+            model_path: gguf_path.clone(),
+            reader,
+            meta,
+            tokenizer,
+            eos_token_id: 1,
+            token_embd_ggml_type: tensvode_loader_gguf::GGML_TYPE_F32,
+            token_embd_row_bytes: 16,
+            token_embd_norm: Vec::new(),
+            output_weight: None,
+            output_norm: Vec::new(),
+            output_res_query: Vec::new(),
+            layers: Vec::new(),
+            loop_layers: Vec::new(),
+            resident_gpu: None,
+            vision_encoder: std::sync::Mutex::new(None),
+        };
+
+        let mut sess = engine.start_chat_session();
+        let err = engine
+            .compose_step_token(&mut sess, 0, true, false, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Unsupported(_)),
+            "empty host layers compose_step_token must return Unsupported without panicking, got {err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

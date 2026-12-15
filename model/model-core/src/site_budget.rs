@@ -479,17 +479,27 @@ impl TapBudgetPlanner {
                 ));
             }
 
-            let raw_rows = req.site.token_selector.raw_capture_rows(seq_len, valid_tokens)?;
-            let selected_rows = req.site.token_selector.selected_rows(seq_len, valid_tokens)?;
+            let raw_rows = req
+                .site
+                .token_selector
+                .raw_capture_rows(seq_len, valid_tokens)?;
+            let selected_rows = req
+                .site
+                .token_selector
+                .selected_rows(seq_len, valid_tokens)?;
 
             let raw_capture_bytes = raw_rows
                 .checked_mul(site_desc.hidden_dim)
                 .and_then(|n| n.checked_mul(site_desc.native_dtype.element_bytes()))
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "raw_capture_bytes", "usize overflow"))?;
+                .ok_or_else(|| {
+                    tap_overflow_err(&req.observer_id, "raw_capture_bytes", "usize overflow")
+                })?;
             let device_pool_bytes = selected_rows
                 .checked_mul(site_desc.hidden_dim)
                 .and_then(|n| n.checked_mul(req.capture_dtype.element_bytes()))
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "device_pool_bytes", "usize overflow"))?;
+                .ok_or_else(|| {
+                    tap_overflow_err(&req.observer_id, "device_pool_bytes", "usize overflow")
+                })?;
             let host_readback_bytes = device_pool_bytes;
             let async_inflight_bytes = host_readback_bytes
                 .checked_mul(req.async_inflight_slots)
@@ -538,18 +548,22 @@ impl TapBudgetPlanner {
                 )));
             }
 
-            total_raw = total_raw
-                .checked_add(raw_capture_bytes)
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "total_raw_capture_bytes", "overflow"))?;
-            total_pool = total_pool
-                .checked_add(device_pool_bytes)
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "total_device_pool_bytes", "overflow"))?;
+            total_raw = total_raw.checked_add(raw_capture_bytes).ok_or_else(|| {
+                tap_overflow_err(&req.observer_id, "total_raw_capture_bytes", "overflow")
+            })?;
+            total_pool = total_pool.checked_add(device_pool_bytes).ok_or_else(|| {
+                tap_overflow_err(&req.observer_id, "total_device_pool_bytes", "overflow")
+            })?;
             total_readback = total_readback
                 .checked_add(host_readback_bytes)
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "total_host_readback_bytes", "overflow"))?;
+                .ok_or_else(|| {
+                    tap_overflow_err(&req.observer_id, "total_host_readback_bytes", "overflow")
+                })?;
             total_inflight = total_inflight
                 .checked_add(async_inflight_bytes)
-                .ok_or_else(|| tap_overflow_err(&req.observer_id, "total_async_inflight_bytes", "overflow"))?;
+                .ok_or_else(|| {
+                    tap_overflow_err(&req.observer_id, "total_async_inflight_bytes", "overflow")
+                })?;
 
             active_observers.push(ObserverBudgetAllocation {
                 observer_id: req.observer_id.clone(),
@@ -564,8 +578,16 @@ impl TapBudgetPlanner {
         }
 
         // Global budget enforcement BEFORE capture/commit.
-        check_global_limit("max_raw_capture_bytes", total_raw, limits.max_raw_capture_bytes)?;
-        check_global_limit("max_device_pool_bytes", total_pool, limits.max_device_pool_bytes)?;
+        check_global_limit(
+            "max_raw_capture_bytes",
+            total_raw,
+            limits.max_raw_capture_bytes,
+        )?;
+        check_global_limit(
+            "max_device_pool_bytes",
+            total_pool,
+            limits.max_device_pool_bytes,
+        )?;
         check_global_limit(
             "max_host_readback_bytes",
             total_readback,
@@ -674,7 +696,8 @@ mod tests {
         assert_eq!(s0.base_site_key(), "layer.0.attn.out");
         assert_eq!(s0.qualified_key(), "layer.0.attn.out@pass=1,visit=7,tp=0");
 
-        let s1 = ExecutionSiteSpec::parse("layer.3.moe.router_logits@pass=2,visit=15,tp=1").unwrap();
+        let s1 =
+            ExecutionSiteSpec::parse("layer.3.moe.router_logits@pass=2,visit=15,tp=1").unwrap();
         assert_eq!(s1.physical_layer, Some(3));
         assert_eq!(s1.pass, 2);
         assert_eq!(s1.visit, 15);
@@ -705,14 +728,9 @@ mod tests {
         ];
 
         // 1. Disabled probes MUST guarantee exact 0 bytes across every pool and host readback!
-        let disabled = TapBudgetPlanner::plan(
-            &reqs,
-            &sample_sites(),
-            8,
-            8,
-            &TapBudgetLimits::disabled(),
-        )
-        .unwrap();
+        let disabled =
+            TapBudgetPlanner::plan(&reqs, &sample_sites(), 8, 8, &TapBudgetLimits::disabled())
+                .unwrap();
         assert!(!disabled.probes_enabled);
         assert_eq!(disabled.total_raw_capture_bytes, 0);
         assert_eq!(disabled.total_device_pool_bytes, 0);

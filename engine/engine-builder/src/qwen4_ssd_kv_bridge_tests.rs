@@ -101,8 +101,7 @@ fn opt_in_encrypted_persist_drop_reopen_and_tamper_rejected_by_aead() {
     };
 
     let slab_path = {
-        let mut bridge =
-            Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
+        let mut bridge = Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
         assert!(bridge.stats().encrypted);
         let pages = bridge.persist_snapshot(domain, &prefix, &payload).unwrap();
         assert!(pages >= 37);
@@ -125,8 +124,7 @@ fn opt_in_encrypted_persist_drop_reopen_and_tamper_rejected_by_aead() {
         bridge.slab_file_path()
     };
 
-    let mut reopened =
-        Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
+    let mut reopened = Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
     assert_eq!(
         reopened
             .lookup_and_load_longest_prefix(domain, &prompt)
@@ -143,8 +141,7 @@ fn opt_in_encrypted_persist_drop_reopen_and_tamper_rejected_by_aead() {
     raw[AEAD_BLOCK_SIZE + 512] ^= 0x01;
     fs::write(&slab_path, &raw).unwrap();
 
-    let mut tampered =
-        Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
+    let mut tampered = Qwen4SsdKvBridge::open_with_config(&dir, "qwen4-27b-q4_k_m", cfg).unwrap();
     assert!(
         tampered
             .lookup_and_load_longest_prefix(domain, &prompt)
@@ -306,8 +303,14 @@ fn contiguous_extent_wrap_and_eviction_preserves_newest_snapshots() {
 
 #[test]
 fn ssd_write_quota_trips_cleanly_while_keeping_reads_alive() {
-    assert_eq!(parse_ssd_write_quota_bytes("4GB"), Some(4 * 1024 * 1024 * 1024));
-    assert_eq!(parse_ssd_write_quota_bytes("512MB"), Some(512 * 1024 * 1024));
+    assert_eq!(
+        parse_ssd_write_quota_bytes("4GB"),
+        Some(4 * 1024 * 1024 * 1024)
+    );
+    assert_eq!(
+        parse_ssd_write_quota_bytes("512MB"),
+        Some(512 * 1024 * 1024)
+    );
     assert_eq!(parse_ssd_write_quota_bytes("64KB"), Some(64 * 1024));
     assert_eq!(parse_ssd_write_quota_bytes("0"), Some(0));
 

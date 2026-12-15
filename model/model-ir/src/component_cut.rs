@@ -137,7 +137,10 @@ impl BoundaryPort {
         if let Some(ref p) = self.port {
             m.insert("port".to_string(), p.to_doc());
         }
-        m.insert("value_name".to_string(), DocValue::Str(self.value_name.clone()));
+        m.insert(
+            "value_name".to_string(),
+            DocValue::Str(self.value_name.clone()),
+        );
         DocValue::Table(m)
     }
 }
@@ -169,7 +172,10 @@ impl StateProtocolBoundary {
             "external_writes".to_string(),
             DocValue::Bool(self.external_writes),
         );
-        m.insert("kind".to_string(), DocValue::Str(format!("{:?}", self.kind)));
+        m.insert(
+            "kind".to_string(),
+            DocValue::Str(format!("{:?}", self.kind)),
+        );
         m.insert(
             "rollback_strategy".to_string(),
             DocValue::Str(format!("{:?}", self.rollback_strategy)),
@@ -564,7 +570,8 @@ impl ComponentCutValidator {
                     let mut member_ids = Vec::with_capacity(members.len());
                     for peer in members {
                         // Reject shared-write alias conflict across the cut boundary!
-                        let peer_used_externally = external_param_ids.contains(peer.param_id.as_str());
+                        let peer_used_externally =
+                            external_param_ids.contains(peer.param_id.as_str());
                         if (wref.trainable || peer.trainable)
                             && peer_used_externally
                             && cut.mode.is_standalone()
@@ -630,7 +637,10 @@ impl ComponentCutValidator {
                     Some(cut.cut_id.clone()),
                     Some(st.state_id.clone()),
                     "exclusive state write ownership across cut boundary",
-                    format!("state `{}` written both inside and outside cut", st.state_id),
+                    format!(
+                        "state `{}` written both inside and outside cut",
+                        st.state_id
+                    ),
                     "split or isolate state slots before extracting component",
                 )));
             }
@@ -697,7 +707,10 @@ impl ComponentCutValidator {
                         Some(cut.cut_id.clone()),
                         Some("parent_reads".to_string()),
                         "0 parent directory reads for standalone component",
-                        format!("{} hidden parent directory reads observed", cut.parent_reads_observed),
+                        format!(
+                            "{} hidden parent directory reads observed",
+                            cut.parent_reads_observed
+                        ),
                         "materialize all closure weights into the standalone package so parent_reads == 0",
                     )));
                 }
@@ -881,7 +894,10 @@ mod tests {
                     output_ports: BTreeMap::from([("h1".to_string(), h_port.clone())]),
                     input_ports: BTreeMap::from([("h0".to_string(), h_port.clone())]),
                     params: vec!["layer.1.w".to_string()],
-                    effects: vec!["state_read:kv.1".to_string(), "state_write:kv.1".to_string()],
+                    effects: vec![
+                        "state_read:kv.1".to_string(),
+                        "state_write:kv.1".to_string(),
+                    ],
                 },
                 NodeSpec {
                     stable_id: "head".to_string(),
@@ -978,7 +994,10 @@ mod tests {
                 },
             ],
             observers: Vec::new(),
-            source_digests: BTreeMap::from([("base_content_sha256".to_string(), sha256_hex(b"base"))]),
+            source_digests: BTreeMap::from([(
+                "base_content_sha256".to_string(),
+                sha256_hex(b"base"),
+            )]),
         }
     }
 
@@ -1091,7 +1110,9 @@ mod tests {
         // 3. Shared-write alias conflict across cut boundary rejected!
         let mut g_alias_conflict = two_layer_graph();
         // Make external `head` node share trainable alias_group `ag.l1` via `layer.1.w_aux`!
-        g_alias_conflict.nodes[2].params.push("layer.1.w_aux".to_string());
+        g_alias_conflict.nodes[2]
+            .params
+            .push("layer.1.w_aux".to_string());
         let v_alias = VerifiedGraph::verify_and_seal(g_alias_conflict).unwrap();
         assert_eq!(
             ComponentCutValidator::extract_and_validate(&v_alias, &implicit_cut)

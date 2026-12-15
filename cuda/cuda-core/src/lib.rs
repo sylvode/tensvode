@@ -16,6 +16,23 @@ use tensvode_cuda_device::{
     CudaDeviceProfile, DynamicCudaDriver, SmVersion, probe_host_cuda_driver,
 };
 use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
+pub use tensvode_cuda_kernels::cuda_device_receipt::{
+    CudaActualBackend, CudaDeferredFreeError, CudaDeviceReceipt, CudaExecutionReceipt,
+    CudaLayerDiff, CudaReceiptExpectation, CudaStepControlCoordinator, CudaStepControlFrame,
+    DeviceExecutionMode, StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
+    execute_verified_cuda_matmul_receipt, precision_supported_on_sm,
+    probe_live_cuda_world_gpu_count, verify_cuda_receipt_authentic,
+};
+pub use tensvode_cuda_kernels::cuda_inkling2_tap::{
+    CUDA_TAP_BIT_EPILOGUE_POST_MIX_NORM, CUDA_TAP_BIT_LOOP_MSG, CUDA_TAP_BIT_LOOP_PASS_END,
+    CUDA_TAP_BIT_PRELUDE_OUT, CudaGraphDepthKey, CudaInkling2TapPlan, CudaInkling2TapStageGuard,
+    CudaInkling2TxnCoordinator,
+};
+pub use tensvode_cuda_kernels::cuda_sm90_sm100_tc::{
+    TcBlockWrittenCoords, TcTileCoverageReport, compute_tc_grid_dims,
+    enumerate_strided_fallback_coords, enumerate_written_coords,
+    enumerate_written_coords_per_block, select_effective_kernel_for_shape, verify_tc_tile_coverage,
+};
 pub use tensvode_cuda_kernels::{
     CUDA_SM90_FP8_TC_SOURCE, CUDA_SM100_NVFP4_TC_SOURCE, CudaBaseMatrix,
     CudaGgufLayerRef as CudaCoreGgufLayerRef, CudaGgufMatrixRef as CudaCoreGgufMatrixRef,
@@ -205,6 +222,17 @@ impl CudaBackendHandle {
     #[must_use]
     pub const fn capability_axes(&self) -> &OrthogonalCapabilityAxes {
         &self.axes
+    }
+
+    /// Returns [`DeviceExecutionMode::LiveNvidiaGpu`] only when bound to a live NVIDIA CUDA driver
+    /// (never in host-simulated CI mode or driverless hosts).
+    #[must_use]
+    pub fn execution_mode(&self) -> DeviceExecutionMode {
+        if self.driver.is_some() && !self.allow_host_simulation {
+            DeviceExecutionMode::LiveNvidiaGpu
+        } else {
+            DeviceExecutionMode::HostUnitOnly
+        }
     }
 
     fn ensure_ready(&self) -> CoreResult<()> {
@@ -557,6 +585,22 @@ mod tests {
 
         assert!(!sm70.supports_op(LogicalOpKind::MatMul, DType::BF16, false));
         assert!(sm80.supports_op(LogicalOpKind::MatMul, DType::BF16, false));
+        assert_eq!(sm70.execution_mode(), DeviceExecutionMode::HostUnitOnly);
+        assert_eq!(sm80.execution_mode(), DeviceExecutionMode::HostUnitOnly);
+
+        let sm100_plan = select_tensor_core_tier(10, 0, CudaQuantMode::Nvfp4);
+        assert_eq!(compute_tc_grid_dims(&sm100_plan, 64, 64), [1, 1, 1]);
+        assert_eq!(enumerate_written_coords(&sm100_plan, 64, 64).len(), 4096);
+        assert_eq!(
+            select_effective_kernel_for_shape(&sm100_plan, 64, 64, 33),
+            sm100_plan.fallback_kernel_name
+        );
+        let host_receipt = CudaDeviceReceipt::host_unit_only(
+            SmVersion::VOLTA_SM70,
+            CudaResidentPrecision::Fp16,
+            true,
+        );
+        assert!(!host_receipt.is_release_eligible_for_cuda_gpu());
 
         let mut ctx = ExecutionContext::eager();
         let out = sm70

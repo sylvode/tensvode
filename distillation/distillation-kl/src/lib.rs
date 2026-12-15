@@ -494,17 +494,11 @@ mod tests {
             KlDirection::ReverseKl,
             KlDirection::JensenShannon,
         ] {
-            let (ref_l, ref_g) =
-                distill_kl_loss_and_grad(&t_logits, &s_logits, temp, dir).unwrap();
+            let (ref_l, ref_g) = distill_kl_loss_and_grad(&t_logits, &s_logits, temp, dir).unwrap();
             for chunk_size in [1_usize, 2, 4, 9, 16] {
-                let (ch_l, ch_g) = chunked_vocab_kl_loss_and_grad(
-                    &t_logits,
-                    &s_logits,
-                    temp,
-                    chunk_size,
-                    dir,
-                )
-                .unwrap();
+                let (ch_l, ch_g) =
+                    chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, temp, chunk_size, dir)
+                        .unwrap();
                 assert!((ch_l - ref_l).abs() < 1e-11, "dir={dir:?} cs={chunk_size}");
                 for (a, b) in ch_g.iter().zip(&ref_g) {
                     assert!((a - b).abs() < 1e-11);
@@ -513,14 +507,9 @@ mod tests {
         }
 
         // 2. Temperature^2 applied exactly once verified against oracle!
-        let (ch_l, ch_g) = chunked_vocab_kl_loss_and_grad(
-            &t_logits,
-            &s_logits,
-            temp,
-            3,
-            KlDirection::ForwardKl,
-        )
-        .unwrap();
+        let (ch_l, ch_g) =
+            chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, temp, 3, KlDirection::ForwardKl)
+                .unwrap();
         verify_single_temperature_scaling(ch_l, &ch_g, &t_logits, &s_logits, temp).unwrap();
 
         // 3. Single-tail sparse KL equals dense FP64 KL & gradient identically!
@@ -540,22 +529,28 @@ mod tests {
         let t_logits = [2.5_f32, 0.3, -1.1, 0.8];
         let s_logits = [0.2_f32, 1.4, 0.1, -0.5];
         let temp = 2.0_f64;
-        let (l, g) = chunked_vocab_kl_loss_and_grad(
-            &t_logits,
-            &s_logits,
-            temp,
-            2,
-            KlDirection::ForwardKl,
-        )
-        .unwrap();
+        let (l, g) =
+            chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, temp, 2, KlDirection::ForwardKl)
+                .unwrap();
 
         // Double temperature scaling (multiplying loss by T^2 again or grad by T again) MUST be rejected!
-        assert!(verify_single_temperature_scaling(l * temp * temp, &g, &t_logits, &s_logits, temp).is_err());
+        assert!(
+            verify_single_temperature_scaling(l * temp * temp, &g, &t_logits, &s_logits, temp)
+                .is_err()
+        );
         let double_g: Vec<f64> = g.iter().map(|&v| v * temp).collect();
-        assert!(verify_single_temperature_scaling(l, &double_g, &t_logits, &s_logits, temp).is_err());
+        assert!(
+            verify_single_temperature_scaling(l, &double_g, &t_logits, &s_logits, temp).is_err()
+        );
 
         // Zero chunk size or invalid temperature rejected
-        assert!(chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, temp, 0, KlDirection::ForwardKl).is_err());
-        assert!(chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, 0.0, 2, KlDirection::ForwardKl).is_err());
+        assert!(
+            chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, temp, 0, KlDirection::ForwardKl)
+                .is_err()
+        );
+        assert!(
+            chunked_vocab_kl_loss_and_grad(&t_logits, &s_logits, 0.0, 2, KlDirection::ForwardKl)
+                .is_err()
+        );
     }
 }

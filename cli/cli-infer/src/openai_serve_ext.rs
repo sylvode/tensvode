@@ -164,6 +164,8 @@ impl Qwen4ServeBatcher {
     }
 
     /// Returns `true` when `opts` can safely share Metal weights via greedy multi-slot batching.
+    /// Isolated requests carrying an explicit `isolation_domain_id` or `cache_context_digest`
+    /// route directly through per-request `generate_with_options` so cache isolation is preserved.
     #[must_use]
     pub(super) fn is_eligible(opts: &Qwen4GenerateOptions, images: &[String]) -> bool {
         images.is_empty()
@@ -174,6 +176,8 @@ impl Qwen4ServeBatcher {
             && opts.presence_penalty == 0.0
             && opts.frequency_penalty == 0.0
             && opts.effective_think_budget().is_none()
+            && opts.isolation_domain_id.is_none()
+            && opts.cache_context_digest.is_none()
     }
 
     #[must_use]
@@ -524,10 +528,30 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         }
     }
 
+    let iso_domain_req = root
+        .get("tensvode_isolation_domain")
+        .and_then(JsonValue::as_str);
+    let snap = state.active_payload();
+    let (_pinned_compose, compose_prov) =
+        match state.compose_hotswap.pin_for_request(iso_domain_req) {
+            Ok(pair) => pair,
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    409,
+                    "Conflict",
+                    &e.to_string(),
+                    "compose_isolation_error",
+                );
+                return;
+            }
+        };
+    let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
     let cmpl_id = format!("cmpl-tv-{req_seq}");
     let created = unix_now_secs();
-    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature);
+    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature)
+        .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.stop_sequences = stop;
 
     if stream_mode {
@@ -555,11 +579,12 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
             }
             Ok(())
         };
-        match state.active_payload().backend.generate_with_callback(
+        match snap.backend.generate_with_callback_and_domain(
             prompt,
             &[],
             &opts,
             req_seq,
+            compose_prov.isolation_domain_id,
             Some(&mut on_delta),
         ) {
             Ok(out) => {
@@ -591,7 +616,14 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
     let mut comp_tokens_total = 0_usize;
     let mut choices_json = String::from("[");
     for (idx, prompt) in prompts.iter().enumerate() {
-        let out = match state.generate_batched_or_single(prompt, &[], &opts, req_seq) {
+        let out = match state.generate_batched_or_single_on_snap(
+            &snap,
+            prompt,
+            &[],
+            &opts,
+            req_seq,
+            compose_prov.isolation_domain_id,
+        ) {
             Ok(v) => v,
             Err(e) => {
                 write_json_error(
@@ -714,7 +746,9 @@ pub(super) fn handle_embeddings(stream: &mut TcpStream, state: &ServerState, raw
             }
             ServeBackend::Inkling2(_) => Ok(deterministic_fallback_embedding(text, 64)),
             #[cfg(test)]
-            ServeBackend::Mock(_) => Ok(deterministic_fallback_embedding(text, 16)),
+            ServeBackend::Mock(_) | ServeBackend::MockWithOpts(_) => {
+                Ok(deterministic_fallback_embedding(text, 16))
+            }
         };
         let (vec, toks) = match embed_res {
             Ok(pair) => pair,
@@ -887,17 +921,43 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .and_then(JsonValue::as_f64)
         .map_or(0.0_f32, |v| (v as f32).max(0.0));
 
+    let iso_domain_req = root
+        .get("tensvode_isolation_domain")
+        .and_then(JsonValue::as_str);
     let snap_resp = state.active_payload();
+    let (_pinned_compose, compose_prov) =
+        match state.compose_hotswap.pin_for_request(iso_domain_req) {
+            Ok(pair) => pair,
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    409,
+                    "Conflict",
+                    &e.to_string(),
+                    "compose_isolation_error",
+                );
+                return;
+            }
+        };
     let prompt = match &snap_resp.backend {
         ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
         _ => render_qwen4_chat_prompt(&messages, &[]),
     };
+    let cache_ctx_digest = state.qwen4_cache_context_digest(&snap_resp, &compose_prov);
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature);
+    let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature)
+        .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.json_grammar = json_grammar;
     opts.json_schema = json_schema;
 
-    let out = match state.generate_batched_or_single(&prompt, &[], &opts, req_seq) {
+    let out = match state.generate_batched_or_single_on_snap(
+        &snap_resp,
+        &prompt,
+        &[],
+        &opts,
+        req_seq,
+        compose_prov.isolation_domain_id,
+    ) {
         Ok(v) => v,
         Err(e) => {
             write_json_error(

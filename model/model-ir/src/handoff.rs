@@ -290,7 +290,11 @@ pub fn validate_handoff(
     manifest: &AHandoffManifest,
     production_mode: bool,
 ) -> CoreResult<HandoffValidationReport> {
-    let diag = |code: ComposeErrorCode, field: &str, expected: &str, actual: String, hint: &'static str| {
+    let diag = |code: ComposeErrorCode,
+                field: &str,
+                expected: &str,
+                actual: String,
+                hint: &'static str| {
         CoreError::compose(ComposeDiagnostic::new(
             code,
             &manifest.parent_digest,
@@ -376,11 +380,23 @@ pub fn validate_handoff(
         ("previous_sha256", &manifest.previous_sha256),
         ("parent_digest", &manifest.parent_digest),
         ("teacher_digest", &manifest.teacher_digest),
-        ("teacher_tokenizer_sha256", &manifest.teacher_tokenizer_sha256),
+        (
+            "teacher_tokenizer_sha256",
+            &manifest.teacher_tokenizer_sha256,
+        ),
         ("unrecovered_digest", &manifest.unrecovered_digest),
-        ("evidence.negative_case_sha256", &manifest.evidence.negative_case_sha256),
-        ("evidence.ablation_sha256", &manifest.evidence.ablation_sha256),
-        ("evidence.split_policy_sha256", &manifest.evidence.split_policy_sha256),
+        (
+            "evidence.negative_case_sha256",
+            &manifest.evidence.negative_case_sha256,
+        ),
+        (
+            "evidence.ablation_sha256",
+            &manifest.evidence.ablation_sha256,
+        ),
+        (
+            "evidence.split_policy_sha256",
+            &manifest.evidence.split_policy_sha256,
+        ),
     ] {
         if !is_valid_sha256_hex(val) {
             return Err(diag(
@@ -777,12 +793,7 @@ pub(crate) mod tests {
                 shared_preserved: true,
                 width_parent: 4,
                 width_child: 3,
-                channel_indices: vec![
-                    vec![0, 1, 3],
-                    vec![0, 1, 3],
-                    vec![1, 2, 3],
-                    vec![0, 2, 3],
-                ],
+                channel_indices: vec![vec![0, 1, 3], vec![0, 1, 3], vec![1, 2, 3], vec![0, 2, 3]],
                 state_protocol: "deltanet_kv:v1".to_string(),
                 quant_version: "f32_row".to_string(),
                 digest_sha256: sha256_hex(b"map-l0-v1"),

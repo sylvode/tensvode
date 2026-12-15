@@ -159,6 +159,38 @@ pub fn save_lora_resume_checkpoint_bound(
     opt_step_count: u64,
     binding: &crate::rsi_sft::CheckpointSemanticBinding,
 ) -> CoreResult<()> {
+    save_lora_resume_checkpoint_bound_with_epoch(
+        path,
+        base_sha256,
+        dataset_sha256,
+        run_id,
+        global_step,
+        0,
+        sampler_cursor,
+        seed,
+        tensors,
+        moments_in,
+        opt_step_count,
+        binding,
+    )
+}
+
+/// Saves a `TVCKPT17` schema v3 resume checkpoint preserving explicit `(epoch, global_cursor)` (`TV-23`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_lora_resume_checkpoint_bound_with_epoch(
+    path: &Path,
+    base_sha256: &str,
+    dataset_sha256: &str,
+    run_id: &str,
+    global_step: u64,
+    epoch: u64,
+    sampler_cursor: usize,
+    seed: u64,
+    tensors: Vec<(u32, Vec<f32>)>,
+    moments_in: BTreeMap<ParamId, ParamMomentState>,
+    opt_step_count: u64,
+    binding: &crate::rsi_sft::CheckpointSemanticBinding,
+) -> CoreResult<()> {
     let mut master_weights = BTreeMap::new();
     for (id, w) in tensors {
         master_weights.insert(ParamId(id), w);
@@ -173,7 +205,7 @@ pub fn save_lora_resume_checkpoint_bound(
         run_id: run_id.to_string(),
         inner: TrainingCheckpoint {
             global_step,
-            epoch: 0,
+            epoch,
             sampler_cursor,
             loss_scaler_scale: 1.0,
             loss_scaler_consecutive_finite: global_step,

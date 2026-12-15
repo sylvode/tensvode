@@ -12,6 +12,142 @@ pub struct Qwen4ComposeHiddenOutput {
     pub lm_head_gemv_calls: u64,
 }
 
+/// Per-layer routing and hidden-norm observation captured during a single stateful token step
+/// of [`Qwen4CpuEvalSession`] (`TV-03`, `TV-04`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4ObservedLayerRoute {
+    pub layer_idx: usize,
+    pub expert_ids: Vec<usize>,
+    pub router_weights: Vec<f32>,
+    pub expert_contributions: Vec<f32>,
+    pub router_margin_gap: f32,
+    pub layer_hidden_norm: f32,
+}
+
+/// Full stateful observation returned by [`Qwen4CpuEvalSession::step_token_observed`] (`TV-03`, `TV-04`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4ObservedStep {
+    pub pos: usize,
+    pub token: TokenId,
+    pub layer_routes: Vec<Qwen4ObservedLayerRoute>,
+    /// Actual post-final-norm `[H]` hidden state (computed even when `lm_logits` is disabled).
+    pub final_hidden: Vec<f32>,
+    /// Optional vocabulary logits `[V]`, computed ONLY when `need_logits == true`.
+    pub lm_logits: Option<Vec<f32>>,
+}
+
+/// Persistent stateful CPU evaluation session preserving KV cache, Gated DeltaNet recurrent
+/// state + causal conv1d history, and PLE rolling history across all tokens in a sequence (`TV-03`, `TV-04`).
+pub struct Qwen4CpuEvalSession<'a> {
+    engine: &'a Qwen4ExpGgufEngine,
+    layer_states: Vec<Qwen4LayerRuntimeState>,
+    next_pos: usize,
+}
+
+impl<'a> Qwen4CpuEvalSession<'a> {
+    pub(crate) fn new(engine: &'a Qwen4ExpGgufEngine) -> CoreResult<Self> {
+        if engine.is_resident_gpu_active()
+            || engine.layers.is_empty()
+            || engine.layers.len() != engine.main_layers
+        {
+            return Err(CoreError::Unsupported(
+                "Qwen4 stateful CPU eval session unavailable when host layers were moved to GPU-resident session (open with open_with_mode_strict_cpu, TV_QWEN4_CPU_REF=1, or StreamingExperts32Gb)",
+            ));
+        }
+        let layer_states = engine.init_layer_states();
+        if layer_states.len() != engine.main_layers {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 stateful CPU eval session layer state count mismatch",
+            ));
+        }
+        Ok(Self {
+            engine,
+            layer_states,
+            next_pos: 0,
+        })
+    }
+
+    /// Resets KV caches, DeltaNet recurrent/conv states, and PLE history back to position 0.
+    pub fn reset(&mut self) {
+        self.layer_states = self.engine.init_layer_states();
+        self.next_pos = 0;
+    }
+
+    /// Returns the next expected sequence position.
+    #[must_use]
+    pub const fn next_pos(&self) -> usize {
+        self.next_pos
+    }
+
+    /// Executes one stateful token step at `pos`, preserving all recurrent/KV/conv/PLE state
+    /// across calls and returning exact per-layer routing, `final_hidden` (post final norm),
+    /// and optional `lm_logits` (computed ONLY when `need_logits == true`).
+    pub fn step_token_observed(
+        &mut self,
+        token: TokenId,
+        pos: usize,
+        need_logits: bool,
+    ) -> CoreResult<Qwen4ObservedStep> {
+        Ok(self
+            .step_token_observed_with_traces(token, pos, need_logits)?
+            .0)
+    }
+
+    pub(crate) fn step_token_observed_with_traces(
+        &mut self,
+        token: TokenId,
+        pos: usize,
+        need_logits: bool,
+    ) -> CoreResult<(Qwen4ObservedStep, Vec<Qwen4MoeLayerTrace>)> {
+        let mut traces = Vec::with_capacity(self.engine.main_layers);
+        let out = self.engine.forward_token_compose_hidden_traced(
+            token,
+            pos,
+            &mut self.layer_states,
+            need_logits,
+            Some(&mut traces),
+        )?;
+        if traces.len() != self.engine.main_layers || traces.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "Qwen4 stateful eval step returned unexpected layer trace count",
+            ));
+        }
+        let layer_routes: Vec<Qwen4ObservedLayerRoute> = traces
+            .iter()
+            .map(|tr| {
+                let expert_ids: Vec<usize> = tr
+                    .selected_expert_ids
+                    .iter()
+                    .map(|&id| id as usize)
+                    .collect();
+                let expert_contributions: Vec<f32> = tr
+                    .selected_expert_weights
+                    .iter()
+                    .zip(tr.expert_output_l2_norms.iter())
+                    .map(|(&w, &l2)| w.abs() * l2)
+                    .collect();
+                Qwen4ObservedLayerRoute {
+                    layer_idx: tr.layer_idx,
+                    expert_ids,
+                    router_weights: tr.selected_expert_weights.clone(),
+                    expert_contributions,
+                    router_margin_gap: tr.router_margin_gap,
+                    layer_hidden_norm: tr.layer_hidden_norm,
+                }
+            })
+            .collect();
+        self.next_pos = pos.saturating_add(1);
+        let step = Qwen4ObservedStep {
+            pos,
+            token,
+            layer_routes,
+            final_hidden: out.post_mix_norm,
+            lm_logits: out.logits,
+        };
+        Ok((step, traces))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Qwen4LayerRuntimeState {
     DeltaNet {
@@ -94,22 +230,28 @@ pub(super) fn load_qwen4_layer(
     reader: &ShardedGgufReader,
     layer_idx: usize,
     hidden_dim: usize,
+    hc_streams: usize,
     num_q_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
     ple_config: Option<&PleConfig>,
+    ple_row_elems: usize,
     memory_mode: Qwen4MemoryMode,
+    degraded_warnings: &mut Vec<String>,
 ) -> CoreResult<Qwen4LayerWeights> {
     load_qwen4_layer_checked(
         reader,
         layer_idx,
         hidden_dim,
+        hc_streams,
         num_q_heads,
         num_kv_heads,
         head_dim,
         ple_config,
+        ple_row_elems,
         memory_mode,
         false,
+        degraded_warnings,
     )
 }
 
@@ -118,12 +260,15 @@ pub(super) fn load_qwen4_layer_checked(
     reader: &ShardedGgufReader,
     layer_idx: usize,
     hidden_dim: usize,
+    hc_streams: usize,
     num_q_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
     ple_config: Option<&PleConfig>,
+    ple_row_elems: usize,
     memory_mode: Qwen4MemoryMode,
     strict: bool,
+    degraded_warnings: &mut Vec<String>,
 ) -> CoreResult<Qwen4LayerWeights> {
     let prefix = format!("blk.{layer_idx}");
     let attn_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_norm.weight"))?
@@ -142,9 +287,30 @@ pub(super) fn load_qwen4_layer_checked(
 
     let hc_attn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_attn")?;
     let hc_ffn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_ffn")?;
+    let hc_dim = hc_streams.max(1).saturating_mul(hidden_dim);
     let ple = match ple_config {
         Some(cfg) if cfg.is_ple_layer(layer_idx) => {
-            PleLayerWeights::try_from_reader(reader, layer_idx, cfg.conv_kernel, cfg.ngram_size)?
+            let expected_ple_in = cfg.n_heads.saturating_mul(if ple_row_elems > 0 {
+                ple_row_elems
+            } else {
+                cfg.head_dim
+            });
+            match PleLayerWeights::from_reader_strict(
+                reader,
+                layer_idx,
+                cfg.conv_kernel,
+                cfg.ngram_size,
+                expected_ple_in,
+                hidden_dim,
+                hc_dim,
+            ) {
+                Ok(w) => Some(w),
+                Err(err) if strict => return Err(err),
+                Err(err) => {
+                    degraded_warnings.push(format!("degraded_ple_layer blk.{layer_idx}: {err}"));
+                    None
+                }
+            }
         }
         _ => None,
     };
@@ -607,4 +773,3 @@ pub(crate) fn argmax_logits(logits: &[f32]) -> TokenId {
     }
     TokenId(best_idx as u32)
 }
-

@@ -720,6 +720,7 @@ fn continuous_batch_concurrent_backpressure_raii_drop_and_panic_cleanup() {
         kv_budget_tokens: 1_000,
         max_queue_depth: 16,
         enable_preemption: false,
+        supports_cooperative_preemption: false,
     }));
     let dom = IsolationDomainId::authorized_public();
     let peak_slots = Arc::new(AtomicU64::new(0));
@@ -824,14 +825,17 @@ fn continuous_batch_isolation_prefix_scoping_and_priority_preemption() {
         .submit_request(make(3, dom_b, "Rust reviewer.", 128, 32, 0))
         .unwrap();
     assert!(!a1.prefix_cache_hit() && a1.shared_prefix_group_size() == 1);
-    assert!(a2.prefix_cache_hit() && a2.shared_prefix_group_size() == 2);
+    assert!(!a2.prefix_cache_hit() && a2.shared_prefix_group_size() == 2);
     assert_eq!(a1.prefix_hash(), a2.prefix_hash());
     assert!(!b1.prefix_cache_hit() && b1.shared_prefix_group_size() == 1);
     assert_ne!(a1.prefix_hash(), b1.prefix_hash());
+    // Prefix cache hits are NEVER speculatively guessed before backend confirms restored_prefix > 0.
+    assert_eq!(sched.snapshot().prefix_cache_hits, 0);
+    a1.settle_completion(128, 8, 0);
+    a2.settle_completion(128, 8, 96);
+    b1.settle_completion(128, 8, 0);
+    assert!(a2.prefix_cache_hit());
     assert_eq!(sched.snapshot().prefix_cache_hits, 1);
-    a1.mark_completed();
-    a2.mark_completed();
-    b1.mark_completed();
     drop((a1, a2, b1));
 
     let ps = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
@@ -841,14 +845,25 @@ fn continuous_batch_isolation_prefix_scoping_and_priority_preemption() {
         kv_budget_tokens: 1_024,
         max_queue_depth: 1,
         enable_preemption: true,
+        supports_cooperative_preemption: true,
     }));
     let pub_dom = IsolationDomainId::authorized_public();
     let mut low = ps
         .submit_request(make(10, pub_dom, "bg", 600, 200, 0))
         .unwrap();
-    let mut high = ps
-        .submit_request(make(11, pub_dom, "fg", 400, 200, 10))
-        .unwrap();
+    let ps_hi = Arc::clone(&ps);
+    let hi_handle = thread::spawn(move || {
+        ps_hi
+            .submit_request(make(11, pub_dom, "fg", 400, 200, 10))
+            .unwrap()
+    });
+    let wait_sig = Instant::now();
+    while !low.is_preemption_requested() && wait_sig.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert!(low.is_preemption_requested());
+    assert!(low.confirm_cooperative_pause().unwrap());
+    let mut high = hi_handle.join().unwrap();
     assert!(low.is_preempted());
     assert!(!high.is_preempted());
     let full = ps
@@ -901,6 +916,7 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
         kv_budget_tokens: 2_048,
         max_queue_depth: 16,
         enable_preemption: true,
+        supports_cooperative_preemption: false,
     }));
     let state = Arc::new(
         ServerState::new_state(
@@ -914,11 +930,16 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
                         thread::sleep(Duration::from_millis(5));
                     }
                 }
+                let restored_prefix = if prompt.contains("HOLD_SLOT 2") {
+                    64
+                } else {
+                    0
+                };
                 Ok(BackendGenerateOutput {
                     text: "ok".into(),
                     prompt_tokens: 1_024,
                     completion_tokens: 4,
-                    restored_prefix: 0,
+                    restored_prefix,
                     finish_reason: "stop",
                     ttft_ms: 4.0,
                     itl_ms: 2.0,
@@ -976,14 +997,17 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
         Some(1_048_576)
     );
     assert_eq!(
-        parsed_live.get("active_slots").and_then(JsonValue::as_usize),
+        parsed_live
+            .get("active_slots")
+            .and_then(JsonValue::as_usize),
         Some(2)
     );
+    // Neither request has finished backend execution yet, so prefix_cache_hits MUST be 0 (no speculation).
     assert_eq!(
         parsed_live
             .get("prefix_cache_hits")
             .and_then(JsonValue::as_usize),
-        Some(1)
+        Some(0)
     );
     assert_eq!(
         parsed_live
@@ -998,13 +1022,13 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
     assert!(metrics_live.contains("Content-Type: text/plain; version=0.0.4"));
     assert!(metrics_live.contains("tensvode_batch_active_slots 2\n"));
     assert!(metrics_live.contains("tensvode_batch_context_baseline_tokens 1048576\n"));
-    assert!(metrics_live.contains("tensvode_batch_prefix_hits_total 1\n"));
+    assert!(metrics_live.contains("tensvode_batch_prefix_hits_total 0\n"));
 
     release.store(true, Ordering::Release);
     assert!(c1.join().unwrap().starts_with("HTTP/1.1 200 OK"));
     assert!(c2.join().unwrap().starts_with("HTTP/1.1 200 OK"));
 
-    // Cross-domain request with identical system prompt must NOT register a prefix cache hit.
+    // Cross-domain request with identical system prompt reports restored_prefix=0 -> no prefix cache hit.
     let cross = send_http(
         addr,
         &post_chat(
@@ -1027,7 +1051,7 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
     assert!(over.contains("kv_budget_exceeded"));
     assert!(over.contains("1048576"));
 
-    // Final status & metrics confirm zero leaked slots/KV tokens and accurate counters.
+    // Final status & metrics confirm zero leaked slots/KV tokens and exact backend-settled counters.
     let status_end = send_http(
         addr,
         "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
@@ -1062,6 +1086,18 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
             .and_then(JsonValue::as_usize),
         Some(1)
     );
+    assert_eq!(
+        parsed_end
+            .get("total_prefill_tokens")
+            .and_then(JsonValue::as_usize),
+        Some(3 * 1_024)
+    );
+    assert_eq!(
+        parsed_end
+            .get("total_decode_tokens")
+            .and_then(JsonValue::as_usize),
+        Some(12)
+    );
     assert!(
         parsed_end
             .get("total_prefill_chunks")
@@ -1081,7 +1117,606 @@ fn live_http_batch_status_metrics_concurrent_completions_and_429_kv_budget() {
     assert!(metrics_end.contains("tensvode_batch_kv_tokens_used 0\n"));
     assert!(metrics_end.contains("tensvode_batch_prefill_chunks_total "));
     assert!(metrics_end.contains("tensvode_batch_decode_steps_total 12\n"));
+    assert!(metrics_end.contains("tensvode_batch_prefix_hits_total 1\n"));
     assert!(metrics_end.contains("tensvode_batch_preemptions_total 0\n"));
 
     assert_eq!(srv.join().unwrap(), 8);
+}
+
+#[test]
+fn tv24_http_blocking_mock_concurrency_queue_usage_prefix_hits_and_cleanup() {
+    use continuous_batch::{
+        CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig, ContinuousBatchScheduler,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let active_in_backend = Arc::new(AtomicUsize::new(0));
+    let peak_in_backend = Arc::new(AtomicUsize::new(0));
+    let first_entered = Arc::new(AtomicBool::new(false));
+    let release_hold = Arc::new(AtomicBool::new(false));
+
+    let (ab, pb, fe, rh) = (
+        Arc::clone(&active_in_backend),
+        Arc::clone(&peak_in_backend),
+        Arc::clone(&first_entered),
+        Arc::clone(&release_hold),
+    );
+    let scheduler = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
+        max_batch_slots: 1,
+        prefill_chunk_tokens: 512,
+        context_baseline_tokens: CONTEXT_BASELINE_TOKENS_1M,
+        kv_budget_tokens: 4_096,
+        max_queue_depth: 1,
+        enable_preemption: true,
+        supports_cooperative_preemption: false,
+    }));
+    let sched_obs = Arc::clone(&scheduler);
+    let state = Arc::new(
+        ServerState::new_state(
+            "qwen4-tv24".into(),
+            None,
+            ServeBackend::Mock(Box::new(move |prompt, _max_tokens, _temp| {
+                let cur = ab.fetch_add(1, Ordering::AcqRel) + 1;
+                pb.fetch_max(cur, Ordering::AcqRel);
+                if prompt.contains("BLOCK_FIRST") {
+                    fe.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_secs(3);
+                    while !rh.load(Ordering::Acquire) && Instant::now() < dl {
+                        thread::sleep(Duration::from_millis(3));
+                    }
+                } else if prompt.contains("FAIL_STREAM") {
+                    ab.fetch_sub(1, Ordering::AcqRel);
+                    return Err(CoreError::Cancelled("simulated mid-stream abort"));
+                } else if prompt.contains("HOLD_FOR_TIMEOUT") {
+                    thread::sleep(Duration::from_millis(60));
+                }
+                ab.fetch_sub(1, Ordering::AcqRel);
+                let restored_prefix = if prompt.contains("HIT_PREFIX") { 48 } else { 0 };
+                Ok(BackendGenerateOutput {
+                    text: "ok-reply".into(),
+                    prompt_tokens: 64,
+                    completion_tokens: 4,
+                    restored_prefix,
+                    finish_reason: "stop",
+                    ttft_ms: 2.0,
+                    itl_ms: 1.0,
+                    decode_tok_s: 300.0,
+                })
+            })),
+            tensvode_engine_sdk::compute_model_identity_receipt(
+                None,
+                "qwen4-tv24",
+                "metal-qwen4",
+                None,
+                None,
+            )
+            .unwrap(),
+            ext::PdRuntimeTracker::disabled(),
+        )
+        .with_batch_scheduler(scheduler),
+    );
+    // 3 concurrent + 1 stream(64+4) + 1 status + 2 prefix-hit tests + 1 status + 1 stream-abort + 2 timeout test + 1 final status = 12
+    let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(12)).unwrap());
+    let post = |body: &str| {
+        format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    // 1. Blocking mock replay: max_batch_slots=1, max_queue_depth=1, 3 concurrent requests (prio 0, 5, 10).
+    let req1 = post(
+        r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"BLOCK_FIRST"}],"max_tokens":4,"priority":0}"#,
+    );
+    let req2 = post(
+        r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"QUEUED_SECOND"}],"max_tokens":4,"priority":5}"#,
+    );
+    let req3 = post(
+        r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"REJECTED_THIRD"}],"max_tokens":4,"priority":10}"#,
+    );
+    let c1 = thread::spawn(move || send_http(addr, &req1));
+    while !first_entered.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    let c2 = thread::spawn(move || send_http(addr, &req2));
+    let wq = Instant::now();
+    while sched_obs.snapshot().queued_requests < 1 && wq.elapsed() < Duration::from_secs(2) {
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(sched_obs.snapshot().active_slots, 1);
+    assert_eq!(sched_obs.snapshot().queued_requests, 1);
+    assert_eq!(active_in_backend.load(Ordering::Acquire), 1);
+
+    // 3rd request MUST get controlled HTTP 429 (`queue_full`) — NEVER enter backend concurrently!
+    let r3 = send_http(addr, &req3);
+    assert!(
+        r3.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "expected 429 for 3rd request, got: {r3}"
+    );
+    assert!(r3.contains("queue_full"));
+    assert_eq!(peak_in_backend.load(Ordering::Acquire), 1);
+
+    release_hold.store(true, Ordering::Release);
+    assert!(c1.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+    assert!(c2.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+
+    // 2. 3rd completed request via SSE streaming (also 64+4, restored_prefix=0).
+    let r_stream = send_http(
+        addr,
+        &post(
+            r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"STREAM_3"}],"max_tokens":4,"stream":true}"#,
+        ),
+    );
+    assert!(r_stream.starts_with("HTTP/1.1 200 OK"));
+    assert!(r_stream.contains("data: [DONE]"));
+
+    let st_after_3 = send_http(
+        addr,
+        "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let (_, j3) = st_after_3.split_once("\r\n\r\n").unwrap();
+    let p3 = parse_json(j3).unwrap();
+    assert_eq!(
+        peak_in_backend.load(Ordering::Acquire),
+        1,
+        "peak concurrency must stay 1"
+    );
+    assert_eq!(
+        p3.get("completed_requests").and_then(JsonValue::as_usize),
+        Some(3)
+    );
+    assert_eq!(
+        p3.get("total_prefill_tokens").and_then(JsonValue::as_usize),
+        Some(3 * 64)
+    );
+    assert_eq!(
+        p3.get("total_decode_tokens").and_then(JsonValue::as_usize),
+        Some(3 * 4)
+    );
+    assert_eq!(
+        p3.get("prefix_cache_hits").and_then(JsonValue::as_usize),
+        Some(0)
+    );
+
+    // 3. Explicit restored_prefix > 0 increments prefix_cache_hits by exact count (1 of 2).
+    let r_hit = send_http(
+        addr,
+        &post(
+            r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"HIT_PREFIX"}],"max_tokens":4}"#,
+        ),
+    );
+    assert!(r_hit.starts_with("HTTP/1.1 200 OK"));
+    let r_miss = send_http(
+        addr,
+        &post(
+            r#"{"messages":[{"role":"system","content":"same-sys"},{"role":"user","content":"MISS_PREFIX"}],"max_tokens":4}"#,
+        ),
+    );
+    assert!(r_miss.starts_with("HTTP/1.1 200 OK"));
+    let st_hits = send_http(
+        addr,
+        "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let (_, jh) = st_hits.split_once("\r\n\r\n").unwrap();
+    let ph = parse_json(jh).unwrap();
+    assert_eq!(
+        ph.get("prefix_cache_hits").and_then(JsonValue::as_usize),
+        Some(1)
+    );
+    assert_eq!(
+        ph.get("total_prefill_tokens").and_then(JsonValue::as_usize),
+        Some(5 * 64)
+    );
+    assert_eq!(
+        ph.get("total_decode_tokens").and_then(JsonValue::as_usize),
+        Some(5 * 4)
+    );
+
+    // 4. Streaming cancellation/error and queue timeout leave ZERO orphan slots or KV tokens!
+    let r_fail = send_http(
+        addr,
+        &post(
+            r#"{"messages":[{"role":"user","content":"FAIL_STREAM"}],"max_tokens":4,"stream":true}"#,
+        ),
+    );
+    assert!(r_fail.contains("\"error\""));
+
+    let hold_req =
+        post(r#"{"messages":[{"role":"user","content":"HOLD_FOR_TIMEOUT"}],"max_tokens":4}"#);
+    let ch = thread::spawn(move || send_http(addr, &hold_req));
+    thread::sleep(Duration::from_millis(10));
+    let r_to = send_http(
+        addr,
+        &post(
+            r#"{"messages":[{"role":"user","content":"TIMED_OUT"}],"max_tokens":4,"queue_timeout_ms":10}"#,
+        ),
+    );
+    assert!(
+        r_to.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "expected timeout 429: {r_to}"
+    );
+    assert!(r_to.contains("queue_timeout"));
+    assert!(ch.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+
+    let st_end = send_http(
+        addr,
+        "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    let (_, je) = st_end.split_once("\r\n\r\n").unwrap();
+    let pe = parse_json(je).unwrap();
+    assert_eq!(
+        pe.get("active_slots").and_then(JsonValue::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        pe.get("active_kv_tokens").and_then(JsonValue::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        pe.get("queued_requests").and_then(JsonValue::as_usize),
+        Some(0)
+    );
+    assert_eq!(
+        pe.get("aborted_requests").and_then(JsonValue::as_usize),
+        Some(1)
+    );
+    assert_eq!(srv.join().unwrap(), 12);
+}
+
+#[test]
+fn tv25_http_tier0_94_byte_counterexample_cjk_digits_tools_and_exact_boundary() {
+    use continuous_batch::{
+        CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig, ContinuousBatchScheduler,
+    };
+    let run_tier0_chat = |kv_budget: usize, body: &str| -> (String, String) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let scheduler = Arc::new(ContinuousBatchScheduler::new(ContinuousBatchConfig {
+            max_batch_slots: 2,
+            prefill_chunk_tokens: 512,
+            context_baseline_tokens: CONTEXT_BASELINE_TOKENS_1M,
+            kv_budget_tokens: kv_budget,
+            max_queue_depth: 4,
+            enable_preemption: false,
+            supports_cooperative_preemption: false,
+        }));
+        let state = Arc::new(
+            ServerState::new_state(
+                "tensvode-tier0".into(),
+                None,
+                ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine())),
+                tensvode_engine_sdk::compute_model_identity_receipt(
+                    None,
+                    "tensvode-tier0",
+                    "tier0-cpu",
+                    None,
+                    None,
+                )
+                .unwrap(),
+                ext::PdRuntimeTracker::disabled(),
+            )
+            .with_batch_scheduler(scheduler),
+        );
+        let srv = thread::spawn(move || serve_on_listener(&listener, state, Some(2)).unwrap());
+        let raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let chat_resp = send_http(addr, &raw_req);
+        let status_resp = send_http(
+            addr,
+            "GET /v1/tensvode/batch/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        );
+        assert_eq!(srv.join().unwrap(), 2);
+        (chat_resp, status_resp)
+    };
+
+    // Exact TV-25 counterexample: 94-byte formatted prompt + max_tokens=2 -> 96 tokens needed.
+    // `<|im_start|>user\n` (17B) + 44B content + `<|im_end|>\n<|im_start|>assistant\n` (33B) = 94B.
+    let body_94 = format!(
+        r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":2,"enable_thinking":true}}"#,
+        "A".repeat(44)
+    );
+    let parsed_94 = parse_chat_completion_request(&body_94).unwrap();
+    let rendered_94 = ext::apply_enable_thinking(
+        render_qwen4_chat_prompt(&parsed_94.messages, &parsed_94.tools),
+        parsed_94.enable_thinking,
+    );
+    assert_eq!(
+        rendered_94.len(),
+        94,
+        "counterexample formatted prompt must be 94 bytes"
+    );
+
+    // 1. kv_budget_tokens = 48 MUST reject (HTTP 429) — NEVER admit via bytes/4 = 24!
+    let (resp_48, st_48) = run_tier0_chat(48, &body_94);
+    assert!(
+        resp_48.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "got: {resp_48}"
+    );
+    assert!(resp_48.contains("kv_budget_exceeded"));
+    assert!(st_48.contains("\"active_kv_tokens\":0"));
+
+    // 2. Exact boundary - 1 (`kv_budget = 95 < 94 + 2`) MUST reject (HTTP 429)!
+    let (resp_95, _) = run_tier0_chat(95, &body_94);
+    assert!(
+        resp_95.starts_with("HTTP/1.1 429 Too Many Requests"),
+        "got: {resp_95}"
+    );
+
+    // 3. Exact boundary (`kv_budget = 96 == 94 + 2`) MUST admit, execute, and release KV to 0!
+    let (resp_96, st_96) = run_tier0_chat(96, &body_94);
+    assert!(resp_96.starts_with("HTTP/1.1 200 OK"), "got: {resp_96}");
+    let (_, j96) = resp_96.split_once("\r\n\r\n").unwrap();
+    let p96 = parse_json(j96).unwrap();
+    assert_eq!(
+        p96.get("usage")
+            .and_then(|u| u.get("prompt_tokens"))
+            .and_then(JsonValue::as_usize),
+        Some(94)
+    );
+    assert!(st_96.contains("\"active_kv_tokens\":0"));
+    assert!(st_96.contains("\"active_slots\":0"));
+
+    // 4. CJK UTF-8 bytes, long digits, and tool arguments exact boundaries (`== budget` ok, `+1` 429).
+    let cases = [
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"\u{4f60}\u{597d}\u{4e16}\u{754c}\u{4f60}\u{597d}\u{4e16}\u{754c}\u{6d4b}\u{8bd5}\"}],\"max_tokens\":2,\"enable_thinking\":true}",
+        r#"{"messages":[{"role":"user","content":"0123456789012345678901234567890123456789"}],"max_tokens":2,"enable_thinking":true}"#,
+        r#"{"messages":[{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"src/lib.rs\",\"line\":999}"}}]},{"role":"user","content":"go"}],"max_tokens":2,"enable_thinking":true}"#,
+    ];
+    for case_body in cases {
+        let req = parse_chat_completion_request(case_body).unwrap();
+        let prompt = ext::apply_enable_thinking(
+            render_qwen4_chat_prompt(&req.messages, &req.tools),
+            req.enable_thinking,
+        );
+        let exact_budget = prompt.len() + req.max_tokens;
+        let (rej, _) = run_tier0_chat(exact_budget - 1, case_body);
+        assert!(
+            rej.starts_with("HTTP/1.1 429 Too Many Requests"),
+            "expected 429 at budget={} for len={}: {rej}",
+            exact_budget - 1,
+            prompt.len()
+        );
+        let (ok_resp, ok_st) = run_tier0_chat(exact_budget, case_body);
+        assert!(
+            ok_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 at exact budget={exact_budget}: {ok_resp}"
+        );
+        assert!(ok_st.contains("\"active_kv_tokens\":0"));
+    }
+}
+
+#[test]
+fn tv26_http_qwen4_cache_isolation_domain_snapshot_plan_and_adapter_wiring() {
+    use std::sync::Mutex;
+    use tensvode_model_head::save_head_bundle_dir;
+    use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1};
+
+    // 1. Unit check on `to_qwen4_options()` / `to_qwen4_options_with_isolation()` & batcher eligibility.
+    let req_a = parse_chat_completion_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"tensvode_isolation_domain":"tenant-alpha"}"#,
+    )
+    .unwrap();
+    let req_b = parse_chat_completion_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":8,"tensvode_isolation_domain":"tenant-beta"}"#,
+    )
+    .unwrap();
+    let opt_a_basic = req_a.to_qwen4_options();
+    let opt_b_basic = req_b.to_qwen4_options();
+    assert!(opt_a_basic.isolation_domain_id.is_some());
+    assert_ne!(
+        opt_a_basic.isolation_domain_id,
+        opt_b_basic.isolation_domain_id
+    );
+
+    let ctx_plan1 = compose_http::compute_qwen4_cache_context_digest(
+        "qwen4", "base_sha", "t1", "snap_v1", "plan_v1", "",
+    );
+    let ctx_plan2 = compose_http::compute_qwen4_cache_context_digest(
+        "qwen4", "base_sha", "t1", "snap_v1", "plan_v2", "",
+    );
+    let ctx_adp = compose_http::compute_qwen4_cache_context_digest(
+        "qwen4",
+        "base_sha",
+        "t1",
+        "snap_v1",
+        "plan_v1",
+        "adapter_sha_1",
+    );
+    let ctx_snap2 = compose_http::compute_qwen4_cache_context_digest(
+        "qwen4", "base_sha", "t1", "snap_v2", "plan_v1", "",
+    );
+    assert_ne!(
+        ctx_plan1, ctx_plan2,
+        "different plans must yield distinct cache_context_digest"
+    );
+    assert_ne!(
+        ctx_plan1, ctx_adp,
+        "different adapters must yield distinct cache_context_digest"
+    );
+    assert_ne!(
+        ctx_plan1, ctx_snap2,
+        "different snapshots must yield distinct cache_context_digest"
+    );
+
+    let dom_a = IsolationDomainId::try_private(11).unwrap();
+    let iso_opts = req_a.to_qwen4_options_with_isolation(dom_a, ctx_plan1.clone());
+    assert_eq!(iso_opts.isolation_domain_id, Some(11));
+    assert_eq!(
+        iso_opts.cache_context_digest.as_deref(),
+        Some(ctx_plan1.as_str())
+    );
+    assert!(
+        !ext::Qwen4ServeBatcher::is_eligible(&iso_opts, &[]),
+        "isolated options must not bypass Qwen4 per-request cache isolation via unisolated multislot batching"
+    );
+
+    // 2. End-to-end HTTP wiring on streaming, non-streaming, /v1/completions, /v1/responses, and compose hotswap!
+    type ObservedTuple = (Option<u64>, Option<String>, u64);
+    let observed: Arc<Mutex<Vec<ObservedTuple>>> = Arc::new(Mutex::new(Vec::new()));
+    let obs_bg = Arc::clone(&observed);
+    let state = Arc::new(ServerState::new_state(
+        "qwen4-tv26".into(),
+        None,
+        ServeBackend::MockWithOpts(Box::new(move |_prompt, opts, domain| {
+            obs_bg.lock().unwrap().push((
+                opts.isolation_domain_id,
+                opts.cache_context_digest.clone(),
+                domain.raw(),
+            ));
+            Ok(BackendGenerateOutput {
+                text: "isolated-ok".into(),
+                prompt_tokens: 16,
+                completion_tokens: 2,
+                restored_prefix: 0,
+                finish_reason: "stop",
+                ttft_ms: 1.0,
+                itl_ms: 0.5,
+                decode_tok_s: 200.0,
+            })
+        })),
+        tensvode_engine_sdk::compute_model_identity_receipt(
+            None,
+            "qwen4-tv26",
+            "metal-qwen4",
+            None,
+            None,
+        )
+        .unwrap(),
+        ext::PdRuntimeTracker::disabled(),
+    ));
+
+    let base_dir = std::env::temp_dir().join(format!("tv26_http_iso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base_dir);
+    let head_dir = base_dir.join("head_v2");
+    let hb = HeadBundle {
+        schema: TV_COMPOSE_HEAD_SCHEMA_V1.to_string(),
+        bundle_id: "head_v2".to_string(),
+        base_content_sha256: state.compose_hotswap.base_content_sha256.clone(),
+        graph_semantic_digest: state.compose_hotswap.graph_semantic_digest.clone(),
+        observer_spec_digest: "obs".to_string(),
+        candidate_codec_version: 1,
+        calibration_temp: 1.0,
+        provenance: "trained".to_string(),
+        tensors: vec![HeadTensorEntry {
+            name: "weight".to_string(),
+            shape: vec![2, 4],
+            values: vec![0.5; 8],
+        }],
+        signature_hex: None,
+    };
+    let head_sha = save_head_bundle_dir(&hb, &head_dir).unwrap();
+    let base_overlay_sha = state.compose_hotswap.base_overlay_sha256.clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = Arc::clone(&state);
+    // 4 chat/completions/responses + stage + activate + chat_after_swap + rollback + chat_after_rb = 9
+    let srv = thread::spawn(move || serve_on_listener(&listener, srv_state, Some(9)).unwrap());
+    let post_path = |path: &str, body: &str| {
+        send_http(
+            addr,
+            &format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            ),
+        )
+    };
+
+    // Req 0: non-streaming tenant-alpha
+    assert!(post_path("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":4,"tensvode_isolation_domain":"tenant-alpha"}"#).starts_with("HTTP/1.1 200 OK"));
+    // Req 1: streaming tenant-alpha -> MUST match Req 0's (domain_id, cache_context_digest)!
+    assert!(post_path("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":4,"stream":true,"tensvode_isolation_domain":"tenant-alpha"}"#).starts_with("HTTP/1.1 200 OK"));
+    // Req 2: non-streaming tenant-beta -> MUST have distinct domain_id!
+    assert!(post_path("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":4,"tensvode_isolation_domain":"tenant-beta"}"#).starts_with("HTTP/1.1 200 OK"));
+    // Req 3: /v1/completions default domain -> domain_id == Some(0), non-empty digest!
+    assert!(
+        post_path("/v1/completions", r#"{"prompt":"hello","max_tokens":4}"#)
+            .starts_with("HTTP/1.1 200 OK")
+    );
+
+    // Hot-swap compose overlay to head_v2 (generation 0 -> 1).
+    let stage_resp = post_path(
+        "/v1/tensvode/compose/stage",
+        &format!(
+            r#"{{"bundle_dir":"{}","snapshot_id":"snap-v2"}}"#,
+            head_dir.display()
+        ),
+    );
+    assert!(
+        stage_resp.starts_with("HTTP/1.1 200 OK"),
+        "stage failed: {stage_resp}"
+    );
+    let (_, stage_json) = stage_resp.split_once("\r\n\r\n").unwrap();
+    let tok = parse_json(stage_json)
+        .unwrap()
+        .get("stage_token")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let act_resp = post_path(
+        "/v1/tensvode/compose/activate",
+        &format!(
+            r#"{{"expected_generation":0,"stage_token":"{tok}","payload_digest":"{head_sha}"}}"#
+        ),
+    );
+    assert!(
+        act_resp.starts_with("HTTP/1.1 200 OK"),
+        "activate failed: {act_resp}"
+    );
+
+    // Req 4: tenant-alpha AFTER hot-swap -> same domain_id, DISTINCT cache_context_digest!
+    assert!(post_path("/v1/chat/completions", r#"{"messages":[{"role":"user","content":"a"}],"max_tokens":4,"tensvode_isolation_domain":"tenant-alpha"}"#).starts_with("HTTP/1.1 200 OK"));
+
+    // Rollback to base-g0.
+    let rb_resp = post_path(
+        "/v1/tensvode/compose/rollback",
+        &format!(
+            r#"{{"expected_generation":1,"target_digest":"{base_overlay_sha}","reason":"tv26_rb"}}"#
+        ),
+    );
+    assert!(
+        rb_resp.starts_with("HTTP/1.1 200 OK"),
+        "rollback failed: {rb_resp}"
+    );
+
+    // Req 5: /v1/responses tenant-alpha AFTER rollback -> restores original cache_context_digest!
+    assert!(
+        post_path(
+            "/v1/responses",
+            r#"{"input":"a","max_output_tokens":4,"tensvode_isolation_domain":"tenant-alpha"}"#
+        )
+        .starts_with("HTTP/1.1 200 OK")
+    );
+    assert_eq!(srv.join().unwrap(), 9);
+
+    let recs = observed.lock().unwrap();
+    assert_eq!(recs.len(), 6);
+    for (i, (opt_dom, opt_ctx, arg_dom)) in recs.iter().enumerate() {
+        assert_eq!(
+            *opt_dom,
+            Some(*arg_dom),
+            "req {i} must propagate exact domain_id into options"
+        );
+        assert!(
+            opt_ctx.as_deref().is_some_and(|c| c.len() == 64),
+            "req {i} must propagate 64-hex cache_context_digest"
+        );
+    }
+    // Streaming & non-streaming in same domain/snapshot share identical isolation tuple.
+    assert_eq!(recs[0], recs[1]);
+    // Different domains pass distinct isolation_domain_id.
+    assert_ne!(recs[0].0, recs[2].0);
+    assert_eq!(recs[3].0, Some(0));
+    assert_ne!(recs[0].0, recs[3].0);
+    // Hot-swap snapshot changes cache_context_digest even for the same domain!
+    assert_eq!(recs[0].0, recs[4].0);
+    assert_ne!(recs[0].1, recs[4].1);
+    // Rollback deterministically restores base cache_context_digest!
+    assert_eq!(recs[0].0, recs[5].0);
+    assert_eq!(recs[0].1, recs[5].1);
+
+    let _ = std::fs::remove_dir_all(&base_dir);
 }

@@ -243,7 +243,8 @@ mod tests {
         let decoded = NcclUniqueId::from_hex(&hex).unwrap();
         assert_eq!(decoded, uid);
         // Uppercase + surrounding whitespace tolerated cleanly.
-        let decoded_upper = NcclUniqueId::from_hex(&format!("  {} \n", hex.to_uppercase())).unwrap();
+        let decoded_upper =
+            NcclUniqueId::from_hex(&format!("  {} \n", hex.to_uppercase())).unwrap();
         assert_eq!(decoded_upper, uid);
         // Invalid length and non-hex characters rejected fail-closed.
         assert!(matches!(
@@ -264,10 +265,7 @@ mod tests {
         use std::process::Command;
         use std::sync::Arc;
 
-        let tmp = std::env::temp_dir().join(format!(
-            "tv_nccl_ext_test_{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("tv_nccl_ext_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -299,7 +297,9 @@ mod tests {
             min_lib.get_unique_id(),
             Err(CoreError::Unsupported(_))
         ));
-        let dummy_uid = NcclUniqueId { internal: [7_u8; 128] };
+        let dummy_uid = NcclUniqueId {
+            internal: [7_u8; 128],
+        };
         assert!(matches!(
             NcclCommGroup::init_rank_with_unique_id(Arc::clone(&min_lib), 2, 0, dummy_uid),
             Err(CoreError::Unsupported(_))

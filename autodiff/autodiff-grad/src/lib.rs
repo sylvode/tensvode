@@ -58,13 +58,12 @@ pub fn backward(tape: &AutodiffTape, loss_id: VarId) -> CoreResult<GradStore> {
 }
 
 /// Multi-root vector-Jacobian product (VJP) across arbitrary `(root_var, upstream_cotangent)` pairs.
-pub fn multi_root_vjp(
-    tape: &AutodiffTape,
-    roots: &[(VarId, Vec<f64>)],
-) -> CoreResult<GradStore> {
+pub fn multi_root_vjp(tape: &AutodiffTape, roots: &[(VarId, Vec<f64>)]) -> CoreResult<GradStore> {
     let n_nodes = tape.len();
     if roots.is_empty() {
-        return Err(CoreError::InvalidLayout("multi_root_vjp requires >= 1 root"));
+        return Err(CoreError::InvalidLayout(
+            "multi_root_vjp requires >= 1 root",
+        ));
     }
     let mut grads: Vec<Option<Vec<f64>>> = vec![None; n_nodes];
     let mut max_root_idx = 0_usize;

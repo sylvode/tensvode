@@ -6,10 +6,7 @@ static NONCE: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let n = NONCE.fetch_add(1, Ordering::Relaxed);
-    let d = std::env::temp_dir().join(format!(
-        "tv_nemotron_h_{tag}_{}_{n}",
-        std::process::id()
-    ));
+    let d = std::env::temp_dir().join(format!("tv_nemotron_h_{tag}_{}_{n}", std::process::id()));
     let _ = fs::remove_dir_all(&d);
     fs::create_dir_all(&d).expect("mkdir");
     d
@@ -162,7 +159,10 @@ fn fp64_reference_forward(
         }
     }
 
-    let source_ids = idxs.iter().map(|&idx| layer.source_expert_ids[idx]).collect();
+    let source_ids = idxs
+        .iter()
+        .map(|&idx| layer.source_expert_ids[idx])
+        .collect();
     (source_ids, weights, out)
 }
 
@@ -327,4 +327,18 @@ fn t_a2_09_neg() {
     );
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn tv17_nemotron_h_validates_n_group_zero_and_divisibility() {
+    let base_cfg = |n_group: usize, topk_group: usize| {
+        format!(
+            r#"{{"model_type":"nemotron_h","hidden_size":64,"vocab_size":128,"num_hidden_layers":2,"moe_latent_size":16,"moe_intermediate_size":32,"moe_shared_expert_intermediate_size":32,"n_routed_experts":8,"num_experts_per_tok":2,"n_group":{n_group},"topk_group":{topk_group}}}"#
+        )
+    };
+    assert!(NemotronHConfig::from_json_str(&base_cfg(2, 1)).is_ok());
+    assert!(NemotronHConfig::from_json_str(&base_cfg(0, 1)).is_err());
+    assert!(NemotronHConfig::from_json_str(&base_cfg(2, 0)).is_err());
+    assert!(NemotronHConfig::from_json_str(&base_cfg(3, 1)).is_err());
+    assert!(NemotronHConfig::from_json_str(&base_cfg(2, 3)).is_err());
 }

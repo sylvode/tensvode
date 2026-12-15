@@ -122,15 +122,16 @@ pub(crate) fn run_qwen4_multislot_batch_metal_per_slot(
 
         // Reuse shared Paged KV + GDN recurrent state snapshots across concurrent requests
         // and execute Metal 4 NAX chunk-16 batched prefill only for the uncached suffix (`P2`).
+        let multislot_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::default();
         let (prefill_len, restored_prefix) =
             crate::qwen4_agent_cache::metal_hooks::prefill_with_prefix_cache_and_boundary(
                 &mut st,
                 ctx,
                 prompt_ids,
                 extra_boundary,
+                &multislot_opts,
             )?;
-        total_restored_prefix_tokens =
-            total_restored_prefix_tokens.saturating_add(restored_prefix);
+        total_restored_prefix_tokens = total_restored_prefix_tokens.saturating_add(restored_prefix);
 
         st.session
             .save_active_to_slot(&mut gpu_slot, prefill_len)
@@ -306,7 +307,10 @@ mod tests {
 
     #[test]
     fn shared_prefix_len_finds_exact_lcp_across_concurrent_prompts() {
-        let p0: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 10, 11].into_iter().map(TokenId).collect();
+        let p0: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 10, 11]
+            .into_iter()
+            .map(TokenId)
+            .collect();
         let p1: Vec<TokenId> = [1, 2, 3, 4, 5, 6, 20, 21, 22]
             .into_iter()
             .map(TokenId)

@@ -858,17 +858,48 @@ impl EngineBuilder {
     }
 }
 
+static ATOMIC_WRITE_NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub(crate) fn atomic_write(dst: &Path, data: &[u8]) -> CoreResult<()> {
-    let tmp = dst.with_extension("tmp");
-    std::fs::write(&tmp, data)
-        .map_err(|e| CoreError::IoError(format!("failed to write {}: {e}", tmp.display())))?;
-    std::fs::rename(&tmp, dst).map_err(|e| {
-        CoreError::IoError(format!(
+    use std::io::Write;
+    use std::sync::atomic::Ordering;
+
+    let nonce = ATOMIC_WRITE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let file_name = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact");
+    let tmp_name = format!("{file_name}.tmp.{}.{nonce}", std::process::id());
+    let tmp = match dst.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => std::path::PathBuf::from(tmp_name),
+    };
+
+    let write_res = (|| -> CoreResult<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| CoreError::IoError(format!("failed to create {}: {e}", tmp.display())))?;
+        f.write_all(data)
+            .map_err(|e| CoreError::IoError(format!("failed to write {}: {e}", tmp.display())))?;
+        f.sync_all()
+            .map_err(|e| CoreError::IoError(format!("failed to fsync {}: {e}", tmp.display())))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(CoreError::IoError(format!(
             "failed to rename {} -> {}: {e}",
             tmp.display(),
             dst.display()
-        ))
-    })?;
+        )));
+    }
     Ok(())
 }
 

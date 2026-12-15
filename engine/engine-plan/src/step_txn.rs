@@ -162,7 +162,10 @@ pub struct SpeculativeSessionState {
 }
 
 fn vec_f32_bit_eq(a: &[f32], b: &[f32]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.to_bits() == y.to_bits())
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.to_bits() == y.to_bits())
 }
 
 fn nested_f32_bit_eq(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
@@ -175,7 +178,10 @@ impl PartialEq for SpeculativeSessionState {
             && self.model_state.materialized_len == other.model_state.materialized_len
             && nested_f32_bit_eq(&self.model_state.gqa_k, &other.model_state.gqa_k)
             && nested_f32_bit_eq(&self.model_state.gqa_v, &other.model_state.gqa_v)
-            && nested_f32_bit_eq(&self.model_state.recurrent_h, &other.model_state.recurrent_h)
+            && nested_f32_bit_eq(
+                &self.model_state.recurrent_h,
+                &other.model_state.recurrent_h,
+            )
             && self.swa_window == other.swa_window
             && self.swa_cursor == other.swa_cursor
             && vec_f32_bit_eq(&self.swa_ring, &other.swa_ring)
@@ -263,7 +269,8 @@ impl SpeculativeSessionState {
         }
 
         // 5. Deterministic xorshift64* sampler RNG advance coupled to accepted token.
-        let mut s = self.sampler_rng_state ^ u64::from(token_id).wrapping_mul(0x517c_c1b7_2722_0a95);
+        let mut s =
+            self.sampler_rng_state ^ u64::from(token_id).wrapping_mul(0x517c_c1b7_2722_0a95);
         s ^= s << 13;
         s ^= s >> 7;
         s ^= s << 17;
@@ -518,8 +525,7 @@ impl StepTxnExecutor {
             prefix_states.push(running_aux.clone());
         }
 
-        let device_event_id =
-            alloc_monotonic(&NEXT_DEVICE_EVENT_ID, "device_event_id exhausted")?;
+        let device_event_id = alloc_monotonic(&NEXT_DEVICE_EVENT_ID, "device_event_id exhausted")?;
         let nonce = alloc_monotonic(&NEXT_STEP_NONCE, "step_nonce exhausted")?;
 
         let make_handle = || {
@@ -841,36 +847,42 @@ mod tests {
         );
 
         // Wrong domain / wrong snapshot / stale epoch rejected at stage_step.
-        assert!(exec_a
-            .stage_step(&StageStepRequest {
-                tenant: "tenant-alpha".to_string(),
-                isolation_domain: "dom-evil".to_string(),
-                snapshot_digest: "snap-sha256-001".to_string(),
-                position: 0,
-                expected_epoch: 0,
-                draft_tokens: vec![1, 2],
-            })
-            .is_err());
-        assert!(exec_a
-            .stage_step(&StageStepRequest {
-                tenant: "tenant-alpha".to_string(),
-                isolation_domain: "dom-a".to_string(),
-                snapshot_digest: "snap-stale".to_string(),
-                position: 0,
-                expected_epoch: 0,
-                draft_tokens: vec![1, 2],
-            })
-            .is_err());
-        assert!(exec_a
-            .stage_step(&StageStepRequest {
-                tenant: "tenant-alpha".to_string(),
-                isolation_domain: "dom-a".to_string(),
-                snapshot_digest: "snap-sha256-001".to_string(),
-                position: 0,
-                expected_epoch: 9,
-                draft_tokens: vec![1, 2],
-            })
-            .is_err());
+        assert!(
+            exec_a
+                .stage_step(&StageStepRequest {
+                    tenant: "tenant-alpha".to_string(),
+                    isolation_domain: "dom-evil".to_string(),
+                    snapshot_digest: "snap-sha256-001".to_string(),
+                    position: 0,
+                    expected_epoch: 0,
+                    draft_tokens: vec![1, 2],
+                })
+                .is_err()
+        );
+        assert!(
+            exec_a
+                .stage_step(&StageStepRequest {
+                    tenant: "tenant-alpha".to_string(),
+                    isolation_domain: "dom-a".to_string(),
+                    snapshot_digest: "snap-stale".to_string(),
+                    position: 0,
+                    expected_epoch: 0,
+                    draft_tokens: vec![1, 2],
+                })
+                .is_err()
+        );
+        assert!(
+            exec_a
+                .stage_step(&StageStepRequest {
+                    tenant: "tenant-alpha".to_string(),
+                    isolation_domain: "dom-a".to_string(),
+                    snapshot_digest: "snap-sha256-001".to_string(),
+                    position: 0,
+                    expected_epoch: 9,
+                    draft_tokens: vec![1, 2],
+                })
+                .is_err()
+        );
 
         // Stage and abort a handle on exec_a to obtain a cancelled stale-epoch handle.
         let cancelled_h = exec_a
@@ -928,7 +940,10 @@ mod tests {
 
         // Foreign handle rejected on BOTH commit_prefix and abort_step without losing `valid_a`!
         assert_eq!(
-            exec_a.commit_prefix(&foreign_b, 2).unwrap_err().compose_code(),
+            exec_a
+                .commit_prefix(&foreign_b, 2)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::StaleSnapshot)
         );
         assert_eq!(
@@ -939,7 +954,10 @@ mod tests {
 
         // Cancelled / stale-epoch handle rejected without losing `valid_a`!
         assert_eq!(
-            exec_a.commit_prefix(&cancelled_h, 1).unwrap_err().compose_code(),
+            exec_a
+                .commit_prefix(&cancelled_h, 1)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::StaleSnapshot)
         );
         assert_eq!(
@@ -950,7 +968,10 @@ mod tests {
 
         // Out-of-bounds accepted_tokens rejected without losing `valid_a`!
         assert_eq!(
-            exec_a.commit_prefix(&valid_a, 99).unwrap_err().compose_code(),
+            exec_a
+                .commit_prefix(&valid_a, 99)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::PortSemantics)
         );
         assert!(exec_a.has_pending());
@@ -962,7 +983,10 @@ mod tests {
 
         // Duplicate commit of already-committed handle rejected!
         assert_eq!(
-            exec_a.commit_prefix(&valid_a, 2).unwrap_err().compose_code(),
+            exec_a
+                .commit_prefix(&valid_a, 2)
+                .unwrap_err()
+                .compose_code(),
             Some(ComposeErrorCode::StaleSnapshot)
         );
         assert_eq!(exec_a.committed_state().position, 2);

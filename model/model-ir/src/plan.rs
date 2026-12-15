@@ -60,7 +60,11 @@ impl EnvSnapshot {
     }
 
     /// Verifies that semantic, template, plan, and isolation variables have not drifted since compile.
-    pub fn verify_pinned_against(&self, current: &EnvSnapshot, graph_digest: &str) -> CoreResult<()> {
+    pub fn verify_pinned_against(
+        &self,
+        current: &EnvSnapshot,
+        graph_digest: &str,
+    ) -> CoreResult<()> {
         for (k, (cat, expected_v)) in &self.entries {
             if *cat == EnvCategory::Diagnostic {
                 continue;
@@ -123,7 +127,11 @@ fn classify_tv_env(key: &str) -> EnvCategory {
         || key.contains("MAX_SEQ_LEN")
     {
         EnvCategory::Semantic
-    } else if key.contains("TRACE") || key.contains("LOG") || key.contains("PROFILE") || key.contains("DEBUG") {
+    } else if key.contains("TRACE")
+        || key.contains("LOG")
+        || key.contains("PROFILE")
+        || key.contains("DEBUG")
+    {
         EnvCategory::Diagnostic
     } else {
         EnvCategory::Plan
@@ -306,7 +314,13 @@ impl PlanReceipt {
         let mut m = BTreeMap::new();
         m.insert(
             "active_outputs".to_string(),
-            DocValue::Array(self.active_outputs.iter().cloned().map(DocValue::Str).collect()),
+            DocValue::Array(
+                self.active_outputs
+                    .iter()
+                    .cloned()
+                    .map(DocValue::Str)
+                    .collect(),
+            ),
         );
         m.insert(
             "base_content_sha256".to_string(),
@@ -339,12 +353,18 @@ impl PlanReceipt {
             "peak_budget_bytes".to_string(),
             DocValue::Int(self.peak_budget_bytes as i64),
         );
-        m.insert("plan_digest".to_string(), DocValue::Str(self.plan_digest.clone()));
+        m.insert(
+            "plan_digest".to_string(),
+            DocValue::Str(self.plan_digest.clone()),
+        );
         m.insert(
             "semantic_digest".to_string(),
             DocValue::Str(self.semantic_digest.clone()),
         );
-        m.insert("skipped_lm_head".to_string(), DocValue::Bool(self.skipped_lm_head));
+        m.insert(
+            "skipped_lm_head".to_string(),
+            DocValue::Bool(self.skipped_lm_head),
+        );
         m.insert(
             "toolchain_version".to_string(),
             DocValue::Str(self.toolchain_version.clone()),
@@ -509,7 +529,10 @@ impl HeadBundle {
             ));
         }
         for t in &self.tensors {
-            let expected_elems: usize = t.shape.iter().try_fold(1_usize, |acc, &d| acc.checked_mul(d))
+            let expected_elems: usize = t
+                .shape
+                .iter()
+                .try_fold(1_usize, |acc, &d| acc.checked_mul(d))
                 .ok_or(CoreError::InvalidLayout("head tensor shape overflow"))?;
             if expected_elems != t.values.len() {
                 return Err(CoreError::InvalidLayout(
@@ -542,7 +565,10 @@ pub struct ComposeOverlayBundle {
 impl ComposeOverlayBundle {
     /// Returns an empty zero-overhead `base-g0` overlay identity.
     #[must_use]
-    pub fn base_g0(base_content_sha256: impl Into<String>, semantic_digest: impl Into<String>) -> Self {
+    pub fn base_g0(
+        base_content_sha256: impl Into<String>,
+        semantic_digest: impl Into<String>,
+    ) -> Self {
         let base = base_content_sha256.into();
         let sem = semantic_digest.into();
         let overlay_sha256 = sha256_hex(format!("base-g0:{base}:{sem}").as_bytes());

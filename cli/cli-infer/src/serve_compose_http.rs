@@ -50,6 +50,24 @@ pub(super) struct RequestComposeProvenance {
 }
 
 impl RequestComposeProvenance {
+    /// Deterministic immutable cache context digest binding model identity, active compose
+    /// snapshot digest, active plan digest, tenant, and active adapter digest (`TV-26`).
+    pub(super) fn qwen4_cache_context_digest(
+        &self,
+        model_id: &str,
+        base_sha256: &str,
+        active_adapter_digest: &str,
+    ) -> String {
+        compute_qwen4_cache_context_digest(
+            model_id,
+            base_sha256,
+            &self.tenant,
+            &self.overlay_sha256,
+            &self.plan_digest,
+            active_adapter_digest,
+        )
+    }
+
     pub(super) fn append_json_field(&self, out: &mut String) {
         out.push_str(",\"tensvode_compose\":{\"compose_snapshot_id\":");
         write_json_string(out, &self.snapshot_id);
@@ -190,7 +208,11 @@ impl LiveComposeHotSwap {
     /// Records and checks isolated KV prefix cache reuse strictly within `prov.kv_isolation_fingerprint`.
     /// Returns prior hit count for this exact `(kv_isolation_fingerprint, prompt_digest)` pair (`0`
     /// across distinct isolation domains, snapshots, or plans).
-    pub(super) fn observe_isolated_prefix(&self, prov: &RequestComposeProvenance, prompt: &str) -> usize {
+    pub(super) fn observe_isolated_prefix(
+        &self,
+        prov: &RequestComposeProvenance,
+        prompt: &str,
+    ) -> usize {
         let key = (
             prov.kv_isolation_fingerprint.clone(),
             sha256_hex(prompt.as_bytes()),
@@ -206,7 +228,7 @@ impl LiveComposeHotSwap {
     }
 }
 
-fn derive_isolation_domain_id(tenant: &str, domain_label: &str) -> IsolationDomainId {
+pub(super) fn derive_isolation_domain_id(tenant: &str, domain_label: &str) -> IsolationDomainId {
     if domain_label.eq_ignore_ascii_case("default") || domain_label.eq_ignore_ascii_case("public") {
         return IsolationDomainId::authorized_public();
     }
@@ -215,6 +237,31 @@ fn derive_isolation_domain_id(tenant: &str, domain_label: &str) -> IsolationDoma
         // Fallback guaranteed non-zero if hash happened to be 0.
         IsolationDomainId::try_private(1).unwrap_or_else(IsolationDomainId::authorized_public)
     })
+}
+
+/// Computes the deterministic immutable Qwen4 prefix-cache context digest binding
+/// `(model_id, base_sha256, tenant, active_compose_snapshot_digest, active_plan_digest, active_adapter_digest)`.
+pub(super) fn compute_qwen4_cache_context_digest(
+    model_id: &str,
+    base_sha256: &str,
+    tenant: &str,
+    active_compose_snapshot_digest: &str,
+    active_plan_digest: &str,
+    active_adapter_digest: &str,
+) -> String {
+    let mut buf = Vec::with_capacity(256);
+    let push_str = |dst: &mut Vec<u8>, s: &str| {
+        dst.extend_from_slice(&(s.len() as u64).to_le_bytes());
+        dst.extend_from_slice(s.as_bytes());
+    };
+    push_str(&mut buf, "tv-qwen4-cache-ctx/v1");
+    push_str(&mut buf, model_id);
+    push_str(&mut buf, base_sha256);
+    push_str(&mut buf, tenant);
+    push_str(&mut buf, active_compose_snapshot_digest);
+    push_str(&mut buf, active_plan_digest);
+    push_str(&mut buf, active_adapter_digest);
+    sha256_hex(&buf)
 }
 
 fn compute_compose_kv_isolation_fingerprint(
@@ -370,7 +417,10 @@ fn handle_status(stream: &mut TcpStream, state: &ServerState, staged_token: Opti
         "effective_backend".to_string(),
         DocValue::Str(state.active_payload().backend.backend_label().to_string()),
     );
-    m.insert("generation".to_string(), DocValue::Int(status.generation as i64));
+    m.insert(
+        "generation".to_string(),
+        DocValue::Int(status.generation as i64),
+    );
     m.insert(
         "history_ids".to_string(),
         DocValue::Array(status.history_ids.into_iter().map(DocValue::Str).collect()),
@@ -403,7 +453,10 @@ fn handle_status(stream: &mut TcpStream, state: &ServerState, staged_token: Opti
         },
     );
     if let Some(tok) = staged_token {
-        m.insert("expires_at_unix".to_string(), DocValue::Int(tok.expires_at_unix as i64));
+        m.insert(
+            "expires_at_unix".to_string(),
+            DocValue::Int(tok.expires_at_unix as i64),
+        );
         m.insert(
             "generation_base".to_string(),
             DocValue::Int(tok.generation_base as i64),
@@ -412,7 +465,10 @@ fn handle_status(stream: &mut TcpStream, state: &ServerState, staged_token: Opti
             "payload_digest".to_string(),
             DocValue::Str(tok.payload_digest.clone()),
         );
-        m.insert("stage_token".to_string(), DocValue::Str(tok.token_id.clone()));
+        m.insert(
+            "stage_token".to_string(),
+            DocValue::Str(tok.token_id.clone()),
+        );
     }
     m.insert(
         "tenant".to_string(),
@@ -899,7 +955,12 @@ mod b2_09_http_tests {
         save_head_bundle_dir(&hb, dir).unwrap()
     }
 
-    fn http_roundtrip(state: &Arc<ServerState>, method: &str, path: &str, body: &str) -> (u16, String) {
+    fn http_roundtrip(
+        state: &Arc<ServerState>,
+        method: &str,
+        path: &str,
+        body: &str,
+    ) -> (u16, String) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let st = Arc::clone(state);
@@ -921,7 +982,10 @@ mod b2_09_http_tests {
             .and_then(|l| l.split_whitespace().nth(1))
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
-        let body_part = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string();
+        let body_part = resp
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, b)| b)
+            .to_string();
         (status, body_part)
     }
 
@@ -946,43 +1010,84 @@ mod b2_09_http_tests {
             state.compose_hotswap.tenant,
             state.compose_hotswap.isolation_domain
         );
-        let (st, resp_a) = http_roundtrip(&state, "POST", "/v1/tensvode/compose/stage", &stage_body_a);
+        let (st, resp_a) =
+            http_roundtrip(&state, "POST", "/v1/tensvode/compose/stage", &stage_body_a);
         assert_eq!(st, 200, "stage A failed: {resp_a}");
         let parsed_a = parse_json(&resp_a).unwrap();
-        let tok_a = parsed_a.get("stage_token").unwrap().as_str().unwrap().to_string();
-        assert_eq!(parsed_a.get("payload_digest").unwrap().as_str().unwrap(), sha_a);
+        let tok_a = parsed_a
+            .get("stage_token")
+            .unwrap()
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            parsed_a.get("payload_digest").unwrap().as_str().unwrap(),
+            sha_a
+        );
 
         // 2. Activate A with exact stage_token + payload_digest + expected_generation=0.
         let act_a = format!(
             r#"{{"expected_generation":0,"stage_token":"{tok_a}","payload_digest":"{sha_a}","tenant":"{}","isolation_domain":"{}"}}"#,
             state.compose_hotswap.tenant, state.compose_hotswap.isolation_domain
         );
-        let (st, act_resp) = http_roundtrip(&state, "POST", "/v1/tensvode/compose/activate", &act_a);
+        let (st, act_resp) =
+            http_roundtrip(&state, "POST", "/v1/tensvode/compose/activate", &act_a);
         assert_eq!(st, 200, "activate A failed: {act_resp}");
         let act_json = parse_json(&act_resp).unwrap();
-        assert_eq!(act_json.get("active_snapshot_id").unwrap().as_str(), Some("snap-a"));
+        assert_eq!(
+            act_json.get("active_snapshot_id").unwrap().as_str(),
+            Some("snap-a")
+        );
         assert_eq!(act_json.get("generation").unwrap().as_usize(), Some(1));
 
         // 3. Pin an in-flight request on snapshot A, then stage & activate B concurrently!
-        let (pinned_a, prov_a_dom1) = state.compose_hotswap.pin_for_request(Some("domain-red")).unwrap();
+        let (pinned_a, prov_a_dom1) = state
+            .compose_hotswap
+            .pin_for_request(Some("domain-red"))
+            .unwrap();
         assert_eq!(pinned_a.snapshot_id, "snap-a");
         assert_eq!(pinned_a.generation, 1);
         assert_eq!(pinned_a.active_readers(), 1);
-        assert_eq!(state.compose_hotswap.observe_isolated_prefix(&prov_a_dom1, "hello"), 0);
-        assert_eq!(state.compose_hotswap.observe_isolated_prefix(&prov_a_dom1, "hello"), 1);
+        assert_eq!(
+            state
+                .compose_hotswap
+                .observe_isolated_prefix(&prov_a_dom1, "hello"),
+            0
+        );
+        assert_eq!(
+            state
+                .compose_hotswap
+                .observe_isolated_prefix(&prov_a_dom1, "hello"),
+            1
+        );
 
         // Distinct isolation domain gets a distinct KV fingerprint and zero prefix leak!
-        let (_pinned_a2, prov_a_dom2) = state.compose_hotswap.pin_for_request(Some("domain-blue")).unwrap();
-        assert_ne!(prov_a_dom1.kv_isolation_fingerprint, prov_a_dom2.kv_isolation_fingerprint);
-        assert_ne!(prov_a_dom1.isolation_domain_id, prov_a_dom2.isolation_domain_id);
-        assert_eq!(state.compose_hotswap.observe_isolated_prefix(&prov_a_dom2, "hello"), 0);
+        let (_pinned_a2, prov_a_dom2) = state
+            .compose_hotswap
+            .pin_for_request(Some("domain-blue"))
+            .unwrap();
+        assert_ne!(
+            prov_a_dom1.kv_isolation_fingerprint,
+            prov_a_dom2.kv_isolation_fingerprint
+        );
+        assert_ne!(
+            prov_a_dom1.isolation_domain_id,
+            prov_a_dom2.isolation_domain_id
+        );
+        assert_eq!(
+            state
+                .compose_hotswap
+                .observe_isolated_prefix(&prov_a_dom2, "hello"),
+            0
+        );
 
         // Stage & activate B while pinned_a is STILL in-flight!
         let stage_body_b = format!(
             r#"{{"bundle_dir":"{}","snapshot_id":"snap-b"}}"#,
             dir_b.display()
         );
-        let (st, resp_b) = http_roundtrip(&state, "POST", "/v1/tensvode/compose/stage", &stage_body_b);
+        let (st, resp_b) =
+            http_roundtrip(&state, "POST", "/v1/tensvode/compose/stage", &stage_body_b);
         assert_eq!(st, 200);
         let tok_b = parse_json(&resp_b)
             .unwrap()
@@ -1000,7 +1105,11 @@ mod b2_09_http_tests {
         // New HTTP /v1/chat/completions observes active snap-b while pinned_a still holds snap-a!
         assert_eq!(pinned_a.snapshot_id, "snap-a");
         assert_eq!(
-            state.compose_hotswap.manager.active_reader_count_for_digest(&sha_a).unwrap(),
+            state
+                .compose_hotswap
+                .manager
+                .active_reader_count_for_digest(&sha_a)
+                .unwrap(),
             2
         );
         let chat_body = r#"{"messages":[{"role":"user","content":"ALERT sshd"}],"max_tokens":2,"temperature":0,"tensvode_isolation_domain":"domain-green"}"#;
@@ -1016,10 +1125,14 @@ mod b2_09_http_tests {
         let rb_body = format!(
             r#"{{"expected_generation":2,"target_digest":"{base_overlay_sha}","reason":"post_verify_rollback"}}"#
         );
-        let (st, rb_resp) = http_roundtrip(&state, "POST", "/v1/tensvode/compose/rollback", &rb_body);
+        let (st, rb_resp) =
+            http_roundtrip(&state, "POST", "/v1/tensvode/compose/rollback", &rb_body);
         assert_eq!(st, 200, "rollback failed: {rb_resp}");
         let rb_json = parse_json(&rb_resp).unwrap();
-        assert_eq!(rb_json.get("active_snapshot_id").unwrap().as_str(), Some("base-g0"));
+        assert_eq!(
+            rb_json.get("active_snapshot_id").unwrap().as_str(),
+            Some("base-g0")
+        );
         assert_eq!(rb_json.get("generation").unwrap().as_usize(), Some(3));
 
         // 5. /v1/components/plans & idempotent /v1/jobs work identically to SDK!
@@ -1056,7 +1169,10 @@ mod b2_09_http_tests {
             &state,
             "POST",
             "/v1/tensvode/compose/stage",
-            &format!(r#"{{"bundle_dir":"{}","snapshot_id":"snap-a"}}"#, dir_a.display()),
+            &format!(
+                r#"{{"bundle_dir":"{}","snapshot_id":"snap-a"}}"#,
+                dir_a.display()
+            ),
         );
         assert_eq!(st_a, 200);
         let tok_a = parse_json(&resp_a)
@@ -1071,7 +1187,10 @@ mod b2_09_http_tests {
             &state,
             "POST",
             "/v1/tensvode/compose/stage",
-            &format!(r#"{{"bundle_dir":"{}","snapshot_id":"snap-b"}}"#, dir_b.display()),
+            &format!(
+                r#"{{"bundle_dir":"{}","snapshot_id":"snap-b"}}"#,
+                dir_b.display()
+            ),
         );
         assert_eq!(st_b, 200);
         let tok_b = parse_json(&resp_b)
@@ -1086,7 +1205,9 @@ mod b2_09_http_tests {
             &state,
             "POST",
             "/v1/tensvode/compose/activate",
-            &format!(r#"{{"expected_generation":0,"stage_token":"{tok_a}","payload_digest":"{sha_a}"}}"#),
+            &format!(
+                r#"{{"expected_generation":0,"stage_token":"{tok_a}","payload_digest":"{sha_a}"}}"#
+            ),
         );
         assert_eq!(st_stale, 409);
 
@@ -1125,7 +1246,9 @@ mod b2_09_http_tests {
             &state,
             "POST",
             "/v1/tensvode/compose/activate",
-            &format!(r#"{{"expected_generation":0,"stage_token":"{tok_b}","payload_digest":"{sha_b}"}}"#),
+            &format!(
+                r#"{{"expected_generation":0,"stage_token":"{tok_b}","payload_digest":"{sha_b}"}}"#
+            ),
         );
         assert_eq!(st_act_rev, 409);
 

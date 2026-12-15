@@ -469,7 +469,10 @@ pub fn save_head_bundle_dir(bundle: &HeadBundle, out_dir: &Path) -> CoreResult<S
             raw_bin.extend_from_slice(&v.to_le_bytes());
         }
         let mut tm = BTreeMap::new();
-        tm.insert("byte_len".to_string(), DocValue::Int((raw_bin.len() - byte_offset) as i64));
+        tm.insert(
+            "byte_len".to_string(),
+            DocValue::Int((raw_bin.len() - byte_offset) as i64),
+        );
         tm.insert("byte_offset".to_string(), DocValue::Int(byte_offset as i64));
         tm.insert("name".to_string(), DocValue::Str(t.name.clone()));
         tm.insert(
@@ -484,7 +487,10 @@ pub fn save_head_bundle_dir(bundle: &HeadBundle, out_dir: &Path) -> CoreResult<S
         "base_content_sha256".to_string(),
         DocValue::Str(bundle.base_content_sha256.clone()),
     );
-    root.insert("bundle_id".to_string(), DocValue::Str(bundle.bundle_id.clone()));
+    root.insert(
+        "bundle_id".to_string(),
+        DocValue::Str(bundle.bundle_id.clone()),
+    );
     root.insert(
         "calibration_temp".to_string(),
         DocValue::Float(f64::from(bundle.calibration_temp)),
@@ -493,7 +499,10 @@ pub fn save_head_bundle_dir(bundle: &HeadBundle, out_dir: &Path) -> CoreResult<S
         "candidate_codec_version".to_string(),
         DocValue::Int(i64::from(bundle.candidate_codec_version)),
     );
-    root.insert("content_sha256".to_string(), DocValue::Str(content_sha.clone()));
+    root.insert(
+        "content_sha256".to_string(),
+        DocValue::Str(content_sha.clone()),
+    );
     root.insert(
         "graph_semantic_digest".to_string(),
         DocValue::Str(bundle.graph_semantic_digest.clone()),
@@ -502,7 +511,10 @@ pub fn save_head_bundle_dir(bundle: &HeadBundle, out_dir: &Path) -> CoreResult<S
         "observer_spec_digest".to_string(),
         DocValue::Str(bundle.observer_spec_digest.clone()),
     );
-    root.insert("provenance".to_string(), DocValue::Str(bundle.provenance.clone()));
+    root.insert(
+        "provenance".to_string(),
+        DocValue::Str(bundle.provenance.clone()),
+    );
     root.insert("schema".to_string(), DocValue::Str(bundle.schema.clone()));
     if let Some(ref sig) = bundle.signature_hex {
         root.insert("signature_hex".to_string(), DocValue::Str(sig.clone()));
@@ -530,7 +542,9 @@ pub fn load_head_bundle_dir(dir: &Path) -> CoreResult<HeadBundle> {
         doc.get(k)
             .and_then(DocValue::as_str)
             .map(ToOwned::to_owned)
-            .ok_or(CoreError::ArtifactCorrupted("missing field in head_bundle.json"))
+            .ok_or(CoreError::ArtifactCorrupted(
+                "missing field in head_bundle.json",
+            ))
     };
     let expected_sha = req_str("content_sha256")?;
     let tensors_arr = doc
@@ -632,7 +646,10 @@ mod tests {
         assert_eq!(reloaded.content_sha256(), sha);
         let restored = JevCandidateScoringHead::from_head_bundle(&reloaded).unwrap();
         let scores = restored
-            .score_candidates(&[2.0, 0.5, -1.0, 0.0], &[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]])
+            .score_candidates(
+                &[2.0, 0.5, -1.0, 0.0],
+                &[vec![1.0, 0.0, 0.0], vec![0.0, 1.0, 0.0]],
+            )
             .unwrap();
         assert!(scores[0] > scores[1]);
         let conf = evaluate_calibrated_confidence(&scores, 1.0, 0.5);

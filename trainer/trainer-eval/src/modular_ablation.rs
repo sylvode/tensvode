@@ -92,7 +92,9 @@ pub struct AblationArmRecord {
 impl AblationArmRecord {
     pub fn validate(&self) -> CoreResult<()> {
         if self.exposure.split_registry_digest.trim().is_empty() {
-            return Err(CoreError::Config("ablation arm missing split_registry_digest"));
+            return Err(CoreError::Config(
+                "ablation arm missing split_registry_digest",
+            ));
         }
         if self.exposure.unique_train_tokens == 0 || self.exposure.total_compute_flops == 0 {
             return Err(CoreError::Config(
@@ -184,7 +186,10 @@ impl ModularAblationEvaluator {
                 "causal gain rejected: sealed holdout exposure detected in ablation arm",
             ));
         }
-        if !baseline.init_provenance.same_family(&candidate.init_provenance) {
+        if !baseline
+            .init_provenance
+            .same_family(&candidate.init_provenance)
+        {
             return Err(CoreError::Config(
                 "causal gain rejected: mismatched init provenance (warm_start vs native_init)",
             ));
@@ -226,7 +231,8 @@ impl ModularAblationEvaluator {
             1.0
         };
 
-        let extra_train_cost = (candidate.training_cost_units - baseline.training_cost_units).max(0.0);
+        let extra_train_cost =
+            (candidate.training_cost_units - baseline.training_cost_units).max(0.0);
         let per_req_savings =
             baseline.marginal_inference_cost_units - candidate.marginal_inference_cost_units;
         let training_amortization_requests = if per_req_savings > 1e-12 {
@@ -287,9 +293,18 @@ impl ModularAblationEvaluator {
         // Canonical ablation ladder edges to compare when both endpoints are present.
         let ladder = [
             (AblationArm::M0PostHocPrune, AblationArm::M1RandomGrouping),
-            (AblationArm::M1RandomGrouping, AblationArm::M2AEvidenceGrouping),
-            (AblationArm::M2AEvidenceGrouping, AblationArm::M3SubnetSampling),
-            (AblationArm::M3SubnetSampling, AblationArm::M4FrozenTeacherKd),
+            (
+                AblationArm::M1RandomGrouping,
+                AblationArm::M2AEvidenceGrouping,
+            ),
+            (
+                AblationArm::M2AEvidenceGrouping,
+                AblationArm::M3SubnetSampling,
+            ),
+            (
+                AblationArm::M3SubnetSampling,
+                AblationArm::M4FrozenTeacherKd,
+            ),
             (AblationArm::M4FrozenTeacherKd, AblationArm::M5aBridge),
             (AblationArm::M4FrozenTeacherKd, AblationArm::M5bBudgetRouter),
             (AblationArm::M0PostHocPrune, AblationArm::M6Combined),
@@ -317,7 +332,10 @@ impl ModularAblationEvaluator {
         let best_extracted_arm = by_arm
             .values()
             .filter(|r| r.worst_protected_domain_score >= self.protected_domain_floor)
-            .max_by(|a, b| a.extracted_subnet_score.total_cmp(&b.extracted_subnet_score))
+            .max_by(|a, b| {
+                a.extracted_subnet_score
+                    .total_cmp(&b.extracted_subnet_score)
+            })
             .or_else(|| by_arm.values().next())
             .map(|r| r.arm)
             .ok_or(CoreError::Config("no arms in suite"))?;
@@ -379,15 +397,123 @@ mod tests {
 
         // 1. MatchedUniqueTokens view across M0..M6 + DenseReference
         let suite_tokens = vec![
-            mk_arm(AblationArm::M0PostHocPrune, prov.clone(), tok, flops_m, 0.80, 0.68, 0.72, 0.60, 120_000, 100.0, 1.00),
-            mk_arm(AblationArm::M1RandomGrouping, prov.clone(), tok, flops_m, 0.80, 0.69, 0.72, 0.62, 120_000, 105.0, 0.98),
-            mk_arm(AblationArm::M2AEvidenceGrouping, prov.clone(), tok, flops_m, 0.81, 0.73, 0.75, 0.67, 118_000, 110.0, 0.92),
-            mk_arm(AblationArm::M3SubnetSampling, prov.clone(), tok, flops_m * 2, 0.81, 0.77, 0.76, 0.72, 118_000, 140.0, 0.88),
-            mk_arm(AblationArm::M4FrozenTeacherKd, prov.clone(), tok, flops_m * 3, 0.82, 0.80, 0.78, 0.75, 118_000, 180.0, 0.85),
-            mk_arm(AblationArm::M5aBridge, prov.clone(), tok, flops_m * 3, 0.82, 0.81, 0.79, 0.77, 121_000, 195.0, 0.86),
-            mk_arm(AblationArm::M5bBudgetRouter, prov.clone(), tok, flops_m * 3, 0.82, 0.81, 0.79, 0.76, 119_000, 190.0, 0.75),
-            mk_arm(AblationArm::M6Combined, prov.clone(), tok, flops_m * 3, 0.83, 0.84, 0.80, 0.79, 122_000, 210.0, 0.72),
-            mk_arm(AblationArm::DenseReference, prov.clone(), tok, flops_m, 0.82, 0.71, 0.74, 0.65, 240_000, 100.0, 1.40),
+            mk_arm(
+                AblationArm::M0PostHocPrune,
+                prov.clone(),
+                tok,
+                flops_m,
+                0.80,
+                0.68,
+                0.72,
+                0.60,
+                120_000,
+                100.0,
+                1.00,
+            ),
+            mk_arm(
+                AblationArm::M1RandomGrouping,
+                prov.clone(),
+                tok,
+                flops_m,
+                0.80,
+                0.69,
+                0.72,
+                0.62,
+                120_000,
+                105.0,
+                0.98,
+            ),
+            mk_arm(
+                AblationArm::M2AEvidenceGrouping,
+                prov.clone(),
+                tok,
+                flops_m,
+                0.81,
+                0.73,
+                0.75,
+                0.67,
+                118_000,
+                110.0,
+                0.92,
+            ),
+            mk_arm(
+                AblationArm::M3SubnetSampling,
+                prov.clone(),
+                tok,
+                flops_m * 2,
+                0.81,
+                0.77,
+                0.76,
+                0.72,
+                118_000,
+                140.0,
+                0.88,
+            ),
+            mk_arm(
+                AblationArm::M4FrozenTeacherKd,
+                prov.clone(),
+                tok,
+                flops_m * 3,
+                0.82,
+                0.80,
+                0.78,
+                0.75,
+                118_000,
+                180.0,
+                0.85,
+            ),
+            mk_arm(
+                AblationArm::M5aBridge,
+                prov.clone(),
+                tok,
+                flops_m * 3,
+                0.82,
+                0.81,
+                0.79,
+                0.77,
+                121_000,
+                195.0,
+                0.86,
+            ),
+            mk_arm(
+                AblationArm::M5bBudgetRouter,
+                prov.clone(),
+                tok,
+                flops_m * 3,
+                0.82,
+                0.81,
+                0.79,
+                0.76,
+                119_000,
+                190.0,
+                0.75,
+            ),
+            mk_arm(
+                AblationArm::M6Combined,
+                prov.clone(),
+                tok,
+                flops_m * 3,
+                0.83,
+                0.84,
+                0.80,
+                0.79,
+                122_000,
+                210.0,
+                0.72,
+            ),
+            mk_arm(
+                AblationArm::DenseReference,
+                prov.clone(),
+                tok,
+                flops_m,
+                0.82,
+                0.71,
+                0.74,
+                0.65,
+                240_000,
+                100.0,
+                1.40,
+            ),
         ];
 
         let rep_tok = eval
@@ -398,7 +524,10 @@ mod tests {
         let m6_vs_m0 = rep_tok
             .pairwise_verdicts
             .iter()
-            .find(|v| v.baseline_arm == AblationArm::M0PostHocPrune && v.candidate_arm == AblationArm::M6Combined)
+            .find(|v| {
+                v.baseline_arm == AblationArm::M0PostHocPrune
+                    && v.candidate_arm == AblationArm::M6Combined
+            })
             .unwrap();
         assert!(m6_vs_m0.causal_gain_supported);
         assert!(m6_vs_m0.delta_extracted_subnet > 0.15);
@@ -409,15 +538,37 @@ mod tests {
 
         // 2. MatchedTotalCompute view (unique tokens may vary, total FLOPs matched within tolerance!)
         let m0_compute = mk_arm(
-            AblationArm::M0PostHocPrune, prov.clone(), 1_500_000, flops_m * 3,
-            0.81, 0.70, 0.73, 0.63, 120_000, 180.0, 1.00,
+            AblationArm::M0PostHocPrune,
+            prov.clone(),
+            1_500_000,
+            flops_m * 3,
+            0.81,
+            0.70,
+            0.73,
+            0.63,
+            120_000,
+            180.0,
+            1.00,
         );
         let m4_compute = mk_arm(
-            AblationArm::M4FrozenTeacherKd, prov, 1_000_000, flops_m * 3,
-            0.82, 0.80, 0.78, 0.75, 118_000, 180.0, 0.85,
+            AblationArm::M4FrozenTeacherKd,
+            prov,
+            1_000_000,
+            flops_m * 3,
+            0.82,
+            0.80,
+            0.78,
+            0.75,
+            118_000,
+            180.0,
+            0.85,
         );
         let comp_verdict = eval
-            .evaluate_causal_pair(&m0_compute, &m4_compute, BudgetComparisonView::MatchedTotalCompute)
+            .evaluate_causal_pair(
+                &m0_compute,
+                &m4_compute,
+                BudgetComparisonView::MatchedTotalCompute,
+            )
             .unwrap();
         assert!(comp_verdict.causal_gain_supported);
     }
@@ -431,59 +582,126 @@ mod tests {
         };
 
         let base = mk_arm(
-            AblationArm::M0PostHocPrune, native.clone(), 1_000_000, 5_000_000,
-            0.80, 0.70, 0.74, 0.65, 100_000, 100.0, 1.0,
+            AblationArm::M0PostHocPrune,
+            native.clone(),
+            1_000_000,
+            5_000_000,
+            0.80,
+            0.70,
+            0.74,
+            0.65,
+            100_000,
+            100.0,
+            1.0,
         );
 
         // 1. Mismatched init provenance (warm_start vs native_init) MUST be rejected!
         let warm_cand = mk_arm(
-            AblationArm::M4FrozenTeacherKd, warm, 1_000_000, 5_000_000,
-            0.88, 0.85, 0.82, 0.80, 100_000, 100.0, 0.8,
+            AblationArm::M4FrozenTeacherKd,
+            warm,
+            1_000_000,
+            5_000_000,
+            0.88,
+            0.85,
+            0.82,
+            0.80,
+            100_000,
+            100.0,
+            0.8,
         );
-        assert!(eval
-            .evaluate_causal_pair(&base, &warm_cand, BudgetComparisonView::MatchedUniqueTokens)
-            .is_err());
+        assert!(
+            eval.evaluate_causal_pair(&base, &warm_cand, BudgetComparisonView::MatchedUniqueTokens)
+                .is_err()
+        );
 
         // 2. Mismatched unique-token budget MUST be rejected under MatchedUniqueTokens!
         let extra_tokens = mk_arm(
-            AblationArm::M3SubnetSampling, native.clone(), 2_000_000, 5_000_000,
-            0.86, 0.82, 0.80, 0.78, 100_000, 100.0, 0.9,
+            AblationArm::M3SubnetSampling,
+            native.clone(),
+            2_000_000,
+            5_000_000,
+            0.86,
+            0.82,
+            0.80,
+            0.78,
+            100_000,
+            100.0,
+            0.9,
         );
-        assert!(eval
-            .evaluate_causal_pair(&base, &extra_tokens, BudgetComparisonView::MatchedUniqueTokens)
-            .is_err());
+        assert!(
+            eval.evaluate_causal_pair(
+                &base,
+                &extra_tokens,
+                BudgetComparisonView::MatchedUniqueTokens
+            )
+            .is_err()
+        );
 
         // 3. Mismatched total compute FLOPs MUST be rejected under MatchedTotalCompute!
         let extra_flops = mk_arm(
-            AblationArm::M3SubnetSampling, native.clone(), 1_000_000, 15_000_000,
-            0.86, 0.82, 0.80, 0.78, 100_000, 100.0, 0.9,
+            AblationArm::M3SubnetSampling,
+            native.clone(),
+            1_000_000,
+            15_000_000,
+            0.86,
+            0.82,
+            0.80,
+            0.78,
+            100_000,
+            100.0,
+            0.9,
         );
-        assert!(eval
-            .evaluate_causal_pair(&base, &extra_flops, BudgetComparisonView::MatchedTotalCompute)
-            .is_err());
+        assert!(
+            eval.evaluate_causal_pair(
+                &base,
+                &extra_flops,
+                BudgetComparisonView::MatchedTotalCompute
+            )
+            .is_err()
+        );
 
         // 4. Mismatched data split OR sealed holdout exposure MUST be rejected!
         let mut wrong_split = base.clone();
         wrong_split.arm = AblationArm::M2AEvidenceGrouping;
         wrong_split.exposure.split_registry_digest = "sha256:other-split".to_string();
-        assert!(eval
-            .evaluate_causal_pair(&base, &wrong_split, BudgetComparisonView::MatchedUniqueTokens)
-            .is_err());
+        assert!(
+            eval.evaluate_causal_pair(
+                &base,
+                &wrong_split,
+                BudgetComparisonView::MatchedUniqueTokens
+            )
+            .is_err()
+        );
 
         let mut sealed_leak = base.clone();
         sealed_leak.arm = AblationArm::M2AEvidenceGrouping;
         sealed_leak.exposure.sealed_split_exposed = true;
-        assert!(eval
-            .evaluate_causal_pair(&base, &sealed_leak, BudgetComparisonView::MatchedUniqueTokens)
-            .is_err());
+        assert!(
+            eval.evaluate_causal_pair(
+                &base,
+                &sealed_leak,
+                BudgetComparisonView::MatchedUniqueTokens
+            )
+            .is_err()
+        );
 
         // 5. M6Combined without single-factor M5a/M5b prerequisites MUST be rejected!
         let m6_only = mk_arm(
-            AblationArm::M6Combined, native, 1_000_000, 5_000_000,
-            0.85, 0.82, 0.80, 0.78, 100_000, 120.0, 0.8,
+            AblationArm::M6Combined,
+            native,
+            1_000_000,
+            5_000_000,
+            0.85,
+            0.82,
+            0.80,
+            0.78,
+            100_000,
+            120.0,
+            0.8,
         );
-        assert!(eval
-            .evaluate_suite(&[base, m6_only], BudgetComparisonView::MatchedUniqueTokens)
-            .is_err());
+        assert!(
+            eval.evaluate_suite(&[base, m6_only], BudgetComparisonView::MatchedUniqueTokens)
+                .is_err()
+        );
     }
 }
