@@ -16,7 +16,8 @@ pub enum JsonType {
     Null,
 }
 
-/// Compiled JSON Schema node supporting nested objects, typed arrays, enums, and strict keys.
+/// Compiled JSON Schema node supporting nested objects, typed arrays, enums, unions,
+/// `$ref`/`$defs`, `allOf`, `const`, and string/array/numeric bounds.
 #[derive(Clone, Debug)]
 pub struct SchemaNode {
     pub ty: Option<JsonType>,
@@ -24,8 +25,20 @@ pub struct SchemaNode {
     pub required: Vec<String>,
     pub additional_properties: bool,
     pub items: Option<Box<SchemaNode>>,
-    /// Allowed enum values encoded as canonical JSON literal strings.
+    /// Allowed enum/const values encoded as canonical JSON literal strings.
     pub enum_values: Option<Vec<String>>,
+    /// `anyOf` union branches (valid if at least one branch matches).
+    pub any_of: Option<Vec<SchemaNode>>,
+    /// `oneOf` exclusive union branches (valid on completion if exactly one branch matches).
+    pub one_of: Option<Vec<SchemaNode>>,
+    pub min_length: Option<usize>,
+    pub max_length: Option<usize>,
+    pub min_items: Option<usize>,
+    pub max_items: Option<usize>,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub exclusive_minimum: Option<f64>,
+    pub exclusive_maximum: Option<f64>,
 }
 
 impl SchemaNode {
@@ -37,6 +50,16 @@ impl SchemaNode {
             additional_properties: true,
             items: None,
             enum_values: None,
+            any_of: None,
+            one_of: None,
+            min_length: None,
+            max_length: None,
+            min_items: None,
+            max_items: None,
+            minimum: None,
+            maximum: None,
+            exclusive_minimum: None,
+            exclusive_maximum: None,
         }
     }
 }
@@ -56,8 +79,10 @@ impl JsonSchemaFsm {
         if pos != b.len() {
             return Err(format!("trailing bytes at {pos}"));
         }
+        let unwrapped = unwrap_openai_schema(&val);
+        let mut ref_stack = Vec::new();
         Ok(Self {
-            root: compile_schema(unwrap_openai_schema(&val))?,
+            root: compile_schema(unwrapped, unwrapped, &mut ref_stack)?,
         })
     }
 
@@ -222,7 +247,12 @@ fn unwrap_openai_schema(val: &JsonVal) -> &JsonVal {
     if val.get("type").is_none()
         && val.get("properties").is_none()
         && val.get("enum").is_none()
+        && val.get("const").is_none()
         && val.get("items").is_none()
+        && val.get("anyOf").is_none()
+        && val.get("oneOf").is_none()
+        && val.get("allOf").is_none()
+        && val.get("$ref").is_none()
     {
         if let Some(inner) = val.get("schema") {
             return inner;
@@ -232,9 +262,11 @@ fn unwrap_openai_schema(val: &JsonVal) -> &JsonVal {
 }
 
 /// TV-20: Explicit declaration of JSON Schema keywords enforced by [`JsonSchemaFsm`].
-/// Any unsupported constraint keyword (`$ref`, `allOf`, `anyOf`, `oneOf`, `not`, `pattern`,
-/// `patternProperties`, `minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`,
-/// `format`, `const`, `if`/`then`/`else`, etc.) is explicitly rejected rather than silently ignored.
+/// Supports full OpenAI Structured Outputs subset (`$defs`/`definitions`, local `$ref`, `anyOf`,
+/// `oneOf`, `allOf`, `const`, `enum`, `minLength`/`maxLength`, `minItems`/`maxItems`,
+/// `minimum`/`maximum`/`exclusiveMinimum`/`exclusiveMaximum`, type arrays) while explicitly
+/// rejecting unsupported constraint keywords (`not`, `pattern`, `patternProperties`, `format`,
+/// `if`/`then`/`else`, etc.) fail-closed rather than silently ignoring them.
 pub const SUPPORTED_JSON_SCHEMA_KEYWORDS: &[&str] = &[
     "type",
     "properties",
@@ -242,6 +274,21 @@ pub const SUPPORTED_JSON_SCHEMA_KEYWORDS: &[&str] = &[
     "additionalProperties",
     "items",
     "enum",
+    "const",
+    "$defs",
+    "definitions",
+    "$ref",
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "minLength",
+    "maxLength",
+    "minItems",
+    "maxItems",
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
     "title",
     "description",
     "default",
@@ -252,29 +299,14 @@ pub const SUPPORTED_JSON_SCHEMA_KEYWORDS: &[&str] = &[
 ];
 
 const UNSUPPORTED_CONSTRAINT_KEYWORDS: &[&str] = &[
-    "$ref",
-    "$defs",
-    "definitions",
-    "allOf",
-    "anyOf",
-    "oneOf",
     "not",
     "pattern",
     "patternProperties",
-    "minLength",
-    "maxLength",
-    "minimum",
-    "maximum",
-    "exclusiveMinimum",
-    "exclusiveMaximum",
     "multipleOf",
-    "minItems",
-    "maxItems",
     "uniqueItems",
     "minProperties",
     "maxProperties",
     "format",
-    "const",
     "if",
     "then",
     "else",
@@ -282,7 +314,146 @@ const UNSUPPORTED_CONSTRAINT_KEYWORDS: &[&str] = &[
     "dependentSchemas",
 ];
 
-fn compile_schema(val: &JsonVal) -> Result<SchemaNode, String> {
+fn parse_json_type_name(s: &str) -> Result<JsonType, String> {
+    match s {
+        "object" => Ok(JsonType::Object),
+        "array" => Ok(JsonType::Array),
+        "string" => Ok(JsonType::String),
+        "number" => Ok(JsonType::Number),
+        "integer" => Ok(JsonType::Integer),
+        "boolean" => Ok(JsonType::Boolean),
+        "null" => Ok(JsonType::Null),
+        _ => Err(format!("unsupported schema 'type' `{s}`")),
+    }
+}
+
+fn parse_nonneg_usize(v: &JsonVal, key: &str) -> Result<usize, String> {
+    let JsonVal::Num(s) = v else {
+        return Err(format!("'{key}' must be a non-negative integer"));
+    };
+    s.parse::<usize>()
+        .map_err(|_| format!("'{key}' must be a non-negative integer"))
+}
+
+fn parse_bound_f64(v: &JsonVal, key: &str) -> Result<f64, String> {
+    let JsonVal::Num(s) = v else {
+        return Err(format!("'{key}' must be a finite number"));
+    };
+    let f = s
+        .parse::<f64>()
+        .map_err(|_| format!("'{key}' must be a finite number"))?;
+    if !f.is_finite() {
+        return Err(format!("'{key}' must be a finite number"));
+    }
+    Ok(f)
+}
+
+fn resolve_local_ref<'a>(root: &'a JsonVal, ref_str: &str) -> Result<&'a JsonVal, String> {
+    let Some(pointer) = ref_str.strip_prefix("#/") else {
+        return Err(format!(
+            "only local JSON Pointer $ref ('#/...') is supported, got `{ref_str}`"
+        ));
+    };
+    let mut cur = root;
+    for raw_seg in pointer.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        cur = cur
+            .get(&seg)
+            .ok_or_else(|| format!("unresolved local $ref `{ref_str}` at segment `{seg}`"))?;
+    }
+    Ok(cur)
+}
+
+fn merge_schema_nodes(mut base: SchemaNode, other: SchemaNode) -> Result<SchemaNode, String> {
+    if let Some(ot) = other.ty {
+        match base.ty {
+            None => base.ty = Some(ot),
+            Some(bt) if bt == ot => {}
+            Some(JsonType::Number) if ot == JsonType::Integer => base.ty = Some(JsonType::Integer),
+            Some(JsonType::Integer) if ot == JsonType::Number => {}
+            Some(bt) => {
+                return Err(format!("incompatible 'allOf' types: {bt:?} vs {ot:?}"));
+            }
+        }
+    }
+    for (k, v) in other.properties {
+        if let Some(existing) = base.properties.iter_mut().find(|(ek, _)| ek == &k) {
+            let prev = std::mem::replace(&mut existing.1, SchemaNode::any());
+            existing.1 = merge_schema_nodes(prev, v)?;
+        } else {
+            base.properties.push((k, v));
+        }
+    }
+    for req in other.required {
+        if !base.required.contains(&req) {
+            base.required.push(req);
+        }
+    }
+    base.additional_properties = base.additional_properties && other.additional_properties;
+    if let Some(oi) = other.items {
+        base.items = match base.items {
+            None => Some(oi),
+            Some(bi) => Some(Box::new(merge_schema_nodes(*bi, *oi)?)),
+        };
+    }
+    if let Some(oe) = other.enum_values {
+        base.enum_values = match base.enum_values {
+            None => Some(oe),
+            Some(be) => {
+                let inter: Vec<String> = be.into_iter().filter(|x| oe.contains(x)).collect();
+                if inter.is_empty() {
+                    return Err("empty intersection of 'enum'/'const' in 'allOf'".into());
+                }
+                Some(inter)
+            }
+        };
+    }
+    if other.any_of.is_some() {
+        base.any_of = other.any_of;
+    }
+    if other.one_of.is_some() {
+        base.one_of = other.one_of;
+    }
+    base.min_length = match (base.min_length, other.min_length) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    base.max_length = match (base.max_length, other.max_length) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    base.min_items = match (base.min_items, other.min_items) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    base.max_items = match (base.max_items, other.max_items) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    base.minimum = match (base.minimum, other.minimum) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    base.maximum = match (base.maximum, other.maximum) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    base.exclusive_minimum = match (base.exclusive_minimum, other.exclusive_minimum) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    base.exclusive_maximum = match (base.exclusive_maximum, other.exclusive_maximum) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    Ok(base)
+}
+
+fn compile_schema(
+    val: &JsonVal,
+    root: &JsonVal,
+    ref_stack: &mut Vec<String>,
+) -> Result<SchemaNode, String> {
     let JsonVal::Obj(top_entries) = val else {
         return Err("schema node must be a JSON object".into());
     };
@@ -294,59 +465,197 @@ fn compile_schema(val: &JsonVal) -> Result<SchemaNode, String> {
             ));
         }
     }
-    let mut ty = match val.get("type") {
-        Some(t) => Some(match t.as_str() {
-            Some("object") => JsonType::Object,
-            Some("array") => JsonType::Array,
-            Some("string") => JsonType::String,
-            Some("number") => JsonType::Number,
-            Some("integer") => JsonType::Integer,
-            Some("boolean") => JsonType::Boolean,
-            Some("null") => JsonType::Null,
-            _ => return Err("unsupported schema 'type'".into()),
-        }),
-        None => None,
+
+    let mut base_node = if let Some(ref_val) = val.get("$ref") {
+        let ref_str = ref_val
+            .as_str()
+            .ok_or_else(|| "'$ref' must be a string".to_string())?;
+        if ref_stack.iter().any(|r| r == ref_str) {
+            return Err(format!("cyclic '$ref' detected: `{ref_str}`"));
+        }
+        let target = resolve_local_ref(root, ref_str)?;
+        ref_stack.push(ref_str.to_string());
+        let compiled = compile_schema(target, root, ref_stack);
+        ref_stack.pop();
+        compiled?
+    } else {
+        SchemaNode::any()
     };
-    let mut properties = Vec::new();
+
+    if let Some(all_of_val) = val.get("allOf") {
+        let JsonVal::Arr(subs) = all_of_val else {
+            return Err("'allOf' must be an array".into());
+        };
+        if subs.is_empty() {
+            return Err("'allOf' must be non-empty".into());
+        }
+        for sub in subs {
+            let compiled = compile_schema(sub, root, ref_stack)?;
+            base_node = merge_schema_nodes(base_node, compiled)?;
+        }
+    }
+
+    let mut ty = base_node.ty;
+    let mut any_of = base_node.any_of.clone();
+    if let Some(t) = val.get("type") {
+        match t {
+            JsonVal::Str(s) => {
+                ty = Some(parse_json_type_name(s)?);
+            }
+            JsonVal::Arr(arr) if !arr.is_empty() => {
+                let mut branches = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let s = item
+                        .as_str()
+                        .ok_or_else(|| "'type' array items must be strings".to_string())?;
+                    let mut n = SchemaNode::any();
+                    n.ty = Some(parse_json_type_name(s)?);
+                    branches.push(n);
+                }
+                any_of = Some(branches);
+            }
+            _ => return Err("unsupported schema 'type'".into()),
+        }
+    }
+
+    let mut properties = base_node.properties;
     if let Some(pv) = val.get("properties") {
         let JsonVal::Obj(entries) = pv else {
             return Err("'properties' must be an object".into());
         };
         for (k, v) in entries {
-            properties.push((k.clone(), compile_schema(v)?));
+            let compiled = compile_schema(v, root, ref_stack)?;
+            if let Some(existing) = properties.iter_mut().find(|(ek, _)| ek == k) {
+                existing.1 = compiled;
+            } else {
+                properties.push((k.clone(), compiled));
+            }
         }
         ty = ty.or(Some(JsonType::Object));
     }
-    let required = match val.get("required") {
-        Some(JsonVal::Arr(arr)) => arr
-            .iter()
-            .map(|i| {
-                i.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| "'required' items must be strings".into())
-            })
-            .collect::<Result<Vec<_>, String>>()?,
-        Some(_) => return Err("'required' must be an array".into()),
-        None => Vec::new(),
+
+    let mut required = base_node.required;
+    if let Some(req_v) = val.get("required") {
+        let JsonVal::Arr(arr) = req_v else {
+            return Err("'required' must be an array".into());
+        };
+        for item in arr {
+            let name = item
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| "'required' items must be strings".to_string())?;
+            if !required.contains(&name) {
+                required.push(name);
+            }
+        }
+    }
+
+    let additional_properties = match val.get("additionalProperties") {
+        Some(JsonVal::Bool(false)) => false,
+        Some(JsonVal::Bool(true)) => true,
+        None => base_node.additional_properties,
+        Some(_) => base_node.additional_properties,
     };
-    let additional_properties =
-        !matches!(val.get("additionalProperties"), Some(JsonVal::Bool(false)));
+
     let items = match val.get("items") {
         Some(it) => {
             ty = ty.or(Some(JsonType::Array));
-            Some(Box::new(compile_schema(it)?))
+            Some(Box::new(compile_schema(it, root, ref_stack)?))
         }
-        None => None,
+        None => base_node.items,
     };
-    let enum_values = match val.get("enum") {
-        Some(JsonVal::Arr(vals)) if !vals.is_empty() => Some(
+
+    let mut enum_values = base_node.enum_values;
+    if let Some(ev) = val.get("enum") {
+        let JsonVal::Arr(vals) = ev else {
+            return Err("'enum' must be a non-empty array".into());
+        };
+        if vals.is_empty() {
+            return Err("'enum' must be a non-empty array".into());
+        }
+        enum_values = Some(
             vals.iter()
                 .map(JsonVal::to_literal)
                 .collect::<Result<Vec<_>, _>>()?,
-        ),
-        Some(_) => return Err("'enum' must be a non-empty array".into()),
-        None => None,
+        );
+    }
+    if let Some(cv) = val.get("const") {
+        enum_values = Some(vec![cv.to_literal()?]);
+    }
+
+    if let Some(ao) = val.get("anyOf") {
+        let JsonVal::Arr(subs) = ao else {
+            return Err("'anyOf' must be a non-empty array".into());
+        };
+        if subs.is_empty() {
+            return Err("'anyOf' must be a non-empty array".into());
+        }
+        let mut branches = Vec::with_capacity(subs.len());
+        for sub in subs {
+            branches.push(compile_schema(sub, root, ref_stack)?);
+        }
+        any_of = Some(branches);
+    }
+
+    let one_of = if let Some(oo) = val.get("oneOf") {
+        let JsonVal::Arr(subs) = oo else {
+            return Err("'oneOf' must be a non-empty array".into());
+        };
+        if subs.is_empty() {
+            return Err("'oneOf' must be a non-empty array".into());
+        }
+        let mut branches = Vec::with_capacity(subs.len());
+        for sub in subs {
+            branches.push(compile_schema(sub, root, ref_stack)?);
+        }
+        Some(branches)
+    } else {
+        base_node.one_of
     };
+
+    let min_length = match val.get("minLength") {
+        Some(v) => Some(parse_nonneg_usize(v, "minLength")?),
+        None => base_node.min_length,
+    };
+    let max_length = match val.get("maxLength") {
+        Some(v) => Some(parse_nonneg_usize(v, "maxLength")?),
+        None => base_node.max_length,
+    };
+    if let (Some(lo), Some(hi)) = (min_length, max_length) {
+        if lo > hi {
+            return Err("schema has minLength > maxLength".into());
+        }
+    }
+    let min_items = match val.get("minItems") {
+        Some(v) => Some(parse_nonneg_usize(v, "minItems")?),
+        None => base_node.min_items,
+    };
+    let max_items = match val.get("maxItems") {
+        Some(v) => Some(parse_nonneg_usize(v, "maxItems")?),
+        None => base_node.max_items,
+    };
+    if let (Some(lo), Some(hi)) = (min_items, max_items) {
+        if lo > hi {
+            return Err("schema has minItems > maxItems".into());
+        }
+    }
+    let minimum = match val.get("minimum") {
+        Some(v) => Some(parse_bound_f64(v, "minimum")?),
+        None => base_node.minimum,
+    };
+    let maximum = match val.get("maximum") {
+        Some(v) => Some(parse_bound_f64(v, "maximum")?),
+        None => base_node.maximum,
+    };
+    let exclusive_minimum = match val.get("exclusiveMinimum") {
+        Some(v) => Some(parse_bound_f64(v, "exclusiveMinimum")?),
+        None => base_node.exclusive_minimum,
+    };
+    let exclusive_maximum = match val.get("exclusiveMaximum") {
+        Some(v) => Some(parse_bound_f64(v, "exclusiveMaximum")?),
+        None => base_node.exclusive_maximum,
+    };
+
     Ok(SchemaNode {
         ty,
         properties,
@@ -354,6 +663,16 @@ fn compile_schema(val: &JsonVal) -> Result<SchemaNode, String> {
         additional_properties,
         items,
         enum_values,
+        any_of,
+        one_of,
+        min_length,
+        max_length,
+        min_items,
+        max_items,
+        minimum,
+        maximum,
+        exclusive_minimum,
+        exclusive_maximum,
     })
 }
 
@@ -532,15 +851,72 @@ fn validate_node(node: &SchemaNode, b: &[u8], pos: &mut usize) -> Result<Status,
     if *pos == b.len() {
         return Ok(Status::Incomplete);
     }
+    if let Some(branches) = &node.any_of {
+        let mut best_complete: Option<usize> = None;
+        let mut saw_incomplete = false;
+        for br in branches {
+            let mut sub_pos = *pos;
+            match validate_node(br, b, &mut sub_pos) {
+                Ok(Status::Complete) => {
+                    if best_complete.is_none_or(|best| sub_pos > best) {
+                        best_complete = Some(sub_pos);
+                    }
+                }
+                Ok(Status::Incomplete) => saw_incomplete = true,
+                Err(()) => {}
+            }
+        }
+        if let Some(end_pos) = best_complete {
+            *pos = end_pos;
+            return Ok(Status::Complete);
+        }
+        return if saw_incomplete {
+            *pos = b.len();
+            Ok(Status::Incomplete)
+        } else {
+            Err(())
+        };
+    }
+    if let Some(branches) = &node.one_of {
+        let mut complete_matches: Vec<usize> = Vec::new();
+        let mut saw_incomplete = false;
+        for br in branches {
+            let mut sub_pos = *pos;
+            match validate_node(br, b, &mut sub_pos) {
+                Ok(Status::Complete) => complete_matches.push(sub_pos),
+                Ok(Status::Incomplete) => saw_incomplete = true,
+                Err(()) => {}
+            }
+        }
+        if complete_matches.len() == 1 && !saw_incomplete {
+            *pos = complete_matches[0];
+            return Ok(Status::Complete);
+        }
+        if complete_matches.len() == 1 && saw_incomplete {
+            // If trailing bytes remain after the matched value (e.g. `,` or `}`), the value is delimited.
+            let end_pos = complete_matches[0];
+            if end_pos < b.len() {
+                *pos = end_pos;
+                return Ok(Status::Complete);
+            }
+            *pos = b.len();
+            return Ok(Status::Incomplete);
+        }
+        if saw_incomplete {
+            *pos = b.len();
+            return Ok(Status::Incomplete);
+        }
+        return Err(());
+    }
     if let Some(allowed) = &node.enum_values {
         return validate_enum(allowed, b, pos);
     }
     match node.ty {
         Some(JsonType::Object) => validate_object(node, b, pos),
         Some(JsonType::Array) => validate_array(node, b, pos),
-        Some(JsonType::String) => scan_string(b, pos, None),
-        Some(JsonType::Number) => validate_number(b, pos, false),
-        Some(JsonType::Integer) => validate_number(b, pos, true),
+        Some(JsonType::String) => validate_string_bounded(node, b, pos),
+        Some(JsonType::Number) => validate_number_bounded(node, b, pos, false),
+        Some(JsonType::Integer) => validate_number_bounded(node, b, pos, true),
         Some(JsonType::Boolean) => {
             validate_lit(if b[*pos] == b't' { b"true" } else { b"false" }, b, pos)
         }
@@ -548,14 +924,114 @@ fn validate_node(node: &SchemaNode, b: &[u8], pos: &mut usize) -> Result<Status,
         None => match b[*pos] {
             b'{' => validate_object(node, b, pos),
             b'[' => validate_array(node, b, pos),
-            b'"' => scan_string(b, pos, None),
+            b'"' => validate_string_bounded(node, b, pos),
             b't' => validate_lit(b"true", b, pos),
             b'f' => validate_lit(b"false", b, pos),
             b'n' => validate_lit(b"null", b, pos),
-            b'-' | b'0'..=b'9' => validate_number(b, pos, false),
+            b'-' | b'0'..=b'9' => validate_number_bounded(node, b, pos, false),
             _ => Err(()),
         },
     }
+}
+
+fn validate_string_bounded(node: &SchemaNode, b: &[u8], pos: &mut usize) -> Result<Status, ()> {
+    if node.min_length.is_none() && node.max_length.is_none() {
+        return scan_string(b, pos, None);
+    }
+    let mut decoded = String::new();
+    let status = scan_string(b, pos, Some(&mut decoded))?;
+    let char_len = decoded.chars().count();
+    if let Some(max_len) = node.max_length {
+        if char_len > max_len {
+            return Err(());
+        }
+    }
+    if status == Status::Complete {
+        if let Some(min_len) = node.min_length {
+            if char_len < min_len {
+                return Err(());
+            }
+        }
+    }
+    Ok(status)
+}
+
+fn number_satisfies_bounds(node: &SchemaNode, val: f64) -> bool {
+    if let Some(min_v) = node.minimum {
+        if val < min_v {
+            return false;
+        }
+    }
+    if let Some(max_v) = node.maximum {
+        if val > max_v {
+            return false;
+        }
+    }
+    if let Some(emin) = node.exclusive_minimum {
+        if val <= emin {
+            return false;
+        }
+    }
+    if let Some(emax) = node.exclusive_maximum {
+        if val >= emax {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_number_bounded(
+    node: &SchemaNode,
+    b: &[u8],
+    pos: &mut usize,
+    int_only: bool,
+) -> Result<Status, ()> {
+    let start = *pos;
+    if b.get(start) == Some(&b'-') {
+        let nonneg_only = node.minimum.is_some_and(|m| m >= 0.0)
+            || node.exclusive_minimum.is_some_and(|m| m >= 0.0);
+        if nonneg_only {
+            return Err(());
+        }
+    }
+    let status = validate_number(b, pos, int_only)?;
+    let has_bounds = node.minimum.is_some()
+        || node.maximum.is_some()
+        || node.exclusive_minimum.is_some()
+        || node.exclusive_maximum.is_some();
+    if !has_bounds || status == Status::Incomplete {
+        return Ok(status);
+    }
+    let slice = core::str::from_utf8(&b[start..*pos]).map_err(|_| ())?;
+    let val = slice.parse::<f64>().map_err(|_| ())?;
+    if !val.is_finite() {
+        return Err(());
+    }
+    if number_satisfies_bounds(node, val) {
+        return Ok(Status::Complete);
+    }
+    // If delimited by a following byte (`,`, `}`, `]`, whitespace), the number is finished -> reject!
+    if *pos < b.len() {
+        return Err(());
+    }
+    // At end of prefix buffer: check if extending with more digits can still satisfy bounds.
+    if int_only {
+        if val > 0.0
+            && (node.maximum.is_some_and(|m| val > m)
+                || node.exclusive_maximum.is_some_and(|m| val >= m))
+        {
+            return Err(());
+        }
+        if val < 0.0
+            && (node.minimum.is_some_and(|m| val < m)
+                || node.exclusive_minimum.is_some_and(|m| val <= m))
+        {
+            return Err(());
+        }
+    }
+    // Could still become valid when more digits arrive; report Incomplete so prefix is valid
+    // while `is_complete_valid` rejects the out-of-bounds value.
+    Ok(Status::Incomplete)
 }
 
 fn validate_enum(allowed: &[String], b: &[u8], pos: &mut usize) -> Result<Status, ()> {
@@ -667,25 +1143,39 @@ fn validate_array(node: &SchemaNode, b: &[u8], pos: &mut usize) -> Result<Status
         return Ok(Status::Incomplete);
     }
     if b[*pos] == b']' {
+        if node.min_items.is_some_and(|min_i| min_i > 0) {
+            return Err(());
+        }
         *pos += 1;
         return Ok(Status::Complete);
     }
+    if node.max_items == Some(0) {
+        return Err(());
+    }
     let any = SchemaNode::any();
     let item_schema = node.items.as_deref().unwrap_or(&any);
+    let mut item_count = 0_usize;
     loop {
         if validate_node(item_schema, b, pos)? == Status::Incomplete {
             return Ok(Status::Incomplete);
         }
+        item_count += 1;
         skip_ws(b, pos);
         if *pos == b.len() {
             return Ok(Status::Incomplete);
         }
         match b[*pos] {
             b']' => {
+                if node.min_items.is_some_and(|min_i| item_count < min_i) {
+                    return Err(());
+                }
                 *pos += 1;
                 return Ok(Status::Complete);
             }
             b',' => {
+                if node.max_items.is_some_and(|max_i| item_count >= max_i) {
+                    return Err(());
+                }
                 *pos += 1;
                 skip_ws(b, pos);
                 if *pos == b.len() {
@@ -870,5 +1360,113 @@ mod tests {
         fsm.mask_logits_for_vocab(r#"{"level": "#, &big_vocab, &mut big_logits);
         assert!(big_logits[4999].is_finite());
         assert_eq!(big_logits.iter().filter(|v| v.is_finite()).count(), 1);
+    }
+
+    #[test]
+    fn supports_defs_ref_anyof_oneof_allof_const_and_bounds_while_failing_closed_on_unsupported() {
+        let pydantic_schema = r##"{
+            "$defs": {
+                "Tag": {
+                    "type": "string",
+                    "minLength": 2,
+                    "maxLength": 6
+                },
+                "BaseMeta": {
+                    "type": "object",
+                    "properties": {
+                        "version": { "const": 2 }
+                    },
+                    "required": ["version"]
+                }
+            },
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "score", "note", "tags", "meta", "choice"],
+            "properties": {
+                "kind": { "const": "audit" },
+                "score": { "type": "integer", "minimum": 10, "maximum": 100 },
+                "note": { "anyOf": [ { "type": "string", "minLength": 1 }, { "type": "null" } ] },
+                "tags": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 2,
+                    "items": { "$ref": "#/$defs/Tag" }
+                },
+                "meta": {
+                    "allOf": [
+                        { "$ref": "#/$defs/BaseMeta" },
+                        {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": { "env": { "type": "string", "enum": ["prod", "dev"] } },
+                            "required": ["env"]
+                        }
+                    ]
+                },
+                "choice": {
+                    "oneOf": [
+                        { "type": "boolean" },
+                        { "type": "integer", "exclusiveMinimum": 0, "exclusiveMaximum": 5 }
+                    ]
+                }
+            }
+        }"##;
+        let fsm = JsonSchemaFsm::from_schema_json(pydantic_schema).unwrap();
+        let valid_null_note = r#"{"kind": "audit", "score": 50, "note": null, "tags": ["rust", "gpu"], "meta": {"version": 2, "env": "prod"}, "choice": 4}"#;
+        for i in 0..=valid_null_note.len() {
+            assert!(
+                fsm.is_prefix_valid(&valid_null_note[..i]),
+                "prefix failed at {i}: {:?}",
+                &valid_null_note[..i]
+            );
+        }
+        assert!(fsm.is_complete_valid(valid_null_note));
+
+        let valid_str_note = r#"{"kind": "audit", "score": 10, "note": "ok", "tags": ["tv"], "meta": {"version": 2, "env": "dev"}, "choice": true}"#;
+        assert!(fsm.is_complete_valid(valid_str_note));
+
+        // Prefix `"score": 5` must stay valid so `"score": 50` can be generated,
+        // while delimited `"score": 5,` and out-of-range `"score": 101` or `"score": -` are rejected.
+        assert!(fsm.is_prefix_valid(r#"{"kind": "audit", "score": 5"#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "audit", "score": 5,"#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "audit", "score": 101"#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "audit", "score": -"#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "other""#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "audit", "score": 10, "note": ""}"#));
+        assert!(!fsm.is_prefix_valid(r#"{"kind": "audit", "score": 10, "note": null, "tags": []"#));
+        assert!(
+            !fsm.is_prefix_valid(r#"{"kind": "audit", "score": 10, "note": null, "tags": ["a"]"#)
+        );
+        assert!(
+            !fsm.is_prefix_valid(
+                r#"{"kind": "audit", "score": 10, "note": null, "tags": ["abcdefg""#
+            )
+        );
+        assert!(!fsm.is_prefix_valid(
+            r#"{"kind": "audit", "score": 10, "note": null, "tags": ["ab", "cd","#
+        ));
+        assert!(!fsm.is_complete_valid(r#"{"kind": "audit", "score": 10, "note": null, "tags": ["ab"], "meta": {"version": 2, "env": "prod"}, "choice": 5}"#));
+        assert!(!fsm.is_complete_valid(r#"{"kind": "audit", "score": 10, "note": null, "tags": ["ab"], "meta": {"version": 2, "env": "prod"}, "choice": 0}"#));
+
+        // Cyclic $ref, remote $ref, and unsupported regex/pattern keywords MUST fail closed!
+        assert!(
+            JsonSchemaFsm::from_schema_json(
+                r##"{"$defs":{"A":{"$ref":"#/$defs/A"}},"$ref":"#/$defs/A"}"##
+            )
+            .is_err()
+        );
+        assert!(
+            JsonSchemaFsm::from_schema_json(r#"{"$ref":"https://example.com/schema.json"}"#)
+                .is_err()
+        );
+        assert!(
+            JsonSchemaFsm::from_schema_json(r#"{"type":"string","pattern":"^[a-z]+$"}"#).is_err()
+        );
+        assert!(
+            JsonSchemaFsm::from_schema_json(
+                r#"{"type":"object","patternProperties":{"^x":{"type":"string"}}}"#
+            )
+            .is_err()
+        );
     }
 }

@@ -425,46 +425,7 @@ impl ChatCompletionRequest {
     }
 }
 
-fn validate_json_schema_node(v: &JsonValue) -> Result<(), String> {
-    if !matches!(v, JsonValue::Object(_)) {
-        return Err("invalid json_schema: schema must be an object".into());
-    }
-    if v.get("type").is_some_and(|t| {
-        !matches!(
-            t.as_str(),
-            Some("object" | "array" | "string" | "number" | "integer" | "boolean" | "null")
-        )
-    }) {
-        return Err("invalid json_schema: unsupported 'type'".into());
-    }
-    if let Some(p) = v.get("properties") {
-        let JsonValue::Object(es) = p else {
-            return Err("invalid json_schema: 'properties' must be an object".into());
-        };
-        for (_, c) in es {
-            validate_json_schema_node(c)?;
-        }
-    }
-    if v.get("required").is_some_and(|r| {
-        !r.as_array()
-            .is_some_and(|a| a.iter().all(|x| x.as_str().is_some()))
-    }) {
-        return Err("invalid json_schema: 'required' must be a string array".into());
-    }
-    if let Some(it) = v.get("items") {
-        validate_json_schema_node(it)?;
-    }
-    if v.get("enum").is_some_and(|e| {
-        !e.as_array().is_some_and(|a| {
-            !a.is_empty()
-                && a.iter()
-                    .all(|x| !matches!(x, JsonValue::Array(_) | JsonValue::Object(_)))
-        })
-    }) {
-        return Err("invalid json_schema: 'enum' must be a non-empty primitive array".into());
-    }
-    Ok(())
-}
+use ext::validate_json_schema_node;
 
 pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest, String> {
     let root = parse_json(body)?;
@@ -1393,6 +1354,10 @@ impl ServeBackend {
                     max_new_tokens: opts.max_tokens.max(1),
                     sampling: SamplingParams {
                         temperature: f64::from(opts.temperature),
+                        json_schema: opts.json_schema.clone().or_else(|| {
+                            opts.json_grammar
+                                .then(|| r#"{"type":"object"}"#.to_string())
+                        }),
                         ..SamplingParams::default()
                     },
                     stop_strings: Vec::new(),
@@ -1432,7 +1397,7 @@ impl ServeBackend {
                 };
                 Ok(BackendGenerateOutput {
                     text: resp.text,
-                    prompt_tokens: prompt.len().div_ceil(4),
+                    prompt_tokens: resp.truncation.original_tokens,
                     completion_tokens: resp.generated_token_count,
                     restored_prefix: resp.restored_prefix_tokens,
                     finish_reason: "stop",

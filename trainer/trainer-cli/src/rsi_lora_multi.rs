@@ -158,6 +158,7 @@ pub struct MultiLayerLoraConfig {
     pub seed: u64,
     pub run_id: String,
     pub artifact_id: String,
+    pub precision: String,
 }
 
 #[derive(Clone, Debug)]
@@ -192,6 +193,9 @@ pub struct MultiLayerLoraReport {
     pub host_rss_bytes: Option<usize>,
     pub step_ms: f64,
     pub tok_per_s: f64,
+    pub precision: String,
+    pub base_weight_bytes: usize,
+    pub fp32_equiv_base_bytes: usize,
 }
 
 /// TV-13: Reads current process resident set size (RSS) on Linux (`/proc/self/statm`) and macOS
@@ -637,6 +641,13 @@ pub fn run_multilayer_lora_training_with_scope(
         host_rss_bytes: read_current_host_rss_bytes(),
         step_ms: 0.0,
         tok_per_s: 0.0,
+        precision: if cfg.precision.is_empty() {
+            "fp32".to_string()
+        } else {
+            cfg.precision.clone()
+        },
+        base_weight_bytes: 0,
+        fp32_equiv_base_bytes: 0,
     })
 }
 

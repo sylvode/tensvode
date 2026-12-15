@@ -613,6 +613,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--rank",
                     "--alpha",
                     "--artifact-id",
+                    "--precision",
                 ],
                 &["--strict", "--grad-checkpoint"],
             )?;
@@ -644,6 +645,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         Some(lora_targets),
                         has_flag(args, "--grad-checkpoint"),
                     )?;
+                    let precision = extract_opt_str(args, "--precision")?
+                        .unwrap_or("fp32")
+                        .to_string();
                     let mcfg = MultiLayerLoraConfig {
                         rank,
                         alpha,
@@ -653,6 +657,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         seed,
                         run_id: run_id.to_string(),
                         artifact_id,
+                        precision,
                     };
                     let mrep = match act_be {
                         "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
@@ -692,8 +697,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         .host_rss_bytes
                         .map_or_else(|| "unknown".to_string(), |b| b.to_string());
                     return Ok(format!(
-                        "tv-train sft: mode=real-sft-lora schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train sft: mode=real-sft-lora schema={} requested_backend={req_be} actual_backend={act_be} precision={} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} base_weight_bytes={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
+                        mrep.precision,
                         mrep.artifact_id,
                         mrep.base_model_id,
                         &mrep.base_sha256_after[..12],
@@ -705,6 +711,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.steps_executed,
                         mrep.end_step,
                         mrep.supervised_tokens,
+                        mrep.base_weight_bytes,
                         mrep.peak_vram_alloc_bytes,
                         mrep.cuda_sync_count,
                         mrep.diag_loss_before,
@@ -821,6 +828,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--rank",
                     "--alpha",
                     "--artifact-id",
+                    "--precision",
                 ],
                 &["--demo", "--strict", "--grad-checkpoint"],
             )?;
@@ -979,6 +987,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--resume-ckpt",
                     "--save-ckpt",
                     "--backend",
+                    "--precision",
                 ],
                 &["--strict", "--grad-checkpoint"],
             )?;
@@ -1012,6 +1021,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         extract_opt_str(args, "--targets")?,
                         has_flag(args, "--grad-checkpoint"),
                     )?;
+                    let precision = extract_opt_str(args, "--precision")?
+                        .unwrap_or("fp32")
+                        .to_string();
                     let mcfg = MultiLayerLoraConfig {
                         rank,
                         alpha,
@@ -1021,6 +1033,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         seed,
                         run_id,
                         artifact_id,
+                        precision,
                     };
                     let mrep = match act_be {
                         "cuda" => rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
@@ -1060,8 +1073,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         .host_rss_bytes
                         .map_or_else(|| "unknown".to_string(), |b| b.to_string());
                     return Ok(format!(
-                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        "tv-train lora: mode=real-lora-multi schema={} requested_backend={req_be} actual_backend={act_be} precision={} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} base_weight_bytes={} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
                         mrep.schema_version,
+                        mrep.precision,
                         mrep.artifact_id,
                         mrep.base_model_id,
                         &mrep.base_sha256_after[..12],
@@ -1075,6 +1089,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.end_step,
                         mrep.steps_executed,
                         mrep.supervised_tokens,
+                        mrep.base_weight_bytes,
                         mrep.attn_workspace_bytes,
                         mrep.ce_chunk_tokens,
                         mrep.peak_vram_alloc_bytes,
@@ -1179,16 +1194,12 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "--resume-ckpt",
                     "--save-ckpt",
                     "--backend",
+                    "--precision",
                 ],
                 &["--strict", "--demo", "--grad-checkpoint"],
             )?;
             let (req_be, act_be) = resolve_training_backend(args)?;
             if let Some(model_path) = extract_opt_str(args, "--model")? {
-                if act_be != "cpu" {
-                    return Err(CoreError::Unsupported(
-                        "real-model 4-bit NF4 QLoRA currently executes on --backend cpu; GPU NF4 dequant training kernels are not yet enabled (no silent CPU fallback)",
-                    ));
-                }
                 let ds = extract_dataset_arg(args)?
                     .ok_or(CoreError::Config("real QLoRA requires --dataset <prx.jsonl>"))?;
                 let out_dir = extract_opt_str(args, "--out")?
@@ -1214,7 +1225,63 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     artifact_id: extract_opt_str(args, "--artifact-id")?
                         .unwrap_or("qlora-nf4-cand")
                         .to_string(),
+                    precision: "nf4".to_string(),
                 };
+                if act_be == "cuda" || act_be == "metal" {
+                    let mrep = if act_be == "cuda" {
+                        rsi_cuda_lora_multi::run_cuda_multilayer_lora_training_with_scope(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &qcfg,
+                            &scope,
+                            resume_ckpt,
+                            save_ckpt,
+                        )?
+                    } else {
+                        rsi_metal_lora_multi::run_metal_multilayer_lora_training_with_scope(
+                            Path::new(model_path),
+                            Path::new(ds),
+                            manifest,
+                            Path::new(out_dir),
+                            &qcfg,
+                            &scope,
+                            resume_ckpt,
+                            save_ckpt,
+                        )?
+                    };
+                    let comp = if mrep.base_weight_bytes > 0 {
+                        mrep.fp32_equiv_base_bytes as f64 / mrep.base_weight_bytes as f64
+                    } else {
+                        1.0
+                    };
+                    let rss_str = mrep
+                        .host_rss_bytes
+                        .map_or_else(|| "unknown".to_string(), |b| b.to_string());
+                    return Ok(format!(
+                        "tv-train qlora: mode=real-qlora-nf4-gpu schema={} requested_backend={req_be} actual_backend={act_be} precision=nf4 artifact_id={} base_model={} base_sha256={} bundle_sha256={} nf4_base_bytes={} fp32_equiv_bytes={} compression_ratio={comp:.2}x targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} forward_dev={act_be} bwd_dev={act_be} opt_dev={act_be} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
+                        mrep.schema_version,
+                        mrep.artifact_id,
+                        mrep.base_model_id,
+                        &mrep.base_sha256_after[..12],
+                        &mrep.bundle_sha256[..12],
+                        mrep.base_weight_bytes,
+                        mrep.fp32_equiv_base_bytes,
+                        mrep.target_stats.len(),
+                        mrep.requested_grad_ckpt,
+                        mrep.effective_grad_ckpt,
+                        mrep.start_step,
+                        mrep.steps_executed,
+                        mrep.end_step,
+                        mrep.supervised_tokens,
+                        mrep.peak_vram_alloc_bytes,
+                        mrep.step_ms,
+                        mrep.tok_per_s,
+                        mrep.diag_loss_before,
+                        mrep.diag_loss_after,
+                    ));
+                }
                 let rep = rsi_qlora::run_real_qlora_training(
                     Path::new(model_path),
                     Path::new(ds),

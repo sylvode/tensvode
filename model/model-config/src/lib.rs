@@ -50,6 +50,60 @@ impl MoeHybridSpec {
             ple_embed_dim: 2048,
         }
     }
+
+    /// Canonical sparse MoE metadata for `Qwen3-30B-A3B` (`128` experts, top-8, no shared expert).
+    #[must_use]
+    pub const fn qwen3_30b_a3b() -> Self {
+        Self {
+            num_experts: 128,
+            num_experts_per_tok: 8,
+            shared_expert_intermediate_size: 0,
+            partial_rotary_factor: 1.0,
+            mtp_num_hidden_layers: 0,
+            hc_count: 1,
+            ple_embed_dim: 0,
+        }
+    }
+}
+
+/// DeepSeek-V2/V3 Multi-Head Latent Attention (MLA) and sparse MoE specification.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MlaSpec {
+    pub kv_lora_rank: usize,
+    pub q_lora_rank: Option<usize>,
+    pub qk_rope_head_dim: usize,
+    pub qk_nope_head_dim: usize,
+    pub v_head_dim: usize,
+    pub n_routed_experts: usize,
+    pub n_shared_experts: usize,
+    pub num_experts_per_tok: usize,
+    pub routed_scaling_factor: f32,
+    pub first_k_dense_replace: usize,
+}
+
+impl MlaSpec {
+    /// Canonical DeepSeek-V3 (`671B` total / `37B` active) MLA + MoE specification.
+    #[must_use]
+    pub const fn deepseek_v3() -> Self {
+        Self {
+            kv_lora_rank: 512,
+            q_lora_rank: Some(1536),
+            qk_rope_head_dim: 64,
+            qk_nope_head_dim: 128,
+            v_head_dim: 128,
+            n_routed_experts: 256,
+            n_shared_experts: 1,
+            num_experts_per_tok: 8,
+            routed_scaling_factor: 2.5,
+            first_k_dense_replace: 3,
+        }
+    }
+
+    /// Total compressed KV latent scalars stored per token (`kv_lora_rank + qk_rope_head_dim`).
+    #[must_use]
+    pub const fn kv_latent_dim(&self) -> usize {
+        self.kv_lora_rank + self.qk_rope_head_dim
+    }
 }
 
 #[derive(Deserialize)]
@@ -99,7 +153,25 @@ struct RawHfTextConfigJson {
     #[serde(default)]
     num_experts: Option<usize>,
     #[serde(default)]
+    n_routed_experts: Option<usize>,
+    #[serde(default)]
+    n_shared_experts: Option<usize>,
+    #[serde(default)]
     num_experts_per_tok: Option<usize>,
+    #[serde(default)]
+    routed_scaling_factor: Option<f32>,
+    #[serde(default)]
+    first_k_dense_replace: Option<usize>,
+    #[serde(default)]
+    kv_lora_rank: Option<usize>,
+    #[serde(default)]
+    q_lora_rank: Option<usize>,
+    #[serde(default)]
+    qk_rope_head_dim: Option<usize>,
+    #[serde(default)]
+    qk_nope_head_dim: Option<usize>,
+    #[serde(default)]
+    v_head_dim: Option<usize>,
     #[serde(default)]
     mtp_num_hidden_layers: Option<usize>,
     #[serde(default)]
@@ -299,11 +371,69 @@ impl ModelConfig {
         }
     }
 
+    /// Open-source Qwen3-30B-A3B sparse MoE preset (`48` layers, `32Q/4KV`, `128` experts top-8, `1M` baseline).
+    #[must_use]
+    pub fn qwen3_30b_a3b() -> Self {
+        Self {
+            arch_id: "qwen3-30b-a3b".to_string(),
+            vocab_size: 151_936,
+            hidden_dim: 2048,
+            num_q_heads: 32,
+            num_kv_heads: 4,
+            head_dim: 128,
+            ffn_dim: 768,
+            num_gqa_layers: 48,
+            num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 48],
+            max_context_window: 1_048_576,
+            rms_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            num_classes: 8,
+            num_sequence_tags: 9,
+            embedding_space_id: "tv-qwen3-30b-a3b-emb-v1".to_string(),
+            dtype: DType::BF16,
+        }
+    }
+
+    /// Open-source DeepSeek-V3 (`671B` / `37B` active) MLA + sparse MoE preset (`61` layers, `128` heads, `kv_lora_rank=512`).
+    #[must_use]
+    pub fn deepseek_v3() -> Self {
+        Self {
+            arch_id: "deepseek-v3".to_string(),
+            vocab_size: 129_280,
+            hidden_dim: 7168,
+            num_q_heads: 128,
+            num_kv_heads: 128,
+            head_dim: 192,
+            ffn_dim: 2048,
+            num_gqa_layers: 61,
+            num_recurrent_layers: 0,
+            layer_sliding_windows: vec![None; 61],
+            max_context_window: 1_048_576,
+            rms_eps: 1e-6,
+            rope_theta: 10_000.0,
+            num_classes: 8,
+            num_sequence_tags: 9,
+            embedding_space_id: "tv-deepseek-v3-emb-v1".to_string(),
+            dtype: DType::BF16,
+        }
+    }
+
     /// Returns canonical MoE/hybrid metadata if this configuration represents a known MoE architecture.
     #[must_use]
     pub fn moe_hybrid_spec(&self) -> Option<MoeHybridSpec> {
-        if self.arch_id == "qwen4-35b-a3b" {
-            Some(MoeHybridSpec::qwen4_35b_a3b())
+        match self.arch_id.as_str() {
+            "qwen4-35b-a3b" => Some(MoeHybridSpec::qwen4_35b_a3b()),
+            "qwen3-30b-a3b" => Some(MoeHybridSpec::qwen3_30b_a3b()),
+            _ => None,
+        }
+    }
+
+    /// Returns canonical MLA metadata if this configuration represents DeepSeek-V3.
+    #[must_use]
+    pub fn mla_spec(&self) -> Option<MlaSpec> {
+        if self.arch_id == "deepseek-v3" {
+            Some(MlaSpec::deepseek_v3())
         } else {
             None
         }
@@ -431,6 +561,8 @@ impl ModelConfig {
 
         let arch_id = match effective_model_type {
             "qwen4_moe" | "qwen4_moe_text" => "qwen4-35b-a3b".to_string(),
+            "qwen3_moe" => "qwen3-30b-a3b".to_string(),
+            "deepseek_v3" | "deepseek_v2" => "deepseek-v3".to_string(),
             "qwen2" => "qwen2.5-sec-0.5b".to_string(),
             "llama" => "llama3.2-sec-1b".to_string(),
             "modernbert" => "modernbert-sec-base".to_string(),
@@ -452,14 +584,21 @@ impl ModelConfig {
             .unwrap_or(1.0);
 
         let moe_spec = if src.num_experts.is_some()
-            || matches!(effective_model_type, "qwen4_moe" | "qwen4_moe_text")
-        {
+            || src.n_routed_experts.is_some()
+            || matches!(
+                effective_model_type,
+                "qwen4_moe" | "qwen4_moe_text" | "qwen3_moe" | "deepseek_v3" | "deepseek_v2"
+            ) {
             Some(MoeHybridSpec {
-                num_experts: src.num_experts.unwrap_or(256),
+                num_experts: src.num_experts.or(src.n_routed_experts).unwrap_or(256),
                 num_experts_per_tok: src.num_experts_per_tok.unwrap_or(8),
-                shared_expert_intermediate_size: src
-                    .shared_expert_intermediate_size
-                    .unwrap_or(ffn_dim),
+                shared_expert_intermediate_size: src.shared_expert_intermediate_size.unwrap_or(
+                    if effective_model_type == "qwen3_moe" {
+                        0
+                    } else {
+                        ffn_dim
+                    },
+                ),
                 partial_rotary_factor,
                 mtp_num_hidden_layers: src.mtp_num_hidden_layers.unwrap_or(0),
                 hc_count: src.hc_count.unwrap_or(1),
@@ -491,9 +630,45 @@ impl ModelConfig {
         Ok((cfg, moe_spec))
     }
 
-    /// Parses a HuggingFace `config.json` (`qwen2`, `qwen4_moe`, `llama`, `modernbert`) into a validated `ModelConfig`.
+    /// Parses a HuggingFace `config.json` (`qwen2`, `qwen3_moe`, `qwen4_moe`, `deepseek_v3`,
+    /// `llama`, `modernbert`) into a validated `ModelConfig`.
     pub fn from_hf_config_json(json_bytes: &[u8]) -> CoreResult<Self> {
         Self::from_hf_config_json_with_moe(json_bytes).map(|(cfg, _)| cfg)
+    }
+
+    /// Parses a HuggingFace `config.json` and extracts DeepSeek-V2/V3 MLA metadata if present.
+    pub fn from_hf_config_json_with_mla(json_bytes: &[u8]) -> CoreResult<(Self, Option<MlaSpec>)> {
+        let raw: RawHfModelConfigJson = serde_json::from_slice(json_bytes)
+            .map_err(|_| CoreError::Config("invalid HuggingFace config.json"))?;
+        let src = raw.text_config.as_ref().unwrap_or(&raw.top);
+        let (cfg, _) = Self::from_hf_config_json_with_moe(json_bytes)?;
+        let mla = if let Some(kv_lora_rank) = src.kv_lora_rank {
+            let qk_rope_head_dim = src.qk_rope_head_dim.unwrap_or(64);
+            let qk_nope_head_dim = src.qk_nope_head_dim.unwrap_or(128);
+            let v_head_dim = src.v_head_dim.unwrap_or(128);
+            if kv_lora_rank == 0
+                || qk_rope_head_dim == 0
+                || qk_nope_head_dim == 0
+                || v_head_dim == 0
+            {
+                return Err(CoreError::Config("invalid zero MLA head/rank dimension"));
+            }
+            Some(MlaSpec {
+                kv_lora_rank,
+                q_lora_rank: src.q_lora_rank,
+                qk_rope_head_dim,
+                qk_nope_head_dim,
+                v_head_dim,
+                n_routed_experts: src.n_routed_experts.or(src.num_experts).unwrap_or(0),
+                n_shared_experts: src.n_shared_experts.unwrap_or(0),
+                num_experts_per_tok: src.num_experts_per_tok.unwrap_or(0),
+                routed_scaling_factor: src.routed_scaling_factor.unwrap_or(1.0),
+                first_k_dense_replace: src.first_k_dense_replace.unwrap_or(0),
+            })
+        } else {
+            None
+        };
+        Ok((cfg, mla))
     }
 
     #[must_use]
@@ -712,5 +887,59 @@ mod tests {
             preset.moe_hybrid_spec(),
             Some(MoeHybridSpec::qwen4_35b_a3b())
         );
+    }
+
+    #[test]
+    fn parses_deepseek_v3_mla_and_qwen3_moe_configs() {
+        let ds_json = br#"{
+            "model_type": "deepseek_v3",
+            "vocab_size": 129280,
+            "hidden_size": 7168,
+            "intermediate_size": 18432,
+            "moe_intermediate_size": 2048,
+            "num_hidden_layers": 61,
+            "num_attention_heads": 128,
+            "num_key_value_heads": 128,
+            "kv_lora_rank": 512,
+            "q_lora_rank": 1536,
+            "qk_rope_head_dim": 64,
+            "qk_nope_head_dim": 128,
+            "v_head_dim": 128,
+            "n_routed_experts": 256,
+            "n_shared_experts": 1,
+            "num_experts_per_tok": 8,
+            "routed_scaling_factor": 2.5,
+            "first_k_dense_replace": 3,
+            "max_position_embeddings": 163840,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0
+        }"#;
+        let (ds_cfg, mla) = ModelConfig::from_hf_config_json_with_mla(ds_json).unwrap();
+        assert_eq!(ds_cfg.arch_id, "deepseek-v3");
+        let mla = mla.unwrap();
+        assert_eq!(mla, MlaSpec::deepseek_v3());
+        assert_eq!(mla.kv_latent_dim(), 576);
+        assert_eq!(
+            ModelConfig::deepseek_v3().mla_spec(),
+            Some(MlaSpec::deepseek_v3())
+        );
+
+        let q3_json = br#"{
+            "model_type": "qwen3_moe",
+            "vocab_size": 151936,
+            "hidden_size": 2048,
+            "moe_intermediate_size": 768,
+            "num_hidden_layers": 48,
+            "num_attention_heads": 32,
+            "num_key_value_heads": 4,
+            "head_dim": 128,
+            "num_experts": 128,
+            "num_experts_per_tok": 8,
+            "max_position_embeddings": 1048576
+        }"#;
+        let (q3_cfg, q3_moe) = ModelConfig::from_hf_config_json_with_moe(q3_json).unwrap();
+        assert_eq!(q3_cfg.arch_id, "qwen3-30b-a3b");
+        assert_eq!(q3_moe.unwrap(), MoeHybridSpec::qwen3_30b_a3b());
+        assert_eq!(ModelConfig::qwen3_30b_a3b().max_context_window, 1_048_576);
     }
 }

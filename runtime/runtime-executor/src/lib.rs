@@ -31,8 +31,9 @@ use tensvode_runtime_request::{
     WindowScoreAggregation,
 };
 
-/// Maximum sequence length pre-allocated for GPU-resident KV caches.
-pub const RESIDENT_MAX_SEQ_LEN: usize = 2048;
+/// Default logical maximum sequence length for GPU-resident KV caches (1M baseline; physical KV
+/// starts at 4,096 tokens and grows dynamically on demand up to `1,048,576`).
+pub const RESIDENT_MAX_SEQ_LEN: usize = 1_048_576;
 
 pub struct RuntimeExecutor;
 
@@ -55,7 +56,7 @@ impl RuntimeExecutor {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(RESIDENT_MAX_SEQ_LEN);
-        let max_seq_len = (model.config.max_context_window as usize).clamp(1, seq_cap);
+        let max_seq_len = seq_cap.max(model.config.max_context_window as usize);
         let spec = BackendResidentSpec {
             vocab_size: model.config.vocab_size,
             hidden_dim: model.config.hidden_dim,
@@ -106,7 +107,20 @@ impl RuntimeExecutor {
     where
         F: FnMut(&str) -> CoreResult<()>,
     {
-        let is_pure_greedy = req.sampling.temperature <= 0.0
+        let schema_fsm = match req.sampling.json_schema.as_deref() {
+            Some(raw_schema) => {
+                let fsm = tensvode_decode_grammar::JsonSchemaFsm::from_schema_json(raw_schema)
+                    .map_err(|_| {
+                        CoreError::Config(
+                            "invalid or unsupported json_schema for constrained decode",
+                        )
+                    })?;
+                Some(fsm)
+            }
+            None => None,
+        };
+        let is_pure_greedy = schema_fsm.is_none()
+            && req.sampling.temperature <= 0.0
             && (req.sampling.repetition_penalty - 1.0).abs() <= f64::EPSILON;
         if req.draft_k != 0 && !is_pure_greedy {
             return Err(CoreError::Unsupported(
@@ -119,7 +133,23 @@ impl RuntimeExecutor {
                 "tokenizer returned empty prompt tokens",
             ));
         }
-        let max_ctx = model.config.max_context_window as usize;
+        let seq_cap = std::env::var("TV_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(RESIDENT_MAX_SEQ_LEN);
+        let yarn_enabled = std::env::var("TV_ROPE_YARN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            || std::env::var("TV_ROPE_SCALE_FACTOR")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .is_some_and(|f| f > 1.0);
+        let max_ctx = if yarn_enabled {
+            (model.config.max_context_window as usize).max(seq_cap)
+        } else {
+            model.config.max_context_window as usize
+        };
         let max_prompt = max_ctx.saturating_sub(req.max_new_tokens).max(1);
 
         let (prompt_slice, truncation) = if encoded.tokens.len() <= max_prompt {
@@ -164,17 +194,26 @@ impl RuntimeExecutor {
             }
         };
 
-        let seq_cap = std::env::var("TV_MAX_SEQ_LEN")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(RESIDENT_MAX_SEQ_LEN);
         let resident_cap = max_ctx.min(seq_cap);
         if prompt_slice.len().saturating_add(req.max_new_tokens) > resident_cap {
             return Err(CoreError::Unsupported(
                 "sequence length exceeds resident decode session KV capacity",
             ));
         }
+        let schema_vocab_pieces: Option<Vec<String>> = schema_fsm.as_ref().map(|_| {
+            let v_len = model.config.vocab_size;
+            let mut pieces = Vec::with_capacity(v_len);
+            for tid in 0..v_len {
+                let piece = tokenizer
+                    .token_bytes(TokenId(tid as u32))
+                    .ok()
+                    .and_then(|bytes| std::str::from_utf8(bytes).ok())
+                    .unwrap_or("")
+                    .to_string();
+                pieces.push(piece);
+            }
+            pieces
+        });
 
         check_cancelled()?;
         session.reset_kv();
@@ -291,10 +330,28 @@ impl RuntimeExecutor {
                     break;
                 }
             } else {
+                if let Some(ref fsm) = schema_fsm {
+                    if fsm.is_complete_valid(&accumulated_text) {
+                        finish_reason = FinishReason::Eos;
+                        break;
+                    }
+                }
                 let next_tok = if is_pure_greedy {
                     TokenId(session.step_token_argmax(cur_tok.0, pos)?)
                 } else {
-                    let logits = session.step_token_logits(cur_tok.0, pos)?;
+                    let mut logits = session.step_token_logits(cur_tok.0, pos)?;
+                    if let (Some(fsm), Some(pieces)) = (&schema_fsm, &schema_vocab_pieces) {
+                        fsm.mask_logits_for_vocab(&accumulated_text, pieces, &mut logits);
+                        let eos_idx = eos_tok.0 as usize;
+                        if eos_idx < logits.len() {
+                            logits[eos_idx] = f32::NEG_INFINITY;
+                        }
+                        if !logits.iter().any(|v| v.is_finite()) {
+                            return Err(CoreError::Unsupported(
+                                "json_schema constrained decode deadlocked: no valid next token",
+                            ));
+                        }
+                    }
                     let (tok, _) =
                         sample_next_token(&logits, &history, None, &req.sampling, &mut rng)?;
                     tok
@@ -314,6 +371,12 @@ impl RuntimeExecutor {
                 if !chunk.delta_text.is_empty() {
                     accumulated_text.push_str(&chunk.delta_text);
                     on_delta(&chunk.delta_text)?;
+                }
+                if let Some(ref fsm) = schema_fsm {
+                    if fsm.is_complete_valid(&accumulated_text) {
+                        finish_reason = FinishReason::Eos;
+                        break;
+                    }
                 }
                 if chunk.stop_matched {
                     finish_reason = FinishReason::StopString;

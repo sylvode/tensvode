@@ -194,14 +194,13 @@ impl CudaResidentDecodeSession {
         if token_ids.is_empty() {
             return Ok(());
         }
-        if start_pos
+        let end_pos = start_pos
             .checked_add(token_ids.len())
-            .is_none_or(|end| end > self.spec.max_seq_len)
-        {
-            return Err(CoreError::InvalidLayout(
+            .filter(|&end| end <= self.spec.max_seq_len)
+            .ok_or(CoreError::InvalidLayout(
                 "CudaResidentDecodeSession::prefill_tokens exceeds max_seq_len",
-            ));
-        }
+            ))?;
+        self.ensure_kv_capacity(end_pos)?;
 
         let disable_batch = matches!(
             std::env::var("TV_CUDA_BATCH_PREFILL")

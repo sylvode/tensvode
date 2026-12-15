@@ -46,8 +46,12 @@ pub fn run_metal_multilayer_lora_training_with_scope(
         MultiLoraAdapterBundle, MultiLoraTargetEntry, compute_model_identity_receipt,
         load_local_model_engine,
     };
+    use tensvode_finetune_qlora::FrozenNf4BaseMatrix;
     use tensvode_loader_tokenizer::HfJsonTokenizer;
-    use tensvode_metal_core::{MetalBackendHandle, MetalTrainBackwardSession, MetalTrainBuffer};
+    use tensvode_metal_core::{
+        MetalBackendHandle, MetalBaseMatrix, MetalTrainBackwardSession, MetalTrainBuffer,
+        MetalTrainPrecision, MetalTrainQloraExt,
+    };
     use tensvode_optimizer_state::ParamMomentState;
 
     use crate::rsi_cuda_lora::{
@@ -70,6 +74,12 @@ pub fn run_metal_multilayer_lora_training_with_scope(
 
     let handle = MetalBackendHandle::new();
     let mut sess = handle.create_train_backward_session()?;
+    let precision = MetalTrainPrecision::parse_str(if cfg.precision.is_empty() {
+        "fp32"
+    } else {
+        &cfg.precision
+    })?;
+    let qlora_ext = MetalTrainQloraExt::new(&sess)?;
 
     let raw_jsonl = std::fs::read_to_string(dataset_path).map_err(|e| {
         CoreError::IoError(format!(
@@ -241,24 +251,50 @@ pub fn run_metal_multilayer_lora_training_with_scope(
     }
     let start_step = global_step;
 
-    // Upload frozen transformer layer weights (all layers 0..num_layers) onto Apple GPU.
+    // Upload frozen transformer layer weights (all layers 0..num_layers) onto Apple GPU
+    // in requested storage precision (`fp32` | `fp16` | `bf16` | 4-bit double-quant `nf4`).
     struct GpuLayerWeights {
         anorm_w: MetalTrainBuffer,
         anorm_eps: f32,
-        wq: MetalTrainBuffer,
-        wk: MetalTrainBuffer,
-        wv: MetalTrainBuffer,
-        wo: MetalTrainBuffer,
+        wq: MetalBaseMatrix,
+        wk: MetalBaseMatrix,
+        wv: MetalBaseMatrix,
+        wo: MetalBaseMatrix,
         bq: Option<MetalTrainBuffer>,
         bk: Option<MetalTrainBuffer>,
         bv: Option<MetalTrainBuffer>,
         rope_theta: f32,
         fnorm_w: MetalTrainBuffer,
         fnorm_eps: f32,
-        wgate: MetalTrainBuffer,
-        wup: MetalTrainBuffer,
-        wdown: MetalTrainBuffer,
+        wgate: MetalBaseMatrix,
+        wup: MetalBaseMatrix,
+        wdown: MetalBaseMatrix,
     }
+    let mut base_weight_bytes = 0_usize;
+    let mut fp32_equiv_base_bytes = 0_usize;
+    let upload_base = |sess: &mut MetalTrainBackwardSession,
+                       w: &[f32],
+                       in_f: usize,
+                       out_f: usize,
+                       bw_bytes: &mut usize,
+                       fp32_bytes: &mut usize|
+     -> CoreResult<MetalBaseMatrix> {
+        *fp32_bytes += w.len() * 4;
+        let m = if precision == MetalTrainPrecision::Nf4 {
+            let q = FrozenNf4BaseMatrix::quantize_from_f32(w, in_f, out_f, 32)?;
+            MetalTrainQloraExt::upload_nf4_base_matrix(
+                sess,
+                &q.packed_nibbles,
+                &q.quant_block_scales,
+                q.super_scale,
+                q.block_size,
+            )?
+        } else {
+            MetalTrainQloraExt::upload_dense_base_matrix(sess, w, precision)?
+        };
+        *bw_bytes += m.byte_len();
+        Ok(m)
+    };
     let mut gpu_layers = Vec::with_capacity(num_layers);
     for (anorm, gqa, fnorm, ffn) in &model.gqa_blocks {
         let bq = match gqa.q_bias {
@@ -276,19 +312,68 @@ pub fn run_metal_multilayer_lora_training_with_scope(
         gpu_layers.push(GpuLayerWeights {
             anorm_w: sess.upload_f32(&anorm.weight)?,
             anorm_eps: anorm.eps,
-            wq: sess.upload_f32(&gqa.q_proj.weight)?,
-            wk: sess.upload_f32(&gqa.k_proj.weight)?,
-            wv: sess.upload_f32(&gqa.v_proj.weight)?,
-            wo: sess.upload_f32(&gqa.o_proj.weight)?,
+            wq: upload_base(
+                &mut sess,
+                &gqa.q_proj.weight,
+                gqa.q_proj.in_features,
+                gqa.q_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
+            wk: upload_base(
+                &mut sess,
+                &gqa.k_proj.weight,
+                gqa.k_proj.in_features,
+                gqa.k_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
+            wv: upload_base(
+                &mut sess,
+                &gqa.v_proj.weight,
+                gqa.v_proj.in_features,
+                gqa.v_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
+            wo: upload_base(
+                &mut sess,
+                &gqa.o_proj.weight,
+                gqa.o_proj.in_features,
+                gqa.o_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
             bq,
             bk,
             bv,
             rope_theta: gqa.rope_theta,
             fnorm_w: sess.upload_f32(&fnorm.weight)?,
             fnorm_eps: fnorm.eps,
-            wgate: sess.upload_f32(&ffn.gate_proj.weight)?,
-            wup: sess.upload_f32(&ffn.up_proj.weight)?,
-            wdown: sess.upload_f32(&ffn.down_proj.weight)?,
+            wgate: upload_base(
+                &mut sess,
+                &ffn.gate_proj.weight,
+                ffn.gate_proj.in_features,
+                ffn.gate_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
+            wup: upload_base(
+                &mut sess,
+                &ffn.up_proj.weight,
+                ffn.up_proj.in_features,
+                ffn.up_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
+            wdown: upload_base(
+                &mut sess,
+                &ffn.down_proj.weight,
+                ffn.down_proj.in_features,
+                ffn.down_proj.out_features,
+                &mut base_weight_bytes,
+                &mut fp32_equiv_base_bytes,
+            )?,
         });
     }
     let d_final_norm = sess.upload_f32(&model.final_norm.weight)?;
@@ -443,7 +528,7 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             lw.anorm_eps,
         )?;
 
-        sess.launch_matmul(&c.n1, &lw.wq, &c.q, seq_len, h_dim, q_dim, false)?;
+        qlora_ext.launch_base_matmul_nn(sess, &c.n1, &lw.wq, &c.q, seq_len, h_dim, q_dim, false)?;
         if let Some(&idx) = target_map.get(&(l, "q_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -463,7 +548,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             sess.launch_bias_add_rows(&c.q, b, seq_len, q_dim)?;
         }
 
-        sess.launch_matmul(&c.n1, &lw.wk, &c.k, seq_len, h_dim, kv_dim, false)?;
+        qlora_ext
+            .launch_base_matmul_nn(sess, &c.n1, &lw.wk, &c.k, seq_len, h_dim, kv_dim, false)?;
         if let Some(&idx) = target_map.get(&(l, "k_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -483,7 +569,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             sess.launch_bias_add_rows(&c.k, b, seq_len, kv_dim)?;
         }
 
-        sess.launch_matmul(&c.n1, &lw.wv, &c.v, seq_len, h_dim, kv_dim, false)?;
+        qlora_ext
+            .launch_base_matmul_nn(sess, &c.n1, &lw.wv, &c.v, seq_len, h_dim, kv_dim, false)?;
         if let Some(&idx) = target_map.get(&(l, "v_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -519,7 +606,16 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             num_kv,
             head_dim,
         )?;
-        sess.launch_matmul(&c.attn_ctx, &lw.wo, &c.x_mid, seq_len, q_dim, h_dim, false)?;
+        qlora_ext.launch_base_matmul_nn(
+            sess,
+            &c.attn_ctx,
+            &lw.wo,
+            &c.x_mid,
+            seq_len,
+            q_dim,
+            h_dim,
+            false,
+        )?;
         if let Some(&idx) = target_map.get(&(l, "o_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -546,7 +642,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             h_dim,
             lw.fnorm_eps,
         )?;
-        sess.launch_matmul(&c.n2, &lw.wgate, &c.gate, seq_len, h_dim, f_dim, false)?;
+        qlora_ext.launch_base_matmul_nn(
+            sess, &c.n2, &lw.wgate, &c.gate, seq_len, h_dim, f_dim, false,
+        )?;
         if let Some(&idx) = target_map.get(&(l, "gate_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -562,7 +660,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                 gt.scaling,
             )?;
         }
-        sess.launch_matmul(&c.n2, &lw.wup, &c.up, seq_len, h_dim, f_dim, false)?;
+        qlora_ext
+            .launch_base_matmul_nn(sess, &c.n2, &lw.wup, &c.up, seq_len, h_dim, f_dim, false)?;
         if let Some(&idx) = target_map.get(&(l, "up_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -579,7 +678,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             )?;
         }
         sess.launch_swiglu_fwd(&c.gate, &c.up, &c.act, seq_len * f_dim)?;
-        sess.launch_matmul(&c.act, &lw.wdown, x_out_buf, seq_len, f_dim, h_dim, false)?;
+        qlora_ext.launch_base_matmul_nn(
+            sess, &c.act, &lw.wdown, x_out_buf, seq_len, f_dim, h_dim, false,
+        )?;
         if let Some(&idx) = target_map.get(&(l, "down_proj".to_string())) {
             let gt = &gpu_targets[idx];
             sess.launch_lora_fwd_batched(
@@ -756,7 +857,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             };
 
             // FFN backward: down_proj -> SwiGLU -> gate/up -> ffn_norm + residual.
-            sess.launch_matmul_nt(&d_dx, &lw.wdown, &d_dact, seq_len, h_dim, f_dim, false)?;
+            qlora_ext.launch_base_matmul_nt(
+                sess, &d_dx, &lw.wdown, &d_dact, seq_len, h_dim, f_dim, false,
+            )?;
             if let Some(&idx) = target_map.get(&(l, "down_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -776,7 +879,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                 )?;
             }
             sess.launch_swiglu_bwd(&c.gate, &c.up, &d_dact, &d_dgate, &d_dup, seq_len * f_dim)?;
-            sess.launch_matmul_nt(&d_dgate, &lw.wgate, &d_dn2, seq_len, f_dim, h_dim, false)?;
+            qlora_ext.launch_base_matmul_nt(
+                sess, &d_dgate, &lw.wgate, &d_dn2, seq_len, f_dim, h_dim, false,
+            )?;
             if let Some(&idx) = target_map.get(&(l, "gate_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -795,7 +900,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                     gt.scaling,
                 )?;
             }
-            sess.launch_matmul_nt(&d_dup, &lw.wup, &d_dn2, seq_len, f_dim, h_dim, true)?;
+            qlora_ext.launch_base_matmul_nt(
+                sess, &d_dup, &lw.wup, &d_dn2, seq_len, f_dim, h_dim, true,
+            )?;
             if let Some(&idx) = target_map.get(&(l, "up_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -826,7 +933,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
             sess.launch_vec_add_inplace(&d_dx, &d_dx_mid, seq_len * h_dim)?;
 
             // Attention backward: o_proj -> Flash GQA bwd -> RoPE^-1 -> q/k/v -> attn_norm + residual.
-            sess.launch_matmul_nt(&d_dx_mid, &lw.wo, &d_dattn, seq_len, h_dim, q_dim, false)?;
+            qlora_ext.launch_base_matmul_nt(
+                sess, &d_dx_mid, &lw.wo, &d_dattn, seq_len, h_dim, q_dim, false,
+            )?;
             if let Some(&idx) = target_map.get(&(l, "o_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -874,7 +983,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                 sess.launch_rope(&d_dk, seq_len, num_kv, head_dim, lw.rope_theta, true)?;
             }
 
-            sess.launch_matmul_nt(&d_dq, &lw.wq, &d_dn1, seq_len, q_dim, h_dim, false)?;
+            qlora_ext
+                .launch_base_matmul_nt(sess, &d_dq, &lw.wq, &d_dn1, seq_len, q_dim, h_dim, false)?;
             if let Some(&idx) = target_map.get(&(l, "q_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -893,7 +1003,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                     gt.scaling,
                 )?;
             }
-            sess.launch_matmul_nt(&d_dk, &lw.wk, &d_dn1, seq_len, kv_dim, h_dim, true)?;
+            qlora_ext
+                .launch_base_matmul_nt(sess, &d_dk, &lw.wk, &d_dn1, seq_len, kv_dim, h_dim, true)?;
             if let Some(&idx) = target_map.get(&(l, "k_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -912,7 +1023,8 @@ pub fn run_metal_multilayer_lora_training_with_scope(
                     gt.scaling,
                 )?;
             }
-            sess.launch_matmul_nt(&d_dv, &lw.wv, &d_dn1, seq_len, kv_dim, h_dim, true)?;
+            qlora_ext
+                .launch_base_matmul_nt(sess, &d_dv, &lw.wv, &d_dn1, seq_len, kv_dim, h_dim, true)?;
             if let Some(&idx) = target_map.get(&(l, "v_proj".to_string())) {
                 let gt = &gpu_targets[idx];
                 sess.launch_lora_bwd_batched(
@@ -1089,7 +1201,11 @@ pub fn run_metal_multilayer_lora_training_with_scope(
         schema_version: TV_LORA_V2_SCHEMA.to_string(),
         artifact_id: cfg.artifact_id.clone(),
         run_id: cfg.run_id.clone(),
-        magnitude_mode: "plain_lora".to_string(),
+        magnitude_mode: if precision == MetalTrainPrecision::Nf4 {
+            "qlora_nf4_b32".to_string()
+        } else {
+            "plain_lora".to_string()
+        },
         base_model_id: model_id.clone(),
         base_sha256: receipt_after.base_sha256.clone(),
         tokenizer_sha256: receipt_after.tokenizer_sha256.clone(),
@@ -1139,6 +1255,9 @@ pub fn run_metal_multilayer_lora_training_with_scope(
         host_rss_bytes: read_current_host_rss_bytes(),
         step_ms,
         tok_per_s,
+        precision: precision.as_str().to_string(),
+        base_weight_bytes,
+        fp32_equiv_base_bytes,
     })
 }
 

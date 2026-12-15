@@ -340,6 +340,7 @@ fn batch_c_d_pt03_scorer_32_seqs_and_pt04_multilayer_lora_and_pt07_rollout() {
         seed: 42,
         run_id: "pt04-multi".into(),
         artifact_id: "lora-v2-cand".into(),
+        precision: "fp32".into(),
     };
     let rep = run_multilayer_lora_training(&model_dir, &ds_path, None, &out_v2, &cfg).unwrap();
     assert_eq!(rep.base_sha256_before, rep.base_sha256_after);
@@ -916,6 +917,7 @@ fn blocks_1_to_4_full_business_code_e2e_and_grad_checkpoint_parity() {
         seed: 7,
         run_id: "all7-run".into(),
         artifact_id: "all7-cand".into(),
+        precision: "fp32".into(),
     };
     let scope_normal = MultiLayerLoraScope::parse_cli(Some("all"), Some("all"), false).unwrap();
     let scope_ckpt = MultiLayerLoraScope::parse_cli(Some("all"), Some("all"), true).unwrap();

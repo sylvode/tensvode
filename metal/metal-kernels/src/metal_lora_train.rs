@@ -913,7 +913,31 @@ mod imp {
             self.peak_alloc_bytes.fetch_max(live, Ordering::Relaxed);
         }
 
-        fn with_encoder<F>(&mut self, f: F) -> CoreResult<()>
+        #[must_use]
+        pub(crate) fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
+            &self.device
+        }
+
+        pub(crate) fn upload_bytes(&mut self, data: &[u8]) -> CoreResult<MetalTrainBuffer> {
+            let bytes = data.len().max(4);
+            let buf = alloc_shared_buffer(&self.device, bytes)?;
+            if !data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        buf.contents().as_ptr().cast::<u8>(),
+                        data.len(),
+                    );
+                }
+            }
+            self.record_alloc(bytes);
+            Ok(MetalTrainBuffer {
+                buf,
+                byte_len: bytes,
+            })
+        }
+
+        pub(crate) fn with_encoder<F>(&mut self, f: F) -> CoreResult<()>
         where
             F: FnOnce(&AnyObject),
         {

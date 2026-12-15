@@ -155,6 +155,11 @@ pub(super) fn try_handle_hotswap_route(
             write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
             true
         }
+        ("GET", "/v1/tensvode/scheduler") => {
+            let json = state.batcher.scheduler_telemetry_json();
+            write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
+            true
+        }
         ("POST", "/v1/tensvode/adapter/stage") => {
             respond_hotswap(stream, handle_stage(body, state));
             true

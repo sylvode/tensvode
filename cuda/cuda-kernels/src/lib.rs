@@ -13,6 +13,7 @@ pub mod cuda_quant_fa;
 pub mod cuda_qwen4;
 pub mod cuda_qwen4_src;
 pub mod cuda_resident;
+pub mod cuda_resident_1m;
 pub mod cuda_resident_prefill;
 pub mod cuda_resident_prefill_src;
 pub mod cuda_resident_quant;
@@ -21,6 +22,8 @@ pub mod cuda_resident_src;
 pub mod cuda_resident_tp;
 pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;
+pub mod cuda_train_qlora;
+pub mod cuda_train_qlora_src;
 pub use cuda_gguf_kquant::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,
@@ -48,6 +51,10 @@ pub use cuda_resident::{
     CUDA_Q4_0_BLOCK_BYTES, CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession,
     CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,
 };
+pub use cuda_resident_1m::{
+    compute_cuda_yarn_inv_freqs_explicit, compute_cuda_yarn_inv_freqs_f32,
+    initial_cuda_kv_capacity_for_1m, next_growing_cuda_kv_capacity,
+};
 pub use cuda_resident_quant::{
     CUDA_NVFP4_BLOCK_ELEMS, f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
     pack_f32_transposed_to_fp8_e4m3, pack_f32_transposed_to_nvfp4_split,
@@ -58,6 +65,10 @@ pub use cuda_resident_tp::{
     CUDA_RESIDENT_TP_ALLREDUCE_SOURCE, CudaResidentTpSession, CudaTpAllReduceMode,
 };
 pub use cuda_train_bwd::{CUDA_TRAIN_BACKWARD_SM70_SOURCE, CudaTrainBackwardSession};
+pub use cuda_train_qlora::{
+    CudaBaseMatrix, CudaTrainPrecision, CudaTrainQloraExt, f32_to_bf16_bits, f32_to_f16_bits,
+};
+pub use cuda_train_qlora_src::CUDA_TRAIN_QLORA_SM70_SOURCE;
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};

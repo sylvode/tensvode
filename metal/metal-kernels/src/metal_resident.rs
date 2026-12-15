@@ -705,6 +705,7 @@ kernel void tv_msl_argmax_f32(
         pub(crate) spec: ResidentTransformerSpec,
         pub(crate) options: ResidentSessionOptions,
         pub(crate) current_pos: usize,
+        pub(crate) kv_capacity: usize,
         pub(crate) device: Retained<ProtocolObject<dyn MTLDevice>>,
         pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         // Compiled compute pipelines
@@ -863,13 +864,13 @@ kernel void tv_msl_argmax_f32(
                 ResidentKvFormat::Fp16 => core::mem::size_of::<u16>(),
                 ResidentKvFormat::Int8 => core::mem::size_of::<i8>(),
             };
-            let kv_cache_bytes = spec
-                .max_seq_len
+            let init_kv_cap =
+                crate::metal_resident_1m::initial_kv_capacity_for_1m(spec.max_seq_len);
+            let kv_cache_bytes = init_kv_cap
                 .checked_mul(kv_dim)
                 .and_then(|n| n.checked_mul(kv_elem_bytes))
                 .ok_or(CoreError::InvalidLayout("KV cache byte size overflow"))?;
-            let kv_scale_bytes = spec
-                .max_seq_len
+            let kv_scale_bytes = init_kv_cap
                 .checked_mul(spec.num_kv_heads)
                 .and_then(|n| n.checked_mul(core::mem::size_of::<u16>()))
                 .ok_or(CoreError::InvalidLayout("KV scale byte size overflow"))?;
@@ -885,15 +886,11 @@ kernel void tv_msl_argmax_f32(
                 options.weight_precision,
             )?;
 
-            // Precompute RoPE inverse frequencies in FP64 to match `tensvode-model-rope`.
-            let half_dim = spec.head_dim / 2;
-            let inv_freqs_host: Vec<f32> = (0..half_dim)
-                .map(|i| {
-                    (1.0_f64
-                        / f64::from(spec.rope_theta).powf((2 * i) as f64 / (spec.head_dim as f64)))
-                        as f32
-                })
-                .collect();
+            let inv_freqs_host = crate::metal_resident_1m::compute_yarn_inv_freqs_f32(
+                spec.head_dim,
+                spec.rope_theta,
+                spec.max_seq_len,
+            );
             let inv_freqs = create_shared_f32_buffer(&device, &inv_freqs_host)?;
             let dummy_bias = create_shared_f32_buffer(&device, &[0.0_f32])?;
 
@@ -1007,6 +1004,7 @@ kernel void tv_msl_argmax_f32(
                 spec,
                 options,
                 current_pos: 0,
+                kv_capacity: init_kv_cap,
                 device,
                 queue,
                 embed_pso,
@@ -1092,6 +1090,7 @@ kernel void tv_msl_argmax_f32(
                     "batch decode positions exceed ResidentTransformerSpec.max_seq_len",
                 ));
             }
+            self.ensure_kv_capacity(end_pos)?;
             for &tok in token_ids {
                 if (tok as usize) >= self.spec.vocab_size {
                     return Err(CoreError::InvalidLayout(
@@ -1162,6 +1161,7 @@ kernel void tv_msl_argmax_f32(
                     "decode position exceeds ResidentTransformerSpec.max_seq_len",
                 ));
             }
+            self.ensure_kv_capacity(pos + 1)?;
 
             let cmd_buf = self.queue.commandBuffer().ok_or(CoreError::DeviceFault {
                 device: DeviceId(0),

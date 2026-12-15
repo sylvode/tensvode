@@ -19,6 +19,7 @@ mod metal_loop_nvfp4_msl;
 pub mod metal_lora_train;
 pub mod metal_nvfp4_gpu;
 pub mod metal_q3k_gpu;
+pub mod metal_qlora_train;
 mod metal_qwen4_2tok_msl;
 mod metal_qwen4_dedup_msl;
 mod metal_qwen4_deltanet_chunk_msl;
@@ -39,6 +40,7 @@ mod metal_qwen4_resident_msl;
 mod metal_qwen4_resident_types;
 mod metal_qwen4_sparse_gqa_msl;
 pub mod metal_resident;
+pub mod metal_resident_1m;
 mod metal_resident_prefill;
 mod metal_resident_prefill_msl;
 pub mod metal_resident_quant;
@@ -65,6 +67,10 @@ pub use metal_lora_train::{
 pub use metal_q3k_gpu::{
     gpu_gemv_q2_k, gpu_gemv_q3_k, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
 };
+pub use metal_qlora_train::{
+    MSL_TRAIN_QLORA_SOURCE, MetalBaseMatrix, MetalTrainPrecision, MetalTrainQloraExt,
+    metal_f32_to_bf16_bits, metal_f32_to_f16_bits,
+};
 pub use metal_qwen4_gpu::{
     gpu_gated_deltanet_step_f32, gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv,
 };
@@ -74,6 +80,10 @@ pub use metal_qwen4_kv_quant_msl::{
 };
 pub use metal_resident::{
     MetalResidentDecodeSession, ResidentLayerWeightsRef, ResidentTransformerSpec,
+};
+pub use metal_resident_1m::{
+    compute_yarn_inv_freqs_explicit, compute_yarn_inv_freqs_f32, initial_kv_capacity_for_1m,
+    next_growing_kv_capacity,
 };
 pub use metal_resident_quant::{
     ResidentKvFormat, ResidentSessionOptions, ResidentWeightPrecision, pack_f32_to_q4_0_rowmajor,

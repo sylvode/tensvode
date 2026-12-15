@@ -1,7 +1,7 @@
 //! `tensvode-backend-core` — Unified compute backend contract, 3-mode `ExecutionContext`, and narrow `OpRecorder`.
 
-use tensvode_backend_device::DeviceDescriptor;
-use tensvode_core_dtype::DType;
+pub use tensvode_backend_device::DeviceDescriptor;
+pub use tensvode_core_dtype::DType;
 use tensvode_core_error::CoreResult;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -483,6 +483,7 @@ mod imp {
                     "prefill positions exceed ResidentTransformerSpec.max_seq_len",
                 ));
             }
+            self.ensure_kv_capacity(end_pos)?;
             for &tok in token_ids {
                 if (tok as usize) >= self.spec.vocab_size {
                     return Err(CoreError::InvalidLayout(
@@ -543,6 +544,82 @@ mod imp {
             check_command_buffer_status(&cmd_buf)?;
             self.current_pos = end_pos;
             Ok(())
+        }
+
+        pub(crate) fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
+            if needed_tokens <= self.kv_capacity {
+                return Ok(());
+            }
+            let new_cap = crate::metal_resident_1m::next_growing_kv_capacity(
+                self.kv_capacity,
+                needed_tokens,
+                self.spec.max_seq_len,
+            )?;
+            let kv_dim = self.spec.kv_dim();
+            let kv_elem_bytes = match self.options.kv_format {
+                ResidentKvFormat::Fp16 => core::mem::size_of::<u16>(),
+                ResidentKvFormat::Int8 => core::mem::size_of::<i8>(),
+            };
+            let old_kv_bytes = self
+                .kv_capacity
+                .saturating_mul(kv_dim)
+                .saturating_mul(kv_elem_bytes);
+            let new_kv_bytes = new_cap.saturating_mul(kv_dim).saturating_mul(kv_elem_bytes);
+            let old_sc_bytes = self
+                .kv_capacity
+                .saturating_mul(self.spec.num_kv_heads)
+                .saturating_mul(2);
+            let new_sc_bytes = new_cap
+                .saturating_mul(self.spec.num_kv_heads)
+                .saturating_mul(2);
+            for layer in &mut self.layers {
+                let nk = alloc_shared_buffer(&self.device, new_kv_bytes)?;
+                let nv = alloc_shared_buffer(&self.device, new_kv_bytes)?;
+                if old_kv_bytes > 0 {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            layer.k_cache.contents().as_ptr().cast::<u8>(),
+                            nk.contents().as_ptr().cast::<u8>(),
+                            old_kv_bytes,
+                        );
+                        core::ptr::copy_nonoverlapping(
+                            layer.v_cache.contents().as_ptr().cast::<u8>(),
+                            nv.contents().as_ptr().cast::<u8>(),
+                            old_kv_bytes,
+                        );
+                    }
+                }
+                layer.k_cache = nk;
+                layer.v_cache = nv;
+                if let (Some(ok_s), Some(ov_s)) = (&layer.k_scales, &layer.v_scales) {
+                    let nks = alloc_shared_buffer(&self.device, new_sc_bytes)?;
+                    let nvs = alloc_shared_buffer(&self.device, new_sc_bytes)?;
+                    if old_sc_bytes > 0 {
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                ok_s.contents().as_ptr().cast::<u8>(),
+                                nks.contents().as_ptr().cast::<u8>(),
+                                old_sc_bytes,
+                            );
+                            core::ptr::copy_nonoverlapping(
+                                ov_s.contents().as_ptr().cast::<u8>(),
+                                nvs.contents().as_ptr().cast::<u8>(),
+                                old_sc_bytes,
+                            );
+                        }
+                    }
+                    layer.k_scales = Some(nks);
+                    layer.v_scales = Some(nvs);
+                }
+            }
+            self.kv_capacity = new_cap;
+            Ok(())
+        }
+
+        /// Returns the currently allocated physical KV capacity in tokens (grows dynamically up to 1M).
+        #[must_use]
+        pub const fn kv_capacity(&self) -> usize {
+            self.kv_capacity
         }
 
         fn prefill_tokens_sequential(

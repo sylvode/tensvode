@@ -13,6 +13,8 @@ pub struct SamplingParams {
     pub min_p: Option<f64>,
     pub repetition_penalty: f64,
     pub seed: u64,
+    /// Optional OpenAI `response_format.json_schema.schema` JSON string enforced via `JsonSchemaFsm`.
+    pub json_schema: Option<String>,
 }
 
 impl Default for SamplingParams {
@@ -24,6 +26,7 @@ impl Default for SamplingParams {
             min_p: None,
             repetition_penalty: 1.0,
             seed: 0x5456_2026_0016,
+            json_schema: None,
         }
     }
 }

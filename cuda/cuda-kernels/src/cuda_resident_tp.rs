@@ -1548,6 +1548,35 @@ impl CudaResidentTpSession {
         self.driver.synchronize_stream(r0.stream)?;
         Ok(u32::from_le_bytes(tok))
     }
+
+    /// Chunked prefill across all TP ranks (`TP = 2..=8`), advancing KV in bounded slices of
+    /// `chunk_size` tokens (honoring `TV_CUDA_TP_CHUNK_SIZE`) and returning total chunks executed.
+    pub fn prefill_tokens_chunked(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+        chunk_size: usize,
+    ) -> CoreResult<usize> {
+        if token_ids.is_empty() {
+            return Ok(0);
+        }
+        let eff_chunk = std::env::var("TV_CUDA_TP_CHUNK_SIZE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(chunk_size.max(1));
+        let mut chunks = 0_usize;
+        let mut offset = 0_usize;
+        while offset < token_ids.len() {
+            let end = (offset + eff_chunk).min(token_ids.len());
+            for (i, &tok) in token_ids[offset..end].iter().enumerate() {
+                self.run_forward_all_ranks(tok, start_pos + offset + i)?;
+            }
+            chunks += 1;
+            offset = end;
+        }
+        Ok(chunks)
+    }
 }
 
 #[cfg(test)]
@@ -1596,6 +1625,55 @@ mod tests {
         }
         for i in 0..4 {
             assert!((y_ref[i] - y_tp[i]).abs() < 1e-5);
+        }
+
+        // Verify Megatron column + row sharding + AllReduce exactness across TP=2, TP=4, and TP=8!
+        let hidden = 16_usize;
+        let x16: Vec<f32> = (0..hidden).map(|i| ((i as f32) - 7.5) * 0.13).collect();
+        let w_col16: Vec<f32> = (0..hidden * hidden)
+            .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.05)
+            .collect();
+        let w_row16: Vec<f32> = (0..hidden * hidden)
+            .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.04)
+            .collect();
+        let mut h16 = vec![0.0_f32; hidden];
+        for c in 0..hidden {
+            for r in 0..hidden {
+                h16[c] += x16[r] * w_col16[r * hidden + c];
+            }
+        }
+        let mut y16_ref = vec![0.0_f32; hidden];
+        for c in 0..hidden {
+            for r in 0..hidden {
+                y16_ref[c] += h16[r] * w_row16[r * hidden + c];
+            }
+        }
+        for tp in [2_usize, 4, 8] {
+            let local_d = hidden / tp;
+            let mut y_tp_sum = vec![0.0_f32; hidden];
+            for rank in 0..tp {
+                let wc_r = slice_cols_f32(&w_col16, hidden, hidden, rank * local_d, local_d);
+                let wr_r = slice_rows_f32(&w_row16, hidden, rank * local_d, local_d);
+                let mut h_r = vec![0.0_f32; local_d];
+                for c in 0..local_d {
+                    for r in 0..hidden {
+                        h_r[c] += x16[r] * wc_r[r * local_d + c];
+                    }
+                }
+                for c in 0..hidden {
+                    for r in 0..local_d {
+                        y_tp_sum[c] += h_r[r] * wr_r[r * hidden + c];
+                    }
+                }
+            }
+            for i in 0..hidden {
+                assert!(
+                    (y16_ref[i] - y_tp_sum[i]).abs() < 1e-4,
+                    "TP={tp} mismatch at idx {i}: ref={} tp={}",
+                    y16_ref[i],
+                    y_tp_sum[i]
+                );
+            }
         }
     }
 }

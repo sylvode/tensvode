@@ -19,8 +19,79 @@ use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
 use super::{
     BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, ToolCallSpec,
     parse_json, parse_tool_call_json, render_inkling2_chat_prompt, render_qwen4_chat_prompt,
-    validate_json_schema_node, write_http_response, write_json_error, write_json_string,
+    write_http_response, write_json_error, write_json_string,
 };
+
+pub(super) fn validate_json_schema_node(v: &JsonValue) -> Result<(), String> {
+    if !matches!(v, JsonValue::Object(_)) {
+        return Err("invalid json_schema: schema must be an object".into());
+    }
+    let valid_type_name = |s: &str| {
+        matches!(
+            s,
+            "object" | "array" | "string" | "number" | "integer" | "boolean" | "null"
+        )
+    };
+    if let Some(t) = v.get("type") {
+        let ok = match t {
+            JsonValue::String(s) => valid_type_name(s),
+            JsonValue::Array(arr) if !arr.is_empty() => {
+                arr.iter().all(|x| x.as_str().is_some_and(valid_type_name))
+            }
+            _ => false,
+        };
+        if !ok {
+            return Err("invalid json_schema: unsupported 'type'".into());
+        }
+    }
+    if let Some(p) = v.get("properties") {
+        let JsonValue::Object(es) = p else {
+            return Err("invalid json_schema: 'properties' must be an object".into());
+        };
+        for (_, c) in es {
+            validate_json_schema_node(c)?;
+        }
+    }
+    if v.get("required").is_some_and(|r| {
+        !r.as_array()
+            .is_some_and(|a| a.iter().all(|x| x.as_str().is_some()))
+    }) {
+        return Err("invalid json_schema: 'required' must be a string array".into());
+    }
+    if let Some(it) = v.get("items") {
+        validate_json_schema_node(it)?;
+    }
+    for kw in ["anyOf", "oneOf", "allOf"] {
+        if let Some(subs) = v.get(kw) {
+            let Some(arr) = subs.as_array() else {
+                return Err(format!("invalid json_schema: '{kw}' must be an array"));
+            };
+            for sub in arr {
+                validate_json_schema_node(sub)?;
+            }
+        }
+    }
+    for kw in ["$defs", "definitions"] {
+        if let Some(defs) = v.get(kw) {
+            let JsonValue::Object(es) = defs else {
+                return Err(format!("invalid json_schema: '{kw}' must be an object"));
+            };
+            for (_, def) in es {
+                validate_json_schema_node(def)?;
+            }
+        }
+    }
+    if v.get("enum").is_some_and(|e| {
+        !e.as_array().is_some_and(|a| {
+            !a.is_empty()
+                && a.iter()
+                    .all(|x| !matches!(x, JsonValue::Array(_) | JsonValue::Object(_)))
+        })
+    }) {
+        return Err("invalid json_schema: 'enum' must be a non-empty primitive array".into());
+    }
+    Ok(())
+}
 
 struct PendingBatchItem {
     prompt: String,
@@ -51,7 +122,11 @@ impl Qwen4ServeBatcher {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(4);
-        Self::new(Duration::from_millis(window_ms), 4)
+        let max_batch = std::env::var("TV_SERVE_MAX_BATCH")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(16);
+        Self::new(Duration::from_millis(window_ms), max_batch)
     }
 
     #[must_use]
@@ -63,10 +138,29 @@ impl Qwen4ServeBatcher {
             }),
             cv: Condvar::new(),
             coalesce_window,
-            max_batch: max_batch.clamp(1, 4),
+            max_batch: max_batch.clamp(1, 32),
             multi_batches_executed: AtomicU64::new(0),
             weight_reads_saved_total: AtomicU64::new(0),
         }
+    }
+
+    #[must_use]
+    pub(super) fn scheduler_telemetry_json(&self) -> String {
+        let chunk_tokens = std::env::var("TV_CHUNKED_PREFILL_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2048);
+        let pending = self.state.lock().map(|g| g.pending.len()).unwrap_or(0);
+        format!(
+            "{{\"status\":\"ok\",\"max_batch\":{},\"coalesce_window_ms\":{},\"chunked_prefill_tokens\":{},\"pending_queue_depth\":{},\"multi_batches_executed\":{},\"weight_reads_saved_total\":{}}}",
+            self.max_batch,
+            self.coalesce_window.as_millis(),
+            chunk_tokens,
+            pending,
+            self.multi_batches_executed.load(Ordering::Relaxed),
+            self.weight_reads_saved_total.load(Ordering::Relaxed),
+        )
     }
 
     /// Returns `true` when `opts` can safely share Metal weights via greedy multi-slot batching.

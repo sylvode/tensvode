@@ -28,6 +28,9 @@ pub use tensvode_metal_kernels::metal_lora_train::{
     ensure_live_metal_training_session,
 };
 pub use tensvode_metal_kernels::metal_nvfp4_gpu::MetalGpuNvfp4Executor;
+pub use tensvode_metal_kernels::metal_qlora_train::{
+    MSL_TRAIN_QLORA_SOURCE, MetalBaseMatrix, MetalTrainPrecision, MetalTrainQloraExt,
+};
 pub use tensvode_metal_kernels::metal_qwen4_indexer::*;
 pub use tensvode_metal_kernels::metal_qwen4_mtp::*;
 pub use tensvode_metal_kernels::metal_qwen4_prefix_cache::*;

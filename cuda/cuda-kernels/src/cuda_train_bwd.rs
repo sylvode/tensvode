@@ -198,6 +198,47 @@ impl CudaTrainBackwardSession {
         self.sync_stream()
     }
 
+    pub fn upload_u16(&self, d_dst: u64, src: &[u16]) -> CoreResult<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let bytes = unsafe {
+            core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), core::mem::size_of_val(src))
+        };
+        self.driver.memcpy_htod_async(d_dst, bytes, self.stream)?;
+        self.sync_stream()
+    }
+
+    pub fn upload_u8(&self, d_dst: u64, src: &[u8]) -> CoreResult<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.driver.memcpy_htod_async(d_dst, src, self.stream)?;
+        self.sync_stream()
+    }
+
+    #[must_use]
+    pub(crate) fn driver_arc(&self) -> Arc<DynamicCudaDriver> {
+        Arc::clone(&self.driver)
+    }
+
+    #[must_use]
+    pub(crate) const fn primary_ctx(&self) -> usize {
+        self.primary_ctx
+    }
+
+    #[must_use]
+    pub(crate) const fn sm(&self) -> SmVersion {
+        self.sm
+    }
+
+    #[must_use]
+    pub(crate) const fn stream(&self) -> usize {
+        self.stream
+    }
+
     pub fn download_f32(&self, d_src: u64, dst: &mut [f32]) -> CoreResult<()> {
         if dst.is_empty() {
             return Ok(());

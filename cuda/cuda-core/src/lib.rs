@@ -16,21 +16,22 @@ use tensvode_cuda_device::{
     CudaDeviceProfile, DynamicCudaDriver, SmVersion, probe_host_cuda_driver,
 };
 use tensvode_cuda_fusion::cuda_fused_add_rmsnorm_f32;
+pub use tensvode_cuda_kernels::{
+    CudaBaseMatrix, CudaGgufLayerRef as CudaCoreGgufLayerRef,
+    CudaGgufMatrixRef as CudaCoreGgufMatrixRef, CudaGgufResidentSpec as CudaCoreGgufResidentSpec,
+    CudaGgufSlabExecutor, CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload,
+    CudaInkling2LayerUpload, CudaInkling2LoopLayerUpload, CudaQwen4AttnUpload, CudaQwen4Config,
+    CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload, CudaQwen4HcUpload,
+    CudaQwen4LayerUpload, CudaQwen4MatrixUpload, CudaQwen4ModelUpload, CudaQwen4MoeUpload,
+    CudaQwen4PleUpload, CudaResidentInkling2Session, CudaResidentQwen4Session,
+    CudaTrainBackwardSession, CudaTrainPrecision, CudaTrainQloraExt, f32_to_bf16_bits,
+    f32_to_f16_bits, ggml_cuda_block_layout, qwen4_cuda_block_layout,
+};
 use tensvode_cuda_kernels::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaResidentDecodeSession, CudaResidentLayerWeightsRef, CudaResidentPrecision,
     CudaResidentSpec, CudaResidentTpSession, PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL,
     select_pipeline_strategy,
-};
-pub use tensvode_cuda_kernels::{
-    CudaGgufLayerRef as CudaCoreGgufLayerRef, CudaGgufMatrixRef as CudaCoreGgufMatrixRef,
-    CudaGgufResidentSpec as CudaCoreGgufResidentSpec, CudaGgufSlabExecutor, CudaInk2MoeQuantKind,
-    CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2LayerUpload,
-    CudaInkling2LoopLayerUpload, CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload,
-    CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload,
-    CudaQwen4MatrixUpload, CudaQwen4ModelUpload, CudaQwen4MoeUpload, CudaQwen4PleUpload,
-    CudaResidentInkling2Session, CudaResidentQwen4Session, CudaTrainBackwardSession,
-    ggml_cuda_block_layout, qwen4_cuda_block_layout,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -959,5 +960,217 @@ mod tests {
                 "TV-14 batched XA mismatch at rank={rank}: ey={ey:.3e} ega={ega:.3e} egb={egb:.3e} edx={edx:.3e}"
             );
         }
+    }
+
+    /// Track 1 Live-GPU Parity & Racecheck Test: verifies all 6 mixed-precision / NF4 QLoRA
+    /// kernels (`nn`/`nt` x `f16`/`bf16`/`nf4`) on non-aligned boundary shapes (`M=17, K=65, N=33`)
+    /// against FP64 reference. Target of `compute-sanitizer --tool racecheck --error-exitcode 1`.
+    #[test]
+    fn track1_fp16_bf16_nf4_qlora_gpu_parity() {
+        let handle = CudaBackendHandle::new_sm80();
+        let Ok(mut sess) = handle.create_train_backward_session() else {
+            return;
+        };
+        let qlora_ext = CudaTrainQloraExt::new(&sess).unwrap();
+
+        let (m, in_d, out_d) = (17_usize, 65_usize, 33_usize);
+        let x: Vec<f32> = (0..m * in_d)
+            .map(|i| (((i * 19 + 3) % 73) as f32 - 36.0) * 0.03)
+            .collect();
+        let g: Vec<f32> = (0..m * out_d)
+            .map(|i| (((i * 29 + 7) % 67) as f32 - 33.0) * 0.03)
+            .collect();
+        let w: Vec<f32> = (0..in_d * out_d)
+            .map(|i| (((i * 23 + 11) % 83) as f32 - 41.0) * 0.02)
+            .collect();
+
+        let ref_nn = |x_s: &[f32], w_s: &[f32]| -> Vec<f32> {
+            let mut y = vec![0.0_f32; m * out_d];
+            for r in 0..m {
+                for c in 0..out_d {
+                    let mut acc = 0.0_f64;
+                    for k in 0..in_d {
+                        acc += f64::from(x_s[r * in_d + k]) * f64::from(w_s[k * out_d + c]);
+                    }
+                    y[r * out_d + c] = acc as f32;
+                }
+            }
+            y
+        };
+        let ref_nt = |g_s: &[f32], w_s: &[f32]| -> Vec<f32> {
+            let mut dx = vec![0.0_f32; m * in_d];
+            for r in 0..m {
+                for k in 0..in_d {
+                    let mut acc = 0.0_f64;
+                    for c in 0..out_d {
+                        acc += f64::from(g_s[r * out_d + c]) * f64::from(w_s[k * out_d + c]);
+                    }
+                    dx[r * in_d + k] = acc as f32;
+                }
+            }
+            dx
+        };
+        let max_abs = |a: &[f32], b: &[f32]| -> f32 {
+            a.iter()
+                .zip(b.iter())
+                .map(|(&u, &v)| (u - v).abs())
+                .fold(0.0_f32, f32::max)
+        };
+
+        let dx_buf = sess.alloc_managed(m * in_d * 4).unwrap();
+        let dg_buf = sess.alloc_managed(m * out_d * 4).unwrap();
+        let dy_buf = sess.alloc_managed(m * out_d * 4).unwrap();
+        let ddx_buf = sess.alloc_managed(m * in_d * 4).unwrap();
+        sess.upload_f32(dx_buf, &x).unwrap();
+        sess.upload_f32(dg_buf, &g).unwrap();
+
+        let y_fp32_ref = ref_nn(&x, &w);
+        let dx_fp32_ref = ref_nt(&g, &w);
+
+        // 1. FP16 and BF16 nn + nt parity.
+        for (prec, tol) in [
+            (CudaTrainPrecision::Fp16, 1e-2_f32),
+            (CudaTrainPrecision::Bf16, 3e-2_f32),
+        ] {
+            let (mat, bytes) =
+                CudaTrainQloraExt::upload_dense_base_matrix(&mut sess, &w, prec).unwrap();
+            assert_eq!(bytes, w.len() * 2);
+            qlora_ext
+                .launch_base_matmul_nn(
+                    &sess,
+                    dx_buf,
+                    mat,
+                    0,
+                    dy_buf,
+                    m as u32,
+                    in_d as u32,
+                    out_d as u32,
+                    false,
+                )
+                .unwrap();
+            qlora_ext
+                .launch_base_matmul_nt(
+                    &sess,
+                    dg_buf,
+                    mat,
+                    ddx_buf,
+                    m as u32,
+                    in_d as u32,
+                    out_d as u32,
+                    false,
+                )
+                .unwrap();
+            let mut y_gpu = vec![0.0_f32; m * out_d];
+            let mut dx_gpu = vec![0.0_f32; m * in_d];
+            sess.download_f32(dy_buf, &mut y_gpu).unwrap();
+            sess.download_f32(ddx_buf, &mut dx_gpu).unwrap();
+            let ey = max_abs(&y_gpu, &y_fp32_ref);
+            let edx = max_abs(&dx_gpu, &dx_fp32_ref);
+            assert!(
+                ey < tol && edx < tol,
+                "Track 1 {prec:?} parity mismatch: ey={ey:.3e} edx={edx:.3e} (tol={tol:.3e})"
+            );
+        }
+
+        // 2. Double-quantized 4-bit NF4 (block_size=32) nn + nt exact dequantized parity.
+        const NF4_LUT: [f32; 16] = [
+            -1.0,
+            -0.696_192_8,
+            -0.525_073_05,
+            -0.394_917_5,
+            -0.284_441_38,
+            -0.184_773_43,
+            -0.091_050_04,
+            0.0,
+            0.079_580_3,
+            0.160_930_2,
+            0.246_112_3,
+            0.337_915_24,
+            0.440_709_83,
+            0.562_617,
+            0.722_956_84,
+            1.0,
+        ];
+        let block_size = 32_usize;
+        let num_blocks = w.len().div_ceil(block_size);
+        let mut block_scales = vec![0.0_f32; num_blocks];
+        for (bi, chunk) in w.chunks(block_size).enumerate() {
+            block_scales[bi] = chunk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        }
+        let max_s = block_scales.iter().copied().fold(0.0_f32, f32::max);
+        let super_scale = if max_s > 0.0 { max_s / 255.0 } else { 1.0 };
+        let q_scales: Vec<u8> = block_scales
+            .iter()
+            .map(|&s| (s / super_scale).round().clamp(0.0, 255.0) as u8)
+            .collect();
+        let mut packed = vec![0_u8; w.len().div_ceil(2)];
+        let mut w_dequant = vec![0.0_f32; w.len()];
+        for (idx, &val) in w.iter().enumerate() {
+            let s = f32::from(q_scales[idx / block_size]) * super_scale;
+            let norm = if s > 0.0 {
+                (val / s).clamp(-1.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut best_q = 0_u8;
+            let mut best_d = f32::INFINITY;
+            for (q, &lv) in NF4_LUT.iter().enumerate() {
+                let d = (norm - lv).abs();
+                if d < best_d {
+                    best_d = d;
+                    best_q = q as u8;
+                }
+            }
+            if idx % 2 == 0 {
+                packed[idx / 2] |= best_q & 0x0F;
+            } else {
+                packed[idx / 2] |= (best_q & 0x0F) << 4;
+            }
+            w_dequant[idx] = NF4_LUT[best_q as usize] * s;
+        }
+        let (nf4_mat, nf4_bytes) = CudaTrainQloraExt::upload_nf4_base_matrix(
+            &mut sess,
+            &packed,
+            &q_scales,
+            super_scale,
+            block_size,
+        )
+        .unwrap();
+        assert!(nf4_bytes * 7 < w.len() * 4);
+        qlora_ext
+            .launch_base_matmul_nn(
+                &sess,
+                dx_buf,
+                nf4_mat,
+                0,
+                dy_buf,
+                m as u32,
+                in_d as u32,
+                out_d as u32,
+                false,
+            )
+            .unwrap();
+        qlora_ext
+            .launch_base_matmul_nt(
+                &sess,
+                dg_buf,
+                nf4_mat,
+                ddx_buf,
+                m as u32,
+                in_d as u32,
+                out_d as u32,
+                false,
+            )
+            .unwrap();
+        let mut y_nf4 = vec![0.0_f32; m * out_d];
+        let mut dx_nf4 = vec![0.0_f32; m * in_d];
+        sess.download_f32(dy_buf, &mut y_nf4).unwrap();
+        sess.download_f32(ddx_buf, &mut dx_nf4).unwrap();
+        let ey_nf4 = max_abs(&y_nf4, &ref_nn(&x, &w_dequant));
+        let edx_nf4 = max_abs(&dx_nf4, &ref_nt(&g, &w_dequant));
+        assert!(
+            ey_nf4 < 1e-4 && edx_nf4 < 1e-4,
+            "Track 1 NF4 exact dequant parity mismatch: ey={ey_nf4:.3e} edx={edx_nf4:.3e}"
+        );
     }
 }

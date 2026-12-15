@@ -51,10 +51,12 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     use tensvode_backend_core::{ComputeBackend, ExecutionContext};
     use tensvode_core_traits::Tokenizer;
     use tensvode_core_types::TokenId;
+    use tensvode_cuda_core::{CudaBaseMatrix, CudaTrainPrecision, CudaTrainQloraExt};
     use tensvode_engine_sdk::{
         MultiLoraAdapterBundle, MultiLoraTargetEntry, compute_model_identity_receipt,
         load_local_model_engine,
     };
+    use tensvode_finetune_qlora::FrozenNf4BaseMatrix;
     use tensvode_loader_tokenizer::HfJsonTokenizer;
     use tensvode_optimizer_state::ParamMomentState;
 
@@ -76,6 +78,12 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
 
     let handle = tensvode_cuda_core::CudaBackendHandle::new_sm80();
     let mut sess = handle.create_train_backward_session()?;
+    let precision = CudaTrainPrecision::parse_str(if cfg.precision.is_empty() {
+        "fp32"
+    } else {
+        &cfg.precision
+    })?;
+    let qlora_ext = CudaTrainQloraExt::new(&sess)?;
 
     let raw_jsonl = std::fs::read_to_string(dataset_path).map_err(|e| {
         CoreError::IoError(format!(
@@ -326,19 +334,19 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
     struct LayerGpuWeights {
         d_anorm: u64,
         anorm_eps: f32,
-        d_wq: u64,
-        d_wk: u64,
-        d_wv: u64,
-        d_wo: u64,
+        d_wq: CudaBaseMatrix,
+        d_wk: CudaBaseMatrix,
+        d_wv: CudaBaseMatrix,
+        d_wo: CudaBaseMatrix,
         d_bq: u64,
         d_bk: u64,
         d_bv: u64,
         rope_theta: f32,
         d_fnorm: u64,
         fnorm_eps: f32,
-        d_wgate: u64,
-        d_wup: u64,
-        d_wdown: u64,
+        d_wgate: CudaBaseMatrix,
+        d_wup: CudaBaseMatrix,
+        d_wdown: CudaBaseMatrix,
     }
     struct LayerGpuCache {
         d_n1: u64,
@@ -368,26 +376,93 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         out_features: usize,
     }
 
+    let mut base_weight_bytes = 0_usize;
+    let mut fp32_equiv_base_bytes = 0_usize;
+    let upload_base = |sess: &mut tensvode_cuda_core::CudaTrainBackwardSession,
+                       w: &[f32],
+                       in_f: usize,
+                       out_f: usize,
+                       bw_bytes: &mut usize,
+                       fp32_bytes: &mut usize|
+     -> CoreResult<CudaBaseMatrix> {
+        *fp32_bytes += w.len() * 4;
+        let (m, b) = if precision == CudaTrainPrecision::Nf4 {
+            let q = FrozenNf4BaseMatrix::quantize_from_f32(w, in_f, out_f, 32)?;
+            CudaTrainQloraExt::upload_nf4_base_matrix(
+                sess,
+                &q.packed_nibbles,
+                &q.quant_block_scales,
+                q.super_scale,
+                q.block_size,
+            )?
+        } else {
+            CudaTrainQloraExt::upload_dense_base_matrix(sess, w, precision)?
+        };
+        *bw_bytes += b;
+        Ok(m)
+    };
     let mut layer_weights = Vec::with_capacity(num_active);
     for (anorm, gqa, fnorm, ffn) in model.gqa_blocks.iter().take(num_layers).skip(start_layer) {
         let d_anorm = sess.alloc_managed(anorm.weight.len() * 4)?;
-        let d_wq = sess.alloc_managed(gqa.q_proj.weight.len() * 4)?;
-        let d_wk = sess.alloc_managed(gqa.k_proj.weight.len() * 4)?;
-        let d_wv = sess.alloc_managed(gqa.v_proj.weight.len() * 4)?;
-        let d_wo = sess.alloc_managed(gqa.o_proj.weight.len() * 4)?;
-        let d_fnorm = sess.alloc_managed(fnorm.weight.len() * 4)?;
-        let d_wgate = sess.alloc_managed(ffn.gate_proj.weight.len() * 4)?;
-        let d_wup = sess.alloc_managed(ffn.up_proj.weight.len() * 4)?;
-        let d_wdown = sess.alloc_managed(ffn.down_proj.weight.len() * 4)?;
         sess.upload_f32(d_anorm, &anorm.weight)?;
-        sess.upload_f32(d_wq, &gqa.q_proj.weight)?;
-        sess.upload_f32(d_wk, &gqa.k_proj.weight)?;
-        sess.upload_f32(d_wv, &gqa.v_proj.weight)?;
-        sess.upload_f32(d_wo, &gqa.o_proj.weight)?;
+        let d_wq = upload_base(
+            &mut sess,
+            &gqa.q_proj.weight,
+            gqa.q_proj.in_features,
+            gqa.q_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_wk = upload_base(
+            &mut sess,
+            &gqa.k_proj.weight,
+            gqa.k_proj.in_features,
+            gqa.k_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_wv = upload_base(
+            &mut sess,
+            &gqa.v_proj.weight,
+            gqa.v_proj.in_features,
+            gqa.v_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_wo = upload_base(
+            &mut sess,
+            &gqa.o_proj.weight,
+            gqa.o_proj.in_features,
+            gqa.o_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_fnorm = sess.alloc_managed(fnorm.weight.len() * 4)?;
         sess.upload_f32(d_fnorm, &fnorm.weight)?;
-        sess.upload_f32(d_wgate, &ffn.gate_proj.weight)?;
-        sess.upload_f32(d_wup, &ffn.up_proj.weight)?;
-        sess.upload_f32(d_wdown, &ffn.down_proj.weight)?;
+        let d_wgate = upload_base(
+            &mut sess,
+            &ffn.gate_proj.weight,
+            ffn.gate_proj.in_features,
+            ffn.gate_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_wup = upload_base(
+            &mut sess,
+            &ffn.up_proj.weight,
+            ffn.up_proj.in_features,
+            ffn.up_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
+        let d_wdown = upload_base(
+            &mut sess,
+            &ffn.down_proj.weight,
+            ffn.down_proj.in_features,
+            ffn.down_proj.out_features,
+            &mut base_weight_bytes,
+            &mut fp32_equiv_base_bytes,
+        )?;
         let d_bq = if let Some(b) = &gqa.q_bias {
             let p = sess.alloc_managed(b.len() * 4)?;
             sess.upload_f32(p, b)?;
@@ -555,7 +630,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         ] {
             if let Some(&tidx) = target_lookup.get(&(li, proj)) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_fwd_batched(
+                qlora_ext.launch_lora_fwd_batched_base(
+                    sess,
                     lc.d_n1,
                     d_w,
                     gt.d_a,
@@ -581,16 +657,33 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     )?;
                 }
             } else {
-                sess.launch_matmul_f32(
+                qlora_ext.launch_base_matmul_nn(
+                    sess,
                     lc.d_n1,
                     d_w,
-                    d_b,
+                    if precision == CudaTrainPrecision::Fp32 {
+                        d_b
+                    } else {
+                        0
+                    },
                     d_out,
                     seq_len as u32,
                     h_dim as u32,
                     out_d as u32,
                     false,
                 )?;
+                if d_b != 0 && precision != CudaTrainPrecision::Fp32 {
+                    sess.launch_matmul_f32(
+                        d_ones,
+                        d_b,
+                        0,
+                        d_out,
+                        seq_len as u32,
+                        1,
+                        out_d as u32,
+                        true,
+                    )?;
+                }
             }
         }
         sess.launch_rope_f32(
@@ -625,7 +718,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         )?;
         if let Some(&tidx) = target_lookup.get(&(li, "o_proj")) {
             let gt = &gpu_targets[tidx];
-            sess.launch_lora_fwd_batched(
+            qlora_ext.launch_lora_fwd_batched_base(
+                sess,
                 lc.d_attn_ctx,
                 lw.d_wo,
                 gt.d_a,
@@ -639,7 +733,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                 scaling,
             )?;
         } else {
-            sess.launch_matmul_f32(
+            qlora_ext.launch_base_matmul_nn(
+                sess,
                 lc.d_attn_ctx,
                 lw.d_wo,
                 0,
@@ -667,7 +762,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         ] {
             if let Some(&tidx) = target_lookup.get(&(li, proj)) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_fwd_batched(
+                qlora_ext.launch_lora_fwd_batched_base(
+                    sess,
                     lc.d_n2,
                     d_w,
                     gt.d_a,
@@ -681,7 +777,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     scaling,
                 )?;
             } else {
-                sess.launch_matmul_f32(
+                qlora_ext.launch_base_matmul_nn(
+                    sess,
                     lc.d_n2,
                     d_w,
                     0,
@@ -696,7 +793,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         sess.launch_swiglu_fwd(lc.d_gate, lc.d_up, lc.d_act, (seq_len * f_dim) as u32)?;
         if let Some(&tidx) = target_lookup.get(&(li, "down_proj")) {
             let gt = &gpu_targets[tidx];
-            sess.launch_lora_fwd_batched(
+            qlora_ext.launch_lora_fwd_batched_base(
+                sess,
                 lc.d_act,
                 lw.d_wdown,
                 gt.d_a,
@@ -710,7 +808,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                 scaling,
             )?;
         } else {
-            sess.launch_matmul_f32(
+            qlora_ext.launch_base_matmul_nn(
+                sess,
                 lc.d_act,
                 lw.d_wdown,
                 0,
@@ -844,7 +943,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             // 1. down_proj (+ optional LoRA) -> SwiGLU -> gate_proj/up_proj (+ optional LoRA) -> RMSNorm2 + residual.
             if let Some(&tidx) = target_lookup.get(&(li, "down_proj")) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_bwd_batched(
+                qlora_ext.launch_lora_bwd_batched_base(
+                    sess,
                     lc.d_act,
                     lw.d_wdown,
                     gt.d_a,
@@ -861,7 +961,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     scaling,
                 )?;
             } else {
-                sess.launch_matmul_nt_f32(
+                qlora_ext.launch_base_matmul_nt(
+                    sess,
                     d_dx,
                     lw.d_wdown,
                     d_dact,
@@ -882,7 +983,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
 
             if let Some(&tidx) = target_lookup.get(&(li, "gate_proj")) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_bwd_batched(
+                qlora_ext.launch_lora_bwd_batched_base(
+                    sess,
                     lc.d_n2,
                     lw.d_wgate,
                     gt.d_a,
@@ -899,7 +1001,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     scaling,
                 )?;
             } else {
-                sess.launch_matmul_nt_f32(
+                qlora_ext.launch_base_matmul_nt(
+                    sess,
                     d_dgate,
                     lw.d_wgate,
                     d_dn2,
@@ -912,7 +1015,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
 
             if let Some(&tidx) = target_lookup.get(&(li, "up_proj")) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_bwd_batched(
+                qlora_ext.launch_lora_bwd_batched_base(
+                    sess,
                     lc.d_n2,
                     lw.d_wup,
                     gt.d_a,
@@ -930,7 +1034,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                 )?;
                 sess.launch_vec_add_f32(d_dn2, d_tmp_h, d_dn2, (seq_len * h_dim) as u32)?;
             } else {
-                sess.launch_matmul_nt_f32(
+                qlora_ext.launch_base_matmul_nt(
+                    sess,
                     d_dup,
                     lw.d_wup,
                     d_dn2,
@@ -960,7 +1065,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
 
             if let Some(&tidx) = target_lookup.get(&(li, "o_proj")) {
                 let gt = &gpu_targets[tidx];
-                sess.launch_lora_bwd_batched(
+                qlora_ext.launch_lora_bwd_batched_base(
+                    sess,
                     lc.d_attn_ctx,
                     lw.d_wo,
                     gt.d_a,
@@ -977,7 +1083,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                     scaling,
                 )?;
             } else if need_qkv_here {
-                sess.launch_matmul_nt_f32(
+                qlora_ext.launch_base_matmul_nt(
+                    sess,
                     d_dx_mid,
                     lw.d_wo,
                     d_dattn_ctx,
@@ -1036,7 +1143,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
             ] {
                 if let Some(&tidx) = target_lookup.get(&(li, proj)) {
                     let gt = &gpu_targets[tidx];
-                    sess.launch_lora_bwd_batched(
+                    qlora_ext.launch_lora_bwd_batched_base(
+                        sess,
                         lc.d_n1,
                         d_w,
                         gt.d_a,
@@ -1056,7 +1164,8 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
                         sess.launch_vec_add_f32(d_dn1, d_tmp_h, d_dn1, (seq_len * h_dim) as u32)?;
                     }
                 } else if li > 0 {
-                    sess.launch_matmul_nt_f32(
+                    qlora_ext.launch_base_matmul_nt(
+                        sess,
                         d_g,
                         d_w,
                         d_dn1,
@@ -1269,7 +1378,11 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         schema_version: TV_LORA_V2_SCHEMA.to_string(),
         artifact_id: cfg.artifact_id.clone(),
         run_id: cfg.run_id.clone(),
-        magnitude_mode: "plain_lora".to_string(),
+        magnitude_mode: if precision == CudaTrainPrecision::Nf4 {
+            "qlora_nf4_b32".to_string()
+        } else {
+            "plain_lora".to_string()
+        },
         base_model_id: model_id.clone(),
         base_sha256: receipt_after.base_sha256.clone(),
         tokenizer_sha256: receipt_after.tokenizer_sha256.clone(),
@@ -1320,6 +1433,9 @@ pub fn run_cuda_multilayer_lora_training_with_scope(
         host_rss_bytes: crate::rsi_lora_multi::read_current_host_rss_bytes(),
         step_ms,
         tok_per_s,
+        precision: precision.as_str().to_string(),
+        base_weight_bytes,
+        fp32_equiv_base_bytes,
     })
 }
 

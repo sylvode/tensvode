@@ -5,45 +5,45 @@
       "model": "Qwen4-35B-A3B / Inkling-2-Mini / Dense GGUF (Qwen2/Qwen3/Llama/Gemma3)",
       "device": "Apple Silicon (M2..M5, Metal 3/4)",
       "operation": "inference_prefill_decode_serve",
-      "format": "GGUF (Q4_0/Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4) & HF SafeTensors",
+      "format": "GGUF (Q4_0/Q4_K/Q5_K/Q6_K/Q8_0/IQ4_XS/NVFP4) & HF SafeTensors (1M dynamic paged KV + YaRN)",
       "actual_backend": "metal-resident",
       "artifact_kind": "gguf_or_hf_safetensors",
       "loadable_by": ["tv infer", "tv chat", "tv serve", "tv bench"],
       "verified_level": "hardware_measured",
-      "notes": "Primary verified local inference target; M2 Max & M5 Max measured in docs/BENCHMARKS.md."
+      "notes": "Primary verified local inference target with 1M (1,048,576) default context, 4096->1M dynamic KV growth, YaRN NTK-by-parts RoPE, and AES-GCM encrypted SSD KV."
     },
     {
       "model": "Dense HF SafeTensors & Direct GGUF (SmolLM2/Qwen2.5/Qwen3/Inkling2/Qwen4)",
-      "device": "NVIDIA CUDA (SM70 V100 .. SM120 Blackwell)",
+      "device": "NVIDIA CUDA (SM70 V100 .. SM120 Blackwell, TP=1/2/4/8)",
       "operation": "inference_prefill_decode_serve",
-      "format": "HF SafeTensors (FP16/Q4_0/Q4_0Dp4a/FP8/NVFP4) & Direct GGUF K-Quant",
+      "format": "HF SafeTensors (FP16/Q4_0/Q4_0Dp4a/FP8/NVFP4, 1M dynamic KV + YaRN) & Direct GGUF K-Quant",
       "actual_backend": "cuda-resident",
       "artifact_kind": "gguf_or_hf_safetensors",
       "loadable_by": ["tv infer", "tv serve"],
       "verified_level": "hardware_measured",
-      "notes": "Zero-SDK runtime NVRTC + cuBLAS prefill; measured on T4/V100/3090/A100/4090/6000Ada/H100/5090/PRO6000."
+      "notes": "Zero-SDK runtime NVRTC + cuBLAS prefill, multi-GPU TP=2/4/8 Megatron sharding (DirectUvaP2p / PeerCopyAsync), chunked prefill, and 1M dynamic KV."
     },
     {
       "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
       "device": "NVIDIA CUDA (SM70 V100 / SM80 A100 / SM89 L4+)",
-      "operation": "train_lora_multi_all_layers_all_7_projs",
-      "format": "HF SafeTensors (FP32 compute)",
+      "operation": "train_lora_and_qlora_multi_all_layers_all_7_projs",
+      "format": "HF SafeTensors (FP32 / FP16 / BF16 / 4-bit Double-Quant NF4 b=32)",
       "actual_backend": "cuda",
       "artifact_kind": "tv-lora-v2",
       "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
       "verified_level": "hardware_measured",
-      "notes": "Full 7-proj (q/k/v/o/gate/up/down) GPU forward/backward/AdamW, Flash GQA, batched XA reuse, --grad-checkpoint, TVCKPT17 resume."
+      "notes": "Full 7-proj GPU forward/backward/AdamW with --precision fp32|fp16|bf16 and GPU-native 4-bit NF4 QLoRA (7.53x base VRAM savings), Flash GQA, batched XA, --grad-checkpoint, TVCKPT17 resume."
     },
     {
       "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
       "device": "Apple Silicon (M2..M5, --features metal)",
-      "operation": "train_lora_multi_all_layers_all_7_projs",
-      "format": "HF SafeTensors (FP32 compute)",
+      "operation": "train_lora_and_qlora_multi_all_layers_all_7_projs",
+      "format": "HF SafeTensors (FP32 / FP16 / BF16 / 4-bit Double-Quant NF4 b=32)",
       "actual_backend": "metal",
       "artifact_kind": "tv-lora-v2",
       "loadable_by": ["tv serve --adapter", "tv-train eval --adapter", "tv-train verify"],
       "verified_level": "hardware_measured",
-      "notes": "Native Apple GPU MSL FP32 forward/Flash GQA/backward/AdamW with batched XA reuse, --grad-checkpoint, TVCKPT17 resume."
+      "notes": "Native Apple GPU MSL forward/Flash GQA/backward/AdamW with --precision fp32|fp16|bf16 and GPU-native 4-bit NF4 QLoRA (7.53x base memory savings), batched XA, --grad-checkpoint, TVCKPT17 resume."
     },
     {
       "model": "Dense HF SafeTensors (GQA: SmolLM2/Llama/Qwen2/Qwen3)",
@@ -93,12 +93,23 @@
       "model": "Constrained Decoding (tv serve response_format)",
       "device": "Any (CPU / Metal / CUDA)",
       "operation": "json_schema_fsm_constrained_decode",
-      "format": "JSON Schema Supported Subset",
+      "format": "OpenAI Structured Outputs JSON Schema Subset",
       "actual_backend": "decode-grammar",
       "artifact_kind": "runtime_fsm",
       "loadable_by": ["tv serve"],
       "verified_level": "unit_verified",
-      "notes": "Supports type, properties, required, additionalProperties, enum, items, nullable, title, description; unsupported keywords ($ref, allOf, pattern, etc.) fail closed."
+      "notes": "Supports $defs/definitions, local $ref (with cycle guard), anyOf, oneOf, allOf, const, enum, type arrays, minLength/maxLength, minItems/maxItems, minimum/maximum/exclusiveBounds; regex pattern/format/not fail closed."
+    },
+    {
+      "model": "DeepSeek-V3 MLA & Qwen3-MoE Architecture Primitives",
+      "device": "Any (CPU / Backend ComputeBackend)",
+      "operation": "mla_latent_kv_and_sparse_moe_routing",
+      "format": "HF config.json + MultiHeadLatentAttention + SparseMoeRouterBlock",
+      "actual_backend": "model-attention",
+      "artifact_kind": "runtime_layer",
+      "loadable_by": ["tensvode-model-config", "tensvode-model-attention"],
+      "verified_level": "unit_verified",
+      "notes": "Compressed MLA latent KV cache (c_kv + decoupled RoPE k_pe) and Qwen3 Softmax / DeepSeek-V3 Sigmoid+Bias+Shared sparse MoE router verified against full-prefill parity."
     },
     {
       "model": "Any Model",

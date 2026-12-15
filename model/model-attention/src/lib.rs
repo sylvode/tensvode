@@ -1,4 +1,7 @@
-//! `tensvode-model-attention` — GQA causal & bidirectional attention layer with incremental KV staging.
+//! `tensvode-model-attention` — GQA causal & bidirectional attention layer, DeepSeek-V2/V3 MLA
+//! compressed latent KV attention, and Qwen3-MoE / DeepSeek-V3 sparse MoE routing.
+
+pub mod mla;
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};

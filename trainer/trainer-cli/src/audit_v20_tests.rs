@@ -1121,3 +1121,153 @@ fn tv18_apple_silicon_native_metal_lora_matches_cpu_and_supports_grad_ckpt_and_r
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn track1_metal_fp16_bf16_and_nf4_qlora_parity() {
+    let dir = temp_test_dir("track1_metal_qlora");
+    let model_dir = dir.join("tiny-hf");
+    build_tiny_hf_model_dir(&model_dir, 919);
+    let ds_path = dir.join("prx.jsonl");
+    write_prx_dataset(&ds_path);
+
+    let parse_kv = |line: &str, key: &str| -> f64 {
+        line.split_whitespace()
+            .find_map(|tok| tok.strip_prefix(key)?.parse::<f64>().ok())
+            .unwrap()
+    };
+
+    // 1. Mixed-precision Metal LoRA (FP16 & BF16) both converge and halve base weight memory.
+    for prec in ["fp16", "bf16"] {
+        let out_dir = dir.join(format!("mtl_{prec}"));
+        let res = execute_tv_train_args(&s_args(&[
+            "tv-train",
+            "lora",
+            "--strict",
+            "--backend",
+            "metal",
+            "--precision",
+            prec,
+            "--model",
+            model_dir.to_str().unwrap(),
+            "--dataset",
+            ds_path.to_str().unwrap(),
+            "--target-layer",
+            "multi",
+            "--layers",
+            "all",
+            "--targets",
+            "all",
+            "--rank",
+            "4",
+            "--steps",
+            "4",
+            "--lr",
+            "0.01",
+            "--seed",
+            "42",
+            "--out",
+            out_dir.to_str().unwrap(),
+        ]))
+        .unwrap();
+        assert!(
+            res.contains(&format!("precision={prec}")),
+            "unexpected: {res}"
+        );
+        assert!(res.contains("actual_backend=metal"), "unexpected: {res}");
+        let before = parse_kv(&res, "diag_loss_before=");
+        let after = parse_kv(&res, "diag_loss_after=");
+        assert!(
+            after < before,
+            "Metal {prec} loss did not drop: {before} -> {after}"
+        );
+        let (_eng, loaded) = load_hf_engine_with_any_lora(&model_dir, &out_dir).unwrap();
+        assert_eq!(loaded.schema_version(), "tv-lora-v2");
+    }
+
+    // 2. GPU-native 4-bit Double-Quantized NF4 QLoRA on Apple Silicon Metal + TVCKPT17 resume.
+    let q_ckpt = dir.join("mtl_qlora.ckpt");
+    let q_out1 = dir.join("mtl_qlora_s2");
+    let q_out2 = dir.join("mtl_qlora_s4");
+    let q_res1 = execute_tv_train_args(&s_args(&[
+        "tv-train",
+        "qlora",
+        "--strict",
+        "--backend",
+        "metal",
+        "--model",
+        model_dir.to_str().unwrap(),
+        "--dataset",
+        ds_path.to_str().unwrap(),
+        "--layers",
+        "all",
+        "--targets",
+        "all",
+        "--rank",
+        "4",
+        "--steps",
+        "2",
+        "--lr",
+        "0.01",
+        "--seed",
+        "42",
+        "--save-ckpt",
+        q_ckpt.to_str().unwrap(),
+        "--out",
+        q_out1.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert!(
+        q_res1.contains("mode=real-qlora-nf4-gpu"),
+        "unexpected: {q_res1}"
+    );
+    assert!(
+        q_res1.contains("actual_backend=metal"),
+        "unexpected: {q_res1}"
+    );
+    assert!(q_res1.contains("precision=nf4"), "unexpected: {q_res1}");
+
+    let q_res2 = execute_tv_train_args(&s_args(&[
+        "tv-train",
+        "qlora",
+        "--strict",
+        "--backend",
+        "metal",
+        "--model",
+        model_dir.to_str().unwrap(),
+        "--dataset",
+        ds_path.to_str().unwrap(),
+        "--layers",
+        "all",
+        "--targets",
+        "all",
+        "--rank",
+        "4",
+        "--steps",
+        "4",
+        "--lr",
+        "0.01",
+        "--seed",
+        "42",
+        "--resume-ckpt",
+        q_ckpt.to_str().unwrap(),
+        "--out",
+        q_out2.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert!(
+        q_res2.contains("start_step=2 steps_executed=2 end_step=4"),
+        "unexpected Metal QLoRA resume: {q_res2}"
+    );
+    let q_before = parse_kv(&q_res1, "diag_loss_before=");
+    let q_after = parse_kv(&q_res2, "diag_loss_after=");
+    assert!(
+        q_after < q_before,
+        "Metal NF4 QLoRA loss did not drop: {q_before} -> {q_after}"
+    );
+    let (_eng, loaded_q) = load_hf_engine_with_any_lora(&model_dir, &q_out2).unwrap();
+    assert_eq!(loaded_q.schema_version(), "tv-lora-v2");
+    assert_eq!(loaded_q.target_count(), 14);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -377,6 +377,7 @@ pub struct CudaResidentDecodeSession {
     pub(crate) sm: SmVersion,
     pub(crate) precision: CudaResidentPrecision,
     pub(crate) spec: CudaResidentSpec,
+    pub(crate) kv_capacity: usize,
     pub(crate) stream: usize,
     module: usize,
     funcs: ResidentCudaFuncs,
@@ -626,17 +627,20 @@ impl CudaResidentDecodeSession {
             let d_lm_head =
                 alloc.upload_linear(lm_head_w, spec.hidden_dim, spec.vocab_size, precision)?;
 
-            let half_dim = spec.head_dim / 2;
-            let inv_freqs: Vec<f32> = (0..half_dim)
-                .map(|i| 1.0_f32 / spec.rope_theta.powf((2 * i) as f32 / spec.head_dim as f32))
-                .collect();
+            let inv_freqs = crate::cuda_resident_1m::compute_cuda_yarn_inv_freqs_f32(
+                spec.head_dim,
+                spec.rope_theta,
+                spec.max_seq_len,
+            );
             let d_inv_freqs = alloc.upload_f32(&inv_freqs)?;
             let d_zero_bias = alloc.alloc_zeroed(256)?;
             let d_step_state = alloc.alloc_zeroed(16)?;
 
             let q_dim = spec.q_dim();
             let kv_dim = spec.kv_dim();
-            let kv_cache_bytes = spec.max_seq_len.saturating_mul(kv_dim).saturating_mul(2);
+            let init_kv_cap =
+                crate::cuda_resident_1m::initial_cuda_kv_capacity_for_1m(spec.max_seq_len);
+            let kv_cache_bytes = init_kv_cap.saturating_mul(kv_dim).saturating_mul(2);
 
             let mut dev_layers = Vec::with_capacity(layers.len());
             for layer in layers {
@@ -739,6 +743,8 @@ impl CudaResidentDecodeSession {
             }) => {
                 let vram_bytes = alloc.total_bytes;
                 let allocations = alloc.ptrs;
+                let kv_capacity =
+                    crate::cuda_resident_1m::initial_cuda_kv_capacity_for_1m(spec.max_seq_len);
                 let split_kv_splits = resolve_split_kv_splits(spec.max_seq_len);
                 Self {
                     driver,
@@ -746,6 +752,7 @@ impl CudaResidentDecodeSession {
                     sm,
                     precision,
                     spec,
+                    kv_capacity,
                     stream,
                     module,
                     funcs,
@@ -1534,8 +1541,80 @@ impl CudaResidentDecodeSession {
             .memcpy_htod_async(self.d_step_state, &buf, self.stream)
     }
 
+    /// Dynamically grows GPU KV buffers (`4096 -> 8192 -> ... -> max_seq_len`) on demand via
+    /// device-to-device copy (`cuMemcpyDtoDAsync`), preserving all existing KV entries bit-exact
+    /// and invalidating stale captured CUDA Graphs whenever buffer addresses change.
+    pub(crate) fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
+        if needed_tokens <= self.kv_capacity {
+            return Ok(());
+        }
+        let new_cap = crate::cuda_resident_1m::next_growing_cuda_kv_capacity(
+            self.kv_capacity,
+            needed_tokens,
+            self.spec.max_seq_len,
+        )?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.driver.synchronize_stream(self.stream)?;
+        let row_bytes = self.spec.kv_dim().saturating_mul(2);
+        let old_bytes = self.kv_capacity.saturating_mul(row_bytes);
+        let new_bytes = new_cap.saturating_mul(row_bytes);
+        let mut new_kvs = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let nk = self.driver.alloc_device_bytes(new_bytes.max(256))?;
+            let nv = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = self.driver.free_device_bytes(nk);
+                    for (ak, av) in new_kvs {
+                        let _ = self.driver.free_device_bytes(ak);
+                        let _ = self.driver.free_device_bytes(av);
+                    }
+                    return Err(e);
+                }
+            };
+            if old_bytes > 0 {
+                self.driver
+                    .memcpy_dtod_async(nk, layer.k_cache, old_bytes, self.stream)?;
+                self.driver
+                    .memcpy_dtod_async(nv, layer.v_cache, old_bytes, self.stream)?;
+            }
+            new_kvs.push((nk, nv));
+        }
+        self.driver.synchronize_stream(self.stream)?;
+        for (layer, (nk, nv)) in self.layers.iter_mut().zip(new_kvs) {
+            let old_k = layer.k_cache;
+            let old_v = layer.v_cache;
+            layer.k_cache = nk;
+            layer.v_cache = nv;
+            self.allocations.retain(|&p| p != old_k && p != old_v);
+            self.allocations.push(nk);
+            self.allocations.push(nv);
+            let _ = self.driver.free_device_bytes(old_k);
+            let _ = self.driver.free_device_bytes(old_v);
+        }
+        let delta = new_bytes.saturating_sub(old_bytes) * 2 * self.layers.len();
+        self.vram_bytes = self.vram_bytes.saturating_add(delta);
+        self.kv_capacity = new_cap;
+        if self.graph_exec_argmax != 0 {
+            self.driver.graph_exec_destroy(self.graph_exec_argmax);
+            self.graph_exec_argmax = 0;
+        }
+        if self.graph_exec_logits != 0 {
+            self.driver.graph_exec_destroy(self.graph_exec_logits);
+            self.graph_exec_logits = 0;
+        }
+        Ok(())
+    }
+
+    /// Returns the currently allocated physical KV capacity in tokens (grows dynamically up to `spec.max_seq_len`).
+    #[must_use]
+    pub const fn kv_capacity(&self) -> usize {
+        self.kv_capacity
+    }
+
     /// Runs one autoregressive token step on GPU and copies back the full `[vocab_size]` FP32 logits.
     pub fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.ensure_kv_capacity(pos + 1)?;
         self.driver.set_current_context(self.primary_ctx)?;
         self.upload_step_state(token_id, pos)?;
         if self.graph_exec_logits != 0 {
@@ -1554,6 +1633,7 @@ impl CudaResidentDecodeSession {
     /// Runs one autoregressive token step + GPU argmax in a single CUDA Graph launch, copying back
     /// only 4 bytes (`u32` token ID).
     pub fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.ensure_kv_capacity(pos + 1)?;
         self.driver.set_current_context(self.primary_ctx)?;
         self.upload_step_state(token_id, pos)?;
         if self.graph_exec_argmax != 0 {
