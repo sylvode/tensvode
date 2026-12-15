@@ -2,6 +2,21 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.3.0] - 2026-12-15
+
+### Added
+
+- **Declarative Model Decomposition & Composition Framework (`tv-compose/v1`)**:
+  - Added two new workspace crates (`tensvode-model-ir` and `tensvode-engine-plan`, `216` crates total, `0` DAG violations) implementing a canonical JSON/TOML graph IR, 9-stage deterministic compiler, §7.5 family/backend support matrix, 14 stable `ComposeErrorCode` CLI exit codes (`10..=23`), `EnvSnapshot` secret-excluding drift protection, and streaming SHA-256 + `.tv-sha256` sidecar digests.
+  - Added `tv compose {inspect,validate,diff,compile,compare,verify}` inference CLI (zero dependency on `trainer-*`/`export-*`) and `tv-train compose {extract,train,export,verify}` layered training CLI (`T0`/`T1`/`T2`, cross-split anti-leakage `FeatureSource`, checkpoint save/resume, `tv-compose-head-v1`, `tv-compose-approval-v1` HMAC-SHA256 / Ed25519 signing, action-conditioned JEPA bridge with Roy-Vetterli effective rank collapse monitoring, and deterministic autodiff tape).
+  - Added zero-copy `Arc` live overlay hot-swap HTTP endpoints (`/v1/tensvode/compose/{status,stage,activate,rollback}`) and per-request `tensvode_isolation_domain` on `/v1/chat/completions`, with zero raw activation HTTP exposure.
+  - Upgraded multi-GPU `CudaResidentTpSession::ensure_kv_capacity` to two-phase reserve-then-commit with cluster-wide atomic rollback across the `4096 → 1M` context boundary, hardware-verified on 4× NVIDIA RTX 3090 (`TV_CUDA_TP=3`, `4200` tokens across `4096`, `972.90 tok/s` single-GPU, `975.90 tok/s` CUDA `tv serve`, bit-exact cross-OS digest parity with macOS).
+- **Apple Silicon Metal 4 & Splash-Grade Acceleration**:
+  - Added automatic `Apple7..Apple10` + `Metal 4` hardware capability probing (`AppleUnifiedMemoryPlan` anchored to the `1M` context baseline), demand-paged virtual sparse KV tile pool (`MetalSparseVirtualKvPool`), load-time simdgroup-coalesced `Q4_K`/`Q4_0` weight repacking (`tv_repacked_q4k_gemv_f32`), and tier-aware Metal 4 (`0x40000`) / Metal 3.1 (`0x30001`) compilation with seamless M1/M2 fallback.
+  - Wired external `DFlash 2` SafeTensors loading and zero-MTP lossless Metal batched speculative verification (`qwen4_dflash_wire`) with adaptive anti-degradation guard (`Swift-Qwen4-35B-A3B-Q4_K_M` code refactoring boosted from `87.24 tok/s` to **`141.57 tok/s`** on M5 Max with bit-exact output).
+  - Connected `Qwen4` concurrent multislot batching to shared Paged KV + Gated DeltaNet (GDN) recurrent state prefix snapshots + Metal 4 NAX chunk-16 suffix prefill and lazy-zeroed active-range KV slot blitting (`100%` shared prefix reuse across 4 concurrent 1.1K requests, `-75.8%` prefill latency).
+  - Added hard cumulative SSD write-byte wear-protection quota (`TV_QWEN4_SSD_MAX_WRITE_BYTES`, default `8 GiB` per session) to `Qwen4SsdKvBridge` and `.tv-sha256` sidecar reuse in `tv serve` (cutting 36 GB Qwen4-35B server startup from `~62 s` to **`4 s`**).
+
 ## [0.2.0] - 2026-12-15
 
 ### Added

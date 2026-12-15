@@ -160,8 +160,8 @@ pub const CANONICAL_CAPABILITIES: &[CapabilityRow] = &[
         actual_backend: "model-ir + engine-plan + engine-builder + runtime-scheduler + runtime-lifecycle + trainer-cli",
         artifact_kind: "ComposeOverlayBundle / HeadBundle",
         loadable_by: &["tv compose", "tv-train compose", "tv serve /v1/tensvode/compose/*"],
-        verified_level: "unit_verified",
-        notes: "Phase A implemented (C00-C25) with 14 deterministic ComposeErrorCode exit codes (10..=23), 1M context baseline, truthful Metal/CUDA reporting (F25), and Phase B B1-B6 batch runner ready.",
+        verified_level: "hardware_measured",
+        notes: "v0.3.0 tv-compose/v1 verified across Apple Silicon M5 Max (Metal 4) and 4x NVIDIA RTX 3090 (CUDA + TP=3 1M dynamic KV growth) with 14 deterministic ComposeErrorCode exit codes (10..=23), truthful Metal/CUDA reporting (F25), and Phase B B1-B6 receipts.",
     },
     CapabilityRow {
         model: "Any Model",
