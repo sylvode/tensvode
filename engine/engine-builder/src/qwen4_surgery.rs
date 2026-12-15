@@ -266,18 +266,30 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
         ));
     }
 
-    let out_norm_loc = reader
-        .tensor_info("output_norm.weight")
-        .ok_or(CoreError::ArtifactCorrupted(
-            "strict Qwen4 GGUF missing output_norm.weight",
-        ))?;
-    if out_norm_loc.dims != [hidden_dim] {
-        return Err(CoreError::InvalidLayout(
-            "strict Qwen4 output_norm.weight length mismatch with hidden_dim",
+    let hc_streams = derive_hc_stream_count(&reader, hidden_dim);
+    if let Some(out_norm_loc) = reader.tensor_info("output_norm.weight") {
+        if out_norm_loc.dims != [hidden_dim] {
+            return Err(CoreError::InvalidLayout(
+                "strict Qwen4 output_norm.weight length mismatch with hidden_dim",
+            ));
+        }
+    } else if let Some(out_hc_norm_loc) = reader.tensor_info("output_hc_norm.weight") {
+        let expected_hc_dim = hidden_dim.saturating_mul(hc_streams.max(1));
+        if out_hc_norm_loc.dims.len() != 1
+            || out_hc_norm_loc.dims[0] == 0
+            || out_hc_norm_loc.dims[0] % hidden_dim != 0
+            || out_hc_norm_loc.dims[0] != expected_hc_dim
+        {
+            return Err(CoreError::InvalidLayout(
+                "strict Qwen4 output_hc_norm.weight length mismatch with hidden_dim * hc_streams",
+            ));
+        }
+    } else {
+        return Err(CoreError::ArtifactCorrupted(
+            "strict Qwen4 GGUF missing output_norm.weight or output_hc_norm.weight",
         ));
     }
 
-    let hc_streams = derive_hc_stream_count(&reader, hidden_dim);
     let mut hc_present = reader.tensor_info("output_hc.weight").is_some()
         || reader.tensor_info("output_hc_norm.weight").is_some();
     let mut ple_layers = 0_usize;
@@ -302,7 +314,10 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
 
         // Mixer classification & partial-tensor rejection.
         let has_ssm_out = reader.tensor_info(&format!("{p}.ssm_out.weight")).is_some();
-        let has_qkv = reader.tensor_info(&format!("{p}.attn_qkv.weight")).is_some();
+        let has_qkv = reader.tensor_info(&format!("{p}.attn_qkv.weight")).is_some()
+            || reader
+                .tensor_info(&format!("{p}.attn_qkv_gate.weight"))
+                .is_some();
         let has_q = reader.tensor_info(&format!("{p}.attn_q.weight")).is_some();
         let has_k = reader.tensor_info(&format!("{p}.attn_k.weight")).is_some();
         let has_v = reader.tensor_info(&format!("{p}.attn_v.weight")).is_some();
