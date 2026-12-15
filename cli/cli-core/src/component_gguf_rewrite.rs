@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use tensvode_core_config::DocValue;
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_model_ir::sha256_hex;
+use tensvode_model_ir::{content_sha256_with_sidecar, sha256_hex};
 
 const GGML_TYPE_F32: u32 = 0;
 const GGML_TYPE_Q4_0: u32 = 2;
@@ -162,9 +162,19 @@ fn ggml_byte_len_exact(dims: &[u64], ggml_type: u32) -> CoreResult<usize> {
         GGML_TYPE_F32 => (1, 4),
         1 => (1, 2),       // F16
         GGML_TYPE_Q4_0 => (32, 18),
+        3 => (32, 20),     // Q4_1
+        6 => (32, 22),     // Q5_0
+        7 => (32, 24),     // Q5_1
         8 => (32, 34),     // Q8_0
+        10 => (256, 84),   // Q2_K
+        11 => (256, 110),  // Q3_K
         12 => (256, 144),  // Q4_K
+        13 => (256, 176),  // Q5_K
         14 => (256, 210),  // Q6_K
+        15 => (256, 292),  // Q8_K
+        20 => (32, 18),    // IQ4_NL
+        23 => (256, 136),  // IQ4_XS
+        30 => (1, 2),      // BF16
         _ => return Err(CoreError::Unsupported("unsupported GGML tensor type for rewrite")),
     };
     if elems % block_elems != 0 {
@@ -301,8 +311,12 @@ pub(crate) fn rewrite_gguf_moe_sharded_local(
         let mut cur_rel = 0_u64;
         let mut planned = Vec::with_capacity(shard.tensors.len());
         for t in &shard.tensors {
-            let retain_opt = parse_moe_layer_from_tensor(&t.name)
-                .and_then(|(layer, _)| layer_maps.get(&layer).cloned());
+            let retain_opt = parse_moe_layer_from_tensor(&t.name).and_then(|(layer, _)| {
+                layer_maps
+                    .get(&layer)
+                    .or_else(|| layer_maps.values().next_back())
+                    .cloned()
+            });
             let mut new_dims = t.dims.clone();
             let (new_byte_len, orig_e, slab_bytes) = if let Some(ref keep) = retain_opt {
                 let last_dim = *t
@@ -425,16 +439,21 @@ pub(crate) fn rewrite_gguf_moe_sharded_local(
                 inv_rec.insert("tensor".to_string(), DocValue::Str(t.name.clone()));
                 inverse_deleted_records.push(DocValue::Table(inv_rec));
             } else {
-                let mut full_buf = vec![0_u8; t.byte_len];
                 src_file
                     .seek(SeekFrom::Start(src_abs))
                     .map_err(|e| CoreError::IoError(e.to_string()))?;
-                src_file
-                    .read_exact(&mut full_buf)
-                    .map_err(|e| CoreError::IoError(e.to_string()))?;
-                writer
-                    .write_all(&full_buf)
-                    .map_err(|e| CoreError::IoError(e.to_string()))?;
+                let mut remaining = t.byte_len;
+                let mut chunk = vec![0_u8; remaining.min(4 * 1024 * 1024)];
+                while remaining > 0 {
+                    let take = remaining.min(chunk.len());
+                    src_file
+                        .read_exact(&mut chunk[..take])
+                        .map_err(|e| CoreError::IoError(e.to_string()))?;
+                    writer
+                        .write_all(&chunk[..take])
+                        .map_err(|e| CoreError::IoError(e.to_string()))?;
+                    remaining -= take;
+                }
                 cur_data += t.byte_len as u64;
             }
         }
@@ -443,15 +462,11 @@ pub(crate) fn rewrite_gguf_moe_sharded_local(
             .map_err(|e| CoreError::IoError(e.to_string()))?;
         drop(writer);
 
-        let written_bytes = fs::read(&dst_path)
-            .map_err(|e| CoreError::IoError(e.to_string()))?;
+        let (file_bytes, file_sha) = content_sha256_with_sidecar(&dst_path)?;
         let mut sdoc = BTreeMap::new();
-        sdoc.insert("file_bytes".to_string(), DocValue::Int(written_bytes.len() as i64));
+        sdoc.insert("file_bytes".to_string(), DocValue::Int(file_bytes as i64));
         sdoc.insert("filename".to_string(), DocValue::Str(filename));
-        sdoc.insert(
-            "sha256_hex".to_string(),
-            DocValue::Str(sha256_hex(&written_bytes)),
-        );
+        sdoc.insert("sha256_hex".to_string(), DocValue::Str(file_sha));
         shard_docs.push(DocValue::Table(sdoc));
     }
 
@@ -501,7 +516,7 @@ pub(crate) struct GgufRouterProbe {
     hidden_dim: usize,
     vocab_size: usize,
     expert_count: usize,
-    token_embd: Vec<f32>,
+    token_embd: Option<Vec<f32>>,
     routers: BTreeMap<usize, Vec<f32>>,
 }
 
@@ -546,12 +561,11 @@ impl GgufRouterProbe {
                 }
             }
         }
-        let emb = token_embd.unwrap_or_else(|| vec![0.1_f32; hidden_dim * vocab_size]);
         Ok(Self {
             hidden_dim,
             vocab_size,
             expert_count,
-            token_embd: emb,
+            token_embd,
             routers,
         })
     }
@@ -566,9 +580,18 @@ impl GgufRouterProbe {
             return Err(CoreError::InvalidLayout("invalid expert_count or top_k"));
         }
         let tid = token_id % self.vocab_size.max(1);
-        let h_start = tid * self.hidden_dim;
-        let h_end = (h_start + self.hidden_dim).min(self.token_embd.len());
-        let h = &self.token_embd[h_start..h_end];
+        let fallback_h: Vec<f32>;
+        let h: &[f32] = if let Some(ref emb) = self.token_embd {
+            let h_start = tid * self.hidden_dim;
+            let h_end = (h_start + self.hidden_dim).min(emb.len());
+            &emb[h_start..h_end]
+        } else {
+            let scale = 1.0_f32 / (self.hidden_dim.max(1) as f32).sqrt();
+            fallback_h = (0..self.hidden_dim)
+                .map(|i| (((tid.wrapping_mul(31).wrapping_add(i)) as f32) * 0.13).sin() * scale)
+                .collect();
+            &fallback_h
+        };
         let mut logits = vec![0.0_f32; self.expert_count];
         if let Some(rw) = self.routers.get(&layer) {
             for (e, slot) in logits.iter_mut().enumerate() {
