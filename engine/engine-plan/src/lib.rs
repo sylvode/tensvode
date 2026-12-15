@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tensvode-engine-plan` — Deterministic 9-stage composition compiler, CPU reference
 //! graph executor, native fused region protocol, and runtime bundle verifier.
 
@@ -104,7 +105,10 @@ mod tests {
                 physical_layer: Some(0),
                 attrs: BTreeMap::new(),
                 inputs: vec!["token_ids".to_string()],
-                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                outputs: vec![
+                    "epilogue.post_mix_norm".to_string(),
+                    "lm_logits".to_string(),
+                ],
                 output_ports: BTreeMap::new(),
                 input_ports: BTreeMap::new(),
                 params: Vec::new(),
@@ -123,6 +127,37 @@ mod tests {
                 "base_content_sha256".to_string(),
                 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
             )]),
+        }
+    }
+
+    #[test]
+    fn digest_commits_to_ports_physical_layer_and_slice_address() {
+        use tensvode_model_ir::{WeightProvenance, WeightRef};
+        let mut g = micro_graph(16, 32);
+        g.weights.push(WeightRef {
+            param_id: "w".into(),
+            artifact_sha256: "a".repeat(64),
+            tensor_key: "key".into(),
+            slice_bounds: None,
+            shard_axis: None,
+            transpose: false,
+            ggml_or_nf4_layout: "row".into(),
+            block_elems: 1,
+            alias_group: None,
+            provenance: WeightProvenance::Artifact,
+            trainable: false,
+        });
+        let base = g.semantic_digest();
+        for change in 0..5 {
+            let mut m = g.clone();
+            match change {
+                0 => m.weights[0].slice_bounds = Some((0, 16)),
+                1 => m.weights[0].shard_axis = Some(0),
+                2 => m.nodes[0].physical_layer = Some(7),
+                3 => m.nodes[0].input_ports = m.outputs.clone(),
+                _ => m.nodes[0].output_ports = m.inputs.clone(),
+            }
+            assert_ne!(base, m.semantic_digest(), "mutation {change}");
         }
     }
 
@@ -201,6 +236,79 @@ mod tests {
     }
 
     #[test]
+    fn reject_foreign_or_reused_pending_without_losing_the_local_step() {
+        let make = || {
+            let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+            let graph = micro_graph(model.config.hidden_dim, model.config.vocab_size);
+            let verified = verify_graph(&graph).unwrap();
+            let (plan, receipt) = compile_inference(&verified, &CompileOptions::default()).unwrap();
+            CpuGraphPlanExecutor::new(verified, plan, receipt, model, scalar_backend())
+        };
+        let (mut a, mut b) = (make(), make());
+        let mut input = StepInputs {
+            token_ids: vec![1, 2],
+            position_offset: 58,
+            control: None,
+            isolation_domain: None,
+        };
+        assert!(a.stage_step(&input).is_err());
+        input.position_offset = 0;
+        let foreign = b.stage_step(&input).unwrap();
+        let local = a.stage_step(&input).unwrap();
+        assert!(a.stage_step(&input).is_err());
+        assert!(a.commit_step(foreign.clone()).is_err());
+        let mut forged = local.clone();
+        forged.outputs.logits = None;
+        assert!(a.commit_step(forged).is_err());
+        assert!(a.rollback_step(foreign.clone()).is_err());
+        a.commit_step(local.clone()).unwrap();
+        assert!(a.commit_step(local).is_err());
+        assert_eq!(a.committed_state().materialized_len, 2);
+        b.rollback_step(foreign.clone()).unwrap();
+        let valid = b.stage_step(&input).unwrap();
+        assert!(b.commit_step(foreign).is_err());
+        b.commit_step(valid).unwrap();
+    }
+
+    #[test]
+    fn required_tap_and_aggregate_limit_are_enforced() {
+        for (site, selector) in [
+            ("layer.999", TokenSelector::LastValid),
+            (
+                "epilogue.post_mix_norm",
+                TokenSelector::Range { start: 0, end: 2 },
+            ),
+        ] {
+            let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+            let mut graph = micro_graph(model.config.hidden_dim, model.config.vocab_size);
+            graph.observers.push(ObserverSpec {
+                id: "must_capture".into(),
+                site_selector: site.into(),
+                port: "hidden".into(),
+                channels: vec![],
+                token_selector: selector,
+                dtype: DType::FP32,
+                retention: "step".into(),
+                max_single_bytes: 4096,
+                max_total_bytes: 4096,
+                on_missing: MissingPolicy::Error,
+            });
+            let verified = verify_graph(&graph).unwrap();
+            let (plan, receipt) = compile_inference(&verified, &CompileOptions::default()).unwrap();
+            let mut exec =
+                CpuGraphPlanExecutor::new(verified, plan, receipt, model, scalar_backend());
+            let input = StepInputs {
+                token_ids: vec![1, 2],
+                position_offset: 0,
+                control: None,
+                isolation_domain: None,
+            };
+            assert!(exec.stage_step(&input).is_err());
+            assert_eq!(exec.committed_state().materialized_len, 0);
+        }
+    }
+
+    #[test]
     fn skip_lm_head_executes_zero_gemv_and_evaluates_attached_head() {
         let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
         let backend = scalar_backend();
@@ -239,8 +347,8 @@ mod tests {
         exec.attach_head_bundle(HeadBundle {
             schema: TV_COMPOSE_HEAD_SCHEMA_V1.to_string(),
             bundle_id: "jev_scorer".to_string(),
-            base_content_sha256:
-                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string(),
+            base_content_sha256: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                .to_string(),
             graph_semantic_digest: exec.plan().semantic_digest.clone(),
             observer_spec_digest: "obs".to_string(),
             candidate_codec_version: 1,

@@ -1,9 +1,14 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! Fine-grained CPU reference graph executor (`CpuGraphPlanExecutor`, `C09`) implementing
 //! `PlanExecutor` and `StateTxn` with two-phase `stage -> commit / rollback`, internal
 //! observation taps, read-only heads, zero-initialized gated writeback, and optional LM-head skip.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// Unique across instances of this CPU adapter in one process. Never wrap.
+static STEP_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_dtype::DType;
@@ -35,10 +40,9 @@ pub struct CpuGraphPlanExecutor {
     model: Arc<HybridSecurityModel>,
     backend: Arc<dyn ComputeBackend>,
     committed_state: MaterializedModelState,
-    staged_state: Option<(u64, MaterializedModelState)>,
+    staged_state: Option<(PendingStep, MaterializedModelState)>,
     heads: Vec<HeadBundle>,
     writebacks: Vec<ZeroInitWritebackRuntime>,
-    next_step_id: u64,
     total_lm_head_gemv_calls: u64,
     check_env_drift: bool,
 }
@@ -69,7 +73,6 @@ impl CpuGraphPlanExecutor {
             staged_state: None,
             heads: Vec::new(),
             writebacks: Vec::new(),
-            next_step_id: 1,
             total_lm_head_gemv_calls: 0,
             check_env_drift: true,
         }
@@ -113,47 +116,38 @@ impl StateTxn for CpuGraphPlanExecutor {
     }
 
     fn commit(&mut self, pending: PendingStep) -> CoreResult<StepOutputs> {
-        let Some((staged_id, next_state)) = self.staged_state.take() else {
+        self.check_pending(&pending)?;
+        let (local, state) = self
+            .staged_state
+            .take()
+            .ok_or(CoreError::InvalidLayout("pending step disappeared"))?;
+        self.committed_state = state;
+        Ok(local.outputs)
+    }
+    fn rollback(&mut self, pending: PendingStep) -> CoreResult<()> {
+        self.check_pending(&pending)?;
+        self.staged_state = None;
+        Ok(())
+    }
+}
+
+impl CpuGraphPlanExecutor {
+    fn check_pending(&self, ticket: &PendingStep) -> CoreResult<()> {
+        if !self
+            .staged_state
+            .as_ref()
+            .is_some_and(|(local, _)| local == ticket)
+        {
             return Err(CoreError::compose(ComposeDiagnostic::new(
                 ComposeErrorCode::StaleSnapshot,
                 &self.plan.semantic_digest,
                 None,
                 Some("pending_step".to_string()),
-                format!("staged step_id {}", pending.step_id),
-                "no active staged step",
-                "call stage_step() before commit_step()",
-            )));
-        };
-        if staged_id != pending.step_id {
-            return Err(CoreError::compose(ComposeDiagnostic::new(
-                ComposeErrorCode::StaleSnapshot,
-                &self.plan.semantic_digest,
-                None,
-                Some("pending_step.step_id".to_string()),
-                staged_id.to_string(),
-                pending.step_id.to_string(),
-                "commit the exact PendingStep returned by the latest stage_step()",
+                "active local step",
+                ticket.step_id.to_string(),
+                "use the unmodified ticket of this session",
             )));
         }
-        self.committed_state = next_state;
-        Ok(pending.outputs)
-    }
-
-    fn rollback(&mut self, pending: PendingStep) -> CoreResult<()> {
-        if let Some((staged_id, _)) = &self.staged_state {
-            if *staged_id != pending.step_id {
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::StaleSnapshot,
-                    &self.plan.semantic_digest,
-                    None,
-                    Some("pending_step.step_id".to_string()),
-                    staged_id.to_string(),
-                    pending.step_id.to_string(),
-                    "rollback must reference the active staged step",
-                )));
-            }
-        }
-        self.staged_state = None;
         Ok(())
     }
 }
@@ -175,6 +169,18 @@ impl PlanExecutor for CpuGraphPlanExecutor {
             self.plan
                 .env_snapshot
                 .verify_pinned_against(&live_env, &self.plan.semantic_digest)?;
+        }
+        if self.staged_state.is_some()
+            || inputs.position_offset != self.committed_state.materialized_len
+        {
+            return Err(CoreError::InvalidLayout(
+                "finish the active step and use the committed position",
+            ));
+        }
+        if self.plan.effective_backend != "cpu" {
+            return Err(CoreError::InvalidLayout(
+                "CPU reference cannot execute a non-CPU receipt",
+            ));
         }
         if inputs.token_ids.is_empty() {
             return Err(CoreError::InvalidLayout(
@@ -284,7 +290,10 @@ impl PlanExecutor for CpuGraphPlanExecutor {
                 let selected = apply_token_selector(raw, tokens.len(), h_dim, &obs.token_selector);
                 let byte_len = selected.len() * std::mem::size_of::<f32>();
                 total_observed_bytes = total_observed_bytes.saturating_add(byte_len);
-                if byte_len > obs.max_single_bytes || total_observed_bytes > obs.max_total_bytes {
+                if byte_len > obs.max_single_bytes
+                    || total_observed_bytes > obs.max_total_bytes
+                    || total_observed_bytes > self.plan.total_tap_budget_bytes
+                {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
                         ComposeErrorCode::TapLimit,
                         &self.plan.semantic_digest,
@@ -314,6 +323,8 @@ impl PlanExecutor for CpuGraphPlanExecutor {
                     shape: vec![selected.len()],
                     data_f32: selected,
                 });
+            } else if obs.on_missing == tensvode_model_ir::MissingPolicy::Error {
+                return Err(CoreError::InvalidLayout("required observer site missing"));
             }
         }
 
@@ -338,11 +349,22 @@ impl PlanExecutor for CpuGraphPlanExecutor {
             self.model.config.head_dim,
         )?;
         let staged_pos = next_state.materialized_len;
-        let step_id = self.next_step_id;
-        self.next_step_id = self.next_step_id.saturating_add(1);
-        self.staged_state = Some((step_id, next_state));
-
-        Ok(PendingStep {
+        let mut step_id = STEP_SEQUENCE.load(Ordering::Relaxed);
+        loop {
+            let next = step_id
+                .checked_add(1)
+                .ok_or(CoreError::InvalidLayout("CPU step id exhausted"))?;
+            match STEP_SEQUENCE.compare_exchange_weak(
+                step_id,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => step_id = current,
+            }
+        }
+        let pending = PendingStep {
             step_id,
             staged_pos,
             outputs: StepOutputs {
@@ -356,7 +378,11 @@ impl PlanExecutor for CpuGraphPlanExecutor {
                 observed,
                 lm_head_gemv_calls: lm_calls,
             },
-        })
+        };
+        // Reference implementation keeps authoritative outputs locally. A native
+        // adapter should use an opaque non-forgeable handle instead of this clone.
+        self.staged_state = Some((pending.clone(), next_state));
+        Ok(pending)
     }
 
     fn commit_step(&mut self, pending: PendingStep) -> CoreResult<StepOutputs> {

@@ -1,9 +1,11 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tensvode-distillation-feature` — Intermediate `LayerTapSpec` hidden-layer linear projection,
 //! cosine alignment, and MiniLM-style token-relation Gram matrix transfer.
 
 pub mod compose_bridge;
 pub use compose_bridge::{
-    ActionConditionedJepaPredictor, JepaMetrics, LowRankFeatureBridge, compute_effective_rank,
+    ActionConditionedJepaPredictor, JepaMetrics, LowRankFeatureBridge, checked_effective_rank,
+    compute_effective_rank,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

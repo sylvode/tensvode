@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tensvode-distillation-kl` — Temperature-scaled Forward KL, Reverse KL, JSD, and Top-K +
 //! residual-tail-bucket sparse KL with exact analytical student logit gradients.
 
@@ -98,10 +99,8 @@ pub fn distill_kl_loss_and_grad(
     }
 }
 
-/// Exact sparse Top-K + residual-tail-bucket KL divergence:
-/// Given `topk_indices` and `topk_probs` ($\sum_{k} p_k \le 1$), treats all remaining $V - K$ tokens
-/// as a single pooled tail event with teacher mass $p_{\text{tail}} = \max(0, 1 - \sum_k p_k)$ and student mass
-/// $q_{\text{tail}} = \max(10^{-300}, 1 - \sum_k q_k)$ so probability conservation is 100% exact!
+/// Forward KL after pooling non-Top-K tokens into one tail event.
+/// Evaluate the tail mass in log space, including when its complement rounds to 1.
 pub fn sparse_topk_residual_kl_and_grad(
     topk_indices: &[usize],
     topk_teacher_probs: &[f64],
@@ -112,52 +111,74 @@ pub fn sparse_topk_residual_kl_and_grad(
     if topk_indices.len() != topk_teacher_probs.len()
         || v == 0
         || topk_indices.len() > v
+        || !temperature.is_finite()
         || temperature <= 0.0
+        || student_logits.iter().any(|x| !x.is_finite())
     {
-        return Err(CoreError::InvalidLayout(
-            "invalid inputs to sparse_topk_residual_kl_and_grad",
-        ));
+        return Err(CoreError::InvalidLayout("invalid sparse KL inputs"));
     }
-    let (log_qs, qs) = log_softmax_temp(student_logits, temperature);
     let mut is_topk = vec![false; v];
-    let mut p_top_sum = 0.0_f64;
-    let mut q_top_sum = 0.0_f64;
-    let mut kl = 0.0_f64;
-
-    for (&idx, &pt) in topk_indices.iter().zip(topk_teacher_probs.iter()) {
-        if idx >= v || is_topk[idx] || pt < 0.0 {
+    let mut p_sum = 0.0;
+    for (&i, &p) in topk_indices.iter().zip(topk_teacher_probs) {
+        if i >= v || is_topk[i] || !(0.0..=1.0).contains(&p) {
             return Err(CoreError::InvalidLayout(
-                "duplicate or out-of-range topk index",
+                "invalid teacher token or probability",
             ));
         }
-        is_topk[idx] = true;
-        p_top_sum += pt;
-        q_top_sum += qs[idx];
-        if pt > 0.0 {
-            kl += pt * (pt.ln() - log_qs[idx]);
-        }
+        is_topk[i] = true;
+        p_sum += p;
     }
-
-    let p_tail = (1.0 - p_top_sum).max(0.0);
-    let q_tail = (1.0 - q_top_sum).max(1e-15);
+    // Accommodate roundoff when reconstructing probabilities from f32 log targets.
+    const MASS_EPS: f64 = 1e-6;
+    let full = topk_indices.len() == v;
+    if p_sum > 1.0 + MASS_EPS || (full && (p_sum - 1.0).abs() > MASS_EPS) {
+        return Err(CoreError::InvalidLayout(
+            "inconsistent teacher probability mass",
+        ));
+    }
+    let normalizer = if full || p_sum > 1.0 { p_sum } else { 1.0 };
+    let p_tail = 1.0 - p_sum / normalizer;
+    let max_z = student_logits
+        .iter()
+        .copied()
+        .fold(f32::NEG_INFINITY, f32::max);
+    let centered: Vec<f64> = student_logits
+        .iter()
+        .map(|&x| (f64::from(x) - f64::from(max_z)) / temperature)
+        .collect();
+    let log_z = centered.iter().map(|x| x.exp()).sum::<f64>().ln();
+    let mut kl = 0.0;
+    let mut grad: Vec<f64> = centered.iter().map(|&x| (x - log_z).exp()).collect();
+    for (&i, &p) in topk_indices.iter().zip(topk_teacher_probs) {
+        let target = p / normalizer;
+        if target > 0.0 {
+            kl += target * (target.ln() - (centered[i] - log_z));
+        }
+        grad[i] -= target;
+    }
     if p_tail > 0.0 {
-        kl += p_tail * (p_tail / q_tail).ln();
-    }
-
-    // Exact gradient wrt student_logits:
-    // For i in TopK: T * (q_i - p_i)
-    // For i in Tail: T * q_i * (1 - p_tail / q_tail) = T * (q_i - p_tail * (q_i / q_tail))
-    let mut grad = vec![0.0_f64; v];
-    for i in 0..v {
-        if !is_topk[i] {
-            grad[i] = temperature * qs[i] * (1.0 - p_tail / q_tail);
+        let tail = (0..v).filter(|&i| !is_topk[i]);
+        let max_tail = tail
+            .clone()
+            .map(|i| student_logits[i])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let shifted = |i: usize| (f64::from(student_logits[i]) - f64::from(max_tail)) / temperature;
+        let tail_norm = tail.clone().map(|i| shifted(i).exp()).sum::<f64>().ln();
+        let log_q_tail = (f64::from(max_tail) - f64::from(max_z)) / temperature + tail_norm - log_z;
+        kl += p_tail * (p_tail.ln() - log_q_tail);
+        // Use a conditional softmax over tail logits without dividing by a tiny mass.
+        for i in tail {
+            grad[i] -= p_tail * (shifted(i) - tail_norm).exp();
         }
     }
-    for (&idx, &pt) in topk_indices.iter().zip(topk_teacher_probs.iter()) {
-        grad[idx] = temperature * (qs[idx] - pt);
+    for g in &mut grad {
+        *g *= temperature;
     }
-
-    Ok((kl * temperature * temperature, grad))
+    let loss = kl * temperature * temperature;
+    if !loss.is_finite() || grad.iter().any(|g| !g.is_finite()) {
+        return Err(CoreError::InvalidLayout("non-finite sparse KL result"));
+    }
+    Ok((loss, grad))
 }
 
 fn log_softmax_temp(logits: &[f32], temperature: f64) -> (Vec<f64>, Vec<f64>) {
@@ -223,5 +244,55 @@ mod tests {
             let fd = (lp - lm) / (2.0 * f64::from(eps));
             assert!((g_sp[check_idx] - fd).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn one_tail_matches_dense_when_top_mass_rounds_to_one() {
+        for delta in [5.0, 50.0, 1000.0] {
+            for temp in [0.5, 1.0, 2.0] {
+                let logits = [delta, 0.0];
+                let (ld, gd) =
+                    distill_kl_loss_and_grad(&[0., 0.], &logits, temp, KlDirection::ForwardKl)
+                        .unwrap();
+                let (ls, gs) =
+                    sparse_topk_residual_kl_and_grad(&[0], &[0.5], &logits, temp).unwrap();
+                assert!((ls - ld).abs() < 1e-10);
+                assert!(gs.iter().zip(gd).all(|(s, d)| (s - d).abs() < 1e-12));
+            }
+        }
+    }
+
+    #[test]
+    fn tail_gradient_survives_underflow_and_is_shift_invariant() {
+        let logits = [1000.0, 0.0, 2.0, 1.0];
+        let loss = |z: &[f32]| sparse_topk_residual_kl_and_grad(&[0], &[0.75], z, 1.0).unwrap();
+        let (base, g) = loss(&logits);
+        let (shifted, gs) = loss(&logits.map(|x| x + 10.0));
+        assert_eq!(base, shifted);
+        assert_eq!(g, gs);
+        assert!(g.iter().sum::<f64>().abs() < 1e-12);
+        for i in 0..logits.len() {
+            let mut l = logits;
+            let mut r = logits;
+            l[i] -= 1.0 / 1024.0;
+            r[i] += 1.0 / 1024.0;
+            let fd = (loss(&r).0 - loss(&l).0) * 512.;
+            assert!((fd - g[i]).abs() < 1e-7);
+        }
+    }
+
+    #[test]
+    fn sparse_teacher_validation_and_full_vocabulary() {
+        let loss = sparse_topk_residual_kl_and_grad;
+        for prob in [f64::INFINITY, f64::NAN, -0.1, 1.2] {
+            assert!(loss(&[0], &[prob], &[0., 0.], 1.).is_err());
+        }
+        assert!(loss(&[0], &[0.5], &[0., 0.], f64::NAN).is_err());
+        assert!(loss(&[0], &[0.5], &[0., f32::INFINITY], 1.).is_err());
+        assert!(loss(&[0, 1], &[0.7, 0.4], &[0., 0., 0.], 1.).is_err());
+        assert!(loss(&[0, 1], &[0.3, 0.1], &[0., 0.], 1.).is_err());
+        assert!(loss(&[0, 0], &[0.5, 0.5], &[0., 0.], 1.).is_err());
+        let (l, g) = loss(&[0, 1], &[0.5, 0.5], &[0., 0.], 1.).unwrap();
+        assert!(l.abs() < 1e-12 && g.iter().all(|x| x.abs() < 1e-12));
     }
 }

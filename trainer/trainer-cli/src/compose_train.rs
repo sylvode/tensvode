@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tv-train compose {extract,train,export,verify}` implementation (`C17`, `C18`, `C19`).
 //!
 //! Bridges `engine-plan` / `engine-builder` with `model-head`, `distillation-feature`, and
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use tensvode_autodiff_tape::{ComposeTapeCheckpoint, ranking_loss_and_grad};
 use tensvode_core_config::{DocValue, parse_json_doc, parse_manifest_doc};
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
-use tensvode_distillation_feature::{ActionConditionedJepaPredictor, compute_effective_rank};
+use tensvode_distillation_feature::{ActionConditionedJepaPredictor, checked_effective_rank};
 use tensvode_engine_builder::{PortableScalarBackend, inspect_model_path};
 use tensvode_engine_plan::{
     CompileOptions, CpuGraphPlanExecutor, compile_inference, compile_training, verify_graph,
@@ -23,8 +24,59 @@ use tensvode_model_head::{
 };
 use tensvode_model_ir::{
     ComposeApprovalManifest, DecisionStepRecord, EnvSnapshot, PlanExecutor, StepInputs,
-    TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_DECISION_STEP_SCHEMA_V1, TrainingTier, sha256_hex,
+    TV_COMPOSE_APPROVAL_SCHEMA_V1, TrainingTier, sha256_hex,
 };
+
+// The only executor wired to this CLI is the built-in CPU micro fixture.
+// Version the cache separately so older rows without explicit edge identity cannot be reused.
+const FEATURE_SCHEMA: &str = "tv-tier0-fixture-features-v2";
+const FIXTURE_PROVENANCE: &str = "tier0_fixture_only";
+const OBSERVER: &[u8] = b"epilogue.post_mix_norm:LastValid:fixture-byte-v2";
+// The reference head materializes an N x N f32 identity matrix. Bound it to 4 MiB.
+const MAX_FIXTURE_ACTIONS: usize = 1024;
+
+fn required_string(doc: &DocValue, key: &str) -> CoreResult<String> {
+    doc.get(key)
+        .and_then(DocValue::as_str)
+        .filter(|v| !v.trim().is_empty() && v.trim() == *v)
+        .map(ToOwned::to_owned)
+        .ok_or(CoreError::Config(
+            "missing or malformed step identity or split",
+        ))
+}
+
+fn next_id(doc: &DocValue) -> CoreResult<Option<String>> {
+    match doc.get("next_state_id") {
+        None | Some(DocValue::Null) => Ok(None),
+        Some(_) => required_string(doc, "next_state_id").map(Some),
+    }
+}
+
+fn validate_split(split: &str) -> CoreResult<()> {
+    if !matches!(split, "train" | "val" | "test") {
+        return Err(CoreError::Config("split must be train, val, or test"));
+    }
+    Ok(())
+}
+
+fn fixture_model(args: &[String]) -> CoreResult<&str> {
+    if args.iter().any(|v| v.starts_with("--model="))
+        || args.iter().filter(|v| v.as_str() == "--model").count() > 1
+        || args.last().is_some_and(|v| v == "--model")
+    {
+        return Err(CoreError::Config("expected a single --model tier0"));
+    }
+    let model = find_flag_val(args, "--model").unwrap_or("tier0");
+    if !matches!(
+        model.to_ascii_lowercase().as_str(),
+        "tier0" | "micro" | "tv-micro-sec-hybrid"
+    ) {
+        return Err(CoreError::Config(
+            "compose features currently support the Tier0 fixture only; external weights are not executed",
+        ));
+    }
+    Ok(model)
+}
 
 /// Single extracted frozen feature record stored in `features.jsonl`.
 #[derive(Clone, Debug)]
@@ -36,6 +88,7 @@ pub struct ExtractedFeatureRow {
     pub candidate_count: usize,
     pub outcome_reward: f32,
     pub hidden: Vec<f32>,
+    pub next_state_id: Option<String>,
     pub next_hidden: Option<Vec<f32>>,
 }
 
@@ -70,19 +123,20 @@ impl FeatureSource {
                 doc.get(k)
                     .and_then(DocValue::as_str)
                     .map(ToOwned::to_owned)
-                    .ok_or(CoreError::Config("missing required string in decision step"))
+                    .ok_or(CoreError::Config(
+                        "missing required string in decision step",
+                    ))
             };
-            let schema = doc
-                .get("schema")
-                .and_then(DocValue::as_str)
-                .unwrap_or(TV_DECISION_STEP_SCHEMA_V1)
-                .to_string();
-            let step_id = req_str("step_id")?;
+            let schema = req_str("schema")?;
+            let step_id = required_string(&doc, "step_id")?;
             if !seen_steps.insert(step_id.clone()) {
-                return Err(CoreError::Config("duplicate step_id in decision steps JSONL"));
+                return Err(CoreError::Config(
+                    "duplicate step_id in decision steps JSONL",
+                ));
             }
-            let episode_id = req_str("episode_id")?;
-            let split = req_str("split")?;
+            let episode_id = required_string(&doc, "episode_id")?;
+            let split = required_string(&doc, "split")?;
+            validate_split(&split)?;
             if let Some(prev) = episode_split.insert(episode_id.clone(), split.clone()) {
                 if prev != split {
                     return Err(CoreError::compose(ComposeDiagnostic::new(
@@ -105,7 +159,9 @@ impl FeatureSource {
             for c in cand_arr {
                 candidate_actions.push(
                     c.as_str()
-                        .ok_or(CoreError::Config("candidate_actions element must be string"))?
+                        .ok_or(CoreError::Config(
+                            "candidate_actions element must be string",
+                        ))?
                         .to_string(),
                 );
             }
@@ -116,11 +172,9 @@ impl FeatureSource {
             let outcome_reward = doc
                 .get("outcome_reward")
                 .and_then(DocValue::as_f64)
-                .unwrap_or(0.0) as f32;
-            let next_state_id = doc
-                .get("next_state_id")
-                .and_then(DocValue::as_str)
-                .map(ToOwned::to_owned);
+                .ok_or(CoreError::Config("missing or malformed outcome_reward"))?
+                as f32;
+            let next_state_id = next_id(&doc)?;
             let rec = DecisionStepRecord {
                 schema,
                 step_id,
@@ -139,6 +193,60 @@ impl FeatureSource {
             return Err(CoreError::Config("empty tv-decision-step-v1 JSONL input"));
         }
         Ok(records)
+    }
+
+    /// Resolve by explicit step identity, regardless of physical row order. A missing
+    /// next_state_id denotes no transition. Recheck cached edges against their targets.
+    fn check_rows(&mut self, extracting: bool) -> CoreResult<()> {
+        if self.rows.is_empty() || self.hidden_dim == 0 {
+            return Err(CoreError::ArtifactCorrupted(
+                "empty feature set or hidden dimension",
+            ));
+        }
+        let mut ids = BTreeMap::new();
+        let mut episodes = BTreeMap::new();
+        for (i, r) in self.rows.iter().enumerate() {
+            validate_split(&r.split)?;
+            if ids.insert(r.step_id.clone(), i).is_some()
+                || episodes
+                    .insert(r.episode_id.clone(), r.split.clone())
+                    .is_some_and(|split| split != r.split)
+                || r.candidate_count > MAX_FIXTURE_ACTIONS
+                || r.chosen_index >= r.candidate_count
+                || !r.outcome_reward.is_finite()
+                || r.hidden.len() != self.hidden_dim
+                || !r.hidden.iter().all(|v| v.is_finite())
+            {
+                return Err(CoreError::ArtifactCorrupted(
+                    "invalid feature row, duplicate step, or episode split leakage",
+                ));
+            }
+        }
+        for i in 0..self.rows.len() {
+            let r = &self.rows[i];
+            let expected = if let Some(id) = &r.next_state_id {
+                let j = *ids
+                    .get(id)
+                    .ok_or(CoreError::Config("unknown next_state_id"))?;
+                let target = &self.rows[j];
+                if i == j || target.episode_id != r.episode_id || target.split != r.split {
+                    return Err(CoreError::Config(
+                        "transition must target another step in the same episode and split",
+                    ));
+                }
+                Some(&target.hidden)
+            } else {
+                None
+            };
+            if extracting {
+                self.rows[i].next_hidden = expected.cloned();
+            } else if r.next_hidden.as_ref() != expected {
+                return Err(CoreError::ArtifactCorrupted(
+                    "next_hidden does not match declared transition",
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn save_dir(&self, out_dir: &Path) -> CoreResult<()> {
@@ -161,13 +269,12 @@ impl FeatureSource {
             "observer_spec_digest".to_string(),
             DocValue::Str(self.observer_spec_digest.clone()),
         );
-        meta.insert("row_count".to_string(), DocValue::Int(self.rows.len() as i64));
-        fs::write(
-            out_dir.join("feature_meta.json"),
-            DocValue::Table(meta).to_canonical_json(),
-        )
-        .map_err(|e| CoreError::IoError(format!("write feature_meta.json: {e}")))?;
-
+        meta.insert(
+            "row_count".to_string(),
+            DocValue::Int(self.rows.len() as i64),
+        );
+        meta.insert("schema".into(), DocValue::Str(FEATURE_SCHEMA.into()));
+        meta.insert("fixture_only".into(), DocValue::Bool(true));
         let mut lines = String::new();
         for row in &self.rows {
             let mut m = BTreeMap::new();
@@ -179,7 +286,10 @@ impl FeatureSource {
                 "chosen_index".to_string(),
                 DocValue::Int(row.chosen_index as i64),
             );
-            m.insert("episode_id".to_string(), DocValue::Str(row.episode_id.clone()));
+            m.insert(
+                "episode_id".to_string(),
+                DocValue::Str(row.episode_id.clone()),
+            );
             m.insert(
                 "hidden".to_string(),
                 DocValue::Array(
@@ -189,6 +299,9 @@ impl FeatureSource {
                         .collect(),
                 ),
             );
+            if let Some(id) = &row.next_state_id {
+                m.insert("next_state_id".into(), DocValue::Str(id.clone()));
+            }
             if let Some(ref nh) = row.next_hidden {
                 m.insert(
                     "next_hidden".to_string(),
@@ -204,8 +317,17 @@ impl FeatureSource {
             lines.push_str(&DocValue::Table(m).to_canonical_json());
             lines.push('\n');
         }
+        meta.insert(
+            "rows_sha256".into(),
+            DocValue::Str(sha256_hex(lines.as_bytes())),
+        );
         fs::write(out_dir.join("features.jsonl"), lines)
-            .map_err(|e| CoreError::IoError(format!("write features.jsonl: {e}")))
+            .map_err(|e| CoreError::IoError(format!("write features.jsonl: {e}")))?;
+        fs::write(
+            out_dir.join("feature_meta.json"),
+            DocValue::Table(meta).to_canonical_json(),
+        )
+        .map_err(|e| CoreError::IoError(format!("write feature_meta.json: {e}")))
     }
 
     pub fn load_dir(dir: &Path) -> CoreResult<Self> {
@@ -224,6 +346,14 @@ impl FeatureSource {
             .ok_or(CoreError::ArtifactCorrupted("missing hidden_dim"))?;
         let raw_rows = fs::read_to_string(dir.join("features.jsonl"))
             .map_err(|e| CoreError::IoError(format!("read features.jsonl: {e}")))?;
+        if req("schema")? != FEATURE_SCHEMA
+            || meta.get("fixture_only").and_then(DocValue::as_bool) != Some(true)
+            || req("rows_sha256")? != sha256_hex(raw_rows.as_bytes())
+        {
+            return Err(CoreError::ArtifactCorrupted(
+                "incompatible or damaged feature cache; re-extract",
+            ));
+        }
         let mut rows = Vec::new();
         for line in raw_rows.lines() {
             let t = line.trim();
@@ -236,46 +366,45 @@ impl FeatureSource {
                     .and_then(DocValue::as_array)
                     .ok_or(CoreError::ArtifactCorrupted("missing hidden array"))?,
             )?;
-            let next_hidden = match d.get("next_hidden").and_then(DocValue::as_array) {
-                Some(arr) => Some(parse_f32_array(arr)?),
+            let next_hidden = match d.get("next_hidden") {
+                Some(DocValue::Array(arr)) => Some(parse_f32_array(arr)?),
                 None => None,
+                _ => return Err(CoreError::ArtifactCorrupted("malformed next_hidden")),
             };
             rows.push(ExtractedFeatureRow {
-                step_id: d
-                    .get("step_id")
-                    .and_then(DocValue::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                episode_id: d
-                    .get("episode_id")
-                    .and_then(DocValue::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                split: d
-                    .get("split")
-                    .and_then(DocValue::as_str)
-                    .unwrap_or("train")
-                    .to_string(),
-                chosen_index: d.get("chosen_index").and_then(DocValue::as_usize).unwrap_or(0),
+                step_id: required_string(&d, "step_id")?,
+                episode_id: required_string(&d, "episode_id")?,
+                split: required_string(&d, "split")?,
+                chosen_index: d
+                    .get("chosen_index")
+                    .and_then(DocValue::as_usize)
+                    .ok_or(CoreError::ArtifactCorrupted("missing chosen_index"))?,
                 candidate_count: d
                     .get("candidate_count")
                     .and_then(DocValue::as_usize)
-                    .unwrap_or(2),
+                    .ok_or(CoreError::ArtifactCorrupted("missing candidate_count"))?,
                 outcome_reward: d
                     .get("outcome_reward")
                     .and_then(DocValue::as_f64)
-                    .unwrap_or(0.0) as f32,
+                    .ok_or(CoreError::ArtifactCorrupted("missing outcome_reward"))?
+                    as f32,
                 hidden,
+                next_state_id: next_id(&d)?,
                 next_hidden,
             });
         }
-        Ok(Self {
+        if meta.get("row_count").and_then(DocValue::as_usize) != Some(rows.len()) {
+            return Err(CoreError::ArtifactCorrupted("feature row_count mismatch"));
+        }
+        let mut source = Self {
             base_content_sha256: req("base_content_sha256")?,
             graph_semantic_digest: req("graph_semantic_digest")?,
             observer_spec_digest: req("observer_spec_digest")?,
             hidden_dim,
             rows,
-        })
+        };
+        source.check_rows(false)?;
+        Ok(source)
     }
 }
 
@@ -311,11 +440,13 @@ fn find_flag_val<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn run_compose_extract(args: &[String]) -> CoreResult<String> {
-    let steps_path = find_flag_val(args, "--steps")
-        .ok_or(CoreError::Config("tv-train compose extract requires --steps <jsonl>"))?;
-    let out_dir = find_flag_val(args, "--out")
-        .ok_or(CoreError::Config("tv-train compose extract requires --out <dir>"))?;
-    let model_arg = find_flag_val(args, "--model").unwrap_or("tier0");
+    let steps_path = find_flag_val(args, "--steps").ok_or(CoreError::Config(
+        "tv-train compose extract requires --steps <jsonl>",
+    ))?;
+    let out_dir = find_flag_val(args, "--out").ok_or(CoreError::Config(
+        "tv-train compose extract requires --out <dir>",
+    ))?;
+    let model_arg = fixture_model(args)?;
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model_arg, &env)?;
     let verified = verify_graph(&graph)?;
@@ -331,19 +462,22 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
     // Extract frozen epilogue.post_mix_norm features on tier0/micro reference executor
     let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
     let backend = Arc::new(PortableScalarBackend::default());
-    let mut exec = CpuGraphPlanExecutor::new(verified.clone(), plan, receipt, model.clone(), backend);
-    exec.set_env_drift_check(false);
+    let mut exec =
+        CpuGraphPlanExecutor::new(verified.clone(), plan, receipt, model.clone(), backend);
 
     let mut rows = Vec::with_capacity(steps.len());
     for rec in &steps {
         exec.reset_session(None)?;
+        if rec.prompt_text.is_empty() || rec.prompt_text.len() > 64 {
+            return Err(CoreError::Config(
+                "Tier0 fixture requires 1..=64 prompt bytes; silent truncation disabled",
+            ));
+        }
         let toks: Vec<u32> = rec
             .prompt_text
             .bytes()
-            .take(64)
             .map(|b| u32::from(b) % (model.config.vocab_size as u32).max(1))
             .collect();
-        let toks = if toks.is_empty() { vec![1] } else { toks };
         let pending = exec.stage_step(&StepInputs {
             token_ids: toks,
             position_offset: 0,
@@ -351,13 +485,14 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             isolation_domain: None,
         })?;
         let out = exec.commit_step(pending)?;
-        let full_h = out.final_hidden.unwrap_or_default();
+        let full_h = out
+            .final_hidden
+            .ok_or(CoreError::InvalidLayout("missing final_hidden"))?;
         let h_dim = model.config.hidden_dim;
-        let last_h = if full_h.len() >= h_dim {
-            full_h[full_h.len() - h_dim..].to_vec()
-        } else {
-            vec![0.0_f32; h_dim]
-        };
+        if h_dim == 0 || full_h.is_empty() || full_h.len() % h_dim != 0 || h_dim != idx.hidden_dim {
+            return Err(CoreError::InvalidLayout("invalid final_hidden shape"));
+        }
+        let last_h = full_h[full_h.len() - h_dim..].to_vec();
         rows.push(ExtractedFeatureRow {
             step_id: rec.step_id.clone(),
             episode_id: rec.episode_id.clone(),
@@ -366,26 +501,22 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             candidate_count: rec.candidate_actions.len(),
             outcome_reward: rec.outcome_reward,
             hidden: last_h,
+            next_state_id: rec.next_state_id.clone(),
             next_hidden: None,
         });
     }
-    // Pair consecutive steps within the same episode for action-conditioned JEPA transitions
-    for i in 0..rows.len().saturating_sub(1) {
-        if rows[i].episode_id == rows[i + 1].episode_id {
-            rows[i].next_hidden = Some(rows[i + 1].hidden.clone());
-        }
-    }
-
-    let source = FeatureSource {
+    let mut source = FeatureSource {
         base_content_sha256: idx.content_sha256,
         graph_semantic_digest: verified.semantic_digest().to_string(),
-        observer_spec_digest: sha256_hex(b"epilogue.post_mix_norm:LastValid"),
+        observer_spec_digest: sha256_hex(OBSERVER),
         hidden_dim: model.config.hidden_dim,
         rows,
     };
+    source.check_rows(true)?;
     source.save_dir(Path::new(out_dir))?;
 
     let mut summary = BTreeMap::new();
+    summary.insert("fixture_only".into(), DocValue::Bool(true));
     summary.insert(
         "base_content_sha256".to_string(),
         DocValue::Str(source.base_content_sha256),
@@ -398,20 +529,25 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
         "lm_head_gemv_calls".to_string(),
         DocValue::Int(exec.lm_head_gemv_calls() as i64),
     );
-    summary.insert("rows_extracted".to_string(), DocValue::Int(source.rows.len() as i64));
+    summary.insert(
+        "rows_extracted".to_string(),
+        DocValue::Int(source.rows.len() as i64),
+    );
     summary.insert("status".to_string(), DocValue::Str("ok".to_string()));
     Ok(DocValue::Table(summary).to_canonical_json())
 }
 
 fn run_compose_train(args: &[String]) -> CoreResult<String> {
-    let features_dir = find_flag_val(args, "--features")
-        .ok_or(CoreError::Config("tv-train compose train requires --features <dir>"))?;
-    let out_dir = find_flag_val(args, "--out")
-        .ok_or(CoreError::Config("tv-train compose train requires --out <dir>"))?;
+    let features_dir = find_flag_val(args, "--features").ok_or(CoreError::Config(
+        "tv-train compose train requires --features <dir>",
+    ))?;
+    let out_dir = find_flag_val(args, "--out").ok_or(CoreError::Config(
+        "tv-train compose train requires --out <dir>",
+    ))?;
     let spec_path = find_flag_val(args, "--spec");
     let save_ckpt = find_flag_val(args, "--save-ckpt");
     let resume_ckpt = find_flag_val(args, "--resume-ckpt");
-    let model_arg = find_flag_val(args, "--model").unwrap_or("tier0");
+    let model_arg = fixture_model(args)?;
 
     let mut steps_n = 20_usize;
     let mut lr = 0.05_f32;
@@ -440,17 +576,37 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         }
     }
 
-    // Compile TrainingPlan first to enforce T2' GGUF & GPU custom-node fail-closed rejection!
+    // Explicitly limit training to the CPU fixture until true backend dispatch exists.
     let env = EnvSnapshot::capture_from_process();
-    let (_, graph) = inspect_model_path(model_arg, &env)?;
+    if backend != "cpu"
+        || !matches!(
+            tier,
+            TrainingTier::T0OfflineHead | TrainingTier::T1LatentHead
+        )
+    {
+        return Err(CoreError::Config("fixture trainer supports only CPU T0/T1"));
+    }
+    if !lr.is_finite() || lr <= 0.0 {
+        return Err(CoreError::Config("expected finite positive learning rate"));
+    }
+    let (idx, graph) = inspect_model_path(model_arg, &env)?;
     let verified = verify_graph(&graph)?;
     let train_plan = compile_training(&verified, tier, &backend, &["jev_head.weight".to_string()])?;
 
     let feats = FeatureSource::load_dir(Path::new(features_dir))?;
+    if feats.base_content_sha256 != idx.content_sha256
+        || feats.graph_semantic_digest != verified.semantic_digest()
+        || feats.observer_spec_digest != sha256_hex(OBSERVER)
+        || feats.hidden_dim != idx.hidden_dim
+    {
+        return Err(CoreError::ArtifactVerify(
+            "features do not match expected model, graph, observer or dimensions",
+        ));
+    }
     let train_rows: Vec<&ExtractedFeatureRow> =
         feats.rows.iter().filter(|r| r.split == "train").collect();
     let val_rows: Vec<&ExtractedFeatureRow> =
-        feats.rows.iter().filter(|r| r.split != "train").collect();
+        feats.rows.iter().filter(|r| r.split == "val").collect();
     if train_rows.is_empty() {
         return Err(CoreError::Config("no `train` split rows found in features"));
     }
@@ -461,6 +617,11 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         .max()
         .unwrap_or(2)
         .max(2);
+    if val_rows.iter().any(|r| r.candidate_count > action_dim) {
+        return Err(CoreError::Config(
+            "validation candidate count exceeds trained action dimension",
+        ));
+    }
     let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
     let mut start_step = 0_u64;
     if let Some(rk) = resume_ckpt {
@@ -509,7 +670,8 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
                 }
             }
             if let Some(ref nh) = row.next_hidden {
-                let _ = jepa.train_step(&row.hidden, &cand_basis[row.chosen_index], nh, lr * 0.5)?;
+                let _ =
+                    jepa.train_step(&row.hidden, &cand_basis[row.chosen_index], nh, lr * 0.5)?;
             }
         }
         let avg = step_loss / (train_rows.len() as f32);
@@ -519,12 +681,8 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         loss_end = avg;
     }
 
-    // Holdout accuracy & effective rank collapse audit
-    let eval_slice = if val_rows.is_empty() {
-        &train_rows
-    } else {
-        &val_rows
-    };
+    // Never optimize against test or substitute training data for a missing validation set.
+    let eval_slice = &val_rows;
     let mut correct = 0_usize;
     let mut pred_latents = Vec::with_capacity(eval_slice.len());
     for row in eval_slice {
@@ -536,7 +694,11 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         pred_latents.push(jepa.predict(&row.hidden, &cand_basis[row.chosen_index])?);
     }
     let eval_acc = (correct as f32) / (eval_slice.len().max(1) as f32);
-    let eff_rank = compute_effective_rank(&pred_latents);
+    let eff_rank = if pred_latents.len() >= 2 {
+        Some(checked_effective_rank(&pred_latents)?)
+    } else {
+        None
+    };
 
     if let Some(sk) = save_ckpt {
         let ckpt = ComposeTapeCheckpoint {
@@ -557,19 +719,43 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         &feats.base_content_sha256,
         &feats.graph_semantic_digest,
         &feats.observer_spec_digest,
-        "trained",
+        FIXTURE_PROVENANCE,
     );
     let bundle_sha = save_head_bundle_dir(&bundle, Path::new(out_dir))?;
 
     let mut out = BTreeMap::new();
     out.insert("bundle_sha256".to_string(), DocValue::Str(bundle_sha));
+    out.insert("fixture_only".into(), DocValue::Bool(true));
+    out.insert("eval_rows".into(), DocValue::Int(eval_slice.len() as i64));
     out.insert(
-        "effective_rank".to_string(),
-        DocValue::Float(f64::from(eff_rank)),
+        "eval_split".into(),
+        if eval_slice.is_empty() {
+            DocValue::Null
+        } else {
+            DocValue::Str("val".into())
+        },
     );
-    out.insert("eval_accuracy".to_string(), DocValue::Float(f64::from(eval_acc)));
+    out.insert(
+        "effective_rank".into(),
+        eff_rank.map_or(DocValue::Null, |v| DocValue::Float(f64::from(v))),
+    );
+    out.insert(
+        "rank_codec".into(),
+        DocValue::Str("centered-covariance-entropy/v2".into()),
+    );
+    out.insert(
+        "eval_accuracy".into(),
+        if eval_slice.is_empty() {
+            DocValue::Null
+        } else {
+            DocValue::Float(f64::from(eval_acc))
+        },
+    );
     out.insert("loss_end".to_string(), DocValue::Float(f64::from(loss_end)));
-    out.insert("loss_start".to_string(), DocValue::Float(f64::from(loss_start)));
+    out.insert(
+        "loss_start".to_string(),
+        DocValue::Float(f64::from(loss_start)),
+    );
     out.insert("status".to_string(), DocValue::Str("ok".to_string()));
     out.insert(
         "total_steps".to_string(),
@@ -579,17 +765,24 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_compose_export(args: &[String]) -> CoreResult<String> {
-    let cand_dir = find_flag_val(args, "--candidate")
-        .ok_or(CoreError::Config("tv-train compose export requires --candidate <dir>"))?;
+    let cand_dir = find_flag_val(args, "--candidate").ok_or(CoreError::Config(
+        "tv-train compose export requires --candidate <dir>",
+    ))?;
     let model_arg = find_flag_val(args, "--model").unwrap_or("tier0");
-    let out_dir = find_flag_val(args, "--out")
-        .ok_or(CoreError::Config("tv-train compose export requires --out <dir>"))?;
+    let out_dir = find_flag_val(args, "--out").ok_or(CoreError::Config(
+        "tv-train compose export requires --out <dir>",
+    ))?;
     let strict = args.iter().any(|a| a == "--strict");
 
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model_arg, &env)?;
     let verified = verify_graph(&graph)?;
     let bundle = load_head_bundle_dir(Path::new(cand_dir))?;
+    if bundle.provenance == FIXTURE_PROVENANCE || idx.format == "builtin_tier0" {
+        return Err(CoreError::ArtifactVerify(
+            "fixture-only candidates cannot issue release approvals; keep the local training output",
+        ));
+    }
     if strict {
         bundle.validate_strict(&idx.content_sha256)?;
     }
@@ -620,7 +813,10 @@ fn run_compose_export(args: &[String]) -> CoreResult<String> {
         .map_err(|e| CoreError::IoError(format!("write approval.json: {e}")))?;
 
     let mut rep = BTreeMap::new();
-    rep.insert("base_content_sha256".to_string(), DocValue::Str(idx.content_sha256));
+    rep.insert(
+        "base_content_sha256".to_string(),
+        DocValue::Str(idx.content_sha256),
+    );
     rep.insert("bundle_sha256".to_string(), DocValue::Str(content_sha));
     rep.insert("status".to_string(), DocValue::Str("exported".to_string()));
     rep.insert("strict".to_string(), DocValue::Bool(strict));
@@ -628,16 +824,23 @@ fn run_compose_export(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_compose_verify(args: &[String]) -> CoreResult<String> {
-    let bundle_dir = find_flag_val(args, "--bundle")
-        .ok_or(CoreError::Config("tv-train compose verify requires --bundle <dir>"))?;
-    let ref_dir = find_flag_val(args, "--reference")
-        .ok_or(CoreError::Config("tv-train compose verify requires --reference <dir>"))?;
+    let bundle_dir = find_flag_val(args, "--bundle").ok_or(CoreError::Config(
+        "tv-train compose verify requires --bundle <dir>",
+    ))?;
+    let ref_dir = find_flag_val(args, "--reference").ok_or(CoreError::Config(
+        "tv-train compose verify requires --reference <dir>",
+    ))?;
     let model_arg = find_flag_val(args, "--model").unwrap_or("tier0");
     let out_file = find_flag_val(args, "--out");
 
     let env = EnvSnapshot::capture_from_process();
     let (idx, _) = inspect_model_path(model_arg, &env)?;
     let exported = load_head_bundle_dir(Path::new(bundle_dir))?;
+    if exported.provenance == FIXTURE_PROVENANCE || idx.format == "builtin_tier0" {
+        return Err(CoreError::ArtifactVerify(
+            "fixture-only candidates cannot verify as release artifacts",
+        ));
+    }
     exported.validate_strict(&idx.content_sha256)?;
     let reference = load_head_bundle_dir(Path::new(ref_dir))?;
 

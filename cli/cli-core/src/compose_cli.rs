@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tv compose {inspect,validate,diff,compile,compare,verify}` inference-side CLI (`C14`, `F23`).
 //!
 //! Strictly lives in `cli-core` (`entry_tool`) with ZERO dependency on `trainer-*` or `export-*`.
@@ -69,7 +70,10 @@ fn run_inspect(args: &[String]) -> CoreResult<String> {
     let (idx, graph) = inspect_model_path(model, &env)?;
 
     let mut report = BTreeMap::new();
-    report.insert("base_content_sha256".to_string(), DocValue::Str(idx.content_sha256));
+    report.insert(
+        "base_content_sha256".to_string(),
+        DocValue::Str(idx.content_sha256),
+    );
     report.insert("env_snapshot_digest".to_string(), DocValue::Str(env.digest));
     report.insert("family".to_string(), DocValue::Str(graph.family.as_str()));
     report.insert("graph".to_string(), graph.to_canonical_doc());
@@ -77,13 +81,62 @@ fn run_inspect(args: &[String]) -> CoreResult<String> {
         "semantic_digest".to_string(),
         DocValue::Str(graph.semantic_digest()),
     );
-    report.insert("tokenizer_sha256".to_string(), DocValue::Str(idx.tokenizer_sha256));
+    report.insert(
+        "tokenizer_sha256".to_string(),
+        DocValue::Str(idx.tokenizer_sha256),
+    );
     let json = DocValue::Table(report).to_canonical_json();
     write_optional_out(out, &json)?;
     Ok(json)
 }
 
-fn load_spec_from_manifest(spec_path: &str, env: &EnvSnapshot) -> CoreResult<(GraphSpec, PatchSet)> {
+// Deliberately accept only the fields this adapter actually interprets.
+fn validate_manifest_fields(doc: &DocValue) -> CoreResult<&str> {
+    let map = doc
+        .as_table()
+        .ok_or(CoreError::Config("expected compose manifest"))?;
+    for (key, val) in map {
+        let valid = match key.as_str() {
+            "model" | "schema" | "patch_id" => val.as_str().is_some_and(|x| !x.trim().is_empty()),
+            "loop_passes" => val.as_usize().is_some_and(|x| x > 0),
+            "need_logits" => val.as_bool().is_some(),
+            "need_final_hidden" => val.as_bool() == Some(true),
+            "observers" => val
+                .as_array()
+                .is_some_and(|a| a.iter().all(valid_observer_fields)),
+            _ => false,
+        };
+        if !valid {
+            return Err(CoreError::Config(
+                "unknown, invalid or unsupported compose manifest field",
+            ));
+        }
+    }
+    doc.get("model")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::Config("manifest requires explicit model"))
+}
+
+fn valid_observer_fields(item: &DocValue) -> bool {
+    let Some(map) = item.as_table() else {
+        return false;
+    };
+    map.contains_key("site") != map.contains_key("site_selector")
+        && !(map.contains_key("max_bytes") && map.contains_key("max_single_bytes"))
+        && map.iter().all(|(k, v)| match k.as_str() {
+            "site" | "site_selector" | "id" => v.as_str().is_some_and(|x| !x.trim().is_empty()),
+            "port" => v.as_str() == Some("hidden"),
+            "max_single_bytes" | "max_total_bytes" | "max_bytes" => {
+                v.as_usize().is_some_and(|x| x > 0)
+            }
+            _ => false,
+        })
+}
+
+fn load_spec_from_manifest(
+    spec_path: &str,
+    env: &EnvSnapshot,
+) -> CoreResult<(GraphSpec, PatchSet)> {
     let raw = fs::read_to_string(spec_path)
         .map_err(|e| CoreError::IoError(format!("read spec {spec_path}: {e}")))?;
     let doc = parse_manifest_doc(&raw)?;
@@ -102,11 +155,13 @@ fn load_spec_from_manifest(spec_path: &str, env: &EnvSnapshot) -> CoreResult<(Gr
             "set manifest schema = \"tv-compose/v1\"",
         )));
     }
-    let model = doc
-        .get("model")
-        .and_then(DocValue::as_str)
-        .unwrap_or("tier0");
-    let (_, base_graph) = inspect_model_path(model, env)?;
+    let model = validate_manifest_fields(&doc)?;
+    let (idx, base_graph) = inspect_model_path(model, env)?;
+    if idx.format != "builtin_tier0" {
+        return Err(CoreError::Config(
+            "external models are inspect-only until weight binding is supported",
+        ));
+    }
 
     let mut ops = Vec::new();
     if let Some(obs_arr) = doc.get("observers").and_then(DocValue::as_array) {
@@ -155,7 +210,10 @@ fn load_spec_from_manifest(spec_path: &str, env: &EnvSnapshot) -> CoreResult<(Gr
             passes: depth,
         });
     }
-    let need_logits = doc.get("need_logits").and_then(DocValue::as_bool).unwrap_or(true);
+    let need_logits = doc
+        .get("need_logits")
+        .and_then(DocValue::as_bool)
+        .unwrap_or(true);
     let need_final_hidden = doc
         .get("need_final_hidden")
         .and_then(DocValue::as_bool)
@@ -181,15 +239,19 @@ fn load_spec_from_manifest(spec_path: &str, env: &EnvSnapshot) -> CoreResult<(Gr
 }
 
 fn run_validate(args: &[String]) -> CoreResult<String> {
-    let spec_path = flag_val(args, "--spec")
-        .ok_or(CoreError::Config("tv compose validate requires --spec <json|toml>"))?;
+    let spec_path = flag_val(args, "--spec").ok_or(CoreError::Config(
+        "tv compose validate requires --spec <json|toml>",
+    ))?;
     let report_path = flag_val(args, "--report");
     let env = EnvSnapshot::capture_from_process();
     let (graph, _) = load_spec_from_manifest(spec_path, &env)?;
     let verified = verify_graph(&graph)?;
 
     let mut m = BTreeMap::new();
-    m.insert("family".to_string(), DocValue::Str(verified.spec().family.as_str()));
+    m.insert(
+        "family".to_string(),
+        DocValue::Str(verified.spec().family.as_str()),
+    );
     m.insert(
         "node_count".to_string(),
         DocValue::Int(verified.spec().nodes.len() as i64),
@@ -211,8 +273,9 @@ fn run_validate(args: &[String]) -> CoreResult<String> {
 fn run_diff(args: &[String]) -> CoreResult<String> {
     let base_path = flag_val(args, "--base")
         .ok_or(CoreError::Config("tv compose diff requires --base <spec>"))?;
-    let cand_path = flag_val(args, "--candidate")
-        .ok_or(CoreError::Config("tv compose diff requires --candidate <spec>"))?;
+    let cand_path = flag_val(args, "--candidate").ok_or(CoreError::Config(
+        "tv compose diff requires --candidate <spec>",
+    ))?;
     let out = flag_val(args, "--out");
     let env = EnvSnapshot::capture_from_process();
     let (base_g, _) = load_spec_from_manifest(base_path, &env)?;
@@ -226,7 +289,12 @@ fn run_diff(args: &[String]) -> CoreResult<String> {
     );
     m.insert(
         "added_observers".to_string(),
-        DocValue::Array(diff.added_observers.into_iter().map(DocValue::Str).collect()),
+        DocValue::Array(
+            diff.added_observers
+                .into_iter()
+                .map(DocValue::Str)
+                .collect(),
+        ),
     );
     m.insert("base_digest".to_string(), DocValue::Str(diff.base_digest));
     m.insert(
@@ -247,7 +315,12 @@ fn run_diff(args: &[String]) -> CoreResult<String> {
     );
     m.insert(
         "removed_observers".to_string(),
-        DocValue::Array(diff.removed_observers.into_iter().map(DocValue::Str).collect()),
+        DocValue::Array(
+            diff.removed_observers
+                .into_iter()
+                .map(DocValue::Str)
+                .collect(),
+        ),
     );
     let json = DocValue::Table(m).to_canonical_json();
     write_optional_out(out, &json)?;
@@ -255,8 +328,9 @@ fn run_diff(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_compile(args: &[String]) -> CoreResult<String> {
-    let spec_path = flag_val(args, "--spec")
-        .ok_or(CoreError::Config("tv compose compile requires --spec <json|toml>"))?;
+    let spec_path = flag_val(args, "--spec").ok_or(CoreError::Config(
+        "tv compose compile requires --spec <json|toml>",
+    ))?;
     let backend_arg = flag_val(args, "--backend").unwrap_or("cpu");
     let out_dir = flag_val(args, "--out");
     let allow_fallback = args.iter().any(|a| a == "--allow-fallback");
@@ -271,9 +345,12 @@ fn run_compile(args: &[String]) -> CoreResult<String> {
         "cuda" => BackendTarget::Cuda { tp: 1 },
         s if s.starts_with("cuda-tp") => {
             let tp = s
-                .trim_start_matches("cuda-tp")
+                .strip_prefix("cuda-tp")
+                .ok_or(CoreError::Config("missing TP"))?
                 .parse::<u16>()
-                .unwrap_or(1);
+                .ok()
+                .filter(|&n| n > 0)
+                .ok_or(CoreError::Config("invalid TP"))?;
             BackendTarget::Cuda { tp }
         }
         _ => return Err(CoreError::Config("unsupported --backend value")),
@@ -306,16 +383,28 @@ fn run_compile(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_compare(args: &[String]) -> CoreResult<String> {
-    let native_path = flag_val(args, "--native")
-        .ok_or(CoreError::Config("tv compose compare requires --native <spec>"))?;
-    let cand_path = flag_val(args, "--candidate")
-        .ok_or(CoreError::Config("tv compose compare requires --candidate <spec>"))?;
+    let native_path = flag_val(args, "--native").ok_or(CoreError::Config(
+        "tv compose compare requires --native <spec>",
+    ))?;
+    let cand_path = flag_val(args, "--candidate").ok_or(CoreError::Config(
+        "tv compose compare requires --candidate <spec>",
+    ))?;
     let cases_path = flag_val(args, "--cases");
     let out = flag_val(args, "--out");
 
     let env = EnvSnapshot::capture_from_process();
     let (g_nat, _) = load_spec_from_manifest(native_path, &env)?;
     let (g_cand, _) = load_spec_from_manifest(cand_path, &env)?;
+    if !g_nat.outputs.contains_key("lm_logits")
+        || !g_cand.outputs.contains_key("lm_logits")
+        || !g_nat.observers.is_empty()
+        || !g_cand.observers.is_empty()
+        || g_nat != g_cand
+    {
+        return Err(CoreError::Config(
+            "reference compare only supports identical unobserved Tier0 graphs with full outputs",
+        ));
+    }
     let v_nat = verify_graph(&g_nat)?;
     let v_cand = verify_graph(&g_cand)?;
     let opts_nat = CompileOptions {
@@ -335,8 +424,6 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
     let mut exec_nat =
         CpuGraphPlanExecutor::new(v_nat, p_nat, r_nat, Arc::clone(&model), backend.clone());
     let mut exec_cand = CpuGraphPlanExecutor::new(v_cand, p_cand, r_cand, model, backend);
-    exec_nat.set_env_drift_check(false);
-    exec_cand.set_env_drift_check(false);
 
     let mut token_cases: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5, 6, 7]];
     if let Some(cp) = cases_path {
@@ -349,19 +436,25 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
                 continue;
             }
             let d = parse_json_doc(t)?;
-            if let Some(arr) = d.get("tokens").and_then(DocValue::as_array) {
-                let toks: Vec<u32> = arr
-                    .iter()
-                    .filter_map(|x| x.as_usize().map(|u| u as u32))
-                    .collect();
-                if !toks.is_empty() {
-                    parsed_cases.push(toks);
-                }
-            }
+            let arr = d
+                .get("tokens")
+                .and_then(DocValue::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or(CoreError::Config("empty or missing tokens"))?;
+            let toks = arr
+                .iter()
+                .map(|x| {
+                    x.as_usize()
+                        .and_then(|u| u32::try_from(u).ok())
+                        .ok_or(CoreError::Config("invalid token id"))
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
+            parsed_cases.push(toks);
         }
-        if !parsed_cases.is_empty() {
-            token_cases = parsed_cases;
+        if parsed_cases.is_empty() {
+            return Err(CoreError::Config("explicit cases file is empty"));
         }
+        token_cases = parsed_cases;
     }
 
     let mut max_hidden_diff = 0.0_f32;
@@ -376,24 +469,28 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
             control: None,
             isolation_domain: None,
         };
-        let o_nat = exec_nat.stage_step(&inp).and_then(|p| exec_nat.commit_step(p))?;
+        let o_nat = exec_nat
+            .stage_step(&inp)
+            .and_then(|p| exec_nat.commit_step(p))?;
         let o_cand = exec_cand
             .stage_step(&inp)
             .and_then(|p| exec_cand.commit_step(p))?;
-        if let (Some(hn), Some(hc)) = (&o_nat.final_hidden, &o_cand.final_hidden) {
-            for (&a, &b) in hn.iter().zip(hc.iter()) {
-                max_hidden_diff = max_hidden_diff.max((a - b).abs());
-            }
-        }
-        if let (Some(ln), Some(lc)) = (&o_nat.logits, &o_cand.logits) {
-            for (&a, &b) in ln.iter().zip(lc.iter()) {
-                max_logit_diff = max_logit_diff.max((a - b).abs());
-            }
-        }
+        max_hidden_diff = max_hidden_diff.max(checked_diff(
+            o_nat.final_hidden.as_deref(),
+            o_cand.final_hidden.as_deref(),
+        )?);
+        max_logit_diff = max_logit_diff.max(checked_diff(
+            o_nat.logits.as_deref(),
+            o_cand.logits.as_deref(),
+        )?);
         cases_run += 1;
     }
 
     let mut m = BTreeMap::new();
+    m.insert(
+        "scope".to_string(),
+        DocValue::Str("tier0_self_check_only".to_string()),
+    );
     m.insert("cases_run".to_string(), DocValue::Int(cases_run as i64));
     m.insert(
         "max_hidden_abs_diff".to_string(),
@@ -407,7 +504,7 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
         "status".to_string(),
         DocValue::Str(
             if max_hidden_diff <= 1e-5 && max_logit_diff <= 1e-5 {
-                "equivalent"
+                "reference_match"
             } else {
                 "diverged"
             }
@@ -420,8 +517,9 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
 }
 
 fn run_verify(args: &[String]) -> CoreResult<String> {
-    let bundle_dir = flag_val(args, "--bundle")
-        .ok_or(CoreError::Config("tv compose verify requires --bundle <dir>"))?;
+    let bundle_dir = flag_val(args, "--bundle").ok_or(CoreError::Config(
+        "tv compose verify requires --bundle <dir>",
+    ))?;
     let model = flag_val(args, "--model").unwrap_or("tier0");
     let out = flag_val(args, "--out");
     let env = EnvSnapshot::capture_from_process();
@@ -469,7 +567,10 @@ fn run_verify(args: &[String]) -> CoreResult<String> {
     )?;
 
     let mut m = BTreeMap::new();
-    m.insert("base_content_sha256".to_string(), DocValue::Str(idx.content_sha256));
+    m.insert(
+        "base_content_sha256".to_string(),
+        DocValue::Str(idx.content_sha256),
+    );
     m.insert("bundle_sha256".to_string(), DocValue::Str(overlay_sha));
     m.insert(
         "semantic_digest".to_string(),
@@ -479,4 +580,50 @@ fn run_verify(args: &[String]) -> CoreResult<String> {
     let json = DocValue::Table(m).to_canonical_json();
     write_optional_out(out, &json)?;
     Ok(json)
+}
+
+fn checked_diff(left: Option<&[f32]>, right: Option<&[f32]>) -> CoreResult<f32> {
+    let (Some(a), Some(b)) = (left, right) else {
+        return Err(CoreError::Config("missing output"));
+    };
+    if a.is_empty() || a.len() != b.len() {
+        return Err(CoreError::Config("empty or mismatched output"));
+    }
+    let mut peak = 0.0_f32;
+    for (l, r) in a.iter().zip(b) {
+        let d = (l - r).abs();
+        if !d.is_finite() {
+            return Err(CoreError::Config("nonfinite comparison"));
+        }
+        peak = peak.max(d);
+    }
+    Ok(peak)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod fail_closed_tests {
+    use super::*;
+    #[test]
+    fn reject_incomplete_or_nonfinite_pairs() {
+        let a = Some([1.0_f32].as_slice());
+        assert_eq!(checked_diff(a, a).unwrap(), 0.0);
+        assert!(checked_diff(None, None).is_err());
+        assert!(checked_diff(a, None).is_err());
+        assert!(checked_diff(Some(&[]), Some(&[])).is_err());
+        assert!(checked_diff(a, Some(&[1.0, 2.0])).is_err());
+        assert!(checked_diff(a, Some(&[f32::NAN])).is_err());
+        assert!(checked_diff(a, Some(&[f32::INFINITY])).is_err());
+    }
+    #[test]
+    fn reject_unknown_or_mistyped_fields() {
+        for raw in [
+            r#"{}"#,
+            r#"{"model":"tier0","edit":[]}"#,
+            r#"{"model":"tier0","need_logits":0}"#,
+            r#"{"model":"tier0","observers":[{"site":"bad","max_bytes":-1}]}"#,
+        ] {
+            assert!(validate_manifest_fields(&parse_json_doc(raw).unwrap()).is_err());
+        }
+    }
 }

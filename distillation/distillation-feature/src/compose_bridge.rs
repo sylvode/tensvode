@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! Cross-layer / cross-model controlled linear & low-rank feature bridge (`C22`) and
 //! action-conditioned JEPA latent predictor with effective-rank collapse monitoring (`C18`/`C22`).
 
@@ -282,7 +283,7 @@ impl ActionConditionedJepaPredictor {
             preds.push(p);
         }
         let n = batch.len() as f32;
-        let eff_rank = compute_effective_rank(&preds);
+        let eff_rank = checked_effective_rank(&preds)?;
         Ok(JepaMetrics {
             mse_loss: total_mse / n,
             cosine_similarity: total_cos / n,
@@ -292,107 +293,162 @@ impl ActionConditionedJepaPredictor {
     }
 }
 
-/// Computes the Roy-Vetterli effective rank `exp(H(lambda_i / sum(lambda)))` of a batch of
-/// predicted latent embeddings via covariance Gram diagonal/Jacobi spectrum (detects collapse!).
+/// Compatibility wrapper. For artifact decisions prefer checked_effective_rank.
+/// Invalid inputs return NaN and must not be interpreted as pass or collapse.
 #[must_use]
-pub fn compute_effective_rank(embeddings: &[Vec<f32>]) -> f32 {
-    if embeddings.len() < 2 {
-        return embeddings.len() as f32;
+pub fn compute_effective_rank(x: &[Vec<f32>]) -> f32 {
+    checked_effective_rank(x).unwrap_or(f32::NAN)
+}
+
+/// Entropy rank of the CENTERED COVARIANCE, not of unsquared singular values.
+/// Reference CPU path: use all channels, diagonalize the smaller Gram matrix.
+/// Never silently subsample. A zero matrix is assigned rank zero by convention.
+pub fn checked_effective_rank(x: &[Vec<f32>]) -> CoreResult<f32> {
+    let n = x.len();
+    let d = x.first().map_or(0, Vec::len);
+    if n < 2
+        || d == 0
+        || x.iter()
+            .any(|r| r.len() != d || r.iter().any(|v| !v.is_finite()))
+    {
+        return Err(CoreError::InvalidLayout(
+            "rank requires >=2 finite, equal-width rows",
+        ));
     }
-    let dim = embeddings[0].len();
-    if dim == 0 {
-        return 0.0;
+    let m = d.min(n);
+    let width = d.max(n);
+    if m > 256
+        || n.checked_mul(d)
+            .and_then(|v| v.checked_mul(m))
+            .is_none_or(|k| k > 134_217_728)
+    {
+        return Err(CoreError::InvalidLayout(
+            "CPU reference Gram budget exceeded",
+        ));
     }
-    let n = embeddings.len() as f64;
-    let mut mean = vec![0.0_f64; dim];
-    for e in embeddings {
-        for (m, &v) in mean.iter_mut().zip(e.iter()) {
-            *m += f64::from(v) / n;
+    let mut mean = vec![0.0_f64; d];
+    for row in x {
+        for (acc, &v) in mean.iter_mut().zip(row) {
+            *acc += f64::from(v);
         }
     }
-    // Centered covariance matrix C (capped to d <= 32 via prefix block if very wide for O(d^3))
-    let d_eff = dim.min(32);
-    let mut cov = vec![0.0_f64; d_eff * d_eff];
-    for e in embeddings {
-        for i in 0..d_eff {
-            let xi = f64::from(e[i]) - mean[i];
-            for j in i..d_eff {
-                let xj = f64::from(e[j]) - mean[j];
-                cov[i * d_eff + j] += xi * xj / n;
-            }
-        }
+    for v in &mut mean {
+        *v /= n as f64;
     }
-    for i in 0..d_eff {
-        for j in 0..i {
-            cov[i * d_eff + j] = cov[j * d_eff + i];
+    let centered = |a: usize, b: usize| {
+        let (r, c) = if n <= d { (a, b) } else { (b, a) };
+        f64::from(x[r][c]) - mean[c]
+    };
+    let mut gram = vec![0.0; m * m];
+    let mut trace = 0.0;
+    for i in 0..m {
+        for j in i..m {
+            let dot = (0..width)
+                .map(|k| centered(i, k) * centered(j, k))
+                .sum::<f64>();
+            gram[i * m + j] = dot;
+            gram[j * m + i] = dot;
         }
+        trace += gram[i * m + i];
     }
-    // Symmetric Jacobi eigensolver (30 sweeps converges cleanly for d <= 32)
-    for _ in 0..30 {
-        let mut max_off = 0.0_f64;
-        let mut p = 0;
-        let mut q = 1;
-        for i in 0..d_eff {
-            for j in (i + 1)..d_eff {
-                let v = cov[i * d_eff + j].abs();
-                if v > max_off {
-                    max_off = v;
-                    p = i;
-                    q = j;
+    if trace == 0.0 {
+        return Ok(0.0);
+    }
+    for g in &mut gram {
+        *g /= trace;
+    }
+    // Cyclic symmetric Jacobi: visit ALL off-diagonal pairs in each sweep.
+    for _ in 0..48 {
+        let mut changed = false;
+        for p in 0..m {
+            for q in p + 1..m {
+                let a = gram[p * m + q];
+                if a.abs() <= 1e-14 {
+                    continue;
+                }
+                changed = true;
+                let t0 = (gram[q * m + q] - gram[p * m + p]) / (2.0 * a);
+                let t = t0.signum() / (t0.abs() + t0.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = c * t;
+                gram[p * m + p] -= t * a;
+                gram[q * m + q] += t * a;
+                gram[p * m + q] = 0.0;
+                gram[q * m + p] = 0.0;
+                for r in 0..m {
+                    if r == p || r == q {
+                        continue;
+                    }
+                    let (u, v) = (gram[r * m + p], gram[r * m + q]);
+                    gram[r * m + p] = c * u - s * v;
+                    gram[p * m + r] = gram[r * m + p];
+                    gram[r * m + q] = s * u + c * v;
+                    gram[q * m + r] = gram[r * m + q];
                 }
             }
         }
-        if max_off < 1e-12 {
-            break;
-        }
-        let app = cov[p * d_eff + p];
-        let aqq = cov[q * d_eff + q];
-        let apq = cov[p * d_eff + q];
-        let tau = (aqq - app) / (2.0 * apq);
-        let t = if tau >= 0.0 {
-            1.0 / (tau + (1.0 + tau * tau).sqrt())
-        } else {
-            -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-        };
-        let c = 1.0 / (1.0 + t * t).sqrt();
-        let s = t * c;
-        cov[p * d_eff + p] = app - t * apq;
-        cov[q * d_eff + q] = aqq + t * apq;
-        cov[p * d_eff + q] = 0.0;
-        cov[q * d_eff + p] = 0.0;
-        for r in 0..d_eff {
-            if r == p || r == q {
-                continue;
+        if !changed {
+            let eig: Vec<_> = (0..m)
+                .map(|i| gram[i * m + i])
+                .filter(|v| *v > 1e-14)
+                .collect();
+            let sum = eig.iter().sum::<f64>();
+            if !sum.is_finite() || sum <= 0.0 {
+                return Err(CoreError::InvalidLayout("invalid Gram spectrum"));
             }
-            let arp = cov[r * d_eff + p];
-            let arq = cov[r * d_eff + q];
-            cov[r * d_eff + p] = c * arp - s * arq;
-            cov[p * d_eff + r] = cov[r * d_eff + p];
-            cov[r * d_eff + q] = s * arp + c * arq;
-            cov[q * d_eff + r] = cov[r * d_eff + q];
+            let h = eig
+                .into_iter()
+                .map(|v| {
+                    let p = v / sum;
+                    -p * p.ln()
+                })
+                .sum::<f64>();
+            let rank = h.exp();
+            if !rank.is_finite() || rank > (n - 1).min(d) as f64 + 1e-7 {
+                return Err(CoreError::InvalidLayout("invalid centered rank"));
+            }
+            return Ok(rank as f32);
         }
     }
-    let eigs: Vec<f64> = (0..d_eff)
-        .map(|i| cov[i * d_eff + i].max(0.0))
-        .collect();
-    let total: f64 = eigs.iter().sum();
-    if total <= 1e-15 {
-        return 0.0;
-    }
-    let mut h = 0.0_f64;
-    for &ev in &eigs {
-        let p = ev / total;
-        if p > 1e-15 {
-            h -= p * p.ln();
-        }
-    }
-    h.exp() as f32
+    Err(CoreError::InvalidLayout("Gram spectrum did not converge"))
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_uses_all_channels_at_every_scale() {
+        for offset in [0, 32, 62] {
+            for scale in [1e-19_f32, 1.0, 1e19] {
+                let mut x = vec![vec![0.0; 64]; 4];
+                for (i, row) in x.iter_mut().enumerate() {
+                    row[offset + i / 2] = if i % 2 == 0 { scale } else { -scale };
+                }
+                assert!((checked_effective_rank(&x).unwrap() - 2.0).abs() < 1e-6);
+            }
+        }
+        let unequal = [vec![2., 0.], vec![-2., 0.], vec![0., 1.], vec![0., -1.]];
+        assert!((checked_effective_rank(&unequal).unwrap() - 1.649_385).abs() < 1e-5);
+        let mut simplex = vec![vec![0.; 64]; 40];
+        for (i, row) in simplex.iter_mut().enumerate() {
+            row[i] = 1.;
+        }
+        assert!((checked_effective_rank(&simplex).unwrap() - 39.).abs() < 1e-4);
+    }
+
+    #[test]
+    fn reject_invalid_shape_nonfinite_and_oversized_rank() {
+        for x in [
+            vec![vec![1.]],
+            vec![vec![1.], vec![]],
+            vec![vec![f32::NAN], vec![1.]],
+            vec![vec![0.; 257]; 257],
+        ] {
+            assert!(checked_effective_rank(&x).is_err());
+        }
+    }
 
     #[test]
     fn low_rank_bridge_converges_and_jepa_detects_collapse_vs_diverse_rank() {

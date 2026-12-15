@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tensvode-model-moe` — Sparse Top-K Mixture-of-Experts router, always-active shared expert,
 //! grouped expert token dispatch, and Switch load-balancing auxiliary loss.
 
@@ -5,6 +6,9 @@ use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ffn::SwiGluFfn;
 use tensvode_model_linear::LinearLayer;
+
+mod q4_subset;
+pub use q4_subset::Q4Subset;
 
 pub type TokenExpertRoutes = Vec<Vec<(usize, f32)>>;
 
@@ -678,6 +682,16 @@ impl SparseQuantizedMoeLayer {
     /// Routes a single token `x` (`[hidden_dim]`), evaluates strictly the `top_k` selected Q4_0
     /// experts (plus optional `shared_expert`), and returns `(output, active_expert_ids)`.
     pub fn forward_token(&self, x: &[f32]) -> CoreResult<(Vec<f32>, Vec<usize>)> {
+        self.forward_with_ids(x, None)
+    }
+
+    // Only Q4Subset supplies original IDs. Legacy callers retain the original route policy.
+    fn forward_with_ids(
+        &self,
+        x: &[f32],
+        source_ids: Option<&[usize]>,
+    ) -> CoreResult<(Vec<f32>, Vec<usize>)> {
+        let original_id = |slot: usize| source_ids.map_or(slot, |ids| ids[slot]);
         let num_experts = self.experts.len();
         if num_experts == 0 || self.hidden_dim == 0 || self.top_k == 0 {
             return Err(CoreError::Config(
@@ -691,9 +705,15 @@ impl SparseQuantizedMoeLayer {
         }
 
         let logits = dense_matvec(&self.router_weight, x, num_experts, self.hidden_dim);
+        if source_ids.is_some() {
+            q4_subset::finite(&logits)?;
+        }
         let k = self.top_k.min(num_experts);
         let mut pairs: Vec<(usize, f32)> = logits.into_iter().enumerate().collect();
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| original_id(a.0).cmp(&original_id(b.0)))
+        });
         pairs.truncate(k);
 
         let max_logit = pairs[0].1;
@@ -710,7 +730,7 @@ impl SparseQuantizedMoeLayer {
 
         let mut active_ids = Vec::with_capacity(k);
         for &(exp_id, weight) in &pairs {
-            active_ids.push(exp_id);
+            active_ids.push(original_id(exp_id));
             let exp_out = self.experts[exp_id].forward_token(x)?;
             if exp_out.len() != self.hidden_dim {
                 return Err(CoreError::InvalidLayout(

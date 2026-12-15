@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! Backend resolution, §7.5 family/capability support matrix, and observer site checks
 //! for the deterministic 9-stage composition compiler.
 
@@ -57,15 +58,38 @@ pub(crate) fn resolve_backend(
             }
         }
         BackendTarget::Cuda { tp } => {
+            if tp == 0 {
+                return Err(CoreError::Config("zero tensor parallel width"));
+            }
             let want = if tp > 1 {
                 format!("cuda-tp{tp}")
             } else {
                 "cuda".to_string()
             };
-            if let Some(b) = available
-                .iter()
-                .find(|b| b.starts_with("cuda") && (tp <= 1 || b.contains(&format!("tp{tp}"))))
-            {
+            if let Some(b) = available.iter().find(|b| {
+                let mut parts = b.split('-');
+                if parts.next() != Some("cuda") {
+                    return false;
+                }
+                let mut explicit = None;
+                for part in parts {
+                    if let Some(n) = part.strip_prefix("tp") {
+                        if explicit.is_some() {
+                            return false;
+                        }
+                        let Ok(width) = n.parse::<u16>() else {
+                            return false;
+                        };
+                        explicit = Some(width);
+                    } else if !part
+                        .strip_prefix("sm")
+                        .is_some_and(|n| n.parse::<u16>().is_ok())
+                    {
+                        return false;
+                    }
+                }
+                explicit.unwrap_or(1) == tp
+            }) {
                 Ok((b.clone(), false))
             } else if selection.allow_fallback && has_prefix("cpu") {
                 Ok(("cpu".to_string(), true))
@@ -325,5 +349,30 @@ pub(crate) fn dtype_byte_width(dt: DType) -> usize {
         DType::FP32 | DType::INT32 => 4,
         DType::FP16 | DType::BF16 => 2,
         DType::FP8E4M3 | DType::FP8E5M2 | DType::INT8 => 1,
+    }
+}
+
+#[cfg(test)]
+mod tp_tests {
+    use super::*;
+    #[test]
+    fn exact_width() {
+        let ok = |tp, name: &str| {
+            resolve_backend(
+                BackendSelection {
+                    target: BackendTarget::Cuda { tp },
+                    allow_fallback: false,
+                },
+                &[name.to_owned()],
+                "probe",
+            )
+            .is_ok()
+        };
+        assert!(ok(2, "cuda-sm86-tp2"));
+        assert!(ok(1, "cuda"));
+        assert!(!ok(1, "cuda-tp2"));
+        assert!(!ok(0, "cuda"));
+        assert!(!ok(2, "cuda-tp20"));
+        assert!(!ok(2, "cuda-tp2-tp20"));
     }
 }

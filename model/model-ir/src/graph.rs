@@ -1,3 +1,4 @@
+// Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! Authoritative structural IR (`tv-compose/v1`): `ComposeFamilyId`, `GraphSpec`, `NodeSpec`,
 //! `PortSpec`, `WeightRef`, `ExecutionSite`, `StateSpec`, `ObserverSpec`, `PatchSet`, and
 //! `VerifiedGraph`.
@@ -229,7 +230,10 @@ impl PortSpec {
     pub fn to_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
         m.insert("device".to_string(), DocValue::Str(self.device.clone()));
-        m.insert("dtype".to_string(), DocValue::Str(format!("{:?}", self.dtype)));
+        m.insert(
+            "dtype".to_string(),
+            DocValue::Str(format!("{:?}", self.dtype)),
+        );
         m.insert("layout".to_string(), DocValue::Str(self.layout.clone()));
         m.insert(
             "norm_stage".to_string(),
@@ -295,14 +299,18 @@ impl WeightRef {
                     "fix weight slice bounds so start < end",
                 )));
             }
-            if self.block_elems > 1 && (start % self.block_elems != 0 || end % self.block_elems != 0)
+            if self.block_elems > 1
+                && (start % self.block_elems != 0 || end % self.block_elems != 0)
             {
                 return Err(CoreError::compose(ComposeDiagnostic::new(
                     ComposeErrorCode::WeightAlias,
                     graph_digest,
                     Some(self.param_id.clone()),
                     Some(self.tensor_key.clone()),
-                    format!("aligned to quantization superblock of {} elems", self.block_elems),
+                    format!(
+                        "aligned to quantization superblock of {} elems",
+                        self.block_elems
+                    ),
                     format!("{start}..{end}"),
                     "align slice bounds to quantization superblock or insert explicit dequantize-repack",
                 )));
@@ -314,6 +322,18 @@ impl WeightRef {
     #[must_use]
     pub fn to_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
+        if let Some((lo, hi)) = self.slice_bounds {
+            m.insert(
+                "slice_bounds".into(),
+                DocValue::Array(vec![
+                    DocValue::Str(lo.to_string()),
+                    DocValue::Str(hi.to_string()),
+                ]),
+            );
+        }
+        if let Some(axis) = self.shard_axis {
+            m.insert("shard_axis".into(), DocValue::Str(axis.to_string()));
+        }
         if let Some(ref ag) = self.alias_group {
             m.insert("alias_group".to_string(), DocValue::Str(ag.clone()));
         }
@@ -321,7 +341,10 @@ impl WeightRef {
             "artifact_sha256".to_string(),
             DocValue::Str(self.artifact_sha256.clone()),
         );
-        m.insert("block_elems".to_string(), DocValue::Int(self.block_elems as i64));
+        m.insert(
+            "block_elems".to_string(),
+            DocValue::Int(self.block_elems as i64),
+        );
         m.insert(
             "layout".to_string(),
             DocValue::Str(self.ggml_or_nf4_layout.clone()),
@@ -331,7 +354,10 @@ impl WeightRef {
             "provenance".to_string(),
             DocValue::Str(format!("{:?}", self.provenance)),
         );
-        m.insert("tensor_key".to_string(), DocValue::Str(self.tensor_key.clone()));
+        m.insert(
+            "tensor_key".to_string(),
+            DocValue::Str(self.tensor_key.clone()),
+        );
         m.insert("trainable".to_string(), DocValue::Bool(self.trainable));
         m.insert("transpose".to_string(), DocValue::Bool(self.transpose));
         DocValue::Table(m)
@@ -397,7 +423,9 @@ impl ExecutionSite {
                 .checked_mul(core_len)
                 .and_then(|v| v.checked_add(loop_start))
                 .and_then(|v| v.checked_add(physical_layer - loop_end))
-                .ok_or(CoreError::InvalidLayout("execution site coda visit overflow"))?;
+                .ok_or(CoreError::InvalidLayout(
+                    "execution site coda visit overflow",
+                ))?;
             Ok(total_loop)
         }
     }
@@ -437,7 +465,10 @@ impl StateSpec {
     #[must_use]
     pub fn to_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
-        m.insert("kind".to_string(), DocValue::Str(format!("{:?}", self.kind)));
+        m.insert(
+            "kind".to_string(),
+            DocValue::Str(format!("{:?}", self.kind)),
+        );
         m.insert(
             "readers".to_string(),
             DocValue::Array(self.readers.iter().cloned().map(DocValue::Str).collect()),
@@ -446,7 +477,10 @@ impl StateSpec {
             "rollback_strategy".to_string(),
             DocValue::Str(format!("{:?}", self.rollback_strategy)),
         );
-        m.insert("slot_index".to_string(), DocValue::Int(self.slot_index as i64));
+        m.insert(
+            "slot_index".to_string(),
+            DocValue::Int(self.slot_index as i64),
+        );
         m.insert("state_id".to_string(), DocValue::Str(self.state_id.clone()));
         m.insert(
             "writers".to_string(),
@@ -494,7 +528,10 @@ impl ObserverSpec {
             "channels".to_string(),
             DocValue::Array(self.channels.iter().cloned().map(DocValue::Str).collect()),
         );
-        m.insert("dtype".to_string(), DocValue::Str(format!("{:?}", self.dtype)));
+        m.insert(
+            "dtype".to_string(),
+            DocValue::Str(format!("{:?}", self.dtype)),
+        );
         m.insert("id".to_string(), DocValue::Str(self.id.clone()));
         m.insert(
             "max_single_bytes".to_string(),
@@ -509,7 +546,10 @@ impl ObserverSpec {
             DocValue::Str(format!("{:?}", self.on_missing)),
         );
         m.insert("port".to_string(), DocValue::Str(self.port.clone()));
-        m.insert("retention".to_string(), DocValue::Str(self.retention.clone()));
+        m.insert(
+            "retention".to_string(),
+            DocValue::Str(self.retention.clone()),
+        );
         m.insert(
             "site_selector".to_string(),
             DocValue::Str(self.site_selector.clone()),
@@ -594,8 +634,15 @@ impl GraphSpec {
     #[must_use]
     pub fn to_canonical_doc(&self) -> DocValue {
         let mut m = BTreeMap::new();
+        m.insert(
+            "digest_codec".to_string(),
+            DocValue::Str("tv-graph-digest/v2".into()),
+        );
         m.insert("family".to_string(), DocValue::Str(self.family.as_str()));
-        m.insert("hidden_dim".to_string(), DocValue::Int(self.hidden_dim as i64));
+        m.insert(
+            "hidden_dim".to_string(),
+            DocValue::Int(self.hidden_dim as i64),
+        );
         let mut ins = BTreeMap::new();
         for (k, v) in &self.inputs {
             ins.insert(k.clone(), v.to_doc());
@@ -614,6 +661,20 @@ impl GraphSpec {
             .iter()
             .map(|n| {
                 let mut nm = BTreeMap::new();
+                if let Some(layer) = n.physical_layer {
+                    nm.insert("physical_layer".into(), DocValue::Str(layer.to_string()));
+                }
+                for (key, ports) in [
+                    ("input_ports", &n.input_ports),
+                    ("output_ports", &n.output_ports),
+                ] {
+                    nm.insert(
+                        key.to_string(),
+                        DocValue::Table(
+                            ports.iter().map(|(k, v)| (k.clone(), v.to_doc())).collect(),
+                        ),
+                    );
+                }
                 let mut attrs = BTreeMap::new();
                 for (ak, av) in &n.attrs {
                     attrs.insert(ak.clone(), DocValue::Str(av.clone()));
@@ -628,7 +689,10 @@ impl GraphSpec {
                     DocValue::Array(n.inputs.iter().cloned().map(DocValue::Str).collect()),
                 );
                 nm.insert("op".to_string(), DocValue::Str(n.op.clone()));
-                nm.insert("op_version".to_string(), DocValue::Int(i64::from(n.op_version)));
+                nm.insert(
+                    "op_version".to_string(),
+                    DocValue::Int(i64::from(n.op_version)),
+                );
                 nm.insert(
                     "outputs".to_string(),
                     DocValue::Array(n.outputs.iter().cloned().map(DocValue::Str).collect()),
@@ -682,7 +746,10 @@ impl GraphSpec {
             "states".to_string(),
             DocValue::Array(self.states.iter().map(StateSpec::to_doc).collect()),
         );
-        m.insert("vocab_size".to_string(), DocValue::Int(self.vocab_size as i64));
+        m.insert(
+            "vocab_size".to_string(),
+            DocValue::Int(self.vocab_size as i64),
+        );
         m.insert(
             "weights".to_string(),
             DocValue::Array(self.weights.iter().map(WeightRef::to_doc).collect()),

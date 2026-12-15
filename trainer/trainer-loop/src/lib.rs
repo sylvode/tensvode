@@ -187,8 +187,12 @@ impl HybridTrainerDriver {
 
         // DDP AllReduce + Post-Reduction Global Finiteness Vote!
         let sync = ddp_allreduce_and_vote_finite(&[g_emb, g_norm, g_dec, g_head], true, comm)?;
-        let action = self.scaler.observe_step(d_global, sync.global_all_finite);
+        // This step must divide by the same scale that multiplied its gradients.
+        // Publish the next scale on overflow or after a successful optimizer step.
+        let mut next_scaler = self.scaler.clone();
+        let action = next_scaler.observe_step(d_global, sync.global_all_finite);
         if action == AmpStepAction::SkipDueToOverflow {
+            self.scaler = next_scaler;
             return Ok(TrainerStepRecord {
                 step: self.global_step,
                 loss: global_loss,
@@ -252,6 +256,7 @@ impl HybridTrainerDriver {
         };
         let lr = sched.lr_at_step(self.global_step);
         self.optimizer.step(&mut sharded_params, lr)?;
+        self.scaler = next_scaler;
 
         self.model
             .emb_table
@@ -571,6 +576,54 @@ pub fn run_autodiff_training_steps(
 mod tests {
     use super::*;
     use tensvode_distributed_core::SingleProcessComm;
+
+    #[test]
+    fn growth_boundary_preserves_unscaled_gradient_and_resume() {
+        let cfg = TrainerConfig {
+            total_steps: 256,
+            warmup_steps: 2,
+            peak_lr: 1e-3,
+            min_lr: 1e-4,
+            max_grad_norm: 1e6,
+            ..TrainerConfig::default()
+        };
+        let make = || HybridTrainerDriver::new(cfg.clone(), 16, 8, 0);
+        let x = [1_u32, 4, 2, 7, 3, 5];
+        let y = [Some(4), Some(2), Some(7), Some(3), Some(5), Some(1)];
+        let mut running = make();
+        for _ in 0..199 {
+            running.run_step(&x, &y, &SingleProcessComm).unwrap();
+        }
+        let snap = running.to_checkpoint(0, 199);
+        let mut resumed = make();
+        resumed.restore_from_checkpoint(&snap);
+        let mut control = make();
+        control.restore_from_checkpoint(&snap);
+        control.scaler.growth_interval = 201;
+        let before = running.scaler.scale;
+        for step in [200, 201] {
+            let a = running.run_step(&x, &y, &SingleProcessComm).unwrap();
+            let b = resumed.run_step(&x, &y, &SingleProcessComm).unwrap();
+            let c = control.run_step(&x, &y, &SingleProcessComm).unwrap();
+            assert_eq!(a.step, step);
+            assert!(a.grad_norm > 0.0 && a.grad_norm.is_finite());
+            assert_eq!(a.grad_norm, b.grad_norm);
+            assert_eq!(a.grad_norm, c.grad_norm);
+            assert_eq!(
+                running.model.export_weights_map(),
+                resumed.model.export_weights_map()
+            );
+            assert_eq!(
+                running.model.export_weights_map(),
+                control.model.export_weights_map()
+            );
+            assert_eq!(running.scaler.scale, 2.0 * before);
+            assert_eq!(
+                control.scaler.scale,
+                if step == 200 { before } else { 2.0 * before }
+            );
+        }
+    }
 
     #[test]
     fn continuous_20_steps_loss_converges_and_n_plus_10_resume_is_byte_exact() {
