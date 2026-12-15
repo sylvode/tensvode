@@ -1,6 +1,6 @@
 # Quickstart Guide
 
-This guide walks through installing Tensvode (`tv` and `tv-train`), probing your local hardware, running GGUF or HuggingFace models, and starting an OpenAI-compatible serving endpoint.
+This guide walks through installing Tensvode (`tv` and `tv-train`), checking detected hardware, running local or server inference on Apple Silicon or NVIDIA GPUs, enabling multi-GPU Tensor Parallelism, and running GPU-native LoRA / 4-bit NF4 QLoRA fine-tuning.
 
 ---
 
@@ -12,10 +12,10 @@ This guide walks through installing Tensvode (`tv` and `tv-train`), probing your
 curl -fsSL https://sylvode.org/install.sh | sh
 ```
 
-Custom install directory or specific version:
+Install a specific version or custom directory:
 
 ```sh
-TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.1.0 \
+TV_INSTALL_DIR=/usr/local/bin TV_VERSION=v0.2.0 \
   curl -fsSL https://sylvode.org/install.sh | sh
 ```
 
@@ -27,32 +27,31 @@ TV_FROM_SOURCE=1 curl -fsSL https://sylvode.org/install.sh | sh
 
 ### Option B: Build from Source with Cargo
 
-Ensure Rust `1.85.0` or newer is installed (`rustup toolchain install 1.100.1`).
+Requires Rust `1.85.0` or newer (`1.100.1` pinned in `rust-toolchain.toml`). No vendor GPU SDK is required at build time.
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git
 cd tensvode
 
-# macOS Apple Silicon (Metal + CPU)
+# macOS Apple Silicon (Metal inference + Metal LoRA/QLoRA)
 cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu metal"
+cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu metal"
 
-# Linux x86_64 / aarch64 (CPU)
-cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu"
-
-# Linux with NVIDIA CUDA dynamic driver support
+# Linux with NVIDIA CUDA (Zero-SDK runtime dlopen of libcuda/libnvrtc)
 cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu cuda"
+cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu cuda"
 
-# Linux with Huawei Ascend CANN dynamic runtime support
-cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu cann"
+# Linux CPU-only
+cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu"
 ```
 
-The resulting binary is located at `target/release/tv`.
+Binaries are written to `target/release/tv` and `target/release/tv-train`.
 
 ---
 
-## 2. Inspect Hardware Backends
+## 2. Inspect Detected Hardware
 
-Run `tv inspect` to inspect detected CPU SIMD features, Apple Metal unified memory, NVIDIA CUDA driver, Huawei Ascend CANN runtime, AMD ROCm/HIP runtime, and Intel Level Zero XMX devices:
+Run `tv inspect` to verify CPU SIMD, Apple Silicon Metal unified memory, NVIDIA CUDA drivers, and optional accelerator runtimes:
 
 ```sh
 tv inspect
@@ -60,123 +59,126 @@ tv inspect
 
 ---
 
-## 3. Pull a Model & Start Chatting
+## 3. Pull a Model & Run Local Inference
 
-Pull a curated model alias (or any HuggingFace `org/repo[:quant]` GGUF/SafeTensors repository) directly into `~/.cache/tensvode/models/`:
+Pull a curated model alias or any HuggingFace `org/repo[:quant]` GGUF / SafeTensors repository into `~/.cache/tensvode/models/`:
 
 ```sh
-# Pull Inkling 2 Mini (15.5 GiB, fits 32 GB+ unified memory)
+# Pull a model
 tv pull inkling2-mini
-
-# Or pull Qwen4-35B-A3B (32.8 GiB)
 tv pull qwen4-35b
 
-# View local models and curated aliases
+# View cached models and aliases
 tv list
 
-# Launch interactive multi-turn streaming chat
+# Interactive streaming chat with automatic KV prefix reuse
 tv chat inkling2-mini
 ```
 
-You can also pass any local `.gguf` file or model directory directly to `tv chat`, `tv infer`, or `tv serve`:
-
-- **Sharded or single-file GGUF (`v2` / `v3`)**: `Qwen4-35B-A3B` (`qwen4exp`), `Inkling 2 Mini` / `TML-d24-varloop` (`inkling2_loop`), `Qwen2`/`Qwen3`/`Qwen3-MoE`, `Llama`, `Gemma3`, `Mistral`.
-- **HuggingFace directory**: `config.json` + `tokenizer.json` + `*.safetensors`.
-
-### Local CLI Generation
+Single-turn CLI generation works with aliases, local `.gguf` files, sharded GGUF directories, or HuggingFace SafeTensors directories:
 
 ```sh
-# Sharded GGUF directory (e.g., Qwen4-35B-A3B-UD-Q4_K_M)
-tv infer --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M \
+tv infer --model /path/to/model \
   --prompt "Explain Rust's Send and Sync traits in three concise bullet points." \
   --max-tokens 160
-
-# Single-file GGUF (e.g., Inkling-2-Mini-UD-Q4_K_M.gguf)
-tv infer --model /path/to/Inkling-2-Mini-UD-Q4_K_M.gguf \
-  --prompt "Write a thread-safe LRU cache sketch in Rust." \
-  --max-tokens 160
-
-# Positional prompt syntax is also supported
-tv infer --model /path/to/model.gguf "Hello, Tensvode!" --max-tokens 64
 ```
 
-### Hardware Auto-Tuning (32 GB vs. 64 GB+ Unified Memory)
+### Memory & Quantization Tips
 
-On Apple Silicon, Tensvode detects system unified memory automatically:
-
-- **32 GB systems (e.g., M2 Max 32 GB)**: Enable `TV_LOW_MEM_32G=1` (streaming Top-K experts) or `TV_QWEN4_Q4_FAST=2` with `TV_QWEN4_KV_INT8=1` to avoid swap on 35B MoE models. Smaller 15 GB models like `Inkling-2-Mini-UD-Q4_K_M` fit fully resident in 32 GB.
-- **64–128 GB systems (e.g., M5 Max 128 GB)**: Models load fully resident in GPU unified memory with sub-millisecond prefix caching enabled out of the box.
+- **Apple Silicon 32 GB (e.g., M2 Max)**: Models up to ~16 GB (`Inkling-2-Mini-UD-Q4_K_M`) fit fully resident in GPU memory. For 35B MoE models on 32 GB Macs, set `TV_LOW_MEM_32G=1` or `TV_QWEN4_Q4_FAST=2 TV_QWEN4_KV_INT8=1`.
+- **Apple Silicon 64–128 GB (e.g., M5 Max)**: 35B MoE models run fully resident with Metal 4 NAX prefill and sub-millisecond prefix caching out of the box.
+- **NVIDIA GPUs (V100 – Blackwell)**: Set `TV_CUDA_QUANT=q4_0_dp4a` (fastest 4-bit decode on Turing and newer), `TV_CUDA_QUANT=q4_0` (best 4-bit on Volta V100), or `TV_CUDA_QUANT=fp16` (default).
 
 ---
 
-## 4. Launch the OpenAI-Compatible Server
+## 4. Launch the OpenAI-Compatible Server (`tv serve`)
 
-Start `tv serve` with persistent NVMe SSD KV caching and a bounded thinking budget:
+All resident GPU backends default to a **1M-token (`1,048,576`) logical context** while starting with a `4,096`-token physical KV cache that grows automatically as needed.
 
 ```sh
 TV_QWEN4_SSD_CACHE_DIR="$HOME/.cache/tensvode/kv" \
 TV_QWEN4_THINK_BUDGET=768 \
-tv serve --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M --host 127.0.0.1 --port 18080
+tv serve --model /path/to/model --host 127.0.0.1 --port 18080
 ```
 
-### Verify Health & Models
+### Multi-GPU Tensor Parallelism (NVIDIA CUDA)
+
+Use `TV_CUDA_TP=2`, `4`, or `8` to shard dense HuggingFace models across multiple NVIDIA GPUs:
+
+```sh
+TV_CUDA_TP=4 TV_CUDA_QUANT=q4_0_dp4a TV_ROPE_YARN=1 \
+tv serve --model /path/to/hf-model --host 127.0.0.1 --port 18080
+```
+
+### Health, Models & Scheduler Telemetry
 
 ```sh
 curl -s http://127.0.0.1:18080/health
 curl -s http://127.0.0.1:18080/v1/models
+curl -s http://127.0.0.1:18080/v1/tensvode/scheduler
 ```
 
-### Streaming Chat Completion with Tool Calling
+### OpenAI Python SDK (Streaming, Tool Calling & Structured Outputs)
 
-```sh
-curl -N http://127.0.0.1:18080/v1/chat/completions \
-  -H "Content-Type: application/json" \
-  -d '{
-    "model": "Qwen4-35B-A3B-UD-Q4_K_M",
-    "stream": true,
-    "max_tokens": 256,
-    "messages": [
-      {"role": "system", "content": "You are a precise Rust systems engineer."},
-      {"role": "user", "content": "Check Cargo.toml in the current repository."}
-    ],
-    "tools": [
-      {
-        "type": "function",
-        "function": {
-          "name": "read_file",
-          "description": "Read a file from disk",
-          "parameters": {
-            "type": "object",
-            "properties": {"path": {"type": "string"}},
-            "required": ["path"]
-          }
-        }
-      }
-    ]
-  }'
-```
-
-### Connect OpenAI Python SDK or Coding Agents
-
-Point any OpenAI-compatible SDK or coding agent to `http://127.0.0.1:18080/v1`:
+Point any OpenAI-compatible client or coding agent at `http://127.0.0.1:18080/v1`:
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(base_url="http://127.0.0.1:18080/v1", api_key="local")
+
 resp = client.chat.completions.create(
-    model="Qwen4-35B-A3B-UD-Q4_K_M",
-    messages=[{"role": "user", "content": "Summarize zero-copy parsing in Rust."}],
-    max_tokens=200,
+    model="local-model",
+    messages=[{"role": "user", "content": "Extract service status: prod, score 95."}],
+    response_format={
+        "type": "json_schema",
+        "json_schema": {
+            "name": "service_audit",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["env", "score", "note"],
+                "properties": {
+                    "env": {"type": "string", "enum": ["prod", "staging", "dev"]},
+                    "score": {"type": "integer", "minimum": 0, "maximum": 100},
+                    "note": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+                },
+            },
+        },
+    },
 )
 print(resp.choices[0].message.content)
 ```
 
 ---
 
-## 5. Run Local SFT / Training (`tv-train`)
+## 5. Fine-Tune on GPU with LoRA or 4-Bit NF4 QLoRA (`tv-train`)
+
+Training supports HuggingFace SafeTensors base models (GQA architectures such as `Llama`, `SmolLM2`, `Qwen2`, `Qwen2.5`, `Qwen3`) on **Apple Silicon Metal** (`--backend metal`), **NVIDIA CUDA** (`--backend cuda`), or **CPU** (`--backend cpu`).
 
 ```sh
-cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu"
-./target/release/tv-train sft --dataset /path/to/train.jsonl
+# 1. Train a 4-bit Double-Quantized NF4 QLoRA adapter (7.53x base memory savings)
+tv-train qlora --strict --backend cuda \
+  --model /path/to/hf-model \
+  --dataset /path/to/train.jsonl \
+  --layers all --targets all --rank 8 --steps 20 --lr 5e-4 \
+  --save-ckpt ./run.ckpt \
+  --out ./adapter_nf4
+
+# Or train mixed-precision BF16 / FP16 / FP32 LoRA
+tv-train lora --strict --backend metal --precision bf16 \
+  --model /path/to/hf-model \
+  --dataset /path/to/train.jsonl \
+  --target-layer multi --layers all --targets all \
+  --rank 8 --steps 20 --lr 5e-4 \
+  --save-ckpt ./run_bf16.ckpt \
+  --out ./adapter_bf16
+
+# 2. Export and strictly verify the adapter before deployment
+tv-train export --strict --candidate ./run.ckpt --model /path/to/hf-model --out ./release_adapter
+tv-train verify --strict --model /path/to/hf-model --adapter ./release_adapter
+
+# 3. Serve the verified adapter
+tv serve --model /path/to/hf-model --adapter ./adapter_nf4 --port 18080
 ```

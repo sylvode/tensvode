@@ -1,20 +1,20 @@
-# Hardware Support Matrix & Architecture Overview
+# Hardware Support & Architecture
 
 ---
 
-## 1. Heterogeneous Hardware Matrix
+## 1. Hardware Support Matrix
 
-Tensvode uses a **zero-SDK compilation** design. Hardware accelerators are bound dynamically at runtime via `dlopen` (or `objc2-metal` on macOS/iOS), so the full 214-crate workspace compiles and passes static and unit verification on any clean CPU host.
+Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles cleanly on any host with `--no-default-features`, and GPU runtimes are loaded dynamically at runtime (`libcuda.so`/`libnvrtc.so` on Linux, `objc2-metal` on macOS/iOS). See [CAPABILITIES.json](CAPABILITIES.json) (`tv-train capabilities --json`) for the exact machine-readable verification status of every operation.
 
-| Platform / Vendor | Crate(s) | Feature Flag | Runtime Binding | Verification Status | Supported Hardware Profiles |
-| :--- | :--- | :---: | :--- | :---: | :--- |
-| **Apple Silicon (Metal)** | `metal/metal-*` | `--features "cpu metal"` | `objc2-metal` (Metal 2.4–4.0 MSL) | **Hardware-Measured** | Apple M2 / M3 / M4 / M5 (inference + native Metal FP32 LoRA training) |
-| **NVIDIA CUDA** | `cuda/cuda-*`, `distributed/distributed-nccl` | `--features "cpu cuda"` | Dynamic `libcuda.so.1` & `libnvrtc.so` | **Hardware-Measured** | Volta SM70 (V100), Turing SM75 (T4), Ampere SM80/86 (A100/3090), Ada SM89 (L4/4090/6000 Ada), Hopper SM90 (H100), Blackwell SM120 (5090/PRO 6000) |
-| **CPU SIMD & BLIS** | `cpu/cpu-*` | `--features "cpu"` | Static intrinsics + BLIS microkernels | **Unit-Verified** | ARM64 NEON, x86_64 AVX2 / FMA, AVX-512 (inference + SFT/DPO LoRA + 4-bit NF4 QLoRA) |
-| **Huawei Ascend CANN** | `cann/cann-core`, `distributed/distributed-hccl` | `--features "cpu cann"` | Dynamic `libascendcl.so`, `aclnn`, `libhccl.so` | **Compile / Dynamic-Load Stub** | Ascend 910A/910B/910C/310P (compile/ABI-verified; not hardware-benchmarked in CI) |
-| **AMD ROCm / HIP** | `backend/backend-rocm` | Default / dynamic | Dynamic `libamdhip64.so` | **Compile / Dynamic-Load Stub** | RDNA 4 / Strix Halo / CDNA 3–4 (compile/ABI-verified; not hardware-benchmarked in CI) |
-| **Intel Level Zero / XMX** | `backend/backend-intel` | Default / dynamic | Dynamic `libze_loader.so.1` | **Compile / Dynamic-Load Stub** | Lunar Lake / Panther Lake / Arc Battlemage (compile/ABI-verified; not hardware-benchmarked in CI) |
-| **Mobile & C ABI** | `engine/engine-{ffi,ios,android}` | `ios` / `android` | Generational 64-bit C11 / Swift / JNI handles | **Unit-Verified** | macOS, Linux, iOS, Android (`aarch64-linux-android`) |
+| Platform / Backend | Build Flag | Runtime Binding | Status | Verified Capabilities |
+| :--- | :---: | :--- | :---: | :--- |
+| **Apple Silicon (Metal 2.4–4.0)** | `--features "cpu metal"` | `objc2-metal` (MSL) | **Hardware-Measured** | M2 / M3 / M4 / M5 GPU-resident inference (GGUF & HF), Metal 4 NAX prefill, 1M dynamic KV + YaRN, native Metal `FP32`/`FP16`/`BF16` LoRA & **4-bit NF4 QLoRA** |
+| **NVIDIA CUDA (SM70–SM120)** | `--features "cpu cuda"` | Dynamic `libcuda.so.1`, `libnvrtc.so`, `libcublas.so` | **Hardware-Measured** | Volta (V100), Turing (T4), Ampere (A100, 3090), Ada (L4, 4090, 6000 Ada), Hopper (H100), Blackwell (5090, PRO 6000); CUDA Graph decode, cuBLAS prefill, Direct GGUF K-Quant, **Multi-GPU `TP=2/4/8`**, 1M dynamic KV + YaRN, CUDA `FP32`/`FP16`/`BF16` LoRA & **4-bit NF4 QLoRA** (`compute-sanitizer --tool racecheck`: 0 hazards) |
+| **CPU SIMD** | `--features "cpu"` | Static intrinsics + BLIS GEMM | **Unit-Verified** | ARM64 NEON, x86_64 AVX2 / AVX-512 inference + CPU SFT / DPO / LoRA / 4-bit NF4 QLoRA |
+| **Mobile & C ABI** | `ios` / `android` | Generational 64-bit C11 / Swift / JNI handles | **Unit-Verified** | macOS, Linux, iOS, Android (`aarch64-linux-android`) |
+| **Huawei Ascend CANN** | `--features "cpu cann"` | Dynamic `libascendcl.so`, `libhccl.so` | **Compile / Dynamic-Load Stub** | Compile/ABI-verified dynamic loader; not hardware-benchmarked in CI |
+| **AMD ROCm / HIP** | Default / dynamic | Dynamic `libamdhip64.so` | **Compile / Dynamic-Load Stub** | Compile/ABI-verified dynamic loader; not hardware-benchmarked in CI |
+| **Intel Level Zero / XMX** | Default / dynamic | Dynamic `libze_loader.so.1` | **Compile / Dynamic-Load Stub** | Compile/ABI-verified dynamic loader; not hardware-benchmarked in CI |
 
 ---
 
@@ -22,49 +22,42 @@ Tensvode uses a **zero-SDK compilation** design. Hardware accelerators are bound
 
 ### Model Architectures
 
-| Architecture | GGUF `general.architecture` / HF Type | Key Operators |
+| Architecture Family | Formats / Config Types | Key Runtime Features |
 | :--- | :--- | :--- |
-| **Qwen4 Hybrid MoE** | `qwen4exp` / `qwen4_moe` | 3:1 Gated DeltaNet + Partial-RoPE GQA + 256-Expert Top-8 MoE + 4-Stream HC + Layer-1 PLE + `blk.40` MTP + Sparse Indexer |
-| **Inkling 2 Mini / VarLoop** | `inkling2_loop` | 24 physical → 48+ looped layers, 5:1 1024-window SWA + Global relative bias, attention sinks, short convs, block attention residuals, 128-Expert Top-8 SITU MoE, `dspark` DFlash |
-| **SenseNova-Loop-9B** | `sensenova_loop` / `qwen3_5_text` | 32 physical → 56 effective looped layers, 2-Stream mHC (20-step Sinkhorn-Knopp), 3:1 DeltaNet + GQA |
-| **Mainstream Dense & MoE** | `qwen2`, `qwen3`, `qwen3moe`, `llama`, `gemma3`, `mistral` | Resident Metal GQA, Split-KV Flash-Decoding, RoPE, SwiGLU, Top-K MoE |
-| **Multimodal Vision (VLM)** | `mmproj` (`Inkling2Vision`, `Qwen3.5/SenseNova Vision`) | ViT + 2D spatial patch merge projection, OpenAI `image_url` (base64 & local file) |
+| **Qwen4 Hybrid MoE** (`Qwen4-35B-A3B`) | Sharded & single-file GGUF (`qwen4exp`), HF (`qwen4_moe`) | 3:1 Gated DeltaNet + Partial-RoPE GQA, 256-expert Top-8 MoE, multi-token prediction (MTP), Top-K sparse attention indexer, L1 GPU Blit + L2 NVMe SSD KV persistence |
+| **Inkling 2 Mini** | GGUF (`inkling2_loop`) | 24 physical → 48+ looped layers, 5:1 sliding-window + global attention, 128-expert MoE, native `NVFP4`, lossless `dspark` speculative decoding |
+| **SenseNova-Loop** | GGUF (`sensenova_loop` / `qwen3_5_text`) | 32 physical → 56 effective looped layers, 3:1 DeltaNet + GQA |
+| **Dense & Sparse MoE GGUF / HF** | `qwen2`, `qwen2.5`, `qwen3`, `qwen3_moe`, `llama`, `tinyllama`, `smollm2`, `gemma3`, `mistral` | Resident Metal & CUDA GQA, Split-KV Flash-Decoding, cuBLAS prefill, YaRN 1M dynamic KV, Multi-GPU `TP=2/4/8`, GPU LoRA & 4-bit NF4 QLoRA |
+| **DeepSeek-V3 MLA & Qwen3-MoE** | HF `config.json` (`deepseek_v3`, `qwen3_moe`) | Compressed Multi-Head Latent Attention (`c_kv` + decoupled RoPE `k_pe` latent KV cache) and Softmax / Sigmoid+Bias+Shared sparse MoE router primitives |
+| **Multimodal Vision (VLM)** | `mmproj` (`Inkling2Vision`, `Qwen3.5/SenseNova Vision`) | ViT + 2D patch merge projection via OpenAI `image_url` (base64 & local paths) |
 
 ### Quantization Formats
 
-- **Dense & Legacy**: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `INT8` KV
+- **Floating Point & Legacy**: `F32`, `F16`, `BF16`, `Q4_0`, `Q4_0Dp4a` (INT8 `dp4a` dot product), `Q8_0`, `INT8` KV cache
 - **GGML K-Quants & Importance Quants**: `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `IQ4_XS`
-- **Next-Generation FP4 / FP8**: Native `GGML_TYPE_NVFP4` (`block_nvfp4`, 64-element 36-byte UE4M3 + E2M1) and `MXFP8` (`E4M3` + `E8M0`)
+- **Next-Gen FP4 / FP8 & Training QLoRA**: `FP8 E4M3`, `MXFP8`, `NVFP4` (`GGML_TYPE_NVFP4`), and 4-bit Double-Quantized **`NF4`** (`block_size=32`) for GPU-native QLoRA training
 
 ---
 
-## 3. Workspace Architecture (214 Crates across 23 Subsystems)
+## 3. Codebase Organization
 
-The repository is organized as a single Cargo workspace with a strictly enforced acyclic dependency DAG (`scripts/check_dep_dag.py`):
+Tensvode is structured as a single Cargo workspace (**214 crates across 23 subsystems**) with an enforced acyclic dependency graph (`scripts/check_dep_dag.py`) and strict safety lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"` across safe crates):
 
-- `core/` (8 crates) — Types, errors, checked `i128` strided shapes, dtypes, traits, redacted tracing.
-- `backend/` (10 crates) — Device registry, multi-timeline events, deferred buffer reclaim, ROCm, Intel XPU, Vulkan, WGPU.
-- `cpu/` (10 crates) — Scalar, NEON, AVX2, AVX-512, BLIS matmul, quantized CPU kernels, threadpool.
-- `metal/` (13 crates) — Apple Silicon Metal device, resident Qwen4/generic/NVFP4/loop kernels, FlashAttention-2 prefill, Split-KV Flash-Decoding, sparse Top-K GQA, prefix Blit cache.
-- `cuda/` (13 crates) — Dynamic CUDA driver, PTX 7.8 kernels, stream-ordered memory zeroization, graph launch-lease draining.
-- `cann/` (1 crate) — Huawei Ascend CANN AscendCL/`aclnn` dynamic FFI, 512 B HBM allocator, Ascend C kernel planner.
-- `model/` (15 crates) — Configs, attention, RoPE, Gated DeltaNet recurrence, MoE, norms, activations, heads, state.
-- `loader/` (10 crates) — Sharded GGUF v2/v3, SafeTensors, Ed25519 signed manifests, sealed-`memfd` mmap, embedded BPE/ByteLevel tokenizers.
-- `kv-cache/` (9 crates) — 4 KiB `SharedKv4KPage`, NEON prefix matching, 4x Softmax FP4 index, Radix tree, chunked SHA-256 index, `CacheBlend`, NVMe SSD persistence, disaggregated ciphertext transfer.
-- `decode/` (12 crates) — Three-length frontier speculative verification, `blk.40` MTP, `DFlash2`, suffix N-gram drafting, JSON Schema / SARIF / STIX grammar FSMs, rollbackable `ChaCha8Rng`.
-- `runtime/`, `engine/`, `server/`, `cli/` — Continuous batching, multi-slot scheduling, OpenAI HTTP/SSE server, `tv` CLI, C11/iOS/Android FFI.
-- `autodiff/`, `optimizer/`, `distributed/`, `dataset/`, `finetune/`, `distillation/`, `trainer/`, `export/`, `benchmark/` — Full end-to-end training, LoRA/SFT, distillation, NCCL/HCCL/TCP collectives, and verification export pipeline.
+- **Core & Hardware Backends**: `core/`, `backend/`, `cpu/`, `metal/`, `cuda/`, `cann/`
+- **Models & Loaders**: `model/` (attention, MLA, RoPE, DeltaNet, MoE, FFN, norms, heads), `loader/` (sharded GGUF v2/v3, SafeTensors, Ed25519 manifests, BPE/ByteLevel tokenizers)
+- **Memory & Decoding**: `kv-cache/` (4 KiB paged KV, radix prefix cache, NVMe SSD persistence, optional ChaCha20-Poly1305 encryption), `decode/` (speculative MTP/DFlash/suffix drafting, OpenAI JSON Schema FSM, sampling)
+- **Serving & CLI**: `runtime/`, `engine/`, `server/`, `cli/` (`tv` binary, OpenAI HTTP/SSE server, live adapter hot-swap, C11/iOS/Android FFI)
+- **Post-Training & Verification**: `autodiff/`, `optimizer/`, `distributed/`, `dataset/`, `finetune/`, `distillation/`, `trainer/` (`tv-train` binary), `export/`, `benchmark/`
 
 ---
 
-## 4. Verification & Architectural Audits
+## 4. Repository Quality Gates
 
-Every change is verified by deterministic repository gates:
+Every commit is verified by automated CI across Linux (Zero-SDK), macOS (Apple Silicon), and Android targets:
 
 ```sh
-python3 scripts/check_source_limits.py   # Every source file < 2,000 lines, LF endings only
-python3 scripts/check_dep_dag.py         # 214-crate acyclic layer DAG verification
-python3 scripts/oracle.py                # Structural & safety invariant audit
+python3 scripts/check_source_limits.py   # File size (< 2,000 lines) and LF line-ending checks
+python3 scripts/check_dep_dag.py         # Acyclic workspace dependency DAG check
 cargo clippy --workspace --all-targets --locked --no-default-features -- -D warnings
 cargo test --workspace --locked --no-default-features
 ```

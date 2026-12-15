@@ -22,15 +22,15 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             tv_features: "cpu metal"
-            train_features: "cpu"
+            train_features: "cpu metal"
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            tv_features: "cpu"
-            train_features: "cpu"
+            tv_features: "cpu cuda"
+            train_features: "cpu cuda"
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            tv_features: "cpu"
-            train_features: "cpu"
+            tv_features: "cpu cuda"
+            train_features: "cpu cuda"
 
     runs-on: ${{ matrix.os }}
     steps:

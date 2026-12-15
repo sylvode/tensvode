@@ -1,37 +1,46 @@
 # Tensvode (`tv` / `tv-train`)
 
-**Pure-Rust inference and post-training engine built for verified Apple Silicon Metal and NVIDIA CUDA workloads, with strict fail-closed governance, cryptographic artifact receipts, and a zero-SDK multi-vendor architecture.**
+**A fast, pure-Rust LLM inference, OpenAI-compatible serving, and GPU post-training engine for Apple Silicon and NVIDIA GPUs — zero vendor SDKs required to build, 1M-token context by default.**
 
-[Website (`sylvode.org`)](https://sylvode.org) · [Capabilities Manifest](docs/CAPABILITIES.json) · [Quickstart](docs/QUICKSTART.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Security Policy](SECURITY.md) · [License](LICENSE)
-
----
-
-## Why Tensvode
-
-Tensvode is built from the ground up in pure Rust (Edition 2024, MSRV `1.85.0`, **214 modular crates**) to deliver bare-metal inference throughput without sacrificing memory safety, multi-tenant isolation, or zero-SDK portability.
-
-- **Zero-SDK Compilation & Explicit Capability Verification** (see machine-readable [docs/CAPABILITIES.json](docs/CAPABILITIES.json) / `tv-train capabilities --json`): Compiles cleanly on any host with `--no-default-features` (zero vendor SDK required at build time):
-  - **Apple Silicon Metal (2.4 – 4.0) [Hardware-Measured]**: Single-command-buffer GPU-resident inference across Apple M2 Max (32 GB) through Apple M5 Max (128 GB), plus native MSL FP32 multi-layer all-7-projection LoRA training (`tv-train lora --backend metal --target-layer multi`).
-  - **NVIDIA CUDA [Hardware-Measured]**: Runtime `dlopen` Driver API & NVRTC (Volta SM70 through Blackwell SM120), CUDA Graph decode, cuBLAS prefill, multi-layer all-7-projection FP32 LoRA training (`tv-lora-v2`, Flash GQA, `--grad-checkpoint`), and chunked SFT/DPO/GRPO (`tv-head-v1`).
-  - **CPU & Mobile [Unit-Verified]**: ARM NEON, x86 AVX2 / AVX-512, BLIS GEMM, CPU multi-layer SFT/DPO LoRA, 4-bit NF4 QLoRA (`tv-train qlora`), and generational C11 / iOS / Android JNI host bridges.
-  - **Ascend CANN / AMD ROCm / Intel Level Zero [Compile / Dynamic-Load Stub]**: Zero-SDK `dlopen` backend crates (`libascendcl`, `libamdhip64`, `libze_loader`) verified at compile/unit level; not hardware-benchmarked in CI.
-- **Native Support for Next-Generation Model Architectures**:
-  - **Hybrid Linear + Attention MoE**: Full zero-FP32-expansion sharded GGUF execution for `Qwen4-35B-A3B` (30-layer Gated DeltaNet + 10-layer Partial-RoPE GQA + 256-expert Top-8 MoE + 4-Stream Hyper-Connections + `blk.40` MTP + sparse Top-K indexer).
-  - **Looped & Variable-Depth Transformers**: Native execution for `Inkling 2 Mini` / `TML-d24-varloop-research` (24 physical → 48+ looped layers, 5:1 1024-window SWA + global relative bias, 128-expert SITU MoE, native GGML `NVFP4`) and `SenseNova-Loop-9B` (2-Stream mHC Sinkhorn-Knopp).
-  - **Mainstream GGUF, HuggingFace & Multimodal**: Generic resident Metal executor for `Qwen2` / `Qwen3` / `Qwen3-MoE` / `Llama` / `Gemma3` / `Mistral` plus `mmproj` / `image_url` vision inputs.
-- **Lossless Speculative Decoding**: Fused GPU `blk.40` MTP, `DFlash2` multi-layer draft runtime, and adaptive suffix N-gram drafting with strict zero-relaxation verification.
-- **Multi-Tier Prefix & NVMe SSD KV Persistence**:
-  - Sub-millisecond GPU Blit prefix snapshots across multi-turn coding agent sessions (`99.8%` prefix cache reuse at 32K context).
-  - High-throughput NVMe SSD KV persistence (`7.60 GB/s` write, `10.02 GB/s` read default plaintext; optional 8-core parallel ChaCha20-Poly1305 AEAD encryption via `TV_QWEN4_SSD_ENCRYPT=1` at `2.63 GB/s` write / `3.08 GB/s` read).
-  - Chunked SHA-256 prefix matching and `CacheBlend` selective recomputation.
-- **Production OpenAI-Compatible Serving (`tv serve`)**: Real-time SSE streaming with incremental `delta.tool_calls`, `reasoning_content`, configurable thinking-token budget (`TV_QWEN4_THINK_BUDGET`), fail-closed JSON Schema subset FSM constrained decoding (`type`, `properties`, `required`, `additionalProperties`, `enum`, `items`, `nullable`; unsupported keywords like `$ref`/`allOf`/`pattern` explicitly rejected), signed release-approval hot-swap activation/rollback (`tv-lora-v1`, `tv-lora-v2`, `tv-head-v1`), and multi-slot concurrent scheduling.
-- **Memory & Multi-Tenant Safety**: Workspace-wide `unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `IsolationDomainId` cache partitioning with deterministic zeroization, and zero unsealed `mmap`.
+[Website](https://sylvode.org) · [Quickstart](docs/QUICKSTART.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Capabilities Manifest](docs/CAPABILITIES.json) · [Security](SECURITY.md) · [License](LICENSE)
 
 ---
 
-## One-Line Installation
+## What Tensvode Does
 
-Install prebuilt `tv` and `tv-train` binaries (or fall back automatically to a local Cargo release build):
+Tensvode gives you a single, self-contained Rust binary pair — **`tv`** (inference, chat, OpenAI server, benchmarks) and **`tv-train`** (LoRA, 4-bit QLoRA, SFT, DPO, evaluation, artifact verification) — with no Python runtime, no CUDA toolkit required at build time, and strict memory safety (`unsafe_code = "deny"` across the core workspace).
+
+### Core Capabilities
+
+- **Zero-SDK Apple Silicon & NVIDIA GPU Execution**
+  - **Apple Silicon (M2 – M5, Metal 2.4 – 4.0)**: GPU-resident inference with Metal 4 NAX acceleration, FlashAttention-2 prefill, Split-KV decoding, and native Metal LoRA / 4-bit NF4 QLoRA training.
+  - **NVIDIA CUDA (Volta V100 through Blackwell RTX 5090 / PRO 6000 & H100)**: Dynamically loads `libcuda.so` and `libnvrtc.so` at runtime — compiles on any Linux machine without installing the CUDA SDK. Supports CUDA Graph decode, cuBLAS Tensor Core prefill, `FP16` / `Q4_0` / `dp4a` / `FP8` / `NVFP4`, Direct GGUF K-Quant, and **Multi-GPU Tensor Parallelism (`TP=2/4/8`)**.
+  - **CPU & Mobile**: ARM NEON, x86 AVX2 / AVX-512, plus C11, iOS, and Android JNI bindings.
+  - **Extensible Accelerator Loaders**: Compile-verified dynamic `dlopen` backends for Huawei Ascend CANN, AMD ROCm/HIP, and Intel Level Zero (see [docs/CAPABILITIES.json](docs/CAPABILITIES.json) for the exact per-feature verification status).
+
+- **1M-Token (`1,048,576`) Context Baseline with Dynamic KV Growth**
+  - Every resident GPU backend defaults to a **1M-token logical context** while allocating only **4,096 KV tokens at startup** (`< 50 MiB` initial KV on dense models) and growing dynamically on demand via GPU-to-GPU copy.
+  - Supports **YaRN NTK-by-parts RoPE scaling** (`TV_ROPE_YARN=1`), sub-millisecond **GPU Blit prefix caching** (`99.8%` reuse on 32K multi-turn coding agents), and cross-restart **NVMe SSD KV persistence** (`7.60 GB/s` write / `10.02 GB/s` read plaintext; optional parallel ChaCha20-Poly1305 encryption via `TV_QWEN4_SSD_ENCRYPT=1`).
+
+- **Production OpenAI-Compatible Server (`tv serve`)**
+  - Drop-in `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/responses`, `/v1/models`, and `/health`.
+  - Real-time SSE streaming with incremental `delta.tool_calls`, `reasoning_content`, per-request `enable_thinking` toggle, and configurable thinking-token caps (`TV_QWEN4_THINK_BUDGET`).
+  - **Full OpenAI Structured Outputs (`response_format: json_schema`)**: Token-level finite-state-machine logit masking supporting `$defs`/`definitions`, local `$ref` (with cycle protection), `anyOf`, `oneOf`, `allOf`, `const`, `enum`, type arrays, and `minLength`/`maxLength`/`minItems`/`maxItems`/`minimum`/`maximum`/`exclusive*` bounds. Unsupported constraint keywords (such as regex `pattern` or `not`) fail closed with HTTP `400` rather than being silently ignored.
+  - **Live Adapter Hot-Swap & Rollback**: Cryptographically signed activation and sub-millisecond rollback of trained LoRA / head adapters with zero memory drift, plus live batch scheduler telemetry (`GET /v1/tensvode/scheduler`).
+
+- **GPU-Native Fine-Tuning & 4-Bit NF4 QLoRA (`tv-train`)**
+  - Full multi-layer, all-7-projection (`q/k/v/o/gate/up/down`) LoRA training in **`FP32`**, **`FP16`**, **`BF16`**, and **4-bit Double-Quantized NF4 QLoRA (`7.53×` base weight compression)** natively on both **Apple Silicon Metal** and **NVIDIA CUDA** (verified with `compute-sanitizer --tool racecheck`: `0` hazards on both Volta `sm_70` and Ada `sm_89`).
+  - Includes SFT, DPO, GRPO, PPO, gradient checkpointing (`--grad-checkpoint`), deterministic checkpoint resume (`--save-ckpt` / `--resume-ckpt`), and strict export/reload verification (`tv-train export --strict`, `tv-train verify --strict`).
+
+- **Broad Model & Quantization Support**
+  - **Models**: `Qwen4-35B-A3B` (hybrid Gated DeltaNet + GQA + 256-expert MoE), `Inkling 2 Mini` (looped 128-expert MoE + speculative `dspark`), `SenseNova-Loop-9B`, `Qwen2` / `Qwen2.5` / `Qwen3` / `Qwen3-MoE`, `Llama` / `TinyLlama` / `SmolLM2`, `Gemma 3`, `Mistral`, multimodal vision (`mmproj` / `image_url`), plus `DeepSeek-V3` MLA latent-KV and sparse MoE primitives.
+  - **Formats**: Single-file and sharded GGUF (`Q2_K`–`Q8_0`, `IQ4_XS`, `NVFP4`, `MXFP8`) and HuggingFace SafeTensors (`F32`, `F16`, `BF16`).
+
+---
+
+## Install
+
+### One-Line Installer
 
 ```sh
 curl -fsSL https://sylvode.org/install.sh | sh
@@ -43,7 +52,7 @@ Or directly from GitHub:
 curl -fsSL https://raw.githubusercontent.com/sylvode/tensvode/main/scripts/install.sh | sh
 ```
 
-Verify installation and probe available accelerators:
+Verify installation and check detected GPUs / CPU SIMD capabilities:
 
 ```sh
 tv inspect
@@ -51,135 +60,160 @@ tv inspect
 
 ### Build from Source
 
-Requires Rust `1.85.0+` (`1.100.1` recommended).
+Requires Rust `1.85.0+` (`1.100.1` pinned in `rust-toolchain.toml`).
 
 ```sh
 git clone https://github.com/sylvode/tensvode.git
 cd tensvode
 
-# Apple Silicon macOS (CPU + Metal)
+# macOS Apple Silicon (Metal inference + Metal LoRA/QLoRA)
 cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu metal"
+cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu metal"
 
-# Linux CPU (zero vendor SDK dependencies)
-cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu"
-
-# Linux with dynamic NVIDIA CUDA or Huawei Ascend CANN support
+# Linux with NVIDIA CUDA (Zero-SDK — no CUDA toolkit needed at build time)
 cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu cuda"
-cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu cann"
+cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu cuda"
 
-# Training & SFT CLI
-cargo build --release --locked -p tensvode-trainer-cli --no-default-features --features "cpu"
+# Linux CPU-only
+cargo build --release --locked -p tensvode-cli-core --no-default-features --features "cpu"
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Pull a Model (`tv pull` / `tv list`)
+### 1. Pull a Model & Chat
 
 ```sh
-# Pull a curated model alias (resumable download into ~/.cache/tensvode/models/)
+# Pull a curated model alias or any HuggingFace GGUF / SafeTensors repo
 tv pull inkling2-mini
 tv pull qwen4-35b
-tv pull swift-qwen4-35b
-
-# Or pull any HuggingFace GGUF / SafeTensors repository directly
-tv pull unsloth/Inkling-2-Mini-GGUF:UD-Q4_K_M
-
-# Inspect cached models and curated aliases
 tv list
-```
 
-### 2. Interactive Multi-Turn Chat (`tv chat`)
-
-```sh
-# Chat with a pulled model alias or local GGUF/HF path (streams live with KV prefix reuse)
+# Start an interactive multi-turn streaming chat
 tv chat inkling2-mini
-tv chat --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M --think-budget 768
 ```
 
-### 3. Single-Turn CLI Inference (`tv infer`)
+### 2. Single-Turn CLI Inference
 
 ```sh
-# Single-file or sharded GGUF model (e.g., Qwen4-35B-A3B, Inkling-2-Mini, Qwen3, Llama)
 tv infer --model inkling2-mini \
   --prompt "Write a concise Rust function to reverse a string." \
   --max-tokens 128
-
-# HuggingFace SafeTensors model directory
-tv infer --model /path/to/hf-model-dir --prompt "Explain memory ordering in Rust." --max-tokens 128
 ```
 
-### 4. Start OpenAI-Compatible Server (`tv serve`)
+### 3. OpenAI-Compatible Server & Structured Outputs
 
 ```sh
-# Start server on 127.0.0.1:18080 with NVMe SSD KV persistence and thinking budget
+# Start the server with persistent NVMe SSD KV caching and 1M dynamic context
 TV_QWEN4_SSD_CACHE_DIR=~/.cache/tensvode/kv \
 TV_QWEN4_THINK_BUDGET=768 \
-tv serve --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M --host 127.0.0.1 --port 18080
+tv serve --model /path/to/model --host 127.0.0.1 --port 18080
 ```
 
-Query with any OpenAI-compatible client or `curl`:
+Query with any OpenAI SDK or `curl` (including strict JSON Schema outputs):
 
 ```sh
 curl -s http://127.0.0.1:18080/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "Qwen4-35B-A3B-UD-Q4_K_M",
-    "messages": [{"role": "user", "content": "Implement binary search in Rust."}],
-    "stream": true,
-    "max_tokens": 256
+    "model": "local-model",
+    "messages": [{"role": "user", "content": "Return status ok with score 95."}],
+    "response_format": {
+      "type": "json_schema",
+      "json_schema": {
+        "name": "status_report",
+        "strict": true,
+        "schema": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "score"],
+          "properties": {
+            "status": {"const": "ok"},
+            "score": {"type": "integer", "minimum": 0, "maximum": 100}
+          }
+        }
+      }
+    }
   }'
 ```
 
-### 3. Benchmark Your Hardware (`tv bench`)
+### 4. Multi-GPU Tensor Parallelism (NVIDIA CUDA)
+
+Shard weights and KV cache across 2, 4, or 8 NVIDIA GPUs with one environment variable:
 
 ```sh
-# Standard P1-P6 prose/code/CoT/SARIF/multi-turn/RAG suite
-tv bench p1p6 --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M
+TV_CUDA_TP=4 TV_CUDA_QUANT=q4_0_dp4a TV_ROPE_YARN=1 \
+tv serve --model /path/to/hf-model --host 127.0.0.1 --port 18080
+```
 
-# Coding and tool-calling suite (C1-C6)
-tv bench p1p6 --suite code-tools --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M
+### 5. GPU-Native LoRA & 4-Bit NF4 QLoRA Training
 
-# Long-context prefill & decode scaling
-tv bench prefill --model /path/to/Qwen4-35B-A3B-UD-Q4_K_M --tokens 2048,4096,20441
+```sh
+# Mixed-precision BF16 LoRA across all layers & projections (use --backend metal on Mac, cuda on NVIDIA)
+tv-train lora --strict --backend cuda --precision bf16 \
+  --model /path/to/hf-model --dataset /path/to/train.jsonl \
+  --target-layer multi --layers all --targets all \
+  --rank 8 --steps 20 --lr 5e-4 --out ./adapter_bf16
 
-# NVMe SSD KV slab throughput benchmark
+# 4-bit Double-Quantized NF4 QLoRA (7.53x base memory reduction)
+tv-train qlora --strict --backend cuda \
+  --model /path/to/hf-model --dataset /path/to/train.jsonl \
+  --layers all --targets all --rank 8 --steps 20 --lr 5e-4 \
+  --save-ckpt ./qlora.ckpt --out ./adapter_nf4
+
+# Serve the trained adapter immediately
+tv serve --model /path/to/hf-model --adapter ./adapter_nf4 --port 18080
+```
+
+### 6. Benchmark Your Hardware
+
+```sh
+tv bench p1p6 --model /path/to/model
+tv bench prefill --model /path/to/model --tokens 2048,4096,20441
 tv bench kv
 ```
 
 ---
 
-## Verified Apple Silicon Benchmarks
+## Verified Hardware Highlights
 
-Measurements recorded on local **Apple M5 Max (128 GB, Metal 4 NAX, 614 GB/s)** and **Apple M2 Max (32 GB, Metal 3 / Apple8, 400 GB/s)** hardware. Full A/B tables, wave progressions, and commit-stamped logs live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+All numbers below were measured on real hardware. Full tables, hardware testbeds, and reproducible commit logs live in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-| Model / Workload | Hardware / Mode | Throughput | Latency / Notes |
+### Inference & Serving
+
+| Workload / Model | Hardware & Mode | Measured Performance | Notes |
 | :--- | :--- | :---: | :--- |
-| **`Inkling-2-Mini`** (26.4B, 2K–28K Prefill) | M5 Max · Metal 4 NAX (`B=2048`) + FP16 MoE | **`1,600.6 tok/s` peak** | `22.79 s` 28K cold 55-tool TTFT (`1,231 tok/s` avg); `285 ms` cached (`temp=0.70`) |
-| **`Inkling-2-Mini`** (26.4B, 1K–28K Prefill) | M2 Max (32 GB) · `simdgroup_half8x8` (`B=1024`) | **`384.0 tok/s` peak** | `277.3 tok/s` at 25.5K; `694.8 ms` 28K cached TTFT (`19.94 tok/s`, `temp=0.70`) |
-| **`Inkling-2-Mini`** (48 Eff. Layers, Code Refactor) | M5 Max · Resident `NVFP4`/`Q8_0` + GPU `dspark` (`K=3`) | **`120.40 tok/s`** | `1.78x` over AR, 100% greedy bit-exact (fits 32 GB Mac) |
-| **`Inkling-2-Mini`** (48 Eff. Layers, Pure AR) | M5 Max · Single-CmdBuf Resident `NVFP4` + `Q8_0` | **`76.43–79.4 tok/s`** | `149–212 ms` TTFT (`557 GB/s` LM head, `16.61 GB`) |
-| **`Swift-Qwen4-35B-A3B`** (8K Cold Prefill) | M5 Max · `Q4_K_M` + Metal 4 NAX (`64x64` + MoE SGMM) | **`565.8 tok/s` prefill** | `13.62 s` 8K TTFT (`+12.6%` over NAX=0); `76.2–84.5 tok/s` decode |
-| **`Qwen4-35B-A3B`** (Code Repair `C4`) | M5 Max · `UD-Q4_K_M` + `Q4_FAST=2` + MTP/Suffix | **`212.50 tok/s`** | `4.7 ms/tok` (`189.78 tok/s` bit-exact) |
-| **`Qwen4-35B-A3B`** (Prose `P1`) | M5 Max · `UD-Q4_K_M` + `Q4_FAST=2` + `blk.40` MTP | **`154.19 tok/s`** | `6.5 ms/tok` (`140.91 tok/s` bit-exact) |
-| **`Qwen4-35B-A3B`** (20,441-tok Context) | M5 Max · `B=256` FA2 + Chunk32 DeltaNet + Split-KV | **`426.03 tok/s` prefill** | **`95.16 tok/s` decode** at 20K context |
-| **`Qwen4-35B-A3B`** (32K Multi-Turn Agent) | M5 Max · GPU Blit Prefix Cache (27 turns) | **`99.8%` prefix hit** | `617 ms` TTFT at 32,063 tokens |
-| **`Qwen4-35B-A3B`** (Cross-Restart SSD KV) | M5 Max · NVMe Extent (`TV_QWEN4_SSD_ENCRYPT=0`) | **`7.60 GB/s` W · `10.02 GB/s` R** | `281.5 ms` cold-restart TTFT (`9.10x` speedup) |
-| **`Qwen4-35B-A3B`** (Encrypted SSD KV) | M5 Max · 8-Core ChaCha20-Poly1305 (`ENCRYPT=1`) | **`2.63 GB/s` W · `3.08 GB/s` R** | `309.2 ms` cold-restart TTFT (`8.28x` speedup) |
-| **`Qwen2.5-0.5B-Instruct`** | M5 Max · `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
-| **`SmolLM2-135M-Instruct`** | M5 Max · `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
+| **`Qwen2.5-0.5B`** (`Q4_0`) | NVIDIA RTX 5090 (`sm_120`) | **`1,378.62 tok/s`** | `836.54 tok/s` on RTX 4090 · `527.85 tok/s` on V100 · `502.55 tok/s` on M5 Max |
+| **`Qwen2.5-1.5B`** (`Q4_0Dp4a`) | NVIDIA RTX 5090 / 4090 / H100 | **`748.57` / `597.68` / `512.53 tok/s`** | `480.71 tok/s` on RTX 3090 · `189.80 tok/s` on T4 |
+| **`Qwen2.5-7B-Q4_K_M`** (Direct GGUF) | 2× RTX 4090 (`TP=2`) / 1× RTX 5090 | **`197.07` / `193.55 tok/s`** | `804.61 tok/s` aggregate at `B=32` on RTX PRO 6000 (`792.10 tok/s` on H100) |
+| **`TinyLlama-1.1B`** (`TP=1/2/4` + 1M KV) | **4× RTX 3090** (`sm_86`, 96 GB) | **`620.99` / `397.40` / `135.78 tok/s`** (`Q4_0Dp4a`) | `FP16` `TP1==TP2==TP4` 100% identical; `6,234`-tok dynamic KV growth across all 4 GPUs |
+| **`Qwen4-35B-A3B`** (35B Hybrid MoE) | Apple M5 Max (`128 GB`, Metal 4) | **`212.50 tok/s`** (code) · **`154.19 tok/s`** (prose) | `99.8%` L1 prefix hit at 32K · `7.60 / 10.02 GB/s` NVMe SSD KV |
+| **`Swift-Qwen4-35B-A3B`** (35B MoE) | RTX PRO 6000 / 6000 Ada / H100 | **`135.31` / `131.90` / `112.85 tok/s`** | `19.74 GiB` VRAM · `111–136 ms` TTFT |
+| **`Inkling-2-Mini`** (26B Looped MoE) | Apple M5 Max (Metal 4 NAX) | **`1,600.6 tok/s`** prefill · **`120.40 tok/s`** decode | `139,886`-tok (`140K`) exact needle retrieval at `615.6 tok/s` |
+| **1M Dynamic KV + YaRN NIAH (`8,924` tok)** | NVIDIA RTX 4090 (`sm_89`) | **`3,850 tok/s`** prefill · **`254.01 tok/s`** decode | Boots at `1,250.8 MiB`, grows to `16,384` on demand, exact needle hit |
+| **Live OpenAI Structured Outputs** | M5 Max / V100 / RTX 4090 | **`161.5` / `152.2` / `169.3 tok/s`** | 100% schema-valid JSON on `$defs`/`$ref`/`anyOf`/`allOf`/`const`/bounds |
+
+### GPU-Native LoRA & 4-Bit NF4 QLoRA Training (All Layers × 7 Projections)
+
+| Hardware & Model | `FP32` LoRA | `BF16` LoRA (`2.00×` Base Savings) | **4-Bit `NF4 QLoRA` (`7.53×` Base Savings)** |
+| :--- | :---: | :---: | :---: |
+| **Apple M5 Max** · `SmolLM2-135M` (`210` targets) | `643.6 MiB` · `843.9 tok/s` | `441.1 MiB` · `840.1 tok/s` (exact parity) | **`292.4 MiB`** (`-54.6%`) · `529.6 tok/s` |
+| **Apple M5 Max** · `Qwen2.5-0.5B` (`168` targets, 151K vocab) | `2,138.5 MiB` · `416.7 tok/s` | `1,456.0 MiB` · `411.4 tok/s` (exact parity) | **`954.8 MiB`** (`< 1 GiB`) · `207.2 tok/s` |
+| **Tesla V100 32 GB** · `SmolLM2-135M` (`210` targets) | `584.9 MiB` · `638.6 tok/s` | **`382.4 MiB` · `655.9 tok/s`** | **`233.6 MiB`** (`-60.1%`) · **`605.5 tok/s`** · `0` racecheck hazards |
+| **RTX 4090 24 GB** · `Qwen2.5-0.5B` (`168` targets, 151K vocab) | `2,036.3 MiB` · `453.9 tok/s` | **`1,353.8 MiB` · `477.4 tok/s`** | **`852.6 MiB`** (`-58.1%`) · **`453.6 tok/s`** · `0` racecheck hazards |
 
 ---
 
 ## Documentation
 
-- [Quickstart Guide](docs/QUICKSTART.md) — Installation, model setup, first inference, and OpenAI client integration.
-- [CLI & Server Reference](docs/CLI_AND_SERVER.md) — Complete flags, HTTP API endpoints, tool calling, JSON Schema constraints, multimodal vision, and environment variables.
-- [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) — Five-vendor accelerator matrix, 214-crate workspace architecture, security invariants, and verification scripts.
-- [Benchmarks](docs/BENCHMARKS.md) — Live-updated Apple Silicon (M5 Max & M2 Max) benchmark ledger with commit-stamped Wave 1/Wave 2 progressions and NAX A/B numbers.
-- [Metal Optimization Playbook](docs/METAL_OPTIMIZATION_PLAYBOOK.md) — Empirically verified Apple Silicon MSL kernel rules, shared primitive composition, and roofline parity gates.
-- [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
+- [Quickstart Guide](docs/QUICKSTART.md) — Installation, pulling models, running `tv serve`, multi-GPU Tensor Parallelism, and GPU LoRA/QLoRA fine-tuning.
+- [CLI & Server Reference](docs/CLI_AND_SERVER.md) — Full `tv` and `tv-train` commands, OpenAI HTTP API endpoints, Structured Outputs, live adapter hot-swap, and environment variables.
+- [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) — Accelerator verification matrix, supported model families and quantizations, and workspace design.
+- [Benchmarks](docs/BENCHMARKS.md) — Complete Apple Silicon and NVIDIA single-GPU / multi-GPU benchmark ledger.
+- [Capabilities Manifest](docs/CAPABILITIES.json) — Machine-readable capability and verification-tier table (`tv-train capabilities --json`).
+- [Metal Optimization Playbook](docs/METAL_OPTIMIZATION_PLAYBOOK.md) — Apple Silicon MSL kernel design and roofline tuning notes.
+- [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
 ---
 

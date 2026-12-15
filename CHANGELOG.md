@@ -2,19 +2,33 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- **GPU-Native Mixed-Precision LoRA (`FP16`/`BF16`) & 4-Bit Double-Quantized NF4 QLoRA (`tv-train`)**:
+  - Full multi-layer, all-7-projection (`q/k/v/o/gate/up/down`) GPU training in `FP32`, `FP16`, `BF16` (`2.00×` base memory savings, `BF16` bit-identical to `FP32`), and 4-bit Double-Quantized `NF4` QLoRA (`7.53×` base weight compression) on both **Apple Silicon Metal** and **NVIDIA CUDA (`SM70`–`SM120`)**.
+  - Verified with `compute-sanitizer --tool racecheck --error-exitcode 1` (`0` hazards, `0` errors, `0` warnings) on both Tesla V100 (`sm_70`) and RTX 4090 (`sm_89`).
+  - Added unified `export`/`verify` CLI aliases (`--model`, `--adapter`, `--ckpt`), `tv-head-v1` direct serving/rollback, and macOS live `host_rss_bytes` telemetry.
+- **Multi-GPU NVIDIA Tensor Parallelism (`TP=2/4/8`) & Serving Scheduler**:
+  - Hardware-verified `TP=1/2/4` on **4× RTX 3090 (96 GB)** and `TP=2` on **2× RTX 4090** with Megatron column/row sharding, `DirectUvaP2p` / `PeerCopyAsync` AllReduce, chunked prefill (`TV_CUDA_TP_CHUNK_SIZE`), and 100% character-identical `FP16` parity across `TP=1/2/4`.
+  - Configurable continuous batching (`TV_SERVE_MAX_BATCH=16`, up to `32`) and live `GET /v1/tensvode/scheduler` telemetry.
+- **1M-Token (`1,048,576`) Context Baseline + Dynamic KV Growth + YaRN**:
+  - Upgraded default logical context across all resident GPU backends (`Qwen4`, `Inkling 2`, dense HF/GGUF, and multi-GPU `TP=2/4/8`) to `1,048,576` tokens.
+  - Physical KV starts at `4,096` tokens (`< 50 MiB` initial KV on dense models) and dynamically doubles on demand via GPU-to-GPU copy up to `1M`, paired with YaRN NTK-by-parts RoPE scaling (`TV_ROPE_YARN=1`).
+  - Verified live dynamic KV growth on Apple M5 Max (`8,946` tok), RTX 4090 (`8,924` tok, exact NIAH hit at `254.01 tok/s`), 4× RTX 3090 `TP=4` (`6,234` tok across all 4 GPUs), and `Inkling-2-Mini` `140K` (`139,886` tok) exact NIAH on M5 Max.
+- **Full OpenAI Structured Outputs (`JsonSchemaFsm`) & Live Hot-Swap**:
+  - Upgraded `response_format: json_schema` constrained decoding and wired it end-to-end into `tv serve`, supporting `$defs`/`definitions`, local `$ref` (with cycle guard), `anyOf`, `oneOf`, `allOf`, `const`, `enum`, type arrays, and `minLength`/`maxLength`/`minItems`/`maxItems`/`minimum`/`maximum`/`exclusive*` bounds.
+  - Added per-request `enable_thinking` / `chat_template_kwargs.enable_thinking` toggle and shared-base warm `Arc::clone` adapter hot-swap (`50.66 ms` p50 on M5 Max, `44.31 ms` p50 on V100, `0.0–0.1 MiB` RSS drift, sub-millisecond rollback).
+- **DeepSeek-V3 MLA & Qwen3-MoE Primitives**:
+  - Added HF `config.json` parsers and presets for `deepseek_v3` and `qwen3_moe`, compressed MLA latent KV attention (`MultiHeadLatentAttention` + `MlaLatentKvCache`), and sparse MoE routing (`SparseMoeRouterBlock` supporting Qwen3 Softmax and DeepSeek-V3 Sigmoid+Bias+Shared experts).
+- **7-Generation NVIDIA CUDA Acceleration**:
+  - Hardware-verified across Tesla T4 (`sm_75`), V100 (`sm_70`), RTX 3090 (`sm_86`), A100 (`sm_80`), RTX 4090 / 6000 Ada (`sm_89`), H100 (`sm_90`), and RTX 5090 / PRO 6000 Blackwell (`sm_120`), including `Q4_0Dp4a`, `FP8`, `NVFP4`, cuBLAS Tensor Core prefill, Multi-Block Split-KV, Direct GGUF K-Quant, and resident 35B/26B Sparse MoE (`135.31 tok/s` on PRO 6000, `115.85 tok/s` on RTX 5090, `112.85 tok/s` on H100).
+
 ## [0.1.0] - 2026-12-13
 
 ### Added
 
-- **Unified 214-Crate Rust Workspace**: Zero-SDK core (`Edition 2024`, MSRV `1.85.0`) spanning inference, structured decoding, multi-tier KV caching, quantization, distributed collectives, training/SFT/distillation, and C/iOS/Android FFI bridges.
-- **Apple Silicon Metal Inference Engine**: Single-command-buffer GPU-resident Metal 2.4–4.0 execution for dense, hybrid DeltaNet+GQA MoE (`Qwen4-35B-A3B`), generic GGUF (`Qwen3`, `Qwen3-MoE`, `Llama`, `Gemma3`, `Mistral`), and looped architectures (`SenseNova-Loop-9B`, `Inkling 2 Mini`, `TML-d24-varloop-research`).
-- **Native Quantization & Speculative Decoding**: Full GGML `Q2_K`, `Q3_K`, `Q4_0`, `Q4_K`, `Q5_K`, `Q6_K`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `BF16`, `MXFP8`, and `NVFP4` (`GGML_TYPE_NVFP4`) loaders and Metal GPU kernels; lossless `blk.40` MTP, `DFlash2`, and adaptive suffix N-gram hybrid speculative decoding.
-- **Multi-Tier Prefix & NVMe SSD KV Persistence**: Sub-millisecond GPU Blit prefix snapshots, chunked SHA-256 prefix matching, `CacheBlend` selective recomputation, and high-throughput NVMe SSD KV persistence (`7.6 GB/s` write / `10.0 GB/s` read default plaintext; optional 8-core ChaCha20-Poly1305 AEAD encryption via `TV_QWEN4_SSD_ENCRYPT=1`).
-- **Production OpenAI-Compatible Serving (`tv serve`)**: `/v1/chat/completions`, `/v1/models`, `/health`, real-time SSE streaming with incremental `delta.tool_calls`, `reasoning_content`, configurable thinking budget (`TV_QWEN4_THINK_BUDGET`), full JSON Schema FSM constrained decoding, `image_url` / `mmproj` multimodal support, and multi-slot concurrent scheduling.
-- **Heterogeneous Hardware Backends (Zero-SDK Dynamic `dlopen`)**:
-  - Apple Silicon Metal (`metal-*`)
-  - NVIDIA CUDA Driver / PTX 7.8 / NCCL (`cuda-*`, `distributed-nccl`)
-  - Huawei Ascend CANN / AscendCL / aclnn / HCCL (`cann-core`, `distributed-hccl`)
-  - AMD ROCm / HIP for RDNA 4, Ryzen AI Max+ Strix Halo unified memory, and CDNA 3/4 (`backend-rocm`)
-  - Intel Level Zero / XMX for Arc Battlemage and Core Ultra Lunar Lake / Panther Lake unified memory (`backend-intel`)
-- **Cross-Platform Tooling**: `tv` CLI (`infer`, `serve`, `bench`, `inspect`, `classify`, `redact`, `embed`, `rerank`), `tv-train` CLI, hardware auto-tuning (`hw_autotune`), one-click installer (`scripts/install.sh`), and GitHub CI/Release workflows.
+- Initial pure-Rust 214-crate workspace (`Edition 2024`, MSRV `1.85.0`) with zero-SDK compilation.
+- Apple Silicon Metal 2.4–4.0 inference engine for `Qwen4-35B-A3B`, `Inkling 2 Mini`, `SenseNova-Loop-9B`, and generic dense/MoE GGUF models, including Metal 4 NAX prefill, NVFP4, speculative decoding (`MTP`, `DFlash2`, suffix N-gram), GPU Blit prefix caching, and NVMe SSD KV persistence.
+- OpenAI-compatible HTTP/SSE server (`tv serve`), interactive CLI (`tv pull`, `tv list`, `tv chat`, `tv infer`, `tv bench`, `tv inspect`), `tv-train` CLI, and C11/iOS/Android FFI bridges.
