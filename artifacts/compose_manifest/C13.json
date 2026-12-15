@@ -1,0 +1,19 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_DEPTH_UNSUPPORTED",
+    "E_VALUE_UNKNOWN"
+  ],
+  "implementation": [
+    "runtime/runtime-scheduler/src/compose_depth.rs"
+  ],
+  "summary": "SessionDepthLock, cold-replay depth switch, (plan_digest, loop_passes) batch bucketing, and ControlVector/LegalActionLattice validation",
+  "task": "C13",
+  "touched_files_and_line_counts": [
+    [
+      "runtime/runtime-scheduler/src/compose_depth.rs",
+      239
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

@@ -10,7 +10,7 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("tv-train error: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(e.cli_exit_code())
         }
     }
 }

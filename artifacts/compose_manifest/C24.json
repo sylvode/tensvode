@@ -1,0 +1,26 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [],
+  "implementation": [
+    "engine/engine-plan/tests/compose_matrix_integration.rs",
+    "scripts/run_compose_batches.py",
+    "docs/CAPABILITIES.json"
+  ],
+  "summary": "Positive/negative 14-error integration suite, explicit SKIPPED/BLOCKED receipts, CAPABILITIES.json update, and B1-B6 batch runner",
+  "task": "C24",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-plan/tests/compose_matrix_integration.rs",
+      403
+    ],
+    [
+      "scripts/run_compose_batches.py",
+      157
+    ],
+    [
+      "docs/CAPABILITIES.json",
+      138
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

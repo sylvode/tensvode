@@ -1,0 +1,29 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_STALE_SNAPSHOT",
+    "E_WEIGHT_DIGEST"
+  ],
+  "implementation": [
+    "runtime/runtime-lifecycle/src/compose_hotswap.rs",
+    "cli/cli-infer/src/serve_compose_http.rs",
+    "cli/cli-infer/src/openai_serve.rs"
+  ],
+  "summary": "Generic HotSwapOverlayManager<T>, /v1/tensvode/compose/{status,stage,activate,rollback}, tv-compose-approval-v1, and per-request tensvode_isolation_domain",
+  "task": "C15",
+  "touched_files_and_line_counts": [
+    [
+      "runtime/runtime-lifecycle/src/compose_hotswap.rs",
+      269
+    ],
+    [
+      "cli/cli-infer/src/serve_compose_http.rs",
+      308
+    ],
+    [
+      "cli/cli-infer/src/openai_serve.rs",
+      1361
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

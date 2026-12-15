@@ -41,7 +41,7 @@ Tensvode uses **zero-SDK compilation**: the entire Rust workspace compiles clean
 
 ## 3. Codebase Organization
 
-Tensvode is structured as a single Cargo workspace (**214 crates across 23 subsystems**) with an enforced acyclic dependency graph (`scripts/check_dep_dag.py`) and strict safety lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"` across safe crates):
+Tensvode is structured as a single Cargo workspace (**216 crates across 23 subsystems**) with an enforced acyclic dependency graph (`scripts/check_dep_dag.py`) and strict safety lints (`unsafe_code = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"` across safe crates):
 
 - **Core & Hardware Backends**: `core/`, `backend/`, `cpu/`, `metal/`, `cuda/`, `cann/`
 - **Models & Loaders**: `model/` (attention, MLA, RoPE, DeltaNet, MoE, FFN, norms, heads), `loader/` (sharded GGUF v2/v3, SafeTensors, Ed25519 manifests, BPE/ByteLevel tokenizers)

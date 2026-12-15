@@ -1,0 +1,20 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_ENV_UNPINNED",
+    "E_TAP_LIMIT",
+    "E_STALE_SNAPSHOT"
+  ],
+  "implementation": [
+    "engine/engine-plan/src/executor.rs"
+  ],
+  "summary": "CPU fine-grained reference graph executor implementing PlanExecutor and two-phase StateTxn with zero-init gated writeback and skip-LM-head",
+  "task": "C09",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-plan/src/executor.rs",
+      455
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

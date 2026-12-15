@@ -1,5 +1,8 @@
 //! `tensvode-core-config` — Hierarchical TOML/JSON/env configuration parsing and static range validation.
 
+pub mod document;
+pub use document::{DocValue, parse_json_doc, parse_manifest_doc, parse_toml_doc, write_json_str};
+
 use std::collections::BTreeMap;
 use tensvode_core_dtype::DType;
 use tensvode_core_error::{CoreError, CoreResult};

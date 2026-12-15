@@ -1,0 +1,18 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_FAMILY_UNSUPPORTED"
+  ],
+  "implementation": [
+    "engine/engine-builder/src/compose_importers.rs"
+  ],
+  "summary": "Implement FamilyImporter across MicroSecHybrid, DenseHf, Inkling2Fixed/VarLoop, Qwen4Production/Reference, and truthful inspect-only unsupported families",
+  "task": "C06",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-builder/src/compose_importers.rs",
+      801
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

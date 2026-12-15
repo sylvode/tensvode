@@ -1,0 +1,16 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [],
+  "implementation": [
+    "distillation/distillation-feature/src/compose_bridge.rs"
+  ],
+  "summary": "Controlled LowRankFeatureBridge with zero-output init, analytical MSE backward, and tv-compose-head-v1 export",
+  "task": "C22",
+  "touched_files_and_line_counts": [
+    [
+      "distillation/distillation-feature/src/compose_bridge.rs",
+      420
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

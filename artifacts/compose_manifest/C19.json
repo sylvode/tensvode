@@ -1,0 +1,25 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_BACKEND_CAP",
+    "E_FAMILY_UNSUPPORTED",
+    "E_WEIGHT_DIGEST"
+  ],
+  "implementation": [
+    "engine/engine-plan/src/compiler.rs",
+    "trainer/trainer-cli/src/compose_train.rs"
+  ],
+  "summary": "Stratified TrainingPlan T0/T1/T2 dispatch with fail-closed T2' GGUF and GPU custom-node rejection plus strict export/verify",
+  "task": "C19",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-plan/src/compiler.rs",
+      1321
+    ],
+    [
+      "trainer/trainer-cli/src/compose_train.rs",
+      684
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

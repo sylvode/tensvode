@@ -1,0 +1,23 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_TAP_LIMIT"
+  ],
+  "implementation": [
+    "engine/engine-builder/src/inkling2_tap.rs",
+    "engine/engine-builder/src/inkling2_gguf.rs"
+  ],
+  "summary": "Inkling2 host 4-site tap collector, zero-init writeback hook, and decoupled need_final_hidden vs need_logits",
+  "task": "C10",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-builder/src/inkling2_tap.rs",
+      166
+    ],
+    [
+      "engine/engine-builder/src/inkling2_gguf.rs",
+      1574
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

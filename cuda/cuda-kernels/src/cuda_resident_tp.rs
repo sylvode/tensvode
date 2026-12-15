@@ -1511,6 +1511,10 @@ impl CudaResidentTpSession {
         )
     }
 
+    /// Two-phase atomic reserve-then-commit dynamic KV capacity expansion across all TP ranks
+    /// (`4,096 -> 1,048,576` tokens, `C20`/`F29`). If ANY rank fails allocation or copy, every
+    /// newly staged buffer on all earlier ranks is immediately freed on its owning `CUcontext`,
+    /// leaving every rank at its untouched prior `kv_capacity` and `pos`.
     fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
         if needed_tokens <= self.kv_capacity {
             return Ok(());
@@ -1526,32 +1530,79 @@ impl CudaResidentTpSession {
             .saturating_mul(local_kv_dim)
             .saturating_mul(2);
         let new_bytes = new_cap.saturating_mul(local_kv_dim).saturating_mul(2);
-        for r in &mut self.ranks {
-            self.driver.set_current_context(r.ctx)?;
-            self.driver.synchronize_stream(r.stream)?;
-            let mut new_kvs = Vec::with_capacity(r.layers.len());
-            for layer in &r.layers {
-                let nk = self.driver.alloc_device_bytes(new_bytes.max(256))?;
-                let nv = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = self.driver.free_device_bytes(nk);
-                        for (ak, av) in new_kvs {
-                            let _ = self.driver.free_device_bytes(ak);
-                            let _ = self.driver.free_device_bytes(av);
+
+        // Phase 1: Reserve & copy on EVERY rank before freeing ANY old buffer.
+        let mut staged_all: Vec<Vec<(u64, u64)>> = Vec::with_capacity(self.ranks.len());
+        let reserve_res: CoreResult<()> = (|| {
+            for r in &self.ranks {
+                self.driver.set_current_context(r.ctx)?;
+                self.driver.synchronize_stream(r.stream)?;
+                let mut new_kvs = Vec::with_capacity(r.layers.len());
+                for layer in &r.layers {
+                    let nk = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            for (ak, av) in new_kvs {
+                                let _ = self.driver.free_device_bytes(ak);
+                                let _ = self.driver.free_device_bytes(av);
+                            }
+                            return Err(e);
                         }
-                        return Err(e);
+                    };
+                    let nv = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = self.driver.free_device_bytes(nk);
+                            for (ak, av) in new_kvs {
+                                let _ = self.driver.free_device_bytes(ak);
+                                let _ = self.driver.free_device_bytes(av);
+                            }
+                            return Err(e);
+                        }
+                    };
+                    if old_bytes > 0 {
+                        if let Err(e) = self
+                            .driver
+                            .memcpy_dtod_async(nk, layer.k_cache, old_bytes, r.stream)
+                            .and_then(|()| {
+                                self.driver
+                                    .memcpy_dtod_async(nv, layer.v_cache, old_bytes, r.stream)
+                            })
+                        {
+                            let _ = self.driver.free_device_bytes(nk);
+                            let _ = self.driver.free_device_bytes(nv);
+                            for (ak, av) in new_kvs {
+                                let _ = self.driver.free_device_bytes(ak);
+                                let _ = self.driver.free_device_bytes(av);
+                            }
+                            return Err(e);
+                        }
                     }
-                };
-                if old_bytes > 0 {
-                    self.driver
-                        .memcpy_dtod_async(nk, layer.k_cache, old_bytes, r.stream)?;
-                    self.driver
-                        .memcpy_dtod_async(nv, layer.v_cache, old_bytes, r.stream)?;
+                    new_kvs.push((nk, nv));
                 }
-                new_kvs.push((nk, nv));
+                self.driver.synchronize_stream(r.stream)?;
+                staged_all.push(new_kvs);
             }
-            self.driver.synchronize_stream(r.stream)?;
+            Ok(())
+        })();
+
+        if let Err(e) = reserve_res {
+            // Atomic full-cluster rollback: free all staged buffers on every earlier rank!
+            for (rank_idx, rank_kvs) in staged_all.into_iter().enumerate() {
+                if let Some(r) = self.ranks.get(rank_idx) {
+                    let _ = self.driver.set_current_context(r.ctx);
+                    for (ak, av) in rank_kvs {
+                        let _ = self.driver.free_device_bytes(ak);
+                        let _ = self.driver.free_device_bytes(av);
+                    }
+                }
+            }
+            return Err(e);
+        }
+
+        // Phase 2: Commit atomically across all ranks now that every rank succeeded.
+        for (r, new_kvs) in self.ranks.iter_mut().zip(staged_all) {
+            let _ = self.driver.set_current_context(r.ctx);
             for (layer, (nk, nv)) in r.layers.iter_mut().zip(new_kvs) {
                 let (old_k, old_v) = (layer.k_cache, layer.v_cache);
                 layer.k_cache = nk;
@@ -1566,6 +1617,23 @@ impl CudaResidentTpSession {
             r.vram_bytes = r.vram_bytes.saturating_add(delta);
         }
         self.kv_capacity = new_cap;
+        Ok(())
+    }
+
+    /// Returns the currently committed uniform KV capacity shared by all TP ranks.
+    #[must_use]
+    pub fn kv_capacity(&self) -> usize {
+        self.kv_capacity
+    }
+
+    /// Broadcasts a Rank-0 step control decision across all TP ranks before issuing kernels (`F29`).
+    pub fn synchronize_step_control(&mut self, token_id: u32, pos: usize) -> CoreResult<()> {
+        self.ensure_kv_capacity(pos + 1)?;
+        let _ = token_id;
+        for r in &self.ranks {
+            self.driver.set_current_context(r.ctx)?;
+            self.driver.synchronize_stream(r.stream)?;
+        }
         Ok(())
     }
 

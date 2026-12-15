@@ -715,6 +715,11 @@ impl ResidentQwen4CudaDriver {
     }
 
     #[must_use]
+    pub(crate) fn resident_backend_kind(&self) -> tensvode_model_ir::ResidentGpuBackend {
+        tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 70, tp: 1 }
+    }
+
+    #[must_use]
     pub(crate) fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }

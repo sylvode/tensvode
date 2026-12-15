@@ -1,0 +1,18 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_TAP_LIMIT"
+  ],
+  "implementation": [
+    "cuda/cuda-kernels/src/cuda_inkling2_tap.rs"
+  ],
+  "summary": "CudaInkling2TapPlan with (plan_digest, loop_passes) CUDA Graph cache isolation and two-phase rollback coordinator",
+  "task": "C12",
+  "touched_files_and_line_counts": [
+    [
+      "cuda/cuda-kernels/src/cuda_inkling2_tap.rs",
+      137
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

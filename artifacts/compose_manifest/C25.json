@@ -1,0 +1,44 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_ENV_UNPINNED",
+    "E_WEIGHT_DIGEST"
+  ],
+  "implementation": [
+    "kv-cache/kv-core/src/lib.rs",
+    "engine/engine-builder/src/lib.rs",
+    "engine/engine-builder/src/qwen4_agent_cache.rs",
+    "engine/engine-builder/src/qwen4_expert_pool.rs",
+    "engine/engine-builder/src/inkling2_gguf.rs",
+    "engine/engine-builder/src/qwen4_budget.rs"
+  ],
+  "summary": "Full content SHA-256 + sidecar cache, full-vocab GGUF tokenizer SHA-256, truthful Metal/CUDA ResidentGpuBackend (F25), EnvSnapshot, and ComposeCacheNamespace",
+  "task": "C25",
+  "touched_files_and_line_counts": [
+    [
+      "kv-cache/kv-core/src/lib.rs",
+      150
+    ],
+    [
+      "engine/engine-builder/src/lib.rs",
+      1137
+    ],
+    [
+      "engine/engine-builder/src/qwen4_agent_cache.rs",
+      1754
+    ],
+    [
+      "engine/engine-builder/src/qwen4_expert_pool.rs",
+      1199
+    ],
+    [
+      "engine/engine-builder/src/inkling2_gguf.rs",
+      1574
+    ],
+    [
+      "engine/engine-builder/src/qwen4_budget.rs",
+      758
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

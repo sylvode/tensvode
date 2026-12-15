@@ -1,0 +1,19 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_TAP_LIMIT",
+    "E_DEPTH_UNSUPPORTED"
+  ],
+  "implementation": [
+    "metal/metal-kernels/src/metal_inkling2_tap.rs"
+  ],
+  "summary": "MetalInk2TapPlan with unified visit formula, dspark [5,23,41,48] compatibility, and two-phase transactional rollback",
+  "task": "C11",
+  "touched_files_and_line_counts": [
+    [
+      "metal/metal-kernels/src/metal_inkling2_tap.rs",
+      163
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

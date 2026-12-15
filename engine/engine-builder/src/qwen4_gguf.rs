@@ -1312,6 +1312,25 @@ impl Qwen4ExpGgufEngine {
         pos: usize,
         layer_states: &mut [Qwen4LayerRuntimeState],
     ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        let out = self.forward_token_compose_hidden(token, pos, layer_states, true)?;
+        let logits = out.logits.unwrap_or_default();
+        if self.output_hc_module.is_some() {
+            Ok((logits, out.hc_streams_raw))
+        } else {
+            Ok((logits, out.post_mix_norm))
+        }
+    }
+
+    /// Unified composition forward step exposing `[H]` `epilogue.post_mix_norm`, `[hc*H]`
+    /// `epilogue.hc_streams_raw`, and optional LM-head `logits` (skipping LM-head GEMV when
+    /// `!compute_logits`, `C21`/`F26`).
+    pub(crate) fn forward_token_compose_hidden(
+        &self,
+        token: TokenId,
+        pos: usize,
+        layer_states: &mut [Qwen4LayerRuntimeState],
+        compute_logits: bool,
+    ) -> CoreResult<Qwen4ComposeHiddenOutput> {
         let base_emb = self.token_embd.lookup_row(&self.reader, token.0)?;
         if base_emb.len() != self.hidden_dim {
             return Err(CoreError::InvalidLayout(
@@ -1446,21 +1465,29 @@ impl Qwen4ExpGgufEngine {
             }
         }
 
-        // Collapse 4-stream Hyper-Connection residual via output_hc_module (or legacy fallback)
-        if let Some(head_hc) = &self.output_hc_module {
+        let mut hc_streams_raw = Vec::with_capacity(self.hc_streams * self.hidden_dim);
+        for stream in &streams {
+            hc_streams_raw.extend_from_slice(stream);
+        }
+        // Unified [H] post-mix normalized hidden state across BOTH branches (`F26` fix!)
+        let post_mix_norm = if let Some(head_hc) = &self.output_hc_module {
             let (cur, _) = build_hc_mix(&streams, head_hc, self.rms_eps)?;
-            let logits = self.compute_logits(&cur)?;
-            let mut h_nextn = Vec::with_capacity(self.hc_streams * self.hidden_dim);
-            for stream in &streams {
-                h_nextn.extend_from_slice(stream);
-            }
-            Ok((logits, h_nextn))
+            cur
         } else {
             let collapsed = mix_hc_streams(&streams, self.output_hc.as_deref());
-            let normed = rms_norm_f32(&collapsed, &self.output_norm, self.rms_eps);
-            let logits = self.compute_logits(&normed)?;
-            Ok((logits, collapsed))
-        }
+            rms_norm_f32(&collapsed, &self.output_norm, self.rms_eps)
+        };
+        let (logits, lm_head_gemv_calls) = if compute_logits {
+            (Some(self.compute_logits(&post_mix_norm)?), 1_u64)
+        } else {
+            (None, 0_u64)
+        };
+        Ok(Qwen4ComposeHiddenOutput {
+            post_mix_norm,
+            hc_streams_raw,
+            logits,
+            lm_head_gemv_calls,
+        })
     }
 
     fn compute_logits(&self, hidden: &[f32]) -> CoreResult<Vec<f32>> {
@@ -1477,504 +1504,10 @@ impl Qwen4ExpGgufEngine {
     }
 }
 
-#[derive(Clone)]
-pub(crate) enum Qwen4LayerRuntimeState {
-    DeltaNet {
-        state: Vec<f32>,
-        conv_state: Option<CausalConv1dState>,
-        ple_state: Option<PleState>,
-    },
-    GqaKv {
-        k_cache: Vec<Vec<f32>>,
-        v_cache: Vec<Vec<f32>>,
-        ple_state: Option<PleState>,
-    },
-}
-
-fn extract_hc_stream_count(metadata: &std::collections::BTreeMap<String, GgufValue>) -> usize {
-    for key in [
-        "qwen4exp.hyper_connection.count",
-        "qwen4exp.hc.stream_count",
-        "qwen4exp.hyper_connection_streams",
-        "qwen4exp.num_hc_streams",
-    ] {
-        if let Some(val) = metadata.get(key) {
-            let n = match val {
-                GgufValue::U8(v) => usize::from(*v),
-                GgufValue::U16(v) => usize::from(*v),
-                GgufValue::U32(v) => *v as usize,
-                GgufValue::I32(v) if *v > 0 => *v as usize,
-                GgufValue::U64(v) => usize::try_from(*v).unwrap_or(0),
-                _ => 0,
-            };
-            if n > 0 && n <= 16 {
-                return n;
-            }
-        }
-    }
-    4
-}
-
-pub(crate) fn read_optional_1d_f32(
-    reader: &ShardedGgufReader,
-    name: &str,
-) -> CoreResult<Option<Vec<f32>>> {
-    if reader.tensor_info(name).is_none() {
-        return Ok(None);
-    }
-    Ok(Some(reader.read_tensor_f32(name)?))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn load_qwen4_layer(
-    reader: &ShardedGgufReader,
-    layer_idx: usize,
-    hidden_dim: usize,
-    num_q_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    ple_config: Option<&PleConfig>,
-    memory_mode: Qwen4MemoryMode,
-) -> CoreResult<Qwen4LayerWeights> {
-    let prefix = format!("blk.{layer_idx}");
-    let attn_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_norm.weight"))?
-        .unwrap_or_else(|| vec![1.0_f32; hidden_dim]);
-    let ffn_norm = read_optional_1d_f32(reader, &format!("{prefix}.ffn_norm.weight"))?
-        .or(read_optional_1d_f32(
-            reader,
-            &format!("{prefix}.post_attention_norm.weight"),
-        )?)
-        .unwrap_or_else(|| vec![1.0_f32; hidden_dim]);
-
-    let attn_hc_in = read_optional_1d_f32(reader, &format!("{prefix}.attn_hc_in.weight"))?;
-    let attn_hc_out = read_optional_1d_f32(reader, &format!("{prefix}.attn_hc_out.weight"))?;
-    let ffn_hc_in = read_optional_1d_f32(reader, &format!("{prefix}.ffn_hc_in.weight"))?;
-    let ffn_hc_out = read_optional_1d_f32(reader, &format!("{prefix}.ffn_hc_out.weight"))?;
-
-    let hc_attn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_attn")?;
-    let hc_ffn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_ffn")?;
-    let ple = match ple_config {
-        Some(cfg) if cfg.is_ple_layer(layer_idx) => {
-            PleLayerWeights::try_from_reader(reader, layer_idx, cfg.conv_kernel, cfg.ngram_size)?
-        }
-        _ => None,
-    };
-
-    let is_deltanet = reader
-        .tensor_info(&format!("{prefix}.ssm_out.weight"))
-        .is_some()
-        || reader
-            .tensor_info(&format!("{prefix}.attn_qkv_gate.weight"))
-            .is_some()
-        || reader
-            .tensor_info(&format!("{prefix}.attn_qkv.weight"))
-            .is_some();
-
-    let mixer = if is_deltanet {
-        let (qkv_proj, fused_qkv_gate) = if let Some(m) =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.attn_qkv_gate.weight"))?
-        {
-            (m, true)
-        } else if let Some(m) =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.attn_qkv.weight"))?
-        {
-            (m, false)
-        } else {
-            (
-                QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ssm_in.weight"))?,
-                false,
-            )
-        };
-        let gate_proj =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.attn_gate.weight"))?;
-        let beta_alpha_proj =
-            match QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ssm_ba.weight"))?
-            {
-                Some(m) => Some(m),
-                None => QuantizedGgmlMatrix::try_from_reader(
-                    reader,
-                    &format!("{prefix}.ssm_beta_alpha.weight"),
-                )?,
-            };
-        let alpha_proj =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ssm_alpha.weight"))?;
-        let beta_proj =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ssm_beta.weight"))?;
-        let conv_name = format!("{prefix}.ssm_conv1d.weight");
-        let ssm_conv_kernel = reader
-            .tensor_info(&conv_name)
-            .and_then(|loc| loc.dims.first().copied())
-            .unwrap_or(0);
-        let ssm_conv1d = read_optional_1d_f32(reader, &conv_name)?;
-        let ssm_a = read_optional_1d_f32(reader, &format!("{prefix}.ssm_a"))?;
-        let ssm_dt_bias = read_optional_1d_f32(reader, &format!("{prefix}.ssm_dt.bias"))?;
-        let ssm_norm = read_optional_1d_f32(reader, &format!("{prefix}.ssm_norm.weight"))?;
-        let ssm_out =
-            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ssm_out.weight"))?;
-
-        let v_total = ssm_out.in_dim;
-        let num_v_heads = beta_alpha_proj
-            .as_ref()
-            .map(|m| (m.out_dim / 2).max(1))
-            .or_else(|| alpha_proj.as_ref().map(|m| m.out_dim.max(1)))
-            .or_else(|| ssm_a.as_ref().map(|v| v.len().max(1)))
-            .unwrap_or(num_q_heads)
-            .max(1);
-        let v_dim = (v_total / num_v_heads).max(1);
-        let qk_total = if fused_qkv_gate {
-            qkv_proj.out_dim.saturating_sub(2 * v_total)
-        } else {
-            qkv_proj.out_dim.saturating_sub(v_total)
-        };
-        let num_k_heads = if qk_total >= 2 * v_dim && qk_total % (2 * v_dim) == 0 {
-            (qk_total / (2 * v_dim)).min(num_v_heads).max(1)
-        } else {
-            num_kv_heads.min(num_v_heads).max(1)
-        };
-        let k_dim = if qk_total >= 2 * num_k_heads {
-            (qk_total / (2 * num_k_heads)).max(1)
-        } else {
-            v_dim
-        };
-
-        Qwen4MixerWeights::GatedDeltaNet(DeltaNetLayerWeights {
-            qkv_proj,
-            fused_qkv_gate,
-            gate_proj,
-            beta_alpha_proj,
-            alpha_proj,
-            beta_proj,
-            ssm_conv1d,
-            ssm_conv_kernel,
-            ssm_a,
-            ssm_dt_bias,
-            ssm_norm,
-            ssm_out,
-            num_k_heads,
-            num_v_heads,
-            k_dim,
-            v_dim,
-        })
-    } else {
-        let q_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_q.weight"))?;
-        let k_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_k.weight"))?;
-        let v_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_v.weight"))?;
-        let o_proj =
-            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_output.weight"))?;
-        let gate_proj =
-            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.attn_gate.weight"))?;
-        let q_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_q_norm.weight"))?;
-        let k_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_k_norm.weight"))?;
-        let fused_q_gate = q_proj.out_dim == 2 * num_q_heads * head_dim;
-
-        Qwen4MixerWeights::PartialRopeGqa(PartialRopeGqaWeights {
-            q_proj,
-            k_proj,
-            v_proj,
-            o_proj,
-            gate_proj,
-            q_norm,
-            k_norm,
-            fused_q_gate,
-        })
-    };
-
-    let router =
-        QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_gate_inp.weight"))?;
-    let gate_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_gate_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_gate_exps.weight",
-    )?;
-    let up_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_up_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_up_exps.weight",
-    )?;
-    let down_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_down_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_down_exps.weight",
-    )?;
-
-    let shared_gate =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_gate_shexp.weight"))?;
-    let shared_up =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_up_shexp.weight"))?;
-    let shared_down =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_down_shexp.weight"))?;
-    let shared_gate_inp =
-        read_optional_1d_f32(reader, &format!("{prefix}.ffn_gate_inp_shexp.weight"))?;
-
-    Ok(Qwen4LayerWeights {
-        attn_norm,
-        ffn_norm,
-        attn_hc_in,
-        attn_hc_out,
-        ffn_hc_in,
-        ffn_hc_out,
-        hc_attn,
-        hc_ffn,
-        ple,
-        mixer,
-        moe: Qwen4MoeWeights {
-            router,
-            gate_exps,
-            up_exps,
-            down_exps,
-            shared_gate,
-            shared_up,
-            shared_down,
-            shared_gate_inp,
-        },
-    })
-}
-
-fn run_gated_deltanet_layer(
-    dn: &DeltaNetLayerWeights,
-    x: &[f32],
-    state: &mut [f32],
-    conv_state: Option<&mut CausalConv1dState>,
-    rms_eps: f32,
-) -> CoreResult<Vec<f32>> {
-    let qkv = matvec_quantized(&dn.qkv_proj, x)?;
-    let k_total = dn.num_k_heads * dn.k_dim;
-    let v_total = dn.num_v_heads * dn.v_dim;
-    let conv_channels = 2 * k_total + v_total;
-    if qkv.len() < conv_channels {
-        return Err(CoreError::InvalidLayout(
-            "Gated DeltaNet qkv projection smaller than required Q+K+V dimensions",
-        ));
-    }
-
-    let z = if dn.fused_qkv_gate && qkv.len() >= conv_channels + v_total {
-        qkv[conv_channels..conv_channels + v_total].to_vec()
-    } else if let Some(gp) = &dn.gate_proj {
-        matvec_quantized(gp, x)?
-    } else {
-        vec![0.0_f32; v_total]
-    };
-
-    let qkv_conv = match (&dn.ssm_conv1d, conv_state) {
-        (Some(conv_w), Some(cs)) => cs.step_and_silu(&qkv[..conv_channels], conv_w)?,
-        _ => qkv[..conv_channels].to_vec(),
-    };
-
-    let mut q = qkv_conv[..k_total].to_vec();
-    let mut k = qkv_conv[k_total..2 * k_total].to_vec();
-    let v = &qkv_conv[2 * k_total..conv_channels];
-
-    // L2-normalize Q and K per key head for recurrent stability.
-    for kh in 0..dn.num_k_heads {
-        let base = kh * dn.k_dim;
-        l2_normalize_in_place(&mut q[base..base + dn.k_dim], rms_eps);
-        l2_normalize_in_place(&mut k[base..base + dn.k_dim], rms_eps);
-    }
-
-    let (alpha_raw, beta): (Vec<f32>, Vec<f32>) = if let Some(ba_proj) = &dn.beta_alpha_proj {
-        let ba = matvec_quantized(ba_proj, x)?;
-        let n_vh = dn.num_v_heads;
-        let b_vec: Vec<f32> = (0..n_vh)
-            .map(|vh| sigmoid_f32(ba.get(vh).copied().unwrap_or(0.0)))
-            .collect();
-        let a_vec: Vec<f32> = (0..n_vh)
-            .map(|vh| ba.get(n_vh + vh).copied().unwrap_or(0.0))
-            .collect();
-        (a_vec, b_vec)
-    } else {
-        let a_vec: Vec<f32> = match &dn.alpha_proj {
-            Some(ap) => matvec_quantized(ap, x)?,
-            None => vec![0.0_f32; dn.num_v_heads],
-        };
-        let b_vec: Vec<f32> = match &dn.beta_proj {
-            Some(bp) => matvec_quantized(bp, x)?
-                .into_iter()
-                .map(sigmoid_f32)
-                .collect(),
-            None => vec![0.1_f32; dn.num_v_heads],
-        };
-        (a_vec, b_vec)
-    };
-
-    let decay: Vec<f32> = if let Some(ssm_a) = &dn.ssm_a {
-        (0..dn.num_v_heads)
-            .map(|vh| {
-                let a_in = alpha_raw.get(vh).copied().unwrap_or(0.0)
-                    + dn.ssm_dt_bias
-                        .as_ref()
-                        .and_then(|d| d.get(vh).copied())
-                        .unwrap_or(0.0);
-                let softplus = if a_in > 20.0 {
-                    a_in
-                } else {
-                    (1.0_f32 + a_in.exp()).ln()
-                };
-                let a_neg = ssm_a.get(vh).copied().unwrap_or(-1.0);
-                (softplus * a_neg).exp()
-            })
-            .collect()
-    } else {
-        alpha_raw.into_iter().map(sigmoid_f32).collect()
-    };
-
-    let y = run_deltanet_recurrence(
-        &q,
-        &k,
-        v,
-        &z,
-        &decay,
-        &beta,
-        dn.ssm_norm.as_deref(),
-        state,
-        dn.num_k_heads,
-        dn.num_v_heads,
-        dn.k_dim,
-        dn.v_dim,
-        rms_eps,
-    );
-
-    matvec_quantized(&dn.ssm_out, &y)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_partial_rope_gqa_layer(
-    gqa: &PartialRopeGqaWeights,
-    x: &[f32],
-    pos: usize,
-    num_q_heads: usize,
-    num_kv_heads: usize,
-    head_dim: usize,
-    rotary_dim: usize,
-    rope_theta: f32,
-    rms_eps: f32,
-    k_cache: &mut Vec<Vec<f32>>,
-    v_cache: &mut Vec<Vec<f32>>,
-) -> CoreResult<Vec<f32>> {
-    let q_raw = matvec_quantized(&gqa.q_proj, x)?;
-    let q_total = num_q_heads * head_dim;
-    let (mut q, fused_gate) = if gqa.fused_q_gate && q_raw.len() == 2 * q_total {
-        let mut q_part = vec![0.0_f32; q_total];
-        let mut g_part = vec![0.0_f32; q_total];
-        for h in 0..num_q_heads {
-            let src = h * 2 * head_dim;
-            let dst = h * head_dim;
-            q_part[dst..dst + head_dim].copy_from_slice(&q_raw[src..src + head_dim]);
-            g_part[dst..dst + head_dim].copy_from_slice(&q_raw[src + head_dim..src + 2 * head_dim]);
-        }
-        (q_part, Some(g_part))
-    } else {
-        (q_raw, None)
-    };
-
-    let mut k = matvec_quantized(&gqa.k_proj, x)?;
-    let v = matvec_quantized(&gqa.v_proj, x)?;
-
-    if let Some(qn) = &gqa.q_norm {
-        apply_per_head_rmsnorm(&mut q, num_q_heads, head_dim, qn, rms_eps);
-    }
-    if let Some(kn) = &gqa.k_norm {
-        apply_per_head_rmsnorm(&mut k, num_kv_heads, head_dim, kn, rms_eps);
-    }
-
-    let q_rot = apply_partial_rope(&q, pos, num_q_heads, head_dim, rotary_dim, rope_theta)?;
-    let k_rot = apply_partial_rope(&k, pos, num_kv_heads, head_dim, rotary_dim, rope_theta)?;
-
-    k_cache.push(k_rot);
-    v_cache.push(v);
-
-    let seq_len = k_cache.len();
-    let group_size = (num_q_heads / num_kv_heads).max(1);
-    let scale = 1.0_f32 / (head_dim as f32).sqrt();
-    let mut ctx = vec![0.0_f32; q_total];
-
-    for qh in 0..num_q_heads {
-        let kvh = (qh / group_size).min(num_kv_heads.saturating_sub(1));
-        let q_head = &q_rot[qh * head_dim..(qh + 1) * head_dim];
-        let mut scores = Vec::with_capacity(seq_len);
-        let mut max_score = f32::NEG_INFINITY;
-        for k_step in k_cache.iter() {
-            let k_head = &k_step[kvh * head_dim..(kvh + 1) * head_dim];
-            let s = dot_f32(q_head, k_head) * scale;
-            if s > max_score {
-                max_score = s;
-            }
-            scores.push(s);
-        }
-        let mut denom = 0.0_f32;
-        for s in &mut scores {
-            *s = (*s - max_score).exp();
-            denom += *s;
-        }
-        let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-        let dst = &mut ctx[qh * head_dim..(qh + 1) * head_dim];
-        for (t, &prob_unnorm) in scores.iter().enumerate() {
-            let prob = prob_unnorm * inv_denom;
-            let v_head = &v_cache[t][kvh * head_dim..(kvh + 1) * head_dim];
-            for (o, &vv) in dst.iter_mut().zip(v_head.iter()) {
-                *o = prob.mul_add(vv, *o);
-            }
-        }
-    }
-
-    let gate = match fused_gate {
-        Some(g) => Some(g),
-        None => match &gqa.gate_proj {
-            Some(gp) => Some(matvec_quantized(gp, x)?),
-            None => None,
-        },
-    };
-    if let Some(g_vec) = gate {
-        for (c, &gv) in ctx.iter_mut().zip(g_vec.iter()) {
-            *c *= sigmoid_f32(gv);
-        }
-    }
-
-    matvec_quantized(&gqa.o_proj, &ctx)
-}
-
-pub(crate) fn rms_norm_f32(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    if x.is_empty() {
-        return Vec::new();
-    }
-    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len() as f32);
-    let inv_rms = 1.0_f32 / (mean_sq + eps).sqrt();
-    x.iter()
-        .enumerate()
-        .map(|(i, &v)| v * inv_rms * weight.get(i).copied().unwrap_or(1.0))
-        .collect()
-}
-
-#[inline]
-pub(crate) fn sigmoid_f32(x: f32) -> f32 {
-    1.0_f32 / (1.0_f32 + (-x).exp())
-}
-
-#[inline]
-pub(crate) fn silu_f32(x: f32) -> f32 {
-    x * sigmoid_f32(x)
-}
-
-#[inline]
-pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
-    a.iter()
-        .zip(b.iter())
-        .fold(0.0_f32, |acc, (&x, &y)| x.mul_add(y, acc))
-}
-
-pub(crate) fn argmax_logits(logits: &[f32]) -> TokenId {
-    let mut best_idx = 0_usize;
-    let mut best_val = f32::NEG_INFINITY;
-    for (idx, &v) in logits.iter().enumerate() {
-        if v.is_finite() && v > best_val {
-            best_val = v;
-            best_idx = idx;
-        }
-    }
-    TokenId(best_idx as u32)
-}
+#[path = "qwen4_gguf_state.rs"]
+mod qwen4_gguf_state;
+pub use qwen4_gguf_state::Qwen4ComposeHiddenOutput;
+pub(crate) use qwen4_gguf_state::*;
 
 #[cfg(test)]
 #[path = "qwen4_gguf_tests.rs"]

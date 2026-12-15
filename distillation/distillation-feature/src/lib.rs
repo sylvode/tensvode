@@ -1,6 +1,11 @@
 //! `tensvode-distillation-feature` — Intermediate `LayerTapSpec` hidden-layer linear projection,
 //! cosine alignment, and MiniLM-style token-relation Gram matrix transfer.
 
+pub mod compose_bridge;
+pub use compose_bridge::{
+    ActionConditionedJepaPredictor, JepaMetrics, LowRankFeatureBridge, compute_effective_rank,
+};
+
 use tensvode_core_error::{CoreError, CoreResult};
 
 #[must_use]

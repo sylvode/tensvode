@@ -769,6 +769,29 @@ impl CudaResidentQwen4Session {
             .collect())
     }
 
+    /// Executes all decoder layers + `output_hc` final collapse/norm (`epilogue.post_mix_norm`,
+    /// `[H]` FP32 in `self.scratch.cur`) while SKIPPING `output_weight` LM-head GEMV (`C21`, `F26`).
+    pub fn step_token_post_mix_norm(
+        &mut self,
+        token_embd: &[f32],
+        ple_emb: Option<&[f32]>,
+        pos: usize,
+    ) -> CoreResult<Vec<f32>> {
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.enqueue_step_inputs(token_embd, ple_emb)?;
+        self.enqueue_decoder_layers(pos, self.conv_step, ple_emb.is_some())?;
+        self.enqueue_hc_mix(&self.output_hc, 0)?;
+        self.conv_step += 1;
+        let mut out_bytes = vec![0_u8; self.cfg.hidden_size * 4];
+        self.driver
+            .memcpy_dtoh_async(&mut out_bytes, self.scratch.cur, self.stream)?;
+        self.driver.synchronize_stream(self.stream)?;
+        Ok(out_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
     fn enqueue_step_inputs(&self, token_embd: &[f32], ple_emb: Option<&[f32]>) -> CoreResult<()> {
         self.driver.memcpy_htod_async(
             self.scratch.token_embd,

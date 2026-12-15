@@ -92,6 +92,18 @@ impl ServerState {
         } else {
             receipt.artifact_id.clone()
         };
+        let base_sha_for_compose = receipt.base_sha256.clone();
+        let sem_for_compose = if let Some(ref mp) = model_path {
+            let env = tensvode_model_ir::EnvSnapshot::capture_from_process();
+            tensvode_engine_sdk::inspect_model_path(mp.to_string_lossy().as_ref(), &env)
+                .map(|(_, g)| g.semantic_digest())
+                .unwrap_or_else(|_| base_sha_for_compose.clone())
+        } else {
+            let env = tensvode_model_ir::EnvSnapshot::capture_from_process();
+            tensvode_engine_sdk::inspect_model_path("tier0", &env)
+                .map(|(_, g)| g.semantic_digest())
+                .unwrap_or_else(|_| base_sha_for_compose.clone())
+        };
         let payload = Arc::new(LiveSnapshotPayload {
             backend,
             receipt,
@@ -100,6 +112,8 @@ impl ServerState {
         });
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
+        let compose_hotswap =
+            super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
         Self {
             model_id,
             model_path,
@@ -109,6 +123,7 @@ impl ServerState {
                 hotswap_supported,
                 key_seq: AtomicU64::new(1),
             },
+            compose_hotswap,
             request_counter: AtomicU64::new(0),
             batcher: ext::Qwen4ServeBatcher::from_env(),
             pd,

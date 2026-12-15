@@ -1,6 +1,9 @@
 //! `tensvode-runtime-scheduler` — Continuous batching scheduler coordinating Chunked Prefill,
 //! active Decode slots, step-boundary preemption, and `RaggedBatchDesc` iteration assembly.
 
+pub mod compose_depth;
+pub use compose_depth::{ComposeDepthBucketScheduler, PlanDepthBucketKey, SessionDepthLock};
+
 use std::collections::{HashMap, VecDeque};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::{AllocationId, ByteSize, SeqId, TokenId};

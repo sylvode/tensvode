@@ -1,5 +1,9 @@
-//! `tensvode-runtime-lifecycle` — Startup self-test warmup and idempotent 4-stage shutdown:
+//! `tensvode-runtime-lifecycle` — Startup self-test warmup, generic overlay hot-swap manager,
+//! and idempotent 4-stage shutdown:
 //! `StopAdmission -> CancelInFlight -> WaitCompletionSetAndZeroize -> JoinWorkers`.
+
+pub mod compose_hotswap;
+pub use compose_hotswap::{HotSwapOverlayManager, OverlayHotSwapStatus, OverlaySnapshot};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use tensvode_backend_event::EventTracker;

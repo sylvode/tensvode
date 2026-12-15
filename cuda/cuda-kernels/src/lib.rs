@@ -9,6 +9,7 @@ pub mod cuda_gguf_kquant_src;
 pub mod cuda_gguf_prefill;
 pub mod cuda_inkling2;
 pub mod cuda_inkling2_src;
+pub mod cuda_inkling2_tap;
 pub mod cuda_quant_fa;
 pub mod cuda_qwen4;
 pub mod cuda_qwen4_src;

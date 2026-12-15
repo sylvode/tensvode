@@ -1,0 +1,24 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_GRAPH_CYCLE",
+    "E_VALUE_UNKNOWN"
+  ],
+  "implementation": [
+    "model/model-core/src/lib.rs",
+    "model/model-graph/src/lib.rs"
+  ],
+  "summary": "Emit all 6 logical operator trace notifications and byte-aligned multi-pin/event-fence workspace planning",
+  "task": "C07",
+  "touched_files_and_line_counts": [
+    [
+      "model/model-core/src/lib.rs",
+      1766
+    ],
+    [
+      "model/model-graph/src/lib.rs",
+      352
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

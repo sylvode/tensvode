@@ -1,6 +1,8 @@
 //! `tensvode-cli-core` — Top-level command router, redacted audit logger initialization,
 //! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
 
+pub mod compose_cli;
+
 use std::path::{Path, PathBuf};
 use tensvode_cli_bench::{
     BenchmarkSuite, DEFAULT_PREFILL_TOKEN_TARGETS, P1P6ScenarioResult, estimate_prompt_tokens,
@@ -538,6 +540,7 @@ fn parse_infer_metrics_for_p1p6(
 #[must_use]
 pub const fn map_error_to_exit_code(err: &CoreError) -> u8 {
     match err {
+        CoreError::Compose(diag) => diag.code.exit_code(),
         CoreError::Config(_) => 2,
         CoreError::ArtifactVerify(_) | CoreError::ArtifactCorrupted(_) => 3,
         CoreError::InputLengthExceeded { .. } | CoreError::GrammarDeadlock(_) => 4,
@@ -559,6 +562,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
     ));
 
     match sub {
+        "compose" => compose_cli::execute_tv_compose(args),
         "pull" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let spec = opts

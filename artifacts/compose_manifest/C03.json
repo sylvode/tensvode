@@ -1,0 +1,19 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_DEPTH_UNSUPPORTED",
+    "E_BUDGET"
+  ],
+  "implementation": [
+    "engine/engine-builder/src/inkling2_varloop.rs"
+  ],
+  "summary": "Per-(layer,pass) SWA/global KV isolation, SwaRingBuffer bounds hardening, VarLoopAdaptivePolicy checked bounds and budget",
+  "task": "C03",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-builder/src/inkling2_varloop.rs",
+      1180
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

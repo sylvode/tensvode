@@ -3,6 +3,7 @@
 
 use tensvode_backend_event::SubmissionTicket;
 use tensvode_core_types::{IsolationDomainId, PageId, TokenId};
+use tensvode_model_ir::{ComposeCacheNamespace, sha256_hex};
 
 /// Exact 4 KiB flash page size aligned with SSD I/O sectors and shared-KV cache slots.
 pub const KV_FLASH_PAGE_BYTES: usize = 4096;
@@ -47,6 +48,40 @@ impl CacheIsolationKey {
         c.isolation_domain = domain;
         c
     }
+
+    /// Folds a [`ComposeCacheNamespace`] (`semantic_digest`, `plan_digest`, `overlay_sha256`,
+    /// `loop_passes`, `tenant_domain_hash`) into this isolation key so composed plans, depths,
+    /// overlays, and tenants can never collide in prefix/SSD caches (`C25`).
+    #[must_use]
+    pub fn with_compose_namespace(&self, ns: &ComposeCacheNamespace) -> Self {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(&self.adapter_stack_digest_128);
+        buf.extend_from_slice(&ns.semantic_digest_128);
+        buf.extend_from_slice(&ns.plan_digest_128);
+        buf.extend_from_slice(&ns.overlay_digest_128);
+        buf.extend_from_slice(&ns.loop_passes.to_le_bytes());
+        buf.extend_from_slice(&ns.tenant_domain_hash.to_le_bytes());
+        let hex = sha256_hex(&buf);
+        let bytes = hex.as_bytes();
+        let mut folded = [0_u8; 16];
+        for (i, slot) in folded.iter_mut().enumerate() {
+            let hi = bytes.get(2 * i).copied().unwrap_or(b'0');
+            let lo = bytes.get(2 * i + 1).copied().unwrap_or(b'0');
+            *slot = hi.wrapping_mul(31).wrapping_add(lo);
+        }
+        let mut c = self.clone();
+        c.adapter_stack_digest_128 = folded;
+        c.kv_layout_fingerprint ^=
+            u64::from(ns.loop_passes).rotate_left(17) ^ ns.tenant_domain_hash;
+        c
+    }
+}
+
+/// Explicit composite cache key pairing base KV identity with `tv-compose/v1` namespace.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ComposeCacheKey {
+    pub base: CacheIsolationKey,
+    pub compose: ComposeCacheNamespace,
 }
 
 /// Marks whether a materialized page is eligible for shared publication (`kv-radix` / `kv-persist`)

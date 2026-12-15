@@ -1,6 +1,12 @@
 //! `tensvode-model-head` — All 5 security model output heads: LM generation, calibrated classification
 //! & anomaly scoring, token sequence labeling, L2-normalized embedding (`embedding_space_id`), and reranking.
 
+pub mod compose_heads;
+pub use compose_heads::{
+    CalibratedConfidenceOutput, JevCandidateScoringHead, evaluate_calibrated_confidence,
+    load_head_bundle_dir, save_head_bundle_dir,
+};
+
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_linear::LinearLayer;

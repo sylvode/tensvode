@@ -37,7 +37,8 @@ Complete command-line, OpenAI HTTP API, Structured Outputs, environment variable
 - `POST /v1/responses` — OpenAI Responses API endpoint.
 - `GET /v1/tensvode/receipt` — Returns the cryptographic identity receipt (`model_id`, `model_source`, `backend`, `quantization`, `base_sha256`, `adapter_sha256`, `tokenizer_sha256`, `template_sha256`, `run_id`, and sorted `shards` manifest).
 - `GET /v1/tensvode/scheduler` — Live batch scheduler telemetry (`max_batch`, `coalesce_window_ms`, `chunked_prefill_tokens`, `pending_queue_depth`, `multi_batches_executed`, `weight_reads_saved_total`).
-- `POST /v1/tensvode/adapter/swap` & `POST /v1/tensvode/adapter/rollback` — Zero-downtime live activation and sub-millisecond rollback of verified LoRA (`tv-lora-v1`, `tv-lora-v2`) and head (`tv-head-v1`) adapters (optionally guarded by HMAC-SHA256 release approval via `TV_REQUIRE_RELEASE_APPROVAL=1`).
+- `GET /v1/tensvode/adapter/status`, `POST /v1/tensvode/adapter/stage`, `POST /v1/tensvode/adapter/activate`, & `POST /v1/tensvode/adapter/rollback` — Zero-downtime staged activation and sub-millisecond rollback of verified LoRA (`tv-lora-v1`, `tv-lora-v2`) and head (`tv-head-v1`) adapters (optionally guarded by signed release approval via `TV_REQUIRE_RELEASE_APPROVAL=1`).
+- `GET /v1/tensvode/compose/status`, `POST /v1/tensvode/compose/stage`, `POST /v1/tensvode/compose/activate`, & `POST /v1/tensvode/compose/rollback` — Zero-downtime composition overlay hot-swap sharing the base engine `Arc` with sub-millisecond rollback to `base-g0`.
 
 ### Supported `/v1/chat/completions` Parameters
 
@@ -100,7 +101,7 @@ Responses report `usage.prompt_tokens`, `usage.completion_tokens`, `usage.total_
 | `TV_QWEN4_SSD_ENCRYPT` | `0` | `0`: plaintext extent I/O with integrity checksums (`7.60 GB/s` W / `10.02 GB/s` R on M5 Max). `1`: 8-core parallel ChaCha20-Poly1305 AEAD encryption (`2.63 GB/s` W / `3.08 GB/s` R). |
 | `TV_QWEN4_SSD_SYNC` | `0` | Set to `1` to `fsync` every KV slab write. |
 | `TV_REQUIRE_REAL_MODEL` | `0` | Set to `1` (or pass `--require-real-model`) to refuse starting if `--model` is omitted (disables the built-in micro demo fallback). |
-| `TV_REQUIRE_RELEASE_APPROVAL` | `0` | Set to `1` to require signed HMAC-SHA256 approval manifests for `/v1/tensvode/adapter/swap`. |
+| `TV_REQUIRE_RELEASE_APPROVAL` | `0` | Set to `1` to require signed approval manifests (`tv-compose-approval-v1` / release approval) for `/v1/tensvode/adapter/stage` and `/v1/tensvode/compose/stage`. |
 | `TV_RUN_ID` | unset | Optional run identifier echoed in `/v1/tensvode/receipt`. |
 
 ---

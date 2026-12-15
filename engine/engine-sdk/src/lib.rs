@@ -3,6 +3,19 @@
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::{
+    UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
+};
+pub use tensvode_engine_plan::{
+    CompileOptions, CpuGraphPlanExecutor, ZeroInitWritebackRuntime, apply_patch_set,
+    compile_inference, compile_training, verify_graph, verify_runtime_bundle,
+};
+pub use tensvode_model_ir::{
+    BackendSelection, BackendTarget, ComposeApprovalManifest, ComposeFamilyId,
+    ComposeOverlayBundle, EnvSnapshot, ExecutionPlan, GraphDiffReport, GraphSpec, HeadBundle,
+    PatchOp, PatchSet, PlanExecutor, PlanReceipt, ResidentGpuBackend, StepInputs, StepOutputs,
+    TV_COMPOSE_SCHEMA_V1, TrainingPlan, TrainingTier, VerifiedGraph,
+};
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::{
     AudioEncoderConfig, AudioGgufEncoder, DecodedRgbImage, DeepSeekMlaConfig, EncodedAudioTokens,

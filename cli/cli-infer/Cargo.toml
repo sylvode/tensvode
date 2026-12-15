@@ -19,8 +19,13 @@ cann = ["tensvode-engine-sdk/cann"]
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-core-config.workspace = true
+tensvode-model-ir.workspace = true
+tensvode-model-head.workspace = true
 tensvode-runtime-request.workspace = true
+tensvode-runtime-lifecycle.workspace = true
 tensvode-engine-core.workspace = true
+tensvode-engine-plan.workspace = true
 tensvode-engine-sdk.workspace = true
 tensvode-decode-core.workspace = true
 tensvode-decode-dflash.workspace = true

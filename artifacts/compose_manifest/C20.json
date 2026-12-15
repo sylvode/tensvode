@@ -1,0 +1,18 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_BACKEND_CAP"
+  ],
+  "implementation": [
+    "cuda/cuda-kernels/src/cuda_resident_tp.rs"
+  ],
+  "summary": "CudaResidentTpSession two-phase reserve-then-commit 1M dynamic KV growth with full-cluster atomic rollback and Rank-0 control sync",
+  "task": "C20",
+  "touched_files_and_line_counts": [
+    [
+      "cuda/cuda-kernels/src/cuda_resident_tp.rs",
+      1810
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

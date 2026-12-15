@@ -144,8 +144,8 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
     root_toml = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
     members = root_toml["workspace"]["members"]
     errors: list[str] = []
-    if len(members) != 214 or len(set(members)) != 214:
-        errors.append(f"Expected 214 unique workspace members, got {len(members)}")
+    if len(members) != 216 or len(set(members)) != 216:
+        errors.append(f"Expected 216 unique workspace members, got {len(members)}")
 
     pkg_domains: dict[str, str] = {}
     pkg_top: dict[str, str] = {}
@@ -197,8 +197,8 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
         check=True,
     )
     meta = json.loads(meta_out.stdout)
-    if len(meta["packages"]) != 214:
-        errors.append(f"cargo metadata reported {len(meta['packages'])} packages instead of 214")
+    if len(meta["packages"]) != 216:
+        errors.append(f"cargo metadata reported {len(meta['packages'])} packages instead of 216")
 
     for pkg in meta["packages"]:
         src = pkg["name"]

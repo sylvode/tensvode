@@ -1,0 +1,18 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_WEIGHT_DIGEST"
+  ],
+  "implementation": [
+    "autodiff/autodiff-tape/src/compose_tape.rs"
+  ],
+  "summary": "CPU reference autodiff tape for attention, gated writeback, ranking loss, shared alias_group gradient accumulation, and graph-bound checkpoints",
+  "task": "C23",
+  "touched_files_and_line_counts": [
+    [
+      "autodiff/autodiff-tape/src/compose_tape.rs",
+      348
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

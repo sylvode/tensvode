@@ -356,6 +356,11 @@ impl CudaResidentInkling2Driver {
         false
     }
 
+    #[must_use]
+    pub(crate) fn resident_backend_kind(&self) -> tensvode_model_ir::ResidentGpuBackend {
+        tensvode_model_ir::ResidentGpuBackend::Cuda { sm: 70, tp: 1 }
+    }
+
     pub(crate) fn acquire_session_lease(&self) -> CoreResult<SessionLeaseGuard<'_>> {
         self.session_gate.acquire()
     }

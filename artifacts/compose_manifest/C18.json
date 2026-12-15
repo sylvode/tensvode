@@ -1,0 +1,23 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_BACKEND_CAP"
+  ],
+  "implementation": [
+    "trainer/trainer-cli/src/compose_train.rs",
+    "distillation/distillation-feature/src/compose_bridge.rs"
+  ],
+  "summary": "T0/T1 offline ranking head & action-conditioned JEPA predictor training with Roy-Vetterli effective rank collapse monitoring",
+  "task": "C18",
+  "touched_files_and_line_counts": [
+    [
+      "trainer/trainer-cli/src/compose_train.rs",
+      684
+    ],
+    [
+      "distillation/distillation-feature/src/compose_bridge.rs",
+      420
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

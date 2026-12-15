@@ -3,6 +3,7 @@
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
 pub mod capabilities_manifest;
+pub mod compose_train;
 pub mod rsi_advanced_pt;
 pub mod rsi_cli_eval_release;
 pub mod rsi_cli_post_train;
@@ -540,6 +541,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 "tv-train {subcmd}: steps=6 loss_start={first:.6} loss_end={last:.6}"
             ))
         }
+        "compose" => compose_train::execute_tv_train_compose(args),
         "ingest" => {
             validate_known_flags(
                 args,

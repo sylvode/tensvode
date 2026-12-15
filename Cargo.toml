@@ -59,6 +59,7 @@ members = [
     "cann/cann-core",
     "model/model-core",
     "model/model-config",
+    "model/model-ir",
     "model/model-registry",
     "model/model-graph",
     "model/model-embedding",
@@ -118,6 +119,7 @@ members = [
     "runtime/runtime-metrics",
     "runtime/runtime-lifecycle",
     "engine/engine-core",
+    "engine/engine-plan",
     "engine/engine-builder",
     "engine/engine-registry",
     "engine/engine-sdk",
@@ -292,6 +294,7 @@ tensvode-cuda-bench = { path = "cuda/cuda-bench", version = "0.1.0" }
 tensvode-cann-core = { path = "cann/cann-core", version = "0.1.0" }
 tensvode-model-core = { path = "model/model-core", version = "0.1.0" }
 tensvode-model-config = { path = "model/model-config", version = "0.1.0" }
+tensvode-model-ir = { path = "model/model-ir", version = "0.1.0" }
 tensvode-model-registry = { path = "model/model-registry", version = "0.1.0" }
 tensvode-model-graph = { path = "model/model-graph", version = "0.1.0" }
 tensvode-model-embedding = { path = "model/model-embedding", version = "0.1.0" }
@@ -351,6 +354,7 @@ tensvode-runtime-cancel = { path = "runtime/runtime-cancel", version = "0.1.0" }
 tensvode-runtime-metrics = { path = "runtime/runtime-metrics", version = "0.1.0" }
 tensvode-runtime-lifecycle = { path = "runtime/runtime-lifecycle", version = "0.1.0" }
 tensvode-engine-core = { path = "engine/engine-core", version = "0.1.0" }
+tensvode-engine-plan = { path = "engine/engine-plan", version = "0.1.0" }
 tensvode-engine-builder = { path = "engine/engine-builder", version = "0.1.0" }
 tensvode-engine-registry = { path = "engine/engine-registry", version = "0.1.0" }
 tensvode-engine-sdk = { path = "engine/engine-sdk", version = "0.1.0" }

@@ -1,0 +1,288 @@
+//! `tensvode-model-ir` — Authoritative `tv-compose/v1` structural IR, typed ports,
+//! execution sites, state transactions, plan/receipt contracts, and canonical digests.
+
+pub mod canonical;
+pub mod graph;
+pub mod plan;
+
+pub use canonical::{
+    ComposeApprovalManifest, aggregate_artifact_content_sha256, canonical_doc_sha256,
+    content_sha256_with_sidecar, ct_eq, digest_hex_to_128, digest_hex_to_u64,
+    full_tokenizer_sha256, hmac_sha256_hex, sha256_hex,
+};
+pub use graph::{
+    ComposeFamilyId, DimExpr, ExecutionSite, GraphSpec, MissingPolicy, NodeSpec, NormStage,
+    ObserverSpec, PatchOp, PatchSet, PortSpec, PosEncodingSpec, RegionKind, RegionSpec,
+    RollbackStrategy, SemanticTag, SiteStage, StateKind, StateSpec, TokenSelector, VerifiedGraph,
+    WeightProvenance, WeightRef,
+};
+pub use plan::{
+    ActionKind, BackendCaps, BackendSelection, BackendTarget, ComposeCacheNamespace,
+    ComposeOverlayBundle, ControlVector, DEFAULT_CONTEXT_BASELINE_1M, DecisionStepRecord,
+    EnvCategory, EnvSnapshot, ExecutionPlan, HaltPolicySpec, HeadBundle, HeadTensorEntry,
+    LegalActionLattice, NativeRegionPlan, PlanReceipt, ResidentGpuBackend, TrainingPlan,
+    TrainingTier,
+};
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use tensvode_core_dtype::DType;
+use tensvode_core_error::CoreResult;
+
+/// Schema identifier for Tensvode composition manifests and structural IR.
+pub const TV_COMPOSE_SCHEMA_V1: &str = "tv-compose/v1";
+
+/// Schema identifier for multi-tensor composition head bundles.
+pub const TV_COMPOSE_HEAD_SCHEMA_V1: &str = "tv-compose-head-v1";
+
+/// Schema identifier for composition release approval manifests.
+pub const TV_COMPOSE_APPROVAL_SCHEMA_V1: &str = "tv-compose-approval-v1";
+
+/// Schema identifier for canonical decision step records.
+pub const TV_DECISION_STEP_SCHEMA_V1: &str = "tv-decision-step-v1";
+
+/// Tensor metadata entry exposed by [`ArtifactIndex`] to family importers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactTensorInfo {
+    pub name: String,
+    pub shape: Vec<usize>,
+    pub dtype_label: String,
+    pub byte_len: u64,
+}
+
+/// Model artifact index consumed by [`FamilyImporter::inspect`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactIndex {
+    pub root_path: PathBuf,
+    pub format: String,
+    pub family_hint: ComposeFamilyId,
+    pub model_name: String,
+    pub hidden_dim: usize,
+    pub num_layers: usize,
+    pub vocab_size: usize,
+    pub max_context_len: usize,
+    pub content_sha256: String,
+    pub tokenizer_sha256: String,
+    pub metadata: BTreeMap<String, String>,
+    pub tensors: Vec<ArtifactTensorInfo>,
+}
+
+/// Captured activation tensor returned by an active [`ObserverSpec`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservedTensor {
+    pub observer_id: String,
+    pub site: ExecutionSite,
+    pub dtype: DType,
+    pub shape: Vec<usize>,
+    pub data_f32: Vec<f32>,
+}
+
+/// Per-step inputs delivered to [`PlanExecutor::stage_step`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepInputs {
+    pub token_ids: Vec<u32>,
+    pub position_offset: usize,
+    pub control: Option<ControlVector>,
+    pub isolation_domain: Option<String>,
+}
+
+/// Outputs produced by a staged/committed execution step.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StepOutputs {
+    pub logits: Option<Vec<f32>>,
+    pub final_hidden: Option<Vec<f32>>,
+    pub named_outputs: BTreeMap<String, Vec<f32>>,
+    pub observed: Vec<ObservedTensor>,
+    pub lm_head_gemv_calls: u64,
+}
+
+/// Staged two-phase step token awaiting explicit [`StateTxn::commit`] or [`StateTxn::rollback`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingStep {
+    pub step_id: u64,
+    pub staged_pos: usize,
+    pub outputs: StepOutputs,
+}
+
+/// Two-phase state transaction contract guaranteeing zero partial mutation on failure or rejection.
+pub trait StateTxn: Send + Sync {
+    fn current_position(&self) -> usize;
+    fn commit(&mut self, pending: PendingStep) -> CoreResult<StepOutputs>;
+    fn rollback(&mut self, pending: PendingStep) -> CoreResult<()>;
+}
+
+/// Family-specific structural graph importer implemented in `engine-builder` (`C06`).
+pub trait FamilyImporter: Send + Sync {
+    fn family(&self) -> ComposeFamilyId;
+    fn inspect(&self, source: &ArtifactIndex, env: &EnvSnapshot) -> CoreResult<GraphSpec>;
+}
+
+/// Unified compiled-plan execution trait visible to `runtime-*`, `engine-*`, and `trainer-cli`
+/// with zero DAG violations (`F23`).
+pub trait PlanExecutor: Send + Sync {
+    fn plan(&self) -> &ExecutionPlan;
+    fn receipt(&self) -> PlanReceipt;
+    fn stage_step(&mut self, inputs: &StepInputs) -> CoreResult<PendingStep>;
+    fn commit_step(&mut self, pending: PendingStep) -> CoreResult<StepOutputs>;
+    fn rollback_step(&mut self, pending: PendingStep) -> CoreResult<()>;
+    fn reset_session(&mut self, loop_passes: Option<usize>) -> CoreResult<()>;
+}
+
+/// Structural diff report produced by `tv compose diff`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GraphDiffReport {
+    pub base_digest: String,
+    pub candidate_digest: String,
+    pub added_nodes: Vec<String>,
+    pub removed_nodes: Vec<String>,
+    pub modified_nodes: Vec<String>,
+    pub added_observers: Vec<String>,
+    pub removed_observers: Vec<String>,
+    pub region_changes: Vec<String>,
+}
+
+impl GraphDiffReport {
+    /// Computes deterministic structural diff between two [`GraphSpec`] instances.
+    #[must_use]
+    pub fn diff(base: &GraphSpec, candidate: &GraphSpec) -> Self {
+        let base_nodes: BTreeMap<&str, &NodeSpec> =
+            base.nodes.iter().map(|n| (n.stable_id.as_str(), n)).collect();
+        let cand_nodes: BTreeMap<&str, &NodeSpec> = candidate
+            .nodes
+            .iter()
+            .map(|n| (n.stable_id.as_str(), n))
+            .collect();
+
+        let mut added_nodes = Vec::new();
+        let mut removed_nodes = Vec::new();
+        let mut modified_nodes = Vec::new();
+
+        for (id, cn) in &cand_nodes {
+            match base_nodes.get(id) {
+                None => added_nodes.push((*id).to_string()),
+                Some(bn) if bn != cn => modified_nodes.push((*id).to_string()),
+                Some(_) => {}
+            }
+        }
+        for id in base_nodes.keys() {
+            if !cand_nodes.contains_key(id) {
+                removed_nodes.push((*id).to_string());
+            }
+        }
+
+        let base_obs: BTreeMap<&str, &ObserverSpec> =
+            base.observers.iter().map(|o| (o.id.as_str(), o)).collect();
+        let cand_obs: BTreeMap<&str, &ObserverSpec> = candidate
+            .observers
+            .iter()
+            .map(|o| (o.id.as_str(), o))
+            .collect();
+        let added_observers = cand_obs
+            .keys()
+            .filter(|k| !base_obs.contains_key(*k))
+            .map(|k| (*k).to_string())
+            .collect();
+        let removed_observers = base_obs
+            .keys()
+            .filter(|k| !cand_obs.contains_key(*k))
+            .map(|k| (*k).to_string())
+            .collect();
+
+        let mut region_changes = Vec::new();
+        let base_reg: BTreeMap<&str, &RegionSpec> = base
+            .regions
+            .iter()
+            .map(|r| (r.region_id.as_str(), r))
+            .collect();
+        for cr in &candidate.regions {
+            match base_reg.get(cr.region_id.as_str()) {
+                None => region_changes.push(format!("added:{}", cr.region_id)),
+                Some(br) if br != &cr => region_changes.push(format!("modified:{}", cr.region_id)),
+                Some(_) => {}
+            }
+        }
+
+        Self {
+            base_digest: base.semantic_digest(),
+            candidate_digest: candidate.semantic_digest(),
+            added_nodes,
+            removed_nodes,
+            modified_nodes,
+            added_observers,
+            removed_observers,
+            region_changes,
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tensvode_core_error::ComposeErrorCode;
+
+    #[test]
+    fn execution_site_visit_formula_matches_inkling_48_layers() {
+        // Prelude 0..6, loop [6, 18) x 3 passes, coda 18..24 -> 48 effective visits
+        assert_eq!(ExecutionSite::compute_visit(0, 0, 6, 18, 3).unwrap(), 0);
+        assert_eq!(ExecutionSite::compute_visit(5, 0, 6, 18, 3).unwrap(), 5);
+        assert_eq!(ExecutionSite::compute_visit(6, 0, 6, 18, 3).unwrap(), 6);
+        assert_eq!(ExecutionSite::compute_visit(17, 0, 6, 18, 3).unwrap(), 17);
+        assert_eq!(ExecutionSite::compute_visit(6, 1, 6, 18, 3).unwrap(), 18);
+        assert_eq!(ExecutionSite::compute_visit(11, 1, 6, 18, 3).unwrap(), 23);
+        assert_eq!(ExecutionSite::compute_visit(17, 2, 6, 18, 3).unwrap(), 41);
+        assert_eq!(ExecutionSite::compute_visit(18, 0, 6, 18, 3).unwrap(), 42);
+        assert_eq!(ExecutionSite::compute_visit(23, 0, 6, 18, 3).unwrap(), 47);
+    }
+
+    #[test]
+    fn env_snapshot_detects_semantic_drift_and_ignores_diagnostic() {
+        let snap1 = EnvSnapshot::from_iter([
+            ("TV_ROPE_YARN", "1"),
+            ("TV_MAX_SEQ_LEN", "1048576"),
+            ("TV_DEBUG_LOG", "0"),
+        ]);
+        let snap2 = EnvSnapshot::from_iter([
+            ("TV_ROPE_YARN", "1"),
+            ("TV_MAX_SEQ_LEN", "1048576"),
+            ("TV_DEBUG_LOG", "1"),
+        ]);
+        assert!(snap1.verify_pinned_against(&snap2, "g1").is_ok());
+        assert_eq!(snap1.digest, snap2.digest);
+
+        let snap3 = EnvSnapshot::from_iter([("TV_ROPE_YARN", "0"), ("TV_MAX_SEQ_LEN", "1048576")]);
+        let err = snap1.verify_pinned_against(&snap3, "g1").unwrap_err();
+        assert_eq!(err.compose_code(), Some(ComposeErrorCode::EnvUnpinned));
+    }
+
+    #[test]
+    fn head_bundle_rejects_seeded_provenance_and_mismatched_base() {
+        let mut hb = HeadBundle {
+            schema: TV_COMPOSE_HEAD_SCHEMA_V1.to_string(),
+            bundle_id: "h1".to_string(),
+            base_content_sha256: "aaa".to_string(),
+            graph_semantic_digest: "ggg".to_string(),
+            observer_spec_digest: "ooo".to_string(),
+            candidate_codec_version: 1,
+            calibration_temp: 1.0,
+            provenance: "Seeded".to_string(),
+            tensors: vec![HeadTensorEntry {
+                name: "w".to_string(),
+                shape: vec![2, 2],
+                values: vec![0.1, 0.2, 0.3, 0.4],
+            }],
+            signature_hex: None,
+        };
+        assert_eq!(
+            hb.validate_strict("aaa").unwrap_err().compose_code(),
+            Some(ComposeErrorCode::WeightDigest)
+        );
+        hb.provenance = "trained".to_string();
+        assert!(hb.validate_strict("aaa").is_ok());
+        assert_eq!(
+            hb.validate_strict("bbb").unwrap_err().compose_code(),
+            Some(ComposeErrorCode::WeightDigest)
+        );
+    }
+}

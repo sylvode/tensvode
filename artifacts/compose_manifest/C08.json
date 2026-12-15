@@ -1,0 +1,28 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_PORT_SEMANTICS",
+    "E_BACKEND_CAP",
+    "E_BACKEND_FALLBACK",
+    "E_FAMILY_UNSUPPORTED",
+    "E_TAP_LIMIT",
+    "E_DEPTH_UNSUPPORTED"
+  ],
+  "implementation": [
+    "engine/engine-plan/src/compiler.rs",
+    "engine/engine-plan/src/compiler_matrix.rs"
+  ],
+  "summary": "9-stage deterministic ComposeCompiler, atomic patch pre-check, full section 7.5 support/rejection matrix, and runtime bundle verifier",
+  "task": "C08",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-plan/src/compiler.rs",
+      1003
+    ],
+    [
+      "engine/engine-plan/src/compiler_matrix.rs",
+      332
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

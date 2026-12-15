@@ -742,6 +742,25 @@ impl Inkling2LoopConfig {
         self.local_layer_ids.contains(&physical_layer)
     }
 
+    /// Checked execution schedule enforcing `is_varloop`, permitted depth set, non-empty core,
+    /// and `checked_mul` overflow bounds (`F04` / `C04`).
+    pub fn checked_schedule(&self, passes: usize) -> CoreResult<Vec<(usize, usize)>> {
+        let allowed: Vec<usize> = if self.loop_config.is_varloop {
+            vec![1, 2, 3, 4, 5]
+        } else {
+            vec![self.loop_config.num_passes]
+        };
+        validate_loop_schedule_checked(
+            self.num_hidden_layers,
+            self.loop_config.core_start,
+            self.loop_config.core_end,
+            self.loop_config.num_passes,
+            self.loop_config.is_varloop,
+            &allowed,
+            passes,
+        )
+    }
+
     /// Builds `(physical_layer, pass_idx)` steps: `24 + 12 * (passes - 1)` (24/36/48/60/72 for 1..5 passes).
     #[must_use]
     pub fn execution_schedule(&self, passes: usize) -> Vec<(usize, usize)> {
@@ -833,6 +852,100 @@ fn build_sn_layer_types(
             }
         })
         .collect()
+}
+
+/// Strictly validates loop schedule parameters and constructs `(physical_layer, pass_idx)`
+/// steps without silent `.max(1)` clamping (`F04` / `C04`).
+pub fn validate_loop_schedule_checked(
+    num_layers: usize,
+    start: usize,
+    end: usize,
+    default_passes: usize,
+    is_varying: bool,
+    allowed_passes: &[usize],
+    requested_passes: usize,
+) -> CoreResult<Vec<(usize, usize)>> {
+    if num_layers == 0 || start >= end || end > num_layers {
+        return Err(CoreError::compose(
+            tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("loop_region".to_string()),
+                Some("core_bounds".to_string()),
+                format!("0 <= start < end <= {num_layers}"),
+                format!("[{start}, {end}) of {num_layers}"),
+                "provide a non-empty loop core strictly inside physical layers",
+            ),
+        ));
+    }
+    if requested_passes == 0 {
+        return Err(CoreError::compose(
+            tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("loop_region".to_string()),
+                Some("passes".to_string()),
+                ">= 1",
+                "0",
+                "requested loop pass count must be >= 1",
+            ),
+        ));
+    }
+    if !is_varying && requested_passes != default_passes {
+        return Err(CoreError::compose(
+            tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("loop_region".to_string()),
+                Some("passes".to_string()),
+                format!("fixed metadata depth {default_passes}"),
+                requested_passes.to_string(),
+                "fixed-depth Inkling models reject deviating from metadata loop.count",
+            ),
+        ));
+    }
+    if !allowed_passes.is_empty() && !allowed_passes.contains(&requested_passes) {
+        return Err(CoreError::compose(
+            tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("loop_region".to_string()),
+                Some("passes".to_string()),
+                format!("one of {allowed_passes:?}"),
+                requested_passes.to_string(),
+                "choose a loop depth within the model's permitted depth set",
+            ),
+        ));
+    }
+    let core_len = end - start;
+    let total_steps = core_len
+        .checked_mul(requested_passes)
+        .and_then(|v| v.checked_add(start))
+        .and_then(|v| v.checked_add(num_layers - end))
+        .ok_or_else(|| {
+            CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("loop_region".to_string()),
+                Some("effective_layers".to_string()),
+                "non-overflowing effective layer count",
+                format!("core_len={core_len} * passes={requested_passes}"),
+                "reduce requested_passes to avoid effective layer overflow",
+            ))
+        })?;
+    let mut sched = Vec::with_capacity(total_steps);
+    for layer in 0..start {
+        sched.push((layer, 0));
+    }
+    for pass_idx in 0..requested_passes {
+        for layer in start..end {
+            sched.push((layer, pass_idx));
+        }
+    }
+    for layer in end..num_layers {
+        sched.push((layer, 0));
+    }
+    Ok(sched)
 }
 
 fn build_loop_schedule(

@@ -1014,7 +1014,22 @@ impl HybridSecurityModel {
         &self,
         step_tokens: &[TokenId],
         base_state: &MaterializedModelState,
+        tap: Option<(&LayerTapSpec, &mut HiddenTapBuffer)>,
+        backend: &dyn ComputeBackend,
+        ctx: &mut ExecutionContext<'_>,
+    ) -> CoreResult<StagedForwardOutput> {
+        self.forward_causal_staged_with_lm_option(step_tokens, base_state, tap, true, backend, ctx)
+    }
+
+    /// Runs a staged causal forward step with explicit `compute_logits` switch (`F07`: skips
+    /// LM-head GEMV when `false` while still computing `final_hidden` after `final_norm`),
+    /// emitting all 6 logical operator notifications into `ctx` when an `OpRecorder` is attached (`C07`).
+    pub fn forward_causal_staged_with_lm_option(
+        &self,
+        step_tokens: &[TokenId],
+        base_state: &MaterializedModelState,
         mut tap: Option<(&LayerTapSpec, &mut HiddenTapBuffer)>,
+        compute_logits: bool,
         backend: &dyn ComputeBackend,
         ctx: &mut ExecutionContext<'_>,
     ) -> CoreResult<StagedForwardOutput> {
@@ -1034,13 +1049,20 @@ impl HybridSecurityModel {
         let seq_len = step_tokens.len();
         let start_pos = base_state.materialized_len;
         let mut x = self.embedding.forward(step_tokens)?;
+        let mut next_tid = 1_u64;
+        let mut cur_tid = next_tid;
 
         let mut staged_gqa_k = Vec::with_capacity(self.gqa_blocks.len());
         let mut staged_gqa_v = Vec::with_capacity(self.gqa_blocks.len());
         let mut layer_idx = 0_usize;
 
+        let mut captured_floats_total = 0_usize;
         for (i, (n1, attn, n2, ffn)) in self.gqa_blocks.iter().enumerate() {
             let normed = n1.forward(&x, backend, ctx)?;
+            next_tid += 1;
+            let n1_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[cur_tid], n1_tid)?;
+
             let (attn_out, fk, fv) = attn.forward_with_kv(
                 &normed,
                 seq_len,
@@ -1051,16 +1073,59 @@ impl HybridSecurityModel {
                 backend,
                 ctx,
             )?;
+            next_tid += 1;
+            let attn_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::Attention, &[n1_tid], attn_tid)?;
+
             for (dst, &a) in x.iter_mut().zip(attn_out.iter()) {
                 *dst += a;
             }
+            next_tid += 1;
+            let add1_tid = next_tid;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::ElementwiseAdd,
+                &[cur_tid, attn_tid],
+                add1_tid,
+            )?;
+
             let normed2 = n2.forward(&x, backend, ctx)?;
+            next_tid += 1;
+            let n2_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[add1_tid], n2_tid)?;
+
             let ffn_out = ffn.forward(&normed2, seq_len, backend, ctx)?;
+            next_tid += 1;
+            let ffn_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::SwiGLU, &[n2_tid], ffn_tid)?;
+
             for (dst, &f) in x.iter_mut().zip(ffn_out.iter()) {
                 *dst += f;
             }
+            next_tid += 1;
+            let add2_tid = next_tid;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::ElementwiseAdd,
+                &[add1_tid, ffn_tid],
+                add2_tid,
+            )?;
+            cur_tid = add2_tid;
             if let Some((spec, buf)) = tap.as_mut() {
-                if spec.capture_layers.contains(&layer_idx) && x.len() <= spec.max_capture_floats {
+                if spec.capture_layers.contains(&layer_idx) {
+                    let next_total = captured_floats_total.saturating_add(x.len());
+                    if x.len() > spec.max_capture_floats || next_total > spec.max_capture_floats {
+                        return Err(CoreError::compose(
+                            tensvode_core_error::ComposeDiagnostic::new(
+                                tensvode_core_error::ComposeErrorCode::TapLimit,
+                                "",
+                                Some(format!("gqa_layer.{layer_idx}")),
+                                Some("hidden".to_string()),
+                                format!("<= {} floats", spec.max_capture_floats),
+                                format!("{next_total} floats"),
+                                "increase observer max_total_bytes or narrow token_selector to LastValid",
+                            ),
+                        ));
+                    }
+                    captured_floats_total = next_total;
                     buf.layer_activations.insert(layer_idx, x.clone());
                 }
             }
@@ -1072,18 +1137,69 @@ impl HybridSecurityModel {
         let mut staged_recurrent_trajectories = Vec::with_capacity(self.recurrent_blocks.len());
         for (i, (n1, rec, n2, ffn)) in self.recurrent_blocks.iter().enumerate() {
             let normed = n1.forward(&x, backend, ctx)?;
+            next_tid += 1;
+            let n1_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[cur_tid], n1_tid)?;
+
             let (rec_out, traj) =
                 rec.forward_staged(&normed, seq_len, &base_state.recurrent_h[i], backend, ctx)?;
+            next_tid += 1;
+            let rec_tid = next_tid;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::LinearRecurrentScan,
+                &[n1_tid],
+                rec_tid,
+            )?;
+
             for (dst, &r) in x.iter_mut().zip(rec_out.iter()) {
                 *dst += r;
             }
+            next_tid += 1;
+            let add1_tid = next_tid;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::ElementwiseAdd,
+                &[cur_tid, rec_tid],
+                add1_tid,
+            )?;
+
             let normed2 = n2.forward(&x, backend, ctx)?;
+            next_tid += 1;
+            let n2_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::RmsNorm, &[add1_tid], n2_tid)?;
+
             let ffn_out = ffn.forward(&normed2, seq_len, backend, ctx)?;
+            next_tid += 1;
+            let ffn_tid = next_tid;
+            ctx.notify_op(tensvode_backend_core::LogicalOpKind::SwiGLU, &[n2_tid], ffn_tid)?;
+
             for (dst, &f) in x.iter_mut().zip(ffn_out.iter()) {
                 *dst += f;
             }
+            next_tid += 1;
+            let add2_tid = next_tid;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::ElementwiseAdd,
+                &[add1_tid, ffn_tid],
+                add2_tid,
+            )?;
+            cur_tid = add2_tid;
             if let Some((spec, buf)) = tap.as_mut() {
-                if spec.capture_layers.contains(&layer_idx) && x.len() <= spec.max_capture_floats {
+                if spec.capture_layers.contains(&layer_idx) {
+                    let next_total = captured_floats_total.saturating_add(x.len());
+                    if x.len() > spec.max_capture_floats || next_total > spec.max_capture_floats {
+                        return Err(CoreError::compose(
+                            tensvode_core_error::ComposeDiagnostic::new(
+                                tensvode_core_error::ComposeErrorCode::TapLimit,
+                                "",
+                                Some(format!("recurrent_layer.{layer_idx}")),
+                                Some("hidden".to_string()),
+                                format!("<= {} floats", spec.max_capture_floats),
+                                format!("{next_total} floats"),
+                                "increase observer max_total_bytes or narrow token_selector to LastValid",
+                            ),
+                        ));
+                    }
+                    captured_floats_total = next_total;
                     buf.layer_activations.insert(layer_idx, x.clone());
                 }
             }
@@ -1092,17 +1208,45 @@ impl HybridSecurityModel {
         }
 
         let final_hidden = self.final_norm.forward(&x, backend, ctx)?;
+        next_tid += 1;
+        let final_tid = next_tid;
+        ctx.notify_op(
+            tensvode_backend_core::LogicalOpKind::RmsNorm,
+            &[cur_tid],
+            final_tid,
+        )?;
         if let Some((spec, buf)) = tap {
             if spec.capture_final_norm {
-                if final_hidden.len() > spec.max_capture_floats {
-                    return Err(CoreError::ResourceExhausted(
-                        "LayerTapSpec max_capture_floats exceeded",
+                let next_total = captured_floats_total.saturating_add(final_hidden.len());
+                if final_hidden.len() > spec.max_capture_floats
+                    || next_total > spec.max_capture_floats
+                {
+                    return Err(CoreError::compose(
+                        tensvode_core_error::ComposeDiagnostic::new(
+                            tensvode_core_error::ComposeErrorCode::TapLimit,
+                            "",
+                            Some("final_norm".to_string()),
+                            Some("epilogue.post_mix_norm".to_string()),
+                            format!("<= {} floats", spec.max_capture_floats),
+                            format!("{next_total} floats"),
+                            "increase observer max_total_bytes or narrow token_selector to LastValid",
+                        ),
                     ));
                 }
                 buf.final_norm_hidden = Some(final_hidden.clone());
             }
         }
-        let lm_logits = self.heads.lm_logits(&final_hidden, seq_len, backend, ctx)?;
+        let lm_logits = if compute_logits {
+            next_tid += 1;
+            ctx.notify_op(
+                tensvode_backend_core::LogicalOpKind::MatMul,
+                &[final_tid],
+                next_tid,
+            )?;
+            self.heads.lm_logits(&final_hidden, seq_len, backend, ctx)?
+        } else {
+            Vec::new()
+        };
         Ok(StagedForwardOutput {
             step_len: seq_len,
             vocab_size: self.config.vocab_size,

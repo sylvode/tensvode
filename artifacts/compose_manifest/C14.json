@@ -1,0 +1,30 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_PORT_SEMANTICS",
+    "E_BACKEND_FALLBACK",
+    "E_STALE_SNAPSHOT"
+  ],
+  "implementation": [
+    "cli/cli-core/src/compose_cli.rs",
+    "cli/cli-core/src/lib.rs",
+    "engine/engine-sdk/src/lib.rs"
+  ],
+  "summary": "6 tv compose CLI commands (inspect/validate/diff/compile/compare/verify), exit codes 10..=23, and in-process engine-sdk compose exports",
+  "task": "C14",
+  "touched_files_and_line_counts": [
+    [
+      "cli/cli-core/src/compose_cli.rs",
+      482
+    ],
+    [
+      "cli/cli-core/src/lib.rs",
+      1180
+    ],
+    [
+      "engine/engine-sdk/src/lib.rs",
+      228
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

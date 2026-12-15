@@ -247,7 +247,7 @@ impl CausalShortConvState {
 }
 
 #[derive(Clone, Debug)]
-struct SlotKvConvState {
+pub(crate) struct SlotKvConvState {
     is_swa: bool,
     swa_window: usize,
     k_cache: Vec<Vec<f32>>,
@@ -323,17 +323,32 @@ pub struct Inkling2GgufEngine {
 impl Inkling2GgufEngine {
     /// Opens an `inkling2_loop` GGUF file (or directory containing it) and loads all
     /// compact quantized weights without FP32 expansion.
+    /// Opens a sharded or single-file `inkling2_loop` GGUF with default metadata loop count.
     pub fn open(path: &Path) -> CoreResult<Self> {
+        Self::open_with_loop_passes(path, None)
+    }
+
+    /// Opens an `inkling2_loop` GGUF validating `inkling2_loop.loop.varying` and requested
+    /// depth against the permitted depth set (`F04` / `C04`).
+    pub fn open_with_loop_passes(path: &Path, requested_passes: Option<usize>) -> CoreResult<Self> {
         let reader = ShardedGgufReader::open(path)?;
-        let meta = reader.inkling2_loop_metadata()?;
-        if meta.loop_start >= meta.loop_end
-            || meta.loop_end > meta.block_count
-            || meta.loop_count == 0
-        {
-            return Err(CoreError::Config(
-                "invalid inkling2_loop core bounds or loop_count",
-            ));
-        }
+        let mut meta = reader.inkling2_loop_metadata()?;
+        let effective_passes = requested_passes.unwrap_or(meta.loop_count);
+        let allowed_passes: Vec<usize> = if meta.loop_varying {
+            vec![1, 2, 3, 4, 5]
+        } else {
+            vec![meta.loop_count]
+        };
+        let _schedule = tensvode_model_config::loop_models::validate_loop_schedule_checked(
+            meta.block_count,
+            meta.loop_start,
+            meta.loop_end,
+            meta.loop_count,
+            meta.loop_varying,
+            &allowed_passes,
+            effective_passes,
+        )?;
+        meta.loop_count = effective_passes;
 
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(reader.extract_embedded_tokenizer()?);
         let eos_token_id = match reader.metadata().get("tokenizer.ggml.eos_token_id") {
@@ -576,13 +591,25 @@ impl Inkling2GgufEngine {
         self.resident_gpu.is_some()
     }
 
-    /// Returns the active execution backend for this Inkling2 session.
+    /// Returns the actual resident GPU backend kind when GPU-resident execution is active (`F25`).
+    #[must_use]
+    pub fn resident_backend_kind(&self) -> Option<tensvode_model_ir::ResidentGpuBackend> {
+        self.resident_gpu
+            .as_ref()
+            .map(|drv| drv.resident_backend_kind())
+    }
+
+    /// Returns the active execution backend for this Inkling2 session (`F25` truthful Metal/CUDA).
     #[must_use]
     pub fn effective_backend(&self) -> crate::qwen4_expert_pool::ExecutionBackendKind {
-        if self.resident_gpu.is_some() {
-            crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal
-        } else {
-            crate::qwen4_expert_pool::ExecutionBackendKind::CpuFullResident
+        match self.resident_backend_kind() {
+            Some(tensvode_model_ir::ResidentGpuBackend::Metal) => {
+                crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal
+            }
+            Some(tensvode_model_ir::ResidentGpuBackend::Cuda { .. }) => {
+                crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentCuda
+            }
+            None => crate::qwen4_expert_pool::ExecutionBackendKind::CpuFullResident,
         }
     }
 
@@ -750,6 +777,214 @@ impl Inkling2GgufEngine {
             }
         }
         Ok(logits)
+    }
+
+    /// Public composition step executing `token_id` on a fresh or caller-managed chat session
+    /// with 4-site host tap collection and optional LM-head skipping (`C10`, `F07`).
+    pub fn compose_step_token(
+        &self,
+        session: &mut Inkling2ChatSession,
+        token_id: u32,
+        need_final_hidden: bool,
+        need_logits: bool,
+        collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
+    ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
+        let out = self.forward_token_with_compose_taps(
+            token_id,
+            session.pos,
+            &mut session.slots,
+            &mut session.emb_scratch,
+            need_final_hidden,
+            need_logits,
+            collector,
+        )?;
+        session.pos = session.pos.saturating_add(1);
+        Ok(out)
+    }
+
+    /// Composition-aware host forward step exposing all 4 canonical Inkling 2 sites (`prelude.out`,
+    /// `loop.pass_end`, `loop.msg`, `epilogue.post_mix_norm`), zero-init gated writeback,
+    /// and decoupled `need_final_hidden` vs `need_logits` (`C10`, `F07`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_token_with_compose_taps(
+        &self,
+        token_id: u32,
+        pos: usize,
+        slots: &mut [SlotKvConvState],
+        emb_scratch: &mut Vec<u8>,
+        need_final_hidden: bool,
+        need_logits: bool,
+        mut collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
+    ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
+        let mut cur = self.read_token_embedding(token_id, emb_scratch)?;
+        let n_embd = self.meta.embedding_length;
+        let start = self.meta.loop_start;
+        let end = self.meta.loop_end;
+        let n_phys = self.meta.block_count;
+        let tau = 1.0_f32
+            + self.meta.log_scale_alpha
+                * (((pos + 1) as f32) / (self.meta.log_scale_floor as f32))
+                    .max(1.0_f32)
+                    .ln();
+        let mut blocks_norm: Vec<Vec<f32>> = Vec::new();
+
+        for (ip, slot_st) in slots.iter_mut().enumerate().take(start) {
+            cur = self.run_layer(ip, ip, pos, tau, cur, &mut blocks_norm, None, slot_st)?;
+        }
+        if let Some(col) = collector.as_deref_mut() {
+            col.maybe_apply_writeback(crate::inkling2_tap::SITE_PRELUDE_OUT, &mut cur);
+            col.record_site(
+                crate::inkling2_tap::SITE_PRELUDE_OUT,
+                start.saturating_sub(1),
+                0,
+                start.saturating_sub(1),
+                tensvode_model_ir::SiteStage::BeforeVisit,
+                &cur,
+            )?;
+        }
+
+        let prelude = cur.clone();
+        let prelude_blocks = blocks_norm.clone();
+        for pass in 0..self.meta.loop_count {
+            let mut bank_norm: Vec<Vec<f32>> = Vec::new();
+            let mut bank_out: Option<Vec<f32>> = None;
+            if pass > 0 {
+                let split_at = (prelude_blocks.len() + 1).min(blocks_norm.len());
+                bank_norm.extend_from_slice(&blocks_norm[split_at..]);
+                bank_out = Some(cur);
+                cur = prelude.clone();
+                blocks_norm = prelude_blocks.clone();
+            }
+            for ip in start..end {
+                let slot = if pass == 0 {
+                    ip
+                } else {
+                    n_phys + (pass - 1) * (end - start) + (ip - start)
+                };
+                if pass == 0 {
+                    cur = self.run_layer(
+                        slot,
+                        ip,
+                        pos,
+                        tau,
+                        cur,
+                        &mut blocks_norm,
+                        None,
+                        &mut slots[slot],
+                    )?;
+                } else {
+                    let loop_w = &self.loop_layers[ip - start];
+                    let b_out = bank_out.as_deref().unwrap_or(&cur);
+                    let msgs = mix_depth(&bank_norm, b_out, &loop_w.msg_query, 4, n_embd);
+                    if let Some(col) = collector.as_deref_mut() {
+                        let visit = tensvode_model_ir::ExecutionSite::compute_visit(
+                            ip,
+                            pass,
+                            start,
+                            end,
+                            self.meta.loop_count,
+                        )?;
+                        let flat_msgs: Vec<f32> = msgs.iter().flatten().copied().collect();
+                        col.record_site(
+                            crate::inkling2_tap::SITE_LOOP_MSG,
+                            ip,
+                            pass,
+                            visit,
+                            tensvode_model_ir::SiteStage::BeforeVisit,
+                            &flat_msgs,
+                        )?;
+                    }
+                    cur = self.run_layer(
+                        slot,
+                        ip,
+                        pos,
+                        tau,
+                        cur,
+                        &mut blocks_norm,
+                        Some((&msgs, loop_w)),
+                        &mut slots[slot],
+                    )?;
+                }
+            }
+            if let Some(col) = collector.as_deref_mut() {
+                let visit = tensvode_model_ir::ExecutionSite::compute_visit(
+                    end.saturating_sub(1),
+                    pass,
+                    start,
+                    end,
+                    self.meta.loop_count,
+                )?;
+                col.maybe_apply_writeback(crate::inkling2_tap::SITE_LOOP_PASS_END, &mut cur);
+                col.record_site(
+                    crate::inkling2_tap::SITE_LOOP_PASS_END,
+                    end.saturating_sub(1),
+                    pass,
+                    visit,
+                    tensvode_model_ir::SiteStage::PassEndBeforeReset,
+                    &cur,
+                )?;
+            }
+        }
+
+        for (ip, slot_st) in slots.iter_mut().enumerate().take(n_phys).skip(end) {
+            cur = self.run_layer(ip, ip, pos, tau, cur, &mut blocks_norm, None, slot_st)?;
+        }
+
+        let (post_mix_norm, logits, lm_head_gemv_calls) = if need_final_hidden || need_logits {
+            let mixed = mix_depth(&blocks_norm, &cur, &self.output_res_query, 1, n_embd);
+            let mut normed =
+                rms_norm_with_weight(&mixed[0], &self.output_norm, self.meta.rms_norm_eps);
+            if let Some(col) = collector.as_deref_mut() {
+                col.maybe_apply_writeback(
+                    crate::inkling2_tap::SITE_EPILOGUE_POST_MIX_NORM,
+                    &mut normed,
+                );
+                let final_visit = start + self.meta.loop_count * (end - start) + (n_phys - end);
+                col.record_site(
+                    crate::inkling2_tap::SITE_EPILOGUE_POST_MIX_NORM,
+                    n_phys.saturating_sub(1),
+                    0,
+                    final_visit,
+                    tensvode_model_ir::SiteStage::PostFinalNorm,
+                    &normed,
+                )?;
+            }
+            if need_logits {
+                let output_weight = self
+                    .output_weight
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("host output_weight unavailable"))?;
+                let mut lg = matvec_quantized(output_weight, &normed)?;
+                let cap = self.meta.final_logit_softcapping;
+                if cap > 0.0_f32 {
+                    let inv_cap = 1.0_f32 / cap;
+                    for v in &mut lg {
+                        *v = cap * (*v * inv_cap).tanh();
+                    }
+                }
+                (
+                    if need_final_hidden { Some(normed) } else { None },
+                    Some(lg),
+                    1_u64,
+                )
+            } else {
+                (Some(normed), None, 0_u64)
+            }
+        } else {
+            (None, None, 0_u64)
+        };
+
+        let observed = collector.map_or_else(Vec::new, |c| c.captured().to_vec());
+        Ok(crate::inkling2_tap::Inkling2ComposeStepOutput {
+            logits,
+            post_mix_norm,
+            observed,
+            lm_head_gemv_calls,
+            metadata: std::collections::BTreeMap::from([
+                ("loop_passes".to_string(), self.meta.loop_count.to_string()),
+                ("loop_varying".to_string(), self.meta.loop_varying.to_string()),
+            ]),
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1330,625 +1565,10 @@ impl Inkling2GgufEngine {
         Ok(enc)
     }
 
-    /// Runs multimodal generation with progressive UTF-8 text streaming callback.
-    pub fn generate_with_images_and_callback(
-        &self,
-        prompt: &str,
-        image_urls_or_paths: &[String],
-        mmproj_override: Option<&Path>,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
-        on_delta: &mut dyn FnMut(&str),
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let mut ok_cb = |d: &str| {
-            on_delta(d);
-            Ok(())
-        };
-        self.generate_with_images_fallible(
-            prompt,
-            image_urls_or_paths,
-            mmproj_override,
-            max_new_tokens,
-            stop_sequences,
-            &mut ok_cb,
-        )
-    }
-
-    /// Runs multimodal generation with a fallible streaming callback and exclusive GPU session lease (`TV-01` / `TV-06`).
-    pub fn generate_with_images_fallible(
-        &self,
-        prompt: &str,
-        image_urls_or_paths: &[String],
-        mmproj_override: Option<&Path>,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
-        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
-    ) -> CoreResult<Qwen4GenerateReport> {
-        if image_urls_or_paths.is_empty() {
-            return self.generate_with_fallible_callback(
-                prompt,
-                max_new_tokens,
-                stop_sequences,
-                on_delta,
-            );
-        }
-        let t_total = Instant::now();
-        let encoder = self.get_or_load_vision_encoder(mmproj_override)?;
-        let mut encoded_images = Vec::with_capacity(image_urls_or_paths.len());
-        for src in image_urls_or_paths {
-            let vis = encoder.encode_image_url_or_path(src)?;
-            if vis.hidden_dim != self.meta.embedding_length {
-                return Err(CoreError::InvalidLayout(
-                    "mmproj vision projection_dim does not match text embedding_length",
-                ));
-            }
-            encoded_images.push(vis);
-        }
-
-        let apply_embd_norm = std::env::var("TV_INKLING2_VISION_NORM").ok().as_deref() == Some("1");
-        let effort = std::env::var("TV_INKLING2_EFFORT")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| "0".to_string());
-        let header = format!(
-            "<|message_system|><|content_text|>Thinking effort level: {effort}<|end_message|>"
-        );
-        let img_open = "<|message_user|><|content_image|>";
-        let img_close = "<|end_message|>";
-
-        let mut session = self.start_chat_session();
-        let _lease = self
-            .resident_gpu
-            .as_ref()
-            .map(|g| g.acquire_session_lease())
-            .transpose()?;
-        if let Some(gpu) = &self.resident_gpu {
-            gpu.reset_state()?;
-        }
-
-        let prefill_text_chunk =
-            |session: &mut Inkling2ChatSession, text: &str| -> CoreResult<()> {
-                let enc = self.tokenizer.encode_bytes(text.as_bytes(), Some(text))?;
-                if let Some(gpu) = &self.resident_gpu {
-                    let ids: Vec<u32> = enc.tokens.iter().map(|t| t.0).collect();
-                    gpu.prefill_tokens(&ids)?;
-                    session.pos = gpu.seq_pos()?;
-                } else {
-                    for &tok in &enc.tokens {
-                        let _ = self.forward_token(
-                            tok.0,
-                            session.pos,
-                            &mut session.slots,
-                            &mut session.emb_scratch,
-                            false,
-                        )?;
-                        session.pos += 1;
-                    }
-                }
-                Ok(())
-            };
-
-        prefill_text_chunk(&mut session, &header)?;
-        let n_embd = self.meta.embedding_length;
-        for vis in &encoded_images {
-            prefill_text_chunk(&mut session, img_open)?;
-            if let Some(gpu) = &self.resident_gpu {
-                gpu.prefill_embeddings(&vis.embeddings, n_embd, apply_embd_norm)?;
-                session.pos = gpu.seq_pos()?;
-            } else {
-                for t in 0..vis.num_tokens {
-                    let raw_emb = &vis.embeddings[t * n_embd..(t + 1) * n_embd];
-                    let cur = if apply_embd_norm {
-                        rms_norm_with_weight(raw_emb, &self.token_embd_norm, self.meta.rms_norm_eps)
-                    } else {
-                        raw_emb.to_vec()
-                    };
-                    let _ = self.forward_embedding(cur, session.pos, &mut session.slots, false)?;
-                    session.pos += 1;
-                }
-            }
-            prefill_text_chunk(&mut session, img_close)?;
-        }
-
-        let user_suffix = if prompt.contains("<|message_") {
-            prompt.to_string()
-        } else {
-            format_inkling2_turn_prompt(prompt, &effort, false)
-        };
-        let mut mm_opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
-        mm_opts.stop_sequences = stop_sequences.to_vec();
-        let mut report = self.generate_in_session_locked(
-            &mut session,
-            &user_suffix,
-            &mm_opts,
-            t_total,
-            on_delta,
-        )?;
-        report.restored_prefix = 0;
-        Ok(report)
-    }
-
-    /// Runs greedy autoregressive generation with progressive UTF-8 text streaming callback.
-    pub fn generate_with_callback(
-        &self,
-        prompt: &str,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
-        on_delta: &mut dyn FnMut(&str),
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let mut ok_cb = |d: &str| {
-            on_delta(d);
-            Ok(())
-        };
-        self.generate_with_fallible_callback(prompt, max_new_tokens, stop_sequences, &mut ok_cb)
-    }
-
-    /// Runs generation with full sampling/penalty options and a fallible streaming callback.
-    pub fn generate_with_options_fallible(
-        &self,
-        prompt: &str,
-        opts: &Qwen4GenerateOptions,
-        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let t_total = Instant::now();
-        let mut session = self.start_chat_session();
-        let _lease = self
-            .resident_gpu
-            .as_ref()
-            .map(|g| g.acquire_session_lease())
-            .transpose()?;
-        self.generate_in_session_locked(&mut session, prompt, opts, t_total, on_delta)
-    }
-
-    /// Runs greedy generation with a fallible streaming callback and exclusive GPU session lease (`TV-01` / `TV-06`).
-    pub fn generate_with_fallible_callback(
-        &self,
-        prompt: &str,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
-        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let mut opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
-        opts.stop_sequences = stop_sequences.to_vec();
-        self.generate_with_options_fallible(prompt, &opts, on_delta)
-    }
-
-    /// Appends `chunk_prompt` to an existing stateful `Inkling2ChatSession`, advancing only the
-    /// newly appended tokens and streaming generated output tokens via `on_delta`.
-    pub fn generate_in_session(
-        &self,
-        session: &mut Inkling2ChatSession,
-        chunk_prompt: &str,
-        max_new_tokens: usize,
-        stop_sequences: &[String],
-        on_delta: &mut dyn FnMut(&str),
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let t_total = Instant::now();
-        let _lease = self
-            .resident_gpu
-            .as_ref()
-            .map(|g| g.acquire_session_lease())
-            .transpose()?;
-        let mut ok_cb = |d: &str| {
-            on_delta(d);
-            Ok(())
-        };
-        let mut opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
-        opts.stop_sequences = stop_sequences.to_vec();
-        self.generate_in_session_locked(session, chunk_prompt, &opts, t_total, &mut ok_cb)
-    }
-
-    fn generate_in_session_locked(
-        &self,
-        session: &mut Inkling2ChatSession,
-        chunk_prompt: &str,
-        opts: &Qwen4GenerateOptions,
-        t_total: Instant,
-        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
-    ) -> CoreResult<Qwen4GenerateReport> {
-        let max_new_tokens = opts.max_tokens;
-        let stop_sequences = opts.stop_sequences.as_slice();
-        let use_sampling = (opts.temperature.is_finite() && opts.temperature > 0.0)
-            || opts.effective_repetition_penalty() > 1.0
-            || opts.presence_penalty != 0.0
-            || opts.frequency_penalty != 0.0;
-        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
-            ^ (chunk_prompt.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
-            ^ (t_total.elapsed().as_nanos() as u64);
-        let encoded = self
-            .tokenizer
-            .encode_bytes(chunk_prompt.as_bytes(), Some(chunk_prompt))?;
-        if encoded.tokens.is_empty() {
-            return Err(CoreError::Config("prompt encoded to zero tokens"));
-        }
-
-        let prompt_len = encoded.tokens.len();
-
-        if let Some(gpu) = &self.resident_gpu {
-            let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
-            let full_prompt_mode = session.pos == 0;
-            let (restored_prefix, cached_first) = if full_prompt_mode {
-                let mut anchors = Vec::with_capacity(2);
-                let end_tag = "<|end_message|>";
-                if chunk_prompt.starts_with("<|message_system|>") {
-                    if let Some(end_idx) = chunk_prompt.find(end_tag) {
-                        let s1 = &chunk_prompt[..end_idx + end_tag.len()];
-                        if let Ok(enc1) = self.tokenizer.encode_bytes(s1.as_bytes(), Some(s1)) {
-                            let n1 = enc1.tokens.len();
-                            if n1 >= 64
-                                && n1 < prompt_u32.len().saturating_sub(1)
-                                && enc1
-                                    .tokens
-                                    .iter()
-                                    .zip(prompt_u32.iter())
-                                    .all(|(a, &b)| a.0 == b)
-                            {
-                                anchors.push(n1);
-                            }
-                        }
-                    }
-                }
-                if let Some(user_idx) = chunk_prompt.find("<|message_user|>") {
-                    if user_idx > 0 {
-                        let s2 = &chunk_prompt[..user_idx];
-                        if let Ok(enc2) = self.tokenizer.encode_bytes(s2.as_bytes(), Some(s2)) {
-                            let n2 = enc2.tokens.len();
-                            if n2 >= 64
-                                && n2 < prompt_u32.len().saturating_sub(1)
-                                && !anchors.contains(&n2)
-                                && enc2
-                                    .tokens
-                                    .iter()
-                                    .zip(prompt_u32.iter())
-                                    .all(|(a, &b)| a.0 == b)
-                            {
-                                anchors.push(n2);
-                            }
-                        }
-                    }
-                }
-                gpu.prepare_prefill_with_prefix_cache(&prompt_u32, &anchors)?
-            } else {
-                let prev = gpu.seq_pos()?;
-                if prompt_u32.len() > 1 {
-                    gpu.prefill_tokens(&prompt_u32[..prompt_u32.len() - 1])?;
-                }
-                (prev, None)
-            };
-            let total_prompt_tokens = if full_prompt_mode {
-                prompt_len
-            } else {
-                restored_prefix + prompt_len
-            };
-            let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
-            let mut next_tok = match cached_first {
-                Some(tok) => tok,
-                None if use_sampling => {
-                    let mut logits = gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?;
-                    sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
-                }
-                None => gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?,
-            };
-            let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-
-            let mut finish_reason = "length";
-            let mut emitted_text = String::new();
-            let mut decoded_cursor = 0_usize;
-            let mut eos_committed = false;
-
-            let emit_delta = |generated: &[TokenId],
-                              decoded_cursor: &mut usize,
-                              emitted_text: &mut String,
-                              on_delta: &mut dyn FnMut(&str) -> CoreResult<()>|
-             -> CoreResult<()> {
-                if *decoded_cursor >= generated.len() {
-                    return Ok(());
-                }
-                let chunk = self
-                    .tokenizer
-                    .decode_batch_lossy(&generated[*decoded_cursor..])?;
-                if !chunk.is_empty() && !chunk.ends_with('\u{FFFD}') {
-                    on_delta(&chunk)?;
-                    emitted_text.push_str(&chunk);
-                    *decoded_cursor = generated.len();
-                }
-                Ok(())
-            };
-
-            if next_tok == self.eos_token_id {
-                finish_reason = "eos";
-            } else {
-                generated.push(TokenId(next_tok));
-                // Preserve resident GPU prefix cache when client disconnects before decode starts
-                // so immediate client retries hit 100% cached prompt tokens with ~0 ms TTFT.
-                emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)?;
-            }
-
-            let t_decode = Instant::now();
-            let mut decode_steps = 0_usize;
-            while finish_reason == "length" && generated.len() < max_new_tokens {
-                if gpu.remaining_ctx_tokens()? <= 8 || has_exact_repeat_loop(&generated) {
-                    break;
-                }
-                if !stop_sequences.is_empty()
-                    && stop_sequences
-                        .iter()
-                        .any(|s| !s.is_empty() && emitted_text.contains(s.as_str()))
-                {
-                    finish_reason = "stop";
-                    break;
-                }
-                if !use_sampling && gpu.has_dspark() {
-                    let rem = max_new_tokens.saturating_sub(generated.len());
-                    let step = gpu.speculative_step(next_tok, rem, self.eos_token_id)?;
-                    if !step.emitted.is_empty() {
-                        decode_steps += step.emitted.len();
-                        for &t in &step.emitted {
-                            generated.push(TokenId(t));
-                        }
-                        if let Err(e) =
-                            emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
-                        {
-                            let _ = gpu.reset_state();
-                            return Err(e);
-                        }
-                    }
-                    if step.hit_eos {
-                        finish_reason = "eos";
-                        eos_committed = true;
-                        break;
-                    }
-                    next_tok = step.next_anchor;
-                } else {
-                    next_tok = if use_sampling {
-                        let mut logits = gpu.step_logits(next_tok)?;
-                        sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
-                    } else {
-                        gpu.step_argmax(next_tok)?
-                    };
-                    decode_steps += 1;
-                    if next_tok == self.eos_token_id {
-                        finish_reason = "eos";
-                        break;
-                    }
-                    generated.push(TokenId(next_tok));
-                    if let Err(e) =
-                        emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
-                    {
-                        let _ = gpu.reset_state();
-                        return Err(e);
-                    }
-                }
-            }
-            if decoded_cursor < generated.len() {
-                if let Ok(tail) = self
-                    .tokenizer
-                    .decode_batch_lossy(&generated[decoded_cursor..])
-                {
-                    if !tail.is_empty() {
-                        let _ = on_delta(&tail);
-                        emitted_text.push_str(&tail);
-                    }
-                }
-            }
-
-            if finish_reason == "eos" && !eos_committed {
-                let _ = gpu.prefill_tokens(&[self.eos_token_id]);
-            }
-            session.pos = gpu.seq_pos()?;
-
-            let decode_secs = t_decode.elapsed().as_secs_f64();
-            let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-            let decode_tok_s = if decode_steps > 0 && decode_secs > 0.0 {
-                (decode_steps as f64) / decode_secs
-            } else {
-                0.0
-            };
-            let itl_ms = if decode_steps > 0 {
-                (decode_secs * 1000.0) / (decode_steps as f64)
-            } else {
-                0.0
-            };
-            let mut text = if emitted_text.is_empty() && !generated.is_empty() {
-                self.tokenizer.decode_batch_lossy(&generated)?
-            } else {
-                emitted_text
-            };
-            if finish_reason == "stop" {
-                for s in stop_sequences {
-                    if let Some(pos) = text.find(s.as_str()) {
-                        text.truncate(pos);
-                        break;
-                    }
-                }
-            }
-            return Ok(Qwen4GenerateReport {
-                prompt_tokens: total_prompt_tokens,
-                generated_token_count: generated.len(),
-                generated_tokens: generated,
-                text,
-                finish_reason,
-                restored_prefix,
-                load_ms: 0.0,
-                ttft_ms,
-                itl_ms,
-                decode_tok_s,
-                total_ms,
-            });
-        }
-
-        let restored_prefix = session.pos;
-        let mut last_logits = Vec::new();
-
-        for (i, &tok) in encoded.tokens.iter().enumerate() {
-            let need_logits = i + 1 == prompt_len;
-            last_logits = self.forward_token(
-                tok.0,
-                session.pos,
-                &mut session.slots,
-                &mut session.emb_scratch,
-                need_logits,
-            )?;
-            session.pos += 1;
-        }
-
-        let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
-        let mut finish_reason = "length";
-        let mut next_tok = argmax_f32(&last_logits);
-        let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let mut emitted_text = String::new();
-
-        let emit_delta = |generated: &[TokenId],
-                          emitted_text: &mut String,
-                          on_delta: &mut dyn FnMut(&str) -> CoreResult<()>|
-         -> CoreResult<()> {
-            let full = self.tokenizer.decode_batch_lossy(generated)?;
-            if full.len() > emitted_text.len() && full.starts_with(emitted_text.as_str()) {
-                let delta = &full[emitted_text.len()..];
-                if !delta.is_empty() {
-                    on_delta(delta)?;
-                }
-                *emitted_text = full;
-            }
-            Ok(())
-        };
-
-        if next_tok == self.eos_token_id {
-            finish_reason = "eos";
-        } else {
-            generated.push(TokenId(next_tok));
-            emit_delta(&generated, &mut emitted_text, on_delta)?;
-        }
-
-        let t_decode = Instant::now();
-        let mut decode_steps = 0_usize;
-        while finish_reason == "length" && generated.len() < max_new_tokens {
-            if !stop_sequences.is_empty()
-                && stop_sequences
-                    .iter()
-                    .any(|s| !s.is_empty() && emitted_text.contains(s.as_str()))
-            {
-                finish_reason = "stop";
-                break;
-            }
-            let logits = self.forward_token(
-                next_tok,
-                session.pos,
-                &mut session.slots,
-                &mut session.emb_scratch,
-                true,
-            )?;
-            session.pos += 1;
-            next_tok = argmax_f32(&logits);
-            decode_steps += 1;
-            if next_tok == self.eos_token_id {
-                finish_reason = "eos";
-                break;
-            }
-            generated.push(TokenId(next_tok));
-            emit_delta(&generated, &mut emitted_text, on_delta)?;
-        }
-
-        // Advance session by EOS/end-of-turn token if needed so next turn starts cleanly.
-        if finish_reason == "eos" {
-            let _ = self.forward_token(
-                self.eos_token_id,
-                session.pos,
-                &mut session.slots,
-                &mut session.emb_scratch,
-                false,
-            );
-            session.pos += 1;
-        }
-
-        let decode_secs = t_decode.elapsed().as_secs_f64();
-        let total_ms = t_total.elapsed().as_secs_f64() * 1000.0;
-        let decode_tok_s = if decode_steps > 0 && decode_secs > 0.0 {
-            (decode_steps as f64) / decode_secs
-        } else {
-            0.0
-        };
-        let itl_ms = if decode_steps > 0 {
-            (decode_secs * 1000.0) / (decode_steps as f64)
-        } else {
-            0.0
-        };
-
-        let mut text = if emitted_text.is_empty() && !generated.is_empty() {
-            self.tokenizer.decode_batch_lossy(&generated)?
-        } else {
-            emitted_text
-        };
-        if finish_reason == "stop" {
-            for s in stop_sequences {
-                if let Some(pos) = text.find(s.as_str()) {
-                    text.truncate(pos);
-                    break;
-                }
-            }
-        }
-        Ok(Qwen4GenerateReport {
-            prompt_tokens: restored_prefix + prompt_len,
-            generated_token_count: generated.len(),
-            generated_tokens: generated,
-            text,
-            finish_reason,
-            restored_prefix,
-            load_ms: 0.0,
-            ttft_ms,
-            itl_ms,
-            decode_tok_s,
-            total_ms,
-        })
-    }
 }
 
-/// Persistent multi-turn KV and short-convolution state for `Inkling2GgufEngine`.
-pub struct Inkling2ChatSession {
-    slots: Vec<SlotKvConvState>,
-    emb_scratch: Vec<u8>,
-    pos: usize,
-    pub system_initialized: bool,
-}
-
-impl Inkling2ChatSession {
-    /// Returns the number of tokens currently cached in the session KV/conv state.
-    #[must_use]
-    pub fn cached_tokens(&self) -> usize {
-        self.pos
-    }
-}
-
-/// Formats a single user turn in the official `Inkling 2` chat template format.
-#[must_use]
-pub fn format_inkling2_turn_prompt(
-    user_text: &str,
-    reasoning_effort: &str,
-    include_header: bool,
-) -> String {
-    let lower = reasoning_effort.trim().to_ascii_lowercase();
-    let effort_num = match lower.as_str() {
-        "none" | "0" | "0.0" => "0",
-        "minimal" => "0.1",
-        "low" => "0.2",
-        "medium" => "0.7",
-        "high" => "0.9",
-        "xhigh" | "max" => "0.99",
-        other => other,
-    };
-    let mut out = String::new();
-    if include_header {
-        out.push_str("<|message_system|><|content_text|>Thinking effort level: ");
-        out.push_str(effort_num);
-        out.push_str("<|end_message|>");
-    }
-    out.push_str("<|message_user|><|content_text|>");
-    out.push_str(user_text);
-    out.push_str("<|end_message|><|message_model|>");
-    if effort_num == "0" {
-        out.push_str("<|content_text|>");
-    }
-    out
-}
+#[path = "inkling2_gguf_generate.rs"]
+mod inkling2_gguf_generate;
+pub use inkling2_gguf_generate::{Inkling2ChatSession, format_inkling2_turn_prompt};
 
 include!("inkling2_gguf_math.rs");

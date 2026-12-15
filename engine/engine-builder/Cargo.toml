@@ -33,12 +33,14 @@ tensvode-kv-scheduler.workspace = true
 tensvode-kv-index.workspace = true
 tensvode-kv-persist.workspace = true
 tensvode-model-config.workspace = true
+tensvode-model-ir.workspace = true
 tensvode-model-core.workspace = true
 tensvode-model-linear.workspace = true
 tensvode-model-registry.workspace = true
 tensvode-runtime-core.workspace = true
 tensvode-runtime-lifecycle.workspace = true
 tensvode-engine-core.workspace = true
+tensvode-engine-plan.workspace = true
 tensvode-engine-registry.workspace = true
 tensvode-cpu-core = { workspace = true, optional = true }
 tensvode-metal-core = { workspace = true, optional = true }

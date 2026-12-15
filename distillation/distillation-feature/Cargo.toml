@@ -12,4 +12,5 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-model-ir.workspace = true
 tensvode-distillation-core.workspace = true

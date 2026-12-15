@@ -11,6 +11,7 @@ mod metal_inkling2_prefill_msl;
 pub mod metal_inkling2_resident;
 mod metal_inkling2_resident_msl;
 pub mod metal_inkling2_resident_types;
+pub mod metal_inkling2_tap;
 mod metal_inkling2_verify_moe_msl;
 mod metal_inkling2_verify_msl;
 pub mod metal_iq4_gpu;

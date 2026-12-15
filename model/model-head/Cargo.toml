@@ -12,7 +12,9 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-core-config.workspace = true
 tensvode-backend-core.workspace = true
 tensvode-model-config.workspace = true
+tensvode-model-ir.workspace = true
 tensvode-model-linear.workspace = true
 tensvode-model-norm.workspace = true

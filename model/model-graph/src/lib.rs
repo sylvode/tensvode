@@ -61,20 +61,97 @@ impl TracedModelGraph {
         Self::default()
     }
 
-    /// Verifies SSA-like acyclic topological order: no node consumes its own output, and every output ID is produced at most once.
+    /// Verifies full acyclic SSA DAG invariants (`F01`/`C02`): rejects self-loops,
+    /// multi-node cycles, and duplicate output tensor IDs with `E_GRAPH_CYCLE`.
     pub fn validate_ssa_dag(&self) -> CoreResult<()> {
-        let mut produced = BTreeSet::new();
-        for node in &self.nodes {
+        let mut producer_of: BTreeMap<u64, usize> = BTreeMap::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
             if node.inputs.contains(&node.output) {
-                return Err(CoreError::InvalidLayout(
-                    "self-loop detected in TracedModelGraph node",
+                return Err(CoreError::compose(
+                    tensvode_core_error::ComposeDiagnostic::new(
+                        tensvode_core_error::ComposeErrorCode::GraphCycle,
+                        "",
+                        Some(format!("node.{idx}")),
+                        Some(format!("tensor.{}", node.output)),
+                        "acyclic SSA node",
+                        format!("self-loop on tensor {}", node.output),
+                        "remove circular self-reference in graph",
+                    ),
                 ));
             }
-            if !produced.insert(node.output) {
+            if producer_of.insert(node.output, idx).is_some() {
                 return Err(CoreError::InvalidLayout(
                     "duplicate output tensor ID violates SSA graph invariant",
                 ));
             }
+        }
+
+        // Kahn's topological cycle detection across all internal producer->consumer edges.
+        let n = self.nodes.len();
+        let mut indegree = vec![0_usize; n];
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (dst, node) in self.nodes.iter().enumerate() {
+            for &inp in &node.inputs {
+                if let Some(&src) = producer_of.get(&inp) {
+                    adj[src].push(dst);
+                    indegree[dst] += 1;
+                }
+            }
+        }
+        let mut queue = std::collections::VecDeque::new();
+        for (i, &deg) in indegree.iter().enumerate() {
+            if deg == 0 {
+                queue.push_back(i);
+            }
+        }
+        let mut visited = 0_usize;
+        while let Some(u) = queue.pop_front() {
+            visited += 1;
+            for &v in &adj[u] {
+                indegree[v] -= 1;
+                if indegree[v] == 0 {
+                    queue.push_back(v);
+                }
+            }
+        }
+        if visited != n {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::GraphCycle,
+                    "",
+                    None,
+                    None,
+                    format!("{n} acyclic nodes"),
+                    format!("cycle involving {} nodes", n - visited),
+                    "break cyclic tensor dependencies or model iteration via a Repeat region",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates a rooted SSA DAG where every consumed input must come either from `root_inputs`
+    /// or from an earlier node's output (rejects undeclared values with `E_VALUE_UNKNOWN`).
+    pub fn validate_rooted_ssa_dag(&self, root_inputs: &[u64]) -> CoreResult<()> {
+        self.validate_ssa_dag()?;
+        let mut available: BTreeSet<u64> = root_inputs.iter().copied().collect();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            for &inp in &node.inputs {
+                if !available.contains(&inp) {
+                    return Err(CoreError::compose(
+                        tensvode_core_error::ComposeDiagnostic::new(
+                            tensvode_core_error::ComposeErrorCode::ValueUnknown,
+                            "",
+                            Some(format!("node.{idx}")),
+                            Some(format!("tensor.{inp}")),
+                            "declared root input or prior node output",
+                            format!("undeclared/forward tensor {inp}"),
+                            "declare external inputs or topologically order producer before consumer",
+                        ),
+                    ));
+                }
+            }
+            available.insert(node.output);
         }
         Ok(())
     }
@@ -138,6 +215,20 @@ impl TracedModelGraph {
 
     /// Linear-scan liveness allocator assigning reusable physical workspace slots to transient intermediate tensors.
     pub fn plan_static_workspace_slots(&self) -> CoreResult<StaticMemoryPlan> {
+        let mut pinned = Vec::new();
+        if let Some(last) = self.nodes.last() {
+            pinned.push(last.output);
+        }
+        self.plan_static_workspace_slots_with_pins(&pinned, &BTreeMap::new())
+    }
+
+    /// Extended liveness planner preserving ALL externally pinned outputs (taps, multiple heads,
+    /// backward-retained activations) and cross-stream async DtoH fence lifetimes (`F08` / `C07`).
+    pub fn plan_static_workspace_slots_with_pins(
+        &self,
+        pinned_outputs: &[u64],
+        event_fence_steps: &BTreeMap<u64, usize>,
+    ) -> CoreResult<StaticMemoryPlan> {
         self.validate_ssa_dag()?;
         if self.nodes.is_empty() {
             return Ok(StaticMemoryPlan {
@@ -145,15 +236,25 @@ impl TracedModelGraph {
                 tensor_to_physical_slot: BTreeMap::new(),
             });
         }
+        let end_of_graph = self.nodes.len();
         let mut last_use: BTreeMap<u64, usize> = BTreeMap::new();
         for (step, node) in self.nodes.iter().enumerate() {
-            last_use.insert(node.output, step);
+            last_use.entry(node.output).or_insert(step);
             for &inp in &node.inputs {
-                last_use.insert(inp, step);
+                let e = last_use.entry(inp).or_insert(step);
+                if step > *e {
+                    *e = step;
+                }
             }
         }
-        if let Some(final_node) = self.nodes.last() {
-            last_use.insert(final_node.output, self.nodes.len());
+        for &pin in pinned_outputs {
+            last_use.insert(pin, end_of_graph);
+        }
+        for (&tid, &fence_step) in event_fence_steps {
+            let e = last_use.entry(tid).or_insert(fence_step);
+            if fence_step > *e {
+                *e = fence_step;
+            }
         }
 
         let mut free_slots: Vec<usize> = Vec::new();
@@ -187,6 +288,31 @@ impl TracedModelGraph {
             peak_concurrent_slots: next_slot,
             tensor_to_physical_slot: mapping,
         })
+    }
+
+    /// Computes byte-level peak workspace footprint honoring pinned outputs and event fences (`C07`).
+    pub fn plan_workspace_bytes(
+        &self,
+        pinned_outputs: &[u64],
+        event_fence_steps: &BTreeMap<u64, usize>,
+        tensor_bytes: &BTreeMap<u64, usize>,
+    ) -> CoreResult<(StaticMemoryPlan, usize)> {
+        let plan = self.plan_static_workspace_slots_with_pins(pinned_outputs, event_fence_steps)?;
+        let mut slot_max_bytes: BTreeMap<usize, usize> = BTreeMap::new();
+        for (&tid, &slot) in &plan.tensor_to_physical_slot {
+            let bytes = tensor_bytes.get(&tid).copied().unwrap_or(0);
+            let entry = slot_max_bytes.entry(slot).or_insert(0);
+            if bytes > *entry {
+                *entry = bytes;
+            }
+        }
+        let mut total = 0_usize;
+        for b in slot_max_bytes.values() {
+            total = total
+                .checked_add(*b)
+                .ok_or(CoreError::ResourceExhausted("workspace byte budget overflow"))?;
+        }
+        Ok((plan, total))
     }
 }
 

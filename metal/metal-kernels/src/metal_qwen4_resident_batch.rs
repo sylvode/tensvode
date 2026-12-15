@@ -342,4 +342,70 @@ impl MetalResidentQwen4Session {
         self.conv_step = self.conv_step.saturating_add(1);
         Ok(())
     }
+
+    /// Executes all decoder layers + `output_hc` final mix/norm (`epilogue.post_mix_norm`, `[H]`)
+    /// while SKIPPING the LM-head GEMV (`lm_head_gemv_calls == 0`, `C21`/`F26`).
+    pub fn step_token_post_mix_norm(
+        &mut self,
+        token_embd: &[f32],
+        ple_emb: Option<&[f32]>,
+        pos: usize,
+    ) -> Result<Vec<f32>, String> {
+        let c = &self.config;
+        if token_embd.len() != c.hidden_size {
+            return Err(format!(
+                "token_embd len ({}) != hidden_size ({})",
+                token_embd.len(),
+                c.hidden_size
+            ));
+        }
+        write_shared_f32(&self.scratch.token_embd, token_embd);
+        if let Some(pe) = ple_emb {
+            write_shared_f32(&self.scratch.ple_emb, pe);
+        }
+        let cmd_buf = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| "MTLCommandQueue::commandBuffer returned nil".to_string())?;
+        // SAFETY: Concurrent compute encoder within a single command buffer.
+        let encoder: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+        let encoder = encoder.ok_or_else(|| {
+            "MTLCommandBuffer::computeCommandEncoderWithDispatchType returned nil".to_string()
+        })?;
+        let hc_dim = c.hc_count * c.hidden_size;
+        let hc_params = Q4aHcParams {
+            hidden_size: c.hidden_size as u32,
+            hc_count: c.hc_count as u32,
+            eps: c.rms_eps,
+            inv_hc: 1.0_f32 / (c.hc_count as f32),
+        };
+        encode_dispatch(
+            &encoder,
+            &self.psos.broadcast_hc,
+            &[&self.scratch.token_embd, &self.scratch.res_hc],
+            Some((
+                core::ptr::from_ref(&hc_params).cast::<c_void>(),
+                core::mem::size_of::<Q4aHcParams>(),
+                2,
+            )),
+            mtl_sz(hc_dim.div_ceil(256), 1),
+            mtl_sz(256, 1),
+        );
+        memory_barrier(&encoder);
+        self.encode_decoder_layers(&encoder, pos, self.conv_step, ple_emb.is_some());
+        // Run ONLY output_hc into `scratch.cur` (`[H]`); skip `output_weight` GEMV completely!
+        self.encode_hc_mix(&encoder, &self.output_hc, 0, &self.scratch.res_hc);
+        // SAFETY: End encoding for this single command buffer.
+        unsafe {
+            let _: () = msg_send![&*encoder, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)
+            .map_err(|e| format!("Metal command buffer failed: {e}"))?;
+        self.conv_step = self.conv_step.saturating_add(1);
+        read_shared_output_buffer(&self.scratch.cur, c.hidden_size)
+            .map_err(|e| format!("read epilogue.post_mix_norm buffer: {e}"))
+    }
 }

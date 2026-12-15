@@ -1,0 +1,19 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_GRAPH_CYCLE",
+    "E_VALUE_UNKNOWN"
+  ],
+  "implementation": [
+    "model/model-graph/src/lib.rs"
+  ],
+  "summary": "Upgrade TracedModelGraph with full Kahn multi-node cycle check, rooted SSA check, and multi-output byte/fence workspace planner",
+  "task": "C02",
+  "touched_files_and_line_counts": [
+    [
+      "model/model-graph/src/lib.rs",
+      352
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

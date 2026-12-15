@@ -1,0 +1,23 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_DEPTH_UNSUPPORTED"
+  ],
+  "implementation": [
+    "model/model-config/src/loop_models.rs",
+    "engine/engine-builder/src/inkling2_gguf.rs"
+  ],
+  "summary": "Implement checked_schedule consuming inkling2_loop.loop.varying and rejecting fixed-depth deviations, 0, out-of-bounds, and overflow",
+  "task": "C04",
+  "touched_files_and_line_counts": [
+    [
+      "model/model-config/src/loop_models.rs",
+      1090
+    ],
+    [
+      "engine/engine-builder/src/inkling2_gguf.rs",
+      1574
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

@@ -1,0 +1,26 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [],
+  "implementation": [
+    "engine/engine-builder/src/qwen4_gguf.rs",
+    "cuda/cuda-kernels/src/cuda_qwen4.rs",
+    "metal/metal-kernels/src/metal_qwen4_resident_batch.rs"
+  ],
+  "summary": "Unified [H] epilogue.post_mix_norm + epilogue.hc_streams_raw + skip-LM-head across CPU, Metal, and CUDA Qwen4",
+  "task": "C21",
+  "touched_files_and_line_counts": [
+    [
+      "engine/engine-builder/src/qwen4_gguf.rs",
+      1514
+    ],
+    [
+      "cuda/cuda-kernels/src/cuda_qwen4.rs",
+      1495
+    ],
+    [
+      "metal/metal-kernels/src/metal_qwen4_resident_batch.rs",
+      411
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

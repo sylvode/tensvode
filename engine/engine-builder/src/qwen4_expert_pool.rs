@@ -211,6 +211,7 @@ impl StreamingScratchBuffers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutionBackendKind {
     FullResidentMetal,
+    FullResidentCuda,
     HybridMetalStreaming,
     CpuQuantStreaming,
     CpuFullResident,
@@ -221,6 +222,7 @@ impl ExecutionBackendKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FullResidentMetal => "metal-full-resident",
+            Self::FullResidentCuda => "cuda-full-resident",
             Self::HybridMetalStreaming => "metal-hybrid-streaming",
             Self::CpuQuantStreaming => "cpu-quant-streaming",
             Self::CpuFullResident => "cpu-full-resident",

@@ -290,6 +290,80 @@ impl VarLoopAdaptivePolicy {
         (entropy as f32, (top1 - top2).max(0.0) as f32)
     }
 
+    /// Validates policy bounds strictly (`F03`/`C03`): rejects 0 passes, inverted bounds,
+    /// `max_passes > 5`, or non-finite thresholds with `E_DEPTH_UNSUPPORTED`.
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.min_passes == 0
+            || self.max_passes == 0
+            || self.min_passes > self.max_passes
+            || self.max_passes > 5
+        {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                    "",
+                    Some("varloop_policy".to_string()),
+                    Some("passes_range".to_string()),
+                    "1 <= min_passes <= max_passes <= 5",
+                    format!("min={} max={}", self.min_passes, self.max_passes),
+                    "configure VarLoopAdaptivePolicy with 1 <= min_passes <= max_passes <= 5",
+                ),
+            ));
+        }
+        if !self.low_entropy_threshold.is_finite()
+            || !self.high_entropy_threshold.is_finite()
+            || !self.low_margin_threshold.is_finite()
+            || !self.high_margin_threshold.is_finite()
+            || self.low_entropy_threshold > self.high_entropy_threshold
+            || self.low_margin_threshold > self.high_margin_threshold
+        {
+            return Err(CoreError::Config(
+                "VarLoopAdaptivePolicy thresholds must be finite and ordered",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checked adaptive pass selection honoring explicit compute budget (`F03`/`C03`).
+    pub fn select_passes_checked(
+        &self,
+        pass1_logits: &[f32],
+        max_budget_passes: Option<usize>,
+    ) -> CoreResult<VarLoopDecision> {
+        self.validate()?;
+        if let Some(0) = max_budget_passes {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::BudgetExceeded,
+                    "",
+                    Some("varloop_policy".to_string()),
+                    Some("max_budget_passes".to_string()),
+                    ">= 1 pass",
+                    "0",
+                    "allocate at least 1 loop pass in compute budget",
+                ),
+            ));
+        }
+        let mut dec = self.select_passes(pass1_logits);
+        if let Some(cap) = max_budget_passes {
+            if cap < self.min_passes {
+                return Err(CoreError::compose(
+                    tensvode_core_error::ComposeDiagnostic::new(
+                        tensvode_core_error::ComposeErrorCode::BudgetExceeded,
+                        "",
+                        Some("varloop_policy".to_string()),
+                        Some("max_budget_passes".to_string()),
+                        format!(">= min_passes ({})", self.min_passes),
+                        cap.to_string(),
+                        "increase compute budget or lower policy min_passes",
+                    ),
+                ));
+            }
+            dec.target_passes = dec.target_passes.min(cap);
+        }
+        Ok(dec)
+    }
+
     /// Selects target loop passes in `[min_passes, max_passes]` (bounded to `1..=5`) from pass-1 logits.
     #[must_use]
     pub fn select_passes(&self, pass1_logits: &[f32]) -> VarLoopDecision {
@@ -365,8 +439,14 @@ impl SwaRingBuffer {
         self.k_ring.len() / self.dim.max(1)
     }
 
-    /// Applies depthwise short causal convolution (`kernel_size = 4`) in O(1) ring state.
+    /// Applies depthwise short causal convolution (`kernel_size = 4`) in O(1) ring state (`F02` hardened).
     pub fn apply_sconv(&mut self, x: &[f32]) -> Vec<f32> {
+        if self.dim == 0 || x.len() != self.dim {
+            return vec![0.0_f32; self.dim];
+        }
+        if self.sconv_kernel_size == 0 {
+            return x.to_vec();
+        }
         let slot = self.total_seen % self.sconv_kernel_size;
         self.sconv_hist[slot * self.dim..(slot + 1) * self.dim].copy_from_slice(x);
         let mut out = vec![0.0_f32; self.dim];
@@ -383,8 +463,11 @@ impl SwaRingBuffer {
         out
     }
 
-    /// Appends `(k, v)` into the circular ring slot `total_seen % window_size`.
+    /// Appends `(k, v)` into the circular ring slot `total_seen % window_size` (`F02` bounds-checked).
     pub fn push(&mut self, k: &[f32], v: &[f32]) {
+        if self.window_size == 0 || self.dim == 0 || k.len() != self.dim || v.len() != self.dim {
+            return;
+        }
         let slot = self.total_seen % self.window_size;
         let off = slot * self.dim;
         self.k_ring[off..off + self.dim].copy_from_slice(k);
@@ -509,7 +592,11 @@ impl Inkling2VarLoopRuntime {
                 "default_num_passes must be in 1..=5",
             ));
         }
-        let swa_rings = (0..config.num_layers)
+        let swa_slots = config
+            .num_layers
+            .checked_add(4 * (config.core_end - config.core_start))
+            .ok_or(CoreError::InvalidLayout("varloop slot count overflow"))?;
+        let swa_rings = (0..swa_slots)
             .map(|_| {
                 SwaRingBuffer::new(
                     config.sliding_window_size,
@@ -518,8 +605,8 @@ impl Inkling2VarLoopRuntime {
                 )
             })
             .collect();
-        let global_k_hist = vec![Vec::new(); config.num_layers];
-        let global_v_hist = vec![Vec::new(); config.num_layers];
+        let global_k_hist = vec![Vec::new(); swa_slots];
+        let global_v_hist = vec![Vec::new(); swa_slots];
         let gate_bias: Vec<Vec<f32>> = (0..config.num_layers)
             .map(|l| {
                 (0..config.num_experts)
@@ -554,12 +641,13 @@ impl Inkling2VarLoopRuntime {
         self.run_forward(token_id, Some(num_passes), None)
     }
 
-    /// Executes variable-pass inference (`1..=5`) using `VarLoopAdaptivePolicy` on pass-1 logits.
+    /// Executes variable-pass inference (`1..=5`) using validated `VarLoopAdaptivePolicy` on pass-1 logits.
     pub fn forward_adaptive(
         &mut self,
         token_id: u32,
         policy: &VarLoopAdaptivePolicy,
     ) -> CoreResult<VarLoopStepOutput> {
+        policy.validate()?;
         self.run_forward(token_id, None, Some(policy))
     }
 
@@ -657,10 +745,11 @@ impl Inkling2VarLoopRuntime {
         virtual_layer: usize,
     ) -> Vec<f32> {
         let h_norm = rms_norm(x, 1e-6);
+        let state_slot = virtual_layer.min(self.swa_rings.len().saturating_sub(1));
         let attn_out = if self.config.is_global_attn_layer(layer_idx) {
-            self.run_global_attn(layer_idx, &h_norm)
+            self.run_global_attn(state_slot, &h_norm)
         } else {
-            self.run_local_swa(layer_idx, &h_norm)
+            self.run_local_swa(state_slot, &h_norm)
         };
         let mut h = vec![0.0_f32; self.config.hidden_dim];
         for i in 0..self.config.hidden_dim {

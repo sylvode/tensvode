@@ -1,0 +1,56 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_GRAPH_CYCLE",
+    "E_VALUE_UNKNOWN",
+    "E_PORT_SEMANTICS",
+    "E_WEIGHT_ALIAS",
+    "E_WEIGHT_DIGEST",
+    "E_STATE_INCOMPATIBLE",
+    "E_DEPTH_UNSUPPORTED",
+    "E_TAP_LIMIT",
+    "E_BACKEND_CAP",
+    "E_BACKEND_FALLBACK",
+    "E_FAMILY_UNSUPPORTED",
+    "E_ENV_UNPINNED",
+    "E_BUDGET",
+    "E_STALE_SNAPSHOT"
+  ],
+  "implementation": [
+    "core/core-error/src/lib.rs",
+    "core/core-config/src/document.rs",
+    "model/model-ir/src/lib.rs",
+    "model/model-ir/src/graph.rs",
+    "model/model-ir/src/plan.rs",
+    "model/model-ir/src/canonical.rs"
+  ],
+  "summary": "Freeze ComposeErrorCode (14 variants, exit 10..=23), TOML AoT/nested JSON AST, and full model-ir structural/plan/canonical contracts",
+  "task": "C05",
+  "touched_files_and_line_counts": [
+    [
+      "core/core-error/src/lib.rs",
+      338
+    ],
+    [
+      "core/core-config/src/document.rs",
+      826
+    ],
+    [
+      "model/model-ir/src/lib.rs",
+      288
+    ],
+    [
+      "model/model-ir/src/graph.rs",
+      815
+    ],
+    [
+      "model/model-ir/src/plan.rs",
+      611
+    ],
+    [
+      "model/model-ir/src/canonical.rs",
+      489
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

@@ -394,10 +394,12 @@ pub(crate) struct Qwen4PrefixLruCache {
 impl Qwen4PrefixLruCache {
     #[must_use]
     pub(crate) fn new() -> Self {
+        let env_snap = tensvode_model_ir::EnvSnapshot::capture_from_process();
+        let fp = format!("qwen4exp-resident-v2-{}", &env_snap.digest[..16]);
         Self {
             entries: Vec::with_capacity(MAX_PREFIX_SNAPSHOTS),
             tick: 0,
-            ssd_bridge: Qwen4SsdKvBridge::open_from_env("qwen4exp-resident-v1"),
+            ssd_bridge: Qwen4SsdKvBridge::open_from_env(&fp),
         }
     }
 

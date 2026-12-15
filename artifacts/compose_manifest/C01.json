@@ -1,0 +1,18 @@
+{
+  "code_status": "IMPLEMENTED",
+  "errors_and_rollback": [
+    "E_TAP_LIMIT"
+  ],
+  "implementation": [
+    "model/model-core/src/lib.rs"
+  ],
+  "summary": "Eliminate silent LayerTapSpec skip with E_TAP_LIMIT and add explicit compute_logits switch",
+  "task": "C01",
+  "touched_files_and_line_counts": [
+    [
+      "model/model-core/src/lib.rs",
+      1766
+    ]
+  ],
+  "verification_status": "NOT_RUN"
+}

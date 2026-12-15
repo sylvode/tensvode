@@ -605,12 +605,26 @@ impl super::Qwen4ExpGgufEngine {
         self.model_fingerprint
     }
 
-    /// Returns the actual active compute backend (`FullResidentMetal`, `HybridMetalStreaming`,
-    /// `CpuQuantStreaming`, or `CpuFullResident`).
+    /// Returns the actual resident GPU backend kind when GPU-resident execution is active (`F25`).
+    #[must_use]
+    pub fn resident_backend_kind(&self) -> Option<tensvode_model_ir::ResidentGpuBackend> {
+        self.resident_gpu
+            .as_ref()
+            .map(|drv| drv.resident_backend_kind())
+    }
+
+    /// Returns the actual active compute backend (`FullResidentMetal`, `FullResidentCuda`,
+    /// `HybridMetalStreaming`, `CpuQuantStreaming`, or `CpuFullResident`).
     #[must_use]
     pub fn effective_backend(&self) -> crate::qwen4_expert_pool::ExecutionBackendKind {
-        if self.resident_gpu.is_some() {
-            return crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal;
+        match self.resident_backend_kind() {
+            Some(tensvode_model_ir::ResidentGpuBackend::Metal) => {
+                return crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentMetal;
+            }
+            Some(tensvode_model_ir::ResidentGpuBackend::Cuda { .. }) => {
+                return crate::qwen4_expert_pool::ExecutionBackendKind::FullResidentCuda;
+            }
+            None => {}
         }
         if let Ok(guard) = self.expert_scheduler.lock() {
             if let Some(sched) = guard.as_ref() {

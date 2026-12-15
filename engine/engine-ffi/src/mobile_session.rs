@@ -149,7 +149,9 @@ pub(crate) struct Inkling2MobileSession {
 
 fn backend_kind_to_u32(kind: ExecutionBackendKind) -> u32 {
     match kind {
-        ExecutionBackendKind::FullResidentMetal => TV_EFFECTIVE_METAL_FULL_RESIDENT,
+        ExecutionBackendKind::FullResidentMetal | ExecutionBackendKind::FullResidentCuda => {
+            TV_EFFECTIVE_METAL_FULL_RESIDENT
+        }
         ExecutionBackendKind::HybridMetalStreaming => TV_EFFECTIVE_METAL_HYBRID_STREAMING,
         ExecutionBackendKind::CpuQuantStreaming => TV_EFFECTIVE_CPU_QUANT_STREAMING,
         ExecutionBackendKind::CpuFullResident => TV_EFFECTIVE_CPU_FULL_RESIDENT,

@@ -1,6 +1,7 @@
 //! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
 pub mod arch_frontier;
+pub mod compose_importers;
 mod cuda_gguf_wire;
 pub mod hw_autotune;
 #[cfg(all(
@@ -9,6 +10,7 @@ pub mod hw_autotune;
 ))]
 pub(crate) mod inkling2_cuda_wire;
 pub mod inkling2_gguf;
+pub mod inkling2_tap;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
 pub mod lora_adapter;
@@ -41,6 +43,9 @@ pub mod sensenova_loop;
 pub mod vision_gguf;
 pub mod vision_image;
 pub mod vision_mmproj;
+pub use compose_importers::{
+    UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
+};
 pub use arch_frontier::{
     DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
     gemma3_gqa_decode_step,
@@ -49,6 +54,10 @@ pub use hw_autotune::{
     AppleGpuProfile, AppleGpuTier, AppleSiliconGen, HardwareProfile, Qwen4AutoTuneConfig,
     classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,
     resolve_qwen4_autotune,
+};
+pub use inkling2_tap::{
+    Inkling2ComposeStepOutput, Inkling2HostTapCollector, Inkling2SiteWriteback,
+    SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_MSG, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT,
 };
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
@@ -476,12 +485,28 @@ impl EngineBuilder {
             kv_stride,
             model.config.has_recurrent_layers(),
         );
+        let env_snap = tensvode_model_ir::EnvSnapshot::capture_from_process();
+        let mut rope_hash = sha2::Sha256Stream::new();
+        rope_hash.update(&model.config.rope_theta.to_bits().to_le_bytes());
+        rope_hash.update(&(model.config.max_context_window as u64).to_le_bytes());
+        rope_hash.update(env_snap.digest.as_bytes());
+        let rope_bytes = rope_hash.finalize();
+        let rope_config_digest_64 = u64::from_le_bytes([
+            rope_bytes[0],
+            rope_bytes[1],
+            rope_bytes[2],
+            rope_bytes[3],
+            rope_bytes[4],
+            rope_bytes[5],
+            rope_bytes[6],
+            rope_bytes[7],
+        ]);
         let base_key = CacheIsolationKey {
             isolation_domain: IsolationDomainId::authorized_public(),
             weights_digest_128,
             kv_layout_fingerprint: ((kv_stride as u64) << 16) | (self.page_tokens as u64),
             tokenizer_digest_64: tokenizer.semantic_digest_64(),
-            rope_config_digest_64: model.config.rope_theta.to_bits() as u64,
+            rope_config_digest_64,
             adapter_stack_digest_128: [0_u8; 16],
         };
         let runtime = Arc::new(InferenceRuntime::new_with_resident_session(
@@ -510,12 +535,28 @@ impl EngineBuilder {
             kv_stride,
             model.config.has_recurrent_layers(),
         );
+        let env_snap = tensvode_model_ir::EnvSnapshot::capture_from_process();
+        let mut rope_hash = sha2::Sha256Stream::new();
+        rope_hash.update(&model.config.rope_theta.to_bits().to_le_bytes());
+        rope_hash.update(&(model.config.max_context_window as u64).to_le_bytes());
+        rope_hash.update(env_snap.digest.as_bytes());
+        let rope_bytes = rope_hash.finalize();
+        let rope_config_digest_64 = u64::from_le_bytes([
+            rope_bytes[0],
+            rope_bytes[1],
+            rope_bytes[2],
+            rope_bytes[3],
+            rope_bytes[4],
+            rope_bytes[5],
+            rope_bytes[6],
+            rope_bytes[7],
+        ]);
         let base_key = CacheIsolationKey {
             isolation_domain: IsolationDomainId::authorized_public(),
             weights_digest_128,
             kv_layout_fingerprint: ((kv_stride as u64) << 16) | (self.page_tokens as u64),
             tokenizer_digest_64: tokenizer.semantic_digest_64(),
-            rope_config_digest_64: model.config.rope_theta.to_bits() as u64,
+            rope_config_digest_64,
             adapter_stack_digest_128: [0_u8; 16],
         };
         let runtime = Arc::new(InferenceRuntime::new(
@@ -589,13 +630,27 @@ impl GgufFallbackTokenizer {
             .filter(|&id| (id as usize) < vocab_size)
             .map_or_else(|| TokenId(vocab_size.saturating_sub(1) as u32), TokenId);
 
-        let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ (vocab_size as u64);
-        for entry in vocab.iter().take(256) {
-            for &b in entry {
-                h ^= u64::from(b);
-                h = h.wrapping_mul(0x0100_0000_01b3);
-            }
+        let mut hasher = sha2::Sha256Stream::new();
+        hasher.update(b"tensvode-gguf-fallback-tok-v2\n");
+        hasher.update(&(vocab_size as u64).to_le_bytes());
+        hasher.update(&bos.map_or(u32::MAX, |t| t.0).to_le_bytes());
+        hasher.update(&eos.0.to_le_bytes());
+        for (idx, entry) in vocab.iter().enumerate() {
+            hasher.update(&(idx as u64).to_le_bytes());
+            hasher.update(&(entry.len() as u64).to_le_bytes());
+            hasher.update(entry);
         }
+        let digest_bytes = hasher.finalize();
+        let h = u64::from_le_bytes([
+            digest_bytes[0],
+            digest_bytes[1],
+            digest_bytes[2],
+            digest_bytes[3],
+            digest_bytes[4],
+            digest_bytes[5],
+            digest_bytes[6],
+            digest_bytes[7],
+        ]);
 
         Self {
             vocab,
