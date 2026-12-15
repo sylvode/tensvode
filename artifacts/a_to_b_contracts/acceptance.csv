@@ -1,0 +1,121 @@
+﻿test_id,task_id,mode,nodes,subject,expected,status
+T-A1.01-pos,A1.01,positive,V01,版本与资格清单,必测数与实际唯一 ID 相等,NOT_RUN
+T-A1.01-neg,A1.01,negative,V01,版本与资格清单,过滤为零、GPU 标志 0、历史收据均不得通过,NOT_RUN
+T-A1.02-pos,A1.02,positive,V01 V02,真实工件绑定,完整工件可列出每个逻辑参数的字节来源,NOT_RUN
+T-A1.02-neg,A1.02,negative,V01 V02,真实工件绑定,仅 config、坏片、错误 tokenizer 禁止执行,NOT_RUN
+T-A1.03-pos,A1.03,positive,V01 V02,类型图与摘要,逐字段修改使对应摘要失效,NOT_RUN
+T-A1.03-neg,A1.03,negative,V01 V02,类型图与摘要,前引、环、缺权重、悬空状态均定位到节点,NOT_RUN
+T-A1.04-pos,A1.04,positive,V02 V04,跟踪与存储计划,分支合流值链与执行日志一致,NOT_RUN
+T-A1.04-neg,A1.04,negative,V02 V04,跟踪与存储计划,重复 ID、缺字节数、读完前复用一律拒绝,NOT_RUN
+T-A1.05-pos,A1.05,positive,V02 V03,混合执行器,已知扰动改变指定节点并定位第一处差异,NOT_RUN
+T-A1.05-neg,A1.05,negative,V02 V03,混合执行器,未知算子、仅摘要变化、跳过指定输出判无效,NOT_RUN
+T-A1.06-pos,A1.06,positive,V02 V04,状态与票据,零、部分、全部接受与逐 token 一致,NOT_RUN
+T-A1.06-neg,A1.06,negative,V02 V04,状态与票据,异实例、重入、过期、取消不得污染新票,NOT_RUN
+T-A1.07-pos,A1.07,positive,V02 V03,层级采集,指定站点齐备，关闭时额外读回为零,NOT_RUN
+T-A1.07-neg,A1.07,negative,V02 V03,层级采集,超限和必需层缺失在提交前失败,NOT_RUN
+T-A1.08-pos,A1.08,positive,V02 V03,独立对照,恒等和非零扰动同时通过,NOT_RUN
+T-A1.08-neg,A1.08,negative,V02 V03,独立对照,不同模型共用夹具、空用例和缺 logits 均拒绝全等,NOT_RUN
+T-A1.09-pos,A1.09,positive,V03,Inkling 固定与变深,合法深度分别与全新会话对齐,NOT_RUN
+T-A1.09-neg,A1.09,negative,V03,Inkling 固定与变深,固定模型改深、同 visit 跨层复用均拒绝,NOT_RUN
+T-A1.10-pos,A1.10,positive,V03,Qwen4 真实骨干,逐层路由与原生前向对齐,NOT_RUN
+T-A1.10-neg,A1.10,negative,V03,Qwen4 真实骨干,声明 nextn 但缺必需张量拒绝,NOT_RUN
+T-A2.01-pos,A2.01,positive,V02,组件切口,提取层在保存的输入上可独立调用,NOT_RUN
+T-A2.01-neg,A2.01,negative,V02,组件切口,暗读父目录、隐式状态和共享写冲突拒绝,NOT_RUN
+T-A2.02-pos,A2.02,positive,V03 V05,分域观测,分片合并等价，有效选中总数等于有效 token 乘 k,NOT_RUN
+T-A2.02-neg,A2.02,negative,V03 V05,分域观测,路由丢失、未采样域不得当成零重要性,NOT_RUN
+T-A2.03-pos,A2.03,positive,V03 V05,干预与归因,对关键组合报告交互与不确定性,NOT_RUN
+T-A2.03-neg,A2.03,negative,V03 V05,干预与归因,只看访问频率不得发布能力标签,NOT_RUN
+T-A2.04-pos,A2.04,positive,V02 V03,合法保留集,同种子同输入得同映射和淘汰原因,NOT_RUN
+T-A2.04-neg,A2.04,negative,V02 V03,合法保留集,保护冲突、k 超界和空组不得静默修正,NOT_RUN
+T-A2.05-pos,A2.05,positive,V02 V03,遮罩参考与原 ID,全保留重排及非连续子集按原 ID 对齐,NOT_RUN
+T-A2.05-neg,A2.05,negative,V02 V03,遮罩参考与原 ID,先 top-k 后删除、ID 重复或遗失拒绝,NOT_RUN
+T-A2.06-pos,A2.06,positive,V03,专家物理重写,新进程只挂子包仍能运行，删除数据无引用,NOT_RUN
+T-A2.06-neg,A2.06,negative,V03,专家物理重写,损坏偏移、任一缺片及断写不得提交,NOT_RUN
+T-A2.07-pos,A2.07,positive,V03 V05,通道与量化,同布局与遮罩对齐，重排后基向量 1024 对全对,NOT_RUN
+T-A2.07-neg,A2.07,negative,V03 V05,通道与量化,量化块截断、同名异布局、错列映射拒绝,NOT_RUN
+T-A2.08-pos,A2.08,positive,V03,MTP 独立重写,真实草稿命中，接受与拒绝重算均可回放,NOT_RUN
+T-A2.08-neg,A2.08,negative,V03,MTP 独立重写,声明支持但静默关闭不算通过,NOT_RUN
+T-A2.09-pos,A2.09,positive,V02 V03,低维 MoE 适配,小块选中 ID、输出和系数对照一致,NOT_RUN
+T-A2.09-neg,A2.09,negative,V02 V03,低维 MoE 适配,不能用通用 SwiGLU 代跑或将元数据写成模型可运行,NOT_RUN
+T-A2.10-pos,A2.10,positive,V03 V04,独立包和逆包,恢复父工件后逐层结果与原版一致,NOT_RUN
+T-A2.10-neg,A2.10,negative,V03 V04,独立包和逆包,逆包缺删除数据且父不可访问必须报不可恢复,NOT_RUN
+T-A3.01-pos,A3.01,positive,V02,编辑事务,连续三次编辑与逆序撤销后摘要相同,NOT_RUN
+T-A3.01-neg,A3.01,negative,V02,编辑事务,中间一步失败时原图、权重与索引均不变,NOT_RUN
+T-A3.02-pos,A3.02,positive,V02 V03,替换与旁路,观察不改主输出，非零替换改变预期消费者,NOT_RUN
+T-A3.02-neg,A3.02,negative,V02 V03,替换与旁路,缺失消费者或有状态旁路无方案拒绝,NOT_RUN
+T-A3.03-pos,A3.03,positive,V02 V07,共享与冻结,共享多次访问梯度求和且只更新一次,NOT_RUN
+T-A3.03-neg,A3.03,negative,V02 V07,共享与冻结,错误别名、冻结状态漂移和错绑检查点拒绝,NOT_RUN
+T-A3.04-pos,A3.04,positive,V03 V06,同族拼接,选中组件确实运行，回插恢复指定指标,NOT_RUN
+T-A3.04-neg,A3.04,negative,V03 V06,同族拼接,同形但位置、语义或状态不同不得直接接线,NOT_RUN
+T-A3.05-pos,A3.05,positive,V06 V07,跨族桥,零门恒等，随机桥与学习桥按保留域复核,NOT_RUN
+T-A3.05-neg,A3.05,negative,V06 V07,跨族桥,未来信息泄漏、长度截断和无映射跨度拒绝,NOT_RUN
+T-A3.06-pos,A3.06,positive,V03 V06,受限重复和分支,最大轮次内执行完，切深后与冷重放一致,NOT_RUN
+T-A3.06-neg,A3.06,negative,V03 V06,受限重复和分支,超限、跨桶污染、未声明回退强制停止,NOT_RUN
+T-A3.07-pos,A3.07,positive,V04 V08,缓存与槽位,相同形状不同权重冷启，旧请求持有旧代,NOT_RUN
+T-A3.07-neg,A3.07,negative,V04 V08,缓存与槽位,部分绑定失败和迟到 retire 不泄漏或误释放,NOT_RUN
+T-A3.08-pos,A3.08,positive,V04,原生设备执行,逐卡给出独立收据和层级差异,NOT_RUN
+T-A3.08-neg,A3.08,negative,V04,原生设备执行,CPU 模拟、无 kernel 或硬件不符不得晋级,NOT_RUN
+T-A3.09-pos,A3.09,positive,V04 V07,TP 与 EP,单卡与多卡有效输出及全局路由守恒,NOT_RUN
+T-A3.09-neg,A3.09,negative,V04 V07,TP 与 EP,rank 分歧、通信中断、最终同步失败全退,NOT_RUN
+T-A3.10-pos,A3.10,positive,V03 V08,DIY 操作面,同配置三入口有同一语义摘要和错误定位,NOT_RUN
+T-A3.10-neg,A3.10,negative,V03 V08,DIY 操作面,不给仅可查看或未绑定算子开放执行按钮,NOT_RUN
+T-A4.01-pos,A4.01,positive,V01 V05,精确数据连接,乱序同结果，动作重排可逆，导出和训练数一致,NOT_RUN
+T-A4.01-neg,A4.01,negative,V01 V05,精确数据连接,缺映射、跨集边、隐藏测试回流和旧空集拒绝,NOT_RUN
+T-A4.02-pos,A4.02,positive,V02 V05,教师记录,相同输入离线和在线所定义目标一致,NOT_RUN
+T-A4.02-neg,A4.02,negative,V02 V05,教师记录,伪造质量、重复词、错位、超界 K 拒绝,NOT_RUN
+T-A4.03-pos,A4.03,positive,V02 V05,损失与分块,纯 KD 无硬标签也有梯度，单尾等于稠密梯度,NOT_RUN
+T-A4.03-neg,A4.03,negative,V02 V05,损失与分块,缺必要目标、空分母错误更新、重复温度均检测,NOT_RUN
+T-A4.04-pos,A4.04,positive,V05 V07,优化器与 AMP,第 200 步增长与不增长对照范数一致,NOT_RUN
+T-A4.04-neg,A4.04,negative,V05 V07,优化器与 AMP,溢出、冻结漂移、重复平均或空步更新阻断,NOT_RUN
+T-A4.05-pos,A4.05,positive,V05 V07,断点与恢复,重启后 10 步数据、路由、梯度与参数复现,NOT_RUN
+T-A4.05-neg,A4.05,negative,V05 V07,断点与恢复,错图、缺槽、断写或换数据禁止继续,NOT_RUN
+T-A4.06-pos,A4.06,positive,V05 V06,内部表征健康,置换与旋转等价，秩不超过样本数减一,NOT_RUN
+T-A4.06-neg,A4.06,negative,V05 V06,内部表征健康,预算不足、常量和信息丢失须区分,NOT_RUN
+T-A4.07-pos,A4.07,positive,V05,短恢复筛选,每个种子独立留档，保留所有失败与空方案,NOT_RUN
+T-A4.07-neg,A4.07,negative,V05,短恢复筛选,以训练集冒充验证集、按盲测选轮数拒绝,NOT_RUN
+T-A4.08-pos,A4.08,positive,V06,动作与预测,真实动作相对打乱动作可单测，零门无扰动,NOT_RUN
+T-A4.08-neg,A4.08,negative,V06,动作与预测,后继泄漏、重复校准、错误 delta 长度拒绝,NOT_RUN
+T-A4.09-pos,A4.09,positive,V05 V06,完整恢复与重装,同结构恢复前后及完整父模型分别比较,NOT_RUN
+T-A4.09-neg,A4.09,negative,V05 V06,完整恢复与重装,恢复失败保留未恢复版，不用浮点结果替代交付版,NOT_RUN
+T-A4.10-pos,A4.10,positive,V05 V06,A→B 交接,陌生进程仅用清单解析出训练图和基线,NOT_RUN
+T-A4.10-neg,A4.10,negative,V05 V06,A→B 交接,缺证据、撤回、错误版本或密封数据引用拒绝,NOT_RUN
+T-B1.01-pos,B1.01,positive,V07,读取交接包,导入→导出→重读后拓扑和共享关系不变,NOT_RUN
+T-B1.01-neg,B1.01,negative,V07,读取交接包,跨版本映射、环、无证据标签或不合规数据拒绝,NOT_RUN
+T-B1.02-pos,B1.02,positive,V07,结构初始化,固定种子生成同一分组并保留完整网,NOT_RUN
+T-B1.02-neg,B1.02,negative,V07,结构初始化,不得让已知任务标签泄漏推理输入，缺新专家来源拒绝,NOT_RUN
+T-B1.03-pos,B1.03,positive,V07,子网采样器,重启后组合、样本、累积 token 和游标相同,NOT_RUN
+T-B1.03-neg,B1.03,negative,V07,子网采样器,遗漏保护、越界组合、尾批重复未计量拒绝,NOT_RUN
+T-B1.04-pos,B1.04,positive,V07,原生稀疏前向,同状态下超网固定路由和独立子网输出对齐,NOT_RUN
+T-B1.04-neg,B1.04,negative,V07,原生稀疏前向,学生复用教师 KV、选中未装专家或共享重复相加拒绝,NOT_RUN
+T-B1.05-pos,B1.05,positive,V07,反向与多目标,固定选集差分及 top-1 零任务梯度用例正确,NOT_RUN
+T-B1.05-neg,B1.05,negative,V07,反向与多目标,漏算共享、重复平均、无目标仍更新和跨路由跳点误判拒绝,NOT_RUN
+T-B1.06-pos,B1.06,positive,V07,联合优化与快照,未命中及冻结参数和矩保持不变，重启接续相同,NOT_RUN
+T-B1.06-neg,B1.06,negative,V07,联合优化与快照,无效步衰减、跨 rank 分裂和溢出后半提交失败,NOT_RUN
+T-B1.07-pos,B1.07,positive,V07,成本控制器,同任务同预算比较静态、规则与学习策略,NOT_RUN
+T-B1.07-neg,B1.07,negative,V07,成本控制器,违反延迟上限或无合法回退拒绝该配置,NOT_RUN
+T-B1.08-pos,B1.08,positive,V07,训练后独立抽取,隔离加载和跨组合回插均有对照,NOT_RUN
+T-B1.08-neg,B1.08,negative,V07,训练后独立抽取,依赖隐式母网、只测已见组合或隐藏教师访问不算通过,NOT_RUN
+T-B1.09-pos,B1.09,positive,V07,原生模块化消融,同预算报告完整网、抽取网、最差域与未见组合,NOT_RUN
+T-B1.09-neg,B1.09,negative,V07,原生模块化消融,经费、预训练来源或数据暴露不对等时禁止因果结论,NOT_RUN
+T-B1.10-pos,B1.10,positive,V07 V08,模块注册与回交,第二轮使用新父摘要生成不同实验并可回放旧轮次,NOT_RUN
+T-B1.10-neg,B1.10,negative,V07 V08,模块注册与回交,未复核产物自动置为生产、后代覆盖父版本拒绝,NOT_RUN
+T-B2.01-pos,B2.01,positive,V01 V05,共同证据规范,B01 至 B07 逐条双向复核,NOT_RUN
+T-B2.01-neg,B2.01,negative,V01 V05,共同证据规范,不可信环境、未知退出、跨集合并和旧文件回流拒绝,NOT_RUN
+T-B2.02-pos,B2.02,positive,V01 V08,来源与假设,一条来源可以追溯到可执行的控制实验,NOT_RUN
+T-B2.02-neg,B2.02,negative,V01 V08,来源与假设,无来源的作者主张、同一假设改名或未定义反证不进入确认,NOT_RUN
+T-B2.03-pos,B2.03,positive,V01 V08,预注册和实验计划,逐行生成 expected_trials 清单与摘要,NOT_RUN
+T-B2.03-neg,B2.03,negative,V01 V08,预注册和实验计划,冻结后改指标、换候选、删除困难任务拒绝,NOT_RUN
+T-B2.04-pos,B2.04,positive,V08,租约与预算,重投同操作只重复应答，未知开销保留负债,NOT_RUN
+T-B2.04-neg,B2.04,negative,V08,租约与预算,迟到 worker、重复计费、未授权租卡或跳步全部阻断,NOT_RUN
+T-B2.05-pos,B2.05,positive,V08,分派与 TV 绑定,一次请求锁定同一候选、计划与设备，回执接纳后 ACK,NOT_RUN
+T-B2.05-neg,B2.05,negative,V08,分派与 TV 绑定,拟用版本和实跑版本不一致、缺前置收据或无权限拒绝,NOT_RUN
+T-B2.06-pos,B2.06,positive,V05 V08,独立统计与复验,完整配对集可重算项目等权差与区间，B08–B10 反例均被识别,NOT_RUN
+T-B2.06-neg,B2.06,negative,V05 V08,独立统计与复验,自审、点估计与区间不同口径、缺失或重复行、缺证据均拒绝,NOT_RUN
+T-B2.07-pos,B2.07,positive,V08,预算内提出下一轮,自动完成至少两轮开发试验并因预设规则停止,NOT_RUN
+T-B2.07-neg,B2.07,negative,V08,预算内提出下一轮,同参数重复烧预算、越权改验证器或无界重试拒绝,NOT_RUN
+T-B2.08-pos,B2.08,positive,V08,独立复现和成稿,正、负、不确定、无效和阻塞均能产生审计记录,NOT_RUN
+T-B2.08-neg,B2.08,negative,V08,独立复现和成稿,伪造数字、无分母、来源更正不传播或泄漏密封行拒绝,NOT_RUN
+T-B2.09-pos,B2.09,positive,V08,授权切换和回退,并发中旧流读旧、新流读新，受控回退恢复原输出,NOT_RUN
+T-B2.09-neg,B2.09,negative,V08,授权切换和回退,同代暂存冲突、越域、过期、失效证据拒绝,NOT_RUN
+T-B2.10-pos,B2.10,positive,V08,全量冻结与能力放行,所有计划项可追溯，声明能力证据全部匹配,NOT_RUN
+T-B2.10-neg,B2.10,negative,V08,全量冻结与能力放行,仅进程成功、跨提交拼接、硬件缺失冒充通过不得放行,NOT_RUN

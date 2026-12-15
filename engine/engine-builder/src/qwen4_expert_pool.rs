@@ -611,6 +611,7 @@ struct PhysicalExpertSlot {
     state: ExpertSlotState,
     key: Option<ExpertKey>,
     generation: u64,
+    snapshot_generation: u64,
     reader_leases: usize,
     device_leases: usize,
     waiters: usize,
@@ -627,6 +628,7 @@ impl PhysicalExpertSlot {
             state: ExpertSlotState::Free,
             key: None,
             generation: 1,
+            snapshot_generation: 1,
             reader_leases: 0,
             device_leases: 0,
             waiters: 0,
@@ -647,6 +649,9 @@ impl PhysicalExpertSlot {
 /// device-lease protection, and memory-pressure reclaim with cooldown.
 pub struct ExpertPool {
     model_fingerprint: u64,
+    snapshot_generation: u64,
+    retired_up_to_generation: u64,
+    identity: Option<crate::qwen4_pool_parity::ExpertPoolIdentity>,
     max_bytes: usize,
     slots: Vec<PhysicalExpertSlot>,
     key_index: BTreeMap<ExpertKey, usize>,
@@ -671,6 +676,9 @@ impl ExpertPool {
         }
         Ok(Self {
             model_fingerprint,
+            snapshot_generation: 1,
+            retired_up_to_generation: 0,
+            identity: None,
             max_bytes,
             slots,
             key_index: BTreeMap::new(),
@@ -680,6 +688,35 @@ impl ExpertPool {
             clock: 0,
             policy: ReclaimPolicy::default(),
         })
+    }
+
+    /// Creates a bounded expert pool bound to a full content/surgery/generation/isolation
+    /// [`crate::qwen4_pool_parity::ExpertPoolIdentity`] (`A3.07`).
+    pub fn new_with_identity(
+        identity: crate::qwen4_pool_parity::ExpertPoolIdentity,
+        max_slots: usize,
+        max_bytes: usize,
+    ) -> CoreResult<Self> {
+        if identity.snapshot_generation == 0 {
+            return Err(CoreError::Config(
+                "ExpertPoolIdentity snapshot_generation must be >= 1",
+            ));
+        }
+        let fp = identity.derive_fingerprint_u64();
+        let mut pool = Self::new(fp, max_slots, max_bytes)?;
+        pool.snapshot_generation = identity.snapshot_generation;
+        pool.identity = Some(identity);
+        Ok(pool)
+    }
+
+    #[must_use]
+    pub const fn snapshot_generation(&self) -> u64 {
+        self.snapshot_generation
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> Option<&crate::qwen4_pool_parity::ExpertPoolIdentity> {
+        self.identity.as_ref()
     }
 
     #[must_use]
@@ -860,6 +897,7 @@ impl ExpertPool {
         let tick = self.clock;
         let slot = &mut self.slots[slot_idx];
         slot.generation = slot.generation.wrapping_add(1).max(1);
+        slot.snapshot_generation = self.snapshot_generation;
         slot.state = ExpertSlotState::Loading;
         slot.key = Some(key);
         slot.reader_leases = 0;
@@ -1114,6 +1152,159 @@ impl ExpertPool {
     /// Requests leaving shrink mode after memory pressure subsides (subject to cooldown).
     pub fn request_restore(&mut self) -> ReclaimOutcome {
         self.policy.request_restore()
+    }
+
+    /// Atomically pins a batch of already-resident expert slots (`A3.07`).
+    ///
+    /// If ANY key in `keys` is missing, has a mismatched fingerprint, or is not ready,
+    /// ALL leases acquired earlier in this batch are rolled back cleanly (zero leaked leases!).
+    pub fn acquire_ready_batch_atomic(
+        &mut self,
+        keys: &[ExpertKey],
+        metrics: &mut ExpertStreamingMetrics,
+    ) -> CoreResult<Vec<ExpertSlotLease>> {
+        let mut acquired = Vec::with_capacity(keys.len());
+        let saved_hits = metrics.cache_hits;
+        let saved_pf_hits = metrics.prefetch_hits_on_time;
+        for &key in keys {
+            if let Some(lease) = self.try_acquire_ready(key, metrics) {
+                acquired.push(lease);
+            } else {
+                for lease in acquired {
+                    self.release_lease(lease);
+                }
+                metrics.cache_hits = saved_hits;
+                metrics.prefetch_hits_on_time = saved_pf_hits;
+                return Err(CoreError::ResourceExhausted(
+                    "atomic batch acquire failed; rolled back all partial slot pins",
+                ));
+            }
+        }
+        Ok(acquired)
+    }
+
+    /// Atomically reserves a batch of slots for loading (`A3.07`).
+    ///
+    /// If ANY reservation in `requests` fails (capacity exhausted, all slots pinned, or
+    /// fingerprint mismatch), EVERY reservation acquired earlier in this batch is cancelled
+    /// cleanly so ZERO slots and ZERO `in_flight_bytes` are leaked!
+    pub fn begin_load_batch_atomic(
+        &mut self,
+        requests: &[(ExpertKey, usize)],
+        is_prefetch: bool,
+        metrics: &mut ExpertStreamingMetrics,
+    ) -> CoreResult<Vec<InFlightSlotTicket>> {
+        let mut tickets = Vec::with_capacity(requests.len());
+        for &(key, est_bytes) in requests {
+            match self.begin_load(key, est_bytes, is_prefetch, metrics) {
+                Ok(ticket) => tickets.push(ticket),
+                Err(err) => {
+                    for ticket in tickets.into_iter().rev() {
+                        self.cancel_waiter(ticket);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(tickets)
+    }
+
+    /// Rotates the pool onto a strictly newer snapshot identity (`A3.07`).
+    ///
+    /// Existing in-flight requests holding leases on an older generation KEEP their exact slots
+    /// and payloads untouched until they release their leases; unpinned older-generation slots
+    /// become `Reclaimable` and new acquisitions miss cleanly onto the new fingerprint.
+    pub fn rotate_snapshot_identity(
+        &mut self,
+        new_identity: crate::qwen4_pool_parity::ExpertPoolIdentity,
+    ) -> CoreResult<u64> {
+        if new_identity.snapshot_generation <= self.snapshot_generation {
+            return Err(CoreError::InvalidLayout(
+                "rotate_snapshot_identity requires strictly increasing snapshot_generation",
+            ));
+        }
+        let new_fp = new_identity.derive_fingerprint_u64();
+        let new_gen = new_identity.snapshot_generation;
+        for slot in &mut self.slots {
+            if slot.snapshot_generation < new_gen
+                && !slot.is_pinned()
+                && slot.state == ExpertSlotState::Ready
+            {
+                slot.state = ExpertSlotState::Reclaimable;
+            }
+        }
+        self.snapshot_generation = new_gen;
+        self.model_fingerprint = new_fp;
+        self.identity = Some(new_identity);
+        Ok(new_fp)
+    }
+
+    /// Generation-fenced retirement of obsolete snapshot generations (`A3.07`).
+    ///
+    /// - Strictly REJECTS stale/duplicate retire calls (`target_generation <= retired_up_to_generation`
+    ///   or `target_generation == 0`) or future generations (`target_generation > snapshot_generation`).
+    /// - NEVER evicts slots belonging to a newer generation (`slot.snapshot_generation > target_generation`).
+    /// - NEVER evicts slots currently pinned by old in-flight requests (`reader_leases > 0 || device_leases > 0`).
+    pub fn retire_generation(
+        &mut self,
+        target_generation: u64,
+        metrics: &mut ExpertStreamingMetrics,
+    ) -> CoreResult<usize> {
+        if target_generation == 0 || target_generation <= self.retired_up_to_generation {
+            return Err(CoreError::InvalidLayout(
+                "stale snapshot generation retire rejected",
+            ));
+        }
+        if target_generation > self.snapshot_generation {
+            return Err(CoreError::InvalidLayout(
+                "cannot retire future snapshot generation",
+            ));
+        }
+        let mut evicted = 0_usize;
+        let victim_indices: Vec<usize> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                s.state != ExpertSlotState::Free
+                    && s.snapshot_generation <= target_generation
+                    && !s.is_pinned()
+            })
+            .map(|(idx, _)| idx)
+            .collect();
+        for idx in victim_indices {
+            self.evict_slot_unpinned(idx, metrics);
+            evicted += 1;
+        }
+        self.retired_up_to_generation = target_generation;
+        Ok(evicted)
+    }
+
+    /// Generation-fenced single-slot retirement (`A3.07`): rejects stale slot generation tokens
+    /// so a late retire can NEVER evict a newer generation occupying the same physical slot.
+    pub fn retire_slot_fenced(
+        &mut self,
+        slot_idx: usize,
+        expected_slot_generation: u64,
+        metrics: &mut ExpertStreamingMetrics,
+    ) -> CoreResult<bool> {
+        let slot = self
+            .slots
+            .get(slot_idx)
+            .ok_or(CoreError::InvalidLayout("retire_slot_fenced slot out of range"))?;
+        if slot.generation != expected_slot_generation {
+            return Err(CoreError::InvalidLayout(
+                "stale slot generation retire rejected",
+            ));
+        }
+        if slot.is_pinned() {
+            return Ok(false);
+        }
+        if slot.state == ExpertSlotState::Free {
+            return Ok(false);
+        }
+        self.evict_slot_unpinned(slot_idx, metrics);
+        Ok(true)
     }
 
     fn update_peak(&mut self) {

@@ -2,19 +2,53 @@
 //! execution sites, state transactions, plan/receipt contracts, and canonical digests.
 
 pub mod canonical;
+pub mod component_cut;
 pub mod graph;
+pub mod graph_verify;
+pub mod handoff;
+mod handoff_codec;
+pub mod op_registry;
 pub mod plan;
+pub mod splice;
+pub mod supernet;
+mod supernet_codec;
 
 pub use canonical::{
     ComposeApprovalManifest, aggregate_artifact_content_sha256, canonical_doc_sha256,
     content_sha256_with_sidecar, ct_eq, digest_hex_to_128, digest_hex_to_u64,
     full_tokenizer_sha256, hmac_sha256_hex, sha256_hex,
 };
+pub use component_cut::{
+    BoundaryPort, ComponentCutValidator, ComponentManifest, ComponentMode, CutSpec, InverseMode,
+    RightsChain, StateProtocolBoundary, TV_COMPONENT_MANIFEST_SCHEMA_V1,
+};
 pub use graph::{
     ComposeFamilyId, DimExpr, ExecutionSite, GraphSpec, MissingPolicy, NodeSpec, NormStage,
     ObserverSpec, PatchOp, PatchSet, PortSpec, PosEncodingSpec, RegionKind, RegionSpec,
     RollbackStrategy, SemanticTag, SiteStage, StateKind, StateSpec, TokenSelector, VerifiedGraph,
     WeightProvenance, WeightRef,
+};
+pub use handoff::{
+    AHandoffManifest, DataRole, EntryMode, EvidenceKind, HandoffComponentRef, HandoffConstraints,
+    HandoffEvidence, HandoffIdentity, HandoffQualityGate, HandoffStatus, HandoffSurgeryMapRef,
+    HandoffTrainingSpec, HandoffValidationReport, ResolvedHandoffTargets,
+    TV_HANDOFF_FIXTURE_SCHEMA_V1, TV_HANDOFF_SCHEMA_V1, is_valid_sha256_hex,
+    reject_duplicate_json_keys, resolve_handoff_targets, validate_handoff,
+    validate_surgery_map_ref,
+};
+pub use op_registry::{
+    GraphDigestBinding, OpRegistry, RegisteredOpSpec, SurgeryMapDigestRef,
+    TV_GRAPH_DIGEST_V2_DOMAIN, WeightByteBinding, canonical_semantic_digest_v2,
+    validate_topological_order, verify_graph_spec,
+};
+pub use splice::{
+    SpliceCompatibilityReport, SpliceMismatch, SplicePortContract, SpliceVerdict,
+    evaluate_splice_compatibility, verify_homologous_reinsertion, verify_same_family_replacement,
+};
+pub use supernet::{
+    CanonicalSubnetKey, ConflictSet, ExpertSlotSpec, LayerExpertPool, LegalSubnetIndex,
+    SampledSubnet, SharedEdgeSpec, SubnetConfig, SubnetConstraintSet, SupernetSpec,
+    TV_SUPERNET_SCHEMA_V1, VerifiedCapabilityLabel,
 };
 pub use plan::{
     ActionKind, BackendCaps, BackendSelection, BackendTarget, ComposeCacheNamespace,

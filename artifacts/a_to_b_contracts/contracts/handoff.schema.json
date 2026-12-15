@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:handoff:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/handoff/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "evidence_kind": {
+      "type": "string",
+      "minLength": 1
+    },
+    "status": {
+      "type": "string",
+      "minLength": 1
+    },
+    "nonzero_hits": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "mask_match": {
+      "type": "boolean"
+    },
+    "revert_match": {
+      "type": "boolean"
+    },
+    "access_granted": {
+      "type": "boolean"
+    },
+    "data_roles": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "teacher_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "teacher_tokenizer_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "unrecovered_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "negative_case_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "ablation_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "split_policy_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "previous_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "evidence_kind",
+    "status",
+    "nonzero_hits",
+    "mask_match",
+    "revert_match",
+    "access_granted",
+    "data_roles",
+    "teacher_sha256",
+    "teacher_tokenizer_sha256",
+    "unrecovered_sha256",
+    "negative_case_sha256",
+    "ablation_sha256",
+    "split_policy_sha256",
+    "previous_sha256"
+  ],
+  "additionalProperties": false
+}

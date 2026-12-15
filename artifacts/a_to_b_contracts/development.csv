@@ -1,0 +1,61 @@
+﻿id,title,owner,priority,prior_D,dependencies,repository,source_anchor,implementation,accept,reject,nodes,state
+A1.01,版本与资格清单,平台,P0,D01 D02,,TV,scripts/run_compose_batches.py,把能力、数据依赖、实际用例 ID、工具链及树摘要写入冻结清单,必测数与实际唯一 ID 相等,过滤为零、GPU 标志 0、历史收据均不得通过,V01,PLANNED
+B2.01,共同证据规范,双仓,P0,D32 D24,A1.01,PRX,src/self_system/evolution/tv_contracts.rs,双仓契约、样本身份、逐断言真值、离线导出、密封集隔离与空集提交,B01 至 B07 逐条双向复核,不可信环境、未知退出、跨集合并和旧文件回流拒绝,V01 V05,PLANNED
+A1.02,真实工件绑定,加载,P0,D02 D03,A1.01,TV,engine/engine-builder/src/compose_importers.rs,拆分元数据检查和运行绑定，逐片校验真实权重、配置、布局、模板、词表,完整工件可列出每个逻辑参数的字节来源,仅 config、坏片、错误 tokenizer 禁止执行,V01 V02,PLANNED
+A1.03,类型图与摘要,图,P0,D04 D05,A1.01,TV,model/model-ir/src/graph.rs,限制已验证图构造，注册算子版本、根、端口、状态、别名和物理地址,逐字段修改使对应摘要失效,前引、环、缺权重、悬空状态均定位到节点,V01 V02,PLANNED
+A1.04,跟踪与存储计划,后端,P0,D05,A1.03,TV,model/model-graph/src/lib.rs,真实分配 ValueId，记录生产消费、异步事件、对齐和复用生命周期,分支合流值链与执行日志一致,重复 ID、缺字节数、读完前复用一律拒绝,V02 V04,PLANNED
+A1.05,混合执行器,图,P0,D06,A1.02 A1.04,TV,engine/engine-plan/src/executor.rs,编译活节点覆盖表，按序执行修改区域，未修改区域委托已绑定原生实现,已知扰动改变指定节点并定位第一处差异,未知算子、仅摘要变化、跳过指定输出判无效,V02 V03,PLANNED
+A1.06,状态与票据,运行时,P0,D07 D19,A1.03 A1.02,TV,engine/engine-plan/src/executor.rs,会话绑定 owner、隔离域、快照、位置、代际、接受长度与设备事件,零、部分、全部接受与逐 token 一致,异实例、重入、过期、取消不得污染新票,V02 V04,PLANNED
+A1.07,层级采集,运行时,P0,D08 D26,A1.05 A1.06,TV,model/model-core/src/lib.rs,统一站点、轮次、物理层、位置与采集预算，记录临时分配和读回,指定站点齐备，关闭时额外读回为零,超限和必需层缺失在提交前失败,V02 V03,PLANNED
+A1.08,独立对照,评测,P0,D09 D02,A1.07,TV,cli/cli-core/src/compose_cli.rs,原生与候选使用独立工件与状态，核对完整用例、输出键和误差,恒等和非零扰动同时通过,不同模型共用夹具、空用例和缺 logits 均拒绝全等,V02 V03,PLANNED
+A1.09,Inkling 固定与变深,加载,P1,D12,A1.08,TV,engine/engine-builder/src/inkling2_gguf.rs,统一 checked_schedule 并按物理层和 pass 绑定状态，切深重放,合法深度分别与全新会话对齐,固定模型改深、同 visit 跨层复用均拒绝,V03,PLANNED
+A1.10,Qwen4 真实骨干,加载,P1,D13,A1.08,TV,engine/engine-builder/src/qwen4_gguf.rs,预检生产与参考家族，分离主干、共享、HC、PLE、GDN 和 MTP 状态,逐层路由与原生前向对齐,声明 nextn 但缺必需张量拒绝,V03,PLANNED
+A2.01,组件切口,图,P0,D10 D11,A1.05 A1.06,TV,model/model-ir/src/graph.rs,计算边界输入输出、权重和别名闭包、状态协议、许可与依赖,提取层在保存的输入上可独立调用,暗读父目录、隐式状态和共享写冲突拒绝,V02,PLANNED
+A2.02,分域观测,模型,P1,D14,A1.07 A1.10,TV,engine/engine-builder/src/qwen4_budget.rs,流式统计每层每域选中率、系数、贡献、共选、时间、边界分差,分片合并等价，有效选中总数等于有效 token 乘 k,路由丢失、未采样域不得当成零重要性,V03 V05,PLANNED
+A2.03,干预与归因,评测,P1,D15,A2.02,TV,distillation/distillation-prune/src/lib.rs,固定路由消融、允许重路由、仅保留、回插及随机同量对照,对关键组合报告交互与不确定性,只看访问频率不得发布能力标签,V03 V05,PLANNED
+A2.04,合法保留集,模型,P1,D15 D16,A2.03,TV,model/model-moe/src/lib.rs,在 E、k、分组、保护项、块、显存、共享和 MTP 约束内选解,同种子同输入得同映射和淘汰原因,保护冲突、k 超界和空组不得静默修正,V02 V03,PLANNED
+A2.05,遮罩参考与原 ID,模型,P1,D16,A2.04 A2.01,TV,engine/engine-builder/src/qwen4_math.rs,选人前遮罩，保持家族归一及原 ID 并列规则，组合多轮映射,全保留重排及非连续子集按原 ID 对齐,先 top-k 后删除、ID 重复或遗失拒绝,V02 V03,PLANNED
+A2.06,专家物理重写,导出,P1,D17,A2.05,TV,loader/loader-gguf/src/sharded.rs,两遍重编目录与分片，按轴复制原生 slab 和 router，输出校验表,新进程只挂子包仍能运行，删除数据无引用,损坏偏移、任一缺片及断写不得提交,V03,PLANNED
+A2.07,通道与量化,导出,P1,D17 D18,A2.06,TV,export/export-gguf/src/lib.rs,重算存活专家贡献，按同一索引裁 gate、up、down，保留量化布局或显式转码,同布局与遮罩对齐，重排后基向量 1024 对全对,量化块截断、同名异布局、错列映射拒绝,V03 V05,PLANNED
+A2.08,MTP 独立重写,加载,P1,D13 D17,A2.05 A1.10 A2.06,TV,engine/engine-builder/src/qwen4_mtp.rs,单独识别密集、共享和稀疏草稿分支，检验映射和草稿执行计数,真实草稿命中，接受与拒绝重算均可回放,声明支持但静默关闭不算通过,V03,PLANNED
+A2.09,低维 MoE 适配,模型,P1,D20,A2.07,TV,engine/engine-builder/src/compose_importers.rs,解析 llm_config，分组、校正偏置、低维投影、ReLU²、共享、MTP 分开建模,小块选中 ID、输出和系数对照一致,不能用通用 SwiGLU 代跑或将元数据写成模型可运行,V02 V03,PLANNED
+A2.10,独立包和逆包,导出,P0,D11 D17 D19,A2.06 A2.07 A2.08 A1.08,TV,export/export-gguf/src/lib.rs,重载、验证反向映射、核算字节、归档逆变换并隔离跨代缓存,恢复父工件后逐层结果与原版一致,逆包缺删除数据且父不可访问必须报不可恢复,V03 V04,PLANNED
+A3.01,编辑事务,图,P0,D10,A2.01,TV,engine/engine-plan/src/compiler.rs,批量解析前置条件，在私有副本改图并重接所有消费者，生成逆操作,连续三次编辑与逆序撤销后摘要相同,中间一步失败时原图、权重与索引均不变,V02,PLANNED
+A3.02,替换与旁路,图,P1,D10 D28,A3.01,TV,engine/engine-plan/src/executor.rs,分别实现只读挂载、串接、替换、分支、受限旁路和拆除,观察不改主输出，非零替换改变预期消费者,缺失消费者或有状态旁路无方案拒绝,V02 V03,PLANNED
+A3.03,共享与冻结,训练,P1,D10 D23,A3.01,TV,autodiff/autodiff-tape/src/compose_tape.rs,同 ParamId 单份优化状态，clone 独立分配，冻结权重保留输入梯度,共享多次访问梯度求和且只更新一次,错误别名、冻结状态漂移和错绑检查点拒绝,V02 V07,PLANNED
+A3.04,同族拼接,模型,P1,D11 D28,A3.02 A2.10,TV,model/model-ir/src/graph.rs,先同源重装，再兼容家族间替换，校验 tokenizer、归一、位置、量化和状态,选中组件确实运行，回插恢复指定指标,同形但位置、语义或状态不同不得直接接线,V03 V06,PLANNED
+A3.05,跨族桥,模型,P2,D28,A3.04 A3.03,TV,distillation/distillation-feature/src/compose_bridge.rs,按同源文本跨度或事件配对，训练低秩投影，声明覆盖率和残差门,零门恒等，随机桥与学习桥按保留域复核,未来信息泄漏、长度截断和无映射跨度拒绝,V06 V07,PLANNED
+A3.06,受限重复和分支,运行时,P1,D12 D25,A3.02 A1.09,TV,runtime/runtime-scheduler/src/lib.rs,固定合法动作格、路由预算、按深度分桶、缓存失效和固定回退,最大轮次内执行完，切深后与冷重放一致,超限、跨桶污染、未声明回退强制停止,V03 V06,PLANNED
+A3.07,缓存与槽位,运行时,P1,D19,A2.10 A1.06,TV,engine/engine-builder/src/qwen4_expert_pool.rs,内容摘要和映射参与缓存键，租约带代际，批量 pin 原子提交,相同形状不同权重冷启，旧请求持有旧代,部分绑定失败和迟到 retire 不泄漏或误释放,V04 V08,PLANNED
+A3.08,原生设备执行,后端,P1,D30,A3.07 A3.06,TV,backend/backend-vulkan/src/vulkan_runtime.rs,分别接 Metal、CUDA 及选择支持的后端，对照内核、传输、事件和数值,逐卡给出独立收据和层级差异,CPU 模拟、无 kernel 或硬件不符不得晋级,V04,PLANNED
+A3.09,TP 与 EP,后端,P1,D30,A3.08,TV,distributed/distributed-core/src/lib.rs,独立实现张量切片及专家分发、逆置换、失败一致性和空 rank,单卡与多卡有效输出及全局路由守恒,rank 分歧、通信中断、最终同步失败全退,V04 V07,PLANNED
+A3.10,DIY 操作面,产品,P1,D35,A3.04 A3.05 A3.06,TV,engine/engine-sdk/src/lib.rs,SDK、CLI、图形编辑器共享动作与预检，显示来源、预计成本和撤销范围,同配置三入口有同一语义摘要和错误定位,不给仅可查看或未绑定算子开放执行按钮,V03 V08,PLANNED
+A4.01,精确数据连接,数据,P0,D24 D32,A1.02 B2.01,TV,trainer/trainer-cli/src/compose_train.rs,按仓库族、根任务、轨迹和样本身份去重切分，显式连接后继,乱序同结果，动作重排可逆，导出和训练数一致,缺映射、跨集边、隐藏测试回流和旧空集拒绝,V01 V05,PLANNED
+A4.02,教师记录,训练,P0,D21,A4.01,TV,distillation/distillation-offline/src/lib.rs,签定教师、模板、前缀、温度、词表、位置及显式尾质量，分片与内容校验,相同输入离线和在线所定义目标一致,伪造质量、重复词、错位、超界 K 拒绝,V02 V05,PLANNED
+A4.03,损失与分块,训练,P0,D21 D22,A4.02,TV,distillation/distillation-online/src/lib.rs,分别建立 CE、KD、激活掩码与全局分母，分块重算及温度仅一次,纯 KD 无硬标签也有梯度，单尾等于稠密梯度,缺必要目标、空分母错误更新、重复温度均检测,V02 V05,PLANNED
+A4.04,优化器与 AMP,训练,P0,D22 D23,A3.03 A4.03,TV,trainer/trainer-loop/src/lib.rs,固定本步倍率、归约、投票、解缩、裁剪、原子更新，单独记录活跃参数步,第 200 步增长与不增长对照范数一致,溢出、冻结漂移、重复平均或空步更新阻断,V05 V07,PLANNED
+A4.05,断点与恢复,训练,P0,D23,A4.04,TV,trainer/trainer-checkpoint/src/lib.rs,保存主权重、矩、scaler、采样位置、路由、别名、计划和 RNG，分片清单最后提交,重启后 10 步数据、路由、梯度与参数复现,错图、缺槽、断写或换数据禁止继续,V05 V07,PLANNED
+A4.06,内部表征健康,评测,P1,D26,A4.01 A1.07,TV,distillation/distillation-feature/src/compose_bridge.rs,按同一有效 token 测能量、谱、任务信息、梯度和介入效果,置换与旋转等价，秩不超过样本数减一,预算不足、常量和信息丢失须区分,V05 V06,PLANNED
+A4.07,短恢复筛选,训练,P1,D22,A4.05 A2.10 A4.06,TV,trainer/trainer-cli/src/compose_train.rs,未恢复、仅删、仅缩、双轴与随机同量对照，定 token 预算，仅开发集筛选,每个种子独立留档，保留所有失败与空方案,以训练集冒充验证集、按盲测选轮数拒绝,V05,PLANNED
+A4.08,动作与预测,训练,P1,D25 D27,A4.05 A4.06 A3.05,TV,model/model-head/src/lib.rs,直接评分、校准弃权、条件预测、EMA 或冻结目标和门控写回逐项对照,真实动作相对打乱动作可单测，零门无扰动,后继泄漏、重复校准、错误 delta 长度拒绝,V06,PLANNED
+A4.09,完整恢复与重装,训练,P1,D22 D28,A4.07 A3.04,TV,trainer/trainer-loop/src/lib.rs,锁开发胜者，扩展训练白名单，重新量化、导出、独立加载和原能力复测,同结构恢复前后及完整父模型分别比较,恢复失败保留未恢复版，不用浮点结果替代交付版,V05 V06,PLANNED
+A4.10,A→B 交接,双仓,P0,D11 D22 D29,A4.09 A4.08 B2.01,TV,model/model-ir/src/plan.rs,冻结组件、映射、状态协议、数据来源、统计、反例、恢复与训练准入清单,陌生进程仅用清单解析出训练图和基线,缺证据、撤回、错误版本或密封数据引用拒绝,V05 V06,PLANNED
+B1.01,读取交接包,图,P0,D29 D11,A4.10,TV,model/model-ir/src/plan.rs,解析每层候选、保留原 ID、共享边及能力边界，构造版本化超网和合法配置索引,导入→导出→重读后拓扑和共享关系不变,跨版本映射、环、无证据标签或不合规数据拒绝,V07,PLANNED
+B1.02,结构初始化,模型,P1,D29 D15,B1.01,TV,model/model-moe/src/lib.rs,分别支持权重继承和随机初始化，将任务贡献、交互和保护条件转为分组先验,固定种子生成同一分组并保留完整网,不得让已知任务标签泄漏推理输入，缺新专家来源拒绝,V07,PLANNED
+B1.03,子网采样器,训练,P1,D29 D23,B1.02,TV,dataset/dataset-sampler/src/lib.rs,生成最大、最小、随机合法子网，固定抽取概率和留出组合，分布式同步种子,重启后组合、样本、累积 token 和游标相同,遗漏保护、越界组合、尾批重复未计量拒绝,V07,PLANNED
+B1.04,原生稀疏前向,模型,P0,D29 D16,B1.03,TV,model/model-moe/src/lib.rs,逻辑专家池按可用集合路由，点积与共享分支独立，收集实际路由供反向使用,同状态下超网固定路由和独立子网输出对齐,学生复用教师 KV、选中未装专家或共享重复相加拒绝,V07,PLANNED
+B1.05,反向与多目标,训练,P0,D29 D22,B1.04 A4.03,TV,autodiff/autodiff-grad/src/lib.rs,实现向量雅可比积、路由和专家 gather/scatter 反传、别名聚合与负载项,固定选集差分及 top-1 零任务梯度用例正确,漏算共享、重复平均、无目标仍更新和跨路由跳点误判拒绝,V07,PLANNED
+B1.06,联合优化与快照,训练,P0,D29 D23,B1.05 A4.05,TV,trainer/trainer-loop/src/lib.rs,分阶段开放路由、专家、桥和干线，参数级活跃步与调度分离，保存所有子网状态,未命中及冻结参数和矩保持不变，重启接续相同,无效步衰减、跨 rank 分裂和溢出后半提交失败,V07,PLANNED
+B1.07,成本控制器,模型,P1,D29 D25,B1.06 A3.06,TV,runtime/runtime-scheduler/src/lib.rs,只用推理前可得信息选择已编译配置，超时回到可用固定方案,同任务同预算比较静态、规则与学习策略,违反延迟上限或无合法回退拒绝该配置,V07,PLANNED
+B1.08,训练后独立抽取,导出,P2,D29 D28,B1.06 A2.10,TV,export/export-gguf/src/lib.rs,抽取领域与通用子网，重新计算真实布局、逆映射和基础能力，重装未见合法组合,隔离加载和跨组合回插均有对照,依赖隐式母网、只测已见组合或隐藏教师访问不算通过,V07,PLANNED
+B1.09,原生模块化消融,评测,P1,D29 D26,B1.08 B1.07,TV,trainer/trainer-eval/src/lib.rs,并列普通训练后裁、随机分组、A 分组、仅采样、叠加蒸馏、桥和动态预算,同预算报告完整网、抽取网、最差域与未见组合,经费、预训练来源或数据暴露不对等时禁止因果结论,V07,PLANNED
+B1.10,模块注册与回交,平台,P0,D29 D31,B1.09,TV,engine/engine-sdk/src/lib.rs,按域、任务、设备和证据注册实验组件，保留完整谱系和拒绝理由，重新进入 A1,第二轮使用新父摘要生成不同实验并可回放旧轮次,未复核产物自动置为生产、后代覆盖父版本拒绝,V07 V08,PLANNED
+B2.02,来源与假设,PRX,P0,D34 D01,A1.01,PRX,src/skills/lifecycle/service/experiments/study.rs,保存版本、使用范围、原文锚点和研究问题，写出竞争解释、最小反证与终止条件,一条来源可以追溯到可执行的控制实验,无来源的作者主张、同一假设改名或未定义反证不进入确认,V01 V08,PLANNED
+B2.03,预注册和实验计划,PRX,P0,D34 D33,B2.01 B2.02,PRX,src/skills/lifecycle/service/experiments/study.rs,冻结研究版本、候选、允许差异、配对全集、支出、盲测、复核者与决策规则,逐行生成 expected_trials 清单与摘要,冻结后改指标、换候选、删除困难任务拒绝,V01 V08,PLANNED
+B2.04,租约与预算,PRX,P0,D34,B2.03,PRX,src/xin/store/steps.rs,领取、续租、预扣、取消、断机对账和费用核销，提交带 fencing epoch,重投同操作只重复应答，未知开销保留负债,迟到 worker、重复计费、未授权租卡或跳步全部阻断,V08,PLANNED
+B2.05,分派与 TV 绑定,双仓,P0,D34 D35,B2.04 A1.08 A1.06,PRX,src/xin/runner/step_run.rs,传授权、取消句柄和只读工件引用，核对探测信息与实际执行回执,一次请求锁定同一候选、计划与设备，回执接纳后 ACK,拟用版本和实跑版本不一致、缺前置收据或无权限拒绝,V08,PLANNED
+B2.06,独立统计与复验,评测,P0,D33 D32,B2.05,TV,trainer/trainer-cli/src/rsi_advanced_pt.rs,盲测票据、任务清单对账、按项目成对统计和独立复算,完整配对集可重算项目等权差与区间，B08–B10 反例均被识别,自审、点估计与区间不同口径、缺失或重复行、缺证据均拒绝,V05 V08,PLANNED
+B2.07,预算内提出下一轮,PRX,P1,D34 D29,B2.05 A4.10 B1.10 B2.06,PRX,src/self_system/evolution/autopilot.rs,选择 A 编辑或 B 配方，按边际价值与预算生成下一项，避免重复失败和盲测反馈,自动完成至少两轮开发试验并因预设规则停止,同参数重复烧预算、越权改验证器或无界重试拒绝,V08,PLANNED
+B2.08,独立复现和成稿,PRX,P0,D34 D33,B2.06 B2.07,PRX,src/skills/lifecycle/service/experiments/study/reporting.rs,换身份和干净目录复验，按逐条可查声明生成报告、复现包及撤回依赖,正、负、不确定、无效和阻塞均能产生审计记录,伪造数字、无分母、来源更正不传播或泄漏密封行拒绝,V08,PLANNED
+B2.09,授权切换和回退,双仓,P0,D31 D19,B2.08 A3.07,TV,runtime/runtime-lifecycle/src/compose_hotswap.rs,独立签名、暂存票据、目标代际、请求固定快照、回滚和隔离域,并发中旧流读旧、新流读新，受控回退恢复原输出,同代暂存冲突、越域、过期、失效证据拒绝,V08,PLANNED
+B2.10,全量冻结与能力放行,平台,P0,D01 D36 D35,B2.09 A3.09 A3.10 A2.09,TV,scripts/run_compose_batches.py,实现全量源码和测试清单校验、按能力的必测汇总、错版撤销与发布演练,所有计划项可追溯，声明能力证据全部匹配,仅进程成功、跨提交拼接、硬件缺失冒充通过不得放行,V08,PLANNED

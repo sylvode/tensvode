@@ -2,7 +2,7 @@
 //! `VulkanDeviceExpertMap`, and verified `VulkanComputeBackend` implementing `ComputeBackend`
 //! plus quantized `Q4_K`/`Q2_K` GEMV, MoE Top-K, and online-softmax GQA decode attention.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,7 +11,7 @@ use tensvode_backend_device::{
     BackendKind, CapabilityMaturityTier, DeviceDescriptor, OrthogonalCapabilityAxes,
 };
 use tensvode_core_dtype::{DType, f16_to_f32};
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_core_types::{ByteSize, DeviceId};
 
 use crate::VulkanExtensionContract;
@@ -167,12 +167,105 @@ impl VulkanDispatchGrid {
     }
 }
 
-/// Logical identity of one expert weight matrix in [`VulkanDeviceExpertMap`].
+/// Legacy logical identity of one expert weight matrix in [`VulkanDeviceExpertMap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VulkanExpertKey {
     pub layer_idx: usize,
     pub expert_id: u32,
     pub proj_tag: u8,
+}
+
+/// Content-, surgery-, snapshot-, and isolation-scoped identity of one expert weight matrix
+/// in [`VulkanDeviceExpertMap`] (`A3.07` / `F12`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExpertSlotKey {
+    pub model_content_digest: [u8; 32],
+    pub surgery_map_digest: [u8; 32],
+    pub isolation_domain: String,
+    pub snapshot_generation: u64,
+    pub layer: usize,
+    pub expert: u32,
+    pub projection: u8,
+}
+
+impl ExpertSlotKey {
+    #[must_use]
+    pub fn new(
+        model_content_digest: [u8; 32],
+        surgery_map_digest: [u8; 32],
+        isolation_domain: impl Into<String>,
+        layer: usize,
+        expert: u32,
+        projection: u8,
+    ) -> Self {
+        Self {
+            model_content_digest,
+            surgery_map_digest,
+            isolation_domain: isolation_domain.into(),
+            snapshot_generation: 0,
+            layer,
+            expert,
+            projection,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_snapshot(mut self, snapshot_generation: u64) -> Self {
+        self.snapshot_generation = snapshot_generation;
+        self
+    }
+
+    #[must_use]
+    pub fn from_legacy(key: VulkanExpertKey) -> Self {
+        Self {
+            model_content_digest: [0_u8; 32],
+            surgery_map_digest: [0_u8; 32],
+            isolation_domain: String::new(),
+            snapshot_generation: 0,
+            layer: key.layer_idx,
+            expert: key.expert_id,
+            projection: key.proj_tag,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_legacy(&self) -> VulkanExpertKey {
+        VulkanExpertKey {
+            layer_idx: self.layer,
+            expert_id: self.expert,
+            proj_tag: self.projection,
+        }
+    }
+
+    /// Deterministic FNV-1a 64-bit digest over every scoping component of this expert slot key.
+    #[must_use]
+    pub fn key_digest(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix(&self.model_content_digest);
+        mix(&self.surgery_map_digest);
+        mix(&(self.isolation_domain.len() as u64).to_le_bytes());
+        mix(self.isolation_domain.as_bytes());
+        mix(&self.snapshot_generation.to_le_bytes());
+        mix(&(self.layer as u64).to_le_bytes());
+        mix(&self.expert.to_le_bytes());
+        mix(&[self.projection]);
+        h
+    }
+}
+
+/// Generation-fenced, single-use lease token issued when a slot is bound and pinned (`A3.07` / `F12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SlotLeaseToken {
+    pub slot_id: u32,
+    pub key_digest: u64,
+    pub generation: u64,
+    pub lease_nonce: u64,
 }
 
 /// Bound physical slot inside [`VulkanDeviceExpertMap`].
@@ -181,17 +274,39 @@ pub struct VulkanSlotBinding {
     pub key: VulkanExpertKey,
     pub physical_slot: u32,
     pub generation: u64,
+    pub lease: SlotLeaseToken,
 }
 
 struct VkSlotMeta {
-    key: Option<VulkanExpertKey>,
+    key: Option<ExpertSlotKey>,
+    key_digest: u64,
     generation: u64,
-    in_flight: usize,
+    active_leases: BTreeSet<u64>,
     pending_reclaim: bool,
     lru_tick: u64,
 }
 
-/// Bounded Vulkan physical expert slot table (`0..max_slots`) with frozen submission pinning,
+enum BatchPinUndo {
+    Hit {
+        slot_idx: usize,
+        lease_nonce: u64,
+        prev_lru_tick: u64,
+        prev_pending_reclaim: bool,
+    },
+    Upload {
+        slot_idx: usize,
+        new_key: ExpertSlotKey,
+        prev_key: Option<ExpertSlotKey>,
+        prev_key_digest: u64,
+        prev_generation: u64,
+        prev_lru_tick: u64,
+        prev_pending_reclaim: bool,
+        prev_bytes: Vec<u8>,
+    },
+}
+
+/// Bounded Vulkan physical expert slot table (`0..max_slots`) with content/surgery/domain-scoped
+/// keys, transactional atomic batch pinning, generation-fenced single-use lease tokens,
 /// grouped `max_slots < top_k` execution, and deferred memory-pressure reclaim.
 pub struct VulkanDeviceExpertMap {
     max_slots: usize,
@@ -201,12 +316,14 @@ pub struct VulkanDeviceExpertMap {
     out_dim: usize,
     slab: Vec<u8>,
     slots: Vec<VkSlotMeta>,
-    key_to_slot: BTreeMap<VulkanExpertKey, usize>,
+    key_to_slot: BTreeMap<ExpertSlotKey, usize>,
     clock: u64,
+    next_lease_nonce: u64,
     pub bind_hits: u64,
     pub bind_uploads: u64,
     pub deferred_reclaims: u64,
     pub completed_reclaims: u64,
+    pub rejected_stale_retires: u64,
 }
 
 impl VulkanDeviceExpertMap {
@@ -236,8 +353,9 @@ impl VulkanDeviceExpertMap {
         for _ in 0..max_slots {
             slots.push(VkSlotMeta {
                 key: None,
+                key_digest: 0,
                 generation: 1,
-                in_flight: 0,
+                active_leases: BTreeSet::new(),
                 pending_reclaim: false,
                 lru_tick: 0,
             });
@@ -252,10 +370,12 @@ impl VulkanDeviceExpertMap {
             slots,
             key_to_slot: BTreeMap::new(),
             clock: 0,
+            next_lease_nonce: 1,
             bind_hits: 0,
             bind_uploads: 0,
             deferred_reclaims: 0,
             completed_reclaims: 0,
+            rejected_stale_retires: 0,
         })
     }
 
@@ -264,76 +384,314 @@ impl VulkanDeviceExpertMap {
         self.key_to_slot.len()
     }
 
+    #[must_use]
+    pub fn active_in_flight_leases(&self) -> usize {
+        self.slots.iter().map(|s| s.active_leases.len()).sum()
+    }
+
+    #[must_use]
+    pub const fn rejected_stale_retires(&self) -> u64 {
+        self.rejected_stale_retires
+    }
+
+    #[must_use]
+    pub fn slot_generation(&self, slot_id: u32) -> Option<u64> {
+        self.slots.get(slot_id as usize).map(|s| s.generation)
+    }
+
+    #[must_use]
+    pub fn slot_key(&self, slot_id: u32) -> Option<&ExpertSlotKey> {
+        self.slots
+            .get(slot_id as usize)
+            .and_then(|s| s.key.as_ref())
+    }
+
+    /// Reads the physical slab slice fenced by a live [`SlotLeaseToken`].
+    pub fn read_slot_with_lease(&self, token: SlotLeaseToken) -> CoreResult<&[u8]> {
+        let idx = token.slot_id as usize;
+        let slot = self.slots.get(idx).ok_or_else(|| {
+            CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                "",
+                Some("vulkan_expert_map".to_string()),
+                Some("slot_id".to_string()),
+                format!("< {}", self.slots.len()),
+                token.slot_id.to_string(),
+                "present a valid SlotLeaseToken for an existing physical slot",
+            ))
+        })?;
+        if slot.generation != token.generation
+            || slot.key_digest != token.key_digest
+            || !slot.active_leases.contains(&token.lease_nonce)
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                "",
+                Some(format!("vulkan_slot.{}", token.slot_id)),
+                Some("lease_token".to_string()),
+                format!("gen={} digest={:#x}", slot.generation, slot.key_digest),
+                format!(
+                    "gen={} digest={:#x} nonce={}",
+                    token.generation, token.key_digest, token.lease_nonce
+                ),
+                "re-pin the expert slot with a fresh generation-fenced SlotLeaseToken",
+            )));
+        }
+        let off = idx * self.slot_stride_bytes;
+        Ok(&self.slab[off..off + self.slot_stride_bytes])
+    }
+
+    /// Binds and pins one content/surgery/domain-scoped [`ExpertSlotKey`], issuing a
+    /// generation-fenced, single-use [`SlotLeaseToken`].
+    pub fn bind_and_pin_key(
+        &mut self,
+        key: ExpertSlotKey,
+        raw: &[u8],
+    ) -> CoreResult<SlotLeaseToken> {
+        let mut tokens = self.pin_batch_atomic(&[(key, raw)])?;
+        tokens.pop().ok_or(CoreError::InvalidLayout(
+            "VulkanDeviceExpertMap internal empty batch lease",
+        ))
+    }
+
+    /// Transactionally pins every `(ExpertSlotKey, &[u8])` item in `batch` or rolls back
+    /// EVERY partial bind/upload in the batch on ANY error (zero leaked pins or mutated slots).
+    pub fn pin_batch_atomic(
+        &mut self,
+        batch: &[(ExpertSlotKey, &[u8])],
+    ) -> CoreResult<Vec<SlotLeaseToken>> {
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let saved_clock = self.clock;
+        let saved_hits = self.bind_hits;
+        let saved_uploads = self.bind_uploads;
+        let mut undo_log: Vec<BatchPinUndo> = Vec::with_capacity(batch.len());
+        let mut tokens: Vec<SlotLeaseToken> = Vec::with_capacity(batch.len());
+
+        let result: CoreResult<()> = (|| {
+            for (key, raw) in batch {
+                if raw.len() != self.slot_stride_bytes {
+                    return Err(CoreError::InvalidLayout(
+                        "VulkanDeviceExpertMap expert payload length mismatch",
+                    ));
+                }
+                self.clock = self.clock.saturating_add(1);
+                let tick = self.clock;
+                let nonce = self.next_lease_nonce;
+                self.next_lease_nonce = self.next_lease_nonce.wrapping_add(1).max(1);
+
+                if let Some(&idx) = self.key_to_slot.get(key) {
+                    let slot = &mut self.slots[idx];
+                    let prev_lru_tick = slot.lru_tick;
+                    let prev_pending_reclaim = slot.pending_reclaim;
+                    slot.lru_tick = tick;
+                    slot.pending_reclaim = false;
+                    slot.active_leases.insert(nonce);
+                    self.bind_hits = self.bind_hits.saturating_add(1);
+                    let token = SlotLeaseToken {
+                        slot_id: idx as u32,
+                        key_digest: slot.key_digest,
+                        generation: slot.generation,
+                        lease_nonce: nonce,
+                    };
+                    undo_log.push(BatchPinUndo::Hit {
+                        slot_idx: idx,
+                        lease_nonce: nonce,
+                        prev_lru_tick,
+                        prev_pending_reclaim,
+                    });
+                    tokens.push(token);
+                    continue;
+                }
+
+                let victim = self
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.active_leases.is_empty())
+                    .min_by_key(|(_, s)| (s.key.is_some(), s.lru_tick))
+                    .map(|(i, _)| i)
+                    .ok_or(CoreError::ResourceExhausted(
+                        "all VulkanDeviceExpertMap physical slots are pinned in-flight",
+                    ))?;
+
+                let off = victim * self.slot_stride_bytes;
+                let prev_bytes = self.slab[off..off + self.slot_stride_bytes].to_vec();
+                let prev_key = self.slots[victim].key.take();
+                let prev_key_digest = self.slots[victim].key_digest;
+                let prev_generation = self.slots[victim].generation;
+                let prev_lru_tick = self.slots[victim].lru_tick;
+                let prev_pending_reclaim = self.slots[victim].pending_reclaim;
+                if let Some(ref old_k) = prev_key {
+                    self.key_to_slot.remove(old_k);
+                }
+
+                self.slab[off..off + self.slot_stride_bytes].copy_from_slice(raw);
+                let digest = key.key_digest();
+                let slot = &mut self.slots[victim];
+                slot.generation = slot.generation.wrapping_add(1).max(1);
+                slot.key = Some(key.clone());
+                slot.key_digest = digest;
+                slot.lru_tick = tick;
+                slot.pending_reclaim = false;
+                slot.active_leases.clear();
+                slot.active_leases.insert(nonce);
+                let slot_gen = slot.generation;
+                self.key_to_slot.insert(key.clone(), victim);
+                self.bind_uploads = self.bind_uploads.saturating_add(1);
+
+                undo_log.push(BatchPinUndo::Upload {
+                    slot_idx: victim,
+                    new_key: key.clone(),
+                    prev_key,
+                    prev_key_digest,
+                    prev_generation,
+                    prev_lru_tick,
+                    prev_pending_reclaim,
+                    prev_bytes,
+                });
+                tokens.push(SlotLeaseToken {
+                    slot_id: victim as u32,
+                    key_digest: digest,
+                    generation: slot_gen,
+                    lease_nonce: nonce,
+                });
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = result {
+            // Roll back every partial bind/upload in reverse order so zero pins or slots leak.
+            for entry in undo_log.into_iter().rev() {
+                match entry {
+                    BatchPinUndo::Hit {
+                        slot_idx,
+                        lease_nonce,
+                        prev_lru_tick,
+                        prev_pending_reclaim,
+                    } => {
+                        let slot = &mut self.slots[slot_idx];
+                        slot.active_leases.remove(&lease_nonce);
+                        slot.lru_tick = prev_lru_tick;
+                        slot.pending_reclaim = prev_pending_reclaim;
+                    }
+                    BatchPinUndo::Upload {
+                        slot_idx,
+                        new_key,
+                        prev_key,
+                        prev_key_digest,
+                        prev_generation,
+                        prev_lru_tick,
+                        prev_pending_reclaim,
+                        prev_bytes,
+                    } => {
+                        self.key_to_slot.remove(&new_key);
+                        let off = slot_idx * self.slot_stride_bytes;
+                        self.slab[off..off + self.slot_stride_bytes].copy_from_slice(&prev_bytes);
+                        if let Some(ref old_k) = prev_key {
+                            self.key_to_slot.insert(old_k.clone(), slot_idx);
+                        }
+                        let slot = &mut self.slots[slot_idx];
+                        slot.key = prev_key;
+                        slot.key_digest = prev_key_digest;
+                        slot.generation = prev_generation;
+                        slot.lru_tick = prev_lru_tick;
+                        slot.pending_reclaim = prev_pending_reclaim;
+                        slot.active_leases.clear();
+                    }
+                }
+            }
+            self.clock = saved_clock;
+            self.bind_hits = saved_hits;
+            self.bind_uploads = saved_uploads;
+            return Err(err);
+        }
+
+        Ok(tokens)
+    }
+
+    /// Legacy single-slot bind wrapper delegating to the generation-fenced lease manager.
     pub fn bind_and_pin(
         &mut self,
         key: VulkanExpertKey,
         raw: &[u8],
     ) -> CoreResult<VulkanSlotBinding> {
-        if raw.len() != self.slot_stride_bytes {
-            return Err(CoreError::InvalidLayout(
-                "VulkanDeviceExpertMap expert payload length mismatch",
-            ));
-        }
-        self.clock = self.clock.saturating_add(1);
-        let tick = self.clock;
-        if let Some(&idx) = self.key_to_slot.get(&key) {
-            let slot = &mut self.slots[idx];
-            slot.lru_tick = tick;
-            slot.pending_reclaim = false;
-            slot.in_flight = slot.in_flight.saturating_add(1);
-            self.bind_hits = self.bind_hits.saturating_add(1);
-            return Ok(VulkanSlotBinding {
-                key,
-                physical_slot: idx as u32,
-                generation: slot.generation,
-            });
-        }
-
-        let victim = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, s)| s.in_flight == 0)
-            .min_by_key(|(_, s)| (s.key.is_some(), s.lru_tick))
-            .map(|(i, _)| i)
-            .ok_or(CoreError::ResourceExhausted(
-                "all VulkanDeviceExpertMap physical slots are pinned in-flight",
-            ))?;
-
-        if let Some(old_k) = self.slots[victim].key.take() {
-            self.key_to_slot.remove(&old_k);
-        }
-        let off = victim * self.slot_stride_bytes;
-        self.slab[off..off + self.slot_stride_bytes].copy_from_slice(raw);
-        let slot = &mut self.slots[victim];
-        slot.generation = slot.generation.wrapping_add(1).max(1);
-        slot.key = Some(key);
-        slot.lru_tick = tick;
-        slot.pending_reclaim = false;
-        slot.in_flight = 1;
-        let slot_gen = slot.generation;
-        self.key_to_slot.insert(key, victim);
-        self.bind_uploads = self.bind_uploads.saturating_add(1);
+        let lease = self.bind_and_pin_key(ExpertSlotKey::from_legacy(key), raw)?;
         Ok(VulkanSlotBinding {
             key,
-            physical_slot: victim as u32,
-            generation: slot_gen,
+            physical_slot: lease.slot_id,
+            generation: lease.generation,
+            lease,
         })
     }
 
-    pub fn retire_bindings(&mut self, bindings: &[VulkanSlotBinding]) {
-        let mut to_reclaim = Vec::new();
-        for b in bindings {
-            let idx = b.physical_slot as usize;
-            if let Some(slot) = self.slots.get_mut(idx) {
-                slot.in_flight = slot.in_flight.saturating_sub(1);
-                if slot.in_flight == 0 && slot.pending_reclaim {
-                    to_reclaim.push(idx);
+    /// Retires a single generation-fenced, single-use [`SlotLeaseToken`].
+    /// Strictly validates `(slot_id, key_digest, generation, lease_nonce)` so late or duplicate
+    /// retires from an earlier generation can NEVER release or evict a rebound slot (`A3.07` / `F12`).
+    pub fn retire_with_lease(&mut self, token: SlotLeaseToken) -> CoreResult<()> {
+        let idx = token.slot_id as usize;
+        let Some(slot) = self.slots.get_mut(idx) else {
+            self.rejected_stale_retires = self.rejected_stale_retires.saturating_add(1);
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                "",
+                Some("vulkan_expert_map".to_string()),
+                Some("slot_id".to_string()),
+                format!("< {}", self.slots.len()),
+                token.slot_id.to_string(),
+                "retire only live leases targeting an existing physical slot",
+            )));
+        };
+        if slot.generation != token.generation
+            || slot.key_digest != token.key_digest
+            || !slot.active_leases.remove(&token.lease_nonce)
+        {
+            let cur_gen = slot.generation;
+            let cur_digest = slot.key_digest;
+            self.rejected_stale_retires = self.rejected_stale_retires.saturating_add(1);
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                "",
+                Some(format!("vulkan_slot.{}", token.slot_id)),
+                Some("slot_lease_token".to_string()),
+                format!("live lease at gen={cur_gen} digest={cur_digest:#x}"),
+                format!(
+                    "stale/duplicate retire gen={} digest={:#x} nonce={}",
+                    token.generation, token.key_digest, token.lease_nonce
+                ),
+                "retire each SlotLeaseToken exactly once for its bound generation",
+            )));
+        }
+        let should_reclaim = slot.active_leases.is_empty() && slot.pending_reclaim;
+        if should_reclaim {
+            self.reclaim_slot_now(idx);
+        }
+        Ok(())
+    }
+
+    /// Retires a batch of lease tokens, returning the first stale-lease error (if any) after
+    /// safely processing all valid tokens in the batch.
+    pub fn retire_batch_with_leases(&mut self, tokens: &[SlotLeaseToken]) -> CoreResult<()> {
+        let mut first_err: Option<CoreError> = None;
+        for &tok in tokens {
+            if let Err(err) = self.retire_with_lease(tok) {
+                if first_err.is_none() {
+                    first_err = Some(err);
                 }
             }
         }
-        for idx in to_reclaim {
-            self.reclaim_slot_now(idx);
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    /// Retires legacy bindings through generation- and nonce-fenced lease validation, safely
+    /// ignoring late or duplicate retires without touching rebound slots.
+    pub fn retire_bindings(&mut self, bindings: &[VulkanSlotBinding]) {
+        for b in bindings {
+            let _ = self.retire_with_lease(b.lease);
         }
     }
 
@@ -344,7 +702,7 @@ impl VulkanDeviceExpertMap {
             if self.slots[idx].key.is_none() {
                 continue;
             }
-            if self.slots[idx].in_flight == 0 {
+            if self.slots[idx].active_leases.is_empty() {
                 self.reclaim_slot_now(idx);
                 reclaimed += 1;
             } else {
@@ -363,15 +721,18 @@ impl VulkanDeviceExpertMap {
         let off = idx * self.slot_stride_bytes;
         self.slab[off..off + self.slot_stride_bytes].fill(0);
         let slot = &mut self.slots[idx];
+        slot.key_digest = 0;
         slot.pending_reclaim = false;
+        slot.active_leases.clear();
         slot.generation = slot.generation.wrapping_add(1).max(1);
         self.completed_reclaims = self.completed_reclaims.saturating_add(1);
     }
 
-    /// Executes an arbitrary `top_k` expert list in bounded groups of `<= max_slots` experts.
-    pub fn execute_grouped_top_k(
+    /// Executes an arbitrary `top_k` expert list with full [`ExpertSlotKey`] isolation in
+    /// bounded transactional batches of `<= max_slots` experts.
+    pub fn execute_grouped_top_k_keys(
         &mut self,
-        experts: &[(VulkanExpertKey, &[u8], f32)],
+        experts: &[(ExpertSlotKey, &[u8], f32)],
         x: &[f32],
     ) -> CoreResult<Vec<f32>> {
         if x.len() != self.in_dim {
@@ -382,14 +743,12 @@ impl VulkanDeviceExpertMap {
         let mut acc = vec![0.0_f32; self.out_dim];
         let group = self.max_slots.max(1);
         for chunk in experts.chunks(group) {
-            let mut pinned = Vec::with_capacity(chunk.len());
-            for &(key, raw, _) in chunk {
-                pinned.push(self.bind_and_pin(key, raw)?);
-            }
+            let pin_items: Vec<(ExpertSlotKey, &[u8])> =
+                chunk.iter().map(|(k, raw, _)| (k.clone(), *raw)).collect();
+            let leases = self.pin_batch_atomic(&pin_items)?;
             let res = (|| -> CoreResult<()> {
-                for (b, &(_, _, w)) in pinned.iter().zip(chunk.iter()) {
-                    let off = (b.physical_slot as usize) * self.slot_stride_bytes;
-                    let slice = &self.slab[off..off + self.slot_stride_bytes];
+                for (&tok, (_, _, w)) in leases.iter().zip(chunk.iter()) {
+                    let slice = self.read_slot_with_lease(tok)?;
                     let part = vk_gemv_quant(self.ggml_type, slice, self.in_dim, self.out_dim, x)?;
                     for (dst, &val) in acc.iter_mut().zip(part.iter()) {
                         *dst = w.mul_add(val, *dst);
@@ -397,10 +756,24 @@ impl VulkanDeviceExpertMap {
                 }
                 Ok(())
             })();
-            self.retire_bindings(&pinned);
+            self.retire_batch_with_leases(&leases)?;
             res?;
         }
         Ok(acc)
+    }
+
+    /// Executes an arbitrary `top_k` legacy expert list in bounded transactional groups
+    /// of `<= max_slots` experts (zero slot leaks on partial batch failure).
+    pub fn execute_grouped_top_k(
+        &mut self,
+        experts: &[(VulkanExpertKey, &[u8], f32)],
+        x: &[f32],
+    ) -> CoreResult<Vec<f32>> {
+        let scoped: Vec<(ExpertSlotKey, &[u8], f32)> = experts
+            .iter()
+            .map(|&(k, raw, w)| (ExpertSlotKey::from_legacy(k), raw, w))
+            .collect();
+        self.execute_grouped_top_k_keys(&scoped, x)
     }
 }
 
@@ -824,4 +1197,173 @@ fn dot_q2_k_vk(row: &[u8], x: &[f32]) -> f32 {
         }
     }
     total
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn f32_matrix_bytes(val: f32, in_dim: usize, out_dim: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(in_dim * out_dim * 4);
+        for _ in 0..(in_dim * out_dim) {
+            bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn t_a3_07_vulkan_pos() {
+        let in_dim = 4;
+        let out_dim = 2;
+        let mut map = VulkanDeviceExpertMap::new(2, 0, in_dim, out_dim).unwrap();
+        let w_v1 = f32_matrix_bytes(1.0, in_dim, out_dim);
+        let w_v2 = f32_matrix_bytes(3.0, in_dim, out_dim);
+        let x = [1.0_f32, 1.0, 1.0, 1.0];
+
+        // 1) Same (layer, expert, projection) and same shape, different model_content_digest
+        //    MUST cold-miss cleanly without stale weight aliasing!
+        let k_v1 = ExpertSlotKey::new([0x11; 32], [0xaa; 32], "tenant-a", 0, 7, 1).with_snapshot(1);
+        let k_v2 = ExpertSlotKey::new([0x22; 32], [0xaa; 32], "tenant-a", 0, 7, 1).with_snapshot(2);
+        let k_surg =
+            ExpertSlotKey::new([0x11; 32], [0xbb; 32], "tenant-a", 0, 7, 1).with_snapshot(1);
+        let k_dom =
+            ExpertSlotKey::new([0x11; 32], [0xaa; 32], "tenant-b", 0, 7, 1).with_snapshot(1);
+
+        let lease_old = map.bind_and_pin_key(k_v1.clone(), &w_v1).unwrap();
+        assert_eq!(map.bind_uploads, 1);
+        assert_eq!(map.bind_hits, 0);
+
+        // Old request holds old generation while new request binds new content digest into slot 1.
+        let lease_new = map.bind_and_pin_key(k_v2.clone(), &w_v2).unwrap();
+        assert_eq!(map.bind_uploads, 2);
+        assert_eq!(map.bind_hits, 0);
+        assert_ne!(lease_old.slot_id, lease_new.slot_id);
+        assert_ne!(lease_old.key_digest, lease_new.key_digest);
+
+        // Memory pressure while both leases are active MUST defer reclaim; old request still
+        // reads its exact old-generation weights!
+        let (reclaimed_now, deferred) = map.notify_memory_pressure();
+        assert_eq!(reclaimed_now, 0);
+        assert_eq!(deferred, 2);
+        assert_eq!(map.read_slot_with_lease(lease_old).unwrap(), w_v1.as_slice());
+        assert_eq!(map.read_slot_with_lease(lease_new).unwrap(), w_v2.as_slice());
+
+        // Retiring both leases completes deferred reclaim cleanly.
+        map.retire_with_lease(lease_old).unwrap();
+        map.retire_with_lease(lease_new).unwrap();
+        assert_eq!(map.active_in_flight_leases(), 0);
+        assert_eq!(map.resident_slot_count(), 0);
+        assert_eq!(map.completed_reclaims, 2);
+
+        // Distinct surgery_map_digest and isolation_domain also cold-miss cleanly and compute exact values.
+        let out_v1 = map
+            .execute_grouped_top_k_keys(&[(k_v1.clone(), &w_v1, 1.0)], &x)
+            .unwrap();
+        let out_surg = map
+            .execute_grouped_top_k_keys(&[(k_surg, &w_v2, 1.0)], &x)
+            .unwrap();
+        assert!((out_v1[0] - 4.0).abs() < 1e-5);
+        assert!((out_surg[0] - 12.0).abs() < 1e-5);
+        let uploads_before_dom = map.bind_uploads;
+        let lease_dom = map.bind_and_pin_key(k_dom, &w_v1).unwrap();
+        assert_eq!(map.bind_uploads, uploads_before_dom + 1);
+        map.retire_with_lease(lease_dom).unwrap();
+        assert_eq!(map.active_in_flight_leases(), 0);
+    }
+
+    #[test]
+    fn t_a3_07_vulkan_neg() {
+        let in_dim = 4;
+        let out_dim = 2;
+        let mut map = VulkanDeviceExpertMap::new(2, 0, in_dim, out_dim).unwrap();
+        let good = f32_matrix_bytes(2.0, in_dim, out_dim);
+        let good_b = f32_matrix_bytes(5.0, in_dim, out_dim);
+        let bad_len = vec![0_u8; 4];
+
+        let k0 = ExpertSlotKey::new([0x01; 32], [0x10; 32], "dom-0", 0, 1, 0);
+        let k1 = ExpertSlotKey::new([0x02; 32], [0x10; 32], "dom-0", 0, 2, 0);
+        let k2 = ExpertSlotKey::new([0x03; 32], [0x10; 32], "dom-0", 0, 3, 0);
+
+        // 1) Partial batch failure (bad payload length on item 1) MUST leak ZERO slots
+        //    and an immediate valid 2-slot retry MUST succeed (no ResourceExhausted)!
+        let err = map
+            .pin_batch_atomic(&[(k0.clone(), &good), (k1.clone(), &bad_len)])
+            .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidLayout(_)));
+        assert_eq!(map.active_in_flight_leases(), 0);
+        assert_eq!(map.resident_slot_count(), 0);
+
+        let leases = map
+            .pin_batch_atomic(&[(k0.clone(), &good), (k1.clone(), &good_b)])
+            .unwrap();
+        assert_eq!(leases.len(), 2);
+        assert_eq!(map.active_in_flight_leases(), 2);
+        map.retire_batch_with_leases(&leases).unwrap();
+        assert_eq!(map.active_in_flight_leases(), 0);
+
+        // 2) Mid-batch ResourceExhausted (3 distinct items for 2-slot map) rolls back all partial pins!
+        let err_oom = map
+            .pin_batch_atomic(&[
+                (k0.clone(), &good),
+                (k1.clone(), &good_b),
+                (k2.clone(), &good),
+            ])
+            .unwrap_err();
+        assert!(matches!(err_oom, CoreError::ResourceExhausted(_)));
+        assert_eq!(map.active_in_flight_leases(), 0);
+        // Immediate 2-item retry still succeeds!
+        let retry = map
+            .pin_batch_atomic(&[(k0.clone(), &good), (k2.clone(), &good_b)])
+            .unwrap();
+        map.retire_batch_with_leases(&retry).unwrap();
+        assert_eq!(map.active_in_flight_leases(), 0);
+
+        // 3) Stale & duplicate generation-2 retire MUST NOT evict or release a generation-3 slot!
+        let mut single = VulkanDeviceExpertMap::new(1, 0, in_dim, out_dim).unwrap();
+        let tok_gen2 = single.bind_and_pin_key(k0.clone(), &good).unwrap();
+        assert_eq!(tok_gen2.slot_id, 0);
+        assert_eq!(tok_gen2.generation, 2);
+
+        // Retire generation 2 cleanly once, then rebind slot 0 to k1 (generation 3).
+        single.retire_with_lease(tok_gen2).unwrap();
+        let tok_gen3 = single.bind_and_pin_key(k1.clone(), &good_b).unwrap();
+        assert_eq!(tok_gen3.slot_id, 0);
+        assert_eq!(tok_gen3.generation, 3);
+
+        // Arm pending_reclaim on generation 3 so any accidental decrement to 0 would immediately evict it!
+        let (rec_now, deferred) = single.notify_memory_pressure();
+        assert_eq!(rec_now, 0);
+        assert_eq!(deferred, 1);
+
+        // Late / duplicate retire for generation 2 MUST fail with StaleSnapshot and leave gen 3 untouched!
+        let stale_err = single.retire_with_lease(tok_gen2).unwrap_err();
+        assert_eq!(
+            stale_err.compose_code(),
+            Some(ComposeErrorCode::StaleSnapshot)
+        );
+        assert_eq!(single.rejected_stale_retires(), 1);
+        assert_eq!(single.active_in_flight_leases(), 1);
+        assert_eq!(single.slot_generation(0), Some(3));
+        assert_eq!(single.slot_key(0), Some(&k1));
+        assert_eq!(single.read_slot_with_lease(tok_gen3).unwrap(), good_b.as_slice());
+
+        // Reading with stale gen-2 lease is also rejected.
+        assert_eq!(
+            single.read_slot_with_lease(tok_gen2).unwrap_err().compose_code(),
+            Some(ComposeErrorCode::StaleSnapshot)
+        );
+
+        // Retiring the real gen-3 lease releases and completes the deferred reclaim cleanly.
+        single.retire_with_lease(tok_gen3).unwrap();
+        assert_eq!(single.active_in_flight_leases(), 0);
+        assert_eq!(single.resident_slot_count(), 0);
+
+        // Duplicate retire of gen-3 token is also rejected cleanly.
+        assert_eq!(
+            single.retire_with_lease(tok_gen3).unwrap_err().compose_code(),
+            Some(ComposeErrorCode::StaleSnapshot)
+        );
+        assert_eq!(single.rejected_stale_retires(), 2);
+    }
 }

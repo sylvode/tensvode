@@ -20,6 +20,9 @@ use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx};
 
+use crate::cuda_device_receipt::{
+    CudaDeferredFreeError, CudaStepControlCoordinator, CudaStepControlFrame, StagedAllocationGuard,
+};
 use crate::cuda_resident::{
     CUDA_Q4_0_BLOCK_ELEMS, CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,
     pack_f32_to_f16_le, pack_f32_transposed_to_f16_le, pack_f32_transposed_to_q4_0_split,
@@ -166,6 +169,8 @@ pub struct CudaResidentTpSession {
     p2p_mesh_enabled: bool,
     compiler_used: String,
     ranks: Vec<TpRankContext>,
+    last_step_control: Option<CudaStepControlFrame>,
+    deferred_free_errors: Vec<CudaDeferredFreeError>,
 }
 
 unsafe impl Send for CudaResidentTpSession {}
@@ -748,6 +753,8 @@ impl CudaResidentTpSession {
             p2p_mesh_enabled: full_mesh_p2p,
             compiler_used: compiled.compiler_used,
             ranks,
+            last_step_control: None,
+            deferred_free_errors: Vec::new(),
         })
     }
 
@@ -1512,9 +1519,10 @@ impl CudaResidentTpSession {
     }
 
     /// Two-phase atomic reserve-then-commit dynamic KV capacity expansion across all TP ranks
-    /// (`4,096 -> 1,048,576` tokens, `C20`/`F29`). If ANY rank fails allocation or copy, every
-    /// newly staged buffer on all earlier ranks is immediately freed on its owning `CUcontext`,
-    /// leaving every rank at its untouched prior `kv_capacity` and `pos`.
+    /// (`4,096 -> 1,048,576` tokens, `C20`/`F29`/`A3.08`). Every raw `u64` device pointer is
+    /// registered IMMEDIATELY upon allocation inside [`StagedAllocationGuard`], so any copy or
+    /// final stream-sync failure frees ALL ranks' staged allocations without leaking and records
+    /// any deferred-free errors explicitly.
     fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
         if needed_tokens <= self.kv_capacity {
             return Ok(());
@@ -1531,52 +1539,28 @@ impl CudaResidentTpSession {
             .saturating_mul(2);
         let new_bytes = new_cap.saturating_mul(local_kv_dim).saturating_mul(2);
 
-        // Phase 1: Reserve & copy on EVERY rank before freeing ANY old buffer.
+        // Phase 1: Register every allocation immediately in a context-bound RAII guard.
+        let driver_for_guard = Arc::clone(&self.driver);
+        let mut guard = StagedAllocationGuard::new(move |ctx, ptr| {
+            driver_for_guard.set_current_context(ctx)?;
+            driver_for_guard.free_device_bytes(ptr)
+        });
         let mut staged_all: Vec<Vec<(u64, u64)>> = Vec::with_capacity(self.ranks.len());
         let reserve_res: CoreResult<()> = (|| {
-            for r in &self.ranks {
+            for (rank_idx, r) in self.ranks.iter().enumerate() {
                 self.driver.set_current_context(r.ctx)?;
                 self.driver.synchronize_stream(r.stream)?;
                 let mut new_kvs = Vec::with_capacity(r.layers.len());
                 for layer in &r.layers {
-                    let nk = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            for (ak, av) in new_kvs {
-                                let _ = self.driver.free_device_bytes(ak);
-                                let _ = self.driver.free_device_bytes(av);
-                            }
-                            return Err(e);
-                        }
-                    };
-                    let nv = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            let _ = self.driver.free_device_bytes(nk);
-                            for (ak, av) in new_kvs {
-                                let _ = self.driver.free_device_bytes(ak);
-                                let _ = self.driver.free_device_bytes(av);
-                            }
-                            return Err(e);
-                        }
-                    };
+                    let nk = self.driver.alloc_device_bytes(new_bytes.max(256))?;
+                    guard.register(rank_idx, r.ctx, nk);
+                    let nv = self.driver.alloc_device_bytes(new_bytes.max(256))?;
+                    guard.register(rank_idx, r.ctx, nv);
                     if old_bytes > 0 {
-                        if let Err(e) = self
-                            .driver
-                            .memcpy_dtod_async(nk, layer.k_cache, old_bytes, r.stream)
-                            .and_then(|()| {
-                                self.driver
-                                    .memcpy_dtod_async(nv, layer.v_cache, old_bytes, r.stream)
-                            })
-                        {
-                            let _ = self.driver.free_device_bytes(nk);
-                            let _ = self.driver.free_device_bytes(nv);
-                            for (ak, av) in new_kvs {
-                                let _ = self.driver.free_device_bytes(ak);
-                                let _ = self.driver.free_device_bytes(av);
-                            }
-                            return Err(e);
-                        }
+                        self.driver
+                            .memcpy_dtod_async(nk, layer.k_cache, old_bytes, r.stream)?;
+                        self.driver
+                            .memcpy_dtod_async(nv, layer.v_cache, old_bytes, r.stream)?;
                     }
                     new_kvs.push((nk, nv));
                 }
@@ -1587,22 +1571,15 @@ impl CudaResidentTpSession {
         })();
 
         if let Err(e) = reserve_res {
-            // Atomic full-cluster rollback: free all staged buffers on every earlier rank!
-            for (rank_idx, rank_kvs) in staged_all.into_iter().enumerate() {
-                if let Some(r) = self.ranks.get(rank_idx) {
-                    let _ = self.driver.set_current_context(r.ctx);
-                    for (ak, av) in rank_kvs {
-                        let _ = self.driver.free_device_bytes(ak);
-                        let _ = self.driver.free_device_bytes(av);
-                    }
-                }
-            }
+            let free_errs = guard.rollback_now();
+            self.deferred_free_errors.extend(free_errs);
             return Err(e);
         }
 
         // Phase 2: Commit atomically across all ranks now that every rank succeeded.
-        for (r, new_kvs) in self.ranks.iter_mut().zip(staged_all) {
-            let _ = self.driver.set_current_context(r.ctx);
+        let _committed = guard.commit_and_disarm();
+        for (rank_idx, (r, new_kvs)) in self.ranks.iter_mut().zip(staged_all).enumerate() {
+            let ctx_res = self.driver.set_current_context(r.ctx);
             for (layer, (nk, nv)) in r.layers.iter_mut().zip(new_kvs) {
                 let (old_k, old_v) = (layer.k_cache, layer.v_cache);
                 layer.k_cache = nk;
@@ -1610,8 +1587,20 @@ impl CudaResidentTpSession {
                 r.allocations.retain(|&p| p != old_k && p != old_v);
                 r.allocations.push(nk);
                 r.allocations.push(nv);
-                let _ = self.driver.free_device_bytes(old_k);
-                let _ = self.driver.free_device_bytes(old_v);
+                for old_ptr in [old_k, old_v] {
+                    let free_res = match &ctx_res {
+                        Ok(()) => self.driver.free_device_bytes(old_ptr),
+                        Err(err) => Err(err.clone()),
+                    };
+                    if let Err(err) = free_res {
+                        self.deferred_free_errors.push(CudaDeferredFreeError {
+                            rank_idx,
+                            ctx: r.ctx,
+                            device_ptr: old_ptr,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
             }
             let delta = new_bytes.saturating_sub(old_bytes) * 2 * r.layers.len();
             r.vram_bytes = r.vram_bytes.saturating_add(delta);
@@ -1626,14 +1615,66 @@ impl CudaResidentTpSession {
         self.kv_capacity
     }
 
-    /// Broadcasts a Rank-0 step control decision across all TP ranks before issuing kernels (`F29`).
-    pub fn synchronize_step_control(&mut self, token_id: u32, pos: usize) -> CoreResult<()> {
-        self.ensure_kv_capacity(pos + 1)?;
-        let _ = token_id;
+    /// Returns any deferred device-pointer free errors recorded during rollback or KV rotation.
+    #[must_use]
+    pub fn deferred_free_errors(&self) -> &[CudaDeferredFreeError] {
+        &self.deferred_free_errors
+    }
+
+    /// Returns the last committed multi-rank step control frame.
+    #[must_use]
+    pub const fn last_step_control(&self) -> Option<CudaStepControlFrame> {
+        self.last_step_control
+    }
+
+    /// Validates and broadcasts `(token_id, position, route_digest, depth_cfg, epoch)` across
+    /// all TP ranks, aborting BEFORE commit on any rank divergence (`F29`/`A3.08`).
+    pub fn synchronize_step_control_frame(
+        &mut self,
+        frame: CudaStepControlFrame,
+        rank_proposals: Option<&[CudaStepControlFrame]>,
+    ) -> CoreResult<CudaStepControlFrame> {
+        frame.validate(self.spec.vocab_size, self.spec.max_seq_len)?;
+        if let Some(prev) = self.last_step_control {
+            if frame.epoch <= prev.epoch {
+                return Err(CoreError::InvalidLayout(
+                    "CudaResidentTpSession step control epoch must advance monotonically",
+                ));
+            }
+        }
+        if let Some(proposals) = rank_proposals {
+            if proposals.len() != self.tp_size {
+                return Err(CoreError::InvalidLayout(
+                    "CudaResidentTpSession rank_proposals count must match tp_size",
+                ));
+            }
+            CudaStepControlCoordinator::validate_and_broadcast(frame, proposals)?;
+        }
+        self.ensure_kv_capacity(frame.position + 1)?;
+        let payload = frame.to_le_bytes();
         for r in &self.ranks {
             self.driver.set_current_context(r.ctx)?;
+            self.driver
+                .memcpy_htod_async(r.d_step_state, &payload, r.stream)?;
             self.driver.synchronize_stream(r.stream)?;
         }
+        self.last_step_control = Some(frame);
+        Ok(frame)
+    }
+
+    /// Broadcasts a Rank-0 step control decision across all TP ranks before issuing kernels (`F29`).
+    pub fn synchronize_step_control(&mut self, token_id: u32, pos: usize) -> CoreResult<()> {
+        let next_epoch = self
+            .last_step_control
+            .map_or(1, |f| f.epoch.saturating_add(1));
+        let frame = CudaStepControlFrame {
+            token_id,
+            position: pos,
+            route_digest: 0,
+            depth_cfg: 1,
+            epoch: next_epoch,
+        };
+        let _ = self.synchronize_step_control_frame(frame, None)?;
         Ok(())
     }
 

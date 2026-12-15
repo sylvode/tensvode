@@ -441,15 +441,75 @@ impl SenseNovaLoopConfig {
             })
     }
 
-    /// Builds the ordered `(physical_layer, pass_idx)` execution schedule (56 steps for 9B).
+    /// Returns the declared loop depth policy (`FixedDepth` vs `VarLoop`) for SenseNova-Loop.
     #[must_use]
-    pub fn execution_schedule(&self) -> Vec<(usize, usize)> {
-        build_loop_schedule(
+    pub fn depth_policy(&self) -> LoopDepthPolicy {
+        let mut allowed: Vec<usize> = self
+            .loop_settings
+            .counts
+            .iter()
+            .copied()
+            .filter(|&c| c > 0)
+            .collect();
+        allowed.sort_unstable();
+        allowed.dedup();
+        if allowed.len() > 1 {
+            LoopDepthPolicy::VarLoop {
+                default_passes: self.loop_settings.eval_count,
+                allowed_depths: allowed,
+            }
+        } else {
+            LoopDepthPolicy::FixedDepth {
+                declared_passes: self.loop_settings.eval_count,
+            }
+        }
+    }
+
+    /// Resolves and strictly validates the SenseNova-Loop execution schedule for `passes`.
+    pub fn strict_execution_schedule(&self, passes: usize) -> CoreResult<LoopExecutionSchedule> {
+        self.validate()?;
+        if self.loop_settings.start == self.loop_settings.end {
+            let policy = self.depth_policy();
+            policy.validate_depth(passes)?;
+            let visits = (0..self.text_config.num_hidden_layers)
+                .map(|layer| LoopScheduleVisit {
+                    visit_index: layer,
+                    physical_layer: layer,
+                    pass: 0,
+                    depth_cfg: passes,
+                    in_loop_core: false,
+                })
+                .collect();
+            return Ok(LoopExecutionSchedule {
+                policy,
+                num_physical_layers: self.text_config.num_hidden_layers,
+                core_start: self.loop_settings.start,
+                core_end: self.loop_settings.end,
+                depth_cfg: passes,
+                visits,
+            });
+        }
+        resolve_checked_schedule(
             self.text_config.num_hidden_layers,
             self.loop_settings.start,
             self.loop_settings.end,
-            self.loop_settings.eval_count,
+            self.depth_policy(),
+            passes,
         )
+    }
+
+    /// Resolves the checked execution schedule at the configured `eval_count`.
+    pub fn resolve_checked_schedule(&self) -> CoreResult<LoopExecutionSchedule> {
+        self.strict_execution_schedule(self.loop_settings.eval_count)
+    }
+
+    /// Builds the ordered `(physical_layer, pass_idx)` execution schedule (56 steps for 9B).
+    /// Routes through checked schedule resolution with zero silent `passes.max(1)` clamping.
+    #[must_use]
+    pub fn execution_schedule(&self) -> Vec<(usize, usize)> {
+        self.resolve_checked_schedule()
+            .map(|sched| sched.physical_pass_pairs())
+            .unwrap_or_default()
     }
 
     /// Estimates VRAM footprint (shared physical weights + per-slot KV and DeltaNet states).
@@ -742,34 +802,85 @@ impl Inkling2LoopConfig {
         self.local_layer_ids.contains(&physical_layer)
     }
 
-    /// Checked execution schedule enforcing `is_varloop`, permitted depth set, non-empty core,
-    /// and `checked_mul` overflow bounds (`F04` / `C04`).
-    pub fn checked_schedule(&self, passes: usize) -> CoreResult<Vec<(usize, usize)>> {
-        let allowed: Vec<usize> = if self.loop_config.is_varloop {
-            vec![1, 2, 3, 4, 5]
+    /// Returns the explicit depth policy distinguishing fixed-depth Inkling Mini from VarLoop.
+    #[must_use]
+    pub fn depth_policy(&self) -> LoopDepthPolicy {
+        if self.loop_config.is_varloop {
+            LoopDepthPolicy::VarLoop {
+                default_passes: self.loop_config.num_passes,
+                allowed_depths: vec![1, 2, 3, 4, 5],
+            }
         } else {
-            vec![self.loop_config.num_passes]
-        };
-        validate_loop_schedule_checked(
+            LoopDepthPolicy::FixedDepth {
+                declared_passes: self.loop_config.num_passes,
+            }
+        }
+    }
+
+    /// Strictly validates and resolves a full [`LoopExecutionSchedule`] keyed by
+    /// `(physical_layer, pass, state_kind, depth_cfg)` (`A1.09` / `C04` / `S11`).
+    pub fn strict_execution_schedule(&self, passes: usize) -> CoreResult<LoopExecutionSchedule> {
+        self.validate()?;
+        resolve_checked_schedule(
             self.num_hidden_layers,
             self.loop_config.core_start,
             self.loop_config.core_end,
-            self.loop_config.num_passes,
-            self.loop_config.is_varloop,
-            &allowed,
+            self.depth_policy(),
             passes,
         )
     }
 
-    /// Builds `(physical_layer, pass_idx)` steps: `24 + 12 * (passes - 1)` (24/36/48/60/72 for 1..5 passes).
-    #[must_use]
-    pub fn execution_schedule(&self, passes: usize) -> Vec<(usize, usize)> {
-        build_loop_schedule(
+    /// Alias for [`Self::strict_execution_schedule`] resolving a checked schedule.
+    pub fn resolve_checked_schedule(&self, passes: usize) -> CoreResult<LoopExecutionSchedule> {
+        self.strict_execution_schedule(passes)
+    }
+
+    /// Resolves a checked schedule against an explicit legal depth list for VarLoop models
+    /// (fixed-depth models still reject any depth != `loop_config.num_passes`).
+    pub fn resolve_checked_schedule_with_allowed(
+        &self,
+        allowed_depths: &[usize],
+        passes: usize,
+    ) -> CoreResult<LoopExecutionSchedule> {
+        self.validate()?;
+        let policy = if self.loop_config.is_varloop {
+            LoopDepthPolicy::VarLoop {
+                default_passes: self.loop_config.num_passes,
+                allowed_depths: allowed_depths.to_vec(),
+            }
+        } else {
+            LoopDepthPolicy::FixedDepth {
+                declared_passes: self.loop_config.num_passes,
+            }
+        };
+        resolve_checked_schedule(
             self.num_hidden_layers,
             self.loop_config.core_start,
             self.loop_config.core_end,
+            policy,
             passes,
         )
+    }
+
+    /// Checked execution schedule enforcing `is_varloop`, permitted depth set, non-empty core,
+    /// and `checked_mul` overflow bounds (`F04` / `C04`).
+    pub fn checked_execution_schedule(&self, passes: usize) -> CoreResult<Vec<(usize, usize)>> {
+        self.strict_execution_schedule(passes)
+            .map(|sched| sched.physical_pass_pairs())
+    }
+
+    /// Checked execution schedule enforcing `is_varloop`, permitted depth set, non-empty core,
+    /// and `checked_mul` overflow bounds (`F04` / `C04`).
+    pub fn checked_schedule(&self, passes: usize) -> CoreResult<Vec<(usize, usize)>> {
+        self.checked_execution_schedule(passes)
+    }
+
+    /// Builds `(physical_layer, pass_idx)` steps: `24 + 12 * (passes - 1)` (24/36/48/60/72 for 1..5 passes).
+    /// Consolidated onto the checked schedule path: rejects illegal depths (including `0` and
+    /// fixed-depth overrides) instead of silently clamping via `passes.max(1)` (`C04`).
+    #[must_use]
+    pub fn execution_schedule(&self, passes: usize) -> Vec<(usize, usize)> {
+        self.checked_execution_schedule(passes).unwrap_or_default()
     }
 
     /// Estimates VRAM footprint for the requested pass count and context length.
@@ -854,6 +965,380 @@ fn build_sn_layer_types(
         .collect()
 }
 
+/// Explicit depth policy separating fixed-depth models (e.g., Inkling-2-Mini) from
+/// variable-depth models (e.g., TML-d24-varloop-research) (`A1.09` / `C04`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum LoopDepthPolicy {
+    /// Fixed depth: rejects any requested depth other than `declared_passes`.
+    FixedDepth { declared_passes: usize },
+    /// Variable depth: accepts only depths explicitly listed in `allowed_depths`.
+    VarLoop {
+        default_passes: usize,
+        allowed_depths: Vec<usize>,
+    },
+}
+
+impl LoopDepthPolicy {
+    /// Returns true if this policy locks execution to a single fixed depth.
+    #[must_use]
+    pub const fn is_fixed(&self) -> bool {
+        matches!(self, Self::FixedDepth { .. })
+    }
+
+    /// Returns the default/declared pass count for this policy.
+    #[must_use]
+    pub const fn default_passes(&self) -> usize {
+        match self {
+            Self::FixedDepth { declared_passes } => *declared_passes,
+            Self::VarLoop { default_passes, .. } => *default_passes,
+        }
+    }
+
+    /// Returns the explicit set of permitted loop depths.
+    #[must_use]
+    pub fn allowed_depths(&self) -> Vec<usize> {
+        match self {
+            Self::FixedDepth { declared_passes } => vec![*declared_passes],
+            Self::VarLoop { allowed_depths, .. } => allowed_depths.clone(),
+        }
+    }
+
+    /// Strictly validates `requested_passes` against this policy without silent clamping.
+    pub fn validate_depth(&self, requested_passes: usize) -> CoreResult<()> {
+        if requested_passes == 0 {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                    "",
+                    Some("loop_region".to_string()),
+                    Some("passes".to_string()),
+                    ">= 1",
+                    "0",
+                    "requested loop pass count must be >= 1",
+                ),
+            ));
+        }
+        match self {
+            Self::FixedDepth { declared_passes } => {
+                if *declared_passes == 0 || requested_passes != *declared_passes {
+                    return Err(CoreError::compose(
+                        tensvode_core_error::ComposeDiagnostic::new(
+                            tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                            "",
+                            Some("loop_region".to_string()),
+                            Some("passes".to_string()),
+                            format!("fixed metadata depth {declared_passes}"),
+                            requested_passes.to_string(),
+                            "fixed-depth models reject any depth different from declared passes",
+                        ),
+                    ));
+                }
+            }
+            Self::VarLoop {
+                default_passes,
+                allowed_depths,
+            } => {
+                if allowed_depths.is_empty()
+                    || allowed_depths.contains(&0)
+                    || *default_passes == 0
+                {
+                    return Err(CoreError::compose(
+                        tensvode_core_error::ComposeDiagnostic::new(
+                            tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                            "",
+                            Some("loop_region".to_string()),
+                            Some("allowed_depths".to_string()),
+                            "non-empty positive allowed depth list",
+                            format!("{allowed_depths:?} (default={default_passes})"),
+                            "varloop models must declare an explicit non-empty set of legal depths >= 1",
+                        ),
+                    ));
+                }
+                if !allowed_depths.contains(&requested_passes) {
+                    return Err(CoreError::compose(
+                        tensvode_core_error::ComposeDiagnostic::new(
+                            tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                            "",
+                            Some("loop_region".to_string()),
+                            Some("passes".to_string()),
+                            format!("one of {allowed_depths:?}"),
+                            requested_passes.to_string(),
+                            "choose a loop depth explicitly present in the model's legal depth set",
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Distinct per-visit runtime state slot kinds for looped Transformer layers (`A1.09` / `S11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LoopStateKind {
+    KvCache,
+    ShortConv,
+    AttnResBlock,
+    LoopMessage,
+    LinearRecurrent,
+}
+
+/// Canonical state slot key preventing visit-index collisions across physical layers, loop passes,
+/// state kinds, and active depth configurations (`S11`: depth-1 visit-18 layer 18 vs depth-2
+/// visit-18 pass-2 layer 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LoopStateSlotKey {
+    pub physical_layer: usize,
+    pub pass: usize,
+    pub state_kind: LoopStateKind,
+    pub depth_cfg: usize,
+}
+
+impl LoopStateSlotKey {
+    /// Rejects cross-layer, cross-pass, cross-kind, or cross-depth state slot aliasing (`S11`).
+    pub fn assert_compatible(existing: Self, incoming: Self) -> CoreResult<()> {
+        if existing != incoming {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::StateIncompatible,
+                    "",
+                    Some(format!(
+                        "layer.{}.pass.{}",
+                        incoming.physical_layer, incoming.pass
+                    )),
+                    Some(format!("{:?}", incoming.state_kind)),
+                    format!(
+                        "(layer={}, pass={}, kind={:?}, depth={})",
+                        existing.physical_layer,
+                        existing.pass,
+                        existing.state_kind,
+                        existing.depth_cfg
+                    ),
+                    format!(
+                        "(layer={}, pass={}, kind={:?}, depth={})",
+                        incoming.physical_layer,
+                        incoming.pass,
+                        incoming.state_kind,
+                        incoming.depth_cfg
+                    ),
+                    "key KV/recurrent state slots by (physical_layer, pass, state_kind, depth_cfg) and never reuse across layers or depths",
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One scheduled physical-layer visit inside a checked [`LoopExecutionSchedule`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LoopScheduleVisit {
+    pub visit_index: usize,
+    pub physical_layer: usize,
+    pub pass: usize,
+    pub depth_cfg: usize,
+    pub in_loop_core: bool,
+}
+
+impl LoopScheduleVisit {
+    /// Returns the collision-free [`LoopStateSlotKey`] for this visit and state kind.
+    #[must_use]
+    pub const fn state_slot_key(self, state_kind: LoopStateKind) -> LoopStateSlotKey {
+        LoopStateSlotKey {
+            physical_layer: self.physical_layer,
+            pass: self.pass,
+            state_kind,
+            depth_cfg: self.depth_cfg,
+        }
+    }
+}
+
+/// Validated looped execution schedule carrying explicit depth policy and collision-free
+/// `(physical_layer, pass, state_kind, depth_cfg)` state slot bindings (`A1.09` / `C04` / `S11`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopExecutionSchedule {
+    pub policy: LoopDepthPolicy,
+    pub num_physical_layers: usize,
+    pub core_start: usize,
+    pub core_end: usize,
+    pub depth_cfg: usize,
+    pub visits: Vec<LoopScheduleVisit>,
+}
+
+impl LoopExecutionSchedule {
+    /// Strictly validates bounds, depth policy, and arithmetic overflow before building the schedule.
+    pub fn resolve_checked(
+        num_layers: usize,
+        core_start: usize,
+        core_end: usize,
+        policy: LoopDepthPolicy,
+        requested_passes: usize,
+    ) -> CoreResult<Self> {
+        if num_layers == 0 || core_start >= core_end || core_end > num_layers {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                    "",
+                    Some("loop_region".to_string()),
+                    Some("core_bounds".to_string()),
+                    format!("0 <= start < end <= {num_layers}"),
+                    format!("[{core_start}, {core_end}) of {num_layers}"),
+                    "provide a non-empty loop core strictly inside physical layers",
+                ),
+            ));
+        }
+        policy.validate_depth(requested_passes)?;
+        let core_len = core_end - core_start;
+        let total_steps = core_len
+            .checked_mul(requested_passes)
+            .and_then(|v| v.checked_add(core_start))
+            .and_then(|v| v.checked_add(num_layers - core_end))
+            .ok_or_else(|| {
+                CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                    "",
+                    Some("loop_region".to_string()),
+                    Some("effective_layers".to_string()),
+                    "non-overflowing effective layer count",
+                    format!("core_len={core_len} * passes={requested_passes}"),
+                    "reduce requested_passes to avoid effective layer overflow",
+                ))
+            })?;
+
+        let mut visits = Vec::with_capacity(total_steps);
+        let mut visit_index = 0_usize;
+        for layer in 0..core_start {
+            visits.push(LoopScheduleVisit {
+                visit_index,
+                physical_layer: layer,
+                pass: 0,
+                depth_cfg: requested_passes,
+                in_loop_core: false,
+            });
+            visit_index += 1;
+        }
+        for pass_idx in 0..requested_passes {
+            for layer in core_start..core_end {
+                visits.push(LoopScheduleVisit {
+                    visit_index,
+                    physical_layer: layer,
+                    pass: pass_idx,
+                    depth_cfg: requested_passes,
+                    in_loop_core: true,
+                });
+                visit_index += 1;
+            }
+        }
+        for layer in core_end..num_layers {
+            visits.push(LoopScheduleVisit {
+                visit_index,
+                physical_layer: layer,
+                pass: 0,
+                depth_cfg: requested_passes,
+                in_loop_core: false,
+            });
+            visit_index += 1;
+        }
+        Ok(Self {
+            policy,
+            num_physical_layers: num_layers,
+            core_start,
+            core_end,
+            depth_cfg: requested_passes,
+            visits,
+        })
+    }
+
+    #[must_use]
+    pub fn visit_count(&self) -> usize {
+        self.visits.len()
+    }
+
+    #[must_use]
+    pub fn physical_pass_pairs(&self) -> Vec<(usize, usize)> {
+        self.visits
+            .iter()
+            .map(|v| (v.physical_layer, v.pass))
+            .collect()
+    }
+
+    #[must_use]
+    pub fn visit_at(&self, visit_index: usize) -> Option<&LoopScheduleVisit> {
+        self.visits.get(visit_index)
+    }
+
+    /// Returns the state slot key for `visit_index`, rejecting out-of-bounds visit indices.
+    pub fn state_slot_key(
+        &self,
+        visit_index: usize,
+        state_kind: LoopStateKind,
+    ) -> CoreResult<LoopStateSlotKey> {
+        let visit = self.visits.get(visit_index).ok_or_else(|| {
+            CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
+                tensvode_core_error::ComposeErrorCode::StateIncompatible,
+                "",
+                Some("loop_schedule".to_string()),
+                Some("visit_index".to_string()),
+                format!("< {}", self.visits.len()),
+                visit_index.to_string(),
+                "index state slots using a valid visit index in the resolved schedule",
+            ))
+        })?;
+        Ok(visit.state_slot_key(state_kind))
+    }
+
+    /// Returns the state slot key for `(physical_layer, pass)`, validating that the pair
+    /// actually exists in this schedule.
+    pub fn state_slot_key_for_layer_pass(
+        &self,
+        physical_layer: usize,
+        pass: usize,
+        state_kind: LoopStateKind,
+    ) -> CoreResult<LoopStateSlotKey> {
+        let visit = self
+            .visits
+            .iter()
+            .find(|v| v.physical_layer == physical_layer && v.pass == pass)
+            .ok_or_else(|| {
+                CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::StateIncompatible,
+                    "",
+                    Some(format!("layer.{physical_layer}.pass.{pass}")),
+                    Some(format!("{state_kind:?}")),
+                    format!("scheduled (physical_layer, pass) at depth={}", self.depth_cfg),
+                    format!("({physical_layer}, {pass}) not present in schedule"),
+                    "bind state slots only for (physical_layer, pass) pairs present in the active schedule",
+                ))
+            })?;
+        Ok(visit.state_slot_key(state_kind))
+    }
+
+    /// Enumerates all state slot keys for `state_kind` in scheduled visit order.
+    #[must_use]
+    pub fn state_slot_keys(&self, state_kind: LoopStateKind) -> Vec<LoopStateSlotKey> {
+        self.visits
+            .iter()
+            .map(|v| v.state_slot_key(state_kind))
+            .collect()
+    }
+}
+
+/// Resolves and strictly validates a [`LoopExecutionSchedule`] under an explicit [`LoopDepthPolicy`].
+pub fn resolve_checked_schedule(
+    num_layers: usize,
+    core_start: usize,
+    core_end: usize,
+    policy: LoopDepthPolicy,
+    requested_passes: usize,
+) -> CoreResult<LoopExecutionSchedule> {
+    LoopExecutionSchedule::resolve_checked(
+        num_layers,
+        core_start,
+        core_end,
+        policy,
+        requested_passes,
+    )
+}
+
 /// Strictly validates loop schedule parameters and constructs `(physical_layer, pass_idx)`
 /// steps without silent `.max(1)` clamping (`F04` / `C04`).
 pub fn validate_loop_schedule_checked(
@@ -865,111 +1350,31 @@ pub fn validate_loop_schedule_checked(
     allowed_passes: &[usize],
     requested_passes: usize,
 ) -> CoreResult<Vec<(usize, usize)>> {
-    if num_layers == 0 || start >= end || end > num_layers {
-        return Err(CoreError::compose(
-            tensvode_core_error::ComposeDiagnostic::new(
-                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
-                "",
-                Some("loop_region".to_string()),
-                Some("core_bounds".to_string()),
-                format!("0 <= start < end <= {num_layers}"),
-                format!("[{start}, {end}) of {num_layers}"),
-                "provide a non-empty loop core strictly inside physical layers",
-            ),
-        ));
-    }
-    if requested_passes == 0 {
-        return Err(CoreError::compose(
-            tensvode_core_error::ComposeDiagnostic::new(
-                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
-                "",
-                Some("loop_region".to_string()),
-                Some("passes".to_string()),
-                ">= 1",
-                "0",
-                "requested loop pass count must be >= 1",
-            ),
-        ));
-    }
-    if !is_varying && requested_passes != default_passes {
-        return Err(CoreError::compose(
-            tensvode_core_error::ComposeDiagnostic::new(
-                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
-                "",
-                Some("loop_region".to_string()),
-                Some("passes".to_string()),
-                format!("fixed metadata depth {default_passes}"),
-                requested_passes.to_string(),
-                "fixed-depth Inkling models reject deviating from metadata loop.count",
-            ),
-        ));
-    }
-    if !allowed_passes.is_empty() && !allowed_passes.contains(&requested_passes) {
-        return Err(CoreError::compose(
-            tensvode_core_error::ComposeDiagnostic::new(
-                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
-                "",
-                Some("loop_region".to_string()),
-                Some("passes".to_string()),
-                format!("one of {allowed_passes:?}"),
-                requested_passes.to_string(),
-                "choose a loop depth within the model's permitted depth set",
-            ),
-        ));
-    }
-    let core_len = end - start;
-    let total_steps = core_len
-        .checked_mul(requested_passes)
-        .and_then(|v| v.checked_add(start))
-        .and_then(|v| v.checked_add(num_layers - end))
-        .ok_or_else(|| {
-            CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
-                tensvode_core_error::ComposeErrorCode::DepthUnsupported,
-                "",
-                Some("loop_region".to_string()),
-                Some("effective_layers".to_string()),
-                "non-overflowing effective layer count",
-                format!("core_len={core_len} * passes={requested_passes}"),
-                "reduce requested_passes to avoid effective layer overflow",
-            ))
-        })?;
-    let mut sched = Vec::with_capacity(total_steps);
-    for layer in 0..start {
-        sched.push((layer, 0));
-    }
-    for pass_idx in 0..requested_passes {
-        for layer in start..end {
-            sched.push((layer, pass_idx));
+    let policy = if is_varying {
+        LoopDepthPolicy::VarLoop {
+            default_passes,
+            allowed_depths: allowed_passes.to_vec(),
         }
-    }
-    for layer in end..num_layers {
-        sched.push((layer, 0));
-    }
-    Ok(sched)
-}
-
-fn build_loop_schedule(
-    num_layers: usize,
-    start: usize,
-    end: usize,
-    passes: usize,
-) -> Vec<(usize, usize)> {
-    let s = start.min(num_layers);
-    let e = end.min(num_layers).max(s);
-    let p = passes.max(1);
-    let mut sched = Vec::with_capacity(s + (e - s) * p + (num_layers - e));
-    for layer in 0..s {
-        sched.push((layer, 0));
-    }
-    for pass_idx in 0..p {
-        for layer in s..e {
-            sched.push((layer, pass_idx));
+    } else {
+        if !allowed_passes.is_empty() && !allowed_passes.contains(&requested_passes) {
+            return Err(CoreError::compose(
+                tensvode_core_error::ComposeDiagnostic::new(
+                    tensvode_core_error::ComposeErrorCode::DepthUnsupported,
+                    "",
+                    Some("loop_region".to_string()),
+                    Some("passes".to_string()),
+                    format!("one of {allowed_passes:?}"),
+                    requested_passes.to_string(),
+                    "choose a loop depth within the model's permitted depth set",
+                ),
+            ));
         }
-    }
-    for layer in e..num_layers {
-        sched.push((layer, 0));
-    }
-    sched
+        LoopDepthPolicy::FixedDepth {
+            declared_passes: default_passes,
+        }
+    };
+    let sched = resolve_checked_schedule(num_layers, start, end, policy, requested_passes)?;
+    Ok(sched.physical_pass_pairs())
 }
 
 #[cfg(test)]
@@ -1086,5 +1491,200 @@ mod tests {
         let v5 = cfg.estimate_vram_bytes(5, 4.5, 4096, 2);
         assert_eq!(v3.weight_bytes, v5.weight_bytes);
         assert!(v5.kv_cache_bytes > v3.kv_cache_bytes);
+    }
+
+    #[test]
+    fn t_a1_09_config_pos() {
+        use std::collections::BTreeSet;
+
+        // 1) FixedDepth Mini accepts declared depth 3 and builds exact 48-visit schedule.
+        let mini = Inkling2LoopConfig::inkling2_mini();
+        assert_eq!(
+            mini.depth_policy(),
+            LoopDepthPolicy::FixedDepth { declared_passes: 3 }
+        );
+        assert!(mini.depth_policy().is_fixed());
+        let s_mini = mini.strict_execution_schedule(3).unwrap();
+        assert_eq!(s_mini.visit_count(), 48);
+        assert_eq!(s_mini.depth_cfg, 3);
+        assert_eq!(
+            mini.resolve_checked_schedule(3).unwrap().physical_pass_pairs(),
+            mini.checked_execution_schedule(3).unwrap()
+        );
+        assert_eq!(mini.execution_schedule(3).len(), 48);
+
+        // 2) VarLoop accepts every explicitly listed legal depth 1..=5 cleanly.
+        let varloop = Inkling2LoopConfig::tml_d24_varloop_research();
+        assert!(!varloop.depth_policy().is_fixed());
+        assert_eq!(varloop.depth_policy().allowed_depths(), vec![1, 2, 3, 4, 5]);
+        let mut all_slot_keys = BTreeSet::new();
+        for (passes, expected_visits) in [(1, 24), (2, 36), (3, 48), (4, 60), (5, 72)] {
+            let sched = varloop.strict_execution_schedule(passes).unwrap();
+            assert_eq!(sched.visit_count(), expected_visits);
+            assert_eq!(sched.depth_cfg, passes);
+            for kind in [LoopStateKind::KvCache, LoopStateKind::ShortConv] {
+                let keys = sched.state_slot_keys(kind);
+                assert_eq!(keys.len(), expected_visits);
+                for key in keys {
+                    assert!(
+                        all_slot_keys.insert(key),
+                        "duplicate LoopStateSlotKey across schedules: {key:?}"
+                    );
+                }
+            }
+        }
+
+        // 3) S11 visit-18 collision prevention: depth 1 visit 18 is physical layer 18 pass 0;
+        // depth 2 visit 18 is physical layer 6 pass 1 (2nd pass). Keys are strictly distinct!
+        let d1 = varloop.strict_execution_schedule(1).unwrap();
+        let d2 = varloop.strict_execution_schedule(2).unwrap();
+        let k_d1_v18 = d1.state_slot_key(18, LoopStateKind::KvCache).unwrap();
+        let k_d2_v18 = d2.state_slot_key(18, LoopStateKind::KvCache).unwrap();
+        assert_eq!(k_d1_v18.physical_layer, 18);
+        assert_eq!(k_d1_v18.pass, 0);
+        assert_eq!(k_d1_v18.depth_cfg, 1);
+        assert_eq!(k_d2_v18.physical_layer, 6);
+        assert_eq!(k_d2_v18.pass, 1);
+        assert_eq!(k_d2_v18.depth_cfg, 2);
+        assert_ne!(k_d1_v18, k_d2_v18);
+
+        // Same (physical_layer=6, pass=0) across depth 1 vs depth 2 is isolated by depth_cfg.
+        let k_d1_l6 = d1
+            .state_slot_key_for_layer_pass(6, 0, LoopStateKind::KvCache)
+            .unwrap();
+        let k_d2_l6 = d2
+            .state_slot_key_for_layer_pass(6, 0, LoopStateKind::KvCache)
+            .unwrap();
+        assert_ne!(k_d1_l6, k_d2_l6);
+        LoopStateSlotKey::assert_compatible(k_d1_l6, k_d1_l6).unwrap();
+
+        // 4) Custom VarLoop allowed list accepts explicitly listed depths.
+        let custom = varloop
+            .resolve_checked_schedule_with_allowed(&[2, 4], 4)
+            .unwrap();
+        assert_eq!(custom.visit_count(), 60);
+
+        // 5) SenseNova-Loop checked schedule resolves cleanly to 56 steps.
+        let sn = SenseNovaLoopConfig::sensenova_loop_9b();
+        let sn_sched = sn.resolve_checked_schedule().unwrap();
+        assert_eq!(sn_sched.visit_count(), 56);
+        assert_eq!(
+            sn_sched.policy,
+            LoopDepthPolicy::FixedDepth { declared_passes: 2 }
+        );
+    }
+
+    #[test]
+    fn t_a1_09_config_neg() {
+        use tensvode_core_error::ComposeErrorCode;
+
+        let mini = Inkling2LoopConfig::inkling2_mini();
+        let varloop = Inkling2LoopConfig::tml_d24_varloop_research();
+
+        // 1) C04 regression: execution_schedule(0) must NEVER clamp 0 -> 1 and return 24 visits!
+        assert!(varloop.execution_schedule(0).is_empty());
+        assert!(mini.execution_schedule(0).is_empty());
+        assert_eq!(
+            varloop
+                .strict_execution_schedule(0)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+        assert_eq!(
+            mini.checked_execution_schedule(0)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+
+        // 2) FixedDepth Mini rejects any depth != declared (3), both via strict API and execution_schedule.
+        for bad_depth in [1_usize, 2, 4, 5] {
+            assert_eq!(
+                mini.strict_execution_schedule(bad_depth)
+                    .unwrap_err()
+                    .compose_code(),
+                Some(ComposeErrorCode::DepthUnsupported)
+            );
+            assert!(mini.execution_schedule(bad_depth).is_empty());
+        }
+
+        // 3) VarLoop rejects unlisted depths, empty allowed sets, and arithmetic overflow.
+        for bad_depth in [0_usize, 6, 99, usize::MAX] {
+            assert_eq!(
+                varloop
+                    .resolve_checked_schedule(bad_depth)
+                    .unwrap_err()
+                    .compose_code(),
+                Some(ComposeErrorCode::DepthUnsupported)
+            );
+        }
+        assert_eq!(
+            varloop
+                .resolve_checked_schedule_with_allowed(&[2, 4], 3)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+        assert_eq!(
+            varloop
+                .resolve_checked_schedule_with_allowed(&[], 3)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+        assert_eq!(
+            resolve_checked_schedule(
+                24,
+                6,
+                18,
+                LoopDepthPolicy::VarLoop {
+                    default_passes: 3,
+                    allowed_depths: vec![usize::MAX],
+                },
+                usize::MAX,
+            )
+            .unwrap_err()
+            .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+        assert_eq!(
+            resolve_checked_schedule(
+                24,
+                18,
+                18,
+                LoopDepthPolicy::FixedDepth { declared_passes: 3 },
+                3,
+            )
+            .unwrap_err()
+            .compose_code(),
+            Some(ComposeErrorCode::DepthUnsupported)
+        );
+
+        // 4) S11 cross-layer / cross-pass / cross-depth visit-18 slot reuse MUST be rejected!
+        let d1 = varloop.strict_execution_schedule(1).unwrap();
+        let d2 = varloop.strict_execution_schedule(2).unwrap();
+        let k_d1_v18 = d1.state_slot_key(18, LoopStateKind::KvCache).unwrap();
+        let k_d2_v18 = d2.state_slot_key(18, LoopStateKind::KvCache).unwrap();
+        assert_eq!(
+            LoopStateSlotKey::assert_compatible(k_d1_v18, k_d2_v18)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::StateIncompatible)
+        );
+        let k_d1_l6_kv = d1.state_slot_key(6, LoopStateKind::KvCache).unwrap();
+        let k_d1_l6_sc = d1.state_slot_key(6, LoopStateKind::ShortConv).unwrap();
+        assert_eq!(
+            LoopStateSlotKey::assert_compatible(k_d1_l6_kv, k_d1_l6_sc)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::StateIncompatible)
+        );
+        assert_eq!(
+            d1.state_slot_key_for_layer_pass(6, 1, LoopStateKind::KvCache)
+                .unwrap_err()
+                .compose_code(),
+            Some(ComposeErrorCode::StateIncompatible)
+        );
     }
 }

@@ -46,9 +46,21 @@ fn required_string(doc: &DocValue, key: &str) -> CoreResult<String> {
 }
 
 fn next_id(doc: &DocValue) -> CoreResult<Option<String>> {
-    match doc.get("next_state_id") {
-        None | Some(DocValue::Null) => Ok(None),
-        Some(_) => required_string(doc, "next_state_id").map(Some),
+    let from_state = match doc.get("next_state_id") {
+        None | Some(DocValue::Null) => None,
+        Some(_) => Some(required_string(doc, "next_state_id")?),
+    };
+    let from_step = match doc.get("next_step_id") {
+        None | Some(DocValue::Null) => None,
+        Some(_) => Some(required_string(doc, "next_step_id")?),
+    };
+    match (from_state, from_step) {
+        (Some(a), Some(b)) if a != b => Err(CoreError::Config(
+            "conflicting next_state_id and next_step_id in decision step",
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
     }
 }
 

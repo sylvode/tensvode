@@ -1,5 +1,12 @@
 //! `tensvode-trainer-eval` — Security evaluation metrics including exact Clopper-Pearson
-//! upper confidence bound (`n >= 2,995` statistical sample-size gate for `FPR <= 0.1%` at 95% CI).
+//! upper confidence bound (`n >= 2,995` statistical sample-size gate for `FPR <= 0.1%` at 95% CI)
+//! and native modular ablation suite comparison (`B1.09`).
+
+pub mod modular_ablation;
+pub use modular_ablation::{
+    AblationArm, AblationArmRecord, BudgetComparisonView, CausalAblationVerdict,
+    DataExposureSpec, InitProvenance, ModularAblationEvaluator, ModularAblationSuiteReport,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 

@@ -1,6 +1,13 @@
 // Modified for the Tensvode 0.4 audit draft, 2026-12-15. Unreleased. See the accompanying patches.
 //! `tensvode-distillation-offline` — Compressed Top-K + residual-mass teacher distribution
-//! shard encoder & checksummed reader (`TVTKDST1`).
+//! shard encoder & checksummed reader (`TVTKDST1` & signed `TVTKDST2`).
+
+pub mod teacher_shard;
+pub use teacher_shard::{
+    MAX_TOPK_V2, TEACHER_SHARD_V2_MAGIC, TeacherPositionTargetV2, TeacherShardV2,
+    TeacherShardV2Record, TeacherTargetMode, evaluate_offline_position_kl_and_grad, hex_lower,
+    sha256_bytes,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 

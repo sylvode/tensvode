@@ -5,6 +5,27 @@ use tensvode_core_dtype::{DType, QuantFormat};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_loader_gguf::{GgufStorageType, GgufValue};
 
+pub mod bundle_export;
+pub mod channel_quant;
+pub mod subnet_extract;
+
+pub use bundle_export::{
+    BundleKind, InversePatchBundle, InversePatchKind, IsolatedVerificationReceipt,
+    RemovedTensorSlabs, RestoreReceipt, ShardRestoreSpec, StandaloneBundleManifest,
+    apply_inverse_patch_to_restore, export_standalone_bundle, verify_isolated_bundle,
+};
+pub use channel_quant::{
+    ExpertActivation, NarrowedExpertWeights, NarrowingMode, QuantLayoutId,
+    copy_or_transcode_quant_bytes, decode_quant_layout_to_f32, encode_f32_to_quant_layout,
+    encode_tv_q4_0_adjacent, eval_expert_forward_reference, narrow_expert_channels,
+    transcode_q4_0_gguf_to_tv, transcode_q4_0_tv_to_gguf,
+};
+pub use subnet_extract::{
+    ExtractedSubnetBundle, IsolatedSubnetRuntime, SubnetForwardPair, TrainedSharedExpert,
+    TrainedSupernetExpert, TrainedSupernetPool, extract_subnet_bundle,
+    reinsert_subnet_experts_into_target, reload_isolated_subnet,
+};
+
 #[derive(Clone, Debug)]
 struct PendingGgufTensor {
     name: String,

@@ -21,6 +21,13 @@ pub struct Inkling2SiteWriteback {
     pub delta_vec: Vec<f32>,
 }
 
+/// Snapshot of [`Inkling2HostTapCollector`] state for atomic step rollback on tap overflow (`A1.09`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TapCollectorSnapshot {
+    pub captured_len: usize,
+    pub total_bytes_captured: usize,
+}
+
 /// Bounded host-side collector capturing Inkling 2 activations across the 4 canonical sites.
 #[derive(Clone, Debug)]
 pub struct Inkling2HostTapCollector {
@@ -136,6 +143,29 @@ impl Inkling2HostTapCollector {
             });
         }
         Ok(())
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> TapCollectorSnapshot {
+        TapCollectorSnapshot {
+            captured_len: self.captured.len(),
+            total_bytes_captured: self.total_bytes_captured,
+        }
+    }
+
+    /// Atomically rolls back any taps captured during a failed step so zero partial taps remain.
+    pub fn rollback_to(&mut self, snap: TapCollectorSnapshot) {
+        self.captured.truncate(snap.captured_len);
+        self.total_bytes_captured = snap.total_bytes_captured;
+    }
+
+    /// Returns ONLY the tensors captured since `start_len` (step-delta without cumulative leakage).
+    #[must_use]
+    pub fn step_delta(&self, start_len: usize) -> Vec<ObservedTensor> {
+        if start_len >= self.captured.len() {
+            return Vec::new();
+        }
+        self.captured[start_len..].to_vec()
     }
 
     #[must_use]

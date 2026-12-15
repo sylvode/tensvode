@@ -234,7 +234,7 @@ pub fn run_bootstrap_strict_cli(args: &[String]) -> CoreResult<String> {
                 "null".to_string()
             };
             let boot_json = format!(
-                "{{\"schema_version\":\"tv-bootstrap-v2\",\"run_id\":\"{}\",\"decision_sha256\":\"{}\",\"outcomes_sha256\":\"{}\",\"manifest_sha256\":\"{}\",\"raw_records\":{},\"duplicate_rows_rejected\":{},\"unique_task_trials\":{},\"unique_tasks\":{},\"independent_clusters\":{},\"min_independent_clusters\":{},\"both_pass\":{},\"cand_only\":{},\"base_only\":{},\"both_fail\":{},\"base_rate\":{:.6},\"cand_rate\":{:.6},\"delta_pp\":{:.4},\"ci95_low_pp\":{},\"ci95_high_pp\":{:.4},\"bootstrap_iters\":{},\"seed\":{},\"min_delta_pp\":{:.4},\"meets_cluster_floor\":{},\"meets_gain_threshold\":{},\"blind_gain_proven\":{}}}\n",
+                "{{\"schema_version\":\"tv-bootstrap-v2\",\"run_id\":\"{}\",\"decision_sha256\":\"{}\",\"outcomes_sha256\":\"{}\",\"manifest_sha256\":\"{}\",\"raw_records\":{},\"duplicate_rows_rejected\":{},\"unique_task_trials\":{},\"unique_tasks\":{},\"independent_clusters\":{},\"min_independent_clusters\":{},\"both_pass\":{},\"cand_only\":{},\"base_only\":{},\"both_fail\":{},\"base_rate\":{:.6},\"cand_rate\":{:.6},\"row_weighted_delta_pp\":{:.4},\"project_equal_weight_delta_pp\":{:.4},\"delta_pp\":{:.4},\"ci95_low_pp\":{},\"ci95_high_pp\":{:.4},\"bootstrap_iters\":{},\"seed\":{},\"min_delta_pp\":{:.4},\"meets_cluster_floor\":{},\"meets_gain_threshold\":{},\"blind_gain_proven\":{}}}\n",
                 run_id,
                 bundle_sha,
                 outcomes_sha256,
@@ -251,6 +251,8 @@ pub fn run_bootstrap_strict_cli(args: &[String]) -> CoreResult<String> {
                 rep.both_fail,
                 rep.base_rate,
                 rep.cand_rate,
+                rep.row_weighted_delta_pp,
+                rep.project_equal_weight_delta_pp,
                 rep.delta_pp,
                 ci_lo_json,
                 rep.ci95_high_pp,

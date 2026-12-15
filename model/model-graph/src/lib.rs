@@ -1,9 +1,17 @@
 //! `tensvode-model-graph` — Lightweight `OpRecorder` execution DAG supporting topological validation,
-//! linear-scan static activation buffer reuse planning, and checked single-consumer fusion analysis.
+//! linear-scan static activation buffer reuse planning, aligned async-fence storage planning,
+//! and checked single-consumer fusion analysis.
+
+pub mod storage_plan;
+
+pub use storage_plan::{
+    AlignedStoragePlan, AsyncEventFence, BufferReuseAudit, SlotAllocation, TensorStorageSpec,
+    plan_aligned_storage, verify_storage_plan_safety,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use tensvode_backend_core::{LogicalOpKind, OpRecorder};
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RecordedNode {
@@ -222,14 +230,42 @@ impl TracedModelGraph {
         self.plan_static_workspace_slots_with_pins(&pinned, &BTreeMap::new())
     }
 
+    /// Verifies acyclic SSA invariants PLUS topological execution ordering (rejects any forward
+    /// reference to a tensor produced by a downstream node).
+    pub fn validate_topological_ssa_order(&self) -> CoreResult<()> {
+        self.validate_ssa_dag()?;
+        let mut producer_of: BTreeMap<u64, usize> = BTreeMap::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            producer_of.insert(node.output, idx);
+        }
+        for (dst, node) in self.nodes.iter().enumerate() {
+            for &inp in &node.inputs {
+                if let Some(&src) = producer_of.get(&inp) {
+                    if src >= dst {
+                        return Err(CoreError::compose(ComposeDiagnostic::new(
+                            ComposeErrorCode::ValueUnknown,
+                            "",
+                            Some(format!("node.{dst}")),
+                            Some(format!("tensor.{inp}")),
+                            format!("producer step < consumer step ({dst})"),
+                            format!("forward reference to tensor {inp} produced at step {src}"),
+                            "topologically order producer nodes strictly before their consumers",
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Extended liveness planner preserving ALL externally pinned outputs (taps, multiple heads,
-    /// backward-retained activations) and cross-stream async DtoH fence lifetimes (`F08` / `C07`).
+    /// backward-retained activations) and cross-stream async DtoH fence lifetimes (`F08` / `C07` / `A1.04`).
     pub fn plan_static_workspace_slots_with_pins(
         &self,
         pinned_outputs: &[u64],
         event_fence_steps: &BTreeMap<u64, usize>,
     ) -> CoreResult<StaticMemoryPlan> {
-        self.validate_ssa_dag()?;
+        self.validate_topological_ssa_order()?;
         if self.nodes.is_empty() {
             return Ok(StaticMemoryPlan {
                 peak_concurrent_slots: 0,
@@ -290,7 +326,9 @@ impl TracedModelGraph {
         })
     }
 
-    /// Computes byte-level peak workspace footprint honoring pinned outputs and event fences (`C07`).
+    /// Computes byte-level peak workspace footprint honoring pinned outputs and event fences (`C07` / `A1.04`).
+    ///
+    /// Strictly rejects any produced tensor missing from `tensor_bytes` or having `0` bytes.
     pub fn plan_workspace_bytes(
         &self,
         pinned_outputs: &[u64],
@@ -300,7 +338,28 @@ impl TracedModelGraph {
         let plan = self.plan_static_workspace_slots_with_pins(pinned_outputs, event_fence_steps)?;
         let mut slot_max_bytes: BTreeMap<usize, usize> = BTreeMap::new();
         for (&tid, &slot) in &plan.tensor_to_physical_slot {
-            let bytes = tensor_bytes.get(&tid).copied().unwrap_or(0);
+            let Some(&bytes) = tensor_bytes.get(&tid) else {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::BudgetExceeded,
+                    "",
+                    None,
+                    Some(format!("tensor.{tid}")),
+                    "explicit positive tensor byte size",
+                    "missing byte size",
+                    "provide explicit non-zero byte sizes for every planned tensor",
+                )));
+            };
+            if bytes == 0 {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::BudgetExceeded,
+                    "",
+                    None,
+                    Some(format!("tensor.{tid}")),
+                    "byte_len > 0",
+                    "0 bytes",
+                    "unknown or zero-byte tensors cannot be planned into workspace slots",
+                )));
+            }
             let entry = slot_max_bytes.entry(slot).or_insert(0);
             if bytes > *entry {
                 *entry = bytes;
@@ -313,6 +372,25 @@ impl TracedModelGraph {
                 .ok_or(CoreError::ResourceExhausted("workspace byte budget overflow"))?;
         }
         Ok((plan, total))
+    }
+
+    /// Full rooted aligned storage planner enforcing device alignment and async event fences (`A1.04`).
+    pub fn plan_aligned_storage(
+        &self,
+        root_inputs: &[u64],
+        pinned_outputs: &[u64],
+        tensor_specs: &BTreeMap<u64, TensorStorageSpec>,
+        fences: &[AsyncEventFence],
+        base_alignment: usize,
+    ) -> CoreResult<AlignedStoragePlan> {
+        storage_plan::plan_aligned_storage(
+            self,
+            root_inputs,
+            pinned_outputs,
+            tensor_specs,
+            fences,
+            base_alignment,
+        )
     }
 }
 

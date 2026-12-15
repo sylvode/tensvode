@@ -2,9 +2,16 @@
 //! & anomaly scoring, token sequence labeling, L2-normalized embedding (`embedding_space_id`), and reranking.
 
 pub mod compose_heads;
+pub mod jepa_action;
 pub use compose_heads::{
-    CalibratedConfidenceOutput, JevCandidateScoringHead, evaluate_calibrated_confidence,
-    load_head_bundle_dir, save_head_bundle_dir,
+    CalibratedActionProbs, CalibratedConfidenceOutput, HoldoutCalibrationMetrics,
+    JevCandidateScoringHead, RawActionScores, calibrate_once, compute_holdout_calibration_metrics,
+    evaluate_calibrated_confidence, load_head_bundle_dir, save_head_bundle_dir,
+    verify_single_temperature_calibration,
+};
+pub use jepa_action::{
+    ActionConditionedJepaHead, CausalJepaTransition, JepaControlEvalReport, StopGradTargetEncoder,
+    TargetEncoderMode, WritebackSiteId, apply_validated_gated_writeback,
 };
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};

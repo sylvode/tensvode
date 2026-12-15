@@ -14,13 +14,20 @@ use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_dtype::DType;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_core_types::TokenId;
-use tensvode_model_core::{HiddenTapBuffer, HybridSecurityModel, LayerTapSpec};
+use tensvode_model_core::HybridSecurityModel;
+use tensvode_model_core::site_budget::TapBudgetLimits;
 use tensvode_model_ir::{
     EnvSnapshot, ExecutionPlan, ExecutionSite, HeadBundle, ObservedTensor, PendingStep,
     PlanExecutor, PlanReceipt, SiteStage, StateTxn, StepInputs, StepOutputs, TokenSelector,
     VerifiedGraph,
 };
 use tensvode_model_state::MaterializedModelState;
+
+use crate::tap_runtime::{
+    TapStepTelemetry, execute_step_with_tap_budget, observer_spec_to_tap_request,
+};
+
+static CPU_EXECUTOR_ID_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// In-memory zero-init gated writeback parameters applied at a declared site.
 #[derive(Clone, Debug)]
@@ -34,6 +41,8 @@ pub struct ZeroInitWritebackRuntime {
 /// CPU fine-grained reference executor backed by a real [`HybridSecurityModel`] and
 /// [`ComputeBackend`], guaranteeing exact identity recomposition equivalence and atomic rollback.
 pub struct CpuGraphPlanExecutor {
+    executor_id: u64,
+    epoch: u64,
     verified: VerifiedGraph,
     plan: ExecutionPlan,
     receipt: PlanReceipt,
@@ -45,6 +54,9 @@ pub struct CpuGraphPlanExecutor {
     writebacks: Vec<ZeroInitWritebackRuntime>,
     total_lm_head_gemv_calls: u64,
     check_env_drift: bool,
+    probes_enabled: bool,
+    tap_limits_override: Option<TapBudgetLimits>,
+    last_tap_telemetry: TapStepTelemetry,
 }
 
 impl CpuGraphPlanExecutor {
@@ -63,7 +75,11 @@ impl CpuGraphPlanExecutor {
             model.recurrent_blocks.len(),
             model.config.hidden_dim,
         );
+        let probes_enabled = !verified.spec().observers.is_empty();
+        let executor_id = CPU_EXECUTOR_ID_SEQ.fetch_add(1, Ordering::Relaxed);
         Self {
+            executor_id,
+            epoch: 0,
             verified,
             plan,
             receipt,
@@ -75,7 +91,39 @@ impl CpuGraphPlanExecutor {
             writebacks: Vec::new(),
             total_lm_head_gemv_calls: 0,
             check_env_drift: true,
+            probes_enabled,
+            tap_limits_override: None,
+            last_tap_telemetry: TapStepTelemetry::default(),
         }
+    }
+
+    /// Unique runtime identity of this executor instance.
+    #[must_use]
+    pub const fn executor_id(&self) -> u64 {
+        self.executor_id
+    }
+
+    /// Monotonic session transaction epoch incremented on commit/rollback/reset.
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Enables or disables observation probes (disabled guarantees 0 extra readback bytes).
+    pub fn set_probes_enabled(&mut self, enabled: bool) {
+        self.probes_enabled = enabled;
+    }
+
+    /// Overrides the pre-execution [`TapBudgetLimits`] enforced before staging each step.
+    pub fn set_tap_budget_limits(&mut self, limits: TapBudgetLimits) {
+        self.probes_enabled = limits.enabled;
+        self.tap_limits_override = Some(limits);
+    }
+
+    /// Returns tap telemetry counters from the most recent staged step.
+    #[must_use]
+    pub const fn last_tap_telemetry(&self) -> TapStepTelemetry {
+        self.last_tap_telemetry
     }
 
     /// Attaches a validated read-only [`HeadBundle`] (`tv-compose-head-v1`) to be evaluated on
@@ -122,11 +170,13 @@ impl StateTxn for CpuGraphPlanExecutor {
             .take()
             .ok_or(CoreError::InvalidLayout("pending step disappeared"))?;
         self.committed_state = state;
+        self.epoch = self.epoch.saturating_add(1);
         Ok(local.outputs)
     }
     fn rollback(&mut self, pending: PendingStep) -> CoreResult<()> {
         self.check_pending(&pending)?;
         self.staged_state = None;
+        self.epoch = self.epoch.saturating_add(1);
         Ok(())
     }
 }
@@ -190,43 +240,44 @@ impl PlanExecutor for CpuGraphPlanExecutor {
 
         let tokens: Vec<TokenId> = inputs.token_ids.iter().copied().map(TokenId).collect();
         let spec = self.verified.spec();
+        let compute_logits = self.plan.need_logits && !self.plan.skipped_lm_head;
 
-        // Build LayerTapSpec only when observers are declared (zero alloc when observers empty!)
-        let mut capture_layers = Vec::new();
-        let mut capture_final = false;
-        let mut max_floats = 0_usize;
-        for obs in &spec.observers {
-            if obs.site_selector == "epilogue.post_mix_norm" {
-                capture_final = true;
-            } else if let Some(rest) = obs.site_selector.strip_prefix("layer.") {
-                if let Ok(idx) = rest.parse::<usize>() {
-                    capture_layers.push(idx);
-                }
-            }
-            max_floats = max_floats.max(obs.max_total_bytes / 4);
-        }
-
-        let mut tap_buf = HiddenTapBuffer::default();
-        let tap_spec = if !spec.observers.is_empty() {
-            Some(LayerTapSpec {
-                capture_final_norm: capture_final,
-                capture_layers,
-                max_capture_floats: max_floats.max(1),
-            })
+        // Pre-execution TapBudgetPlanner validation BEFORE forward or buffer allocation (`A1.07`)!
+        let (tap_requests, tap_limits) = if !self.probes_enabled || spec.observers.is_empty() {
+            (Vec::new(), TapBudgetLimits::disabled())
         } else {
-            None
+            let mut reqs = Vec::with_capacity(spec.observers.len());
+            for obs in &spec.observers {
+                reqs.push(observer_spec_to_tap_request(obs)?);
+            }
+            let limits = if let Some(ref custom) = self.tap_limits_override {
+                custom.clone()
+            } else {
+                let cap = self.plan.total_tap_budget_bytes;
+                let max_raw = cap.saturating_mul(tokens.len().max(1));
+                TapBudgetLimits {
+                    enabled: true,
+                    max_raw_capture_bytes: max_raw,
+                    max_device_pool_bytes: cap,
+                    max_host_readback_bytes: cap,
+                    max_async_inflight_bytes: cap,
+                    max_global_bytes: max_raw.saturating_add(cap.saturating_mul(2)),
+                }
+            };
+            (reqs, limits)
         };
 
-        let mut ctx = ExecutionContext::eager();
-        let compute_logits = self.plan.need_logits;
-        let staged = self.model.forward_causal_staged_with_lm_option(
-            &tokens,
-            &self.committed_state,
-            tap_spec.as_ref().map(|s| (s, &mut tap_buf)),
-            compute_logits,
+        let (staged, tap_report) = execute_step_with_tap_budget(
+            self.model.as_ref(),
             self.backend.as_ref(),
-            &mut ctx,
+            &self.committed_state,
+            &tokens,
+            tokens.len(),
+            &tap_requests,
+            &tap_limits,
+            compute_logits,
         )?;
+        self.last_tap_telemetry = tap_report.telemetry;
 
         let lm_calls = if compute_logits {
             tokens.len() as u64
@@ -272,60 +323,40 @@ impl PlanExecutor for CpuGraphPlanExecutor {
             logits = Some(recomputed);
         }
 
-        // Collect bounded observer outputs honoring TokenSelector
+        // Convert planned & captured tap records into `ObservedTensor`s with exact site metadata.
         let h_dim = self.model.config.hidden_dim;
-        let mut observed = Vec::with_capacity(spec.observers.len());
-        let mut total_observed_bytes = 0_usize;
-        for obs in &spec.observers {
-            let raw_opt = if obs.site_selector == "epilogue.post_mix_norm" {
-                Some(final_hidden.as_slice())
-            } else if let Some(rest) = obs.site_selector.strip_prefix("layer.") {
-                rest.parse::<usize>()
-                    .ok()
-                    .and_then(|idx| tap_buf.layer_activations.get(&idx).map(Vec::as_slice))
+        let mut observed = Vec::with_capacity(tap_report.captures.len());
+        for cap in tap_report.captures {
+            let data_f32 = if hidden_modified && cap.site.root == "epilogue" {
+                crate::tap_runtime::apply_site_token_selector(
+                    &final_hidden,
+                    tokens.len(),
+                    tokens.len(),
+                    h_dim,
+                    cap.site.token_selector,
+                )?
             } else {
-                None
+                cap.data_f32
             };
-            if let Some(raw) = raw_opt {
-                let selected = apply_token_selector(raw, tokens.len(), h_dim, &obs.token_selector);
-                let byte_len = selected.len() * std::mem::size_of::<f32>();
-                total_observed_bytes = total_observed_bytes.saturating_add(byte_len);
-                if byte_len > obs.max_single_bytes
-                    || total_observed_bytes > obs.max_total_bytes
-                    || total_observed_bytes > self.plan.total_tap_budget_bytes
-                {
-                    return Err(CoreError::compose(ComposeDiagnostic::new(
-                        ComposeErrorCode::TapLimit,
-                        &self.plan.semantic_digest,
-                        Some(obs.id.clone()),
-                        Some(obs.site_selector.clone()),
-                        format!("<= {} bytes", obs.max_single_bytes),
-                        format!("{byte_len} bytes"),
-                        "narrow token_selector to LastValid or increase observer byte budget",
-                    )));
-                }
-                observed.push(ObservedTensor {
-                    observer_id: obs.id.clone(),
-                    site: ExecutionSite {
-                        node_id: obs.site_selector.clone(),
-                        region_id: "cpu_ref".to_string(),
-                        physical_layer: 0,
-                        pass: 0,
-                        visit: 0,
-                        stage: if obs.site_selector == "epilogue.post_mix_norm" {
-                            SiteStage::PostFinalNorm
-                        } else {
-                            SiteStage::BeforeVisit
-                        },
-                        tp_rank: None,
+            observed.push(ObservedTensor {
+                observer_id: cap.observer_id,
+                site: ExecutionSite {
+                    node_id: cap.site.base_site_key(),
+                    region_id: "cpu_ref".to_string(),
+                    physical_layer: cap.site.physical_layer.unwrap_or(0),
+                    pass: cap.site.pass,
+                    visit: cap.site.visit,
+                    stage: if cap.site.root == "epilogue" {
+                        SiteStage::PostFinalNorm
+                    } else {
+                        SiteStage::BeforeVisit
                     },
-                    dtype: DType::FP32,
-                    shape: vec![selected.len()],
-                    data_f32: selected,
-                });
-            } else if obs.on_missing == tensvode_model_ir::MissingPolicy::Error {
-                return Err(CoreError::InvalidLayout("required observer site missing"));
-            }
+                    tp_rank: cap.site.tp_rank,
+                },
+                dtype: DType::FP32,
+                shape: vec![data_f32.len()],
+                data_f32,
+            });
         }
 
         // Evaluate attached read-only HeadBundles on LastValid `epilogue.post_mix_norm`
@@ -395,6 +426,7 @@ impl PlanExecutor for CpuGraphPlanExecutor {
 
     fn reset_session(&mut self, _loop_passes: Option<usize>) -> CoreResult<()> {
         self.staged_state = None;
+        self.epoch = self.epoch.saturating_add(1);
         self.committed_state = MaterializedModelState::empty(
             self.model.gqa_blocks.len(),
             self.model.recurrent_blocks.len(),

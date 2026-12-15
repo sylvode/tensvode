@@ -252,6 +252,35 @@ impl ComposeTapeCheckpoint {
         expected_graph_digest: &str,
         expected_ckpt_sig: &str,
     ) -> CoreResult<Self> {
+        Self::load_verified_inner(path, expected_graph_digest, None, expected_ckpt_sig)
+    }
+
+    /// Loads checkpoint and verifies exact match across `graph_semantic_digest`,
+    /// `plan_digest`, `checkpoint_signature`, and [`crate::param_alias::ParamAliasTable`] bindings.
+    pub fn load_verified_with_bindings(
+        path: &Path,
+        expected_graph_digest: &str,
+        expected_plan_digest: &str,
+        expected_ckpt_sig: &str,
+        alias_table: &crate::param_alias::ParamAliasTable,
+        param_names: &BTreeMap<tensvode_core_types::ParamId, String>,
+    ) -> CoreResult<Self> {
+        let ckpt = Self::load_verified_inner(
+            path,
+            expected_graph_digest,
+            Some(expected_plan_digest),
+            expected_ckpt_sig,
+        )?;
+        alias_table.verify_checkpoint_bindings(&ckpt.params, param_names)?;
+        Ok(ckpt)
+    }
+
+    fn load_verified_inner(
+        path: &Path,
+        expected_graph_digest: &str,
+        expected_plan_digest: Option<&str>,
+        expected_ckpt_sig: &str,
+    ) -> CoreResult<Self> {
         let raw = fs::read_to_string(path)
             .map_err(|e| CoreError::IoError(format!("read ckpt {}: {e}", path.display())))?;
         let doc = parse_json_doc(&raw)?;
@@ -264,7 +293,9 @@ impl ComposeTapeCheckpoint {
         let graph_semantic_digest = req_str("graph_semantic_digest")?;
         let plan_digest = req_str("plan_digest")?;
         let checkpoint_signature = req_str("checkpoint_signature")?;
+        let plan_mismatch = expected_plan_digest.is_some_and(|exp| exp != plan_digest);
         if graph_semantic_digest != expected_graph_digest
+            || plan_mismatch
             || checkpoint_signature != expected_ckpt_sig
         {
             return Err(CoreError::compose(ComposeDiagnostic::new(
@@ -272,8 +303,11 @@ impl ComposeTapeCheckpoint {
                 expected_graph_digest,
                 None,
                 Some("checkpoint_signature".to_string()),
-                format!("graph={expected_graph_digest} sig={expected_ckpt_sig}"),
-                format!("graph={graph_semantic_digest} sig={checkpoint_signature}"),
+                format!(
+                    "graph={expected_graph_digest} plan={} sig={expected_ckpt_sig}",
+                    expected_plan_digest.unwrap_or("*")
+                ),
+                format!("graph={graph_semantic_digest} plan={plan_digest} sig={checkpoint_signature}"),
                 "resume only from a checkpoint bound to the exact same VerifiedGraph & TrainingPlan",
             )));
         }

@@ -1,6 +1,24 @@
 //! `tensvode-trainer-loop` — Complete differentiable hybrid training step uniting `AutodiffTape`,
 //! global-denominator additive loss, DDP post-reduction finiteness voting, Zero-Denominator Bypass,
-//! orthogonal `shard_groups` L2 clipping, and FP32 master-weight AdamW (`N+10` deterministic resume!).
+//! orthogonal `shard_groups` L2 clipping, FP32 master-weight AdamW (`N+10` deterministic resume!),
+//! transactional active-step AMP (`A4.04`), recovery-and-reload loops (`A4.09`), and native
+//! modular supernet joint optimization (`B1.06`).
+
+pub mod amp_txn;
+pub mod modular_loop;
+pub mod recovery_loop;
+
+pub use amp_txn::{
+    ActiveStepAdamW, AmpTxnStepOutcome, PerParamActiveTracker, execute_amp_step_transaction,
+};
+pub use modular_loop::{
+    ActiveSubnetConfig, ModularStage, ModularStepReceipt, ModularSupernetTrainer, SupernetParamRole,
+};
+pub use recovery_loop::{
+    DeliveryQuantFormat, RecoveryEvalReceipt, RecoveryRunOutcome, RecoveryStage,
+    RecoveryTensorRole, RecoveryTrainer, RecoveryWhitelist, RepackedDeliveryArtifact,
+    repack_and_reload_delivery, select_recovery_candidate_on_delivery,
+};
 
 use std::collections::BTreeMap;
 use tensvode_autodiff_core::{

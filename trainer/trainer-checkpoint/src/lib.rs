@@ -1,6 +1,14 @@
 //! `tensvode-trainer-checkpoint` — Atomic `write_temp + rename` training checkpointing of
 //! FP32 master weights, AdamW moments, AMP loss scaler, sampler cursor, and purpose-separated
-//! `TrainerRngSuite` enabling byte-exact `N -> N+10` deterministic resume.
+//! `TrainerRngSuite` enabling byte-exact `N -> N+10` deterministic resume, plus full sharded
+//! SHA-256 verified manifests (`A4.05`).
+
+pub mod sharded;
+pub use sharded::{
+    CheckpointRestoreBinding, CheckpointShardEntry, CheckpointShardKind, CheckpointTopology,
+    DEFAULT_REQUIRED_SLOTS, SHARDED_MANIFEST_MAGIC, ShardedCheckpointManifest,
+    ShardedCheckpointState, hex_lower, sha256_bytes,
+};
 
 use std::collections::BTreeMap;
 use std::fs;

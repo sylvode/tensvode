@@ -15,17 +15,19 @@ use std::path::{Path, PathBuf};
 
 use tensvode_backend_core::DType;
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_core_traits::Tokenizer;
 use tensvode_loader_gguf::ShardedGgufReader;
 use tensvode_model_config::ModelConfig;
 use tensvode_model_ir::{
     ArtifactIndex, ArtifactTensorInfo, ComposeFamilyId, DEFAULT_CONTEXT_BASELINE_1M, DimExpr,
     EnvSnapshot, FamilyImporter, GraphSpec, NodeSpec, NormStage, PortSpec, PosEncodingSpec,
     RegionKind, RegionSpec, RollbackStrategy, SemanticTag, StateKind, StateSpec,
-    TV_COMPOSE_SCHEMA_V1, WeightProvenance, WeightRef, aggregate_artifact_content_sha256,
-    content_sha256_with_sidecar, sha256_hex,
+    TV_COMPOSE_SCHEMA_V1, WeightProvenance, WeightRef, content_sha256_with_sidecar, sha256_hex,
 };
 
+use crate::artifact_binder::{
+    ArtifactReadiness, discover_all_gguf_shards, extract_gguf_embedded_tokenizer_full_sha256,
+    hash_all_shards_streaming, inspect_artifact_strict, parse_hf_config_fields,
+};
 use crate::inkling2_gguf::is_inkling2_loop_gguf;
 use crate::qwen4_gguf::is_qwen4exp_gguf;
 
@@ -144,9 +146,13 @@ fn inspect_inkling2_gguf(
     } else {
         ComposeFamilyId::Inkling2Fixed
     };
-    let (_, content_sha256) = content_sha256_with_sidecar(path)?;
-    let tok = reader.extract_embedded_tokenizer()?;
-    let tok_sha = format!("{:016x}", tok.semantic_digest_64());
+    let shard_paths = discover_all_gguf_shards(path)?;
+    let (_shards, content_sha256) = hash_all_shards_streaming(&shard_paths, &reader)?;
+    let tok_sha = extract_gguf_embedded_tokenizer_full_sha256(reader.metadata())
+        .map(|(digest, _)| digest)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "inkling2_loop GGUF missing real embedded tokenizer.ggml.tokens",
+        ))?;
 
     let mut md = BTreeMap::new();
     md.insert("loop_start".to_string(), meta.loop_start.to_string());
@@ -160,6 +166,33 @@ fn inspect_inkling2_gguf(
     md.insert(
         "shortconv_l_cache".to_string(),
         meta.shortconv_l_cache.to_string(),
+    );
+    md.insert(
+        "declared_context_len".to_string(),
+        meta.context_length.to_string(),
+    );
+    md.insert(
+        "runtime_context_budget".to_string(),
+        DEFAULT_CONTEXT_BASELINE_1M.to_string(),
+    );
+    let tensors: Vec<ArtifactTensorInfo> = reader
+        .tensor_names()
+        .filter_map(|name| {
+            reader.tensor_info(name).map(|loc| ArtifactTensorInfo {
+                name: name.to_string(),
+                shape: loc.dims.clone(),
+                dtype_label: crate::qwen4_expert_pool::ggml_type_name(loc.ggml_type).to_string(),
+                byte_len: loc.byte_len as u64,
+            })
+        })
+        .collect();
+    md.insert(
+        "artifact_readiness".to_string(),
+        if tensors.is_empty() {
+            ArtifactReadiness::MetadataOnly.as_str().to_string()
+        } else {
+            ArtifactReadiness::Executable.as_str().to_string()
+        },
     );
 
     let idx = ArtifactIndex {
@@ -178,7 +211,7 @@ fn inspect_inkling2_gguf(
         content_sha256,
         tokenizer_sha256: tok_sha,
         metadata: md,
-        tensors: Vec::new(),
+        tensors,
     };
     let importer = UniversalFamilyImporter::for_family(family);
     let graph = importer.inspect(&idx, env)?;
@@ -187,29 +220,76 @@ fn inspect_inkling2_gguf(
 
 fn inspect_qwen4_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIndex, GraphSpec)> {
     let reader = ShardedGgufReader::open(path)?;
-    let (_, content_sha256) = content_sha256_with_sidecar(path)?;
-    let hidden_dim = reader
+    let shard_paths = discover_all_gguf_shards(path)?;
+    let (_shards, content_sha256) = hash_all_shards_streaming(&shard_paths, &reader)?;
+    let hp = reader.extract_model_hyperparams()?;
+    let hidden_dim = hp.embedding_length;
+    let num_layers = hp.block_count;
+    let vocab_size = hp
+        .vocab_size
+        .or_else(|| {
+            reader
+                .tensor_info("token_embd.weight")
+                .and_then(|t| t.dims.last().copied())
+        })
+        .ok_or(CoreError::Config(
+            "qwen4exp GGUF missing vocab_size in metadata and token_embd.weight",
+        ))?;
+
+    let tok_sha = extract_gguf_embedded_tokenizer_full_sha256(reader.metadata())
+        .map(|(digest, _)| digest)
+        .or_else(|| {
+            let parent = if path.is_dir() {
+                Some(path)
+            } else {
+                path.parent()
+            };
+            parent
+                .map(|d| d.join("tokenizer.json"))
+                .filter(|p| p.is_file())
+                .and_then(|p| content_sha256_with_sidecar(&p).ok().map(|(_, h)| h))
+        })
+        .ok_or(CoreError::ArtifactCorrupted(
+            "qwen4exp GGUF missing real embedded or sibling tokenizer",
+        ))?;
+
+    let tensors: Vec<ArtifactTensorInfo> = reader
+        .tensor_names()
+        .filter_map(|name| {
+            reader.tensor_info(name).map(|loc| ArtifactTensorInfo {
+                name: name.to_string(),
+                shape: loc.dims.clone(),
+                dtype_label: crate::qwen4_expert_pool::ggml_type_name(loc.ggml_type).to_string(),
+                byte_len: loc.byte_len as u64,
+            })
+        })
+        .collect();
+    let declared_ctx = reader
         .metadata()
-        .get("qwen4exp.embedding_length")
+        .get("qwen4exp.context_length")
         .and_then(|v| match v {
             tensvode_loader_gguf::GgufValue::U32(n) => Some(*n as usize),
-            tensvode_loader_gguf::GgufValue::U64(n) => Some(*n as usize),
+            tensvode_loader_gguf::GgufValue::U64(n) => usize::try_from(*n).ok(),
             _ => None,
-        })
-        .unwrap_or(2048);
-    let num_layers = reader
-        .metadata()
-        .get("qwen4exp.block_count")
-        .and_then(|v| match v {
-            tensvode_loader_gguf::GgufValue::U32(n) => Some(*n as usize),
-            tensvode_loader_gguf::GgufValue::U64(n) => Some(*n as usize),
-            _ => None,
-        })
-        .unwrap_or(40);
-    let vocab_size = reader
-        .tensor_info("token_embd.weight")
-        .and_then(|t| t.dims.last().copied())
-        .unwrap_or(151_936);
+        });
+    let mut md = BTreeMap::from([
+        ("architecture".to_string(), "qwen4exp".to_string()),
+        (
+            "artifact_readiness".to_string(),
+            if tensors.is_empty() {
+                ArtifactReadiness::MetadataOnly.as_str().to_string()
+            } else {
+                ArtifactReadiness::Executable.as_str().to_string()
+            },
+        ),
+        (
+            "runtime_context_budget".to_string(),
+            DEFAULT_CONTEXT_BASELINE_1M.to_string(),
+        ),
+    ]);
+    if let Some(ctx) = declared_ctx {
+        md.insert("declared_context_len".to_string(), ctx.to_string());
+    }
 
     let idx = ArtifactIndex {
         root_path: path.to_path_buf(),
@@ -225,9 +305,9 @@ fn inspect_qwen4_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactInd
         vocab_size,
         max_context_len: DEFAULT_CONTEXT_BASELINE_1M,
         content_sha256,
-        tokenizer_sha256: sha256_hex(b"qwen4-embedded-tokenizer"),
-        metadata: BTreeMap::from([("architecture".to_string(), "qwen4exp".to_string())]),
-        tensors: Vec::new(),
+        tokenizer_sha256: tok_sha,
+        metadata: md,
+        tensors,
     };
     let importer = UniversalFamilyImporter::for_family(ComposeFamilyId::Qwen4Production);
     let graph = importer.inspect(&idx, env)?;
@@ -236,7 +316,8 @@ fn inspect_qwen4_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactInd
 
 fn inspect_generic_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIndex, GraphSpec)> {
     let reader = ShardedGgufReader::open(path)?;
-    let (_, content_sha256) = content_sha256_with_sidecar(path)?;
+    let shard_paths = discover_all_gguf_shards(path)?;
+    let (_shards, content_sha256) = hash_all_shards_streaming(&shard_paths, &reader)?;
     let arch = reader
         .metadata()
         .get("general.architecture")
@@ -254,6 +335,45 @@ fn inspect_generic_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactI
         "qwen3moe" => ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Qwen3MoE),
         _ => ComposeFamilyId::DenseGgufDirect,
     };
+    let hp_opt = reader.extract_model_hyperparams().ok();
+    let hidden_dim = hp_opt.as_ref().map_or(0, |h| h.embedding_length);
+    let num_layers = hp_opt.as_ref().map_or(0, |h| h.block_count);
+    let vocab_size = hp_opt.as_ref().and_then(|h| h.vocab_size).unwrap_or(0);
+    let tok_sha = extract_gguf_embedded_tokenizer_full_sha256(reader.metadata())
+        .map(|(digest, _)| digest)
+        .unwrap_or_default();
+    let tensors: Vec<ArtifactTensorInfo> = reader
+        .tensor_names()
+        .filter_map(|name| {
+            reader.tensor_info(name).map(|loc| ArtifactTensorInfo {
+                name: name.to_string(),
+                shape: loc.dims.clone(),
+                dtype_label: crate::qwen4_expert_pool::ggml_type_name(loc.ggml_type).to_string(),
+                byte_len: loc.byte_len as u64,
+            })
+        })
+        .collect();
+    let mut md = BTreeMap::from([
+        ("architecture".to_string(), arch),
+        (
+            "artifact_readiness".to_string(),
+            if tensors.is_empty() || tok_sha.is_empty() {
+                ArtifactReadiness::MetadataOnly.as_str().to_string()
+            } else {
+                ArtifactReadiness::TensorsBound.as_str().to_string()
+            },
+        ),
+        (
+            "runtime_context_budget".to_string(),
+            DEFAULT_CONTEXT_BASELINE_1M.to_string(),
+        ),
+    ]);
+    if let Some(hp) = hp_opt {
+        md.insert(
+            "declared_context_len".to_string(),
+            hp.context_length.to_string(),
+        );
+    }
     let idx = ArtifactIndex {
         root_path: path.to_path_buf(),
         format: "gguf".to_string(),
@@ -263,14 +383,14 @@ fn inspect_generic_gguf(path: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactI
             .and_then(|n| n.to_str())
             .unwrap_or("gguf")
             .to_string(),
-        hidden_dim: 0,
-        num_layers: 0,
-        vocab_size: 0,
+        hidden_dim,
+        num_layers,
+        vocab_size,
         max_context_len: DEFAULT_CONTEXT_BASELINE_1M,
         content_sha256,
-        tokenizer_sha256: sha256_hex(arch.as_bytes()),
-        metadata: BTreeMap::from([("architecture".to_string(), arch)]),
-        tensors: Vec::new(),
+        tokenizer_sha256: tok_sha,
+        metadata: md,
+        tensors,
     };
     let importer = UniversalFamilyImporter::for_family(family);
     let graph = importer.inspect(&idx, env)?;
@@ -281,92 +401,52 @@ fn inspect_hf_directory(dir: &Path, env: &EnvSnapshot) -> CoreResult<(ArtifactIn
     let cfg_text = fs::read_to_string(dir.join("config.json"))
         .map_err(|e| CoreError::IoError(format!("read config.json: {e}")))?;
     let doc = tensvode_core_config::parse_json_doc(&cfg_text)?;
-    let model_type = doc
-        .get("model_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_ascii_lowercase();
-    let hidden_dim = doc
-        .get("hidden_size")
-        .and_then(|v| v.as_usize())
-        .unwrap_or(512);
-    let num_layers = doc
-        .get("num_hidden_layers")
-        .and_then(|v| v.as_usize())
-        .unwrap_or(12);
-    let vocab_size = doc
-        .get("vocab_size")
-        .and_then(|v| v.as_usize())
-        .unwrap_or(32_000);
+    let parsed = parse_hf_config_fields(&doc);
+    let report = inspect_artifact_strict(dir)?;
 
-    let family = match model_type.as_str() {
-        "deepseek_v3" => ComposeFamilyId::DeepSeekMla,
-        "modernbert" => ComposeFamilyId::ModernBert,
-        "qwen3_moe" => {
-            ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Qwen3MoE)
-        }
-        "gemma3" | "gemma3_text" => {
-            ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Gemma3)
-        }
-        "mistral" => {
-            ComposeFamilyId::Generic(tensvode_model_config::loop_models::GenericModelFamily::Mistral)
-        }
-        "qwen4_moe" | "qwen4_hybrid" => ComposeFamilyId::Qwen4Reference,
-        "qwen2" | "qwen2_5" | "qwen3" | "llama" | "smollm2" => ComposeFamilyId::DenseHf,
-        other => ComposeFamilyId::ExternalOpaque(other.to_string()),
-    };
+    let hidden_dim = parsed.hidden_dim.unwrap_or(0);
+    let num_layers = parsed.num_layers.unwrap_or(0);
+    let vocab_size = parsed.vocab_size.unwrap_or(0);
 
-    // Full content SHA-256 across all SafeTensors shards + config.json (`F14` & `F27` fix!)
-    let mut shard_paths: Vec<(String, PathBuf)> = Vec::new();
-    if let Ok(rd) = fs::read_dir(dir) {
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.ends_with(".safetensors") || name == "config.json" {
-                    shard_paths.push((name.to_string(), p));
-                }
-            }
-        }
+    let mut md = BTreeMap::from([
+        ("model_type".to_string(), parsed.model_type.clone()),
+        ("hidden_dim".to_string(), hidden_dim.to_string()),
+        ("num_layers".to_string(), num_layers.to_string()),
+        (
+            "artifact_readiness".to_string(),
+            report.readiness.as_str().to_string(),
+        ),
+        (
+            "runtime_context_budget".to_string(),
+            report.runtime_context_budget.to_string(),
+        ),
+    ]);
+    if let Some(decl_ctx) = report.declared_context_len {
+        md.insert("declared_context_len".to_string(), decl_ctx.to_string());
     }
-    let shard_refs: Vec<(String, &Path)> = shard_paths
-        .iter()
-        .map(|(n, p)| (n.clone(), p.as_path()))
-        .collect();
-    let content_sha256 = aggregate_artifact_content_sha256(&shard_refs)?;
-    let tok_sha = if dir.join("tokenizer.json").is_file() {
-        content_sha256_with_sidecar(&dir.join("tokenizer.json"))?.1
-    } else {
-        sha256_hex(model_type.as_bytes())
-    };
+    if let Some(ref tmpl) = report.chat_template_sha256 {
+        md.insert("chat_template_sha256".to_string(), tmpl.clone());
+    }
 
     let idx = ArtifactIndex {
         root_path: dir.to_path_buf(),
         format: "safetensors_hf".to_string(),
-        family_hint: family.clone(),
+        family_hint: parsed.family.clone(),
         model_name: dir
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or(&model_type)
+            .unwrap_or(&parsed.model_type)
             .to_string(),
         hidden_dim,
         num_layers,
         vocab_size,
-        max_context_len: DEFAULT_CONTEXT_BASELINE_1M,
-        content_sha256,
-        tokenizer_sha256: tok_sha,
-        metadata: BTreeMap::from([
-            ("model_type".to_string(), model_type),
-            ("hidden_dim".to_string(), hidden_dim.to_string()),
-            ("num_layers".to_string(), num_layers.to_string()),
-        ]),
-        tensors: vec![ArtifactTensorInfo {
-            name: "model.embed_tokens.weight".to_string(),
-            shape: vec![vocab_size, hidden_dim],
-            dtype_label: "F32/F16/BF16".to_string(),
-            byte_len: (vocab_size.saturating_mul(hidden_dim).saturating_mul(2)) as u64,
-        }],
+        max_context_len: report.runtime_context_budget,
+        content_sha256: report.aggregate_content_sha256,
+        tokenizer_sha256: report.tokenizer_sha256.unwrap_or_default(),
+        metadata: md,
+        tensors: report.tensors,
     };
-    let importer = UniversalFamilyImporter::for_family(family);
+    let importer = UniversalFamilyImporter::for_family(parsed.family);
     let graph = importer.inspect(&idx, env)?;
     Ok((idx, graph))
 }
@@ -662,6 +742,47 @@ pub fn build_graph_spec_for_artifact(
                 readers: vec!["qwen4_native_backbone".to_string()],
                 writers: vec!["qwen4_native_backbone".to_string()],
                 rollback_strategy: RollbackStrategy::SnapshotRestore,
+            });
+        }
+        ComposeFamilyId::MicroSecHybrid
+        | ComposeFamilyId::DenseHf
+        | ComposeFamilyId::Qwen4Reference
+            if source
+                .metadata
+                .get("artifact_readiness")
+                .map(String::as_str)
+                == Some(ArtifactReadiness::MetadataOnly.as_str()) =>
+        {
+            nodes.push(NodeSpec {
+                stable_id: "metadata_only_unbound".to_string(),
+                op: "OpaqueUnsupported".to_string(),
+                op_version: 1,
+                region_id: "opaque".to_string(),
+                physical_layer: None,
+                attrs: BTreeMap::from([(
+                    "unsupported_reason".to_string(),
+                    "artifact is MetadataOnly (no bound weight shards); cannot compile or execute"
+                        .to_string(),
+                )]),
+                inputs: vec!["token_ids".to_string()],
+                outputs: vec!["epilogue.post_mix_norm".to_string(), "lm_logits".to_string()],
+                output_ports: BTreeMap::new(),
+                input_ports: BTreeMap::new(),
+                params: Vec::new(),
+                effects: Vec::new(),
+            });
+            regions.push(RegionSpec {
+                region_id: "opaque".to_string(),
+                kind: RegionKind::OpaqueNativeRegion {
+                    backend_hint: family.as_str(),
+                    supported_sites: Vec::new(),
+                    unsupported_reason: Some(
+                        "artifact is MetadataOnly (no bound weight shards); bind real tensors before execution"
+                            .to_string(),
+                    ),
+                },
+                node_ids: vec!["metadata_only_unbound".to_string()],
+                state_ids: Vec::new(),
             });
         }
         ComposeFamilyId::MicroSecHybrid

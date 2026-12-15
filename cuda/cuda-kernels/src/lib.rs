@@ -1,6 +1,7 @@
 //! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
+pub mod cuda_device_receipt;
 pub mod cuda_gguf_batch;
 pub mod cuda_gguf_batch_src;
 pub mod cuda_gguf_dp4a_src;
@@ -25,6 +26,12 @@ pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;
 pub mod cuda_train_qlora;
 pub mod cuda_train_qlora_src;
+pub use cuda_device_receipt::{
+    CudaActualBackend, CudaDeferredFreeError, CudaExecutionReceipt, CudaLayerDiff,
+    CudaReceiptExpectation, CudaStepControlCoordinator, CudaStepControlFrame,
+    StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
+    precision_supported_on_sm, verify_cuda_receipt_authentic,
+};
 pub use cuda_gguf_kquant::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,

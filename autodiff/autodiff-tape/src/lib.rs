@@ -1,9 +1,14 @@
 //! `tensvode-autodiff-tape` — Reverse-mode Wengert tape recording values, shapes, and VJP closures.
 
 pub mod compose_tape;
+pub mod param_alias;
 pub use compose_tape::{
     ComposeTapeCheckpoint, SharedAliasGradAccumulator, gated_writeback_fwd_bwd,
     ranking_loss_and_grad, scaled_dot_attention_fwd_bwd,
+};
+pub use param_alias::{
+    AliasAwareGradCollector, CanonicalGradUpdate, FrozenParamFingerprint, ParamAliasTable,
+    ParamBindingEntry, ParamOwnership, linear_projection_fwd_bwd,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

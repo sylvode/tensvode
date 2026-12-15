@@ -290,6 +290,8 @@ pub struct PairedBootstrapReport {
     pub both_fail: usize,
     pub base_rate: f64,
     pub cand_rate: f64,
+    pub row_weighted_delta_pp: f64,
+    pub project_equal_weight_delta_pp: f64,
     pub delta_pp: f64,
     pub ci95_low_pp: f64,
     pub ci95_high_pp: f64,
@@ -331,13 +333,20 @@ pub fn evaluate_paired_cluster_bootstrap(
     let n = outcomes.len() as f64;
     let base_rate = ((both_pass + base_only) as f64) / n;
     let cand_rate = ((both_pass + cand_only) as f64) / n;
-    let delta_pp = (cand_rate - base_rate) * 100.0;
+    let row_weighted_delta_pp = (cand_rate - base_rate) * 100.0;
 
     let clusters: Vec<(f64, usize)> = by_cluster
         .values()
         .map(|ds| (ds.iter().sum::<f64>(), ds.len()))
         .collect();
     let k = clusters.len();
+    let project_equal_weight_delta_pp = (clusters
+        .iter()
+        .map(|&(s, c)| s / (c.max(1) as f64))
+        .sum::<f64>()
+        / (k.max(1) as f64))
+        * 100.0;
+    let delta_pp = row_weighted_delta_pp;
 
     let mut samples = Vec::with_capacity(bootstrap_iters);
     let mut st = seed ^ 0x5456_424F_4F54_3231_u64;
@@ -371,6 +380,8 @@ pub fn evaluate_paired_cluster_bootstrap(
         both_fail,
         base_rate,
         cand_rate,
+        row_weighted_delta_pp,
+        project_equal_weight_delta_pp,
         delta_pp,
         ci95_low_pp,
         ci95_high_pp,
@@ -490,6 +501,8 @@ pub struct StrictBootstrapReport {
     pub both_fail: usize,
     pub base_rate: f64,
     pub cand_rate: f64,
+    pub row_weighted_delta_pp: f64,
+    pub project_equal_weight_delta_pp: f64,
     pub delta_pp: f64,
     pub ci95_low_pp: f64,
     pub ci95_high_pp: f64,
@@ -575,14 +588,18 @@ pub fn evaluate_paired_cluster_bootstrap_strict(
     let n = unique_task_trials as f64;
     let base_rate = ((both_pass + base_only) as f64) / n;
     let cand_rate = ((both_pass + cand_only) as f64) / n;
-    let delta_pp = (cand_rate - base_rate) * 100.0;
+    let row_weighted_delta_pp = (cand_rate - base_rate) * 100.0;
 
-    // Equal weight per independent cluster so multi-trial single-cluster inflation cannot bias CI.
+    // Equal weight per independent cluster so multi-trial single-cluster inflation cannot bias
+    // either the point estimate or the paired cluster bootstrap CI (B08 estimand consistency).
     let cluster_means: Vec<f64> = by_cluster
         .values()
         .map(|ds| ds.iter().sum::<f64>() / (ds.len().max(1) as f64))
         .collect();
     let k = cluster_means.len();
+    let project_equal_weight_delta_pp =
+        (cluster_means.iter().sum::<f64>() / (k.max(1) as f64)) * 100.0;
+    let delta_pp = project_equal_weight_delta_pp;
 
     let (ci95_low_pp, ci95_high_pp) = if k < 2 {
         // Degenerate single-cluster case: never claim positive statistical significance!
@@ -627,6 +644,8 @@ pub fn evaluate_paired_cluster_bootstrap_strict(
         both_fail,
         base_rate,
         cand_rate,
+        row_weighted_delta_pp,
+        project_equal_weight_delta_pp,
         delta_pp,
         ci95_low_pp,
         ci95_high_pp,

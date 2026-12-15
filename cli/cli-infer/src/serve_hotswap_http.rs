@@ -121,6 +121,7 @@ impl ServerState {
                 key_seq: AtomicU64::new(1),
             },
             compose_hotswap,
+            component_jobs: super::component_http::ComponentJobStore::new(),
             request_counter: AtomicU64::new(0),
             batcher: ext::Qwen4ServeBatcher::from_env(),
             pd,
@@ -141,6 +142,23 @@ impl ServerState {
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
     ) -> CoreResult<BackendGenerateOutput> {
+        self.generate_batched_or_single_in_domain(
+            prompt,
+            images,
+            opts,
+            req_seq,
+            tensvode_core_types::IsolationDomainId::authorized_public(),
+        )
+    }
+
+    pub(super) fn generate_batched_or_single_in_domain(
+        &self,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+        domain: tensvode_core_types::IsolationDomainId,
+    ) -> CoreResult<BackendGenerateOutput> {
         let snap = self.active_payload();
         if let ServeBackend::Qwen4(engine) = &snap.backend {
             if engine.is_metal_multislot_ready()
@@ -149,7 +167,8 @@ impl ServerState {
                 return self.batcher.submit_qwen4(engine, prompt, opts);
             }
         }
-        snap.backend.generate(prompt, images, opts, req_seq)
+        snap.backend
+            .generate_with_domain(prompt, images, opts, req_seq, domain)
     }
 }
 

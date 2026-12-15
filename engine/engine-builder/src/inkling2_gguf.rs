@@ -334,18 +334,21 @@ impl Inkling2GgufEngine {
         let reader = ShardedGgufReader::open(path)?;
         let mut meta = reader.inkling2_loop_metadata()?;
         let effective_passes = requested_passes.unwrap_or(meta.loop_count);
-        let allowed_passes: Vec<usize> = if meta.loop_varying {
-            vec![1, 2, 3, 4, 5]
+        let policy = if meta.loop_varying {
+            tensvode_model_config::loop_models::LoopDepthPolicy::VarLoop {
+                default_passes: meta.loop_count,
+                allowed_depths: vec![1, 2, 3, 4, 5],
+            }
         } else {
-            vec![meta.loop_count]
+            tensvode_model_config::loop_models::LoopDepthPolicy::FixedDepth {
+                declared_passes: meta.loop_count,
+            }
         };
-        let _schedule = tensvode_model_config::loop_models::validate_loop_schedule_checked(
+        let _schedule = tensvode_model_config::loop_models::LoopExecutionSchedule::resolve_checked(
             meta.block_count,
             meta.loop_start,
             meta.loop_end,
-            meta.loop_count,
-            meta.loop_varying,
-            &allowed_passes,
+            policy,
             effective_passes,
         )?;
         meta.loop_count = effective_passes;
@@ -804,7 +807,8 @@ impl Inkling2GgufEngine {
 
     /// Composition-aware host forward step exposing all 4 canonical Inkling 2 sites (`prelude.out`,
     /// `loop.pass_end`, `loop.msg`, `epilogue.post_mix_norm`), zero-init gated writeback,
-    /// and decoupled `need_final_hidden` vs `need_logits` (`C10`, `F07`).
+    /// decoupled `need_final_hidden` vs `need_logits`, and atomic KV/tap rollback on overflow
+    /// (`A1.09`, `C10`, `F07`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward_token_with_compose_taps(
         &self,
@@ -815,6 +819,42 @@ impl Inkling2GgufEngine {
         need_final_hidden: bool,
         need_logits: bool,
         mut collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
+    ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
+        let slots_backup = slots.to_vec();
+        let col_snap = collector
+            .as_deref()
+            .map(crate::inkling2_tap::Inkling2HostTapCollector::snapshot);
+        let step_start_len = col_snap.map_or(0, |s| s.captured_len);
+        let res = self.forward_token_with_compose_taps_inner(
+            token_id,
+            pos,
+            slots,
+            emb_scratch,
+            need_final_hidden,
+            need_logits,
+            collector.as_deref_mut(),
+            step_start_len,
+        );
+        if res.is_err() {
+            slots.clone_from_slice(&slots_backup);
+            if let (Some(col), Some(snap)) = (collector, col_snap) {
+                col.rollback_to(snap);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_token_with_compose_taps_inner(
+        &self,
+        token_id: u32,
+        pos: usize,
+        slots: &mut [SlotKvConvState],
+        emb_scratch: &mut Vec<u8>,
+        need_final_hidden: bool,
+        need_logits: bool,
+        mut collector: Option<&mut crate::inkling2_tap::Inkling2HostTapCollector>,
+        step_start_len: usize,
     ) -> CoreResult<crate::inkling2_tap::Inkling2ComposeStepOutput> {
         let mut cur = self.read_token_embedding(token_id, emb_scratch)?;
         let n_embd = self.meta.embedding_length;
@@ -974,7 +1014,7 @@ impl Inkling2GgufEngine {
             (None, None, 0_u64)
         };
 
-        let observed = collector.map_or_else(Vec::new, |c| c.captured().to_vec());
+        let observed = collector.map_or_else(Vec::new, |c| c.step_delta(step_start_len));
         Ok(crate::inkling2_tap::Inkling2ComposeStepOutput {
             logits,
             post_mix_norm,

@@ -26,7 +26,8 @@ pub(crate) enum Qwen4LayerRuntimeState {
     },
 }
 
-pub(super) fn extract_hc_stream_count(metadata: &std::collections::BTreeMap<String, GgufValue>) -> usize {
+pub(crate) fn derive_hc_stream_count(reader: &ShardedGgufReader, hidden_dim: usize) -> usize {
+    let metadata = reader.metadata();
     for key in [
         "qwen4exp.hyper_connection.count",
         "qwen4exp.hc.stream_count",
@@ -47,7 +48,35 @@ pub(super) fn extract_hc_stream_count(metadata: &std::collections::BTreeMap<Stri
             }
         }
     }
-    4
+    if let Some(loc) = reader.tensor_info("output_hc.weight") {
+        if let Some(&n) = loc.dims.first() {
+            if n > 0 && n <= 16 {
+                return n;
+            }
+        }
+    }
+    if hidden_dim > 0 {
+        for name in ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight"] {
+            if let Some(loc) = reader.tensor_info(name) {
+                if let Some(&total) = loc.dims.first() {
+                    if total >= hidden_dim && total % hidden_dim == 0 {
+                        let s = total / hidden_dim;
+                        if s > 0 && s <= 16 {
+                            return s;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(loc) = reader.tensor_info("blk.0.attn_hc_in.weight") {
+        if let Some(&n) = loc.dims.first() {
+            if n > 0 && n <= 16 {
+                return n;
+            }
+        }
+    }
+    1
 }
 
 pub(crate) fn read_optional_1d_f32(
@@ -70,6 +99,31 @@ pub(super) fn load_qwen4_layer(
     head_dim: usize,
     ple_config: Option<&PleConfig>,
     memory_mode: Qwen4MemoryMode,
+) -> CoreResult<Qwen4LayerWeights> {
+    load_qwen4_layer_checked(
+        reader,
+        layer_idx,
+        hidden_dim,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        ple_config,
+        memory_mode,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_qwen4_layer_checked(
+    reader: &ShardedGgufReader,
+    layer_idx: usize,
+    hidden_dim: usize,
+    num_q_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    ple_config: Option<&PleConfig>,
+    memory_mode: Qwen4MemoryMode,
+    strict: bool,
 ) -> CoreResult<Qwen4LayerWeights> {
     let prefix = format!("blk.{layer_idx}");
     let attn_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_norm.weight"))?
@@ -103,6 +157,19 @@ pub(super) fn load_qwen4_layer(
             .is_some()
         || reader
             .tensor_info(&format!("{prefix}.attn_qkv.weight"))
+            .is_some();
+
+    let has_gqa = reader
+        .tensor_info(&format!("{prefix}.attn_q.weight"))
+        .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.attn_k.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.attn_v.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.attn_output.weight"))
             .is_some();
 
     let mixer = if is_deltanet {
@@ -190,7 +257,7 @@ pub(super) fn load_qwen4_layer(
             k_dim,
             v_dim,
         })
-    } else {
+    } else if has_gqa {
         let q_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_q.weight"))?;
         let k_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_k.weight"))?;
         let v_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.attn_v.weight"))?;
@@ -212,6 +279,12 @@ pub(super) fn load_qwen4_layer(
             k_norm,
             fused_q_gate,
         })
+    } else if strict {
+        Qwen4MixerWeights::MoeOnlyBypass
+    } else {
+        return Err(CoreError::ArtifactCorrupted(
+            "qwen4exp layer missing attention / DeltaNet mixer tensors",
+        ));
     };
 
     let router =
@@ -243,6 +316,30 @@ pub(super) fn load_qwen4_layer(
         QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_down_shexp.weight"))?;
     let shared_gate_inp =
         read_optional_1d_f32(reader, &format!("{prefix}.ffn_gate_inp_shexp.weight"))?;
+
+    if strict {
+        let (Some(sg), Some(su), Some(sd), Some(sgi)) = (
+            shared_gate.as_ref(),
+            shared_up.as_ref(),
+            shared_down.as_ref(),
+            shared_gate_inp.as_ref(),
+        ) else {
+            return Err(CoreError::ArtifactCorrupted(
+                "strict qwen4exp layer missing required shared expert component(s)",
+            ));
+        };
+        if sg.in_dim != hidden_dim
+            || su.in_dim != hidden_dim
+            || sg.out_dim != su.out_dim
+            || sd.in_dim != sg.out_dim
+            || sd.out_dim != hidden_dim
+            || sgi.len() != hidden_dim
+        {
+            return Err(CoreError::InvalidLayout(
+                "strict qwen4exp shared expert or ffn_gate_inp_shexp dimension mismatch",
+            ));
+        }
+    }
 
     Ok(Qwen4LayerWeights {
         attn_norm,

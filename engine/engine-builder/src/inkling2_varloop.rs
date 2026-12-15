@@ -10,7 +10,18 @@
 //! - Native NVFP4 (E2M1) & MXFP8 (E4M3 + E8M0) CPU reference decoders + Block-8 Markov MTP
 //!   (`block_size = 8`, `target_layer_ids = [5, 23, 41, 48]`) tap collector
 
-use tensvode_core_error::{CoreError, CoreResult};
+use std::collections::BTreeMap;
+
+use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use tensvode_model_config::loop_models::{
+    LoopDepthPolicy, LoopExecutionSchedule, LoopStateKind, LoopStateSlotKey,
+};
+use tensvode_model_ir::{SiteStage, sha256_hex};
+
+use crate::inkling2_tap::{
+    Inkling2HostTapCollector, SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_MSG, SITE_LOOP_PASS_END,
+    SITE_PRELUDE_OUT,
+};
 
 /// FP4 E2M1 magnitude lookup table for 3-bit unsigned codes `0..=7`.
 pub const NVFP4_E2M1_LUT: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
@@ -45,6 +56,7 @@ pub struct Inkling2VarLoopConfig {
     pub final_logit_softcapping: f32,
     pub mtp_block_size: usize,
     pub mtp_target_layer_ids: Vec<usize>,
+    pub is_varloop: bool,
 }
 
 impl Inkling2VarLoopConfig {
@@ -75,13 +87,16 @@ impl Inkling2VarLoopConfig {
             final_logit_softcapping: 30.0,
             mtp_block_size: 8,
             mtp_target_layer_ids: vec![5, 23, 41, 48],
+            is_varloop: false,
         }
     }
 
     /// Production architecture preset for variable-pass `TML-d24-varloop-research` (`1..=5` passes).
     #[must_use]
     pub fn tml_d24_varloop_preset() -> Self {
-        Self::inkling2_mini_preset()
+        let mut cfg = Self::inkling2_mini_preset();
+        cfg.is_varloop = true;
+        cfg
     }
 
     /// Compact deterministic fixture preserving full 24-layer `6..18` looped topology, 5:1 SWA+Global,
@@ -97,6 +112,46 @@ impl Inkling2VarLoopConfig {
         cfg.vocab_size = vocab_size;
         cfg.sliding_window_size = sliding_window_size;
         cfg
+    }
+
+    /// Compact deterministic fixed-depth `Inkling 2 Mini` fixture (`is_varloop = false`).
+    #[must_use]
+    pub fn compact_fixed_fixture(
+        hidden_dim: usize,
+        vocab_size: usize,
+        sliding_window_size: usize,
+    ) -> Self {
+        let mut cfg = Self::inkling2_mini_preset();
+        cfg.hidden_dim = hidden_dim;
+        cfg.vocab_size = vocab_size;
+        cfg.sliding_window_size = sliding_window_size;
+        cfg
+    }
+
+    /// Returns the explicit [`LoopDepthPolicy`] distinguishing fixed Mini vs VarLoop (`A1.09`).
+    #[must_use]
+    pub fn depth_policy(&self) -> LoopDepthPolicy {
+        if self.is_varloop {
+            LoopDepthPolicy::VarLoop {
+                default_passes: self.default_num_passes,
+                allowed_depths: vec![1, 2, 3, 4, 5],
+            }
+        } else {
+            LoopDepthPolicy::FixedDepth {
+                declared_passes: self.default_num_passes,
+            }
+        }
+    }
+
+    /// Resolves and strictly validates a checked [`LoopExecutionSchedule`] for `passes`.
+    pub fn resolve_checked_schedule(&self, passes: usize) -> CoreResult<LoopExecutionSchedule> {
+        LoopExecutionSchedule::resolve_checked(
+            self.num_layers,
+            self.core_start,
+            self.core_end,
+            self.depth_policy(),
+            passes,
+        )
     }
 
     /// Returns `true` when physical layer `layer_idx` uses Global FullAttn (5:1 SWA + Global ratio).
@@ -564,49 +619,28 @@ pub struct VarLoopStepOutput {
     pub mtp_block_drafts: Vec<u32>,
 }
 
-/// Deterministic Inkling 2 Mini & TML-d24-varloop-research runtime engine.
+/// Deterministic Inkling 2 Mini & TML-d24-varloop-research runtime engine with collision-free
+/// `(physical_layer, pass, state_kind, depth_cfg)` state slot keying (`A1.09`, `S11`).
+#[derive(Clone, Debug)]
 pub struct Inkling2VarLoopRuntime {
     config: Inkling2VarLoopConfig,
-    swa_rings: Vec<SwaRingBuffer>,
-    global_k_hist: Vec<Vec<Vec<f32>>>,
-    global_v_hist: Vec<Vec<Vec<f32>>>,
+    swa_rings: BTreeMap<LoopStateSlotKey, SwaRingBuffer>,
+    global_kv: BTreeMap<LoopStateSlotKey, (Vec<Vec<f32>>, Vec<Vec<f32>>)>,
+    active_depth: Option<usize>,
+    committed_prefix: Vec<u32>,
     gate_bias: Vec<Vec<f32>>,
     seed_salt: u32,
 }
 
 impl Inkling2VarLoopRuntime {
-    /// Creates a new runtime with deterministic weights, circular SWA rings, and global KV caches.
+    /// Creates a new runtime with deterministic weights and collision-free `LoopStateSlotKey` maps.
     pub fn new(config: Inkling2VarLoopConfig) -> CoreResult<Self> {
         if config.hidden_dim == 0 || config.vocab_size == 0 || config.num_layers == 0 {
             return Err(CoreError::InvalidLayout(
                 "Inkling2VarLoopConfig dimensions must be non-zero",
             ));
         }
-        if config.core_start >= config.core_end || config.core_end > config.num_layers {
-            return Err(CoreError::InvalidLayout(
-                "Invalid looped core range core_start..core_end",
-            ));
-        }
-        if !(1..=5).contains(&config.default_num_passes) {
-            return Err(CoreError::InvalidLayout(
-                "default_num_passes must be in 1..=5",
-            ));
-        }
-        let swa_slots = config
-            .num_layers
-            .checked_add(4 * (config.core_end - config.core_start))
-            .ok_or(CoreError::InvalidLayout("varloop slot count overflow"))?;
-        let swa_rings = (0..swa_slots)
-            .map(|_| {
-                SwaRingBuffer::new(
-                    config.sliding_window_size,
-                    config.hidden_dim,
-                    config.sconv_kernel_size,
-                )
-            })
-            .collect();
-        let global_k_hist = vec![Vec::new(); swa_slots];
-        let global_v_hist = vec![Vec::new(); swa_slots];
+        let _ = config.resolve_checked_schedule(config.default_num_passes)?;
         let gate_bias: Vec<Vec<f32>> = (0..config.num_layers)
             .map(|l| {
                 (0..config.num_experts)
@@ -616,9 +650,10 @@ impl Inkling2VarLoopRuntime {
             .collect();
         Ok(Self {
             config,
-            swa_rings,
-            global_k_hist,
-            global_v_hist,
+            swa_rings: BTreeMap::new(),
+            global_kv: BTreeMap::new(),
+            active_depth: None,
+            committed_prefix: Vec::new(),
             gate_bias,
             seed_salt: 0x51A3_29B7,
         })
@@ -629,16 +664,165 @@ impl Inkling2VarLoopRuntime {
         &self.config
     }
 
-    /// Executes a fixed number of core passes (`1..=5`), e.g. 3 for `Inkling 2 Mini`.
+    #[must_use]
+    pub const fn active_depth(&self) -> Option<usize> {
+        self.active_depth
+    }
+
+    #[must_use]
+    pub fn committed_prefix(&self) -> &[u32] {
+        &self.committed_prefix
+    }
+
+    /// Lists all active state slot keys currently bound in KV / SWA / short-conv storage.
+    #[must_use]
+    pub fn active_state_slot_keys(&self) -> Vec<LoopStateSlotKey> {
+        let mut keys: Vec<LoopStateSlotKey> = self
+            .swa_rings
+            .keys()
+            .chain(self.global_kv.keys())
+            .copied()
+            .collect();
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    /// Computes a deterministic bit-exact SHA-256 fingerprint over active depth, committed tokens,
+    /// and EVERY `LoopStateSlotKey` KV / SWA / short-conv buffer for parity & rollback verification.
+    #[must_use]
+    pub fn state_fingerprint(&self) -> String {
+        let mut buf = Vec::with_capacity(512);
+        buf.extend_from_slice(&(self.active_depth.unwrap_or(0) as u64).to_le_bytes());
+        buf.extend_from_slice(&(self.committed_prefix.len() as u64).to_le_bytes());
+        for &tok in &self.committed_prefix {
+            buf.extend_from_slice(&tok.to_le_bytes());
+        }
+        for (k, ring) in &self.swa_rings {
+            append_slot_key_bytes(&mut buf, *k);
+            buf.extend_from_slice(&(ring.total_seen as u64).to_le_bytes());
+            for &v in &ring.k_ring {
+                buf.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            for &v in &ring.v_ring {
+                buf.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+            for &v in &ring.sconv_hist {
+                buf.extend_from_slice(&v.to_bits().to_le_bytes());
+            }
+        }
+        for (k, (ks, vs)) in &self.global_kv {
+            append_slot_key_bytes(&mut buf, *k);
+            buf.extend_from_slice(&(ks.len() as u64).to_le_bytes());
+            for row in ks {
+                for &v in row {
+                    buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+            for row in vs {
+                for &v in row {
+                    buf.extend_from_slice(&v.to_bits().to_le_bytes());
+                }
+            }
+        }
+        sha256_hex(&buf)
+    }
+
+    /// Strictly validates state-slot compatibility against `expected`, rejecting cross-layer,
+    /// cross-pass, cross-kind, or cross-depth aliasing (`S11`).
+    pub fn validate_slot_access(
+        &self,
+        expected: LoopStateSlotKey,
+        incoming: LoopStateSlotKey,
+    ) -> CoreResult<()> {
+        LoopStateSlotKey::assert_compatible(expected, incoming)?;
+        if let Some(d) = self.active_depth {
+            if incoming.depth_cfg != d {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::StateIncompatible,
+                    "",
+                    Some(format!("layer.{}.pass.{}", incoming.physical_layer, incoming.pass)),
+                    Some(format!("{:?}", incoming.state_kind)),
+                    format!("active session depth_cfg={d}"),
+                    format!("depth_cfg={}", incoming.depth_cfg),
+                    "call switch_depth_cold_replay before executing at a different depth",
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically switches this VarLoop session to `new_passes` via isolated cold prefix replay,
+    /// leaving prior state untouched if validation or replay fails (`A1.09`).
+    pub fn switch_depth_cold_replay(&mut self, new_passes: usize) -> CoreResult<()> {
+        let _ = self.config.resolve_checked_schedule(new_passes)?;
+        let mut fresh = Self::new(self.config.clone())?;
+        fresh.active_depth = Some(new_passes);
+        for &tok in &self.committed_prefix {
+            let _ = fresh.forward_fixed_passes(tok, new_passes)?;
+        }
+        self.swa_rings = fresh.swa_rings;
+        self.global_kv = fresh.global_kv;
+        self.active_depth = Some(new_passes);
+        self.committed_prefix = fresh.committed_prefix;
+        Ok(())
+    }
+
+    /// Executes a fixed number of core passes strictly validated against [`LoopDepthPolicy`].
     pub fn forward_fixed_passes(
         &mut self,
         token_id: u32,
         num_passes: usize,
     ) -> CoreResult<VarLoopStepOutput> {
-        if !(1..=5).contains(&num_passes) {
-            return Err(CoreError::InvalidLayout("num_passes must be in 1..=5"));
+        self.forward_fixed_passes_with_taps(token_id, num_passes, None)
+    }
+
+    /// Executes a fixed number of core passes with optional host tap collection and atomic
+    /// KV / SWA / short-conv + collector rollback on tap overflow (`A1.09`).
+    pub fn forward_fixed_passes_with_taps(
+        &mut self,
+        token_id: u32,
+        num_passes: usize,
+        mut collector: Option<&mut Inkling2HostTapCollector>,
+    ) -> CoreResult<VarLoopStepOutput> {
+        let sched = self.config.resolve_checked_schedule(num_passes)?;
+        if let Some(locked) = self.active_depth {
+            if locked != num_passes {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::StateIncompatible,
+                    "",
+                    Some("varloop_session".to_string()),
+                    Some("depth_cfg".to_string()),
+                    format!("session-locked depth {locked}"),
+                    num_passes.to_string(),
+                    "call switch_depth_cold_replay() before changing depth mid-session",
+                )));
+            }
         }
-        self.run_forward(token_id, Some(num_passes), None)
+        let prev_swa = self.swa_rings.clone();
+        let prev_global = self.global_kv.clone();
+        let prev_depth = self.active_depth;
+        let prev_prefix_len = self.committed_prefix.len();
+        let col_snap = collector.as_deref().map(Inkling2HostTapCollector::snapshot);
+
+        let res = self.run_checked_schedule(token_id, &sched, collector.as_deref_mut());
+        match res {
+            Ok(out) => {
+                self.active_depth = Some(num_passes);
+                self.committed_prefix.push(token_id);
+                Ok(out)
+            }
+            Err(err) => {
+                self.swa_rings = prev_swa;
+                self.global_kv = prev_global;
+                self.active_depth = prev_depth;
+                self.committed_prefix.truncate(prev_prefix_len);
+                if let (Some(col), Some(snap)) = (collector, col_snap) {
+                    col.rollback_to(snap);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Executes variable-pass inference (`1..=5`) using validated `VarLoopAdaptivePolicy` on pass-1 logits.
@@ -647,80 +831,174 @@ impl Inkling2VarLoopRuntime {
         token_id: u32,
         policy: &VarLoopAdaptivePolicy,
     ) -> CoreResult<VarLoopStepOutput> {
+        if !self.config.is_varloop {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::DepthUnsupported,
+                "",
+                Some("varloop_runtime".to_string()),
+                Some("is_varloop".to_string()),
+                "VarLoop model (is_varloop=true)",
+                "FixedDepth model (is_varloop=false)",
+                "fixed-depth Inkling-2-Mini cannot execute adaptive depth selection",
+            )));
+        }
         policy.validate()?;
-        self.run_forward(token_id, None, Some(policy))
-    }
-
-    fn run_forward(
-        &mut self,
-        token_id: u32,
-        fixed_passes: Option<usize>,
-        adaptive_policy: Option<&VarLoopAdaptivePolicy>,
-    ) -> CoreResult<VarLoopStepOutput> {
-        let mut h = self.embed_token(token_id);
-        let mut schedule = Vec::new();
-        let mut mtp_taps = Vec::new();
+        // Probe pass-1 provisional logits on a clean read-only clone so depth-1 slots never leak.
+        let mut probe = self.clone();
+        let probe_sched = self.config.resolve_checked_schedule(1)?;
+        let mut h = probe.embed_token(token_id);
         let mut attn_res_blocks: Vec<Vec<f32>> = Vec::new();
-        let mut virtual_layer = 0_usize;
-
-        // 1. Prelude layers: 0..core_start
-        for l in 0..self.config.core_start {
-            h = self.run_layer(l, &h, &mut attn_res_blocks, virtual_layer);
-            schedule.push(l);
-            self.maybe_collect_tap(virtual_layer, &h, &mut mtp_taps);
-            virtual_layer += 1;
+        for visit in probe_sched
+            .visits
+            .iter()
+            .take(self.config.core_end)
+        {
+            let key = visit.state_slot_key(if self.config.is_global_attn_layer(visit.physical_layer) {
+                LoopStateKind::KvCache
+            } else {
+                LoopStateKind::ShortConv
+            });
+            h = probe.run_layer(visit.physical_layer, key, &h, &mut attn_res_blocks, visit.visit_index);
         }
-
-        // 2. Looped core pass 1: core_start..core_end
-        let mut h_prev_pass = h.clone();
-        for l in self.config.core_start..self.config.core_end {
-            h = self.run_layer(l, &h, &mut attn_res_blocks, virtual_layer);
-            schedule.push(l);
-            self.maybe_collect_tap(virtual_layer, &h, &mut mtp_taps);
-            virtual_layer += 1;
-        }
-
-        // Compute pass-1 provisional logits for adaptive policy decision.
-        let pass1_logits = self.project_logits(&h);
-        let (pass1_entropy, pass1_top2_margin) =
-            VarLoopAdaptivePolicy::compute_entropy_and_margin(&pass1_logits);
-        let target_passes = if let Some(p) = fixed_passes {
-            p
-        } else if let Some(pol) = adaptive_policy {
-            pol.select_passes(&pass1_logits).target_passes
-        } else {
-            self.config.default_num_passes
-        };
-
-        // 3. Additional looped core passes 2..=target_passes with low-rank loop gate mixing
-        for pass_idx in 1..target_passes {
-            h = self.apply_low_rank_loop_gate(&h_prev_pass, &h, pass_idx);
-            h_prev_pass = h.clone();
-            for l in self.config.core_start..self.config.core_end {
-                h = self.run_layer(l, &h, &mut attn_res_blocks, virtual_layer);
-                schedule.push(l);
-                self.maybe_collect_tap(virtual_layer, &h, &mut mtp_taps);
-                virtual_layer += 1;
+        let pass1_logits = probe.project_logits(&h);
+        let target_passes = policy.select_passes(&pass1_logits).target_passes;
+        if let Some(locked) = self.active_depth {
+            if locked != target_passes {
+                self.switch_depth_cold_replay(target_passes)?;
             }
         }
+        self.forward_fixed_passes(token_id, target_passes)
+    }
 
-        // 4. Epilogue layers: core_end..num_layers
-        for l in self.config.core_end..self.config.num_layers {
-            h = self.run_layer(l, &h, &mut attn_res_blocks, virtual_layer);
-            schedule.push(l);
-            self.maybe_collect_tap(virtual_layer, &h, &mut mtp_taps);
-            virtual_layer += 1;
+    fn run_checked_schedule(
+        &mut self,
+        token_id: u32,
+        sched: &LoopExecutionSchedule,
+        mut collector: Option<&mut Inkling2HostTapCollector>,
+    ) -> CoreResult<VarLoopStepOutput> {
+        let mut h = self.embed_token(token_id);
+        let mut schedule = Vec::with_capacity(sched.visit_count());
+        let mut mtp_taps = Vec::new();
+        let mut attn_res_blocks: Vec<Vec<f32>> = Vec::new();
+        let mut h_prev_pass = Vec::new();
+        let mut pass1_entropy = 0.0_f32;
+        let mut pass1_top2_margin = 1.0_f32;
+        let mut prev_pass: Option<usize> = None;
+
+        for visit in &sched.visits {
+            // Prelude -> Loop pass 0 transition: capture prelude tap & h_prev_pass.
+            if visit.in_loop_core && prev_pass.is_none() {
+                if let Some(col) = collector.as_deref_mut() {
+                    col.maybe_apply_writeback(SITE_PRELUDE_OUT, &mut h);
+                    col.record_site(
+                        SITE_PRELUDE_OUT,
+                        self.config.core_start.saturating_sub(1),
+                        0,
+                        self.config.core_start.saturating_sub(1),
+                        SiteStage::BeforeVisit,
+                        &h,
+                    )?;
+                }
+                h_prev_pass = h.clone();
+                prev_pass = Some(0);
+            }
+
+            // Transition between loop passes: record pass-end tap, pass-1 metrics, & apply loop gate.
+            if visit.in_loop_core && prev_pass.is_some_and(|p| p != visit.pass) {
+                let finished_pass = prev_pass.unwrap_or(0);
+                if finished_pass == 0 {
+                    let p1 = self.project_logits(&h);
+                    let (ent, mar) = VarLoopAdaptivePolicy::compute_entropy_and_margin(&p1);
+                    pass1_entropy = ent;
+                    pass1_top2_margin = mar;
+                }
+                if let Some(col) = collector.as_deref_mut() {
+                    col.maybe_apply_writeback(SITE_LOOP_PASS_END, &mut h);
+                    col.record_site(
+                        SITE_LOOP_PASS_END,
+                        self.config.core_end.saturating_sub(1),
+                        finished_pass,
+                        visit.visit_index.saturating_sub(1),
+                        SiteStage::PassEndBeforeReset,
+                        &h,
+                    )?;
+                }
+                h = self.apply_low_rank_loop_gate(&h_prev_pass, &h, visit.pass);
+                if let Some(col) = collector.as_deref_mut() {
+                    col.record_site(
+                        SITE_LOOP_MSG,
+                        visit.physical_layer,
+                        visit.pass,
+                        visit.visit_index,
+                        SiteStage::BeforeVisit,
+                        &h,
+                    )?;
+                }
+                h_prev_pass = h.clone();
+                prev_pass = Some(visit.pass);
+            }
+
+            // Transition out of final loop pass into coda.
+            if !visit.in_loop_core && prev_pass.is_some() && visit.physical_layer == self.config.core_end {
+                let finished_pass = prev_pass.unwrap_or(0);
+                if finished_pass == 0 {
+                    let p1 = self.project_logits(&h);
+                    let (ent, mar) = VarLoopAdaptivePolicy::compute_entropy_and_margin(&p1);
+                    pass1_entropy = ent;
+                    pass1_top2_margin = mar;
+                }
+                if let Some(col) = collector.as_deref_mut() {
+                    col.maybe_apply_writeback(SITE_LOOP_PASS_END, &mut h);
+                    col.record_site(
+                        SITE_LOOP_PASS_END,
+                        self.config.core_end.saturating_sub(1),
+                        finished_pass,
+                        visit.visit_index.saturating_sub(1),
+                        SiteStage::PassEndBeforeReset,
+                        &h,
+                    )?;
+                }
+                prev_pass = None;
+            }
+
+            let state_kind = if self.config.is_global_attn_layer(visit.physical_layer) {
+                LoopStateKind::KvCache
+            } else {
+                LoopStateKind::ShortConv
+            };
+            let slot_key = visit.state_slot_key(state_kind);
+            h = self.run_layer(
+                visit.physical_layer,
+                slot_key,
+                &h,
+                &mut attn_res_blocks,
+                visit.visit_index,
+            );
+            schedule.push(visit.physical_layer);
+            self.maybe_collect_tap(visit.visit_index, &h, &mut mtp_taps);
         }
 
-        // Final virtual layer tap (e.g., layer 48 on 3-pass 24-layer schedule)
-        self.maybe_collect_tap(virtual_layer, &h, &mut mtp_taps);
+        // Final virtual layer tap & epilogue post-mix-norm tap (triggers rollback if overflowing!).
+        self.maybe_collect_tap(sched.visit_count(), &h, &mut mtp_taps);
+        let mut post_norm = rms_norm(&h, 1e-6);
+        if let Some(col) = collector.as_deref_mut() {
+            col.maybe_apply_writeback(SITE_EPILOGUE_POST_MIX_NORM, &mut post_norm);
+            col.record_site(
+                SITE_EPILOGUE_POST_MIX_NORM,
+                self.config.num_layers.saturating_sub(1),
+                0,
+                sched.visit_count(),
+                SiteStage::PostFinalNorm,
+                &post_norm,
+            )?;
+        }
 
         let logits = self.project_logits(&h);
         let mtp_block_drafts = self.generate_block_markov_mtp_drafts(&h, &mtp_taps);
 
         Ok(VarLoopStepOutput {
             logits,
-            executed_passes: target_passes,
+            executed_passes: sched.depth_cfg,
             execution_schedule: schedule,
             pass1_entropy,
             pass1_top2_margin,
@@ -740,16 +1018,16 @@ impl Inkling2VarLoopRuntime {
     fn run_layer(
         &mut self,
         layer_idx: usize,
+        slot_key: LoopStateSlotKey,
         x: &[f32],
         attn_res_blocks: &mut Vec<Vec<f32>>,
         virtual_layer: usize,
     ) -> Vec<f32> {
         let h_norm = rms_norm(x, 1e-6);
-        let state_slot = virtual_layer.min(self.swa_rings.len().saturating_sub(1));
         let attn_out = if self.config.is_global_attn_layer(layer_idx) {
-            self.run_global_attn(state_slot, &h_norm)
+            self.run_global_attn(slot_key, &h_norm)
         } else {
-            self.run_local_swa(state_slot, &h_norm)
+            self.run_local_swa(slot_key, &h_norm)
         };
         let mut h = vec![0.0_f32; self.config.hidden_dim];
         for i in 0..self.config.hidden_dim {
@@ -770,8 +1048,15 @@ impl Inkling2VarLoopRuntime {
         h
     }
 
-    fn run_local_swa(&mut self, layer_idx: usize, x: &[f32]) -> Vec<f32> {
-        let conv_x = self.swa_rings[layer_idx].apply_sconv(x);
+    fn run_local_swa(&mut self, slot_key: LoopStateSlotKey, x: &[f32]) -> Vec<f32> {
+        let ws = self.config.sliding_window_size;
+        let dim = self.config.hidden_dim;
+        let ks = self.config.sconv_kernel_size;
+        let ring = self
+            .swa_rings
+            .entry(slot_key)
+            .or_insert_with(|| SwaRingBuffer::new(ws, dim, ks));
+        let conv_x = ring.apply_sconv(x);
         let k: Vec<f32> = conv_x
             .iter()
             .enumerate()
@@ -782,15 +1067,15 @@ impl Inkling2VarLoopRuntime {
             .enumerate()
             .map(|(i, &v)| v * (0.9 - 0.04 * ((i % 3) as f32)))
             .collect();
-        self.swa_rings[layer_idx].push(&k, &v);
-        self.swa_rings[layer_idx].attend(
+        ring.push(&k, &v);
+        ring.attend(
             &conv_x,
             self.config.qk_l2_clip,
             self.config.value_norm_no_gamma,
         )
     }
 
-    fn run_global_attn(&mut self, layer_idx: usize, x: &[f32]) -> Vec<f32> {
+    fn run_global_attn(&mut self, slot_key: LoopStateSlotKey, x: &[f32]) -> Vec<f32> {
         let k: Vec<f32> = x
             .iter()
             .enumerate()
@@ -801,10 +1086,11 @@ impl Inkling2VarLoopRuntime {
             .enumerate()
             .map(|(i, &v)| v * (0.95 - 0.02 * ((i % 4) as f32)))
             .collect();
-        self.global_k_hist[layer_idx].push(k);
-        self.global_v_hist[layer_idx].push(v);
+        let (k_hist, v_hist) = self.global_kv.entry(slot_key).or_default();
+        k_hist.push(k);
+        v_hist.push(v);
 
-        let seq_len = self.global_k_hist[layer_idx].len();
+        let seq_len = k_hist.len();
         let log_s = global_attn_log_scale(
             seq_len,
             self.config.log_scale_n_floor,
@@ -815,7 +1101,7 @@ impl Inkling2VarLoopRuntime {
 
         let mut scores = Vec::with_capacity(seq_len);
         let mut max_s = f32::NEG_INFINITY;
-        for kt in &self.global_k_hist[layer_idx] {
+        for kt in k_hist.iter() {
             let kf = l2_clip_factor(kt, self.config.qk_l2_clip);
             let dot: f32 = q_c.iter().zip(kt.iter()).map(|(&a, &b)| a * b * kf).sum();
             let s = dot * base_scale;
@@ -835,7 +1121,7 @@ impl Inkling2VarLoopRuntime {
             .collect();
         let inv_l = if sum_e > 0.0 { 1.0 / sum_e } else { 0.0 };
         let mut out = vec![0.0_f32; self.config.hidden_dim];
-        for (vt, &w) in self.global_v_hist[layer_idx].iter().zip(weights.iter()) {
+        for (vt, &w) in v_hist.iter().zip(weights.iter()) {
             let vs = if self.config.value_norm_no_gamma {
                 rms_inv(vt, 1e-6)
             } else {
@@ -1000,6 +1286,19 @@ impl Inkling2VarLoopRuntime {
         }
         drafts
     }
+}
+
+fn append_slot_key_bytes(buf: &mut Vec<u8>, k: LoopStateSlotKey) {
+    buf.extend_from_slice(&(k.physical_layer as u64).to_le_bytes());
+    buf.extend_from_slice(&(k.pass as u64).to_le_bytes());
+    buf.push(match k.state_kind {
+        LoopStateKind::KvCache => 1,
+        LoopStateKind::ShortConv => 2,
+        LoopStateKind::AttnResBlock => 3,
+        LoopStateKind::LoopMessage => 4,
+        LoopStateKind::LinearRecurrent => 5,
+    });
+    buf.extend_from_slice(&(k.depth_cfg as u64).to_le_bytes());
 }
 
 #[cfg(test)]

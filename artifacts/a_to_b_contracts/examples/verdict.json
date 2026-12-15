@@ -1,0 +1,10 @@
+{
+  "schema": "tv-prx-example/verdict/v1",
+  "purpose": "fixture_only",
+  "reviewer": "verifier",
+  "decision": "SIMULATION_ONLY",
+  "release_allowed": false,
+  "paired_delta_numerator": 1,
+  "paired_delta_denominator": 6,
+  "previous_sha256": "0ddc37979cc13c285da5f16223c7304eecf57f9fc8716a374160717f92887e39"
+}

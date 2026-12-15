@@ -13,8 +13,9 @@ pub use spirv_kernels::{
     build_minimal_compute_spirv, build_vulkan_kernel_catalog, validate_spirv_words,
 };
 pub use vulkan_runtime::{
-    VulkanComputeBackend, VulkanDeviceExpertMap, VulkanDispatchGrid, VulkanExecutionMode,
-    VulkanExpertKey, VulkanIcdProbe, VulkanReadinessStages, VulkanSlotBinding, probe_vulkan_icd,
+    ExpertSlotKey, SlotLeaseToken, VulkanComputeBackend, VulkanDeviceExpertMap, VulkanDispatchGrid,
+    VulkanExecutionMode, VulkanExpertKey, VulkanIcdProbe, VulkanReadinessStages, VulkanSlotBinding,
+    probe_vulkan_icd,
 };
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};

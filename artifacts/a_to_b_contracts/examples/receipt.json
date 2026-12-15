@@ -1,0 +1,88 @@
+{
+  "schema": "tv-prx-example/receipt/v1",
+  "purpose": "fixture_only",
+  "candidate_sha256": "4ade8f61bdf38a17cdbce78447b4003a77107e1a05ab191b0b38af7efdc830a2",
+  "control_sha256": "8cb7aac3aa3fe9873f2c50478f1849a845ffd85aef4543ad4e45a2b5a57bd3fe",
+  "expected_epoch": 2,
+  "observed_epoch": 2,
+  "actual_backend": "cpu",
+  "executed_nodes": 3,
+  "spent_millis": 50000,
+  "outstanding_millis": 0,
+  "runner": "worker",
+  "outcomes": [
+    {
+      "arm": "control",
+      "project": "p01",
+      "seed": 41,
+      "success": true
+    },
+    {
+      "arm": "control",
+      "project": "p01",
+      "seed": 42,
+      "success": true
+    },
+    {
+      "arm": "control",
+      "project": "p01",
+      "seed": 43,
+      "success": true
+    },
+    {
+      "arm": "control",
+      "project": "p02",
+      "seed": 41,
+      "success": false
+    },
+    {
+      "arm": "control",
+      "project": "p02",
+      "seed": 42,
+      "success": false
+    },
+    {
+      "arm": "control",
+      "project": "p02",
+      "seed": 43,
+      "success": false
+    },
+    {
+      "arm": "candidate",
+      "project": "p01",
+      "seed": 41,
+      "success": true
+    },
+    {
+      "arm": "candidate",
+      "project": "p01",
+      "seed": 42,
+      "success": true
+    },
+    {
+      "arm": "candidate",
+      "project": "p01",
+      "seed": 43,
+      "success": true
+    },
+    {
+      "arm": "candidate",
+      "project": "p02",
+      "seed": 41,
+      "success": false
+    },
+    {
+      "arm": "candidate",
+      "project": "p02",
+      "seed": 42,
+      "success": true
+    },
+    {
+      "arm": "candidate",
+      "project": "p02",
+      "seed": 43,
+      "success": false
+    }
+  ],
+  "previous_sha256": "f5cb09b90e2ae5e2678081cd988a25de4f6a9972e7ea23922e856d2a35da06cc"
+}

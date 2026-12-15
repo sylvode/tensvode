@@ -39,12 +39,12 @@ use crate::qwen4_expert_les::ExpertScheduler;
 mod qwen4_budget;
 pub(crate) use qwen4_budget::moe_single_expert_matvec_into;
 pub use qwen4_budget::{
-    Qwen4MemoryMode, StreamingMoeSlabRef, moe_top_k_matvec_streaming,
+    Qwen4MemoryMode, Qwen4MoeLayerTrace, StreamingMoeSlabRef, moe_top_k_matvec_streaming,
     moe_top_k_matvec_streaming_into,
 };
 use qwen4_budget::{
     Qwen4MoeSlabStorage, build_default_streaming_scheduler, compute_engine_memory_footprint,
-    compute_model_fingerprint, load_moe_slab, run_moe_layer_streaming_aware,
+    compute_model_fingerprint, load_moe_slab, run_moe_layer_streaming_aware_masked,
 };
 
 /// Fast header-only probe returning `true` iff `path` is a valid single or sharded GGUF
@@ -527,6 +527,7 @@ pub(crate) struct PartialRopeGqaWeights {
 pub(crate) enum Qwen4MixerWeights {
     GatedDeltaNet(DeltaNetLayerWeights),
     PartialRopeGqa(PartialRopeGqaWeights),
+    MoeOnlyBypass,
 }
 
 /// Sparse Top-K MoE + Gated Shared Expert weights kept in compact GGML bytes
@@ -669,6 +670,8 @@ pub struct Qwen4ExpGgufEngine {
     mtp_predictor: Option<Qwen4NativeMtpPredictor>,
     resident_gpu: Option<ResidentQwen4MetalDriver>,
     memory_mode: Qwen4MemoryMode,
+    strict_shared: bool,
+    expert_mask: Option<crate::qwen4_surgery::ExpertLayerMask>,
     model_fingerprint: u64,
     expert_scheduler: Mutex<Option<ExpertScheduler>>,
     load_ms: f64,
@@ -719,7 +722,7 @@ impl Qwen4ExpGgufEngine {
         let hidden_dim = hyperparams.embedding_length;
         let nextn = hyperparams.nextn_predict_layers.unwrap_or(0);
         let main_layers = hyperparams.block_count.saturating_sub(nextn).max(1);
-        let hc_streams = extract_hc_stream_count(reader.metadata());
+        let hc_streams = derive_hc_stream_count(&reader, hidden_dim);
         let num_q_heads = hyperparams.head_count;
         let num_kv_heads = hyperparams.head_count_kv;
         let head_dim = hyperparams.head_dim;
@@ -824,10 +827,179 @@ impl Qwen4ExpGgufEngine {
             mtp_predictor,
             resident_gpu,
             memory_mode,
+            strict_shared: false,
+            expert_mask: None,
             model_fingerprint,
             expert_scheduler: Mutex::new(expert_scheduler),
             load_ms,
         })
+    }
+
+    /// Strict fail-closed loader (`A1.10`, `A2.08`): runs [`crate::qwen4_surgery::preflight_qwen4_gguf_strict`],
+    /// requires explicit `expert_count`, `expert_used_count`, real tokenizer, complete shared expert
+    /// branch (`ffn_gate_inp_shexp` length == `H`), real `hc_streams`, and strict MTP verification
+    /// when `nextn_predict_layers > 0`.
+    pub fn open_with_mode_strict(path: &Path, memory_mode: Qwen4MemoryMode) -> CoreResult<Self> {
+        let t_load = Instant::now();
+        let preflight = crate::qwen4_surgery::preflight_qwen4_gguf_strict(path)?;
+        let open_path = crate::qwen4_surgery::resolve_sharded_gguf_path(path);
+        let reader = ShardedGgufReader::open(&open_path)?;
+        let hyperparams = reader.extract_model_hyperparams()?;
+        let tokenizer: Arc<dyn Tokenizer> = Arc::new(reader.extract_embedded_tokenizer()?);
+
+        let token_embd = StreamingEmbeddingSpec::from_reader(
+            &reader,
+            "token_embd.weight",
+            preflight.vocab_size,
+        )?
+        .ok_or(CoreError::ArtifactCorrupted(
+            "strict qwen4exp GGUF missing token_embd.weight",
+        ))?;
+        let ple_embd =
+            StreamingEmbeddingSpec::from_reader(&reader, "per_layer_token_embd.weight", 0)?;
+        let ple_config = PleConfig::from_metadata(
+            reader.metadata(),
+            ple_embd.as_ref().map_or(0, |spec| spec.row_elems),
+        );
+        let ple_embd_scale = read_optional_1d_f32(&reader, "per_layer_token_embd.scale")?
+            .and_then(|v| v.first().copied())
+            .unwrap_or(1.0_f32);
+
+        let mut layers = Vec::with_capacity(preflight.main_layers);
+        for layer_idx in 0..preflight.main_layers {
+            layers.push(load_qwen4_layer_checked(
+                &reader,
+                layer_idx,
+                preflight.hidden_dim,
+                hyperparams.head_count,
+                hyperparams.head_count_kv,
+                hyperparams.head_dim,
+                ple_config.as_ref(),
+                memory_mode,
+                true,
+            )?);
+        }
+
+        let output_hc = read_optional_1d_f32(&reader, "output_hc.weight")?;
+        let mut output_hc_module = HcModuleWeights::try_from_reader_head(&reader)?;
+        let output_norm = read_optional_1d_f32(&reader, "output_norm.weight")?.ok_or(
+            CoreError::ArtifactCorrupted("strict qwen4exp GGUF missing output_norm.weight"),
+        )?;
+        let mut output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "output.weight")?;
+        let mtp_predictor = if preflight.nextn_predict_layers > 0 {
+            Some(Qwen4NativeMtpPredictor::try_from_reader_strict(
+                &reader,
+                preflight.main_layers,
+                preflight.hidden_dim,
+                preflight.expert_count,
+                preflight.expert_used_count,
+            )?)
+        } else {
+            None
+        };
+
+        let rotary_dim = hyperparams
+            .rope_dimension_count
+            .unwrap_or(hyperparams.head_dim / 4)
+            .clamp(2, hyperparams.head_dim.max(2))
+            & !1;
+        let resident_params = ResidentBuildParams::from_hyperparams(
+            &hyperparams,
+            memory_mode,
+            preflight.vocab_size,
+            preflight.components.hc_streams,
+            rotary_dim,
+            preflight.expert_used_count,
+            ple_embd.as_ref(),
+            ple_config.as_ref(),
+        );
+        let resident_gpu = try_build_resident_gpu_driver(
+            &resident_params,
+            &mut layers,
+            &mut output_hc_module,
+            &mut output_head,
+        )?;
+        let model_fingerprint = compute_model_fingerprint(
+            &reader,
+            &hyperparams.architecture,
+            preflight.main_layers,
+            preflight.vocab_size,
+        );
+        let expert_scheduler =
+            build_default_streaming_scheduler(memory_mode, model_fingerprint, &layers)?;
+
+        let num_q_heads = hyperparams.head_count;
+        let num_kv_heads = hyperparams.head_count_kv;
+        let head_dim = hyperparams.head_dim;
+        let rope_theta = hyperparams.rope_freq_base;
+        let rms_eps = hyperparams.rms_norm_eps;
+        Ok(Self {
+            reader,
+            hyperparams,
+            tokenizer,
+            vocab_size: preflight.vocab_size,
+            hidden_dim: preflight.hidden_dim,
+            main_layers: preflight.main_layers,
+            hc_streams: preflight.components.hc_streams,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            rotary_dim,
+            rope_theta,
+            rms_eps,
+            top_k: preflight.expert_used_count,
+            token_embd,
+            ple_embd,
+            ple_config,
+            ple_embd_scale,
+            layers,
+            output_hc,
+            output_hc_module,
+            output_norm,
+            output_head,
+            mtp_predictor,
+            resident_gpu,
+            memory_mode,
+            strict_shared: true,
+            expert_mask: None,
+            model_fingerprint,
+            expert_scheduler: Mutex::new(expert_scheduler),
+            load_ms: t_load.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    /// Configures optional pre-selection logical expert masking (`A1.10`).
+    pub fn set_expert_mask(&mut self, mask: Option<crate::qwen4_surgery::ExpertLayerMask>) {
+        self.expert_mask = mask;
+    }
+
+    #[must_use]
+    pub fn expert_mask(&self) -> Option<&crate::qwen4_surgery::ExpertLayerMask> {
+        self.expert_mask.as_ref()
+    }
+
+    #[must_use]
+    pub const fn hc_streams(&self) -> usize {
+        self.hc_streams
+    }
+
+    #[must_use]
+    pub const fn top_k(&self) -> usize {
+        self.top_k
+    }
+
+    #[must_use]
+    pub const fn hidden_dim(&self) -> usize {
+        self.hidden_dim
+    }
+
+    #[must_use]
+    pub const fn vocab_size(&self) -> usize {
+        self.vocab_size
+    }
+
+    pub(crate) fn compute_logits_pub(&self, hidden: &[f32]) -> CoreResult<Vec<f32>> {
+        self.compute_logits(hidden)
     }
 
     /// Returns the active memory residency mode.
@@ -1015,11 +1187,13 @@ impl Qwen4ExpGgufEngine {
                             ple_state,
                         }
                     }
-                    Qwen4MixerWeights::PartialRopeGqa(_) => Qwen4LayerRuntimeState::GqaKv {
-                        k_cache: Vec::new(),
-                        v_cache: Vec::new(),
-                        ple_state,
-                    },
+                    Qwen4MixerWeights::PartialRopeGqa(_) | Qwen4MixerWeights::MoeOnlyBypass => {
+                        Qwen4LayerRuntimeState::GqaKv {
+                            k_cache: Vec::new(),
+                            v_cache: Vec::new(),
+                            ple_state,
+                        }
+                    }
                 }
             })
             .collect()
@@ -1321,6 +1495,31 @@ impl Qwen4ExpGgufEngine {
         }
     }
 
+    /// Executes one token forward pass capturing per-layer MoE routing IDs, weights, expert
+    /// output L2 norms, router margin gap, and layer outputs (`A1.10`, `A2.02`).
+    pub(crate) fn forward_token_with_layer_traces(
+        &self,
+        token: TokenId,
+        pos: usize,
+        layer_states: &mut [Qwen4LayerRuntimeState],
+    ) -> CoreResult<(Vec<f32>, Vec<f32>, Vec<Qwen4MoeLayerTrace>)> {
+        let mut traces = Vec::with_capacity(self.layers.len());
+        let out = self.forward_token_compose_hidden_traced(
+            token,
+            pos,
+            layer_states,
+            true,
+            Some(&mut traces),
+        )?;
+        let logits = out.logits.unwrap_or_default();
+        let hidden = if self.output_hc_module.is_some() {
+            out.hc_streams_raw
+        } else {
+            out.post_mix_norm
+        };
+        Ok((logits, hidden, traces))
+    }
+
     /// Unified composition forward step exposing `[H]` `epilogue.post_mix_norm`, `[hc*H]`
     /// `epilogue.hc_streams_raw`, and optional LM-head `logits` (skipping LM-head GEMV when
     /// `!compute_logits`, `C21`/`F26`).
@@ -1330,6 +1529,17 @@ impl Qwen4ExpGgufEngine {
         pos: usize,
         layer_states: &mut [Qwen4LayerRuntimeState],
         compute_logits: bool,
+    ) -> CoreResult<Qwen4ComposeHiddenOutput> {
+        self.forward_token_compose_hidden_traced(token, pos, layer_states, compute_logits, None)
+    }
+
+    fn forward_token_compose_hidden_traced(
+        &self,
+        token: TokenId,
+        pos: usize,
+        layer_states: &mut [Qwen4LayerRuntimeState],
+        compute_logits: bool,
+        mut layer_traces: Option<&mut Vec<Qwen4MoeLayerTrace>>,
     ) -> CoreResult<Qwen4ComposeHiddenOutput> {
         let base_emb = self.token_embd.lookup_row(&self.reader, token.0)?;
         if base_emb.len() != self.hidden_dim {
@@ -1424,6 +1634,7 @@ impl Qwen4ExpGgufEngine {
                     k_cache,
                     v_cache,
                 )?,
+                (Qwen4MixerWeights::MoeOnlyBypass, _) => vec![0.0_f32; self.hidden_dim],
                 _ => {
                     return Err(CoreError::InvalidLayout(
                         "mismatched layer mixer and runtime state variant",
@@ -1444,11 +1655,24 @@ impl Qwen4ExpGgufEngine {
                 (rms_norm_f32(&h_ffn_in, &layer.ffn_norm, self.rms_eps), None)
             };
             let next_moe = self.layers.get(layer_idx + 1).map(|l| &l.moe);
+            let allowed_ids = self
+                .expert_mask
+                .as_ref()
+                .and_then(|m| m.allowed_for_layer(layer_idx));
+            let mut single_trace = Qwen4MoeLayerTrace {
+                layer_idx,
+                selected_expert_ids: Vec::new(),
+                selected_expert_weights: Vec::new(),
+                expert_output_l2_norms: Vec::new(),
+                router_margin_gap: 0.0,
+                layer_output: Vec::new(),
+            };
+            let capture_trace = layer_traces.is_some();
             let y_ffn = {
                 let mut sched_guard = self.expert_scheduler.lock().map_err(|_| {
                     CoreError::IoError("expert_scheduler mutex poisoned".to_string())
                 })?;
-                run_moe_layer_streaming_aware(
+                run_moe_layer_streaming_aware_masked(
                     &self.reader,
                     layer_idx,
                     &layer.moe,
@@ -1456,8 +1680,14 @@ impl Qwen4ExpGgufEngine {
                     &x_ffn,
                     self.top_k,
                     sched_guard.as_mut(),
+                    allowed_ids,
+                    self.strict_shared,
+                    capture_trace.then_some(&mut single_trace),
                 )?
             };
+            if let Some(traces) = layer_traces.as_deref_mut() {
+                traces.push(single_trace);
+            }
             if let Some(inj) = &ffn_inject {
                 build_hc_combine(&mut streams, &y_ffn, inj);
             } else {

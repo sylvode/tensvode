@@ -9,7 +9,9 @@ use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1};
 
-/// JEV bilinear/linear candidate action scoring head (`score(h, a_i) = (h @ W_h + a_i @ W_a + b) / T`).
+/// JEV bilinear/linear candidate action scoring head.
+/// Produces RAW unscaled logits (`score(h, a_i) = <h @ W_h^T + b, a_i>`); temperature scaling
+/// MUST be applied exactly once downstream via [`calibrate_once`] or [`evaluate_calibrated_confidence`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct JevCandidateScoringHead {
     pub hidden_dim: usize,
@@ -17,6 +19,239 @@ pub struct JevCandidateScoringHead {
     pub proj_hidden: Vec<f32>, // [action_dim, hidden_dim]
     pub bias: Vec<f32>,        // [action_dim]
     pub calibration_temp: f32,
+}
+
+/// Strongly-typed uncalibrated raw action logits (temperature scaling NOT yet applied).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RawActionScores {
+    logits: Vec<f32>,
+}
+
+impl RawActionScores {
+    pub fn try_new(logits: Vec<f32>) -> CoreResult<Self> {
+        if logits.is_empty() || logits.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "RawActionScores requires non-empty finite logits",
+            ));
+        }
+        Ok(Self { logits })
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[f32] {
+        &self.logits
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.logits.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.logits.is_empty()
+    }
+}
+
+/// Strongly-typed temperature-calibrated action probabilities.
+/// Constructed ONLY via [`calibrate_once`] from [`RawActionScores`], making double-temperature
+/// scaling impossible by construction (`A4.08` / T10 fix).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalibratedActionProbs {
+    probs: Vec<f32>,
+    applied_temperature: f32,
+}
+
+impl CalibratedActionProbs {
+    #[must_use]
+    pub fn as_slice(&self) -> &[f32] {
+        &self.probs
+    }
+
+    #[must_use]
+    pub const fn applied_temperature(&self) -> f32 {
+        self.applied_temperature
+    }
+
+    /// Evaluates abstention directly on already-calibrated probabilities (NEVER re-dividing by `T`).
+    #[must_use]
+    pub fn should_abstain(&self, abstain_threshold: f32) -> bool {
+        self.to_confidence_output(abstain_threshold).should_abstain
+    }
+
+    /// Computes best action, top-1 prob, top-2 margin, entropy, and abstention decision
+    /// directly from already-calibrated probabilities without any further temperature division.
+    #[must_use]
+    pub fn to_confidence_output(&self, abstain_threshold: f32) -> CalibratedConfidenceOutput {
+        if self.probs.is_empty() {
+            return CalibratedConfidenceOutput {
+                best_index: 0,
+                top1_prob: 0.0,
+                top2_margin: 0.0,
+                entropy_nats: 0.0,
+                should_abstain: true,
+            };
+        }
+        let mut best_idx = 0_usize;
+        let mut top1 = -1.0_f64;
+        let mut top2 = 0.0_f64;
+        let mut entropy = 0.0_f64;
+        for (i, &pf) in self.probs.iter().enumerate() {
+            let p = f64::from(pf);
+            if p > 1e-15 {
+                entropy -= p * p.ln();
+            }
+            if p > top1 {
+                if top1 >= 0.0 {
+                    top2 = top1;
+                }
+                top1 = p;
+                best_idx = i;
+            } else if p > top2 {
+                top2 = p;
+            }
+        }
+        let top1_f = top1.max(0.0) as f32;
+        CalibratedConfidenceOutput {
+            best_index: best_idx,
+            top1_prob: top1_f,
+            top2_margin: (top1.max(0.0) - top2).max(0.0) as f32,
+            entropy_nats: entropy as f32,
+            should_abstain: top1_f < abstain_threshold,
+        }
+    }
+}
+
+/// Applies temperature scaling EXACTLY ONCE to [`RawActionScores`] via FP64 stable softmax.
+pub fn calibrate_once(raw: &RawActionScores, temp: f32) -> CoreResult<CalibratedActionProbs> {
+    if !temp.is_finite() || temp <= 0.0 {
+        return Err(CoreError::Config(
+            "calibrate_once requires finite temperature > 0",
+        ));
+    }
+    let t = f64::from(temp);
+    let max_s = raw
+        .logits
+        .iter()
+        .map(|&s| f64::from(s) / t)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let exps: Vec<f64> = raw
+        .logits
+        .iter()
+        .map(|&s| (f64::from(s) / t - max_s).exp())
+        .collect();
+    let sum: f64 = exps.iter().sum::<f64>();
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "degenerate softmax denominator in calibrate_once",
+        ));
+    }
+    let probs: Vec<f32> = exps.into_iter().map(|e| (e / sum) as f32).collect();
+    Ok(CalibratedActionProbs {
+        probs,
+        applied_temperature: temp,
+    })
+}
+
+/// Audits externally supplied probabilities against `raw` and `temp`, rejecting double-temperature
+/// scaling (e.g., scaling by `T^2`) or inconsistent distributions!
+pub fn verify_single_temperature_calibration(
+    raw: &RawActionScores,
+    observed_probs: &[f32],
+    temp: f32,
+) -> CoreResult<()> {
+    let expected = calibrate_once(raw, temp)?;
+    if observed_probs.len() != expected.probs.len() {
+        return Err(CoreError::InvalidLayout(
+            "calibrated probability length mismatch",
+        ));
+    }
+    for (&obs, &exp) in observed_probs.iter().zip(&expected.probs) {
+        if !obs.is_finite() || (obs - exp).abs() > 1e-4 {
+            return Err(CoreError::NumericalFault(
+                "calibrated probabilities disagree with single-temperature softmax (possible double calibration)",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Holdout calibration quality metrics (`A4.08`): Brier score & Expected Calibration Error (ECE).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoldoutCalibrationMetrics {
+    pub sample_count: usize,
+    pub brier_score: f64,
+    pub ece: f64,
+    pub accuracy: f64,
+    pub mean_confidence: f64,
+}
+
+/// Computes multi-class Brier score and top-1 Expected Calibration Error (ECE) over holdout predictions.
+pub fn compute_holdout_calibration_metrics(
+    holdout: &[(CalibratedActionProbs, usize)],
+    num_bins: usize,
+) -> CoreResult<HoldoutCalibrationMetrics> {
+    if holdout.is_empty() || num_bins == 0 {
+        return Err(CoreError::Config(
+            "holdout calibration metrics require non-empty holdout and num_bins >= 1",
+        ));
+    }
+    let n = holdout.len();
+    let mut brier_sum = 0.0_f64;
+    let mut correct_total = 0_usize;
+    let mut conf_total = 0.0_f64;
+
+    let mut bin_count = vec![0_usize; num_bins];
+    let mut bin_conf = vec![0.0_f64; num_bins];
+    let mut bin_acc = vec![0.0_f64; num_bins];
+
+    for (cal, label) in holdout {
+        let probs = cal.as_slice();
+        if *label >= probs.len() {
+            return Err(CoreError::InvalidLayout(
+                "holdout label index exceeds action count",
+            ));
+        }
+        let mut row_brier = 0.0_f64;
+        for (c, &p) in probs.iter().enumerate() {
+            let y = if c == *label { 1.0_f64 } else { 0.0_f64 };
+            let diff = f64::from(p) - y;
+            row_brier += diff * diff;
+        }
+        brier_sum += row_brier;
+
+        let out = cal.to_confidence_output(0.0);
+        let conf = f64::from(out.top1_prob).clamp(0.0, 1.0);
+        let is_correct = usize::from(out.best_index == *label);
+        correct_total += is_correct;
+        conf_total += conf;
+
+        let mut b = (conf * (num_bins as f64)).floor() as usize;
+        if b >= num_bins {
+            b = num_bins - 1;
+        }
+        bin_count[b] += 1;
+        bin_conf[b] += conf;
+        bin_acc[b] += is_correct as f64;
+    }
+
+    let mut ece = 0.0_f64;
+    for b in 0..num_bins {
+        if bin_count[b] > 0 {
+            let cnt = bin_count[b] as f64;
+            let avg_conf = bin_conf[b] / cnt;
+            let avg_acc = bin_acc[b] / cnt;
+            ece += (cnt / (n as f64)) * (avg_acc - avg_conf).abs();
+        }
+    }
+
+    Ok(HoldoutCalibrationMetrics {
+        sample_count: n,
+        brier_score: brier_sum / (n as f64),
+        ece,
+        accuracy: (correct_total as f64) / (n as f64),
+        mean_confidence: conf_total / (n as f64),
+    })
 }
 
 impl JevCandidateScoringHead {
@@ -32,7 +267,19 @@ impl JevCandidateScoringHead {
         }
     }
 
-    /// Scores each candidate action embedding `[action_dim]` against hidden state `h [hidden_dim]`.
+    /// Computes RAW uncalibrated scores as strongly-typed [`RawActionScores`].
+    /// Temperature scaling is NOT applied here (apply once via [`calibrate_once`]).
+    pub fn score_candidates_raw(
+        &self,
+        hidden: &[f32],
+        candidate_embeddings: &[Vec<f32>],
+    ) -> CoreResult<RawActionScores> {
+        let scores = self.score_candidates(hidden, candidate_embeddings)?;
+        RawActionScores::try_new(scores)
+    }
+
+    /// Scores each candidate action embedding `[action_dim]` against hidden state `h [hidden_dim]`,
+    /// returning RAW uncalibrated logits (T10 fix: never pre-divides by `calibration_temp`!).
     pub fn score_candidates(
         &self,
         hidden: &[f32],
@@ -41,6 +288,11 @@ impl JevCandidateScoringHead {
         if hidden.len() != self.hidden_dim {
             return Err(CoreError::InvalidLayout(
                 "JevCandidateScoringHead hidden dimension mismatch",
+            ));
+        }
+        if hidden.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite hidden state in JevCandidateScoringHead",
             ));
         }
         let mut query = vec![0.0_f32; self.action_dim];
@@ -52,7 +304,6 @@ impl JevCandidateScoringHead {
             }
             *q_slot = dot;
         }
-        let inv_t = 1.0_f32 / self.calibration_temp.max(1e-4);
         let mut scores = Vec::with_capacity(candidate_embeddings.len());
         for cand in candidate_embeddings {
             if cand.len() != self.action_dim {
@@ -60,8 +311,13 @@ impl JevCandidateScoringHead {
                     "JevCandidateScoringHead candidate embedding dimension mismatch",
                 ));
             }
+            if cand.iter().any(|v| !v.is_finite()) {
+                return Err(CoreError::NumericalFault(
+                    "non-finite candidate embedding in JevCandidateScoringHead",
+                ));
+            }
             let dot: f32 = query.iter().zip(cand.iter()).map(|(&a, &b)| a * b).sum();
-            scores.push(dot * inv_t);
+            scores.push(dot);
         }
         Ok(scores)
     }

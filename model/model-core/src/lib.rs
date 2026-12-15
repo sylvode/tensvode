@@ -2,10 +2,15 @@
 //! and on-demand zero-leak `LayerTapSpec` / `HiddenTapBuffer` activation probes.
 
 pub mod qwen4_hybrid;
+pub mod site_budget;
 
 pub use qwen4_hybrid::{
     Qwen4DecoderLayer, Qwen4GqaKvCache, Qwen4HybridModel, Qwen4HybridState, Qwen4LayerKind,
     Qwen4PartialRopeGqaLayer, Qwen4StagedOutput, Qwen4TokenMixer,
+};
+pub use site_budget::{
+    AvailableSiteDescriptor, ExecutionSiteSpec, MissingPolicy, ObserverBudgetAllocation,
+    TapBudgetLimits, TapBudgetPlan, TapBudgetPlanner, TapObserverRequest, TokenSelector,
 };
 
 use std::collections::BTreeMap;

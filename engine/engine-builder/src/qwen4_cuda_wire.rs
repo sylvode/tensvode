@@ -430,8 +430,15 @@ pub(crate) fn try_build_resident_cuda_driver(
         return Ok(None);
     }
 
+    let Ok(moe_spec) = crate::qwen4_pool_parity::validate_qwen4_layer_weights_moe_uniformity(
+        layers,
+        params.hidden_dim,
+        params.top_k,
+    ) else {
+        return Ok(None);
+    };
+
     let mut dn_dims: Option<(usize, usize, usize, usize, usize)> = None;
-    let mut moe_dims: Option<(usize, usize, usize)> = None;
     let mut ple_conv_kernel = 0_usize;
     let mut ple_conv_dilation = 1_usize;
     let mut ple_in_dim = 0_usize;
@@ -456,13 +463,20 @@ pub(crate) fn try_build_resident_cuda_driver(
         }
         match &layer.mixer {
             Qwen4MixerWeights::GatedDeltaNet(dn) => {
-                dn_dims = Some((
+                let cur_dn = (
                     dn.num_k_heads,
                     dn.num_v_heads,
                     dn.k_dim,
                     dn.v_dim,
                     dn.ssm_conv_kernel,
-                ));
+                );
+                if let Some(prev) = dn_dims {
+                    if prev != cur_dn {
+                        return Ok(None);
+                    }
+                } else {
+                    dn_dims = Some(cur_dn);
+                }
                 est_weight_bytes += dn.qkv_proj.raw_bytes.len() + dn.ssm_out.raw_bytes.len();
             }
             Qwen4MixerWeights::PartialRopeGqa(gqa) => {
@@ -474,6 +488,7 @@ pub(crate) fn try_build_resident_cuda_driver(
                     + gqa.v_proj.raw_bytes.len()
                     + gqa.o_proj.raw_bytes.len();
             }
+            Qwen4MixerWeights::MoeOnlyBypass => return Ok(None),
         }
         let Some((gate_s, up_s, down_s)) = layer.moe.resident_slabs() else {
             return Ok(None);
@@ -485,29 +500,27 @@ pub(crate) fn try_build_resident_cuda_driver(
         ) else {
             return Ok(None);
         };
-        let ne = layer.moe.router.out_dim;
-        let eff = gate_s.out_dim;
-        let sff = sg.out_dim;
-        if !slab_compatible(gate_s, ne, eff, params.hidden_dim)
-            || !slab_compatible(up_s, ne, eff, params.hidden_dim)
-            || !slab_compatible(down_s, ne, params.hidden_dim, eff)
-            || !matrix_compatible(sg, sff, params.hidden_dim)
-            || !matrix_compatible(su, sff, params.hidden_dim)
-            || !matrix_compatible(sd, params.hidden_dim, sff)
+        if !slab_compatible(gate_s, moe_spec.num_experts, moe_spec.expert_ffn_dim, params.hidden_dim)
+            || !slab_compatible(up_s, moe_spec.num_experts, moe_spec.expert_ffn_dim, params.hidden_dim)
+            || !slab_compatible(down_s, moe_spec.num_experts, params.hidden_dim, moe_spec.expert_ffn_dim)
+            || !matrix_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
+            || !matrix_compatible(su, moe_spec.shared_ffn_dim, params.hidden_dim)
+            || !matrix_compatible(sd, params.hidden_dim, moe_spec.shared_ffn_dim)
         {
             return Ok(None);
         }
         est_weight_bytes += gate_s.raw_bytes.len() + up_s.raw_bytes.len() + down_s.raw_bytes.len();
-        moe_dims = Some((ne, eff, sff));
     }
 
     // Require enough GPU VRAM (weights + 2 GiB headroom for KV/states/scratch).
     if est_weight_bytes + 2 * 1024 * 1024 * 1024 > total_vram {
         return Ok(None);
     }
-    let Some((num_experts, expert_ffn_dim, shared_ffn_dim)) = moe_dims else {
-        return Ok(None);
-    };
+    let (num_experts, expert_ffn_dim, shared_ffn_dim) = (
+        moe_spec.num_experts,
+        moe_spec.expert_ffn_dim,
+        moe_spec.shared_ffn_dim,
+    );
     let (dn_kh, dn_vh, dn_kd, dn_vd, dn_ck) = dn_dims.unwrap_or((0, 0, 0, 0, 0));
 
     let default_seq = if total_vram >= 64 * 1024 * 1024 * 1024 {
@@ -620,6 +633,11 @@ pub(crate) fn try_build_resident_cuda_driver(
                         .k_norm
                         .ok_or(CoreError::InvalidLayout("missing k_norm"))?,
                 })
+            }
+            Qwen4MixerWeights::MoeOnlyBypass => {
+                return Err(CoreError::InvalidLayout(
+                    "MoeOnlyBypass layer cannot upload to full hybrid CUDA driver",
+                ));
             }
         };
         let hc_ffn = convert_hc(

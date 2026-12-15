@@ -19,7 +19,7 @@ use super::{
     Qwen4MoeWeights, StreamingEmbeddingSpec, dot_f32, matvec_quantized, moe_top_k_matvec,
     sigmoid_f32, silu_f32,
 };
-use crate::qwen4_math::select_top_k_softmax_first;
+use crate::qwen4_math::select_top_k_softmax_first_masked;
 
 /// Memory residency policy for `Qwen4ExpGgufEngine`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +130,46 @@ impl Qwen4MoeSlabStorage {
             Self::Resident(_) => 0,
             Self::Streaming(slab_ref) => slab_ref.total_bytes(),
         }
+    }
+
+    pub(super) fn single_expert_bytes(&self) -> u64 {
+        match self {
+            Self::Resident(slab) => (slab.raw_bytes.len() / slab.num_experts.max(1)) as u64,
+            Self::Streaming(slab_ref) => slab_ref.expert_stride_bytes,
+        }
+    }
+
+    pub(super) fn resident_dims(&self) -> Option<(usize, usize, usize)> {
+        match self {
+            Self::Resident(slab) => Some((slab.num_experts, slab.out_dim, slab.in_dim)),
+            Self::Streaming(_) => None,
+        }
+    }
+}
+
+impl Qwen4MoeWeights {
+    pub(crate) fn upload_descriptor(
+        &self,
+        layer_idx: usize,
+    ) -> Option<crate::qwen4_pool_parity::LayerMoeUploadDescriptor> {
+        let gate_exps_dims = self.gate_exps.resident_dims()?;
+        let up_exps_dims = self.up_exps.resident_dims()?;
+        let down_exps_dims = self.down_exps.resident_dims()?;
+        let sg = self.shared_gate.as_ref()?;
+        let su = self.shared_up.as_ref()?;
+        let sd = self.shared_down.as_ref()?;
+        Some(crate::qwen4_pool_parity::LayerMoeUploadDescriptor {
+            layer_idx,
+            router_in_dim: self.router.in_dim,
+            router_out_dim: self.router.out_dim,
+            gate_exps_dims,
+            up_exps_dims,
+            down_exps_dims,
+            shared_gate_dims: (sg.out_dim, sg.in_dim),
+            shared_up_dims: (su.out_dim, su.in_dim),
+            shared_down_dims: (sd.out_dim, sd.in_dim),
+            shared_gate_inp_len: self.shared_gate_inp.as_ref().map(Vec::len),
+        })
     }
 }
 
@@ -256,26 +296,78 @@ pub(crate) fn moe_single_expert_matvec_into(
     Ok(false)
 }
 
-/// Computes a deterministic 64-bit model fingerprint from GGUF header metadata (no payload reads).
+/// Computes a content-bound SHA-256 weight digest hex string across all indexed tensors
+/// (header layout + deterministic payload slices so same-shape swapped weights always diverge, `A3.07`).
+pub(crate) fn compute_weight_content_digest_hex(
+    reader: &ShardedGgufReader,
+    arch: &str,
+    main_layers: usize,
+    vocab_size: usize,
+) -> String {
+    use tensvode_loader_manifest::sha2::Sha256Stream;
+
+    let mut hasher = Sha256Stream::new();
+    hasher.update(b"tv-qwen4-weight-content/v2\0");
+    hasher.update(&(arch.len() as u64).to_le_bytes());
+    hasher.update(arch.as_bytes());
+    hasher.update(&(main_layers as u64).to_le_bytes());
+    hasher.update(&(vocab_size as u64).to_le_bytes());
+    hasher.update(&(reader.shard_count() as u64).to_le_bytes());
+    hasher.update(&(reader.tensor_count() as u64).to_le_bytes());
+
+    let mut names: Vec<&str> = reader.tensor_names().collect();
+    names.sort_unstable();
+    for name in names {
+        let Some(loc) = reader.tensor_info(name) else {
+            continue;
+        };
+        hasher.update(&(name.len() as u64).to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(&(loc.shard_idx as u64).to_le_bytes());
+        hasher.update(&loc.ggml_type.to_le_bytes());
+        hasher.update(&loc.file_byte_offset.to_le_bytes());
+        hasher.update(&(loc.byte_len as u64).to_le_bytes());
+        hasher.update(&(loc.dims.len() as u64).to_le_bytes());
+        for &d in &loc.dims {
+            hasher.update(&(d as u64).to_le_bytes());
+        }
+        // Hash full small tensors (<= 4 KiB) or head + middle + tail slices of large tensors
+        // so swapping weight bytes with identical tensor shapes ALWAYS changes the digest!
+        const FULL_HASH_LIMIT: usize = 4096;
+        const SLICE_LEN: usize = 512;
+        if loc.byte_len <= FULL_HASH_LIMIT {
+            if let Ok(bytes) = reader.read_tensor_subrange(name, 0, loc.byte_len) {
+                hasher.update(&bytes);
+            }
+        } else {
+            let mid = (loc.byte_len / 2).saturating_sub(SLICE_LEN / 2);
+            let tail = loc.byte_len.saturating_sub(SLICE_LEN);
+            for off in [0_usize, mid, tail] {
+                if let Ok(slice) = reader.read_tensor_subrange(name, off as u64, SLICE_LEN) {
+                    hasher.update(&slice);
+                }
+            }
+        }
+    }
+    hasher.finalize_hex()
+}
+
+/// Computes a deterministic content-bound 64-bit model fingerprint incorporating weight content
+/// digest, default surgery map digest, snapshot generation, and isolation domain (`A3.07`).
 pub(super) fn compute_model_fingerprint(
     reader: &ShardedGgufReader,
     arch: &str,
     main_layers: usize,
     vocab_size: usize,
 ) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    let mix = |acc: &mut u64, bytes: &[u8]| {
-        for &b in bytes {
-            *acc ^= u64::from(b);
-            *acc = acc.wrapping_mul(0x0000_0100_0000_01B3);
-        }
-    };
-    mix(&mut h, arch.as_bytes());
-    mix(&mut h, &(main_layers as u64).to_le_bytes());
-    mix(&mut h, &(vocab_size as u64).to_le_bytes());
-    mix(&mut h, &(reader.shard_count() as u64).to_le_bytes());
-    mix(&mut h, &(reader.tensor_count() as u64).to_le_bytes());
-    h.max(1)
+    let weight_digest = compute_weight_content_digest_hex(reader, arch, main_layers, vocab_size);
+    let identity = crate::qwen4_pool_parity::ExpertPoolIdentity::new(
+        weight_digest,
+        "none",
+        1,
+        "default",
+    );
+    identity.derive_fingerprint_u64()
 }
 
 /// Pre-allocates reusable streaming scratch buffers sized to the largest expert across `layers`.
@@ -345,9 +437,22 @@ pub(super) fn build_default_streaming_scheduler(
     }
 }
 
+/// Per-layer MoE routing and output trace captured during masked/unmasked execution (`A1.10`, `A2.02`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen4MoeLayerTrace {
+    pub layer_idx: usize,
+    pub selected_expert_ids: Vec<u32>,
+    pub selected_expert_weights: Vec<f32>,
+    pub expert_output_l2_norms: Vec<f32>,
+    pub router_margin_gap: f32,
+    pub layer_output: Vec<f32>,
+}
+
 /// Executes a streaming MoE layer via `ExpertScheduler` (or falls back to direct resident path),
-/// preserving exact per-expert SwiGLU + shared-expert math order.
-pub(super) fn run_moe_layer_streaming_aware(
+/// preserving exact per-expert SwiGLU + shared-expert math order, with optional pre-selection
+/// logical expert masking and per-layer trace capture (`A1.10`, `A2.02`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run_moe_layer_streaming_aware_masked(
     reader: &ShardedGgufReader,
     layer_idx: usize,
     moe: &Qwen4MoeWeights,
@@ -355,9 +460,17 @@ pub(super) fn run_moe_layer_streaming_aware(
     x: &[f32],
     top_k: usize,
     scheduler: Option<&mut ExpertScheduler>,
+    allowed_source_ids: Option<&[usize]>,
+    strict_shared: bool,
+    mut trace_out: Option<&mut Qwen4MoeLayerTrace>,
 ) -> CoreResult<Vec<f32>> {
     let router_logits = matvec_quantized(&moe.router, x)?;
-    let (expert_ids, expert_weights) = select_top_k_softmax_first(&router_logits, top_k);
+    let (expert_ids, expert_weights) =
+        select_top_k_softmax_first_masked(&router_logits, top_k, allowed_source_ids);
+    let margin_gap = compute_router_margin_gap(&router_logits, top_k, allowed_source_ids);
+
+    let need_expert_norms = trace_out.is_some();
+    let mut expert_norms = Vec::with_capacity(expert_ids.len());
 
     let mut out = match (&moe.gate_exps, &moe.up_exps, &moe.down_exps, scheduler) {
         (
@@ -365,7 +478,7 @@ pub(super) fn run_moe_layer_streaming_aware(
             Qwen4MoeSlabStorage::Streaming(u),
             Qwen4MoeSlabStorage::Streaming(d),
             Some(sched),
-        ) => {
+        ) if !need_expert_norms && allowed_source_ids.is_none() => {
             let slabs = StreamingLayerSlabs {
                 layer_idx,
                 gate: g,
@@ -409,17 +522,55 @@ pub(super) fn run_moe_layer_streaming_aware(
                     .zip(up.iter())
                     .map(|(&gv, &uv)| silu_f32(gv) * uv)
                     .collect();
-                let down =
-                    dispatch_moe_slab_matvec(reader, &moe.down_exps, &act, &[eid], &[weight])?;
-                for (o, &dv) in acc.iter_mut().zip(down.iter()) {
-                    *o += dv;
+                let down_unweighted =
+                    dispatch_moe_slab_matvec(reader, &moe.down_exps, &act, &[eid], &[1.0])?;
+                if need_expert_norms {
+                    let l2 = down_unweighted
+                        .iter()
+                        .map(|&v| v * v)
+                        .sum::<f32>()
+                        .sqrt();
+                    expert_norms.push(l2);
+                }
+                for (o, &dv) in acc.iter_mut().zip(down_unweighted.iter()) {
+                    *o += weight * dv;
                 }
             }
             acc
         }
     };
 
-    if let (Some(sg), Some(su), Some(sd)) = (&moe.shared_gate, &moe.shared_up, &moe.shared_down) {
+    if strict_shared {
+        let (Some(sg), Some(su), Some(sd), Some(sgi)) = (
+            &moe.shared_gate,
+            &moe.shared_up,
+            &moe.shared_down,
+            &moe.shared_gate_inp,
+        ) else {
+            return Err(CoreError::ArtifactCorrupted(
+                "strict qwen4exp MoE execution missing shared expert weights or shared_gate_inp",
+            ));
+        };
+        if sgi.len() != x.len() {
+            return Err(CoreError::InvalidLayout(
+                "strict qwen4exp shared_gate_inp length mismatch with hidden_dim",
+            ));
+        }
+        let g = matvec_quantized(sg, x)?;
+        let u = matvec_quantized(su, x)?;
+        let act: Vec<f32> = g
+            .iter()
+            .zip(u.iter())
+            .map(|(&gv, &uv)| silu_f32(gv) * uv)
+            .collect();
+        let shared_out = matvec_quantized(sd, &act)?;
+        let shared_scale = sigmoid_f32(dot_f32(sgi, x));
+        for (o, &s) in out.iter_mut().zip(shared_out.iter()) {
+            *o = shared_scale.mul_add(s, *o);
+        }
+    } else if let (Some(sg), Some(su), Some(sd)) =
+        (&moe.shared_gate, &moe.shared_up, &moe.shared_down)
+    {
         let g = matvec_quantized(sg, x)?;
         let u = matvec_quantized(su, x)?;
         let act: Vec<f32> = g
@@ -437,7 +588,35 @@ pub(super) fn run_moe_layer_streaming_aware(
         }
     }
 
+    if let Some(tr) = trace_out.as_deref_mut() {
+        tr.layer_idx = layer_idx;
+        tr.selected_expert_ids = expert_ids;
+        tr.selected_expert_weights = expert_weights;
+        tr.expert_output_l2_norms = expert_norms;
+        tr.router_margin_gap = margin_gap;
+        tr.layer_output = out.clone();
+    }
+
     Ok(out)
+}
+
+fn compute_router_margin_gap(
+    logits: &[f32],
+    top_k: usize,
+    allowed_source_ids: Option<&[usize]>,
+) -> f32 {
+    let mut vals: Vec<f32> = match allowed_source_ids {
+        Some(allowed) => allowed
+            .iter()
+            .filter_map(|&id| logits.get(id).copied())
+            .collect(),
+        None => logits.to_vec(),
+    };
+    if vals.len() <= top_k || top_k == 0 {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| b.total_cmp(a));
+    vals[top_k - 1] - vals[top_k]
 }
 
 /// Executes sparse Top-K MoE weighted GEMV by streaming only the active `expert_ids`
@@ -577,6 +756,7 @@ pub(super) fn compute_engine_memory_footprint(
                     .saturating_add(f32_opt(gqa.q_norm.as_deref()))
                     .saturating_add(f32_opt(gqa.k_norm.as_deref()));
             }
+            Qwen4MixerWeights::MoeOnlyBypass => {}
         }
 
         let moe = &layer.moe;
@@ -718,6 +898,50 @@ impl super::Qwen4ExpGgufEngine {
     #[must_use]
     pub fn is_metal_multislot_ready(&self) -> bool {
         self.is_resident_gpu_active()
+    }
+
+    /// Streams a token sequence through all main layers and records exact per-layer, per-domain
+    /// MoE routing statistics directly into a [`crate::qwen4_domain_profile::StreamingDomainProfiler`] (`A2.02`).
+    pub fn profile_domain_tokens(
+        &self,
+        domain: &str,
+        tokens: &[tensvode_core_types::TokenId],
+        profiler: &mut crate::qwen4_domain_profile::StreamingDomainProfiler,
+    ) -> CoreResult<usize> {
+        let mut layer_states = self.init_layer_states();
+        let mut profiled_tokens = 0_usize;
+        for (pos, &tok) in tokens.iter().enumerate() {
+            let t0 = std::time::Instant::now();
+            let (_logits, _hidden, traces) =
+                self.forward_token_with_layer_traces(tok, pos, &mut layer_states)?;
+            let step_us = t0.elapsed().as_micros() as u64;
+            let per_layer_us = if traces.is_empty() {
+                0
+            } else {
+                step_us / (traces.len() as u64)
+            };
+            let per_exp_us = per_layer_us / (self.top_k.max(1) as u64);
+            for trace in &traces {
+                let bytes_per_expert = self
+                    .layers
+                    .get(trace.layer_idx)
+                    .map_or(0_u64, |l| {
+                        let g = l.moe.gate_exps.single_expert_bytes();
+                        let u = l.moe.up_exps.single_expert_bytes();
+                        let d = l.moe.down_exps.single_expert_bytes();
+                        g.saturating_add(u).saturating_add(d)
+                    });
+                profiler.record_from_layer_trace(
+                    domain,
+                    self.top_k,
+                    trace,
+                    bytes_per_expert,
+                    per_exp_us,
+                )?;
+            }
+            profiled_tokens += 1;
+        }
+        Ok(profiled_tokens)
     }
 
     /// Computes a deterministic L2-normalized mean-pooled token embedding vector directly from

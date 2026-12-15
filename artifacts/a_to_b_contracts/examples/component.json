@@ -1,0 +1,58 @@
+{
+  "schema": "tv-prx-example/component/v1",
+  "purpose": "fixture_only",
+  "family": "toy_sparse_swiglu",
+  "e_original": 8,
+  "k": 2,
+  "new_to_old": [
+    0,
+    2,
+    4,
+    7
+  ],
+  "old_to_new": [
+    0,
+    -1,
+    1,
+    -1,
+    2,
+    -1,
+    -1,
+    3
+  ],
+  "protected": [
+    2
+  ],
+  "shared_preserved": true,
+  "standalone": true,
+  "parent_reads": 0,
+  "width_parent": 4,
+  "width_child": 3,
+  "channels": [
+    [
+      0,
+      1,
+      3
+    ],
+    [
+      0,
+      1,
+      3
+    ],
+    [
+      1,
+      2,
+      3
+    ],
+    [
+      0,
+      2,
+      3
+    ]
+  ],
+  "layout_in": "f32_row",
+  "layout_out": "f32_row",
+  "tie_break": "original_id",
+  "payload_sha256": "873f4c64abdaeb9ec2e4aeb1dc91db3e29f6bb3d9c788127d985c4bffb51b114",
+  "tokenizer_sha256": "654a969c62ed645c366fd8f16e4f7be8721ec0a28a534519c49330cb19b03ab1"
+}

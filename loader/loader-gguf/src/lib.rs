@@ -8,8 +8,10 @@ use tensvode_core_dtype::{
 };
 use tensvode_core_error::{CoreError, CoreResult};
 
+pub mod digest;
 pub mod kquants;
 pub mod kquants_dot;
+pub mod moe_rewrite;
 pub mod sharded;
 pub mod tokenizer;
 
@@ -25,6 +27,12 @@ pub use kquants::{
     ggml_tensor_byte_len, ggml_type_block_size, ggml_type_block_spec, ue4m3_to_f32,
 };
 pub use kquants_dot::{dot_ggml_row_f32, gemv_ggml_parallel_into};
+pub use digest::{Sha256, bytes_to_hex, sha256_file_hex, sha256_hex};
+pub use moe_rewrite::{
+    LayerExpertRetainSpec, MoeRewritePlan, RewriteManifest, RewriteShardRecord,
+    RewriteTensorRecord, SyntheticQwen4Config, build_synthetic_sharded_qwen4_gguf,
+    checked_expert_slab_span, parse_moe_expert_tensor_layer, rewrite_gguf_moe_sharded,
+};
 pub use sharded::{
     Inkling2LoopMetadata, MAX_GGUF_HEADER_BYTES, ShardedGgufReader, ShardedReadHandle,
     ShardedTensorLocation,
@@ -1048,7 +1056,7 @@ fn checked_dim_product(dimensions: &[usize]) -> CoreResult<usize> {
     Ok(prod)
 }
 
-fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
+pub(crate) fn write_gguf_str(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u64).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
 }
@@ -1071,7 +1079,7 @@ fn gguf_type_tag(v: &GgufValue) -> u32 {
     }
 }
 
-fn write_gguf_value_typed(out: &mut Vec<u8>, v: &GgufValue) -> CoreResult<()> {
+pub(crate) fn write_gguf_value_typed(out: &mut Vec<u8>, v: &GgufValue) -> CoreResult<()> {
     out.extend_from_slice(&gguf_type_tag(v).to_le_bytes());
     write_gguf_value_raw(out, v)
 }

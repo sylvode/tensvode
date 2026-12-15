@@ -3,9 +3,20 @@
 //! cosine alignment, and MiniLM-style token-relation Gram matrix transfer.
 
 pub mod compose_bridge;
+pub mod cross_bridge;
+pub mod repr_health;
 pub use compose_bridge::{
     ActionConditionedJepaPredictor, JepaMetrics, LowRankFeatureBridge, checked_effective_rank,
     compute_effective_rank,
+};
+pub use cross_bridge::{
+    BridgeControlReport, BridgeEvalVariant, BridgeVariantScore, GatedBridgeFwdBwd,
+    GatedLowRankBridge, SpanAlignmentRecord, evaluate_bridge_controls,
+};
+pub use repr_health::{
+    DEFAULT_MAX_GRAM_DIM, DEFAULT_MAX_GRAM_WORK, ReprHealthConfig, ReprHealthStatus, ReprSiteKind,
+    SiteCaptureInput, SiteReprHealthReport, evaluate_paired_repr_health,
+    exact_centered_covariance_spectrum,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

@@ -8,7 +8,36 @@ use tensvode_model_ffn::SwiGluFfn;
 use tensvode_model_linear::LinearLayer;
 
 mod q4_subset;
+pub mod quant_layout;
+pub mod selector;
+pub mod supernet_init;
+pub mod supernet_moe;
+pub mod surgery_map;
 pub use q4_subset::Q4Subset;
+pub use quant_layout::{
+    ChannelNarrowMode, ExpertActivationKind, NarrowedExpertPayload, QuantLayoutId,
+    decode_gguf_q4_0_split, deserialize_tv_q4_0_blocks, encode_gguf_q4_0_split,
+    narrow_expert_channels, serialize_tv_q4_0_blocks, transcode_q4_0_gguf_to_tv,
+    transcode_q4_0_tv_to_gguf, transfer_quant_payload,
+};
+pub use selector::{
+    ExpertSelectionInputs, SelectionConstraints, SelectionResult, SelectionStrategy,
+    select_retain_set,
+};
+pub use supernet_init::{
+    DomainEvidenceCell, ExpertGroupPrior, ExpertInteractionEdge, InheritedSlotWeight, InitMode,
+    InitializedExpertSlot, SlotProvenance, SupernetInitConstraints, SupernetInitResult,
+    SupernetInitializer,
+};
+pub use supernet_moe::{
+    ExpertRouteTraceEntry, SupernetActivation, SupernetExpert, SupernetForwardOutput,
+    SupernetMoeLayer, SupernetRouteTrace, SupernetStateRole, SupernetStateScope,
+};
+pub use surgery_map::{
+    SurgeryMap, TieBreakPolicy, route_masked_sigmoid_bias, route_masked_softmax_first,
+    route_physical_sigmoid_bias, route_physical_softmax_first, simulate_illegal_post_topk_pruning,
+    verify_pre_selection_route_contract,
+};
 
 pub type TokenExpertRoutes = Vec<Vec<(usize, f32)>>;
 
@@ -159,11 +188,11 @@ fn sigmoid_f32(x: f32) -> f32 {
 }
 
 #[inline]
-fn silu_f32(x: f32) -> f32 {
+pub(crate) fn silu_f32(x: f32) -> f32 {
     x * sigmoid_f32(x)
 }
 
-fn f32_to_f16_bits(v: f32) -> u16 {
+pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     let bits = v.to_bits();
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xFF) as i32;
@@ -205,7 +234,7 @@ fn f32_to_f16_bits(v: f32) -> u16 {
     sign | (f16_exp as u16) | ((rounded >> 13) as u16)
 }
 
-fn f16_bits_to_f32(h: u16) -> f32 {
+pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
     let sign = u32::from(h & 0x8000) << 16;
     let exp = u32::from((h >> 10) & 0x1F);
     let frac = u32::from(h & 0x03FF);
@@ -442,7 +471,12 @@ impl QuantizedQ4ExpertWeights {
     }
 }
 
-fn dense_matvec(weights: &[f32], x: &[f32], out_features: usize, in_features: usize) -> Vec<f32> {
+pub(crate) fn dense_matvec(
+    weights: &[f32],
+    x: &[f32],
+    out_features: usize,
+    in_features: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0_f32; out_features];
     for (row, dst) in out.iter_mut().enumerate() {
         let w_row = &weights[row * in_features..(row + 1) * in_features];

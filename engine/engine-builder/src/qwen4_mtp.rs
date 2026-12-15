@@ -1,6 +1,7 @@
 //! Native Multi-Token Prediction (MTP) head loader, compact quantized forward pass,
 //! and zero-relaxation exact speculative verification with state rollback for `Qwen4ExpGgufEngine`.
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
@@ -14,8 +15,32 @@ use crate::qwen4_gguf::{
 };
 use crate::qwen4_math::{
     HcModuleWeights, apply_partial_rope, apply_per_head_rmsnorm, build_hc_combine, build_hc_mix,
-    select_top_k_softmax_first,
+    select_top_k_softmax_first_masked,
 };
+
+/// Structural classification of the `blk.M` MTP layer (`A2.08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Qwen4MtpKind {
+    #[default]
+    Absent,
+    Dense,
+    SharedOnly,
+    SparseMoe4Piece,
+    SparseAndShared,
+}
+
+/// Authoritative verification receipt for real MTP drafting, sparse expert hits,
+/// and accept/reject rollback replay parity (`A2.08`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MtpExecutionReceipt {
+    pub mtp_loaded: bool,
+    pub mtp_kind: Qwen4MtpKind,
+    pub drafted_tokens: usize,
+    pub expert_hits_by_source_id: BTreeMap<u32, u64>,
+    pub accepted_tokens: usize,
+    pub rejected_tokens: usize,
+    pub rollback_replays: usize,
+}
 
 /// Telemetry reported by `Qwen4ExpGgufEngine::generate_greedy_with_mtp`.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -246,6 +271,219 @@ impl Qwen4NativeMtpPredictor {
             attn,
             ffn,
         }))
+    }
+
+    /// Strict MTP loader (`A2.08`): when metadata declares `nextn_predict_layers > 0`,
+    /// requires `blk.M.nextn.eh_proj.weight` AND rejects incomplete 4-piece sparse MoE,
+    /// incomplete shared expert, or incomplete dense MTP layers (never silently disables MTP!).
+    pub fn try_from_reader_strict(
+        reader: &ShardedGgufReader,
+        mtp_layer_idx: usize,
+        hidden_dim: usize,
+        expected_expert_count: usize,
+        expected_top_k: usize,
+    ) -> CoreResult<Self> {
+        let mut mtp = Self::try_from_reader(reader, mtp_layer_idx, hidden_dim)?.ok_or(
+            CoreError::ArtifactCorrupted(
+                "declared nextn MTP layer missing blk.M.nextn.eh_proj.weight",
+            ),
+        )?;
+        mtp.top_k = expected_top_k.max(1);
+
+        let sparse_present = [
+            mtp.ffn.moe_router.is_some(),
+            mtp.ffn.gate_exps.is_some(),
+            mtp.ffn.up_exps.is_some(),
+            mtp.ffn.down_exps.is_some(),
+        ];
+        let sparse_count = sparse_present.iter().filter(|&&b| b).count();
+        if sparse_count > 0 && sparse_count < 4 {
+            return Err(CoreError::ArtifactCorrupted(
+                "incomplete 4-piece sparse MTP layer (requires ffn_gate_inp, ffn_gate_exps, ffn_up_exps, ffn_down_exps)",
+            ));
+        }
+        if sparse_count == 4 {
+            let r = mtp.ffn.moe_router.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp router"))?;
+            let g = mtp.ffn.gate_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp gate_exps"))?;
+            let u = mtp.ffn.up_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp up_exps"))?;
+            let d = mtp.ffn.down_exps.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp down_exps"))?;
+            if r.in_dim != hidden_dim
+                || r.out_dim != expected_expert_count
+                || g.num_experts != expected_expert_count
+                || u.num_experts != expected_expert_count
+                || d.num_experts != expected_expert_count
+                || g.in_dim != hidden_dim
+                || u.in_dim != hidden_dim
+                || g.out_dim != u.out_dim
+                || d.in_dim != g.out_dim
+                || d.out_dim != hidden_dim
+            {
+                return Err(CoreError::InvalidLayout(
+                    "strict 4-piece sparse MTP tensor dimension mismatch",
+                ));
+            }
+        }
+
+        let shared_present = [
+            mtp.ffn.shared_gate.is_some(),
+            mtp.ffn.shared_up.is_some(),
+            mtp.ffn.shared_down.is_some(),
+            mtp.ffn.shared_gate_inp.is_some(),
+        ];
+        let shared_count = shared_present.iter().filter(|&&b| b).count();
+        if shared_count > 0 && shared_count < 4 {
+            return Err(CoreError::ArtifactCorrupted(
+                "incomplete shared expert in MTP layer",
+            ));
+        }
+        if shared_count == 4 {
+            let sgi = mtp.ffn.shared_gate_inp.as_ref().ok_or(CoreError::ArtifactCorrupted("missing mtp shared_gate_inp"))?;
+            if sgi.len() != hidden_dim {
+                return Err(CoreError::InvalidLayout(
+                    "strict MTP ffn_gate_inp_shexp length mismatch with hidden_dim",
+                ));
+            }
+        }
+
+        let dense_count = [
+            mtp.ffn.gate_proj.is_some(),
+            mtp.ffn.up_proj.is_some(),
+            mtp.ffn.down_proj.is_some(),
+        ]
+        .iter()
+        .filter(|&&b| b)
+        .count();
+        if dense_count > 0 && dense_count < 3 {
+            return Err(CoreError::ArtifactCorrupted(
+                "incomplete dense FFN in MTP layer",
+            ));
+        }
+        Ok(mtp)
+    }
+
+    /// Classifies the loaded MTP FFN/MoE structure (`A2.08`).
+    #[must_use]
+    pub fn mtp_kind(&self) -> Qwen4MtpKind {
+        let has_sparse = self.ffn.moe_router.is_some()
+            && self.ffn.gate_exps.is_some()
+            && self.ffn.up_exps.is_some()
+            && self.ffn.down_exps.is_some();
+        let has_shared = self.ffn.shared_gate.is_some()
+            && self.ffn.shared_up.is_some()
+            && self.ffn.shared_down.is_some();
+        let has_dense = self.ffn.gate_proj.is_some()
+            && self.ffn.up_proj.is_some()
+            && self.ffn.down_proj.is_some();
+        match (has_sparse, has_shared, has_dense) {
+            (true, true, _) => Qwen4MtpKind::SparseAndShared,
+            (true, false, _) => Qwen4MtpKind::SparseMoe4Piece,
+            (false, true, false) => Qwen4MtpKind::SharedOnly,
+            (false, _, true) => Qwen4MtpKind::Dense,
+            (false, false, false) => Qwen4MtpKind::Dense,
+        }
+    }
+
+    /// Runs the MTP body with optional pre-selection logical expert mask and returns
+    /// `(head_input, h_nextn, routed_expert_hits)` so callers can project through either untied
+    /// `output.weight` or tied `token_embd.weight` and audit exact sparse MTP expert hits (`A2.08`).
+    pub fn forward_hidden_with_expert_trace(
+        &self,
+        token_embed: &[f32],
+        target_hidden_prev: &[f32],
+        rms_eps: f32,
+        allowed_source_ids: Option<&[usize]>,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>, Vec<(u32, f32)>)> {
+        let mut hits = Vec::new();
+        if self.hc_streams > 1 {
+            let n_embd = self.hidden_dim;
+            let hc = self.hc_streams;
+            let hc_dim = hc * n_embd;
+            let h_in = align_vector_dim(target_hidden_prev, hc_dim);
+            let h_norm_flat = if self.hnorm.len() == hc_dim {
+                rms_norm_f32(&h_in, &self.hnorm, rms_eps)
+            } else {
+                rms_norm_f32(&h_in, &vec![1.0_f32; hc_dim], rms_eps)
+            };
+            let e_norm = rms_norm_f32(token_embed, &self.enorm, rms_eps);
+            let mut res_hc = Vec::with_capacity(hc);
+            let mut eh_in = vec![0.0_f32; 2 * n_embd];
+            eh_in[..n_embd].copy_from_slice(&e_norm);
+            for s in 0..hc {
+                eh_in[n_embd..].copy_from_slice(&h_norm_flat[s * n_embd..(s + 1) * n_embd]);
+                res_hc.push(matvec_quantized(&self.eh_proj, &eh_in)?);
+            }
+            if let Some(hc_ffn) = &self.hc_ffn {
+                let (x_ffn, ffn_inject) = build_hc_mix(&res_hc, hc_ffn, rms_eps)?;
+                if let Some(y_ffn) =
+                    self.run_ffn_or_moe_traced(&x_ffn, allowed_source_ids, &mut hits)?
+                {
+                    if let Some(inj) = &ffn_inject {
+                        build_hc_combine(&mut res_hc, &y_ffn, inj);
+                    } else {
+                        add_to_all_streams(&mut res_hc, &y_ffn);
+                    }
+                }
+            } else {
+                let mean = stream_mean(&res_hc);
+                let x_ffn = optional_rms_norm(&mean, self.ffn.ffn_norm.as_deref(), rms_eps);
+                if let Some(y_ffn) =
+                    self.run_ffn_or_moe_traced(&x_ffn, allowed_source_ids, &mut hits)?
+                {
+                    add_to_all_streams(&mut res_hc, &y_ffn);
+                }
+            }
+            let mut h_nextn = Vec::with_capacity(hc_dim);
+            for stream in &res_hc {
+                h_nextn.extend_from_slice(stream);
+            }
+            let cur = if let Some(head_hc) = &self.nextn_hc_head {
+                build_hc_mix(&res_hc, head_hc, rms_eps)?.0
+            } else {
+                let mean = stream_mean(&res_hc);
+                optional_rms_norm(&mean, self.hc_head_norm.as_deref(), rms_eps)
+            };
+            return Ok((cur, h_nextn, hits));
+        }
+
+        let e_norm = rms_norm_f32(token_embed, &self.enorm, rms_eps);
+        let mut h = if self.eh_proj.in_dim == e_norm.len() {
+            let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, e_norm.len(), rms_eps)?;
+            let fused: Vec<f32> = e_norm
+                .iter()
+                .zip(h_norm.iter())
+                .map(|(&e, &hv)| e + hv)
+                .collect();
+            matvec_quantized(&self.eh_proj, &fused)?
+        } else {
+            let h_target_len = self
+                .eh_proj
+                .in_dim
+                .checked_sub(e_norm.len())
+                .ok_or(CoreError::InvalidLayout(
+                    "MTP eh_proj input dimension smaller than token embedding",
+                ))?;
+            let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, h_target_len, rms_eps)?;
+            let mut concat = Vec::with_capacity(self.eh_proj.in_dim);
+            concat.extend_from_slice(&e_norm);
+            concat.extend_from_slice(&h_norm);
+            matvec_quantized(&self.eh_proj, &concat)?
+        };
+        let x_attn = optional_rms_norm(&h, self.attn.attn_norm.as_deref(), rms_eps);
+        if let Some(y_attn) = self.run_full_attn(&x_attn, None, rms_eps)? {
+            for (dst, &delta) in h.iter_mut().zip(y_attn.iter()) {
+                *dst += delta;
+            }
+        }
+        let x_ffn = optional_rms_norm(&h, self.ffn.ffn_norm.as_deref(), rms_eps);
+        if let Some(y_ffn) =
+            self.run_ffn_or_moe_traced(&x_ffn, allowed_source_ids, &mut hits)?
+        {
+            for (dst, &delta) in h.iter_mut().zip(y_ffn.iter()) {
+                *dst += delta;
+            }
+        }
+        let h_nextn = h.clone();
+        Ok((h, h_nextn, hits))
     }
 
     /// Returns the GGUF block index (e.g. `40` for `blk.40`) from which this MTP head was loaded.
@@ -512,25 +750,35 @@ impl Qwen4NativeMtpPredictor {
         rms_eps: f32,
     ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
         let e_norm = rms_norm_f32(token_embed, &self.enorm, rms_eps);
-        let h_target_len =
-            self.eh_proj
-                .in_dim
-                .checked_sub(e_norm.len())
-                .ok_or(CoreError::InvalidLayout(
-                    "MTP eh_proj input dimension smaller than token embedding",
-                ))?;
-        let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, h_target_len, rms_eps)?;
+        let mut h = if self.eh_proj.in_dim == e_norm.len() {
+            let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, e_norm.len(), rms_eps)?;
+            let fused: Vec<f32> = e_norm
+                .iter()
+                .zip(h_norm.iter())
+                .map(|(&e, &hv)| e + hv)
+                .collect();
+            matvec_quantized(&self.eh_proj, &fused)?
+        } else {
+            let h_target_len =
+                self.eh_proj
+                    .in_dim
+                    .checked_sub(e_norm.len())
+                    .ok_or(CoreError::InvalidLayout(
+                        "MTP eh_proj input dimension smaller than token embedding",
+                    ))?;
+            let h_norm = self.prepare_h_norm_legacy(target_hidden_prev, h_target_len, rms_eps)?;
 
-        let mut concat = Vec::with_capacity(self.eh_proj.in_dim);
-        concat.extend_from_slice(&e_norm);
-        concat.extend_from_slice(&h_norm);
-        if concat.len() != self.eh_proj.in_dim {
-            return Err(CoreError::InvalidLayout(
-                "MTP concatenated [e_norm, h_norm] length mismatch with eh_proj",
-            ));
-        }
+            let mut concat = Vec::with_capacity(self.eh_proj.in_dim);
+            concat.extend_from_slice(&e_norm);
+            concat.extend_from_slice(&h_norm);
+            if concat.len() != self.eh_proj.in_dim {
+                return Err(CoreError::InvalidLayout(
+                    "MTP concatenated [e_norm, h_norm] length mismatch with eh_proj",
+                ));
+            }
 
-        let mut h = matvec_quantized(&self.eh_proj, &concat)?;
+            matvec_quantized(&self.eh_proj, &concat)?
+        };
         let x_attn = optional_rms_norm(&h, self.attn.attn_norm.as_deref(), rms_eps);
         if let Some(y_attn) = self.run_full_attn(&x_attn, kv_state, rms_eps)? {
             for (dst, &delta) in h.iter_mut().zip(y_attn.iter()) {
@@ -766,6 +1014,16 @@ impl Qwen4NativeMtpPredictor {
     }
 
     fn run_ffn_or_moe(&self, x: &[f32]) -> CoreResult<Option<Vec<f32>>> {
+        let mut ignored = Vec::new();
+        self.run_ffn_or_moe_traced(x, None, &mut ignored)
+    }
+
+    fn run_ffn_or_moe_traced(
+        &self,
+        x: &[f32],
+        allowed_source_ids: Option<&[usize]>,
+        expert_hits: &mut Vec<(u32, f32)>,
+    ) -> CoreResult<Option<Vec<f32>>> {
         let mut out = vec![0.0_f32; x.len()];
         let mut ran = false;
 
@@ -783,8 +1041,9 @@ impl Qwen4NativeMtpPredictor {
             {
                 let router_logits = matvec_quantized(router, x)?;
                 let (expert_ids, expert_weights) =
-                    select_top_k_softmax_first(&router_logits, self.top_k);
+                    select_top_k_softmax_first_masked(&router_logits, self.top_k, allowed_source_ids);
                 for (&eid, &weight) in expert_ids.iter().zip(expert_weights.iter()) {
+                    expert_hits.push((eid, weight));
                     let gate = moe_top_k_matvec(gate_exps, x, &[eid], &[1.0])?;
                     let up = moe_top_k_matvec(up_exps, x, &[eid], &[1.0])?;
                     let act: Vec<f32> = gate

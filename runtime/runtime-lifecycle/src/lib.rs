@@ -3,7 +3,10 @@
 //! `StopAdmission -> CancelInFlight -> WaitCompletionSetAndZeroize -> JoinWorkers`.
 
 pub mod compose_hotswap;
-pub use compose_hotswap::{HotSwapOverlayManager, OverlayHotSwapStatus, OverlaySnapshot};
+pub use compose_hotswap::{
+    AuthorizedStageRequest, HotSwapOverlayManager, OverlayHotSwapStatus, OverlaySnapshot,
+    PinnedComposeSnapshot, RollbackAuditRecord, StageToken,
+};
 
 use std::sync::atomic::{AtomicU8, Ordering};
 use tensvode_backend_event::EventTracker;

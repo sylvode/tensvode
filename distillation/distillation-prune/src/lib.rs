@@ -3,6 +3,14 @@
 
 use tensvode_core_error::{CoreError, CoreResult};
 
+pub mod causal_ablation;
+pub use causal_ablation::{
+    AttributionEvidence, AttributionLabel, AttributionVerdict, BootstrapConfidenceInterval,
+    CausalInterventionKind, DomainExpertProfile, DomainProfileAccumulator, ImportanceEstimate,
+    InterventionMeasurement, PairwiseInteractionReport, TransferControlEvidence,
+    assign_attribution_label, bootstrap_mean_ci, compute_pairwise_interaction,
+};
+
 #[must_use]
 pub fn channel_l2_importance(weight: &[f32], rows: usize, cols: usize) -> Vec<f32> {
     let mut scores = vec![0.0_f64; cols];

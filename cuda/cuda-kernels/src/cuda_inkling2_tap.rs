@@ -59,7 +59,7 @@ impl CudaInkling2TapPlan {
     }
 }
 
-/// Two-phase state & graph-epoch coordinator for CUDA Inkling 2 sessions (`C12`).
+/// Two-phase state, KV/slot, and graph-epoch coordinator for CUDA Inkling 2 sessions (`C12`/`A3.08`).
 #[derive(Clone, Debug, Default)]
 pub struct CudaInkling2TxnCoordinator {
     pub committed_pos: usize,
@@ -68,6 +68,11 @@ pub struct CudaInkling2TxnCoordinator {
     pub graph_rebuilds: u64,
     pub lm_head_gemv_calls: u64,
     pub staged_taps: BTreeMap<String, Vec<f32>>,
+    pub committed_kv_slots: BTreeMap<(usize, usize), Vec<f32>>,
+    pub staged_kv_slots: BTreeMap<(usize, usize), Vec<f32>>,
+    pub accumulated_tap_bytes: usize,
+    pub rollback_count: u64,
+    pub last_rollback_clean: bool,
 }
 
 impl CudaInkling2TxnCoordinator {
@@ -86,9 +91,64 @@ impl CudaInkling2TxnCoordinator {
     pub fn stage_step(&mut self, next_pos: usize, lm_head_executed: bool) {
         self.staged_pos = Some(next_pos);
         self.staged_taps.clear();
+        self.staged_kv_slots.clear();
+        self.accumulated_tap_bytes = 0;
         if lm_head_executed {
             self.lm_head_gemv_calls = self.lm_head_gemv_calls.saturating_add(1);
         }
+    }
+
+    /// Starts an RAII stage guard that reverts staged KV slots, taps, and position on drop.
+    pub fn begin_stage_guard(
+        &mut self,
+        next_pos: usize,
+        lm_head_executed: bool,
+    ) -> CudaInkling2TapStageGuard<'_> {
+        self.stage_step(next_pos, lm_head_executed);
+        CudaInkling2TapStageGuard {
+            coord: self,
+            committed: false,
+        }
+    }
+
+    /// Stages a KV/slot tensor update for `(physical_layer, pass)` inside the active step.
+    pub fn stage_kv_slot(
+        &mut self,
+        physical_layer: usize,
+        pass: usize,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        if self.staged_pos.is_none() {
+            return Err(CoreError::InvalidLayout(
+                "CudaInkling2TxnCoordinator::stage_kv_slot without active stage",
+            ));
+        }
+        self.staged_kv_slots.insert((physical_layer, pass), values);
+        Ok(())
+    }
+
+    /// Validates cumulative tap readback budget against `plan.max_total_bytes`; on overflow
+    /// (`E_TAP_LIMIT`), rolls back ALL staged taps, KV slots, and position cleanly.
+    pub fn record_tap_checked(
+        &mut self,
+        plan: &CudaInkling2TapPlan,
+        site_name: impl Into<String>,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        if self.staged_pos.is_none() {
+            return Err(CoreError::InvalidLayout(
+                "CudaInkling2TxnCoordinator::record_tap_checked without active stage",
+            ));
+        }
+        let next_bytes = values.len().saturating_mul(core::mem::size_of::<f32>());
+        let total_bytes = self.accumulated_tap_bytes.saturating_add(next_bytes);
+        if let Err(err) = plan.validate_readback_bytes(total_bytes) {
+            self.rollback();
+            return Err(err);
+        }
+        self.accumulated_tap_bytes = total_bytes;
+        self.staged_taps.insert(site_name.into(), values);
+        Ok(())
     }
 
     pub fn commit(&mut self) -> CoreResult<BTreeMap<String, Vec<f32>>> {
@@ -96,12 +156,71 @@ impl CudaInkling2TxnCoordinator {
             "CudaInkling2TxnCoordinator::commit without active stage",
         ))?;
         self.committed_pos = pos;
+        let staged_kv = std::mem::take(&mut self.staged_kv_slots);
+        for (slot_key, vals) in staged_kv {
+            self.committed_kv_slots.insert(slot_key, vals);
+        }
+        self.accumulated_tap_bytes = 0;
+        self.last_rollback_clean = true;
         Ok(std::mem::take(&mut self.staged_taps))
     }
 
     pub fn rollback(&mut self) {
         self.staged_pos = None;
         self.staged_taps.clear();
+        self.staged_kv_slots.clear();
+        self.accumulated_tap_bytes = 0;
+        self.rollback_count = self.rollback_count.saturating_add(1);
+        self.last_rollback_clean = true;
+    }
+
+    #[must_use]
+    pub fn is_rollback_clean(&self) -> bool {
+        self.staged_pos.is_none()
+            && self.staged_taps.is_empty()
+            && self.staged_kv_slots.is_empty()
+            && self.accumulated_tap_bytes == 0
+            && (self.rollback_count == 0 || self.last_rollback_clean)
+    }
+}
+
+/// RAII transactional staging guard for CUDA Inkling 2 steps (`A3.08`).
+pub struct CudaInkling2TapStageGuard<'a> {
+    coord: &'a mut CudaInkling2TxnCoordinator,
+    committed: bool,
+}
+
+impl CudaInkling2TapStageGuard<'_> {
+    pub fn stage_kv_slot(
+        &mut self,
+        physical_layer: usize,
+        pass: usize,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        self.coord.stage_kv_slot(physical_layer, pass, values)
+    }
+
+    pub fn record_tap_checked(
+        &mut self,
+        plan: &CudaInkling2TapPlan,
+        site_name: impl Into<String>,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        self.coord.record_tap_checked(plan, site_name, values)
+    }
+
+    pub fn commit(mut self) -> CoreResult<BTreeMap<String, Vec<f32>>> {
+        let out = self.coord.commit()?;
+        self.committed = true;
+        Ok(out)
+    }
+}
+
+impl Drop for CudaInkling2TapStageGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.coord.staged_pos.is_some() {
+            self.coord.rollback();
+        }
     }
 }
 

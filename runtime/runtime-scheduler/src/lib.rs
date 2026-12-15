@@ -2,7 +2,18 @@
 //! active Decode slots, step-boundary preemption, and `RaggedBatchDesc` iteration assembly.
 
 pub mod compose_depth;
-pub use compose_depth::{ComposeDepthBucketScheduler, PlanDepthBucketKey, SessionDepthLock};
+pub mod cost_controller;
+
+pub use compose_depth::{
+    ColdReplayReport, ComposeDepthBucketScheduler, DepthControllerConfig, DepthSessionController,
+    DepthStateSlotKey, DepthStepOutcome, PlanDepthBucketKey, SessionDepthLock,
+    resolve_visit_coordinates,
+};
+pub use cost_controller::{
+    CompiledSubnetProfile, CostController, CostDecision, CostPolicy, LearnedLinearPolicy,
+    PolicyComparisonReport, PolicySignalDescriptor, PreInferenceSignals, RuleBasedPolicy,
+    SignalScope, StaticPolicy, compare_cost_policies,
+};
 
 use std::collections::{HashMap, VecDeque};
 use tensvode_core_error::{CoreError, CoreResult};

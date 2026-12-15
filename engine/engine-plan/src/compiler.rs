@@ -9,6 +9,9 @@ use crate::compiler_matrix::{
 };
 use tensvode_core_dtype::DType;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use tensvode_model_core::site_budget::{
+    AvailableSiteDescriptor, TapBudgetLimits, TapBudgetPlan, TapBudgetPlanner,
+};
 use tensvode_model_ir::{
     BackendSelection, ComposeApprovalManifest, ComposeFamilyId, ComposeOverlayBundle,
     DEFAULT_CONTEXT_BASELINE_1M, DimExpr, EnvSnapshot, ExecutionPlan, GraphSpec, NativeRegionPlan,
@@ -265,6 +268,28 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                 need_final_hidden,
                 need_logits,
             } => {
+                if !*need_logits && outputs.iter().any(|o| o == "lm_logits") {
+                    return Err(CoreError::compose(ComposeDiagnostic::new(
+                        ComposeErrorCode::PortSemantics,
+                        &base_digest,
+                        None,
+                        Some("lm_logits".to_string()),
+                        "consistent need_logits=true when lm_logits is listed in outputs",
+                        "outputs contains lm_logits while need_logits=false",
+                        "remove lm_logits from outputs or set need_logits=true",
+                    )));
+                }
+                if !*need_final_hidden && outputs.iter().any(|o| o == "epilogue.post_mix_norm") {
+                    return Err(CoreError::compose(ComposeDiagnostic::new(
+                        ComposeErrorCode::PortSemantics,
+                        &base_digest,
+                        None,
+                        Some("epilogue.post_mix_norm".to_string()),
+                        "consistent need_final_hidden=true when epilogue.post_mix_norm is listed",
+                        "outputs contains epilogue.post_mix_norm while need_final_hidden=false",
+                        "remove epilogue.post_mix_norm from outputs or set need_final_hidden=true",
+                    )));
+                }
                 for out_name in outputs {
                     if !cloned.outputs.contains_key(out_name)
                         && !value_exists_in_graph(&cloned, out_name)
@@ -282,6 +307,9 @@ pub fn apply_patch_set(base: &GraphSpec, patches: &PatchSet) -> CoreResult<Graph
                 }
                 if !*need_logits {
                     cloned.outputs.remove("lm_logits");
+                }
+                if !*need_final_hidden {
+                    cloned.outputs.remove("epilogue.post_mix_norm");
                 }
                 if *need_final_hidden && !cloned.outputs.contains_key("epilogue.post_mix_norm") {
                     cloned.outputs.insert(
@@ -718,40 +746,74 @@ pub fn compile_inference(
         active_tap_sites.push(obs.site_selector.clone());
     }
 
-    // Output pruning (`need_final_hidden` vs `need_logits`, `F07`)
-    let skipped_lm_head = !opts.need_logits;
-    let mut active_outputs = Vec::new();
-    if opts.need_logits && spec.outputs.contains_key("lm_logits") {
-        active_outputs.push("lm_logits".to_string());
-    }
-    if opts.need_final_hidden {
-        active_outputs.push("epilogue.post_mix_norm".to_string());
-    }
-    for out_k in spec.outputs.keys() {
-        if out_k != "lm_logits" && out_k != "epilogue.post_mix_norm" {
-            active_outputs.push(out_k.clone());
-        }
-    }
-    active_outputs.sort();
-    active_outputs.dedup();
+    // Output pruning & reconciliation (`SetActiveOutputs` + `CompileOptions`, `A1.05` / `F07`)
+    let (active_outputs, effective_need_logits, effective_need_final_hidden) =
+        crate::hybrid_exec::reconcile_active_outputs(spec, None, opts, sem_digest)?;
+    let skipped_lm_head = !effective_need_logits;
+    let (live_node_ids, _pruned) = crate::hybrid_exec::compute_live_nodes_backward(
+        spec,
+        verified.topological_order(),
+        &active_outputs,
+    );
 
-    // Native region fusion partitioning
+    // Native region fusion partitioning covering 100% of live nodes (`S01` / `F04`).
     let mut native_regions = Vec::new();
+    let mut covered_live: BTreeSet<String> = BTreeSet::new();
     for reg in &spec.regions {
+        let reg_live: Vec<String> = reg
+            .node_ids
+            .iter()
+            .filter(|nid| live_node_ids.contains(*nid))
+            .cloned()
+            .collect();
+        if reg_live.is_empty() {
+            continue;
+        }
+        for nid in &reg_live {
+            covered_live.insert(nid.clone());
+        }
         native_regions.push(NativeRegionPlan {
             region_id: reg.region_id.clone(),
             backend: effective_backend.clone(),
-            fused_node_ids: reg.node_ids.clone(),
+            fused_node_ids: reg_live,
+            active_tap_sites: active_tap_sites.clone(),
+            loop_passes: session_loop_passes,
+            skip_lm_head: skipped_lm_head,
+        });
+    }
+    let mut extra_by_region: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for nid in verified.topological_order() {
+        if live_node_ids.contains(nid) && !covered_live.contains(nid) {
+            let rid = spec
+                .nodes
+                .iter()
+                .find(|n| n.stable_id == *nid)
+                .map_or_else(|| "root".to_string(), |n| n.region_id.clone());
+            extra_by_region.entry(rid).or_default().push(nid.clone());
+            covered_live.insert(nid.clone());
+        }
+    }
+    for (rid, nids) in extra_by_region {
+        native_regions.push(NativeRegionPlan {
+            region_id: rid,
+            backend: effective_backend.clone(),
+            fused_node_ids: nids,
             active_tap_sites: active_tap_sites.clone(),
             loop_passes: session_loop_passes,
             skip_lm_head: skipped_lm_head,
         });
     }
     if native_regions.is_empty() {
+        let fallback_live: Vec<String> = verified
+            .topological_order()
+            .iter()
+            .filter(|nid| live_node_ids.is_empty() || live_node_ids.contains(*nid))
+            .cloned()
+            .collect();
         native_regions.push(NativeRegionPlan {
             region_id: "root".to_string(),
             backend: effective_backend.clone(),
-            fused_node_ids: verified.topological_order().to_vec(),
+            fused_node_ids: fallback_live,
             active_tap_sites,
             loop_passes: session_loop_passes,
             skip_lm_head: skipped_lm_head,
@@ -776,8 +838,8 @@ pub fn compile_inference(
             sem_digest,
             opts.env_snapshot.digest,
             effective_backend,
-            opts.need_final_hidden,
-            opts.need_logits,
+            effective_need_final_hidden,
+            effective_need_logits,
             session_loop_passes,
             opts.overlay_sha256
         )
@@ -798,8 +860,8 @@ pub fn compile_inference(
         effective_backend: effective_backend.clone(),
         fallback_occurred,
         active_outputs: active_outputs.clone(),
-        need_final_hidden: opts.need_final_hidden,
-        need_logits: opts.need_logits,
+        need_final_hidden: effective_need_final_hidden,
+        need_logits: effective_need_logits,
         skipped_lm_head,
         native_regions,
         total_tap_budget_bytes: total_tap_bytes,
@@ -1000,4 +1062,23 @@ pub fn verify_runtime_bundle(
         )?;
     }
     Ok(())
+}
+
+/// Plans pre-execution tap byte budgets for all declared observers in `spec` via
+/// [`TapBudgetPlanner::plan`] against `available_sites` and dynamic token length (`A1.07`).
+pub fn compile_tap_budget_plan(
+    spec: &GraphSpec,
+    available_sites: &[AvailableSiteDescriptor],
+    seq_len: usize,
+    valid_tokens: usize,
+    limits: &TapBudgetLimits,
+) -> CoreResult<TapBudgetPlan> {
+    if !limits.enabled || spec.observers.is_empty() {
+        return TapBudgetPlanner::plan(&[], available_sites, seq_len.max(1), valid_tokens, limits);
+    }
+    let mut requests = Vec::with_capacity(spec.observers.len());
+    for obs in &spec.observers {
+        requests.push(crate::tap_runtime::observer_spec_to_tap_request(obs)?);
+    }
+    TapBudgetPlanner::plan(&requests, available_sites, seq_len, valid_tokens, limits)
 }

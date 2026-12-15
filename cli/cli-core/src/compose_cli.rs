@@ -13,11 +13,16 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use tensvode_core_config::{DocValue, parse_json_doc, parse_manifest_doc};
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
-use tensvode_engine_builder::{PortableScalarBackend, inspect_model_path};
-use tensvode_engine_plan::{
-    CompileOptions, CpuGraphPlanExecutor, apply_patch_set, compile_inference, verify_graph,
-    verify_runtime_bundle,
+use tensvode_core_types::TokenId;
+use tensvode_engine_builder::{
+    ArtifactReadiness, PortableScalarBackend, Qwen4ExpGgufEngine, Qwen4MemoryMode,
+    StrictArtifactBinder, inspect_model_path, is_qwen4exp_gguf, preflight_qwen4_gguf_strict,
 };
+use tensvode_engine_plan::{
+    CompileOptions, CpuGraphPlanExecutor, ZeroInitWritebackRuntime, apply_patch_set,
+    compile_inference, verify_graph, verify_runtime_bundle,
+};
+use tensvode_engine_sdk::{DiyActionEngine, DiyActionKind, DiyActionRequest};
 use tensvode_model_core::HybridSecurityModel;
 use tensvode_model_head::load_head_bundle_dir;
 use tensvode_model_ir::{
@@ -26,7 +31,12 @@ use tensvode_model_ir::{
     StepInputs, TV_COMPOSE_SCHEMA_V1, TokenSelector,
 };
 
-/// Dispatches `tv compose <inspect|validate|diff|compile|compare|verify> ...`.
+use crate::component_cli::{
+    GgufRouterProbe, is_materialized_component_bundle, run_compose_apply, run_compose_undo,
+    verify_materialized_component_bundle,
+};
+
+/// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify> ...`.
 pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
     let sub = args.get(2).map(String::as_str).unwrap_or("help");
     match sub {
@@ -35,9 +45,11 @@ pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
         "diff" => run_diff(args),
         "compile" => run_compile(args),
         "compare" => run_compare(args),
+        "apply" => run_compose_apply(args),
+        "undo" => run_compose_undo(args),
         "verify" => run_verify(args),
         _ => Err(CoreError::Config(
-            "tv compose requires subcommand: inspect | validate | diff | compile | compare | verify",
+            "tv compose requires subcommand: inspect | validate | diff | compile | compare | apply | undo | verify",
         )),
     }
 }
@@ -382,50 +394,114 @@ fn run_compile(args: &[String]) -> CoreResult<String> {
     Ok(json)
 }
 
-fn run_compare(args: &[String]) -> CoreResult<String> {
-    let native_path = flag_val(args, "--native").ok_or(CoreError::Config(
-        "tv compose compare requires --native <spec>",
-    ))?;
-    let cand_path = flag_val(args, "--candidate").ok_or(CoreError::Config(
-        "tv compose compare requires --candidate <spec>",
-    ))?;
-    let cases_path = flag_val(args, "--cases");
-    let out = flag_val(args, "--out");
-
-    let env = EnvSnapshot::capture_from_process();
-    let (g_nat, _) = load_spec_from_manifest(native_path, &env)?;
-    let (g_cand, _) = load_spec_from_manifest(cand_path, &env)?;
-    if !g_nat.outputs.contains_key("lm_logits")
-        || !g_cand.outputs.contains_key("lm_logits")
-        || !g_nat.observers.is_empty()
-        || !g_cand.observers.is_empty()
-        || g_nat != g_cand
-    {
-        return Err(CoreError::Config(
-            "reference compare only supports identical unobserved Tier0 graphs with full outputs",
-        ));
+fn is_real_model_artifact_path(spec: &str) -> bool {
+    let p = Path::new(spec);
+    if p.is_file() {
+        return p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("gguf"));
     }
-    let v_nat = verify_graph(&g_nat)?;
-    let v_cand = verify_graph(&g_cand)?;
-    let opts_nat = CompileOptions {
-        env_snapshot: env.clone(),
-        ..CompileOptions::default()
-    };
-    let opts_cand = CompileOptions {
-        env_snapshot: env,
-        need_logits: v_cand.spec().outputs.contains_key("lm_logits"),
-        ..CompileOptions::default()
-    };
-    let (p_nat, r_nat) = compile_inference(&v_nat, &opts_nat)?;
-    let (p_cand, r_cand) = compile_inference(&v_cand, &opts_cand)?;
+    if p.is_dir() {
+        if p.join("config.json").is_file() {
+            return true;
+        }
+        if let Ok(rd) = fs::read_dir(p) {
+            for ent in rd.flatten() {
+                let ep = ent.path();
+                if ep.is_file()
+                    && ep
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
 
-    let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
-    let backend = Arc::new(PortableScalarBackend::default());
-    let mut exec_nat =
-        CpuGraphPlanExecutor::new(v_nat, p_nat, r_nat, Arc::clone(&model), backend.clone());
-    let mut exec_cand = CpuGraphPlanExecutor::new(v_cand, p_cand, r_cand, model, backend);
+struct CompareProtocol {
+    require_logits: bool,
+    require_final_hidden: bool,
+    max_abs_tol: f32,
+    candidate_perturbation_gate: f32,
+    cases_override: Option<Vec<Vec<u32>>>,
+}
 
-    let mut token_cases: Vec<Vec<u32>> = vec![vec![1, 2, 3], vec![4, 5, 6, 7]];
+impl Default for CompareProtocol {
+    fn default() -> Self {
+        Self {
+            require_logits: true,
+            require_final_hidden: true,
+            max_abs_tol: 1e-5,
+            candidate_perturbation_gate: 0.0,
+            cases_override: None,
+        }
+    }
+}
+
+fn load_compare_protocol(path: Option<&str>) -> CoreResult<CompareProtocol> {
+    let Some(p) = path else {
+        return Ok(CompareProtocol::default());
+    };
+    let raw = fs::read_to_string(p)
+        .map_err(|e| CoreError::IoError(format!("read protocol {p}: {e}")))?;
+    let doc = parse_json_doc(&raw)?;
+    let mut proto = CompareProtocol::default();
+    if let Some(v) = doc.get("require_logits").and_then(DocValue::as_bool) {
+        proto.require_logits = v;
+    }
+    if let Some(v) = doc.get("require_final_hidden").and_then(DocValue::as_bool) {
+        proto.require_final_hidden = v;
+    }
+    if let Some(v) = doc.get("max_abs_tol").and_then(DocValue::as_f64) {
+        if !v.is_finite() || v < 0.0 {
+            return Err(CoreError::Config("protocol max_abs_tol must be finite >= 0"));
+        }
+        proto.max_abs_tol = v as f32;
+    }
+    if let Some(v) = doc
+        .get("candidate_perturbation_gate")
+        .and_then(DocValue::as_f64)
+    {
+        if !v.is_finite() {
+            return Err(CoreError::Config("protocol candidate_perturbation_gate must be finite"));
+        }
+        proto.candidate_perturbation_gate = v as f32;
+    }
+    if let Some(cases_arr) = doc.get("cases").and_then(DocValue::as_array) {
+        if cases_arr.is_empty() {
+            return Err(CoreError::Config("protocol cases array cannot be empty"));
+        }
+        let mut parsed = Vec::with_capacity(cases_arr.len());
+        for c in cases_arr {
+            let arr = c
+                .get("tokens")
+                .and_then(DocValue::as_array)
+                .filter(|a| !a.is_empty())
+                .ok_or(CoreError::Config("protocol case has empty or missing tokens"))?;
+            let toks = arr
+                .iter()
+                .map(|x| {
+                    x.as_usize()
+                        .and_then(|u| u32::try_from(u).ok())
+                        .ok_or(CoreError::Config("invalid token id in protocol"))
+                })
+                .collect::<CoreResult<Vec<_>>>()?;
+            parsed.push(toks);
+        }
+        proto.cases_override = Some(parsed);
+    }
+    Ok(proto)
+}
+
+fn load_compare_cases(
+    cases_path: Option<&str>,
+    proto: &CompareProtocol,
+) -> CoreResult<Vec<Vec<u32>>> {
     if let Some(cp) = cases_path {
         let raw = fs::read_to_string(cp)
             .map_err(|e| CoreError::IoError(format!("read cases {cp}: {e}")))?;
@@ -454,12 +530,156 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
         if parsed_cases.is_empty() {
             return Err(CoreError::Config("explicit cases file is empty"));
         }
-        token_cases = parsed_cases;
+        return Ok(parsed_cases);
+    }
+    if let Some(ref proto_cases) = proto.cases_override {
+        return Ok(proto_cases.clone());
+    }
+    Ok(vec![vec![1, 2, 3], vec![4, 5, 6, 7]])
+}
+
+fn run_compare(args: &[String]) -> CoreResult<String> {
+    let ref_path = flag_val(args, "--reference")
+        .or_else(|| flag_val(args, "--native"))
+        .ok_or(CoreError::Config(
+            "tv compose compare requires --reference <path> (or --native <spec>)",
+        ))?;
+    let cand_path = flag_val(args, "--candidate").ok_or(CoreError::Config(
+        "tv compose compare requires --candidate <path>",
+    ))?;
+    let cases_path = flag_val(args, "--cases");
+    let protocol_path = flag_val(args, "--protocol");
+    let out = flag_val(args, "--out");
+    let fixture_mode_flag = args.iter().any(|a| a == "--fixture-mode");
+
+    let proto = load_compare_protocol(protocol_path)?;
+    let token_cases = load_compare_cases(cases_path, &proto)?;
+    if token_cases.is_empty() || token_cases.iter().any(Vec::is_empty) {
+        return Err(CoreError::Config("compare requires non-empty token cases"));
+    }
+
+    let ref_is_real = is_real_model_artifact_path(ref_path);
+    let cand_is_real = is_real_model_artifact_path(cand_path);
+    if ref_is_real != cand_is_real {
+        return Err(CoreError::ArtifactVerify(
+            "refusing cross-model fixture comparison: cannot compare real artifact against fixture manifest",
+        ));
+    }
+
+    if ref_is_real && cand_is_real {
+        if fixture_mode_flag {
+            return Err(CoreError::Config(
+                "--fixture-mode cannot be used with real model artifacts",
+            ));
+        }
+        return run_compare_real_independent(
+            Path::new(ref_path),
+            Path::new(cand_path),
+            &token_cases,
+            &proto,
+            out,
+        );
+    }
+
+    // Fixture mode path (explicitly tagged `fixture_only`, NEVER sharing a single model Arc!).
+    let env = EnvSnapshot::capture_from_process();
+    let (g_nat, _) = load_spec_from_manifest(ref_path, &env)?;
+    let (g_cand, _) = load_spec_from_manifest(cand_path, &env)?;
+    if g_nat.family != g_cand.family || g_nat.model_name != g_cand.model_name {
+        return Err(CoreError::ArtifactVerify(
+            "refusing cross-model fixture comparison across different model families/names",
+        ));
+    }
+    if proto.require_logits
+        && (!g_nat.outputs.contains_key("lm_logits") || !g_cand.outputs.contains_key("lm_logits"))
+    {
+        return Err(CoreError::Config(
+            "missing lm_logits output when logits equivalence is requested",
+        ));
+    }
+    if !g_nat.observers.is_empty() || !g_cand.observers.is_empty() {
+        return Err(CoreError::Config(
+            "fixture compare expects unobserved graphs with matching output contracts",
+        ));
+    }
+    if g_nat.outputs.keys().collect::<Vec<_>>() != g_cand.outputs.keys().collect::<Vec<_>>() {
+        return Err(CoreError::Config(
+            "reference and candidate declare mismatched output keys",
+        ));
+    }
+
+    let diy_plan = DiyActionEngine::plan(DiyActionRequest {
+        request_id: "cli-compose-compare-fixture".to_string(),
+        actor: "tv-cli".to_string(),
+        tenant: "default".to_string(),
+        parent_path: ref_path.to_string(),
+        parent_digest: g_nat.semantic_digest(),
+        readiness: ArtifactReadiness::Executable,
+        unbound_ops: Vec::new(),
+        missing_artifacts: Vec::new(),
+        parent_bytes: 4096,
+        device_target: BackendTarget::Cpu,
+        data_domain: "dev".to_string(),
+        cost_cap_millis: 0,
+        expected_generation: None,
+        kind: DiyActionKind::Compare {
+            reference_path: ref_path.to_string(),
+            candidate_path: cand_path.to_string(),
+            fixture_mode: true,
+        },
+    });
+    DiyActionEngine::validate(&diy_plan).map_err(|e| e.to_core_error())?;
+
+    let v_nat = verify_graph(&g_nat)?;
+    let v_cand = verify_graph(&g_cand)?;
+    let opts_nat = CompileOptions {
+        env_snapshot: env.clone(),
+        need_logits: v_nat.spec().outputs.contains_key("lm_logits"),
+        ..CompileOptions::default()
+    };
+    let opts_cand = CompileOptions {
+        env_snapshot: env,
+        need_logits: v_cand.spec().outputs.contains_key("lm_logits"),
+        ..CompileOptions::default()
+    };
+    let (p_nat, r_nat) = compile_inference(&v_nat, &opts_nat)?;
+    let (p_cand, r_cand) = compile_inference(&v_cand, &opts_cand)?;
+
+    // Strictly instantiate TWO INDEPENDENT model & backend instances (never shared Arc!).
+    let model_ref = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+    let model_cand = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+    let backend_ref = Arc::new(PortableScalarBackend::default());
+    let backend_cand = Arc::new(PortableScalarBackend::default());
+    let mut exec_nat =
+        CpuGraphPlanExecutor::new(v_nat, p_nat, r_nat, model_ref, backend_ref);
+    let mut exec_cand = CpuGraphPlanExecutor::new(
+        v_cand,
+        p_cand,
+        r_cand,
+        Arc::clone(&model_cand),
+        backend_cand,
+    );
+    if proto.candidate_perturbation_gate != 0.0 {
+        exec_cand.attach_writeback(ZeroInitWritebackRuntime {
+            writeback_id: "compare_probe".to_string(),
+            target_site: "epilogue.post_mix_norm".to_string(),
+            gate_scalar: proto.candidate_perturbation_gate,
+            delta_projection: vec![0.25_f32; model_cand.config.hidden_dim],
+        });
     }
 
     let mut max_hidden_diff = 0.0_f32;
     let mut max_logit_diff = 0.0_f32;
     let mut cases_run = 0_usize;
+    let mut compared_keys = Vec::new();
+    if proto.require_final_hidden {
+        compared_keys.push("final_hidden".to_string());
+    }
+    if proto.require_logits {
+        compared_keys.push("lm_logits".to_string());
+    }
+    let mut first_diverged_key: Option<String> = None;
+
     for toks in &token_cases {
         exec_nat.reset_session(None)?;
         exec_cand.reset_session(None)?;
@@ -475,23 +695,40 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
         let o_cand = exec_cand
             .stage_step(&inp)
             .and_then(|p| exec_cand.commit_step(p))?;
-        max_hidden_diff = max_hidden_diff.max(checked_diff(
-            o_nat.final_hidden.as_deref(),
-            o_cand.final_hidden.as_deref(),
-        )?);
-        max_logit_diff = max_logit_diff.max(checked_diff(
-            o_nat.logits.as_deref(),
-            o_cand.logits.as_deref(),
-        )?);
+        if proto.require_final_hidden {
+            let dh = checked_diff(
+                o_nat.final_hidden.as_deref(),
+                o_cand.final_hidden.as_deref(),
+            )?;
+            if dh > proto.max_abs_tol && first_diverged_key.is_none() {
+                first_diverged_key = Some("final_hidden".to_string());
+            }
+            max_hidden_diff = max_hidden_diff.max(dh);
+        }
+        if proto.require_logits {
+            let dl = checked_diff(o_nat.logits.as_deref(), o_cand.logits.as_deref())?;
+            if dl > proto.max_abs_tol && first_diverged_key.is_none() {
+                first_diverged_key = Some("lm_logits".to_string());
+            }
+            max_logit_diff = max_logit_diff.max(dl);
+        }
         cases_run += 1;
     }
 
+    let matched = max_hidden_diff <= proto.max_abs_tol && max_logit_diff <= proto.max_abs_tol;
     let mut m = BTreeMap::new();
-    m.insert(
-        "scope".to_string(),
-        DocValue::Str("tier0_self_check_only".to_string()),
-    );
+    m.insert("action_plan_digest".to_string(), DocValue::Str(diy_plan.semantic_digest));
     m.insert("cases_run".to_string(), DocValue::Int(cases_run as i64));
+    m.insert(
+        "compared_output_keys".to_string(),
+        DocValue::Array(compared_keys.into_iter().map(DocValue::Str).collect()),
+    );
+    m.insert(
+        "first_diverged_key".to_string(),
+        first_diverged_key.map_or(DocValue::Null, DocValue::Str),
+    );
+    m.insert("fixture_only".to_string(), DocValue::Bool(true));
+    m.insert("independent_instances".to_string(), DocValue::Bool(true));
     m.insert(
         "max_hidden_abs_diff".to_string(),
         DocValue::Float(f64::from(max_hidden_diff)),
@@ -500,16 +737,173 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
         "max_logit_abs_diff".to_string(),
         DocValue::Float(f64::from(max_logit_diff)),
     );
+    m.insert("scope".to_string(), DocValue::Str("fixture_only".to_string()));
     m.insert(
         "status".to_string(),
-        DocValue::Str(
-            if max_hidden_diff <= 1e-5 && max_logit_diff <= 1e-5 {
-                "reference_match"
-            } else {
-                "diverged"
+        DocValue::Str(if matched { "reference_match" } else { "diverged" }.to_string()),
+    );
+    let json = DocValue::Table(m).to_canonical_json();
+    write_optional_out(out, &json)?;
+    Ok(json)
+}
+
+fn run_compare_real_independent(
+    ref_path: &Path,
+    cand_path: &Path,
+    token_cases: &[Vec<u32>],
+    proto: &CompareProtocol,
+    out: Option<&str>,
+) -> CoreResult<String> {
+    // Strictly bind BOTH reference and candidate independently (rejects MetadataOnly or corrupt shards).
+    let binder = StrictArtifactBinder::new();
+    let ref_bound = binder.bind_artifact_strict(ref_path)?;
+    let cand_bound = binder.bind_artifact_strict(cand_path)?;
+
+    let diy_plan = DiyActionEngine::plan(DiyActionRequest {
+        request_id: "cli-compose-compare-real".to_string(),
+        actor: "tv-cli".to_string(),
+        tenant: "default".to_string(),
+        parent_path: ref_path.to_string_lossy().into_owned(),
+        parent_digest: ref_bound.aggregate_content_sha256.clone(),
+        readiness: ref_bound.readiness,
+        unbound_ops: Vec::new(),
+        missing_artifacts: Vec::new(),
+        parent_bytes: ref_bound.shards.iter().map(|s| s.byte_len).sum(),
+        device_target: BackendTarget::Cpu,
+        data_domain: "dev".to_string(),
+        cost_cap_millis: 0,
+        expected_generation: None,
+        kind: DiyActionKind::Compare {
+            reference_path: ref_path.to_string_lossy().into_owned(),
+            candidate_path: cand_path.to_string_lossy().into_owned(),
+            fixture_mode: false,
+        },
+    });
+    DiyActionEngine::validate(&diy_plan).map_err(|e| e.to_core_error())?;
+
+    if !is_qwen4exp_gguf(ref_path) || !is_qwen4exp_gguf(cand_path) {
+        return Err(CoreError::Unsupported(
+            "independent real model compare currently supports strict Qwen4 GGUF artifacts",
+        ));
+    }
+
+    let ref_pre = preflight_qwen4_gguf_strict(ref_path)?;
+    let cand_pre = preflight_qwen4_gguf_strict(cand_path)?;
+    if ref_pre.vocab_size != cand_pre.vocab_size || ref_pre.hidden_dim != cand_pre.hidden_dim {
+        return Err(CoreError::InvalidLayout(
+            "reference and candidate vocab_size or hidden_dim mismatch",
+        ));
+    }
+
+    // Load TWO COMPLETELY INDEPENDENT engines and router probes with separate weights & states.
+    let ref_engine = Qwen4ExpGgufEngine::open_with_mode_strict(ref_path, Qwen4MemoryMode::FullResident)?;
+    let cand_engine =
+        Qwen4ExpGgufEngine::open_with_mode_strict(cand_path, Qwen4MemoryMode::FullResident)?;
+    let ref_router = GgufRouterProbe::open(
+        ref_path,
+        ref_pre.hidden_dim,
+        ref_pre.vocab_size,
+        ref_pre.expert_count,
+        ref_pre.main_layers,
+    )?;
+    let cand_router = GgufRouterProbe::open(
+        cand_path,
+        cand_pre.hidden_dim,
+        cand_pre.vocab_size,
+        cand_pre.expert_count,
+        cand_pre.main_layers,
+    )?;
+    if ref_pre.main_layers != cand_pre.main_layers {
+        return Err(CoreError::InvalidLayout(
+            "reference vs candidate main_layers count mismatch",
+        ));
+    }
+
+    let mut max_logit_diff = 0.0_f32;
+    let mut max_routing_weight_diff = 0.0_f32;
+    let mut routing_id_mismatches = 0_usize;
+    let mut first_diverged_key: Option<String> = None;
+    let mut cases_run = 0_usize;
+
+    for toks in token_cases {
+        for (pos, &tid) in toks.iter().enumerate() {
+            let clamped = tid % (ref_pre.vocab_size as u32).max(1);
+            let tok = TokenId(clamped);
+            for layer in 0..ref_pre.main_layers {
+                let (r_ids, r_w, _) =
+                    ref_router.route_topk(layer, clamped as usize, ref_pre.expert_used_count)?;
+                let (c_ids, c_w, _) =
+                    cand_router.route_topk(layer, clamped as usize, cand_pre.expert_used_count)?;
+                if r_ids != c_ids {
+                    routing_id_mismatches += 1;
+                    if first_diverged_key.is_none() {
+                        first_diverged_key = Some(format!("blk.{layer}.selected_expert_ids"));
+                    }
+                }
+                let dw = checked_diff(Some(&r_w), Some(&c_w))?;
+                if dw > proto.max_abs_tol && first_diverged_key.is_none() {
+                    first_diverged_key = Some(format!("blk.{layer}.selected_expert_weights"));
+                }
+                max_routing_weight_diff = max_routing_weight_diff.max(dw);
             }
-            .to_string(),
-        ),
+            let r_logits = ref_engine.step_token_logits(tok, pos)?;
+            let c_logits = cand_engine.step_token_logits(tok, pos)?;
+            if proto.require_logits {
+                let dlog = checked_diff(Some(&r_logits), Some(&c_logits))?;
+                if dlog > proto.max_abs_tol && first_diverged_key.is_none() {
+                    first_diverged_key = Some("lm_logits".to_string());
+                }
+                max_logit_diff = max_logit_diff.max(dlog);
+            }
+        }
+        cases_run += 1;
+    }
+
+    let matched = routing_id_mismatches == 0
+        && max_routing_weight_diff <= proto.max_abs_tol
+        && max_logit_diff <= proto.max_abs_tol;
+
+    let mut m = BTreeMap::new();
+    m.insert("action_plan_digest".to_string(), DocValue::Str(diy_plan.semantic_digest));
+    m.insert(
+        "candidate_sha256".to_string(),
+        DocValue::Str(cand_bound.aggregate_content_sha256),
+    );
+    m.insert("cases_run".to_string(), DocValue::Int(cases_run as i64));
+    m.insert(
+        "compared_output_keys".to_string(),
+        DocValue::Array(vec![
+            DocValue::Str("layer_routing_ids".to_string()),
+            DocValue::Str("layer_routing_weights".to_string()),
+            DocValue::Str("lm_logits".to_string()),
+        ]),
+    );
+    m.insert(
+        "first_diverged_key".to_string(),
+        first_diverged_key.map_or(DocValue::Null, DocValue::Str),
+    );
+    m.insert("fixture_only".to_string(), DocValue::Bool(false));
+    m.insert("independent_instances".to_string(), DocValue::Bool(true));
+    m.insert(
+        "max_logit_abs_diff".to_string(),
+        DocValue::Float(f64::from(max_logit_diff)),
+    );
+    m.insert(
+        "max_routing_weight_abs_diff".to_string(),
+        DocValue::Float(f64::from(max_routing_weight_diff)),
+    );
+    m.insert(
+        "reference_sha256".to_string(),
+        DocValue::Str(ref_bound.aggregate_content_sha256),
+    );
+    m.insert(
+        "routing_id_mismatches".to_string(),
+        DocValue::Int(routing_id_mismatches as i64),
+    );
+    m.insert("scope".to_string(), DocValue::Str("real_independent".to_string()));
+    m.insert(
+        "status".to_string(),
+        DocValue::Str(if matched { "reference_match" } else { "diverged" }.to_string()),
     );
     let json = DocValue::Table(m).to_canonical_json();
     write_optional_out(out, &json)?;
@@ -520,13 +914,20 @@ fn run_verify(args: &[String]) -> CoreResult<String> {
     let bundle_dir = flag_val(args, "--bundle").ok_or(CoreError::Config(
         "tv compose verify requires --bundle <dir>",
     ))?;
-    let model = flag_val(args, "--model").unwrap_or("tier0");
+    let dir = Path::new(bundle_dir);
+    let isolate_parent = args.iter().any(|a| a == "--isolate-parent");
+    let receipt_path = flag_val(args, "--receipt");
     let out = flag_val(args, "--out");
+
+    if is_materialized_component_bundle(dir) {
+        return verify_materialized_component_bundle(dir, isolate_parent, receipt_path, out);
+    }
+
+    let model = flag_val(args, "--model").unwrap_or("tier0");
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model, &env)?;
     let verified = verify_graph(&graph)?;
 
-    let dir = Path::new(bundle_dir);
     let head = load_head_bundle_dir(dir)?;
     let overlay_sha = head.content_sha256();
     let overlay = ComposeOverlayBundle {
@@ -572,12 +973,14 @@ fn run_verify(args: &[String]) -> CoreResult<String> {
         DocValue::Str(idx.content_sha256),
     );
     m.insert("bundle_sha256".to_string(), DocValue::Str(overlay_sha));
+    m.insert("isolate_parent".to_string(), DocValue::Bool(isolate_parent));
     m.insert(
         "semantic_digest".to_string(),
         DocValue::Str(verified.semantic_digest().to_string()),
     );
     m.insert("status".to_string(), DocValue::Str("verified".to_string()));
     let json = DocValue::Table(m).to_canonical_json();
+    write_optional_out(receipt_path, &json)?;
     write_optional_out(out, &json)?;
     Ok(json)
 }
@@ -625,5 +1028,176 @@ mod fail_closed_tests {
         ] {
             assert!(validate_manifest_fields(&parse_json_doc(raw).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn t_a1_08_pos() {
+        use crate::component_cli::build_test_qwen4_gguf;
+        let base = std::env::temp_dir().join(format!("tv_a1_08_pos_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ref_dir = base.join("ref_gguf");
+        let cand_same_dir = base.join("cand_same");
+        let cand_pert_dir = base.join("cand_pert");
+        let _ = build_test_qwen4_gguf(&ref_dir, 2, 32, 16, 4, 2, 16, 0.0);
+        let _ = build_test_qwen4_gguf(&cand_same_dir, 2, 32, 16, 4, 2, 16, 0.0);
+        let _ = build_test_qwen4_gguf(&cand_pert_dir, 2, 32, 16, 4, 2, 16, 0.02);
+
+        let proto_path = base.join("protocol.json");
+        fs::write(
+            &proto_path,
+            r#"{"require_logits":true,"require_final_hidden":true,"max_abs_tol":1e-5,"cases":[{"tokens":[1,2,3]}]}"#,
+        )
+        .unwrap();
+
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        // 1. Identity independent real GGUF comparison passes with zero diff and fixture_only=false!
+        let out_id = execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            ref_dir.to_str().unwrap(),
+            "--candidate",
+            cand_same_dir.to_str().unwrap(),
+            "--protocol",
+            proto_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let d_id = parse_json_doc(&out_id).unwrap();
+        assert_eq!(d_id.get("status").and_then(DocValue::as_str), Some("reference_match"));
+        assert_eq!(d_id.get("fixture_only").and_then(DocValue::as_bool), Some(false));
+        assert_eq!(d_id.get("independent_instances").and_then(DocValue::as_bool), Some(true));
+        assert_eq!(d_id.get("max_logit_abs_diff").and_then(DocValue::as_f64), Some(0.0));
+
+        // 2. Non-zero weight perturbation is detected cleanly with non-zero diff & first_diverged_key!
+        let out_pert = execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            ref_dir.to_str().unwrap(),
+            "--candidate",
+            cand_pert_dir.to_str().unwrap(),
+            "--protocol",
+            proto_path.to_str().unwrap(),
+        ]))
+        .unwrap();
+        let d_pert = parse_json_doc(&out_pert).unwrap();
+        assert_eq!(d_pert.get("status").and_then(DocValue::as_str), Some("diverged"));
+        assert!(d_pert.get("max_logit_abs_diff").and_then(DocValue::as_f64).unwrap() > 1e-4);
+        assert!(d_pert.get("first_diverged_key").and_then(DocValue::as_str).is_some());
+
+        // 3. Fixture mode explicitly tags `fixture_only` and detects non-zero perturbation too!
+        let spec_a = base.join("tier0_a.json");
+        fs::write(&spec_a, r#"{"schema":"tv-compose/v1","model":"tier0"}"#).unwrap();
+        let proto_pert = base.join("proto_pert.json");
+        fs::write(
+            &proto_pert,
+            r#"{"require_logits":true,"require_final_hidden":true,"max_abs_tol":1e-5,"candidate_perturbation_gate":1.0}"#,
+        )
+        .unwrap();
+        let out_fix = execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            spec_a.to_str().unwrap(),
+            "--candidate",
+            spec_a.to_str().unwrap(),
+            "--protocol",
+            proto_pert.to_str().unwrap(),
+            "--fixture-mode",
+        ]))
+        .unwrap();
+        let d_fix = parse_json_doc(&out_fix).unwrap();
+        assert_eq!(d_fix.get("scope").and_then(DocValue::as_str), Some("fixture_only"));
+        assert_eq!(d_fix.get("status").and_then(DocValue::as_str), Some("diverged"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t_a1_08_neg() {
+        use crate::component_cli::build_test_qwen4_gguf;
+        let base = std::env::temp_dir().join(format!("tv_a1_08_neg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_dir = base.join("real_gguf");
+        let _ = build_test_qwen4_gguf(&real_dir, 1, 32, 16, 4, 2, 16, 0.0);
+
+        let spec_tier0 = base.join("tier0.json");
+        fs::write(&spec_tier0, r#"{"schema":"tv-compose/v1","model":"tier0"}"#).unwrap();
+        let spec_no_logits = base.join("tier0_nologits.json");
+        fs::write(
+            &spec_no_logits,
+            r#"{"schema":"tv-compose/v1","model":"tier0","need_logits":false}"#,
+        )
+        .unwrap();
+        let empty_cases = base.join("empty.jsonl");
+        fs::write(&empty_cases, "\n   \n").unwrap();
+
+        let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        // 1. Cross-model fixture vs real artifact rejected!
+        assert!(
+            execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                real_dir.to_str().unwrap(),
+                "--candidate",
+                spec_tier0.to_str().unwrap(),
+            ]))
+            .is_err()
+        );
+
+        // 2. Empty cases file rejected!
+        assert!(
+            execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                spec_tier0.to_str().unwrap(),
+                "--candidate",
+                spec_tier0.to_str().unwrap(),
+                "--cases",
+                empty_cases.to_str().unwrap(),
+                "--fixture-mode",
+            ]))
+            .is_err()
+        );
+
+        // 3. Missing logits when logits equivalence is requested MUST be rejected!
+        assert!(
+            execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                spec_tier0.to_str().unwrap(),
+                "--candidate",
+                spec_no_logits.to_str().unwrap(),
+                "--fixture-mode",
+            ]))
+            .is_err()
+        );
+
+        // 4. --fixture-mode on real GGUF rejected!
+        assert!(
+            execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                real_dir.to_str().unwrap(),
+                "--candidate",
+                real_dir.to_str().unwrap(),
+                "--fixture-mode",
+            ]))
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

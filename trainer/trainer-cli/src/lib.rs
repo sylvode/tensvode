@@ -4,6 +4,9 @@
 
 pub mod capabilities_manifest;
 pub mod compose_train;
+pub mod evidence_b01_b10;
+pub mod modular_cli;
+pub mod recover_cli;
 pub mod rsi_advanced_pt;
 pub mod rsi_cli_eval_release;
 pub mod rsi_cli_post_train;
@@ -1539,10 +1542,14 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 "tv-train capabilities: cpu_train=verified cuda_feature_compiled={cuda_compiled} cuda_backward_live_gpu={cuda_live} cuda_live_sm={cuda_sm} cuda_min_precision=fp32 cuda_wired_targets=sft,dpo,grpo,rm,prm,ppo,lora:lm_head,lora:gqa_blocks.last.o_proj,lora:multi(all-layers,all-7-projs,grad-ckpt) m4_trainers=ddp,inkling,moe metal_feature_compiled={metal_compiled} metal_backward_live_gpu={metal_live} metal_wired_targets=lora:multi(all-layers,all-7-projs,grad-ckpt),sft:lora qlora_nf4=cpu_verified gguf_lora_train=unsupported formats=tv-lora-v1,tv-lora-v2,tv-head-v1,TVCKPT17"
             ))
         }
+        "recover" => recover_cli::run_recover_cli(args),
+        "handoff" => recover_cli::run_handoff_cli(args),
+        "modular" => modular_cli::run_modular_cli(args),
+        "review-stats" => evidence_b01_b10::run_review_stats_cli(args),
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
+            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
         )
         .to_string()),
         other => {

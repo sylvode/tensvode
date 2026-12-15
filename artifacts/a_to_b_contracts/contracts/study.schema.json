@@ -1,0 +1,89 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:study:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/study/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "seeds": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "split": {
+      "type": "string",
+      "minLength": 1
+    },
+    "paid_allowed": {
+      "type": "boolean"
+    },
+    "candidate_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "control_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "projects": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "backend": {
+      "type": "string",
+      "minLength": 1
+    },
+    "budget_millis": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "lease_epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "proposer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "previous_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "seeds",
+    "split",
+    "paid_allowed",
+    "candidate_sha256",
+    "control_sha256",
+    "projects",
+    "backend",
+    "budget_millis",
+    "lease_epoch",
+    "proposer",
+    "previous_sha256"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:recipe:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/recipe/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "parameter_source_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "teacher_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "train_tokenizer_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "train_seeds": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "max_ids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "training_subnets": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "minItems": 1,
+        "maxItems": 500,
+        "uniqueItems": true
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": false
+    },
+    "heldout_ids": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "trainable": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "frozen": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "uses_holdout_feedback": {
+      "type": "boolean"
+    },
+    "stop_teacher_grad": {
+      "type": "boolean"
+    },
+    "previous_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "parameter_source_sha256",
+    "teacher_sha256",
+    "train_tokenizer_sha256",
+    "train_seeds",
+    "k",
+    "max_ids",
+    "training_subnets",
+    "heldout_ids",
+    "trainable",
+    "frozen",
+    "uses_holdout_feedback",
+    "stop_teacher_grad",
+    "previous_sha256"
+  ],
+  "additionalProperties": false
+}

@@ -662,14 +662,15 @@ impl ServeBackend {
         }
     }
 
-    fn generate(
+    fn generate_with_domain(
         &self,
         prompt: &str,
         images: &[String],
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
+        domain: IsolationDomainId,
     ) -> CoreResult<BackendGenerateOutput> {
-        self.generate_with_callback(prompt, images, opts, req_seq, None)
+        self.generate_with_callback_and_domain(prompt, images, opts, req_seq, domain, None)
     }
 
     #[allow(clippy::type_complexity)]
@@ -679,6 +680,26 @@ impl ServeBackend {
         images: &[String],
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<BackendGenerateOutput> {
+        self.generate_with_callback_and_domain(
+            prompt,
+            images,
+            opts,
+            req_seq,
+            IsolationDomainId::authorized_public(),
+            on_delta,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn generate_with_callback_and_domain(
+        &self,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+        domain: IsolationDomainId,
         mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
     ) -> CoreResult<BackendGenerateOutput> {
         match self {
@@ -744,7 +765,7 @@ impl ServeBackend {
             Self::Tier0(engine) => {
                 let req = GenerateRequest {
                     request_id: RequestId(req_seq),
-                    domain: IsolationDomainId::authorized_public(),
+                    domain,
                     prompt: prompt.as_bytes().to_vec(),
                     max_new_tokens: opts.max_tokens.max(1),
                     sampling: SamplingParams {
@@ -819,6 +840,8 @@ include!("openai_serve_sse.rs");
 
 #[path = "openai_serve_ext.rs"]
 mod ext;
+#[path = "serve_component_http.rs"]
+mod component_http;
 #[path = "serve_compose_http.rs"]
 mod compose_http;
 #[path = "serve_hotswap_http.rs"]
@@ -831,6 +854,7 @@ struct ServerState {
     model_path: Option<PathBuf>,
     hotswap: hotswap_http::LiveHotSwapRuntime,
     compose_hotswap: compose_http::LiveComposeHotSwap,
+    component_jobs: component_http::ComponentJobStore,
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
@@ -994,6 +1018,16 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         return;
     }
 
+    if component_http::try_handle_component_route(
+        req.method.as_str(),
+        req.path.as_str(),
+        &req.body,
+        &mut stream,
+        state,
+    ) {
+        return;
+    }
+
     if hotswap_http::try_handle_hotswap_route(
         req.method.as_str(),
         req.path.as_str(),
@@ -1043,6 +1077,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
             };
             let snap = state.active_payload();
+            // B2.09: pin the active compose snapshot ONCE at request start and bind KV isolation domain.
+            let (_pinned_compose, compose_prov) = match state
+                .compose_hotswap
+                .pin_for_request(chat_req.tensvode_isolation_domain.as_deref())
+            {
+                Ok(pair) => pair,
+                Err(e) => {
+                    write_json_error(
+                        &mut stream,
+                        409,
+                        "Conflict",
+                        &e.to_string(),
+                        "compose_isolation_error",
+                    );
+                    return;
+                }
+            };
             let prompt = match &snap.backend {
                 ServeBackend::Inkling2(_) => {
                     ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
@@ -1052,6 +1103,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     chat_req.enable_thinking,
                 ),
             };
+            let _ = state
+                .compose_hotswap
+                .observe_isolated_prefix(&compose_prov, &prompt);
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
             eprintln!(
                 "[tv-serve] req={req_seq} start stream={} msgs={} tools={} prompt_bytes={} max_tokens={} temp={:.2}",
@@ -1115,11 +1169,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     write_failed: false,
                 };
                 let mut on_delta = |delta: &str| -> CoreResult<()> { emitter.push_delta(delta) };
-                let gen_res = snap.backend.generate_with_callback(
+                let gen_res = snap.backend.generate_with_callback_and_domain(
                     &prompt,
                     &chat_req.image_urls,
                     &gen_opts,
                     req_seq,
+                    compose_prov.isolation_domain_id,
                     Some(&mut on_delta),
                 );
                 let metrics = match gen_res {
@@ -1175,11 +1230,12 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 }
                 emitter.finish(&parsed, &metrics);
             } else {
-                let metrics = match state.generate_batched_or_single(
+                let metrics = match state.generate_batched_or_single_in_domain(
                     &prompt,
                     &chat_req.image_urls,
                     &gen_opts,
                     req_seq,
+                    compose_prov.isolation_domain_id,
                 ) {
                     Ok(out) => out,
                     Err(e) => {
@@ -1212,13 +1268,18 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     parsed.tool_calls.len(),
                     parsed.finish_reason,
                 );
-                let json = format_chat_completion_json(
+                let mut json = format_chat_completion_json(
                     &completion_id,
                     created,
                     model_name,
                     &parsed,
                     &metrics,
                 );
+                if json.ends_with('}') {
+                    json.pop();
+                    compose_prov.append_json_field(&mut json);
+                    json.push('}');
+                }
                 write_http_response(&mut stream, 200, "OK", "application/json", json.as_bytes());
             }
         }

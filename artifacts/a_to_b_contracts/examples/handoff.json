@@ -1,0 +1,22 @@
+{
+  "schema": "tv-prx-example/handoff/v1",
+  "purpose": "fixture_only",
+  "evidence_kind": "fixture",
+  "status": "simulation_only",
+  "nonzero_hits": 3,
+  "mask_match": true,
+  "revert_match": true,
+  "access_granted": true,
+  "data_roles": [
+    "train",
+    "calibration",
+    "dev"
+  ],
+  "teacher_sha256": "f235241ec87873aed86eb48128f5acc5dfd904b82f7a2a0312a5c0ddeaa9a451",
+  "teacher_tokenizer_sha256": "654a969c62ed645c366fd8f16e4f7be8721ec0a28a534519c49330cb19b03ab1",
+  "unrecovered_sha256": "bc1c38d947cdf2b3e4a401196e4cf637756fdfcecd102c7fcd3ace288d726950",
+  "negative_case_sha256": "4a564fd0dbdae3802edb008809132609ec391bf2a1c648e08b2ee398a0e593e8",
+  "ablation_sha256": "3ade053180fa8f6f17f0227449f401d8cc4f47528440c0dd4323c2605f0b6b0e",
+  "split_policy_sha256": "7df5caa4d361dbb029b05151fa25504e26cd89291fdbc1a27f58efabc86113d8",
+  "previous_sha256": "57fe3e1f209c010dfa4f101f1f3bb2b1c58f956b4d8f086eebbdc56f8ebabdf7"
+}

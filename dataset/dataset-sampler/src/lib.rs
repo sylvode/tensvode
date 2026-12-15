@@ -1,5 +1,13 @@
 //! `tensvode-dataset-sampler` — Deterministic `(seed, epoch)` Fisher-Yates index sampler
-//! supporting byte-exact mid-epoch checkpoint cursor resume and DDP rank sharding.
+//! supporting byte-exact mid-epoch checkpoint cursor resume, DDP rank sharding, and
+//! legal supernet/subnet sampling (`B1.03`).
+
+pub mod subnet_sampler;
+pub use subnet_sampler::{
+    LegalSubnetSampler, LegalSubnetSamplerState, LogicalSubnetStep, SubnetDrawRole, SubnetSpec,
+    TailBatchPolicy, WeightedSubnetDraw, canonicalize_expert_combo, verify_rank_seed_sync,
+    verify_token_accounting,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeterministicSamplerState {

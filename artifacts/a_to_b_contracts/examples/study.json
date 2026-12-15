@@ -1,0 +1,22 @@
+{
+  "schema": "tv-prx-example/study/v1",
+  "purpose": "fixture_only",
+  "seeds": [
+    41,
+    42,
+    43
+  ],
+  "split": "dev",
+  "paid_allowed": false,
+  "candidate_sha256": "4ade8f61bdf38a17cdbce78447b4003a77107e1a05ab191b0b38af7efdc830a2",
+  "control_sha256": "8cb7aac3aa3fe9873f2c50478f1849a845ffd85aef4543ad4e45a2b5a57bd3fe",
+  "projects": [
+    "p01",
+    "p02"
+  ],
+  "backend": "cpu",
+  "budget_millis": 120000,
+  "lease_epoch": 2,
+  "proposer": "design",
+  "previous_sha256": "d506cd51696c15fdbbbe4bb1c6aea1f7a1754530987a47e1264d1866b82abe7b"
+}

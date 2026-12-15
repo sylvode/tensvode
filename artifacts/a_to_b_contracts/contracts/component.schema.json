@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:component:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/component/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "family": {
+      "type": "string",
+      "const": "toy_sparse_swiglu"
+    },
+    "e_original": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "k": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "new_to_old": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "old_to_new": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": -1,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": false
+    },
+    "protected": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1000000000
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": true
+    },
+    "shared_preserved": {
+      "type": "boolean"
+    },
+    "standalone": {
+      "type": "boolean"
+    },
+    "parent_reads": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "width_parent": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "width_child": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "channels": {
+      "type": "array",
+      "items": {
+        "type": "array",
+        "items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000000
+        },
+        "minItems": 1,
+        "maxItems": 500,
+        "uniqueItems": true
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": false
+    },
+    "layout_in": {
+      "type": "string",
+      "minLength": 1
+    },
+    "layout_out": {
+      "type": "string",
+      "minLength": 1
+    },
+    "tie_break": {
+      "type": "string",
+      "minLength": 1
+    },
+    "payload_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "tokenizer_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "family",
+    "e_original",
+    "k",
+    "new_to_old",
+    "old_to_new",
+    "protected",
+    "shared_preserved",
+    "standalone",
+    "parent_reads",
+    "width_parent",
+    "width_child",
+    "channels",
+    "layout_in",
+    "layout_out",
+    "tie_break",
+    "payload_sha256",
+    "tokenizer_sha256"
+  ],
+  "additionalProperties": false
+}

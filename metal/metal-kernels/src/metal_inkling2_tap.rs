@@ -95,19 +95,79 @@ impl MetalInk2TapPlan {
     }
 }
 
-/// Two-phase transactional position & tap buffer state for Metal Inkling 2 sessions (`C11`).
+/// Two-phase transactional position, KV/slot, and tap buffer state for Metal Inkling 2 sessions (`C11`/`A3.08`).
 #[derive(Clone, Debug, Default)]
 pub struct MetalInk2TapTxnState {
     pub committed_pos: usize,
     pub staged_pos: Option<usize>,
     pub staged_taps: BTreeMap<String, Vec<f32>>,
+    pub committed_kv_slots: BTreeMap<(usize, usize), Vec<f32>>,
+    pub staged_kv_slots: BTreeMap<(usize, usize), Vec<f32>>,
+    pub accumulated_tap_bytes: usize,
     pub lm_head_gemv_calls: u64,
+    pub rollback_count: u64,
+    pub last_rollback_clean: bool,
 }
 
 impl MetalInk2TapTxnState {
     pub fn begin_stage(&mut self, next_pos: usize) {
         self.staged_pos = Some(next_pos);
         self.staged_taps.clear();
+        self.staged_kv_slots.clear();
+        self.accumulated_tap_bytes = 0;
+    }
+
+    /// Starts an RAII transactional stage that automatically rolls back taps, KV slots,
+    /// and position if dropped before [`MetalInk2TapStageGuard::commit`].
+    pub fn begin_stage_guard(&mut self, next_pos: usize) -> MetalInk2TapStageGuard<'_> {
+        self.begin_stage(next_pos);
+        MetalInk2TapStageGuard {
+            state: self,
+            committed: false,
+        }
+    }
+
+    /// Stages a KV/slot update for `(physical_layer, pass)` inside the active transaction.
+    pub fn stage_kv_slot(
+        &mut self,
+        physical_layer: usize,
+        pass: usize,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        if self.staged_pos.is_none() {
+            return Err(CoreError::InvalidLayout(
+                "MetalInk2TapTxnState::stage_kv_slot called without active stage",
+            ));
+        }
+        self.staged_kv_slots.insert((physical_layer, pass), values);
+        Ok(())
+    }
+
+    /// Records a tap capture after checking `plan.check_budget`; on overflow (`E_TAP_LIMIT`),
+    /// rolls back ALL staged taps, staged KV slots, and staged position atomically!
+    pub fn record_tap_checked(
+        &mut self,
+        plan: &MetalInk2TapPlan,
+        site_name: impl Into<String>,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        if self.staged_pos.is_none() {
+            return Err(CoreError::InvalidLayout(
+                "MetalInk2TapTxnState::record_tap_checked called without active stage",
+            ));
+        }
+        let next_bytes = values.len().saturating_mul(core::mem::size_of::<f32>());
+        match plan.check_budget(self.accumulated_tap_bytes, next_bytes) {
+            Ok(updated_total) => {
+                self.accumulated_tap_bytes = updated_total;
+                self.staged_taps.insert(site_name.into(), values);
+                Ok(())
+            }
+            Err(err) => {
+                self.rollback();
+                Err(err)
+            }
+        }
     }
 
     pub fn commit(&mut self) -> CoreResult<BTreeMap<String, Vec<f32>>> {
@@ -115,12 +175,73 @@ impl MetalInk2TapTxnState {
             "MetalInk2TapTxnState::commit called without active stage",
         ))?;
         self.committed_pos = pos;
+        let staged_kv = std::mem::take(&mut self.staged_kv_slots);
+        for (slot_key, vals) in staged_kv {
+            self.committed_kv_slots.insert(slot_key, vals);
+        }
+        self.accumulated_tap_bytes = 0;
+        self.last_rollback_clean = true;
         Ok(std::mem::take(&mut self.staged_taps))
     }
 
     pub fn rollback(&mut self) {
         self.staged_pos = None;
         self.staged_taps.clear();
+        self.staged_kv_slots.clear();
+        self.accumulated_tap_bytes = 0;
+        self.rollback_count = self.rollback_count.saturating_add(1);
+        self.last_rollback_clean = true;
+    }
+
+    /// Returns true if no uncommitted stage remains and the last rollback completed cleanly.
+    #[must_use]
+    pub fn is_rollback_clean(&self) -> bool {
+        self.staged_pos.is_none()
+            && self.staged_taps.is_empty()
+            && self.staged_kv_slots.is_empty()
+            && self.accumulated_tap_bytes == 0
+            && (self.rollback_count == 0 || self.last_rollback_clean)
+    }
+}
+
+/// RAII staging guard ensuring any early return or tap budget overflow reverts both
+/// staged taps and staged KV slots cleanly (`A3.08`).
+pub struct MetalInk2TapStageGuard<'a> {
+    state: &'a mut MetalInk2TapTxnState,
+    committed: bool,
+}
+
+impl MetalInk2TapStageGuard<'_> {
+    pub fn stage_kv_slot(
+        &mut self,
+        physical_layer: usize,
+        pass: usize,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        self.state.stage_kv_slot(physical_layer, pass, values)
+    }
+
+    pub fn record_tap_checked(
+        &mut self,
+        plan: &MetalInk2TapPlan,
+        site_name: impl Into<String>,
+        values: Vec<f32>,
+    ) -> CoreResult<()> {
+        self.state.record_tap_checked(plan, site_name, values)
+    }
+
+    pub fn commit(mut self) -> CoreResult<BTreeMap<String, Vec<f32>>> {
+        let out = self.state.commit()?;
+        self.committed = true;
+        Ok(out)
+    }
+}
+
+impl Drop for MetalInk2TapStageGuard<'_> {
+    fn drop(&mut self) {
+        if !self.committed && self.state.staged_pos.is_some() {
+            self.state.rollback();
+        }
     }
 }
 

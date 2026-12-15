@@ -1,5 +1,16 @@
 //! `tensvode-distributed-core` — Multi-rank collective communication contract (`AllReduce`,
-//! `AllGather`, `ReduceScatter`) and orthogonal 3D (`DP/ZeRO x TP x CP`) process-group mesh.
+//! `AllGather`, `ReduceScatter`), orthogonal 3D (`DP/ZeRO x TP x CP`) process-group mesh,
+//! independent Tensor Parallelism (`TP`) verifier, and full Expert Parallelism (`EP`) engine.
+
+pub mod expert_parallel;
+
+pub use expert_parallel::{
+    DistributedStepFault, EpCombineOutcome, EpCountExchange, EpDispatchPlan, EpDispatchedItem,
+    EpDispatchedRankBucket, EpLocalRankOutput, EpPermutationEntry, EpRankCommittedState,
+    EpStepStats, EpStepTransaction, ExpertOwnerLocation, ExpertOwnerMap, ExpertParallelEngine,
+    RankLocalBatch, TensorParallelSlicePlan, TokenRouteAssignment, TpRankCommittedState,
+    TpStepTransaction,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 

@@ -4,14 +4,43 @@
 
 pub mod compiler;
 mod compiler_matrix;
+pub mod edit_ops;
+pub mod edit_txn;
 pub mod executor;
+pub mod hybrid_exec;
+pub mod step_txn;
+pub mod tap_runtime;
 
 pub use compiler::{
-    CompileOptions, apply_patch_set, compile_inference, compile_training, verify_graph,
-    verify_runtime_bundle,
+    CompileOptions, apply_patch_set, compile_inference, compile_tap_budget_plan, compile_training,
+    verify_graph, verify_runtime_bundle,
+};
+pub use edit_ops::{
+    AttachBranchRequest, AttachObserverRequest, BypassNodeRequest, DetachObserverRequest,
+    InsertAfterRequest, ReplaceNodeRequest, StateMigrationStrategy, attach_parallel_branch,
+    attach_read_only_observer, bypass_node, detach_observer, insert_after, replace_node,
+};
+pub use edit_txn::{
+    ConsumerRewire, EditTxnReceipt, IdempotencyEntry, IndexedStateEntry, IndexedWeightEntry,
+    InverseEditBatch, RegionMembershipSlot, TransactionalEditBatch, TransactionalEditOp,
+    TransactionalGraphEditor,
 };
 pub use executor::{
     CpuGraphPlanExecutor, ZeroInitWritebackRuntime, apply_token_selector, eval_linear_head_bundle,
+};
+pub use hybrid_exec::{
+    ExecutionKernelKind, FirstDivergenceReport, HybridCpuExecutor, HybridExecutionPlan,
+    HybridRuntimeBindings, HybridStepResult, LiveNodeCoverageTable, NodeCoverageEntry,
+    NodeExecutionBinding, NodeExecutionReceipt, NodeOperatorOverride, PrunedNodeRecord,
+    compute_live_nodes_backward, find_first_divergence, reconcile_active_outputs,
+    tensor_f32_sha256,
+};
+pub use step_txn::{
+    CommitPrefixReceipt, SpeculativeSessionState, StageStepRequest, StepHandle, StepTxnExecutor,
+};
+pub use tap_runtime::{
+    CapturedTapRecord, TapCaptureReport, TapStepTelemetry, apply_site_token_selector,
+    available_sites_for_model, execute_step_with_tap_budget, observer_spec_to_tap_request,
 };
 pub use tensvode_model_ir::{
     TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_COMPOSE_HEAD_SCHEMA_V1, TV_COMPOSE_SCHEMA_V1,

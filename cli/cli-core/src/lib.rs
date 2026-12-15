@@ -1,6 +1,8 @@
 //! `tensvode-cli-core` — Top-level command router, redacted audit logger initialization,
 //! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
 
+pub mod component_cli;
+pub(crate) mod component_gguf_rewrite;
 pub mod compose_cli;
 
 use std::path::{Path, PathBuf};
@@ -562,6 +564,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
     ));
 
     match sub {
+        "component" => component_cli::execute_tv_component(args),
         "compose" => compose_cli::execute_tv_compose(args),
         "pull" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
@@ -783,7 +786,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench [--model <hf-dir>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose [--model <hf-dir>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),

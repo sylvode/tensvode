@@ -757,10 +757,249 @@ impl GraphSpec {
         DocValue::Table(m)
     }
 
-    /// Computes canonical semantic SHA-256 digest of this graph specification.
+    /// Computes canonical semantic SHA-256 digest of this graph specification (`tv-graph-digest/v2`).
     #[must_use]
     pub fn semantic_digest(&self) -> String {
+        self.canonical_semantic_digest()
+    }
+
+    /// Computes canonical `tv-graph-digest/v2` semantic SHA-256 digest of this graph specification.
+    #[must_use]
+    pub fn canonical_semantic_digest(&self) -> String {
         canonical_doc_sha256(&self.to_canonical_doc())
+    }
+
+    /// Computes canonical `tv-graph-digest/v2` semantic SHA-256 digest folded with explicit
+    /// external weight byte bindings, tokenizer/template digests, node state refs, and surgery maps.
+    #[must_use]
+    pub fn canonical_semantic_digest_v2(
+        &self,
+        binding: &crate::op_registry::GraphDigestBinding,
+    ) -> String {
+        crate::op_registry::canonical_semantic_digest_v2(self, binding)
+    }
+
+    /// Serializes this unverified graph specification to deterministic canonical JSON.
+    ///
+    /// Deserializing a `GraphSpec` NEVER produces a [`VerifiedGraph`]; callers must pass
+    /// the resulting unverified [`GraphSpec`] to [`VerifiedGraph::verify_and_seal`].
+    #[must_use]
+    pub fn to_canonical_json(&self) -> String {
+        self.to_canonical_doc().to_canonical_json()
+    }
+
+    /// Parses a JSON document into an **unverified** [`GraphSpec`].
+    ///
+    /// Callers MUST invoke [`VerifiedGraph::verify_and_seal`] before execution or planning;
+    /// deserialization never mints a verified witness.
+    pub fn from_json_str(raw: &str) -> CoreResult<Self> {
+        let doc = tensvode_core_config::parse_json_doc(raw)?;
+        let req_str = |obj: &DocValue, k: &str| -> CoreResult<String> {
+            obj.get(k)
+                .and_then(DocValue::as_str)
+                .map(ToOwned::to_owned)
+                .ok_or(CoreError::Config("missing required string field in GraphSpec JSON"))
+        };
+        let req_usize = |obj: &DocValue, k: &str| -> CoreResult<usize> {
+            obj.get(k)
+                .and_then(DocValue::as_usize)
+                .ok_or(CoreError::Config("missing required unsigned integer in GraphSpec JSON"))
+        };
+        let str_list = |obj: &DocValue, k: &str| -> Vec<String> {
+            obj.get(k)
+                .and_then(DocValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let parse_port = |v: &DocValue| -> CoreResult<PortSpec> {
+            let dtype = match v.get("dtype").and_then(DocValue::as_str).unwrap_or("FP32") {
+                "FP32" => DType::FP32,
+                "FP16" => DType::FP16,
+                "BF16" => DType::BF16,
+                "FP8E4M3" => DType::FP8E4M3,
+                "FP8E5M2" => DType::FP8E5M2,
+                "INT8" => DType::INT8,
+                "INT32" => DType::INT32,
+                _ => return Err(CoreError::Config("unknown dtype in GraphSpec port JSON")),
+            };
+            let shape = v
+                .get("shape")
+                .and_then(DocValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|d| {
+                            if let Some(n) = d.as_usize() {
+                                Some(DimExpr::Static(n))
+                            } else {
+                                Some(DimExpr::Symbolic {
+                                    symbol: d.get("symbol")?.as_str()?.to_string(),
+                                    min: d.get("min")?.as_usize()?,
+                                    max: d.get("max").and_then(DocValue::as_usize),
+                                })
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let semantic_tag = match v
+                .get("semantic_tag")
+                .and_then(DocValue::as_str)
+                .unwrap_or("Hidden")
+            {
+                "Hidden" => SemanticTag::Hidden,
+                "Logits" => SemanticTag::Logits,
+                "KvState" => SemanticTag::KvState,
+                "ResidualStream" => SemanticTag::ResidualStream,
+                "ActionScores" => SemanticTag::ActionScores,
+                "Confidence" => SemanticTag::Confidence,
+                "HcStreamsRaw" => SemanticTag::HcStreamsRaw,
+                "TokenIds" => SemanticTag::TokenIds,
+                "Embedding" => SemanticTag::Embedding,
+                other => SemanticTag::LoopMessage {
+                    channel: other.strip_prefix("LoopMessage:").unwrap_or(other).to_string(),
+                },
+            };
+            let norm_stage = match v
+                .get("norm_stage")
+                .and_then(DocValue::as_str)
+                .unwrap_or("Unnormalized")
+            {
+                "PreNorm" => NormStage::PreNorm,
+                "PostNorm" => NormStage::PostNorm,
+                "PostMixNorm" => NormStage::PostMixNorm,
+                _ => NormStage::Unnormalized,
+            };
+            Ok(PortSpec {
+                dtype,
+                shape,
+                layout: v
+                    .get("layout")
+                    .and_then(DocValue::as_str)
+                    .unwrap_or("row_major")
+                    .to_string(),
+                device: v
+                    .get("device")
+                    .and_then(DocValue::as_str)
+                    .unwrap_or("cpu")
+                    .to_string(),
+                semantic_tag,
+                pos_encoding: PosEncodingSpec::None,
+                norm_stage,
+                quant_scale: v
+                    .get("quant_scale")
+                    .and_then(DocValue::as_str)
+                    .map(ToOwned::to_owned),
+            })
+        };
+        let parse_port_map = |obj: &DocValue, key: &str| -> CoreResult<BTreeMap<String, PortSpec>> {
+            let mut out = BTreeMap::new();
+            if let Some(tbl) = obj.get(key).and_then(DocValue::as_table) {
+                for (k, v) in tbl {
+                    out.insert(k.clone(), parse_port(v)?);
+                }
+            }
+            Ok(out)
+        };
+        let mut nodes = Vec::new();
+        if let Some(arr) = doc.get("nodes").and_then(DocValue::as_array) {
+            for nv in arr {
+                let mut attrs = BTreeMap::new();
+                if let Some(at) = nv.get("attrs").and_then(DocValue::as_table) {
+                    for (ak, av) in at {
+                        if let Some(s) = av.as_str() {
+                            attrs.insert(ak.clone(), s.to_string());
+                        }
+                    }
+                }
+                let physical_layer = nv
+                    .get("physical_layer")
+                    .and_then(|v| v.as_usize().or_else(|| v.as_str()?.parse::<usize>().ok()));
+                nodes.push(NodeSpec {
+                    stable_id: req_str(nv, "stable_id")?,
+                    op: req_str(nv, "op")?,
+                    op_version: req_usize(nv, "op_version")? as u32,
+                    region_id: nv
+                        .get("region_id")
+                        .and_then(DocValue::as_str)
+                        .unwrap_or("main")
+                        .to_string(),
+                    physical_layer,
+                    attrs,
+                    inputs: str_list(nv, "inputs"),
+                    outputs: str_list(nv, "outputs"),
+                    input_ports: parse_port_map(nv, "input_ports")?,
+                    output_ports: parse_port_map(nv, "output_ports")?,
+                    params: str_list(nv, "params"),
+                    effects: str_list(nv, "effects"),
+                });
+            }
+        }
+        let mut weights = Vec::new();
+        if let Some(arr) = doc.get("weights").and_then(DocValue::as_array) {
+            for wv in arr {
+                let slice_bounds = wv.get("slice_bounds").and_then(DocValue::as_array).and_then(|a| {
+                    if a.len() == 2 {
+                        let lo = a[0].as_usize().or_else(|| a[0].as_str()?.parse().ok())?;
+                        let hi = a[1].as_usize().or_else(|| a[1].as_str()?.parse().ok())?;
+                        Some((lo, hi))
+                    } else {
+                        None
+                    }
+                });
+                let shard_axis = wv
+                    .get("shard_axis")
+                    .and_then(|v| v.as_usize().or_else(|| v.as_str()?.parse().ok()));
+                weights.push(WeightRef {
+                    param_id: req_str(wv, "param_id")?,
+                    artifact_sha256: req_str(wv, "artifact_sha256")?,
+                    tensor_key: req_str(wv, "tensor_key")?,
+                    slice_bounds,
+                    shard_axis,
+                    transpose: wv.get("transpose").and_then(DocValue::as_bool).unwrap_or(false),
+                    ggml_or_nf4_layout: wv
+                        .get("layout")
+                        .and_then(DocValue::as_str)
+                        .unwrap_or("F32")
+                        .to_string(),
+                    block_elems: wv.get("block_elems").and_then(DocValue::as_usize).unwrap_or(1),
+                    alias_group: wv
+                        .get("alias_group")
+                        .and_then(DocValue::as_str)
+                        .map(ToOwned::to_owned),
+                    provenance: WeightProvenance::Artifact,
+                    trainable: wv.get("trainable").and_then(DocValue::as_bool).unwrap_or(false),
+                });
+            }
+        }
+        let mut source_digests = BTreeMap::new();
+        if let Some(tbl) = doc.get("source_digests").and_then(DocValue::as_table) {
+            for (k, v) in tbl {
+                if let Some(s) = v.as_str() {
+                    source_digests.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+        Ok(Self {
+            schema: req_str(&doc, "schema")?,
+            opset: req_usize(&doc, "opset")? as u32,
+            family: ComposeFamilyId::parse_label(&req_str(&doc, "family")?),
+            model_name: req_str(&doc, "model_name")?,
+            hidden_dim: req_usize(&doc, "hidden_dim")?,
+            vocab_size: req_usize(&doc, "vocab_size")?,
+            max_context_len: req_usize(&doc, "max_context_len")?,
+            inputs: parse_port_map(&doc, "inputs")?,
+            outputs: parse_port_map(&doc, "outputs")?,
+            nodes,
+            regions: Vec::new(),
+            states: Vec::new(),
+            weights,
+            observers: Vec::new(),
+            source_digests,
+        })
     }
 }
 
@@ -830,7 +1069,8 @@ impl Default for PatchSet {
 /// Immutable, cryptographically fingerprinted verified structural graph.
 ///
 /// The private `_witness` field ensures a `VerifiedGraph` can ONLY be constructed via
-/// [`VerifiedGraph::verify_new`] after full schema, topology, port, weight, state, and depth checks.
+/// [`VerifiedGraph::verify_and_seal`], [`VerifiedGraph::verify_and_seal_with_registry`],
+/// or [`VerifiedGraph::from_verified_parts`], ALL of which execute complete graph verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedGraph {
     spec: GraphSpec,
@@ -840,27 +1080,60 @@ pub struct VerifiedGraph {
 }
 
 impl VerifiedGraph {
-    /// Internal witness constructor called by the verifier after all invariants pass.
-    pub fn from_verified_parts(
+    /// Verifies `spec` against the default Tensvode [`crate::op_registry::OpRegistry`] and seals
+    /// it into an immutable [`VerifiedGraph`] witness.
+    pub fn verify_and_seal(spec: GraphSpec) -> CoreResult<Self> {
+        let registry = crate::op_registry::OpRegistry::default_catalog();
+        Self::verify_and_seal_with_registry(spec, &registry)
+    }
+
+    /// Verifies `spec` against an explicit [`crate::op_registry::OpRegistry`] and seals it
+    /// into an immutable [`VerifiedGraph`] witness.
+    pub fn verify_and_seal_with_registry(
         spec: GraphSpec,
-        topological_order: Vec<String>,
+        registry: &crate::op_registry::OpRegistry,
     ) -> CoreResult<Self> {
-        if spec.schema != TV_COMPOSE_SCHEMA_V1 {
-            return Err(CoreError::compose(ComposeDiagnostic::new(
-                ComposeErrorCode::PortSemantics,
-                "",
-                None,
-                Some("schema".to_string()),
-                TV_COMPOSE_SCHEMA_V1,
-                &spec.schema,
-                "set schema to \"tv-compose/v1\"",
-            )));
-        }
-        let semantic_digest = spec.semantic_digest();
+        let topological_order = crate::op_registry::verify_graph_spec(&spec, registry)?;
+        let semantic_digest = spec.canonical_semantic_digest();
         Ok(Self {
             spec,
             semantic_digest,
             topological_order,
+            _witness: (),
+        })
+    }
+
+    /// Verified witness constructor that ALWAYS enforces full graph invariants AND verifies
+    /// that `topological_order` is a valid topological ordering of `spec.nodes`.
+    pub fn from_verified_parts(
+        spec: GraphSpec,
+        topological_order: Vec<String>,
+    ) -> CoreResult<Self> {
+        let registry = crate::op_registry::OpRegistry::default_catalog();
+        let verified_topo = crate::op_registry::verify_graph_spec(&spec, &registry)?;
+        let chosen_topo = if topological_order.is_empty() && !spec.nodes.is_empty() {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::GraphCycle,
+                spec.canonical_semantic_digest(),
+                None,
+                Some("topological_order".to_string()),
+                format!("{} node IDs", spec.nodes.len()),
+                "0 node IDs",
+                "supply a complete verified topological order or call VerifiedGraph::verify_and_seal",
+            )));
+        } else {
+            crate::op_registry::validate_topological_order(&spec, &topological_order)?;
+            if topological_order.is_empty() {
+                verified_topo
+            } else {
+                topological_order
+            }
+        };
+        let semantic_digest = spec.canonical_semantic_digest();
+        Ok(Self {
+            spec,
+            semantic_digest,
+            topological_order: chosen_topo,
             _witness: (),
         })
     }

@@ -1,4 +1,14 @@
-//! `tensvode-autodiff-grad` — Exact reverse-topological backward engine for all `TapeOp`s.
+//! `tensvode-autodiff-grad` — Exact reverse-topological backward engine for all `TapeOp`s
+//! and multi-root MoE VJP operators (`B1.05`).
+
+pub mod moe_vjp;
+pub use moe_vjp::{
+    LoadBalanceAuxResult, MoeRoutingFwdBwd, MoeSharedBranchNormPolicy, MoeSharedLayerBackward,
+    ReluSqExpertFwdBwd, SwiGluExpertFwdBwd, check_routing_stability, gather_rows_fwd_bwd,
+    guard_non_empty_target_update, load_balance_aux_loss_and_grad, moe_layer_with_shared_fwd_bwd,
+    moe_topk_softmax_fwd_bwd, relu_sq_expert_fwd_bwd, scatter_add_rows_fwd_bwd,
+    select_topk_softmax_renorm, swiglu_expert_fwd_bwd,
+};
 
 use tensvode_autodiff_tape::{AutodiffTape, TapeOp, VarId};
 use tensvode_core_error::{CoreError, CoreResult};
@@ -44,12 +54,41 @@ pub fn backward(tape: &AutodiffTape, loss_id: VarId) -> CoreResult<GradStore> {
             "backward requires scalar loss VarId of len 1",
         ));
     }
+    multi_root_vjp(tape, &[(loss_id, vec![1.0_f64])])
+}
 
+/// Multi-root vector-Jacobian product (VJP) across arbitrary `(root_var, upstream_cotangent)` pairs.
+pub fn multi_root_vjp(
+    tape: &AutodiffTape,
+    roots: &[(VarId, Vec<f64>)],
+) -> CoreResult<GradStore> {
+    let n_nodes = tape.len();
+    if roots.is_empty() {
+        return Err(CoreError::InvalidLayout("multi_root_vjp requires >= 1 root"));
+    }
     let mut grads: Vec<Option<Vec<f64>>> = vec![None; n_nodes];
-    grads[loss_id.0] = Some(vec![1.0_f64]);
+    let mut max_root_idx = 0_usize;
+    for (root_id, cotangent) in roots {
+        if root_id.0 >= n_nodes {
+            return Err(CoreError::InvalidLayout("root VarId out of bounds"));
+        }
+        let node = tape.node(*root_id)?;
+        if node.values.len() != cotangent.len() {
+            return Err(CoreError::InvalidLayout(
+                "root cotangent length must match node value length",
+            ));
+        }
+        if cotangent.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::NumericalFault("non-finite root cotangent"));
+        }
+        accum(&mut grads, *root_id, cotangent);
+        if root_id.0 > max_root_idx {
+            max_root_idx = root_id.0;
+        }
+    }
 
     let nodes = tape.nodes();
-    for idx in (0..=loss_id.0).rev() {
+    for idx in (0..=max_root_idx).rev() {
         let Some(g_out) = grads[idx].clone() else {
             continue;
         };

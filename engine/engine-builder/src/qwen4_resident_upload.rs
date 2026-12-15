@@ -131,8 +131,13 @@ pub(crate) fn check_resident_eligibility(
         return None;
     }
 
+    let moe_spec = crate::qwen4_pool_parity::validate_qwen4_layer_weights_moe_uniformity(
+        layers,
+        params.hidden_dim,
+        params.top_k,
+    )
+    .ok()?;
     let mut dn_dims: Option<(usize, usize, usize, usize, usize)> = None;
-    let mut moe_dims: Option<(usize, usize, usize)> = None;
     let mut ple_layer_idx: Option<usize> = None;
     let mut ple_conv_kernel = 0_usize;
     let mut ple_conv_dilation = 1_usize;
@@ -267,52 +272,46 @@ pub(crate) fn check_resident_eligibility(
                     return None;
                 }
             }
+            Qwen4MixerWeights::MoeOnlyBypass => return None,
         }
 
         let moe = &layer.moe;
-        let num_experts = moe.router.out_dim;
-        if num_experts == 0
-            || num_experts > 512
-            || params.top_k > 32
-            || params.top_k > num_experts
-            || moe.router.in_dim != params.hidden_dim
-        {
-            return None;
-        }
-        if moe.shared_gate_inp.as_ref()?.len() != params.hidden_dim {
-            return None;
-        }
         let (gate_s, up_s, down_s) = moe.resident_slabs()?;
         let sg = moe.shared_gate.as_ref()?;
         let su = moe.shared_up.as_ref()?;
         let sd = moe.shared_down.as_ref()?;
 
-        let expert_ffn_dim = gate_s.out_dim;
-        let shared_ffn_dim = sg.out_dim;
-        if expert_ffn_dim == 0 || shared_ffn_dim == 0 {
-            return None;
-        }
-        let cur_moe = (num_experts, expert_ffn_dim, shared_ffn_dim);
-        if let Some(prev) = moe_dims {
-            if prev != cur_moe {
-                return None;
-            }
-        } else {
-            moe_dims = Some(cur_moe);
-        }
-
-        if !slab_is_compatible(gate_s, num_experts, expert_ffn_dim, params.hidden_dim)
-            || !slab_is_compatible(up_s, num_experts, expert_ffn_dim, params.hidden_dim)
-            || !slab_is_compatible(down_s, num_experts, params.hidden_dim, expert_ffn_dim)
-            || !matrix_is_compatible(sg, shared_ffn_dim, params.hidden_dim)
-            || !matrix_is_compatible(su, shared_ffn_dim, params.hidden_dim)
-            || !matrix_is_compatible(sd, params.hidden_dim, shared_ffn_dim)
+        if !slab_is_compatible(
+            gate_s,
+            moe_spec.num_experts,
+            moe_spec.expert_ffn_dim,
+            params.hidden_dim,
+        )
+            || !slab_is_compatible(
+                up_s,
+                moe_spec.num_experts,
+                moe_spec.expert_ffn_dim,
+                params.hidden_dim,
+            )
+            || !slab_is_compatible(
+                down_s,
+                moe_spec.num_experts,
+                params.hidden_dim,
+                moe_spec.expert_ffn_dim,
+            )
+            || !matrix_is_compatible(sg, moe_spec.shared_ffn_dim, params.hidden_dim)
+            || !matrix_is_compatible(su, moe_spec.shared_ffn_dim, params.hidden_dim)
+            || !matrix_is_compatible(sd, params.hidden_dim, moe_spec.shared_ffn_dim)
         {
             return None;
         }
     }
 
-    let (num_experts, expert_ffn_dim, shared_ffn_dim) = moe_dims?;
+    let (num_experts, expert_ffn_dim, shared_ffn_dim) = (
+        moe_spec.num_experts,
+        moe_spec.expert_ffn_dim,
+        moe_spec.shared_ffn_dim,
+    );
     let (dn_kh, dn_vh, dn_kd, dn_vd, dn_ck) = dn_dims.unwrap_or((0, 0, 0, 0, 0));
 
     Some(Qwen4ResidentConfig {
@@ -662,6 +661,11 @@ pub(crate) fn build_model_upload(
                     q_norm,
                     k_norm,
                 })
+            }
+            Qwen4MixerWeights::MoeOnlyBypass => {
+                return Err(CoreError::InvalidLayout(
+                    "MoeOnlyBypass layer cannot upload to full hybrid GPU driver",
+                ));
             }
         };
 

@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:verdict:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/verdict/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "reviewer": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "type": "string",
+      "minLength": 1
+    },
+    "release_allowed": {
+      "type": "boolean"
+    },
+    "paired_delta_numerator": {
+      "type": "integer",
+      "minimum": -100000000,
+      "maximum": 1000000000
+    },
+    "paired_delta_denominator": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000000000
+    },
+    "previous_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "reviewer",
+    "decision",
+    "release_allowed",
+    "paired_delta_numerator",
+    "paired_delta_denominator",
+    "previous_sha256"
+  ],
+  "additionalProperties": false
+}

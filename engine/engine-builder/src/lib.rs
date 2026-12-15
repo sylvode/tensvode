@@ -1,6 +1,7 @@
 //! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
 pub mod arch_frontier;
+pub mod artifact_binder;
 pub mod compose_importers;
 mod cuda_gguf_wire;
 pub mod hw_autotune;
@@ -10,6 +11,7 @@ pub mod hw_autotune;
 ))]
 pub(crate) mod inkling2_cuda_wire;
 pub mod inkling2_gguf;
+pub mod inkling2_strict;
 pub mod inkling2_tap;
 pub(crate) mod inkling2_resident_wire;
 pub mod inkling2_varloop;
@@ -18,6 +20,7 @@ pub mod lora_v2;
 pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;
+pub mod nemotron_h;
 pub(crate) mod qwen4_agent_cache;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
@@ -25,6 +28,7 @@ pub(crate) mod qwen4_agent_cache;
 ))]
 pub(crate) mod qwen4_cuda_wire;
 pub mod qwen4_dflash_wire;
+pub mod qwen4_domain_profile;
 pub mod qwen4_expert_async_io;
 pub mod qwen4_expert_les;
 pub mod qwen4_expert_pool;
@@ -36,14 +40,20 @@ mod qwen4_mobile_audit_tests;
 pub mod qwen4_mtp;
 pub(crate) mod qwen4_mtp_wire;
 pub mod qwen4_multislot_wire;
+pub mod qwen4_pool_parity;
 pub(crate) mod qwen4_resident_wire;
 pub mod qwen4_slot_scheduler;
 pub mod qwen4_ssd_kv_bridge;
 pub(crate) mod qwen4_suffix_draft;
+pub mod qwen4_surgery;
 pub mod sensenova_loop;
 pub mod vision_gguf;
 pub mod vision_image;
 pub mod vision_mmproj;
+pub use artifact_binder::{
+    ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, BoundShardInfo, BoundTensorRecord,
+    StrictArtifactBinder, bind_artifact_strict, inspect_artifact_strict,
+};
 pub use compose_importers::{
     UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
 };
@@ -56,9 +66,14 @@ pub use hw_autotune::{
     classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,
     resolve_qwen4_autotune,
 };
+pub use inkling2_strict::{
+    Inkling2ColdReplayReceipt, Inkling2StrictSession, Inkling2StrictStepOutput,
+    assert_visit_slot_no_aliasing,
+};
 pub use inkling2_tap::{
     Inkling2ComposeStepOutput, Inkling2HostTapCollector, Inkling2SiteWriteback,
     SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_MSG, SITE_LOOP_PASS_END, SITE_PRELUDE_OUT,
+    TapCollectorSnapshot,
 };
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2GgufEngine, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
@@ -82,6 +97,15 @@ pub use multimodal_av_encoder::{
     MultimodalEmbeddingSplicer, MultimodalSpan, SplicedMultimodalSequence, VideoEncoderConfig,
     VideoGgufEncoder,
 };
+pub use nemotron_h::{
+    NemotronHConfig, NemotronHLatentExpert, NemotronHLatentMoeLayer, NemotronHLayerOpKind,
+    NemotronHLayerOutput, NemotronHReadinessReport, inspect_nemotron_h_artifact,
+    validate_nemotron_h_layer_op,
+};
+pub use qwen4_domain_profile::{
+    DomainProfileShard, DomainStatus, ExpertDomainStats, LayerDomainProfile,
+    StreamingDomainProfiler,
+};
 pub use qwen4_expert_les::{
     ExpertScheduler, IoAdmissionClass, IoAdmissionController, LookaheadMode,
 };
@@ -93,8 +117,17 @@ pub use qwen4_expert_pool::{
     quant_backend_support_matrix,
 };
 pub use qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, is_qwen4exp_gguf};
-pub use qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor};
+pub use qwen4_mtp::{MtpExecutionReceipt, Qwen4MtpKind, Qwen4MtpStats, Qwen4NativeMtpPredictor};
+pub use qwen4_surgery::{
+    ExpertLayerMask, Qwen4ComponentBreakdown, Qwen4ParityReport, Qwen4StrictPreflightReport,
+    preflight_qwen4_gguf_strict, run_qwen4_mtp_verified_generation,
+    verify_logical_vs_physical_qwen4_parity,
+};
 pub use qwen4_multislot_wire::{Qwen4MultiSlotBatchReport, Qwen4SlotOutput};
+pub use qwen4_pool_parity::{
+    ExpertPoolIdentity, LayerMoeUploadDescriptor, Qwen4MoeUniformSpec,
+    validate_qwen4_cuda_moe_preflight,
+};
 pub use tensvode_engine_registry::PortableScalarBackend;
 pub use tensvode_kv_persist::{
     PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,

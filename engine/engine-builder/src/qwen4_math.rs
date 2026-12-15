@@ -658,19 +658,46 @@ pub(crate) fn run_deltanet_recurrence(
     y
 }
 
-/// Computes Softmax over all router logits first, selects the `top_k` largest probabilities,
-/// and renormalizes the selected weights to sum to `1.0`.
+/// Computes Softmax over all router logits first, selects the `top_k` largest probabilities
+/// (breaking ties by ascending expert ID), and renormalizes the selected weights to sum to `1.0`.
 #[must_use]
 pub(crate) fn select_top_k_softmax_first(logits: &[f32], top_k: usize) -> (Vec<u32>, Vec<f32>) {
+    select_top_k_softmax_first_masked(logits, top_k, None)
+}
+
+/// Computes Softmax-before-TopK routing with optional pre-selection logical expert masking (`A1.10`).
+///
+/// Eliminated experts (not present in `allowed_source_ids`) are masked to `-inf` BEFORE softmax,
+/// top-k selection (breaking ties by ascending original source ID), and renormalization so that
+/// logical masked routing matches a physically rewritten GGUF subset bit-for-bit.
+#[must_use]
+pub(crate) fn select_top_k_softmax_first_masked(
+    logits: &[f32],
+    top_k: usize,
+    allowed_source_ids: Option<&[usize]>,
+) -> (Vec<u32>, Vec<f32>) {
     if logits.is_empty() {
         return (Vec::new(), Vec::new());
     }
-    let k = top_k.min(logits.len()).max(1);
-    let max_val = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let mut probs: Vec<(usize, f32)> = logits
+    let candidates: Vec<(usize, f32)> = match allowed_source_ids {
+        Some(allowed) => allowed
+            .iter()
+            .copied()
+            .filter_map(|id| logits.get(id).copied().map(|v| (id, v)))
+            .collect(),
+        None => logits.iter().copied().enumerate().collect(),
+    };
+    if candidates.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let k = top_k.min(candidates.len()).max(1);
+    let max_val = candidates
         .iter()
-        .enumerate()
-        .map(|(idx, &v)| (idx, (v - max_val).exp()))
+        .map(|&(_, v)| v)
+        .fold(f32::NEG_INFINITY, f32::max);
+    let mut probs: Vec<(usize, f32)> = candidates
+        .into_iter()
+        .map(|(idx, v)| (idx, (v - max_val).exp()))
         .collect();
     let total_exp: f32 = probs.iter().map(|&(_, p)| p).sum();
     if total_exp > 0.0 {
@@ -680,7 +707,7 @@ pub(crate) fn select_top_k_softmax_first(logits: &[f32], top_k: usize) -> (Vec<u
         }
     }
 
-    probs.sort_by(|a, b| b.1.total_cmp(&a.1));
+    probs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     probs.truncate(k);
 
     let top_sum: f32 = probs.iter().map(|&(_, p)| p).sum();

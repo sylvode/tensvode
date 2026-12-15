@@ -2,6 +2,7 @@
 //! Function-Constant specialized Pipeline State Object (PSO) concurrent cache.
 
 pub mod metal_apple_plan;
+pub mod metal_device_receipt;
 pub mod metal_expert_map;
 mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;
@@ -50,6 +51,11 @@ pub mod metal_shared_msl;
 pub mod metal_sparse_kv_pool;
 pub mod metal_weight_repack;
 
+pub use metal_device_receipt::{
+    MetalActualBackend, MetalExecutionReceipt, MetalLayerDiff, MetalReceiptExpectation,
+    compute_metal_layer_diff, execute_verified_metal_matmul_receipt,
+    verify_metal_receipt_authentic,
+};
 pub use metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
     FrozenSlotBinding,

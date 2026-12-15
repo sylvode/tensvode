@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tv-prx:example:receipt:v1",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-prx-example/receipt/v1"
+    },
+    "purpose": {
+      "type": "string",
+      "const": "fixture_only"
+    },
+    "candidate_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "control_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expected_epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "observed_epoch": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "actual_backend": {
+      "type": "string",
+      "minLength": 1
+    },
+    "executed_nodes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "spent_millis": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "outstanding_millis": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1000000000
+    },
+    "runner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "arm": {
+            "type": "string",
+            "enum": [
+              "control",
+              "candidate"
+            ]
+          },
+          "project": {
+            "type": "string",
+            "minLength": 1
+          },
+          "seed": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
+          "success": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "arm",
+          "project",
+          "seed",
+          "success"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 1,
+      "maxItems": 500,
+      "uniqueItems": false
+    },
+    "previous_sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "candidate_sha256",
+    "control_sha256",
+    "expected_epoch",
+    "observed_epoch",
+    "actual_backend",
+    "executed_nodes",
+    "spent_millis",
+    "outstanding_millis",
+    "runner",
+    "outcomes",
+    "previous_sha256"
+  ],
+  "additionalProperties": false
+}

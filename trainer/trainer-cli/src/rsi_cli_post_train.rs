@@ -123,17 +123,13 @@ pub fn load_evidence_jsonl(path: &Path) -> CoreResult<Vec<EvidenceRecord>> {
             .and_then(|a| a.get("suite_intact"))
             .or_else(|| obj.get("suite_intact"));
         let suite_intact = matches!(suite_intact_val, Some(RsiJson::Bool(true)));
-        let parsed_outcome = parse_execution_outcome(outcome_raw);
-        let outcome = if !suite_intact {
-            ExecutionOutcome::TestSuiteTampered
-        } else if timed_out
-            && (parsed_outcome == ExecutionOutcome::AllRequiredPassed || exit_code == 0)
-        {
-            // P0-1: contradictory timed_out=true paired with pass/exit_code=0 -> quarantine!
-            ExecutionOutcome::InfraOrRunnerFailure
-        } else {
-            parsed_outcome
-        };
+        let outcome = crate::evidence_b01_b10::guard_evidence_jsonl_outcome(
+            &obj,
+            suite_intact,
+            timed_out,
+            exit_code,
+            parse_execution_outcome(outcome_raw),
+        );
         let allow_attributed_timeout_zero =
             json_bool(obj.get("allow_attributed_timeout_zero"), false);
         out.push(EvidenceRecord {
