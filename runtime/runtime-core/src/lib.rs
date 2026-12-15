@@ -493,7 +493,19 @@ impl InferenceRuntime {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(RESIDENT_MAX_SEQ_LEN);
-        let resident_cap = (self.model.config.max_context_window as usize).min(seq_cap);
+        let yarn_enabled = std::env::var("TV_ROPE_YARN")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"))
+            || std::env::var("TV_ROPE_SCALE_FACTOR")
+                .ok()
+                .and_then(|v| v.trim().parse::<f32>().ok())
+                .is_some_and(|f| f > 1.0);
+        let effective_max_ctx = if yarn_enabled {
+            (self.model.config.max_context_window as usize).max(seq_cap)
+        } else {
+            self.model.config.max_context_window as usize
+        };
+        let resident_cap = effective_max_ctx.min(seq_cap);
         let resident_speculative_eligible = req.draft_k > 0
             && req.sampling.temperature <= 0.0
             && (req.sampling.repetition_penalty - 1.0).abs() <= f64::EPSILON;

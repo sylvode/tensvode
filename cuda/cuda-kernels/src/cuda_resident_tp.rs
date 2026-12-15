@@ -157,6 +157,7 @@ pub struct CudaResidentTpSession {
     spec: CudaResidentSpec,
     precision: CudaResidentPrecision,
     tp_size: usize,
+    kv_capacity: usize,
     local_q_heads: usize,
     local_kv_heads: usize,
     local_ffn_dim: usize,
@@ -420,15 +421,15 @@ impl CudaResidentTpSession {
 
         let embed_f16 = pack_f32_to_f16_le(embed_table);
         let final_norm_le = f32_le(final_norm);
-        let half_dim = spec.head_dim / 2;
-        let inv_freqs: Vec<f32> = (0..half_dim)
-            .map(|i| 1.0_f32 / spec.rope_theta.powf((2 * i) as f32 / spec.head_dim as f32))
-            .collect();
+        let inv_freqs = crate::cuda_resident_1m::compute_cuda_yarn_inv_freqs_f32(
+            spec.head_dim,
+            spec.rope_theta,
+            spec.max_seq_len,
+        );
         let inv_freqs_le = f32_le(&inv_freqs);
-        let kv_cache_bytes = spec
-            .max_seq_len
-            .saturating_mul(local_kv_dim)
-            .saturating_mul(2);
+        let init_kv_cap =
+            crate::cuda_resident_1m::initial_cuda_kv_capacity_for_1m(spec.max_seq_len);
+        let kv_cache_bytes = init_kv_cap.saturating_mul(local_kv_dim).saturating_mul(2);
         let full_q_dim = spec.q_dim();
         let full_kv_dim = spec.kv_dim();
 
@@ -738,6 +739,7 @@ impl CudaResidentTpSession {
             spec,
             precision,
             tp_size: tp,
+            kv_capacity: init_kv_cap,
             local_q_heads,
             local_kv_heads,
             local_ffn_dim,
@@ -1509,7 +1511,66 @@ impl CudaResidentTpSession {
         )
     }
 
+    fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
+        if needed_tokens <= self.kv_capacity {
+            return Ok(());
+        }
+        let new_cap = crate::cuda_resident_1m::next_growing_cuda_kv_capacity(
+            self.kv_capacity,
+            needed_tokens,
+            self.spec.max_seq_len,
+        )?;
+        let local_kv_dim = self.local_kv_heads * self.spec.head_dim;
+        let old_bytes = self
+            .kv_capacity
+            .saturating_mul(local_kv_dim)
+            .saturating_mul(2);
+        let new_bytes = new_cap.saturating_mul(local_kv_dim).saturating_mul(2);
+        for r in &mut self.ranks {
+            self.driver.set_current_context(r.ctx)?;
+            self.driver.synchronize_stream(r.stream)?;
+            let mut new_kvs = Vec::with_capacity(r.layers.len());
+            for layer in &r.layers {
+                let nk = self.driver.alloc_device_bytes(new_bytes.max(256))?;
+                let nv = match self.driver.alloc_device_bytes(new_bytes.max(256)) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self.driver.free_device_bytes(nk);
+                        for (ak, av) in new_kvs {
+                            let _ = self.driver.free_device_bytes(ak);
+                            let _ = self.driver.free_device_bytes(av);
+                        }
+                        return Err(e);
+                    }
+                };
+                if old_bytes > 0 {
+                    self.driver
+                        .memcpy_dtod_async(nk, layer.k_cache, old_bytes, r.stream)?;
+                    self.driver
+                        .memcpy_dtod_async(nv, layer.v_cache, old_bytes, r.stream)?;
+                }
+                new_kvs.push((nk, nv));
+            }
+            self.driver.synchronize_stream(r.stream)?;
+            for (layer, (nk, nv)) in r.layers.iter_mut().zip(new_kvs) {
+                let (old_k, old_v) = (layer.k_cache, layer.v_cache);
+                layer.k_cache = nk;
+                layer.v_cache = nv;
+                r.allocations.retain(|&p| p != old_k && p != old_v);
+                r.allocations.push(nk);
+                r.allocations.push(nv);
+                let _ = self.driver.free_device_bytes(old_k);
+                let _ = self.driver.free_device_bytes(old_v);
+            }
+            let delta = new_bytes.saturating_sub(old_bytes) * 2 * r.layers.len();
+            r.vram_bytes = r.vram_bytes.saturating_add(delta);
+        }
+        self.kv_capacity = new_cap;
+        Ok(())
+    }
+
     pub fn step_token_logits(&mut self, token_id: u32, pos: usize) -> CoreResult<Vec<f32>> {
+        self.ensure_kv_capacity(pos + 1)?;
         self.run_forward_all_ranks(token_id, pos)?;
         let r0 = &self.ranks[0];
         self.driver.set_current_context(r0.ctx)?;
@@ -1521,6 +1582,7 @@ impl CudaResidentTpSession {
     }
 
     pub fn step_token_argmax(&mut self, token_id: u32, pos: usize) -> CoreResult<u32> {
+        self.ensure_kv_capacity(pos + 1)?;
         self.run_forward_all_ranks(token_id, pos)?;
         let r0 = &self.ranks[0];
         self.driver.set_current_context(r0.ctx)?;
@@ -1560,6 +1622,7 @@ impl CudaResidentTpSession {
         if token_ids.is_empty() {
             return Ok(0);
         }
+        self.ensure_kv_capacity(start_pos + token_ids.len())?;
         let eff_chunk = std::env::var("TV_CUDA_TP_CHUNK_SIZE")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
