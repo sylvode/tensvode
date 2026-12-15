@@ -737,7 +737,10 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
         "max_logit_abs_diff".to_string(),
         DocValue::Float(f64::from(max_logit_diff)),
     );
-    m.insert("scope".to_string(), DocValue::Str("fixture_only".to_string()));
+    m.insert(
+        "scope".to_string(),
+        DocValue::Str("tier0_self_check_only".to_string()),
+    );
     m.insert(
         "status".to_string(),
         DocValue::Str(if matched { "reference_match" } else { "diverged" }.to_string()),
@@ -1110,7 +1113,11 @@ mod fail_closed_tests {
         ]))
         .unwrap();
         let d_fix = parse_json_doc(&out_fix).unwrap();
-        assert_eq!(d_fix.get("scope").and_then(DocValue::as_str), Some("fixture_only"));
+        assert_eq!(d_fix.get("fixture_only").and_then(DocValue::as_bool), Some(true));
+        assert_eq!(
+            d_fix.get("scope").and_then(DocValue::as_str),
+            Some("tier0_self_check_only")
+        );
         assert_eq!(d_fix.get("status").and_then(DocValue::as_str), Some("diverged"));
 
         let _ = fs::remove_dir_all(&base);
