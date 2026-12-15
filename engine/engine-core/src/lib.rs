@@ -37,6 +37,19 @@ impl TensvodeEngine {
         self.runtime.model()
     }
 
+    /// Clones this engine with an adapted `HybridSecurityModel`, reusing the loaded tokenizer and
+    /// hardware backend without re-reading base safetensors or tokenizer JSON from disk.
+    #[must_use]
+    pub fn clone_with_model(
+        &self,
+        model: Arc<HybridSecurityModel>,
+        weights_digest_128: [u8; 16],
+    ) -> Self {
+        Self {
+            runtime: self.runtime.clone_with_model(model, weights_digest_128),
+        }
+    }
+
     #[must_use]
     pub fn backend_name(&self) -> &str {
         &self.runtime.backend().descriptor().name

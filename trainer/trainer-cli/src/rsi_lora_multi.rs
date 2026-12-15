@@ -194,13 +194,28 @@ pub struct MultiLayerLoraReport {
     pub tok_per_s: f64,
 }
 
-/// TV-13: Reads current process resident set size (RSS) on Linux (`/proc/self/statm`), or returns
-/// `None` (`unknown`) on platforms where zero-dep RSS probing is unavailable.
+/// TV-13: Reads current process resident set size (RSS) on Linux (`/proc/self/statm`) and macOS
+/// (`ps -o rss= -p <pid>`, safe zero-`unsafe` KiB probe), or returns `None` (`unknown`) on
+/// platforms where zero-dep RSS probing is unavailable.
 #[must_use]
 pub fn read_current_host_rss_bytes() -> Option<usize> {
-    let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
-    let pages: usize = raw.split_whitespace().nth(1)?.parse().ok()?;
-    Some(pages.saturating_mul(4096))
+    if let Ok(raw) = std::fs::read_to_string("/proc/self/statm") {
+        let pages: usize = raw.split_whitespace().nth(1)?.parse().ok()?;
+        return Some(pages.saturating_mul(4096));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pid = std::process::id().to_string();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let kib: usize = std::str::from_utf8(&out.stdout).ok()?.trim().parse().ok()?;
+            return Some(kib.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 /// Builds the canonical `P0-2` semantic checkpoint binding for multi-layer LoRA (`tv-lora-v2`),

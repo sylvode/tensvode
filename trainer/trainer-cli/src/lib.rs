@@ -1394,10 +1394,15 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))
         }
         "export" => {
-            if let Some(cand) = extract_opt_str(args, "--candidate")? {
+            let cand_opt = extract_opt_str(args, "--candidate")?
+                .or(extract_opt_str(args, "--ckpt")?)
+                .or(extract_opt_str(args, "--adapter")?);
+            if let Some(cand) = cand_opt {
                 let out_dir = extract_opt_str(args, "--out")?
                     .ok_or(CoreError::Config("tv-train export --candidate requires --out <dir>"))?;
-                let base_model = extract_opt_str(args, "--base-model")?.map(Path::new);
+                let base_model = extract_opt_str(args, "--base-model")?
+                    .or(extract_opt_str(args, "--model")?)
+                    .map(Path::new);
                 let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("export-run");
                 let probe = extract_opt_str(args, "--probe")?.unwrap_or("Explain TCP in 3 words.");
                 let rep = export_candidate_artifact(
@@ -1426,8 +1431,13 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             run_legacy_tier0_export_verify("export")
         }
         "verify" => {
-            if let Some(art) = extract_opt_str(args, "--artifact")? {
-                let base_model = extract_opt_str(args, "--base-model")?.map(Path::new);
+            let art_opt = extract_opt_str(args, "--artifact")?
+                .or(extract_opt_str(args, "--candidate")?)
+                .or(extract_opt_str(args, "--adapter")?);
+            if let Some(art) = art_opt {
+                let base_model = extract_opt_str(args, "--base-model")?
+                    .or(extract_opt_str(args, "--model")?)
+                    .map(Path::new);
                 let ref_cand = extract_opt_str(args, "--reference-candidate")?.map(Path::new);
                 let rep = verify_exported_candidate(Path::new(art), base_model, ref_cand)?;
                 return Ok(format!(

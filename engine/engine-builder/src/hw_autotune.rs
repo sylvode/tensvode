@@ -9,8 +9,8 @@
 pub const GIB: u64 = 1024 * 1024 * 1024;
 /// Default initial dynamic KV allocation in tokens.
 pub const DEFAULT_INITIAL_KV_TOKENS: usize = 4096;
-/// Default logical maximum context length when `TV_QWEN4_MAX_SEQ_LEN` is unset (500K).
-pub const DEFAULT_MAX_SEQ_LEN: usize = 500_000;
+/// Default logical maximum context length when `TV_QWEN4_MAX_SEQ_LEN` / `TV_MAX_SEQ_LEN` is unset (1M).
+pub const DEFAULT_MAX_SEQ_LEN: usize = 1_048_576;
 
 /// Detected Apple Silicon chip generation for cross-generation Metal kernel auto-tuning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,6 +307,7 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let max_seq_len = get_env("TV_QWEN4_MAX_SEQ_LEN")
+        .or_else(|| get_env("TV_MAX_SEQ_LEN"))
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_MAX_SEQ_LEN);
@@ -397,7 +398,7 @@ mod tests {
         assert!(cfg.kv_int8);
         assert!(cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
-        assert_eq!(cfg.max_seq_len, 500_000);
+        assert_eq!(cfg.max_seq_len, 1_048_576);
         assert!(cfg.sparse_indexer);
         assert_eq!(cfg.think_budget, None);
 
@@ -419,7 +420,7 @@ mod tests {
         assert!(cfg.kv_int8);
         assert!(!cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
-        assert_eq!(cfg.max_seq_len, 500_000);
+        assert_eq!(cfg.max_seq_len, 1_048_576);
 
         let cfg_32k = resolve_qwen4_autotune_with_env(
             &host_64g,
@@ -449,7 +450,7 @@ mod tests {
         assert!(cfg.kv_int8);
         assert!(!cfg.streaming_experts_32g);
         assert_eq!(cfg.initial_kv_tokens, 4096);
-        assert_eq!(cfg.max_seq_len, 500_000);
+        assert_eq!(cfg.max_seq_len, 1_048_576);
         assert!(cfg.sparse_indexer);
 
         let cfg_32k = resolve_qwen4_autotune_with_env(

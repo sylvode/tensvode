@@ -181,6 +181,30 @@ impl InferenceRuntime {
         self
     }
 
+    /// Forks a new `InferenceRuntime` from an already-loaded base runtime, replacing ONLY the
+    /// model weights & weight digest while reusing the existing `Arc<dyn Tokenizer>` and
+    /// `Arc<dyn ComputeBackend>` with zero base-shard disk I/O or tokenizer re-parsing.
+    #[must_use]
+    pub fn clone_with_model(
+        &self,
+        model: Arc<HybridSecurityModel>,
+        weights_digest_128: [u8; 16],
+    ) -> Arc<Self> {
+        let kv_stride = model.config.num_kv_heads * model.config.head_dim;
+        let kv_sched =
+            KvCacheScheduler::new(64, 16, kv_stride, model.config.has_recurrent_layers());
+        let mut key = self.base_cache_key.clone();
+        key.weights_digest_128 = weights_digest_128;
+        Arc::new(Self::new(
+            model,
+            Arc::clone(&self.tokenizer),
+            Arc::clone(self.backend()),
+            kv_sched,
+            key,
+            1,
+        ))
+    }
+
     #[must_use]
     pub fn model(&self) -> &Arc<HybridSecurityModel> {
         &self.model

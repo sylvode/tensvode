@@ -720,11 +720,15 @@ fn qwen4_effective_max_seq_len_honors_env_override_and_model_ceiling() {
         262_144
     );
     assert_eq!(
-        resolve_effective_max_seq_len_with_override(1_000_000, None),
-        500_000
+        resolve_effective_max_seq_len_with_override(1_048_576, None),
+        1_048_576
     );
     assert_eq!(
-        resolve_effective_max_seq_len_with_override(32_768, Some("500000")),
+        resolve_effective_max_seq_len_with_override(2_000_000, None),
+        1_048_576
+    );
+    assert_eq!(
+        resolve_effective_max_seq_len_with_override(32_768, Some("1048576")),
         32_768
     );
     assert_eq!(

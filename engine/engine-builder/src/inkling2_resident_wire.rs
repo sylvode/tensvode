@@ -276,9 +276,10 @@ impl ResidentInkling2Driver {
 
         let max_seq_len = std::env::var("TV_INKLING2_MAX_SEQ_LEN")
             .ok()
+            .or_else(|| std::env::var("TV_MAX_SEQ_LEN").ok())
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(500_000);
+            .unwrap_or(1_048_576);
 
         let token_embd_q8 = reader.read_tensor_raw_bytes("token_embd.weight")?;
         let token_embd_norm = read_f32_vec(reader, "token_embd_norm.weight")?;
@@ -907,7 +908,10 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn max_seq_len(&self) -> usize {
-        self.inner.lock().map(|g| g.max_seq_len).unwrap_or(500_000)
+        self.inner
+            .lock()
+            .map(|g| g.max_seq_len)
+            .unwrap_or(1_048_576)
     }
 
     pub(crate) fn prefill_tokens(&self, tokens: &[u32]) -> CoreResult<()> {
@@ -1383,7 +1387,7 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn max_seq_len(&self) -> usize {
-        500_000
+        1_048_576
     }
 
     pub(crate) fn prefill_tokens(&self, _tokens: &[u32]) -> CoreResult<()> {

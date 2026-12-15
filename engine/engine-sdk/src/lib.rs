@@ -20,10 +20,11 @@ pub use tensvode_engine_builder::{
     TV_HEAD_V1_SCHEMA_VERSION, TV_LORA_SCHEMA_VERSION, TV_LORA_V2_SCHEMA_VERSION,
     TV_RELEASE_APPROVAL_SCHEMA_V1, VideoEncoderConfig, VideoGgufEncoder, apply_head_v1_to_model,
     apply_lora_to_model, apply_multi_lora_to_model, compute_model_identity_receipt,
-    compute_model_identity_receipt_with_any_lora, discover_sibling_mmproj,
-    format_inkling2_turn_prompt, gemma3_gqa_decode_step, ggml_type_name, is_inkling2_loop_gguf,
-    is_qwen4exp_gguf, plan_mobile_execution, probe_local_model, probe_safetensors_dir,
-    quant_backend_support_matrix, resolve_mobile_backend, resolve_target_linear_mut,
+    compute_model_identity_receipt_with_any_lora, compute_receipt_from_base_with_any_lora,
+    discover_sibling_mmproj, format_inkling2_turn_prompt, gemma3_gqa_decode_step, ggml_type_name,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, plan_mobile_execution, probe_local_model,
+    probe_safetensors_dir, quant_backend_support_matrix, resolve_mobile_backend,
+    resolve_target_linear_mut,
 };
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_model_core::{HiddenTapBuffer, LayerTapSpec};
@@ -97,6 +98,16 @@ pub fn load_hf_engine_with_any_lora(
     adapter_dir: &std::path::Path,
 ) -> CoreResult<(TensvodeEngine, LoadedLoraAdapter)> {
     EngineBuilder::new().build_from_hf_directory_with_any_lora(model_dir, adapter_dir)
+}
+
+/// Fast in-memory hot-swap helper: applies a verified `tv-lora-v1`, `tv-lora-v2`, or `tv-head-v1`
+/// bundle onto an already-loaded base `TensvodeEngine` with zero base-shard disk I/O.
+pub fn load_hf_engine_from_base_with_any_lora(
+    base_engine: &TensvodeEngine,
+    base_sha256: &str,
+    adapter_dir: &std::path::Path,
+) -> CoreResult<(TensvodeEngine, LoadedLoraAdapter)> {
+    EngineBuilder::build_from_base_engine_with_any_lora(base_engine, base_sha256, adapter_dir)
 }
 
 pub fn load_gguf_engine(gguf_path: &std::path::Path) -> CoreResult<TensvodeEngine> {

@@ -61,7 +61,7 @@ pub use lora_v2::{
     HeadV1AdapterBundle, LoadedLoraAdapter, MultiLoraAdapterBundle, MultiLoraTargetEntry,
     ReleaseApprovalManifest, TV_HEAD_V1_SCHEMA_VERSION, TV_LORA_V2_SCHEMA_VERSION,
     TV_RELEASE_APPROVAL_SCHEMA_V1, apply_head_v1_to_model, apply_multi_lora_to_model,
-    compute_model_identity_receipt_with_any_lora,
+    compute_model_identity_receipt_with_any_lora, compute_receipt_from_base_with_any_lora,
 };
 pub use mobile_probe::{
     MobileExecutionPlan, MobileModelFamily, MobilePlanError, ModelProbeReport,

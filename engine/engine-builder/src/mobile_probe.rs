@@ -236,7 +236,7 @@ pub fn plan_mobile_execution(
     let model_ctx_cap = if probe.context_length > 0 {
         probe.context_length
     } else {
-        500_000
+        1_048_576
     };
     if max_context_tokens > model_ctx_cap {
         return Err(MobilePlanError::InvalidConfig(format!(

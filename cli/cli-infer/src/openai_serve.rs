@@ -405,6 +405,7 @@ pub struct ChatCompletionRequest {
     pub json_schema: Option<String>,
     pub stream: bool,
     pub stop: Vec<String>,
+    pub enable_thinking: Option<bool>,
 }
 
 impl ChatCompletionRequest {
@@ -653,6 +654,14 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         _ => {}
     }
 
+    let enable_thinking = root
+        .get("enable_thinking")
+        .or_else(|| {
+            root.get("chat_template_kwargs")
+                .and_then(|k| k.get("enable_thinking"))
+        })
+        .and_then(JsonValue::as_bool);
+
     Ok(ChatCompletionRequest {
         model,
         messages,
@@ -669,6 +678,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         json_schema,
         stream,
         stop,
+        enable_thinking,
     })
 }
 
@@ -1290,7 +1300,7 @@ impl ServeBackend {
         match self {
             Self::Inkling2(engine) => engine.max_context_length(),
             Self::Qwen4(engine) => engine.effective_max_seq_len(),
-            Self::Tier0(_) => 32_768,
+            Self::Tier0(engine) => ext::resolve_tier0_context_length(engine.has_resident_session()),
             #[cfg(test)]
             Self::Mock(_) => 32_768,
         }
@@ -1664,7 +1674,10 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 ServeBackend::Inkling2(_) => {
                     ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
                 }
-                _ => render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
+                _ => ext::apply_enable_thinking(
+                    render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
+                    chat_req.enable_thinking,
+                ),
             };
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
             eprintln!(

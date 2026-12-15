@@ -564,9 +564,10 @@ impl Inkling2GgufEngine {
         }
         std::env::var("TV_INKLING2_MAX_SEQ_LEN")
             .ok()
+            .or_else(|| std::env::var("TV_MAX_SEQ_LEN").ok())
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(500_000)
+            .unwrap_or(1_048_576)
     }
 
     /// Returns `true` when the Metal GPU-resident Inkling2 backend is active.

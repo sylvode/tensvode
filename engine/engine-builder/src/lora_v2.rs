@@ -612,6 +612,30 @@ pub fn compute_model_identity_receipt_with_any_lora(
     Ok(receipt)
 }
 
+/// Derives an adapter-bound `ModelIdentityReceipt` directly from an already-verified in-memory
+/// base receipt without re-hashing base shards on disk.
+pub fn compute_receipt_from_base_with_any_lora(
+    base_receipt: &ModelIdentityReceipt,
+    backend_label: &str,
+    adapter: &LoadedLoraAdapter,
+    run_id: Option<&str>,
+) -> CoreResult<ModelIdentityReceipt> {
+    if !base_receipt.base_sha256.is_empty() && adapter.base_sha256() != base_receipt.base_sha256 {
+        return Err(CoreError::ArtifactVerify(
+            "LoRA adapter base_sha256 does not match loaded base model",
+        ));
+    }
+    let mut receipt = base_receipt.clone();
+    receipt.backend = backend_label.to_string();
+    receipt.adapter_sha256 = adapter.adapter_sha256().to_string();
+    receipt.adapter_id = adapter.artifact_id().to_string();
+    receipt.artifact_id = adapter.artifact_id().to_string();
+    if let Some(rid) = run_id {
+        receipt.run_id = rid.to_string();
+    }
+    Ok(receipt)
+}
+
 impl EngineBuilder {
     /// Loads a HuggingFace safetensors model directory and overlays either a `tv-lora-v1` or
     /// `tv-lora-v2` verified LoRA bundle after checking `base_sha256`, target layers, and digests.
@@ -688,6 +712,38 @@ impl EngineBuilder {
         digest16.copy_from_slice(&full_digest[..16]);
 
         let engine = self.assemble_engine(Arc::new(model), Arc::new(tokenizer), digest16);
+        Ok((engine, adapter))
+    }
+
+    /// Fast in-memory hot-swap builder: verifies and loads ONLY the adapter bundle from disk,
+    /// clones the already-loaded base `HybridSecurityModel` in RAM, applies the adapter delta,
+    /// and reuses the base engine's loaded tokenizer/backend with zero base safetensors disk I/O.
+    pub fn build_from_base_engine_with_any_lora(
+        base_engine: &TensvodeEngine,
+        base_sha256: &str,
+        adapter_dir: &Path,
+    ) -> CoreResult<(TensvodeEngine, LoadedLoraAdapter)> {
+        let adapter = LoadedLoraAdapter::load_from_dir(adapter_dir)?;
+        if adapter.base_sha256() != base_sha256 {
+            return Err(CoreError::ArtifactVerify(
+                "LoRA adapter base_sha256 does not match loaded base model",
+            ));
+        }
+        let mut model = (**base_engine.model()).clone();
+        match &adapter {
+            LoadedLoraAdapter::V1(v1) => apply_lora_to_model(&mut model, v1)?,
+            LoadedLoraAdapter::V2(v2) => apply_multi_lora_to_model(&mut model, v2)?,
+            LoadedLoraAdapter::HeadV1(head) => apply_head_v1_to_model(&mut model, head)?,
+        }
+        let mut combined = Sha256Stream::new();
+        combined.update(base_sha256.as_bytes());
+        combined.update(b":lora:");
+        combined.update(adapter.adapter_sha256().as_bytes());
+        let full_digest = combined.finalize();
+        let mut digest16 = [0_u8; 16];
+        digest16.copy_from_slice(&full_digest[..16]);
+
+        let engine = base_engine.clone_with_model(Arc::new(model), digest16);
         Ok((engine, adapter))
     }
 }

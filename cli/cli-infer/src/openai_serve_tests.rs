@@ -671,3 +671,38 @@ fn tv01_tv02_strict_mode_rejects_demo_invalid_path_errors_and_shard_swap_changes
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn enable_thinking_request_flag_and_chat_template_kwargs_control_think_tag() {
+    let req_top = parse_chat_completion_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":false}"#,
+    )
+    .unwrap();
+    assert_eq!(req_top.enable_thinking, Some(false));
+    let p_off = ext::apply_enable_thinking(
+        render_qwen4_chat_prompt(&req_top.messages, &req_top.tools),
+        req_top.enable_thinking,
+    );
+    assert!(p_off.ends_with("<think>\n</think>\n"));
+
+    let req_kw = parse_chat_completion_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#,
+    )
+    .unwrap();
+    assert_eq!(req_kw.enable_thinking, Some(false));
+
+    let req_on = parse_chat_completion_request(
+        r#"{"messages":[{"role":"user","content":"hi"}],"enable_thinking":true}"#,
+    )
+    .unwrap();
+    let p_on = ext::apply_enable_thinking(p_off, req_on.enable_thinking);
+    assert!(!p_on.ends_with("<think>\n</think>\n"));
+}
+
+#[test]
+fn resident_tier0_defaults_to_1m_context_baseline() {
+    if std::env::var("TV_MAX_SEQ_LEN").is_err() {
+        assert_eq!(ext::resolve_tier0_context_length(true), 1_048_576);
+        assert_eq!(ext::resolve_tier0_context_length(false), 32_768);
+    }
+}

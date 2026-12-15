@@ -13,8 +13,8 @@ use tensvode_loader_gguf::{GgufModelHyperparams, ShardedGgufReader};
 use crate::qwen4_gguf::{Qwen4MemoryMode, StreamingEmbeddingSpec};
 use crate::qwen4_math::PleConfig;
 
-/// Default maximum sequence length for Qwen4 resident sessions when no `TV_QWEN4_MAX_SEQ_LEN` override is set.
-pub(crate) const DEFAULT_QWEN4_MAX_SEQ_LEN: usize = 500_000;
+/// Default maximum sequence length for Qwen4 resident sessions when no `TV_QWEN4_MAX_SEQ_LEN` / `TV_MAX_SEQ_LEN` override is set (1M).
+pub(crate) const DEFAULT_QWEN4_MAX_SEQ_LEN: usize = 1_048_576;
 
 /// Resolves effective Qwen4 context ceiling from GGUF `context_length` and optional `TV_QWEN4_MAX_SEQ_LEN`.
 #[must_use]
@@ -36,7 +36,9 @@ pub(crate) fn resolve_effective_max_seq_len_with_override(
 /// Resolves effective Qwen4 context ceiling from GGUF `context_length` and `TV_QWEN4_MAX_SEQ_LEN`.
 #[must_use]
 pub(crate) fn resolve_effective_max_seq_len(context_length: usize) -> usize {
-    let env_raw = std::env::var("TV_QWEN4_MAX_SEQ_LEN").ok();
+    let env_raw = std::env::var("TV_QWEN4_MAX_SEQ_LEN")
+        .ok()
+        .or_else(|| std::env::var("TV_MAX_SEQ_LEN").ok());
     resolve_effective_max_seq_len_with_override(context_length, env_raw.as_deref())
 }
 

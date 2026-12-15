@@ -1713,3 +1713,30 @@ fn find_balanced_json_object_end(s: &str) -> Option<usize> {
     }
     None
 }
+
+pub(super) fn resolve_tier0_context_length(has_resident_session: bool) -> usize {
+    std::env::var("TV_MAX_SEQ_LEN")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v >= 256)
+        .unwrap_or(if has_resident_session {
+            1_048_576
+        } else {
+            32_768
+        })
+}
+
+pub(super) fn apply_enable_thinking(mut prompt: String, enable_thinking: Option<bool>) -> String {
+    match enable_thinking {
+        Some(false) if !prompt.ends_with("<think>\n</think>\n") => {
+            prompt.push_str("<think>\n</think>\n");
+        }
+        Some(true) => {
+            if let Some(stripped) = prompt.strip_suffix("<think>\n</think>\n") {
+                return stripped.to_string();
+            }
+        }
+        _ => {}
+    }
+    prompt
+}

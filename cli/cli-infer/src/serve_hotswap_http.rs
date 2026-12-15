@@ -16,8 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensvode_core_error::CoreResult;
 use tensvode_engine_sdk::{
-    ModelIdentityReceipt, Qwen4GenerateOptions, ReleaseApprovalManifest,
+    LoadedLoraAdapter, ModelIdentityReceipt, Qwen4GenerateOptions, ReleaseApprovalManifest,
     compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
+    compute_receipt_from_base_with_any_lora, load_hf_engine_from_base_with_any_lora,
     load_hf_engine_with_any_lora, load_local_model_engine,
 };
 
@@ -251,23 +252,85 @@ fn stage_adapter_internal(
         .manager
         .status()
         .map_err(|e| (500, e.to_string()))?;
-    let (engine, loaded_adapter) =
-        load_hf_engine_with_any_lora(model_path, adapter_dir).map_err(|e| (422, e.to_string()))?;
-    let backend = ServeBackend::Tier0(Box::new(engine));
-    let receipt = compute_model_identity_receipt_with_any_lora(
-        Some(model_path),
-        &state.model_id,
-        backend.backend_label(),
-        Some(&loaded_adapter),
-        run_id,
-    )
-    .map_err(|e| (422, e.to_string()))?;
 
+    // Fast path 1 (Warm cache hit): verify adapter manifest/digests on disk, compute canonical
+    // `snap_id`, and reuse the already-resident verified snapshot if present in bounded history.
+    let pre_adapter =
+        LoadedLoraAdapter::load_from_dir(adapter_dir).map_err(|e| (422, e.to_string()))?;
     let snap_id = format!(
         "{}-{}",
-        loaded_adapter.schema_version(),
-        &loaded_adapter.adapter_sha256()[..loaded_adapter.adapter_sha256().len().min(12)]
+        pre_adapter.schema_version(),
+        &pre_adapter.adapter_sha256()[..pre_adapter.adapter_sha256().len().min(12)]
     );
+    if let Some(existing) = state.hotswap.manager.inspect_snapshot(&snap_id) {
+        if existing.receipt.adapter_sha256 == pre_adapter.adapter_sha256()
+            && existing.receipt.base_sha256 == pre_adapter.base_sha256()
+        {
+            let art_id = existing.receipt.artifact_id.clone();
+            let identity = identity_from_receipt(&existing.receipt);
+            let key = idem_key.map(ToString::to_string).unwrap_or_else(|| {
+                let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
+                format!("stage-warm-{n}-{snap_id}")
+            });
+            let gen_id = state
+                .hotswap
+                .manager
+                .stage(
+                    &snap_id,
+                    &art_id,
+                    &cur.active_snapshot_id,
+                    &key,
+                    identity,
+                    || Ok(Arc::clone(&existing)),
+                )
+                .map_err(|e| (422, e.to_string()))?;
+            return Ok((snap_id, gen_id));
+        }
+    }
+
+    // Fast path 2 (Cold shared-base in-memory fork): clone already-loaded base weights in RAM and
+    // apply ONLY the adapter delta (zero base-shard disk I/O, zero base SHA-256 re-hash, zero
+    // tokenizer re-parse); fall back to full disk load only when server started with `--adapter`.
+    let (backend, loaded_adapter, receipt) = match &state.hotswap.fallback_base.backend {
+        ServeBackend::Tier0(base_eng)
+            if state
+                .hotswap
+                .fallback_base
+                .receipt
+                .adapter_sha256
+                .is_empty() =>
+        {
+            let (engine, loaded_adapter) = load_hf_engine_from_base_with_any_lora(
+                base_eng,
+                &state.hotswap.fallback_base.receipt.base_sha256,
+                adapter_dir,
+            )
+            .map_err(|e| (422, e.to_string()))?;
+            let backend = ServeBackend::Tier0(Box::new(engine));
+            let receipt = compute_receipt_from_base_with_any_lora(
+                &state.hotswap.fallback_base.receipt,
+                backend.backend_label(),
+                &loaded_adapter,
+                run_id,
+            )
+            .map_err(|e| (422, e.to_string()))?;
+            (backend, loaded_adapter, receipt)
+        }
+        _ => {
+            let (engine, loaded_adapter) = load_hf_engine_with_any_lora(model_path, adapter_dir)
+                .map_err(|e| (422, e.to_string()))?;
+            let backend = ServeBackend::Tier0(Box::new(engine));
+            let receipt = compute_model_identity_receipt_with_any_lora(
+                Some(model_path),
+                &state.model_id,
+                backend.backend_label(),
+                Some(&loaded_adapter),
+                run_id,
+            )
+            .map_err(|e| (422, e.to_string()))?;
+            (backend, loaded_adapter, receipt)
+        }
+    };
     let art_id = loaded_adapter.artifact_id().to_string();
     let schema_ver = loaded_adapter.schema_version().to_string();
     let target_cnt = loaded_adapter.target_count();
