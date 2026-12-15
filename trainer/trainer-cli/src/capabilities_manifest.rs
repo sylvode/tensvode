@@ -153,6 +153,17 @@ pub const CANONICAL_CAPABILITIES: &[CapabilityRow] = &[
         notes: "Compressed MLA latent KV cache (c_kv + decoupled RoPE k_pe) and Qwen3 Softmax / DeepSeek-V3 Sigmoid+Bias+Shared sparse MoE router verified against full-prefill parity.",
     },
     CapabilityRow {
+        model: "Tensvode Composition Framework (tv-compose/v1: MicroSecHybrid, Dense HF, Inkling 2, Qwen4)",
+        device: "CPU / Apple Metal / NVIDIA CUDA (Single GPU + Multi-GPU Dense TP)",
+        operation: "declarative_graph_ir_taps_writeback_depth_lock_jepa_hotswap",
+        format: "tv-compose/v1 (JSON/TOML), tv-compose-head-v1, tv-compose-approval-v1, tv-decision-step-v1",
+        actual_backend: "model-ir + engine-plan + engine-builder + runtime-scheduler + runtime-lifecycle + trainer-cli",
+        artifact_kind: "ComposeOverlayBundle / HeadBundle",
+        loadable_by: &["tv compose", "tv-train compose", "tv serve /v1/tensvode/compose/*"],
+        verified_level: "unit_verified",
+        notes: "Phase A implemented (C00-C25) with 14 deterministic ComposeErrorCode exit codes (10..=23), 1M context baseline, truthful Metal/CUDA reporting (F25), and Phase B B1-B6 batch runner ready.",
+    },
+    CapabilityRow {
         model: "Any Model",
         device: "Huawei Ascend CANN / AMD ROCm / Intel Level Zero",
         operation: "runtime_dlopen_accelerator_backend",

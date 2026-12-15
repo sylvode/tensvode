@@ -92,18 +92,15 @@ impl ServerState {
         } else {
             receipt.artifact_id.clone()
         };
-        let base_sha_for_compose = receipt.base_sha256.clone();
-        let sem_for_compose = if let Some(ref mp) = model_path {
-            let env = tensvode_model_ir::EnvSnapshot::capture_from_process();
-            tensvode_engine_sdk::inspect_model_path(mp.to_string_lossy().as_ref(), &env)
-                .map(|(_, g)| g.semantic_digest())
-                .unwrap_or_else(|_| base_sha_for_compose.clone())
-        } else {
-            let env = tensvode_model_ir::EnvSnapshot::capture_from_process();
-            tensvode_engine_sdk::inspect_model_path("tier0", &env)
-                .map(|(_, g)| g.semantic_digest())
-                .unwrap_or_else(|_| base_sha_for_compose.clone())
-        };
+        let env_for_compose = tensvode_model_ir::EnvSnapshot::capture_from_process();
+        let inspect_target = model_path
+            .as_ref()
+            .map(|mp| mp.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "tier0".to_string());
+        let (base_sha_for_compose, sem_for_compose) =
+            tensvode_engine_sdk::inspect_model_path(&inspect_target, &env_for_compose)
+                .map(|(idx, g)| (idx.content_sha256, g.semantic_digest()))
+                .unwrap_or_else(|_| (receipt.base_sha256.clone(), receipt.base_sha256.clone()));
         let payload = Arc::new(LiveSnapshotPayload {
             backend,
             receipt,

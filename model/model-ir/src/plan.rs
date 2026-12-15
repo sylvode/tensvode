@@ -49,7 +49,7 @@ impl EnvSnapshot {
         let mut entries = BTreeMap::new();
         for (k, v) in vars {
             let key = k.into();
-            if !key.starts_with("TV_") {
+            if !key.starts_with("TV_") || is_secret_env_key(&key) {
                 continue;
             }
             let cat = classify_tv_env(&key);
@@ -101,6 +101,14 @@ impl EnvSnapshot {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.entries.get(key).map(|(_, v)| v.as_str())
     }
+}
+
+fn is_secret_env_key(key: &str) -> bool {
+    key.contains("SECRET")
+        || key.contains("TOKEN")
+        || key.contains("PASSWORD")
+        || key.contains("PRIVATE_KEY")
+        || key.contains("API_KEY")
 }
 
 fn classify_tv_env(key: &str) -> EnvCategory {
