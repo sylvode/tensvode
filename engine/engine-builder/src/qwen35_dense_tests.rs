@@ -344,11 +344,11 @@ fn synthetic_qwen35_dense_cpu_and_metal_match_exact_logits_and_greedy_tokens() {
 }
 
 #[test]
-#[ignore = "requires local Qwen3.5-9B-Q4_K_M.gguf model file"]
+#[ignore = "requires local Qwen3.5-9B-Q4_K_M.gguf model file via TV_LIVE_QWEN35_MODEL"]
 fn live_qwen35_9b_metal_resident_smoke_and_zh_en_translation() {
-    let model_path = std::env::var("TV_LIVE_QWEN35_MODEL").unwrap_or_else(|_| {
-        "/Users/nn/worker/voice/code/prx-voice/models/llm/Qwen3.5-9B-Q4_K_M.gguf".to_string()
-    });
+    let Ok(model_path) = std::env::var("TV_LIVE_QWEN35_MODEL") else {
+        return;
+    };
     let p = std::path::Path::new(&model_path);
     assert!(p.is_file(), "missing model file: {}", p.display());
     assert!(is_qwen4exp_gguf(p));

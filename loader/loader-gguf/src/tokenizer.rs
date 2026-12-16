@@ -1792,8 +1792,10 @@ mod tests {
 
     #[test]
     fn optional_real_gemma4_gguf_tokenizer_matches_llama_tokenize() {
-        let model_path =
-            Path::new("/Users/nn/worker/voice/code/prx-voice/models/llm/gemma-4-E4B_q4_0-it.gguf");
+        let Ok(raw_path) = std::env::var("TV_LIVE_GEMMA4_MODEL") else {
+            return;
+        };
+        let model_path = Path::new(&raw_path);
         if !model_path.is_file() {
             return;
         }
