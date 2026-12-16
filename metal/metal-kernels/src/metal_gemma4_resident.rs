@@ -8,8 +8,9 @@
 //! single-CB multi-chunk prefill segments, and sub-millisecond blit prefix snapshots.
 
 pub use crate::metal_gemma4_types::{
-    GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
-    Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig, compute_gemma4_inv_freqs_f32,
+    GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4BatchDecodeInput, Gemma4BatchDecodeOutput,
+    Gemma4BatchPrefillItem, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4QuantKind,
+    Gemma4QuantMatrixUpload, Gemma4ResidentConfig, compute_gemma4_inv_freqs_f32,
     validate_gemma4_upload,
 };
 
@@ -42,7 +43,7 @@ mod imp {
         compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
     };
 
-    const SPLITKV_THRESHOLD: usize = 32;
+    pub(super) const SPLITKV_THRESHOLD: usize = 32;
     const GEMM_NAX_MIN_M: usize = 8;
 
     /// Compact GPU snapshot of a Gemma 4 prefix covering ONLY the `n_layer_kv` KV layers.
@@ -148,13 +149,13 @@ mod imp {
     /// Multiple slots created via [`Self::clone_shared_slot`] share all immutable GPU weights
     /// zero-copy while running concurrently on independent `MTLCommandQueue`s and KV caches.
     pub struct MetalResidentGemma4Session {
-        shared: Arc<Gemma4SharedWeights>,
-        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-        kv_caches: Vec<GpuKv>,
-        scratch: ScratchBufs,
-        swa_kv_cap: usize,
-        global_kv_cap: usize,
-        seq_pos: usize,
+        pub(super) shared: Arc<Gemma4SharedWeights>,
+        pub(super) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pub(super) kv_caches: Vec<GpuKv>,
+        pub(super) scratch: ScratchBufs,
+        pub(super) swa_kv_cap: usize,
+        pub(super) global_kv_cap: usize,
+        pub(super) seq_pos: usize,
         kv_bytes_total: usize,
     }
 
@@ -328,7 +329,7 @@ mod imp {
             self.swa_kv_cap
         }
 
-        fn run_enc<F: FnOnce(&AnyObject)>(
+        pub(super) fn run_enc<F: FnOnce(&AnyObject)>(
             &self,
             label: &str,
             is_blit: bool,
@@ -361,7 +362,7 @@ mod imp {
             check_command_buffer_status(&cmd).map_err(|e| format!("{label}: {e}"))
         }
 
-        fn ensure_global_kv_capacity(&mut self, needed: usize) -> Result<(), String> {
+        pub(super) fn ensure_global_kv_capacity(&mut self, needed: usize) -> Result<(), String> {
             if needed <= self.global_kv_cap {
                 return Ok(());
             }
@@ -425,7 +426,7 @@ mod imp {
             Ok(())
         }
 
-        fn enc_gemv(
+        pub(super) fn enc_gemv(
             &self,
             enc: &AnyObject,
             x: Buf<'_>,
@@ -641,7 +642,7 @@ mod imp {
         }
 
         #[allow(clippy::too_many_arguments)]
-        fn enc_ffn_geglu(
+        pub(super) fn enc_ffn_geglu(
             &self,
             enc: &AnyObject,
             x: Buf<'_>,
@@ -768,7 +769,14 @@ mod imp {
             }
         }
 
-        fn enc_norm(&self, enc: &AnyObject, x: Buf<'_>, w: Buf<'_>, out: Buf<'_>, m: usize) {
+        pub(super) fn enc_norm(
+            &self,
+            enc: &AnyObject,
+            x: Buf<'_>,
+            w: Buf<'_>,
+            out: Buf<'_>,
+            m: usize,
+        ) {
             let c = &self.shared.config;
             let p = [
                 c.hidden_dim as u32,
@@ -786,7 +794,14 @@ mod imp {
             );
         }
 
-        fn enc_res_add(&self, enc: &AnyObject, w: Buf<'_>, m: usize, sc: f32, use_norm: bool) {
+        pub(super) fn enc_res_add(
+            &self,
+            enc: &AnyObject,
+            w: Buf<'_>,
+            m: usize,
+            sc: f32,
+            use_norm: bool,
+        ) {
             let c = &self.shared.config;
             let eps = if use_norm { c.rms_eps } else { -1.0_f32 };
             let p = [c.hidden_dim as u32, m as u32, eps.to_bits(), sc.to_bits()];
@@ -801,7 +816,7 @@ mod imp {
             );
         }
 
-        fn enc_res_add_next_norm(
+        pub(super) fn enc_res_add_next_norm(
             &self,
             enc: &AnyObject,
             post_w: Buf<'_>,
@@ -1779,6 +1794,18 @@ mod imp {
         pub fn step_token_logits(&mut self, _: u32, _: Option<&[f32]>) -> Result<Vec<f32>, String> {
             Err(STUB_ERR.to_string())
         }
+        pub fn step_batch_decode(
+            _: &mut [&mut Self],
+            _: &[super::Gemma4BatchDecodeInput<'_>],
+        ) -> Result<Vec<super::Gemma4BatchDecodeOutput>, String> {
+            Err(STUB_ERR.to_string())
+        }
+        pub fn prefill_batch_segments(
+            _: &mut [&mut Self],
+            _: &[super::Gemma4BatchPrefillItem<'_>],
+        ) -> Result<(), String> {
+            Err(STUB_ERR.to_string())
+        }
         pub fn snapshot_prefix(&self, _: usize, _: u64) -> Result<Gemma4PrefixSnapshot, String> {
             Err(STUB_ERR.to_string())
         }
@@ -1801,3 +1828,8 @@ mod imp {
 }
 
 pub use imp::{Gemma4PrefixSnapshot, Gemma4SlotFactory, MetalResidentGemma4Session};
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(unsafe_code)]
+#[path = "metal_gemma4_batch_decode.rs"]
+mod batch_decode;

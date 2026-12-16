@@ -209,4 +209,109 @@ fn tiny_2layer_qwen35_dense_metal_logits_argmax_and_batch_prefill_parity() {
         .fold(0.0_f32, f32::max);
     assert!(err_a < 1e-4, "concurrent Qwen35 slot A err={err_a}");
     assert!(err_b < 1e-4, "concurrent Qwen35 slot B err={err_b}");
+
+    // True 4-Way Shared-Weight Batched Prefill + Lock-Step Batched Decode parity vs serial M=1!
+    let mut slot_c = factory.create_slot().unwrap();
+    let mut slot_d = factory.create_slot().unwrap();
+    let seqs: [Vec<Vec<f32>>; 4] = [
+        embs[..5].to_vec(),
+        embs_b[..4].to_vec(),
+        embs[1..6].to_vec(),
+        embs_b[1..4].to_vec(),
+    ];
+    let step0_embs: [Vec<f32>; 4] = [
+        embs[5].clone(),
+        embs_b[4].clone(),
+        embs[0].clone(),
+        embs_b[5].clone(),
+    ];
+    let step1_embs: [Vec<f32>; 4] = [
+        embs[1].clone(),
+        embs_b[2].clone(),
+        embs[3].clone(),
+        embs_b[0].clone(),
+    ];
+    let mut ref_l0 = Vec::new();
+    let mut ref_a1 = Vec::new();
+    for i in 0..4 {
+        session.reset_state();
+        let pf_refs: Vec<&[f32]> = seqs[i].iter().map(Vec::as_slice).collect();
+        session.prefill_tokens_qwen35_dense(&pf_refs, 0).unwrap();
+        let l0 = session
+            .step_token_logits(&step0_embs[i], None, seqs[i].len())
+            .unwrap();
+        let a1 = session
+            .step_token_argmax(&step1_embs[i], None, seqs[i].len() + 1)
+            .unwrap();
+        ref_l0.push(l0);
+        ref_a1.push(a1);
+    }
+
+    session.reset_state();
+    slot_b.reset_state();
+    slot_c.reset_state();
+    slot_d.reset_state();
+    let pf_vecs: Vec<Vec<&[f32]>> = seqs
+        .iter()
+        .map(|sq| sq.iter().map(Vec::as_slice).collect())
+        .collect();
+    let pf_slices: [&[&[f32]]; 4] = [&pf_vecs[0], &pf_vecs[1], &pf_vecs[2], &pf_vecs[3]];
+    let starts = [0_usize; 4];
+    {
+        let mut srefs = [&mut session, &mut slot_b, &mut slot_c, &mut slot_d];
+        MetalResidentQwen4Session::prefill_batch_qwen35_dense(&mut srefs, &pf_slices, &starts)
+            .unwrap();
+    }
+    let e0_refs: [&[f32]; 4] = [
+        &step0_embs[0],
+        &step0_embs[1],
+        &step0_embs[2],
+        &step0_embs[3],
+    ];
+    let pos0: [usize; 4] = [seqs[0].len(), seqs[1].len(), seqs[2].len(), seqs[3].len()];
+    let out0 = {
+        let mut srefs = [&mut session, &mut slot_b, &mut slot_c, &mut slot_d];
+        MetalResidentQwen4Session::step_batch_decode_qwen35(&mut srefs, &e0_refs, &pos0, &[true; 4])
+            .unwrap()
+    };
+    for (i, o) in out0.iter().enumerate() {
+        let crate::metal_qwen4_resident_types::Qwen35BatchDecodeOutput::Logits(got) = o else {
+            panic!("expected Logits for Qwen35 slot {i}");
+        };
+        let diff = got
+            .iter()
+            .zip(&ref_l0[i])
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            diff < 1e-4,
+            "4-way Qwen35 batch decode slot {i} diff={diff}"
+        );
+    }
+    let e1_refs: [&[f32]; 4] = [
+        &step1_embs[0],
+        &step1_embs[1],
+        &step1_embs[2],
+        &step1_embs[3],
+    ];
+    let pos1: [usize; 4] = [pos0[0] + 1, pos0[1] + 1, pos0[2] + 1, pos0[3] + 1];
+    let out1 = {
+        let mut srefs = [&mut session, &mut slot_b, &mut slot_c, &mut slot_d];
+        MetalResidentQwen4Session::step_batch_decode_qwen35(
+            &mut srefs,
+            &e1_refs,
+            &pos1,
+            &[false; 4],
+        )
+        .unwrap()
+    };
+    for (i, o) in out1.iter().enumerate() {
+        let crate::metal_qwen4_resident_types::Qwen35BatchDecodeOutput::Argmax(got_id) = o else {
+            panic!("expected Argmax for Qwen35 slot {i}");
+        };
+        assert_eq!(
+            *got_id, ref_a1[i],
+            "4-way Qwen35 batch decode argmax mismatch on slot {i}"
+        );
+    }
 }

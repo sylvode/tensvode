@@ -21,6 +21,11 @@ pub mod inkling2_tap;
 pub mod inkling2_varloop;
 pub mod lora_adapter;
 pub mod lora_v2;
+#[cfg_attr(
+    not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
+    allow(dead_code)
+)]
+pub(crate) mod metal_batch_coord;
 pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;

@@ -754,6 +754,13 @@ pub struct Qwen35DenseLayerUpload {
     pub ffn: Qwen35DenseFfnUpload,
 }
 
+/// Per-slot output returned by batched decode on dense Qwen3.5 Metal resident sessions.
+#[derive(Clone, Debug)]
+pub enum Qwen35BatchDecodeOutput {
+    Argmax(u32),
+    Logits(Vec<f32>),
+}
+
 /// Complete model upload consumed by `MetalResidentQwen4Session::new_qwen35_dense`.
 #[derive(Clone, Debug)]
 pub struct Qwen35DenseModelUpload {

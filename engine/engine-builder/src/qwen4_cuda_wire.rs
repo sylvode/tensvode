@@ -1244,7 +1244,7 @@ mod tests {
         assert!(cache.find_best_prefix(7, "ctx-v1", &short).is_none());
 
         // Fill past MAX_PREFIX_SNAPSHOTS and ensure bounded LRU capacity.
-        for d in 10..20_u64 {
+        for d in 10..(10 + MAX_PREFIX_SNAPSHOTS as u64 + 4) {
             let toks: Vec<u32> = (100..120).map(|x| x + d as u32).collect();
             cache.insert(
                 d,

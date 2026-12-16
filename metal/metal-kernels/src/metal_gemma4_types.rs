@@ -401,6 +401,28 @@ pub fn validate_gemma4_upload(upload: &Gemma4ModelUpload) -> Result<(), String> 
     Ok(())
 }
 
+/// Per-slot input for a single lock-step batched decode step (`step_batch_decode`).
+#[derive(Clone, Debug)]
+pub struct Gemma4BatchDecodeInput<'a> {
+    pub token_id: u32,
+    pub ple_tok_row: Option<&'a [f32]>,
+    pub want_logits: bool,
+}
+
+/// Per-slot output returned by `step_batch_decode`.
+#[derive(Clone, Debug)]
+pub enum Gemma4BatchDecodeOutput {
+    Argmax(u32),
+    Logits(Vec<f32>),
+}
+
+/// Per-slot prompt slice for coalesced multi-slot batched prefill (`prefill_batch_segments`).
+#[derive(Clone, Debug)]
+pub struct Gemma4BatchPrefillItem<'a> {
+    pub token_ids: &'a [u32],
+    pub ple_tok_rows: Option<&'a [f32]>,
+}
+
 /// Computes precomputed NEOX RoPE inverse frequencies for SWA or Global layers.
 #[must_use]
 pub fn compute_gemma4_inv_freqs_f32(

@@ -17,6 +17,10 @@ use tensvode_core_traits::Tokenizer;
 
 /// Default byte budget for in-RAM/GPU Qwen4 prefix snapshot LRU caches (`512 MiB`).
 pub(crate) const DEFAULT_MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Default byte budget for recurrent Qwen3.5 DeltaNet+FA prefix snapshots (`1 GiB`), sized to
+/// retain all `>= 16` L1 slots (~50 MiB/snapshot) across 4+ concurrent translation directions.
+#[allow(dead_code)]
+pub(crate) const QWEN35_DEFAULT_MAX_PREFIX_CACHE_BYTES: usize = 1024 * 1024 * 1024;
 /// Minimum allowed L1 prefix cache slot capacity via `TV_PREFIX_CACHE_SLOTS`.
 pub(crate) const MIN_PREFIX_CACHE_SLOTS: usize = 2;
 /// Maximum allowed L1 prefix cache slot capacity via `TV_PREFIX_CACHE_SLOTS`.
@@ -52,6 +56,18 @@ pub(crate) fn prefix_cache_max_bytes() -> usize {
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&b| b > 0)
         .unwrap_or(DEFAULT_MAX_PREFIX_CACHE_BYTES)
+}
+
+/// Resolves configured prefix cache byte budget for Qwen3.5 recurrent snapshots
+/// (defaults to `QWEN35_DEFAULT_MAX_PREFIX_CACHE_BYTES = 1 GiB`).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn qwen35_prefix_cache_max_bytes() -> usize {
+    std::env::var("TV_QWEN4_PREFIX_CACHE_MAX_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&b| b > 0)
+        .unwrap_or(QWEN35_DEFAULT_MAX_PREFIX_CACHE_BYTES)
 }
 
 /// Returns `true` when `TV_SERVE_STRICT_ISOLATION=1` is active.
@@ -219,13 +235,52 @@ pub(crate) fn collect_pinned_prefix_boundaries(
     candidates
 }
 
+/// Resolves the exact token boundary immediately BEFORE the closing turn-end delimiter of
+/// `shared_prefix_hint` (e.g., stripping trailing `<|im_end|>\n` or `<|im_end|>`).
+///
+/// For recurrent architectures (Qwen3.5 DeltaNet) where snapshots cannot be rolled backward by 2
+/// tokens, capturing this pre-delimiter system-body root during no-context warmup ensures the very
+/// first rolling-context request (which appends `[Context]` inside the system turn before
+/// `<|im_end|>`) immediately achieves a full prefix hit with zero cold `cached=0` misses.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn resolve_pre_turn_end_system_body_boundary(
+    prompt_ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+    shared_hint: Option<usize>,
+) -> Option<usize> {
+    let hint = shared_hint?;
+    if hint <= MIN_PREFIX_MATCH_LEN || hint > prompt_ids.len() {
+        return None;
+    }
+    let im_end = resolve_single_turn_end_token_id(tokenizer, "<|im_end|>")?;
+    // Pattern 1: `...<|im_end|>\n` (hint points after `\n`, token `hint - 2` is `<|im_end|>`).
+    if hint >= 2 && prompt_ids[hint - 2] == im_end {
+        let body = hint - 2;
+        if body >= MIN_PREFIX_MATCH_LEN {
+            return Some(body);
+        }
+    }
+    // Pattern 2: `...<|im_end|>` (hint points right after `<|im_end|>`).
+    if prompt_ids[hint - 1] == im_end {
+        let body = hint - 1;
+        if body >= MIN_PREFIX_MATCH_LEN {
+            return Some(body);
+        }
+    }
+    None
+}
+
 /// Returns `true` when `lcp` represents a substantial reusable shared prefix rather than a
-/// trivial cross-direction boilerplate intro (e.g., 26 shared tokens out of a 372-token prompt).
+/// trivial cross-direction boilerplate intro (e.g., 26-45 shared tokens out of a 154-372 token
+/// prompt). Requires at least 50% overlap (`lcp * 2 >= reference_len`) or `>= 128` tokens so
+/// multi-direction prompts (ZH->EN, EN->ZH, ZH->RU, RU->ZH) never promote a shallow common header
+/// that would demote all 4 directional base roots.
 #[allow(dead_code)]
 #[must_use]
 pub(crate) fn is_substantial_lcp(lcp: usize, reference_len: usize) -> bool {
     lcp >= MIN_PREFIX_MATCH_LEN
-        && (lcp >= 128 || (reference_len > 0 && lcp.saturating_mul(4) >= reference_len))
+        && (lcp >= 128 || (reference_len > 0 && lcp.saturating_mul(2) >= reference_len))
 }
 
 /// Deduplicates tight clusters of pinned boundary candidates (within `<= 4` tokens, such as
@@ -288,8 +343,8 @@ struct BoundedPrefixEntry<S: PrefixSnapshotHandle> {
 }
 
 /// Maximum number of lightweight domain-scoped recent prompt token histories kept for
-/// automatic token-level LCP boundary discovery.
-const MAX_RECENT_PROMPT_HISTORIES: usize = 16;
+/// automatic token-level LCP boundary discovery (32 supports 4+ concurrent directions x 8 rounds).
+const MAX_RECENT_PROMPT_HISTORIES: usize = 32;
 /// Maximum prefix tokens retained per lightweight prompt history entry.
 const MAX_RECENT_PROMPT_TOKENS: usize = 65_536;
 
@@ -1018,7 +1073,7 @@ mod tests {
 
     #[test]
     fn voice_dual_prefix_bidirectional_alternating_never_evicts_either_system_prompt() {
-        assert_eq!(MAX_PREFIX_SNAPSHOTS, 8);
+        assert_eq!(MAX_PREFIX_SNAPSHOTS, 16);
         assert_eq!(parse_prefix_cache_slots("0"), Some(2));
         assert_eq!(parse_prefix_cache_slots("1"), Some(2));
         assert_eq!(parse_prefix_cache_slots("12"), Some(12));
@@ -1680,5 +1735,98 @@ mod tests {
         }
         assert!(!z_out.load(Ordering::SeqCst));
         assert!(!z_in.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn qwen35_four_direction_rolling_context_never_evicts_roots_or_drops_to_zero() {
+        // Simulates Qwen3.5-4B (~50 MiB DeltaNet+FA snapshot) across 4 simultaneous directions
+        // (ZH->EN, EN->ZH, ZH->RU, RU->ZH) sharing a 32-token boilerplate intro, with rolling
+        // context appended inside the system prompt every round for 8 rounds (32 requests).
+        const SNAP_BYTES_50M: usize = 50 * 1024 * 1024;
+        let mut cache: BoundedPrefixLruCache<TrackedSnap> = BoundedPrefixLruCache::with_limits(
+            MAX_PREFIX_SNAPSHOTS,
+            QWEN35_DEFAULT_MAX_PREFIX_CACHE_BYTES,
+        );
+        let dom = 9_u64;
+        let dig = "qwen35-4dir".to_string();
+        let intro: Vec<u32> = (10..42).collect(); // 32 shared boilerplate tokens
+        let bases: Vec<Vec<u32>> = (0..4_u32)
+            .map(|dir| {
+                let mut v = intro.clone();
+                v.extend((0..82_u32).map(|k| 10_000 + dir * 1_000 + k)); // 114-tok base root
+                v
+            })
+            .collect();
+
+        // Warmup: each of the 4 directions captures its pre-`<|im_end|>` system-body root (114 tok).
+        let mut root_zeroized = Vec::new();
+        for (dir, base) in bases.iter().enumerate() {
+            let (snap, z) = TrackedSnap::new(dir as u8 + 1, SNAP_BYTES_50M);
+            root_zeroized.push(z);
+            cache.insert_with_priority(dom, dig.clone(), base.clone(), Vec::new(), snap, true);
+            cache.record_prompt_history(dom, dig.clone(), base);
+        }
+
+        // 8 rounds x 4 directions = 32 rolling-context requests; EVERY SINGLE ONE must hit >= 114!
+        let mut sid = 100_u64;
+        for round in 0..8_u32 {
+            for (dir, base) in bases.iter().enumerate() {
+                let mut prompt = base.clone();
+                // 40-token rolling context changing every round + 20-token utterance.
+                prompt.extend((0..40_u32).map(|k| 50_000 + round * 1_000 + dir as u32 * 100 + k));
+                let sys_end = prompt.len();
+                prompt.extend((0..20_u32).map(|k| 90_000 + round * 1_000 + dir as u32 * 100 + k));
+
+                let matched = cache
+                    .find_best_prefix(dom, &dig, &prompt)
+                    .map_or(0, |(_, _, len)| len);
+                assert!(
+                    matched >= 114,
+                    "round={round} dir={dir} dropped to cached={matched} (< 114)"
+                );
+
+                // Verify cross-direction 32-tok intro is NOT promoted as substantial LCP.
+                let sub = cache
+                    .discover_lcp_boundary_with_ref_len(dom, &dig, &prompt)
+                    .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp));
+                if let Some(lcp) = sub {
+                    assert!(
+                        lcp >= 114,
+                        "shallow cross-direction intro lcp={lcp} must not be promoted"
+                    );
+                }
+                cache.record_prompt_history(dom, dig.clone(), &prompt[..prompt.len() - 1]);
+
+                // Insert both rolling sys_end (pinned) and full leaf (Tier 0).
+                sid += 1;
+                let (s_sys, _) = TrackedSnap::new((sid & 0xFF) as u8, SNAP_BYTES_50M);
+                cache.insert_with_priority(
+                    dom,
+                    dig.clone(),
+                    prompt[..sys_end].to_vec(),
+                    Vec::new(),
+                    s_sys,
+                    true,
+                );
+                sid += 1;
+                let (s_leaf, _) = TrackedSnap::new((sid & 0xFF) as u8, SNAP_BYTES_50M);
+                cache.insert_with_priority(
+                    dom,
+                    dig.clone(),
+                    prompt[..prompt.len() - 1].to_vec(),
+                    Vec::new(),
+                    s_leaf,
+                    false,
+                );
+                assert!(cache.len() <= MAX_PREFIX_SNAPSHOTS);
+                assert!(cache.total_bytes() <= QWEN35_DEFAULT_MAX_PREFIX_CACHE_BYTES);
+            }
+        }
+        for (dir, z) in root_zeroized.iter().enumerate() {
+            assert!(
+                !z.load(Ordering::SeqCst),
+                "direction {dir} root was evicted during 4-stream rolling context!"
+            );
+        }
     }
 }

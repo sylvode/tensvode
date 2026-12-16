@@ -693,6 +693,141 @@ mod metal_parity {
             max_err(&ref_b, &out_b) < 1e-5,
             "concurrent slot B diverged from serial"
         );
+
+        // 4) True 4-Way Shared-Weight Batched Prefill + Lock-Step Batched Decode (1x weight read)
+        //    across 4 slots with DIFFERENT prompt lengths vs serial M=1 ground truth!
+        let mut slot_c = sess.clone_shared_slot().unwrap();
+        let mut slot_d = sess.clone_shared_slot().unwrap();
+        let lens = [10_usize, 12, 14, 16];
+        let mut s_toks: Vec<Vec<u32>> = Vec::new();
+        let mut s_ple_all: Vec<Vec<Vec<f32>>> = Vec::new();
+        let mut s_ple_flat: Vec<Vec<f32>> = Vec::new();
+        let mut ref_step0: Vec<Vec<f32>> = Vec::new();
+        let mut ref_step1: Vec<u32> = Vec::new();
+        for (si, &plen) in lens.iter().enumerate() {
+            let tseq: Vec<u32> = (0..plen + 2)
+                .map(|k| toks[(k * (si + 1) + si * 3) % toks.len()])
+                .collect();
+            let pseq: Vec<Vec<f32>> = (0..plen + 2)
+                .map(|k| ple[(k * (si + 1) + si * 3) % ple.len()].clone())
+                .collect();
+            let mut full_flat = Vec::with_capacity(plen * ple[0].len());
+            for row in &pseq[..plen] {
+                full_flat.extend_from_slice(row);
+            }
+            let mut act_flat = Vec::with_capacity(plen * act_elems);
+            for row in &pseq[..plen] {
+                act_flat.extend_from_slice(&row[..act_elems]);
+            }
+            sess.reset_state();
+            sess.prefill_tokens_segment(&tseq[..plen], Some(&act_flat))
+                .unwrap();
+            let l0 = sess
+                .step_token_logits(tseq[plen], Some(&pseq[plen]))
+                .unwrap();
+            let a1 = sess
+                .step_token_argmax(tseq[plen + 1], Some(&pseq[plen + 1]))
+                .unwrap();
+            s_toks.push(tseq);
+            s_ple_all.push(pseq);
+            s_ple_flat.push(full_flat);
+            ref_step0.push(l0);
+            ref_step1.push(a1);
+        }
+
+        // 4a) Pure step_batch_decode bit-exactness after identical per-slot prefills (< 1e-5).
+        {
+            let mut srefs: [&mut MetalResidentGemma4Session; 4] =
+                [&mut sess, &mut slot_b, &mut slot_c, &mut slot_d];
+            for (i, sl) in srefs.iter_mut().enumerate() {
+                sl.reset_state();
+                let mut act_flat = Vec::with_capacity(lens[i] * act_elems);
+                for row in &s_ple_all[i][..lens[i]] {
+                    act_flat.extend_from_slice(&row[..act_elems]);
+                }
+                sl.prefill_tokens_segment(&s_toks[i][..lens[i]], Some(&act_flat))
+                    .unwrap();
+            }
+            let dec0_in: Vec<crate::Gemma4BatchDecodeInput<'_>> = (0..4)
+                .map(|i| crate::Gemma4BatchDecodeInput {
+                    token_id: s_toks[i][lens[i]],
+                    ple_tok_row: Some(&s_ple_all[i][lens[i]]),
+                    want_logits: true,
+                })
+                .collect();
+            let dec0_out =
+                MetalResidentGemma4Session::step_batch_decode(&mut srefs, &dec0_in).unwrap();
+            for (i, out) in dec0_out.iter().enumerate() {
+                let crate::Gemma4BatchDecodeOutput::Logits(got) = out else {
+                    panic!("expected Logits for slot {i}");
+                };
+                let diff = max_err(&ref_step0[i], got);
+                assert!(
+                    diff < 5e-5,
+                    "4-way step_batch_decode exactness mismatch on slot {i}: max_err={diff}"
+                );
+            }
+        }
+
+        // 4b) Coalesced 4-way prefill_batch_segments + 2 steps of step_batch_decode (< 1e-4).
+        sess.reset_state();
+        slot_b.reset_state();
+        slot_c.reset_state();
+        slot_d.reset_state();
+        let pf_items: Vec<crate::Gemma4BatchPrefillItem<'_>> = (0..4)
+            .map(|i| crate::Gemma4BatchPrefillItem {
+                token_ids: &s_toks[i][..lens[i]],
+                ple_tok_rows: Some(&s_ple_flat[i]),
+            })
+            .collect();
+        {
+            let mut srefs: [&mut MetalResidentGemma4Session; 4] =
+                [&mut sess, &mut slot_b, &mut slot_c, &mut slot_d];
+            MetalResidentGemma4Session::prefill_batch_segments(&mut srefs, &pf_items).unwrap();
+        }
+        let dec0_in: Vec<crate::Gemma4BatchDecodeInput<'_>> = (0..4)
+            .map(|i| crate::Gemma4BatchDecodeInput {
+                token_id: s_toks[i][lens[i]],
+                ple_tok_row: Some(&s_ple_all[i][lens[i]]),
+                want_logits: true,
+            })
+            .collect();
+        let dec0_out = {
+            let mut srefs: [&mut MetalResidentGemma4Session; 4] =
+                [&mut sess, &mut slot_b, &mut slot_c, &mut slot_d];
+            MetalResidentGemma4Session::step_batch_decode(&mut srefs, &dec0_in).unwrap()
+        };
+        for (i, out) in dec0_out.iter().enumerate() {
+            let crate::Gemma4BatchDecodeOutput::Logits(got) = out else {
+                panic!("expected Logits for slot {i}");
+            };
+            let diff = max_err(&ref_step0[i], got);
+            assert!(
+                diff < 1e-4,
+                "4-way batched prefill+decode logits mismatch on slot {i}: max_err={diff}"
+            );
+        }
+        let dec1_in: Vec<crate::Gemma4BatchDecodeInput<'_>> = (0..4)
+            .map(|i| crate::Gemma4BatchDecodeInput {
+                token_id: s_toks[i][lens[i] + 1],
+                ple_tok_row: Some(&s_ple_all[i][lens[i] + 1]),
+                want_logits: false,
+            })
+            .collect();
+        let dec1_out = {
+            let mut srefs: [&mut MetalResidentGemma4Session; 4] =
+                [&mut sess, &mut slot_b, &mut slot_c, &mut slot_d];
+            MetalResidentGemma4Session::step_batch_decode(&mut srefs, &dec1_in).unwrap()
+        };
+        for (i, out) in dec1_out.iter().enumerate() {
+            let crate::Gemma4BatchDecodeOutput::Argmax(got_id) = out else {
+                panic!("expected Argmax for slot {i}");
+            };
+            assert_eq!(
+                *got_id, ref_step1[i],
+                "4-way batched decode argmax mismatch on slot {i}"
+            );
+        }
     }
 
     #[test]

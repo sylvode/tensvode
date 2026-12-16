@@ -26,6 +26,7 @@ pub(crate) mod imp {
         MTLCreateSystemDefaultDevice, MTLDevice,
     };
 
+    use crate::metal_batch_decode_msl::MAX_BATCH_DECODE_TOKENS;
     use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
     use crate::metal_gemma4_state::{KqFastPipelines, build_kq_psos};
     use crate::metal_gpu_exec::imp::{
@@ -54,74 +55,74 @@ pub(crate) mod imp {
     use crate::metal_resident_1m::{initial_kv_capacity_for_1m, next_growing_kv_capacity};
 
     /// Maximum tokens per batched Metal 4 NAX prefill command buffer chunk.
-    const Q35_PREFILL_CHUNK: usize = 64;
+    pub(super) const Q35_PREFILL_CHUNK: usize = 64;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Q35NormParams {
-        hidden_size: u32,
-        m_tokens: u32,
-        eps: f32,
-        _pad: u32,
+    pub(super) struct Q35NormParams {
+        pub(super) hidden_size: u32,
+        pub(super) m_tokens: u32,
+        pub(super) eps: f32,
+        pub(super) _pad: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Q35VecParams {
-        count: u32,
-        _pad0: u32,
-        _pad1: u32,
-        _pad2: u32,
+    pub(super) struct Q35VecParams {
+        pub(super) count: u32,
+        pub(super) _pad0: u32,
+        pub(super) _pad1: u32,
+        pub(super) _pad2: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Q35ConvMParams {
-        channels: u32,
-        in_stride: u32,
-        kernel_size: u32,
-        hist_steps: u32,
-        step_idx: u32,
-        m_tokens: u32,
-        _pad0: u32,
-        _pad1: u32,
+    pub(super) struct Q35ConvMParams {
+        pub(super) channels: u32,
+        pub(super) in_stride: u32,
+        pub(super) kernel_size: u32,
+        pub(super) hist_steps: u32,
+        pub(super) step_idx: u32,
+        pub(super) m_tokens: u32,
+        pub(super) _pad0: u32,
+        pub(super) _pad1: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Q35DeltaNetMParams {
-        num_k_heads: u32,
-        num_v_heads: u32,
-        k_dim: u32,
-        v_dim: u32,
-        z_stride: u32,
-        z_offset: u32,
-        flags: u32,
-        m_tokens: u32,
-        eps: f32,
-        _pad0: u32,
-        _pad1: u32,
-        _pad2: u32,
+    pub(super) struct Q35DeltaNetMParams {
+        pub(super) num_k_heads: u32,
+        pub(super) num_v_heads: u32,
+        pub(super) k_dim: u32,
+        pub(super) v_dim: u32,
+        pub(super) z_stride: u32,
+        pub(super) z_offset: u32,
+        pub(super) flags: u32,
+        pub(super) m_tokens: u32,
+        pub(super) eps: f32,
+        pub(super) _pad0: u32,
+        pub(super) _pad1: u32,
+        pub(super) _pad2: u32,
     }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
-    struct Q35GqaMParams {
-        num_q_heads: u32,
-        num_kv_heads: u32,
-        head_dim: u32,
-        rotary_dim: u32,
-        pos0: u32,
-        max_seq_len: u32,
-        fused_q_gate: u32,
-        rope_neox: u32,
-        m_tokens: u32,
-        eps: f32,
-        rope_theta: f32,
-        _pad: u32,
+    pub(super) struct Q35GqaMParams {
+        pub(super) num_q_heads: u32,
+        pub(super) num_kv_heads: u32,
+        pub(super) head_dim: u32,
+        pub(super) rotary_dim: u32,
+        pub(super) pos0: u32,
+        pub(super) max_seq_len: u32,
+        pub(super) fused_q_gate: u32,
+        pub(super) rope_neox: u32,
+        pub(super) m_tokens: u32,
+        pub(super) eps: f32,
+        pub(super) rope_theta: f32,
+        pub(super) _pad: u32,
     }
 
-    fn encode_dispatch_off(
+    pub(super) fn encode_dispatch_off(
         encoder: &AnyObject,
         pso: &ProtocolObject<dyn MTLComputePipelineState>,
         bufs: &[(&ProtocolObject<dyn MTLBuffer>, usize)],
@@ -142,76 +143,76 @@ pub(crate) mod imp {
         }
     }
 
-    struct Qwen35Pipelines {
-        gemv: QuantPsoTable,
-        gemv_q4_0: MtlPso,
-        kq: KqFastPipelines,
-        rmsnorm_m: MtlPso,
-        res_add_next_norm_m: MtlPso,
-        residual_add_m: MtlPso,
-        swiglu_mul_m: MtlPso,
-        conv1d_silu_m: MtlPso,
-        deltanet_fused_m: MtlPso,
-        gqa_qknorm_rope_kv_m: MtlPso,
-        gqa_prefill_attn_m: MtlPso,
-        gqa_decode_attn: MtlPso,
-        gqa_splitkv_stage1: MtlPso,
-        gqa_splitkv_grouped_stage1: MtlPso,
-        gqa_splitkv_reduce: MtlPso,
-        argmax_stage1: MtlPso,
-        argmax_stage2: MtlPso,
+    pub(super) struct Qwen35Pipelines {
+        pub(super) gemv: QuantPsoTable,
+        pub(super) gemv_q4_0: MtlPso,
+        pub(super) kq: KqFastPipelines,
+        pub(super) rmsnorm_m: MtlPso,
+        pub(super) res_add_next_norm_m: MtlPso,
+        pub(super) residual_add_m: MtlPso,
+        pub(super) swiglu_mul_m: MtlPso,
+        pub(super) conv1d_silu_m: MtlPso,
+        pub(super) deltanet_fused_m: MtlPso,
+        pub(super) gqa_qknorm_rope_kv_m: MtlPso,
+        pub(super) gqa_prefill_attn_m: MtlPso,
+        pub(super) gqa_decode_attn: MtlPso,
+        pub(super) gqa_splitkv_stage1: MtlPso,
+        pub(super) gqa_splitkv_grouped_stage1: MtlPso,
+        pub(super) gqa_splitkv_reduce: MtlPso,
+        pub(super) argmax_stage1: MtlPso,
+        pub(super) argmax_stage2: MtlPso,
     }
 
-    struct GpuQwen35DeltaNetWeights {
-        qkv: GpuQuantMatrix,
-        gate: Option<GpuQuantMatrix>,
-        beta_alpha: GpuQuantMatrix,
-        conv1d: MtlBuf,
-        ssm_a: MtlBuf,
-        dt_bias: MtlBuf,
-        ssm_norm: MtlBuf,
-        ssm_out: GpuQuantMatrix,
-        conv_hist_bytes: usize,
-        state_bytes: usize,
+    pub(super) struct GpuQwen35DeltaNetWeights {
+        pub(super) qkv: GpuQuantMatrix,
+        pub(super) gate: Option<GpuQuantMatrix>,
+        pub(super) beta_alpha: GpuQuantMatrix,
+        pub(super) conv1d: MtlBuf,
+        pub(super) ssm_a: MtlBuf,
+        pub(super) dt_bias: MtlBuf,
+        pub(super) ssm_norm: MtlBuf,
+        pub(super) ssm_out: GpuQuantMatrix,
+        pub(super) conv_hist_bytes: usize,
+        pub(super) state_bytes: usize,
     }
 
-    struct GpuQwen35FullAttnWeights {
-        wq: GpuQuantMatrix,
-        wk: GpuQuantMatrix,
-        wv: GpuQuantMatrix,
-        wo: GpuQuantMatrix,
-        q_norm: MtlBuf,
-        k_norm: MtlBuf,
-        fused_q_gate: bool,
+    pub(super) struct GpuQwen35FullAttnWeights {
+        pub(super) wq: GpuQuantMatrix,
+        pub(super) wk: GpuQuantMatrix,
+        pub(super) wv: GpuQuantMatrix,
+        pub(super) wo: GpuQuantMatrix,
+        pub(super) q_norm: MtlBuf,
+        pub(super) k_norm: MtlBuf,
+        pub(super) fused_q_gate: bool,
     }
 
-    enum GpuQwen35AttnWeights {
+    pub(super) enum GpuQwen35AttnWeights {
         DeltaNet(GpuQwen35DeltaNetWeights),
         FullAttn(GpuQwen35FullAttnWeights),
     }
 
-    struct GpuQwen35DenseFfn {
-        gate: GpuQuantMatrix,
-        up: GpuQuantMatrix,
-        down: GpuQuantMatrix,
+    pub(super) struct GpuQwen35DenseFfn {
+        pub(super) gate: GpuQuantMatrix,
+        pub(super) up: GpuQuantMatrix,
+        pub(super) down: GpuQuantMatrix,
     }
 
-    struct GpuQwen35LayerWeights {
-        attn_norm: MtlBuf,
-        attn: GpuQwen35AttnWeights,
-        ffn_norm: MtlBuf,
-        ffn: GpuQwen35DenseFfn,
+    pub(super) struct GpuQwen35LayerWeights {
+        pub(super) attn_norm: MtlBuf,
+        pub(super) attn: GpuQwen35AttnWeights,
+        pub(super) ffn_norm: MtlBuf,
+        pub(super) ffn: GpuQwen35DenseFfn,
     }
 
     /// Immutable read-only Qwen3.5 weights, config, and compiled Metal pipelines shared zero-copy
     /// across all concurrent duplex inference slots.
-    struct Qwen35SharedWeights {
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        config: Qwen35DenseConfig,
-        psos: Qwen35Pipelines,
-        layers: Vec<GpuQwen35LayerWeights>,
-        output_norm: MtlBuf,
-        output_weight: GpuQuantMatrix,
+    pub(super) struct Qwen35SharedWeights {
+        pub(super) device: Retained<ProtocolObject<dyn MTLDevice>>,
+        pub(super) config: Qwen35DenseConfig,
+        pub(super) psos: Qwen35Pipelines,
+        pub(super) layers: Vec<GpuQwen35LayerWeights>,
+        pub(super) output_norm: MtlBuf,
+        pub(super) output_weight: GpuQuantMatrix,
     }
 
     // SAFETY: `Qwen35SharedWeights` holds only immutable Metal weights, PSOs, and MTLDevice
@@ -237,31 +238,33 @@ pub(crate) mod imp {
         FullAttn(Qwen35FullAttnState),
     }
 
-    struct Qwen35Scratch {
-        hidden: MtlBuf,
-        cur: MtlBuf,
-        block_out: MtlBuf,
-        dn_qkv: MtlBuf,
-        dn_z: MtlBuf,
-        dn_qkv_conv: MtlBuf,
-        dn_ba: MtlBuf,
-        dn_out: MtlBuf,
-        gqa_q_full: MtlBuf,
-        gqa_k_cur: MtlBuf,
-        gqa_v_cur: MtlBuf,
-        gqa_q_rot: MtlBuf,
-        gqa_q_gate: MtlBuf,
-        gqa_ctx: MtlBuf,
-        gqa_split_m: MtlBuf,
-        gqa_split_l: MtlBuf,
-        gqa_split_o: MtlBuf,
-        ffn_gate_out: MtlBuf,
-        ffn_up_out: MtlBuf,
-        ffn_hidden: MtlBuf,
-        logits: MtlBuf,
-        argmax_s1_vals: MtlBuf,
-        argmax_s1_idxs: MtlBuf,
-        argmax_out: MtlBuf,
+    pub(super) struct Qwen35Scratch {
+        pub(super) hidden: MtlBuf,
+        pub(super) cur: MtlBuf,
+        pub(super) block_out: MtlBuf,
+        pub(super) dn_qkv: MtlBuf,
+        pub(super) dn_z: MtlBuf,
+        pub(super) dn_qkv_conv: MtlBuf,
+        pub(super) dn_ba: MtlBuf,
+        pub(super) dn_out: MtlBuf,
+        pub(super) gqa_q_full: MtlBuf,
+        pub(super) gqa_k_cur: MtlBuf,
+        pub(super) gqa_v_cur: MtlBuf,
+        pub(super) gqa_q_rot: MtlBuf,
+        pub(super) gqa_q_gate: MtlBuf,
+        pub(super) gqa_ctx: MtlBuf,
+        pub(super) gqa_split_m: MtlBuf,
+        pub(super) gqa_split_l: MtlBuf,
+        pub(super) gqa_split_o: MtlBuf,
+        pub(super) ffn_gate_out: MtlBuf,
+        pub(super) ffn_up_out: MtlBuf,
+        pub(super) ffn_hidden: MtlBuf,
+        pub(super) logits: MtlBuf,
+        pub(super) batch_logits: MtlBuf,
+        pub(super) batch_logits_slots: usize,
+        pub(super) argmax_s1_vals: MtlBuf,
+        pub(super) argmax_s1_idxs: MtlBuf,
+        pub(super) argmax_out: MtlBuf,
     }
 
     fn alloc_q35_slot_state(
@@ -334,18 +337,23 @@ pub(crate) mod imp {
             ffn_up_out: unz(b_m * c.ffn_dim)?,
             ffn_hidden: unz(b_m * c.ffn_dim)?,
             logits: unz(c.vocab_size)?,
+            batch_logits: unz(4)?,
+            batch_logits_slots: 0,
             argmax_s1_vals: unz(256)?,
             argmax_s1_idxs: alloc_zeroed_buf(dev, 256 * core::mem::size_of::<u32>())?,
-            argmax_out: alloc_zeroed_buf(dev, core::mem::size_of::<u32>())?,
+            argmax_out: alloc_zeroed_buf(
+                dev,
+                MAX_BATCH_DECODE_TOKENS * core::mem::size_of::<u32>(),
+            )?,
         };
         Ok((layer_states, scratch, kv_cap))
     }
 
     pub(crate) struct Qwen35DenseRuntime {
-        shared: Arc<Qwen35SharedWeights>,
-        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        pub(super) shared: Arc<Qwen35SharedWeights>,
+        pub(super) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pub(crate) layer_states: Vec<Qwen35LayerState>,
-        scratch: Qwen35Scratch,
+        pub(super) scratch: Qwen35Scratch,
         pub(crate) conv_step: usize,
         pub(crate) kv_cap: usize,
         pub(crate) kv_high_water_pos: usize,
@@ -615,7 +623,7 @@ pub(crate) mod imp {
         /// Dispatches `Out[m, rows] = X[m, cols] @ W^T` using vectorized K-Quant GEMVs (`m = 1`),
         /// Metal 4 NAX / `simdgroup_half8x8` batched GEMMs (`m >= 4`), or per-token offset GEMV
         /// fallback (`m in 2..=3` or non-K-Quant matrices like synthetic `F32` test weights).
-        fn encode_quant_mat(
+        pub(super) fn encode_quant_mat(
             &self,
             encoder: &AnyObject,
             x: &ProtocolObject<dyn MTLBuffer>,
@@ -743,7 +751,7 @@ pub(crate) mod imp {
             }
         }
 
-        fn encode_rmsnorm(
+        pub(super) fn encode_rmsnorm(
             &self,
             encoder: &AnyObject,
             input: &ProtocolObject<dyn MTLBuffer>,
@@ -771,7 +779,7 @@ pub(crate) mod imp {
             );
         }
 
-        fn encode_res_add_next_norm(
+        pub(super) fn encode_res_add_next_norm(
             &self,
             encoder: &AnyObject,
             next_norm_w: &ProtocolObject<dyn MTLBuffer>,
@@ -802,7 +810,7 @@ pub(crate) mod imp {
             );
         }
 
-        fn encode_residual_add(&self, encoder: &AnyObject, m: usize) {
+        pub(super) fn encode_residual_add(&self, encoder: &AnyObject, m: usize) {
             let count = m * self.shared.config.hidden_size;
             let p = Q35VecParams {
                 count: count as u32,
@@ -1141,7 +1149,12 @@ pub(crate) mod imp {
             );
         }
 
-        fn encode_dense_ffn(&self, encoder: &AnyObject, ffn: &GpuQwen35DenseFfn, m: usize) {
+        pub(super) fn encode_dense_ffn(
+            &self,
+            encoder: &AnyObject,
+            ffn: &GpuQwen35DenseFfn,
+            m: usize,
+        ) {
             let psos = &self.shared.psos;
             let swiglu_bit = 0x8000_0000_u32;
             let fused_q4k = ffn.gate.kind == Qwen4QuantKind::Q4K
@@ -1762,6 +1775,11 @@ pub(crate) mod imp {
     }
 }
 
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(unsafe_code)]
+#[path = "metal_qwen35_batch_decode.rs"]
+mod batch_decode;
+
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 pub(crate) mod imp {
     use crate::metal_qwen4_resident::imp::MetalResidentQwen4Session;
@@ -1799,6 +1817,24 @@ pub(crate) mod imp {
             &mut self,
             _token_embds: &[&[f32]],
             _start_pos: usize,
+        ) -> Result<(), String> {
+            Err("Metal resident Qwen35 dense requires macOS with metal feature".to_string())
+        }
+
+        pub fn step_batch_decode_qwen35(
+            _slots: &mut [&mut Self],
+            _token_embds: &[&[f32]],
+            _positions: &[usize],
+            _want_logits: &[bool],
+        ) -> Result<Vec<crate::metal_qwen4_resident_types::Qwen35BatchDecodeOutput>, String>
+        {
+            Err("Metal resident Qwen35 dense requires macOS with metal feature".to_string())
+        }
+
+        pub fn prefill_batch_qwen35_dense(
+            _slots: &mut [&mut Self],
+            _token_embds: &[&[&[f32]]],
+            _start_positions: &[usize],
         ) -> Result<(), String> {
             Err("Metal resident Qwen35 dense requires macOS with metal feature".to_string())
         }

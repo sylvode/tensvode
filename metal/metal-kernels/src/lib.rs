@@ -2,6 +2,7 @@
 //! Function-Constant specialized Pipeline State Object (PSO) concurrent cache.
 
 pub mod metal_apple_plan;
+mod metal_batch_decode_msl;
 pub mod metal_device_receipt;
 pub mod metal_expert_map;
 mod metal_gemma4_fast_msl;

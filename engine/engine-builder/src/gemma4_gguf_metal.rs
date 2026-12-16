@@ -12,7 +12,8 @@ mod imp {
     use tensvode_core_types::{DeviceId, TokenId};
     use tensvode_loader_gguf::ShardedGgufReader;
     use tensvode_metal_core::{
-        GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
+        GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4BatchDecodeInput,
+        Gemma4BatchDecodeOutput, Gemma4BatchPrefillItem, Gemma4LayerUpload, Gemma4ModelUpload,
         Gemma4PrefixSnapshot, Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig,
         Gemma4SlotFactory, MetalResidentGemma4Session,
     };
@@ -21,6 +22,7 @@ mod imp {
         DeltaCallback, Gemma4Metadata, PleTokenCache, StreamingUtf8Emitter, is_cancelled,
         load_1d_f32_optional, load_1d_f32_required,
     };
+    use crate::metal_batch_coord::{MetalBatchCoordinator, MetalBatchExecutor};
     use crate::qwen4_agent_cache::{
         MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, apply_presence_frequency_penalties,
         apply_repetition_penalty, sample_token_with_top_p_min_p,
@@ -40,18 +42,70 @@ mod imp {
     fn configured_gemma4_slot_limits() -> (usize, bool) {
         if let Ok(v) = std::env::var("TV_GEMMA4_SLOTS") {
             if let Ok(n) = v.trim().parse::<usize>() {
-                let clamped = n.clamp(1, 4);
+                let clamped = n.clamp(1, 8);
                 return (clamped, clamped >= 2);
             }
         }
         if let Ok(v) = std::env::var("TV_SERVE_MAX_BATCH") {
             if let Ok(n) = v.trim().parse::<usize>() {
-                let clamped = n.clamp(1, 4);
+                let clamped = n.clamp(1, 8);
                 return (clamped, clamped >= 2);
             }
         }
         // Default: 1 slot eager (zero extra RAM on CLI) + lazy 2nd slot on first concurrent overlap.
         (2, false)
+    }
+
+    pub(crate) struct Gemma4PrefillReq {
+        token_ids: Vec<u32>,
+        ple_tok_rows: Option<Vec<f32>>,
+    }
+
+    pub(crate) struct Gemma4DecodeReq {
+        token_id: u32,
+        ple_tok_row: Option<Vec<f32>>,
+        want_logits: bool,
+    }
+
+    impl MetalBatchExecutor for MetalResidentGemma4Session {
+        type PrefillReq = Gemma4PrefillReq;
+        type DecodeReq = Gemma4DecodeReq;
+        type DecodeOut = Gemma4BatchDecodeOutput;
+
+        fn can_coalesce_prefill(req: &Self::PrefillReq) -> bool {
+            // Keep short (< 8) segments on the exact FP32 gemm_m path so coalescing never alters
+            // numerical precision vs batch=1.
+            req.token_ids.len() >= 8
+        }
+
+        fn exec_prefill_batch(
+            sessions: &mut [&mut Self],
+            reqs: &[Self::PrefillReq],
+        ) -> Result<(), String> {
+            let items: Vec<Gemma4BatchPrefillItem<'_>> = reqs
+                .iter()
+                .map(|r| Gemma4BatchPrefillItem {
+                    token_ids: &r.token_ids,
+                    ple_tok_rows: r.ple_tok_rows.as_deref(),
+                })
+                .collect();
+            MetalResidentGemma4Session::prefill_batch_segments(sessions, &items)
+        }
+
+        fn exec_decode_batch(
+            sessions: &mut [&mut Self],
+            reqs: &[Self::DecodeReq],
+        ) -> Result<Vec<Self::DecodeOut>, String> {
+            let inputs: Vec<Gemma4BatchDecodeInput<'_>> = reqs
+                .iter()
+                .map(|r| Gemma4BatchDecodeInput {
+                    token_id: r.token_id,
+                    ple_tok_row: r.ple_tok_row.as_deref(),
+                    want_logits: r.want_logits,
+                })
+                .collect();
+            MetalResidentGemma4Session::step_batch_decode(sessions, &inputs)
+        }
     }
 
     impl PrefixSnapshotHandle for Gemma4PrefixSnapshot {
@@ -148,6 +202,16 @@ mod imp {
             self.session.as_mut().ok_or(CoreError::HandlePoisoned(
                 "gemma4 slot lease missing live session",
             ))
+        }
+
+        fn take_session(&mut self) -> CoreResult<MetalResidentGemma4Session> {
+            self.session.take().ok_or(CoreError::HandlePoisoned(
+                "gemma4 slot lease missing live session",
+            ))
+        }
+
+        fn put_session(&mut self, session: MetalResidentGemma4Session) {
+            self.session = Some(session);
         }
     }
 
@@ -248,6 +312,7 @@ mod imp {
 
     pub(crate) struct Gemma4MetalDriver {
         pool: Gemma4SlotPool,
+        coord: MetalBatchCoordinator<MetalResidentGemma4Session>,
         prefix_cache: Mutex<BoundedPrefixLruCache<Gemma4PrefixSnapshot>>,
         default_context_digest: String,
         n_layer_kv: usize,
@@ -445,12 +510,14 @@ mod imp {
             let resident_bytes = session.resident_bytes();
             let (max_slots, prewarm_all) = configured_gemma4_slot_limits();
             let pool = Gemma4SlotPool::new(session, max_slots, prewarm_all);
+            let coord = MetalBatchCoordinator::from_env(max_slots);
             let prefix_cache = BoundedPrefixLruCache::with_limits(
                 prefix_cache_max_slots(),
                 prefix_cache_max_bytes(),
             );
             Ok(Some(Self {
                 pool,
+                coord,
                 prefix_cache: Mutex::new(prefix_cache),
                 default_context_digest: format!("gemma4-model-fp:{model_fingerprint:016x}"),
                 n_layer_kv: meta.n_layer_kv,
@@ -558,7 +625,7 @@ mod imp {
             );
 
             let mut lease = self.pool.acquire(Some(opts), cancel)?;
-            let session = lease.session_mut()?;
+            let session_guard = self.coord.enter_session();
             if is_cancelled(opts, cancel) {
                 return Err(CoreError::Cancelled("SSE client disconnected"));
             }
@@ -576,6 +643,7 @@ mod imp {
             // prefill and decode in parallel without ever serializing on prefix_cache!
             let (substantial_lcp, restored_prefix, promoted_partial_lcp) =
                 if let Some(ref sc) = scope {
+                    let session = lease.session_mut()?;
                     let swa_cap = session.swa_kv_cap();
                     let mut cache = self.prefix_cache.lock().map_err(|_| {
                         CoreError::HandlePoisoned("Gemma4 Metal prefix cache mutex poisoned")
@@ -623,10 +691,13 @@ mod imp {
             };
 
             if restored_prefix == 0 {
-                session.reset_state();
+                lease.session_mut()?.reset_state();
             } else if promoted_partial_lcp {
                 if let Some(ref sc) = scope {
-                    if let Ok(snap) = session.snapshot_prefix(restored_prefix, sc.domain_id) {
+                    if let Ok(snap) = lease
+                        .session_mut()?
+                        .snapshot_prefix(restored_prefix, sc.domain_id)
+                    {
                         if let Ok(mut cache) = self.prefix_cache.lock() {
                             cache.insert_promoted_lcp(
                                 sc.domain_id,
@@ -648,72 +719,87 @@ mod imp {
                 .unwrap_or(pinned_boundaries.len());
             let mut last_captured_boundary = restored_prefix;
 
-            while cursor < prefix_len_total {
-                if is_cancelled(opts, cancel) {
-                    return Err(CoreError::Cancelled("SSE client disconnected"));
-                }
-                let target = if next_pin_idx < pinned_boundaries.len() {
-                    pinned_boundaries[next_pin_idx].min(prefix_len_total)
-                } else {
-                    prefix_len_total
-                };
-                let end = (cursor + GEMMA4_PREFILL_SEGMENT_TOKENS).min(target);
-                let ple_opt = self.gather_ple_batch(
-                    ple_cache,
-                    reader,
-                    &prompt_u32[cursor..end],
-                    &mut ple_batch,
-                )?;
-                session
-                    .prefill_tokens_segment(&prompt_u32[cursor..end], ple_opt)
-                    .map_err(|_| CoreError::DeviceFault {
+            {
+                let _prefill_guard = self.coord.enter_prefill();
+                while cursor < prefix_len_total {
+                    if is_cancelled(opts, cancel) {
+                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                    }
+                    let target = if next_pin_idx < pinned_boundaries.len() {
+                        pinned_boundaries[next_pin_idx].min(prefix_len_total)
+                    } else {
+                        prefix_len_total
+                    };
+                    let end = (cursor + GEMMA4_PREFILL_SEGMENT_TOKENS).min(target);
+                    let ple_opt = self
+                        .gather_ple_batch(
+                            ple_cache,
+                            reader,
+                            &prompt_u32[cursor..end],
+                            &mut ple_batch,
+                        )?
+                        .map(|s| s.to_vec());
+                    let req = Gemma4PrefillReq {
+                        token_ids: prompt_u32[cursor..end].to_vec(),
+                        ple_tok_rows: ple_opt,
+                    };
+                    let sess = lease.take_session()?;
+                    let (sess, res) = self.coord.submit_prefill(sess, req);
+                    lease.put_session(sess);
+                    res.map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
                         reason: "Gemma4 Metal prefill segment failed",
                     })?;
-                cursor = end;
+                    cursor = end;
 
-                if next_pin_idx < pinned_boundaries.len()
-                    && cursor == pinned_boundaries[next_pin_idx]
-                {
-                    if let Some(ref sc) = scope {
-                        if let Ok(snap) = session.snapshot_prefix(cursor, sc.domain_id) {
-                            if let Ok(mut cache) = self.prefix_cache.lock() {
-                                if substantial_lcp == Some(cursor) {
-                                    cache.insert_promoted_lcp(
-                                        sc.domain_id,
-                                        sc.context_digest.clone(),
-                                        prompt_u32[..cursor].to_vec(),
-                                        Vec::new(),
-                                        snap,
-                                    );
-                                } else {
-                                    cache.insert_with_priority(
-                                        sc.domain_id,
-                                        sc.context_digest.clone(),
-                                        prompt_u32[..cursor].to_vec(),
-                                        Vec::new(),
-                                        snap,
-                                        true,
-                                    );
+                    if next_pin_idx < pinned_boundaries.len()
+                        && cursor == pinned_boundaries[next_pin_idx]
+                    {
+                        if let Some(ref sc) = scope {
+                            if let Ok(snap) =
+                                lease.session_mut()?.snapshot_prefix(cursor, sc.domain_id)
+                            {
+                                if let Ok(mut cache) = self.prefix_cache.lock() {
+                                    if substantial_lcp == Some(cursor) {
+                                        cache.insert_promoted_lcp(
+                                            sc.domain_id,
+                                            sc.context_digest.clone(),
+                                            prompt_u32[..cursor].to_vec(),
+                                            Vec::new(),
+                                            snap,
+                                        );
+                                    } else {
+                                        cache.insert_with_priority(
+                                            sc.domain_id,
+                                            sc.context_digest.clone(),
+                                            prompt_u32[..cursor].to_vec(),
+                                            Vec::new(),
+                                            snap,
+                                            true,
+                                        );
+                                    }
                                 }
+                                last_captured_boundary = cursor;
                             }
-                            last_captured_boundary = cursor;
                         }
+                        next_pin_idx += 1;
                     }
-                    next_pin_idx += 1;
                 }
             }
 
             let need_leaf_snapshot = scope.is_some()
                 && prefix_len_total >= MIN_PREFIX_MATCH_LEN
                 && prefix_len_total > last_captured_boundary;
-            let swa_kv_cap = session.swa_kv_cap();
+            let swa_kv_cap = lease.session_mut()?.swa_kv_cap();
             let defer_leaf_snapshot = need_leaf_snapshot
                 && (swa_kv_cap == 0
                     || prefix_len_total.saturating_add(opts.max_tokens) <= swa_kv_cap);
             if need_leaf_snapshot && !defer_leaf_snapshot {
                 if let Some(ref sc) = scope {
-                    if let Ok(snap) = session.snapshot_prefix(prefix_len_total, sc.domain_id) {
+                    if let Ok(snap) = lease
+                        .session_mut()?
+                        .snapshot_prefix(prefix_len_total, sc.domain_id)
+                    {
                         if let Ok(mut cache) = self.prefix_cache.lock() {
                             cache.insert_with_priority(
                                 sc.domain_id,
@@ -749,12 +835,23 @@ mod imp {
             let mut finish_reason: &'static str = "length";
 
             if max_new == 0 {
-                let ple_opt = self.gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?;
-                let _ = session.step_token_argmax(cur_tok, ple_opt).map_err(|_| {
-                    CoreError::DeviceFault {
-                        device: DeviceId(0),
-                        reason: "Gemma4 Metal frontier step failed",
-                    }
+                let _decode_guard = self.coord.enter_decode();
+                let ple_opt = self
+                    .gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?
+                    .map(|s| s.to_vec());
+                let sess = lease.take_session()?;
+                let (sess, res) = self.coord.submit_decode(
+                    sess,
+                    Gemma4DecodeReq {
+                        token_id: cur_tok,
+                        ple_tok_row: ple_opt,
+                        want_logits: false,
+                    },
+                );
+                lease.put_session(sess);
+                let _ = res.map_err(|_| CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "Gemma4 Metal frontier step failed",
                 })?;
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                 return Ok(Qwen4GenerateReport {
@@ -772,60 +869,73 @@ mod imp {
                 });
             }
 
-            for step in 0..max_new {
-                if is_cancelled(opts, cancel) {
-                    return Err(CoreError::Cancelled("SSE client disconnected"));
-                }
-                let ple_opt = self.gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?;
-                let next_tok = if fast_gpu_argmax {
-                    let id = session.step_token_argmax(cur_tok, ple_opt).map_err(|_| {
-                        CoreError::DeviceFault {
-                            device: DeviceId(0),
-                            reason: "Gemma4 Metal step_token_argmax failed",
-                        }
-                    })?;
-                    TokenId(id)
-                } else {
-                    let mut logits = session.step_token_logits(cur_tok, ple_opt).map_err(|_| {
-                        CoreError::DeviceFault {
-                            device: DeviceId(0),
-                            reason: "Gemma4 Metal step_token_logits failed",
-                        }
-                    })?;
-                    apply_repetition_penalty(&mut logits, &generated, rep_penalty);
-                    apply_presence_frequency_penalties(
-                        &mut logits,
-                        &generated,
-                        opts.presence_penalty,
-                        opts.frequency_penalty,
+            {
+                let _decode_guard = self.coord.enter_decode();
+                for step in 0..max_new {
+                    if is_cancelled(opts, cancel) {
+                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                    }
+                    let ple_opt = self
+                        .gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?
+                        .map(|s| s.to_vec());
+                    let sess = lease.take_session()?;
+                    let (sess, res) = self.coord.submit_decode(
+                        sess,
+                        Gemma4DecodeReq {
+                            token_id: cur_tok,
+                            ple_tok_row: ple_opt,
+                            want_logits: !fast_gpu_argmax,
+                        },
                     );
-                    sample_token_with_top_p_min_p(
-                        &logits,
-                        opts.temperature,
-                        opts.top_p,
-                        opts.min_p,
-                        &mut rng_state,
-                    )
-                };
+                    lease.put_session(sess);
+                    let out = res.map_err(|_| CoreError::DeviceFault {
+                        device: DeviceId(0),
+                        reason: if fast_gpu_argmax {
+                            "Gemma4 Metal step_token_argmax failed"
+                        } else {
+                            "Gemma4 Metal step_token_logits failed"
+                        },
+                    })?;
+                    let next_tok = match out {
+                        Gemma4BatchDecodeOutput::Argmax(id) => TokenId(id),
+                        Gemma4BatchDecodeOutput::Logits(mut logits) => {
+                            apply_repetition_penalty(&mut logits, &generated, rep_penalty);
+                            apply_presence_frequency_penalties(
+                                &mut logits,
+                                &generated,
+                                opts.presence_penalty,
+                                opts.frequency_penalty,
+                            );
+                            sample_token_with_top_p_min_p(
+                                &logits,
+                                opts.temperature,
+                                opts.top_p,
+                                opts.min_p,
+                                &mut rng_state,
+                            )
+                        }
+                    };
 
-                if step == 0 {
-                    ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-                    t_first_tok = Some(Instant::now());
-                }
+                    if step == 0 {
+                        ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+                        t_first_tok = Some(Instant::now());
+                    }
 
-                if stop_tokens.contains(&next_tok) {
-                    finish_reason = "stop";
-                    break;
-                }
+                    if stop_tokens.contains(&next_tok) {
+                        finish_reason = "stop";
+                        break;
+                    }
 
-                generated.push(next_tok);
-                let piece = tokenizer.token_bytes(next_tok)?;
-                if emitter.push_bytes(piece, &mut on_delta)? {
-                    finish_reason = "stop";
-                    break;
+                    generated.push(next_tok);
+                    let piece = tokenizer.token_bytes(next_tok)?;
+                    if emitter.push_bytes(piece, &mut on_delta)? {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    cur_tok = next_tok.0;
                 }
-                cur_tok = next_tok.0;
             }
+            drop(session_guard);
 
             let text = emitter.finish(&mut on_delta)?;
             let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
@@ -849,7 +959,10 @@ mod imp {
             // client so allocation/blit/eviction-zeroize adds 0.0 ms to TTFT and generation latency.
             if defer_leaf_snapshot && !is_cancelled(opts, cancel) {
                 if let Some(ref sc) = scope {
-                    if let Ok(snap) = session.snapshot_prefix(prefix_len_total, sc.domain_id) {
+                    if let Ok(snap) = lease
+                        .session_mut()?
+                        .snapshot_prefix(prefix_len_total, sc.domain_id)
+                    {
                         if let Ok(mut cache) = self.prefix_cache.lock() {
                             cache.insert_with_priority(
                                 sc.domain_id,

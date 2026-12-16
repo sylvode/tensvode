@@ -11,12 +11,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLComputePipelineState, MTLDevice, MTLLibrary};
 
+use crate::metal_batch_decode_msl::{MAX_BATCH_DECODE_TOKENS, MSL_BATCH_DECODE_KERNELS};
 use crate::metal_gemma4_types::{
     GEMMA4_MAX_PREFILL_BATCH, Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig,
 };
 use crate::metal_gpu_exec::imp::{
-    MtlSize, alloc_shared_buffer, create_shared_f32_buffer, create_shared_u8_buffer,
-    pipeline_from_library,
+    MtlSize, alloc_shared_buffer, compile_library, create_shared_f32_buffer,
+    create_shared_u8_buffer, pipeline_from_library,
 };
 use crate::metal_resident_1m::initial_kv_capacity_for_1m;
 
@@ -49,7 +50,71 @@ fn load_quant_psos(
         .collect()
 }
 
+pub(crate) struct BdPsoSet {
+    pub(crate) m2: MtlPso,
+    pub(crate) m3: MtlPso,
+    pub(crate) m4: MtlPso,
+    pub(crate) m8: MtlPso,
+}
+
+impl BdPsoSet {
+    pub(crate) fn pick(&self, m: usize) -> &ProtocolObject<dyn MTLComputePipelineState> {
+        match m {
+            2 => &self.m2,
+            3 => &self.m3,
+            4 => &self.m4,
+            _ => &self.m8,
+        }
+    }
+}
+
+pub(crate) struct BatchDecodePipelines {
+    pub(crate) gemv_q4_0: BdPsoSet,
+    pub(crate) gemv_q4_k: BdPsoSet,
+    pub(crate) gemv_q5_k: BdPsoSet,
+    pub(crate) gemv_q6_k: BdPsoSet,
+    pub(crate) gemv_q8_0: BdPsoSet,
+    pub(crate) gemv_f16: BdPsoSet,
+    pub(crate) gemv_f32: BdPsoSet,
+    pub(crate) qkv_q4_0: BdPsoSet,
+    pub(crate) qkv_q4k_mixed: BdPsoSet,
+    pub(crate) ffn_geglu_q4_0: BdPsoSet,
+    pub(crate) ffn_geglu_q4_k: BdPsoSet,
+    pub(crate) ple_gate_mul_q4_0: BdPsoSet,
+}
+
+pub(crate) fn build_bd_psos(
+    dev: &ProtocolObject<dyn MTLDevice>,
+) -> Result<BatchDecodePipelines, String> {
+    let bd_lib = compile_library(dev, MSL_BATCH_DECODE_KERNELS)
+        .map_err(|e| format!("compile batch-decode MSL: {e}"))?;
+    let pb = |n: &str| pipeline_from_library(dev, &bd_lib, n).map_err(|e| format!("PSO {n}: {e}"));
+    let set = |base: &str| -> Result<BdPsoSet, String> {
+        Ok(BdPsoSet {
+            m2: pb(&format!("{base}_m2"))?,
+            m3: pb(&format!("{base}_m3"))?,
+            m4: pb(&format!("{base}_m4"))?,
+            m8: pb(&format!("{base}_m8"))?,
+        })
+    };
+    Ok(BatchDecodePipelines {
+        gemv_q4_0: set("tv_bd_gemv_q4_0")?,
+        gemv_q4_k: set("tv_bd_gemv_q4_k")?,
+        gemv_q5_k: set("tv_bd_gemv_q5_k")?,
+        gemv_q6_k: set("tv_bd_gemv_q6_k")?,
+        gemv_q8_0: set("tv_bd_gemv_q8_0")?,
+        gemv_f16: set("tv_bd_gemv_f16")?,
+        gemv_f32: set("tv_bd_gemv_f32")?,
+        qkv_q4_0: set("tv_bd_qkv_q4_0")?,
+        qkv_q4k_mixed: set("tv_bd_qkv_q4k_mixed")?,
+        ffn_geglu_q4_0: set("tv_bd_ffn_geglu_q4_0")?,
+        ffn_geglu_q4_k: set("tv_bd_ffn_geglu_q4_k")?,
+        ple_gate_mul_q4_0: set("tv_bd_ple_gate_mul_q4_0")?,
+    })
+}
+
 pub(crate) struct KqFastPipelines {
+    pub(crate) bd: BatchDecodePipelines,
     pub(crate) gemv_q4_k_fast: MtlPso,
     pub(crate) gemv_q5_k_fast: MtlPso,
     pub(crate) gemv_q6_k_fast: MtlPso,
@@ -73,6 +138,7 @@ pub(crate) fn build_kq_psos(
 ) -> Result<KqFastPipelines, String> {
     let pk = |n: &str| pipeline_from_library(dev, kq_lib, n).map_err(|e| format!("PSO {n}: {e}"));
     Ok(KqFastPipelines {
+        bd: build_bd_psos(dev)?,
         gemv_q4_k_fast: pk("tv_kq_gemv_q4_k_fast")?,
         gemv_q5_k_fast: pk("tv_kq_gemv_q5_k_fast")?,
         gemv_q6_k_fast: pk("tv_kq_gemv_q6_k_fast")?,
@@ -211,6 +277,8 @@ pub(crate) struct ScratchBufs {
     pub(crate) split_l: MtlBuf,
     pub(crate) split_o: MtlBuf,
     pub(crate) logits: MtlBuf,
+    pub(crate) batch_logits: MtlBuf,
+    pub(crate) batch_logits_slots: usize,
     pub(crate) argmax_s1_vals: MtlBuf,
     pub(crate) argmax_s1_idxs: MtlBuf,
     pub(crate) argmax_out: MtlBuf,
@@ -231,6 +299,14 @@ pub(crate) fn zero_buf(buf: &ProtocolObject<dyn MTLBuffer>, bytes: usize) {
         core::hint::black_box(ptr);
     }
     compiler_fence(Ordering::SeqCst);
+}
+
+pub(crate) fn alloc_unzeroed(
+    device: &ProtocolObject<dyn MTLDevice>,
+    bytes: usize,
+) -> Result<MtlBuf, String> {
+    let len = bytes.max(16);
+    alloc_shared_buffer(device, len).map_err(|e| format!("alloc ({len} B): {e}"))
 }
 
 pub(crate) fn alloc_zeroed(
@@ -446,7 +522,30 @@ pub(crate) fn alloc_slot_state(
     } else {
         0
     };
-    let global_kv_cap = initial_kv_capacity_for_1m(c.max_seq_len);
+    // Tighten per-slot initial global KV allocation to <= 64 MiB (min 512 tokens) so deep
+    // all-global-attention models (Qwen3-4B/8B, HY-MT1.5-7B) do not pre-commit ~600 MiB/slot at
+    // batch=4 while still growing dynamically on demand all the way to the 1M baseline.
+    let max_init_kv = initial_kv_capacity_for_1m(c.max_seq_len);
+    let num_global_kv_layers = c.is_swa[..c.n_layer_kv]
+        .iter()
+        .filter(|&&is_swa| !is_swa)
+        .count();
+    let global_kv_bytes_per_tok = num_global_kv_layers
+        .saturating_mul(c.num_kv_heads)
+        .saturating_mul(c.head_dim_global)
+        .saturating_mul(4);
+    const TARGET_INIT_GLOBAL_KV_BYTES: usize = 64 * 1024 * 1024;
+    let global_kv_cap = match TARGET_INIT_GLOBAL_KV_BYTES.checked_div(global_kv_bytes_per_tok) {
+        Some(raw_cap) => {
+            let pow2_cap = if raw_cap == 0 {
+                512
+            } else {
+                1_usize << (usize::BITS - 1 - raw_cap.leading_zeros())
+            };
+            pow2_cap.clamp(512.min(max_init_kv), max_init_kv)
+        }
+        None => max_init_kv,
+    };
     let mut kv_caches = Vec::with_capacity(c.n_layer_kv);
     let mut kv_bytes_total = 0_usize;
     for &is_swa in &c.is_swa[..c.n_layer_kv] {
@@ -471,7 +570,8 @@ pub(crate) fn alloc_slot_state(
         });
     }
 
-    let mk_s = |elems: usize| alloc_zeroed(device, elems * 4);
+    let mk_z = |elems: usize| alloc_zeroed(device, elems * 4);
+    let mk_u = |elems: usize| alloc_unzeroed(device, elems * 4);
     let max_hd = c.head_dim_swa.max(c.head_dim_global);
     let (max_q, max_kv, b) = (
         c.num_q_heads * max_hd,
@@ -480,31 +580,33 @@ pub(crate) fn alloc_slot_state(
     );
     let ple_t = c.num_layers.saturating_mul(c.ple_dim).max(1);
     let scratch = ScratchBufs {
-        token_ids: mk_s(b)?,
-        h: mk_s(b * c.hidden_dim)?,
-        x_norm: mk_s(b * c.hidden_dim)?,
-        branch: mk_s(b * c.hidden_dim)?,
-        q_cur: mk_s(b * max_q)?,
-        k_cur: mk_s(b * max_kv)?,
-        v_cur: mk_s(b * max_kv)?,
-        q_rot: mk_s(b * max_q)?,
-        attn_ctx: mk_s(b * max_q)?,
-        ffn_mid: mk_s(b * c.ffn_dim)?,
-        ffn_up_tmp: mk_s(b * c.ffn_dim)?,
-        ple_proj: mk_s(b * ple_t)?,
-        ple_tok: mk_s(b * ple_t)?,
-        inp_ple: mk_s(b * ple_t)?,
-        ple_gate: mk_s(b * c.ple_dim.max(1))?,
-        split_m: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
-        split_l: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
-        split_o: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS * max_hd)?,
-        logits: mk_s(c.vocab_size)?,
-        argmax_s1_vals: mk_s(256)?,
-        argmax_s1_idxs: mk_s(256)?,
-        argmax_out: mk_s(4)?,
-        seg_token_ids: mk_s(4)?,
+        token_ids: mk_z(b)?,
+        h: mk_u(b * c.hidden_dim)?,
+        x_norm: mk_u(b * c.hidden_dim)?,
+        branch: mk_u(b * c.hidden_dim)?,
+        q_cur: mk_u(b * max_q)?,
+        k_cur: mk_u(b * max_kv)?,
+        v_cur: mk_u(b * max_kv)?,
+        q_rot: mk_u(b * max_q)?,
+        attn_ctx: mk_u(b * max_q)?,
+        ffn_mid: mk_u(b * c.ffn_dim)?,
+        ffn_up_tmp: mk_u(b * c.ffn_dim)?,
+        ple_proj: mk_u(b * ple_t)?,
+        ple_tok: mk_u(b * ple_t)?,
+        inp_ple: mk_u(b * ple_t)?,
+        ple_gate: mk_u(b * c.ple_dim.max(1))?,
+        split_m: mk_z(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
+        split_l: mk_z(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
+        split_o: mk_z(c.num_q_heads * SPLITKV_MAX_SPLITS * max_hd)?,
+        logits: mk_u(c.vocab_size)?,
+        batch_logits: mk_u(4)?,
+        batch_logits_slots: 0,
+        argmax_s1_vals: mk_z(256)?,
+        argmax_s1_idxs: mk_z(256)?,
+        argmax_out: mk_z(MAX_BATCH_DECODE_TOKENS)?,
+        seg_token_ids: mk_z(4)?,
         seg_token_cap: 4,
-        seg_ple_tok: mk_s(4)?,
+        seg_ple_tok: mk_z(4)?,
         seg_ple_cap: 4,
     };
     Ok((

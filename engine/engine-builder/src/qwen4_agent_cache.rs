@@ -21,7 +21,7 @@ use tensvode_metal_core::{MetalResidentQwen4Session, Qwen4PrefixSnapshot};
 /// Default maximum number of GPU hybrid prefix snapshots retained in the LRU cache
 /// (overridable via `TV_PREFIX_CACHE_SLOTS`, clamped to `2..=64`).
 #[allow(dead_code)]
-pub(crate) const MAX_PREFIX_SNAPSHOTS: usize = 8;
+pub(crate) const MAX_PREFIX_SNAPSHOTS: usize = 16;
 /// Minimum contiguous prefix token length eligible for snapshot capture or restore.
 #[allow(dead_code)]
 pub(crate) const MIN_PREFIX_MATCH_LEN: usize = 16;
@@ -454,10 +454,18 @@ pub(crate) struct Qwen4PrefixLruCache {
 impl Qwen4PrefixLruCache {
     #[must_use]
     pub(crate) fn new() -> Self {
+        Self::with_limits(
+            crate::qwen4_prefix_cache::prefix_cache_max_slots(),
+            crate::qwen4_prefix_cache::prefix_cache_max_bytes(),
+        )
+    }
+
+    #[must_use]
+    pub(crate) fn with_limits(max_slots: usize, max_bytes: usize) -> Self {
         let env_snap = tensvode_model_ir::EnvSnapshot::capture_from_process();
         let fp = format!("qwen4exp-resident-v2-{}", &env_snap.digest[..16]);
         Self {
-            l1: crate::qwen4_prefix_cache::BoundedPrefixLruCache::new(),
+            l1: crate::qwen4_prefix_cache::BoundedPrefixLruCache::with_limits(max_slots, max_bytes),
             ssd_bridge: Qwen4SsdKvBridge::open_from_env(&fp),
         }
     }

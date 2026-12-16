@@ -53,6 +53,14 @@ Live-updated hardware benchmark ledger for Tensvode. Every measurement is groupe
 | :--- | :--- | :---: | :---: |
 | **`SmolLM2-135M-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`673.95 tok/s`** | `1.5 ms/tok` |
 | **`Qwen2.5-0.5B-Instruct`** | `Q4_0` + `INT8-KV` Resident Metal | **`502.55 tok/s`** | `43.4 ms` TTFT |
+| **`HY-MT1.5-1.8B`** (`Q4_K_M`, 1M ctx) | `metal-hunyuan-dense` | **`292.5 tok/s`** | `14.7 ms` 2-ctx TTFT |
+| **`Gemma 4 E2B`** (`Q4_0`, 1M ctx) | `metal-gemma4` (1-slot / 4-stream batch) | **`224.4` / `323.5 tok/s`** | `18.6 ms` warm / `68.5 ms` 4-way max |
+| **`Qwen3-4B`** (`Q4_K_M`, 1M ctx) | `metal-qwen3` (1-slot / 4-stream batch) | **`156.6` / `136.6 tok/s`** | `39.3 ms` warm / `269.5 ms` 4-way max |
+| **`Qwen3.5-4B`** (`Q4_K_M`, 1M ctx) | `metal-qwen4` (1-slot / 4-stream batch) | **`140.8` / `115.8 tok/s`** | `58.2 ms` warm / `462.1 ms` 4-way max |
+| **`Gemma 4 E4B`** (`Q4_0`, 1M ctx) | `metal-gemma4` (1-slot / 4-stream batch) | **`135.6` / `146.5 tok/s`** | `43.0 ms` warm / `221.9 ms` 4-way max |
+| **`HY-MT1.5-7B`** (`Q4_K_M`, 1M ctx) | `metal-hunyuan-dense` (1-slot / 4-stream batch) | **`101.3` / `104.8 tok/s`** | `40.6 ms` 2-ctx / `274.6 ms` 4-way max |
+
+See [VOICE_TV_BENCHMARK_1M.md](VOICE_TV_BENCHMARK_1M.md) for the complete 8-model single-stream comparison against `llama-bench`, 80-sentence CT-12 / ZH↔RU live translation accuracy, and 4-stream concurrent scaling (`batch=1/2/4`, 1M context, `32/32` byte-exact determinism).
 
 ---
 
