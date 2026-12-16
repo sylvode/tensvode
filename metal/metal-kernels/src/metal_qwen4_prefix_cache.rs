@@ -74,6 +74,7 @@ mod imp {
     use crate::metal_gpu_exec::imp::{alloc_shared_buffer, check_command_buffer_status};
     use crate::metal_qwen4_resident::MetalResidentQwen4Session;
     use crate::metal_qwen4_resident::imp::{GpuAttnLayer, MtlBuf};
+    use crate::metal_qwen4_resident::metal_qwen35_dense::imp::GpuQwen35AttnLayer;
 
     fn append_mtl_buffer_bytes(
         out: &mut Vec<u8>,
@@ -205,32 +206,54 @@ mod imp {
         let mut dn_conv_bytes_per_layer = 0usize;
         let mut ple_conv_bytes_per_layer = 0usize;
 
-        for layer in &session.layers {
-            if let Some(ple) = &layer.ple {
-                if num_ple_layers == 0 {
-                    ple_conv_bytes_per_layer = ple.conv_hist_bytes;
-                } else if ple.conv_hist_bytes != ple_conv_bytes_per_layer {
-                    return Err("non-uniform PLE conv_hist_bytes across layers".to_string());
-                }
-                num_ple_layers += 1;
-            }
-            match &layer.attn {
-                GpuAttnLayer::DeltaNet(dn) => {
-                    if num_deltanet_layers == 0 {
-                        dn_state_bytes_per_layer = dn.state_bytes;
-                        dn_conv_bytes_per_layer = dn.conv_hist_bytes;
-                    } else if dn.state_bytes != dn_state_bytes_per_layer
-                        || dn.conv_hist_bytes != dn_conv_bytes_per_layer
-                    {
-                        return Err(
-                            "non-uniform DeltaNet state dimensions across layers".to_string()
-                        );
+        let num_layers =
+            if let Some(rt) = &session.qwen35_dense {
+                for layer in &rt.layers {
+                    match &layer.attn {
+                        GpuQwen35AttnLayer::DeltaNet(dn) => {
+                            if num_deltanet_layers == 0 {
+                                dn_state_bytes_per_layer = dn.state_bytes;
+                                dn_conv_bytes_per_layer = dn.conv_hist_bytes;
+                            } else if dn.state_bytes != dn_state_bytes_per_layer
+                                || dn.conv_hist_bytes != dn_conv_bytes_per_layer
+                            {
+                                return Err("non-uniform DeltaNet state dimensions across layers"
+                                    .to_string());
+                            }
+                            num_deltanet_layers += 1;
+                        }
+                        GpuQwen35AttnLayer::FullAttn(_) => num_full_attn_layers += 1,
                     }
-                    num_deltanet_layers += 1;
                 }
-                GpuAttnLayer::FullAttn(_) => num_full_attn_layers += 1,
-            }
-        }
+                rt.layers.len()
+            } else {
+                for layer in &session.layers {
+                    if let Some(ple) = &layer.ple {
+                        if num_ple_layers == 0 {
+                            ple_conv_bytes_per_layer = ple.conv_hist_bytes;
+                        } else if ple.conv_hist_bytes != ple_conv_bytes_per_layer {
+                            return Err("non-uniform PLE conv_hist_bytes across layers".to_string());
+                        }
+                        num_ple_layers += 1;
+                    }
+                    match &layer.attn {
+                        GpuAttnLayer::DeltaNet(dn) => {
+                            if num_deltanet_layers == 0 {
+                                dn_state_bytes_per_layer = dn.state_bytes;
+                                dn_conv_bytes_per_layer = dn.conv_hist_bytes;
+                            } else if dn.state_bytes != dn_state_bytes_per_layer
+                                || dn.conv_hist_bytes != dn_conv_bytes_per_layer
+                            {
+                                return Err("non-uniform DeltaNet state dimensions across layers"
+                                    .to_string());
+                            }
+                            num_deltanet_layers += 1;
+                        }
+                        GpuAttnLayer::FullAttn(_) => num_full_attn_layers += 1,
+                    }
+                }
+                session.layers.len()
+            };
 
         let kv_slice_bytes_per_head = prefix_len
             .checked_mul(session.config.full_attn_head_dim)
@@ -251,7 +274,7 @@ mod imp {
             .ok_or_else(|| "overflow computing FullAttn KV snapshot size".to_string())?;
 
         Ok(SessionStateLayout {
-            num_layers: session.layers.len(),
+            num_layers,
             num_deltanet_layers,
             num_full_attn_layers,
             num_ple_layers,
@@ -442,43 +465,84 @@ mod imp {
                 * core::mem::size_of::<u16>();
             let (mut dn_state_off, mut dn_conv_off, mut ple_conv_off, mut fa_kv_off) = (0, 0, 0, 0);
 
-            for layer in &self.layers {
-                if let Some(ple) = &layer.ple {
-                    if let Some(sb) = &bufs.ple_conv_hists {
-                        copy_dir(&ple.conv_hist, 0, sb, ple_conv_off, ple.conv_hist_bytes);
+            if let Some(rt) = &self.qwen35_dense {
+                for layer in &rt.layers {
+                    match &layer.attn {
+                        GpuQwen35AttnLayer::DeltaNet(dn) => {
+                            if let Some(sb) = &bufs.dn_states {
+                                copy_dir(&dn.state, 0, sb, dn_state_off, dn.state_bytes);
+                            }
+                            if let Some(sb) = &bufs.dn_conv_hists {
+                                copy_dir(&dn.conv_hist, 0, sb, dn_conv_off, dn.conv_hist_bytes);
+                            }
+                            dn_state_off += dn.state_bytes;
+                            dn_conv_off += dn.conv_hist_bytes;
+                        }
+                        GpuQwen35AttnLayer::FullAttn(fa) => {
+                            if let (Some(sk), Some(sv)) = (&bufs.fa_k_prefixes, &bufs.fa_v_prefixes)
+                            {
+                                for kvh in 0..self.config.full_attn_kv_heads {
+                                    let sess_off = kvh * kv_head_stride;
+                                    copy_dir(
+                                        &fa.k_cache,
+                                        sess_off,
+                                        sk,
+                                        fa_kv_off,
+                                        kv_slice_bytes_per_head,
+                                    );
+                                    copy_dir(
+                                        &fa.v_cache,
+                                        sess_off,
+                                        sv,
+                                        fa_kv_off,
+                                        kv_slice_bytes_per_head,
+                                    );
+                                    fa_kv_off += kv_slice_bytes_per_head;
+                                }
+                            }
+                        }
                     }
-                    ple_conv_off += ple.conv_hist_bytes;
                 }
-                match &layer.attn {
-                    GpuAttnLayer::DeltaNet(dn) => {
-                        if let Some(sb) = &bufs.dn_states {
-                            copy_dir(&dn.state, 0, sb, dn_state_off, dn.state_bytes);
+            } else {
+                for layer in &self.layers {
+                    if let Some(ple) = &layer.ple {
+                        if let Some(sb) = &bufs.ple_conv_hists {
+                            copy_dir(&ple.conv_hist, 0, sb, ple_conv_off, ple.conv_hist_bytes);
                         }
-                        if let Some(sb) = &bufs.dn_conv_hists {
-                            copy_dir(&dn.conv_hist, 0, sb, dn_conv_off, dn.conv_hist_bytes);
-                        }
-                        dn_state_off += dn.state_bytes;
-                        dn_conv_off += dn.conv_hist_bytes;
+                        ple_conv_off += ple.conv_hist_bytes;
                     }
-                    GpuAttnLayer::FullAttn(fa) => {
-                        if let (Some(sk), Some(sv)) = (&bufs.fa_k_prefixes, &bufs.fa_v_prefixes) {
-                            for kvh in 0..self.config.full_attn_kv_heads {
-                                let sess_off = kvh * kv_head_stride;
-                                copy_dir(
-                                    &fa.k_cache,
-                                    sess_off,
-                                    sk,
-                                    fa_kv_off,
-                                    kv_slice_bytes_per_head,
-                                );
-                                copy_dir(
-                                    &fa.v_cache,
-                                    sess_off,
-                                    sv,
-                                    fa_kv_off,
-                                    kv_slice_bytes_per_head,
-                                );
-                                fa_kv_off += kv_slice_bytes_per_head;
+                    match &layer.attn {
+                        GpuAttnLayer::DeltaNet(dn) => {
+                            if let Some(sb) = &bufs.dn_states {
+                                copy_dir(&dn.state, 0, sb, dn_state_off, dn.state_bytes);
+                            }
+                            if let Some(sb) = &bufs.dn_conv_hists {
+                                copy_dir(&dn.conv_hist, 0, sb, dn_conv_off, dn.conv_hist_bytes);
+                            }
+                            dn_state_off += dn.state_bytes;
+                            dn_conv_off += dn.conv_hist_bytes;
+                        }
+                        GpuAttnLayer::FullAttn(fa) => {
+                            if let (Some(sk), Some(sv)) = (&bufs.fa_k_prefixes, &bufs.fa_v_prefixes)
+                            {
+                                for kvh in 0..self.config.full_attn_kv_heads {
+                                    let sess_off = kvh * kv_head_stride;
+                                    copy_dir(
+                                        &fa.k_cache,
+                                        sess_off,
+                                        sk,
+                                        fa_kv_off,
+                                        kv_slice_bytes_per_head,
+                                    );
+                                    copy_dir(
+                                        &fa.v_cache,
+                                        sess_off,
+                                        sv,
+                                        fa_kv_off,
+                                        kv_slice_bytes_per_head,
+                                    );
+                                    fa_kv_off += kv_slice_bytes_per_head;
+                                }
                             }
                         }
                     }
@@ -520,9 +584,13 @@ mod imp {
             };
             self.blit_prefix_state(&bufs, layout.kv_slice_bytes_per_head, true)?;
 
+            let conv_step = self
+                .qwen35_dense
+                .as_ref()
+                .map_or(self.conv_step, |rt| rt.conv_step);
             Ok(Qwen4PrefixSnapshot {
                 prefix_len,
-                conv_step: self.conv_step,
+                conv_step,
                 domain_id,
                 layout,
                 bufs,
@@ -564,7 +632,14 @@ mod imp {
                 mtp.reset_kv_cache();
             }
             self.blit_prefix_state(&snap.bufs, snap.layout.kv_slice_bytes_per_head, false)?;
-            self.conv_step = snap.conv_step;
+            if let Some(rt) = &mut self.qwen35_dense {
+                rt.conv_step = snap.conv_step;
+                if snap.prefix_len > rt.kv_high_water_pos {
+                    rt.kv_high_water_pos = snap.prefix_len;
+                }
+            } else {
+                self.conv_step = snap.conv_step;
+            }
             Ok(())
         }
 

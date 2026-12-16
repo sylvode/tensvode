@@ -3,6 +3,9 @@
 use crate::metal_qwen4_resident_types::validate_upload;
 pub use crate::metal_qwen4_resident_types::*;
 
+#[path = "metal_qwen35_dense.rs"]
+pub(crate) mod metal_qwen35_dense;
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
 pub(crate) mod imp {
@@ -67,7 +70,7 @@ pub(crate) mod imp {
     }
 
     impl QuantPsoTable {
-        fn load(
+        pub(crate) fn load(
             device: &ProtocolObject<dyn MTLDevice>,
             lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
             prefix: &str,
@@ -476,6 +479,7 @@ pub(crate) mod imp {
         pub(crate) conv_step: usize,
         pub(crate) mtp: Option<crate::metal_qwen4_mtp::MtpResidentGpuState>,
         pub(crate) prefill16: Option<crate::metal_qwen4_prefill16::imp::Prefill16State>,
+        pub(crate) qwen35_dense: Option<super::metal_qwen35_dense::imp::Qwen35DenseRuntime>,
     }
 
     // SAFETY: All Metal buffers and pipelines are owned exclusively by this session and
@@ -813,6 +817,7 @@ pub(crate) mod imp {
                 conv_step: 0,
                 mtp: None,
                 prefill16: None,
+                qwen35_dense: None,
             })
         }
 
@@ -826,6 +831,9 @@ pub(crate) mod imp {
         /// (K + V payloads plus scale buffers when quantized).
         #[must_use]
         pub fn total_kv_cache_bytes(&self) -> usize {
+            if let Some(d) = &self.qwen35_dense {
+                return d.total_kv_cache_bytes();
+            }
             self.layers
                 .iter()
                 .map(|layer| match &layer.attn {
@@ -838,6 +846,10 @@ pub(crate) mod imp {
         /// Resets all GPU-resident recurrent states (DeltaNet state + conv1d history,
         /// PLE dilated conv1d history, FullAttn KV caches, and MTP KV cache) and resets sequence step to 0.
         pub fn reset_state(&mut self) {
+            if let Some(d) = &mut self.qwen35_dense {
+                d.reset_state();
+                return;
+            }
             for layer in &self.layers {
                 if let Some(ple) = &layer.ple {
                     zero_shared_buffer(&ple.conv_hist, ple.conv_hist_bytes);
@@ -873,6 +885,9 @@ pub(crate) mod imp {
             ple_emb: Option<&[f32]>,
             pos: usize,
         ) -> Result<u32, String> {
+            if let Some(d) = &mut self.qwen35_dense {
+                return d.step_token_argmax(token_embd, pos);
+            }
             self.run_step(token_embd, ple_emb, pos, false, true)?;
             read_shared_u32_scalar(&self.scratch.argmax_out)
                 .map_err(|e| format!("read argmax scalar: {e}"))
@@ -886,6 +901,9 @@ pub(crate) mod imp {
             ple_emb: Option<&[f32]>,
             pos: usize,
         ) -> Result<Vec<f32>, String> {
+            if let Some(d) = &mut self.qwen35_dense {
+                return d.step_token_logits(token_embd, pos);
+            }
             self.run_step(token_embd, ple_emb, pos, false, false)?;
             read_shared_output_buffer(&self.scratch.logits, self.config.vocab_size)
                 .map_err(|e| format!("read logits buffer: {e}"))
@@ -899,6 +917,9 @@ pub(crate) mod imp {
             ple_emb: Option<&[f32]>,
             pos: usize,
         ) -> Result<(), String> {
+            if let Some(d) = &mut self.qwen35_dense {
+                return d.step_token_prefill_only(token_embd, pos);
+            }
             self.run_step(token_embd, ple_emb, pos, true, false)
         }
 
@@ -1001,16 +1022,8 @@ pub(crate) mod imp {
                     core::mem::size_of::<Q4rGemvParams>(),
                     3,
                 )),
-                MtlSize {
-                    width: rows.div_ceil(4),
-                    height: 1,
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 32,
-                    height: 4,
-                    depth: 1,
-                },
+                mtl_sz(rows.div_ceil(4), 1),
+                mtl_sz(32, 4),
             );
         }
 
@@ -1195,16 +1208,8 @@ pub(crate) mod imp {
                     core::mem::size_of::<Q4aHcParams>(),
                     3,
                 )),
-                MtlSize {
-                    width: hc_dim.div_ceil(256),
-                    height: 1,
-                    depth: 1,
-                },
-                MtlSize {
-                    width: 256,
-                    height: 1,
-                    depth: 1,
-                },
+                mtl_sz(hc_dim.div_ceil(256), 1),
+                mtl_sz(256, 1),
             );
         }
 
@@ -1896,7 +1901,7 @@ pub(crate) mod imp {
 }
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
-mod imp {
+pub(crate) mod imp {
     use super::{Qwen4ModelUpload, validate_upload};
     use crate::metal_qwen4_kv_sparse_wire::KvStorageMode;
 

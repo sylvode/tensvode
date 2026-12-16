@@ -574,6 +574,15 @@ impl Inkling2GgufEngine {
         &self.meta
     }
 
+    /// Returns the exact token count for `prompt` using the loaded GGUF tokenizer.
+    #[must_use]
+    pub fn count_prompt_tokens(&self, prompt: &str) -> Option<usize> {
+        self.tokenizer
+            .encode_bytes(prompt.as_bytes(), Some(prompt))
+            .ok()
+            .map(|e| e.tokens.len().max(1))
+    }
+
     /// Returns the active logical maximum context length in tokens (default 500K).
     #[must_use]
     pub fn max_context_length(&self) -> usize {

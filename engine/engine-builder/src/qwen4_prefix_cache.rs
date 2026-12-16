@@ -3,19 +3,45 @@
 //!
 //! Every cached prefix entry is keyed by `(domain_id, context_digest, tokens)` so changing
 //! tenant domain, model weights, active snapshot, execution plan, or adapter NEVER hits a
-//! stale prefix entry. Eviction enforces BOTH entry-count (`MAX_PREFIX_SNAPSHOTS`) and
-//! real snapshot byte-budget (`TV_QWEN4_PREFIX_CACHE_MAX_BYTES`, default 512 MiB), calling
-//! explicit zeroization on every replacement, eviction, oversize refusal, and drop.
+//! stale prefix entry. Eviction enforces BOTH entry-count (`TV_PREFIX_CACHE_SLOTS`, default
+//! `MAX_PREFIX_SNAPSHOTS = 8`) and real snapshot byte-budget (`TV_QWEN4_PREFIX_CACHE_MAX_BYTES`,
+//! default 512 MiB) using two-tier LRU (ephemeral leaf snapshots are ALWAYS evicted before
+//! pinned system/turn boundaries), calling explicit zeroization on every replacement, eviction,
+//! oversize refusal, and drop.
 
 use crate::qwen4_agent_cache::{
     MAX_PREFIX_SNAPSHOTS, MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, active_isolation_domain_id,
+    find_reusable_prefix_boundary, find_second_to_last_im_end_boundary,
 };
+use tensvode_core_traits::Tokenizer;
 
 /// Default byte budget for in-RAM/GPU Qwen4 prefix snapshot LRU caches (`512 MiB`).
 pub(crate) const DEFAULT_MAX_PREFIX_CACHE_BYTES: usize = 512 * 1024 * 1024;
+/// Minimum allowed L1 prefix cache slot capacity via `TV_PREFIX_CACHE_SLOTS`.
+pub(crate) const MIN_PREFIX_CACHE_SLOTS: usize = 2;
+/// Maximum allowed L1 prefix cache slot capacity via `TV_PREFIX_CACHE_SLOTS`.
+pub(crate) const MAX_PREFIX_CACHE_SLOTS: usize = 64;
 
 /// Explicit sentinel `cache_context_digest` disabling cross-request prefix cache reuse.
 pub(crate) const UNBOUND_CACHE_CONTEXT_SENTINEL: &str = "__tv_unbound_no_cache__";
+
+fn parse_prefix_cache_slots(raw: &str) -> Option<usize> {
+    raw.trim()
+        .parse::<usize>()
+        .ok()
+        .map(|n| n.clamp(MIN_PREFIX_CACHE_SLOTS, MAX_PREFIX_CACHE_SLOTS))
+}
+
+/// Resolves configured prefix cache slot capacity from `TV_PREFIX_CACHE_SLOTS`
+/// (clamped to `2..=64`, defaulting to `MAX_PREFIX_SNAPSHOTS = 8`).
+#[must_use]
+pub(crate) fn prefix_cache_max_slots() -> usize {
+    std::env::var("TV_PREFIX_CACHE_SLOTS")
+        .ok()
+        .as_deref()
+        .and_then(parse_prefix_cache_slots)
+        .unwrap_or(MAX_PREFIX_SNAPSHOTS)
+}
 
 /// Resolves configured prefix cache byte budget from `TV_QWEN4_PREFIX_CACHE_MAX_BYTES`
 /// (defaults to `DEFAULT_MAX_PREFIX_CACHE_BYTES`).
@@ -93,6 +119,100 @@ pub(crate) fn resolve_prefix_cache_scope(
     })
 }
 
+fn resolve_single_turn_end_token_id(tokenizer: &dyn Tokenizer, tag: &str) -> Option<u32> {
+    let encoded = tokenizer.encode_bytes(tag.as_bytes(), Some(tag)).ok()?;
+    let tok = match encoded.tokens.as_slice() {
+        [single] => *single,
+        [first, second] if tokenizer.bos_token() == Some(*first) => *second,
+        _ => return None,
+    };
+    match tokenizer.token_bytes(tok) {
+        Ok(bytes) if bytes.is_empty() || bytes == tag.as_bytes() => Some(tok.0),
+        _ => None,
+    }
+}
+
+/// Resolves an exact reusable prefix token boundary from `opts.shared_prefix_hint` by
+/// tokenizing the hint and verifying `prompt_ids.starts_with(&hint_ids)` with
+/// `hint_ids.len() >= MIN_PREFIX_MATCH_LEN` and `< prompt_ids.len()`.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn resolve_shared_prefix_hint_boundary(
+    prompt_ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+    shared_prefix_hint: Option<&str>,
+) -> Option<usize> {
+    let hint = shared_prefix_hint?;
+    if hint.is_empty() {
+        return None;
+    }
+    let encoded = tokenizer.encode_bytes(hint.as_bytes(), Some(hint)).ok()?;
+    let hint_ids: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
+    let prefix_len_total = prompt_ids.len().saturating_sub(1);
+    if hint_ids.len() >= MIN_PREFIX_MATCH_LEN
+        && hint_ids.len() <= prefix_len_total
+        && prompt_ids.starts_with(&hint_ids)
+    {
+        return Some(hint_ids.len());
+    }
+    if let Some(bos) = tokenizer.bos_token() {
+        if prompt_ids.first().copied() == Some(bos.0)
+            && hint_ids.first().copied() != Some(bos.0)
+            && hint_ids.len() >= MIN_PREFIX_MATCH_LEN
+            && hint_ids.len() < prefix_len_total
+            && prompt_ids[1..].starts_with(&hint_ids)
+        {
+            return Some(hint_ids.len() + 1);
+        }
+    }
+    None
+}
+
+/// Collects sorted, deduplicated pinned reusable prefix boundaries from EOS / `<|im_end|>` /
+/// Gemma 4 `<turn|>` turn-end delimiters, `opts.shared_prefix_hint`, and `extra_boundary`.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn collect_pinned_prefix_boundaries(
+    prompt_ids: &[u32],
+    tokenizer: &dyn Tokenizer,
+    opts: &Qwen4GenerateOptions,
+    extra_boundary: Option<usize>,
+) -> Vec<usize> {
+    let prefix_len_total = prompt_ids.len().saturating_sub(1);
+    let mut turn_end_ids = Vec::with_capacity(3);
+    turn_end_ids.push(tokenizer.eos_token().0);
+    for tag in ["<|im_end|>", "<turn|>"] {
+        if let Some(id) = resolve_single_turn_end_token_id(tokenizer, tag) {
+            if !turn_end_ids.contains(&id) {
+                turn_end_ids.push(id);
+            }
+        }
+    }
+    let mut candidates = Vec::with_capacity(turn_end_ids.len() * 2 + 2);
+    for &end_id in &turn_end_ids {
+        if let Some(b) = find_reusable_prefix_boundary(prompt_ids, end_id) {
+            candidates.push(b);
+        }
+        if let Some(b) = find_second_to_last_im_end_boundary(prompt_ids, end_id) {
+            candidates.push(b);
+        }
+    }
+    if let Some(b) = resolve_shared_prefix_hint_boundary(
+        prompt_ids,
+        tokenizer,
+        opts.shared_prefix_hint.as_deref(),
+    ) {
+        candidates.push(b);
+    }
+    if let Some(b) = extra_boundary.filter(|&b| b >= MIN_PREFIX_MATCH_LEN && b <= prefix_len_total)
+    {
+        candidates.push(b);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    candidates
+}
+
 /// Trait implemented by Metal & CUDA GPU prefix snapshots for real byte accounting and
 /// explicit buffer zeroization on eviction or drop.
 pub(crate) trait PrefixSnapshotHandle {
@@ -108,10 +228,12 @@ struct BoundedPrefixEntry<S: PrefixSnapshotHandle> {
     snapshot: S,
     snapshot_bytes: usize,
     last_use_tick: u64,
+    is_pinned_boundary: bool,
 }
 
 /// Bounded LRU cache of prefix snapshots scoped by `(domain_id, context_digest)` with both
-/// entry-count and real byte-budget caps plus guaranteed zeroization on eviction/drop (`TV-26`).
+/// entry-count and real byte-budget caps, two-tier pinned boundary protection, and guaranteed
+/// zeroization on eviction/drop (`TV-26`).
 pub(crate) struct BoundedPrefixLruCache<S: PrefixSnapshotHandle> {
     entries: Vec<BoundedPrefixEntry<S>>,
     max_entries: usize,
@@ -124,7 +246,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
     #[must_use]
     #[allow(dead_code)]
     pub(crate) fn new() -> Self {
-        Self::with_limits(MAX_PREFIX_SNAPSHOTS, prefix_cache_max_bytes())
+        Self::with_limits(prefix_cache_max_slots(), prefix_cache_max_bytes())
     }
 
     #[must_use]
@@ -206,15 +328,69 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         ))
     }
 
-    /// Inserts a snapshot into the bounded LRU cache, evicting and zeroizing the oldest entries
-    /// until both `max_entries` and `max_bytes` constraints are satisfied.
+    /// Two-tier LRU eviction: always evicts the oldest non-pinned (`!is_pinned_boundary`)
+    /// ephemeral entry first under entry-count or byte-budget pressure; only evicts the oldest
+    /// pinned boundary entry when zero non-pinned entries remain.
+    fn evict_if_needed(&mut self, incoming_bytes: usize) {
+        while self.entries.len() >= self.max_entries
+            || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
+        {
+            let evict_idx = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_pinned_boundary)
+                .min_by_key(|(_, e)| e.last_use_tick)
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, e)| e.last_use_tick)
+                })
+                .map(|(idx, _)| idx);
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            let mut evicted = self.entries.swap_remove(idx);
+            self.total_bytes = self.total_bytes.saturating_sub(evicted.snapshot_bytes);
+            evicted.snapshot.zeroize_snapshot();
+        }
+    }
+
+    /// Inserts an ephemeral (non-pinned) snapshot into the bounded LRU cache, evicting and
+    /// zeroizing entries until both `max_entries` and `max_bytes` constraints are satisfied.
+    #[allow(dead_code)]
     pub(crate) fn insert(
         &mut self,
         domain_id: u64,
         context_digest: String,
         tokens: Vec<u32>,
         prev_tokens_tail: Vec<u32>,
+        snapshot: S,
+    ) {
+        self.insert_with_priority(
+            domain_id,
+            context_digest,
+            tokens,
+            prev_tokens_tail,
+            snapshot,
+            false,
+        );
+    }
+
+    /// Inserts a snapshot into the bounded LRU cache with explicit pinned-boundary priority.
+    ///
+    /// Pinned boundary entries (`is_pinned_boundary = true`, e.g., system prompt or turn
+    /// boundaries) are protected by two-tier LRU eviction so alternating voice/chat directions
+    /// never mutually evict each other's reusable system prompt KV snapshots.
+    pub(crate) fn insert_with_priority(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        tokens: Vec<u32>,
+        prev_tokens_tail: Vec<u32>,
         mut snapshot: S,
+        is_pinned_boundary: bool,
     ) {
         let snap_bytes = snapshot.approx_bytes();
         // If a single snapshot exceeds the configured byte budget, zeroize immediately and skip.
@@ -227,29 +403,20 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         let now = self.tick;
 
         // Remove existing exact entry first so byte accounting and eviction are uniform.
-        if let Some(pos) = self.entries.iter().position(|e| {
+        // Preserve pinned status if the exact prefix was already pinned as a reusable boundary.
+        let effective_pinned = if let Some(pos) = self.entries.iter().position(|e| {
             e.domain_id == domain_id && e.context_digest == context_digest && e.tokens == tokens
         }) {
             let mut old = self.entries.swap_remove(pos);
+            let was_pinned = old.is_pinned_boundary;
             self.total_bytes = self.total_bytes.saturating_sub(old.snapshot_bytes);
             old.snapshot.zeroize_snapshot();
-        }
+            is_pinned_boundary || was_pinned
+        } else {
+            is_pinned_boundary
+        };
 
-        while self.entries.len() >= self.max_entries
-            || self.total_bytes.saturating_add(snap_bytes) > self.max_bytes
-        {
-            let Some((evict_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.last_use_tick)
-            else {
-                break;
-            };
-            let mut evicted = self.entries.swap_remove(evict_idx);
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.snapshot_bytes);
-            evicted.snapshot.zeroize_snapshot();
-        }
+        self.evict_if_needed(snap_bytes);
 
         self.total_bytes = self.total_bytes.saturating_add(snap_bytes);
         self.entries.push(BoundedPrefixEntry {
@@ -260,6 +427,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
             snapshot,
             snapshot_bytes: snap_bytes,
             last_use_tick: now,
+            is_pinned_boundary: effective_pinned,
         });
     }
 }
@@ -402,5 +570,296 @@ mod tests {
 
         // Cache disabled env turns off caching unconditionally.
         assert!(resolve_prefix_cache_scope(&scoped_opts, "model-fp-1", false, false).is_none());
+    }
+
+    #[test]
+    fn voice_dual_prefix_bidirectional_alternating_never_evicts_either_system_prompt() {
+        assert_eq!(MAX_PREFIX_SNAPSHOTS, 8);
+        assert_eq!(parse_prefix_cache_slots("0"), Some(2));
+        assert_eq!(parse_prefix_cache_slots("1"), Some(2));
+        assert_eq!(parse_prefix_cache_slots("12"), Some(12));
+        assert_eq!(parse_prefix_cache_slots("999"), Some(64));
+        assert_eq!(parse_prefix_cache_slots("invalid"), None);
+
+        let mut cache: BoundedPrefixLruCache<TrackedSnap> =
+            BoundedPrefixLruCache::with_limits(MAX_PREFIX_SNAPSHOTS, 1024 * 1024);
+
+        // Outgoing zh->en fixed system prompt (200 tokens) and Incoming en->zh (220 tokens).
+        let sys_zh_en: Vec<u32> = (1_000..1_200).collect();
+        let sys_en_zh: Vec<u32> = (2_000..2_220).collect();
+        assert_eq!(sys_zh_en.len(), 200);
+        assert_eq!(sys_en_zh.len(), 220);
+
+        let mut sys_zh_en_zeroized: Option<Arc<AtomicBool>> = None;
+        let mut sys_en_zh_zeroized: Option<Arc<AtomicBool>> = None;
+        let mut warm_hits = 0_usize;
+
+        // Alternate across 30 unique user utterances (turns 0..30).
+        // Turn 0 is cold zh->en, Turn 1 is cold en->zh, Turns 2..30 (28 turns) MUST all hit L1!
+        for turn in 0..30_usize {
+            let is_outgoing = turn % 2 == 0;
+            let (sys_prompt, expected_len, tag) = if is_outgoing {
+                (&sys_zh_en, 200_usize, 11_u8)
+            } else {
+                (&sys_en_zh, 220_usize, 22_u8)
+            };
+
+            let mut full_prompt = sys_prompt.clone();
+            let utt_base = 50_000_u32 + (turn as u32) * 100;
+            full_prompt.extend(utt_base..(utt_base + 24));
+            let leaf_prefix = full_prompt[..full_prompt.len() - 1].to_vec();
+
+            let hit = cache.find_best_prefix(7, "voice-ctx-v1", &full_prompt);
+            if turn < 2 {
+                assert!(hit.is_none(), "initial cold turn {turn} should miss");
+                let (sys_snap, sys_z) = TrackedSnap::new(tag, 4_096);
+                if is_outgoing {
+                    sys_zh_en_zeroized = Some(sys_z);
+                } else {
+                    sys_en_zh_zeroized = Some(sys_z);
+                }
+                cache.insert_with_priority(
+                    7,
+                    "voice-ctx-v1".into(),
+                    sys_prompt.clone(),
+                    sys_prompt[sys_prompt.len() - 4..].to_vec(),
+                    sys_snap,
+                    true,
+                );
+            } else {
+                let (snap, _tail, matched) = hit.unwrap();
+                assert_eq!(
+                    matched, expected_len,
+                    "warm alternating turn {turn} must hit exact system prompt boundary"
+                );
+                assert_eq!(snap.payload[0], tag);
+                warm_hits += 1;
+            }
+
+            // Every utterance also inserts an ephemeral full-prompt leaf snapshot.
+            let (leaf_snap, _leaf_z) = TrackedSnap::new(99, 4_608);
+            cache.insert_with_priority(
+                7,
+                "voice-ctx-v1".into(),
+                leaf_prefix.clone(),
+                leaf_prefix[leaf_prefix.len() - 4..].to_vec(),
+                leaf_snap,
+                false,
+            );
+            assert!(cache.len() <= MAX_PREFIX_SNAPSHOTS);
+        }
+
+        assert_eq!(warm_hits, 28, "all 28 alternating warm turns must hit L1");
+        assert!(
+            !sys_zh_en_zeroized.unwrap().load(Ordering::SeqCst),
+            "zh->en pinned system prompt must NEVER be evicted"
+        );
+        assert!(
+            !sys_en_zh_zeroized.unwrap().load(Ordering::SeqCst),
+            "en->zh pinned system prompt must NEVER be evicted"
+        );
+    }
+
+    #[test]
+    fn voice_dual_prefix_byte_budget_evicts_ephemeral_leaves_before_pinned_system_boundaries() {
+        // Tight byte budget: fits 2 pinned system prompts (400 + 400 = 800) + 1 leaf (350) = 1150 <= 1200,
+        // but CANNOT fit 2 leaves at the same time (800 + 350 + 350 = 1500 > 1200).
+        let mut cache: BoundedPrefixLruCache<TrackedSnap> =
+            BoundedPrefixLruCache::with_limits(8, 1_200);
+
+        let sys_a: Vec<u32> = (100..300).collect();
+        let sys_b: Vec<u32> = (500..720).collect();
+        let (sa, za) = TrackedSnap::new(1, 400);
+        let (sb, zb) = TrackedSnap::new(2, 400);
+        cache.insert_with_priority(1, "voice".into(), sys_a.clone(), vec![299], sa, true);
+        cache.insert_with_priority(1, "voice".into(), sys_b.clone(), vec![719], sb, true);
+        assert_eq!(cache.total_bytes(), 800);
+
+        // Insert 10 consecutive ephemeral leaves (350 bytes each). Each new leaf MUST evict
+        // the previous ephemeral leaf while BOTH pinned system prompts remain resident.
+        let mut leaf_flags = Vec::new();
+        for i in 0..10_u32 {
+            let mut leaf = if i % 2 == 0 {
+                sys_a.clone()
+            } else {
+                sys_b.clone()
+            };
+            leaf.extend((9_000 + i * 32)..(9_020 + i * 32));
+            let (sl, zl) = TrackedSnap::new(50 + i as u8, 350);
+            leaf_flags.push(zl);
+            cache.insert_with_priority(1, "voice".into(), leaf, vec![1], sl, false);
+
+            assert!(!za.load(Ordering::SeqCst), "pinned sys_a evicted at i={i}");
+            assert!(!zb.load(Ordering::SeqCst), "pinned sys_b evicted at i={i}");
+            assert_eq!(cache.len(), 3);
+            assert_eq!(cache.total_bytes(), 1_150);
+        }
+
+        // First 9 leaves were evicted and zeroized; only the 10th leaf remains alongside A and B.
+        for (idx, flag) in leaf_flags[..9].iter().enumerate() {
+            assert!(
+                flag.load(Ordering::SeqCst),
+                "older ephemeral leaf {idx} must be evicted and zeroized"
+            );
+        }
+        assert!(!leaf_flags[9].load(Ordering::SeqCst));
+
+        // Verify both pinned system prompts still hit cleanly.
+        let mut qa = sys_a.clone();
+        qa.push(99_999);
+        let mut qb = sys_b.clone();
+        qb.push(99_999);
+        assert_eq!(cache.find_best_prefix(1, "voice", &qa).unwrap().2, 200);
+        assert_eq!(cache.find_best_prefix(1, "voice", &qb).unwrap().2, 220);
+    }
+
+    #[test]
+    fn voice_cancel_flag_helper_works() {
+        let default_opts = Qwen4GenerateOptions::new(32, 0.0);
+        assert!(!default_opts.is_cancelled());
+        assert!(default_opts.shared_prefix_hint.is_none());
+        assert!(default_opts.cancel.is_none());
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let opts = Qwen4GenerateOptions::new(32, 0.0)
+            .with_shared_prefix_hint("<|im_start|>system\nTranslate zh->en.<|im_end|>\n")
+            .with_cancel_flag(Arc::clone(&flag));
+        assert_eq!(
+            opts.shared_prefix_hint.as_deref(),
+            Some("<|im_start|>system\nTranslate zh->en.<|im_end|>\n")
+        );
+        assert!(!opts.is_cancelled());
+
+        // Transitioning the shared AtomicBool must be reflected immediately across clones.
+        let cloned = opts.clone();
+        flag.store(true, Ordering::Release);
+        assert!(opts.is_cancelled());
+        assert!(cloned.is_cancelled());
+
+        flag.store(false, Ordering::Release);
+        assert!(!opts.is_cancelled());
+    }
+
+    struct StubTurnTokenizer {
+        eos_id: u32,
+        im_end_id: u32,
+        turn_end_id: u32,
+    }
+
+    impl Tokenizer for StubTurnTokenizer {
+        fn vocab_size(&self) -> usize {
+            512
+        }
+
+        fn eos_token(&self) -> tensvode_core_types::TokenId {
+            tensvode_core_types::TokenId(self.eos_id)
+        }
+
+        fn bos_token(&self) -> Option<tensvode_core_types::TokenId> {
+            None
+        }
+
+        fn encode_bytes(
+            &self,
+            raw: &[u8],
+            _as_utf8_text: Option<&str>,
+        ) -> tensvode_core_error::CoreResult<tensvode_core_traits::EncodedInput> {
+            let mut tokens = Vec::new();
+            let mut pos = 0_usize;
+            while pos < raw.len() {
+                if raw[pos..].starts_with(b"<|im_end|>") {
+                    tokens.push(tensvode_core_types::TokenId(self.im_end_id));
+                    pos += b"<|im_end|>".len();
+                } else if raw[pos..].starts_with(b"<turn|>") {
+                    tokens.push(tensvode_core_types::TokenId(self.turn_end_id));
+                    pos += b"<turn|>".len();
+                } else {
+                    tokens.push(tensvode_core_types::TokenId(u32::from(raw[pos])));
+                    pos += 1;
+                }
+            }
+            Ok(tensvode_core_traits::EncodedInput {
+                tokens,
+                byte_spans: Vec::new(),
+            })
+        }
+
+        fn token_bytes(
+            &self,
+            token: tensvode_core_types::TokenId,
+        ) -> tensvode_core_error::CoreResult<&[u8]> {
+            if token.0 == self.eos_id || token.0 == self.im_end_id || token.0 == self.turn_end_id {
+                return Ok(&[]);
+            }
+            Ok(b"x")
+        }
+
+        fn decode_batch_lossy(
+            &self,
+            _tokens: &[tensvode_core_types::TokenId],
+        ) -> tensvode_core_error::CoreResult<String> {
+            Ok(String::new())
+        }
+
+        fn semantic_digest_64(&self) -> u64 {
+            0x42
+        }
+    }
+
+    #[test]
+    fn voice_pinned_boundary_collector_detects_im_end_gemma4_turn_end_and_hint() {
+        let tok = StubTurnTokenizer {
+            eos_id: 256,
+            im_end_id: 257,
+            turn_end_id: 258,
+        };
+
+        // Gemma 4 `<turn|>` boundary + explicit `shared_prefix_hint` with trailing newline.
+        let gemma_sys = "<|turn>system\nTranslate zh to en accurately.<turn|>\n";
+        let gemma_prompt = format!("{gemma_sys}<|turn>user\nNi hao<turn|>\n<|turn>model\n");
+        let gemma_ids: Vec<u32> = tok
+            .encode_bytes(gemma_prompt.as_bytes(), Some(&gemma_prompt))
+            .unwrap()
+            .tokens
+            .iter()
+            .map(|t| t.0)
+            .collect();
+        let gemma_hint_len = tok
+            .encode_bytes(gemma_sys.as_bytes(), Some(gemma_sys))
+            .unwrap()
+            .tokens
+            .len();
+        let gemma_opts = Qwen4GenerateOptions::new(32, 0.0).with_shared_prefix_hint(gemma_sys);
+        let gemma_bounds = collect_pinned_prefix_boundaries(&gemma_ids, &tok, &gemma_opts, None);
+        assert!(
+            gemma_bounds.contains(&(gemma_hint_len - 1)),
+            "must detect Gemma 4 <turn|> boundary, got {gemma_bounds:?}"
+        );
+        assert!(
+            gemma_bounds.contains(&gemma_hint_len),
+            "must detect exact shared_prefix_hint boundary, got {gemma_bounds:?}"
+        );
+
+        // Qwen4 `<|im_end|>` boundary when distinct from EOS token.
+        let qwen_sys = "<|im_start|>system\nTranslate en to zh cleanly.<|im_end|>\n";
+        let qwen_prompt = format!("{qwen_sys}<|im_start|>user\nHello<|im_end|>\n");
+        let qwen_ids: Vec<u32> = tok
+            .encode_bytes(qwen_prompt.as_bytes(), Some(&qwen_prompt))
+            .unwrap()
+            .tokens
+            .iter()
+            .map(|t| t.0)
+            .collect();
+        let qwen_hint_len = tok
+            .encode_bytes(qwen_sys.as_bytes(), Some(qwen_sys))
+            .unwrap()
+            .tokens
+            .len();
+        let qwen_opts = Qwen4GenerateOptions::new(32, 0.0).with_shared_prefix_hint(qwen_sys);
+        let qwen_bounds =
+            collect_pinned_prefix_boundaries(&qwen_ids, &tok, &qwen_opts, Some(qwen_hint_len + 3));
+        assert!(qwen_bounds.contains(&(qwen_hint_len - 1)));
+        assert!(qwen_bounds.contains(&qwen_hint_len));
+        assert!(qwen_bounds.contains(&(qwen_hint_len + 3)));
     }
 }

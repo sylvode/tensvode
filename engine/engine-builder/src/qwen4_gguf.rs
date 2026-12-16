@@ -29,7 +29,7 @@ use crate::qwen4_math::{
 };
 use crate::qwen4_mtp::{Qwen4MtpStats, Qwen4NativeMtpPredictor, run_generate_greedy_with_mtp};
 use crate::qwen4_resident_wire::{
-    ResidentBuildParams, ResidentQwen4MetalDriver, ResidentRunContext,
+    ResidentBuildParams, ResidentQwen4MetalDriver, ResidentRunContext, driver_is_qwen35_dense,
     try_build_resident_gpu_driver,
 };
 
@@ -48,7 +48,7 @@ use qwen4_budget::{
 };
 
 /// Fast header-only probe returning `true` iff `path` is a valid single or sharded GGUF
-/// artifact with `general.architecture == "qwen4exp"`.
+/// artifact with `general.architecture` in `{"qwen4exp", "qwen35", "qwen35moe"}`.
 #[must_use]
 pub fn is_qwen4exp_gguf(path: &Path) -> bool {
     let Ok(reader) = ShardedGgufReader::open(path) else {
@@ -56,7 +56,8 @@ pub fn is_qwen4exp_gguf(path: &Path) -> bool {
     };
     matches!(
         reader.metadata().get("general.architecture"),
-        Some(GgufValue::Str(arch)) if arch == "qwen4exp"
+        Some(GgufValue::Str(arch))
+            if matches!(arch.as_str(), "qwen4exp" | "qwen35" | "qwen35moe")
     )
 }
 
@@ -605,12 +606,47 @@ impl Qwen4MoeWeights {
             None
         }
     }
+    pub(crate) fn empty_dense_placeholder() -> Self {
+        let empty_mat = QuantizedGgmlMatrix {
+            in_dim: 0,
+            out_dim: 0,
+            ggml_type: tensvode_loader_gguf::GGML_TYPE_F32,
+            raw_bytes: Vec::new(),
+        };
+        let empty_slab = || {
+            Qwen4MoeSlabStorage::Resident(QuantizedGgmlMoeSlab {
+                in_dim: 0,
+                out_dim: 0,
+                num_experts: 0,
+                ggml_type: tensvode_loader_gguf::GGML_TYPE_F32,
+                raw_bytes: Vec::new(),
+            })
+        };
+        Self {
+            router: empty_mat,
+            gate_exps: empty_slab(),
+            up_exps: empty_slab(),
+            down_exps: empty_slab(),
+            shared_gate: None,
+            shared_up: None,
+            shared_down: None,
+            shared_gate_inp: None,
+        }
+    }
+}
+
+/// Dense SwiGLU FFN weights (`ffn_gate`, `ffn_up`, `ffn_down`) used by dense `qwen35` layers.
+#[derive(Clone, Debug)]
+pub(crate) struct Qwen4DenseFfnWeights {
+    pub(crate) gate_proj: QuantizedGgmlMatrix,
+    pub(crate) up_proj: QuantizedGgmlMatrix,
+    pub(crate) down_proj: QuantizedGgmlMatrix,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Qwen4LayerWeights {
-    attn_norm: Vec<f32>,
-    ffn_norm: Vec<f32>,
+    pub(crate) attn_norm: Vec<f32>,
+    pub(crate) ffn_norm: Vec<f32>,
     attn_hc_in: Option<Vec<f32>>,
     attn_hc_out: Option<Vec<f32>>,
     ffn_hc_in: Option<Vec<f32>>,
@@ -620,6 +656,7 @@ pub(crate) struct Qwen4LayerWeights {
     pub(crate) ple: Option<PleLayerWeights>,
     pub(crate) mixer: Qwen4MixerWeights,
     pub(crate) moe: Qwen4MoeWeights,
+    pub(crate) dense_ffn: Option<Qwen4DenseFfnWeights>,
 }
 
 /// Generation metrics and decoded output produced by `Qwen4ExpGgufEngine::generate_greedy`.
@@ -656,6 +693,9 @@ pub struct Qwen4ExpGgufEngine {
     head_dim: usize,
     rotary_dim: usize,
     rope_theta: f32,
+    rope_neox: bool,
+    deltanet_silu_gate: bool,
+    deltanet_grouped_k_heads: bool,
     rms_eps: f32,
     top_k: usize,
     token_embd: StreamingEmbeddingSpec,
@@ -711,11 +751,19 @@ impl Qwen4ExpGgufEngine {
         let t_load = Instant::now();
         let reader = ShardedGgufReader::open(path)?;
         let hyperparams = reader.extract_model_hyperparams()?;
-        if hyperparams.architecture != "qwen4exp" {
+        if !matches!(
+            hyperparams.architecture.as_str(),
+            "qwen4exp" | "qwen35" | "qwen35moe"
+        ) {
             return Err(CoreError::Config(
-                "Qwen4ExpGgufEngine requires general.architecture == \"qwen4exp\"",
+                "Qwen4ExpGgufEngine requires general.architecture in {\"qwen4exp\", \"qwen35\", \"qwen35moe\"}",
             ));
         }
+        let is_qwen35 = matches!(hyperparams.architecture.as_str(), "qwen35" | "qwen35moe");
+        let rope_neox = is_qwen35;
+        let deltanet_silu_gate = is_qwen35;
+        // GGUF Qwen3.5 GDN tensors are stored in `ggml_repeat` modulo order (`kh = vh % n_k_heads`).
+        let deltanet_grouped_k_heads = false;
 
         let vocab_size = hyperparams.vocab_size.ok_or(CoreError::Config(
             "unable to determine vocab_size from qwen4exp GGUF metadata",
@@ -798,6 +846,10 @@ impl Qwen4ExpGgufEngine {
             top_k,
             ple_embd.as_ref(),
             ple_config.as_ref(),
+            &output_norm,
+            rope_neox,
+            deltanet_silu_gate,
+            deltanet_grouped_k_heads,
         );
         let resident_gpu = try_build_resident_gpu_driver(
             &resident_params,
@@ -825,6 +877,9 @@ impl Qwen4ExpGgufEngine {
             head_dim,
             rotary_dim,
             rope_theta,
+            rope_neox,
+            deltanet_silu_gate,
+            deltanet_grouped_k_heads,
             rms_eps,
             top_k,
             token_embd,
@@ -951,6 +1006,10 @@ impl Qwen4ExpGgufEngine {
             preflight.expert_used_count,
             ple_embd.as_ref(),
             ple_config.as_ref(),
+            &output_norm,
+            false,
+            false,
+            false,
         );
         let resident_gpu = if allow_resident_gpu {
             try_build_resident_gpu_driver(
@@ -989,6 +1048,9 @@ impl Qwen4ExpGgufEngine {
             head_dim,
             rotary_dim,
             rope_theta,
+            rope_neox: false,
+            deltanet_silu_gate: false,
+            deltanet_grouped_k_heads: false,
             rms_eps,
             top_k: preflight.expert_used_count,
             token_embd,
@@ -1108,6 +1170,12 @@ impl Qwen4ExpGgufEngine {
                         .as_ref()
                         .map_or(0, PleLayerWeights::resident_bytes),
                 );
+            if let Some(dense) = &layer.dense_ffn {
+                extra_resident = extra_resident
+                    .saturating_add(dense.gate_proj.raw_bytes.len())
+                    .saturating_add(dense.up_proj.raw_bytes.len())
+                    .saturating_add(dense.down_proj.raw_bytes.len());
+            }
             if let Qwen4MixerWeights::GatedDeltaNet(dn) = &layer.mixer {
                 extra_resident = extra_resident
                     .saturating_add(dn.beta_alpha_proj.as_ref().map_or(0, |m| m.raw_bytes.len()))
@@ -1182,6 +1250,14 @@ impl Qwen4ExpGgufEngine {
             .tokenizer
             .encode_bytes(prompt.as_bytes(), Some(prompt))?
             .tokens)
+    }
+
+    /// Returns the exact BPE token count for `prompt` using the loaded GGUF tokenizer.
+    #[must_use]
+    pub fn count_prompt_tokens(&self, prompt: &str) -> Option<usize> {
+        self.encode_prompt_tokens(prompt)
+            .ok()
+            .map(|t| t.len().max(1))
     }
     pub(crate) fn bos_or_zero_token(&self) -> TokenId {
         self.tokenizer.bos_token().unwrap_or(TokenId(0))
@@ -1380,6 +1456,11 @@ impl Qwen4ExpGgufEngine {
             prompt_id_lists.push(ids);
         }
         if let Some(driver) = &self.resident_gpu {
+            if driver_is_qwen35_dense(driver) {
+                return Err(CoreError::Unsupported(
+                    "concurrent multi-slot batching is not supported for dense qwen35 sessions",
+                ));
+            }
             return crate::qwen4_multislot_wire::run_qwen4_multislot_batch_metal_per_slot(
                 driver,
                 &self.resident_run_ctx(),
@@ -1424,6 +1505,9 @@ impl Qwen4ExpGgufEngine {
         let mut pos = 0_usize;
         let mut last_logits = vec![0.0_f32; self.vocab_size];
         for &tok in &prompt_ids {
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
             last_logits = self.forward_token(tok, pos, &mut layer_states)?;
             pos += 1;
         }
@@ -1456,6 +1540,9 @@ impl Qwen4ExpGgufEngine {
                 )?;
             }
             while !stopped && generated_tokens.len() < max_tokens {
+                if opts.is_cancelled() {
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
                 let mut logits = self.forward_token(cur_tok, pos, &mut layer_states)?;
                 pos += 1;
                 if rep_pen > 1.0 {
@@ -1708,6 +1795,8 @@ impl Qwen4ExpGgufEngine {
                     dn_state,
                     conv_state.as_mut(),
                     self.rms_eps,
+                    self.deltanet_silu_gate,
+                    self.deltanet_grouped_k_heads,
                 )?,
                 (
                     Qwen4MixerWeights::PartialRopeGqa(gqa),
@@ -1723,6 +1812,7 @@ impl Qwen4ExpGgufEngine {
                     self.head_dim,
                     self.rotary_dim,
                     self.rope_theta,
+                    self.rope_neox,
                     self.rms_eps,
                     k_cache,
                     v_cache,
@@ -1747,7 +1837,6 @@ impl Qwen4ExpGgufEngine {
                 let h_ffn_in = mix_hc_streams(&streams, layer.ffn_hc_in.as_deref());
                 (rms_norm_f32(&h_ffn_in, &layer.ffn_norm, self.rms_eps), None)
             };
-            let next_moe = self.layers.get(layer_idx + 1).map(|l| &l.moe);
             let allowed_ids = self
                 .expert_mask
                 .as_ref()
@@ -1762,7 +1851,19 @@ impl Qwen4ExpGgufEngine {
                 layer_hidden_norm: 0.0,
             };
             let capture_trace = layer_traces.is_some();
-            let y_ffn = {
+            let y_ffn = if let Some(dense) = &layer.dense_ffn {
+                run_dense_swiglu_ffn(
+                    dense,
+                    &x_ffn,
+                    layer_idx,
+                    capture_trace.then_some(&mut single_trace),
+                )?
+            } else {
+                let next_moe = self
+                    .layers
+                    .get(layer_idx + 1)
+                    .filter(|l| l.dense_ffn.is_none())
+                    .map(|l| &l.moe);
                 let mut sched_guard = self.expert_scheduler.lock().map_err(|_| {
                     CoreError::IoError("expert_scheduler mutex poisoned".to_string())
                 })?;
@@ -1841,3 +1942,7 @@ pub use qwen4_gguf_state::{
 #[cfg(test)]
 #[path = "qwen4_gguf_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+#[path = "qwen35_dense_tests.rs"]
+mod qwen35_dense_tests;

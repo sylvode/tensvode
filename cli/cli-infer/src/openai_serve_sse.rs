@@ -2,6 +2,7 @@
 enum SseStreamMode {
     Start,
     Thinking,
+    ThinkingChannel,
     Visible,
     BufferingTool,
 }
@@ -336,13 +337,35 @@ impl<W: Write> LiveSseEmitter<'_, W> {
         Ok(())
     }
 
+    fn push_delta_cancellable(&mut self, delta: &str, cancel: &AtomicBool) -> CoreResult<()> {
+        if cancel.load(Ordering::Acquire) {
+            self.write_failed = true;
+            self.stop_heartbeat();
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
+        self.push_delta(delta)?;
+        if cancel.load(Ordering::Acquire) {
+            self.write_failed = true;
+            self.stop_heartbeat();
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
+        Ok(())
+    }
+
     fn push_delta(&mut self, delta: &str) -> CoreResult<()> {
+        if self.write_failed {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         if delta.is_empty() {
             return Ok(());
         }
         static DELTA_LOG_PATH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
         if let Some(path) = DELTA_LOG_PATH
-            .get_or_init(|| std::env::var("TV_SERVE_DELTA_LOG").ok().filter(|v| !v.is_empty()))
+            .get_or_init(|| {
+                std::env::var("TV_SERVE_DELTA_LOG")
+                    .ok()
+                    .filter(|v| !v.is_empty())
+            })
             .as_deref()
         {
             let _ = std::fs::OpenOptions::new()
@@ -377,7 +400,25 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                     if rest.starts_with("<think>") {
                         self.pending.drain(..ws + 7);
                         self.mode = SseStreamMode::Thinking;
-                    } else if "<think>".starts_with(rest) {
+                    } else if rest.starts_with(serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL) {
+                        self.pending
+                            .drain(..ws + serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL.len());
+                        self.mode = SseStreamMode::ThinkingChannel;
+                    } else if rest.starts_with(serve_voice_ext::GEMMA4_THOUGHT_OPEN) {
+                        if rest.len() == serve_voice_ext::GEMMA4_THOUGHT_OPEN.len() {
+                            break;
+                        }
+                        self.pending
+                            .drain(..ws + serve_voice_ext::GEMMA4_THOUGHT_OPEN.len());
+                        self.mode = SseStreamMode::ThinkingChannel;
+                    } else if "<think>".starts_with(rest)
+                        || serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL.starts_with(rest)
+                    {
+                        break;
+                    } else if rest.starts_with(serve_voice_ext::GEMMA4_TURN_STOP) {
+                        self.pending
+                            .drain(..ws + serve_voice_ext::GEMMA4_TURN_STOP.len());
+                    } else if serve_voice_ext::GEMMA4_TURN_STOP.starts_with(rest) {
                         break;
                     } else if self.has_tools && (rest.starts_with('{') || rest.starts_with("```")) {
                         self.mode = SseStreamMode::BufferingTool;
@@ -403,6 +444,23 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         break;
                     }
                 }
+                SseStreamMode::ThinkingChannel => {
+                    let close_tag = serve_voice_ext::GEMMA4_THOUGHT_CLOSE;
+                    if let Some(end) = self.pending.find(close_tag) {
+                        let chunk: String = self.pending.drain(..end).collect();
+                        self.pending.drain(..close_tag.len());
+                        self.emit_field("reasoning_content", &chunk)?;
+                        self.mode = SseStreamMode::Start;
+                    } else {
+                        let safe =
+                            self.pending.len() - partial_tag_suffix(&self.pending, &[close_tag]);
+                        if safe > 0 {
+                            let c: String = self.pending.drain(..safe).collect();
+                            self.emit_field("reasoning_content", &c)?;
+                        }
+                        break;
+                    }
+                }
                 SseStreamMode::Visible => {
                     let tc_pos = self.pending.find("<tool_call>");
                     let fn_pos = self
@@ -419,20 +477,65 @@ impl<W: Write> LiveSseEmitter<'_, W> {
                         .flatten()
                         .min();
                     let think_pos = self.pending.find("<think>");
-                    if let Some(idx) = tool_pos.filter(|&i| think_pos.is_none_or(|t| i < t)) {
-                        let chunk: String = self.pending.drain(..idx).collect();
-                        self.emit_field("content", &chunk)?;
-                        self.mode = SseStreamMode::BufferingTool;
-                    } else if let Some(idx) = think_pos {
-                        let chunk: String = self.pending.drain(..idx).collect();
-                        self.pending.drain(..7);
-                        self.emit_field("content", &chunk)?;
-                        self.mode = SseStreamMode::Thinking;
+                    let channel_pos = self.pending.find(serve_voice_ext::GEMMA4_THOUGHT_OPEN);
+                    let turn_pos = self.pending.find(serve_voice_ext::GEMMA4_TURN_STOP);
+                    let earliest = [tool_pos, think_pos, channel_pos, turn_pos]
+                        .into_iter()
+                        .flatten()
+                        .min();
+                    if let Some(idx) = earliest {
+                        if turn_pos == Some(idx) {
+                            let chunk: String = self.pending.drain(..idx).collect();
+                            self.pending
+                                .drain(..serve_voice_ext::GEMMA4_TURN_STOP.len());
+                            self.emit_field("content", &chunk)?;
+                        } else if tool_pos == Some(idx) {
+                            let chunk: String = self.pending.drain(..idx).collect();
+                            self.emit_field("content", &chunk)?;
+                            self.mode = SseStreamMode::BufferingTool;
+                        } else if think_pos == Some(idx) {
+                            let chunk: String = self.pending.drain(..idx).collect();
+                            self.pending.drain(..7);
+                            self.emit_field("content", &chunk)?;
+                            self.mode = SseStreamMode::Thinking;
+                        } else {
+                            let chunk: String = self.pending.drain(..idx).collect();
+                            self.emit_field("content", &chunk)?;
+                            if self
+                                .pending
+                                .starts_with(serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL)
+                            {
+                                self.pending
+                                    .drain(..serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL.len());
+                                self.mode = SseStreamMode::ThinkingChannel;
+                            } else if self.pending.len()
+                                == serve_voice_ext::GEMMA4_THOUGHT_OPEN.len()
+                            {
+                                break;
+                            } else {
+                                self.pending
+                                    .drain(..serve_voice_ext::GEMMA4_THOUGHT_OPEN.len());
+                                self.mode = SseStreamMode::ThinkingChannel;
+                            }
+                        }
                     } else {
                         let tags: &[&str] = if self.has_tools {
-                            &["<tool_call>", "<function=", "{{{", "{\"name\":", "<think>"]
+                            &[
+                                "<tool_call>",
+                                "<function=",
+                                "{{{",
+                                "{\"name\":",
+                                "<think>",
+                                serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL,
+                                serve_voice_ext::GEMMA4_TURN_STOP,
+                            ]
                         } else {
-                            &["<tool_call>", "<think>"]
+                            &[
+                                "<tool_call>",
+                                "<think>",
+                                serve_voice_ext::GEMMA4_THOUGHT_OPEN_NL,
+                                serve_voice_ext::GEMMA4_TURN_STOP,
+                            ]
                         };
                         let safe = self.pending.len() - partial_tag_suffix(&self.pending, tags);
                         if safe > 0 {
@@ -453,12 +556,19 @@ impl<W: Write> LiveSseEmitter<'_, W> {
             return;
         }
         if !self.role_sent {
-            if self.write_chunk("{\"role\":\"assistant\"}", None, None).is_err() {
+            if self
+                .write_chunk("{\"role\":\"assistant\"}", None, None)
+                .is_err()
+            {
                 return;
             }
             self.role_sent = true;
         }
-        if self.mode == SseStreamMode::Thinking && !self.pending.is_empty() {
+        if matches!(
+            self.mode,
+            SseStreamMode::Thinking | SseStreamMode::ThinkingChannel
+        ) && !self.pending.is_empty()
+        {
             let rem = std::mem::take(&mut self.pending);
             let _ = self.emit_field("reasoning_content", &rem);
         } else if self.mode != SseStreamMode::BufferingTool
@@ -466,7 +576,16 @@ impl<W: Write> LiveSseEmitter<'_, W> {
             && parsed.tool_calls.is_empty()
         {
             let rem = std::mem::take(&mut self.pending);
-            let _ = self.emit_field("content", &rem);
+            let trimmed = rem.trim();
+            if trimmed != serve_voice_ext::GEMMA4_THOUGHT_OPEN
+                && trimmed != serve_voice_ext::GEMMA4_TURN_STOP
+                && trimmed != "<think>"
+            {
+                let cleaned = rem.replace(serve_voice_ext::GEMMA4_TURN_STOP, "");
+                if !cleaned.is_empty() {
+                    let _ = self.emit_field("content", &cleaned);
+                }
+            }
         } else if self.mode == SseStreamMode::BufferingTool
             && parsed.tool_calls.is_empty()
             && !parsed.content.is_empty()
@@ -492,4 +611,3 @@ impl<W: Write> LiveSseEmitter<'_, W> {
         let _ = self.stream.flush();
     }
 }
-

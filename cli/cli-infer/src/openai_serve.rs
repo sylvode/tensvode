@@ -15,8 +15,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
-use tensvode_engine_core::{CancellationToken, TensvodeEngine};
-use tensvode_engine_sdk::{Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions};
+use tensvode_engine_core::TensvodeEngine;
+use tensvode_engine_sdk::{
+    Gemma4GgufEngine, Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
+};
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -28,9 +30,28 @@ const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 #[path = "openai_serve_json.rs"]
 mod openai_serve_json;
 use openai_serve_json::parse_tool_call_json;
-pub use openai_serve_json::{
-    JsonValue, ParsedAssistantOutput, parse_assistant_output, parse_json, write_json_string,
+pub use openai_serve_json::{JsonValue, ParsedAssistantOutput, parse_json, write_json_string};
+pub use serve_voice_ext::{
+    extract_gemma4_shared_prefix, is_gemma4_model_id_or_hint, render_gemma4_chat_prompt,
 };
+
+/// Applies stop sequences (including `<|im_end|>`, `<|endoftext|>`, and Gemma 4 `<turn|>`),
+/// extracts `<think>...</think>` and `<|channel>thought\n...<channel|>` into
+/// `reasoning_content`, and extracts tool calls into `tool_calls`.
+#[must_use]
+pub fn parse_assistant_output(
+    raw_text: &str,
+    stop_sequences: &[String],
+    has_tools: bool,
+    raw_finish_reason: &str,
+) -> ParsedAssistantOutput {
+    serve_voice_ext::parse_assistant_output_with_gemma4(
+        raw_text,
+        stop_sequences,
+        has_tools,
+        raw_finish_reason,
+    )
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallSpec {
@@ -638,7 +659,21 @@ type MockBackendOptsFn = Box<
         + Sync,
 >;
 
+#[cfg(test)]
+#[allow(clippy::type_complexity)]
+type MockBackendStreamFn = Box<
+    dyn Fn(
+            &str,
+            &Qwen4GenerateOptions,
+            IsolationDomainId,
+            Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+        ) -> CoreResult<BackendGenerateOutput>
+        + Send
+        + Sync,
+>;
+
 enum ServeBackend {
+    Gemma4(Box<Gemma4GgufEngine>),
     Qwen4(Box<Qwen4ExpGgufEngine>),
     Inkling2(Box<Inkling2GgufEngine>),
     Tier0(Box<TensvodeEngine>),
@@ -646,19 +681,33 @@ enum ServeBackend {
     Mock(MockBackendFn),
     #[cfg(test)]
     MockWithOpts(MockBackendOptsFn),
+    #[cfg(test)]
+    MockStreaming(MockBackendStreamFn),
 }
 
 impl ServeBackend {
-    /// Counts prompt tokens for KV admission control (`TV-25`).
-    /// Uses the conservative upper bound `prompt.len().max(1)` (1 UTF-8 byte = 1 token,
-    /// which is exact for Tier0's byte-level tokenizer and guaranteed >= BPE token count
-    /// for Qwen4/Inkling2) -- NEVER dividing bytes by 4.
+    /// Counts prompt tokens for KV admission control (`TV-25`) and `/v1/messages/count_tokens`.
+    /// Uses the loaded model's exact embedded tokenizer when available, falling back to the
+    /// conservative upper bound `prompt.len().max(1)` (exact for Tier0 byte-level tokenization).
     pub(super) fn count_prompt_tokens(&self, prompt: &str) -> usize {
-        continuous_batch::conservative_prompt_token_upper_bound(prompt)
+        let exact = match self {
+            Self::Gemma4(engine) => engine.count_prompt_tokens(prompt),
+            Self::Qwen4(engine) => engine.count_prompt_tokens(prompt),
+            Self::Inkling2(engine) => engine.count_prompt_tokens(prompt),
+            _ => None,
+        };
+        continuous_batch::count_prompt_tokens_with(prompt, Some(|_: &str| exact))
     }
 
     fn backend_label(&self) -> &'static str {
         match self {
+            Self::Gemma4(engine) => {
+                if engine.is_resident_gpu_active() {
+                    "metal-gemma4"
+                } else {
+                    "cpu-gemma4"
+                }
+            }
             Self::Qwen4(engine) => match engine.resident_backend_kind() {
                 Some(kind) => kind.qwen4_serve_label(),
                 None => "cpu-qwen4",
@@ -682,17 +731,18 @@ impl ServeBackend {
                 }
             }
             #[cfg(test)]
-            Self::Mock(_) | Self::MockWithOpts(_) => "metal-qwen4",
+            Self::Mock(_) | Self::MockWithOpts(_) | Self::MockStreaming(_) => "metal-qwen4",
         }
     }
 
     fn context_length(&self) -> usize {
         match self {
+            Self::Gemma4(engine) => engine.effective_max_seq_len(),
             Self::Inkling2(engine) => engine.max_context_length(),
             Self::Qwen4(engine) => engine.effective_max_seq_len(),
             Self::Tier0(engine) => ext::resolve_tier0_context_length(engine.has_resident_session()),
             #[cfg(test)]
-            Self::Mock(_) | Self::MockWithOpts(_) => 32_768,
+            Self::Mock(_) | Self::MockWithOpts(_) | Self::MockStreaming(_) => 32_768,
         }
     }
 
@@ -726,7 +776,7 @@ impl ServeBackend {
         )
     }
 
-    #[allow(clippy::type_complexity)]
+    #[allow(dead_code, clippy::type_complexity)]
     fn generate_with_callback_and_domain(
         &self,
         prompt: &str,
@@ -734,11 +784,35 @@ impl ServeBackend {
         opts: &Qwen4GenerateOptions,
         req_seq: u64,
         domain: IsolationDomainId,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<BackendGenerateOutput> {
+        let hints = serve_voice_ext::ServeExecutionHints {
+            shared_prefix_hint: opts.shared_prefix_hint.clone(),
+            cancel: opts.cancel.clone(),
+            cancel_token: None,
+        };
+        self.generate_with_callback_and_hints(
+            prompt, images, opts, req_seq, domain, &hints, on_delta,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn generate_with_callback_and_hints(
+        &self,
+        prompt: &str,
+        images: &[String],
+        opts: &Qwen4GenerateOptions,
+        req_seq: u64,
+        domain: IsolationDomainId,
+        hints: &serve_voice_ext::ServeExecutionHints,
         mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
     ) -> CoreResult<BackendGenerateOutput> {
+        if hints.is_cancelled() || opts.is_cancelled() {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         match self {
-            Self::Qwen4(engine) => {
-                let effective_opts = if opts.isolation_domain_id == Some(domain.raw())
+            Self::Gemma4(engine) => {
+                let mut effective_opts = if opts.isolation_domain_id == Some(domain.raw())
                     && opts.cache_context_digest.is_some()
                 {
                     opts.clone()
@@ -750,8 +824,67 @@ impl ServeBackend {
                     opts.clone()
                         .with_cache_isolation(domain.raw(), fallback_ctx)
                 };
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut effective_opts, hints);
+                let cancel_flag = effective_opts.cancel.clone();
                 let r = match on_delta {
-                    Some(cb) => engine.generate_with_callback(prompt, &effective_opts, cb)?,
+                    Some(cb) => {
+                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                            if cancel_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                return Err(CoreError::Cancelled("SSE client disconnected"));
+                            }
+                            cb(delta)
+                        };
+                        engine.generate_with_callback(
+                            prompt,
+                            &effective_opts,
+                            cancel_flag.as_deref(),
+                            &mut guarded_cb,
+                        )?
+                    }
+                    None => engine.generate_with_options(prompt, &effective_opts)?,
+                };
+                Ok(BackendGenerateOutput {
+                    text: r.text,
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.generated_token_count,
+                    restored_prefix: r.restored_prefix,
+                    finish_reason: r.finish_reason,
+                    ttft_ms: r.ttft_ms,
+                    itl_ms: r.itl_ms,
+                    decode_tok_s: r.decode_tok_s,
+                })
+            }
+            Self::Qwen4(engine) => {
+                let mut effective_opts = if opts.isolation_domain_id == Some(domain.raw())
+                    && opts.cache_context_digest.is_some()
+                {
+                    opts.clone()
+                } else {
+                    let fallback_ctx = opts
+                        .cache_context_digest
+                        .clone()
+                        .unwrap_or_else(|| format!("domain:{}", domain.raw()));
+                    opts.clone()
+                        .with_cache_isolation(domain.raw(), fallback_ctx)
+                };
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut effective_opts, hints);
+                let cancel_flag = effective_opts.cancel.clone();
+                let r = match on_delta {
+                    Some(cb) => {
+                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                            if cancel_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                return Err(CoreError::Cancelled("SSE client disconnected"));
+                            }
+                            cb(delta)
+                        };
+                        engine.generate_with_callback(prompt, &effective_opts, &mut guarded_cb)?
+                    }
                     None => engine.generate_with_options(prompt, &effective_opts)?,
                 };
                 Ok(BackendGenerateOutput {
@@ -771,10 +904,25 @@ impl ServeBackend {
                 if ink_opts.isolation_domain_id.is_none() {
                     ink_opts.isolation_domain_id = Some(domain.raw());
                 }
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut ink_opts, hints);
+                let cancel_flag = ink_opts.cancel.clone();
                 let r = match on_delta {
                     Some(cb) => {
+                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                            if cancel_flag
+                                .as_ref()
+                                .is_some_and(|f| f.load(Ordering::Acquire))
+                            {
+                                return Err(CoreError::Cancelled("SSE client disconnected"));
+                            }
+                            cb(delta)
+                        };
                         if images.is_empty() {
-                            engine.generate_with_options_fallible(prompt, &ink_opts, cb)?
+                            engine.generate_with_options_fallible(
+                                prompt,
+                                &ink_opts,
+                                &mut guarded_cb,
+                            )?
                         } else {
                             engine.generate_with_images_fallible(
                                 prompt,
@@ -782,13 +930,21 @@ impl ServeBackend {
                                 None,
                                 ink_opts.max_tokens,
                                 &ink_opts.stop_sequences,
-                                cb,
+                                &mut guarded_cb,
                             )?
                         }
                     }
                     None => {
                         if images.is_empty() {
-                            let mut noop = |_: &str| Ok(());
+                            let mut noop = |_: &str| {
+                                if cancel_flag
+                                    .as_ref()
+                                    .is_some_and(|f| f.load(Ordering::Acquire))
+                                {
+                                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                                }
+                                Ok(())
+                            };
                             engine.generate_with_options_fallible(prompt, &ink_opts, &mut noop)?
                         } else {
                             engine.generate_greedy_with_images(
@@ -825,15 +981,30 @@ impl ServeBackend {
                         }),
                         ..SamplingParams::default()
                     },
-                    stop_strings: Vec::new(),
+                    stop_strings: opts.stop_sequences.clone(),
                     draft_k: 0,
                     overflow_policy: LengthOverflowPolicy::RejectOverflow,
                     priority: 0,
                 };
-                let cancel = CancellationToken::new();
+                let cancel = hints.cancel_token.clone().unwrap_or_default();
+                let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    cancel.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
                 let t_start = Instant::now();
                 let mut ttft_ms: Option<f64> = None;
                 let resp = engine.generate_with_callback(&req, &cancel, |chunk| {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        cancel.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                    }
                     if ttft_ms.is_none() && !chunk.is_empty() {
                         ttft_ms = Some(t_start.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -874,6 +1045,9 @@ impl ServeBackend {
             #[cfg(test)]
             Self::Mock(func) => {
                 let out = func(prompt, opts.max_tokens, opts.temperature)?;
+                if hints.is_cancelled() || opts.is_cancelled() {
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
                 if let Some(cb) = on_delta {
                     if !out.text.is_empty() {
                         cb(&out.text)?;
@@ -883,13 +1057,24 @@ impl ServeBackend {
             }
             #[cfg(test)]
             Self::MockWithOpts(func) => {
-                let out = func(prompt, opts, domain)?;
+                let mut effective_opts = opts.clone();
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut effective_opts, hints);
+                let out = func(prompt, &effective_opts, domain)?;
+                if hints.is_cancelled() || effective_opts.is_cancelled() {
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
                 if let Some(cb) = on_delta {
                     if !out.text.is_empty() {
                         cb(&out.text)?;
                     }
                 }
                 Ok(out)
+            }
+            #[cfg(test)]
+            Self::MockStreaming(func) => {
+                let mut effective_opts = opts.clone();
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut effective_opts, hints);
+                func(prompt, &effective_opts, domain, on_delta)
             }
         }
     }
@@ -911,6 +1096,12 @@ mod hotswap_http;
 mod identity;
 #[path = "serve_route_admission.rs"]
 mod route_admission;
+#[path = "serve_anthropic_http.rs"]
+mod serve_anthropic_http;
+#[path = "serve_security.rs"]
+mod serve_security;
+#[path = "serve_voice_ext.rs"]
+mod serve_voice_ext;
 
 struct ServerState {
     model_id: String,
@@ -938,27 +1129,30 @@ impl ServerState {
     }
 }
 
-fn extract_shared_prefix(messages: &[ChatMessage], tools: &[JsonValue]) -> String {
-    let mut out = String::new();
-    for m in messages
-        .iter()
-        .filter(|m| m.role == "system" && !m.content.trim().is_empty())
-    {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(m.content.trim());
-    }
-    for t in tools {
-        out.push('\n');
-        out.push_str(&t.to_json_string());
-    }
-    out
+fn extract_shared_prefix(
+    backend: &ServeBackend,
+    state_model_id: &str,
+    request_model: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[JsonValue],
+    enable_thinking: Option<bool>,
+) -> String {
+    serve_voice_ext::extract_rendered_shared_prefix(
+        backend,
+        state_model_id,
+        request_model,
+        messages,
+        tools,
+        enable_thinking,
+    )
 }
 
 struct HttpRequest {
     method: String,
     path: String,
+    version: String,
+    headers: HashMap<String, String>,
+    duplicate_host: bool,
     body: Vec<u8>,
 }
 
@@ -982,8 +1176,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
         .split_once('?')
         .map_or(raw_target, |(p, _)| p)
         .to_string();
+    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
 
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut duplicate_host = false;
     loop {
         let mut line = String::new();
         let n = reader
@@ -993,7 +1189,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            if key == "host" && headers.contains_key("host") {
+                duplicate_host = true;
+            }
+            headers.insert(key, v.trim().to_string());
         }
     }
 
@@ -1017,7 +1217,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
     } else {
         Vec::new()
     };
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        version,
+        headers,
+        duplicate_host,
+        body,
+    })
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'static str)> {
@@ -1064,8 +1271,9 @@ fn write_http_response(
     content_type: &str,
     body: &[u8],
 ) {
+    let cors = serve_security::format_active_cors_headers();
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{cors}Cache-Control: no-cache\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -1082,7 +1290,12 @@ fn write_json_error(stream: &mut TcpStream, status: u16, reason: &str, msg: &str
     write_http_response(stream, status, reason, "application/json", out.as_bytes());
 }
 
-fn handle_connection(mut stream: TcpStream, state: &ServerState) {
+fn handle_connection(
+    mut stream: TcpStream,
+    state: &ServerState,
+    security: &serve_security::ServeSecurityConfig,
+    started_at: Instant,
+) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
 
@@ -1099,8 +1312,40 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
         }
     };
 
+    if !security.is_host_allowed(
+        &req.version,
+        req.headers.get("host").map(String::as_str),
+        req.duplicate_host,
+    ) {
+        serve_security::write_dns_rebinding_error(&mut stream);
+        return;
+    }
+
+    let matched_cors = security.matched_cors_origin(req.headers.get("origin").map(String::as_str));
+    let _cors_guard = serve_security::CorsHeaderGuard::enter(matched_cors);
+
     if req.method == "OPTIONS" {
-        write_http_response(&mut stream, 204, "No Content", "text/plain", b"");
+        serve_security::handle_options_preflight(&mut stream);
+        return;
+    }
+
+    if !security.is_authorized(req.method.as_str(), req.path.as_str(), &req.headers) {
+        serve_security::write_auth_error(&mut stream, req.path.as_str());
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/metrics" {
+        serve_security::handle_metrics(&mut stream, state, started_at);
+        return;
+    }
+
+    if serve_anthropic_http::try_handle_anthropic_route(
+        req.method.as_str(),
+        req.path.as_str(),
+        &req.body,
+        &mut stream,
+        state,
+    ) {
         return;
     }
 
@@ -1190,15 +1435,33 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     return;
                 }
             };
+            let use_gemma4 = serve_voice_ext::should_use_gemma4_template(
+                &snap.backend,
+                &state.model_id,
+                chat_req.model.as_deref(),
+            );
             let prompt = match &snap.backend {
                 ServeBackend::Inkling2(_) => {
                     ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
                 }
+                _ if use_gemma4 => serve_voice_ext::render_gemma4_chat_prompt(
+                    &chat_req.messages,
+                    &chat_req.tools,
+                    chat_req.enable_thinking,
+                ),
                 _ => ext::apply_enable_thinking(
                     render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
                     chat_req.enable_thinking,
                 ),
             };
+            let rendered_shared_prefix = extract_shared_prefix(
+                &snap.backend,
+                &state.model_id,
+                chat_req.model.as_deref(),
+                &chat_req.messages,
+                &chat_req.tools,
+                chat_req.enable_thinking,
+            );
             let _ = state
                 .compose_hotswap
                 .observe_isolated_prefix(&compose_prov, &prompt);
@@ -1211,7 +1474,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 route_admission::HttpInferenceAdmissionRequest {
                     request_id: req_seq,
                     isolation_domain: compose_prov.isolation_domain_id,
-                    shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
+                    shared_prefix: rendered_shared_prefix.clone(),
                     rendered_prompts: &rendered_prompts,
                     max_new_tokens_per_prompt: chat_req.max_tokens,
                     priority: chat_req.priority,
@@ -1236,40 +1499,81 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
             let model_name = chat_req.model.as_deref().unwrap_or(&state.model_id);
             let has_tools = !chat_req.tools.is_empty();
             let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
-            let gen_opts = chat_req.to_qwen4_options_with_isolation(
+            let mut gen_opts = chat_req.to_qwen4_options_with_isolation(
                 compose_prov.isolation_domain_id,
                 cache_ctx_digest,
             );
+            if use_gemma4 {
+                serve_voice_ext::ensure_gemma4_stop_sequences(&mut gen_opts.stop_sequences);
+            }
+            let exec_hints = serve_voice_ext::ServeExecutionHints {
+                shared_prefix_hint: (!rendered_shared_prefix.is_empty())
+                    .then_some(rendered_shared_prefix),
+                cancel: None,
+                cancel_token: None,
+            };
+            serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut gen_opts, &exec_hints);
 
             if chat_req.stream {
-                let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: tv-prefill\n\n";
+                let cors = serve_security::format_active_cors_headers();
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n{cors}Cache-Control: no-cache\r\nConnection: close\r\n\r\n: tv-prefill\n\n"
+                );
                 if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
                     return;
                 }
+                let disconnect_watcher = serve_voice_ext::SseDisconnectWatcher::watch(&stream);
+                let cancel_flag = disconnect_watcher.cancel_flag();
+                let cancel_token = disconnect_watcher.cancel_token();
+                let stream_hints = serve_voice_ext::ServeExecutionHints {
+                    shared_prefix_hint: exec_hints.shared_prefix_hint.clone(),
+                    cancel: Some(Arc::clone(&cancel_flag)),
+                    cancel_token: Some(cancel_token.clone()),
+                };
+                let mut stream_gen_opts = gen_opts.clone();
+                serve_voice_ext::apply_execution_hints_to_qwen4_opts(
+                    &mut stream_gen_opts,
+                    &stream_hints,
+                );
                 let hb_stop = Arc::new(AtomicBool::new(false));
                 let hb_handle = stream.try_clone().ok().map(|mut hb_stream| {
                     let stop_flag = Arc::clone(&hb_stop);
+                    let hb_cancel = Arc::clone(&cancel_flag);
+                    let hb_cancel_tok = cancel_token.clone();
                     std::thread::spawn(move || {
-                        while !stop_flag.load(Ordering::Acquire) {
-                            for _ in 0..250 {
-                                if stop_flag.load(Ordering::Acquire) {
+                        while !stop_flag.load(Ordering::Acquire)
+                            && !hb_cancel.load(Ordering::Acquire)
+                        {
+                            for _ in 0..1000 {
+                                if stop_flag.load(Ordering::Acquire)
+                                    || hb_cancel.load(Ordering::Acquire)
+                                {
                                     return;
                                 }
-                                std::thread::sleep(Duration::from_millis(20));
+                                std::thread::sleep(Duration::from_millis(5));
                             }
-                            if stop_flag.load(Ordering::Acquire) {
+                            if stop_flag.load(Ordering::Acquire)
+                                || hb_cancel.load(Ordering::Acquire)
+                            {
                                 return;
                             }
                             if hb_stream.write_all(b": keep-alive\n\n").is_err()
                                 || hb_stream.flush().is_err()
                             {
+                                hb_cancel.store(true, Ordering::Release);
+                                hb_cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
                                 return;
                             }
                         }
                     })
                 });
+                let mut sse_writer = serve_voice_ext::CancellableSseWriter::new(
+                    &mut stream,
+                    Arc::clone(&cancel_flag),
+                    cancel_token,
+                );
                 let mut emitter = LiveSseEmitter {
-                    stream: &mut stream,
+                    stream: &mut sse_writer,
                     completion_id: &completion_id,
                     created,
                     model_id: model_name,
@@ -1286,16 +1590,22 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     first_content_ms: None,
                     write_failed: false,
                 };
+                let cb_cancel = Arc::clone(&cancel_flag);
                 let mut on_delta = |delta: &str| -> CoreResult<()> {
+                    if cb_cancel.load(Ordering::Acquire) {
+                        emitter.write_failed = true;
+                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                    }
                     admission.on_stream_delta(delta);
-                    emitter.push_delta(delta)
+                    emitter.push_delta_cancellable(delta, &cb_cancel)
                 };
-                let gen_res = snap.backend.generate_with_callback_and_domain(
+                let gen_res = snap.backend.generate_with_callback_and_hints(
                     &prompt,
                     &chat_req.image_urls,
-                    &gen_opts,
+                    &stream_gen_opts,
                     req_seq,
                     compose_prov.isolation_domain_id,
+                    &stream_hints,
                     Some(&mut on_delta),
                 );
                 let metrics = match gen_res {
@@ -1303,7 +1613,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     Err(e) => {
                         eprintln!("[tv-serve] req={req_seq} error={e}");
                         emitter.stop_heartbeat();
-                        if !emitter.write_failed {
+                        if !emitter.write_failed && !disconnect_watcher.is_disconnected() {
                             let mut err_sse = String::from("data: {\"error\":{\"message\":");
                             write_json_string(&mut err_sse, &e.to_string());
                             err_sse.push_str(",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
@@ -1315,7 +1625,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 };
                 let mut parsed = parse_assistant_output(
                     &metrics.text,
-                    &chat_req.stop,
+                    &stream_gen_opts.stop_sequences,
                     has_tools,
                     metrics.finish_reason,
                 );
@@ -1352,6 +1662,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 emitter.finish(&parsed, &metrics);
                 let write_failed = emitter.write_failed;
                 drop(emitter);
+                drop(disconnect_watcher);
                 if !write_failed {
                     admission.settle_once(
                         metrics.prompt_tokens,
@@ -1389,7 +1700,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 };
                 let mut parsed = parse_assistant_output(
                     &metrics.text,
-                    &chat_req.stop,
+                    &gen_opts.stop_sequences,
                     has_tools,
                     metrics.finish_reason,
                 );
@@ -1445,11 +1756,27 @@ impl Drop for ActiveConnGuard {
     }
 }
 
+#[cfg(test)]
 fn serve_on_listener(
     listener: &TcpListener,
     state: Arc<ServerState>,
     max_requests: Option<usize>,
 ) -> CoreResult<usize> {
+    let bind_port = listener.local_addr().ok().map(|a| a.port());
+    let security = Arc::new(serve_security::ServeSecurityConfig {
+        bind_port,
+        ..serve_security::ServeSecurityConfig::default()
+    });
+    serve_on_listener_with_security(listener, state, security, max_requests)
+}
+
+fn serve_on_listener_with_security(
+    listener: &TcpListener,
+    state: Arc<ServerState>,
+    security: Arc<serve_security::ServeSecurityConfig>,
+    max_requests: Option<usize>,
+) -> CoreResult<usize> {
+    let started_at = Instant::now();
     let active = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
     let mut served = 0_usize;
@@ -1468,9 +1795,10 @@ fn serve_on_listener(
         } else {
             let guard = ActiveConnGuard(Arc::clone(&active));
             let st = Arc::clone(&state);
+            let sec = Arc::clone(&security);
             let handle = std::thread::spawn(move || {
                 let _guard = guard;
-                handle_connection(stream, &st);
+                handle_connection(stream, &st, &sec, started_at);
             });
             if max_requests.is_some() {
                 handles.push(handle);
@@ -1489,6 +1817,9 @@ fn serve_on_listener(
 
 pub use ext::{PdServeRole, ServePdOptions};
 pub use identity::ServeRuntimeOptions;
+pub use serve_security::{
+    ServeAccessMode, ServeSecurityConfig, constant_time_eq, generate_api_key,
+};
 
 /// Starts the OpenAI-compatible HTTP/1.1 server on `http://{host}:{port}` with one resident
 /// model engine across all requests for automatic multi-turn prefix cache reuse.
@@ -1538,10 +1869,22 @@ pub fn run_cli_serve_with_runtime(
     let local_addr = listener
         .local_addr()
         .map_err(|e| CoreError::IoError(e.to_string()))?;
+    let security = Arc::new(serve_security::ServeSecurityConfig::from_runtime_options(
+        host,
+        local_addr.port(),
+        &opts,
+    )?);
     eprintln!(
         "{}",
         identity::format_startup_banner(local_addr, &receipt, load_ms)
     );
+    if security.api_key_auto_generated {
+        if let Some(ref key) = security.api_key {
+            eprintln!(
+                "tensvode LAN access enabled | generated 128-bit API key (Authorization: Bearer / x-api-key): {key}"
+            );
+        }
+    }
 
     let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
     let state = Arc::new(ServerState::new_state(
@@ -1551,7 +1894,7 @@ pub fn run_cli_serve_with_runtime(
         receipt,
         pd,
     ));
-    let served = serve_on_listener(&listener, state, None)?;
+    let served = serve_on_listener_with_security(&listener, state, security, None)?;
     Ok(format!("served_requests={served}"))
 }
 
@@ -1562,3 +1905,11 @@ mod tests;
 #[cfg(test)]
 #[path = "openai_serve_tv25_tests.rs"]
 mod tv25_tests;
+
+#[cfg(test)]
+#[path = "openai_serve_voice_tests.rs"]
+mod voice_tests;
+
+#[cfg(test)]
+#[path = "serve_anthropic_security_tests.rs"]
+mod anthropic_security_tests;

@@ -22,9 +22,9 @@ use tensvode_loader_gguf::{
 };
 
 use crate::qwen4_agent_cache::{
-    MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, apply_presence_frequency_penalties,
-    apply_repetition_penalty, find_reusable_prefix_boundary, find_second_to_last_im_end_boundary,
-    prefix_cache_enabled, sample_token_with_top_p_min_p, trim_at_stop_sequence,
+    MIN_PREFIX_MATCH_LEN, PREFILL_CANCEL_CHUNK, Qwen4GenerateOptions,
+    apply_presence_frequency_penalties, apply_repetition_penalty, prefix_cache_enabled,
+    sample_token_with_top_p_min_p, trim_at_stop_sequence,
 };
 use crate::qwen4_gguf::{
     QuantizedGgmlMatrix, QuantizedGgmlMoeSlab, Qwen4GenerateReport, Qwen4LayerWeights,
@@ -32,8 +32,8 @@ use crate::qwen4_gguf::{
 };
 use crate::qwen4_math::{HcModuleWeights, PleLayerWeights, compute_ple_ngram_rows};
 use crate::qwen4_prefix_cache::{
-    BoundedPrefixLruCache, PrefixSnapshotHandle, default_model_context_digest,
-    resolve_prefix_cache_scope, strict_serve_isolation_enabled,
+    BoundedPrefixLruCache, PrefixSnapshotHandle, collect_pinned_prefix_boundaries,
+    default_model_context_digest, resolve_prefix_cache_scope, strict_serve_isolation_enabled,
 };
 use crate::qwen4_resident_wire::{
     DeltaCallback, ResidentBuildParams, ResidentRunContext, emit_decoded_delta,
@@ -800,20 +800,29 @@ fn prefill_token_slice(
     ctx: &ResidentRunContext<'_>,
     tokens: &[TokenId],
     start_pos: usize,
+    opts: &Qwen4GenerateOptions,
 ) -> CoreResult<()> {
-    for (off, &tok) in tokens.iter().enumerate() {
-        let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
-        let CudaQwen4State {
-            session,
-            emb_scratch,
-            ple_scratch,
-            ..
-        } = &mut *st;
-        session.step_token_prefill_only(
-            emb_scratch,
-            has_ple.then_some(ple_scratch.as_slice()),
-            start_pos + off,
-        )?;
+    let mut offset = 0_usize;
+    for chunk in tokens.chunks(PREFILL_CANCEL_CHUNK) {
+        if opts.is_cancelled() {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
+        let chunk_pos = start_pos + offset;
+        for (off, &tok) in chunk.iter().enumerate() {
+            let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
+            let CudaQwen4State {
+                session,
+                emb_scratch,
+                ple_scratch,
+                ..
+            } = &mut *st;
+            session.step_token_prefill_only(
+                emb_scratch,
+                has_ple.then_some(ple_scratch.as_slice()),
+                chunk_pos + off,
+            )?;
+        }
+        offset += chunk.len();
     }
     Ok(())
 }
@@ -900,6 +909,9 @@ impl ResidentQwen4CudaDriver {
         opts: &Qwen4GenerateOptions,
         mut on_delta: DeltaCallback<'_>,
     ) -> CoreResult<Qwen4GenerateReport> {
+        if opts.is_cancelled() {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         let max_tokens = opts.max_tokens.max(1);
         let temperature = opts.temperature;
         let rep_pen = opts.effective_repetition_penalty();
@@ -951,32 +963,35 @@ impl ResidentQwen4CudaDriver {
         }
 
         let eos = ctx.tokenizer.eos_token();
-        let im_end_id = eos.0;
         let mut cur_pos = restored_prefix;
+        let mut captured_full_pinned = false;
 
         if let Some(ref sc) = scope {
-            let mut candidates: Vec<usize> = [
-                find_reusable_prefix_boundary(&prompt_u32, im_end_id),
-                find_second_to_last_im_end_boundary(&prompt_u32, im_end_id),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            candidates.sort_unstable();
-            candidates.dedup();
+            let candidates =
+                collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, None);
             for candidate in candidates {
                 if candidate > cur_pos && candidate <= prefix_len_total {
-                    prefill_token_slice(&mut st, ctx, &prompt_ids[cur_pos..candidate], cur_pos)?;
+                    prefill_token_slice(
+                        &mut st,
+                        ctx,
+                        &prompt_ids[cur_pos..candidate],
+                        cur_pos,
+                        opts,
+                    )?;
                     cur_pos = candidate;
                     if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, sc.domain_id) {
                         let prev_copy = st.prev_tokens.clone();
-                        st.prefix_cache.insert(
+                        st.prefix_cache.insert_with_priority(
                             sc.domain_id,
                             sc.context_digest.clone(),
                             prompt_u32[..candidate].to_vec(),
                             prev_copy,
                             snap,
+                            true,
                         );
+                        if candidate == prefix_len_total {
+                            captured_full_pinned = true;
+                        }
                     }
                 }
             }
@@ -988,23 +1003,28 @@ impl ResidentQwen4CudaDriver {
                 ctx,
                 &prompt_ids[cur_pos..prefix_len_total],
                 cur_pos,
+                opts,
             )?;
             cur_pos = prefix_len_total;
         }
 
         if let Some(ref sc) = scope {
-            if prefix_len_total >= 48 && prefix_len_total >= restored_prefix.saturating_add(32) {
+            if !captured_full_pinned
+                && prefix_len_total >= 48
+                && prefix_len_total >= restored_prefix.saturating_add(32)
+            {
                 if let Ok(snap) = st
                     .session
                     .capture_prefix_snapshot(prefix_len_total, sc.domain_id)
                 {
                     let prev_copy = st.prev_tokens.clone();
-                    st.prefix_cache.insert(
+                    st.prefix_cache.insert_with_priority(
                         sc.domain_id,
                         sc.context_digest.clone(),
                         prompt_u32[..prefix_len_total].to_vec(),
                         prev_copy,
                         snap,
+                        false,
                     );
                 }
             }
@@ -1023,6 +1043,9 @@ impl ResidentQwen4CudaDriver {
         let mut ttft_ms = 0.0_f64;
 
         while generated.len() < max_tokens {
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
             let is_first = generated.is_empty();
             let has_ple = prepare_step_inputs_into(&mut st, ctx, cur_tok)?;
             let next_id = if use_logits_path {

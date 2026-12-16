@@ -2,8 +2,15 @@
 //! snapshotting, strict `IsolationDomainId` isolation, and streaming JSON / `<tool_call>`
 //! constrained decoding for `ResidentQwen4MetalDriver`.
 
+#[allow(unused_imports)]
+pub(crate) use crate::qwen4_prefix_cache::{
+    BoundedPrefixLruCache, PrefixSnapshotHandle, collect_pinned_prefix_boundaries,
+    prefix_cache_max_slots, resolve_shared_prefix_hint_boundary,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use crate::qwen4_ssd_kv_bridge::Qwen4SsdKvBridge;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tensvode_core_traits::Tokenizer;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_core_types::IsolationDomainId;
@@ -11,12 +18,16 @@ use tensvode_core_types::TokenId;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 use tensvode_metal_core::{MetalResidentQwen4Session, Qwen4PrefixSnapshot};
 
-/// Maximum number of GPU hybrid prefix snapshots retained in the LRU cache.
+/// Default maximum number of GPU hybrid prefix snapshots retained in the LRU cache
+/// (overridable via `TV_PREFIX_CACHE_SLOTS`, clamped to `2..=64`).
 #[allow(dead_code)]
-pub(crate) const MAX_PREFIX_SNAPSHOTS: usize = 4;
+pub(crate) const MAX_PREFIX_SNAPSHOTS: usize = 8;
 /// Minimum contiguous prefix token length eligible for snapshot capture or restore.
 #[allow(dead_code)]
 pub(crate) const MIN_PREFIX_MATCH_LEN: usize = 16;
+/// Maximum prefill tokens processed between cooperative cancellation checks (`~50 ms` cancel).
+#[allow(dead_code)]
+pub(crate) const PREFILL_CANCEL_CHUNK: usize = 16;
 #[allow(dead_code)]
 const GRAMMAR_TOP_K: usize = 64;
 const MAX_JSON_DEPTH: usize = 64;
@@ -62,6 +73,11 @@ pub struct Qwen4GenerateOptions {
     /// Immutable cache context binding `(model_digest, active_snapshot_digest, active_plan_digest)`.
     /// When set, prefix cache entries must match both `isolation_domain_id` and this context digest.
     pub cache_context_digest: Option<String>,
+    /// Exact reusable system prompt prefix string supplied by `tv serve` (e.g.,
+    /// `<|im_start|>system\n...<|im_end|>\n` or `<|turn>system\n...<turn|>\n`) to pin in L1.
+    pub shared_prefix_hint: Option<String>,
+    /// Cooperative cancellation flag polled before prefill chunks and decode steps.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for Qwen4GenerateOptions {
@@ -88,6 +104,8 @@ impl Qwen4GenerateOptions {
             think_budget_tokens: None,
             isolation_domain_id: None,
             cache_context_digest: None,
+            shared_prefix_hint: None,
+            cancel: None,
         }
     }
 
@@ -101,6 +119,28 @@ impl Qwen4GenerateOptions {
         self.isolation_domain_id = Some(domain_id);
         self.cache_context_digest = Some(context_digest.into());
         self
+    }
+
+    /// Supplies an exact reusable system prompt prefix string to pin in the L1 prefix cache.
+    #[must_use]
+    pub fn with_shared_prefix_hint(mut self, hint: impl Into<String>) -> Self {
+        self.shared_prefix_hint = Some(hint.into());
+        self
+    }
+
+    /// Attaches a cooperative cancellation flag checked before prefill chunks and decode steps.
+    #[must_use]
+    pub fn with_cancel_flag(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    /// Returns `true` when the attached cancellation flag has been signalled.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Acquire))
     }
 
     /// Returns the effective repetition penalty, reading `TV_QWEN4_REP_PENALTY` when `1.0`.
@@ -487,9 +527,9 @@ impl Qwen4PrefixLruCache {
         self.find_best_prefix(domain_id, context_digest, prompt_ids)
     }
 
-    /// Inserts a snapshot into the bounded LRU cache (and write-through persists to MFlashKV
-    /// 4 KiB encrypted NVMe slab when `allow_l2_ssd && TV_QWEN4_SSD_CACHE_DIR` is enabled),
-    /// explicitly calling `zeroize_now()` on any replaced or evicted snapshot.
+    /// Inserts an ephemeral (non-pinned) snapshot into the bounded LRU cache (and write-through
+    /// persists to MFlashKV when enabled), zeroizing any replaced or evicted snapshot.
+    #[allow(dead_code)]
     pub(crate) fn insert(
         &mut self,
         domain_id: u64,
@@ -498,6 +538,32 @@ impl Qwen4PrefixLruCache {
         tokens: Vec<u32>,
         prev_tokens_tail: Vec<u32>,
         snapshot: Qwen4PrefixSnapshot,
+    ) {
+        self.insert_with_priority(
+            domain_id,
+            context_digest,
+            allow_l2_ssd,
+            tokens,
+            prev_tokens_tail,
+            snapshot,
+            false,
+        );
+    }
+
+    /// Inserts a snapshot into the bounded LRU cache with explicit pinned-boundary priority
+    /// (and write-through persists to MFlashKV 4 KiB encrypted NVMe slab when
+    /// `allow_l2_ssd && TV_QWEN4_SSD_CACHE_DIR` is enabled), explicitly calling `zeroize_now()`
+    /// on any replaced or evicted snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_with_priority(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        allow_l2_ssd: bool,
+        tokens: Vec<u32>,
+        prev_tokens_tail: Vec<u32>,
+        snapshot: Qwen4PrefixSnapshot,
+        is_pinned_boundary: bool,
     ) {
         if allow_l2_ssd {
             if let Some(bridge) = self.ssd_bridge.as_mut() {
@@ -521,12 +587,13 @@ impl Qwen4PrefixLruCache {
                 }
             }
         }
-        self.l1.insert(
+        self.l1.insert_with_priority(
             domain_id,
             context_digest,
             tokens,
             prev_tokens_tail,
             snapshot,
+            is_pinned_boundary,
         );
     }
 }
@@ -1196,10 +1263,10 @@ pub(crate) fn select_constrained_token(
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) mod metal_hooks {
     use super::{
-        MIN_PREFIX_MATCH_LEN, Qwen4GenerateOptions, SPECULATIVE_STOP_CHUNK,
+        MIN_PREFIX_MATCH_LEN, PREFILL_CANCEL_CHUNK, Qwen4GenerateOptions, SPECULATIVE_STOP_CHUNK,
         StreamingToolJsonValidator, apply_presence_frequency_penalties, apply_repetition_penalty,
-        find_reusable_prefix_boundary, find_second_to_last_im_end_boundary, prefix_cache_enabled,
-        sample_token_with_top_p_min_p, select_constrained_token, trim_at_stop_sequence,
+        collect_pinned_prefix_boundaries, prefix_cache_enabled, sample_token_with_top_p_min_p,
+        select_constrained_token, trim_at_stop_sequence,
     };
     use crate::qwen4_prefix_cache::{
         default_model_context_digest, resolve_prefix_cache_scope, strict_serve_isolation_enabled,
@@ -1228,40 +1295,62 @@ pub(crate) mod metal_hooks {
         tokens: &[TokenId],
         start_pos: usize,
         use_batch: bool,
+        opts: &Qwen4GenerateOptions,
     ) -> CoreResult<()> {
         if tokens.is_empty() {
             return Ok(());
         }
-        if use_batch && tokens.len() >= 2 {
-            let mut emb_storage: Vec<Vec<f32>> = Vec::with_capacity(tokens.len());
-            let mut ple_storage: Vec<Option<Vec<f32>>> = Vec::with_capacity(tokens.len());
-            for &tok in tokens {
-                let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
-                emb_storage.push(st.emb_scratch.clone());
-                ple_storage.push(has_ple.then(|| st.ple_scratch.clone()));
+        let mut offset = 0_usize;
+        for chunk in tokens.chunks(PREFILL_CANCEL_CHUNK) {
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
             }
-            let emb_refs: Vec<&[f32]> = emb_storage.iter().map(Vec::as_slice).collect();
-            let ple_refs: Vec<Option<&[f32]>> = ple_storage.iter().map(|p| p.as_deref()).collect();
-            st.session
-                .prefill_tokens_batch(&emb_refs, &ple_refs, start_pos)
-                .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session: {e}")))?;
-        } else {
-            for (off, &tok) in tokens.iter().enumerate() {
-                let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
-                let ResidentQwen4State {
-                    session,
-                    emb_scratch,
-                    ple_scratch,
-                    ..
-                } = &mut *st;
-                session
-                    .step_token_prefill_only(
-                        emb_scratch,
-                        has_ple.then_some(ple_scratch.as_slice()),
-                        start_pos + off,
-                    )
+            let chunk_pos = start_pos + offset;
+            if st.session.is_qwen35_dense() {
+                let mut emb_storage: Vec<Vec<f32>> = Vec::with_capacity(chunk.len());
+                for &tok in chunk {
+                    let _ = prepare_step_inputs_into(st, ctx, tok)?;
+                    emb_storage.push(st.emb_scratch.clone());
+                }
+                let emb_refs: Vec<&[f32]> = emb_storage.iter().map(Vec::as_slice).collect();
+                st.session
+                    .prefill_tokens_qwen35_dense(&emb_refs, chunk_pos)
                     .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session: {e}")))?;
+            } else if use_batch && chunk.len() >= 2 {
+                let mut emb_storage: Vec<Vec<f32>> = Vec::with_capacity(chunk.len());
+                let mut ple_storage: Vec<Option<Vec<f32>>> = Vec::with_capacity(chunk.len());
+                for &tok in chunk {
+                    let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
+                    emb_storage.push(st.emb_scratch.clone());
+                    ple_storage.push(has_ple.then(|| st.ple_scratch.clone()));
+                }
+                let emb_refs: Vec<&[f32]> = emb_storage.iter().map(Vec::as_slice).collect();
+                let ple_refs: Vec<Option<&[f32]>> =
+                    ple_storage.iter().map(|p| p.as_deref()).collect();
+                st.session
+                    .prefill_tokens_batch(&emb_refs, &ple_refs, chunk_pos)
+                    .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session: {e}")))?;
+            } else {
+                for (off, &tok) in chunk.iter().enumerate() {
+                    let has_ple = prepare_step_inputs_into(st, ctx, tok)?;
+                    let ResidentQwen4State {
+                        session,
+                        emb_scratch,
+                        ple_scratch,
+                        ..
+                    } = &mut *st;
+                    session
+                        .step_token_prefill_only(
+                            emb_scratch,
+                            has_ple.then_some(ple_scratch.as_slice()),
+                            chunk_pos + off,
+                        )
+                        .map_err(|e| {
+                            CoreError::IoError(format!("MetalResidentQwen4Session: {e}"))
+                        })?;
+                }
             }
+            offset += chunk.len();
         }
         Ok(())
     }
@@ -1287,6 +1376,9 @@ pub(crate) mod metal_hooks {
         extra_boundary: Option<usize>,
         opts: &Qwen4GenerateOptions,
     ) -> CoreResult<(usize, usize)> {
+        if opts.is_cancelled() {
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         let prefix_len_total = prompt_ids.len().saturating_sub(1);
         let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
         let default_digest = default_model_context_digest(ctx.model_fingerprint);
@@ -1333,20 +1425,12 @@ pub(crate) mod metal_hooks {
         }
 
         let use_batch = prompt_ids.len() >= 3;
-        let im_end_id = ctx.tokenizer.eos_token().0;
         let mut cur_pos = restored_prefix;
+        let mut captured_full_pinned = false;
 
         if let Some(ref sc) = scope {
-            let mut candidates: Vec<usize> = [
-                find_reusable_prefix_boundary(&prompt_u32, im_end_id),
-                find_second_to_last_im_end_boundary(&prompt_u32, im_end_id),
-                extra_boundary.filter(|&b| b >= MIN_PREFIX_MATCH_LEN && b <= prefix_len_total),
-            ]
-            .into_iter()
-            .flatten()
-            .collect();
-            candidates.sort_unstable();
-            candidates.dedup();
+            let candidates =
+                collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, extra_boundary);
             for candidate in candidates {
                 if candidate > cur_pos && candidate <= prefix_len_total {
                     prefill_token_slice(
@@ -1355,17 +1439,22 @@ pub(crate) mod metal_hooks {
                         &prompt_ids[cur_pos..candidate],
                         cur_pos,
                         use_batch,
+                        opts,
                     )?;
                     cur_pos = candidate;
                     if let Ok(snap) = st.session.capture_prefix_snapshot(candidate, sc.domain_id) {
-                        st.prefix_cache.insert(
+                        st.prefix_cache.insert_with_priority(
                             sc.domain_id,
                             sc.context_digest.clone(),
                             allow_l2_ssd,
                             prompt_u32[..candidate].to_vec(),
                             st.prev_tokens.clone(),
                             snap,
+                            true,
                         );
+                        if candidate == prefix_len_total {
+                            captured_full_pinned = true;
+                        }
                     }
                 }
             }
@@ -1378,22 +1467,27 @@ pub(crate) mod metal_hooks {
                 &prompt_ids[cur_pos..prefix_len_total],
                 cur_pos,
                 use_batch,
+                opts,
             )?;
         }
 
         if let Some(ref sc) = scope {
-            if prefix_len_total >= 48 && prefix_len_total >= restored_prefix.saturating_add(32) {
+            if !captured_full_pinned
+                && prefix_len_total >= 48
+                && prefix_len_total >= restored_prefix.saturating_add(32)
+            {
                 if let Ok(snap) = st
                     .session
                     .capture_prefix_snapshot(prefix_len_total, sc.domain_id)
                 {
-                    st.prefix_cache.insert(
+                    st.prefix_cache.insert_with_priority(
                         sc.domain_id,
                         sc.context_digest.clone(),
                         allow_l2_ssd,
                         prompt_u32[..prefix_len_total].to_vec(),
                         st.prev_tokens.clone(),
                         snap,
+                        false,
                     );
                 }
             }
@@ -1426,6 +1520,9 @@ pub(crate) mod metal_hooks {
         let mut ttft_ms = 0.0_f64;
 
         for step in 0..max_tokens {
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
             let pos = start_pos + step;
             let has_ple = prepare_step_inputs_into(st, ctx, cur_tok)?;
             let mut logits = {

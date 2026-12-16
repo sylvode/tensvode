@@ -1,4 +1,4 @@
-//! `tensvode-metal-core` — Apple GPU `ComputeBackend` implementation.
+//! `tensvode-metal-core` -- Apple GPU `ComputeBackend` implementation.
 //! On non-Apple hosts, compiles cleanly with zero external SDK dependency and returns `CoreError::Unsupported`
 //! unless explicitly instantiated in simulated host-verification mode for CI correctness auditing.
 
@@ -45,6 +45,11 @@ pub use tensvode_metal_kernels::metal_sparse_kv_pool::{
 pub use tensvode_metal_kernels::metal_weight_repack::{
     RepackedQ4KMatrix, RepackedQ40Matrix, repack_q4_0_for_apple_simd, repack_q4_k_for_apple_simd,
     unpack_q4_k_simd_to_ggml,
+};
+pub use tensvode_metal_kernels::{
+    GEMMA4_MAX_PREFILL_BATCH, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4PrefixSnapshot,
+    Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig, MetalResidentGemma4Session,
+    compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
 };
 pub use tensvode_metal_kernels::{
     KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,

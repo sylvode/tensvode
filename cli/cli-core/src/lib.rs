@@ -1,4 +1,4 @@
-//! `tensvode-cli-core` — Top-level command router, redacted audit logger initialization,
+//! `tensvode-cli-core` -- Top-level command router, redacted audit logger initialization,
 //! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
 
 pub mod component_cli;
@@ -13,6 +13,7 @@ use tensvode_cli_bench::{
     run_benchmark_suite_with_runner, run_cli_bench_mflashkv, run_cli_bench_smoke,
     run_prefill_benchmark,
 };
+use tensvode_cli_infer::openai_serve::ServeAccessMode;
 use tensvode_cli_infer::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_chat, run_cli_classify_with_model,
     run_cli_embed_with_model, run_cli_infer_with_images, run_cli_infer_with_options,
@@ -20,8 +21,9 @@ use tensvode_cli_infer::{
 };
 use tensvode_cli_inspect::run_cli_inspect;
 use tensvode_cli_model::{
-    probe_model_dir_cli, resolve_model_path, run_cli_list, run_cli_model_info, run_cli_pull,
-    run_cli_rm, verify_safetensors_file_cli,
+    discover_default_ollama_models, format_connect_config, probe_model_dir_cli, resolve_model_path,
+    resolve_ollama_manifest_gguf, run_cli_list, run_cli_model_info, run_cli_pull, run_cli_rm,
+    verify_safetensors_file_cli,
 };
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_tracing::{AuditTraceSink, RedactedAuditEvent, TraceLevel};
@@ -49,6 +51,13 @@ struct SubcommandOptions {
     adapter_dir: Option<PathBuf>,
     require_real_model: bool,
     run_id: Option<String>,
+    alias: Option<String>,
+    url: Option<String>,
+    access: Option<ServeAccessMode>,
+    api_key: Option<String>,
+    cors_origin: Option<String>,
+    kv_cache_dir: Option<PathBuf>,
+    kv_cache_max_mib: Option<usize>,
     positionals: Vec<String>,
 }
 
@@ -68,7 +77,7 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             if val.is_empty() {
                 return Err(CoreError::Config("expected non-empty path after --model"));
             }
-            opts.model_dir = Some(resolve_model_path(val));
+            opts.model_dir = Some(resolve_model_or_ollama_manifest(val));
             i += 2;
             continue;
         }
@@ -76,7 +85,26 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             if val.is_empty() {
                 return Err(CoreError::Config("expected non-empty path after --model="));
             }
-            opts.model_dir = Some(resolve_model_path(val));
+            opts.model_dir = Some(resolve_model_or_ollama_manifest(val));
+            i += 1;
+            continue;
+        }
+        if arg == "--url" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected URL after --url"))?;
+            if val.trim().is_empty() {
+                return Err(CoreError::Config("expected non-empty URL after --url"));
+            }
+            opts.url = Some(val.trim().to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--url=") {
+            if val.trim().is_empty() {
+                return Err(CoreError::Config("expected non-empty URL after --url="));
+            }
+            opts.url = Some(val.trim().to_string());
             i += 1;
             continue;
         }
@@ -227,6 +255,31 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
                 ));
             }
             opts.run_id = Some(val.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--alias" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected non-empty model alias after --alias",
+            ))?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty model alias after --alias",
+                ));
+            }
+            opts.alias = Some(trimmed.to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--alias=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty model alias after --alias",
+                ));
+            }
+            opts.alias = Some(trimmed.to_string());
             i += 1;
             continue;
         }
@@ -432,6 +485,123 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             i += 1;
             continue;
         }
+        if arg == "--access" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected local|lan after --access"))?;
+            opts.access = Some(ServeAccessMode::parse(val).ok_or(CoreError::Config(
+                "invalid --access value; expected `local` or `lan`",
+            ))?);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--access=") {
+            opts.access = Some(ServeAccessMode::parse(val).ok_or(CoreError::Config(
+                "invalid --access value; expected `local` or `lan`",
+            ))?);
+            i += 1;
+            continue;
+        }
+        if arg == "--api-key" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected non-empty key after --api-key"))?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config("expected non-empty key after --api-key"));
+            }
+            opts.api_key = Some(trimmed.to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--api-key=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config("expected non-empty key after --api-key"));
+            }
+            opts.api_key = Some(trimmed.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--cors-origin" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected non-empty origin after --cors-origin",
+            ))?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty origin after --cors-origin",
+                ));
+            }
+            opts.cors_origin = Some(trimmed.to_string());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--cors-origin=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty origin after --cors-origin",
+                ));
+            }
+            opts.cors_origin = Some(trimmed.to_string());
+            i += 1;
+            continue;
+        }
+        if arg == "--kv-cache-dir" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected directory path after --kv-cache-dir",
+            ))?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty directory path after --kv-cache-dir",
+                ));
+            }
+            opts.kv_cache_dir = Some(PathBuf::from(trimmed));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--kv-cache-dir=") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty directory path after --kv-cache-dir",
+                ));
+            }
+            opts.kv_cache_dir = Some(PathBuf::from(trimmed));
+            i += 1;
+            continue;
+        }
+        if arg == "--kv-cache-max-mib" {
+            let val = raw_args.get(i + 1).ok_or(CoreError::Config(
+                "expected positive integer after --kv-cache-max-mib",
+            ))?;
+            let parsed =
+                val.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(CoreError::Config(
+                        "invalid --kv-cache-max-mib integer value (must be >= 1)",
+                    ))?;
+            opts.kv_cache_max_mib = Some(parsed);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--kv-cache-max-mib=") {
+            let parsed =
+                val.trim()
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or(CoreError::Config(
+                        "invalid --kv-cache-max-mib integer value (must be >= 1)",
+                    ))?;
+            opts.kv_cache_max_mib = Some(parsed);
+            i += 1;
+            continue;
+        }
         opts.positionals.push(arg.clone());
         i += 1;
     }
@@ -578,7 +748,32 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 ))?;
             run_cli_pull(spec, opts.with_extras)
         }
-        "list" | "ls" => run_cli_list(),
+        "list" | "ls" => {
+            let mut out = run_cli_list()?;
+            let ollama = discover_default_ollama_models();
+            if !ollama.is_empty() {
+                out.push_str("\n\nDiscovered local Ollama GGUF models (read-only zero-copy):");
+                for m in ollama {
+                    out.push_str(&format!(
+                        "\n  - {} ({:.1} MiB) -> {}",
+                        m.display_ref(),
+                        (m.size_bytes as f64) / (1024.0 * 1024.0),
+                        m.gguf_blob_path.display()
+                    ));
+                }
+            }
+            Ok(out)
+        }
+        "connect" => {
+            let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
+            let client = opts
+                .positionals
+                .first()
+                .map_or("all", String::as_str);
+            let url = opts.url.as_deref().unwrap_or("http://127.0.0.1:8080");
+            let alias = opts.alias.as_deref().unwrap_or("tensvode-local");
+            format_connect_config(client, url, alias, opts.api_key.as_deref())
+        }
         "rm" | "remove" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let spec = opts
@@ -771,7 +966,11 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         }
         "serve" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
-            let host = opts.host.as_deref().unwrap_or("127.0.0.1");
+            let access = opts.access.unwrap_or(ServeAccessMode::Local);
+            let host = opts
+                .host
+                .as_deref()
+                .unwrap_or_else(|| access.default_bind_host());
             let port = opts.port.unwrap_or(8080);
             let runtime_opts = ServeRuntimeOptions {
                 pd: ServePdOptions {
@@ -782,17 +981,33 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 adapter_dir: opts.adapter_dir,
                 require_real_model: opts.require_real_model,
                 run_id: opts.run_id,
+                alias: opts.alias.clone(),
+                access,
+                api_key: opts.api_key,
+                cors_origin: opts.cors_origin,
+                kv_cache_dir: opts.kv_cache_dir,
+                kv_cache_max_mib: opts.kv_cache_max_mib,
             };
             run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
         }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: infer | chat | serve | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose [--model <hf-dir>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),
     }
+}
+
+fn resolve_model_or_ollama_manifest(spec: &str) -> PathBuf {
+    let resolved = resolve_model_path(spec);
+    if resolved.is_file() {
+        if let Ok(blob) = resolve_ollama_manifest_gguf(&resolved) {
+            return blob;
+        }
+    }
+    resolved
 }
 
 #[cfg(test)]
@@ -826,6 +1041,19 @@ mod tests {
 
         let err = execute_tv_cli(&s(&["tv", "nonexistent"])).unwrap_err();
         assert_eq!(map_error_to_exit_code(&err), 2);
+        let conn = execute_tv_cli(&s(&[
+            "tv",
+            "connect",
+            "claude-code",
+            "--url",
+            "http://127.0.0.1:8080",
+            "--alias",
+            "gemma-4-voice",
+        ]))
+        .unwrap();
+        assert!(conn.contains("ANTHROPIC_BASE_URL"));
+        assert!(conn.contains("gemma-4-voice"));
+        assert!(execute_tv_cli(&s(&["tv", "connect", "unknown-client"])).is_err());
         assert_eq!(
             map_error_to_exit_code(&CoreError::ArtifactVerify("bad sig")),
             3
@@ -1125,6 +1353,112 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(matches!(missing_model, CoreError::IoError(_)));
+
+        // --alias <name> and --alias=<name> parsing and validation.
+        assert!(help.contains("[--alias <name>]"));
+        let with_alias =
+            parse_subcommand_options(&s(&["--alias", "gemma-4-e4b", "--port", "8080"])).unwrap();
+        assert_eq!(with_alias.alias.as_deref(), Some("gemma-4-e4b"));
+        let with_alias_eq = parse_subcommand_options(&s(&["--alias=voice-translator"])).unwrap();
+        assert_eq!(with_alias_eq.alias.as_deref(), Some("voice-translator"));
+        for bad_args in [
+            vec!["tv", "serve", "--alias"],
+            vec!["tv", "serve", "--alias", ""],
+            vec!["tv", "serve", "--alias", "   "],
+            vec!["tv", "serve", "--alias="],
+            vec!["tv", "serve", "--alias=   "],
+        ] {
+            let err = execute_tv_cli(&s(&bad_args)).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    CoreError::Config("expected non-empty model alias after --alias")
+                ),
+                "unexpected error for {bad_args:?}: {err:?}"
+            );
+            assert_eq!(map_error_to_exit_code(&err), 2);
+        }
+    }
+
+    #[test]
+    fn parses_serve_security_and_kv_cache_flags_and_rejects_invalid_values() {
+        let s = |v: &[&str]| -> Vec<String> { v.iter().map(|x| (*x).to_string()).collect() };
+
+        let help = execute_tv_cli(&s(&["tv", "--help"])).unwrap();
+        assert!(help.contains("[--access local|lan]"));
+        assert!(help.contains("[--api-key <key>]"));
+        assert!(help.contains("[--cors-origin <origin>]"));
+        assert!(help.contains("[--kv-cache-dir <dir>]"));
+        assert!(help.contains("[--kv-cache-max-mib <mib>]"));
+
+        let parsed = parse_subcommand_options(&s(&[
+            "--access",
+            "lan",
+            "--api-key",
+            "tvk_test_secret_key",
+            "--cors-origin",
+            "https://console.tensvode.local",
+            "--kv-cache-dir",
+            "/tmp/tv-kv-cache",
+            "--kv-cache-max-mib",
+            "2048",
+        ]))
+        .unwrap();
+        assert_eq!(parsed.access, Some(ServeAccessMode::Lan));
+        assert_eq!(parsed.access.unwrap().default_bind_host(), "0.0.0.0");
+        assert_eq!(parsed.api_key.as_deref(), Some("tvk_test_secret_key"));
+        assert_eq!(
+            parsed.cors_origin.as_deref(),
+            Some("https://console.tensvode.local")
+        );
+        assert_eq!(
+            parsed.kv_cache_dir.as_deref(),
+            Some(Path::new("/tmp/tv-kv-cache"))
+        );
+        assert_eq!(parsed.kv_cache_max_mib, Some(2048));
+
+        let parsed_eq = parse_subcommand_options(&s(&[
+            "--access=local",
+            "--api-key=tvk_eq_key",
+            "--cors-origin=https://app.example.com",
+            "--kv-cache-dir=/var/cache/tv-kv",
+            "--kv-cache-max-mib=512",
+        ]))
+        .unwrap();
+        assert_eq!(parsed_eq.access, Some(ServeAccessMode::Local));
+        assert_eq!(parsed_eq.access.unwrap().default_bind_host(), "127.0.0.1");
+        assert_eq!(parsed_eq.api_key.as_deref(), Some("tvk_eq_key"));
+        assert_eq!(
+            parsed_eq.cors_origin.as_deref(),
+            Some("https://app.example.com")
+        );
+        assert_eq!(
+            parsed_eq.kv_cache_dir.as_deref(),
+            Some(Path::new("/var/cache/tv-kv"))
+        );
+        assert_eq!(parsed_eq.kv_cache_max_mib, Some(512));
+
+        for bad_args in [
+            vec!["tv", "serve", "--access", "public"],
+            vec!["tv", "serve", "--access=wan"],
+            vec!["tv", "serve", "--access"],
+            vec!["tv", "serve", "--api-key"],
+            vec!["tv", "serve", "--api-key="],
+            vec!["tv", "serve", "--cors-origin"],
+            vec!["tv", "serve", "--cors-origin=   "],
+            vec!["tv", "serve", "--kv-cache-dir"],
+            vec!["tv", "serve", "--kv-cache-dir="],
+            vec!["tv", "serve", "--kv-cache-max-mib", "0"],
+            vec!["tv", "serve", "--kv-cache-max-mib=0"],
+            vec!["tv", "serve", "--kv-cache-max-mib=abc"],
+        ] {
+            let err = execute_tv_cli(&s(&bad_args)).unwrap_err();
+            assert!(
+                matches!(err, CoreError::Config(_)),
+                "expected Config error for {bad_args:?}, got {err:?}"
+            );
+            assert_eq!(map_error_to_exit_code(&err), 2);
+        }
     }
 
     #[test]

@@ -177,6 +177,7 @@ impl Qwen4ServeBatcher {
             && opts.effective_think_budget().is_none()
             && opts.isolation_domain_id.is_none()
             && opts.cache_context_digest.is_none()
+            && opts.cancel.is_none()
     }
 
     #[must_use]
@@ -727,11 +728,13 @@ pub(super) fn handle_embeddings(stream: &mut TcpStream, state: &ServerState, raw
                 };
                 engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
             }
-            ServeBackend::Inkling2(_) => Ok(deterministic_fallback_embedding(text, 64)),
-            #[cfg(test)]
-            ServeBackend::Mock(_) | ServeBackend::MockWithOpts(_) => {
-                Ok(deterministic_fallback_embedding(text, 16))
+            ServeBackend::Inkling2(_) | ServeBackend::Gemma4(_) => {
+                Ok(deterministic_fallback_embedding(text, 64))
             }
+            #[cfg(test)]
+            ServeBackend::Mock(_)
+            | ServeBackend::MockWithOpts(_)
+            | ServeBackend::MockStreaming(_) => Ok(deterministic_fallback_embedding(text, 16)),
         };
         let (vec, toks) = match embed_res {
             Ok(pair) => pair,
@@ -924,10 +927,27 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
                 return;
             }
         };
+    let req_model = root.get("model").and_then(JsonValue::as_str);
+    let use_gemma4 = super::serve_voice_ext::should_use_gemma4_template(
+        &snap_resp.backend,
+        &state.model_id,
+        req_model,
+    );
     let prompt = match &snap_resp.backend {
         ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
+        _ if use_gemma4 => {
+            super::serve_voice_ext::render_gemma4_chat_prompt(&messages, &[], enable_thinking)
+        }
         _ => apply_enable_thinking(render_qwen4_chat_prompt(&messages, &[]), enable_thinking),
     };
+    let rendered_shared_prefix = super::extract_shared_prefix(
+        &snap_resp.backend,
+        &state.model_id,
+        req_model,
+        &messages,
+        &[],
+        enable_thinking,
+    );
     let _ = state
         .compose_hotswap
         .observe_isolated_prefix(&compose_prov, &prompt);
@@ -941,7 +961,7 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         route_admission::HttpInferenceAdmissionRequest {
             request_id: req_seq,
             isolation_domain: compose_prov.isolation_domain_id,
-            shared_prefix: super::extract_shared_prefix(&messages, &[]),
+            shared_prefix: rendered_shared_prefix.clone(),
             rendered_prompts: &rendered_prompts,
             max_new_tokens_per_prompt: max_tokens,
             priority,
@@ -954,6 +974,12 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.json_grammar = json_grammar;
     opts.json_schema = json_schema;
+    if use_gemma4 {
+        super::serve_voice_ext::ensure_gemma4_stop_sequences(&mut opts.stop_sequences);
+    }
+    if !rendered_shared_prefix.is_empty() {
+        opts.shared_prefix_hint = Some(rendered_shared_prefix);
+    }
 
     let resp_id = format!("resp-tv-{req_seq}");
     let msg_id = format!("msg-tv-{req_seq}");

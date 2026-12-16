@@ -133,7 +133,7 @@ fn repack_q8_0_rows_to_q4_0(src: &[u8], dst: &mut [u8], blocks_per_row: usize) {
 }
 
 /// Repacks a row-major GGML `Q8_0` matrix (`[rows, cols]`, 34 bytes / 32 weights) directly into
-/// standard GGML `Q4_0` (`[rows, cols]`, 18 bytes / 32 weights — 1.89x smaller) using multi-core
+/// standard GGML `Q4_0` (`[rows, cols]`, 18 bytes / 32 weights, 1.89x smaller) using multi-core
 /// CPU parallelism when `rows >= 256`.
 ///
 /// # Errors
@@ -689,6 +689,262 @@ pub(crate) fn validate_upload(upload: &Qwen4ModelUpload) -> Result<usize, String
     )?;
 
     Ok(ple_in_dim)
+}
+
+/// Architectural configuration for single-stream dense-FFN Qwen3.5 hybrid models
+/// (`general.architecture == "qwen35"`: Gated DeltaNet + Partial-RoPE GQA + Dense SwiGLU).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Qwen35DenseConfig {
+    pub num_layers: usize,
+    pub hidden_size: usize,
+    pub ffn_dim: usize,
+    pub vocab_size: usize,
+    pub max_seq_len: usize,
+    pub rms_eps: f32,
+    pub rope_theta: f32,
+    pub partial_rotary_dim: usize,
+    pub rope_neox: bool,
+    pub full_attn_heads: usize,
+    pub full_attn_kv_heads: usize,
+    pub full_attn_head_dim: usize,
+    pub deltanet_num_k_heads: usize,
+    pub deltanet_num_v_heads: usize,
+    pub deltanet_k_dim: usize,
+    pub deltanet_v_dim: usize,
+    pub deltanet_conv_kernel: usize,
+    pub deltanet_silu_gate: bool,
+    pub deltanet_grouped_k_heads: bool,
+}
+
+/// Gated DeltaNet weights for one Qwen3.5 dense layer (supports split `qkv` + `gate` without
+/// F32 expansion when `attn_qkv.weight` and `attn_gate.weight` use different quant formats).
+#[derive(Clone, Debug)]
+pub struct Qwen35DeltaNetUpload {
+    pub qkv: Qwen4QuantMatrixSpec,
+    pub gate: Option<Qwen4QuantMatrixSpec>,
+    pub beta_alpha: Qwen4QuantMatrixSpec,
+    pub conv1d: Vec<f32>,
+    pub ssm_a: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub ssm_norm: Vec<f32>,
+    pub ssm_out: Qwen4QuantMatrixSpec,
+}
+
+/// Mixer upload variant for one Qwen3.5 dense layer.
+#[derive(Clone, Debug)]
+pub enum Qwen35AttnUpload {
+    DeltaNet(Qwen35DeltaNetUpload),
+    FullAttn(Qwen4FullAttnUpload),
+}
+
+/// Dense SwiGLU FFN weights for one Qwen3.5 layer.
+#[derive(Clone, Debug)]
+pub struct Qwen35DenseFfnUpload {
+    pub gate: Qwen4QuantMatrixSpec,
+    pub up: Qwen4QuantMatrixSpec,
+    pub down: Qwen4QuantMatrixSpec,
+}
+
+/// Complete weight upload for one Qwen3.5 single-stream dense decoder layer.
+#[derive(Clone, Debug)]
+pub struct Qwen35DenseLayerUpload {
+    pub attn_norm: Vec<f32>,
+    pub attn: Qwen35AttnUpload,
+    pub ffn_norm: Vec<f32>,
+    pub ffn: Qwen35DenseFfnUpload,
+}
+
+/// Complete model upload consumed by `MetalResidentQwen4Session::new_qwen35_dense`.
+#[derive(Clone, Debug)]
+pub struct Qwen35DenseModelUpload {
+    pub config: Qwen35DenseConfig,
+    pub layers: Vec<Qwen35DenseLayerUpload>,
+    pub output_norm: Vec<f32>,
+    pub output_weight: Qwen4QuantMatrixSpec,
+}
+
+pub(crate) fn validate_qwen35_dense_upload(upload: &Qwen35DenseModelUpload) -> Result<(), String> {
+    let c = &upload.config;
+    if c.num_layers == 0
+        || c.hidden_size == 0
+        || c.ffn_dim == 0
+        || c.vocab_size == 0
+        || c.max_seq_len == 0
+    {
+        return Err("Qwen35DenseConfig core dimensions must all be non-zero".to_string());
+    }
+    if c.deltanet_k_dim > 256 || c.deltanet_v_dim > 256 || c.full_attn_head_dim > 256 {
+        return Err(
+            "Qwen35 head dimensions (k_dim, v_dim, full_attn_head_dim) must be <= 256".to_string(),
+        );
+    }
+    if upload.layers.len() != c.num_layers {
+        return Err(format!(
+            "layers.len() ({}) does not match config.num_layers ({})",
+            upload.layers.len(),
+            c.num_layers
+        ));
+    }
+    if upload.output_norm.len() != c.hidden_size {
+        return Err(format!(
+            "output_norm len mismatch: got {}, expected {}",
+            upload.output_norm.len(),
+            c.hidden_size
+        ));
+    }
+    validate_matrix(
+        "output_weight",
+        &upload.output_weight,
+        c.vocab_size,
+        c.hidden_size,
+    )?;
+
+    for (idx, layer) in upload.layers.iter().enumerate() {
+        if layer.attn_norm.len() != c.hidden_size || layer.ffn_norm.len() != c.hidden_size {
+            return Err(format!(
+                "layer[{idx}] attn_norm/ffn_norm len must match hidden_size ({})",
+                c.hidden_size
+            ));
+        }
+        match &layer.attn {
+            Qwen35AttnUpload::DeltaNet(dn) => {
+                if c.deltanet_num_k_heads == 0
+                    || c.deltanet_num_v_heads == 0
+                    || c.deltanet_k_dim == 0
+                    || c.deltanet_v_dim == 0
+                    || c.deltanet_conv_kernel == 0
+                {
+                    return Err("Qwen35 DeltaNet config dimensions must be non-zero".to_string());
+                }
+                let k_total = c.deltanet_num_k_heads * c.deltanet_k_dim;
+                let v_total = c.deltanet_num_v_heads * c.deltanet_v_dim;
+                let conv_ch = 2 * k_total + v_total;
+                if let Some(gate) = &dn.gate {
+                    validate_matrix(
+                        &format!("layer[{idx}].deltanet.qkv"),
+                        &dn.qkv,
+                        conv_ch,
+                        c.hidden_size,
+                    )?;
+                    validate_matrix(
+                        &format!("layer[{idx}].deltanet.gate"),
+                        gate,
+                        v_total,
+                        c.hidden_size,
+                    )?;
+                } else {
+                    validate_matrix(
+                        &format!("layer[{idx}].deltanet.qkv_gate"),
+                        &dn.qkv,
+                        conv_ch + v_total,
+                        c.hidden_size,
+                    )?;
+                }
+                validate_matrix(
+                    &format!("layer[{idx}].deltanet.beta_alpha"),
+                    &dn.beta_alpha,
+                    2 * c.deltanet_num_v_heads,
+                    c.hidden_size,
+                )?;
+                if dn.conv1d.len() != conv_ch * c.deltanet_conv_kernel {
+                    return Err(format!(
+                        "layer[{idx}].deltanet.conv1d len mismatch: got {}, expected {}",
+                        dn.conv1d.len(),
+                        conv_ch * c.deltanet_conv_kernel
+                    ));
+                }
+                if dn.ssm_a.len() != c.deltanet_num_v_heads
+                    || dn.dt_bias.len() != c.deltanet_num_v_heads
+                {
+                    return Err(format!(
+                        "layer[{idx}].deltanet ssm_a/dt_bias len must match {}",
+                        c.deltanet_num_v_heads
+                    ));
+                }
+                if dn.ssm_norm.len() != c.deltanet_v_dim {
+                    return Err(format!(
+                        "layer[{idx}].deltanet.ssm_norm len mismatch: got {}, expected {}",
+                        dn.ssm_norm.len(),
+                        c.deltanet_v_dim
+                    ));
+                }
+                validate_matrix(
+                    &format!("layer[{idx}].deltanet.ssm_out"),
+                    &dn.ssm_out,
+                    c.hidden_size,
+                    v_total,
+                )?;
+            }
+            Qwen35AttnUpload::FullAttn(fa) => {
+                if c.full_attn_heads == 0
+                    || c.full_attn_kv_heads == 0
+                    || c.full_attn_head_dim == 0
+                    || c.full_attn_heads % c.full_attn_kv_heads != 0
+                {
+                    return Err("Qwen35 FullAttn head counts/dims invalid".to_string());
+                }
+                let q_total = c.full_attn_heads * c.full_attn_head_dim;
+                let kv_total = c.full_attn_kv_heads * c.full_attn_head_dim;
+                let wq_rows = if fa.wq.rows == 2 * q_total {
+                    2 * q_total
+                } else {
+                    q_total
+                };
+                validate_matrix(
+                    &format!("layer[{idx}].full_attn.wq"),
+                    &fa.wq,
+                    wq_rows,
+                    c.hidden_size,
+                )?;
+                validate_matrix(
+                    &format!("layer[{idx}].full_attn.wk"),
+                    &fa.wk,
+                    kv_total,
+                    c.hidden_size,
+                )?;
+                validate_matrix(
+                    &format!("layer[{idx}].full_attn.wv"),
+                    &fa.wv,
+                    kv_total,
+                    c.hidden_size,
+                )?;
+                validate_matrix(
+                    &format!("layer[{idx}].full_attn.wo"),
+                    &fa.wo,
+                    c.hidden_size,
+                    q_total,
+                )?;
+                if fa.q_norm.len() != c.full_attn_head_dim
+                    || fa.k_norm.len() != c.full_attn_head_dim
+                {
+                    return Err(format!(
+                        "layer[{idx}].full_attn q_norm/k_norm len must match {}",
+                        c.full_attn_head_dim
+                    ));
+                }
+            }
+        }
+        validate_matrix(
+            &format!("layer[{idx}].ffn.gate"),
+            &layer.ffn.gate,
+            c.ffn_dim,
+            c.hidden_size,
+        )?;
+        validate_matrix(
+            &format!("layer[{idx}].ffn.up"),
+            &layer.ffn.up,
+            c.ffn_dim,
+            c.hidden_size,
+        )?;
+        validate_matrix(
+            &format!("layer[{idx}].ffn.down"),
+            &layer.ffn.down,
+            c.hidden_size,
+            c.ffn_dim,
+        )?;
+    }
+
+    Ok(())
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]

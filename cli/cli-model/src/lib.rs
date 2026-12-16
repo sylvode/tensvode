@@ -1,7 +1,16 @@
-//! `tensvode-cli-model` — `tv model`, `tv pull`, `tv list`, and `tv rm` model cache
-//! management, manifest signature audit, and SafeTensors layout verification.
+//! `tensvode-cli-model` -- `tv model`, `tv pull`, `tv list`, `tv rm`, `tv connect`,
+//! zero-copy Ollama discovery, manifest signature audit, and SafeTensors layout verification.
 
+pub mod connect_clients;
+pub mod ollama_discovery;
 pub mod registry;
+
+pub use connect_clients::{SUPPORTED_CONNECT_CLIENTS, format_connect_config};
+pub use ollama_discovery::{
+    DiscoveredOllamaModel, OLLAMA_MODEL_LAYER_MEDIA_TYPE, default_ollama_models_dir,
+    discover_default_ollama_models, discover_ollama_models_in, resolve_ollama_manifest_gguf,
+    resolve_ollama_ref_in,
+};
 pub use registry::{
     CURATED_MODELS, CuratedModelSpec, find_curated_model, models_cache_dir, resolve_model_path,
     run_cli_list, run_cli_pull, run_cli_rm,
@@ -126,5 +135,24 @@ mod tests {
         assert!(probe_out.contains("mlx_quantized=true"));
         assert!(probe_out.contains("model_type=qwen4"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn reexported_ollama_discovery_and_connect_configs_work() {
+        let cfg =
+            format_connect_config("all", "http://127.0.0.1:8080", "local-qwen4", None).unwrap();
+        assert!(cfg.contains("ANTHROPIC_BASE_URL"));
+        assert!(cfg.contains("wire_api = \"responses\""));
+        assert!(cfg.contains("@ai-sdk/openai-compatible"));
+        assert!(
+            cfg.contains(
+                "tv serve --model <gguf> --alias local-qwen4 --host 127.0.0.1 --port 8080"
+            )
+        );
+        assert!(format_connect_config("invalid", "http://127.0.0.1:8080", "m", None).is_err());
+
+        let missing_root = std::env::temp_dir().join("tv_nonexistent_ollama_store_root_check");
+        assert!(discover_ollama_models_in(&missing_root).is_empty());
+        assert!(resolve_ollama_manifest_gguf(&missing_root.join("missing")).is_err());
     }
 }

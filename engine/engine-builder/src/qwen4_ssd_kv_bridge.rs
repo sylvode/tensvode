@@ -31,11 +31,15 @@ use tensvode_loader_manifest::sha2::{hkdf_sha256_32, sha256};
 
 const ENV_SSD_CACHE_DIR: &str = "TV_QWEN4_SSD_CACHE_DIR";
 const ENV_SSD_CACHE_MAX_PAGES: &str = "TV_QWEN4_SSD_CACHE_MAX_PAGES";
+/// Optional L2 SSD slab size ceiling in MiB (or suffixed byte/KiB/MiB/GiB value).
+pub const ENV_SSD_CACHE_MAX_MIB: &str = "TV_QWEN4_SSD_CACHE_MAX_MIB";
 const ENV_SSD_ENCRYPT: &str = "TV_QWEN4_SSD_ENCRYPT";
 const ENV_SSD_SYNC: &str = "TV_QWEN4_SSD_SYNC";
 const ENV_SSD_KEY_FILE: &str = "TV_QWEN4_SSD_KEY_FILE";
 const ENV_SSD_MAX_WRITE_BYTES: &str = "TV_QWEN4_SSD_MAX_WRITE_BYTES";
 
+/// Number of 4 KiB (`SLAB_PAGE_SIZE`) pages in 1 MiB (`256`).
+pub const SLAB_PAGES_PER_MIB: usize = (1024 * 1024) / SLAB_PAGE_SIZE;
 const DEFAULT_MAX_PAGES: usize = 65_536;
 /// Default per-session SSD write safety ceiling (`8 GiB`) preventing Flash wear-out in
 /// long-running autonomous coding agent loops (`P1b`). Set `TV_QWEN4_SSD_MAX_WRITE_BYTES=0`
@@ -101,19 +105,78 @@ pub fn parse_ssd_write_quota_bytes(raw: &str) -> Option<u64> {
     num_str.parse::<u64>().ok().map(|n| n.saturating_mul(mult))
 }
 
+/// Converts an integer MiB slab budget (`> 0`) into 4 KiB slab pages without overflow.
+#[must_use]
+pub fn mib_to_slab_pages(max_mib: u64) -> Option<usize> {
+    if max_mib == 0 {
+        return None;
+    }
+    let pages_u64 = max_mib.checked_mul(SLAB_PAGES_PER_MIB as u64)?;
+    usize::try_from(pages_u64).ok().filter(|&p| p > 0)
+}
+
+/// Parses `TV_QWEN4_SSD_CACHE_MAX_MIB` into a bounded 4 KiB page count (plain integer MiB
+/// or suffixed `B`/`KB`/`KiB`/`MB`/`MiB`/`GB`/`GiB`). Returns `None` on empty, zero, `< 4 KiB`,
+/// invalid, or overflowing values so callers fall back cleanly to defaults.
+#[must_use]
+pub fn parse_ssd_cache_max_mib_to_pages(raw: &str) -> Option<usize> {
+    let s = raw.trim().to_ascii_uppercase();
+    if s.is_empty() {
+        return None;
+    }
+    let (num, mult) = if let Some(v) = s.strip_suffix("GIB").or_else(|| s.strip_suffix("GB")) {
+        (v, 1024_u64 * 1024 * 1024)
+    } else if let Some(v) = s.strip_suffix("MIB").or_else(|| s.strip_suffix("MB")) {
+        (v, 1024_u64 * 1024)
+    } else if let Some(v) = s.strip_suffix("KIB").or_else(|| s.strip_suffix("KB")) {
+        (v, 1024_u64)
+    } else if let Some(v) = s.strip_suffix('B') {
+        (v, 1_u64)
+    } else {
+        return mib_to_slab_pages(s.parse::<u64>().ok()?);
+    };
+    let bytes = num.trim().parse::<u64>().ok()?.checked_mul(mult)?;
+    usize::try_from(bytes / (SLAB_PAGE_SIZE as u64))
+        .ok()
+        .filter(|&p| p > 0)
+}
+
+fn resolve_max_pages(env_pages: Option<usize>, env_mib: Option<&str>) -> usize {
+    let pages_cap = env_pages.filter(|&n| n > 0);
+    let mib_cap = env_mib.and_then(parse_ssd_cache_max_mib_to_pages);
+    match (pages_cap, mib_cap) {
+        (Some(p), Some(m)) => p.min(m),
+        (Some(p), None) => p,
+        (None, Some(m)) => m,
+        (None, None) => DEFAULT_MAX_PAGES,
+    }
+}
+
 impl SsdKvBridgeConfig {
-    /// Reads bridge configuration from environment variables with fast plaintext defaults.
+    /// Maximum on-disk byte capacity of `mflashkv_slab.bin` (`max_pages * SLAB_PAGE_SIZE`).
     #[must_use]
-    pub fn from_env() -> Self {
-        let max_pages = std::env::var(ENV_SSD_CACHE_MAX_PAGES)
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(DEFAULT_MAX_PAGES);
-        let encrypt = env_flag_enabled(ENV_SSD_ENCRYPT);
-        let sync_on_write = env_flag_enabled(ENV_SSD_SYNC);
-        let max_write_bytes = std::env::var(ENV_SSD_MAX_WRITE_BYTES)
-            .ok()
+    pub const fn max_slab_bytes(&self) -> u64 {
+        (self.max_pages as u64).saturating_mul(SLAB_PAGE_SIZE as u64)
+    }
+
+    /// Returns a copy with `max_pages` set from `max_mib` (ignored if `max_mib == 0` or overflow).
+    #[must_use]
+    pub fn with_max_mib(mut self, max_mib: u64) -> Self {
+        if let Some(pages) = mib_to_slab_pages(max_mib) {
+            self.max_pages = pages;
+        }
+        self
+    }
+
+    /// Reads bridge configuration using a custom env lookup function (deterministic for testing).
+    #[must_use]
+    pub fn from_env_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let env_pages = get(ENV_SSD_CACHE_MAX_PAGES).and_then(|v| v.trim().parse::<usize>().ok());
+        let env_mib = get(ENV_SSD_CACHE_MAX_MIB);
+        let max_pages = resolve_max_pages(env_pages, env_mib.as_deref());
+        let encrypt = parse_env_flag(get(ENV_SSD_ENCRYPT).as_deref());
+        let sync_on_write = parse_env_flag(get(ENV_SSD_SYNC).as_deref());
+        let max_write_bytes = get(ENV_SSD_MAX_WRITE_BYTES)
             .and_then(|v| parse_ssd_write_quota_bytes(&v))
             .unwrap_or(DEFAULT_MAX_WRITE_BYTES);
         Self {
@@ -123,10 +186,16 @@ impl SsdKvBridgeConfig {
             max_write_bytes,
         }
     }
+
+    /// Reads bridge configuration from environment variables with fast plaintext defaults.
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::from_env_lookup(|var| std::env::var(var).ok())
+    }
 }
 
-fn env_flag_enabled(var: &str) -> bool {
-    std::env::var(var).ok().is_some_and(|v| {
+fn parse_env_flag(val: Option<&str>) -> bool {
+    val.is_some_and(|v| {
         let lower = v.trim().to_ascii_lowercase();
         lower == "1" || lower == "true"
     })
@@ -261,6 +330,21 @@ impl SlabFile {
                 .map_err(io_err)
         }
     }
+
+    fn set_len(&self, new_len: u64) -> CoreResult<()> {
+        #[cfg(unix)]
+        {
+            self.file.set_len(new_len).map_err(io_err)
+        }
+        #[cfg(not(unix))]
+        {
+            self.file
+                .lock()
+                .map_err(|_| io_err("slab lock poisoned"))?
+                .set_len(new_len)
+                .map_err(io_err)
+        }
+    }
 }
 
 /// Contiguous-extent 4 KiB NVMe SSD slab + LMCache `ChunkedTokenDatabase` warm-tier bridge for
@@ -382,6 +466,13 @@ impl Qwen4SsdKvBridge {
             stats,
         };
         bridge.reload_manifest(slab_len);
+        let max_slab_bytes = bridge.config.max_slab_bytes();
+        if slab_len > max_slab_bytes {
+            bridge.slab_file.set_len(max_slab_bytes)?;
+            if bridge.config.sync_on_write {
+                bridge.slab_file.sync_all()?;
+            }
+        }
         Ok(bridge)
     }
 
@@ -936,7 +1027,7 @@ impl Qwen4SsdKvBridge {
         let tmp_path = self.dir.join(tmp_name);
         if self.config.encrypt {
             // TV-09: Encrypt & authenticate the entire prefix index in RAM before any byte touches
-            // disk — zero plaintext prefix token IDs ever appear in the index or temp file!
+            // disk -- zero plaintext prefix token IDs ever appear in the index or temp file!
             let mk = self.master_key.as_ref().ok_or(CoreError::Config(
                 "encrypted SSD KV mode missing master key",
             ))?;
@@ -1720,3 +1811,134 @@ fn parse_entry_json(c: &mut JsonCursor<'_>) -> Option<SnapshotManifestEntry> {
 #[allow(clippy::unwrap_used)]
 #[path = "qwen4_ssd_kv_bridge_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod disk_budget_tests {
+    use super::*;
+    use std::num::NonZeroU64;
+
+    fn cfg_for(pairs: &[(&str, &str)]) -> SsdKvBridgeConfig {
+        SsdKvBridgeConfig::from_env_lookup(|k| {
+            pairs
+                .iter()
+                .find(|(ek, _)| *ek == k)
+                .map(|(_, v)| (*v).into())
+        })
+    }
+
+    #[test]
+    fn ssd_cache_max_mib_parsing_and_env_resolution_default_cleanly() {
+        let cases = [
+            ("1", Some(256)),
+            ("64", Some(64 * 256)),
+            ("16MiB", Some(16 * 256)),
+            ("2GB", Some(2 * 1024 * 256)),
+            ("64KB", Some(16)),
+            ("32768B", Some(8)),
+            ("", None),
+            ("0", None),
+            ("4095B", None),
+            ("-8", None),
+            ("bad", None),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(parse_ssd_cache_max_mib_to_pages(raw), expected);
+        }
+        assert_eq!(
+            (mib_to_slab_pages(0), mib_to_slab_pages(4)),
+            (None, Some(1024))
+        );
+
+        let unset = cfg_for(&[]);
+        assert_eq!(
+            (unset.max_pages, unset.max_slab_bytes(), unset.encrypt),
+            (
+                DEFAULT_MAX_PAGES,
+                (DEFAULT_MAX_PAGES * SLAB_PAGE_SIZE) as u64,
+                false
+            )
+        );
+        let mib = cfg_for(&[(ENV_SSD_CACHE_MAX_MIB, "1024"), (ENV_SSD_ENCRYPT, "1")]);
+        assert_eq!(
+            (mib.max_pages, mib.max_slab_bytes(), mib.encrypt),
+            (1024 * 256, 1 << 30, true)
+        );
+
+        let both = cfg_for(&[
+            (ENV_SSD_CACHE_MAX_PAGES, "65536"),
+            (ENV_SSD_CACHE_MAX_MIB, "16"),
+        ]);
+        assert_eq!(both.max_pages, 16 * SLAB_PAGES_PER_MIB);
+        assert_eq!(
+            SsdKvBridgeConfig::default()
+                .with_max_mib(2)
+                .max_slab_bytes(),
+            2 << 20
+        );
+    }
+
+    #[test]
+    fn encrypted_slab_enforces_max_mib_budget_eviction_and_reopen_shrink() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_qwen4_ssd_max_mib_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg_64k = cfg_for(&[(ENV_SSD_CACHE_MAX_MIB, "64KB"), (ENV_SSD_ENCRYPT, "true")]);
+        assert_eq!(
+            (cfg_64k.max_pages, cfg_64k.max_slab_bytes(), cfg_64k.encrypt),
+            (16, 65_536, true)
+        );
+
+        let dom = IsolationDomainId::private_tenant(NonZeroU64::new(31).unwrap());
+        let mk_p = |b: u32| -> Vec<TokenId> { (b..b + 256).map(TokenId).collect() };
+        let mk_q = |p: &[TokenId], t: u32| -> Vec<TokenId> { [p, &[TokenId(t)]].concat() };
+        let (p1, p2, p3) = (mk_p(100), mk_p(1100), mk_p(2100));
+        let (q1, q2, q3) = (mk_q(&p1, 1), mk_q(&p2, 2), mk_q(&p3, 3));
+        let (d1, d2, d3) = (
+            vec![0x11; 24 << 10],
+            vec![0x22; 24 << 10],
+            vec![0x33; 24 << 10],
+        );
+
+        let slab_path = {
+            let mut b = Qwen4SsdKvBridge::open_with_config(&dir, "fp-mib", cfg_64k).unwrap();
+            assert_eq!(b.persist_snapshot(dom, &p1, &d1).unwrap(), 7);
+            assert_eq!(b.persist_snapshot(dom, &p2, &d2).unwrap(), 7);
+            assert_eq!(b.persist_snapshot(dom, &p3, &d3).unwrap(), 7); // Evicts p1, reuses [0..7).
+            assert_eq!(b.cached_snapshot_count(), 2);
+            let big = b
+                .persist_snapshot(dom, &p1, &vec![0x44; 70 << 10])
+                .unwrap_err();
+            assert!(matches!(big, CoreError::ResourceExhausted(_)));
+            assert!(fs::metadata(b.slab_file_path()).unwrap().len() <= cfg_64k.max_slab_bytes());
+            b.slab_file_path()
+        };
+
+        let mut r = Qwen4SsdKvBridge::open_with_config(&dir, "fp-mib", cfg_64k).unwrap();
+        assert_eq!(r.lookup_and_load_longest_prefix(dom, &q1).unwrap(), None);
+        assert_eq!(
+            r.lookup_and_load_longest_prefix(dom, &q2).unwrap(),
+            Some((256, d2))
+        );
+        assert_eq!(
+            r.lookup_and_load_longest_prefix(dom, &q3).unwrap(),
+            Some((256, d3.clone()))
+        );
+        drop(r);
+
+        let cfg_32k = cfg_for(&[(ENV_SSD_CACHE_MAX_MIB, "32KB"), (ENV_SSD_ENCRYPT, "1")]);
+        let mut t = Qwen4SsdKvBridge::open_with_config(&dir, "fp-mib", cfg_32k).unwrap();
+        assert!(fs::metadata(&slab_path).unwrap().len() <= cfg_32k.max_slab_bytes());
+        assert_eq!(t.lookup_and_load_longest_prefix(dom, &q2).unwrap(), None);
+        assert_eq!(
+            t.lookup_and_load_longest_prefix(dom, &q3).unwrap(),
+            Some((256, d3))
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

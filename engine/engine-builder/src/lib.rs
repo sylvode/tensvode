@@ -1,4 +1,4 @@
-//! `tensvode-engine-builder` — Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
+//! `tensvode-engine-builder` -- Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
 pub mod arch_frontier;
 pub mod artifact_binder;
@@ -7,6 +7,7 @@ mod cuda_gguf_wire;
 pub mod family_auto_adapter;
 pub(crate) mod family_preflight;
 pub(crate) mod family_preflight_layers;
+pub mod gemma4_gguf;
 pub mod hw_autotune;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
@@ -73,6 +74,10 @@ pub use compose_importers::{
     UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
 };
 pub use family_auto_adapter::*;
+pub use gemma4_gguf::{
+    GEMMA4_BASELINE_MAX_SEQ_LEN, Gemma4GenerateOptions, Gemma4GenerateReport, Gemma4GgufEngine,
+    Gemma4Metadata, format_gemma4_chat_prompt, format_gemma4_system_prefix, is_gemma4_gguf,
+};
 pub use hw_autotune::{
     AppleGpuProfile, AppleGpuTier, AppleSiliconGen, HardwareProfile, Qwen4AutoTuneConfig,
     classify_apple_gpu_profile, detect_apple_gpu_profile, detect_hardware_profile,

@@ -10,8 +10,9 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::{
-    Inkling2ChatSession, Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
-    format_inkling2_turn_prompt, is_inkling2_loop_gguf, is_qwen4exp_gguf, load_local_model_engine,
+    Gemma4GgufEngine, Inkling2ChatSession, Inkling2GgufEngine, Qwen4ExpGgufEngine,
+    Qwen4GenerateOptions, format_inkling2_turn_prompt, is_gemma4_gguf, is_inkling2_loop_gguf,
+    is_qwen4exp_gguf, load_local_model_engine,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -26,6 +27,11 @@ enum ChatBackend {
         history: Vec<(String, String)>,
         system_prompt: String,
         think_budget: Option<usize>,
+    },
+    Gemma4 {
+        engine: Box<Gemma4GgufEngine>,
+        history: Vec<(String, String)>,
+        system_prompt: String,
     },
     Generic {
         engine: Box<TensvodeEngine>,
@@ -79,6 +85,19 @@ impl ChatBackend {
                 load_ms,
             ));
         }
+        if is_gemma4_gguf(model_path) {
+            let engine = Gemma4GgufEngine::open(model_path)?;
+            let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            return Ok((
+                Self::Gemma4 {
+                    engine: Box::new(engine),
+                    history: Vec::new(),
+                    system_prompt: "You are a concise, accurate assistant.".to_string(),
+                },
+                "gemma4",
+                load_ms,
+            ));
+        }
         let engine = load_local_model_engine(model_path)?;
         let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok((
@@ -98,7 +117,9 @@ impl ChatBackend {
             } => {
                 *session = engine.start_chat_session();
             }
-            Self::Qwen4 { history, .. } | Self::Generic { history, .. } => {
+            Self::Qwen4 { history, .. }
+            | Self::Gemma4 { history, .. }
+            | Self::Generic { history, .. } => {
                 history.clear();
             }
         }
@@ -126,7 +147,7 @@ impl ChatBackend {
                 }
                 Err(_) => "expected integer token budget (or 0 to disable)".to_string(),
             },
-            Self::Generic { .. } => {
+            Self::Gemma4 { .. } | Self::Generic { .. } => {
                 "effort/thinking budget not applicable to this model".to_string()
             }
         }
@@ -191,6 +212,44 @@ impl ChatBackend {
                     Ok(())
                 };
                 let report = engine.generate_with_callback(&prompt, &opts, &mut cb)?;
+                history.push((user_text.to_string(), report.text));
+                Ok(LastTurnStats {
+                    generated_tokens: report.generated_token_count,
+                    restored_prefix: report.restored_prefix,
+                    ttft_ms: report.ttft_ms,
+                    itl_ms: report.itl_ms,
+                    decode_tok_s: report.decode_tok_s,
+                    total_ms: report.total_ms,
+                })
+            }
+            Self::Gemma4 {
+                engine,
+                history,
+                system_prompt,
+            } => {
+                let mut prompt = format!("<|turn>system\n{system_prompt}<turn|>\n");
+                for (u, a) in history.iter() {
+                    prompt.push_str("<|turn>user\n");
+                    prompt.push_str(u);
+                    prompt.push_str("<turn|>\n<|turn>model\n");
+                    prompt.push_str(a);
+                    prompt.push_str("<turn|>\n");
+                }
+                prompt.push_str("<|turn>user\n");
+                prompt.push_str(user_text);
+                prompt.push_str("<turn|>\n<|turn>model\n");
+                let opts = Qwen4GenerateOptions {
+                    max_tokens,
+                    shared_prefix_hint: Some(format!("<|turn>system\n{system_prompt}<turn|>\n")),
+                    stop_sequences: vec!["<turn|>".to_string()],
+                    ..Qwen4GenerateOptions::default()
+                };
+                let mut cb = |delta: &str| -> CoreResult<()> {
+                    let _ = out.write_all(delta.as_bytes());
+                    let _ = out.flush();
+                    Ok(())
+                };
+                let report = engine.generate_with_callback(&prompt, &opts, None, &mut cb)?;
                 history.push((user_text.to_string(), report.text));
                 Ok(LastTurnStats {
                     generated_tokens: report.generated_token_count,

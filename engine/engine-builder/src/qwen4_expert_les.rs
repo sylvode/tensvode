@@ -6,14 +6,16 @@
 //! layer router output remains the sole mathematical authority for compute.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_loader_gguf::ShardedGgufReader;
+use tensvode_loader_gguf::{ShardedGgufReader, ShardedReadHandle};
 
 use crate::qwen4_expert_async_io::{
-    AsyncExpertPrefetcher, AsyncPrefetchJob, AsyncPrefetchOutcome, CompletedPrefetch,
-    ProjectionFileSpan,
+    AsyncExpertPrefetcher, AsyncIoMetrics, AsyncPrefetchJob, AsyncPrefetchOutcome,
+    CompletedPrefetch, DirectIoShardHandle, ProjectionFileSpan, direct_io_policy_enabled,
+    read_shard_exact_aligned_4kib,
 };
 use crate::qwen4_expert_pool::{
     ExecutionBackendKind, ExpertKey, ExpertPool, ExpertProjection, ExpertSource,
@@ -315,6 +317,143 @@ impl PersistentMetalExpertMaps {
     }
 }
 
+struct DirectIoDemandState {
+    direct_io_requested: bool,
+    direct_io_shards: Option<DirectIoShardHandle>,
+    demand_read_handle: Option<ShardedReadHandle>,
+    aligned_io_scratch: Vec<u8>,
+    demand_aligned_reads: u64,
+}
+
+impl DirectIoDemandState {
+    fn new_for_streaming() -> Self {
+        Self {
+            direct_io_requested: direct_io_policy_enabled(true),
+            direct_io_shards: None,
+            demand_read_handle: None,
+            aligned_io_scratch: Vec::new(),
+            demand_aligned_reads: 0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_expert_projection(
+        &mut self,
+        source: &ExpertSource,
+        reader: &ShardedGgufReader,
+        layer_idx: usize,
+        expert_id: u32,
+        proj: ExpertProjection,
+        slab: &StreamingMoeSlabRef,
+        dst: &mut [u8],
+    ) -> CoreResult<()> {
+        let range = source.resolve_range(layer_idx, expert_id, proj, slab)?;
+        if dst.len() != range.byte_len {
+            return Err(CoreError::InvalidLayout(
+                "ExpertScheduler: destination buffer length does not match expert byte stride",
+            ));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if let Some(direct) = self
+            .direct_io_shards
+            .as_ref()
+            .filter(|d| d.shard_count() == reader.shard_count())
+        {
+            let (shard_idx, abs_offset) =
+                reader.resolve_tensor_subrange(&range.tensor_name, range.byte_offset, dst.len())?;
+            direct.read_exact_at_shard_aligned(
+                shard_idx,
+                abs_offset,
+                dst,
+                &mut self.aligned_io_scratch,
+            )?;
+            self.demand_aligned_reads = self.demand_aligned_reads.saturating_add(1);
+            return Ok(());
+        }
+        if self.direct_io_requested {
+            if self.demand_read_handle.is_none() {
+                self.demand_read_handle = reader.clone_read_handle().ok();
+            }
+            if let Some(handle) = &self.demand_read_handle {
+                let (shard_idx, abs_offset) = reader.resolve_tensor_subrange(
+                    &range.tensor_name,
+                    range.byte_offset,
+                    dst.len(),
+                )?;
+                let aligned = read_shard_exact_aligned_4kib(
+                    handle,
+                    shard_idx,
+                    abs_offset,
+                    dst,
+                    &mut self.aligned_io_scratch,
+                )?;
+                if aligned {
+                    self.demand_aligned_reads = self.demand_aligned_reads.saturating_add(1);
+                }
+                return Ok(());
+            }
+        }
+        source.read_expert_into(reader, layer_idx, expert_id, proj, slab, dst)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_triple_payload(
+        &mut self,
+        source: &ExpertSource,
+        reader: &ShardedGgufReader,
+        slabs: &StreamingLayerSlabs<'_>,
+        expert_id: u32,
+        gate_len: usize,
+        up_len: usize,
+        down_len: usize,
+    ) -> CoreResult<ExpertTriplePayload> {
+        let mut gate = vec![0_u8; gate_len];
+        let mut up = vec![0_u8; up_len];
+        let mut down = vec![0_u8; down_len];
+        self.read_expert_projection(
+            source,
+            reader,
+            slabs.layer_idx,
+            expert_id,
+            ExpertProjection::Gate,
+            slabs.gate,
+            &mut gate,
+        )?;
+        self.read_expert_projection(
+            source,
+            reader,
+            slabs.layer_idx,
+            expert_id,
+            ExpertProjection::Up,
+            slabs.up,
+            &mut up,
+        )?;
+        self.read_expert_projection(
+            source,
+            reader,
+            slabs.layer_idx,
+            expert_id,
+            ExpertProjection::Down,
+            slabs.down,
+            &mut down,
+        )?;
+        Ok(ExpertTriplePayload {
+            gate,
+            up,
+            down,
+            gate_type: slabs.gate.ggml_type,
+            up_type: slabs.up.ggml_type,
+            down_type: slabs.down.ggml_type,
+            in_dim: slabs.gate.in_dim,
+            ffn_dim: slabs.gate.out_dim,
+            out_dim: slabs.down.out_dim,
+        })
+    }
+}
+
 /// Coordinates reusable scratch buffers, bounded `ExpertPool`, I/O admission, and optional
 /// 1-layer Lookahead Expert Scheduling (`LES`) for streaming Qwen4 MoE layers.
 pub struct ExpertScheduler {
@@ -326,6 +465,7 @@ pub struct ExpertScheduler {
     metrics: ExpertStreamingMetrics,
     shadow_predictions: BTreeMap<usize, BTreeSet<u32>>,
     prefetcher: Option<AsyncExpertPrefetcher>,
+    io_state: DirectIoDemandState,
     #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
     metal_maps: PersistentMetalExpertMaps,
 }
@@ -343,6 +483,7 @@ impl ExpertScheduler {
             metrics: ExpertStreamingMetrics::default(),
             shadow_predictions: BTreeMap::new(),
             prefetcher: None,
+            io_state: DirectIoDemandState::new_for_streaming(),
             #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
             metal_maps: PersistentMetalExpertMaps::new(16),
         }
@@ -367,9 +508,67 @@ impl ExpertScheduler {
             metrics: ExpertStreamingMetrics::default(),
             shadow_predictions: BTreeMap::new(),
             prefetcher: None,
+            io_state: DirectIoDemandState::new_for_streaming(),
             #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
             metal_maps: PersistentMetalExpertMaps::new(max_slots.min(32)),
         })
+    }
+
+    /// Opens dedicated read-only shard handles with OS Direct-I/O cache bypass (`F_NOCACHE=1`
+    /// on macOS/iOS, `POSIX_FADV_DONTNEED` on Linux) for both demand and async prefetch reads
+    /// whenever Direct-I/O is enabled (default ON in `StreamingExperts32Gb`, disableable via
+    /// `TV_DIRECT_IO=0`). Returns `true` when OS-level cache bypass is active on all shards.
+    pub fn configure_direct_io_shards(&mut self, shard_paths: &[PathBuf]) -> CoreResult<bool> {
+        self.cancel_and_drain_prefetches();
+        self.prefetcher = None;
+        let handle =
+            DirectIoShardHandle::open_paths(shard_paths, self.io_state.direct_io_requested)?;
+        let enabled = handle.direct_io_enabled();
+        self.io_state.direct_io_shards = Some(handle);
+        Ok(enabled)
+    }
+
+    /// Explicitly toggles Direct-I/O cache bypass & 4 KiB-aligned streaming reads for this scheduler.
+    pub fn set_direct_io_enabled(&mut self, enabled: bool) {
+        self.cancel_and_drain_prefetches();
+        self.prefetcher = None;
+        self.io_state.direct_io_requested = enabled;
+        if !enabled {
+            self.io_state.direct_io_shards = None;
+            self.io_state.demand_read_handle = None;
+        }
+    }
+
+    /// Returns `true` when OS-level page-cache bypass is active on attached Direct-I/O shard handles.
+    #[must_use]
+    pub fn direct_io_enabled(&self) -> bool {
+        self.io_state
+            .direct_io_shards
+            .as_ref()
+            .is_some_and(DirectIoShardHandle::direct_io_enabled)
+            || self
+                .prefetcher
+                .as_ref()
+                .is_some_and(AsyncExpertPrefetcher::direct_io_enabled)
+    }
+
+    /// Returns aggregated Direct-I/O, 4 KiB alignment, and single-flight deduplication metrics
+    /// across both demand reads and background async prefetch workers.
+    #[must_use]
+    pub fn async_io_metrics(&self) -> AsyncIoMetrics {
+        let pf = self
+            .prefetcher
+            .as_ref()
+            .map(AsyncExpertPrefetcher::metrics)
+            .unwrap_or_default();
+        AsyncIoMetrics {
+            direct_io_enabled: self.direct_io_enabled(),
+            aligned_reads: self
+                .io_state
+                .demand_aligned_reads
+                .saturating_add(pf.aligned_reads),
+            coalesced_prefetches: pf.coalesced_prefetches,
+        }
     }
 
     #[must_use]
@@ -487,11 +686,29 @@ impl ExpertScheduler {
         if max_q == 0 {
             return false;
         }
-        if let Ok(handle) = reader.clone_read_handle() {
-            if let Ok(pf) = AsyncExpertPrefetcher::spawn(handle, 2, max_q) {
-                self.prefetcher = Some(pf);
-                return true;
-            }
+        if let Some(pf) = self
+            .io_state
+            .direct_io_shards
+            .as_ref()
+            .filter(|d| d.shard_count() == reader.shard_count())
+            .and_then(|direct| {
+                AsyncExpertPrefetcher::spawn_direct_io(direct.clone(), 2, max_q).ok()
+            })
+        {
+            self.prefetcher = Some(pf);
+            return true;
+        }
+        if let Some(pf) = reader.clone_read_handle().ok().and_then(|handle| {
+            AsyncExpertPrefetcher::spawn_with_options(
+                handle,
+                2,
+                max_q,
+                self.io_state.direct_io_requested,
+            )
+            .ok()
+        }) {
+            self.prefetcher = Some(pf);
+            return true;
         }
         false
     }
@@ -657,7 +874,7 @@ impl ExpertScheduler {
                             }
                         };
                         let t_io = Instant::now();
-                        let loaded = load_triple_payload(
+                        let loaded = self.io_state.load_triple_payload(
                             &self.source,
                             reader,
                             slabs,
@@ -791,7 +1008,8 @@ impl ExpertScheduler {
                     .saturating_add(self.scratch.scratch_reallocs.saturating_sub(prev_reallocs));
 
                 let t_io = Instant::now();
-                self.source.read_expert_into(
+                self.io_state.read_expert_projection(
+                    &self.source,
                     reader,
                     slabs.layer_idx,
                     eid,
@@ -799,7 +1017,8 @@ impl ExpertScheduler {
                     slabs.gate,
                     &mut self.scratch.gate_raw[..gate_len],
                 )?;
-                self.source.read_expert_into(
+                self.io_state.read_expert_projection(
+                    &self.source,
                     reader,
                     slabs.layer_idx,
                     eid,
@@ -807,7 +1026,8 @@ impl ExpertScheduler {
                     slabs.up,
                     &mut self.scratch.up_raw[..up_len],
                 )?;
-                self.source.read_expert_into(
+                self.io_state.read_expert_projection(
+                    &self.source,
                     reader,
                     slabs.layer_idx,
                     eid,
@@ -929,9 +1149,11 @@ impl ExpertScheduler {
                 layer_idx: next.slabs.layer_idx,
                 expert_id: eid,
             };
-            if self.pool.as_ref().is_some_and(|p| p.contains_ready(key))
-                || self.prefetcher.as_ref().is_some_and(|pf| pf.has_key(key))
-            {
+            if self.pool.as_ref().is_some_and(|p| p.contains_ready(key)) {
+                continue;
+            }
+            if let Some(pf) = self.prefetcher.as_ref().filter(|pf| pf.has_key(key)) {
+                pf.record_coalesced_prefetch();
                 continue;
             }
             if !self
@@ -992,7 +1214,7 @@ impl ExpertScheduler {
                             self.admission.release(IoAdmissionClass::Prefetch);
                         }
                     } else {
-                        let loaded = load_triple_payload(
+                        let loaded = self.io_state.load_triple_payload(
                             &self.source,
                             reader,
                             &next.slabs,
@@ -1085,55 +1307,6 @@ fn resolve_triple_spans(
     ))
 }
 
-fn load_triple_payload(
-    source: &ExpertSource,
-    reader: &ShardedGgufReader,
-    slabs: &StreamingLayerSlabs<'_>,
-    expert_id: u32,
-    gate_len: usize,
-    up_len: usize,
-    down_len: usize,
-) -> CoreResult<ExpertTriplePayload> {
-    let mut gate = vec![0_u8; gate_len];
-    let mut up = vec![0_u8; up_len];
-    let mut down = vec![0_u8; down_len];
-    source.read_expert_into(
-        reader,
-        slabs.layer_idx,
-        expert_id,
-        ExpertProjection::Gate,
-        slabs.gate,
-        &mut gate,
-    )?;
-    source.read_expert_into(
-        reader,
-        slabs.layer_idx,
-        expert_id,
-        ExpertProjection::Up,
-        slabs.up,
-        &mut up,
-    )?;
-    source.read_expert_into(
-        reader,
-        slabs.layer_idx,
-        expert_id,
-        ExpertProjection::Down,
-        slabs.down,
-        &mut down,
-    )?;
-    Ok(ExpertTriplePayload {
-        gate,
-        up,
-        down,
-        gate_type: slabs.gate.ggml_type,
-        up_type: slabs.up.ggml_type,
-        down_type: slabs.down.ggml_type,
-        in_dim: slabs.gate.in_dim,
-        ffn_dim: slabs.gate.out_dim,
-        out_dim: slabs.down.out_dim,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn eval_single_expert_borrowed(
     gate_raw: &[u8],
@@ -1193,5 +1366,156 @@ fn record_dispatch_backend(metrics: &mut ExpertStreamingMetrics, used_gpu: bool)
         if metrics.active_backend.is_none() {
             metrics.active_backend = Some(ExecutionBackendKind::CpuQuantStreaming);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4_gguf::tests::write_synthetic_two_shard_qwen4exp;
+
+    fn collect_sorted_gguf_shards(dir: &std::path::Path) -> CoreResult<Vec<PathBuf>> {
+        let mut shards = Vec::new();
+        let entries = std::fs::read_dir(dir)
+            .map_err(|e| CoreError::IoError(format!("read_dir failed: {e}")))?;
+        for entry_res in entries {
+            let entry =
+                entry_res.map_err(|e| CoreError::IoError(format!("read_dir entry failed: {e}")))?;
+            let p = entry.path();
+            if p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
+            {
+                shards.push(p);
+            }
+        }
+        shards.sort();
+        Ok(shards)
+    }
+
+    #[test]
+    fn expert_scheduler_direct_io_shards_matches_buffered_bit_exact_and_tracks_metrics()
+    -> CoreResult<()> {
+        let dir = write_synthetic_two_shard_qwen4exp("les_direct_io_parity");
+        let reader = ShardedGgufReader::open(&dir)?;
+        let shard_paths = collect_sorted_gguf_shards(&dir)?;
+        assert_eq!(shard_paths.len(), reader.shard_count());
+
+        let g0 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.0.ffn_gate_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.0 gate slab"))?;
+        let u0 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.0.ffn_up_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.0 up slab"))?;
+        let d0 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.0.ffn_down_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.0 down slab"))?;
+        let g1 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.1.ffn_gate_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.1 gate slab"))?;
+        let u1 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.1.ffn_up_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.1 up slab"))?;
+        let d1 = StreamingMoeSlabRef::try_from_reader(&reader, "blk.1.ffn_down_exps.weight")?
+            .ok_or(CoreError::ArtifactCorrupted("missing blk.1 down slab"))?;
+        let router1 = QuantizedGgmlMatrix::from_reader(&reader, "blk.1.ffn_gate_inp.weight")?;
+
+        let slabs0 = StreamingLayerSlabs {
+            layer_idx: 0,
+            gate: &g0,
+            up: &u0,
+            down: &d0,
+        };
+        let slabs1 = StreamingLayerSlabs {
+            layer_idx: 1,
+            gate: &g1,
+            up: &u1,
+            down: &d1,
+        };
+        let next1 = NextLayerLookahead {
+            router: &router1,
+            slabs: StreamingLayerSlabs {
+                layer_idx: 1,
+                gate: &g1,
+                up: &u1,
+                down: &d1,
+            },
+            top_k: 2,
+        };
+
+        let make_scratch = || {
+            StreamingScratchBuffers::preallocate(
+                g0.expert_stride_bytes as usize,
+                u0.expert_stride_bytes as usize,
+                d0.expert_stride_bytes as usize,
+                g0.out_dim,
+                d0.out_dim,
+            )
+        };
+
+        let mut sched_direct = ExpertScheduler::new_pooled(
+            0x0D1E_C710,
+            8,
+            16 * 1024 * 1024,
+            LookaheadMode::ActiveOneLayer,
+            make_scratch(),
+        )?;
+        sched_direct.set_direct_io_enabled(true);
+        let enabled = sched_direct.configure_direct_io_shards(&shard_paths)?;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+        assert!(enabled);
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux")))]
+        let _ = enabled;
+
+        let mut sched_buffered = ExpertScheduler::new_pooled(
+            0x0D1E_C710,
+            8,
+            16 * 1024 * 1024,
+            LookaheadMode::ActiveOneLayer,
+            make_scratch(),
+        )?;
+        sched_buffered.set_direct_io_enabled(false);
+        assert!(!sched_buffered.direct_io_enabled());
+
+        let x = vec![0.125_f32; g0.in_dim];
+        sched_direct.begin_decode_step();
+        sched_buffered.begin_decode_step();
+
+        let out0_d = sched_direct.execute_moe_layer(
+            &reader,
+            &slabs0,
+            &x,
+            &[0, 3],
+            &[0.6, 0.4],
+            Some(&next1),
+        )?;
+        let out0_b = sched_buffered.execute_moe_layer(
+            &reader,
+            &slabs0,
+            &x,
+            &[0, 3],
+            &[0.6, 0.4],
+            Some(&next1),
+        )?;
+        let out1_d =
+            sched_direct.execute_moe_layer(&reader, &slabs1, &x, &[1, 2], &[0.55, 0.45], None)?;
+        let out1_b =
+            sched_buffered.execute_moe_layer(&reader, &slabs1, &x, &[1, 2], &[0.55, 0.45], None)?;
+
+        assert_eq!(out0_d.len(), out0_b.len());
+        for (i, (a, b)) in out0_d.iter().zip(out0_b.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "layer 0 mismatch at {i}");
+        }
+        assert_eq!(out1_d.len(), out1_b.len());
+        for (i, (a, b)) in out1_d.iter().zip(out1_b.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "layer 1 mismatch at {i}");
+        }
+
+        let m_direct = sched_direct.async_io_metrics();
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux"))]
+        assert!(m_direct.direct_io_enabled);
+        assert!(m_direct.aligned_reads >= 6);
+
+        let m_buffered = sched_buffered.async_io_metrics();
+        assert!(!m_buffered.direct_io_enabled);
+        assert_eq!(m_buffered.aligned_reads, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

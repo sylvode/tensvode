@@ -5,21 +5,28 @@ use std::path::{Path, PathBuf};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
-    Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine, compute_model_identity_receipt,
-    compute_model_identity_receipt_with_any_lora, create_tier0_engine, is_inkling2_loop_gguf,
-    is_qwen4exp_gguf, load_hf_engine_with_any_lora, load_local_model_engine,
+    Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine,
+    compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
+    create_tier0_engine, is_gemma4_gguf, is_inkling2_loop_gguf, is_qwen4exp_gguf,
+    load_hf_engine_with_any_lora, load_local_model_engine,
 };
 
-use super::{ServeBackend, ServePdOptions, ServerState, write_json_string};
+use super::{ServeAccessMode, ServeBackend, ServePdOptions, ServerState, write_json_string};
 
 /// Runtime serving options extending `tv serve` with strict real-model enforcement,
-/// LoRA candidate adapter loading, and J1/J3 run tracking.
+/// LoRA candidate adapter loading, security hardening, SSD KV cache, and J1/J3 run tracking.
 #[derive(Clone, Debug, Default)]
 pub struct ServeRuntimeOptions {
     pub pd: ServePdOptions,
     pub adapter_dir: Option<PathBuf>,
     pub require_real_model: bool,
     pub run_id: Option<String>,
+    pub alias: Option<String>,
+    pub access: ServeAccessMode,
+    pub api_key: Option<String>,
+    pub cors_origin: Option<String>,
+    pub kv_cache_dir: Option<PathBuf>,
+    pub kv_cache_max_mib: Option<usize>,
 }
 
 impl ServeRuntimeOptions {
@@ -40,6 +47,15 @@ impl ServeRuntimeOptions {
                 .filter(|s| !s.trim().is_empty())
         })
     }
+
+    /// Returns the explicit trimmed non-empty `--alias <name>` override, if configured.
+    #[must_use]
+    pub fn effective_alias(&self) -> Option<&str> {
+        self.alias
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
 }
 
 fn env_truthy(key: &str) -> bool {
@@ -48,11 +64,39 @@ fn env_truthy(key: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+/// Propagates `--kv-cache-dir` and `--kv-cache-max-mib` into `TV_QWEN4_SSD_CACHE_*`
+/// environment variables before backend initialization so the AEAD-encrypted 4 KiB
+/// MFlashKV L2 cache activates seamlessly.
+#[allow(unsafe_code)]
+pub(super) fn apply_kv_cache_env_from_options(opts: &ServeRuntimeOptions) {
+    if let Some(ref dir) = opts.kv_cache_dir {
+        if !dir.as_os_str().is_empty() {
+            // SAFETY: invoked at single-threaded `tv serve` startup before opening
+            // the resident engine backend or spawning listener worker threads.
+            unsafe {
+                std::env::set_var("TV_QWEN4_SSD_CACHE_DIR", dir);
+            }
+        }
+    }
+    if let Some(max_mib) = opts.kv_cache_max_mib {
+        let mib = max_mib.max(1);
+        let max_pages = mib.saturating_mul(256);
+        // SAFETY: invoked at single-threaded `tv serve` startup before opening
+        // the resident engine backend or spawning listener worker threads.
+        unsafe {
+            std::env::set_var("TV_QWEN4_SSD_CACHE_MAX_MIB", mib.to_string());
+            std::env::set_var("TV_QWEN4_SSD_CACHE_MAX_PAGES", max_pages.to_string());
+        }
+    }
+}
+
 pub(super) fn load_serve_backend_and_receipt(
     model_dir: Option<&Path>,
     opts: &ServeRuntimeOptions,
 ) -> CoreResult<(String, ServeBackend, ModelIdentityReceipt)> {
+    apply_kv_cache_env_from_options(opts);
     let run_id = opts.effective_run_id();
+    let alias_override = opts.effective_alias();
     if model_dir.is_none() {
         if opts.strict_real_model() {
             return Err(CoreError::Config(
@@ -64,15 +108,16 @@ pub(super) fn load_serve_backend_and_receipt(
                 "--adapter requires an explicit real --model path",
             ));
         }
+        let id = alias_override.unwrap_or("tensvode-tier0").to_string();
         let backend = ServeBackend::Tier0(Box::new(create_tier0_engine()));
         let receipt = compute_model_identity_receipt(
             None,
-            "tensvode-tier0",
+            &id,
             backend.backend_label(),
             None,
             run_id.as_deref(),
         )?;
-        return Ok(("tensvode-tier0".to_string(), backend, receipt));
+        return Ok((id, backend, receipt));
     }
 
     let path = model_dir.ok_or(CoreError::Config("missing model path"))?;
@@ -85,11 +130,11 @@ pub(super) fn load_serve_backend_and_receipt(
 
     if let Some(adapter_dir) = opts.adapter_dir.as_deref() {
         let (engine, adapter) = load_hf_engine_with_any_lora(path, adapter_dir)?;
-        let id = path
+        let default_id = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("tensvode-local")
-            .to_string();
+            .unwrap_or("tensvode-local");
+        let id = alias_override.unwrap_or(default_id).to_string();
         let backend = ServeBackend::Tier0(Box::new(engine));
         let receipt = compute_model_identity_receipt_with_any_lora(
             Some(path),
@@ -101,7 +146,15 @@ pub(super) fn load_serve_backend_and_receipt(
         return Ok((id, backend, receipt));
     }
 
-    let (id, backend) = if is_qwen4exp_gguf(path) {
+    let (default_id, backend) = if is_gemma4_gguf(path) {
+        let engine = Gemma4GgufEngine::open(path)?;
+        let id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("gemma-4")
+            .to_string();
+        (id, ServeBackend::Gemma4(Box::new(engine)))
+    } else if is_qwen4exp_gguf(path) {
         let engine = Qwen4ExpGgufEngine::open(path)?;
         let id = path
             .file_name()
@@ -126,6 +179,7 @@ pub(super) fn load_serve_backend_and_receipt(
             .to_string();
         (id, ServeBackend::Tier0(Box::new(engine)))
     };
+    let id = alias_override.map_or(default_id, str::to_string);
 
     let receipt = compute_model_identity_receipt(
         Some(path),

@@ -16,7 +16,9 @@ use crate::qwen4_math::{HcModuleWeights, PleLayerWeights};
 use tensvode_metal_core::{
     Qwen4AttnUpload, Qwen4DeltaNetUpload, Qwen4ExpertTensorSpec, Qwen4FullAttnUpload,
     Qwen4HcUpload, Qwen4LayerUpload, Qwen4MoEUpload, Qwen4ModelUpload, Qwen4PleUpload,
-    Qwen4QuantKind, Qwen4QuantMatrixSpec, Qwen4ResidentConfig, repack_q8_0_to_q4_0,
+    Qwen4QuantKind, Qwen4QuantMatrixSpec, Qwen4ResidentConfig, Qwen35AttnUpload,
+    Qwen35DeltaNetUpload, Qwen35DenseConfig, Qwen35DenseFfnUpload, Qwen35DenseLayerUpload,
+    Qwen35DenseModelUpload, repack_q8_0_to_q4_0,
 };
 
 fn map_direct_quant_kind(ggml_type: u32) -> Option<Qwen4QuantKind> {
@@ -728,6 +730,316 @@ pub(crate) fn build_model_upload(
             config,
             layers: gpu_layers,
             output_hc,
+            output_weight,
+        },
+        total_bytes,
+    ))
+}
+
+pub(crate) fn check_qwen35_dense_eligibility(
+    params: &ResidentBuildParams<'_>,
+    layers: &[Qwen4LayerWeights],
+    output_head: Option<&QuantizedGgmlMatrix>,
+) -> Option<Qwen35DenseConfig> {
+    if layers.is_empty()
+        || params.hidden_dim == 0
+        || params.hc_streams != 1
+        || params.vocab_size == 0
+        || params.output_norm.len() != params.hidden_dim
+    {
+        return None;
+    }
+    let out_head = output_head?;
+    if !matrix_is_compatible(out_head, params.vocab_size, params.hidden_dim) {
+        return None;
+    }
+
+    let mut ffn_dim_opt: Option<usize> = None;
+    let mut dn_dims: Option<(usize, usize, usize, usize, usize)> = None;
+
+    for layer in layers {
+        if layer.hc_attn.is_some()
+            || layer.hc_ffn.is_some()
+            || layer.ple.is_some()
+            || layer.attn_norm.len() != params.hidden_dim
+            || layer.ffn_norm.len() != params.hidden_dim
+        {
+            return None;
+        }
+        let dense = layer.dense_ffn.as_ref()?;
+        let ffn_dim = dense.gate_proj.out_dim;
+        if ffn_dim == 0 {
+            return None;
+        }
+        if let Some(prev) = ffn_dim_opt {
+            if prev != ffn_dim {
+                return None;
+            }
+        } else {
+            ffn_dim_opt = Some(ffn_dim);
+        }
+        if !matrix_is_compatible(&dense.gate_proj, ffn_dim, params.hidden_dim)
+            || !matrix_is_compatible(&dense.up_proj, ffn_dim, params.hidden_dim)
+            || !matrix_is_compatible(&dense.down_proj, params.hidden_dim, ffn_dim)
+        {
+            return None;
+        }
+
+        match &layer.mixer {
+            Qwen4MixerWeights::GatedDeltaNet(dn) => {
+                if dn.num_k_heads == 0
+                    || dn.num_v_heads == 0
+                    || dn.k_dim == 0
+                    || dn.v_dim == 0
+                    || dn.k_dim > 256
+                    || dn.v_dim > 256
+                    || dn.ssm_conv_kernel == 0
+                {
+                    return None;
+                }
+                let cur = (
+                    dn.num_k_heads,
+                    dn.num_v_heads,
+                    dn.k_dim,
+                    dn.v_dim,
+                    dn.ssm_conv_kernel,
+                );
+                if let Some(prev) = dn_dims {
+                    if prev != cur {
+                        return None;
+                    }
+                } else {
+                    dn_dims = Some(cur);
+                }
+                let k_total = dn.num_k_heads * dn.k_dim;
+                let v_total = dn.num_v_heads * dn.v_dim;
+                let conv_ch = 2 * k_total + v_total;
+                let qkv_ok = if dn.fused_qkv_gate {
+                    matrix_is_compatible(&dn.qkv_proj, conv_ch + v_total, params.hidden_dim)
+                } else if let Some(gp) = &dn.gate_proj {
+                    matrix_is_compatible(&dn.qkv_proj, conv_ch, params.hidden_dim)
+                        && matrix_is_compatible(gp, v_total, params.hidden_dim)
+                } else {
+                    false
+                };
+                if !qkv_ok {
+                    return None;
+                }
+                let ba_ok = if let Some(ba) = &dn.beta_alpha_proj {
+                    matrix_is_compatible(ba, 2 * dn.num_v_heads, params.hidden_dim)
+                } else if let (Some(b), Some(a)) = (&dn.beta_proj, &dn.alpha_proj) {
+                    matrix_is_compatible(b, dn.num_v_heads, params.hidden_dim)
+                        && matrix_is_compatible(a, dn.num_v_heads, params.hidden_dim)
+                } else {
+                    false
+                };
+                if !ba_ok
+                    || dn.ssm_conv1d.as_ref()?.len() != conv_ch * dn.ssm_conv_kernel
+                    || dn.ssm_a.as_ref()?.len() != dn.num_v_heads
+                    || dn.ssm_dt_bias.as_ref()?.len() != dn.num_v_heads
+                    || dn.ssm_norm.as_ref()?.len() != dn.v_dim
+                    || !matrix_is_compatible(&dn.ssm_out, params.hidden_dim, v_total)
+                {
+                    return None;
+                }
+            }
+            Qwen4MixerWeights::PartialRopeGqa(gqa) => {
+                if params.num_q_heads == 0
+                    || params.num_kv_heads == 0
+                    || params.head_dim == 0
+                    || params.head_dim > 256
+                    || params.num_q_heads % params.num_kv_heads != 0
+                    || gqa.gate_proj.is_some()
+                {
+                    return None;
+                }
+                let q_total = params.num_q_heads * params.head_dim;
+                let kv_total = params.num_kv_heads * params.head_dim;
+                let wq_rows = if gqa.fused_q_gate {
+                    2 * q_total
+                } else {
+                    q_total
+                };
+                if !matrix_is_compatible(&gqa.q_proj, wq_rows, params.hidden_dim)
+                    || !matrix_is_compatible(&gqa.k_proj, kv_total, params.hidden_dim)
+                    || !matrix_is_compatible(&gqa.v_proj, kv_total, params.hidden_dim)
+                    || !matrix_is_compatible(&gqa.o_proj, params.hidden_dim, q_total)
+                    || gqa.q_norm.as_ref()?.len() != params.head_dim
+                    || gqa.k_norm.as_ref()?.len() != params.head_dim
+                {
+                    return None;
+                }
+            }
+            Qwen4MixerWeights::MoeOnlyBypass => return None,
+        }
+    }
+
+    let ffn_dim = ffn_dim_opt?;
+    let (dn_kh, dn_vh, dn_kd, dn_vd, dn_ck) = dn_dims.unwrap_or((0, 0, 0, 0, 0));
+    Some(Qwen35DenseConfig {
+        num_layers: layers.len(),
+        hidden_size: params.hidden_dim,
+        ffn_dim,
+        vocab_size: params.vocab_size,
+        max_seq_len: resolve_max_seq_len(params.context_length),
+        rms_eps: params.rms_eps,
+        rope_theta: params.rope_theta,
+        partial_rotary_dim: params.rotary_dim,
+        rope_neox: params.rope_neox,
+        full_attn_heads: params.num_q_heads,
+        full_attn_kv_heads: params.num_kv_heads,
+        full_attn_head_dim: params.head_dim,
+        deltanet_num_k_heads: dn_kh,
+        deltanet_num_v_heads: dn_vh,
+        deltanet_k_dim: dn_kd,
+        deltanet_v_dim: dn_vd,
+        deltanet_conv_kernel: dn_ck,
+        deltanet_silu_gate: params.deltanet_silu_gate,
+        deltanet_grouped_k_heads: params.deltanet_grouped_k_heads,
+    })
+}
+
+pub(crate) fn build_qwen35_dense_upload(
+    config: Qwen35DenseConfig,
+    owned_layers: Vec<Qwen4LayerWeights>,
+    output_norm: Vec<f32>,
+    owned_out_head: QuantizedGgmlMatrix,
+) -> CoreResult<(Qwen35DenseModelUpload, usize)> {
+    let q4_mode = q4_fast_mode();
+    let allow_body_q4 = q4_mode >= 1;
+    let allow_head_q4 = q4_mode >= 2;
+    let mut total_bytes = 0_usize;
+    let mut gpu_layers = Vec::with_capacity(owned_layers.len());
+
+    for layer in owned_layers {
+        let attn_norm = layer.attn_norm;
+        let ffn_norm = layer.ffn_norm;
+        total_bytes = total_bytes
+            .saturating_add(attn_norm.len().saturating_mul(4))
+            .saturating_add(ffn_norm.len().saturating_mul(4));
+
+        let attn = match layer.mixer {
+            Qwen4MixerWeights::GatedDeltaNet(dn) => {
+                let (qkv, gate) = if dn.fused_qkv_gate {
+                    (
+                        matrix_to_quant_spec_with_q4(dn.qkv_proj, allow_body_q4)?,
+                        None,
+                    )
+                } else {
+                    let gp = dn.gate_proj.ok_or(CoreError::InvalidLayout(
+                        "Qwen35 DeltaNet missing gate_proj",
+                    ))?;
+                    (
+                        matrix_to_quant_spec_with_q4(dn.qkv_proj, allow_body_q4)?,
+                        Some(matrix_to_quant_spec_with_q4(gp, allow_body_q4)?),
+                    )
+                };
+                let beta_alpha = if let Some(ba) = dn.beta_alpha_proj {
+                    matrix_to_quant_spec_with_q4(ba, allow_body_q4)?
+                } else {
+                    let b_m = dn.beta_proj.ok_or(CoreError::InvalidLayout(
+                        "Qwen35 DeltaNet missing beta_proj",
+                    ))?;
+                    let a_m = dn.alpha_proj.ok_or(CoreError::InvalidLayout(
+                        "Qwen35 DeltaNet missing alpha_proj",
+                    ))?;
+                    concat_matrix_specs_checked(b_m, a_m, allow_body_q4)?
+                };
+                let conv1d = dn.ssm_conv1d.ok_or(CoreError::InvalidLayout(
+                    "Qwen35 DeltaNet missing ssm_conv1d",
+                ))?;
+                let ssm_a = dn
+                    .ssm_a
+                    .ok_or(CoreError::InvalidLayout("Qwen35 DeltaNet missing ssm_a"))?;
+                let dt_bias = dn.ssm_dt_bias.ok_or(CoreError::InvalidLayout(
+                    "Qwen35 DeltaNet missing ssm_dt_bias",
+                ))?;
+                let ssm_norm = dn
+                    .ssm_norm
+                    .ok_or(CoreError::InvalidLayout("Qwen35 DeltaNet missing ssm_norm"))?;
+                let ssm_out = matrix_to_quant_spec_with_q4(dn.ssm_out, allow_body_q4)?;
+                total_bytes = total_bytes
+                    .saturating_add(qkv.raw_bytes.len())
+                    .saturating_add(gate.as_ref().map_or(0, |g| g.raw_bytes.len()))
+                    .saturating_add(beta_alpha.raw_bytes.len())
+                    .saturating_add(
+                        (conv1d.len() + ssm_a.len() + dt_bias.len() + ssm_norm.len())
+                            .saturating_mul(4),
+                    )
+                    .saturating_add(ssm_out.raw_bytes.len());
+                Qwen35AttnUpload::DeltaNet(Qwen35DeltaNetUpload {
+                    qkv,
+                    gate,
+                    beta_alpha,
+                    conv1d,
+                    ssm_a,
+                    dt_bias,
+                    ssm_norm,
+                    ssm_out,
+                })
+            }
+            Qwen4MixerWeights::PartialRopeGqa(gqa) => {
+                let wq = matrix_to_quant_spec_with_q4(gqa.q_proj, allow_body_q4)?;
+                let wk = matrix_to_quant_spec_with_q4(gqa.k_proj, allow_body_q4)?;
+                let wv = matrix_to_quant_spec_with_q4(gqa.v_proj, allow_body_q4)?;
+                let wo = matrix_to_quant_spec_with_q4(gqa.o_proj, allow_body_q4)?;
+                let q_norm = gqa
+                    .q_norm
+                    .ok_or(CoreError::InvalidLayout("Qwen35 FullAttn missing q_norm"))?;
+                let k_norm = gqa
+                    .k_norm
+                    .ok_or(CoreError::InvalidLayout("Qwen35 FullAttn missing k_norm"))?;
+                total_bytes = total_bytes
+                    .saturating_add(wq.raw_bytes.len())
+                    .saturating_add(wk.raw_bytes.len())
+                    .saturating_add(wv.raw_bytes.len())
+                    .saturating_add(wo.raw_bytes.len())
+                    .saturating_add((q_norm.len() + k_norm.len()).saturating_mul(4));
+                Qwen35AttnUpload::FullAttn(Qwen4FullAttnUpload {
+                    wq,
+                    wk,
+                    wv,
+                    wo,
+                    q_norm,
+                    k_norm,
+                })
+            }
+            Qwen4MixerWeights::MoeOnlyBypass => {
+                return Err(CoreError::InvalidLayout(
+                    "MoeOnlyBypass layer cannot upload to Qwen35 dense GPU driver",
+                ));
+            }
+        };
+
+        let dense = layer
+            .dense_ffn
+            .ok_or(CoreError::InvalidLayout("Qwen35 layer missing dense_ffn"))?;
+        let gate = matrix_to_quant_spec_with_q4(dense.gate_proj, allow_body_q4)?;
+        let up = matrix_to_quant_spec_with_q4(dense.up_proj, allow_body_q4)?;
+        let down = matrix_to_quant_spec_with_q4(dense.down_proj, allow_body_q4)?;
+        total_bytes = total_bytes
+            .saturating_add(gate.raw_bytes.len())
+            .saturating_add(up.raw_bytes.len())
+            .saturating_add(down.raw_bytes.len());
+
+        gpu_layers.push(Qwen35DenseLayerUpload {
+            attn_norm,
+            attn,
+            ffn_norm,
+            ffn: Qwen35DenseFfnUpload { gate, up, down },
+        });
+    }
+
+    let output_weight = matrix_to_quant_spec_with_q4(owned_out_head, allow_head_q4)?;
+    total_bytes = total_bytes
+        .saturating_add(output_norm.len().saturating_mul(4))
+        .saturating_add(output_weight.raw_bytes.len());
+
+    Ok((
+        Qwen35DenseModelUpload {
+            config,
+            layers: gpu_layers,
+            output_norm,
             output_weight,
         },
         total_bytes,

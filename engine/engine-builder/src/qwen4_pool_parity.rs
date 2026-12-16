@@ -191,6 +191,11 @@ pub(crate) fn validate_qwen4_layer_weights_moe_uniformity(
 ) -> CoreResult<Qwen4MoeUniformSpec> {
     let mut descs = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
+        if layer.dense_ffn.is_some() {
+            return Err(CoreError::InvalidLayout(
+                "CUDA/resident MoE preflight rejects dense FFN layers",
+            ));
+        }
         let desc = layer
             .moe
             .upload_descriptor(idx)

@@ -4,6 +4,8 @@
 
 use std::io::Write;
 use std::net::TcpStream;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use tensvode_core_error::{CoreError, CoreResult};
@@ -11,7 +13,7 @@ use tensvode_core_types::IsolationDomainId;
 use tensvode_engine_sdk::Qwen4GenerateOptions;
 
 use super::{
-    BackendGenerateOutput, JsonValue, ServeBackend, ServerState, continuous_batch,
+    BackendGenerateOutput, JsonValue, ServeBackend, ServerState, continuous_batch, serve_voice_ext,
     write_json_error, write_json_string,
 };
 
@@ -184,8 +186,22 @@ pub(super) fn stream_completions_sse(
     if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
+    let disconnect_watcher = serve_voice_ext::SseDisconnectWatcher::watch(stream);
+    let cancel_flag = disconnect_watcher.cancel_flag();
+    let hints = serve_voice_ext::ServeExecutionHints {
+        shared_prefix_hint: opts.shared_prefix_hint.clone(),
+        cancel: Some(Arc::clone(&cancel_flag)),
+        cancel_token: Some(disconnect_watcher.cancel_token()),
+    };
+    let mut stream_opts = opts.clone();
+    serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut stream_opts, &hints);
     let mut write_failed = false;
+    let cb_cancel = Arc::clone(&cancel_flag);
     let mut on_delta = |delta: &str| -> CoreResult<()> {
+        if cb_cancel.load(Ordering::Acquire) {
+            write_failed = true;
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         if delta.is_empty() {
             return Ok(());
         }
@@ -201,35 +217,42 @@ pub(super) fn stream_completions_sse(
         chunk.push_str(",\"index\":0,\"finish_reason\":null}]}\n\n");
         if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
             write_failed = true;
+            disconnect_watcher.mark_disconnected();
             return Err(CoreError::Cancelled("SSE client disconnected"));
         }
         Ok(())
     };
-    match backend.generate_with_callback_and_domain(
+    match backend.generate_with_callback_and_hints(
         prompt,
         &[],
-        opts,
+        &stream_opts,
         req_seq,
         domain,
+        &hints,
         Some(&mut on_delta),
     ) {
         Ok(out) => {
-            let mut fin = String::from("data: {\"id\":");
-            write_json_string(&mut fin, cmpl_id);
-            fin.push_str(",\"object\":\"text_completion\",\"created\":");
-            fin.push_str(&created.to_string());
-            fin.push_str(",\"model\":");
-            write_json_string(&mut fin, model_name);
-            fin.push_str(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":");
-            write_json_string(&mut fin, finish_reason_openai(out.finish_reason));
-            fin.push_str(&format!(
-                "}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
-                out.prompt_tokens,
-                out.completion_tokens,
-                out.prompt_tokens.saturating_add(out.completion_tokens)
-            ));
-            if stream.write_all(fin.as_bytes()).is_err() || stream.flush().is_err() {
+            if cancel_flag.load(Ordering::Acquire) {
                 write_failed = true;
+            } else {
+                let mut fin = String::from("data: {\"id\":");
+                write_json_string(&mut fin, cmpl_id);
+                fin.push_str(",\"object\":\"text_completion\",\"created\":");
+                fin.push_str(&created.to_string());
+                fin.push_str(",\"model\":");
+                write_json_string(&mut fin, model_name);
+                fin.push_str(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":");
+                write_json_string(&mut fin, finish_reason_openai(out.finish_reason));
+                fin.push_str(&format!(
+                    "}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},\"total_tokens\":{}}}}}\n\ndata: [DONE]\n\n",
+                    out.prompt_tokens,
+                    out.completion_tokens,
+                    out.prompt_tokens.saturating_add(out.completion_tokens)
+                ));
+                if stream.write_all(fin.as_bytes()).is_err() || stream.flush().is_err() {
+                    write_failed = true;
+                    disconnect_watcher.mark_disconnected();
+                }
             }
             if !write_failed {
                 admission.settle_once(
@@ -239,7 +262,7 @@ pub(super) fn stream_completions_sse(
                 );
             }
         }
-        Err(e) if !write_failed => {
+        Err(e) if !write_failed && !disconnect_watcher.is_disconnected() => {
             let mut err_sse = String::from("data: {\"error\":{\"message\":");
             write_json_string(&mut err_sse, &e.to_string());
             err_sse.push_str(",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
@@ -281,8 +304,22 @@ pub(super) fn stream_responses_sse(
         return;
     }
 
+    let disconnect_watcher = serve_voice_ext::SseDisconnectWatcher::watch(stream);
+    let cancel_flag = disconnect_watcher.cancel_flag();
+    let hints = serve_voice_ext::ServeExecutionHints {
+        shared_prefix_hint: opts.shared_prefix_hint.clone(),
+        cancel: Some(Arc::clone(&cancel_flag)),
+        cancel_token: Some(disconnect_watcher.cancel_token()),
+    };
+    let mut stream_opts = opts.clone();
+    serve_voice_ext::apply_execution_hints_to_qwen4_opts(&mut stream_opts, &hints);
     let mut write_failed = false;
+    let cb_cancel = Arc::clone(&cancel_flag);
     let mut on_delta = |delta: &str| -> CoreResult<()> {
+        if cb_cancel.load(Ordering::Acquire) {
+            write_failed = true;
+            return Err(CoreError::Cancelled("SSE client disconnected"));
+        }
         if delta.is_empty() {
             return Ok(());
         }
@@ -298,28 +335,35 @@ pub(super) fn stream_responses_sse(
         evt.push_str("}\n\n");
         if stream.write_all(evt.as_bytes()).is_err() || stream.flush().is_err() {
             write_failed = true;
+            disconnect_watcher.mark_disconnected();
             return Err(CoreError::Cancelled("SSE client disconnected"));
         }
         Ok(())
     };
 
-    match backend.generate_with_callback_and_domain(
+    match backend.generate_with_callback_and_hints(
         prompt,
         &[],
-        opts,
+        &stream_opts,
         req_seq,
         domain,
+        &hints,
         Some(&mut on_delta),
     ) {
         Ok(out) => {
-            let resp_json = format_responses_json(resp_id, msg_id, created, model_name, &out);
-            let mut fin = String::from(
-                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":",
-            );
-            fin.push_str(&resp_json);
-            fin.push_str("}\n\ndata: [DONE]\n\n");
-            if stream.write_all(fin.as_bytes()).is_err() || stream.flush().is_err() {
+            if cancel_flag.load(Ordering::Acquire) {
                 write_failed = true;
+            } else {
+                let resp_json = format_responses_json(resp_id, msg_id, created, model_name, &out);
+                let mut fin = String::from(
+                    "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":",
+                );
+                fin.push_str(&resp_json);
+                fin.push_str("}\n\ndata: [DONE]\n\n");
+                if stream.write_all(fin.as_bytes()).is_err() || stream.flush().is_err() {
+                    write_failed = true;
+                    disconnect_watcher.mark_disconnected();
+                }
             }
             if !write_failed {
                 admission.settle_once(
@@ -329,7 +373,7 @@ pub(super) fn stream_responses_sse(
                 );
             }
         }
-        Err(e) if !write_failed => {
+        Err(e) if !write_failed && !disconnect_watcher.is_disconnected() => {
             let mut err_sse =
                 String::from("event: error\ndata: {\"type\":\"error\",\"error\":{\"message\":");
             write_json_string(&mut err_sse, &e.to_string());

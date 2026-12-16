@@ -2,7 +2,8 @@
 //! `tensvode_core_traits::Tokenizer` directly from GGUF header metadata (`tokenizer.ggml.*`)
 //! without requiring an external `tokenizer.json`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::{EncodedInput, Tokenizer};
 use tensvode_core_types::{ByteSpan, TokenId};
@@ -11,9 +12,11 @@ use crate::{GgufValue, MAX_GGUF_TOKENIZER_ARRAY_LEN, gguf_value_as_u32};
 
 /// GGML token type ID designating control / special tokens (`LLAMA_TOKEN_TYPE_CONTROL`).
 pub const GGML_TOKEN_TYPE_CONTROL: i32 = 3;
+/// GGML token type ID designating user-defined special tokens (`LLAMA_TOKEN_TYPE_USER_DEFINED`).
+pub const GGML_TOKEN_TYPE_USER_DEFINED: i32 = 4;
 
 /// Builds the canonical GPT-2 / Qwen2 / Qwen4 256-byte `<->` Unicode character mapping
-/// (`0x20` -> `Ġ`, `0x0A` -> `Ċ`, etc.).
+/// (`0x20` -> `U+0120`, `0x0A` -> `U+010A`, etc.).
 #[must_use]
 pub fn build_gpt2_byte_unicode_maps() -> ([char; 256], HashMap<char, u8>) {
     let mut bs: Vec<u8> = Vec::with_capacity(256);
@@ -49,6 +52,31 @@ fn is_angle_pipe_special_token(tok: &str) -> bool {
     tok.len() >= 5 && tok.starts_with("<|") && tok.ends_with("|>")
 }
 
+fn is_gemma4_or_spm_model(model: Option<&str>) -> bool {
+    matches!(
+        model,
+        Some("gemma4" | "llama" | "gemma" | "gemma2" | "gemma3")
+    )
+}
+
+fn is_gemma4_special_tag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "<|turn>"
+            | "<turn|>"
+            | "<|think|>"
+            | "<|channel>"
+            | "<channel|>"
+            | "<|tool>"
+            | "<tool|>"
+            | "<|tool_call>"
+            | "<tool_call|>"
+            | "<|tool_response>"
+            | "<tool_response|>"
+            | "<|\"|>"
+    )
+}
+
 fn is_preserved_structural_tag(tok: &str) -> bool {
     matches!(
         tok,
@@ -58,7 +86,34 @@ fn is_preserved_structural_tag(tok: &str) -> bool {
             | "</tool_response>"
             | "<think>"
             | "</think>"
+            | "<|channel>"
+            | "<channel|>"
+            | "<|tool_call>"
+            | "<tool_call|>"
+            | "<|tool_response>"
+            | "<tool_response|>"
+            | "<|\"|>"
     )
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn parse_hex_byte_token(tok: &str) -> Option<u8> {
+    let b = tok.as_bytes();
+    if b.len() == 6 && b[0] == b'<' && b[1] == b'0' && b[2] == b'x' && b[5] == b'>' {
+        let hi = hex_nibble(b[3])?;
+        let lo = hex_nibble(b[4])?;
+        Some((hi << 4) | lo)
+    } else {
+        None
+    }
 }
 
 fn gguf_value_as_i32(val: &GgufValue) -> Option<i32> {
@@ -356,6 +411,9 @@ pub struct GgufEmbeddedTokenizer {
     byte_to_unicode: [char; 256],
     pre_tokenizer: PreTokenizerKind,
     pre_tokenizer_name: Option<String>,
+    is_spm_bpe: bool,
+    add_bos_token: bool,
+    add_space_prefix: bool,
     unk_id: Option<TokenId>,
     bos_id: Option<TokenId>,
     eos_id: TokenId,
@@ -425,6 +483,20 @@ impl GgufEmbeddedTokenizer {
             None => None,
         };
 
+        let tokenizer_model = match metadata.get("tokenizer.ggml.model") {
+            Some(GgufValue::Str(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        let is_spm_bpe = is_gemma4_or_spm_model(tokenizer_model);
+        let add_bos_token = matches!(
+            metadata.get("tokenizer.ggml.add_bos_token"),
+            Some(GgufValue::Bool(true))
+        );
+        let add_space_prefix = matches!(
+            metadata.get("tokenizer.ggml.add_space_prefix"),
+            Some(GgufValue::Bool(true))
+        );
+
         let (byte_to_unicode, unicode_to_byte) = build_gpt2_byte_unicode_maps();
 
         let mut id_to_bytes = Vec::with_capacity(vocab_len);
@@ -448,16 +520,26 @@ impl GgufEmbeddedTokenizer {
                 .map_err(|_| CoreError::ArtifactCorrupted("tokenizer vocab ID exceeds u32"))?;
             let tid = TokenId(tid_u32);
 
-            let is_ctrl_type = match raw_token_types {
+            let (is_ctrl_type, is_user_defined_type) = match raw_token_types {
                 Some(types) => {
                     let t = gguf_value_as_i32(&types[idx]).ok_or(CoreError::ArtifactCorrupted(
                         "tokenizer.ggml.token_type contains non-integer entry",
                     ))?;
-                    t == GGML_TOKEN_TYPE_CONTROL
+                    (
+                        t == GGML_TOKEN_TYPE_CONTROL,
+                        t == GGML_TOKEN_TYPE_USER_DEFINED,
+                    )
                 }
-                None => false,
+                None => (false, false),
             };
-            let special = is_ctrl_type || is_angle_pipe_special_token(tok_str);
+            let special = if is_spm_bpe {
+                is_ctrl_type
+                    || is_user_defined_type
+                    || is_angle_pipe_special_token(tok_str)
+                    || is_gemma4_special_tag(tok_str)
+            } else {
+                is_ctrl_type || is_angle_pipe_special_token(tok_str)
+            };
             is_special[idx] = special;
             preserve_in_decode[idx] = is_preserved_structural_tag(tok_str);
 
@@ -467,6 +549,12 @@ impl GgufEmbeddedTokenizer {
                     special_patterns.push((tok_str.clone(), tid));
                 }
                 tok_str.as_bytes().to_vec()
+            } else if is_spm_bpe {
+                if let Some(byte) = parse_hex_byte_token(tok_str) {
+                    vec![byte]
+                } else {
+                    tok_str.replace('\u{2581}', " ").into_bytes()
+                }
             } else {
                 let mut decoded = Vec::with_capacity(tok_str.len());
                 let mut all_mapped = true;
@@ -560,6 +648,10 @@ impl GgufEmbeddedTokenizer {
         if pre_tokenizer == PreTokenizerKind::Inkling2 {
             hash = fnv1a_update(hash, b"pre:inkling2");
         }
+        if is_spm_bpe {
+            hash = fnv1a_update(hash, b"mode:spm_bpe");
+            hash = fnv1a_update(hash, &[u8::from(add_bos_token), u8::from(add_space_prefix)]);
+        }
 
         hash = fnv1a_update(hash, &eos_id.0.to_le_bytes());
         if let Some(bos) = bos_id {
@@ -577,6 +669,9 @@ impl GgufEmbeddedTokenizer {
             byte_to_unicode,
             pre_tokenizer,
             pre_tokenizer_name,
+            is_spm_bpe,
+            add_bos_token,
+            add_space_prefix,
             unk_id,
             bos_id,
             eos_id,
@@ -588,6 +683,24 @@ impl GgufEmbeddedTokenizer {
     #[must_use]
     pub fn pre_tokenizer_name(&self) -> Option<&str> {
         self.pre_tokenizer_name.as_deref()
+    }
+
+    /// Returns `true` if GGUF metadata requests prepending BOS (`tokenizer.ggml.add_bos_token`).
+    #[must_use]
+    pub fn add_bos_token(&self) -> bool {
+        self.add_bos_token
+    }
+
+    /// Returns `true` if this tokenizer uses SentencePiece-style BPE (`gemma4` / `llama`).
+    #[must_use]
+    pub fn is_spm_bpe(&self) -> bool {
+        self.is_spm_bpe
+    }
+
+    /// Looks up a token ID by its exact vocabulary string (e.g. `"<turn|>"`, `"<|channel>"`).
+    #[must_use]
+    pub fn token_id_by_str(&self, s: &str) -> Option<TokenId> {
+        self.vocab_str_to_id.get(s).copied()
     }
 
     /// Returns `true` if `token` is a control / special token.
@@ -616,6 +729,16 @@ impl GgufEmbeddedTokenizer {
     ) -> CoreResult<()> {
         if seg_start >= seg_end {
             return Ok(());
+        }
+        if self.is_spm_bpe {
+            return self.encode_spm_bpe_segment(
+                raw_full,
+                seg_start,
+                seg_end,
+                as_utf8_text,
+                tokens,
+                spans,
+            );
         }
         let seg_str = as_utf8_text
             .and_then(|s| s.get(seg_start..seg_end))
@@ -672,6 +795,163 @@ impl GgufEmbeddedTokenizer {
                 tokens,
                 spans,
             )?;
+        }
+        Ok(())
+    }
+
+    fn encode_spm_bpe_segment(
+        &self,
+        raw_full: &[u8],
+        seg_start: usize,
+        seg_end: usize,
+        as_utf8_text: Option<&str>,
+        tokens: &mut Vec<TokenId>,
+        spans: &mut Vec<ByteSpan>,
+    ) -> CoreResult<()> {
+        let seg_str = as_utf8_text
+            .and_then(|s| s.get(seg_start..seg_end))
+            .or_else(|| std::str::from_utf8(&raw_full[seg_start..seg_end]).ok());
+
+        let mut syms: Vec<String> = Vec::with_capacity(seg_end - seg_start);
+        let mut b_lo: Vec<usize> = Vec::with_capacity(seg_end - seg_start);
+        let mut b_hi: Vec<usize> = Vec::with_capacity(seg_end - seg_start);
+        let has_spm_space = self.vocab_str_to_id.contains_key("\u{2581}");
+
+        if let Some(text) = seg_str {
+            if self.add_space_prefix
+                && seg_start == 0
+                && !text.starts_with(' ')
+                && !text.is_empty()
+                && has_spm_space
+            {
+                syms.push("\u{2581}".to_string());
+                b_lo.push(0);
+                b_hi.push(0);
+            }
+            let mut ch_buf = [0_u8; 4];
+            for (rel_idx, ch) in text.char_indices() {
+                let abs_lo = seg_start + rel_idx;
+                let abs_hi = abs_lo + ch.len_utf8();
+                if ch == ' ' && has_spm_space {
+                    syms.push("\u{2581}".to_string());
+                    b_lo.push(abs_lo);
+                    b_hi.push(abs_hi);
+                } else {
+                    let ch_s = ch.encode_utf8(&mut ch_buf);
+                    if self.vocab_str_to_id.contains_key(ch_s) {
+                        syms.push(ch_s.to_string());
+                        b_lo.push(abs_lo);
+                        b_hi.push(abs_hi);
+                    } else {
+                        for (j, &byte) in ch_s.as_bytes().iter().enumerate() {
+                            syms.push(format!("<0x{byte:02X}>"));
+                            b_lo.push(abs_lo + j);
+                            b_hi.push(abs_lo + j + 1);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (off, &byte) in raw_full[seg_start..seg_end].iter().enumerate() {
+                let idx = seg_start + off;
+                syms.push(format!("<0x{byte:02X}>"));
+                b_lo.push(idx);
+                b_hi.push(idx + 1);
+            }
+        }
+
+        let n = syms.len();
+        if n == 0 {
+            return Ok(());
+        }
+
+        const NONE: usize = usize::MAX;
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n)
+            .map(|i| if i + 1 < n { i + 1 } else { NONE })
+            .collect();
+        let mut alive = vec![true; n];
+
+        if n >= 2 && !self.bpe_ranks.is_empty() {
+            let mut heap: BinaryHeap<Reverse<(usize, usize)>> = BinaryHeap::with_capacity(n);
+            let mut pair_buf = String::with_capacity(64);
+            for i in 0..(n - 1) {
+                pair_buf.clear();
+                pair_buf.push_str(&syms[i]);
+                pair_buf.push(' ');
+                pair_buf.push_str(&syms[i + 1]);
+                if let Some(&rank) = self.bpe_ranks.get(pair_buf.as_str()) {
+                    heap.push(Reverse((rank, i)));
+                }
+            }
+            while let Some(Reverse((rank, left))) = heap.pop() {
+                if !alive[left] {
+                    continue;
+                }
+                let right = next[left];
+                if right == NONE || !alive[right] {
+                    continue;
+                }
+                pair_buf.clear();
+                pair_buf.push_str(&syms[left]);
+                pair_buf.push(' ');
+                pair_buf.push_str(&syms[right]);
+                if self.bpe_ranks.get(pair_buf.as_str()).copied() != Some(rank) {
+                    continue;
+                }
+                let right_sym = std::mem::take(&mut syms[right]);
+                syms[left].push_str(&right_sym);
+                b_hi[left] = b_hi[right];
+                alive[right] = false;
+                let after_right = next[right];
+                next[left] = after_right;
+                if after_right != NONE {
+                    prev[after_right] = left;
+                }
+                let before_left = prev[left];
+                if before_left != NONE && alive[before_left] {
+                    pair_buf.clear();
+                    pair_buf.push_str(&syms[before_left]);
+                    pair_buf.push(' ');
+                    pair_buf.push_str(&syms[left]);
+                    if let Some(&r) = self.bpe_ranks.get(pair_buf.as_str()) {
+                        heap.push(Reverse((r, before_left)));
+                    }
+                }
+                if after_right != NONE && alive[after_right] {
+                    pair_buf.clear();
+                    pair_buf.push_str(&syms[left]);
+                    pair_buf.push(' ');
+                    pair_buf.push_str(&syms[after_right]);
+                    if let Some(&r) = self.bpe_ranks.get(pair_buf.as_str()) {
+                        heap.push(Reverse((r, left)));
+                    }
+                }
+            }
+        }
+
+        let mut cur = 0_usize;
+        while cur != NONE {
+            if alive[cur] {
+                let sym = &syms[cur];
+                let tid = if let Some(&t) = self.vocab_str_to_id.get(sym) {
+                    t
+                } else if let Some(unk) = self.unk_id {
+                    unk
+                } else {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "GGUF SPM BPE symbol missing from vocabulary without unknown_token_id",
+                    ));
+                };
+                let span =
+                    ByteSpan::checked_for_bytes(b_lo[cur], b_hi[cur], raw_full, as_utf8_text)
+                        .ok_or(CoreError::InvalidLayout(
+                            "GGUF SPM BPE produced out-of-bounds byte span",
+                        ))?;
+                tokens.push(tid);
+                spans.push(span);
+            }
+            cur = next[cur];
         }
         Ok(())
     }
@@ -798,6 +1078,16 @@ impl Tokenizer for GgufEmbeddedTokenizer {
                 &mut tokens,
                 &mut spans,
             )?;
+        }
+        if self.add_bos_token {
+            if let Some(bos) = self.bos_id {
+                if tokens.first().copied() != Some(bos) {
+                    let bos_span = ByteSpan::checked_for_bytes(0, 0, raw, as_utf8_text)
+                        .ok_or(CoreError::InvalidLayout("GGUF BOS byte span invalid"))?;
+                    tokens.insert(0, bos);
+                    spans.insert(0, bos_span);
+                }
+            }
         }
         Ok(EncodedInput {
             tokens,
@@ -1356,5 +1646,192 @@ mod tests {
         assert_eq!(enc.tokens.len(), 2);
         assert_eq!(enc.tokens[0], TokenId(257)); // "202" merged
         assert_eq!(tok.decode_batch_lossy(&enc.tokens).unwrap(), "2025");
+    }
+
+    #[test]
+    fn gemma4_spm_bpe_tokenizer_roundtrips_english_utf8_bytes_and_control_tags() {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut token_types: Vec<i32> = Vec::new();
+        let mut add = |s: &str, ty: i32| -> TokenId {
+            let id = TokenId(tokens.len() as u32);
+            tokens.push(s.to_string());
+            token_types.push(ty);
+            id
+        };
+        let _pad = add("<pad>", GGML_TOKEN_TYPE_CONTROL);
+        let eos = add("<eos>", GGML_TOKEN_TYPE_CONTROL);
+        let bos = add("<bos>", GGML_TOKEN_TYPE_CONTROL);
+        let _unk = add("<unk>", GGML_TOKEN_TYPE_CONTROL);
+        let think = add("<|think|>", GGML_TOKEN_TYPE_CONTROL);
+        let ch_open = add("<|channel>", GGML_TOKEN_TYPE_USER_DEFINED);
+        let ch_close = add("<channel|>", GGML_TOKEN_TYPE_USER_DEFINED);
+        let turn_open = add("<|turn>", GGML_TOKEN_TYPE_CONTROL);
+        let turn_close = add("<turn|>", GGML_TOKEN_TYPE_CONTROL);
+        for b in 0..=255_u8 {
+            add(&format!("<0x{b:02X}>"), 6);
+        }
+        let spm_space = add("\u{2581}", 1);
+        for ch in [
+            "H", "e", "l", "o", "w", "r", "d", "u", "s", "m", "t", "h", "g", "!", "\u{4F60}",
+            "\u{597D}",
+        ] {
+            add(ch, 1);
+        }
+        let _he = add("He", 1);
+        let _ll = add("ll", 1);
+        let _llo = add("llo", 1);
+        let hello = add("Hello", 1);
+        let _sw = add("\u{2581}w", 1);
+        let _swo = add("\u{2581}wo", 1);
+        let _swor = add("\u{2581}wor", 1);
+        let _sworl = add("\u{2581}worl", 1);
+        let sworld = add("\u{2581}world", 1);
+        let _us = add("us", 1);
+        let _er = add("er", 1);
+        let user = add("user", 1);
+        let nihao = add("\u{4F60}\u{597D}", 1);
+
+        let merges = [
+            "H e",
+            "l l",
+            "ll o",
+            "He llo",
+            "\u{2581} w",
+            "\u{2581}w o",
+            "\u{2581}wo r",
+            "\u{2581}wor l",
+            "\u{2581}worl d",
+            "u s",
+            "e r",
+            "us er",
+            "\u{4F60} \u{597D}",
+        ];
+        let mut meta = BTreeMap::new();
+        meta.insert(
+            "tokenizer.ggml.model".to_string(),
+            GgufValue::Str("gemma4".to_string()),
+        );
+        meta.insert(
+            "tokenizer.ggml.tokens".to_string(),
+            GgufValue::Array(tokens.into_iter().map(GgufValue::Str).collect()),
+        );
+        meta.insert(
+            "tokenizer.ggml.token_type".to_string(),
+            GgufValue::Array(token_types.into_iter().map(GgufValue::I32).collect()),
+        );
+        meta.insert(
+            "tokenizer.ggml.merges".to_string(),
+            GgufValue::Array(
+                merges
+                    .into_iter()
+                    .map(|m| GgufValue::Str(m.to_string()))
+                    .collect(),
+            ),
+        );
+        meta.insert(
+            "tokenizer.ggml.bos_token_id".to_string(),
+            GgufValue::U32(bos.0),
+        );
+        meta.insert(
+            "tokenizer.ggml.eos_token_id".to_string(),
+            GgufValue::U32(eos.0),
+        );
+        meta.insert(
+            "tokenizer.ggml.add_bos_token".to_string(),
+            GgufValue::Bool(true),
+        );
+        meta.insert(
+            "tokenizer.ggml.add_space_prefix".to_string(),
+            GgufValue::Bool(false),
+        );
+
+        let tok = GgufEmbeddedTokenizer::from_gguf_metadata(&meta).unwrap();
+        assert!(tok.is_spm_bpe());
+        assert!(tok.add_bos_token());
+        assert_eq!(tok.bos_token(), Some(bos));
+        assert_eq!(tok.eos_token(), eos);
+        assert_eq!(tok.token_id_by_str("<turn|>"), Some(turn_close));
+        assert_eq!(tok.token_id_by_str("<|channel>"), Some(ch_open));
+        assert!(tok.is_special_token(turn_open));
+        assert!(tok.is_special_token(turn_close));
+        assert!(tok.is_special_token(think));
+        assert!(tok.is_special_token(ch_open));
+        assert!(tok.is_special_token(ch_close));
+
+        // 1) English + Chinese + newline (<0x0A> byte fallback) + turn/channel tags.
+        let prompt =
+            "<|turn>user\nHello world \u{4F60}\u{597D}!\u{4E16}<turn|><|channel><channel|>";
+        let enc = tok.encode_bytes(prompt.as_bytes(), Some(prompt)).unwrap();
+        assert_eq!(enc.tokens[0], bos);
+        assert_eq!(enc.tokens[1], turn_open);
+        assert_eq!(enc.tokens[2], user);
+        assert_eq!(enc.tokens[3], tok.token_id_by_str("<0x0A>").unwrap());
+        assert_eq!(enc.tokens[4], hello);
+        assert_eq!(enc.tokens[5], sworld);
+        assert_eq!(enc.tokens[6], spm_space);
+        assert_eq!(enc.tokens[7], nihao);
+        // Unseen Chinese char U+4E16 falls back to 3 UTF-8 hex byte tokens (<0xE4><0xB8><0x96>).
+        assert_eq!(enc.tokens[enc.tokens.len() - 3], turn_close);
+        assert_eq!(enc.tokens[enc.tokens.len() - 2], ch_open);
+        assert_eq!(enc.tokens[enc.tokens.len() - 1], ch_close);
+        assert_eq!(enc.tokens.len(), enc.byte_spans.len());
+
+        // Framing tags (<bos>, <|turn>, <turn|>) strip on decode; channel tags & UTF-8 roundtrip!
+        assert_eq!(
+            tok.decode_batch_lossy(&enc.tokens).unwrap(),
+            "user\nHello world \u{4F60}\u{597D}!\u{4E16}<|channel><channel|>"
+        );
+
+        // 2) Explicit leading <bos> does not duplicate BOS.
+        let with_bos = "<bos>Hello";
+        let enc2 = tok
+            .encode_bytes(with_bos.as_bytes(), Some(with_bos))
+            .unwrap();
+        assert_eq!(enc2.tokens, vec![bos, hello]);
+    }
+
+    #[test]
+    fn optional_real_gemma4_gguf_tokenizer_matches_llama_tokenize() {
+        let model_path =
+            Path::new("/Users/nn/worker/voice/code/prx-voice/models/llm/gemma-4-E4B_q4_0-it.gguf");
+        if !model_path.is_file() {
+            return;
+        }
+        let reader = ShardedGgufReader::open(model_path).unwrap();
+        let tok = reader.extract_embedded_tokenizer().unwrap();
+        assert_eq!(tok.vocab_size(), 262_144);
+        assert!(tok.is_spm_bpe());
+        assert!(tok.add_bos_token());
+        assert_eq!(tok.bos_token(), Some(TokenId(2)));
+        assert_eq!(tok.eos_token(), TokenId(1));
+        assert_eq!(tok.token_id_by_str("<turn|>"), Some(TokenId(106)));
+
+        let prompt = "<|turn>user\nHello world! \u{4F60}\u{597D}\u{4E16}\u{754C}<turn|>\n<|turn>model\n<|channel>thought\n<channel|>";
+        let enc = tok.encode_bytes(prompt.as_bytes(), Some(prompt)).unwrap();
+        let ids: Vec<u32> = enc.tokens.iter().map(|t| t.0).collect();
+        assert_eq!(
+            ids,
+            vec![
+                2, 105, 2364, 107, 9259, 1902, 236888, 43758, 237389, 12811, 106, 107, 105, 4368,
+                107, 100, 45518, 107, 101
+            ]
+        );
+        assert_eq!(
+            tok.decode_batch_lossy(&enc.tokens).unwrap(),
+            "user\nHello world! \u{4F60}\u{597D}\u{4E16}\u{754C}\nmodel\n<|channel>thought\n<channel|>"
+        );
+
+        let edge = "Hello,   world!\n\tTab & 123456 \u{1F60A} \u{4F60}\u{597D}\u{FF0C}\u{4E16}\u{754C}\u{FF01}";
+        let enc_edge = tok.encode_bytes(edge.as_bytes(), Some(edge)).unwrap();
+        let edge_ids: Vec<u32> = enc_edge.tokens.iter().map(|t| t.0).collect();
+        assert_eq!(
+            edge_ids,
+            vec![
+                2, 9259, 236764, 139, 12392, 236888, 107, 255968, 7874, 833, 236743, 236770,
+                236778, 236800, 236812, 236810, 236825, 103453, 43758, 237389, 236900, 12811,
+                237354
+            ]
+        );
+        assert_eq!(tok.decode_batch_lossy(&enc_edge.tokens).unwrap(), edge);
     }
 }

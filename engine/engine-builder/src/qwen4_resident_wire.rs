@@ -60,6 +60,10 @@ pub(crate) struct ResidentBuildParams<'a> {
     pub context_length: usize,
     pub ple_embd: Option<&'a StreamingEmbeddingSpec>,
     pub ple_config: Option<&'a PleConfig>,
+    pub output_norm: &'a [f32],
+    pub rope_neox: bool,
+    pub deltanet_silu_gate: bool,
+    pub deltanet_grouped_k_heads: bool,
 }
 
 impl<'a> ResidentBuildParams<'a> {
@@ -73,6 +77,10 @@ impl<'a> ResidentBuildParams<'a> {
         top_k: usize,
         ple_embd: Option<&'a StreamingEmbeddingSpec>,
         ple_config: Option<&'a PleConfig>,
+        output_norm: &'a [f32],
+        rope_neox: bool,
+        deltanet_silu_gate: bool,
+        deltanet_grouped_k_heads: bool,
     ) -> Self {
         Self {
             memory_mode,
@@ -89,6 +97,10 @@ impl<'a> ResidentBuildParams<'a> {
             context_length: hp.context_length as usize,
             ple_embd,
             ple_config,
+            output_norm,
+            rope_neox,
+            deltanet_silu_gate,
+            deltanet_grouped_k_heads,
         }
     }
 }
@@ -195,6 +207,7 @@ mod imp {
         state: Mutex<ResidentQwen4State>,
         resident_bytes: usize,
         max_seq_len: usize,
+        is_qwen35_dense: bool,
     }
 
     impl std::fmt::Debug for ResidentQwen4MetalDriver {
@@ -222,6 +235,11 @@ mod imp {
         #[must_use]
         pub(crate) fn max_seq_len(&self) -> usize {
             self.max_seq_len
+        }
+
+        #[must_use]
+        pub(crate) const fn is_qwen35_dense(&self) -> bool {
+            self.is_qwen35_dense
         }
 
         pub(crate) fn lock_state(
@@ -256,7 +274,11 @@ mod imp {
             let mut st = self.state.lock().map_err(|_| {
                 CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
             })?;
-            crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(&mut st, ctx.reader);
+            if !self.is_qwen35_dense {
+                crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(
+                    &mut st, ctx.reader,
+                );
+            }
             if pos == 0 {
                 st.session.reset_state();
                 if let Some(idx) = &mut st.sparse_indexer {
@@ -313,6 +335,9 @@ mod imp {
             opts: &Qwen4GenerateOptions,
             mut on_delta: super::DeltaCallback<'_>,
         ) -> CoreResult<Qwen4GenerateReport> {
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
             let max_tokens = opts.max_tokens.max(1);
             let temperature = opts.temperature;
             let rep_pen = opts.effective_repetition_penalty();
@@ -322,8 +347,12 @@ mod imp {
             let mut st = self.state.lock().map_err(|_| {
                 CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
             })?;
-            crate::qwen4_mtp_wire::try_attach_mtp_from_reader(&mut st, ctx.reader);
-            crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(&mut st, ctx.reader);
+            if !self.is_qwen35_dense {
+                crate::qwen4_mtp_wire::try_attach_mtp_from_reader(&mut st, ctx.reader);
+                crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(
+                    &mut st, ctx.reader,
+                );
+            }
 
             let Some(&last_prompt) = prompt_ids.last() else {
                 return Err(CoreError::Config("prompt_ids must be non-empty"));
@@ -331,6 +360,9 @@ mod imp {
 
             let (mut pos, restored_prefix) =
                 metal_hooks::prefill_with_prefix_cache(&mut st, ctx, prompt_ids, opts)?;
+            if opts.is_cancelled() {
+                return Err(CoreError::Cancelled("SSE client disconnected"));
+            }
 
             let eos = ctx.tokenizer.eos_token();
             let use_json = opts.effective_json_grammar();
@@ -364,6 +396,9 @@ mod imp {
                     let mut rng = pos as u64;
                     let mut ttft = 0.0_f64;
                     while generated.len() < max_tokens {
+                        if opts.is_cancelled() {
+                            return Err(CoreError::Cancelled("SSE client disconnected"));
+                        }
                         let is_first = generated.is_empty();
                         let has_ple = prepare_step_inputs_into(&mut st, ctx, cur_tok)?;
                         let mut logits = {
@@ -496,6 +531,9 @@ mod imp {
                                 &mut on_delta,
                             )?;
                             while tr.active && generated_tokens.len() < max_tokens {
+                                if opts.is_cancelled() {
+                                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                                }
                                 let next_id =
                                     step_fast_token(&mut st, ctx, cur_tok, pos, temperature)?;
                                 pos += 1;
@@ -556,6 +594,11 @@ mod imp {
                                 } else if has_stops {
                                     let (mut cur_pos, mut reason) = (pos, "Length");
                                     while generated_tokens.len() < max_tokens {
+                                        if opts.is_cancelled() {
+                                            return Err(CoreError::Cancelled(
+                                                "SSE client disconnected",
+                                            ));
+                                        }
                                         let prev_len = generated_tokens.len();
                                         let chunk_target = (prev_len + 16).min(max_tokens);
                                         reason = crate::qwen4_mtp_wire::run_speculative_greedy_decode_with_callback(
@@ -584,7 +627,8 @@ mod imp {
                                         &mut st, ctx, &prompt_u32, cur_tok, pos, max_tokens, eos, &mut generated_tokens, &mut emitted_bytes, &mut on_delta,
                                     )?
                                 };
-                            } else if temperature <= 0.0 && max_tokens >= 2 {
+                            } else if !self.is_qwen35_dense && temperature <= 0.0 && max_tokens >= 2
+                            {
                                 let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
                                 let (reason, _new_pos) =
                                     crate::qwen4_dflash_wire::metal_spec::run_external_spec_greedy_decode(
@@ -603,6 +647,11 @@ mod imp {
                                 finish_reason = reason;
                             } else {
                                 while generated_tokens.len() < max_tokens {
+                                    if opts.is_cancelled() {
+                                        return Err(CoreError::Cancelled(
+                                            "SSE client disconnected",
+                                        ));
+                                    }
                                     let next_id =
                                         step_fast_token(&mut st, ctx, cur_tok, pos, temperature)?;
                                     pos += 1;
@@ -824,15 +873,67 @@ mod imp {
             return Ok(None);
         }
 
-        let Some(config) = check_resident_eligibility(
+        if let Some(config) = check_resident_eligibility(
             params,
             layers,
             output_hc_module.as_ref(),
             output_head.as_ref(),
-        ) else {
+        ) {
+            let full_attn_layer_indices: Vec<usize> = layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, l)| {
+                    matches!(l.mixer, Qwen4MixerWeights::PartialRopeGqa(_)).then_some(i)
+                })
+                .collect();
+            let owned_layers = std::mem::take(layers);
+            let owned_out_hc = output_hc_module
+                .take()
+                .ok_or(CoreError::InvalidLayout("missing output_hc_module"))?;
+            let owned_out_head = output_head
+                .take()
+                .ok_or(CoreError::InvalidLayout("missing output_head"))?;
+
+            let (upload, resident_bytes) =
+                build_model_upload(config.clone(), owned_layers, owned_out_hc, owned_out_head)?;
+            let session = MetalResidentQwen4Session::new(upload)
+                .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session::new: {e}")))?;
+
+            let ple_scratch_cap = match (params.ple_config, params.ple_embd) {
+                (Some(cfg), Some(spec)) => cfg.n_heads.saturating_mul(spec.row_elems),
+                _ => 0,
+            };
+
+            let max_seq_len = config.max_seq_len;
+            return Ok(Some(ResidentQwen4MetalDriver {
+                state: Mutex::new(ResidentQwen4State {
+                    session,
+                    config,
+                    full_attn_layer_indices,
+                    sparse_indexer_attempted: false,
+                    sparse_indexer: None,
+                    mtp_attempted: false,
+                    has_mtp: false,
+                    prev_tokens: Vec::new(),
+                    prefix_cache: Qwen4PrefixLruCache::new(),
+                    token_embd_layout: None,
+                    ple_embd_layout: None,
+                    token_embd_cache: HashMap::new(),
+                    ple_row_cache: HashMap::new(),
+                    raw_row_scratch: Vec::new(),
+                    emb_scratch: Vec::with_capacity(params.hidden_dim),
+                    ple_scratch: Vec::with_capacity(ple_scratch_cap),
+                }),
+                resident_bytes,
+                max_seq_len,
+                is_qwen35_dense: false,
+            }));
+        }
+
+        let Some(dense_cfg) = check_qwen35_dense_eligibility(params, layers, output_head.as_ref())
+        else {
             return Ok(None);
         };
-
         let full_attn_layer_indices: Vec<usize> = layers
             .iter()
             .enumerate()
@@ -841,32 +942,53 @@ mod imp {
             })
             .collect();
         let owned_layers = std::mem::take(layers);
-        let owned_out_hc = output_hc_module
-            .take()
-            .ok_or(CoreError::InvalidLayout("missing output_hc_module"))?;
         let owned_out_head = output_head
             .take()
             .ok_or(CoreError::InvalidLayout("missing output_head"))?;
-
-        let (upload, resident_bytes) =
-            build_model_upload(config.clone(), owned_layers, owned_out_hc, owned_out_head)?;
-        let session = MetalResidentQwen4Session::new(upload)
-            .map_err(|e| CoreError::IoError(format!("MetalResidentQwen4Session::new: {e}")))?;
-
-        let ple_scratch_cap = match (params.ple_config, params.ple_embd) {
-            (Some(cfg), Some(spec)) => cfg.n_heads.saturating_mul(spec.row_elems),
-            _ => 0,
+        let (upload, resident_bytes) = build_qwen35_dense_upload(
+            dense_cfg.clone(),
+            owned_layers,
+            params.output_norm.to_vec(),
+            owned_out_head,
+        )?;
+        let session = MetalResidentQwen4Session::new_qwen35_dense(upload).map_err(|e| {
+            CoreError::IoError(format!("MetalResidentQwen4Session::new_qwen35_dense: {e}"))
+        })?;
+        let max_seq_len = dense_cfg.max_seq_len;
+        let config = Qwen4ResidentConfig {
+            num_layers: dense_cfg.num_layers,
+            hidden_size: dense_cfg.hidden_size,
+            hc_count: 1,
+            hc_low_rank: 0,
+            vocab_size: dense_cfg.vocab_size,
+            max_seq_len,
+            rms_eps: dense_cfg.rms_eps,
+            rope_theta: dense_cfg.rope_theta,
+            partial_rotary_dim: dense_cfg.partial_rotary_dim,
+            full_attn_heads: dense_cfg.full_attn_heads,
+            full_attn_kv_heads: dense_cfg.full_attn_kv_heads,
+            full_attn_head_dim: dense_cfg.full_attn_head_dim,
+            deltanet_num_k_heads: dense_cfg.deltanet_num_k_heads,
+            deltanet_num_v_heads: dense_cfg.deltanet_num_v_heads,
+            deltanet_k_dim: dense_cfg.deltanet_k_dim,
+            deltanet_v_dim: dense_cfg.deltanet_v_dim,
+            deltanet_conv_kernel: dense_cfg.deltanet_conv_kernel,
+            num_experts: 0,
+            expert_top_k: 0,
+            expert_ffn_dim: 0,
+            shared_ffn_dim: dense_cfg.ffn_dim,
+            ple_layer_idx: None,
+            ple_conv_kernel: 0,
+            ple_conv_dilation: 1,
         };
-
-        let max_seq_len = config.max_seq_len;
         Ok(Some(ResidentQwen4MetalDriver {
             state: Mutex::new(ResidentQwen4State {
                 session,
                 config,
                 full_attn_layer_indices,
-                sparse_indexer_attempted: false,
+                sparse_indexer_attempted: true,
                 sparse_indexer: None,
-                mtp_attempted: false,
+                mtp_attempted: true,
                 has_mtp: false,
                 prev_tokens: Vec::new(),
                 prefix_cache: Qwen4PrefixLruCache::new(),
@@ -876,16 +998,22 @@ mod imp {
                 ple_row_cache: HashMap::new(),
                 raw_row_scratch: Vec::new(),
                 emb_scratch: Vec::with_capacity(params.hidden_dim),
-                ple_scratch: Vec::with_capacity(ple_scratch_cap),
+                ple_scratch: Vec::new(),
             }),
             resident_bytes,
             max_seq_len,
+            is_qwen35_dense: true,
         }))
     }
 
+    pub(crate) const fn driver_is_qwen35_dense(driver: &ResidentQwen4MetalDriver) -> bool {
+        driver.is_qwen35_dense()
+    }
+
     pub(crate) use super::upload::{
-        build_model_upload, check_resident_eligibility, convert_hc, matrix_to_f32_vec,
-        matrix_to_quant_spec, slab_to_expert_spec,
+        build_model_upload, build_qwen35_dense_upload, check_qwen35_dense_eligibility,
+        check_resident_eligibility, convert_hc, matrix_to_f32_vec, matrix_to_quant_spec,
+        slab_to_expert_spec,
     };
 
     fn resolve_embedding_layout(
@@ -1104,6 +1232,10 @@ mod imp {
         ResidentQwen4CudaDriver as ResidentQwen4MetalDriver,
         try_build_resident_cuda_driver as try_build_resident_gpu_driver,
     };
+
+    pub(crate) const fn driver_is_qwen35_dense(_driver: &ResidentQwen4MetalDriver) -> bool {
+        false
+    }
 }
 
 #[cfg(all(
@@ -1202,13 +1334,19 @@ mod imp {
     ) -> CoreResult<Option<ResidentQwen4MetalDriver>> {
         Ok(None)
     }
+
+    pub(crate) const fn driver_is_qwen35_dense(_driver: &ResidentQwen4MetalDriver) -> bool {
+        false
+    }
 }
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[path = "qwen4_resident_upload.rs"]
 mod upload;
 
-pub(crate) use imp::{ResidentQwen4MetalDriver, try_build_resident_gpu_driver};
+pub(crate) use imp::{
+    ResidentQwen4MetalDriver, driver_is_qwen35_dense, try_build_resident_gpu_driver,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) use imp::{
     ResidentQwen4State, convert_hc, matrix_to_f32_vec, matrix_to_quant_spec,

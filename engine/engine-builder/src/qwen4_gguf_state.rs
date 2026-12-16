@@ -577,10 +577,11 @@ pub(super) fn load_qwen4_layer_checked(
             || ssm_conv1d.is_some()
             || ssm_a.is_some()
             || ssm_dt_bias.is_some()
-            || reader
-                .metadata()
-                .keys()
-                .any(|k| k.starts_with("qwen4exp.ssm."));
+            || reader.metadata().keys().any(|k| {
+                k.starts_with("qwen4exp.ssm.")
+                    || k.starts_with("qwen35.ssm.")
+                    || k.starts_with("qwen35moe.ssm.")
+            });
         if ssm_conv1d.is_none() || ssm_a.is_none() || ssm_dt_bias.is_none() {
             let missing_conv_decay = if ssm_conv1d.is_none() {
                 conv_name.clone()
@@ -673,59 +674,110 @@ pub(super) fn load_qwen4_layer_checked(
         ));
     };
 
-    let router =
-        QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_gate_inp.weight"))?;
-    let gate_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_gate_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_gate_exps.weight",
-    )?;
-    let up_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_up_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_up_exps.weight",
-    )?;
-    let down_exps = load_moe_slab(
-        reader,
-        &format!("{prefix}.ffn_down_exps.weight"),
-        memory_mode,
-        "qwen4exp layer missing ffn_down_exps.weight",
-    )?;
+    let is_dense_ffn = !strict
+        && reader
+            .tensor_info(&format!("{prefix}.ffn_gate_inp.weight"))
+            .is_none()
+        && reader
+            .tensor_info(&format!("{prefix}.ffn_gate.weight"))
+            .is_some();
 
-    let shared_gate =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_gate_shexp.weight"))?;
-    let shared_up =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_up_shexp.weight"))?;
-    let shared_down =
-        QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_down_shexp.weight"))?;
-    let shared_gate_inp =
-        read_optional_1d_f32(reader, &format!("{prefix}.ffn_gate_inp_shexp.weight"))?;
-
-    if strict {
-        let (Some(sg), Some(su), Some(sd), Some(sgi)) = (
-            shared_gate.as_ref(),
-            shared_up.as_ref(),
-            shared_down.as_ref(),
-            shared_gate_inp.as_ref(),
-        ) else {
-            return Err(CoreError::ArtifactCorrupted(
-                "strict qwen4exp layer missing required shared expert component(s)",
-            ));
-        };
-        if sg.in_dim != hidden_dim
-            || su.in_dim != hidden_dim
-            || sg.out_dim != su.out_dim
-            || sd.in_dim != sg.out_dim
-            || sd.out_dim != hidden_dim
-            || sgi.len() != hidden_dim
+    let (moe, dense_ffn) = if is_dense_ffn {
+        let gate_proj =
+            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_gate.weight"))?;
+        let up_proj = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_up.weight"))?;
+        let down_proj =
+            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_down.weight"))?;
+        if gate_proj.in_dim != hidden_dim
+            || up_proj.in_dim != hidden_dim
+            || gate_proj.out_dim != up_proj.out_dim
+            || down_proj.in_dim != gate_proj.out_dim
+            || down_proj.out_dim != hidden_dim
         {
             return Err(CoreError::InvalidLayout(
-                "strict qwen4exp shared expert or ffn_gate_inp_shexp dimension mismatch",
+                "dense SwiGLU FFN tensor dimension mismatch",
             ));
         }
-    }
+        (
+            Qwen4MoeWeights::empty_dense_placeholder(),
+            Some(Qwen4DenseFfnWeights {
+                gate_proj,
+                up_proj,
+                down_proj,
+            }),
+        )
+    } else {
+        let router =
+            QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ffn_gate_inp.weight"))?;
+        let gate_exps = load_moe_slab(
+            reader,
+            &format!("{prefix}.ffn_gate_exps.weight"),
+            memory_mode,
+            "qwen4exp layer missing ffn_gate_exps.weight",
+        )?;
+        let up_exps = load_moe_slab(
+            reader,
+            &format!("{prefix}.ffn_up_exps.weight"),
+            memory_mode,
+            "qwen4exp layer missing ffn_up_exps.weight",
+        )?;
+        let down_exps = load_moe_slab(
+            reader,
+            &format!("{prefix}.ffn_down_exps.weight"),
+            memory_mode,
+            "qwen4exp layer missing ffn_down_exps.weight",
+        )?;
+
+        let shared_gate = QuantizedGgmlMatrix::try_from_reader(
+            reader,
+            &format!("{prefix}.ffn_gate_shexp.weight"),
+        )?;
+        let shared_up =
+            QuantizedGgmlMatrix::try_from_reader(reader, &format!("{prefix}.ffn_up_shexp.weight"))?;
+        let shared_down = QuantizedGgmlMatrix::try_from_reader(
+            reader,
+            &format!("{prefix}.ffn_down_shexp.weight"),
+        )?;
+        let shared_gate_inp =
+            read_optional_1d_f32(reader, &format!("{prefix}.ffn_gate_inp_shexp.weight"))?;
+
+        if strict {
+            let (Some(sg), Some(su), Some(sd), Some(sgi)) = (
+                shared_gate.as_ref(),
+                shared_up.as_ref(),
+                shared_down.as_ref(),
+                shared_gate_inp.as_ref(),
+            ) else {
+                return Err(CoreError::ArtifactCorrupted(
+                    "strict qwen4exp layer missing required shared expert component(s)",
+                ));
+            };
+            if sg.in_dim != hidden_dim
+                || su.in_dim != hidden_dim
+                || sg.out_dim != su.out_dim
+                || sd.in_dim != sg.out_dim
+                || sd.out_dim != hidden_dim
+                || sgi.len() != hidden_dim
+            {
+                return Err(CoreError::InvalidLayout(
+                    "strict qwen4exp shared expert or ffn_gate_inp_shexp dimension mismatch",
+                ));
+            }
+        }
+        (
+            Qwen4MoeWeights {
+                router,
+                gate_exps,
+                up_exps,
+                down_exps,
+                shared_gate,
+                shared_up,
+                shared_down,
+                shared_gate_inp,
+            },
+            None,
+        )
+    };
 
     Ok(Qwen4LayerWeights {
         attn_norm,
@@ -738,25 +790,41 @@ pub(super) fn load_qwen4_layer_checked(
         hc_ffn,
         ple,
         mixer,
-        moe: Qwen4MoeWeights {
-            router,
-            gate_exps,
-            up_exps,
-            down_exps,
-            shared_gate,
-            shared_up,
-            shared_down,
-            shared_gate_inp,
-        },
+        moe,
+        dense_ffn,
     })
 }
 
+pub(super) fn run_dense_swiglu_ffn(
+    dense: &Qwen4DenseFfnWeights,
+    x: &[f32],
+    layer_idx: usize,
+    trace_out: Option<&mut Qwen4MoeLayerTrace>,
+) -> CoreResult<Vec<f32>> {
+    let g = matvec_quantized(&dense.gate_proj, x)?;
+    let u = matvec_quantized(&dense.up_proj, x)?;
+    let act: Vec<f32> = g
+        .iter()
+        .zip(u.iter())
+        .map(|(&gv, &uv)| silu_f32(gv) * uv)
+        .collect();
+    let out = matvec_quantized(&dense.down_proj, &act)?;
+    if let Some(tr) = trace_out {
+        tr.layer_idx = layer_idx;
+        tr.layer_output = out.clone();
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_gated_deltanet_layer(
     dn: &DeltaNetLayerWeights,
     x: &[f32],
     state: &mut [f32],
     conv_state: Option<&mut CausalConv1dState>,
     rms_eps: f32,
+    silu_gate: bool,
+    grouped_k_heads: bool,
 ) -> CoreResult<Vec<f32>> {
     let qkv = matvec_quantized(&dn.qkv_proj, x)?;
     let k_total = dn.num_k_heads * dn.k_dim;
@@ -838,23 +906,148 @@ pub(super) fn run_gated_deltanet_layer(
         alpha_raw.into_iter().map(sigmoid_f32).collect()
     };
 
-    let y = run_deltanet_recurrence(
-        &q,
-        &k,
-        v,
-        &z,
-        &decay,
-        &beta,
-        dn.ssm_norm.as_deref(),
-        state,
-        dn.num_k_heads,
-        dn.num_v_heads,
-        dn.k_dim,
-        dn.v_dim,
-        rms_eps,
-    );
+    let y = if silu_gate || grouped_k_heads {
+        run_qwen35_deltanet_recurrence(
+            &q,
+            &k,
+            v,
+            &z,
+            &decay,
+            &beta,
+            dn.ssm_norm.as_deref(),
+            state,
+            dn.num_k_heads,
+            dn.num_v_heads,
+            dn.k_dim,
+            dn.v_dim,
+            rms_eps,
+            silu_gate,
+            grouped_k_heads,
+        )
+    } else {
+        run_deltanet_recurrence(
+            &q,
+            &k,
+            v,
+            &z,
+            &decay,
+            &beta,
+            dn.ssm_norm.as_deref(),
+            state,
+            dn.num_k_heads,
+            dn.num_v_heads,
+            dn.k_dim,
+            dn.v_dim,
+            rms_eps,
+        )
+    };
 
     matvec_quantized(&dn.ssm_out, &y)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_qwen35_deltanet_recurrence(
+    q_norm: &[f32],
+    k_norm: &[f32],
+    v: &[f32],
+    z: &[f32],
+    decay: &[f32],
+    beta: &[f32],
+    ssm_norm: Option<&[f32]>,
+    state: &mut [f32],
+    num_k_heads: usize,
+    num_v_heads: usize,
+    k_dim: usize,
+    v_dim: usize,
+    rms_eps: f32,
+    silu_gate: bool,
+    grouped_k_heads: bool,
+) -> Vec<f32> {
+    let q_scale = 1.0_f32 / (k_dim.max(1) as f32).sqrt();
+    let ratio = (num_v_heads / num_k_heads.max(1)).max(1);
+    let mut y = vec![0.0_f32; num_v_heads * v_dim];
+
+    for vh in 0..num_v_heads {
+        let kh = if grouped_k_heads {
+            (vh / ratio).min(num_k_heads.saturating_sub(1))
+        } else {
+            vh % num_k_heads.max(1)
+        };
+        let q_h = &q_norm[kh * k_dim..(kh + 1) * k_dim];
+        let k_h = &k_norm[kh * k_dim..(kh + 1) * k_dim];
+        let v_base = vh * v_dim;
+        let s_base = vh * k_dim * v_dim;
+        let d_val = decay.get(vh).copied().unwrap_or(0.9);
+        let b_val = beta.get(vh).copied().unwrap_or(0.1);
+
+        let s_slice = &mut state[s_base..s_base + k_dim * v_dim];
+        for sv in s_slice.iter_mut() {
+            *sv *= d_val;
+        }
+        for j in 0..v_dim {
+            let mut pred = 0.0_f32;
+            for i in 0..k_dim {
+                pred = s_slice[i * v_dim + j].mul_add(k_h[i], pred);
+            }
+            let delta = b_val * (v[v_base + j] - pred);
+            let mut out_acc = 0.0_f32;
+            for i in 0..k_dim {
+                let idx = i * v_dim + j;
+                let s_new = k_h[i].mul_add(delta, s_slice[idx]);
+                s_slice[idx] = s_new;
+                out_acc = s_new.mul_add(q_h[i] * q_scale, out_acc);
+            }
+            y[v_base + j] = out_acc;
+        }
+        if let Some(norm_w) = ssm_norm {
+            if norm_w.len() == v_dim {
+                let normed = rms_norm_f32(&y[v_base..v_base + v_dim], norm_w, rms_eps);
+                y[v_base..v_base + v_dim].copy_from_slice(&normed);
+            }
+        }
+        for j in 0..v_dim {
+            let zv = z.get(v_base + j).copied().unwrap_or(0.0);
+            let g = if silu_gate {
+                silu_f32(zv)
+            } else {
+                sigmoid_f32(zv)
+            };
+            y[v_base + j] *= g;
+        }
+    }
+    if let Some(norm_w) = ssm_norm {
+        if norm_w.len() == y.len() && norm_w.len() != v_dim {
+            y = rms_norm_f32(&y, norm_w, rms_eps);
+        }
+    }
+    y
+}
+
+fn apply_partial_rope_neox(
+    x: &[f32],
+    pos: usize,
+    num_heads: usize,
+    head_dim: usize,
+    rotary_dim: usize,
+    rope_theta: f32,
+) -> Vec<f32> {
+    let mut out = x.to_vec();
+    let half_rot = rotary_dim / 2;
+    let inv_rotary = 1.0_f32 / (rotary_dim.max(1) as f32);
+    let pos_f = pos as f32;
+    for h in 0..num_heads {
+        let base = h * head_dim;
+        for d in 0..half_rot {
+            let inv_freq = rope_theta.powf(-((2 * d) as f32) * inv_rotary);
+            let angle = pos_f * inv_freq;
+            let (sn, cs) = angle.sin_cos();
+            let x0 = x[base + d];
+            let x1 = x[base + d + half_rot];
+            out[base + d] = x0 * cs - x1 * sn;
+            out[base + d + half_rot] = x1 * cs + x0 * sn;
+        }
+    }
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -867,6 +1060,7 @@ pub(super) fn run_partial_rope_gqa_layer(
     head_dim: usize,
     rotary_dim: usize,
     rope_theta: f32,
+    rope_neox: bool,
     rms_eps: f32,
     k_cache: &mut Vec<Vec<f32>>,
     v_cache: &mut Vec<Vec<f32>>,
@@ -897,8 +1091,17 @@ pub(super) fn run_partial_rope_gqa_layer(
         apply_per_head_rmsnorm(&mut k, num_kv_heads, head_dim, kn, rms_eps);
     }
 
-    let q_rot = apply_partial_rope(&q, pos, num_q_heads, head_dim, rotary_dim, rope_theta)?;
-    let k_rot = apply_partial_rope(&k, pos, num_kv_heads, head_dim, rotary_dim, rope_theta)?;
+    let (q_rot, k_rot) = if rope_neox {
+        (
+            apply_partial_rope_neox(&q, pos, num_q_heads, head_dim, rotary_dim, rope_theta),
+            apply_partial_rope_neox(&k, pos, num_kv_heads, head_dim, rotary_dim, rope_theta),
+        )
+    } else {
+        (
+            apply_partial_rope(&q, pos, num_q_heads, head_dim, rotary_dim, rope_theta)?,
+            apply_partial_rope(&k, pos, num_kv_heads, head_dim, rotary_dim, rope_theta)?,
+        )
+    };
 
     k_cache.push(k_rot);
     v_cache.push(v);

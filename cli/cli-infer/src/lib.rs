@@ -1,4 +1,4 @@
-//! `tensvode-cli-infer` — `tv infer`, `tv serve`, `tv classify`, `tv redact`, `tv embed`,
+//! `tensvode-cli-infer` -- `tv infer`, `tv serve`, `tv classify`, `tv redact`, `tv embed`,
 //! and `tv rerank` local inference & OpenAI-compatible HTTP serving subcommands.
 
 pub mod chat_repl;
@@ -125,6 +125,25 @@ pub fn run_cli_infer_with_images(
     };
 
     if let Some(p) = model_dir {
+        if tensvode_engine_sdk::is_gemma4_gguf(p) {
+            let t_load = Instant::now();
+            let engine = tensvode_engine_sdk::Gemma4GgufEngine::open(p)?;
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            return Ok(format!(
+                "generated_tokens={} finish_reason={} restored_prefix={} load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} output={:?}{}",
+                report.generated_token_count,
+                report.finish_reason,
+                report.restored_prefix,
+                load_ms,
+                report.ttft_ms,
+                report.itl_ms,
+                report.decode_tok_s,
+                report.total_ms,
+                report.text,
+                dflash_suffix
+            ));
+        }
         if tensvode_engine_sdk::is_qwen4exp_gguf(p) {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Qwen4ExpGgufEngine::open(p)?;
