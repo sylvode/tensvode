@@ -1,7 +1,9 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use std::path::PathBuf;
-use tensvode_loader_gguf::{GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GgufV3Writer};
+use tensvode_loader_gguf::{
+    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GgufV3Writer,
+};
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
     let name = format!(

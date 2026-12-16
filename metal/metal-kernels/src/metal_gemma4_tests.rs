@@ -835,7 +835,7 @@ mod metal_parity {
     #[allow(unsafe_code)]
     fn profile_gemma4_e2b_kernels_m5() {
         use crate::metal_gemma4_fast_msl::MSL_GEMMA4_FAST_KERNELS;
-        use crate::metal_gemma4_resident_msl::MSL_GEMMA4_KERNELS;
+        use crate::metal_gemma4_resident_msl::msl_gemma4_kernels;
         use crate::metal_gpu_exec::imp::{
             MtlSize, alloc_shared_buffer, compile_library, compile_with_optional_metal4_nax,
             pipeline_from_library,
@@ -851,7 +851,7 @@ mod metal_parity {
         let dev = MTLCreateSystemDefaultDevice().unwrap();
         let queue = dev.newCommandQueue().unwrap();
         let fast_lib = compile_with_optional_metal4_nax(&dev, MSL_GEMMA4_FAST_KERNELS).unwrap();
-        let base_lib = compile_library(&dev, MSL_GEMMA4_KERNELS).unwrap();
+        let base_lib = compile_library(&dev, msl_gemma4_kernels()).unwrap();
 
         let pso_q4_fast = pipeline_from_library(&dev, &fast_lib, "tv_g4_gemv_q4_0_fast").unwrap();
         let pso_q4_base = pipeline_from_library(&dev, &base_lib, "tv_g4_gemv_q4_0").unwrap();

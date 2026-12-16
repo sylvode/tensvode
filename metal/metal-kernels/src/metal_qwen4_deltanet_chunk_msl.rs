@@ -201,7 +201,7 @@ mod tests {
     use crate::metal_gpu_exec::imp::{
         MtlSize, check_command_buffer_status, compile_library, pipeline_from_library,
     };
-    use crate::metal_qwen4_prefill16_msl::MSL_QWEN4_PREFILL16_KERNELS;
+    use crate::metal_qwen4_prefill16_msl::msl_qwen4_prefill16_kernels;
 
     use super::MSL_QWEN4_DELTANET_CHUNK_KERNELS;
 
@@ -295,7 +295,7 @@ mod tests {
     fn assert_deltanet_chunk32_parity(m: usize) {
         let dev = MTLCreateSystemDefaultDevice().unwrap();
         let queue = dev.newCommandQueue().unwrap();
-        let lib_ref = compile_library(&dev, MSL_QWEN4_PREFILL16_KERNELS).unwrap();
+        let lib_ref = compile_library(&dev, msl_qwen4_prefill16_kernels()).unwrap();
         let lib_chk = compile_library(&dev, MSL_QWEN4_DELTANET_CHUNK_KERNELS).unwrap();
         let pso_ref = pipeline_from_library(&dev, &lib_ref, "tv_q4p_deltanet_fused_16tok").unwrap();
         let pso_chk = pipeline_from_library(&dev, &lib_chk, "tv_q4p_deltanet_chunk32").unwrap();

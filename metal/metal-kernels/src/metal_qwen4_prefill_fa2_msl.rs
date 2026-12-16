@@ -1217,7 +1217,7 @@ mod tests {
         MtlSize, check_command_buffer_status, compile_library, compile_with_optional_metal4_nax,
         pipeline_from_library,
     };
-    use crate::metal_qwen4_prefill16_msl::MSL_QWEN4_PREFILL16_KERNELS;
+    use crate::metal_qwen4_prefill16_msl::msl_qwen4_prefill16_kernels;
 
     use super::MSL_QWEN4_PREFILL_FA2_KERNELS;
 
@@ -1378,7 +1378,7 @@ mod tests {
     fn gpu_fa2_prefill_parity_hd256() {
         let dev = MTLCreateSystemDefaultDevice().unwrap();
         let queue = dev.newCommandQueue().unwrap();
-        let lib_ref = compile_library(&dev, MSL_QWEN4_PREFILL16_KERNELS).unwrap();
+        let lib_ref = compile_library(&dev, msl_qwen4_prefill16_kernels()).unwrap();
         let lib_fa2 = compile_library(&dev, MSL_QWEN4_PREFILL_FA2_KERNELS).unwrap();
         let pso_ref =
             pipeline_from_library(&dev, &lib_ref, "tv_q4p_gqa_prefill_attn_16tok").unwrap();
@@ -1478,7 +1478,7 @@ mod tests {
     fn gpu_moe_sgmm_parity_all_kquants() {
         let dev = MTLCreateSystemDefaultDevice().unwrap();
         let queue = dev.newCommandQueue().unwrap();
-        let lib_ref = compile_library(&dev, MSL_QWEN4_PREFILL16_KERNELS).unwrap();
+        let lib_ref = compile_library(&dev, msl_qwen4_prefill16_kernels()).unwrap();
         let lib_sg = compile_with_optional_metal4_nax(&dev, MSL_QWEN4_PREFILL_FA2_KERNELS).unwrap();
 
         let (num_exp, in_dim, out_dim, top_k, m) = (3usize, 256usize, 70usize, 2usize, 24usize);

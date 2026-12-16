@@ -26,6 +26,8 @@ pub mod cuda_resident_quant;
 pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
 pub mod cuda_resident_tp;
+pub mod cuda_sm100_nvfp4_tcgen05_src;
+pub mod cuda_sm90_fp8_wgmma_src;
 pub mod cuda_sm90_sm100_tc;
 pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;

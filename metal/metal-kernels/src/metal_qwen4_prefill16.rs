@@ -24,7 +24,7 @@ pub(crate) mod imp {
     };
     use crate::metal_qwen4_deltanet_chunk_msl::MSL_QWEN4_DELTANET_CHUNK_KERNELS;
     use crate::metal_qwen4_prefill_fa2_msl::MSL_QWEN4_PREFILL_FA2_KERNELS;
-    use crate::metal_qwen4_prefill16_msl::MSL_QWEN4_PREFILL16_KERNELS;
+    use crate::metal_qwen4_prefill16_msl::msl_qwen4_prefill16_kernels;
     use crate::metal_qwen4_resident::imp::{
         GpuAttnLayer, GpuDeltaNetLayer, GpuFullAttnLayer, GpuHcWeights, GpuMoeLayer, GpuPleLayer,
         GpuQuantMatrix, MetalResidentQwen4Session, MtlBuf, MtlPso, alloc_zeroed_buf,
@@ -330,7 +330,7 @@ pub(crate) mod imp {
             config: &Qwen4ResidentConfig,
             ple_in_dim: usize,
         ) -> Result<Self, String> {
-            let lib = compile_with_optional_metal4_nax(device, MSL_QWEN4_PREFILL16_KERNELS)
+            let lib = compile_with_optional_metal4_nax(device, msl_qwen4_prefill16_kernels())
                 .map_err(|e| format!("compile Qwen4 prefill16 MSL: {e}"))?;
             let lib_fa2 = compile_with_optional_metal4_nax(device, MSL_QWEN4_PREFILL_FA2_KERNELS)
                 .map_err(|e| format!("compile Qwen4 prefill FA2 MSL: {e}"))?;

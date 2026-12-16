@@ -26,7 +26,7 @@ mod imp {
 
     use crate::metal_gemma4_fast_msl::MSL_GEMMA4_FAST_KERNELS;
     use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
-    use crate::metal_gemma4_resident_msl::MSL_GEMMA4_KERNELS;
+    use crate::metal_gemma4_resident_msl::msl_gemma4_kernels;
     use crate::metal_gemma4_state::{
         Buf, Gemma4SharedWeights, GpuKv, GpuLayer, GpuMat, MtlBuf, SPLITKV_MAX_SPLITS, ScratchBufs,
         alloc_slot_state, alloc_zeroed, blit_copy, build_psos, dispatch, dispatch_off, k1,
@@ -171,7 +171,7 @@ mod imp {
             let queue = device
                 .newCommandQueue()
                 .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_string())?;
-            let base_lib = compile_library(&device, MSL_GEMMA4_KERNELS)
+            let base_lib = compile_library(&device, msl_gemma4_kernels())
                 .map_err(|e| format!("compile Gemma4 base MSL: {e}"))?;
             let fast_lib = compile_with_optional_metal4_nax(&device, MSL_GEMMA4_FAST_KERNELS)
                 .map_err(|e| format!("compile Gemma4 fast MSL: {e}"))?;
