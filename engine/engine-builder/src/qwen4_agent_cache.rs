@@ -462,6 +462,30 @@ impl Qwen4PrefixLruCache {
         }
     }
 
+    /// Discovers the longest reusable token-level LCP boundary across L1 snapshots and
+    /// domain-scoped recent prompt histories.
+    #[must_use]
+    pub(crate) fn discover_lcp_boundary(
+        &self,
+        domain_id: u64,
+        context_digest: &str,
+        prompt_ids: &[u32],
+    ) -> Option<usize> {
+        self.l1
+            .discover_lcp_boundary(domain_id, context_digest, prompt_ids)
+    }
+
+    /// Records a lightweight domain-scoped prompt token sequence for future LCP boundary discovery.
+    pub(crate) fn record_prompt_history(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        tokens: &[u32],
+    ) {
+        self.l1
+            .record_prompt_history(domain_id, context_digest, tokens);
+    }
+
     /// Finds the longest exact contiguous prefix snapshot belonging strictly to
     /// `(domain_id, context_digest)` with `MIN_PREFIX_MATCH_LEN <= matched < prompt_ids.len()`.
     pub(crate) fn find_best_prefix(
@@ -1429,8 +1453,25 @@ pub(crate) mod metal_hooks {
         let mut captured_full_pinned = false;
 
         if let Some(ref sc) = scope {
-            let candidates =
+            let discovered_lcp = st.prefix_cache.discover_lcp_boundary(
+                sc.domain_id,
+                &sc.context_digest,
+                &prompt_u32,
+            );
+            let mut candidates =
                 collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, extra_boundary);
+            if let Some(lcp) =
+                discovered_lcp.filter(|&b| b >= MIN_PREFIX_MATCH_LEN && b <= prefix_len_total)
+            {
+                candidates.push(lcp);
+                candidates.sort_unstable();
+                candidates.dedup();
+            }
+            st.prefix_cache.record_prompt_history(
+                sc.domain_id,
+                sc.context_digest.clone(),
+                &prompt_u32[..prefix_len_total],
+            );
             for candidate in candidates {
                 if candidate > cur_pos && candidate <= prefix_len_total {
                     prefill_token_slice(

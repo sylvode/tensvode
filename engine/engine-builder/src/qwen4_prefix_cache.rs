@@ -231,11 +231,31 @@ struct BoundedPrefixEntry<S: PrefixSnapshotHandle> {
     is_pinned_boundary: bool,
 }
 
+/// Maximum number of lightweight domain-scoped recent prompt token histories kept for
+/// automatic token-level LCP boundary discovery.
+const MAX_RECENT_PROMPT_HISTORIES: usize = 16;
+/// Maximum prefix tokens retained per lightweight prompt history entry.
+const MAX_RECENT_PROMPT_TOKENS: usize = 65_536;
+
+/// Computes the exact token-level Longest Common Prefix (LCP) length between `a` and `b`.
+#[must_use]
+pub(crate) fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+struct RecentPromptHistory {
+    domain_id: u64,
+    context_digest: String,
+    tokens: Vec<u32>,
+    last_use_tick: u64,
+}
+
 /// Bounded LRU cache of prefix snapshots scoped by `(domain_id, context_digest)` with both
-/// entry-count and real byte-budget caps, two-tier pinned boundary protection, and guaranteed
-/// zeroization on eviction/drop (`TV-26`).
+/// entry-count and real byte-budget caps, two-tier pinned boundary protection, token-level
+/// LCP matching/discovery, and guaranteed zeroization on eviction/drop (`TV-26`).
 pub(crate) struct BoundedPrefixLruCache<S: PrefixSnapshotHandle> {
     entries: Vec<BoundedPrefixEntry<S>>,
+    recent_prompts: Vec<RecentPromptHistory>,
     max_entries: usize,
     max_bytes: usize,
     total_bytes: usize,
@@ -254,6 +274,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         let cap = max_entries.max(1);
         Self {
             entries: Vec::with_capacity(cap),
+            recent_prompts: Vec::with_capacity(MAX_RECENT_PROMPT_HISTORIES),
             max_entries: cap,
             max_bytes: max_bytes.max(1),
             total_bytes: 0,
@@ -326,6 +347,147 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
             entry.prev_tokens_tail.as_slice(),
             entry.tokens.len(),
         ))
+    }
+
+    /// Finds the longest token-level LCP match belonging strictly to `(domain_id, context_digest)`
+    /// with `MIN_PREFIX_MATCH_LEN <= lcp < prompt_ids.len()`.
+    ///
+    /// Exact snapshot hits (`lcp == entry.tokens.len()`) are always eligible; partial prefix
+    /// slices (`lcp < entry.tokens.len()`) are eligible whenever `can_partial_slice(&entry.snapshot, lcp)`
+    /// returns `true`. Returns `(snapshot, prev_tokens_tail, lcp_len, is_exact)`.
+    #[allow(dead_code)]
+    pub(crate) fn find_best_prefix_lcp<F>(
+        &mut self,
+        domain_id: u64,
+        context_digest: &str,
+        prompt_ids: &[u32],
+        can_partial_slice: F,
+    ) -> Option<(&S, &[u32], usize, bool)>
+    where
+        F: Fn(&S, usize) -> bool,
+    {
+        let max_usable = prompt_ids.len().saturating_sub(1);
+        if max_usable < MIN_PREFIX_MATCH_LEN {
+            return None;
+        }
+        // Rank key: (lcp_len, is_exact, shorter_entry_preference, recency_tick)
+        let mut best: Option<(usize, usize, bool, usize, u64)> = None;
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.domain_id != domain_id || entry.context_digest != context_digest {
+                continue;
+            }
+            let lcp = common_prefix_len(&entry.tokens, prompt_ids).min(max_usable);
+            if lcp < MIN_PREFIX_MATCH_LEN {
+                continue;
+            }
+            let is_exact = lcp == entry.tokens.len();
+            if !is_exact && !can_partial_slice(&entry.snapshot, lcp) {
+                continue;
+            }
+            let key = (
+                lcp,
+                is_exact,
+                usize::MAX - entry.tokens.len(),
+                entry.last_use_tick,
+            );
+            let better = match best {
+                None => true,
+                Some((_, b_lcp, b_exact, b_short, b_tick)) => {
+                    key > (b_lcp, b_exact, b_short, b_tick)
+                }
+            };
+            if better {
+                best = Some((idx, lcp, is_exact, key.2, key.3));
+            }
+        }
+        let (idx, lcp, is_exact, _, _) = best?;
+        self.tick = self.tick.saturating_add(1);
+        let entry = &mut self.entries[idx];
+        entry.last_use_tick = self.tick;
+        Some((
+            &entry.snapshot,
+            entry.prev_tokens_tail.as_slice(),
+            lcp,
+            is_exact,
+        ))
+    }
+
+    /// Discovers the longest reusable token-level LCP boundary (`MIN_PREFIX_MATCH_LEN <= lcp < prompt_ids.len()`)
+    /// across cached snapshots and recent prompt histories scoped strictly to `(domain_id, context_digest)`.
+    ///
+    /// Enables automatic pinning of shared instruction prefixes when rolling conversation context
+    /// is appended inside the system message (including prompts exceeding SWA window or recurrent
+    /// GDN architectures where backward KV truncation is not possible).
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn discover_lcp_boundary(
+        &self,
+        domain_id: u64,
+        context_digest: &str,
+        prompt_ids: &[u32],
+    ) -> Option<usize> {
+        let max_usable = prompt_ids.len().saturating_sub(1);
+        if max_usable < MIN_PREFIX_MATCH_LEN {
+            return None;
+        }
+        let mut best = 0_usize;
+        for entry in &self.entries {
+            if entry.domain_id == domain_id && entry.context_digest == context_digest {
+                let lcp = common_prefix_len(&entry.tokens, prompt_ids).min(max_usable);
+                if lcp > best {
+                    best = lcp;
+                }
+            }
+        }
+        for hist in &self.recent_prompts {
+            if hist.domain_id == domain_id && hist.context_digest == context_digest {
+                let lcp = common_prefix_len(&hist.tokens, prompt_ids).min(max_usable);
+                if lcp > best {
+                    best = lcp;
+                }
+            }
+        }
+        (best >= MIN_PREFIX_MATCH_LEN).then_some(best)
+    }
+
+    /// Records a lightweight domain-scoped prompt token sequence for future LCP boundary discovery.
+    #[allow(dead_code)]
+    pub(crate) fn record_prompt_history(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        tokens: &[u32],
+    ) {
+        let keep_len = tokens.len().min(MAX_RECENT_PROMPT_TOKENS);
+        if keep_len < MIN_PREFIX_MATCH_LEN {
+            return;
+        }
+        let slice = &tokens[..keep_len];
+        self.tick = self.tick.saturating_add(1);
+        let now = self.tick;
+        if let Some(existing) = self.recent_prompts.iter_mut().find(|h| {
+            h.domain_id == domain_id && h.context_digest == context_digest && h.tokens == slice
+        }) {
+            existing.last_use_tick = now;
+            return;
+        }
+        if self.recent_prompts.len() >= MAX_RECENT_PROMPT_HISTORIES {
+            if let Some((oldest_idx, _)) = self
+                .recent_prompts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, h)| h.last_use_tick)
+            {
+                let mut removed = self.recent_prompts.swap_remove(oldest_idx);
+                removed.tokens.fill(0);
+            }
+        }
+        self.recent_prompts.push(RecentPromptHistory {
+            domain_id,
+            context_digest,
+            tokens: slice.to_vec(),
+            last_use_tick: now,
+        });
     }
 
     /// Two-tier LRU eviction: always evicts the oldest non-pinned (`!is_pinned_boundary`)
@@ -436,6 +598,9 @@ impl<S: PrefixSnapshotHandle> Drop for BoundedPrefixLruCache<S> {
     fn drop(&mut self) {
         for entry in &mut self.entries {
             entry.snapshot.zeroize_snapshot();
+        }
+        for hist in &mut self.recent_prompts {
+            hist.tokens.fill(0);
         }
         self.total_bytes = 0;
     }
@@ -861,5 +1026,137 @@ mod tests {
         assert!(qwen_bounds.contains(&(qwen_hint_len - 1)));
         assert!(qwen_bounds.contains(&qwen_hint_len));
         assert!(qwen_bounds.contains(&(qwen_hint_len + 3)));
+    }
+
+    #[test]
+    fn token_level_lcp_reuses_and_pins_rolling_context_dual_directions_with_domain_isolation() {
+        let mut cache: BoundedPrefixLruCache<TrackedSnap> =
+            BoundedPrefixLruCache::with_limits(8, 64 * 1024 * 1024);
+
+        let fixed_zh: Vec<u32> = (1000..1255).collect();
+        let fixed_en: Vec<u32> = (2000..2255).collect();
+
+        let make_turn = |fixed: &[u32], turn_id: u32| -> Vec<u32> {
+            let mut v = fixed.to_vec();
+            // 50 rolling context tokens at the tail of system prompt + 20 user tokens.
+            for i in 0..50_u32 {
+                v.push(10_000 + turn_id * 100 + i);
+            }
+            for i in 0..20_u32 {
+                v.push(50_000 + turn_id * 100 + i);
+            }
+            v
+        };
+
+        // Turn 1 (zh->en) & Turn 2 (en->zh): cold misses; store full 305-tok system boundaries.
+        let p_zh_1 = make_turn(&fixed_zh, 1);
+        let p_en_1 = make_turn(&fixed_en, 1);
+        assert!(
+            cache
+                .find_best_prefix_lcp(1, "ctx-a", &p_zh_1, |_, _| true)
+                .is_none()
+        );
+        let (s_zh_1, _) = TrackedSnap::new(1, 4096);
+        cache.insert_with_priority(
+            1,
+            "ctx-a".to_string(),
+            p_zh_1[..305].to_vec(),
+            Vec::new(),
+            s_zh_1,
+            true,
+        );
+        cache.record_prompt_history(1, "ctx-a".to_string(), &p_zh_1[..p_zh_1.len() - 1]);
+
+        let (s_en_1, _) = TrackedSnap::new(2, 4096);
+        cache.insert_with_priority(
+            1,
+            "ctx-a".to_string(),
+            p_en_1[..305].to_vec(),
+            Vec::new(),
+            s_en_1,
+            true,
+        );
+        cache.record_prompt_history(1, "ctx-a".to_string(), &p_en_1[..p_en_1.len() - 1]);
+
+        // Cross-tenant domain 2 and stale context "ctx-b" MUST NOT see or discover domain 1 LCP.
+        let p_zh_2 = make_turn(&fixed_zh, 2);
+        assert!(
+            cache
+                .find_best_prefix_lcp(2, "ctx-a", &p_zh_2, |_, _| true)
+                .is_none()
+        );
+        assert!(cache.discover_lcp_boundary(2, "ctx-a", &p_zh_2).is_none());
+        assert!(
+            cache
+                .find_best_prefix_lcp(1, "ctx-b", &p_zh_2, |_, _| true)
+                .is_none()
+        );
+        assert!(cache.discover_lcp_boundary(1, "ctx-b", &p_zh_2).is_none());
+
+        // Wrapped SWA / recurrent GDN (`can_partial_slice == false`) refuses partial slice
+        // while `discover_lcp_boundary` still discovers the exact 255-token shared boundary.
+        assert!(
+            cache
+                .find_best_prefix_lcp(1, "ctx-a", &p_zh_2, |_, _| false)
+                .is_none()
+        );
+        assert_eq!(cache.discover_lcp_boundary(1, "ctx-a", &p_zh_2), Some(255));
+
+        // Unwrapped pure-attention partial-slice (`can_partial_slice == true`): Turn 2 IMMEDIATELY
+        // hits `lcp == 255` with `is_exact == false`, then promotes a pinned 255-tok snapshot.
+        let (_, _, lcp, is_exact) = cache
+            .find_best_prefix_lcp(1, "ctx-a", &p_zh_2, |_, _| true)
+            .unwrap();
+        assert_eq!(lcp, 255);
+        assert!(!is_exact);
+        let (pin_zh, pin_zh_zero) = TrackedSnap::new(11, 2048);
+        cache.insert_with_priority(
+            1,
+            "ctx-a".to_string(),
+            p_zh_2[..255].to_vec(),
+            Vec::new(),
+            pin_zh,
+            true,
+        );
+
+        let p_en_2 = make_turn(&fixed_en, 2);
+        let (_, _, lcp_en, is_exact_en) = cache
+            .find_best_prefix_lcp(1, "ctx-a", &p_en_2, |_, _| true)
+            .unwrap();
+        assert_eq!(lcp_en, 255);
+        assert!(!is_exact_en);
+        let (pin_en, pin_en_zero) = TrackedSnap::new(12, 2048);
+        cache.insert_with_priority(
+            1,
+            "ctx-a".to_string(),
+            p_en_2[..255].to_vec(),
+            Vec::new(),
+            pin_en,
+            true,
+        );
+
+        // Alternate 20 rolling-context turns in BOTH directions: every single turn hits exact
+        // 255-token pinned snapshots (never mutually evicted even under 8-slot capacity pressure).
+        for turn in 3..=22_u32 {
+            for fixed in [&fixed_zh, &fixed_en] {
+                let p = make_turn(fixed, turn);
+                let (_, _, hit_len, exact) = cache
+                    .find_best_prefix_lcp(1, "ctx-a", &p, |_, _| true)
+                    .unwrap();
+                assert_eq!(hit_len, 255, "turn {turn} lost pinned LCP");
+                assert!(exact, "turn {turn} should prefer exact pinned 255 snapshot");
+                let (sys_snap, _) = TrackedSnap::new((turn & 0xFF) as u8, 4096);
+                cache.insert_with_priority(
+                    1,
+                    "ctx-a".to_string(),
+                    p[..305].to_vec(),
+                    Vec::new(),
+                    sys_snap,
+                    true,
+                );
+            }
+        }
+        assert!(!pin_zh_zero.load(Ordering::SeqCst));
+        assert!(!pin_en_zero.load(Ordering::SeqCst));
     }
 }

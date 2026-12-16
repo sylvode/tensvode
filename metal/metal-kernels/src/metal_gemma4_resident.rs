@@ -610,6 +610,15 @@ mod imp {
                 .saturating_mul(2)
                 .saturating_add(self.bytes[1].saturating_mul(2))
         }
+        #[must_use]
+        pub const fn can_partial_restore(&self, target_len: usize, swa_kv_cap: usize) -> bool {
+            !self.zeroized
+                && target_len > 0
+                && target_len <= self.prefix_len
+                && (target_len == self.prefix_len
+                    || swa_kv_cap == 0
+                    || self.prefix_len <= swa_kv_cap)
+        }
         pub fn zeroize_now(&mut self) {
             if self.zeroized {
                 return;
@@ -869,6 +878,10 @@ mod imp {
         #[must_use]
         pub const fn resident_bytes(&self) -> usize {
             self.resident_bytes
+        }
+        #[must_use]
+        pub const fn swa_kv_cap(&self) -> usize {
+            self.swa_kv_cap
         }
 
         fn run_enc<F: FnOnce(&AnyObject)>(
@@ -1390,7 +1403,8 @@ mod imp {
             &self,
             label: &str,
             bufs: &[Option<MtlBuf>; 4],
-            hb: [usize; 2],
+            copy_hb: [usize; 2],
+            snap_stride: [usize; 2],
             to_snapshot: bool,
         ) -> Result<(), String> {
             let (swa_cap, glob_cap, n_kvh) = (
@@ -1412,13 +1426,13 @@ mod imp {
                         for kvh in 0..n_kvh {
                             let live_off = kvh * cap_stride;
                             if to_snapshot {
-                                blit_copy(blit, &kv.k, live_off, sk, off[idx], hb[idx]);
-                                blit_copy(blit, &kv.v, live_off, sv, off[idx], hb[idx]);
+                                blit_copy(blit, &kv.k, live_off, sk, off[idx], copy_hb[idx]);
+                                blit_copy(blit, &kv.v, live_off, sv, off[idx], copy_hb[idx]);
                             } else {
-                                blit_copy(blit, sk, off[idx], &kv.k, live_off, hb[idx]);
-                                blit_copy(blit, sv, off[idx], &kv.v, live_off, hb[idx]);
+                                blit_copy(blit, sk, off[idx], &kv.k, live_off, copy_hb[idx]);
+                                blit_copy(blit, sv, off[idx], &kv.v, live_off, copy_hb[idx]);
                             }
-                            off[idx] += hb[idx];
+                            off[idx] += snap_stride[idx];
                         }
                     }
                 }
@@ -1467,7 +1481,7 @@ mod imp {
                     .transpose()
             };
             let bufs = [mk(bytes[0])?, mk(bytes[0])?, mk(bytes[1])?, mk(bytes[1])?];
-            self.blit_kv_snapshot("prefix snapshot", &bufs, hb, true)?;
+            self.blit_kv_snapshot("prefix snapshot", &bufs, hb, hb, true)?;
             Ok(Gemma4PrefixSnapshot {
                 prefix_len,
                 domain_id,
@@ -1479,9 +1493,10 @@ mod imp {
             })
         }
 
-        pub fn restore_prefix(
+        pub fn restore_prefix_len(
             &mut self,
             snap: &Gemma4PrefixSnapshot,
+            target_len: usize,
             expected_domain_id: u64,
         ) -> Result<usize, String> {
             if snap.zeroized {
@@ -1496,15 +1511,38 @@ mod imp {
             if snap.layout != self.kv_layout() {
                 return Err("Gemma4PrefixSnapshot layout mismatch".to_string());
             }
+            if !snap.can_partial_restore(target_len, self.swa_kv_cap) {
+                return Err(format!(
+                    "cannot restore prefix len {target_len} from snapshot len {} (swa_cap {})",
+                    snap.prefix_len, self.swa_kv_cap
+                ));
+            }
             self.seq_pos = 0;
-            self.ensure_global_kv_capacity(snap.prefix_len)?;
-            let hb = [
+            self.ensure_global_kv_capacity(target_len)?;
+            let swa_copy = if self.swa_kv_cap > 0 {
+                target_len.min(self.swa_kv_cap)
+            } else {
+                0
+            };
+            let copy_hb = [
+                swa_copy * self.config.head_dim_swa * 2,
+                target_len * self.config.head_dim_global * 2,
+            ];
+            let snap_stride = [
                 snap.swa_slots * self.config.head_dim_swa * 2,
                 snap.prefix_len * self.config.head_dim_global * 2,
             ];
-            self.blit_kv_snapshot("prefix restore", &snap.bufs, hb, false)?;
-            self.seq_pos = snap.prefix_len;
-            Ok(snap.prefix_len)
+            self.blit_kv_snapshot("prefix restore", &snap.bufs, copy_hb, snap_stride, false)?;
+            self.seq_pos = target_len;
+            Ok(target_len)
+        }
+
+        pub fn restore_prefix(
+            &mut self,
+            snap: &Gemma4PrefixSnapshot,
+            expected_domain_id: u64,
+        ) -> Result<usize, String> {
+            self.restore_prefix_len(snap, snap.prefix_len, expected_domain_id)
         }
     }
 }
@@ -1528,6 +1566,10 @@ mod imp {
         #[must_use]
         pub const fn approx_bytes(&self) -> usize {
             0
+        }
+        #[must_use]
+        pub const fn can_partial_restore(&self, _: usize, _: usize) -> bool {
+            false
         }
         pub fn zeroize_now(&mut self) {}
     }
@@ -1555,6 +1597,10 @@ mod imp {
         pub const fn resident_bytes(&self) -> usize {
             0
         }
+        #[must_use]
+        pub const fn swa_kv_cap(&self) -> usize {
+            0
+        }
         pub fn prefill_tokens_batch(&mut self, _: &[u32], _: Option<&[f32]>) -> Result<(), String> {
             Err(STUB_ERR.to_string())
         }
@@ -1565,6 +1611,14 @@ mod imp {
             Err(STUB_ERR.to_string())
         }
         pub fn snapshot_prefix(&self, _: usize, _: u64) -> Result<Gemma4PrefixSnapshot, String> {
+            Err(STUB_ERR.to_string())
+        }
+        pub fn restore_prefix_len(
+            &mut self,
+            _: &Gemma4PrefixSnapshot,
+            _: usize,
+            _: u64,
+        ) -> Result<usize, String> {
             Err(STUB_ERR.to_string())
         }
         pub fn restore_prefix(

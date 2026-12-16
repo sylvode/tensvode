@@ -408,11 +408,6 @@ mod imp {
                 gemma4_prefix_cache_enabled(),
                 strict_serve_isolation_enabled(),
             );
-            let pinned_boundaries = if scope.is_some() {
-                collect_pinned_prefix_boundaries(&prompt_u32, tokenizer, opts, None)
-            } else {
-                Vec::new()
-            };
 
             let mut guard = self
                 .state
@@ -422,21 +417,64 @@ mod imp {
                 return Err(CoreError::Cancelled("SSE client disconnected"));
             }
 
-            let mut restored_prefix = 0_usize;
-            if let Some(ref sc) = scope {
-                let state = &mut *guard;
-                if let Some((snap, _, matched)) = state.prefix_cache.find_best_prefix(
+            let lcp_boundary = scope.as_ref().and_then(|sc| {
+                guard.prefix_cache.discover_lcp_boundary(
                     sc.domain_id,
                     &sc.context_digest,
                     &prompt_u32,
+                )
+            });
+            let pinned_boundaries = if scope.is_some() {
+                collect_pinned_prefix_boundaries(&prompt_u32, tokenizer, opts, lcp_boundary)
+            } else {
+                Vec::new()
+            };
+
+            let mut restored_prefix = 0_usize;
+            let mut promoted_partial_lcp = false;
+            if let Some(ref sc) = scope {
+                let swa_cap = guard.session.swa_kv_cap();
+                let state = &mut *guard;
+                if let Some((snap, _, matched, is_exact)) = state.prefix_cache.find_best_prefix_lcp(
+                    sc.domain_id,
+                    &sc.context_digest,
+                    &prompt_u32,
+                    |s, target_len| s.can_partial_restore(target_len, swa_cap),
                 ) {
-                    if state.session.restore_prefix(snap, sc.domain_id).is_ok() {
+                    if state
+                        .session
+                        .restore_prefix_len(snap, matched, sc.domain_id)
+                        .is_ok()
+                    {
                         restored_prefix = matched;
+                        promoted_partial_lcp = !is_exact;
                     }
                 }
             }
             if restored_prefix == 0 {
                 guard.session.reset_state();
+            } else if promoted_partial_lcp {
+                // Promote newly discovered shared LCP prefix into a dedicated pinned snapshot
+                // so future turns reuse it even after ephemeral rolling-context snapshots evict.
+                if let Some(ref sc) = scope {
+                    if let Ok(snap) = guard.session.snapshot_prefix(restored_prefix, sc.domain_id) {
+                        guard.prefix_cache.insert_with_priority(
+                            sc.domain_id,
+                            sc.context_digest.clone(),
+                            prompt_u32[..restored_prefix].to_vec(),
+                            Vec::new(),
+                            snap,
+                            true,
+                        );
+                    }
+                }
+            }
+            if let Some(ref sc) = scope {
+                guard.prefix_cache.record_prompt_history(
+                    sc.domain_id,
+                    sc.context_digest.clone(),
+                    &prompt_u32[..prefix_len_total],
+                );
             }
 
             let mut ple_batch = Vec::new();
@@ -767,3 +805,146 @@ mod imp {
 }
 
 pub(crate) use imp::Gemma4MetalDriver;
+
+#[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use tensvode_metal_core::{
+        Gemma4LayerUpload, Gemma4ModelUpload, Gemma4QuantKind, Gemma4QuantMatrixUpload,
+        Gemma4ResidentConfig, MetalResidentGemma4Session,
+    };
+
+    fn synth_mat(in_dim: usize, out_dim: usize, seed: usize, sc: f32) -> Gemma4QuantMatrixUpload {
+        let mut raw = Vec::with_capacity(out_dim * in_dim * 4);
+        for i in 0..(out_dim * in_dim) {
+            let v = (((i * 37 + seed * 19 + 7) % 97) as f32 - 48.0) * sc;
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        Gemma4QuantMatrixUpload {
+            in_dim,
+            out_dim,
+            kind: Gemma4QuantKind::F32,
+            raw_bytes: raw,
+        }
+    }
+
+    fn build_tiny_gemma4_session(sliding_window: usize) -> MetalResidentGemma4Session {
+        let (h, v, f, kvh, qh, hd_s, hd_g) = (32, 64, 48, 2, 4, 16, 16);
+        let mk_layer = |l: usize, is_swa: bool| {
+            let hd = if is_swa { hd_s } else { hd_g };
+            Gemma4LayerUpload {
+                attn_norm: vec![1.0_f32; h],
+                wq: synth_mat(h, qh * hd, l * 10 + 1, 0.02),
+                wk: Some(synth_mat(h, kvh * hd, l * 10 + 2, 0.02)),
+                wv: Some(synth_mat(h, kvh * hd, l * 10 + 3, 0.02)),
+                wo: synth_mat(qh * hd, h, l * 10 + 4, 0.02),
+                attn_q_norm: vec![1.0_f32; hd],
+                attn_k_norm: Some(vec![1.0_f32; hd]),
+                post_attention_norm: vec![1.0_f32; h],
+                ffn_norm: vec![1.0_f32; h],
+                ffn_gate: synth_mat(h, f, l * 10 + 5, 0.02),
+                ffn_up: synth_mat(h, f, l * 10 + 6, 0.02),
+                ffn_down: synth_mat(f, h, l * 10 + 7, 0.02),
+                post_ffw_norm: vec![1.0_f32; h],
+                inp_gate: None,
+                proj: None,
+                post_norm: None,
+                layer_output_scale: 1.0,
+            }
+        };
+        let upload = Gemma4ModelUpload {
+            config: Gemma4ResidentConfig {
+                vocab_size: v,
+                hidden_dim: h,
+                ffn_dim: f,
+                num_layers: 2,
+                n_layer_kv: 2,
+                num_q_heads: qh,
+                num_kv_heads: kvh,
+                head_dim_swa: hd_s,
+                head_dim_global: hd_g,
+                sliding_window,
+                is_swa: vec![true, false],
+                kv_source: vec![0, 1],
+                ple_dim: 0,
+                rms_eps: 1e-6,
+                rope_freq_base_swa: 10_000.0,
+                rope_freq_base_global: 1_000_000.0,
+                final_logit_softcapping: 30.0,
+                max_seq_len: 128,
+                rope_freqs_global: None,
+            },
+            token_embd: synth_mat(h, v, 99, 0.05),
+            output_head: None,
+            output_norm: vec![1.0_f32; h],
+            per_layer_model_proj: None,
+            per_layer_proj_norm: None,
+            layers: vec![mk_layer(0, true), mk_layer(1, false)],
+        };
+        MetalResidentGemma4Session::new(upload).unwrap()
+    }
+
+    #[test]
+    fn gemma4_metal_partial_lcp_kv_restore_matches_cold_prefill_bit_exact() {
+        let mut sess = build_tiny_gemma4_session(32);
+        let swa_cap = sess.swa_kv_cap();
+        assert!(swa_cap >= 32);
+
+        // Prompt A (28 tokens): 20 shared prefix tokens + 8 rolling context A tokens.
+        let mut p_a: Vec<u32> = (1..=20).collect();
+        p_a.extend_from_slice(&[21, 22, 23, 24, 25, 26, 27, 28]);
+        // Prompt B (28 tokens): SAME 20 shared prefix tokens + 8 DIFFERENT rolling context B tokens.
+        let mut p_b: Vec<u32> = (1..=20).collect();
+        p_b.extend_from_slice(&[41, 42, 43, 44, 45, 46, 47, 48]);
+
+        // 1. Cold full prefill of Prompt B to obtain ground-truth logits at token 28.
+        sess.reset_state();
+        for chunk in p_b[..27].chunks(8) {
+            sess.prefill_tokens_batch(chunk, None).unwrap();
+        }
+        let cold_logits = sess.step_token_logits(p_b[27], None).unwrap();
+
+        // 2. Prefill Prompt A (28 tokens <= swa_cap) and snapshot all 28 tokens.
+        sess.reset_state();
+        for chunk in p_a.chunks(8) {
+            sess.prefill_tokens_batch(chunk, None).unwrap();
+        }
+        let snap_a = sess.snapshot_prefix(28, 7).unwrap();
+        assert!(snap_a.can_partial_restore(20, swa_cap));
+
+        // 3. Partial-LCP GPU-blit restore ONLY [0..20] from Prompt A's 28-token snapshot,
+        //    then prefill Prompt B's divergent suffix [20..27] and evaluate token 27.
+        let restored = sess.restore_prefix_len(&snap_a, 20, 7).unwrap();
+        assert_eq!(restored, 20);
+        assert_eq!(sess.seq_pos(), 20);
+        sess.prefill_tokens_batch(&p_b[20..27], None).unwrap();
+        let lcp_logits = sess.step_token_logits(p_b[27], None).unwrap();
+
+        let max_diff = cold_logits
+            .iter()
+            .zip(lcp_logits.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "partial LCP KV restore diverged from cold prefill: max_diff={max_diff}"
+        );
+
+        // 4. Verify safety guard: once SWA ring wraps (prefix_len > swa_cap), partial restore
+        //    is refused while exact full-length restore still succeeds.
+        sess.reset_state();
+        let long_prompt: Vec<u32> = (0..(swa_cap + 6)).map(|i| (i % 60 + 1) as u32).collect();
+        for chunk in long_prompt.chunks(8) {
+            sess.prefill_tokens_batch(chunk, None).unwrap();
+        }
+        let wrapped_snap = sess.snapshot_prefix(long_prompt.len(), 7).unwrap();
+        assert!(!wrapped_snap.can_partial_restore(20, swa_cap));
+        assert!(wrapped_snap.can_partial_restore(long_prompt.len(), swa_cap));
+        assert!(sess.restore_prefix_len(&wrapped_snap, 20, 7).is_err());
+        assert_eq!(
+            sess.restore_prefix_len(&wrapped_snap, long_prompt.len(), 7)
+                .unwrap(),
+            long_prompt.len()
+        );
+    }
+}
