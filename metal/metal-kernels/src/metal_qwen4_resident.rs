@@ -58,6 +58,7 @@ pub(crate) mod imp {
     pub(crate) type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
     pub(crate) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
+    #[derive(Clone)]
     pub(crate) struct QuantPsoTable {
         pub(crate) f32: MtlPso,
         pub(crate) q8_0: MtlPso,
@@ -108,6 +109,7 @@ pub(crate) mod imp {
         }
     }
 
+    #[derive(Clone)]
     pub(crate) struct Qwen4Pipelines {
         pub(crate) gemv: QuantPsoTable,
         pub(crate) gemv_q4_0: MtlPso,
@@ -1973,3 +1975,4 @@ pub(crate) mod imp {
 }
 
 pub use imp::MetalResidentQwen4Session;
+pub use metal_qwen35_dense::imp::Qwen35SlotFactory;

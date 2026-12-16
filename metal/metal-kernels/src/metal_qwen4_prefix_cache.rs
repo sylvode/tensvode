@@ -74,7 +74,7 @@ mod imp {
     use crate::metal_gpu_exec::imp::{alloc_shared_buffer, check_command_buffer_status};
     use crate::metal_qwen4_resident::MetalResidentQwen4Session;
     use crate::metal_qwen4_resident::imp::{GpuAttnLayer, MtlBuf};
-    use crate::metal_qwen4_resident::metal_qwen35_dense::imp::GpuQwen35AttnLayer;
+    use crate::metal_qwen4_resident::metal_qwen35_dense::imp::Qwen35LayerState;
 
     fn append_mtl_buffer_bytes(
         out: &mut Vec<u8>,
@@ -208,9 +208,9 @@ mod imp {
 
         let num_layers =
             if let Some(rt) = &session.qwen35_dense {
-                for layer in &rt.layers {
-                    match &layer.attn {
-                        GpuQwen35AttnLayer::DeltaNet(dn) => {
+                for state in &rt.layer_states {
+                    match state {
+                        Qwen35LayerState::DeltaNet(dn) => {
                             if num_deltanet_layers == 0 {
                                 dn_state_bytes_per_layer = dn.state_bytes;
                                 dn_conv_bytes_per_layer = dn.conv_hist_bytes;
@@ -222,10 +222,10 @@ mod imp {
                             }
                             num_deltanet_layers += 1;
                         }
-                        GpuQwen35AttnLayer::FullAttn(_) => num_full_attn_layers += 1,
+                        Qwen35LayerState::FullAttn(_) => num_full_attn_layers += 1,
                     }
                 }
-                rt.layers.len()
+                rt.layer_states.len()
             } else {
                 for layer in &session.layers {
                     if let Some(ple) = &layer.ple {
@@ -469,9 +469,9 @@ mod imp {
             let (mut dn_state_off, mut dn_conv_off, mut ple_conv_off, mut fa_kv_off) = (0, 0, 0, 0);
 
             if let Some(rt) = &self.qwen35_dense {
-                for layer in &rt.layers {
-                    match &layer.attn {
-                        GpuQwen35AttnLayer::DeltaNet(dn) => {
+                for state in &rt.layer_states {
+                    match state {
+                        Qwen35LayerState::DeltaNet(dn) => {
                             if let Some(sb) = &bufs.dn_states {
                                 copy_dir(&dn.state, 0, sb, dn_state_off, dn.state_bytes);
                             }
@@ -481,7 +481,7 @@ mod imp {
                             dn_state_off += dn.state_bytes;
                             dn_conv_off += dn.conv_hist_bytes;
                         }
-                        GpuQwen35AttnLayer::FullAttn(fa) => {
+                        Qwen35LayerState::FullAttn(fa) => {
                             if let (Some(sk), Some(sv)) = (&bufs.fa_k_prefixes, &bufs.fa_v_prefixes)
                             {
                                 for kvh in 0..self.config.full_attn_kv_heads {

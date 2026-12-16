@@ -25,6 +25,7 @@ pub mod mobile_probe;
 pub mod multimodal_av;
 pub mod multimodal_av_encoder;
 pub mod nemotron_h;
+pub(crate) mod qwen35_slot_pool;
 pub(crate) mod qwen4_agent_cache;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),

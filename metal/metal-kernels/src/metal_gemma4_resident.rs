@@ -24,6 +24,7 @@ mod imp {
     use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
 
     use crate::metal_gemma4_fast_msl::MSL_GEMMA4_FAST_KERNELS;
+    use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
     use crate::metal_gemma4_resident_msl::MSL_GEMMA4_KERNELS;
     use crate::metal_gemma4_state::{
         Buf, Gemma4SharedWeights, GpuKv, GpuLayer, GpuMat, MtlBuf, SPLITKV_MAX_SPLITS, ScratchBufs,
@@ -31,8 +32,8 @@ mod imp {
         maybe_barrier, sz, up_f32, up_f32_opt, up_mat, up_mat_opt, write_slice, zero_buf,
     };
     use crate::metal_gpu_exec::imp::{
-        check_command_buffer_status, compile_library, compile_with_optional_metal4_nax,
-        read_shared_output_buffer, read_shared_u32_scalar,
+        alloc_shared_buffer, check_command_buffer_status, compile_library,
+        compile_with_optional_metal4_nax, read_shared_output_buffer, read_shared_u32_scalar,
     };
     use crate::metal_resident_1m::next_growing_kv_capacity;
 
@@ -173,7 +174,9 @@ mod imp {
                 .map_err(|e| format!("compile Gemma4 base MSL: {e}"))?;
             let fast_lib = compile_with_optional_metal4_nax(&device, MSL_GEMMA4_FAST_KERNELS)
                 .map_err(|e| format!("compile Gemma4 fast MSL: {e}"))?;
-            let psos = build_psos(&device, &base_lib, &fast_lib)?;
+            let kq_lib = compile_with_optional_metal4_nax(&device, MSL_KQUANT_FAST_KERNELS)
+                .map_err(|e| format!("compile K-Quant fast MSL: {e}"))?;
+            let psos = build_psos(&device, &base_lib, &fast_lib, &kq_lib)?;
 
             let c = upload.config;
             let mut weight_bytes = 0_usize;
@@ -448,6 +451,50 @@ mod imp {
                         );
                         return;
                     }
+                    Gemma4QuantKind::Q4K if mat.in_dim % 256 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.kq.gemv_q4_k_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                    Gemma4QuantKind::Q5K if mat.in_dim % 256 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.kq.gemv_q5_k_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                    Gemma4QuantKind::Q6K if mat.in_dim % 256 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.kq.gemv_q6_k_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                    Gemma4QuantKind::Q8_0 if mat.in_dim % 32 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.kq.gemv_q8_0_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
                     Gemma4QuantKind::F16 if mat.in_dim % 4 == 0 => {
                         dispatch(
                             enc,
@@ -470,6 +517,40 @@ mod imp {
                         );
                         return;
                     }
+                }
+            }
+
+            // Dual-path Metal 4 NAX / simdgroup_half8x8 batched GEMM for K-Quants (m >= 4) and
+            // Q4_0/Q8_0/F16/F32 (m >= GEMM_NAX_MIN_M).
+            if m >= 4 && mat.in_dim % 256 == 0 {
+                let p = [mat.in_dim as u32, od as u32, blocks as u32, m as u32];
+                let kq_pair = match mat.kind {
+                    Gemma4QuantKind::Q4K => Some((&psos.kq.gemm32_q4_k, &psos.kq.gemm64_q4_k)),
+                    Gemma4QuantKind::Q5K => Some((&psos.kq.gemm32_q5_k, &psos.kq.gemm64_q5_k)),
+                    Gemma4QuantKind::Q6K => Some((&psos.kq.gemm32_q6_k, &psos.kq.gemm64_q6_k)),
+                    _ => None,
+                };
+                if let Some((pso32, pso64)) = kq_pair {
+                    if m <= 32 || (od <= 4096 && m <= 96) {
+                        dispatch(
+                            enc,
+                            pso32,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(32), m.div_ceil(32)),
+                            sz(128, 1),
+                        );
+                    } else {
+                        dispatch(
+                            enc,
+                            pso64,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(32), m.div_ceil(64)),
+                            sz(128, 1),
+                        );
+                    }
+                    return;
                 }
             }
 
@@ -499,9 +580,30 @@ mod imp {
                     }
                     return;
                 }
+                if mat.kind == Gemma4QuantKind::Q8_0 && mat.in_dim % 32 == 0 {
+                    if od <= 4096 || m <= 64 {
+                        dispatch(
+                            enc,
+                            &psos.kq.gemm32_q8_0,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(32), m.div_ceil(32)),
+                            sz(128, 1),
+                        );
+                    } else {
+                        dispatch(
+                            enc,
+                            &psos.gemm64_q8_0,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(64), m.div_ceil(64)),
+                            sz(128, 1),
+                        );
+                    }
+                    return;
+                }
                 let pso_opt = match mat.kind {
                     Gemma4QuantKind::F16 => Some(&psos.gemm64_f16),
-                    Gemma4QuantKind::Q8_0 if mat.in_dim % 32 == 0 => Some(&psos.gemm64_q8_0),
                     Gemma4QuantKind::F32 => Some(&psos.gemm64_f32),
                     _ => None,
                 };
@@ -574,6 +676,21 @@ mod imp {
                 );
                 return;
             }
+            if m == 1
+                && gate.kind == Gemma4QuantKind::Q4K
+                && up.kind == Gemma4QuantKind::Q4K
+                && gate.in_dim % 256 == 0
+            {
+                dispatch(
+                    enc,
+                    &psos.kq.ffn_geglu_q4_k_fast,
+                    &[x, &*gate.buf, &*up.buf, out],
+                    Some(&p),
+                    sz(gate.out_dim.div_ceil(2), 1),
+                    sz(32, 2),
+                );
+                return;
+            }
             if m == 1 && gate.kind == up.kind {
                 dispatch(
                     enc,
@@ -596,6 +713,30 @@ mod imp {
                     sz(gate.out_dim.div_ceil(32), m.div_ceil(64)),
                     sz(128, 1),
                 );
+            } else if m >= 4
+                && gate.kind == Gemma4QuantKind::Q4K
+                && up.kind == Gemma4QuantKind::Q4K
+                && gate.in_dim % 256 == 0
+            {
+                if m <= 32 {
+                    dispatch(
+                        enc,
+                        &psos.kq.ffn_geglu_gemm32_q4_k,
+                        &[x, &*gate.buf, &*up.buf, out],
+                        Some(&p),
+                        sz(gate.out_dim.div_ceil(32), m.div_ceil(32)),
+                        sz(128, 1),
+                    );
+                } else {
+                    dispatch(
+                        enc,
+                        &psos.kq.ffn_geglu_gemm64_q4_k,
+                        &[x, &*gate.buf, &*up.buf, out],
+                        Some(&p),
+                        sz(gate.out_dim.div_ceil(32), m.div_ceil(64)),
+                        sz(128, 1),
+                    );
+                }
             } else if m > 1
                 && m <= 8
                 && gate.kind == Gemma4QuantKind::Q4_0
@@ -822,6 +963,49 @@ mod imp {
                         dispatch(
                             enc,
                             &p.qkv_gemv_q4_0,
+                            &[
+                                &*s.x_norm,
+                                &*ly.wq.buf,
+                                &*wk.buf,
+                                &*wv.buf,
+                                &*s.q_cur,
+                                &*s.k_cur,
+                                &*s.v_cur,
+                            ],
+                            Some(&qkv_gp),
+                            sz(total_rows.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                    }
+                } else if m == 1
+                    && owns_kv
+                    && ly.wq.kind == Gemma4QuantKind::Q4K
+                    && ly.wq.in_dim % 256 == 0
+                    && ly.wq.out_dim % 4 == 0
+                    && ly
+                        .wk
+                        .as_ref()
+                        .is_some_and(|k| k.kind == Gemma4QuantKind::Q4K && k.out_dim % 4 == 0)
+                    && ly.wv.as_ref().is_some_and(|v| {
+                        matches!(v.kind, Gemma4QuantKind::Q4K | Gemma4QuantKind::Q6K)
+                            && v.out_dim % 4 == 0
+                    })
+                {
+                    if let (Some(wk), Some(wv)) = (&ly.wk, &ly.wv) {
+                        let qkv_gp = [
+                            ly.wq.in_dim as u32,
+                            ly.wq.out_dim as u32,
+                            wk.out_dim as u32,
+                            (ly.wq.in_dim / 256) as u32,
+                            u32::from(wv.kind == Gemma4QuantKind::Q6K),
+                            0_u32,
+                            0_u32,
+                            0_u32,
+                        ];
+                        let total_rows = ly.wq.out_dim + 2 * wk.out_dim;
+                        dispatch(
+                            enc,
+                            &p.kq.qkv_gemv_q4k_mixed,
                             &[
                                 &*s.x_norm,
                                 &*ly.wq.buf,
@@ -1432,9 +1616,14 @@ mod imp {
             };
             let hb = [swa_slots * layout[3] * 2, prefix_len * layout[4] * 2];
             let bytes = [layout[0] * layout[2] * hb[0], layout[1] * layout[2] * hb[1]];
+            // Unzeroed shared buffers: `blit_kv_snapshot` overwrites 100% of [0..bytes] on GPU,
+            // avoiding tens of milliseconds of redundant CPU zero-fill page faults inside TTFT.
             let mk = |len: usize| {
                 (len > 0)
-                    .then(|| alloc_zeroed(&self.shared.device, len))
+                    .then(|| {
+                        alloc_shared_buffer(&self.shared.device, len)
+                            .map_err(|e| format!("alloc snapshot ({len} B): {e}"))
+                    })
                     .transpose()
             };
             let bufs = [mk(bytes[0])?, mk(bytes[0])?, mk(bytes[1])?, mk(bytes[1])?];

@@ -826,3 +826,178 @@ fn synthetic_hunyuan_dense_and_gemma3_cpu_metal_parity_and_dual_prefix_cache() {
     );
     let _ = std::fs::remove_file(&g3_path);
 }
+
+#[test]
+fn qwen3_cpu_and_metal_parity_with_non_square_q_proj_and_hunyuan_extra_template() {
+    // 1) Synthetic Qwen 3 (hidden=16, q_heads=4, kv_heads=2, head_dim=8 => q_dim=32 != hidden=16,
+    //    matching Qwen3-4B's wider attention projection, pre-RoPE QK-norm, SwiGLU, untied output).
+    let q3_path = std::env::temp_dir().join(format!(
+        "tensvode_qwen3_parity_{}_{}.gguf",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    {
+        let (hidden, ffn, vocab, n_layers, q_h, kv_h, hd) = (
+            16_usize, 32_usize, 32_usize, 2_usize, 4_usize, 2_usize, 8_usize,
+        );
+        let q_dim = q_h * hd;
+        let kv_dim = kv_h * hd;
+        let mut w = GgufV3Writer::new();
+        w.add_metadata("general.architecture", GgufValue::Str("qwen3".to_string()));
+        w.add_metadata("qwen3.block_count", GgufValue::U32(n_layers as u32));
+        w.add_metadata("qwen3.embedding_length", GgufValue::U32(hidden as u32));
+        w.add_metadata("qwen3.feed_forward_length", GgufValue::U32(ffn as u32));
+        w.add_metadata("qwen3.attention.head_count", GgufValue::U32(q_h as u32));
+        w.add_metadata("qwen3.attention.head_count_kv", GgufValue::U32(kv_h as u32));
+        w.add_metadata("qwen3.attention.key_length", GgufValue::U32(hd as u32));
+        w.add_metadata(
+            "qwen3.attention.layer_norm_rms_epsilon",
+            GgufValue::F32(1e-6),
+        );
+        w.add_metadata("qwen3.rope.freq_base", GgufValue::F32(1_000_000.0));
+        w.add_metadata("qwen3.context_length", GgufValue::U32(40960));
+        let mut tokens: Vec<GgufValue> = (0..vocab)
+            .map(|i| GgufValue::Str(((b'a' + (i % 26) as u8) as char).to_string()))
+            .collect();
+        tokens[0] = GgufValue::Str("<|endoftext|>".to_string());
+        tokens[1] = GgufValue::Str("<|im_start|>".to_string());
+        tokens[2] = GgufValue::Str("<|im_end|>".to_string());
+        tokens[3] = GgufValue::Str("<think>".to_string());
+        tokens[4] = GgufValue::Str("</think>".to_string());
+        let mut types = vec![GgufValue::I32(1); vocab];
+        for t in &mut types[..5] {
+            *t = GgufValue::I32(3);
+        }
+        w.add_metadata("tokenizer.ggml.model", GgufValue::Str("gpt2".to_string()));
+        w.add_metadata("tokenizer.ggml.tokens", GgufValue::Array(tokens));
+        w.add_metadata("tokenizer.ggml.token_type", GgufValue::Array(types));
+        w.add_metadata("tokenizer.ggml.bos_token_id", GgufValue::U32(0));
+        w.add_metadata("tokenizer.ggml.eos_token_id", GgufValue::U32(2));
+        w.add_metadata("tokenizer.ggml.unknown_token_id", GgufValue::U32(0));
+        w.add_metadata("tokenizer.ggml.add_bos_token", GgufValue::Bool(false));
+
+        let add_t = |wr: &mut GgufV3Writer, name: &str, dims: &[usize], raw: Vec<u8>| {
+            wr.add_raw_tensor(name, dims.to_vec(), GGML_TYPE_F32, raw)
+                .unwrap();
+        };
+        add_t(
+            &mut w,
+            "token_embd.weight",
+            &[hidden, vocab],
+            make_f32_bytes(vocab * hidden, 1, 0.08),
+        );
+        add_t(
+            &mut w,
+            "output.weight",
+            &[hidden, vocab],
+            make_f32_bytes(vocab * hidden, 2, 0.06),
+        );
+        add_t(
+            &mut w,
+            "output_norm.weight",
+            &[hidden],
+            make_norm_bytes(hidden, 3, 1.0),
+        );
+        for l in 0..n_layers {
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_norm.weight"),
+                &[hidden],
+                make_norm_bytes(hidden, 10 + l * 10, 1.0),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_q.weight"),
+                &[hidden, q_dim],
+                make_f32_bytes(q_dim * hidden, 11 + l * 10, 0.05),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_k.weight"),
+                &[hidden, kv_dim],
+                make_f32_bytes(kv_dim * hidden, 12 + l * 10, 0.05),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_v.weight"),
+                &[hidden, kv_dim],
+                make_f32_bytes(kv_dim * hidden, 13 + l * 10, 0.05),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_output.weight"),
+                &[q_dim, hidden],
+                make_f32_bytes(hidden * q_dim, 14 + l * 10, 0.05),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_q_norm.weight"),
+                &[hd],
+                make_norm_bytes(hd, 15 + l * 10, 1.0),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.attn_k_norm.weight"),
+                &[hd],
+                make_norm_bytes(hd, 16 + l * 10, 1.0),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.ffn_norm.weight"),
+                &[hidden],
+                make_norm_bytes(hidden, 17 + l * 10, 1.0),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.ffn_gate.weight"),
+                &[hidden, ffn],
+                make_f32_bytes(ffn * hidden, 18 + l * 10, 0.04),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.ffn_up.weight"),
+                &[hidden, ffn],
+                make_f32_bytes(ffn * hidden, 19 + l * 10, 0.04),
+            );
+            add_t(
+                &mut w,
+                &format!("blk.{l}.ffn_down.weight"),
+                &[ffn, hidden],
+                make_f32_bytes(hidden * ffn, 20 + l * 10, 0.04),
+            );
+        }
+        std::fs::write(&q3_path, w.serialize().unwrap()).unwrap();
+    }
+    assert_eq!(detect_dense_gguf_arch(&q3_path), Some(DenseGgufArch::Qwen3));
+    let q3_cpu = Gemma4GgufEngine::open_cpu_only(&q3_path).unwrap();
+    let q3_gpu = Gemma4GgufEngine::open(&q3_path).unwrap();
+    assert_eq!(q3_cpu.arch(), DenseGgufArch::Qwen3);
+    assert!(!q3_cpu.uses_hunyuan_extra_template());
+    assert!(!q3_cpu.metadata().arch_math.qk_norm_after_rope);
+    assert!(q3_cpu.metadata().arch_math.use_swiglu);
+    assert!(!q3_cpu.metadata().arch_math.use_post_norms);
+    let q3_prompt =
+        "<|im_start|>fghijkl<|im_end|><|im_start|>mnop<|im_end|><|im_start|><think></think>";
+    let c3 = q3_cpu.eval_prompt_logits(q3_prompt).unwrap();
+    let g3 = q3_gpu.eval_prompt_logits(q3_prompt).unwrap();
+    let err = c3
+        .iter()
+        .zip(&g3)
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(err < 1.5e-2, "Qwen3 CPU vs Metal logits err={err}");
+    assert_eq!(
+        q3_gpu
+            .generate_greedy(q3_prompt, 4)
+            .unwrap()
+            .generated_tokens,
+        q3_cpu
+            .generate_greedy(q3_prompt, 4)
+            .unwrap()
+            .generated_tokens
+    );
+    let _ = std::fs::remove_file(&q3_path);
+}

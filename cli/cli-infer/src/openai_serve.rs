@@ -32,9 +32,11 @@ mod openai_serve_json;
 use openai_serve_json::parse_tool_call_json;
 pub use openai_serve_json::{JsonValue, ParsedAssistantOutput, parse_json, write_json_string};
 pub use serve_voice_ext::{
-    extract_gemma3_shared_prefix, extract_gemma4_shared_prefix, extract_hunyuan_shared_prefix,
-    is_gemma4_model_id_or_hint, render_gemma3_chat_prompt, render_gemma4_chat_prompt,
-    render_hunyuan_chat_prompt,
+    extract_gemma3_shared_prefix, extract_gemma4_shared_prefix,
+    extract_hunyuan_extra_shared_prefix, extract_hunyuan_shared_prefix,
+    extract_qwen3_shared_prefix, is_gemma4_model_id_or_hint, render_gemma3_chat_prompt,
+    render_gemma4_chat_prompt, render_hunyuan_chat_prompt, render_hunyuan_extra_chat_prompt,
+    render_qwen3_chat_prompt,
 };
 
 /// Applies stop sequences (including `<|im_end|>`, `<|endoftext|>`, and Gemma 4 `<turn|>`),

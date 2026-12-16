@@ -911,4 +911,689 @@ mod metal_parity {
             );
         }
     }
+
+    #[test]
+    #[ignore = "M5 Max hardware micro-profiler for K-Quant Q4_K/Q6_K shapes"]
+    #[allow(unsafe_code)]
+    fn profile_kquant_kernels_m5() {
+        use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
+        use crate::metal_gpu_exec::imp::{
+            MtlSize, alloc_shared_buffer, compile_library, compile_library_metal4,
+            pipeline_from_library,
+        };
+        use core::ffi::c_void;
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, ProtocolObject};
+        use objc2_metal::{
+            MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState,
+            MTLCreateSystemDefaultDevice, MTLDevice,
+        };
+
+        let dev = MTLCreateSystemDefaultDevice().unwrap();
+        let q = dev.newCommandQueue().unwrap();
+        let mut m4 = String::from(
+            "#include <metal_tensor>\n#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n#define TV_USE_METAL4_NAX 1\n",
+        );
+        m4.push_str(MSL_KQUANT_FAST_KERNELS);
+        let (kq_lib, nax_ok) = match compile_library_metal4(&dev, &m4) {
+            Ok(lib) => (lib, true),
+            Err(e) => {
+                println!("METAL4 NAX COMPILE FAILED: {e:?}");
+                (
+                    compile_library(&dev, MSL_KQUANT_FAST_KERNELS).unwrap(),
+                    false,
+                )
+            }
+        };
+        println!("MSL_KQUANT_FAST_KERNELS Metal4 NAX active = {nax_ok}");
+
+        let p = |n: &str| pipeline_from_library(&dev, &kq_lib, n).unwrap();
+        let p_gemv_q4k = p("tv_kq_gemv_q4_k_fast");
+        let p_gemv_q6k = p("tv_kq_gemv_q6_k_fast");
+        let p_ffn_q4k = p("tv_kq_ffn_geglu_q4_k_fast");
+        let p_g32_q4k = p("tv_kq_gemm32_q4_k");
+        let p_g64_q4k = p("tv_kq_gemm64_q4_k");
+        let p_g32_q6k = p("tv_kq_gemm32_q6_k");
+        let p_g64_q6k = p("tv_kq_gemm64_q6_k");
+        let p_geglu64_q4k = p("tv_kq_ffn_geglu_gemm64_q4_k");
+
+        let bench = |name: &str,
+                     bytes: usize,
+                     iters: usize,
+                     pso: &ProtocolObject<dyn MTLComputePipelineState>,
+                     bufs: &[&ProtocolObject<dyn MTLBuffer>],
+                     params: [u32; 4],
+                     grid: (usize, usize),
+                     tg: (usize, usize)| {
+            let cmd = q.commandBuffer().unwrap();
+            let enc: Retained<AnyObject> = unsafe { msg_send![&*cmd, computeCommandEncoder] };
+            for _ in 0..iters {
+                unsafe {
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso];
+                    for (i, b) in bufs.iter().enumerate() {
+                        let _: () = msg_send![&*enc, setBuffer: *b, offset: 0_usize, atIndex: i];
+                    }
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: 16_usize,
+                        atIndex: bufs.len()
+                    ];
+                    let g = MtlSize {
+                        width: grid.0,
+                        height: grid.1,
+                        depth: 1,
+                    };
+                    let t = MtlSize {
+                        width: tg.0,
+                        height: tg.1,
+                        depth: 1,
+                    };
+                    let _: () = msg_send![&*enc, dispatchThreadgroups: g, threadsPerThreadgroup: t];
+                }
+            }
+            unsafe {
+                let _: () = msg_send![&*enc, endEncoding];
+            }
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let (g0, g1): (f64, f64) =
+                unsafe { (msg_send![&*cmd, GPUStartTime], msg_send![&*cmd, GPUEndTime]) };
+            let ms_per = (g1 - g0) * 1000.0 / iters as f64;
+            let gbps = (bytes as f64 / 1e9) / (ms_per / 1000.0);
+            println!("{name:38} {ms_per:7.4} ms/call   {gbps:6.1} GB/s");
+        };
+
+        let x = alloc_shared_buffer(&dev, 256 * 14336 * 4).unwrap();
+        let out = alloc_shared_buffer(&dev, 256 * 151936 * 4).unwrap();
+        let b_q4k_gu = 6144 * (2048 / 256) * 144;
+        let w_g = alloc_shared_buffer(&dev, b_q4k_gu).unwrap();
+        let w_u = alloc_shared_buffer(&dev, b_q4k_gu).unwrap();
+        let b_q6k_dn = 2048 * (6144 / 256) * 210;
+        let w_dn = alloc_shared_buffer(&dev, b_q6k_dn).unwrap();
+        let b_q6k_lm = 120818 * (2048 / 256) * 210;
+        let w_lm = alloc_shared_buffer(&dev, b_q6k_lm).unwrap();
+
+        // HY-MT1.5-1.8B M=1 decode shapes
+        bench(
+            "M=1 q4k_gemv [2K->6K]",
+            b_q4k_gu,
+            30,
+            &p_gemv_q4k,
+            &[&*x, &*w_g, &*out],
+            [2048, 6144, 8, 1],
+            (6144 / 4, 1),
+            (32, 2),
+        );
+        bench(
+            "M=1 q4k_ffn_geglu [2K->6K]",
+            b_q4k_gu * 2,
+            30,
+            &p_ffn_q4k,
+            &[&*x, &*w_g, &*w_u, &*out],
+            [2048, 6144, 8, 1 | 0x8000_0000],
+            (6144 / 2, 1),
+            (32, 2),
+        );
+        bench(
+            "M=1 q6k_gemv down [6K->2K]",
+            b_q6k_dn,
+            30,
+            &p_gemv_q6k,
+            &[&*x, &*w_dn, &*out],
+            [6144, 2048, 24, 1],
+            (2048 / 4, 1),
+            (32, 2),
+        );
+        bench(
+            "M=1 q6k_gemv lm [2K->121K]",
+            b_q6k_lm,
+            10,
+            &p_gemv_q6k,
+            &[&*x, &*w_lm, &*out],
+            [2048, 120818, 8, 1],
+            (120818_usize.div_ceil(4), 1),
+            (32, 2),
+        );
+
+        // HY-MT1.5-1.8B Prefill M=64 & M=256 shapes
+        for &m in &[64_usize, 256] {
+            bench(
+                &format!("M={m:<3} g32_q4k [2K->6K]"),
+                b_q4k_gu,
+                10,
+                &p_g32_q4k,
+                &[&*x, &*w_g, &*out],
+                [2048, 6144, 8, m as u32],
+                (6144 / 32, m.div_ceil(32)),
+                (128, 1),
+            );
+            bench(
+                &format!("M={m:<3} g64_q4k [2K->6K]"),
+                b_q4k_gu,
+                10,
+                &p_g64_q4k,
+                &[&*x, &*w_g, &*out],
+                [2048, 6144, 8, m as u32],
+                (6144 / 32, m.div_ceil(64)),
+                (128, 1),
+            );
+            bench(
+                &format!("M={m:<3} geglu64_q4k [2K->6K]"),
+                b_q4k_gu * 2,
+                10,
+                &p_geglu64_q4k,
+                &[&*x, &*w_g, &*w_u, &*out],
+                [2048, 6144, 8, (m as u32) | 0x8000_0000],
+                (6144 / 32, m.div_ceil(64)),
+                (128, 1),
+            );
+            bench(
+                &format!("M={m:<3} g32_q6k down [6K->2K]"),
+                b_q6k_dn,
+                10,
+                &p_g32_q6k,
+                &[&*x, &*w_dn, &*out],
+                [6144, 2048, 24, m as u32],
+                (2048 / 32, m.div_ceil(32)),
+                (128, 1),
+            );
+            bench(
+                &format!("M={m:<3} g64_q6k down [6K->2K]"),
+                b_q6k_dn,
+                10,
+                &p_g64_q6k,
+                &[&*x, &*w_dn, &*out],
+                [6144, 2048, 24, m as u32],
+                (2048 / 32, m.div_ceil(64)),
+                (128, 1),
+            );
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn kquant_fast_kernels_match_cpu_dequant() {
+        use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
+        use crate::metal_gpu_exec::imp::{
+            MtlSize, alloc_shared_buffer, compile_with_optional_metal4_nax, pipeline_from_library,
+        };
+        use core::ffi::c_void;
+        use objc2::msg_send;
+        use objc2::rc::Retained;
+        use objc2::runtime::{AnyObject, ProtocolObject};
+        use objc2_metal::{
+            MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+        };
+
+        let Some(dev) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let q = dev.newCommandQueue().unwrap();
+        let lib = compile_with_optional_metal4_nax(&dev, MSL_KQUANT_FAST_KERNELS).unwrap();
+
+        let f16_to_f32 = |bits: u16| -> f32 {
+            let s = u32::from((bits >> 15) & 1);
+            let e = u32::from((bits >> 10) & 0x1F);
+            let m = u32::from(bits & 0x3FF);
+            if e == 0 {
+                let v = (m as f32) * 2.0_f32.powi(-24);
+                if s != 0 { -v } else { v }
+            } else if e == 31 {
+                if m == 0 { f32::INFINITY } else { f32::NAN }
+            } else {
+                f32::from_bits((s << 31) | ((e + 112) << 23) | (m << 13))
+            }
+        };
+        let f32_to_f16 = |val: f32| -> u16 {
+            let b = val.to_bits();
+            let s = ((b >> 16) & 0x8000) as u16;
+            let e = ((b >> 23) & 0xFF) as i32 - 127 + 15;
+            let m = (b >> 13) & 0x3FF;
+            if e <= 0 {
+                s
+            } else if e >= 31 {
+                s | 0x7C00
+            } else {
+                s | ((e as u16) << 10) | (m as u16)
+            }
+        };
+
+        let mut rng: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_u8 = || -> u8 {
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (rng >> 33) as u8
+        };
+
+        let in_dim = 512_usize; // 2 super-blocks (256 * 2) = 16 Q8_0 blocks
+        let out_dim = 68_usize; // non-multiple of 32 and 64 to verify edge bounds
+        let blocks_k = in_dim / 256;
+        let blocks_q8 = in_dim / 32;
+        let max_m = 72_usize; // exercises m=1, m=4, m=40, m=72
+
+        let mut x_host = vec![0.0_f32; max_m * in_dim];
+        for v in &mut x_host {
+            *v = (f32::from(next_u8()) - 128.0) * 0.01;
+        }
+
+        // Build deterministic Q4_K, Q5_K, Q6_K, Q8_0 matrices + exact CPU dequantized f32 copies.
+        let (raw_q4k, w_q4k, raw_q4k_up, w_q4k_up) = {
+            let mut make_q4k = |rows: usize| -> (Vec<u8>, Vec<f32>) {
+                let mut raw = vec![0_u8; rows * blocks_k * 144];
+                let mut w = vec![0.0_f32; rows * in_dim];
+                for r in 0..rows {
+                    for sb in 0..blocks_k {
+                        let b = &mut raw[(r * blocks_k + sb) * 144..(r * blocks_k + sb + 1) * 144];
+                        let d = f32_to_f16(0.015 + f32::from(next_u8() & 7) * 0.004);
+                        let dm = f32_to_f16(0.010 + f32::from(next_u8() & 7) * 0.003);
+                        b[0..2].copy_from_slice(&d.to_le_bytes());
+                        b[2..4].copy_from_slice(&dm.to_le_bytes());
+                        for byte in &mut b[4..144] {
+                            *byte = next_u8();
+                        }
+                        let df = f16_to_f32(d);
+                        let dmf = f16_to_f32(dm);
+                        let sc = &b[4..16];
+                        for chunk in 0..4 {
+                            let is = chunk * 2;
+                            let (s1, m1, s2, m2) = if is < 4 {
+                                (
+                                    sc[is] & 63,
+                                    sc[is + 4] & 63,
+                                    sc[is + 1] & 63,
+                                    sc[is + 5] & 63,
+                                )
+                            } else {
+                                (
+                                    (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4),
+                                    (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4),
+                                    (sc[is + 5] & 0xF) | ((sc[is - 3] >> 6) << 4),
+                                    (sc[is + 5] >> 4) | ((sc[is + 1] >> 6) << 4),
+                                )
+                            };
+                            let (d1, mn1) = (df * f32::from(s1), dmf * f32::from(m1));
+                            let (d2, mn2) = (df * f32::from(s2), dmf * f32::from(m2));
+                            for j in 0..32 {
+                                let q = b[16 + chunk * 32 + j];
+                                w[r * in_dim + sb * 256 + chunk * 64 + j] =
+                                    d1 * f32::from(q & 0xF) - mn1;
+                                w[r * in_dim + sb * 256 + chunk * 64 + 32 + j] =
+                                    d2 * f32::from(q >> 4) - mn2;
+                            }
+                        }
+                    }
+                }
+                (raw, w)
+            };
+            let (r1, w1) = make_q4k(out_dim);
+            let (r2, w2) = make_q4k(out_dim);
+            (r1, w1, r2, w2)
+        };
+
+        let (raw_q5k, w_q5k) = {
+            let mut raw = vec![0_u8; out_dim * blocks_k * 176];
+            let mut w = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                for sb in 0..blocks_k {
+                    let b = &mut raw[(r * blocks_k + sb) * 176..(r * blocks_k + sb + 1) * 176];
+                    let d = f32_to_f16(0.012 + f32::from(next_u8() & 7) * 0.003);
+                    let dm = f32_to_f16(0.008 + f32::from(next_u8() & 7) * 0.002);
+                    b[0..2].copy_from_slice(&d.to_le_bytes());
+                    b[2..4].copy_from_slice(&dm.to_le_bytes());
+                    for byte in &mut b[4..176] {
+                        *byte = next_u8();
+                    }
+                    let df = f16_to_f32(d);
+                    let dmf = f16_to_f32(dm);
+                    let sc = &b[4..16];
+                    for chunk in 0..4 {
+                        let is = chunk * 2;
+                        let (s1, m1, s2, m2) = if is < 4 {
+                            (
+                                sc[is] & 63,
+                                sc[is + 4] & 63,
+                                sc[is + 1] & 63,
+                                sc[is + 5] & 63,
+                            )
+                        } else {
+                            (
+                                (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4),
+                                (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4),
+                                (sc[is + 5] & 0xF) | ((sc[is - 3] >> 6) << 4),
+                                (sc[is + 5] >> 4) | ((sc[is + 1] >> 6) << 4),
+                            )
+                        };
+                        let (d1, mn1) = (df * f32::from(s1), dmf * f32::from(m1));
+                        let (d2, mn2) = (df * f32::from(s2), dmf * f32::from(m2));
+                        for j in 0..32 {
+                            let q = b[48 + chunk * 32 + j];
+                            let h = b[16 + j];
+                            let ql = (q & 0xF) | (((h >> (chunk * 2)) & 1) << 4);
+                            let qh = (q >> 4) | (((h >> (chunk * 2 + 1)) & 1) << 4);
+                            w[r * in_dim + sb * 256 + chunk * 64 + j] = d1 * f32::from(ql) - mn1;
+                            w[r * in_dim + sb * 256 + chunk * 64 + 32 + j] =
+                                d2 * f32::from(qh) - mn2;
+                        }
+                    }
+                }
+            }
+            (raw, w)
+        };
+
+        let (raw_q6k, w_q6k) = {
+            let mut raw = vec![0_u8; out_dim * blocks_k * 210];
+            let mut w = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                for sb in 0..blocks_k {
+                    let b = &mut raw[(r * blocks_k + sb) * 210..(r * blocks_k + sb + 1) * 210];
+                    for byte in &mut b[0..208] {
+                        *byte = next_u8();
+                    }
+                    let d = f32_to_f16(0.008 + f32::from(next_u8() & 7) * 0.002);
+                    b[208..210].copy_from_slice(&d.to_le_bytes());
+                    let df = f16_to_f32(d);
+                    for h in 0..2 {
+                        let ql = &b[h * 64..h * 64 + 64];
+                        let qh = &b[128 + h * 32..128 + h * 32 + 32];
+                        let sc = &b[192 + h * 8..192 + h * 8 + 8];
+                        for l in 0..32 {
+                            let is = l / 16;
+                            let q1 = i32::from((ql[l] & 0xF) | ((qh[l] & 3) << 4)) - 32;
+                            let q2 = i32::from((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                            let q3 = i32::from((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                            let q4 = i32::from((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                            let base = r * in_dim + sb * 256 + h * 128 + l;
+                            w[base] = df * f32::from(sc[is] as i8) * (q1 as f32);
+                            w[base + 32] = df * f32::from(sc[is + 2] as i8) * (q2 as f32);
+                            w[base + 64] = df * f32::from(sc[is + 4] as i8) * (q3 as f32);
+                            w[base + 96] = df * f32::from(sc[is + 6] as i8) * (q4 as f32);
+                        }
+                    }
+                }
+            }
+            (raw, w)
+        };
+
+        let (raw_q8, w_q8) = {
+            let mut raw = vec![0_u8; out_dim * blocks_q8 * 34];
+            let mut w = vec![0.0_f32; out_dim * in_dim];
+            for r in 0..out_dim {
+                for bk in 0..blocks_q8 {
+                    let b = &mut raw[(r * blocks_q8 + bk) * 34..(r * blocks_q8 + bk + 1) * 34];
+                    let d = f32_to_f16(0.01 + f32::from(next_u8() & 7) * 0.002);
+                    b[0..2].copy_from_slice(&d.to_le_bytes());
+                    let df = f16_to_f32(d);
+                    for j in 0..32 {
+                        let q = next_u8();
+                        b[2 + j] = q;
+                        w[r * in_dim + bk * 32 + j] = df * f32::from(q as i8);
+                    }
+                }
+            }
+            (raw, w)
+        };
+
+        let upload = |bytes: &[u8]| {
+            let b = alloc_shared_buffer(&dev, bytes.len()).unwrap();
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    b.contents().as_ptr().cast::<u8>(),
+                    bytes.len(),
+                );
+            }
+            b
+        };
+        let x_bytes =
+            unsafe { core::slice::from_raw_parts(x_host.as_ptr().cast::<u8>(), x_host.len() * 4) };
+        let bx = upload(x_bytes);
+        let bw4 = upload(&raw_q4k);
+        let bw4u = upload(&raw_q4k_up);
+        let bw5 = upload(&raw_q5k);
+        let bw6 = upload(&raw_q6k);
+        let bw8 = upload(&raw_q8);
+        let bout = alloc_shared_buffer(&dev, max_m * out_dim * 4).unwrap();
+
+        let run_k = |name: &str,
+                     bufs: &[&ProtocolObject<dyn MTLBuffer>],
+                     params: &[u32],
+                     grid: (usize, usize),
+                     tg: (usize, usize),
+                     n_out: usize|
+         -> Vec<f32> {
+            let pso = pipeline_from_library(&dev, &lib, name).unwrap();
+            let cmd = q.commandBuffer().unwrap();
+            let enc: Retained<AnyObject> = unsafe { msg_send![&*cmd, computeCommandEncoder] };
+            unsafe {
+                let _: () = msg_send![&*enc, setComputePipelineState: &*pso];
+                for (i, b) in bufs.iter().enumerate() {
+                    let _: () = msg_send![&*enc, setBuffer: *b, offset: 0_usize, atIndex: i];
+                }
+                let _: () = msg_send![
+                    &*enc,
+                    setBytes: params.as_ptr().cast::<c_void>(),
+                    length: params.len() * 4,
+                    atIndex: bufs.len()
+                ];
+                let g = MtlSize {
+                    width: grid.0,
+                    height: grid.1,
+                    depth: 1,
+                };
+                let t = MtlSize {
+                    width: tg.0,
+                    height: tg.1,
+                    depth: 1,
+                };
+                let _: () = msg_send![&*enc, dispatchThreadgroups: g, threadsPerThreadgroup: t];
+                let _: () = msg_send![&*enc, endEncoding];
+            }
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            unsafe {
+                core::slice::from_raw_parts(bout.contents().as_ptr().cast::<f32>(), n_out).to_vec()
+            }
+        };
+
+        let cpu_mm = |w: &[f32], rows: usize, m: usize| -> Vec<f32> {
+            let mut out = vec![0.0_f32; m * rows];
+            for mi in 0..m {
+                for r in 0..rows {
+                    let mut s = 0.0_f32;
+                    for k in 0..in_dim {
+                        s += x_host[mi * in_dim + k] * w[r * in_dim + k];
+                    }
+                    out[mi * rows + r] = s;
+                }
+            }
+            out
+        };
+
+        let max_rel = |want: &[f32], got: &[f32]| -> f32 {
+            let scale = want.iter().fold(1.0_f32, |m, &v| m.max(v.abs()));
+            max_err(want, got) / scale
+        };
+
+        // 1) M=1 fast GEMVs: Q4_K, Q5_K, Q6_K, Q8_0
+        for (name, bw, w, blks) in [
+            ("tv_kq_gemv_q4_k_fast", &*bw4, &w_q4k, blocks_k),
+            ("tv_kq_gemv_q5_k_fast", &*bw5, &w_q5k, blocks_k),
+            ("tv_kq_gemv_q6_k_fast", &*bw6, &w_q6k, blocks_k),
+            ("tv_kq_gemv_q8_0_fast", &*bw8, &w_q8, blocks_q8),
+        ] {
+            let got = run_k(
+                name,
+                &[&*bx, bw, &*bout],
+                &[in_dim as u32, out_dim as u32, blks as u32, 1],
+                (out_dim.div_ceil(4), 1),
+                (32, 2),
+                out_dim,
+            );
+            let want = cpu_mm(w, out_dim, 1);
+            let rel = max_rel(&want, &got);
+            assert!(rel < 1e-4, "{name} M=1 max_rel={rel}");
+        }
+
+        // 1b) Fused M=1 QKV mixed (Q=Q4_K, K=Q4_K, V=Q4_K or Q6_K)
+        let bq = alloc_shared_buffer(&dev, out_dim * 4).unwrap();
+        let bk = alloc_shared_buffer(&dev, out_dim * 4).unwrap();
+        let bv = alloc_shared_buffer(&dev, out_dim * 4).unwrap();
+        for (v_is_q6k, bwv, wv) in [(0_u32, &*bw4, &w_q4k), (1_u32, &*bw6, &w_q6k)] {
+            let pso = pipeline_from_library(&dev, &lib, "tv_kq_qkv_gemv_q4k_mixed").unwrap();
+            let params: [u32; 8] = [
+                in_dim as u32,
+                out_dim as u32,
+                out_dim as u32,
+                blocks_k as u32,
+                v_is_q6k,
+                0,
+                0,
+                0,
+            ];
+            let cmd = q.commandBuffer().unwrap();
+            let enc: Retained<AnyObject> = unsafe { msg_send![&*cmd, computeCommandEncoder] };
+            let bufs: [&ProtocolObject<dyn MTLBuffer>; 7] =
+                [&*bx, &*bw4, &*bw4u, bwv, &*bq, &*bk, &*bv];
+            unsafe {
+                let _: () = msg_send![&*enc, setComputePipelineState: &*pso];
+                for (i, b) in bufs.iter().enumerate() {
+                    let _: () = msg_send![&*enc, setBuffer: *b, offset: 0_usize, atIndex: i];
+                }
+                let _: () = msg_send![
+                    &*enc,
+                    setBytes: params.as_ptr().cast::<c_void>(),
+                    length: 32_usize,
+                    atIndex: 7_usize
+                ];
+                let g = MtlSize {
+                    width: (out_dim * 3).div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let t = MtlSize {
+                    width: 32,
+                    height: 2,
+                    depth: 1,
+                };
+                let _: () = msg_send![&*enc, dispatchThreadgroups: g, threadsPerThreadgroup: t];
+                let _: () = msg_send![&*enc, endEncoding];
+            }
+            cmd.commit();
+            cmd.waitUntilCompleted();
+            let (gq, gk, gv) = unsafe {
+                (
+                    core::slice::from_raw_parts(bq.contents().as_ptr().cast::<f32>(), out_dim),
+                    core::slice::from_raw_parts(bk.contents().as_ptr().cast::<f32>(), out_dim),
+                    core::slice::from_raw_parts(bv.contents().as_ptr().cast::<f32>(), out_dim),
+                )
+            };
+            assert!(max_rel(&cpu_mm(&w_q4k, out_dim, 1), gq) < 1e-4);
+            assert!(max_rel(&cpu_mm(&w_q4k_up, out_dim, 1), gk) < 1e-4);
+            assert!(max_rel(&cpu_mm(wv, out_dim, 1), gv) < 1e-4);
+        }
+
+        // 2) Batched Metal 4 NAX / simdgroup GEMMs across m=4, 40, 72 (both 32x32 and 64x32 tiles)
+        for &m in &[4_usize, 40, 72] {
+            for (name32, name64, bw, w) in [
+                ("tv_kq_gemm32_q4_k", "tv_kq_gemm64_q4_k", &*bw4, &w_q4k),
+                ("tv_kq_gemm32_q5_k", "tv_kq_gemm64_q5_k", &*bw5, &w_q5k),
+                ("tv_kq_gemm32_q6_k", "tv_kq_gemm64_q6_k", &*bw6, &w_q6k),
+            ] {
+                let want = cpu_mm(w, out_dim, m);
+                let g32 = run_k(
+                    name32,
+                    &[&*bx, bw, &*bout],
+                    &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
+                    (out_dim.div_ceil(32), m.div_ceil(32)),
+                    (128, 1),
+                    m * out_dim,
+                );
+                assert!(
+                    max_rel(&want, &g32) < 2e-3,
+                    "{name32} m={m} max_rel={}",
+                    max_rel(&want, &g32)
+                );
+                let g64 = run_k(
+                    name64,
+                    &[&*bx, bw, &*bout],
+                    &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
+                    (out_dim.div_ceil(32), m.div_ceil(64)),
+                    (128, 1),
+                    m * out_dim,
+                );
+                assert!(
+                    max_rel(&want, &g64) < 2e-3,
+                    "{name64} m={m} max_rel={}",
+                    max_rel(&want, &g64)
+                );
+            }
+            let want8 = cpu_mm(&w_q8, out_dim, m);
+            let g8 = run_k(
+                "tv_kq_gemm32_q8_0",
+                &[&*bx, &*bw8, &*bout],
+                &[in_dim as u32, out_dim as u32, blocks_q8 as u32, m as u32],
+                (out_dim.div_ceil(32), m.div_ceil(32)),
+                (128, 1),
+                m * out_dim,
+            );
+            assert!(
+                max_rel(&want8, &g8) < 2e-3,
+                "tv_kq_gemm32_q8_0 m={m} max_rel={}",
+                max_rel(&want8, &g8)
+            );
+        }
+
+        // 3) Fused FFN SwiGLU Q4_K: M=1 fast GEMV + M=40 gemm32 + M=72 gemm64
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        for (m, name, grid, tg) in [
+            (
+                1_usize,
+                "tv_kq_ffn_geglu_q4_k_fast",
+                (out_dim.div_ceil(2), 1),
+                (32, 2),
+            ),
+            (
+                40_usize,
+                "tv_kq_ffn_geglu_gemm32_q4_k",
+                (out_dim.div_ceil(32), 40_usize.div_ceil(32)),
+                (128, 1),
+            ),
+            (
+                72_usize,
+                "tv_kq_ffn_geglu_gemm64_q4_k",
+                (out_dim.div_ceil(32), 72_usize.div_ceil(64)),
+                (128, 1),
+            ),
+        ] {
+            let g_ref = cpu_mm(&w_q4k, out_dim, m);
+            let u_ref = cpu_mm(&w_q4k_up, out_dim, m);
+            let want: Vec<f32> = g_ref
+                .iter()
+                .zip(&u_ref)
+                .map(|(&g, &u)| silu(g) * u)
+                .collect();
+            let got = run_k(
+                name,
+                &[&*bx, &*bw4, &*bw4u, &*bout],
+                &[
+                    in_dim as u32,
+                    out_dim as u32,
+                    blocks_k as u32,
+                    (m as u32) | 0x8000_0000,
+                ],
+                grid,
+                tg,
+                m * out_dim,
+            );
+            let tol = if m == 1 { 1e-4 } else { 3e-3 };
+            assert!(
+                max_rel(&want, &got) < tol,
+                "{name} m={m} max_rel={}",
+                max_rel(&want, &got)
+            );
+        }
+    }
 }

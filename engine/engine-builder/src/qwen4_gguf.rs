@@ -1216,6 +1216,12 @@ impl Qwen4ExpGgufEngine {
         self.resident_gpu.is_some()
     }
 
+    /// Returns `true` when this engine executes a dense-FFN Qwen3.5 (`arch == "qwen35"`) model.
+    #[must_use]
+    pub fn is_qwen35_dense(&self) -> bool {
+        self.hyperparams.architecture == "qwen35"
+    }
+
     #[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]
     pub(crate) fn cpu_layer_slab_count(&self) -> usize {
         self.layers.len()

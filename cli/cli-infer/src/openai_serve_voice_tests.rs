@@ -822,4 +822,40 @@ fn voice_gemma3_and_hunyuan_templates_shared_prefix_and_stop_parsing() {
     let p_hy = parse_assistant_output(&format!("Good morning!{eos}extra"), &[], false, "length");
     assert_eq!(p_hy.content, "Good morning!");
     assert_eq!(p_hy.finish_reason, "stop");
+
+    let hy7_prompt = render_hunyuan_extra_chat_prompt(&msgs);
+    let hy7_prefix = extract_hunyuan_extra_shared_prefix(&msgs);
+    assert_eq!(
+        hy7_prefix,
+        "<|startoftext|>Translate Chinese to English.<|extra_4|>"
+    );
+    assert_eq!(
+        hy7_prompt,
+        "<|startoftext|>Translate Chinese to English.<|extra_4|>Hello<|extra_0|>"
+    );
+    assert!(hy7_prompt.starts_with(&hy7_prefix));
+    let hy7_user_only = render_hunyuan_extra_chat_prompt(&msgs[1..]);
+    assert_eq!(hy7_user_only, "<|startoftext|>Hello<|extra_0|>");
+    let p_hy7 = parse_assistant_output("Good morning!<|eos|>extra", &[], false, "length");
+    assert_eq!(p_hy7.content, "Good morning!");
+    assert_eq!(p_hy7.finish_reason, "stop");
+
+    let q3_no_think = render_qwen3_chat_prompt(&msgs, &[], Some(false));
+    let q3_think = render_qwen3_chat_prompt(&msgs, &[], Some(true));
+    let q3_prefix = extract_qwen3_shared_prefix(&msgs, &[]);
+    assert_eq!(
+        q3_prefix,
+        "<|im_start|>system\nTranslate Chinese to English.<|im_end|>\n"
+    );
+    assert!(q3_no_think.starts_with(&q3_prefix));
+    assert!(q3_no_think.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    assert!(q3_think.ends_with("<|im_start|>assistant\n"));
+
+    let q35_default = serve_voice_ext::render_qwen35_chat_prompt(&msgs, &[], None);
+    let q35_no_think = serve_voice_ext::render_qwen35_chat_prompt(&msgs, &[], Some(false));
+    let q35_think = serve_voice_ext::render_qwen35_chat_prompt(&msgs, &[], Some(true));
+    assert_eq!(q35_default, q35_no_think);
+    assert!(q35_no_think.starts_with(&q3_prefix));
+    assert!(q35_no_think.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
+    assert!(q35_think.ends_with("<|im_start|>assistant\n<think>\n"));
 }

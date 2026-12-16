@@ -584,11 +584,11 @@ impl GgufEmbeddedTokenizer {
                     || is_angle_pipe_special_token(tok_str)
                     || is_gemma4_special_tag(tok_str)
             } else {
-                is_ctrl_type || is_angle_pipe_special_token(tok_str)
+                is_ctrl_type || is_user_defined_type || is_angle_pipe_special_token(tok_str)
             };
             is_special[idx] = special;
-            preserve_in_decode[idx] = is_preserved_structural_tag(tok_str)
-                || (is_spm_bpe && is_user_defined_type && !is_ctrl_type);
+            preserve_in_decode[idx] =
+                is_preserved_structural_tag(tok_str) || (is_user_defined_type && !is_ctrl_type);
 
             let raw_bytes = if special {
                 if !tok_str.is_empty() {

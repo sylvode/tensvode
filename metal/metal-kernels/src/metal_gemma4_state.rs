@@ -49,7 +49,50 @@ fn load_quant_psos(
         .collect()
 }
 
+pub(crate) struct KqFastPipelines {
+    pub(crate) gemv_q4_k_fast: MtlPso,
+    pub(crate) gemv_q5_k_fast: MtlPso,
+    pub(crate) gemv_q6_k_fast: MtlPso,
+    pub(crate) gemv_q8_0_fast: MtlPso,
+    pub(crate) qkv_gemv_q4k_mixed: MtlPso,
+    pub(crate) ffn_geglu_q4_k_fast: MtlPso,
+    pub(crate) gemm32_q4_k: MtlPso,
+    pub(crate) gemm64_q4_k: MtlPso,
+    pub(crate) gemm32_q5_k: MtlPso,
+    pub(crate) gemm64_q5_k: MtlPso,
+    pub(crate) gemm32_q6_k: MtlPso,
+    pub(crate) gemm64_q6_k: MtlPso,
+    pub(crate) gemm32_q8_0: MtlPso,
+    pub(crate) ffn_geglu_gemm32_q4_k: MtlPso,
+    pub(crate) ffn_geglu_gemm64_q4_k: MtlPso,
+}
+
+pub(crate) fn build_kq_psos(
+    dev: &ProtocolObject<dyn MTLDevice>,
+    kq_lib: &ProtocolObject<dyn MTLLibrary>,
+) -> Result<KqFastPipelines, String> {
+    let pk = |n: &str| pipeline_from_library(dev, kq_lib, n).map_err(|e| format!("PSO {n}: {e}"));
+    Ok(KqFastPipelines {
+        gemv_q4_k_fast: pk("tv_kq_gemv_q4_k_fast")?,
+        gemv_q5_k_fast: pk("tv_kq_gemv_q5_k_fast")?,
+        gemv_q6_k_fast: pk("tv_kq_gemv_q6_k_fast")?,
+        gemv_q8_0_fast: pk("tv_kq_gemv_q8_0_fast")?,
+        qkv_gemv_q4k_mixed: pk("tv_kq_qkv_gemv_q4k_mixed")?,
+        ffn_geglu_q4_k_fast: pk("tv_kq_ffn_geglu_q4_k_fast")?,
+        gemm32_q4_k: pk("tv_kq_gemm32_q4_k")?,
+        gemm64_q4_k: pk("tv_kq_gemm64_q4_k")?,
+        gemm32_q5_k: pk("tv_kq_gemm32_q5_k")?,
+        gemm64_q5_k: pk("tv_kq_gemm64_q5_k")?,
+        gemm32_q6_k: pk("tv_kq_gemm32_q6_k")?,
+        gemm64_q6_k: pk("tv_kq_gemm64_q6_k")?,
+        gemm32_q8_0: pk("tv_kq_gemm32_q8_0")?,
+        ffn_geglu_gemm32_q4_k: pk("tv_kq_ffn_geglu_gemm32_q4_k")?,
+        ffn_geglu_gemm64_q4_k: pk("tv_kq_ffn_geglu_gemm64_q4_k")?,
+    })
+}
+
 pub(crate) struct Gemma4Pipelines {
+    pub(crate) kq: KqFastPipelines,
     pub(crate) gemv: Vec<MtlPso>,
     pub(crate) gemm_m: Vec<MtlPso>,
     pub(crate) ffn_geglu: Vec<MtlPso>,
@@ -352,10 +395,12 @@ pub(crate) fn build_psos(
     dev: &ProtocolObject<dyn MTLDevice>,
     base_lib: &ProtocolObject<dyn MTLLibrary>,
     fast_lib: &ProtocolObject<dyn MTLLibrary>,
+    kq_lib: &ProtocolObject<dyn MTLLibrary>,
 ) -> Result<Gemma4Pipelines, String> {
     let pb = |n: &str| pipeline_from_library(dev, base_lib, n).map_err(|e| format!("PSO {n}: {e}"));
     let pf = |n: &str| pipeline_from_library(dev, fast_lib, n).map_err(|e| format!("PSO {n}: {e}"));
     Ok(Gemma4Pipelines {
+        kq: build_kq_psos(dev, kq_lib)?,
         gemv: load_quant_psos(dev, base_lib, "tv_g4_gemv")?,
         gemm_m: load_quant_psos(dev, base_lib, "tv_g4_gemm_m")?,
         ffn_geglu: load_quant_psos(dev, base_lib, "tv_g4_ffn_geglu")?,

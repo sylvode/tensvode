@@ -5,6 +5,7 @@ pub mod metal_apple_plan;
 pub mod metal_device_receipt;
 pub mod metal_expert_map;
 mod metal_gemma4_fast_msl;
+mod metal_gemma4_kquant_msl;
 mod metal_gemma4_resident;
 mod metal_gemma4_resident_msl;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -31,6 +32,7 @@ pub mod metal_lora_train;
 pub mod metal_nvfp4_gpu;
 pub mod metal_q3k_gpu;
 pub mod metal_qlora_train;
+mod metal_qwen35_msl;
 mod metal_qwen4_2tok_msl;
 mod metal_qwen4_dedup_msl;
 mod metal_qwen4_deltanet_chunk_msl;

@@ -704,10 +704,15 @@ mod imp {
                 }
             }
 
-            if let Some(ref sc) = scope {
-                if prefix_len_total >= MIN_PREFIX_MATCH_LEN
-                    && prefix_len_total > last_captured_boundary
-                {
+            let need_leaf_snapshot = scope.is_some()
+                && prefix_len_total >= MIN_PREFIX_MATCH_LEN
+                && prefix_len_total > last_captured_boundary;
+            let swa_kv_cap = session.swa_kv_cap();
+            let defer_leaf_snapshot = need_leaf_snapshot
+                && (swa_kv_cap == 0
+                    || prefix_len_total.saturating_add(opts.max_tokens) <= swa_kv_cap);
+            if need_leaf_snapshot && !defer_leaf_snapshot {
+                if let Some(ref sc) = scope {
                     if let Ok(snap) = session.snapshot_prefix(prefix_len_total, sc.domain_id) {
                         if let Ok(mut cache) = self.prefix_cache.lock() {
                             cache.insert_with_priority(
@@ -839,6 +844,25 @@ mod imp {
             } else {
                 0.0
             };
+
+            // Capture non-pinned leaf KV snapshot AFTER all output tokens have streamed to the
+            // client so allocation/blit/eviction-zeroize adds 0.0 ms to TTFT and generation latency.
+            if defer_leaf_snapshot && !is_cancelled(opts, cancel) {
+                if let Some(ref sc) = scope {
+                    if let Ok(snap) = session.snapshot_prefix(prefix_len_total, sc.domain_id) {
+                        if let Ok(mut cache) = self.prefix_cache.lock() {
+                            cache.insert_with_priority(
+                                sc.domain_id,
+                                sc.context_digest.clone(),
+                                prompt_u32[..prefix_len_total].to_vec(),
+                                Vec::new(),
+                                snap,
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
 
             Ok(Qwen4GenerateReport {
                 prompt_tokens: prompt_ids.len(),

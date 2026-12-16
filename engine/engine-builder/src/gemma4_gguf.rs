@@ -47,6 +47,7 @@ pub enum DenseGgufArch {
     Gemma4,
     Gemma3,
     HunyuanDense,
+    Qwen3,
 }
 
 impl DenseGgufArch {
@@ -56,6 +57,7 @@ impl DenseGgufArch {
             Self::Gemma4 => "gemma4",
             Self::Gemma3 => "gemma3",
             Self::HunyuanDense => "hunyuan-dense",
+            Self::Qwen3 => "qwen3",
         }
     }
 
@@ -65,6 +67,7 @@ impl DenseGgufArch {
             "gemma4" => Some(Self::Gemma4),
             "gemma3" => Some(Self::Gemma3),
             "hunyuan-dense" => Some(Self::HunyuanDense),
+            "qwen3" => Some(Self::Qwen3),
             _ => None,
         }
     }
@@ -78,6 +81,8 @@ impl DenseGgufArch {
             (Self::Gemma3, false) => "cpu-gemma3",
             (Self::HunyuanDense, true) => "metal-hunyuan-dense",
             (Self::HunyuanDense, false) => "cpu-hunyuan-dense",
+            (Self::Qwen3, true) => "metal-qwen3",
+            (Self::Qwen3, false) => "cpu-qwen3",
         }
     }
 }
@@ -421,6 +426,15 @@ impl Gemma4Metadata {
                 attn_scale: 1.0 / (head_dim_global as f32).sqrt(),
                 use_v_norm: false,
                 qk_norm_after_rope: true,
+                use_post_norms: false,
+                use_swiglu: true,
+                rope_scaling_factor_global: linear_rope_factor,
+            },
+            DenseGgufArch::Qwen3 => DenseArchMath {
+                embed_scale: 1.0,
+                attn_scale: 1.0 / (head_dim_global as f32).sqrt(),
+                use_v_norm: false,
+                qk_norm_after_rope: false,
                 use_post_norms: false,
                 use_swiglu: true,
                 rope_scaling_factor_global: linear_rope_factor,
@@ -1057,6 +1071,7 @@ pub struct Gemma4GgufEngine {
     eos_token: TokenId,
     turn_end_token: Option<TokenId>,
     stop_tokens: Vec<TokenId>,
+    hunyuan_extra_template: bool,
     ple_cache: Option<PleTokenCache>,
     metal_driver: Option<Gemma4MetalDriver>,
     cpu_weights: Option<Gemma4CpuWeights>,
@@ -1081,11 +1096,18 @@ impl Gemma4GgufEngine {
         let meta = Gemma4Metadata::from_reader(&reader)?;
         let embedded_tok = reader.extract_embedded_tokenizer()?;
         let eos_token = embedded_tok.eos_token();
+        let hunyuan_extra_template = meta.arch == DenseGgufArch::HunyuanDense
+            && embedded_tok.token_id_by_str("<|extra_0|>").is_some()
+            && embedded_tok.token_id_by_str("<|startoftext|>").is_some();
         let turn_end_token = match meta.arch {
             DenseGgufArch::Gemma4 => embedded_tok.token_id_by_str("<turn|>"),
             DenseGgufArch::Gemma3 => embedded_tok.token_id_by_str("<end_of_turn>"),
+            DenseGgufArch::HunyuanDense if hunyuan_extra_template => {
+                embedded_tok.token_id_by_str("<|eos|>")
+            }
             DenseGgufArch::HunyuanDense => embedded_tok
                 .token_id_by_str("<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>"),
+            DenseGgufArch::Qwen3 => embedded_tok.token_id_by_str("<|im_end|>"),
         };
         let mut stop_tokens = vec![eos_token];
         if let Some(te) = turn_end_token {
@@ -1094,10 +1116,23 @@ impl Gemma4GgufEngine {
             }
         }
         if meta.arch == DenseGgufArch::HunyuanDense {
-            for tag in [
-                "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>",
-                "<\u{FF5C}hy_EOT\u{FF5C}>",
-            ] {
+            let extra_tags: &[&str] = if hunyuan_extra_template {
+                &["<|eos|>", "<|extra_0|>"]
+            } else {
+                &[
+                    "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>",
+                    "<\u{FF5C}hy_EOT\u{FF5C}>",
+                ]
+            };
+            for tag in extra_tags {
+                if let Some(tid) = embedded_tok.token_id_by_str(tag) {
+                    if !stop_tokens.contains(&tid) {
+                        stop_tokens.push(tid);
+                    }
+                }
+            }
+        } else if meta.arch == DenseGgufArch::Qwen3 {
+            for tag in ["<|im_end|>", "<|endoftext|>"] {
                 if let Some(tid) = embedded_tok.token_id_by_str(tag) {
                     if !stop_tokens.contains(&tid) {
                         stop_tokens.push(tid);
@@ -1139,6 +1174,7 @@ impl Gemma4GgufEngine {
             eos_token,
             turn_end_token,
             stop_tokens,
+            hunyuan_extra_template,
             ple_cache,
             metal_driver,
             cpu_weights,
@@ -1149,6 +1185,14 @@ impl Gemma4GgufEngine {
     #[must_use]
     pub const fn arch(&self) -> DenseGgufArch {
         self.meta.arch
+    }
+
+    /// Returns `true` when this `HunyuanDense` checkpoint uses the `<|startoftext|>` /
+    /// `<|extra_4|>` / `<|extra_0|>` / `<|eos|>` chat template (`HY-MT1.5-7B`) rather than the
+    /// `<|hy_User|>` / `<|hy_Assistant|>` template (`HY-MT1.5-1.8B`).
+    #[must_use]
+    pub const fn uses_hunyuan_extra_template(&self) -> bool {
+        self.hunyuan_extra_template
     }
 
     #[must_use]

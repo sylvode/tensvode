@@ -268,6 +268,25 @@ impl ChatBackend {
                         p.push_str("<end_of_turn>\n<start_of_turn>model\n");
                         (p, sys_pfx, "<end_of_turn>".to_string())
                     }
+                    DenseGgufArch::HunyuanDense if engine.uses_hunyuan_extra_template() => {
+                        let sys_pfx = format!("<|startoftext|>{system_prompt}<|extra_4|>");
+                        let mut p = sys_pfx.clone();
+                        for (idx, (u, a)) in history.iter().enumerate() {
+                            if idx > 0 {
+                                p.push_str("<|startoftext|>");
+                            }
+                            p.push_str(u);
+                            p.push_str("<|extra_0|>");
+                            p.push_str(a);
+                            p.push_str("<|eos|>");
+                        }
+                        if !history.is_empty() {
+                            p.push_str("<|startoftext|>");
+                        }
+                        p.push_str(user_text);
+                        p.push_str("<|extra_0|>");
+                        (p, sys_pfx, "<|eos|>".to_string())
+                    }
                     DenseGgufArch::HunyuanDense => {
                         let bos = "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>";
                         let sys_end = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>";
@@ -287,6 +306,21 @@ impl ChatBackend {
                         p.push_str(user_text);
                         p.push_str(asst);
                         (p, sys_pfx, eos.to_string())
+                    }
+                    DenseGgufArch::Qwen3 => {
+                        let sys_pfx = format!("<|im_start|>system\n{system_prompt}<|im_end|>\n");
+                        let mut p = sys_pfx.clone();
+                        for (u, a) in history.iter() {
+                            p.push_str("<|im_start|>user\n");
+                            p.push_str(u);
+                            p.push_str("<|im_end|>\n<|im_start|>assistant\n");
+                            p.push_str(a);
+                            p.push_str("<|im_end|>\n");
+                        }
+                        p.push_str("<|im_start|>user\n");
+                        p.push_str(user_text);
+                        p.push_str("<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+                        (p, sys_pfx, "<|im_end|>".to_string())
                     }
                 };
                 let opts = Qwen4GenerateOptions {

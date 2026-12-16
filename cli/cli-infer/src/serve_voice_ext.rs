@@ -33,6 +33,11 @@ pub(super) const HUNYUAN_ASST: &str = "<\u{FF5C}hy_Assistant\u{FF5C}>";
 pub(super) const HUNYUAN_EOS: &str = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>";
 pub(super) const HUNYUAN_EOS_ALT: &str = "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>";
 pub(super) const HUNYUAN_EOT: &str = "<\u{FF5C}hy_EOT\u{FF5C}>";
+pub(super) const HUNYUAN_EXTRA_BOS: &str = "<|startoftext|>";
+pub(super) const HUNYUAN_EXTRA_SYS_END: &str = "<|extra_4|>";
+pub(super) const HUNYUAN_EXTRA_USR_END: &str = "<|extra_0|>";
+pub(super) const HUNYUAN_EXTRA_EOS: &str = "<|eos|>";
+pub(super) const QWEN3_EMPTY_THINK_PREFIX: &str = "<think>\n\n</think>\n\n";
 pub(super) const GEMMA4_THOUGHT_OPEN_NL: &str = "<|channel>thought\n";
 pub(super) const GEMMA4_THOUGHT_OPEN: &str = "<|channel>thought";
 pub(super) const GEMMA4_THOUGHT_CLOSE: &str = "<channel|>";
@@ -129,7 +134,19 @@ pub(super) fn ensure_backend_stop_sequences(
                 }
             }
             DenseGgufArch::HunyuanDense => {
-                for marker in [HUNYUAN_EOS, HUNYUAN_EOS_ALT, HUNYUAN_EOT] {
+                let markers: &[&str] = if engine.uses_hunyuan_extra_template() {
+                    &[HUNYUAN_EXTRA_EOS, HUNYUAN_EXTRA_USR_END]
+                } else {
+                    &[HUNYUAN_EOS, HUNYUAN_EOS_ALT, HUNYUAN_EOT]
+                };
+                for marker in markers {
+                    if !stops.iter().any(|s| s == marker) {
+                        stops.push((*marker).to_string());
+                    }
+                }
+            }
+            DenseGgufArch::Qwen3 => {
+                for marker in ["<|im_end|>", "<|endoftext|>"] {
                     if !stops.iter().any(|s| s == marker) {
                         stops.push(marker.to_string());
                     }
@@ -263,6 +280,131 @@ pub fn render_hunyuan_chat_prompt(messages: &[ChatMessage]) -> String {
     prompt
 }
 
+/// Extracts the exact rendered HY-MT1.5-7B system prefix
+/// (`<|startoftext|>{system}<|extra_4|>`) for L1 prefix cache pinning.
+#[must_use]
+pub fn extract_hunyuan_extra_shared_prefix(messages: &[ChatMessage]) -> String {
+    let Some(sys) = messages
+        .first()
+        .filter(|m| m.role == "system" || m.role == "developer")
+        .map(|m| m.content.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let mut prefix = String::with_capacity(sys.len() + 32);
+    prefix.push_str(HUNYUAN_EXTRA_BOS);
+    prefix.push_str(sys);
+    prefix.push_str(HUNYUAN_EXTRA_SYS_END);
+    prefix
+}
+
+/// Renders an OpenAI chat conversation into the official Tencent HY-MT1.5-7B chat template
+/// (`<|startoftext|>{sys}<|extra_4|>{user}<|extra_0|>` / `<|startoftext|>{user}<|extra_0|>`).
+#[must_use]
+pub fn render_hunyuan_extra_chat_prompt(messages: &[ChatMessage]) -> String {
+    let mut prompt = String::with_capacity(256);
+    let mut has_head = true;
+    for (idx, msg) in messages.iter().enumerate() {
+        let mut content = msg.content.clone();
+        if idx == 0 {
+            if content.is_empty() {
+                has_head = false;
+            } else if msg.role == "system" || msg.role == "developer" {
+                content = format!("{HUNYUAN_EXTRA_BOS}{content}{HUNYUAN_EXTRA_SYS_END}");
+            }
+        }
+        if msg.role == "user" {
+            if idx == 1 && has_head {
+                content.push_str(HUNYUAN_EXTRA_USR_END);
+            } else {
+                content = format!("{HUNYUAN_EXTRA_BOS}{content}{HUNYUAN_EXTRA_USR_END}");
+            }
+        } else if msg.role == "assistant" {
+            content.push_str(HUNYUAN_EXTRA_EOS);
+        }
+        prompt.push_str(&content);
+    }
+    prompt
+}
+
+/// Extracts the exact rendered Qwen 3 `<|im_start|>system\n...<|im_end|>\n` prefix for L1
+/// prefix cache pinning.
+#[must_use]
+pub fn extract_qwen3_shared_prefix(messages: &[ChatMessage], tools: &[JsonValue]) -> String {
+    let normalized: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| {
+            if m.role == "developer" {
+                let mut cloned = m.clone();
+                cloned.role = "system".to_string();
+                cloned
+            } else {
+                m.clone()
+            }
+        })
+        .collect();
+    extract_qwen4_shared_prefix(&normalized, tools)
+}
+
+/// Renders an OpenAI chat conversation into the official Alibaba Qwen 3 chat template,
+/// prefilling `<think>\n\n</think>\n\n` when `enable_thinking == Some(false)` for zero
+/// thinking-token leakage and minimal TTFT.
+#[must_use]
+pub fn render_qwen3_chat_prompt(
+    messages: &[ChatMessage],
+    tools: &[JsonValue],
+    enable_thinking: Option<bool>,
+) -> String {
+    let normalized: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| {
+            if m.role == "developer" {
+                let mut cloned = m.clone();
+                cloned.role = "system".to_string();
+                cloned
+            } else {
+                m.clone()
+            }
+        })
+        .collect();
+    let mut prompt = render_qwen4_chat_prompt(&normalized, tools);
+    if enable_thinking == Some(false) {
+        prompt.push_str(QWEN3_EMPTY_THINK_PREFIX);
+    }
+    prompt
+}
+
+/// Renders an OpenAI chat conversation into the official Qwen 3.5 dense chat template,
+/// appending `<think>\n` when `enable_thinking == Some(true)` and `<think>\n\n</think>\n\n`
+/// otherwise (matching `Qwen3.5-4B-Q4_K_M.gguf` `tokenizer.chat_template` byte-for-byte).
+#[must_use]
+pub fn render_qwen35_chat_prompt(
+    messages: &[ChatMessage],
+    tools: &[JsonValue],
+    enable_thinking: Option<bool>,
+) -> String {
+    let normalized: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| {
+            if m.role == "developer" {
+                let mut cloned = m.clone();
+                cloned.role = "system".to_string();
+                cloned
+            } else {
+                m.clone()
+            }
+        })
+        .collect();
+    let mut prompt = render_qwen4_chat_prompt(&normalized, tools);
+    if enable_thinking == Some(true) {
+        prompt.push_str("<think>\n");
+    } else {
+        prompt.push_str(QWEN3_EMPTY_THINK_PREFIX);
+    }
+    prompt
+}
+
 /// Renders a chat prompt using the exact canonical template for `backend`.
 #[must_use]
 pub(super) fn render_chat_prompt_for_backend(
@@ -278,8 +420,15 @@ pub(super) fn render_chat_prompt_for_backend(
         ServeBackend::Gemma4(engine) => match engine.arch() {
             DenseGgufArch::Gemma4 => render_gemma4_chat_prompt(messages, tools, enable_thinking),
             DenseGgufArch::Gemma3 => render_gemma3_chat_prompt(messages),
+            DenseGgufArch::HunyuanDense if engine.uses_hunyuan_extra_template() => {
+                render_hunyuan_extra_chat_prompt(messages)
+            }
             DenseGgufArch::HunyuanDense => render_hunyuan_chat_prompt(messages),
+            DenseGgufArch::Qwen3 => render_qwen3_chat_prompt(messages, tools, enable_thinking),
         },
+        ServeBackend::Qwen4(engine) if engine.is_qwen35_dense() => {
+            render_qwen35_chat_prompt(messages, tools, enable_thinking)
+        }
         _ if should_use_gemma4_template(backend, state_model_id, request_model) => {
             render_gemma4_chat_prompt(messages, tools, enable_thinking)
         }
@@ -464,7 +613,11 @@ pub(super) fn extract_rendered_shared_prefix(
         return match engine.arch() {
             DenseGgufArch::Gemma4 => extract_gemma4_shared_prefix(messages, tools, enable_thinking),
             DenseGgufArch::Gemma3 => extract_gemma3_shared_prefix(messages),
+            DenseGgufArch::HunyuanDense if engine.uses_hunyuan_extra_template() => {
+                extract_hunyuan_extra_shared_prefix(messages)
+            }
             DenseGgufArch::HunyuanDense => extract_hunyuan_shared_prefix(messages),
+            DenseGgufArch::Qwen3 => extract_qwen3_shared_prefix(messages, tools),
         };
     }
     if should_use_gemma4_template(backend, state_model_id, request_model) {
@@ -493,6 +646,8 @@ pub(super) fn parse_assistant_output_with_gemma4(
         HUNYUAN_EOS,
         HUNYUAN_EOS_ALT,
         HUNYUAN_EOT,
+        HUNYUAN_EXTRA_EOS,
+        HUNYUAN_EXTRA_USR_END,
     ]
     .iter()
     .filter_map(|marker| text.find(marker))

@@ -163,6 +163,26 @@ impl Gemma4ArchParams {
         }
     }
 
+    /// Canonical Alibaba Qwen 3 Dense profile (`1.0` embed, `1/sqrt(head_dim)` attn,
+    /// no V-norm, pre-RoPE QK-Norm, pre-norm residual add, SwiGLU).
+    #[must_use]
+    pub fn qwen3(head_dim: usize) -> Self {
+        let s = if head_dim > 0 {
+            1.0 / (head_dim as f32).sqrt()
+        } else {
+            1.0
+        };
+        Self {
+            embed_scale: 1.0,
+            attn_scale: s,
+            use_v_norm: false,
+            qk_norm_after_rope: false,
+            use_post_norms: false,
+            use_swiglu: true,
+            rope_scaling_factor_global: 1.0,
+        }
+    }
+
     /// Resolves effective embedding scale for `hidden_dim`.
     #[must_use]
     pub fn effective_embed_scale(self, hidden_dim: usize) -> f32 {

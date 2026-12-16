@@ -202,9 +202,11 @@ mod imp {
     }
 
     /// GPU-resident single-`MTLCommandBuffer` driver wrapping `MetalResidentQwen4Session`
-    /// and rolling Layer-1 PLE n-gram token history.
+    /// and rolling Layer-1 PLE n-gram token history (or a concurrent `Qwen35SlotPool` for
+    /// dense Qwen3.5 models).
     pub(crate) struct ResidentQwen4MetalDriver {
-        state: Mutex<ResidentQwen4State>,
+        state: Option<Mutex<ResidentQwen4State>>,
+        qwen35_pool: Option<crate::qwen35_slot_pool::imp::Qwen35SlotPool>,
         resident_bytes: usize,
         max_seq_len: usize,
         is_qwen35_dense: bool,
@@ -245,7 +247,10 @@ mod imp {
         pub(crate) fn lock_state(
             &self,
         ) -> CoreResult<std::sync::MutexGuard<'_, ResidentQwen4State>> {
-            self.state.lock().map_err(|_| {
+            let st = self.state.as_ref().ok_or(CoreError::Unsupported(
+                "lock_state is only available for Qwen4 MoE sessions",
+            ))?;
+            st.lock().map_err(|_| {
                 CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
             })
         }
@@ -253,9 +258,10 @@ mod imp {
         /// Resets all GPU-resident recurrent states, KV caches, and PLE token history.
         #[allow(dead_code)]
         pub(crate) fn reset_state(&self) -> CoreResult<()> {
-            let mut st = self.state.lock().map_err(|_| {
-                CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
-            })?;
+            if let Some(pool) = &self.qwen35_pool {
+                return pool.reset_all_idle();
+            }
+            let mut st = self.lock_state()?;
             st.session.reset_state();
             if let Some(idx) = &mut st.sparse_indexer {
                 idx.reset_state();
@@ -271,9 +277,10 @@ mod imp {
             token: TokenId,
             pos: usize,
         ) -> CoreResult<Vec<f32>> {
-            let mut st = self.state.lock().map_err(|_| {
-                CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
-            })?;
+            if let Some(pool) = &self.qwen35_pool {
+                return pool.step_token_logits(ctx, token, pos);
+            }
+            let mut st = self.lock_state()?;
             if !self.is_qwen35_dense {
                 crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(
                     &mut st, ctx.reader,
@@ -338,15 +345,16 @@ mod imp {
             if opts.is_cancelled() {
                 return Err(CoreError::Cancelled("SSE client disconnected"));
             }
+            if let Some(pool) = &self.qwen35_pool {
+                return pool.generate_with_options_callback(ctx, prompt_ids, opts, on_delta);
+            }
             let max_tokens = opts.max_tokens.max(1);
             let temperature = opts.temperature;
             let rep_pen = opts.effective_repetition_penalty();
             let has_stops = !opts.stop_sequences.is_empty();
             let mut emitted_bytes = 0_usize;
             let t_start = Instant::now();
-            let mut st = self.state.lock().map_err(|_| {
-                CoreError::HandlePoisoned("resident Qwen4 Metal session lock poisoned")
-            })?;
+            let mut st = self.lock_state()?;
             if !self.is_qwen35_dense {
                 crate::qwen4_mtp_wire::try_attach_mtp_from_reader(&mut st, ctx.reader);
                 crate::qwen4_indexer_wire::try_attach_sparse_indexer_from_reader(
@@ -906,7 +914,7 @@ mod imp {
 
             let max_seq_len = config.max_seq_len;
             return Ok(Some(ResidentQwen4MetalDriver {
-                state: Mutex::new(ResidentQwen4State {
+                state: Some(Mutex::new(ResidentQwen4State {
                     session,
                     config,
                     full_attn_layer_indices,
@@ -923,7 +931,8 @@ mod imp {
                     raw_row_scratch: Vec::new(),
                     emb_scratch: Vec::with_capacity(params.hidden_dim),
                     ple_scratch: Vec::with_capacity(ple_scratch_cap),
-                }),
+                })),
+                qwen35_pool: None,
                 resident_bytes,
                 max_seq_len,
                 is_qwen35_dense: false,
@@ -955,51 +964,11 @@ mod imp {
             CoreError::IoError(format!("MetalResidentQwen4Session::new_qwen35_dense: {e}"))
         })?;
         let max_seq_len = dense_cfg.max_seq_len;
-        let config = Qwen4ResidentConfig {
-            num_layers: dense_cfg.num_layers,
-            hidden_size: dense_cfg.hidden_size,
-            hc_count: 1,
-            hc_low_rank: 0,
-            vocab_size: dense_cfg.vocab_size,
-            max_seq_len,
-            rms_eps: dense_cfg.rms_eps,
-            rope_theta: dense_cfg.rope_theta,
-            partial_rotary_dim: dense_cfg.partial_rotary_dim,
-            full_attn_heads: dense_cfg.full_attn_heads,
-            full_attn_kv_heads: dense_cfg.full_attn_kv_heads,
-            full_attn_head_dim: dense_cfg.full_attn_head_dim,
-            deltanet_num_k_heads: dense_cfg.deltanet_num_k_heads,
-            deltanet_num_v_heads: dense_cfg.deltanet_num_v_heads,
-            deltanet_k_dim: dense_cfg.deltanet_k_dim,
-            deltanet_v_dim: dense_cfg.deltanet_v_dim,
-            deltanet_conv_kernel: dense_cfg.deltanet_conv_kernel,
-            num_experts: 0,
-            expert_top_k: 0,
-            expert_ffn_dim: 0,
-            shared_ffn_dim: dense_cfg.ffn_dim,
-            ple_layer_idx: None,
-            ple_conv_kernel: 0,
-            ple_conv_dilation: 1,
-        };
+        let pool = crate::qwen35_slot_pool::imp::Qwen35SlotPool::new(session, params.hidden_dim)?;
+        let _ = full_attn_layer_indices;
         Ok(Some(ResidentQwen4MetalDriver {
-            state: Mutex::new(ResidentQwen4State {
-                session,
-                config,
-                full_attn_layer_indices,
-                sparse_indexer_attempted: true,
-                sparse_indexer: None,
-                mtp_attempted: true,
-                has_mtp: false,
-                prev_tokens: Vec::new(),
-                prefix_cache: Qwen4PrefixLruCache::new(),
-                token_embd_layout: None,
-                ple_embd_layout: None,
-                token_embd_cache: HashMap::new(),
-                ple_row_cache: HashMap::new(),
-                raw_row_scratch: Vec::new(),
-                emb_scratch: Vec::with_capacity(params.hidden_dim),
-                ple_scratch: Vec::new(),
-            }),
+            state: None,
+            qwen35_pool: Some(pool),
             resident_bytes,
             max_seq_len,
             is_qwen35_dense: true,
