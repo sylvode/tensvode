@@ -13,10 +13,18 @@ Live-updated hardware benchmark ledger for Tensvode. Every measurement is groupe
 | **NVIDIA Tesla V100-SXM2 / PCIE** | Volta `SM70` (80 SMs) | 32 GB HBM2 · 900 GB/s | Ubuntu 22.04 · CUDA 12.4 (Zero-SDK NVRTC) |
 | **NVIDIA Tesla T4** | Turing `SM75` (40 SMs) | 16 GB GDDR6 · 320 GB/s | Ubuntu 22.04 · CUDA 12.4 (Zero-SDK NVRTC) |
 | **NVIDIA A100-SXM4** | Ampere `SM80` (108 SMs) | 80 GB HBM2e · 2,039 GB/s | Ubuntu 22.04 · CUDA 12.4 (Zero-SDK NVRTC) |
+| **NVIDIA A40** | Ampere `SM86` (84 SMs) | 48 GB GDDR6 · 696 GB/s | Ubuntu 22.04 · CUDA 13.2 (`libnvrtc.so.13`) |
 | **NVIDIA GeForce RTX 3090 (1× / 4×)** | Ampere `SM86` (82 SMs/GPU) | 24 GB GDDR6X/GPU (96 GB total) · 936 GB/s | Ubuntu 22.04 · CUDA 12.4 (`TP=1/2/4`) |
+| **NVIDIA L4** | Ada Lovelace `SM89` (58 SMs) | 24 GB GDDR6 · 300 GB/s | Ubuntu 22.04 · CUDA 12.4 / 12.6 (`libnvrtc.so.12`) |
+| **NVIDIA L40S** | Ada Lovelace `SM89` (142 SMs) | 48 GB GDDR6 · 864 GB/s | Ubuntu 22.04 · CUDA 13.3 (`libnvrtc.so.13`) |
+| **NVIDIA GeForce RTX 4070 SUPER (8×)** | Ada Lovelace `SM89` (56 SMs/GPU) | 12 GB GDDR6X/GPU (96 GB total) · 504 GB/s | Ubuntu 22.04 · CUDA 13.3 (`TP=1/2/4/8`, 8-GPU NCCL DDP) |
 | **NVIDIA GeForce RTX 4090 (1× / 2×)** | Ada Lovelace `SM89` (128 SMs/GPU) | 24 GB GDDR6X/GPU · 1,008 GB/s | Ubuntu 22.04 · CUDA 12.4 (`TP=1/2`) |
 | **NVIDIA RTX 6000 Ada** | Ada Lovelace `SM89` (142 SMs) | 48 GB GDDR6 · 960 GB/s | Ubuntu 22.04 · CUDA 12.4 |
 | **NVIDIA H100 SXM** | Hopper `SM90` (132 SMs) | 80 GB HBM3 · 3,350 GB/s | Ubuntu 22.04 · CUDA 12.4 |
+| **NVIDIA H200** | Hopper `SM90` (132 SMs) | 141 GB HBM3e · 4,800 GB/s | Ubuntu 22.04 · CUDA 13.2 (`libnvrtc.so.13`) |
+| **NVIDIA B200** | Blackwell `SM100` | 180 GB HBM3e · 8,000 GB/s | Ubuntu 22.04 · CUDA 13.0 (`libnvrtc.so.13`, `NVFP4`) |
+| **NVIDIA B300 SXM6 AC** | Blackwell Ultra `SM103` | 269 GB HBM3e · 8,000 GB/s | Ubuntu 22.04 · CUDA 13.0 (`libnvrtc.so.13`, `NVFP4`) |
+| **NVIDIA GeForce RTX 5080** | Blackwell `SM120` (84 SMs) | 16 GB GDDR7 · 960 GB/s | Ubuntu 22.04 · CUDA 13.2 (`libnvrtc.so.13`) |
 | **NVIDIA GeForce RTX 5090** | Blackwell `SM120` (170 SMs) | 32 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 |
 | **NVIDIA RTX PRO 6000 Blackwell** | Blackwell `SM120` (188 SMs) | 96 GB GDDR7 · 1,792 GB/s | Ubuntu 22.04 · CUDA 12.8 |
 
@@ -64,19 +72,38 @@ See [VOICE_TV_BENCHMARK_1M.md](VOICE_TV_BENCHMARK_1M.md) for the complete 8-mode
 
 ---
 
-## 2. NVIDIA CUDA Inference (Zero-SDK NVRTC, 7 GPU Generations)
+## 2. NVIDIA CUDA Inference (Zero-SDK NVRTC, CUDA 12.x & 13.x, `SM70`–`SM120`)
 
-### Single-GPU Leaderboard (`SM70` Volta through `SM120` Blackwell, `85c1ce5`)
+### Single-GPU Leaderboard (`SM70` Volta through `SM103` / `SM120` Blackwell, 1M Context Baseline)
 
-| NVIDIA GPU (Arch / Peak BW) | `Qwen2.5-0.5B` `Q4_0` | `Qwen2.5-1.5B` `FP16` (Eff. BW) | `Qwen2.5-1.5B` `Q4_0` / **`Q4_0Dp4a`** | `Qwen2.5-1.5B` `FP8` / `NVFP4` | `Qwen2.5-7B-Q4_K_M` (Direct GGUF) |
+| NVIDIA GPU (Arch / Peak BW) | `Qwen2.5-0.5B` `Q4_0` | `Qwen2.5-1.5B` `FP16` | `Qwen2.5-1.5B` `Q4_0` / **`Q4_0Dp4a`** | `Qwen2.5-1.5B` `FP8` / `NVFP4` | `Qwen2.5-7B-Q4_K_M` (Direct GGUF) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **RTX 5090 32 GB** (`sm_120`, 1,792 GB/s) | **`1,378.62 tok/s`** | `375.67 tok/s` (`1,157 GB/s`) | `618.38` / **`748.57 tok/s`** | `429.60` / **`578.67 tok/s`** | **`193.55 tok/s`** (`4.9 GiB`) |
-| **RTX 4090 24 GB** (`sm_89`, 1,008 GB/s) | **`836.54 tok/s`** | `239.03 tok/s` (`736 GB/s`, 73%) | `590.50` / **`597.68 tok/s`** | `423.04` / **`533.11 tok/s`** | **`155.42 tok/s`** (`4.9 GiB`) |
-| **H100 80 GB HBM3** (`sm_90`, 3,350 GB/s) | **`616.25 tok/s`** | **`461.06 tok/s`** (`1,420 GB/s`) | `346.80` / **`512.53 tok/s`** | `408.02` / **`415.00 tok/s`** | **`152.73 tok/s`** (`4.9 GiB`) |
-| **RTX 3090 24 GB** (`sm_86`, 936 GB/s) | **`805.81 tok/s`** | `227.96 tok/s` (`702 GB/s`, 75%) | `444.48` / **`480.71 tok/s`** | `294.29` / **`305.48 tok/s`** | **`96.51 tok/s`** (`4.9 GiB`) |
-| **Tesla V100-SXM2 32 GB** (`sm_70`, 900 GB/s) | **`527.85 tok/s`** | `178.84 tok/s` (`551 GB/s`, 61%) | `235.43 tok/s` | — | — |
-| **A100-SXM4 80 GB** (`sm_80`, 2,039 GB/s) | **`467.81 tok/s`** | `248.25 tok/s` (`765 GB/s`) | `225.66 tok/s` | — | — |
-| **Tesla T4 16 GB** (`sm_75`, 320 GB/s) | **`235.92 tok/s`** | `85.28 tok/s` (`263 GB/s`, 82%) | `148.26` / **`189.80 tok/s`** | `92.36` / **`109.01 tok/s`** | `17.13 tok/s` (`4.9 GiB`) |
+| **B300 SXM6 AC 269 GB** (`sm_103`, CUDA 13.0, `802d1f3`) | — | **`527.41 tok/s`** | **`542.35 tok/s`** / — | `343.10` / **`434.36 tok/s`** | — |
+| **B200 180 GB** (`sm_100`, CUDA 13.0, `802d1f3`) | — | **`540.04 tok/s`** | **`532.05 tok/s`** / — | `332.76` / **`402.96 tok/s`** | — |
+| **H200 141 GB HBM3e** (`sm_90`, CUDA 13.2, `802d1f3`) | — | **`513.11 tok/s`** | **`531.45 tok/s`** / — | **`395.91 tok/s`** / — | — |
+| **RTX 5090 32 GB** (`sm_120`, 1,792 GB/s, `85c1ce5`) | **`1,378.62 tok/s`** | `375.67 tok/s` (`1,157 GB/s`) | `618.38` / **`748.57 tok/s`** | `429.60` / **`578.67 tok/s`** | **`193.55 tok/s`** (`4.9 GiB`) |
+| **RTX 4090 24 GB** (`sm_89`, 1,008 GB/s, `85c1ce5`) | **`836.54 tok/s`** | `239.03 tok/s` (`736 GB/s`) | `590.50` / **`597.68 tok/s`** | `423.04` / **`533.11 tok/s`** | **`155.42 tok/s`** (`4.9 GiB`) |
+| **H100 80 GB HBM3** (`sm_90`, 3,350 GB/s, `85c1ce5`) | **`616.25 tok/s`** | `461.06 tok/s` (`1,420 GB/s`) | `346.80` / **`512.53 tok/s`** | `408.02` / **`415.00 tok/s`** | **`152.73 tok/s`** (`4.9 GiB`) |
+| **L40S 48 GB** (`sm_89`, CUDA 13.3, `802d1f3`) | — | `205.12 tok/s` | **`488.30 tok/s`** / — | **`345.94 tok/s`** / — | — |
+| **RTX 3090 24 GB** (`sm_86`, 936 GB/s, `85c1ce5`) | **`805.81 tok/s`** | `227.96 tok/s` (`702 GB/s`) | `444.48` / **`480.71 tok/s`** | `294.29` / **`305.48 tok/s`** | **`96.51 tok/s`** (`4.9 GiB`) |
+| **A40 48 GB** (`sm_86`, CUDA 13.2, `802d1f3`) | — | `162.72 tok/s` | **`366.03 tok/s`** / — | — | — |
+| **Tesla V100-SXM2 32 GB** (`sm_70`, 900 GB/s, `85c1ce5`) | **`527.85 tok/s`** | `178.84 tok/s` (`551 GB/s`) | `235.43 tok/s` | — | — |
+| **A100-SXM4 80 GB** (`sm_80`, 2,039 GB/s, `85c1ce5`) | **`467.81 tok/s`** | `248.25 tok/s` (`765 GB/s`) | `225.66 tok/s` | — | — |
+| **Tesla T4 16 GB** (`sm_75`, 320 GB/s, `85c1ce5`) | **`235.92 tok/s`** | `85.28 tok/s` (`263 GB/s`) | `148.26` / **`189.80 tok/s`** | `92.36` / **`109.01 tok/s`** | `17.13 tok/s` (`4.9 GiB`) |
+
+### Native Dense & Hybrid GGUF Models on NVIDIA GPUs (`1M` Context Baseline, `802d1f3`)
+
+All models below run directly from GGML quantized weights in VRAM with `TV_MAX_SEQ_LEN=1048576` dynamic KV growth and greedy `temp=0` parity verified against the CPU reference path (`B200` and `L4` 100% byte-identical outputs across all tested models):
+
+| NVIDIA GPU (Arch / CUDA) | `Gemma 4 E2B` (`Q4_0`) | `Qwen3-4B` (`Q4_K_M`) | `Qwen3.5-4B` (`Q4_K_M`, DeltaNet+GQA) | `HY-MT1.5-1.8B` (`Q4_K_M`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **H200 141 GB** (`sm_90`, CUDA 13.2) | **`246.61 tok/s`** (`14.3 ms` TTFT) | **`170.48 tok/s`** (`50.0 ms` TTFT) | **`192.63 tok/s`** (`40.8 ms` TTFT) | **`274.02 tok/s`** (`20.8 ms` TTFT) |
+| **L40S 48 GB** (`sm_89`, CUDA 13.3) | **`246.40 tok/s`** (`5.9 ms` TTFT) | **`181.30 tok/s`** (`10.7 ms` TTFT) | **`166.95 tok/s`** (`10.8 ms` TTFT) | **`298.52 tok/s`** (`18.8 ms` TTFT) |
+| **B300 SXM6 AC 269 GB** (`sm_103`, CUDA 13.0) | **`218.82 tok/s`** (`16.4 ms` TTFT) | **`148.06 tok/s`** (`55.4 ms` TTFT) | **`173.27 tok/s`** (`40.6 ms` TTFT) | **`233.65 tok/s`** (`24.4 ms` TTFT) |
+| **B200 180 GB** (`sm_100`, CUDA 13.0) | **`214.44 tok/s`** (`16.4 ms` TTFT) | **`144.98 tok/s`** (`56.8 ms` TTFT) | **`168.82 tok/s`** (`41.9 ms` TTFT) | **`231.15 tok/s`** (`24.5 ms` TTFT) |
+| **L4 24 GB** (`sm_89`, CUDA 12.6) | **`114.68 tok/s`** (`18.2 ms` TTFT) | **`68.00 tok/s`** (`57.2 ms` TTFT) | — | — |
+
+In addition to the throughput runs above, **NVIDIA GeForce RTX 5080 (`sm_120`, 16 GB, CUDA 13.2)** passed the full 32-test `V04` CUDA hardware gate and all 5 dense/hybrid architecture CPU-vs-CUDA parity suites on live `SM120` hardware.
 
 ### Resident Sparse MoE on NVIDIA GPUs (`56a1c15` / `abec9d6`)
 
@@ -101,10 +128,11 @@ See [VOICE_TV_BENCHMARK_1M.md](VOICE_TV_BENCHMARK_1M.md) for the complete 8-mode
 - **Multi-Block Split-KV (`~1K` prompt, `Qwen2.5-1.5B Q4_0`, 100% bit-exact)**: H100 `61.15 -> 434.77 tok/s` (**7.11×**), RTX 5090 `116.20 -> 639.62 tok/s` (**5.50×**), RTX 4090 `160.54 -> 547.60 tok/s` (**3.41×**), RTX 3090 `127.63 -> 418.88 tok/s` (**3.28×**), Tesla T4 `81.13 -> 138.27 tok/s` (**1.70×**).
 - **Batched Tiled Prefill (`B = 64`, Tesla V100 `sm_70`, ~1K prompt)**: `12.8×–34.2×` TTFT speedup across `SmolLM2-135M` (`374.5 ms` Q4), `Qwen2.5-0.5B` (`564.3 ms` Q4), and `Qwen2.5-1.5B` (`1,394.7 ms` Q4) with 100% bit-exact parity.
 
-### Multi-GPU Tensor Parallelism (`TP = 1 / 2 / 4`)
+### Multi-GPU Tensor Parallelism (`TP = 1 / 2 / 4 / 8`)
 
 | Hardware & Model | Mode & Quant | Total VRAM (Per-GPU) | Decode Throughput | Greedy Parity & Notes |
 | :--- | :--- | :---: | :---: | :--- |
+| **8× RTX 4070 SUPER** (`sm_89`, 96 GB, CUDA 13.3) · `SmolLM2-1.7B-Instruct` | `TP=1 / 2 / 4 / 8` · `FP16` (`PeerCopyAsync`, `802d1f3`, `1M` ctx) | `4,224.9` / `4,417.4` / `4,802.3` / `5,572.3 MiB` (**`696.5 MiB/GPU`**) | **`131.91` / `167.60` / `137.67` / `34.82 tok/s`** | **`TP1 == TP2 == TP4 == TP8`: 100% byte-identical** (`Q4_0` `356.47`, `FP8` `226.81 tok/s` at `TP=1`) |
 | **2× RTX 4090** (`sm_89`) · `Qwen2.5-7B` | `TP=2` · `Q4_0Dp4a` (`PeerCopyAsync`, `85c1ce5`) | `5,987 MiB` (`~2.99 GiB/GPU`) | **`197.07 tok/s`** | **+26.8%** vs 1× 4090 (`155.42 tok/s`), faster than 1× 5090 (`193.55 tok/s`) |
 | **2× RTX 4090** (`sm_89`) · `Qwen2.5-1.5B` | `TP=2` · `Q4_0` / `FP16` (`85c1ce5`) | `3,892 MiB` (`FP16`) | **`336.33` / `231.03 tok/s`** | 100% character-identical vs `TP=1` |
 | **4× RTX 3090** (`sm_86`, 96 GB) · `TinyLlama-1.1B` (`32Q/4KV`) | `TP=1 / 2 / 4` · `FP16` (`0f6fde0`, `1M` ctx) | `2,186.8` / `2,312.2` / `2,563.1 MiB` (**`640.8 MiB/GPU`**) | **`318.40` / `285.42` / `136.58 tok/s`** | **`TP1 == TP2 == TP4`: 100% character-identical** |
@@ -147,6 +175,7 @@ All runs below train **all layers × all 7 projections** (`q/k/v/o/gate/up/down`
 | **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | `BF16` | **`682.5 MiB`** (`2.00×`) | `1,353.8 MiB` | **`102.21 ms`** | **`477.4 tok/s`** | `6.144960 -> 5.051921` | Bit-identical SHA256 to `FP32` |
 | **RTX 4090 24 GB** (`sm_89`) · `Qwen2.5-0.5B` (`168t`, 151K) | **`NF4 QLoRA`** | **`181.3 MiB`** (**`7.53×`**) | **`852.6 MiB`** (`-58.1%`) | **`107.58 ms`** | **`453.6 tok/s`** | `6.171163 -> 5.007142` | Same speed as `FP32` at `7.53×` lower base VRAM |
 
+- **8-GPU Live NCCL DDP Training (`8× NVIDIA GeForce RTX 4070 SUPER`, `sm_89`, 96 GB, CUDA 13.3, `802d1f3`)**: `tv-train ddp --strict --backend cuda --world-size 8 --verify-parity` on `SmolLM2-1.7B-Instruct` at the `1M` context baseline (`ctx_baseline=1048576`, `dp=8`) converged cleanly (`loss 2.409058 -> 0.020747`, 3 steps, 0 non-finite skips) with **`max_rank_diff = 0.000e0`** across all 8 GPUs, **`single_rank_parity = 3.639e-4`**, and `V05` live multi-GPU NCCL gate **10/10 PASS**.
 - **CUDA Racecheck (`compute-sanitizer --tool racecheck --error-exitcode 1`)**: Both Flash GQA / batched LoRA (`S = 63..129`, `rank = 4..32`) and all 6 mixed-precision / NF4 QLoRA kernels (`FP16`/`BF16`/`NF4` `NN`/`NT` on non-aligned `M=17, K=65, N=33`) passed with **`0 hazards (0 errors, 0 warnings)`** on both **Tesla V100 (`sm_70`)** and **RTX 4090 (`sm_89`)**.
 
 ---
