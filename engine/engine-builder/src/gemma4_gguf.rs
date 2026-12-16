@@ -94,6 +94,7 @@ pub struct Gemma4Metadata {
     pub block_count: usize,
     pub hidden_dim: usize,
     pub ffn_dim: usize,
+    pub layer_ffn_dims: Vec<usize>,
     pub vocab_size: usize,
     pub num_q_heads: usize,
     pub num_kv_heads: usize,
@@ -136,6 +137,28 @@ fn meta_f32(meta: &BTreeMap<String, GgufValue>, key: &str) -> Option<f32> {
         GgufValue::I32(v) => Some(*v as f32),
         _ => None,
     }
+}
+
+fn meta_usize_array(meta: &BTreeMap<String, GgufValue>, key: &str) -> Option<Vec<usize>> {
+    let GgufValue::Array(items) = meta.get(key)? else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let v = match item {
+            GgufValue::U8(v) => usize::from(*v),
+            GgufValue::I8(v) => usize::try_from(*v).ok()?,
+            GgufValue::U16(v) => usize::from(*v),
+            GgufValue::I16(v) => usize::try_from(*v).ok()?,
+            GgufValue::U32(v) => usize::try_from(*v).ok()?,
+            GgufValue::I32(v) => usize::try_from(*v).ok()?,
+            GgufValue::U64(v) => usize::try_from(*v).ok()?,
+            GgufValue::I64(v) => usize::try_from(*v).ok()?,
+            _ => return None,
+        };
+        out.push(v);
+    }
+    Some(out)
 }
 
 fn meta_bool_array(meta: &BTreeMap<String, GgufValue>, key: &str) -> Option<Vec<bool>> {
@@ -189,11 +212,22 @@ impl Gemma4Metadata {
             .ok_or(CoreError::ArtifactCorrupted(
                 "missing gemma4.embedding_length",
             ))?;
-        let ffn_dim = meta_usize(m, "gemma4.feed_forward_length")
-            .filter(|&v| v > 0)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "missing gemma4.feed_forward_length",
-            ))?;
+        let layer_ffn_dims = if let Some(arr) = meta_usize_array(m, "gemma4.feed_forward_length") {
+            if arr.len() != block_count || arr.contains(&0) {
+                return Err(CoreError::InvalidLayout(
+                    "gemma4.feed_forward_length array length != block_count or contains 0",
+                ));
+            }
+            arr
+        } else {
+            let single = meta_usize(m, "gemma4.feed_forward_length")
+                .filter(|&v| v > 0)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing gemma4.feed_forward_length",
+                ))?;
+            vec![single; block_count]
+        };
+        let ffn_dim = layer_ffn_dims.iter().copied().max().unwrap_or(0);
         let num_q_heads = meta_usize(m, "gemma4.attention.head_count")
             .filter(|&v| v > 0)
             .ok_or(CoreError::ArtifactCorrupted(
@@ -302,6 +336,7 @@ impl Gemma4Metadata {
             block_count,
             hidden_dim,
             ffn_dim,
+            layer_ffn_dims,
             vocab_size,
             num_q_heads,
             num_kv_heads,
@@ -1412,12 +1447,15 @@ impl Gemma4GgufEngine {
             }
 
             rms_norm_into(&h, Some(&ly.ffn_norm), m.rms_eps, &mut x_norm);
-            matvec_quant(&ly.ffn_gate, &x_norm, &mut gate_buf)?;
-            matvec_quant(&ly.ffn_up, &x_norm, &mut up_buf)?;
-            for (g, &u) in gate_buf.iter_mut().zip(up_buf.iter()) {
+            let ffn = ly.ffn_gate.out_dim;
+            let gate_sl = &mut gate_buf[..ffn];
+            let up_sl = &mut up_buf[..ffn];
+            matvec_quant(&ly.ffn_gate, &x_norm, gate_sl)?;
+            matvec_quant(&ly.ffn_up, &x_norm, up_sl)?;
+            for (g, &u) in gate_sl.iter_mut().zip(up_sl.iter()) {
                 *g = gelu_tanh(*g) * u;
             }
-            matvec_quant(&ly.ffn_down, &gate_buf, &mut branch)?;
+            matvec_quant(&ly.ffn_down, gate_sl, &mut branch)?;
             rms_norm_in_place(&mut branch, Some(&ly.post_ffw_norm), m.rms_eps);
             for (hv, &bv) in h.iter_mut().zip(branch.iter()) {
                 *hv += bv;
@@ -1490,10 +1528,17 @@ mod tests {
     }
 
     fn build_synthetic_gemma4_gguf() -> Vec<u8> {
-        let (vocab, hidden, ffn, layers, shared_kv) = (64, 32, 64, 4, 2);
-        let (n_qh, n_kvh, hd_swa, hd_glob, window, ple_dim) = (4, 2, 16, 32, 4, 16);
+        build_synthetic_gemma4_gguf_with(None, 2)
+    }
+
+    fn build_synthetic_gemma4_gguf_with(ffn_per_layer: Option<&[usize]>, n_kvh: usize) -> Vec<u8> {
+        let (vocab, hidden, ffn_default, layers, shared_kv) = (64, 32, 64, 4, 2);
+        let (n_qh, hd_swa, hd_glob, window, ple_dim) = (4, 16, 32, 4, 16);
         let is_swa = [true, false, true, false];
         let n_layer_kv = layers - shared_kv;
+        let ffn_dims: Vec<usize> = ffn_per_layer
+            .map(|s| s.to_vec())
+            .unwrap_or_else(|| vec![ffn_default; layers]);
 
         let mut tokens: Vec<String> = Vec::with_capacity(vocab);
         let mut token_types: Vec<i32> = Vec::with_capacity(vocab);
@@ -1528,7 +1573,17 @@ mod tests {
         w.add_metadata("gemma4.block_count", GgufValue::U32(layers as u32));
         w.add_metadata("gemma4.context_length", GgufValue::U32(4096));
         w.add_metadata("gemma4.embedding_length", GgufValue::U32(hidden as u32));
-        w.add_metadata("gemma4.feed_forward_length", GgufValue::U32(ffn as u32));
+        if let Some(arr) = ffn_per_layer {
+            w.add_metadata(
+                "gemma4.feed_forward_length",
+                GgufValue::Array(arr.iter().map(|&v| GgufValue::U32(v as u32)).collect()),
+            );
+        } else {
+            w.add_metadata(
+                "gemma4.feed_forward_length",
+                GgufValue::U32(ffn_default as u32),
+            );
+        }
         w.add_metadata("gemma4.attention.head_count", GgufValue::U32(n_qh as u32));
         w.add_metadata(
             "gemma4.attention.head_count_kv",
@@ -1680,6 +1735,7 @@ mod tests {
                 &[hidden],
                 make_norm_bytes(hidden, 27 + l * 10, 0.9),
             );
+            let ffn = ffn_dims[l];
             add_t(
                 &mut w,
                 &format!("blk.{l}.ffn_gate.weight"),
@@ -1819,6 +1875,35 @@ mod tests {
             .generate_with_callback(&p_a1, &opts_a, Some(&cancel), |_| Ok(()))
             .unwrap_err();
         assert!(matches!(err, CoreError::Cancelled(_)));
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn synthetic_gemma4_e2b_per_layer_ffn_array_and_mqa_cpu_metal_parity() {
+        let path = temp_gguf_path("e2b_var_ffn");
+        let e2b_ffns = [32_usize, 32, 64, 64];
+        std::fs::write(&path, build_synthetic_gemma4_gguf_with(Some(&e2b_ffns), 1)).unwrap();
+
+        let cpu = Gemma4GgufEngine::open_cpu_only(&path).unwrap();
+        let gpu = Gemma4GgufEngine::open(&path).unwrap();
+        assert_eq!(cpu.metadata().layer_ffn_dims, e2b_ffns);
+        assert_eq!(cpu.metadata().ffn_dim, 64);
+        assert_eq!(cpu.metadata().num_kv_heads, 1);
+
+        let prompt =
+            "<|turn>system\nabcdefghijklmnop<turn|>\n<|turn>user\nhello<turn|>\n<|turn>model\n";
+        let cpu_logits = cpu.eval_prompt_logits(prompt).unwrap();
+        let gpu_logits = gpu.eval_prompt_logits(prompt).unwrap();
+        let max_err = cpu_logits
+            .iter()
+            .zip(&gpu_logits)
+            .map(|(&a, &b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_err < 1.5e-2, "E2B CPU vs Metal logits err={max_err}");
+        let cpu_rep = cpu.generate_greedy(prompt, 4).unwrap();
+        let gpu_rep = gpu.generate_greedy(prompt, 4).unwrap();
+        assert_eq!(gpu_rep.generated_tokens, cpu_rep.generated_tokens);
 
         let _ = std::fs::remove_file(&path);
     }

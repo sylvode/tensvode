@@ -240,9 +240,13 @@ pub fn validate_gemma4_upload(upload: &Gemma4ModelUpload) -> Result<(), String> 
         }
         validate_mat("attn_q", &ly.wq, h, qd)?;
         validate_mat("attn_output", &ly.wo, qd, h)?;
-        validate_mat("ffn_gate", &ly.ffn_gate, h, f)?;
-        validate_mat("ffn_up", &ly.ffn_up, h, f)?;
-        validate_mat("ffn_down", &ly.ffn_down, f, h)?;
+        let lf = ly.ffn_gate.out_dim;
+        if lf == 0 || lf > f {
+            return Err(format!("Gemma4 layer {l} ffn_dim {lf} out of 1..={f}"));
+        }
+        validate_mat("ffn_gate", &ly.ffn_gate, h, lf)?;
+        validate_mat("ffn_up", &ly.ffn_up, h, lf)?;
+        validate_mat("ffn_down", &ly.ffn_down, lf, h)?;
         if l < c.n_layer_kv {
             let wk = ly.wk.as_ref().ok_or("missing attn_k")?;
             validate_mat("attn_k", wk, h, kvd)?;
