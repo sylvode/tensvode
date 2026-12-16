@@ -1,4 +1,4 @@
-//! `tensvode-distributed-nccl` — Zero-SDK-default NVIDIA NCCL collective backend isolating GPU
+//! `tensvode-distributed-nccl` -- Zero-SDK-default NVIDIA NCCL collective backend isolating GPU
 //! communication dependencies while dynamically resolving `libnccl.so.2` (`DynamicNcclLibrary`),
 //! validating 256B `CudaBuffer` alignment, and binding dedicated communication `CudaStreamHandle`s.
 
@@ -30,10 +30,14 @@ pub struct NcclRuntimeProbe {
 pub fn probe_host_nccl_runtime() -> NcclRuntimeProbe {
     let candidates = [
         "/usr/lib/x86_64-linux-gnu/libnccl.so.2",
+        "/usr/lib/aarch64-linux-gnu/libnccl.so.2",
         "/usr/local/cuda/lib64/libnccl.so.2",
         "/usr/lib64/libnccl.so.2",
+        "/opt/conda/lib/libnccl.so.2",
+        "/usr/local/lib/libnccl.so.2",
     ];
     let present = candidates.iter().any(|p| Path::new(p).exists())
+        || !nccl_ffi::discover_extra_nccl_paths().is_empty()
         || DynamicNcclLibrary::open_system_or_env().is_ok();
     NcclRuntimeProbe {
         compile_feature_nccl_sdk: nccl_sdk_compiled(),
@@ -202,6 +206,25 @@ mod tests {
             stub.all_reduce_sum_f32(&[1.0, 2.0]),
             Err(CoreError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn nccl_python_dist_and_site_packages_scanner_discovers_container_libnccl() {
+        let tmp = std::env::temp_dir().join(format!("tv_nccl_py_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let dist_dir = tmp.join("python3.12/dist-packages/nvidia/nccl/lib");
+        let site_dir = tmp.join("python3.11/site-packages/nvidia/nccl/lib");
+        std::fs::create_dir_all(&dist_dir).unwrap();
+        std::fs::create_dir_all(&site_dir).unwrap();
+        let dist_so = dist_dir.join("libnccl.so.2");
+        let site_so = site_dir.join("libnccl.so.2");
+        std::fs::write(&dist_so, b"").unwrap();
+        std::fs::write(&site_so, b"").unwrap();
+
+        let mut found = Vec::new();
+        nccl_ffi::scan_python_nccl_paths_in_root(&tmp, &mut found);
+        assert_eq!(found, vec![dist_so, site_so]);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

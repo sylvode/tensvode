@@ -25,9 +25,12 @@ use crate::qwen4_agent_cache::{
 };
 use crate::qwen4_gguf::{QuantizedGgmlMatrix, Qwen4GenerateReport};
 
+#[path = "gemma4_gguf_cuda.rs"]
+mod gemma4_gguf_cuda;
 #[path = "gemma4_gguf_metal.rs"]
 mod gemma4_gguf_metal;
 
+use gemma4_gguf_cuda::Gemma4CudaDriver;
 use gemma4_gguf_metal::Gemma4MetalDriver;
 
 /// Re-export of generation options used by `Gemma4GgufEngine`.
@@ -83,6 +86,16 @@ impl DenseGgufArch {
             (Self::HunyuanDense, false) => "cpu-hunyuan-dense",
             (Self::Qwen3, true) => "metal-qwen3",
             (Self::Qwen3, false) => "cpu-qwen3",
+        }
+    }
+
+    #[must_use]
+    pub const fn cuda_serve_backend_label(self) -> &'static str {
+        match self {
+            Self::Gemma4 => "cuda-gemma4",
+            Self::Gemma3 => "cuda-gemma3",
+            Self::HunyuanDense => "cuda-hunyuan-dense",
+            Self::Qwen3 => "cuda-qwen3",
         }
     }
 }
@@ -1074,6 +1087,7 @@ pub struct Gemma4GgufEngine {
     hunyuan_extra_template: bool,
     ple_cache: Option<PleTokenCache>,
     metal_driver: Option<Gemma4MetalDriver>,
+    cuda_driver: Option<Gemma4CudaDriver>,
     cpu_weights: Option<Gemma4CpuWeights>,
     load_ms: f64,
 }
@@ -1161,7 +1175,12 @@ impl Gemma4GgufEngine {
         } else {
             None
         };
-        let cpu_weights = if metal_driver.is_none() {
+        let cuda_driver = if allow_metal && metal_driver.is_none() {
+            Gemma4CudaDriver::try_build(&reader, &meta, fingerprint)?
+        } else {
+            None
+        };
+        let cpu_weights = if metal_driver.is_none() && cuda_driver.is_none() {
             Some(Gemma4CpuWeights::from_reader(&reader, &meta)?)
         } else {
             None
@@ -1177,6 +1196,7 @@ impl Gemma4GgufEngine {
             hunyuan_extra_template,
             ple_cache,
             metal_driver,
+            cuda_driver,
             cpu_weights,
             load_ms: t_load.elapsed().as_secs_f64() * 1000.0,
         })
@@ -1197,9 +1217,13 @@ impl Gemma4GgufEngine {
 
     #[must_use]
     pub fn serve_backend_label(&self) -> &'static str {
-        self.meta
-            .arch
-            .serve_backend_label(self.is_resident_gpu_active())
+        if self.metal_driver.is_some() {
+            self.meta.arch.serve_backend_label(true)
+        } else if self.cuda_driver.is_some() {
+            self.meta.arch.cuda_serve_backend_label()
+        } else {
+            self.meta.arch.serve_backend_label(false)
+        }
     }
 
     #[must_use]
@@ -1242,12 +1266,14 @@ impl Gemma4GgufEngine {
 
     #[must_use]
     pub fn is_resident_gpu_active(&self) -> bool {
-        self.metal_driver.is_some()
+        self.metal_driver.is_some() || self.cuda_driver.is_some()
     }
 
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
         if let Some(ref drv) = self.metal_driver {
+            drv.resident_bytes()
+        } else if let Some(ref drv) = self.cuda_driver {
             drv.resident_bytes()
         } else if let Some(ref cpu) = self.cpu_weights {
             cpu.resident_bytes
@@ -1268,20 +1294,31 @@ impl Gemma4GgufEngine {
 
     #[must_use]
     pub fn prefix_cache_slot_count(&self) -> usize {
-        self.metal_driver
-            .as_ref()
-            .map_or(0, Gemma4MetalDriver::prefix_cache_slot_count)
+        if let Some(ref drv) = self.metal_driver {
+            drv.prefix_cache_slot_count()
+        } else if let Some(ref drv) = self.cuda_driver {
+            drv.prefix_cache_slot_count()
+        } else {
+            0
+        }
     }
 
     #[must_use]
     pub fn prefix_cache_total_bytes(&self) -> usize {
-        self.metal_driver
-            .as_ref()
-            .map_or(0, Gemma4MetalDriver::prefix_cache_total_bytes)
+        if let Some(ref drv) = self.metal_driver {
+            drv.prefix_cache_total_bytes()
+        } else if let Some(ref drv) = self.cuda_driver {
+            drv.prefix_cache_total_bytes()
+        } else {
+            0
+        }
     }
 
     pub fn clear_prefix_cache(&self) {
         if let Some(ref drv) = self.metal_driver {
+            drv.clear_prefix_cache();
+        }
+        if let Some(ref drv) = self.cuda_driver {
             drv.clear_prefix_cache();
         }
     }
@@ -1306,6 +1343,9 @@ impl Gemma4GgufEngine {
     pub fn eval_prompt_logits(&self, prompt: &str) -> CoreResult<Vec<f32>> {
         let prompt_ids = self.encode_prompt(prompt)?;
         if let Some(ref drv) = self.metal_driver {
+            return drv.eval_prompt_logits(&prompt_ids, self.ple_cache.as_ref(), &self.reader);
+        }
+        if let Some(ref drv) = self.cuda_driver {
             return drv.eval_prompt_logits(&prompt_ids, self.ple_cache.as_ref(), &self.reader);
         }
         let cpu = self
@@ -1377,6 +1417,19 @@ impl Gemma4GgufEngine {
         }
         let prompt_ids = self.encode_prompt(prompt)?;
         if let Some(ref drv) = self.metal_driver {
+            return drv.generate(
+                &prompt_ids,
+                opts,
+                cancel,
+                self.tokenizer.as_ref(),
+                &self.stop_tokens,
+                self.ple_cache.as_ref(),
+                &self.reader,
+                self.load_ms,
+                on_delta,
+            );
+        }
+        if let Some(ref drv) = self.cuda_driver {
             return drv.generate(
                 &prompt_ids,
                 opts,

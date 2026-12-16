@@ -8,9 +8,13 @@
 
 use core::ffi::{c_int, c_void};
 use libloading::Library;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::DeviceId;
+
+use crate::nvrtc::{
+    scan_dir_for_libs, scan_env_and_python_cuda_libs, scan_versioned_cuda_lib_dirs,
+};
 
 const CUBLAS_STATUS_SUCCESS: c_int = 0;
 const CUBLAS_OP_N: c_int = 0;
@@ -76,8 +80,67 @@ unsafe fn load_sym<T: Copy>(lib: &Library, name: &[u8]) -> CoreResult<T> {
     Ok(*sym)
 }
 
+fn collect_cublas_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let cublas_names = [
+        "libcublas.so.13",
+        "libcublas.so.12",
+        "libcublas.so",
+        "libcublas.so.11",
+    ];
+    if let Ok(cuda_dir) = std::env::var("TV_CUDA_LIB_DIR") {
+        let trimmed = cuda_dir.trim();
+        if !trimmed.is_empty() {
+            scan_dir_for_libs(Path::new(trimmed), &cublas_names, &mut candidates);
+        }
+    }
+    for cand in [
+        "libcublas.so.13",
+        "/usr/local/cuda/lib64/libcublas.so.13",
+        "/usr/lib/x86_64-linux-gnu/libcublas.so.13",
+        "/usr/lib/aarch64-linux-gnu/libcublas.so.13",
+    ] {
+        candidates.push(PathBuf::from(cand));
+    }
+    scan_versioned_cuda_lib_dirs(
+        Path::new("/usr/local"),
+        "cuda-13",
+        &["libcublas.so.13", "libcublas.so"],
+        &mut candidates,
+    );
+    for cand in [
+        "libcublas.so.12",
+        "libcublas.so.11",
+        "libcublas.so",
+        "/usr/local/cuda/lib64/libcublas.so.12",
+        "/usr/local/cuda/lib64/libcublas.so",
+        "/usr/lib/x86_64-linux-gnu/libcublas.so.12",
+        "/usr/lib/x86_64-linux-gnu/libcublas.so",
+        "/usr/lib/aarch64-linux-gnu/libcublas.so.12",
+        "/usr/lib/aarch64-linux-gnu/libcublas.so",
+    ] {
+        candidates.push(PathBuf::from(cand));
+    }
+    scan_versioned_cuda_lib_dirs(
+        Path::new("/usr/local"),
+        "cuda-12",
+        &["libcublas.so.12", "libcublas.so"],
+        &mut candidates,
+    );
+    scan_env_and_python_cuda_libs(
+        "cublas",
+        &["libcublas.so.13", "libcublas.so.12", "libcublas.so"],
+        &mut candidates,
+    );
+    for dll in ["cublas64_13.dll", "cublas64_12.dll"] {
+        candidates.push(PathBuf::from(dll));
+    }
+    candidates
+}
+
 impl DynamicCublas {
-    /// Probes standard system & CUDA Toolkit paths for `libcublas.so` (respects `TV_CUDA_CUBLAS=0`).
+    /// Probes standard system, CUDA 13/12/11, and Python `nvidia/cublas/lib` paths for
+    /// `libcublas.so` (respects `TV_CUDA_CUBLAS=0` and `TV_CUDA_CUBLAS_LIB`).
     pub fn open_system_or_env() -> CoreResult<Self> {
         if matches!(
             std::env::var("TV_CUDA_CUBLAS")
@@ -96,19 +159,8 @@ impl DynamicCublas {
                 return Self::open_from_path(Path::new(&custom));
             }
         }
-        let candidates = [
-            "libcublas.so.12",
-            "libcublas.so.13",
-            "libcublas.so.11",
-            "libcublas.so",
-            "/usr/local/cuda/lib64/libcublas.so.12",
-            "/usr/local/cuda/lib64/libcublas.so",
-            "/usr/lib/x86_64-linux-gnu/libcublas.so.12",
-            "/usr/lib/x86_64-linux-gnu/libcublas.so",
-            "cublas64_12.dll",
-        ];
-        for cand in candidates {
-            if let Ok(cb) = Self::open_from_path(Path::new(cand)) {
+        for cand in collect_cublas_candidates() {
+            if let Ok(cb) = Self::open_from_path(&cand) {
                 return Ok(cb);
             }
         }
@@ -253,5 +305,41 @@ impl DynamicCublas {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nvrtc::scan_python_nvidia_lib_root;
+
+    #[test]
+    fn cublas_probe_includes_cuda13_and_discovers_python_nvidia_cublas_lib() {
+        let cands = collect_cublas_candidates();
+        assert!(cands.contains(&PathBuf::from("/usr/local/cuda/lib64/libcublas.so.13")));
+        assert!(cands.contains(&PathBuf::from("/usr/lib/x86_64-linux-gnu/libcublas.so.13")));
+
+        let tmp = std::env::temp_dir().join(format!("tv_cublas_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let py_dir = tmp.join("lib/python3.11/site-packages/nvidia/cublas/lib");
+        assert!(std::fs::create_dir_all(&py_dir).is_ok());
+        assert!(std::fs::write(py_dir.join("libcublas.so.13"), b"").is_ok());
+        assert!(std::fs::write(py_dir.join("libcublas.so.12"), b"").is_ok());
+
+        let mut found = Vec::new();
+        scan_python_nvidia_lib_root(
+            &tmp.join("lib"),
+            "cublas",
+            &["libcublas.so.13", "libcublas.so.12"],
+            &mut found,
+        );
+        assert_eq!(
+            found,
+            vec![
+                py_dir.join("libcublas.so.13"),
+                py_dir.join("libcublas.so.12"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

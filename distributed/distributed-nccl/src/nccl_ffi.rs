@@ -6,7 +6,7 @@
 
 use core::ffi::{c_int, c_void};
 use libloading::Library;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_distributed_core::CollectiveCommunicator;
@@ -110,9 +110,90 @@ unsafe fn load_nccl_sym<T: Copy>(lib: &Library, name: &[u8]) -> CoreResult<T> {
     Ok(*sym)
 }
 
+fn push_nccl_if_exists(path: PathBuf, out: &mut Vec<PathBuf>) {
+    if path.exists() && !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+pub(crate) fn scan_python_nccl_paths_in_root(lib_root: &Path, out: &mut Vec<PathBuf>) {
+    let entries = match std::fs::read_dir(lib_root) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    let mut py_dirs: Vec<(String, PathBuf)> = Vec::new();
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let name_str = fname.to_string_lossy();
+        if name_str.starts_with("python3.") {
+            py_dirs.push((name_str.into_owned(), entry.path()));
+        }
+    }
+    py_dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, py_dir) in py_dirs {
+        for pkg_dir in ["dist-packages", "site-packages"] {
+            let cand = py_dir
+                .join(pkg_dir)
+                .join("nvidia")
+                .join("nccl")
+                .join("lib")
+                .join("libnccl.so.2");
+            push_nccl_if_exists(cand, out);
+        }
+    }
+}
+
+pub(crate) fn discover_extra_nccl_paths() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(cuda_dir) = std::env::var("TV_CUDA_LIB_DIR") {
+        let trimmed = cuda_dir.trim();
+        if !trimmed.is_empty() {
+            push_nccl_if_exists(Path::new(trimmed).join("libnccl.so.2"), &mut out);
+        }
+    }
+    if let Ok(ld_paths) = std::env::var("LD_LIBRARY_PATH") {
+        for raw_dir in ld_paths.split(':') {
+            let trimmed = raw_dir.trim();
+            if !trimmed.is_empty() {
+                push_nccl_if_exists(Path::new(trimmed).join("libnccl.so.2"), &mut out);
+            }
+        }
+    }
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(prefix) = std::env::var(env_var) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                let lib_dir = Path::new(trimmed).join("lib");
+                push_nccl_if_exists(lib_dir.join("libnccl.so.2"), &mut out);
+                scan_python_nccl_paths_in_root(&lib_dir, &mut out);
+            }
+        }
+    }
+    for root in [
+        "/usr/local/lib",
+        "/opt/conda/lib",
+        "/usr/lib",
+        "/opt/venv/lib",
+    ] {
+        scan_python_nccl_paths_in_root(Path::new(root), &mut out);
+    }
+    for env_parent in ["/venv", "/opt/conda/envs"] {
+        if let Ok(entries) = std::fs::read_dir(env_parent) {
+            let mut env_dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            env_dirs.sort();
+            for env_dir in env_dirs {
+                let lib_dir = env_dir.join("lib");
+                push_nccl_if_exists(lib_dir.join("libnccl.so.2"), &mut out);
+                scan_python_nccl_paths_in_root(&lib_dir, &mut out);
+            }
+        }
+    }
+    out
+}
+
 impl DynamicNcclLibrary {
     pub fn open_system_or_env() -> CoreResult<Self> {
-        for var in ["TV_NCCL_DRIVER_LIB", "TV_NCCL_LIB"] {
+        for var in ["TV_NCCL_DRIVER_LIB", "TV_NCCL_LIB", "TV_NCCL_LIB_PATH"] {
             if let Ok(p) = std::env::var(var) {
                 if !p.trim().is_empty() {
                     return Self::open_from_path(Path::new(&p));
@@ -125,9 +206,16 @@ impl DynamicNcclLibrary {
             "/usr/local/cuda/lib64/libnccl.so.2",
             "/usr/lib64/libnccl.so.2",
             "/usr/lib/aarch64-linux-gnu/libnccl.so.2",
+            "/opt/conda/lib/libnccl.so.2",
+            "/usr/local/lib/libnccl.so.2",
         ];
         for cand in candidates {
             if let Ok(lib) = Self::open_from_path(Path::new(cand)) {
+                return Ok(lib);
+            }
+        }
+        for cand in discover_extra_nccl_paths() {
+            if let Ok(lib) = Self::open_from_path(&cand) {
                 return Ok(lib);
             }
         }

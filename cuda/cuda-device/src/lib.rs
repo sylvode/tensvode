@@ -1,4 +1,4 @@
-//! `tensvode-cuda-device` — NVIDIA Compute Capability topology strictly distinguishing Volta V100
+//! `tensvode-cuda-device` -- NVIDIA Compute Capability topology strictly distinguishing Volta V100
 //! (`SM70` legacy CUDA 12.9 track: FP16 HMMA, NO `cp.async`, NO native BF16) from Ampere/Ada/Hopper (`SM80+`),
 //! P2P interconnect matrix, and zero-SDK runtime driver probe.
 
@@ -10,7 +10,9 @@ pub use cublas_ffi::DynamicCublas;
 pub use driver_ffi::{
     CUDA_ERROR_NOT_READY, CUDA_SUCCESS, DynamicCudaDriver, probe_cudarc_dynamic_init,
 };
-pub use nvrtc::{CompiledPtxModule, DynamicNvrtc, compile_cuda_source_to_ptx};
+pub use nvrtc::{
+    CompiledPtxModule, DynamicNvrtc, compile_cuda_source_to_ptx, nvrtc_arch_fallback_ladder,
+};
 
 use std::path::Path;
 use tensvode_backend_device::{BackendKind, DeviceDescriptor};
@@ -28,16 +30,30 @@ impl SmVersion {
     pub const TURING_SM75: Self = Self { major: 7, minor: 5 };
     pub const AMPERE_SM80: Self = Self { major: 8, minor: 0 };
     pub const AMPERE_SM86: Self = Self { major: 8, minor: 6 };
+    pub const AMPERE_SM87: Self = Self { major: 8, minor: 7 };
     pub const ADA_SM89: Self = Self { major: 8, minor: 9 };
     pub const HOPPER_SM90: Self = Self { major: 9, minor: 0 };
     pub const BLACKWELL_SM100: Self = Self {
         major: 10,
         minor: 0,
     };
+    pub const BLACKWELL_SM103: Self = Self {
+        major: 10,
+        minor: 3,
+    };
     pub const BLACKWELL_SM120: Self = Self {
         major: 12,
         minor: 0,
     };
+    pub const BLACKWELL_SM121: Self = Self {
+        major: 12,
+        minor: 1,
+    };
+
+    #[must_use]
+    pub const fn sm_code(self) -> u32 {
+        (self.major as u32) * 10 + (self.minor as u32)
+    }
 
     #[must_use]
     pub fn compute_arch_flag(self) -> String {
@@ -170,11 +186,23 @@ impl CudaDeviceProfile {
             (7, 0) => ("NVIDIA Tesla V100 (Volta SM70)", 96 * 1024),
             (7, 5) => ("NVIDIA T4 (Turing SM75)", 64 * 1024),
             (8, 0) => ("NVIDIA A100 (Ampere SM80)", 163 * 1024),
-            (8, 6) => ("NVIDIA A10 / RTX 3090 (Ampere SM86)", 99 * 1024),
-            (8, 9) => ("NVIDIA L40S / RTX 4090 (Ada SM89)", 99 * 1024),
-            (9, 0) => ("NVIDIA H100 (Hopper SM90)", 227 * 1024),
-            (10, 0) => ("NVIDIA B200 (Blackwell SM100)", 227 * 1024),
-            (12, 0) => ("NVIDIA RTX 5090 (Blackwell SM120)", 227 * 1024),
+            (8, 6) => (
+                "NVIDIA A40 / A10 / RTX 3090 / 3060 (Ampere SM86)",
+                99 * 1024,
+            ),
+            (8, 7) => ("NVIDIA Jetson Orin (Ampere SM87)", 163 * 1024),
+            (8, 9) => (
+                "NVIDIA L40S / L4 / RTX 4090 / 6000 Ada (Ada SM89)",
+                99 * 1024,
+            ),
+            (9, 0) => ("NVIDIA H100 / H200 (Hopper SM90)", 227 * 1024),
+            (10, 0) => ("NVIDIA B200 / B100 (Blackwell SM100)", 227 * 1024),
+            (10, 3) => ("NVIDIA B300 (Blackwell Ultra SM103)", 227 * 1024),
+            (12, 0) => (
+                "NVIDIA RTX 5090 / 5080 / 5070 Ti / PRO 6000 Blackwell (Blackwell SM120)",
+                227 * 1024,
+            ),
+            (12, 1) => ("NVIDIA DGX Spark GB10 (Blackwell SM121)", 227 * 1024),
             _ => ("NVIDIA CUDA GPU", 48 * 1024),
         };
         let track = if sm == SmVersion::VOLTA_SM70 {
@@ -240,5 +268,65 @@ mod tests {
             topo.link_between(0, 3),
             CudaP2pLinkKind::NvLinkHighBandwidth
         );
+    }
+
+    #[test]
+    fn expanded_sm86_sm87_sm89_sm103_sm121_profiles_and_capability_flags() {
+        assert_eq!(SmVersion::AMPERE_SM86.sm_code(), 86);
+        assert_eq!(SmVersion::AMPERE_SM87.sm_code(), 87);
+        assert_eq!(SmVersion::ADA_SM89.sm_code(), 89);
+        assert_eq!(SmVersion::HOPPER_SM90.sm_code(), 90);
+        assert_eq!(SmVersion::BLACKWELL_SM100.sm_code(), 100);
+        assert_eq!(SmVersion::BLACKWELL_SM103.sm_code(), 103);
+        assert_eq!(SmVersion::BLACKWELL_SM120.sm_code(), 120);
+        assert_eq!(SmVersion::BLACKWELL_SM121.sm_code(), 121);
+
+        let sm86 = CudaDeviceProfile::for_architecture(DeviceId(0), SmVersion::AMPERE_SM86, 48);
+        assert_eq!(sm86.track, CudaGenerationTrack::ModernSm80PlusAsyncMma);
+        assert_eq!(sm86.max_shared_mem_per_block_optin, 99 * 1024);
+        assert!(sm86.has_native_bf16);
+        assert!(sm86.has_cp_async);
+        assert!(!sm86.has_native_fp8);
+        assert!(!sm86.has_tma_wgmma);
+        assert!(!sm86.has_native_nvfp4);
+        assert!(sm86.descriptor.name.contains("A40"));
+
+        let sm87 = CudaDeviceProfile::for_architecture(DeviceId(1), SmVersion::AMPERE_SM87, 64);
+        assert_eq!(sm87.track, CudaGenerationTrack::ModernSm80PlusAsyncMma);
+        assert_eq!(sm87.max_shared_mem_per_block_optin, 163 * 1024);
+        assert!(sm87.has_native_bf16);
+        assert!(sm87.has_cp_async);
+        assert!(!sm87.has_native_fp8);
+        assert!(!sm87.has_tma_wgmma);
+        assert!(!sm87.has_native_nvfp4);
+        assert!(sm87.descriptor.name.contains("Orin"));
+
+        let sm89 = CudaDeviceProfile::for_architecture(DeviceId(2), SmVersion::ADA_SM89, 48);
+        assert_eq!(sm89.track, CudaGenerationTrack::ModernSm80PlusAsyncMma);
+        assert_eq!(sm89.max_shared_mem_per_block_optin, 99 * 1024);
+        assert!(sm89.has_native_fp8);
+        assert!(!sm89.has_tma_wgmma);
+        assert!(!sm89.has_native_nvfp4);
+        assert!(sm89.descriptor.name.contains("L40S"));
+
+        let sm103 =
+            CudaDeviceProfile::for_architecture(DeviceId(3), SmVersion::BLACKWELL_SM103, 288);
+        assert_eq!(sm103.track, CudaGenerationTrack::BlackwellSm100PlusNvfp4);
+        assert_eq!(sm103.max_shared_mem_per_block_optin, 227 * 1024);
+        assert!(sm103.has_native_fp8);
+        assert!(sm103.has_tma_wgmma);
+        assert!(sm103.has_native_nvfp4);
+        assert_eq!(sm103.sm.sm_arch_tag(), "sm_103");
+        assert!(sm103.descriptor.name.contains("B300"));
+
+        let sm121 =
+            CudaDeviceProfile::for_architecture(DeviceId(4), SmVersion::BLACKWELL_SM121, 128);
+        assert_eq!(sm121.track, CudaGenerationTrack::BlackwellSm100PlusNvfp4);
+        assert_eq!(sm121.max_shared_mem_per_block_optin, 227 * 1024);
+        assert!(sm121.has_native_fp8);
+        assert!(sm121.has_tma_wgmma);
+        assert!(sm121.has_native_nvfp4);
+        assert_eq!(sm121.sm.sm_arch_tag(), "sm_121");
+        assert!(sm121.descriptor.name.contains("GB10"));
     }
 }

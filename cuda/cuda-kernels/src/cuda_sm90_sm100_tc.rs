@@ -1,4 +1,4 @@
-//! SM90 (Hopper WGMMA FP8 E4M3) & SM100/SM120 (Blackwell NVFP4 block-scaled MMA)
+//! SM90 (Hopper WGMMA FP8 E4M3) & SM100/SM103/SM120/SM121 (Blackwell NVFP4 block-scaled MMA)
 //! native Tensor Core dispatch, header-free multi-arch NVRTC CUDA/PTX sources, SM guard
 //! validation, and CPU reference numerical parity verification.
 
@@ -118,7 +118,7 @@ pub const fn select_tensor_core_tier(
         requires_aligned_k,
         fallback,
     ) = match quant {
-        CudaQuantMode::Nvfp4 if sm_major >= 10 => (
+        CudaQuantMode::Nvfp4 if sm_code >= 100 => (
             SmTensorCoreTier::Sm100BlackwellTcgen05Nvfp4,
             64,
             64,
@@ -998,6 +998,33 @@ impl Sm90Sm100KernelCatalog {
     }
 }
 
+/// Validates raw PTX instruction and `.target sm_XX` SM guards (including SM103/SM121).
+pub fn validate_ptx_sm_guard(sm: SmVersion, ptx: &str) -> CoreResult<()> {
+    if (ptx.contains("tcgen05.")
+        || ptx.contains("kind::mxf4nvf4")
+        || ptx.contains(".target sm_100")
+        || ptx.contains(".target sm_103")
+        || ptx.contains(".target sm_120")
+        || ptx.contains(".target sm_121"))
+        && sm < SmVersion::BLACKWELL_SM100
+    {
+        return Err(CoreError::Unsupported(
+            "raw SM100/SM103/SM120/SM121 Blackwell NVFP4 PTX rejected on pre-Blackwell SM",
+        ));
+    }
+    if (ptx.contains("wgmma.") || ptx.contains(".target sm_90")) && sm < SmVersion::HOPPER_SM90 {
+        return Err(CoreError::Unsupported(
+            "raw SM90 Hopper WGMMA PTX rejected on pre-Hopper SM",
+        ));
+    }
+    if (ptx.contains("e4m3.e4m3") || ptx.contains(".target sm_89")) && sm < SmVersion::ADA_SM89 {
+        return Err(CoreError::Unsupported(
+            "raw SM89 Ada FP8 MMA PTX rejected on pre-Ada SM",
+        ));
+    }
+    Ok(())
+}
+
 /// Validates that a [`TensorCoreDispatchPlan`] (and optional raw PTX payload) obeys SM capability
 /// guards, opt-in shared-memory limits, and 1M context KV page alignment.
 pub fn validate_tc_dispatch_for_sm(
@@ -1006,28 +1033,7 @@ pub fn validate_tc_dispatch_for_sm(
     raw_ptx: Option<&str>,
 ) -> CoreResult<()> {
     if let Some(ptx) = raw_ptx {
-        if (ptx.contains("tcgen05.")
-            || ptx.contains("kind::mxf4nvf4")
-            || ptx.contains(".target sm_100")
-            || ptx.contains(".target sm_120"))
-            && sm < SmVersion::BLACKWELL_SM100
-        {
-            return Err(CoreError::Unsupported(
-                "raw SM100/SM120 Blackwell NVFP4 PTX rejected on pre-Blackwell SM",
-            ));
-        }
-        if (ptx.contains("wgmma.") || ptx.contains(".target sm_90")) && sm < SmVersion::HOPPER_SM90
-        {
-            return Err(CoreError::Unsupported(
-                "raw SM90 Hopper WGMMA PTX rejected on pre-Hopper SM",
-            ));
-        }
-        if (ptx.contains("e4m3.e4m3") || ptx.contains(".target sm_89")) && sm < SmVersion::ADA_SM89
-        {
-            return Err(CoreError::Unsupported(
-                "raw SM89 Ada FP8 MMA PTX rejected on pre-Ada SM",
-            ));
-        }
+        validate_ptx_sm_guard(sm, ptx)?;
     }
     if plan.tile_m == 0 || plan.tile_n == 0 || plan.tile_k == 0 {
         return Err(CoreError::InvalidLayout(
@@ -1330,7 +1336,9 @@ mod tests {
             SmVersion::ADA_SM89,
             SmVersion::HOPPER_SM90,
             SmVersion::BLACKWELL_SM100,
+            SmVersion::BLACKWELL_SM103,
             SmVersion::BLACKWELL_SM120,
+            SmVersion::BLACKWELL_SM121,
         ] {
             validate_guarded_cuda_source_for_sm(sm, fp8.cuda_source).unwrap();
             validate_guarded_cuda_source_for_sm(sm, nv4.cuda_source).unwrap();
@@ -1390,9 +1398,11 @@ mod tests {
             .is_err()
         );
 
-        for (maj, min, sm) in [
-            (10, 0, SmVersion::BLACKWELL_SM100),
-            (12, 0, SmVersion::BLACKWELL_SM120),
+        for (maj, min, sm, tgt_ptx) in [
+            (10, 0, SmVersion::BLACKWELL_SM100, ".target sm_100"),
+            (10, 3, SmVersion::BLACKWELL_SM103, ".target sm_103"),
+            (12, 0, SmVersion::BLACKWELL_SM120, ".target sm_120"),
+            (12, 1, SmVersion::BLACKWELL_SM121, ".target sm_121"),
         ] {
             let p_nv4 = select_tensor_core_tier(maj, min, CudaQuantMode::Nvfp4);
             assert_eq!(p_nv4.tier, SmTensorCoreTier::Sm100BlackwellTcgen05Nvfp4);
@@ -1400,7 +1410,10 @@ mod tests {
                 p_nv4.uses_native_tensor_core
                     && p_nv4.kv_context_baseline_tokens == TC_KV_CONTEXT_BASELINE_1M
             );
+            validate_ptx_sm_guard(sm, tgt_ptx).unwrap();
+            assert!(validate_ptx_sm_guard(SmVersion::HOPPER_SM90, tgt_ptx).is_err());
             validate_tc_dispatch_for_sm(sm, &p_nv4, Some(nv4.raw_native_ptx_probe)).unwrap();
+            validate_tc_dispatch_for_sm(sm, &p_nv4, Some(tgt_ptx)).unwrap();
         }
     }
 
@@ -1441,7 +1454,9 @@ mod tests {
             select_tensor_core_tier(9, 0, CudaQuantMode::Fp8E4M3),
             select_tensor_core_tier(9, 0, CudaQuantMode::Nvfp4),
             select_tensor_core_tier(10, 0, CudaQuantMode::Nvfp4),
+            select_tensor_core_tier(10, 3, CudaQuantMode::Nvfp4),
             select_tensor_core_tier(12, 0, CudaQuantMode::Nvfp4),
+            select_tensor_core_tier(12, 1, CudaQuantMode::Nvfp4),
         ];
         // Verify all 5 hardware tiers are represented.
         assert!(

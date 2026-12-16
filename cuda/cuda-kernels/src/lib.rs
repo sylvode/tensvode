@@ -1,7 +1,9 @@
-//! `tensvode-cuda-kernels` — Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
+//! `tensvode-cuda-kernels` -- Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
 pub mod cuda_device_receipt;
+pub mod cuda_gemma4;
+pub mod cuda_gemma4_src;
 pub mod cuda_gguf_batch;
 pub mod cuda_gguf_batch_src;
 pub mod cuda_gguf_dp4a_src;
@@ -12,6 +14,8 @@ pub mod cuda_inkling2;
 pub mod cuda_inkling2_src;
 pub mod cuda_inkling2_tap;
 pub mod cuda_quant_fa;
+pub mod cuda_qwen35_dense;
+pub mod cuda_qwen35_src;
 pub mod cuda_qwen4;
 pub mod cuda_qwen4_src;
 pub mod cuda_resident;
@@ -33,6 +37,13 @@ pub use cuda_device_receipt::{
     StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
     precision_supported_on_sm, verify_cuda_receipt_authentic,
 };
+pub use cuda_gemma4::{
+    CUDA_GEMMA4_MAX_PREFILL_BATCH, CudaGemma4ArchParams, CudaGemma4Config, CudaGemma4LayerUpload,
+    CudaGemma4ModelUpload, CudaGemma4PrefixSnapshot, CudaGemma4QuantKind,
+    CudaGemma4QuantMatrixUpload, CudaResidentGemma4Session, compute_cuda_gemma4_inv_freqs_f32,
+    initial_gemma4_global_kv_cap, validate_cuda_gemma4_upload,
+};
+pub use cuda_gemma4_src::{CUDA_GEMMA4_KERNEL_NAMES, CUDA_GEMMA4_RESIDENT_SOURCE};
 pub use cuda_gguf_kquant::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
     CudaGgufSlabExecutor, GGML_BF16, GGML_F16, GGML_F32, GGML_IQ4_XS, GGML_NVFP4, GGML_Q4_0,
@@ -56,6 +67,15 @@ pub use cuda_qwen4::{
     CudaResidentQwen4Session, qwen4_cuda_block_layout,
 };
 pub use cuda_qwen4_src::CUDA_QWEN4_RESIDENT_SOURCE;
+pub use cuda_qwen35_dense::{
+    CUDA_QWEN35_PREFILL_CHUNK, CudaQwen35AttnUpload, CudaQwen35Config, CudaQwen35DeltaNetUpload,
+    CudaQwen35DenseFfnUpload, CudaQwen35FullAttnUpload, CudaQwen35LayerUpload,
+    CudaQwen35MatrixUpload, CudaQwen35ModelUpload, CudaQwen35PrefixSnapshot,
+    CudaResidentQwen35Session, DEFAULT_CUDA_QWEN35_INITIAL_KV_TOKENS,
+    initial_qwen35_cuda_kv_capacity, next_growing_qwen35_cuda_kv_capacity,
+    qwen35_cuda_block_layout, validate_cuda_qwen35_upload,
+};
+pub use cuda_qwen35_src::CUDA_QWEN35_DENSE_SOURCE;
 pub use cuda_resident::{
     CUDA_Q4_0_BLOCK_BYTES, CUDA_Q4_0_BLOCK_ELEMS, CudaResidentDecodeSession,
     CudaResidentLayerWeightsRef, CudaResidentPrecision, CudaResidentSpec,

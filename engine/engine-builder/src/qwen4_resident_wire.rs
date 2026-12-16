@@ -324,6 +324,7 @@ mod imp {
 
         /// Runs prompt prefill followed by autoregressive decoding with stop sequences,
         /// optional CTRL repetition penalty, and optional JSON grammar constraints.
+        #[allow(dead_code)]
         pub(crate) fn generate_with_options(
             &self,
             ctx: &ResidentRunContext<'_>,
@@ -1197,13 +1198,135 @@ mod imp {
     feature = "cuda"
 ))]
 mod imp {
-    pub(crate) use crate::qwen4_cuda_wire::{
-        ResidentQwen4CudaDriver as ResidentQwen4MetalDriver,
-        try_build_resident_cuda_driver as try_build_resident_gpu_driver,
+    use tensvode_core_error::CoreResult;
+    use tensvode_core_types::TokenId;
+
+    use crate::qwen4_agent_cache::Qwen4GenerateOptions;
+    use crate::qwen4_cuda_wire::{ResidentQwen4CudaDriver, try_build_resident_cuda_driver};
+    use crate::qwen4_gguf::{QuantizedGgmlMatrix, Qwen4GenerateReport, Qwen4LayerWeights};
+    use crate::qwen4_math::HcModuleWeights;
+    use crate::qwen35_cuda_wire::{
+        ResidentQwen35CudaDriver, try_build_resident_qwen35_cuda_driver,
     };
 
-    pub(crate) const fn driver_is_qwen35_dense(_driver: &ResidentQwen4MetalDriver) -> bool {
-        false
+    use super::{DeltaCallback, ResidentBuildParams, ResidentRunContext};
+
+    /// Unified CUDA GPU-resident driver for Qwen4 MoE (`qwen4exp`) and dense Qwen3.5 (`qwen35`).
+    #[derive(Debug)]
+    pub(crate) enum ResidentQwen4MetalDriver {
+        Qwen4(Box<ResidentQwen4CudaDriver>),
+        Qwen35Dense(Box<ResidentQwen35CudaDriver>),
+    }
+
+    impl ResidentQwen4MetalDriver {
+        #[must_use]
+        pub(crate) fn resident_bytes(&self) -> usize {
+            match self {
+                Self::Qwen4(d) => d.resident_bytes(),
+                Self::Qwen35Dense(d) => d.resident_bytes(),
+            }
+        }
+
+        #[must_use]
+        pub(crate) fn resident_backend_kind(&self) -> tensvode_model_ir::ResidentGpuBackend {
+            match self {
+                Self::Qwen4(d) => d.resident_backend_kind(),
+                Self::Qwen35Dense(d) => d.resident_backend_kind(),
+            }
+        }
+
+        #[must_use]
+        pub(crate) fn max_seq_len(&self) -> usize {
+            match self {
+                Self::Qwen4(d) => d.max_seq_len(),
+                Self::Qwen35Dense(d) => d.max_seq_len(),
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn reset_state(&self) -> CoreResult<()> {
+            match self {
+                Self::Qwen4(d) => d.reset_state(),
+                Self::Qwen35Dense(d) => d.reset_state(),
+            }
+        }
+
+        pub(crate) fn step_token_logits(
+            &self,
+            ctx: &ResidentRunContext<'_>,
+            token: TokenId,
+            pos: usize,
+        ) -> CoreResult<Vec<f32>> {
+            match self {
+                Self::Qwen4(d) => d.step_token_logits(ctx, token, pos),
+                Self::Qwen35Dense(d) => d.step_token_logits(ctx, token, pos),
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn generate_tokens(
+            &self,
+            ctx: &ResidentRunContext<'_>,
+            prompt_ids: &[TokenId],
+            max_new_tokens: usize,
+            temperature: f32,
+        ) -> CoreResult<Qwen4GenerateReport> {
+            match self {
+                Self::Qwen4(d) => d.generate_tokens(ctx, prompt_ids, max_new_tokens, temperature),
+                Self::Qwen35Dense(d) => {
+                    d.generate_tokens(ctx, prompt_ids, max_new_tokens, temperature)
+                }
+            }
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn generate_with_options(
+            &self,
+            ctx: &ResidentRunContext<'_>,
+            prompt_ids: &[TokenId],
+            opts: &Qwen4GenerateOptions,
+        ) -> CoreResult<Qwen4GenerateReport> {
+            match self {
+                Self::Qwen4(d) => d.generate_with_options(ctx, prompt_ids, opts),
+                Self::Qwen35Dense(d) => d.generate_with_options(ctx, prompt_ids, opts),
+            }
+        }
+
+        pub(crate) fn generate_with_options_callback(
+            &self,
+            ctx: &ResidentRunContext<'_>,
+            prompt_ids: &[TokenId],
+            opts: &Qwen4GenerateOptions,
+            on_delta: DeltaCallback<'_>,
+        ) -> CoreResult<Qwen4GenerateReport> {
+            match self {
+                Self::Qwen4(d) => d.generate_with_options_callback(ctx, prompt_ids, opts, on_delta),
+                Self::Qwen35Dense(d) => {
+                    d.generate_with_options_callback(ctx, prompt_ids, opts, on_delta)
+                }
+            }
+        }
+    }
+
+    pub(crate) fn try_build_resident_gpu_driver(
+        params: &ResidentBuildParams<'_>,
+        layers: &mut Vec<Qwen4LayerWeights>,
+        output_hc_module: &mut Option<HcModuleWeights>,
+        output_head: &mut Option<QuantizedGgmlMatrix>,
+    ) -> CoreResult<Option<ResidentQwen4MetalDriver>> {
+        if output_hc_module.is_none() && params.hc_streams == 1 {
+            if let Some(q35) = try_build_resident_qwen35_cuda_driver(params, layers, output_head)? {
+                return Ok(Some(ResidentQwen4MetalDriver::Qwen35Dense(Box::new(q35))));
+            }
+        }
+        Ok(
+            try_build_resident_cuda_driver(params, layers, output_hc_module, output_head)?
+                .map(|drv| ResidentQwen4MetalDriver::Qwen4(Box::new(drv))),
+        )
+    }
+
+    pub(crate) const fn driver_is_qwen35_dense(driver: &ResidentQwen4MetalDriver) -> bool {
+        matches!(driver, ResidentQwen4MetalDriver::Qwen35Dense(_))
     }
 }
 
@@ -1272,6 +1395,7 @@ mod imp {
             )
         }
 
+        #[allow(dead_code)]
         pub(crate) fn generate_with_options(
             &self,
             ctx: &ResidentRunContext<'_>,
