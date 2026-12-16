@@ -32,7 +32,9 @@ mod openai_serve_json;
 use openai_serve_json::parse_tool_call_json;
 pub use openai_serve_json::{JsonValue, ParsedAssistantOutput, parse_json, write_json_string};
 pub use serve_voice_ext::{
-    extract_gemma4_shared_prefix, is_gemma4_model_id_or_hint, render_gemma4_chat_prompt,
+    extract_gemma3_shared_prefix, extract_gemma4_shared_prefix, extract_hunyuan_shared_prefix,
+    is_gemma4_model_id_or_hint, render_gemma3_chat_prompt, render_gemma4_chat_prompt,
+    render_hunyuan_chat_prompt,
 };
 
 /// Applies stop sequences (including `<|im_end|>`, `<|endoftext|>`, and Gemma 4 `<turn|>`),
@@ -701,13 +703,7 @@ impl ServeBackend {
 
     fn backend_label(&self) -> &'static str {
         match self {
-            Self::Gemma4(engine) => {
-                if engine.is_resident_gpu_active() {
-                    "metal-gemma4"
-                } else {
-                    "cpu-gemma4"
-                }
-            }
+            Self::Gemma4(engine) => engine.serve_backend_label(),
             Self::Qwen4(engine) => match engine.resident_backend_kind() {
                 Some(kind) => kind.qwen4_serve_label(),
                 None => "cpu-qwen4",
@@ -1435,25 +1431,14 @@ fn handle_connection(
                     return;
                 }
             };
-            let use_gemma4 = serve_voice_ext::should_use_gemma4_template(
+            let prompt = serve_voice_ext::render_chat_prompt_for_backend(
                 &snap.backend,
                 &state.model_id,
                 chat_req.model.as_deref(),
+                &chat_req.messages,
+                &chat_req.tools,
+                chat_req.enable_thinking,
             );
-            let prompt = match &snap.backend {
-                ServeBackend::Inkling2(_) => {
-                    ext::render_inkling2_chat_prompt_with_tools(&chat_req.messages, &chat_req.tools)
-                }
-                _ if use_gemma4 => serve_voice_ext::render_gemma4_chat_prompt(
-                    &chat_req.messages,
-                    &chat_req.tools,
-                    chat_req.enable_thinking,
-                ),
-                _ => ext::apply_enable_thinking(
-                    render_qwen4_chat_prompt(&chat_req.messages, &chat_req.tools),
-                    chat_req.enable_thinking,
-                ),
-            };
             let rendered_shared_prefix = extract_shared_prefix(
                 &snap.backend,
                 &state.model_id,
@@ -1503,9 +1488,12 @@ fn handle_connection(
                 compose_prov.isolation_domain_id,
                 cache_ctx_digest,
             );
-            if use_gemma4 {
-                serve_voice_ext::ensure_gemma4_stop_sequences(&mut gen_opts.stop_sequences);
-            }
+            serve_voice_ext::ensure_backend_stop_sequences(
+                &snap.backend,
+                &state.model_id,
+                chat_req.model.as_deref(),
+                &mut gen_opts.stop_sequences,
+            );
             let exec_hints = serve_voice_ext::ServeExecutionHints {
                 shared_prefix_hint: (!rendered_shared_prefix.is_empty())
                     .then_some(rendered_shared_prefix),

@@ -125,7 +125,7 @@ pub fn run_cli_infer_with_images(
     };
 
     if let Some(p) = model_dir {
-        if tensvode_engine_sdk::is_gemma4_gguf(p) {
+        if tensvode_engine_sdk::detect_dense_gguf_arch(p).is_some() {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Gemma4GgufEngine::open(p)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;

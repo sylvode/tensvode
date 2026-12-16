@@ -75,8 +75,9 @@ pub use compose_importers::{
 };
 pub use family_auto_adapter::*;
 pub use gemma4_gguf::{
-    GEMMA4_BASELINE_MAX_SEQ_LEN, Gemma4GenerateOptions, Gemma4GenerateReport, Gemma4GgufEngine,
-    Gemma4Metadata, format_gemma4_chat_prompt, format_gemma4_system_prefix, is_gemma4_gguf,
+    DenseArchMath, DenseGgufArch, GEMMA4_BASELINE_MAX_SEQ_LEN, Gemma4GenerateOptions,
+    Gemma4GenerateReport, Gemma4GgufEngine, Gemma4Metadata, detect_dense_gguf_arch,
+    format_gemma4_chat_prompt, format_gemma4_system_prefix, is_gemma4_gguf,
 };
 pub use hw_autotune::{
     AppleGpuProfile, AppleGpuTier, AppleSiliconGen, HardwareProfile, Qwen4AutoTuneConfig,

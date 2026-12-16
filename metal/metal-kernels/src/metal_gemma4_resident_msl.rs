@@ -64,7 +64,7 @@ struct G4QkvRopeParams {
     uint owns_kv;
     uint m_tokens;
     float eps;
-    uint _pad0;
+    uint flags;
     uint _pad1;
 };
 
@@ -78,7 +78,7 @@ struct G4AttnParams {
     uint sliding_window;
     uint m_tokens;
     uint num_splits;
-    uint _pad0;
+    float attn_scale;
     uint _pad1;
     uint _pad2;
 };
@@ -104,6 +104,14 @@ inline float g4_gelu_tanh(float x) {
     float inner = SQRT_2_OVER_PI * (x + COEFF * x * x * x);
     float t = tanh(clamp(inner, -15.0f, 15.0f));
     return 0.5f * x * (1.0f + t);
+}
+
+inline float g4_silu(float x) {
+    return x / (1.0f + exp(-x));
+}
+
+inline float g4_ffn_act(float x, bool swiglu) {
+    return swiglu ? g4_silu(x) : g4_gelu_tanh(x);
 }
 
 inline float g4_read_f16_le(device const uchar* p) {
@@ -708,7 +716,7 @@ kernel void tv_g4_ffn_geglu_q4_0(
     if (row >= p.out_dim) { return; }
     ulong off = ulong(row) * ulong(p.blocks_per_row) * 18ul;
     float2 gu = g4_q4_0_row_dot2(X, GateW + off, UpW + off, p.blocks_per_row, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(gu.x) * gu.y; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(gu.x, (p.m_tokens & 0x80000000u) != 0u) * gu.y; }
 }
 
 kernel void tv_g4_ffn_geglu_q8_0(
@@ -724,7 +732,7 @@ kernel void tv_g4_ffn_geglu_q8_0(
     if (row >= p.out_dim) { return; }
     ulong off = ulong(row) * ulong(p.blocks_per_row) * 34ul;
     float2 gu = g4_q8_0_row_dot2(X, GateW + off, UpW + off, p.blocks_per_row, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(gu.x) * gu.y; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(gu.x, (p.m_tokens & 0x80000000u) != 0u) * gu.y; }
 }
 
 kernel void tv_g4_ffn_geglu_f16(
@@ -740,7 +748,7 @@ kernel void tv_g4_ffn_geglu_f16(
     if (row >= p.out_dim) { return; }
     ulong off = ulong(row) * ulong(p.in_dim);
     float2 gu = g4_f16_row_dot2(X, GateW + off, UpW + off, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(gu.x) * gu.y; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(gu.x, (p.m_tokens & 0x80000000u) != 0u) * gu.y; }
 }
 
 kernel void tv_g4_ffn_geglu_f32(
@@ -757,7 +765,7 @@ kernel void tv_g4_ffn_geglu_f32(
     ulong off = ulong(row) * ulong(p.in_dim);
     float g = g4_f32_row_dot(X, GateW + off, p.in_dim, tptg.x);
     float u = g4_f32_row_dot(X, UpW + off, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(g) * u; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(g, (p.m_tokens & 0x80000000u) != 0u) * u; }
 }
 
 kernel void tv_g4_ffn_geglu_q4_k(
@@ -774,7 +782,7 @@ kernel void tv_g4_ffn_geglu_q4_k(
     ulong off = ulong(row) * ulong(p.blocks_per_row) * 144ul;
     float g = g4_q4_k_row_dot(X, GateW + off, p.blocks_per_row, p.in_dim, tptg.x);
     float u = g4_q4_k_row_dot(X, UpW + off, p.blocks_per_row, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(g) * u; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(g, (p.m_tokens & 0x80000000u) != 0u) * u; }
 }
 
 kernel void tv_g4_ffn_geglu_q5_k(
@@ -791,7 +799,7 @@ kernel void tv_g4_ffn_geglu_q5_k(
     ulong off = ulong(row) * ulong(p.blocks_per_row) * 176ul;
     float g = g4_q5_k_row_dot(X, GateW + off, p.blocks_per_row, p.in_dim, tptg.x);
     float u = g4_q5_k_row_dot(X, UpW + off, p.blocks_per_row, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(g) * u; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(g, (p.m_tokens & 0x80000000u) != 0u) * u; }
 }
 
 kernel void tv_g4_ffn_geglu_q6_k(
@@ -807,7 +815,7 @@ kernel void tv_g4_ffn_geglu_q6_k(
     if (row >= p.out_dim) { return; }
     ulong off = ulong(row) * ulong(p.blocks_per_row) * 210ul;
     float2 gu = g4_q6_k_row_dot2(X, GateW + off, UpW + off, p.blocks_per_row, p.in_dim, tptg.x);
-    if (tptg.x == 0u) { Out[row] = g4_gelu_tanh(gu.x) * gu.y; }
+    if (tptg.x == 0u) { Out[row] = g4_ffn_act(gu.x, (p.m_tokens & 0x80000000u) != 0u) * gu.y; }
 }
 
 // -----------------------------------------------------------------------------
@@ -877,7 +885,8 @@ kernel void tv_g4_ffn_geglu_m_q4_0(
     uint row = tgid.x * 2u + tptg.y;
     if (row >= p.out_dim) { return; }
     uint lane = tptg.x;
-    uint m_tok = min(p.m_tokens, 8u);
+    bool swiglu = (p.m_tokens & 0x80000000u) != 0u;
+    uint m_tok = min(p.m_tokens & 0x7FFFFFFFu, 8u);
     uint blk_in_warp = lane >> 2u;
     uint sub_q = lane & 3u;
     uint q_off = 2u + (sub_q << 2u);
@@ -935,7 +944,7 @@ kernel void tv_g4_ffn_geglu_m_q4_0(
     for (uint m = 0u; m < m_tok; ++m) {
         float g = simd_sum(ga[m]);
         float u = simd_sum(ua[m]);
-        if (lane == 0u) { Out[ulong(m) * out_stride + row] = g4_gelu_tanh(g) * u; }
+        if (lane == 0u) { Out[ulong(m) * out_stride + row] = g4_ffn_act(g, swiglu) * u; }
     }
 }
 
@@ -1035,8 +1044,45 @@ kernel void tv_g4_gemm_m_q4_k(
     device const uchar* row_ptr = W + ulong(row) * ulong(p.blocks_per_row) * 144ul;
     ulong in_stride = ulong(p.in_dim);
     ulong out_stride = ulong(p.out_dim);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = 0u; b < p.blocks_per_row; ++b) {
+        device const uchar* blk = row_ptr + ulong(b) * 144ul;
+        float d = g4_read_f16_le(blk);
+        float dmin = g4_read_f16_le(blk + 2u);
+        uint sc_lo, sc_hi, m_lo, m_hi;
+        g4_unpack_k4_scales(blk, sc_lo, sc_hi, m_lo, m_hi);
+        device const uchar* qs = blk + 16u;
+        uint k_base = b * 256u;
+        #pragma unroll
+        for (uint chunk = 0u; chunk < 4u; ++chunk) {
+            uint sc_w = (chunk < 2u) ? sc_lo : sc_hi;
+            uint m_w  = (chunk < 2u) ? m_lo  : m_hi;
+            uint sh = (chunk & 1u) * 16u;
+            float d1 = d * float((sc_w >> sh) & 0xFFu);
+            float min1 = dmin * float((m_w >> sh) & 0xFFu);
+            float d2 = d * float((sc_w >> (sh + 8u)) & 0xFFu);
+            float min2 = dmin * float((m_w >> (sh + 8u)) & 0xFFu);
+            uchar q = qs[chunk * 32u + lane];
+            float w_lo = fma(d1, float(q & 0x0Fu), -min1);
+            float w_hi = fma(d2, float(q >> 4u), -min2);
+            uint idx_lo = k_base + chunk * 64u + lane;
+            uint idx_hi = idx_lo + 32u;
+            if (idx_hi < p.in_dim) {
+                for (uint m = 0u; m < m_tok; ++m) {
+                    device const float* xm = X + ulong(m) * in_stride;
+                    acc[m] = fma(w_lo, xm[idx_lo], fma(w_hi, xm[idx_hi], acc[m]));
+                }
+            } else {
+                for (uint m = 0u; m < m_tok; ++m) {
+                    device const float* xm = X + ulong(m) * in_stride;
+                    if (idx_lo < p.in_dim) { acc[m] = fma(w_lo, xm[idx_lo], acc[m]); }
+                    if (idx_hi < p.in_dim) { acc[m] = fma(w_hi, xm[idx_hi], acc[m]); }
+                }
+            }
+        }
+    }
     for (uint m = 0u; m < m_tok; ++m) {
-        float s = g4_q4_k_row_dot(X + ulong(m) * in_stride, row_ptr, p.blocks_per_row, p.in_dim, lane);
+        float s = simd_sum(acc[m]);
         if (lane == 0u) { Out[ulong(m) * out_stride + row] = s; }
     }
 }
@@ -1073,12 +1119,50 @@ kernel void tv_g4_gemm_m_q6_k(
     uint row = tgid.x * 2u + tptg.y;
     if (row >= p.out_dim) { return; }
     uint lane = tptg.x;
+    uint is = lane >> 4u;
     uint m_tok = min(p.m_tokens, 8u);
     device const uchar* row_ptr = W + ulong(row) * ulong(p.blocks_per_row) * 210ul;
     ulong in_stride = ulong(p.in_dim);
     ulong out_stride = ulong(p.out_dim);
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint b = 0u; b < p.blocks_per_row; ++b) {
+        device const uchar* blk = row_ptr + ulong(b) * 210ul;
+        device const uchar* ql_all = blk;
+        device const uchar* qh_all = blk + 128u;
+        device const uchar* sc_all = blk + 192u;
+        float d = g4_read_f16_le(blk + 208u);
+        uint k_base = b * 256u;
+        for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            device const uchar* ql = ql_all + half_idx * 64u;
+            device const uchar* qh = qh_all + half_idx * 32u;
+            device const uchar* sc = sc_all + half_idx * 8u;
+            uint h_base = k_base + half_idx * 128u;
+            uchar ql_lo = ql[lane];
+            uchar ql_hi = ql[lane + 32u];
+            uchar qh_b = qh[lane];
+            float w0 = d * float(as_type<char>(sc[is + 0u])) * float(int((ql_lo & 0x0Fu) | (((qh_b >> 0u) & 3u) << 4u)) - 32);
+            float w1 = d * float(as_type<char>(sc[is + 2u])) * float(int((ql_hi & 0x0Fu) | (((qh_b >> 2u) & 3u) << 4u)) - 32);
+            float w2 = d * float(as_type<char>(sc[is + 4u])) * float(int((ql_lo >> 4u)   | (((qh_b >> 4u) & 3u) << 4u)) - 32);
+            float w3 = d * float(as_type<char>(sc[is + 6u])) * float(int((ql_hi >> 4u)   | (((qh_b >> 6u) & 3u) << 4u)) - 32);
+            uint i0 = h_base + lane, i1 = i0 + 32u, i2 = i0 + 64u, i3 = i0 + 96u;
+            if (i3 < p.in_dim) {
+                for (uint m = 0u; m < m_tok; ++m) {
+                    device const float* xm = X + ulong(m) * in_stride;
+                    acc[m] = fma(w0, xm[i0], fma(w1, xm[i1], fma(w2, xm[i2], fma(w3, xm[i3], acc[m]))));
+                }
+            } else {
+                for (uint m = 0u; m < m_tok; ++m) {
+                    device const float* xm = X + ulong(m) * in_stride;
+                    if (i0 < p.in_dim) { acc[m] = fma(w0, xm[i0], acc[m]); }
+                    if (i1 < p.in_dim) { acc[m] = fma(w1, xm[i1], acc[m]); }
+                    if (i2 < p.in_dim) { acc[m] = fma(w2, xm[i2], acc[m]); }
+                    if (i3 < p.in_dim) { acc[m] = fma(w3, xm[i3], acc[m]); }
+                }
+            }
+        }
+    }
     for (uint m = 0u; m < m_tok; ++m) {
-        float s = g4_q6_k_row_dot(X + ulong(m) * in_stride, row_ptr, p.blocks_per_row, p.in_dim, lane);
+        float s = simd_sum(acc[m]);
         if (lane == 0u) { Out[ulong(m) * out_stride + row] = s; }
     }
 }
@@ -1334,6 +1418,13 @@ kernel void tv_g4_rmsnorm_residual_add_scale(
 {
     if (tgid >= p.m_tokens) { return; }
     ulong base = ulong(tgid) * ulong(p.dim);
+    float sc = p.out_scale;
+    if (p.eps < 0.0f) {
+        for (uint i = tid; i < p.dim; i += tg_size) {
+            H[base + i] = (H[base + i] + Branch[base + i]) * sc;
+        }
+        return;
+    }
     threadgroup float tg_red[256];
     float sq = 0.0f;
     for (uint i = tid; i < p.dim; i += tg_size) {
@@ -1347,7 +1438,6 @@ kernel void tv_g4_rmsnorm_residual_add_scale(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inv_rms = rsqrt(tg_red[0] / float(p.dim) + p.eps);
-    float sc = p.out_scale;
     for (uint i = tid; i < p.dim; i += tg_size) {
         float normed = Branch[base + i] * inv_rms * W[i];
         H[base + i] = (H[base + i] + normed) * sc;
@@ -1369,7 +1459,7 @@ kernel void tv_g4_geglu_mul_ple(
     GateOut[g_idx] = g4_gelu_tanh(GateOut[g_idx]) * InpPle[ple_idx];
 }
 
-// Elementwise GeGLU for non-Q4_0 batched prefill fallback: Gate[i] = gelu_tanh(Gate[i]) * Up[i]
+// Elementwise GeGLU/SwiGLU for non-Q4_0 batched prefill fallback (_pad0 != 0 selects SiLU).
 kernel void tv_g4_geglu_mul(
     device float* Gate [[buffer(0)]],
     device const float* Up [[buffer(1)]],
@@ -1377,7 +1467,7 @@ kernel void tv_g4_geglu_mul(
     uint gid [[thread_position_in_grid]])
 {
     if (gid >= p.count) { return; }
-    Gate[gid] = g4_gelu_tanh(Gate[gid]) * Up[gid];
+    Gate[gid] = g4_ffn_act(Gate[gid], p._pad0 != 0u) * Up[gid];
 }
 
 // -----------------------------------------------------------------------------
@@ -1412,32 +1502,63 @@ kernel void tv_g4_qkv_norm_rope_kv_store(
     threadgroup float tg_vec[512];
     threadgroup float tg_red[256];
 
+    bool use_v_norm = (p.flags & 1u) != 0u;
+    bool qk_norm_after_rope = (p.flags & 2u) != 0u;
+
     if (h_idx < p.num_q_heads) {
         ulong q_base = (ulong(m) * ulong(p.num_q_heads) + ulong(h_idx)) * ulong(hd);
-        float sq = 0.0f;
-        for (uint d = tid; d < hd; d += tg_size) {
-            float v = QCur[q_base + d];
-            tg_vec[d] = v;
-            sq = fma(v, v, sq);
-        }
-        tg_red[tid] = sq;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+        if (qk_norm_after_rope) {
+            for (uint d = tid; d < hd; d += tg_size) { tg_vec[d] = QCur[q_base + d]; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
-        for (uint d = tid; d < hd; d += tg_size) {
-            tg_vec[d] = tg_vec[d] * inv_rms * QNorm[d];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < half_hd; i += tg_size) {
-            float angle = float(pos) * InvFreqs[i];
-            float cs = cos(angle), sn = sin(angle);
-            float x0 = tg_vec[i];
-            float x1 = tg_vec[i + half_hd];
-            QRot[q_base + i] = fma(x0, cs, -x1 * sn);
-            QRot[q_base + i + half_hd] = fma(x0, sn, x1 * cs);
+            for (uint i = tid; i < half_hd; i += tg_size) {
+                float angle = float(pos) * InvFreqs[i];
+                float cs = cos(angle), sn = sin(angle);
+                float x0 = tg_vec[i], x1 = tg_vec[i + half_hd];
+                tg_vec[i] = fma(x0, cs, -x1 * sn);
+                tg_vec[i + half_hd] = fma(x0, sn, x1 * cs);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sq = 0.0f;
+            for (uint d = tid; d < hd; d += tg_size) {
+                float v = tg_vec[d];
+                sq = fma(v, v, sq);
+            }
+            tg_red[tid] = sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+            for (uint d = tid; d < hd; d += tg_size) {
+                QRot[q_base + d] = tg_vec[d] * inv_rms * QNorm[d];
+            }
+        } else {
+            float sq = 0.0f;
+            for (uint d = tid; d < hd; d += tg_size) {
+                float v = QCur[q_base + d];
+                tg_vec[d] = v;
+                sq = fma(v, v, sq);
+            }
+            tg_red[tid] = sq;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv_rms = rsqrt(tg_red[0] / float(hd) + p.eps);
+            for (uint d = tid; d < hd; d += tg_size) {
+                tg_vec[d] = tg_vec[d] * inv_rms * QNorm[d];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < half_hd; i += tg_size) {
+                float angle = float(pos) * InvFreqs[i];
+                float cs = cos(angle), sn = sin(angle);
+                float x0 = tg_vec[i];
+                float x1 = tg_vec[i + half_hd];
+                QRot[q_base + i] = fma(x0, cs, -x1 * sn);
+                QRot[q_base + i + half_hd] = fma(x0, sn, x1 * cs);
+            }
         }
     } else if (p.owns_kv != 0u && h_idx < p.num_q_heads + p.num_kv_heads) {
         uint kvh = h_idx - p.num_q_heads;
@@ -1445,50 +1566,84 @@ kernel void tv_g4_qkv_norm_rope_kv_store(
         uint slot = (p.is_swa != 0u) ? (pos % p.kv_cap) : pos;
         ulong cache_base = (ulong(kvh) * ulong(p.kv_cap) + ulong(slot)) * ulong(hd);
 
-        // K: weighted RMSNorm + NEOX RoPE -> KCache
-        float sq_k = 0.0f;
-        for (uint d = tid; d < hd; d += tg_size) {
-            float v = KCur[kv_in_base + d];
-            tg_vec[d] = v;
-            sq_k = fma(v, v, sq_k);
-        }
-        tg_red[tid] = sq_k;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+        // K: weighted RMSNorm + NEOX RoPE (or RoPE -> RMSNorm when qk_norm_after_rope) -> KCache
+        if (qk_norm_after_rope) {
+            for (uint d = tid; d < hd; d += tg_size) { tg_vec[d] = KCur[kv_in_base + d]; }
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float inv_rms_k = rsqrt(tg_red[0] / float(hd) + p.eps);
-        for (uint d = tid; d < hd; d += tg_size) {
-            tg_vec[d] = tg_vec[d] * inv_rms_k * KNorm[d];
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < half_hd; i += tg_size) {
-            float angle = float(pos) * InvFreqs[i];
-            float cs = cos(angle), sn = sin(angle);
-            float x0 = tg_vec[i];
-            float x1 = tg_vec[i + half_hd];
-            KCache[cache_base + i] = half(fma(x0, cs, -x1 * sn));
-            KCache[cache_base + i + half_hd] = half(fma(x0, sn, x1 * cs));
+            for (uint i = tid; i < half_hd; i += tg_size) {
+                float angle = float(pos) * InvFreqs[i];
+                float cs = cos(angle), sn = sin(angle);
+                float x0 = tg_vec[i], x1 = tg_vec[i + half_hd];
+                tg_vec[i] = fma(x0, cs, -x1 * sn);
+                tg_vec[i + half_hd] = fma(x0, sn, x1 * cs);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            float sq_k = 0.0f;
+            for (uint d = tid; d < hd; d += tg_size) {
+                float v = tg_vec[d];
+                sq_k = fma(v, v, sq_k);
+            }
+            tg_red[tid] = sq_k;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv_rms_k = rsqrt(tg_red[0] / float(hd) + p.eps);
+            for (uint d = tid; d < hd; d += tg_size) {
+                KCache[cache_base + d] = half(tg_vec[d] * inv_rms_k * KNorm[d]);
+            }
+        } else {
+            float sq_k = 0.0f;
+            for (uint d = tid; d < hd; d += tg_size) {
+                float v = KCur[kv_in_base + d];
+                tg_vec[d] = v;
+                sq_k = fma(v, v, sq_k);
+            }
+            tg_red[tid] = sq_k;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv_rms_k = rsqrt(tg_red[0] / float(hd) + p.eps);
+            for (uint d = tid; d < hd; d += tg_size) {
+                tg_vec[d] = tg_vec[d] * inv_rms_k * KNorm[d];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < half_hd; i += tg_size) {
+                float angle = float(pos) * InvFreqs[i];
+                float cs = cos(angle), sn = sin(angle);
+                float x0 = tg_vec[i];
+                float x1 = tg_vec[i + half_hd];
+                KCache[cache_base + i] = half(fma(x0, cs, -x1 * sn));
+                KCache[cache_base + i + half_hd] = half(fma(x0, sn, x1 * cs));
+            }
         }
 
-        // V: weightless RMSNorm (NO weight, NO RoPE) -> VCache
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        float sq_v = 0.0f;
-        for (uint d = tid; d < hd; d += tg_size) {
-            float v = VCur[kv_in_base + d];
-            tg_vec[d] = v;
-            sq_v = fma(v, v, sq_v);
-        }
-        tg_red[tid] = sq_v;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
-            if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+        // V: optional weightless RMSNorm (Gemma 4 only) -> VCache
+        if (use_v_norm) {
             threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        float inv_rms_v = rsqrt(tg_red[0] / float(hd) + p.eps);
-        for (uint d = tid; d < hd; d += tg_size) {
-            VCache[cache_base + d] = half(tg_vec[d] * inv_rms_v);
+            float sq_v = 0.0f;
+            for (uint d = tid; d < hd; d += tg_size) {
+                float v = VCur[kv_in_base + d];
+                tg_vec[d] = v;
+                sq_v = fma(v, v, sq_v);
+            }
+            tg_red[tid] = sq_v;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = tg_size >> 1u; s > 0u; s >>= 1u) {
+                if (tid < s) { tg_red[tid] += tg_red[tid + s]; }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float inv_rms_v = rsqrt(tg_red[0] / float(hd) + p.eps);
+            for (uint d = tid; d < hd; d += tg_size) {
+                VCache[cache_base + d] = half(tg_vec[d] * inv_rms_v);
+            }
+        } else {
+            for (uint d = tid; d < hd; d += tg_size) {
+                VCache[cache_base + d] = half(VCur[kv_in_base + d]);
+            }
         }
     }
 }
@@ -1559,8 +1714,7 @@ kernel void tv_g4_attn_decode(
             for (uint c = 0u; c < 4u; ++c) {
                 if (hv[c]) { d4 = fma(qv[c], float4(kp[lane + c * 32u]), d4); }
             }
-            // Gemma 4 attention uses scale = 1.0 (NO 1/sqrt(head_dim)).
-            float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+            float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w)) * p.attn_scale;
             float m_new = max(m_sg, score);
             float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
             float beta = exp(score - m_new);
@@ -1595,7 +1749,7 @@ kernel void tv_g4_attn_decode(
                 uint d = lane + c * 32u;
                 if (d < hd) { dot = fma(tg_q[d], float(KCache[row_off + d]), dot); }
             }
-            float score = simd_sum(dot);
+            float score = simd_sum(dot) * p.attn_scale;
             float m_new = max(m_sg, score);
             float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
             float beta = exp(score - m_new);
@@ -1685,7 +1839,7 @@ kernel void tv_g4_attn_splitkv_stage1(
         for (uint c = 0u; c < 4u; ++c) {
             if (hv[c]) { d4 = fma(qv[c], float4(kp[lane + c * 32u]), d4); }
         }
-        float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w));
+        float score = simd_sum((d4.x + d4.y) + (d4.z + d4.w)) * p.attn_scale;
         float m_new = max(m_sg, score);
         float alpha = (l_sg > 0.0f) ? exp(m_sg - m_new) : 0.0f;
         float beta = exp(score - m_new);

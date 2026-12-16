@@ -181,7 +181,13 @@ pub(crate) fn collect_pinned_prefix_boundaries(
     let prefix_len_total = prompt_ids.len().saturating_sub(1);
     let mut turn_end_ids = Vec::with_capacity(3);
     turn_end_ids.push(tokenizer.eos_token().0);
-    for tag in ["<|im_end|>", "<turn|>"] {
+    for tag in [
+        "<|im_end|>",
+        "<turn|>",
+        "<end_of_turn>",
+        "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>",
+        "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
+    ] {
         if let Some(id) = resolve_single_turn_end_token_id(tokenizer, tag) {
             if !turn_end_ids.contains(&id) {
                 turn_end_ids.push(id);

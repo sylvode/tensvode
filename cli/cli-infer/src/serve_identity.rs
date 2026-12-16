@@ -7,7 +7,7 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine,
     compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
-    create_tier0_engine, is_gemma4_gguf, is_inkling2_loop_gguf, is_qwen4exp_gguf,
+    create_tier0_engine, detect_dense_gguf_arch, is_inkling2_loop_gguf, is_qwen4exp_gguf,
     load_hf_engine_with_any_lora, load_local_model_engine,
 };
 
@@ -146,12 +146,12 @@ pub(super) fn load_serve_backend_and_receipt(
         return Ok((id, backend, receipt));
     }
 
-    let (default_id, backend) = if is_gemma4_gguf(path) {
+    let (default_id, backend) = if let Some(dense_arch) = detect_dense_gguf_arch(path) {
         let engine = Gemma4GgufEngine::open(path)?;
         let id = path
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("gemma-4")
+            .unwrap_or(dense_arch.gguf_arch_str())
             .to_string();
         (id, ServeBackend::Gemma4(Box::new(engine)))
     } else if is_qwen4exp_gguf(path) {

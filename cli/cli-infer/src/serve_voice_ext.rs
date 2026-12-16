@@ -16,7 +16,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tensvode_engine_core::CancellationToken;
-use tensvode_engine_sdk::Qwen4GenerateOptions;
+use tensvode_engine_sdk::{DenseGgufArch, Qwen4GenerateOptions};
 
 use super::{
     ChatMessage, JsonValue, ParsedAssistantOutput, ServeBackend, ext, openai_serve_json,
@@ -24,6 +24,15 @@ use super::{
 };
 
 pub(super) const GEMMA4_TURN_STOP: &str = "<turn|>";
+pub(super) const GEMMA3_TURN_STOP: &str = "<end_of_turn>";
+pub(super) const HUNYUAN_BOS: &str = "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>";
+pub(super) const HUNYUAN_SYS_END: &str =
+    "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>";
+pub(super) const HUNYUAN_USER: &str = "<\u{FF5C}hy_User\u{FF5C}>";
+pub(super) const HUNYUAN_ASST: &str = "<\u{FF5C}hy_Assistant\u{FF5C}>";
+pub(super) const HUNYUAN_EOS: &str = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>";
+pub(super) const HUNYUAN_EOS_ALT: &str = "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>";
+pub(super) const HUNYUAN_EOT: &str = "<\u{FF5C}hy_EOT\u{FF5C}>";
 pub(super) const GEMMA4_THOUGHT_OPEN_NL: &str = "<|channel>thought\n";
 pub(super) const GEMMA4_THOUGHT_OPEN: &str = "<|channel>thought";
 pub(super) const GEMMA4_THOUGHT_CLOSE: &str = "<channel|>";
@@ -81,9 +90,6 @@ pub fn is_gemma4_model_id_or_hint(model_id: &str) -> bool {
 }
 
 /// Selects whether a request should use the Gemma 4 canonical chat template.
-///
-/// Coordinator hook: add `ServeBackend::Gemma4(_) => true,` in this match when
-/// `ServeBackend::Gemma4` is wired into `openai_serve.rs`.
 #[must_use]
 pub(super) fn should_use_gemma4_template(
     backend: &ServeBackend,
@@ -91,7 +97,7 @@ pub(super) fn should_use_gemma4_template(
     request_model: Option<&str>,
 ) -> bool {
     match backend {
-        ServeBackend::Gemma4(_) => true,
+        ServeBackend::Gemma4(engine) => engine.arch() == DenseGgufArch::Gemma4,
         ServeBackend::Inkling2(_) | ServeBackend::Qwen4(_) => false,
         _ => {
             is_gemma4_model_id_or_hint(state_model_id)
@@ -104,6 +110,180 @@ pub(super) fn should_use_gemma4_template(
 pub(super) fn ensure_gemma4_stop_sequences(stops: &mut Vec<String>) {
     if !stops.iter().any(|s| s == GEMMA4_TURN_STOP) {
         stops.push(GEMMA4_TURN_STOP.to_string());
+    }
+}
+
+/// Ensures architecture-specific turn-end stop markers are present in `stop_sequences`.
+pub(super) fn ensure_backend_stop_sequences(
+    backend: &ServeBackend,
+    state_model_id: &str,
+    request_model: Option<&str>,
+    stops: &mut Vec<String>,
+) {
+    match backend {
+        ServeBackend::Gemma4(engine) => match engine.arch() {
+            DenseGgufArch::Gemma4 => ensure_gemma4_stop_sequences(stops),
+            DenseGgufArch::Gemma3 => {
+                if !stops.iter().any(|s| s == GEMMA3_TURN_STOP) {
+                    stops.push(GEMMA3_TURN_STOP.to_string());
+                }
+            }
+            DenseGgufArch::HunyuanDense => {
+                for marker in [HUNYUAN_EOS, HUNYUAN_EOS_ALT, HUNYUAN_EOT] {
+                    if !stops.iter().any(|s| s == marker) {
+                        stops.push(marker.to_string());
+                    }
+                }
+            }
+        },
+        _ if should_use_gemma4_template(backend, state_model_id, request_model) => {
+            ensure_gemma4_stop_sequences(stops);
+        }
+        _ => {}
+    }
+}
+
+/// Extracts the exact rendered Gemma 3 / TranslateGemma shared system prefix
+/// (`<start_of_turn>user\n{system}\n\n`) for dual-direction L1 prefix cache pinning.
+#[must_use]
+pub fn extract_gemma3_shared_prefix(messages: &[ChatMessage]) -> String {
+    let Some(sys) = messages
+        .first()
+        .filter(|m| m.role == "system" || m.role == "developer")
+        .map(|m| m.content.trim())
+        .filter(|s| !s.is_empty())
+    else {
+        return String::new();
+    };
+    let mut prefix = String::with_capacity(sys.len() + 32);
+    prefix.push_str("<start_of_turn>user\n");
+    prefix.push_str(sys);
+    prefix.push_str("\n\n");
+    prefix
+}
+
+/// Renders an OpenAI chat conversation into the canonical Google Gemma 3 / TranslateGemma
+/// chat template (`<start_of_turn>user\n...<end_of_turn>\n<start_of_turn>model\n`).
+///
+/// Any leading `system`/`developer` message is folded into the first `user` turn separated
+/// by `\n\n` (matching Gemma 3's two-role `user`/`model` turn grammar).
+#[must_use]
+pub fn render_gemma3_chat_prompt(messages: &[ChatMessage]) -> String {
+    let first_is_system = messages
+        .first()
+        .is_some_and(|m| m.role == "system" || m.role == "developer");
+    let sys_text = if first_is_system {
+        messages
+            .first()
+            .map(|m| m.content.trim())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let rest = if first_is_system {
+        &messages[1..]
+    } else {
+        messages
+    };
+    let mut prompt = String::with_capacity(256);
+    if rest.is_empty() {
+        if let Some(sys) = sys_text {
+            prompt.push_str("<start_of_turn>user\n");
+            prompt.push_str(sys);
+            prompt.push_str("<end_of_turn>\n");
+        }
+    } else {
+        let mut pending_sys = sys_text;
+        for msg in rest {
+            let role = match msg.role.as_str() {
+                "assistant" => "model",
+                other => other,
+            };
+            prompt.push_str("<start_of_turn>");
+            prompt.push_str(role);
+            prompt.push('\n');
+            if role == "user" {
+                if let Some(sys) = pending_sys.take() {
+                    prompt.push_str(sys);
+                    prompt.push_str("\n\n");
+                }
+            }
+            prompt.push_str(msg.content.trim());
+            prompt.push_str("<end_of_turn>\n");
+        }
+    }
+    prompt.push_str("<start_of_turn>model\n");
+    prompt
+}
+
+/// Extracts the exact rendered HunYuanDenseV1 / HY-MT1.5 system prefix
+/// (`<|hy_begin_of_sentence|>{system}<|hy_place_holder_no_3|>`) for L1 prefix cache pinning.
+#[must_use]
+pub fn extract_hunyuan_shared_prefix(messages: &[ChatMessage]) -> String {
+    let Some(sys) = messages
+        .first()
+        .filter(|m| m.role == "system" || m.role == "developer")
+        .map(|m| m.content.as_str())
+    else {
+        return String::new();
+    };
+    let mut prefix = String::with_capacity(sys.len() + 64);
+    prefix.push_str(HUNYUAN_BOS);
+    prefix.push_str(sys);
+    prefix.push_str(HUNYUAN_SYS_END);
+    prefix
+}
+
+/// Renders an OpenAI chat conversation into the official Tencent HY-MT1.5 / HunYuanDenseV1
+/// chat template (`tokenizer.chat_template` in `HY-MT1.5-1.8B.Q4_K_M.gguf`).
+#[must_use]
+pub fn render_hunyuan_chat_prompt(messages: &[ChatMessage]) -> String {
+    let first_is_system = messages
+        .first()
+        .is_some_and(|m| m.role == "system" || m.role == "developer");
+    let mut prompt = String::with_capacity(256);
+    let rest = if first_is_system {
+        prompt.push_str(&extract_hunyuan_shared_prefix(messages));
+        &messages[1..]
+    } else {
+        prompt.push_str(HUNYUAN_BOS);
+        messages
+    };
+    for msg in rest {
+        if msg.role == "assistant" {
+            prompt.push_str(HUNYUAN_ASST);
+            prompt.push_str(&msg.content);
+            prompt.push_str(HUNYUAN_EOS);
+        } else {
+            prompt.push_str(HUNYUAN_USER);
+            prompt.push_str(&msg.content);
+        }
+    }
+    prompt.push_str(HUNYUAN_ASST);
+    prompt
+}
+
+/// Renders a chat prompt using the exact canonical template for `backend`.
+#[must_use]
+pub(super) fn render_chat_prompt_for_backend(
+    backend: &ServeBackend,
+    state_model_id: &str,
+    request_model: Option<&str>,
+    messages: &[ChatMessage],
+    tools: &[JsonValue],
+    enable_thinking: Option<bool>,
+) -> String {
+    match backend {
+        ServeBackend::Inkling2(_) => ext::render_inkling2_chat_prompt_with_tools(messages, tools),
+        ServeBackend::Gemma4(engine) => match engine.arch() {
+            DenseGgufArch::Gemma4 => render_gemma4_chat_prompt(messages, tools, enable_thinking),
+            DenseGgufArch::Gemma3 => render_gemma3_chat_prompt(messages),
+            DenseGgufArch::HunyuanDense => render_hunyuan_chat_prompt(messages),
+        },
+        _ if should_use_gemma4_template(backend, state_model_id, request_model) => {
+            render_gemma4_chat_prompt(messages, tools, enable_thinking)
+        }
+        _ => ext::apply_enable_thinking(render_qwen4_chat_prompt(messages, tools), enable_thinking),
     }
 }
 
@@ -280,6 +460,13 @@ pub(super) fn extract_rendered_shared_prefix(
     if matches!(backend, ServeBackend::Inkling2(_)) {
         return extract_inkling2_shared_prefix(messages, tools);
     }
+    if let ServeBackend::Gemma4(engine) = backend {
+        return match engine.arch() {
+            DenseGgufArch::Gemma4 => extract_gemma4_shared_prefix(messages, tools, enable_thinking),
+            DenseGgufArch::Gemma3 => extract_gemma3_shared_prefix(messages),
+            DenseGgufArch::HunyuanDense => extract_hunyuan_shared_prefix(messages),
+        };
+    }
     if should_use_gemma4_template(backend, state_model_id, request_model) {
         return extract_gemma4_shared_prefix(messages, tools, enable_thinking);
     }
@@ -298,10 +485,18 @@ pub(super) fn parse_assistant_output_with_gemma4(
     let mut text = raw_text.to_string();
     let mut stopped_by_seq = false;
 
-    let builtin_pos = ["<|im_end|>", "<|endoftext|>", GEMMA4_TURN_STOP]
-        .iter()
-        .filter_map(|marker| text.find(marker))
-        .min();
+    let builtin_pos = [
+        "<|im_end|>",
+        "<|endoftext|>",
+        GEMMA4_TURN_STOP,
+        GEMMA3_TURN_STOP,
+        HUNYUAN_EOS,
+        HUNYUAN_EOS_ALT,
+        HUNYUAN_EOT,
+    ]
+    .iter()
+    .filter_map(|marker| text.find(marker))
+    .min();
     let custom_pos = stop_sequences
         .iter()
         .filter(|s| !s.is_empty())

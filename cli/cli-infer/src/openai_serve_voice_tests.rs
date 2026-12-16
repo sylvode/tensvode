@@ -772,3 +772,54 @@ fn voice_tier0_cancellation_token_bridge_aborts_immediately() {
     assert_eq!(deltas_seen, 1);
     assert!(mid_tok.is_cancelled());
 }
+
+#[test]
+fn voice_gemma3_and_hunyuan_templates_shared_prefix_and_stop_parsing() {
+    let msgs = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: "Translate Chinese to English.".to_string(),
+            name: None,
+            tool_calls: Vec::new(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: "Hello".to_string(),
+            name: None,
+            tool_calls: Vec::new(),
+        },
+    ];
+    let g3_prompt = render_gemma3_chat_prompt(&msgs);
+    let g3_prefix = extract_gemma3_shared_prefix(&msgs);
+    assert_eq!(
+        g3_prompt,
+        "<start_of_turn>user\nTranslate Chinese to English.\n\nHello<end_of_turn>\n<start_of_turn>model\n"
+    );
+    assert_eq!(
+        g3_prefix,
+        "<start_of_turn>user\nTranslate Chinese to English.\n\n"
+    );
+    assert!(g3_prompt.starts_with(&g3_prefix));
+
+    let hy_prompt = render_hunyuan_chat_prompt(&msgs);
+    let hy_prefix = extract_hunyuan_shared_prefix(&msgs);
+    let bos = "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>";
+    let sys_end = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>";
+    let usr = "<\u{FF5C}hy_User\u{FF5C}>";
+    let asst = "<\u{FF5C}hy_Assistant\u{FF5C}>";
+    let eos = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>";
+    assert_eq!(
+        hy_prefix,
+        format!("{bos}Translate Chinese to English.{sys_end}")
+    );
+    assert_eq!(hy_prompt, format!("{hy_prefix}{usr}Hello{asst}"));
+    assert!(hy_prompt.starts_with(&hy_prefix));
+
+    let p_g3 = parse_assistant_output("Good morning!<end_of_turn>extra", &[], false, "length");
+    assert_eq!(p_g3.content, "Good morning!");
+    assert_eq!(p_g3.finish_reason, "stop");
+
+    let p_hy = parse_assistant_output(&format!("Good morning!{eos}extra"), &[], false, "length");
+    assert_eq!(p_hy.content, "Good morning!");
+    assert_eq!(p_hy.finish_reason, "stop");
+}

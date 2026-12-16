@@ -20,12 +20,19 @@ use tensvode_engine_sdk::Qwen4GenerateOptions;
 
 use super::{
     BackendGenerateOutput, ChatMessage, JsonValue, ParsedAssistantOutput, ServeBackend,
-    ServerState, ToolCallSpec, ext, extract_shared_prefix, parse_assistant_output, parse_json,
-    render_qwen4_chat_prompt, route_admission, serve_security, serve_voice_ext,
-    write_http_response, write_json_string,
+    ServerState, ToolCallSpec, extract_shared_prefix, parse_assistant_output, parse_json,
+    route_admission, serve_security, serve_voice_ext, write_http_response, write_json_string,
 };
 
-const BUILTIN_STOP_MARKERS: [&str; 3] = ["<|im_end|>", "<|endoftext|>", "<turn|>"];
+const BUILTIN_STOP_MARKERS: [&str; 7] = [
+    "<|im_end|>",
+    "<|endoftext|>",
+    "<turn|>",
+    "<end_of_turn>",
+    "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>",
+    "<\u{FF5C}hy_end\u{2581}of\u{2581}sentence\u{FF5C}>",
+    "<\u{FF5C}hy_EOT\u{FF5C}>",
+];
 const THINK_OPEN_TAGS: [&str; 3] = ["<think>", "<|channel>thought\n", "<|channel>thought"];
 const THINK_CLOSE_TAGS: [&str; 2] = ["</think>", "<channel|>"];
 
@@ -409,22 +416,16 @@ fn render_prompt_for_backend(
     state_model_id: &str,
     req: &AnthropicMessagesRequest,
 ) -> (String, bool) {
+    let prompt = serve_voice_ext::render_chat_prompt_for_backend(
+        backend,
+        state_model_id,
+        req.model.as_deref(),
+        &req.messages,
+        &req.tools,
+        req.enable_thinking,
+    );
     let use_gemma4 =
         serve_voice_ext::should_use_gemma4_template(backend, state_model_id, req.model.as_deref());
-    let prompt = match backend {
-        ServeBackend::Inkling2(_) => {
-            ext::render_inkling2_chat_prompt_with_tools(&req.messages, &req.tools)
-        }
-        _ if use_gemma4 => serve_voice_ext::render_gemma4_chat_prompt(
-            &req.messages,
-            &req.tools,
-            req.enable_thinking,
-        ),
-        _ => ext::apply_enable_thinking(
-            render_qwen4_chat_prompt(&req.messages, &req.tools),
-            req.enable_thinking,
-        ),
-    };
     (prompt, use_gemma4)
 }
 
@@ -643,9 +644,13 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
     gen_opts.top_p = req.top_p;
     gen_opts.stop_sequences = req.stop_sequences.clone();
     gen_opts.think_budget_tokens = req.think_budget_tokens;
-    if use_gemma4 {
-        serve_voice_ext::ensure_gemma4_stop_sequences(&mut gen_opts.stop_sequences);
-    }
+    let _ = use_gemma4;
+    serve_voice_ext::ensure_backend_stop_sequences(
+        &snap.backend,
+        &state.model_id,
+        req.model.as_deref(),
+        &mut gen_opts.stop_sequences,
+    );
     let exec_hints = serve_voice_ext::ServeExecutionHints {
         shared_prefix_hint: (!rendered_shared_prefix.is_empty()).then_some(rendered_shared_prefix),
         cancel: None,

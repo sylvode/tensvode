@@ -17,8 +17,8 @@ use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
 
 use super::{
     BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, ToolCallSpec,
-    parse_json, parse_tool_call_json, render_inkling2_chat_prompt, render_qwen4_chat_prompt,
-    route_admission, write_http_response, write_json_error, write_json_string,
+    parse_json, parse_tool_call_json, render_inkling2_chat_prompt, route_admission,
+    write_http_response, write_json_error, write_json_string,
 };
 
 pub(super) fn validate_json_schema_node(v: &JsonValue) -> Result<(), String> {
@@ -928,18 +928,14 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
             }
         };
     let req_model = root.get("model").and_then(JsonValue::as_str);
-    let use_gemma4 = super::serve_voice_ext::should_use_gemma4_template(
+    let prompt = super::serve_voice_ext::render_chat_prompt_for_backend(
         &snap_resp.backend,
         &state.model_id,
         req_model,
+        &messages,
+        &[],
+        enable_thinking,
     );
-    let prompt = match &snap_resp.backend {
-        ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
-        _ if use_gemma4 => {
-            super::serve_voice_ext::render_gemma4_chat_prompt(&messages, &[], enable_thinking)
-        }
-        _ => apply_enable_thinking(render_qwen4_chat_prompt(&messages, &[]), enable_thinking),
-    };
     let rendered_shared_prefix = super::extract_shared_prefix(
         &snap_resp.backend,
         &state.model_id,
@@ -974,9 +970,12 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.json_grammar = json_grammar;
     opts.json_schema = json_schema;
-    if use_gemma4 {
-        super::serve_voice_ext::ensure_gemma4_stop_sequences(&mut opts.stop_sequences);
-    }
+    super::serve_voice_ext::ensure_backend_stop_sequences(
+        &snap_resp.backend,
+        &state.model_id,
+        req_model,
+        &mut opts.stop_sequences,
+    );
     if !rendered_shared_prefix.is_empty() {
         opts.shared_prefix_hint = Some(rendered_shared_prefix);
     }

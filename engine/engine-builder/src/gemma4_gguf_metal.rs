@@ -12,8 +12,9 @@ mod imp {
     use tensvode_core_types::{DeviceId, TokenId};
     use tensvode_loader_gguf::ShardedGgufReader;
     use tensvode_metal_core::{
-        GEMMA4_MAX_PREFILL_BATCH, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4PrefixSnapshot,
-        Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig, MetalResidentGemma4Session,
+        GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
+        Gemma4PrefixSnapshot, Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig,
+        MetalResidentGemma4Session,
     };
 
     use crate::gemma4_gguf::{
@@ -227,6 +228,17 @@ mod imp {
                         .and_then(|v| v.first().copied())
                         .unwrap_or(1.0_f32);
 
+                let (post_attention_norm, post_ffw_norm) = if meta.arch_math.use_post_norms {
+                    (
+                        load_1d_f32_required(
+                            reader,
+                            &format!("blk.{l}.post_attention_norm.weight"),
+                        )?,
+                        load_1d_f32_required(reader, &format!("blk.{l}.post_ffw_norm.weight"))?,
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 layers.push(Gemma4LayerUpload {
                     attn_norm: load_1d_f32_required(reader, &format!("blk.{l}.attn_norm.weight"))?,
                     wq,
@@ -238,18 +250,12 @@ mod imp {
                         &format!("blk.{l}.attn_q_norm.weight"),
                     )?,
                     attn_k_norm,
-                    post_attention_norm: load_1d_f32_required(
-                        reader,
-                        &format!("blk.{l}.post_attention_norm.weight"),
-                    )?,
+                    post_attention_norm,
                     ffn_norm: load_1d_f32_required(reader, &format!("blk.{l}.ffn_norm.weight"))?,
                     ffn_gate,
                     ffn_up,
                     ffn_down,
-                    post_ffw_norm: load_1d_f32_required(
-                        reader,
-                        &format!("blk.{l}.post_ffw_norm.weight"),
-                    )?,
+                    post_ffw_norm,
                     inp_gate,
                     proj,
                     post_norm,
@@ -278,6 +284,15 @@ mod imp {
                     final_logit_softcapping: meta.final_logit_softcapping,
                     max_seq_len: meta.effective_max_seq_len,
                     rope_freqs_global: meta.rope_freqs_global.clone(),
+                    arch_params: Gemma4ArchParams {
+                        embed_scale: meta.arch_math.embed_scale,
+                        attn_scale: meta.arch_math.attn_scale,
+                        use_v_norm: meta.arch_math.use_v_norm,
+                        qk_norm_after_rope: meta.arch_math.qk_norm_after_rope,
+                        use_post_norms: meta.arch_math.use_post_norms,
+                        use_swiglu: meta.arch_math.use_swiglu,
+                        rope_scaling_factor_global: meta.arch_math.rope_scaling_factor_global,
+                    },
                 },
                 token_embd,
                 output_head,
@@ -386,8 +401,7 @@ mod imp {
             opts: &Qwen4GenerateOptions,
             cancel: Option<&AtomicBool>,
             tokenizer: &dyn Tokenizer,
-            eos_token: TokenId,
-            turn_end_token: Option<TokenId>,
+            stop_tokens: &[TokenId],
             ple_cache: Option<&PleTokenCache>,
             reader: &ShardedGgufReader,
             load_ms: f64,
@@ -663,7 +677,7 @@ mod imp {
                     t_first_tok = Some(Instant::now());
                 }
 
-                if next_tok == eos_token || Some(next_tok) == turn_end_token {
+                if stop_tokens.contains(&next_tok) {
                     finish_reason = "stop";
                     break;
                 }
@@ -814,8 +828,7 @@ mod imp {
             _opts: &Qwen4GenerateOptions,
             _cancel: Option<&AtomicBool>,
             _tokenizer: &dyn Tokenizer,
-            _eos_token: TokenId,
-            _turn_end_token: Option<TokenId>,
+            _stop_tokens: &[TokenId],
             _ple_cache: Option<&PleTokenCache>,
             _reader: &ShardedGgufReader,
             _load_ms: f64,
@@ -834,8 +847,8 @@ pub(crate) use imp::Gemma4MetalDriver;
 #[allow(clippy::unwrap_used)]
 mod tests {
     use tensvode_metal_core::{
-        Gemma4LayerUpload, Gemma4ModelUpload, Gemma4QuantKind, Gemma4QuantMatrixUpload,
-        Gemma4ResidentConfig, MetalResidentGemma4Session,
+        Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4QuantKind,
+        Gemma4QuantMatrixUpload, Gemma4ResidentConfig, MetalResidentGemma4Session,
     };
 
     fn synth_mat(in_dim: usize, out_dim: usize, seed: usize, sc: f32) -> Gemma4QuantMatrixUpload {
@@ -897,6 +910,7 @@ mod tests {
                 final_logit_softcapping: 30.0,
                 max_seq_len: 128,
                 rope_freqs_global: None,
+                arch_params: Gemma4ArchParams::gemma4(),
             },
             token_embd: synth_mat(h, v, 99, 0.05),
             output_head: None,

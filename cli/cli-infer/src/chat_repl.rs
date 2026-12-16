@@ -10,9 +10,9 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::{
-    Gemma4GgufEngine, Inkling2ChatSession, Inkling2GgufEngine, Qwen4ExpGgufEngine,
-    Qwen4GenerateOptions, format_inkling2_turn_prompt, is_gemma4_gguf, is_inkling2_loop_gguf,
-    is_qwen4exp_gguf, load_local_model_engine,
+    DenseGgufArch, Gemma4GgufEngine, Inkling2ChatSession, Inkling2GgufEngine, Qwen4ExpGgufEngine,
+    Qwen4GenerateOptions, detect_dense_gguf_arch, format_inkling2_turn_prompt,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, load_local_model_engine,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -85,7 +85,7 @@ impl ChatBackend {
                 load_ms,
             ));
         }
-        if is_gemma4_gguf(model_path) {
+        if let Some(arch) = detect_dense_gguf_arch(model_path) {
             let engine = Gemma4GgufEngine::open(model_path)?;
             let load_ms = t0.elapsed().as_secs_f64() * 1000.0;
             return Ok((
@@ -94,7 +94,7 @@ impl ChatBackend {
                     history: Vec::new(),
                     system_prompt: "You are a concise, accurate assistant.".to_string(),
                 },
-                "gemma4",
+                arch.gguf_arch_str(),
                 load_ms,
             ));
         }
@@ -227,21 +227,72 @@ impl ChatBackend {
                 history,
                 system_prompt,
             } => {
-                let mut prompt = format!("<|turn>system\n{system_prompt}<turn|>\n");
-                for (u, a) in history.iter() {
-                    prompt.push_str("<|turn>user\n");
-                    prompt.push_str(u);
-                    prompt.push_str("<turn|>\n<|turn>model\n");
-                    prompt.push_str(a);
-                    prompt.push_str("<turn|>\n");
-                }
-                prompt.push_str("<|turn>user\n");
-                prompt.push_str(user_text);
-                prompt.push_str("<turn|>\n<|turn>model\n");
+                let (prompt, shared_prefix, stop_seq) = match engine.arch() {
+                    DenseGgufArch::Gemma4 => {
+                        let sys_pfx = format!("<|turn>system\n{system_prompt}<turn|>\n");
+                        let mut p = sys_pfx.clone();
+                        for (u, a) in history.iter() {
+                            p.push_str("<|turn>user\n");
+                            p.push_str(u);
+                            p.push_str("<turn|>\n<|turn>model\n");
+                            p.push_str(a);
+                            p.push_str("<turn|>\n");
+                        }
+                        p.push_str("<|turn>user\n");
+                        p.push_str(user_text);
+                        p.push_str("<turn|>\n<|turn>model\n");
+                        (p, sys_pfx, "<turn|>".to_string())
+                    }
+                    DenseGgufArch::Gemma3 => {
+                        let sys_pfx = format!("<start_of_turn>user\n{system_prompt}\n\n");
+                        let mut p = String::new();
+                        let mut sys_used = false;
+                        for (u, a) in history.iter() {
+                            if !sys_used {
+                                p.push_str(&sys_pfx);
+                                sys_used = true;
+                            } else {
+                                p.push_str("<start_of_turn>user\n");
+                            }
+                            p.push_str(u);
+                            p.push_str("<end_of_turn>\n<start_of_turn>model\n");
+                            p.push_str(a);
+                            p.push_str("<end_of_turn>\n");
+                        }
+                        if !sys_used {
+                            p.push_str(&sys_pfx);
+                        } else {
+                            p.push_str("<start_of_turn>user\n");
+                        }
+                        p.push_str(user_text);
+                        p.push_str("<end_of_turn>\n<start_of_turn>model\n");
+                        (p, sys_pfx, "<end_of_turn>".to_string())
+                    }
+                    DenseGgufArch::HunyuanDense => {
+                        let bos = "<\u{FF5C}hy_begin\u{2581}of\u{2581}sentence\u{FF5C}>";
+                        let sys_end = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}3\u{FF5C}>";
+                        let usr = "<\u{FF5C}hy_User\u{FF5C}>";
+                        let asst = "<\u{FF5C}hy_Assistant\u{FF5C}>";
+                        let eos = "<\u{FF5C}hy_place\u{2581}holder\u{2581}no\u{2581}2\u{FF5C}>";
+                        let sys_pfx = format!("{bos}{system_prompt}{sys_end}");
+                        let mut p = sys_pfx.clone();
+                        for (u, a) in history.iter() {
+                            p.push_str(usr);
+                            p.push_str(u);
+                            p.push_str(asst);
+                            p.push_str(a);
+                            p.push_str(eos);
+                        }
+                        p.push_str(usr);
+                        p.push_str(user_text);
+                        p.push_str(asst);
+                        (p, sys_pfx, eos.to_string())
+                    }
+                };
                 let opts = Qwen4GenerateOptions {
                     max_tokens,
-                    shared_prefix_hint: Some(format!("<|turn>system\n{system_prompt}<turn|>\n")),
-                    stop_sequences: vec!["<turn|>".to_string()],
+                    shared_prefix_hint: Some(shared_prefix),
+                    stop_sequences: vec![stop_seq],
                     ..Qwen4GenerateOptions::default()
                 };
                 let mut cb = |delta: &str| -> CoreResult<()> {
