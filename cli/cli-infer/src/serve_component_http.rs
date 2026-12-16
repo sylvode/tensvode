@@ -1,4 +1,4 @@
-//! Read-only `/v1/components/plans` preview and idempotent `/v1/jobs` HTTP routes (`A3.10`, Spec §11.2).
+//! Read-only `/v1/components/plans` preview and idempotent `/v1/jobs` HTTP routes (`A3.10`, Spec Section 11.2).
 //!
 //! Delegates directly to `tensvode_engine_sdk::DiyActionEngine` so HTTP, CLI, and SDK share
 //! byte-identical `semantic_digest`, readiness gating (`MetadataOnly` / unbound ops blocked),
@@ -61,6 +61,7 @@ struct JobRecord {
     job_id: String,
     tenant: String,
     idempotency_key: String,
+    execution_mode: &'static str,
     plan_id: String,
     semantic_digest: String,
     status: JobStatus,
@@ -75,6 +76,9 @@ impl JobRecord {
         write_json_string(&mut out, &self.idempotency_key);
         out.push_str(",\"job_id\":");
         write_json_string(&mut out, &self.job_id);
+        out.push_str(",\"mode\":");
+        write_json_string(&mut out, self.execution_mode);
+        out.push_str(",\"persistence\":\"in_memory_ephemeral\"");
         out.push_str(",\"plan_id\":");
         write_json_string(&mut out, &self.plan_id);
         out.push_str(",\"poll_url\":");
@@ -92,11 +96,15 @@ impl JobRecord {
     }
 }
 
-/// Thread-safe idempotent job store owned by `ServerState`.
+/// Thread-safe ephemeral in-memory idempotent job store owned by `ServerState`.
+///
+/// Job records and idempotency bindings live only in process memory for the lifetime of the
+/// server process and are NOT persisted across restarts (`"persistence": "in_memory_ephemeral"`).
 pub(super) struct ComponentJobStore {
     next_seq: AtomicU64,
     jobs: RwLock<BTreeMap<String, JobRecord>>,
-    idempotency_index: RwLock<BTreeMap<(String, String), (String, String)>>, // (tenant, key) -> (job_id, digest)
+    // (tenant, idempotency_key) -> (job_id, "<semantic_digest>|mode=<plan|execute>")
+    idempotency_index: RwLock<BTreeMap<(String, String), (String, String)>>,
     executor: RwLock<Option<ComponentJobExecutor>>,
 }
 
@@ -410,7 +418,14 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
     };
 
     let plan_src = parsed.get("plan").unwrap_or(&parsed);
-    let is_plan_only = is_plan_only_request(&parsed) || is_plan_only_request(plan_src);
+    let is_plan_only = match parse_job_execution_mode(&parsed, plan_src) {
+        Ok(flag) => flag,
+        Err(e) => {
+            write_json_error(stream, 400, "Bad Request", &e, "invalid_request_error");
+            return;
+        }
+    };
+    let execution_mode = if is_plan_only { "plan" } else { "execute" };
     let req = match parse_diy_request_from_json(plan_src) {
         Ok(r) => r,
         Err(e) => {
@@ -426,6 +441,7 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
 
     let tenant = plan.request.tenant.clone();
     let idx_key = (tenant.clone(), idem_key.to_string());
+    let idempotency_digest = format!("{}|mode={execution_mode}", plan.semantic_digest);
     let mut idem_guard = match state.component_jobs.idempotency_index.write() {
         Ok(g) => g,
         Err(_) => {
@@ -440,12 +456,11 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
         }
     };
     if let Some((existing_id, existing_digest)) = idem_guard.get(&idx_key) {
-        if existing_digest != &plan.semantic_digest {
+        if existing_digest != &idempotency_digest {
             let mut err_msg = String::new();
             let _ = write!(
                 err_msg,
-                "idempotency_key `{idem_key}` already bound to digest `{existing_digest}`, got `{}`",
-                plan.semantic_digest
+                "idempotency_key `{idem_key}` already bound to `{existing_digest}`, got `{idempotency_digest}` (plan/execute mode and semantic_digest must match)"
             );
             write_json_error(stream, 409, "Conflict", &err_msg, "idempotency_conflict");
             return;
@@ -534,15 +549,16 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
         job_id: job_id.clone(),
         tenant,
         idempotency_key: idem_key.to_string(),
+        execution_mode,
         plan_id: plan.plan_id,
-        semantic_digest: plan.semantic_digest.clone(),
+        semantic_digest: plan.semantic_digest,
         status,
         receipt,
     };
     let json = rec.to_canonical_json();
     if let Ok(mut jobs_guard) = state.component_jobs.jobs.write() {
         jobs_guard.insert(job_id.clone(), rec);
-        idem_guard.insert(idx_key, (job_id, plan.semantic_digest));
+        idem_guard.insert(idx_key, (job_id, idempotency_digest));
     }
     write_http_response(
         stream,
@@ -551,6 +567,25 @@ fn handle_submit_job(body: &[u8], stream: &mut TcpStream, state: &ServerState) {
         "application/json",
         json.as_bytes(),
     );
+}
+
+fn parse_job_execution_mode(outer: &JsonValue, inner: &JsonValue) -> Result<bool, String> {
+    for obj in [outer, inner] {
+        if let Some(mode_val) = obj.get("mode") {
+            let Some(m) = mode_val.as_str() else {
+                return Err("`mode` must be a string (`plan`, `preview`, or `execute`)".to_string());
+            };
+            if !(m.eq_ignore_ascii_case("plan")
+                || m.eq_ignore_ascii_case("preview")
+                || m.eq_ignore_ascii_case("execute"))
+            {
+                return Err(format!(
+                    "unsupported `mode` value `{m}` (expected `plan`, `preview`, or `execute`)"
+                ));
+            }
+        }
+    }
+    Ok(is_plan_only_request(outer) || is_plan_only_request(inner))
 }
 
 fn is_plan_only_request(obj: &JsonValue) -> bool {
@@ -603,7 +638,13 @@ fn handle_get_job(job_id: &str, stream: &mut TcpStream, state: &ServerState) {
             let json = rec.to_canonical_json();
             write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
         }
-        None => write_json_error(stream, 404, "Not Found", "job_id not found", "not_found"),
+        None => write_json_error(
+            stream,
+            404,
+            "Not Found",
+            "job_id not found in ephemeral in-memory job store (jobs do not persist across server restarts)",
+            "not_found",
+        ),
     }
 }
 
@@ -636,7 +677,13 @@ fn handle_cancel_job(job_id: &str, stream: &mut TcpStream, state: &ServerState) 
             let json = rec.to_canonical_json();
             write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
         }
-        None => write_json_error(stream, 404, "Not Found", "job_id not found", "not_found"),
+        None => write_json_error(
+            stream,
+            404,
+            "Not Found",
+            "job_id not found in ephemeral in-memory job store (jobs do not persist across server restarts)",
+            "not_found",
+        ),
     }
 }
 
@@ -879,6 +926,147 @@ mod tv12_http_tests {
             http_call(&state, "GET", &format!("/v1/jobs/{fail_id}"), "");
         assert_eq!(st_poll_fail, 200);
         assert!(body_poll_fail.contains("\"status\":\"failed\""));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tv12_idempotency_binds_plan_vs_execute_mode_and_ephemeral_persistence_scope() {
+        let base = std::env::temp_dir().join(format!("tv12_mode_idem_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let parent_file = base.join("readable.gguf");
+        let raw_parent = b"TV12_MODE_IDEM_PARENT_V1";
+        fs::write(&parent_file, raw_parent).unwrap();
+        let parent_sha = sha256_hex(raw_parent);
+        let plan_json = format!(
+            r#"{{"tenant":"default","parent_path":"{}","parent_digest":"{parent_sha}","parent_bytes":{},"readiness":"Executable","data_domain":"calibration","action":{{"kind":"component.materialize","output_format":"gguf_v3","include_inverse":true}}}}"#,
+            parent_file.display(),
+            raw_parent.len()
+        );
+
+        let state = make_state();
+
+        // 1. Submit mode="plan" with idempotency_key="k1" -> 202 planned + explicit ephemeral persistence.
+        let plan_body = format!(r#"{{"idempotency_key":"k1","mode":"plan","plan":{plan_json}}}"#);
+        let (st_p1, body_p1) = http_call(&state, "POST", "/v1/jobs", &plan_body);
+        assert_eq!(st_p1, 202, "expected 202 for plan: {body_p1}");
+        let j_p1 = parse_json(&body_p1).unwrap();
+        assert_eq!(
+            j_p1.get("status").and_then(JsonValue::as_str),
+            Some("planned")
+        );
+        assert_eq!(j_p1.get("mode").and_then(JsonValue::as_str), Some("plan"));
+        assert_eq!(
+            j_p1.get("persistence").and_then(JsonValue::as_str),
+            Some("in_memory_ephemeral")
+        );
+        let plan_job_id = j_p1
+            .get("job_id")
+            .and_then(JsonValue::as_str)
+            .unwrap()
+            .to_string();
+
+        // 2. Repeating mode="plan" with idempotency_key="k1" MUST replay idempotently.
+        let (st_p2, body_p2) = http_call(&state, "POST", "/v1/jobs", &plan_body);
+        assert_eq!(st_p2, 202, "expected idempotent 202 replay: {body_p2}");
+        assert_eq!(
+            body_p1, body_p2,
+            "identical plan replay must return exact same record"
+        );
+
+        // 3. Switching from mode="plan" to explicit mode="execute" with idempotency_key="k1"
+        //    MUST return 409 Conflict (`idempotency_conflict`) instead of replaying `planned`.
+        let exec_explicit =
+            format!(r#"{{"idempotency_key":"k1","mode":"execute","plan":{plan_json}}}"#);
+        let (st_c1, body_c1) = http_call(&state, "POST", "/v1/jobs", &exec_explicit);
+        assert_eq!(
+            st_c1, 409,
+            "switching plan -> explicit execute with same key must return 409: {body_c1}"
+        );
+        assert!(
+            body_c1.contains("\"idempotency_conflict\""),
+            "got: {body_c1}"
+        );
+        assert!(!body_c1.contains(&plan_job_id));
+
+        // 4. Switching from mode="plan" to default execute (omitted mode) with idempotency_key="k1"
+        //    MUST also return 409 Conflict (`idempotency_conflict`).
+        let exec_default = format!(r#"{{"idempotency_key":"k1","plan":{plan_json}}}"#);
+        let (st_c2, body_c2) = http_call(&state, "POST", "/v1/jobs", &exec_default);
+        assert_eq!(
+            st_c2, 409,
+            "switching plan -> default execute with same key must return 409: {body_c2}"
+        );
+        assert!(
+            body_c2.contains("\"idempotency_conflict\""),
+            "got: {body_c2}"
+        );
+
+        // 5. Reverse direction: mode="execute" (bound executor) with idempotency_key="k2"
+        //    completes, replays idempotently on execute, and conflicts (409) when switched to plan.
+        let out_file = base.join("materialized_k2.gguf");
+        let out_bytes = b"TV12_K2_MATERIALIZED_BYTES";
+        let out_for_exec = out_file.clone();
+        state.component_jobs.set_executor(Arc::new(move |plan| {
+            fs::write(&out_for_exec, out_bytes)
+                .map_err(|e| tensvode_core_error::CoreError::IoError(e.to_string()))?;
+            Ok((
+                out_for_exec.clone(),
+                Some(plan.request.parent_digest.clone()),
+            ))
+        }));
+        let k2_exec = format!(r#"{{"idempotency_key":"k2","mode":"execute","plan":{plan_json}}}"#);
+        let (st_e1, body_e1) = http_call(&state, "POST", "/v1/jobs", &k2_exec);
+        assert_eq!(st_e1, 202, "execute k2 failed: {body_e1}");
+        let j_e1 = parse_json(&body_e1).unwrap();
+        assert_eq!(
+            j_e1.get("status").and_then(JsonValue::as_str),
+            Some("completed")
+        );
+        assert_eq!(
+            j_e1.get("mode").and_then(JsonValue::as_str),
+            Some("execute")
+        );
+        assert_eq!(
+            j_e1.get("persistence").and_then(JsonValue::as_str),
+            Some("in_memory_ephemeral")
+        );
+        let (st_e2, body_e2) = http_call(&state, "POST", "/v1/jobs", &k2_exec);
+        assert_eq!(st_e2, 202);
+        assert_eq!(body_e1, body_e2);
+
+        let k2_plan = format!(r#"{{"idempotency_key":"k2","mode":"plan","plan":{plan_json}}}"#);
+        let (st_c3, body_c3) = http_call(&state, "POST", "/v1/jobs", &k2_plan);
+        assert_eq!(
+            st_c3, 409,
+            "switching execute -> plan with same key must return 409: {body_c3}"
+        );
+        assert!(
+            body_c3.contains("\"idempotency_conflict\""),
+            "got: {body_c3}"
+        );
+
+        // 6. Simulated restart (fresh in-memory ServerState) -> 404 explicitly states ephemeral scope.
+        let restarted = make_state();
+        let (st_404_get, body_404_get) =
+            http_call(&restarted, "GET", &format!("/v1/jobs/{plan_job_id}"), "");
+        assert_eq!(st_404_get, 404);
+        assert!(
+            body_404_get.contains("ephemeral in-memory"),
+            "404 GET must explain ephemeral in-memory store scope: {body_404_get}"
+        );
+        let (st_404_cancel, body_404_cancel) = http_call(
+            &restarted,
+            "POST",
+            &format!("/v1/jobs/{plan_job_id}/cancel"),
+            "",
+        );
+        assert_eq!(st_404_cancel, 404);
+        assert!(
+            body_404_cancel.contains("ephemeral in-memory"),
+            "404 cancel must explain ephemeral in-memory store scope: {body_404_cancel}"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

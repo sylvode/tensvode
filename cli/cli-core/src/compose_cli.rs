@@ -36,6 +36,7 @@ use crate::component_cli::{
     is_materialized_component_bundle, run_compose_apply, run_compose_undo,
     verify_materialized_component_bundle,
 };
+use crate::component_safety::{OutputAliasGuard, write_bytes_synced};
 
 /// Dispatches `tv compose <inspect|validate|diff|compile|compare|apply|undo|verify|families|adapt> ...`.
 pub fn execute_tv_compose(args: &[String]) -> CoreResult<String> {
@@ -84,23 +85,27 @@ fn run_adapt(args: &[String]) -> CoreResult<String> {
             "tv compose adapt requires --input <path>",
         ))?;
     let out = flag_val(args, "--out");
+    guard_optional_output_file(out, &[Path::new(input)])?;
     let report = auto_adapt_model_path(Path::new(input))?;
     let json = report.to_canonical_json();
     write_optional_out(out, &json)?;
     Ok(json)
 }
 
+fn guard_optional_output_file(out_path: Option<&str>, inputs: &[&Path]) -> CoreResult<()> {
+    let Some(p) = out_path else {
+        return Ok(());
+    };
+    let mut guard = OutputAliasGuard::new();
+    for inp in inputs {
+        guard.add_input_path(inp)?;
+    }
+    guard.guard_output_file(Path::new(p))
+}
+
 fn write_optional_out(out_path: Option<&str>, content: &str) -> CoreResult<()> {
     if let Some(p) = out_path {
-        let path = Path::new(p);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", parent.display())))?;
-            }
-        }
-        fs::write(path, content)
-            .map_err(|e| CoreError::IoError(format!("write {}: {e}", path.display())))?;
+        write_bytes_synced(Path::new(p), content.as_bytes())?;
     }
     Ok(())
 }
@@ -108,6 +113,7 @@ fn write_optional_out(out_path: Option<&str>, content: &str) -> CoreResult<()> {
 fn run_inspect(args: &[String]) -> CoreResult<String> {
     let model = flag_val(args, "--model").unwrap_or("tier0");
     let out = flag_val(args, "--out");
+    guard_optional_output_file(out, &[Path::new(model)])?;
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model, &env)?;
 
@@ -285,6 +291,7 @@ fn run_validate(args: &[String]) -> CoreResult<String> {
         "tv compose validate requires --spec <json|toml>",
     ))?;
     let report_path = flag_val(args, "--report");
+    guard_optional_output_file(report_path, &[Path::new(spec_path)])?;
     let env = EnvSnapshot::capture_from_process();
     let (graph, _) = load_spec_from_manifest(spec_path, &env)?;
     let verified = verify_graph(&graph)?;
@@ -319,6 +326,7 @@ fn run_diff(args: &[String]) -> CoreResult<String> {
         "tv compose diff requires --candidate <spec>",
     ))?;
     let out = flag_val(args, "--out");
+    guard_optional_output_file(out, &[Path::new(base_path), Path::new(cand_path)])?;
     let env = EnvSnapshot::capture_from_process();
     let (base_g, _) = load_spec_from_manifest(base_path, &env)?;
     let (cand_g, _) = load_spec_from_manifest(cand_path, &env)?;
@@ -376,6 +384,12 @@ fn run_compile(args: &[String]) -> CoreResult<String> {
     let backend_arg = flag_val(args, "--backend").unwrap_or("cpu");
     let out_dir = flag_val(args, "--out");
     let allow_fallback = args.iter().any(|a| a == "--allow-fallback");
+    if let Some(dir) = out_dir {
+        let p = Path::new(dir).join("plan_receipt.json");
+        let mut guard = OutputAliasGuard::new();
+        guard.add_input_path(Path::new(spec_path))?;
+        guard.guard_output_file(&p)?;
+    }
 
     let env = EnvSnapshot::capture_from_process();
     let (graph, _) = load_spec_from_manifest(spec_path, &env)?;
@@ -456,7 +470,8 @@ fn is_real_model_artifact_path(spec: &str) -> bool {
 struct CompareProtocol {
     require_logits: bool,
     require_final_hidden: bool,
-    require_routing: bool,
+    compare_routing_ids: bool,
+    compare_routing_weights: bool,
     max_abs_tol: f32,
     candidate_perturbation_gate: f32,
     cases_override: Option<Vec<Vec<u32>>>,
@@ -467,11 +482,37 @@ impl Default for CompareProtocol {
         Self {
             require_logits: true,
             require_final_hidden: true,
-            require_routing: true,
+            compare_routing_ids: true,
+            compare_routing_weights: true,
             max_abs_tol: 1e-5,
             candidate_perturbation_gate: 0.0,
             cases_override: None,
         }
+    }
+}
+
+fn read_protocol_bool_pair(doc: &DocValue, key_a: &str, key_b: &str) -> CoreResult<Option<bool>> {
+    let va = match doc.get(key_a) {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or(CoreError::Config("protocol toggle field must be boolean"))?,
+        ),
+    };
+    let vb = match doc.get(key_b) {
+        None => None,
+        Some(v) => Some(
+            v.as_bool()
+                .ok_or(CoreError::Config("protocol toggle field must be boolean"))?,
+        ),
+    };
+    match (va, vb) {
+        (Some(a), Some(b)) if a != b => Err(CoreError::Config(
+            "conflicting boolean protocol flags in compare protocol",
+        )),
+        (Some(a), _) => Ok(Some(a)),
+        (None, Some(b)) => Ok(Some(b)),
+        (None, None) => Ok(None),
     }
 }
 
@@ -516,6 +557,10 @@ fn load_compare_protocol(path: Option<&str>) -> CoreResult<CompareProtocol> {
         fs::read_to_string(p).map_err(|e| CoreError::IoError(format!("read protocol {p}: {e}")))?;
     let doc = parse_json_doc(&raw)?;
     let mut proto = CompareProtocol::default();
+    let has_compare_outputs = doc
+        .get("compare_outputs")
+        .and_then(DocValue::as_array)
+        .is_some();
     if let Some(arr) = doc.get("compare_outputs").and_then(DocValue::as_array) {
         if arr.is_empty() {
             return Err(CoreError::Config(
@@ -524,15 +569,22 @@ fn load_compare_protocol(path: Option<&str>) -> CoreResult<CompareProtocol> {
         }
         proto.require_logits = false;
         proto.require_final_hidden = false;
-        proto.require_routing = false;
+        proto.compare_routing_ids = false;
+        proto.compare_routing_weights = false;
         for item in arr {
             match item.as_str() {
                 Some("lm_logits") | Some("logits") => proto.require_logits = true,
                 Some("final_hidden") => proto.require_final_hidden = true,
-                Some("routing")
-                | Some("layer_routes")
-                | Some("layer_routing_ids")
-                | Some("layer_routing_weights") => proto.require_routing = true,
+                Some("routing_ids") | Some("layer_routing_ids") => {
+                    proto.compare_routing_ids = true;
+                }
+                Some("routing_weights") | Some("layer_routing_weights") => {
+                    proto.compare_routing_weights = true;
+                }
+                Some("routing") | Some("layer_routes") => {
+                    proto.compare_routing_ids = true;
+                    proto.compare_routing_weights = true;
+                }
                 _ => {
                     return Err(CoreError::Config(
                         "unknown output key in protocol compare_outputs",
@@ -541,18 +593,60 @@ fn load_compare_protocol(path: Option<&str>) -> CoreResult<CompareProtocol> {
             }
         }
     }
-    if let Some(v) = doc.get("require_logits").and_then(DocValue::as_bool) {
+    if let Some(v) = read_protocol_bool_pair(&doc, "require_logits", "compare_logits")? {
         proto.require_logits = v;
     }
-    if let Some(v) = doc.get("require_final_hidden").and_then(DocValue::as_bool) {
+    if let Some(v) = read_protocol_bool_pair(&doc, "require_final_hidden", "compare_final_hidden")?
+    {
         proto.require_final_hidden = v;
     }
-    if let Some(v) = doc.get("require_routing").and_then(DocValue::as_bool) {
-        proto.require_routing = v;
+    // Legacy combined routing toggle applies to both unless overridden by specific flags below.
+    let legacy_routing = read_protocol_bool_pair(&doc, "require_routing", "compare_routing")?;
+    let explicit_ids = read_protocol_bool_pair(&doc, "compare_routing_ids", "require_routing_ids")?;
+    let explicit_weights =
+        read_protocol_bool_pair(&doc, "compare_routing_weights", "require_routing_weights")?;
+    if let Some(v) = legacy_routing {
+        proto.compare_routing_ids = explicit_ids.unwrap_or(v);
+        proto.compare_routing_weights = explicit_weights.unwrap_or(v);
+    } else if has_compare_outputs {
+        if let Some(v) = explicit_ids {
+            proto.compare_routing_ids = v;
+        }
+        if let Some(v) = explicit_weights {
+            proto.compare_routing_weights = v;
+        }
+    } else {
+        match (explicit_ids, explicit_weights) {
+            (Some(a), Some(b)) => {
+                proto.compare_routing_ids = a;
+                proto.compare_routing_weights = b;
+            }
+            (Some(true), None) => {
+                proto.compare_routing_ids = true;
+                proto.compare_routing_weights = false;
+            }
+            (None, Some(true)) => {
+                proto.compare_routing_ids = false;
+                proto.compare_routing_weights = true;
+            }
+            (Some(false), None) => {
+                proto.compare_routing_ids = false;
+                proto.compare_routing_weights = true;
+            }
+            (None, Some(false)) => {
+                proto.compare_routing_ids = true;
+                proto.compare_routing_weights = false;
+            }
+            (None, None) => {}
+        }
     }
-    if !proto.require_logits && !proto.require_final_hidden && !proto.require_routing {
+    if !proto.require_logits
+        && !proto.require_final_hidden
+        && !proto.compare_routing_ids
+        && !proto.compare_routing_weights
+    {
         return Err(CoreError::Config(
-            "compare protocol must request at least one comparison output (final_hidden, lm_logits, or routing)",
+            "compare protocol must request at least one comparison output (final_hidden, lm_logits, routing_ids, or routing_weights)",
         ));
     }
     if let Some(v) = doc.get("max_abs_tol").and_then(DocValue::as_f64) {
@@ -655,6 +749,20 @@ fn run_compare(args: &[String]) -> CoreResult<String> {
     let protocol_path = flag_val(args, "--protocol");
     let out = flag_val(args, "--out");
     let fixture_mode_flag = args.iter().any(|a| a == "--fixture-mode");
+
+    // TV-01: Guard --out against overwriting reference, candidate, cases, protocol, or aliases.
+    if let Some(out_p) = out {
+        let mut guard = OutputAliasGuard::new();
+        guard.add_input_path(Path::new(ref_path))?;
+        guard.add_input_path(Path::new(cand_path))?;
+        if let Some(cp) = cases_path {
+            guard.add_input_path(Path::new(cp))?;
+        }
+        if let Some(pp) = protocol_path {
+            guard.add_input_path(Path::new(pp))?;
+        }
+        guard.guard_output_file(Path::new(out_p))?;
+    }
 
     let proto = load_compare_protocol(protocol_path)?;
     let token_cases = load_compare_cases(cases_path, &proto)?;
@@ -1003,7 +1111,7 @@ fn run_compare_real_independent(
                 c_step.layer_routes.len(),
             )?;
 
-            if proto.require_routing {
+            if proto.compare_routing_ids || proto.compare_routing_weights {
                 for (r_route, c_route) in r_step.layer_routes.iter().zip(c_step.layer_routes.iter())
                 {
                     if r_route.layer_idx != c_route.layer_idx {
@@ -1011,42 +1119,48 @@ fn run_compare_real_independent(
                             "reference vs candidate layer_idx ordering mismatch",
                         ));
                     }
-                    if r_route.expert_ids.is_empty()
-                        || r_route.expert_ids.len() != c_route.expert_ids.len()
-                    {
-                        return Err(CoreError::InvalidLayout(
-                            "reference vs candidate selected_expert_ids length mismatch",
-                        ));
-                    }
                     let layer = r_route.layer_idx;
-                    if r_route.expert_ids != c_route.expert_ids {
-                        routing_id_mismatches += 1;
-                        if first_divergence.is_none() {
-                            let key = format!("blk.{layer}.selected_expert_ids");
+                    if proto.compare_routing_ids {
+                        if r_route.expert_ids.is_empty()
+                            || r_route.expert_ids.len() != c_route.expert_ids.len()
+                        {
+                            return Err(CoreError::InvalidLayout(
+                                "reference vs candidate selected_expert_ids length mismatch",
+                            ));
+                        }
+                        if r_route.expert_ids != c_route.expert_ids {
+                            routing_id_mismatches += 1;
+                            if first_divergence.is_none() {
+                                let key = format!("blk.{layer}.selected_expert_ids");
+                                first_diverged_key = Some(key.clone());
+                                first_divergence = Some(FirstDivergence {
+                                    sample_idx,
+                                    token_pos: pos,
+                                    layer_idx: Some(layer),
+                                    site: key,
+                                    max_abs_diff: 1.0,
+                                });
+                            }
+                        }
+                    }
+                    if proto.compare_routing_weights {
+                        let dw = checked_diff(
+                            Some(&r_route.router_weights),
+                            Some(&c_route.router_weights),
+                        )?;
+                        if dw > proto.max_abs_tol && first_divergence.is_none() {
+                            let key = format!("blk.{layer}.selected_expert_weights");
                             first_diverged_key = Some(key.clone());
                             first_divergence = Some(FirstDivergence {
                                 sample_idx,
                                 token_pos: pos,
                                 layer_idx: Some(layer),
                                 site: key,
-                                max_abs_diff: 1.0,
+                                max_abs_diff: dw,
                             });
                         }
+                        max_routing_weight_diff = max_routing_weight_diff.max(dw);
                     }
-                    let dw =
-                        checked_diff(Some(&r_route.router_weights), Some(&c_route.router_weights))?;
-                    if dw > proto.max_abs_tol && first_divergence.is_none() {
-                        let key = format!("blk.{layer}.selected_expert_weights");
-                        first_diverged_key = Some(key.clone());
-                        first_divergence = Some(FirstDivergence {
-                            sample_idx,
-                            token_pos: pos,
-                            layer_idx: Some(layer),
-                            site: key,
-                            max_abs_diff: dw,
-                        });
-                    }
-                    max_routing_weight_diff = max_routing_weight_diff.max(dw);
                 }
             }
 
@@ -1092,8 +1206,10 @@ fn run_compare_real_independent(
 
     // Build compared_keys strictly from protocol-requested targets (NEVER listing disabled targets!).
     let mut compared_keys: Vec<DocValue> = Vec::new();
-    if proto.require_routing {
+    if proto.compare_routing_ids {
         compared_keys.push(DocValue::Str("layer_routing_ids".to_string()));
+    }
+    if proto.compare_routing_weights {
         compared_keys.push(DocValue::Str("layer_routing_weights".to_string()));
     }
     if proto.require_final_hidden {
@@ -1103,18 +1219,19 @@ fn run_compare_real_independent(
         compared_keys.push(DocValue::Str("lm_logits".to_string()));
     }
 
-    let routing_ok = !proto.require_routing
-        || (routing_id_mismatches == 0 && max_routing_weight_diff <= proto.max_abs_tol);
+    let routing_ids_ok = !proto.compare_routing_ids || routing_id_mismatches == 0;
+    let routing_weights_ok =
+        !proto.compare_routing_weights || max_routing_weight_diff <= proto.max_abs_tol;
     let hidden_ok = !proto.require_final_hidden || max_hidden_diff <= proto.max_abs_tol;
     let logits_ok = !proto.require_logits || max_logit_diff <= proto.max_abs_tol;
-    let matched = routing_ok && hidden_ok && logits_ok;
+    let matched = routing_ids_ok && routing_weights_ok && hidden_ok && logits_ok;
 
     let mut max_abs_diff = 0.0_f32;
-    if proto.require_routing {
+    if proto.compare_routing_ids && routing_id_mismatches > 0 {
+        max_abs_diff = max_abs_diff.max(1.0);
+    }
+    if proto.compare_routing_weights {
         max_abs_diff = max_abs_diff.max(max_routing_weight_diff);
-        if routing_id_mismatches > 0 {
-            max_abs_diff = max_abs_diff.max(1.0);
-        }
     }
     if proto.require_final_hidden {
         max_abs_diff = max_abs_diff.max(max_hidden_diff);
@@ -1175,7 +1292,7 @@ fn run_compare_real_independent(
     );
     m.insert(
         "max_routing_weight_abs_diff".to_string(),
-        if proto.require_routing {
+        if proto.compare_routing_weights {
             DocValue::Float(f64::from(max_routing_weight_diff))
         } else {
             DocValue::Null
@@ -1187,7 +1304,7 @@ fn run_compare_real_independent(
     );
     m.insert(
         "routing_id_mismatches".to_string(),
-        if proto.require_routing {
+        if proto.compare_routing_ids {
             DocValue::Int(routing_id_mismatches as i64)
         } else {
             DocValue::Null
@@ -1231,6 +1348,8 @@ fn run_verify(args: &[String]) -> CoreResult<String> {
     }
 
     let model = flag_val(args, "--model").unwrap_or("tier0");
+    guard_optional_output_file(receipt_path, &[dir, Path::new(model)])?;
+    guard_optional_output_file(out, &[dir, Path::new(model)])?;
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model, &env)?;
     let verified = verify_graph(&graph)?;

@@ -572,6 +572,480 @@ fn tv_compose_families_and_adapt_cli_subcommands() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn tv_04_independent_routing_ids_vs_routing_weights_protocols() {
+    let base = std::env::temp_dir().join(format!("tv_04_indep_routing_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+
+    let h = 32_usize;
+    let vocab = 16_usize;
+    let e = 8_usize;
+
+    // Pair A (same expert IDs, differing routing weights at pos=1 under Q -> -Q, matching cp45onlyids):
+    let mut emb = vec![0.0_f32; h * vocab];
+    for t in 0..vocab {
+        for d in 0..h {
+            emb[t * h + d] = if (t + d) % 3 == 0 {
+                0.8
+            } else if (t * 2 + d) % 5 == 0 {
+                -0.6
+            } else {
+                0.15 * ((t as f32) - 4.0)
+            };
+        }
+    }
+    // Router strongly favors experts 6 and 7 across both Q and -Q hidden states, while giving
+    // distinct relative scores between 6 and 7 so softmax weights diverge without changing top-2 IDs!
+    let mut router_stable_ids = vec![0.0_f32; h * e];
+    for exp in 0..e {
+        for d in 0..h {
+            router_stable_ids[exp * h + d] = if exp == 7 {
+                if d < h / 2 { 1.8 } else { 1.0 }
+            } else if exp == 6 {
+                if d < h / 2 { 1.0 } else { 1.8 }
+            } else {
+                -4.0
+            };
+        }
+    }
+    let mut rmap_a = BTreeMap::new();
+    rmap_a.insert(0_usize, router_stable_ids);
+    let q_pos_dir = base.join("m4_q_pos");
+    let q_neg_dir = base.join("m5_q_neg");
+    let spec_q_pos = TestQwen4Spec {
+        main_layers: 1,
+        hidden_dim: h,
+        ffn_dim: 16,
+        expert_count: e,
+        top_k: 2,
+        vocab_size: vocab,
+        q_proj_scale: 1.0,
+        token_embd_override: Some(emb.clone()),
+        layer_router_overrides: rmap_a.clone(),
+        ..TestQwen4Spec::default()
+    };
+    let spec_q_neg = TestQwen4Spec {
+        q_proj_scale: -1.0,
+        token_embd_override: Some(emb),
+        layer_router_overrides: rmap_a,
+        ..spec_q_pos.clone_for_test()
+    };
+    let _ = build_test_qwen4_gguf_custom(&q_pos_dir, &spec_q_pos);
+    let _ = build_test_qwen4_gguf_custom(&q_neg_dir, &spec_q_neg);
+
+    // Sanity check: combined legacy compare_routing=true MUST diverge on weights with 0 ID mismatches!
+    let proto_both = base.join("proto_both.json");
+    fs::write(
+        &proto_both,
+        r#"{"require_logits":false,"require_final_hidden":false,"compare_routing":true,"cases":[{"tokens":[1,2]}]}"#,
+    )
+    .unwrap();
+    let doc_both = parse_json_doc(
+        &execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            q_pos_dir.to_str().unwrap(),
+            "--candidate",
+            q_neg_dir.to_str().unwrap(),
+            "--protocol",
+            proto_both.to_str().unwrap(),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc_both.get("status").and_then(DocValue::as_str),
+        Some("diverged")
+    );
+    assert_eq!(
+        doc_both
+            .get("routing_id_mismatches")
+            .and_then(DocValue::as_usize),
+        Some(0)
+    );
+    assert!(
+        doc_both
+            .get("max_routing_weight_abs_diff")
+            .and_then(DocValue::as_f64)
+            .unwrap()
+            > 1e-3,
+        "test fixture must exhibit non-trivial routing weight diff while keeping IDs identical"
+    );
+    assert_eq!(
+        doc_both
+            .get("first_diverged_key")
+            .and_then(DocValue::as_str),
+        Some("blk.0.selected_expert_weights")
+    );
+
+    // IDs-only protocols (exact audit onlyids.json + routing_ids + explicit flags) MUST PASS!
+    for (tag, raw_proto) in [
+        (
+            "audit_onlyids",
+            r#"{"compare_outputs":["layer_routing_ids"],"cases":[{"tokens":[1,2]}]}"#,
+        ),
+        (
+            "short_routing_ids",
+            r#"{"compare_outputs":["routing_ids"],"cases":[{"tokens":[1,2]}]}"#,
+        ),
+        (
+            "explicit_flags",
+            r#"{"require_logits":false,"require_final_hidden":false,"compare_routing_ids":true,"compare_routing_weights":false,"cases":[{"tokens":[1,2]}]}"#,
+        ),
+        (
+            "single_explicit_ids",
+            r#"{"require_logits":false,"require_final_hidden":false,"compare_routing_ids":true,"cases":[{"tokens":[1,2]}]}"#,
+        ),
+    ] {
+        let p = base.join(format!("proto_{tag}.json"));
+        fs::write(&p, raw_proto).unwrap();
+        let doc = parse_json_doc(
+            &execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                q_pos_dir.to_str().unwrap(),
+                "--candidate",
+                q_neg_dir.to_str().unwrap(),
+                "--protocol",
+                p.to_str().unwrap(),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get("status").and_then(DocValue::as_str),
+            Some("reference_match"),
+            "{tag}: routing_ids-only must pass when IDs match despite weight diff"
+        );
+        assert_eq!(
+            doc.get("routing_id_mismatches")
+                .and_then(DocValue::as_usize),
+            Some(0)
+        );
+        assert!(matches!(
+            doc.get("max_routing_weight_abs_diff"),
+            Some(DocValue::Null)
+        ));
+        assert!(matches!(doc.get("first_divergence"), Some(DocValue::Null)));
+        assert!(matches!(
+            doc.get("first_diverged_key"),
+            Some(DocValue::Null)
+        ));
+        assert_eq!(
+            doc.get("max_abs_diff").and_then(DocValue::as_f64),
+            Some(0.0)
+        );
+        for kf in ["compared_keys", "compared_output_keys"] {
+            let keys: Vec<&str> = doc
+                .get(kf)
+                .and_then(DocValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(DocValue::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                vec!["layer_routing_ids"],
+                "{tag}: {kf} must list ONLY layer_routing_ids"
+            );
+        }
+    }
+
+    // Weights-only on Pair A MUST diverge specifically on weights (with routing_id_mismatches=null).
+    let p_a_w = base.join("proto_a_weights.json");
+    fs::write(
+        &p_a_w,
+        r#"{"compare_outputs":["layer_routing_weights"],"cases":[{"tokens":[1,2]}]}"#,
+    )
+    .unwrap();
+    let doc_a_w = parse_json_doc(
+        &execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            q_pos_dir.to_str().unwrap(),
+            "--candidate",
+            q_neg_dir.to_str().unwrap(),
+            "--protocol",
+            p_a_w.to_str().unwrap(),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc_a_w.get("status").and_then(DocValue::as_str),
+        Some("diverged")
+    );
+    assert!(matches!(
+        doc_a_w.get("routing_id_mismatches"),
+        Some(DocValue::Null)
+    ));
+    assert_eq!(
+        doc_a_w.get("first_diverged_key").and_then(DocValue::as_str),
+        Some("blk.0.selected_expert_weights")
+    );
+
+    // Pair B (different expert IDs [0,1] vs [2,3], IDENTICAL [0.5, 0.5] weights, matching cp01onlyweights):
+    let make_equal_weight_router = |winners: [usize; 2]| {
+        let mut r = vec![0.0_f32; h * e];
+        for exp in 0..e {
+            for d in 0..h {
+                r[exp * h + d] = if exp == winners[0] || exp == winners[1] {
+                    2.0
+                } else {
+                    -2.0
+                };
+            }
+        }
+        let mut m = BTreeMap::new();
+        m.insert(0_usize, r);
+        m
+    };
+    let m0_dir = base.join("m0_ids_01");
+    let m1_dir = base.join("m1_ids_23");
+    let _ = build_test_qwen4_gguf_custom(
+        &m0_dir,
+        &TestQwen4Spec {
+            main_layers: 1,
+            hidden_dim: h,
+            ffn_dim: 16,
+            expert_count: e,
+            top_k: 2,
+            vocab_size: vocab,
+            tensor_ggml_type: crate::component_cli::GGML_TYPE_F16,
+            token_embd_override: Some(vec![0.5_f32; h * vocab]),
+            layer_router_overrides: make_equal_weight_router([0, 1]),
+            ..TestQwen4Spec::default()
+        },
+    );
+    let _ = build_test_qwen4_gguf_custom(
+        &m1_dir,
+        &TestQwen4Spec {
+            main_layers: 1,
+            hidden_dim: h,
+            ffn_dim: 16,
+            expert_count: e,
+            top_k: 2,
+            vocab_size: vocab,
+            tensor_ggml_type: crate::component_cli::GGML_TYPE_F16,
+            token_embd_override: Some(vec![0.5_f32; h * vocab]),
+            layer_router_overrides: make_equal_weight_router([2, 3]),
+            ..TestQwen4Spec::default()
+        },
+    );
+
+    // Weights-only protocols (exact audit onlyweights.json + routing_weights + explicit flags) MUST PASS!
+    for (tag, raw_proto) in [
+        (
+            "audit_onlyweights",
+            r#"{"compare_outputs":["layer_routing_weights"],"cases":[{"tokens":[1]}]}"#,
+        ),
+        (
+            "short_routing_weights",
+            r#"{"compare_outputs":["routing_weights"],"cases":[{"tokens":[1]}]}"#,
+        ),
+        (
+            "explicit_weights_flags",
+            r#"{"require_logits":false,"require_final_hidden":false,"compare_routing_ids":false,"compare_routing_weights":true,"cases":[{"tokens":[1]}]}"#,
+        ),
+        (
+            "single_explicit_weights",
+            r#"{"require_logits":false,"require_final_hidden":false,"compare_routing_weights":true,"cases":[{"tokens":[1]}]}"#,
+        ),
+    ] {
+        let p = base.join(format!("proto_{tag}.json"));
+        fs::write(&p, raw_proto).unwrap();
+        let doc = parse_json_doc(
+            &execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                m0_dir.to_str().unwrap(),
+                "--candidate",
+                m1_dir.to_str().unwrap(),
+                "--protocol",
+                p.to_str().unwrap(),
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            doc.get("status").and_then(DocValue::as_str),
+            Some("reference_match"),
+            "{tag}: routing_weights-only must pass when weights match despite different IDs"
+        );
+        assert!(matches!(
+            doc.get("routing_id_mismatches"),
+            Some(DocValue::Null)
+        ));
+        assert_eq!(
+            doc.get("max_routing_weight_abs_diff")
+                .and_then(DocValue::as_f64),
+            Some(0.0)
+        );
+        assert!(matches!(doc.get("first_divergence"), Some(DocValue::Null)));
+        assert!(matches!(
+            doc.get("first_diverged_key"),
+            Some(DocValue::Null)
+        ));
+        for kf in ["compared_keys", "compared_output_keys"] {
+            let keys: Vec<&str> = doc
+                .get(kf)
+                .and_then(DocValue::as_array)
+                .unwrap()
+                .iter()
+                .filter_map(DocValue::as_str)
+                .collect();
+            assert_eq!(
+                keys,
+                vec!["layer_routing_weights"],
+                "{tag}: {kf} must list ONLY layer_routing_weights"
+            );
+        }
+    }
+
+    // IDs-only on Pair B MUST diverge on blk.0.selected_expert_ids with weights=null!
+    let p_b_ids = base.join("proto_b_ids.json");
+    fs::write(
+        &p_b_ids,
+        r#"{"compare_outputs":["layer_routing_ids"],"cases":[{"tokens":[1]}]}"#,
+    )
+    .unwrap();
+    let doc_b_ids = parse_json_doc(
+        &execute_tv_compose(&sv(&[
+            "tv",
+            "compose",
+            "compare",
+            "--reference",
+            m0_dir.to_str().unwrap(),
+            "--candidate",
+            m1_dir.to_str().unwrap(),
+            "--protocol",
+            p_b_ids.to_str().unwrap(),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        doc_b_ids.get("status").and_then(DocValue::as_str),
+        Some("diverged")
+    );
+    assert_eq!(
+        doc_b_ids
+            .get("routing_id_mismatches")
+            .and_then(DocValue::as_usize),
+        Some(1)
+    );
+    assert!(matches!(
+        doc_b_ids.get("max_routing_weight_abs_diff"),
+        Some(DocValue::Null)
+    ));
+    assert_eq!(
+        doc_b_ids
+            .get("first_diverged_key")
+            .and_then(DocValue::as_str),
+        Some("blk.0.selected_expert_ids")
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tv_01_compose_compare_out_blocks_input_file_symlink_and_hardlink() {
+    let base = std::env::temp_dir().join(format!("tv_01_cmp_out_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let ref_dir = base.join("ref_m");
+    let cand_dir = base.join("cand_m");
+    let ref_gguf = build_test_qwen4_gguf(&ref_dir, 1, 32, 16, 4, 2, 16, 0.0);
+    let _ = build_test_qwen4_gguf(&cand_dir, 1, 32, 16, 4, 2, 16, 0.0);
+    let orig_bytes = fs::read(&ref_gguf).unwrap();
+
+    let proto_path = base.join("proto.json");
+    fs::write(&proto_path, r#"{"cases":[{"tokens":[1]}]}"#).unwrap();
+
+    // 1. --out pointing directly at ref model.gguf or inside ref_dir -> rejected!
+    for bad_out in [
+        ref_gguf.clone(),
+        ref_dir.join("report.json"),
+        proto_path.clone(),
+    ] {
+        assert!(
+            execute_tv_compose(&sv(&[
+                "tv",
+                "compose",
+                "compare",
+                "--reference",
+                ref_dir.to_str().unwrap(),
+                "--candidate",
+                cand_dir.to_str().unwrap(),
+                "--protocol",
+                proto_path.to_str().unwrap(),
+                "--out",
+                bad_out.to_str().unwrap(),
+            ]))
+            .is_err(),
+            "compare --out {} must be rejected",
+            bad_out.display()
+        );
+        assert_eq!(fs::read(&ref_gguf).unwrap(), orig_bytes);
+    }
+
+    #[cfg(unix)]
+    {
+        let hl = base.join("hl_ref.json");
+        fs::hard_link(&ref_gguf, &hl).unwrap();
+        let sym = base.join("sym_ref.json");
+        std::os::unix::fs::symlink(&ref_gguf, &sym).unwrap();
+        for bad_out in [hl, sym] {
+            assert!(
+                execute_tv_compose(&sv(&[
+                    "tv",
+                    "compose",
+                    "compare",
+                    "--reference",
+                    ref_dir.to_str().unwrap(),
+                    "--candidate",
+                    cand_dir.to_str().unwrap(),
+                    "--protocol",
+                    proto_path.to_str().unwrap(),
+                    "--out",
+                    bad_out.to_str().unwrap(),
+                ]))
+                .is_err(),
+                "compare --out alias {} must be rejected",
+                bad_out.display()
+            );
+            assert_eq!(fs::read(&ref_gguf).unwrap(), orig_bytes);
+        }
+    }
+
+    // Fresh --out succeeds atomically.
+    let good_out = base.join("compare_ok.json");
+    let out = execute_tv_compose(&sv(&[
+        "tv",
+        "compose",
+        "compare",
+        "--reference",
+        ref_dir.to_str().unwrap(),
+        "--candidate",
+        cand_dir.to_str().unwrap(),
+        "--protocol",
+        proto_path.to_str().unwrap(),
+        "--out",
+        good_out.to_str().unwrap(),
+    ]))
+    .unwrap();
+    assert_eq!(fs::read_to_string(&good_out).unwrap(), out);
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 trait CloneTestSpec {
     fn clone_for_test(&self) -> TestQwen4Spec;
 }

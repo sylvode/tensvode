@@ -21,6 +21,7 @@ use tensvode_model_ir::{
 };
 
 use crate::component_cli::{flag_val, inspect_for_diy, write_json_file};
+use crate::component_safety::{OutputAliasGuard, StagedDirGuard};
 
 /// `tv compose apply --input <path> --edits <path> --out <dir>`
 pub fn run_compose_apply(args: &[String]) -> CoreResult<String> {
@@ -32,6 +33,20 @@ pub fn run_compose_apply(args: &[String]) -> CoreResult<String> {
     ))?;
     let out_dir = flag_val(args, "--out")
         .ok_or(CoreError::Config("tv compose apply requires --out <dir>"))?;
+    let out_p = Path::new(out_dir);
+
+    // TV-01: Guard output directory against input/edits aliases and non-empty target directories.
+    let mut alias_guard = OutputAliasGuard::new();
+    alias_guard.add_input_path(Path::new(input))?;
+    alias_guard.add_input_path(Path::new(edits_path))?;
+    alias_guard.guard_output_dir(
+        out_p,
+        &[
+            "edited_graph.json".to_string(),
+            "inverse.json".to_string(),
+            "apply_receipt.json".to_string(),
+        ],
+    )?;
 
     let edits_raw = fs::read_to_string(edits_path)
         .map_err(|e| CoreError::IoError(format!("read edits {edits_path}: {e}")))?;
@@ -80,15 +95,13 @@ pub fn run_compose_apply(args: &[String]) -> CoreResult<String> {
     let receipt = editor.apply_batch(&batch)?;
     let post_digest = receipt.new_digest.clone();
 
-    let out_p = Path::new(out_dir);
-    fs::create_dir_all(out_p)
-        .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", out_p.display())))?;
+    let stage = StagedDirGuard::create_sibling(out_p)?;
     let edited_graph_json = editor
         .current_graph()
         .spec()
         .to_canonical_doc()
         .to_canonical_json();
-    write_json_file(&out_p.join("edited_graph.json"), &edited_graph_json)?;
+    write_json_file(&stage.path().join("edited_graph.json"), &edited_graph_json)?;
 
     let mut inv_doc = BTreeMap::new();
     inv_doc.insert("base_model".to_string(), DocValue::Str(input.to_string()));
@@ -138,7 +151,7 @@ pub fn run_compose_apply(args: &[String]) -> CoreResult<String> {
     );
     let inv_json = DocValue::Table(inv_doc).to_canonical_json();
     let inv_sha = sha256_hex(inv_json.as_bytes());
-    write_json_file(&out_p.join("inverse.json"), &inv_json)?;
+    write_json_file(&stage.path().join("inverse.json"), &inv_json)?;
 
     let mut rep = BTreeMap::new();
     rep.insert(
@@ -155,7 +168,8 @@ pub fn run_compose_apply(args: &[String]) -> CoreResult<String> {
     rep.insert("parent_digest".to_string(), DocValue::Str(pre_digest));
     rep.insert("status".to_string(), DocValue::Str("applied".to_string()));
     let rep_json = DocValue::Table(rep).to_canonical_json();
-    write_json_file(&out_p.join("apply_receipt.json"), &rep_json)?;
+    write_json_file(&stage.path().join("apply_receipt.json"), &rep_json)?;
+    stage.publish_atomic(out_p)?;
     Ok(rep_json)
 }
 
@@ -173,6 +187,19 @@ pub fn run_compose_undo(args: &[String]) -> CoreResult<String> {
     ))?;
     let out_dir =
         flag_val(args, "--out").ok_or(CoreError::Config("tv compose undo requires --out <dir>"))?;
+    let out_p = Path::new(out_dir);
+
+    // TV-01: Guard output directory against input/inverse aliases and non-empty target directories.
+    let mut alias_guard = OutputAliasGuard::new();
+    alias_guard.add_input_path(Path::new(input_dir))?;
+    alias_guard.add_input_path(Path::new(inverse_path))?;
+    alias_guard.guard_output_dir(
+        out_p,
+        &[
+            "restored_graph.json".to_string(),
+            "undo_receipt.json".to_string(),
+        ],
+    )?;
 
     let inv_raw = fs::read_to_string(inverse_path)
         .map_err(|e| CoreError::IoError(format!("read inverse {inverse_path}: {e}")))?;
@@ -270,11 +297,9 @@ pub fn run_compose_undo(args: &[String]) -> CoreResult<String> {
         ));
     }
 
-    let out_p = Path::new(out_dir);
-    fs::create_dir_all(out_p)
-        .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", out_p.display())))?;
+    let stage = StagedDirGuard::create_sibling(out_p)?;
     write_json_file(
-        &out_p.join("restored_graph.json"),
+        &stage.path().join("restored_graph.json"),
         &restored_graph.spec().to_canonical_doc().to_canonical_json(),
     )?;
 
@@ -298,7 +323,8 @@ pub fn run_compose_undo(args: &[String]) -> CoreResult<String> {
     );
     rep.insert("status".to_string(), DocValue::Str("restored".to_string()));
     let rep_json = DocValue::Table(rep).to_canonical_json();
-    write_json_file(&out_p.join("undo_receipt.json"), &rep_json)?;
+    write_json_file(&stage.path().join("undo_receipt.json"), &rep_json)?;
+    stage.publish_atomic(out_p)?;
     Ok(rep_json)
 }
 

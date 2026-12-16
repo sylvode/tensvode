@@ -13,6 +13,7 @@ use tensvode_loader_gguf::{ShardedGgufReader, ggml_tensor_byte_len};
 
 use crate::family_auto_adapter::SupportedModelFamily;
 use crate::qwen4_math::audit_qwen4_ple;
+use crate::qwen4_surgery::{Qwen4HcGdnAudit, Qwen4HcMode, audit_qwen4_hc_and_gdn};
 
 /// Normalized tensor metadata fed into per-family preflight validation.
 #[derive(Clone, Debug)]
@@ -417,28 +418,19 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
         );
     }
 
-    // 2. Global final norm check.
-    let hc_streams = ctx
-        .gguf_reader
-        .filter(|_| ctx.family == SupportedModelFamily::Qwen4Exp)
-        .map_or(1, |r| {
-            crate::qwen4_gguf::derive_hc_stream_count(r, ctx.hidden_size)
-        });
-    if ctx.is_gguf
-        && ctx.family == SupportedModelFamily::Qwen4Exp
-        && tmap.contains_key("output_hc_norm.weight")
-        && !tmap.contains_key("output_norm.weight")
-    {
-        let exp_hc = ctx.hidden_size.saturating_mul(hc_streams.max(1));
-        let _ = check_1d_norm(
-            &tmap,
-            &["output_hc_norm.weight".to_string()],
-            exp_hc,
-            "global",
-            "final_norm",
-            &mut out.missing_tensors,
-        );
-    } else {
+    // 2. Global final norm check + canonical Qwen4 HC & GDN audit (`TV-13`).
+    let qwen4_hc_gdn_audit: Option<Qwen4HcGdnAudit> =
+        if ctx.is_gguf && ctx.family == SupportedModelFamily::Qwen4Exp {
+            ctx.gguf_reader
+                .map(|r| audit_qwen4_hc_and_gdn(r, ctx.num_layers, ctx.hidden_size))
+        } else {
+            None
+        };
+    let hc_streams = qwen4_hc_gdn_audit.as_ref().map_or(1, |a| a.hc_streams);
+    let qwen4_global_norm_audited = qwen4_hc_gdn_audit
+        .as_ref()
+        .is_some_and(|a| a.hc_mode != Qwen4HcMode::Absent);
+    if !qwen4_global_norm_audited {
         let norm_candidates: Vec<String> = if ctx.is_gguf {
             vec!["output_norm.weight".to_string()]
         } else if ctx.family == SupportedModelFamily::NemotronH {
@@ -517,7 +509,14 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
         }
     }
 
-    // 4. Qwen4 GGUF strict PLE completeness audit (`TV-13`).
+    // 4. Qwen4 GGUF canonical HC + GDN + PLE completeness audit (`TV-13`).
+    if let Some(ref hc_gdn) = qwen4_hc_gdn_audit {
+        for issue in &hc_gdn.issues {
+            out.missing_tensors.push(issue.to_missing_entry());
+        }
+        out.warnings
+            .extend(hc_gdn.degradation_notes.iter().cloned());
+    }
     if ctx.family == SupportedModelFamily::Qwen4Exp {
         if let Some(reader) = ctx.gguf_reader {
             let ple_audit = audit_qwen4_ple(
@@ -727,7 +726,7 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
                     &tmap,
                     ctx,
                     l,
-                    hc_streams,
+                    qwen4_hc_gdn_audit.as_ref(),
                     &scope,
                     &mut out.missing_tensors,
                     &mut gqa_layers,
@@ -942,7 +941,7 @@ fn validate_qwen4_layer(
     tmap: &TensorMap<'_>,
     ctx: &PreflightContext<'_>,
     layer: usize,
-    hc_streams: usize,
+    hc_gdn_audit: Option<&Qwen4HcGdnAudit>,
     scope: &str,
     missing: &mut Vec<String>,
     gqa_layers: &mut BTreeSet<usize>,
@@ -950,75 +949,22 @@ fn validate_qwen4_layer(
     expert_tensors: &mut usize,
 ) {
     let h = ctx.hidden_size;
-    let hc_dim = hc_streams.max(1).saturating_mul(h);
 
-    // Norms: accept either full HC norms or standard attn_norm + ffn_norm.
+    // Norms & hybrid mixer: delegate GGUF HC + GDN identically to `audit_qwen4_hc_and_gdn` (`TV-13`).
     if ctx.is_gguf {
-        let has_hc_attn = tmap.contains_key(format!("blk.{layer}.hc_attn_norm.weight").as_str());
-        let has_hc_ffn = tmap.contains_key(format!("blk.{layer}.hc_ffn_norm.weight").as_str());
-        if has_hc_attn || has_hc_ffn {
-            let _ = check_1d_norm(
-                tmap,
-                &[format!("blk.{layer}.hc_attn_norm.weight")],
-                hc_dim,
-                scope,
-                "hc_attn_norm",
-                missing,
-            );
-            let _ = check_1d_norm(
-                tmap,
-                &[format!("blk.{layer}.hc_ffn_norm.weight")],
-                hc_dim,
-                scope,
-                "hc_ffn_norm",
-                missing,
-            );
-        } else {
+        let full_hc_mode = hc_gdn_audit.is_some_and(|a| a.hc_mode == Qwen4HcMode::FullModule);
+        if !full_hc_mode {
             validate_standard_norms(tmap, true, layer, h, scope, missing);
         }
 
-        // Hybrid mixer: legitimate GatedDeltaNet OR legitimate FullAttn Partial-RoPE GQA.
-        let qkv_gate = format!("blk.{layer}.attn_qkv_gate.weight");
-        let qkv = format!("blk.{layer}.attn_qkv.weight");
-        let ssm_in = format!("blk.{layer}.ssm_in.weight");
-        let ssm_out = format!("blk.{layer}.ssm_out.weight");
-        let is_dn = tmap.contains_key(qkv_gate.as_str())
-            || tmap.contains_key(qkv.as_str())
-            || tmap.contains_key(ssm_in.as_str())
-            || tmap.contains_key(ssm_out.as_str());
+        let is_dn = hc_gdn_audit.is_some_and(|a| a.gdn_layers.contains(&layer));
         let is_gqa = tmap.contains_key(format!("blk.{layer}.attn_q.weight").as_str())
             || tmap.contains_key(format!("blk.{layer}.attn_k.weight").as_str())
             || tmap.contains_key(format!("blk.{layer}.attn_v.weight").as_str())
             || tmap.contains_key(format!("blk.{layer}.attn_output.weight").as_str());
 
         if is_dn {
-            let in_name = if tmap.contains_key(qkv_gate.as_str()) {
-                &qkv_gate
-            } else if tmap.contains_key(qkv.as_str()) {
-                &qkv
-            } else {
-                &ssm_in
-            };
-            let _ = check_2d_proj(
-                tmap,
-                in_name,
-                true,
-                Some(h),
-                None,
-                scope,
-                "deltanet.in",
-                missing,
-            );
-            let _ = check_2d_proj(
-                tmap,
-                &ssm_out,
-                true,
-                None,
-                Some(h),
-                scope,
-                "deltanet.ssm_out",
-                missing,
-            );
+            // Completely validated by canonical `audit_qwen4_hc_and_gdn` above.
         } else if is_gqa {
             if validate_gqa_attention_layer(tmap, ctx, layer, "", scope, missing) {
                 gqa_layers.insert(layer);

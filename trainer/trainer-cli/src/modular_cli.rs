@@ -23,9 +23,11 @@ use tensvode_trainer_eval::AblationArm;
 use tensvode_trainer_loop::modular_loop::ActiveSubnetConfig;
 
 use crate::modular_ablation::{
-    MeasuredAblationArm, build_modular_calibration_batches, init_trainer_from_handoff,
-    parse_ablation_arm_name, reload_and_eval_modular_outputs, run_distributed_modular_training,
-    run_independent_ablation_suite, verify_and_load_handoff_bundle,
+    EVAL_TIER_COMPACT_SUPERNET, EVAL_TIER_FULL_MODEL, MeasuredAblationArm,
+    RESUME_CKPT_ARTIFACT_PURPOSE, TVMODW01_ARTIFACT_PURPOSE, build_modular_calibration_batches,
+    init_trainer_from_handoff, parse_ablation_arm_name, reload_and_eval_modular_outputs,
+    run_distributed_modular_training, run_independent_ablation_suite,
+    save_modular_resumable_checkpoint, verify_and_load_handoff_bundle,
 };
 use crate::rsi_cuda_ddp::{CudaDistributedMeshConfig, DEFAULT_CONTEXT_BASELINE_TOKENS};
 use crate::rsi_json::write_escaped_str;
@@ -36,8 +38,13 @@ use crate::validate_known_flags;
 #[derive(Clone, Debug)]
 pub struct ModularCliReport {
     pub supernet_id: String,
+    pub eval_tier: String,
+    pub eval_split_digest: String,
+    pub ablation_seeds: Vec<u64>,
+    pub matched_compute_view_status: String,
     pub supernet_sha256: String,
     pub supernet_weights_sha256: String,
+    pub supernet_resume_ckpt_sha256: String,
     pub unseen_subnet_weights_sha256: String,
     pub handoff_sha256: String,
     pub backend: String,
@@ -65,6 +72,7 @@ pub struct ModularCliReport {
     pub supernet_path: PathBuf,
     pub supernet_manifest_path: PathBuf,
     pub supernet_weights_path: PathBuf,
+    pub supernet_resume_ckpt_path: PathBuf,
     pub unseen_subnet_path: PathBuf,
     pub unseen_subnet_weights_path: PathBuf,
     pub report_path: PathBuf,
@@ -160,8 +168,46 @@ pub fn run_modular_supernet_pipeline_distributed(
         .and_then(DocValue::as_str)
         .unwrap_or("supernet-b1-modular")
         .to_string();
+    let eval_tier_raw = recipe_doc
+        .get("eval_tier")
+        .and_then(DocValue::as_str)
+        .unwrap_or(EVAL_TIER_COMPACT_SUPERNET)
+        .trim();
+    let eval_tier = match eval_tier_raw {
+        EVAL_TIER_COMPACT_SUPERNET => EVAL_TIER_COMPACT_SUPERNET.to_string(),
+        EVAL_TIER_FULL_MODEL => {
+            return Err(CoreError::Unsupported(
+                "full_model_eval requires full-model evaluation harness; compact supernet pipeline certifies compact_supernet_validation only",
+            ));
+        }
+        _ => {
+            return Err(CoreError::Config(
+                "unknown eval_tier in modular recipe (expected compact_supernet_validation or full_model_eval)",
+            ));
+        }
+    };
     let doc_as_u64 = |v: &DocValue| v.as_i64().and_then(|n| u64::try_from(n).ok());
     let seed = recipe_doc.get("seed").and_then(doc_as_u64).unwrap_or(42);
+    let ablation_seeds: Vec<u64> = if let Some(arr) = recipe_doc
+        .get("ablation_seeds")
+        .and_then(DocValue::as_array)
+    {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = doc_as_u64(item).ok_or(CoreError::Config(
+                "ablation_seeds entries must be non-negative integers",
+            ))?;
+            out.push(s);
+        }
+        out
+    } else {
+        vec![seed, seed.wrapping_add(1009)]
+    };
+    if ablation_seeds.len() < 2 {
+        return Err(CoreError::Config(
+            "modular recipe requires >= 2 distinct ablation_seeds per arm (TV-09)",
+        ));
+    }
     let steps_adapt = recipe_doc
         .get("steps_adapt")
         .and_then(DocValue::as_usize)
@@ -379,13 +425,13 @@ pub fn run_modular_supernet_pipeline_distributed(
         mesh_cfg,
     )?;
 
-    // TV-09: Run EACH configured ablation arm independently (zero formula derivation!).
+    // TV-09: Run EACH configured ablation arm independently across >= 2 seeds on the same frozen split!
     let ablation = run_independent_ablation_suite(
         &verified_handoff,
         &supernet_sha256,
         num_experts,
         dim,
-        seed,
+        &ablation_seeds,
         topo,
         &batches,
         &active_subnets,
@@ -406,7 +452,11 @@ pub fn run_modular_supernet_pipeline_distributed(
         backend_norm
     };
 
-    // Persist REAL reloadable binary weights (`TVMODW01`) for BOTH supernet & unseen subnet!
+    // Persist BOTH:
+    // 1. `TVMODW01` inference/warm-start-only snapshots (`supernet_weights.tvmodw` and
+    //    `unseen_subnet/unseen_subnet_weights.tvmodw`) -- NO optimizer moments!
+    // 2. Full resumable training checkpoint (`supernet_resume_ckpt/`) storing AdamW moments +
+    //    active step counters + AMP scaler + RNG streams + sampler cursor + seed (`TV-21`)!
     fs::create_dir_all(out_dir.join("unseen_subnet"))
         .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", out_dir.display())))?;
 
@@ -415,6 +465,10 @@ pub fn run_modular_supernet_pipeline_distributed(
         .trainer
         .export_weights_snapshot()
         .save_to_path(&supernet_weights_path)?;
+
+    let supernet_resume_ckpt_path = out_dir.join("supernet_resume_ckpt");
+    let supernet_resume_ckpt_sha256 =
+        save_modular_resumable_checkpoint(&exec.trainer, seed, &supernet_resume_ckpt_path)?;
 
     let unseen_subnet_weights_path = out_dir
         .join("unseen_subnet")
@@ -464,10 +518,14 @@ pub fn run_modular_supernet_pipeline_distributed(
         .map_err(|e| CoreError::IoError(format!("write supernet.json: {e}")))?;
 
     let supernet_manifest_json = format!(
-        "{{\n  \"schema\": \"tv-supernet-trained-manifest/v1\",\n  \"supernet_id\": \"{}\",\n  \"supernet_spec_sha256\": \"{}\",\n  \"weights_file\": \"supernet_weights.tvmodw\",\n  \"weights_sha256\": \"{}\",\n  \"global_step\": {},\n  \"steps_adapt_executed\": {},\n  \"steps_joint_executed\": {},\n  \"actual_tokens_consumed\": {},\n  \"actual_compute_flops\": {},\n  \"budget_exhausted\": {},\n  \"requested_topology\": \"{}\",\n  \"actual_topology\": \"{}\"\n}}\n",
+        "{{\n  \"schema\": \"tv-supernet-trained-manifest/v1\",\n  \"supernet_id\": \"{}\",\n  \"eval_tier\": \"{}\",\n  \"supernet_spec_sha256\": \"{}\",\n  \"weights_file\": \"supernet_weights.tvmodw\",\n  \"weights_format\": \"TVMODW01\",\n  \"artifact_purpose\": \"{}\",\n  \"includes_optimizer_state\": false,\n  \"weights_sha256\": \"{}\",\n  \"resume_checkpoint_dir\": \"supernet_resume_ckpt\",\n  \"resume_checkpoint_purpose\": \"{}\",\n  \"resume_checkpoint_meta_sha256\": \"{}\",\n  \"global_step\": {},\n  \"steps_adapt_executed\": {},\n  \"steps_joint_executed\": {},\n  \"actual_tokens_consumed\": {},\n  \"actual_compute_flops\": {},\n  \"budget_exhausted\": {},\n  \"requested_topology\": \"{}\",\n  \"actual_topology\": \"{}\"\n}}\n",
         supernet_id,
+        eval_tier,
         supernet_sha256,
+        TVMODW01_ARTIFACT_PURPOSE,
         supernet_weights_sha256,
+        RESUME_CKPT_ARTIFACT_PURPOSE,
+        supernet_resume_ckpt_sha256,
         exec.trainer.global_step,
         exec.steps_adapt_executed,
         exec.steps_joint_executed,
@@ -495,6 +553,10 @@ pub fn run_modular_supernet_pipeline_distributed(
     unseen_json.push_str(",\n  \"canonical_subnet_digest\": ");
     write_escaped_str(&mut unseen_json, &unseen_subnet_digest);
     unseen_json.push_str(",\n  \"weights_file\": \"unseen_subnet_weights.tvmodw\",\n");
+    unseen_json.push_str("  \"weights_format\": \"TVMODW01\",\n");
+    unseen_json.push_str("  \"artifact_purpose\": ");
+    write_escaped_str(&mut unseen_json, TVMODW01_ARTIFACT_PURPOSE);
+    unseen_json.push_str(",\n  \"includes_optimizer_state\": false,\n");
     unseen_json.push_str("  \"weights_sha256\": ");
     write_escaped_str(&mut unseen_json, &unseen_subnet_weights_sha256);
     unseen_json.push_str(",\n  \"reloaded_output_sha256\": ");
@@ -510,32 +572,38 @@ pub fn run_modular_supernet_pipeline_distributed(
     fs::write(&unseen_subnet_path, &unseen_json)
         .map_err(|e| CoreError::IoError(format!("write unseen subnet manifest: {e}")))?;
 
-    let report_json = render_modular_report_json(
-        &supernet_id,
-        &verified_handoff.report.canonical_sha256,
-        &supernet_sha256,
-        &supernet_weights_sha256,
-        &unseen_subnet_digest,
-        &unseen_subnet_weights_sha256,
-        &actual_backend,
+    let report_json = render_modular_report_json(&ModularReportRenderArgs {
+        supernet_id: &supernet_id,
+        eval_tier: &eval_tier,
+        eval_split_digest: &ablation.eval_split_digest,
+        ablation_seeds: &ablation.ablation_seeds,
+        matched_compute_view_status: &ablation.matched_compute_view_status,
+        handoff_sha256: &verified_handoff.report.canonical_sha256,
+        supernet_sha256: &supernet_sha256,
+        supernet_weights_sha256: &supernet_weights_sha256,
+        supernet_resume_ckpt_sha256: &supernet_resume_ckpt_sha256,
+        unseen_subnet_digest: &unseen_subnet_digest,
+        unseen_subnet_weights_sha256: &unseen_subnet_weights_sha256,
+        actual_backend: &actual_backend,
         requested_topology,
         actual_topology,
-        &exec,
-        active_subnets.len(),
-        &ablation.ranking_status,
-        ablation.best_ablation_arm,
-        ablation.verdicts_count,
-        &ablation.arms,
-    );
+        exec: &exec,
+        training_subnets_count: active_subnets.len(),
+        ranking_status: &ablation.ranking_status,
+        best_arm: ablation.best_ablation_arm,
+        verdicts_count: ablation.verdicts_count,
+        arms: &ablation.arms,
+    });
     let report_path = out_dir.join("modular_report.json");
     fs::write(&report_path, &report_json)
         .map_err(|e| CoreError::IoError(format!("write modular_report.json: {e}")))?;
 
     let checksums = format!(
-        "{}  supernet.json\n{}  supernet_manifest.json\n{}  supernet_weights.tvmodw\n{}  unseen_subnet/subnet_manifest.json\n{}  unseen_subnet/unseen_subnet_weights.tvmodw\n{}  modular_report.json\n",
+        "{}  supernet.json\n{}  supernet_manifest.json\n{}  supernet_weights.tvmodw\n{}  supernet_resume_ckpt/resume_meta.json\n{}  unseen_subnet/subnet_manifest.json\n{}  unseen_subnet/unseen_subnet_weights.tvmodw\n{}  modular_report.json\n",
         sha256_hex(supernet_json.as_bytes()),
         sha256_hex(supernet_manifest_json.as_bytes()),
         supernet_weights_sha256,
+        supernet_resume_ckpt_sha256,
         sha256_hex(unseen_json.as_bytes()),
         unseen_subnet_weights_sha256,
         sha256_hex(report_json.as_bytes())
@@ -545,8 +613,13 @@ pub fn run_modular_supernet_pipeline_distributed(
 
     Ok(ModularCliReport {
         supernet_id,
+        eval_tier,
+        eval_split_digest: ablation.eval_split_digest,
+        ablation_seeds: ablation.ablation_seeds,
+        matched_compute_view_status: ablation.matched_compute_view_status,
         supernet_sha256,
         supernet_weights_sha256,
+        supernet_resume_ckpt_sha256,
         unseen_subnet_weights_sha256,
         handoff_sha256: verified_handoff.report.canonical_sha256,
         backend: actual_backend,
@@ -574,77 +647,102 @@ pub fn run_modular_supernet_pipeline_distributed(
         supernet_path,
         supernet_manifest_path,
         supernet_weights_path,
+        supernet_resume_ckpt_path,
         unseen_subnet_path,
         unseen_subnet_weights_path,
         report_path,
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_modular_report_json(
-    supernet_id: &str,
-    handoff_sha256: &str,
-    supernet_sha256: &str,
-    supernet_weights_sha256: &str,
-    unseen_subnet_digest: &str,
-    unseen_subnet_weights_sha256: &str,
-    actual_backend: &str,
+struct ModularReportRenderArgs<'a> {
+    supernet_id: &'a str,
+    eval_tier: &'a str,
+    eval_split_digest: &'a str,
+    ablation_seeds: &'a [u64],
+    matched_compute_view_status: &'a str,
+    handoff_sha256: &'a str,
+    supernet_sha256: &'a str,
+    supernet_weights_sha256: &'a str,
+    supernet_resume_ckpt_sha256: &'a str,
+    unseen_subnet_digest: &'a str,
+    unseen_subnet_weights_sha256: &'a str,
+    actual_backend: &'a str,
     requested_topology: DistributedTopologySpec,
     actual_topology: DistributedTopologySpec,
-    exec: &crate::modular_ablation::ModularTrainingExecution,
+    exec: &'a crate::modular_ablation::ModularTrainingExecution,
     training_subnets_count: usize,
-    ranking_status: &str,
+    ranking_status: &'a str,
     best_arm: Option<AblationArm>,
     verdicts_count: usize,
-    arms: &[MeasuredAblationArm],
-) -> String {
+    arms: &'a [MeasuredAblationArm],
+}
+
+fn render_modular_report_json(a: &ModularReportRenderArgs<'_>) -> String {
     let mut s = String::from("{\n");
     s.push_str("  \"schema\": \"tv-modular-report/v1\",\n");
     s.push_str("  \"supernet_id\": ");
-    write_escaped_str(&mut s, supernet_id);
+    write_escaped_str(&mut s, a.supernet_id);
+    s.push_str(",\n  \"eval_tier\": ");
+    write_escaped_str(&mut s, a.eval_tier);
+    s.push_str(&format!(
+        ",\n  \"is_full_model_eval\": {},\n",
+        a.eval_tier == EVAL_TIER_FULL_MODEL
+    ));
+    s.push_str("  \"eval_split_digest\": ");
+    write_escaped_str(&mut s, a.eval_split_digest);
+    s.push_str(",\n  \"weights_artifact_purpose\": ");
+    write_escaped_str(&mut s, TVMODW01_ARTIFACT_PURPOSE);
+    s.push_str(",\n  \"supernet_resume_ckpt_dir\": \"supernet_resume_ckpt\",\n");
+    s.push_str("  \"supernet_resume_ckpt_purpose\": ");
+    write_escaped_str(&mut s, RESUME_CKPT_ARTIFACT_PURPOSE);
+    s.push_str(",\n  \"supernet_resume_ckpt_sha256\": ");
+    write_escaped_str(&mut s, a.supernet_resume_ckpt_sha256);
     s.push_str(",\n  \"handoff_sha256\": ");
-    write_escaped_str(&mut s, handoff_sha256);
+    write_escaped_str(&mut s, a.handoff_sha256);
     s.push_str(",\n  \"supernet_sha256\": ");
-    write_escaped_str(&mut s, supernet_sha256);
+    write_escaped_str(&mut s, a.supernet_sha256);
     s.push_str(",\n  \"supernet_weights_sha256\": ");
-    write_escaped_str(&mut s, supernet_weights_sha256);
+    write_escaped_str(&mut s, a.supernet_weights_sha256);
     s.push_str(",\n  \"unseen_subnet_digest\": ");
-    write_escaped_str(&mut s, unseen_subnet_digest);
+    write_escaped_str(&mut s, a.unseen_subnet_digest);
     s.push_str(",\n  \"unseen_subnet_weights_sha256\": ");
-    write_escaped_str(&mut s, unseen_subnet_weights_sha256);
+    write_escaped_str(&mut s, a.unseen_subnet_weights_sha256);
     s.push_str(",\n  \"backend\": ");
-    write_escaped_str(&mut s, actual_backend);
+    write_escaped_str(&mut s, a.actual_backend);
     s.push_str(",\n  \"requested_topology\": ");
-    write_escaped_str(&mut s, &requested_topology.format_compact());
+    write_escaped_str(&mut s, &a.requested_topology.format_compact());
     s.push_str(",\n  \"actual_topology\": ");
-    write_escaped_str(&mut s, &actual_topology.format_compact());
+    write_escaped_str(&mut s, &a.actual_topology.format_compact());
     s.push_str(&format!(
         ",\n  \"world_size\": {},\n  \"ep_size\": {},\n  \"context_baseline_tokens\": {},\n  \"nccl_sync_calls\": {},\n  \"training_subnets_count\": {},\n",
-        actual_topology.world_size,
-        actual_topology.ep_size,
+        a.actual_topology.world_size,
+        a.actual_topology.ep_size,
         DEFAULT_CONTEXT_BASELINE_TOKENS,
-        exec.nccl_sync_calls,
-        training_subnets_count
+        a.exec.nccl_sync_calls,
+        a.training_subnets_count
     ));
     s.push_str(&format!(
         "  \"steps_adapt_executed\": {},\n  \"steps_joint_executed\": {},\n  \"actual_tokens_consumed\": {},\n  \"actual_compute_flops\": {},\n  \"budget_exhausted\": {},\n",
-        exec.steps_adapt_executed,
-        exec.steps_joint_executed,
-        exec.actual_tokens_consumed,
-        exec.actual_compute_flops,
-        exec.budget_exhausted
+        a.exec.steps_adapt_executed,
+        a.exec.steps_joint_executed,
+        a.exec.actual_tokens_consumed,
+        a.exec.actual_compute_flops,
+        a.exec.budget_exhausted
     ));
-    s.push_str(&format!("  \"s0_full_loss\": {:.8},\n", exec.s0_full_loss));
+    s.push_str(&format!(
+        "  \"s0_full_loss\": {:.8},\n",
+        a.exec.s0_full_loss
+    ));
     s.push_str(&format!(
         "  \"s2_final_full_loss\": {:.8},\n",
-        exec.last_s2.full_loss
+        a.exec.last_s2.full_loss
     ));
     s.push_str(&format!(
         "  \"s2_final_kd_loss\": {:.8},\n",
-        exec.last_s2.joint_subnet_kd_loss
+        a.exec.last_s2.joint_subnet_kd_loss
     ));
     s.push_str("  \"ep_rank_expert_ownership\": [");
-    for (i, owned) in exec.ep_rank_expert_ownership.iter().enumerate() {
+    for (i, owned) in a.exec.ep_rank_expert_ownership.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
@@ -658,37 +756,73 @@ fn render_modular_report_json(
         s.push(']');
     }
     s.push_str("],\n  \"ep_routed_tokens_per_rank\": [");
-    for (i, cnt) in exec.ep_routed_tokens_per_rank.iter().enumerate() {
+    for (i, cnt) in a.exec.ep_routed_tokens_per_rank.iter().enumerate() {
         if i > 0 {
             s.push_str(", ");
         }
         s.push_str(&cnt.to_string());
     }
-    s.push_str("],\n  \"ablation_ranking_status\": ");
-    write_escaped_str(&mut s, ranking_status);
+    s.push_str("],\n  \"ablation_seeds\": [");
+    for (i, sd) in a.ablation_seeds.iter().enumerate() {
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&sd.to_string());
+    }
+    s.push_str("],\n  \"matched_compute_view_status\": ");
+    write_escaped_str(&mut s, a.matched_compute_view_status);
+    s.push_str(",\n  \"ablation_ranking_status\": ");
+    write_escaped_str(&mut s, a.ranking_status);
     s.push_str(&format!(
         ",\n  \"ablation_verdicts_count\": {},\n",
-        verdicts_count
+        a.verdicts_count
     ));
     s.push_str("  \"best_ablation_arm\": ");
-    match best_arm {
-        Some(a) => write_escaped_str(&mut s, &format!("{a:?}")),
+    match a.best_arm {
+        Some(arm) => write_escaped_str(&mut s, &format!("{arm:?}")),
         None => s.push_str("null"),
     }
     s.push_str(",\n  \"ablation_arms\": [\n");
-    for (i, m) in arms.iter().enumerate() {
+    let fmt_opt = |v: Option<f64>| v.map_or_else(|| "null".to_string(), |x| format!("{x:.8}"));
+    for (i, m) in a.arms.iter().enumerate() {
         if i > 0 {
             s.push_str(",\n");
         }
-        let fmt_opt = |v: Option<f64>| v.map_or_else(|| "null".to_string(), |x| format!("{x:.8}"));
         let sha_field = m
             .weights_sha256
             .as_deref()
             .map_or_else(|| "null".to_string(), |h| format!("\"{h}\""));
+        let rank_field = m
+            .structural_bridge_rank
+            .map_or_else(|| "null".to_string(), |r| r.to_string());
+        let mut seed_runs_str = String::from("[");
+        for (si, sr) in m.seed_runs.iter().enumerate() {
+            if si > 0 {
+                seed_runs_str.push_str(", ");
+            }
+            seed_runs_str.push_str(&format!(
+                "{{\"seed\": {}, \"steps\": {}, \"tokens\": {}, \"flops\": {}, \"full_loss\": {:.8}, \"subnet_loss\": {:.8}, \"unseen_loss\": {:.8}, \"protected_loss\": {:.8}, \"kd_kl_loss\": {}, \"weights_sha256\": \"{}\"}}",
+                sr.seed,
+                sr.steps_executed,
+                sr.actual_tokens_consumed,
+                sr.actual_compute_flops,
+                sr.full_loss,
+                sr.subnet_loss,
+                sr.unseen_loss,
+                sr.protected_loss,
+                fmt_opt(sr.kd_kl_loss),
+                sr.weights_sha256
+            ));
+        }
+        seed_runs_str.push(']');
         s.push_str(&format!(
-            "    {{\"arm\": \"{:?}\", \"status\": \"{}\", \"steps_executed\": {}, \"tokens_consumed\": {}, \"compute_flops\": {}, \"elapsed_ms\": {:.4}, \"weight_bytes\": {}, \"full_loss\": {}, \"subnet_loss\": {}, \"unseen_loss\": {}, \"protected_loss\": {}, \"weights_sha256\": {}}}",
+            "    {{\"arm\": \"{:?}\", \"status\": \"{}\", \"seed_count\": {}, \"uses_frozen_teacher_kd\": {}, \"structural_bridge_rank\": {}, \"budget_router_enabled\": {}, \"steps_executed\": {}, \"tokens_consumed\": {}, \"compute_flops\": {}, \"elapsed_ms\": {:.4}, \"weight_bytes\": {}, \"full_loss\": {}, \"subnet_loss\": {}, \"unseen_loss\": {}, \"protected_loss\": {}, \"kd_kl_loss\": {}, \"weights_sha256\": {}, \"seed_runs\": {}}}",
             m.arm,
             m.status,
+            m.seed_count,
+            m.uses_frozen_teacher_kd,
+            rank_field,
+            m.budget_router_enabled,
             m.steps_executed,
             m.actual_tokens_consumed,
             m.actual_compute_flops,
@@ -698,7 +832,9 @@ fn render_modular_report_json(
             fmt_opt(m.subnet_loss),
             fmt_opt(m.unseen_loss),
             fmt_opt(m.protected_loss),
-            sha_field
+            fmt_opt(m.kd_kl_loss),
+            sha_field,
+            seed_runs_str
         ));
     }
     s.push_str("\n  ]\n}\n");
@@ -782,640 +918,5 @@ fn extract_flag<'a>(args: &'a [String], flag: &str) -> CoreResult<Option<&'a str
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-    use crate::modular_ablation::BarrierRankComm;
-    use crate::recover_cli::test_support::build_valid_handoff_evidence_json;
-    use crate::recover_cli::{build_and_write_handoff_bundle, run_recovery_experiment};
-    use crate::recover_model_io::write_valid_test_gguf;
-    use tensvode_distributed_core::SingleProcessComm;
-    use tensvode_trainer_loop::modular_loop::{
-        ModularStage, ModularSupernetTrainer, ModularWeightsSnapshot,
-    };
-
-    fn setup_verified_handoff(root: &Path) -> PathBuf {
-        let student = root.join("student.gguf");
-        let teacher = root.join("teacher.gguf");
-        write_valid_test_gguf(&student, 31, -0.35, 16, 8).unwrap();
-        write_valid_test_gguf(&teacher, 62, 0.45, 16, 8).unwrap();
-        let rec_recipe = root.join("recover_recipe.json");
-        fs::write(
-            &rec_recipe,
-            r#"{"token_budget":512,"seeds":[11,23],"schemes":["r0_unrecovered","dual_axis","random_control"],"max_protected_loss":5.0}"#,
-        )
-        .unwrap();
-        let run_dir = root.join("recover_run");
-        let rep = run_recovery_experiment(&student, &teacher, &rec_recipe, &run_dir).unwrap();
-        let ev_path = root.join("handoff_ev.json");
-        fs::write(
-            &ev_path,
-            build_valid_handoff_evidence_json(
-                &rep,
-                "selected_weights.tvrec",
-                &rep.selected_weights_sha256,
-            ),
-        )
-        .unwrap();
-        let handoff_dir = root.join("handoff");
-        build_and_write_handoff_bundle(&run_dir, &ev_path, &handoff_dir).unwrap();
-        handoff_dir
-    }
-
-    #[test]
-    fn tv_train_handoff_to_modular_supernet_and_unseen_subnet_e2e() {
-        let root = std::env::temp_dir().join(format!("tv_modular_cli_e2e_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-
-        let handoff_dir = setup_verified_handoff(&root);
-        let mod_recipe = root.join("modular_recipe.json");
-        fs::write(
-            &mod_recipe,
-            r#"{"supernet_id":"qwen4-modular-b1","seed":99,"steps_adapt":3,"steps_joint":5,"dim":8}"#,
-        )
-        .unwrap();
-        let mod_out = root.join("modular_out");
-        let rep = run_modular_supernet_pipeline(&handoff_dir, &mod_recipe, &mod_out).unwrap();
-        assert!(rep.supernet_path.exists());
-        assert!(rep.supernet_manifest_path.exists());
-        assert!(rep.supernet_weights_path.exists());
-        assert!(rep.unseen_subnet_path.exists());
-        assert!(rep.unseen_subnet_weights_path.exists());
-        assert!(rep.report_path.exists());
-        assert!(rep.s2_final_full_loss <= rep.s0_full_loss + 1e-6);
-        assert_eq!(rep.ablation_ranking_status, "ranked");
-        assert!(rep.best_ablation_arm.is_some());
-
-        // Verify canonical SupernetSpec roundtrip reload!
-        let reloaded = fs::read_to_string(&rep.supernet_path).unwrap();
-        let (spec, _idx) = SupernetSpec::from_json_str(&reloaded).unwrap();
-        assert_eq!(spec.canonical_sha256(), rep.supernet_sha256);
-
-        // TV-08 Negative 1: Copying ONLY manifest.json without referenced files MUST fail!
-        let manifest_only = root.join("manifest_only_handoff");
-        fs::create_dir_all(&manifest_only).unwrap();
-        fs::copy(
-            handoff_dir.join("manifest.json"),
-            manifest_only.join("manifest.json"),
-        )
-        .unwrap();
-        assert!(
-            run_modular_supernet_pipeline(&manifest_only, &mod_recipe, &root.join("mo_out"))
-                .is_err()
-        );
-
-        // TV-08 Negative 2: Tampering bundled selected_weights MUST fail on reload!
-        let tampered_dir = root.join("tampered_handoff");
-        fs::create_dir_all(tampered_dir.join("weights")).unwrap();
-        fs::create_dir_all(tampered_dir.join("evidence")).unwrap();
-        for f in [
-            "manifest.json",
-            "checksums.sha256",
-            "weights/selected_weights.tvrec",
-            "evidence/recovery_summary.json",
-            "evidence/handoff_evidence_source.json",
-        ] {
-            fs::copy(handoff_dir.join(f), tampered_dir.join(f)).unwrap();
-        }
-        let mut w_bytes = fs::read(tampered_dir.join("weights/selected_weights.tvrec")).unwrap();
-        w_bytes[12] ^= 0xff;
-        fs::write(tampered_dir.join("weights/selected_weights.tvrec"), w_bytes).unwrap();
-        assert!(
-            run_modular_supernet_pipeline(&tampered_dir, &mod_recipe, &root.join("tamp_out"))
-                .is_err()
-        );
-
-        // TV-28: Multi-rank CPU + ExpertParallelEngine (--world-size 2 --ep-size 2) succeeds with
-        // disjoint per-rank expert ownership sets covering ALL experts!
-        let dist_out = root.join("modular_dist_out");
-        let dist_cli = run_modular_cli(&[
-            "tv-train".into(),
-            "modular".into(),
-            "--handoff".into(),
-            handoff_dir.to_string_lossy().to_string(),
-            "--recipe".into(),
-            mod_recipe.to_string_lossy().to_string(),
-            "--out".into(),
-            dist_out.to_string_lossy().to_string(),
-            "--backend".into(),
-            "cpu".into(),
-            "--world-size".into(),
-            "2".into(),
-            "--ep-size".into(),
-            "2".into(),
-        ])
-        .unwrap();
-        assert!(dist_cli.contains("world_size=2"), "{dist_cli}");
-        assert!(dist_cli.contains("ep_size=2"), "{dist_cli}");
-        assert!(dist_cli.contains("ctx_baseline=1048576"), "{dist_cli}");
-
-        let dist_mesh = CudaDistributedMeshConfig {
-            world_size: 2,
-            dp_size: 2,
-            cp_size: 1,
-            tp_size: 1,
-            ep_size: 2,
-            rank: 0,
-            nccl_unique_id: None,
-            context_baseline_tokens: DEFAULT_CONTEXT_BASELINE_TOKENS,
-        };
-        let ep_rep = run_modular_supernet_pipeline_distributed(
-            &handoff_dir,
-            &mod_recipe,
-            &root.join("modular_ep_rep"),
-            "cpu",
-            &dist_mesh,
-        )
-        .unwrap();
-        assert_eq!(ep_rep.ep_rank_expert_ownership.len(), 2);
-        let r0_set: BTreeSet<usize> = ep_rep.ep_rank_expert_ownership[0].iter().copied().collect();
-        let r1_set: BTreeSet<usize> = ep_rep.ep_rank_expert_ownership[1].iter().copied().collect();
-        assert!(!r0_set.is_empty() && !r1_set.is_empty());
-        assert!(r0_set.is_disjoint(&r1_set));
-        assert_eq!(r0_set.len() + r1_set.len(), 4);
-        assert!(ep_rep.ep_routed_tokens_per_rank.iter().all(|&c| c > 0));
-
-        // TV-28 Negative: modular --tp-size 2 and --cp-size 2 MUST fail closed with Unsupported!
-        let tp_err = run_modular_cli(&[
-            "tv-train".into(),
-            "modular".into(),
-            "--handoff".into(),
-            handoff_dir.to_string_lossy().to_string(),
-            "--recipe".into(),
-            mod_recipe.to_string_lossy().to_string(),
-            "--out".into(),
-            root.join("tp_out").to_string_lossy().to_string(),
-            "--world-size".into(),
-            "2".into(),
-            "--tp-size".into(),
-            "2".into(),
-        ]);
-        assert!(
-            matches!(tp_err, Err(CoreError::Unsupported(_))),
-            "{tp_err:?}"
-        );
-
-        let cp_err = run_modular_cli(&[
-            "tv-train".into(),
-            "modular".into(),
-            "--handoff".into(),
-            handoff_dir.to_string_lossy().to_string(),
-            "--recipe".into(),
-            mod_recipe.to_string_lossy().to_string(),
-            "--out".into(),
-            root.join("cp_out").to_string_lossy().to_string(),
-            "--world-size".into(),
-            "2".into(),
-            "--cp-size".into(),
-            "2".into(),
-        ]);
-        assert!(
-            matches!(cp_err, Err(CoreError::Unsupported(_))),
-            "{cp_err:?}"
-        );
-
-        // Live multi-GPU CUDA+NCCL test: executes real 2-GPU NCCL modular training when >= 2 live
-        // NVIDIA GPUs + libnccl.so.2 are present, and MUST fail closed otherwise (and on > available GPUs).
-        let (cuda_live, gpu_cnt, nccl_live) = crate::rsi_cuda_ddp::probe_live_cuda_nccl_status();
-        let cuda_res = run_modular_cli(&[
-            "tv-train".into(),
-            "modular".into(),
-            "--handoff".into(),
-            handoff_dir.to_string_lossy().to_string(),
-            "--recipe".into(),
-            mod_recipe.to_string_lossy().to_string(),
-            "--out".into(),
-            root.join("cuda_out").to_string_lossy().to_string(),
-            "--backend".into(),
-            "cuda".into(),
-            "--world-size".into(),
-            "2".into(),
-            "--ep-size".into(),
-            "2".into(),
-        ]);
-        if cfg!(feature = "cuda") && cuda_live && gpu_cnt >= 2 && nccl_live {
-            let cuda_ok = cuda_res.unwrap();
-            assert!(cuda_ok.contains("backend=cuda-nccl-modular"), "{cuda_ok}");
-            assert!(cuda_ok.contains("world_size=2 ep_size=2"), "{cuda_ok}");
-            assert!(cuda_ok.contains("nccl_sync_calls="), "{cuda_ok}");
-            assert!(!cuda_ok.contains("nccl_sync_calls=0 "), "{cuda_ok}");
-            let over_gpu = run_modular_cli(&[
-                "tv-train".into(),
-                "modular".into(),
-                "--handoff".into(),
-                handoff_dir.to_string_lossy().to_string(),
-                "--recipe".into(),
-                mod_recipe.to_string_lossy().to_string(),
-                "--out".into(),
-                root.join("cuda_over").to_string_lossy().to_string(),
-                "--backend".into(),
-                "cuda".into(),
-                "--world-size".into(),
-                "64".into(),
-                "--ep-size".into(),
-                "2".into(),
-            ]);
-            assert!(
-                matches!(over_gpu, Err(CoreError::Unsupported(_))),
-                "{over_gpu:?}"
-            );
-        } else {
-            assert!(
-                matches!(cuda_res, Err(CoreError::Unsupported(_))),
-                "{cuda_res:?}"
-            );
-        }
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn t_tv09_steps_weights_budget_fresh_reload_and_missing_arm_refusal() {
-        let root = std::env::temp_dir().join(format!("tv09_modular_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let handoff_dir = setup_verified_handoff(&root);
-
-        // 1. 1 step vs 10 steps MUST produce DIFFERENT trained weight files & DIFFERENT manifests!
-        let r1 = root.join("r1.json");
-        let r10 = root.join("r10.json");
-        fs::write(
-            &r1,
-            r#"{"supernet_id":"sn-tv09","seed":77,"steps_adapt":1,"steps_joint":1,"dim":8,"unique_train_tokens":2048}"#,
-        )
-        .unwrap();
-        fs::write(
-            &r10,
-            r#"{"supernet_id":"sn-tv09","seed":77,"steps_adapt":2,"steps_joint":10,"dim":8,"unique_train_tokens":2048}"#,
-        )
-        .unwrap();
-        let out1 = root.join("out1");
-        let out10 = root.join("out10");
-        let rep1 = run_modular_supernet_pipeline(&handoff_dir, &r1, &out1).unwrap();
-        let rep10 = run_modular_supernet_pipeline(&handoff_dir, &r10, &out10).unwrap();
-
-        assert_ne!(rep1.supernet_weights_sha256, rep10.supernet_weights_sha256);
-        assert_ne!(
-            rep1.unseen_subnet_weights_sha256,
-            rep10.unseen_subnet_weights_sha256
-        );
-        assert_ne!(
-            fs::read_to_string(&rep1.supernet_manifest_path).unwrap(),
-            fs::read_to_string(&rep10.supernet_manifest_path).unwrap()
-        );
-        assert_ne!(
-            fs::read_to_string(&rep1.unseen_subnet_path).unwrap(),
-            fs::read_to_string(&rep10.unseen_subnet_path).unwrap()
-        );
-
-        // 2. Fresh reload from output directory reproduces bit-exact supernet & unseen outputs!
-        let probe = vec![0.3_f32; 8];
-        let (full_a, super_u_a, ext_u_a, sha_s, sha_u) =
-            reload_and_eval_modular_outputs(&out10, &probe).unwrap();
-        assert_eq!(sha_s, rep10.supernet_weights_sha256);
-        assert_eq!(sha_u, rep10.unseen_subnet_weights_sha256);
-        assert_eq!(super_u_a, ext_u_a);
-        assert_eq!(full_a.len(), 8);
-
-        // 3. Budget of 1 token / 1 FLOP MUST stop at 0 steps & change executed tokens/report!
-        let r_tiny = root.join("r_tiny.json");
-        fs::write(
-            &r_tiny,
-            r#"{"supernet_id":"sn-tv09","seed":77,"steps_adapt":2,"steps_joint":10,"dim":8,"unique_train_tokens":1,"total_compute_flops":1}"#,
-        )
-        .unwrap();
-        let rep_tiny =
-            run_modular_supernet_pipeline(&handoff_dir, &r_tiny, &root.join("out_tiny")).unwrap();
-        assert!(rep_tiny.budget_exhausted);
-        assert_eq!(rep_tiny.actual_tokens_consumed, 0);
-        assert_eq!(rep_tiny.steps_adapt_executed, 0);
-        assert_eq!(rep_tiny.steps_joint_executed, 0);
-        assert_eq!(rep_tiny.ablation_ranking_status, "refused_incomplete_arms");
-        assert!(rep_tiny.best_ablation_arm.is_none());
-
-        // 4. Missing arm MUST be reported as `missing` and REFUSE ranking!
-        let r_miss = root.join("r_miss.json");
-        fs::write(
-            &r_miss,
-            r#"{"supernet_id":"sn-tv09","seed":77,"steps_adapt":2,"steps_joint":4,"dim":8,"missing_arms":["M3"]}"#,
-        )
-        .unwrap();
-        let rep_miss =
-            run_modular_supernet_pipeline(&handoff_dir, &r_miss, &root.join("out_miss")).unwrap();
-        assert_eq!(rep_miss.ablation_ranking_status, "refused_incomplete_arms");
-        assert!(rep_miss.best_ablation_arm.is_none());
-        let m3 = rep_miss
-            .measured_arms
-            .iter()
-            .find(|a| a.arm == AblationArm::M3SubnetSampling)
-            .unwrap();
-        assert_eq!(m3.status, "missing");
-
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn t_tv21_two_rank_opposing_gradients_match_single_process_combined_batch_and_reload_step() {
-        let topo = CheckpointTopology {
-            dp_size: 2,
-            tp_size: 1,
-            cp_size: 1,
-            rank: 0,
-        };
-        let base_trainer = ModularSupernetTrainer::try_new(
-            ModularStage::S2JointSubnets,
-            4,
-            8,
-            55,
-            topo,
-            "g-tv21",
-            "p-tv21",
-            "d-tv21",
-        )
-        .unwrap();
-        let subnets = vec![
-            ActiveSubnetConfig {
-                subnet_id: "full".to_string(),
-                expert_ids: vec![0, 1, 2, 3],
-                loss_weight: 1.0,
-            },
-            ActiveSubnetConfig {
-                subnet_id: "sub01".to_string(),
-                expert_ids: vec![0, 1],
-                loss_weight: 0.5,
-            },
-        ];
-        // Truly opposing-direction gradients on rank 0 (`y0 * x0 > 0`) vs rank 1 (`y1 * x1 < 0`,
-        // larger magnitude so combined batch gradient points opposite to rank 0 alone!).
-        let x0 = vec![0.8_f32; 8];
-        let y0 = vec![1.5_f32; 8];
-        let x1 = vec![0.8_f32; 8];
-        let y1 = vec![-2.5_f32; 8];
-
-        // Single-process combined-batch reference (3 steps)
-        let mut ref_t = base_trainer.clone();
-        let single_comm = SingleProcessComm;
-        let combined_batch: Vec<(&[f32], &[f32])> = vec![(&x0, &y0), (&x1, &y1)];
-        for _ in 0..3 {
-            let sg = ref_t
-                .compute_batch_step_gradients(&combined_batch, &subnets, None)
-                .unwrap();
-            let red = ref_t
-                .reduce_step_gradients_with_comm(&sg, &single_comm)
-                .unwrap();
-            let _ = ref_t.apply_reduced_gradients(&red).unwrap();
-        }
-
-        // 2-rank distributed run via BarrierRankComm (each rank sees ONLY its own sample!)
-        let comms = BarrierRankComm::create_world(2);
-        let rank_trainers: Vec<ModularSupernetTrainer> = std::thread::scope(|s| {
-            let mut hs = Vec::new();
-            for (r, comm) in comms.into_iter().enumerate() {
-                let mut rt = base_trainer.clone();
-                rt.topology.rank = r;
-                let (rx, ry) = if r == 0 {
-                    (x0.clone(), y0.clone())
-                } else {
-                    (x1.clone(), y1.clone())
-                };
-                let subs = subnets.clone();
-                hs.push(s.spawn(move || {
-                    for _ in 0..3 {
-                        let sg = rt
-                            .compute_batch_step_gradients(&[(&rx, &ry)], &subs, None)
-                            .unwrap();
-                        let red = rt.reduce_step_gradients_with_comm(&sg, &comm).unwrap();
-                        let _ = rt.apply_reduced_gradients(&red).unwrap();
-                    }
-                    rt
-                }));
-            }
-            hs.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-
-        // Verify exact parity (`max_diff < 1e-5`) against combined-batch single-process reference!
-        let mut max_diff = 0.0_f64;
-        for (pid, ref_w) in &ref_t.params {
-            let r0_w = &rank_trainers[0].params[pid];
-            let r1_w = &rank_trainers[1].params[pid];
-            assert_eq!(r0_w, r1_w, "rank 0 and rank 1 diverged on {pid:?}");
-            for (&a, &b) in ref_w.iter().zip(r0_w.iter()) {
-                max_diff = max_diff.max((f64::from(a) - f64::from(b)).abs());
-            }
-        }
-        assert!(
-            max_diff < 1e-5,
-            "2-rank reduced-gradient parity failed: max_diff={max_diff}"
-        );
-
-        // Negative control: skipping reduction (rank 0 steps on x0 alone) breaks parity!
-        let mut no_red_t = base_trainer.clone();
-        for _ in 0..3 {
-            let sg = no_red_t
-                .compute_batch_step_gradients(&[(&x0, &y0)], &subnets, None)
-                .unwrap();
-            let red = no_red_t
-                .reduce_step_gradients_with_comm(&sg, &single_comm)
-                .unwrap();
-            let _ = no_red_t.apply_reduced_gradients(&red).unwrap();
-        }
-        let mut no_red_diff = 0.0_f64;
-        for (pid, ref_w) in &ref_t.params {
-            for (&a, &b) in ref_w.iter().zip(no_red_t.params[pid].iter()) {
-                no_red_diff = no_red_diff.max((f64::from(a) - f64::from(b)).abs());
-            }
-        }
-        assert!(
-            no_red_diff > 1e-3,
-            "unreduced single-shard step should diverge from combined reference, diff={no_red_diff}"
-        );
-
-        // Reload persisted `TVMODW01` snapshot and take 1 more step -> matches continuous reference!
-        let tmp = std::env::temp_dir().join(format!("tv21_reload_{}.tvmodw", std::process::id()));
-        let _ = rank_trainers[0]
-            .export_weights_snapshot()
-            .save_to_path(&tmp)
-            .unwrap();
-        let reloaded_snap = ModularWeightsSnapshot::load_from_path(&tmp).unwrap();
-        let mut reloaded_t = ModularSupernetTrainer::from_weights_snapshot(reloaded_snap).unwrap();
-        // Sync optimizer moment state on a fresh reference with same reset moments to verify
-        // persisted weights reload + step determinism:
-        let mut fresh_ref =
-            ModularSupernetTrainer::from_weights_snapshot(ref_t.export_weights_snapshot()).unwrap();
-        let sg_a = reloaded_t
-            .compute_batch_step_gradients(&combined_batch, &subnets, None)
-            .unwrap();
-        let red_a = reloaded_t
-            .reduce_step_gradients_with_comm(&sg_a, &single_comm)
-            .unwrap();
-        let _ = reloaded_t.apply_reduced_gradients(&red_a).unwrap();
-
-        let sg_b = fresh_ref
-            .compute_batch_step_gradients(&combined_batch, &subnets, None)
-            .unwrap();
-        let red_b = fresh_ref
-            .reduce_step_gradients_with_comm(&sg_b, &single_comm)
-            .unwrap();
-        let _ = fresh_ref.apply_reduced_gradients(&red_b).unwrap();
-
-        let mut reload_step_diff = 0.0_f64;
-        for (pid, wa) in &reloaded_t.params {
-            for (&a, &b) in wa.iter().zip(fresh_ref.params[pid].iter()) {
-                reload_step_diff = reload_step_diff.max((f64::from(a) - f64::from(b)).abs());
-            }
-        }
-        assert!(
-            reload_step_diff < 1e-5,
-            "reload+step diff={reload_step_diff}"
-        );
-        let _ = fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn t_tv28_modular_ep_disjoint_expert_ownership_parity_and_tp_cp_fail_closed() {
-        let root = std::env::temp_dir().join(format!("tv28_mod_ep_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        fs::create_dir_all(&root).unwrap();
-        let handoff_dir = setup_verified_handoff(&root);
-        let recipe = root.join("recipe.json");
-        fs::write(
-            &recipe,
-            r#"{"supernet_id":"sn-tv28","seed":41,"steps_adapt":2,"steps_joint":3,"dim":8,"unique_train_tokens":4096}"#,
-        )
-        .unwrap();
-
-        // 1. `modular --tp-size 2` and `--cp-size 2` MUST fail closed with `Unsupported`!
-        let tp_mesh = CudaDistributedMeshConfig {
-            world_size: 2,
-            rank: 0,
-            dp_size: 1,
-            cp_size: 1,
-            tp_size: 2,
-            ep_size: 1,
-            context_baseline_tokens: crate::rsi_cuda_ddp::DEFAULT_CONTEXT_BASELINE_TOKENS,
-            nccl_unique_id: None,
-        };
-        assert!(matches!(
-            run_modular_supernet_pipeline_distributed(
-                &handoff_dir,
-                &recipe,
-                &root.join("out_tp"),
-                "cpu",
-                &tp_mesh,
-            ),
-            Err(CoreError::Unsupported(_))
-        ));
-        let cp_mesh = CudaDistributedMeshConfig {
-            world_size: 2,
-            rank: 0,
-            dp_size: 1,
-            cp_size: 2,
-            tp_size: 1,
-            ep_size: 1,
-            context_baseline_tokens: crate::rsi_cuda_ddp::DEFAULT_CONTEXT_BASELINE_TOKENS,
-            nccl_unique_id: None,
-        };
-        assert!(matches!(
-            run_modular_supernet_pipeline_distributed(
-                &handoff_dir,
-                &recipe,
-                &root.join("out_cp"),
-                "cpu",
-                &cp_mesh,
-            ),
-            Err(CoreError::Unsupported(_))
-        ));
-
-        // 2. `modular --world-size 2 --ep-size 2` proves disjoint per-rank expert ownership
-        //    covering ALL experts AND matches pure DP (`--world-size 2 --dp-size 2`) combined parity!
-        let ep_mesh = CudaDistributedMeshConfig {
-            world_size: 2,
-            rank: 0,
-            dp_size: 2,
-            cp_size: 1,
-            tp_size: 1,
-            ep_size: 2,
-            context_baseline_tokens: crate::rsi_cuda_ddp::DEFAULT_CONTEXT_BASELINE_TOKENS,
-            nccl_unique_id: None,
-        };
-        let dp_mesh = CudaDistributedMeshConfig {
-            world_size: 2,
-            rank: 0,
-            dp_size: 2,
-            cp_size: 1,
-            tp_size: 1,
-            ep_size: 1,
-            context_baseline_tokens: crate::rsi_cuda_ddp::DEFAULT_CONTEXT_BASELINE_TOKENS,
-            nccl_unique_id: None,
-        };
-        let out_ep = root.join("out_ep");
-        let out_dp = root.join("out_dp");
-        let rep_ep = run_modular_supernet_pipeline_distributed(
-            &handoff_dir,
-            &recipe,
-            &out_ep,
-            "cpu",
-            &ep_mesh,
-        )
-        .unwrap();
-        let rep_dp = run_modular_supernet_pipeline_distributed(
-            &handoff_dir,
-            &recipe,
-            &out_dp,
-            "cpu",
-            &dp_mesh,
-        )
-        .unwrap();
-
-        assert_eq!(rep_ep.requested_topology, rep_ep.actual_topology);
-        assert_eq!(rep_ep.actual_topology.ep_size, 2);
-        assert_eq!(rep_dp.requested_topology, rep_dp.actual_topology);
-        assert_eq!(rep_dp.actual_topology.dp_size, 2);
-        assert_eq!(rep_dp.actual_topology.ep_size, 1);
-        assert_eq!(rep_ep.ep_rank_expert_ownership.len(), 2);
-        assert!(!rep_ep.ep_rank_expert_ownership[0].is_empty());
-        assert!(!rep_ep.ep_rank_expert_ownership[1].is_empty());
-        let r0: BTreeSet<usize> = rep_ep.ep_rank_expert_ownership[0].iter().copied().collect();
-        let r1: BTreeSet<usize> = rep_ep.ep_rank_expert_ownership[1].iter().copied().collect();
-        assert!(
-            r0.is_disjoint(&r1),
-            "EP rank expert ownership sets MUST be disjoint"
-        );
-        let union: BTreeSet<usize> = r0.union(&r1).copied().collect();
-        let expected_all: BTreeSet<usize> = (0..union.len()).collect();
-        assert_eq!(
-            union, expected_all,
-            "EP rank expert ownership union must cover all experts"
-        );
-        assert!(union.len() >= 4);
-        assert_eq!(rep_ep.ep_routed_tokens_per_rank.len(), 2);
-        assert!(rep_ep.ep_routed_tokens_per_rank[0] > 0);
-        assert!(rep_ep.ep_routed_tokens_per_rank[1] > 0);
-
-        // Exact combined output parity between EP=2 routed reduction and DP=2 reference!
-        let probe = vec![0.4_f32; 8];
-        let (ep_full, ep_unseen, _, _, _) =
-            reload_and_eval_modular_outputs(&out_ep, &probe).unwrap();
-        let (dp_full, dp_unseen, _, _, _) =
-            reload_and_eval_modular_outputs(&out_dp, &probe).unwrap();
-        let max_full_diff = ep_full.iter().zip(&dp_full).fold(0.0_f64, |acc, (&a, &b)| {
-            acc.max((f64::from(a) - f64::from(b)).abs())
-        });
-        let max_unseen_diff = ep_unseen
-            .iter()
-            .zip(&dp_unseen)
-            .fold(0.0_f64, |acc, (&a, &b)| {
-                acc.max((f64::from(a) - f64::from(b)).abs())
-            });
-        assert!(
-            max_full_diff < 1e-5,
-            "EP vs DP combined full parity diff={max_full_diff}"
-        );
-        assert!(
-            max_unseen_diff < 1e-5,
-            "EP vs DP combined unseen parity diff={max_unseen_diff}"
-        );
-
-        let _ = fs::remove_dir_all(&root);
-    }
-}
+#[path = "modular_cli_tests.rs"]
+mod tests;

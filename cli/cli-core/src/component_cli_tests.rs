@@ -878,7 +878,7 @@ fn tv_05_binding_parent_selection_manifest_distinctness_and_real_license() {
     fs::write(
         &bad_missing,
         format!(
-            r#"{{"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
+            r#"{{"provenance":"observed_stateful_forward","production_eligible":true,"synthetic":false,"expected_routed_layers":[0,1],"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
         ),
     )
     .unwrap();
@@ -902,7 +902,7 @@ fn tv_05_binding_parent_selection_manifest_distinctness_and_real_license() {
     fs::write(
         &bad_dup,
         format!(
-            r#"{{"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,0,2,3],"old_to_new":[0,-1,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
+            r#"{{"provenance":"observed_stateful_forward","production_eligible":true,"synthetic":false,"expected_routed_layers":[0,1],"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,0,2,3],"old_to_new":[0,-1,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
         ),
     )
     .unwrap();
@@ -926,7 +926,7 @@ fn tv_05_binding_parent_selection_manifest_distinctness_and_real_license() {
     fs::write(
         &bad_inv,
         format!(
-            r#"{{"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[1,0,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
+            r#"{{"provenance":"observed_stateful_forward","production_eligible":true,"synthetic":false,"expected_routed_layers":[0,1],"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[0],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[1,0,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
         ),
     )
     .unwrap();
@@ -950,7 +950,7 @@ fn tv_05_binding_parent_selection_manifest_distinctness_and_real_license() {
     fs::write(
         &bad_prot,
         format!(
-            r#"{{"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[7],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
+            r#"{{"provenance":"observed_stateful_forward","production_eligible":true,"synthetic":false,"expected_routed_layers":[0,1],"parent_digest":"{parent_a_digest}","e_original":8,"k":2,"target_experts":4,"protected":[7],"layers":{{"0":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}},"1":{{"new_to_old":[0,1,2,3],"old_to_new":[0,1,2,3,-1,-1,-1,-1],"protected":[0]}}}}}}"#
         ),
     )
     .unwrap();
@@ -1760,3 +1760,6 @@ fn tv_compose_apply_and_undo_restores_exact_semantic_digest() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
+#[path = "component_audit_tests.rs"]
+mod audit_tests;

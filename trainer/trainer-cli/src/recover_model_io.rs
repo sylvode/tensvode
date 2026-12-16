@@ -22,6 +22,9 @@ use tensvode_trainer_loop::recovery_loop::{
 use crate::rsi_json::write_escaped_str;
 
 pub const SELECTED_RECOVERY_WEIGHTS_MAGIC: &[u8; 8] = b"TVRECW01";
+pub const RECOVERY_SCOPE_FULL_TENSOR: &str = "full_tensor_sequence_recovery";
+pub const RECOVERY_SCOPE_PROJECTED_SUBSPACE: &str = "projected_subspace_experiment";
+pub const FULL_DIRECT_MAX_ELEMENTS: usize = 65_536;
 static REC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Validated real GGUF or HuggingFace SafeTensors model loaded for recovery distillation (`TV-07`).
@@ -36,6 +39,10 @@ pub struct LoadedRecoveryModel {
     pub num_layers: usize,
     pub proj_vocab: usize,
     pub proj_dim: usize,
+    pub recovery_scope: String,
+    pub total_weight_elements: u64,
+    pub sampled_weight_elements: u64,
+    pub unsampled_weight_elements: u64,
     pub extracted_params: BTreeMap<ParamId, Vec<f32>>,
     pub roles: BTreeMap<ParamId, RecoveryTensorRole>,
     pub param_sources: BTreeMap<ParamId, String>,
@@ -60,7 +67,7 @@ pub struct SelectedRecoveryWeightsSnapshot {
 }
 
 /// Strictly validates and loads REAL model weights from a GGUF file/directory or HF SafeTensors dir.
-/// Rejects invalid/text/corrupt/config-only/missing-weight artifacts fail-closed (`TV-07`).
+/// Consumes 100% of every weight tensor element (`unsampled_weight_elements == 0`, zero silent subsampling).
 pub fn load_recovery_model(
     path: &Path,
     proj_vocab: usize,
@@ -72,6 +79,92 @@ pub fn load_recovery_model(
         ));
     }
     let bound: BoundArtifact = bind_artifact_strict(path)?;
+    load_recovery_model_from_bound(path, bound, proj_vocab, proj_dim, false)
+}
+
+/// Strictly validates and loads a matched `(student, teacher)` pair with unified evaluation shape.
+///
+/// By default (`projection_experiment == false`), uses `"full_tensor_sequence_recovery"`:
+/// - For models with `vocab_size * hidden_dim <= FULL_DIRECT_MAX_ELEMENTS` (65,536), evaluates the
+///   EXACT native `vocab_size x hidden_dim` matrix 1:1 (unless explicit dims are requested).
+/// - For larger models, streams 100% of EVERY tensor element sequentially in bounded I/O chunks into
+///   the evaluation matrix so `unsampled_weight_elements == 0` (mutating ANY element of ANY tensor
+///   alters teacher logits, dev KL, and trained student parameter bits!).
+///
+/// When `projection_experiment == true`, explicitly labels `"projected_subspace_experiment"` and
+/// reports exact `unsampled_weight_elements` (`TV-07`).
+pub fn load_recovery_model_pair(
+    student_path: &Path,
+    teacher_path: &Path,
+    requested_vocab: Option<usize>,
+    requested_dim: Option<usize>,
+    projection_experiment: bool,
+) -> CoreResult<(LoadedRecoveryModel, LoadedRecoveryModel)> {
+    let student_bound = bind_artifact_strict(student_path)?;
+    let teacher_bound = bind_artifact_strict(teacher_path)?;
+    if student_bound.tensors.is_empty() || teacher_bound.tensors.is_empty() {
+        return Err(CoreError::ArtifactCorrupted(
+            "bound model artifact contains zero weight tensors",
+        ));
+    }
+
+    let (eval_vocab, eval_dim) = if projection_experiment {
+        let v = requested_vocab.unwrap_or(12).clamp(2, 64);
+        let d = requested_dim.unwrap_or(8).clamp(1, 32);
+        (v, d)
+    } else {
+        let native_vocab = student_bound
+            .vocab_size
+            .max(teacher_bound.vocab_size)
+            .max(2);
+        let native_dim = student_bound
+            .hidden_dim
+            .max(teacher_bound.hidden_dim)
+            .max(1);
+        let default_pair = if native_vocab.saturating_mul(native_dim) <= FULL_DIRECT_MAX_ELEMENTS {
+            (native_vocab, native_dim)
+        } else {
+            (native_vocab.clamp(2, 256), native_dim.clamp(1, 64))
+        };
+        let v = requested_vocab.unwrap_or(default_pair.0).max(2);
+        let d = requested_dim.unwrap_or(default_pair.1).max(1);
+        if v.saturating_mul(d) > FULL_DIRECT_MAX_ELEMENTS {
+            return Err(CoreError::Config(
+                "requested recovery eval_vocab * eval_dim exceeds FULL_DIRECT_MAX_ELEMENTS",
+            ));
+        }
+        (v, d)
+    };
+
+    let student = load_recovery_model_from_bound(
+        student_path,
+        student_bound,
+        eval_vocab,
+        eval_dim,
+        projection_experiment,
+    )?;
+    let teacher = load_recovery_model_from_bound(
+        teacher_path,
+        teacher_bound,
+        eval_vocab,
+        eval_dim,
+        projection_experiment,
+    )?;
+    Ok((student, teacher))
+}
+
+fn load_recovery_model_from_bound(
+    path: &Path,
+    bound: BoundArtifact,
+    proj_vocab: usize,
+    proj_dim: usize,
+    projection_experiment: bool,
+) -> CoreResult<LoadedRecoveryModel> {
+    if proj_vocab < 2 || proj_dim == 0 {
+        return Err(CoreError::Config(
+            "load_recovery_model requires proj_vocab >= 2 and proj_dim >= 1",
+        ));
+    }
     if bound.tensors.is_empty() {
         return Err(CoreError::ArtifactCorrupted(
             "bound model artifact contains zero weight tensors",
@@ -83,6 +176,7 @@ pub fn load_recovery_model(
         .ok_or(CoreError::InvalidLayout(
             "recovery projection size overflow",
         ))?;
+    let full_coverage = !projection_experiment;
 
     let all_keys: Vec<String> = bound.tensors.keys().cloned().collect();
     let pick_tensor = |predicates: &[&str], used: &mut BTreeSet<String>| -> CoreResult<String> {
@@ -148,6 +242,9 @@ pub fn load_recovery_model(
     let mut extracted_params = BTreeMap::new();
     let mut roles = BTreeMap::new();
     let mut param_sources = BTreeMap::new();
+    let mut total_weight_elements = 0_u64;
+    let mut sampled_weight_elements = 0_u64;
+    let mut counted_tensors = BTreeSet::new();
 
     for (pid, role, tname) in role_specs {
         let rec = bound
@@ -156,40 +253,55 @@ pub fn load_recovery_model(
             .ok_or(CoreError::ArtifactCorrupted(
                 "selected tensor missing from bound artifact",
             ))?;
-        let raw_floats = sample_tensor_floats_f32(rec, expected_len.max(256))?;
-        let projected = fold_floats_to_projection(&raw_floats, expected_len, pid.0);
+        let (projected, sampled, total) =
+            load_tensor_to_target(rec, expected_len, pid.0, full_coverage)?;
+        if counted_tensors.insert(tname.clone()) {
+            total_weight_elements = total_weight_elements.saturating_add(total);
+            sampled_weight_elements = sampled_weight_elements.saturating_add(sampled);
+        }
         extracted_params.insert(pid, projected);
         roles.insert(pid, role);
         param_sources.insert(pid, tname);
     }
 
-    // Also mix any extra tensor perturbations across the whole model into `ParamId(1)` and
-    // `ParamId(3)` when additional tensors exist so perturbing ANY layer tensor reflects in logits.
-    let extra_keys: Vec<&String> = all_keys
-        .iter()
-        .filter(|k| !used.contains(*k))
-        .take(8)
-        .collect();
+    // Consume remaining model tensors so perturbing ANY layer tensor reflects in logits (`TV-07`).
+    // In full-tensor recovery mode, consume ALL remaining tensors with ZERO caps and ZERO subsampling!
+    let extra_keys: Vec<&String> = all_keys.iter().filter(|k| !used.contains(*k)).collect();
     if !extra_keys.is_empty() {
         let mut extra_mix = vec![0.0_f64; expected_len];
+        let mut mixed_count = 0_usize;
         for (idx, k) in extra_keys.iter().enumerate() {
             if let Some(rec) = bound.tensors.get(*k) {
-                let sample = sample_tensor_floats_f32(rec, 128)?;
-                let folded = fold_floats_to_projection(&sample, expected_len, 100 + idx as u32);
+                let total = tensor_element_count(rec);
+                if !full_coverage && idx >= 8 {
+                    if counted_tensors.insert((*k).clone()) {
+                        total_weight_elements = total_weight_elements.saturating_add(total);
+                    }
+                    continue;
+                }
+                let (folded, sampled, rec_total) =
+                    load_tensor_to_target(rec, expected_len, 100 + idx as u32, full_coverage)?;
+                if counted_tensors.insert((*k).clone()) {
+                    total_weight_elements = total_weight_elements.saturating_add(rec_total);
+                    sampled_weight_elements = sampled_weight_elements.saturating_add(sampled);
+                }
                 for (dst, &v) in extra_mix.iter_mut().zip(&folded) {
                     *dst += f64::from(v);
                 }
+                mixed_count += 1;
             }
         }
-        let scale = 0.15_f64 / (extra_keys.len() as f64);
-        if let Some(w3) = extracted_params.get_mut(&ParamId(3)) {
-            for (w, &m) in w3.iter_mut().zip(&extra_mix) {
-                *w = (f64::from(*w) + m * scale) as f32;
+        if mixed_count > 0 {
+            let scale = 0.15_f64 / (mixed_count as f64);
+            if let Some(w3) = extracted_params.get_mut(&ParamId(3)) {
+                for (w, &m) in w3.iter_mut().zip(&extra_mix) {
+                    *w = (f64::from(*w) + m * scale) as f32;
+                }
             }
         }
     }
 
-    // Extract real calibration embedding vectors from the model's embedding tensor.
+    // Extract real calibration sequence embedding vectors from the model's embedding tensor.
     let emb_name = param_sources
         .get(&ParamId(0))
         .cloned()
@@ -198,12 +310,27 @@ pub fn load_recovery_model(
         .tensors
         .get(&emb_name)
         .ok_or(CoreError::ArtifactCorrupted("missing embedding record"))?;
-    let emb_floats = sample_tensor_floats_f32(emb_rec, 24 * proj_dim.max(8))?;
+    let emb_floats = if full_coverage {
+        read_prefix_tensor_floats_f32(emb_rec, 24 * proj_dim.max(8))?
+    } else {
+        sample_tensor_floats_f32(emb_rec, 24 * proj_dim.max(8))?
+    };
+    let avail_rows = (emb_floats.len() / proj_dim).max(1);
     let mut calibration_embeddings = Vec::with_capacity(24);
     for row_idx in 0..24 {
         let mut v = Vec::with_capacity(proj_dim);
         for d in 0..proj_dim {
-            let src = emb_floats[(row_idx * proj_dim + d) % emb_floats.len()];
+            let src = if emb_floats.len() >= proj_dim {
+                if row_idx < avail_rows {
+                    emb_floats[row_idx * proj_dim + d]
+                } else {
+                    let ra = row_idx % avail_rows;
+                    let rb = (row_idx + 1) % avail_rows;
+                    0.5 * (emb_floats[ra * proj_dim + d] + emb_floats[rb * proj_dim + d])
+                }
+            } else {
+                emb_floats[(row_idx * proj_dim + d) % emb_floats.len()]
+            };
             // Keep inputs bounded and strictly distinct across calibration rows.
             let basis = ((row_idx as f32 + 1.0) * 0.037 + (d as f32 + 1.0) * 0.019).sin() * 0.12;
             let val = (src * 0.65 + basis).clamp(-2.0, 2.0);
@@ -211,6 +338,13 @@ pub fn load_recovery_model(
         }
         calibration_embeddings.push(v);
     }
+
+    let unsampled_weight_elements = total_weight_elements.saturating_sub(sampled_weight_elements);
+    let recovery_scope = if projection_experiment {
+        RECOVERY_SCOPE_PROJECTED_SUBSPACE.to_string()
+    } else {
+        RECOVERY_SCOPE_FULL_TENSOR.to_string()
+    };
 
     Ok(LoadedRecoveryModel {
         path: path.to_path_buf(),
@@ -222,6 +356,10 @@ pub fn load_recovery_model(
         num_layers: bound.num_layers,
         proj_vocab,
         proj_dim,
+        recovery_scope,
+        total_weight_elements,
+        sampled_weight_elements,
+        unsampled_weight_elements,
         extracted_params,
         roles,
         param_sources,
@@ -299,8 +437,160 @@ pub fn build_real_recovery_dataset(
     Ok(ds)
 }
 
+fn tensor_element_count(rec: &BoundTensorRecord) -> u64 {
+    if !rec.dims.is_empty() {
+        let prod = rec
+            .dims
+            .iter()
+            .fold(1_u64, |acc, &d| acc.saturating_mul(d as u64));
+        if prod > 0 {
+            return prod;
+        }
+    }
+    let (block_bytes, block_elems) = layout_block_geometry(&rec.layout_id);
+    let total_blocks = (rec.byte_len / (block_bytes as u64)).max(1);
+    total_blocks.saturating_mul(block_elems as u64)
+}
+
+/// Loads a tensor into a target buffer of length `target_len`.
+///
+/// When `full_coverage == true` (`full_tensor_sequence_recovery`), streams 100% of EVERY payload
+/// byte sequentially in bounded chunks without dropping a single element (`sampled == total`).
+/// When `total == target_len`, maps every element 1:1 directly without folding.
+/// When `full_coverage == false` (`projected_subspace_experiment`), explicitly strided-samples up
+/// to `target_len.max(256)` elements and reports exact `(sampled, total)`.
+fn load_tensor_to_target(
+    rec: &BoundTensorRecord,
+    target_len: usize,
+    slot_salt: u32,
+    full_coverage: bool,
+) -> CoreResult<(Vec<f32>, u64, u64)> {
+    if rec.byte_len == 0 {
+        return Err(CoreError::ArtifactCorrupted("zero-length tensor payload"));
+    }
+    let total_elems = tensor_element_count(rec);
+    if !full_coverage {
+        let raw_floats = sample_tensor_floats_f32(rec, target_len.max(256))?;
+        let sampled = (raw_floats.len() as u64).min(total_elems);
+        let projected = fold_floats_to_projection(&raw_floats, target_len, slot_salt);
+        return Ok((projected, sampled, total_elems));
+    }
+
+    let mut file = File::open(&rec.shard_path)
+        .map_err(|e| CoreError::IoError(format!("open shard {}: {e}", rec.shard_path.display())))?;
+    file.seek(SeekFrom::Start(rec.byte_offset))
+        .map_err(|e| CoreError::IoError(format!("seek {}: {e}", rec.shard_path.display())))?;
+
+    let (block_bytes, _) = layout_block_geometry(&rec.layout_id);
+    let chunk_blocks = (256 * 1024 / block_bytes.max(1)).max(1);
+    let chunk_bytes = (chunk_blocks * block_bytes.max(1)) as u64;
+
+    let direct_1to1 = total_elems == (target_len as u64);
+    let mut acc = vec![0.0_f64; target_len];
+    let mut weight_sum = vec![0.0_f64; target_len];
+    let mut elem_idx = 0_usize;
+    let mut remaining = rec.byte_len;
+    let mut buf = Vec::new();
+
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_bytes) as usize;
+        buf.resize(to_read, 0);
+        file.read_exact(&mut buf)
+            .map_err(|e| CoreError::IoError(format!("read tensor {}: {e}", rec.name)))?;
+        let decoded = decode_layout_bytes_to_f32(&rec.layout_id, &buf)?;
+        if decoded.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "non-finite (NaN/Inf) weight decoded from model tensor",
+            ));
+        }
+        for &v in &decoded {
+            if direct_1to1 && elem_idx < target_len {
+                acc[elem_idx] = f64::from(v);
+                weight_sum[elem_idx] = 1.0;
+            } else {
+                let dst = (elem_idx + (slot_salt as usize) * 7) % target_len;
+                let phase =
+                    (((elem_idx.wrapping_mul(2_654_435_761)) >> 16) & 0x3ff) as f64 / 1024.0;
+                let w = 0.65 + 0.70 * phase;
+                acc[dst] += f64::from(v) * w;
+                weight_sum[dst] += w;
+            }
+            elem_idx = elem_idx.saturating_add(1);
+        }
+        remaining -= to_read as u64;
+    }
+
+    if elem_idx == 0 {
+        return Err(CoreError::ArtifactCorrupted(
+            "decoded zero float elements from model tensor",
+        ));
+    }
+
+    let mut out = vec![0.0_f32; target_len];
+    for i in 0..target_len {
+        if weight_sum[i] > 0.0 {
+            out[i] = (acc[i] / weight_sum[i]) as f32;
+        }
+    }
+    if !direct_1to1 && elem_idx < target_len {
+        for i in 0..target_len {
+            if weight_sum[i] == 0.0 {
+                let src_idx = i % elem_idx;
+                let src_slot = (src_idx + (slot_salt as usize) * 7) % target_len;
+                out[i] = out[src_slot];
+            }
+        }
+    }
+    let sum_sq: f64 = out.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let rms = (sum_sq / (target_len.max(1) as f64)).sqrt();
+    if rms > 0.85 {
+        let scale = 0.65 / rms;
+        for v in &mut out {
+            *v = (f64::from(*v) * scale) as f32;
+        }
+    }
+
+    Ok((out, total_elems, total_elems))
+}
+
+/// Reads the first `max_floats` contiguous elements from a tensor without striding.
+fn read_prefix_tensor_floats_f32(
+    rec: &BoundTensorRecord,
+    max_floats: usize,
+) -> CoreResult<Vec<f32>> {
+    if rec.byte_len == 0 {
+        return Err(CoreError::ArtifactCorrupted("zero-length tensor payload"));
+    }
+    let mut file = File::open(&rec.shard_path)
+        .map_err(|e| CoreError::IoError(format!("open shard {}: {e}", rec.shard_path.display())))?;
+    file.seek(SeekFrom::Start(rec.byte_offset))
+        .map_err(|e| CoreError::IoError(format!("seek {}: {e}", rec.shard_path.display())))?;
+    let (block_bytes, block_elems) = layout_block_geometry(&rec.layout_id);
+    let want_blocks = max_floats.div_ceil(block_elems.max(1)).max(1) as u64;
+    let want_bytes = want_blocks
+        .saturating_mul(block_bytes as u64)
+        .min(rec.byte_len);
+    let read_len = usize::try_from(want_bytes)
+        .map_err(|_| CoreError::ArtifactCorrupted("prefix read len overflow"))?;
+    let mut buf = vec![0_u8; read_len];
+    file.read_exact(&mut buf)
+        .map_err(|e| CoreError::IoError(format!("read tensor {}: {e}", rec.name)))?;
+    let decoded = decode_layout_bytes_to_f32(&rec.layout_id, &buf)?;
+    if decoded.is_empty() {
+        return Err(CoreError::ArtifactCorrupted(
+            "decoded zero float elements from model tensor",
+        ));
+    }
+    if decoded.iter().any(|v| !v.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "non-finite (NaN/Inf) weight decoded from model tensor",
+        ));
+    }
+    Ok(decoded)
+}
+
 /// Samples and decodes real float weights from a verified [`BoundTensorRecord`] across strided
-/// byte offsets spanning the tensor payload on disk.
+/// byte offsets spanning the tensor payload on disk (used ONLY for explicit projection experiments).
 fn sample_tensor_floats_f32(rec: &BoundTensorRecord, target_floats: usize) -> CoreResult<Vec<f32>> {
     if rec.byte_len == 0 {
         return Err(CoreError::ArtifactCorrupted("zero-length tensor payload"));
@@ -985,6 +1275,30 @@ pub fn write_valid_test_gguf(
     vocab_size: usize,
     hidden_dim: usize,
 ) -> CoreResult<()> {
+    write_valid_test_gguf_with_output_patch(
+        path,
+        seed,
+        weight_offset,
+        vocab_size,
+        hidden_dim,
+        |_| {},
+    )
+}
+
+/// Test helper writing a genuine GGUF v3 file with an optional mutation hook applied directly to
+/// the `output.weight` F32 matrix (`vocab_size * hidden_dim` elements) (`TV-07`).
+#[cfg(test)]
+pub fn write_valid_test_gguf_with_output_patch<F>(
+    path: &Path,
+    seed: u64,
+    weight_offset: f32,
+    vocab_size: usize,
+    hidden_dim: usize,
+    mut patch_output_weight: F,
+) -> CoreResult<()>
+where
+    F: FnMut(&mut [f32]),
+{
     let mut out = Vec::new();
     let push_gguf_str = |buf: &mut Vec<u8>, s: &str| {
         buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
@@ -1002,47 +1316,61 @@ pub fn write_valid_test_gguf(
     };
 
     let mut st = seed ^ 0x4747_5546_5445_5354_u64;
-    let mut make_f32_bytes = |count: usize, scale: f32, bias: f32| -> Vec<u8> {
-        let mut b = Vec::with_capacity(count * 4);
+    let mut make_f32_vec = |count: usize, scale: f32, bias: f32| -> Vec<f32> {
+        let mut v = Vec::with_capacity(count);
         for _ in 0..count {
             st = splitmix64(st);
             let u = (((st >> 40) as f32) / ((1_u32 << 24) as f32)) * 2.0 - 1.0;
-            let val = u * scale + bias;
+            v.push(u * scale + bias);
+        }
+        v
+    };
+    let to_le_bytes = |vals: &[f32]| -> Vec<u8> {
+        let mut b = Vec::with_capacity(vals.len() * 4);
+        for &val in vals {
             b.extend_from_slice(&val.to_le_bytes());
         }
         b
     };
 
+    let emb_v = make_f32_vec(hidden_dim * vocab_size, 0.35, weight_offset);
+    let norm_v = make_f32_vec(hidden_dim, 0.10, 1.0 + weight_offset * 0.2);
+    let down_v = make_f32_vec(hidden_dim * hidden_dim, 0.40, weight_offset * 0.7);
+    let gate_v = make_f32_vec(hidden_dim * hidden_dim, 0.40, -weight_offset * 0.5);
+    let attn_v = make_f32_vec(hidden_dim * hidden_dim, 0.35, weight_offset * 0.4);
+    let mut out_v = make_f32_vec(hidden_dim * vocab_size, 0.35, weight_offset * 0.9);
+    patch_output_weight(&mut out_v);
+
     let tensors: Vec<(&str, Vec<u64>, Vec<u8>)> = vec![
         (
             "token_embd.weight",
             vec![hidden_dim as u64, vocab_size as u64],
-            make_f32_bytes(hidden_dim * vocab_size, 0.35, weight_offset),
+            to_le_bytes(&emb_v),
         ),
         (
             "output_norm.weight",
             vec![hidden_dim as u64],
-            make_f32_bytes(hidden_dim, 0.10, 1.0 + weight_offset * 0.2),
+            to_le_bytes(&norm_v),
         ),
         (
             "blk.0.ffn_down.weight",
             vec![hidden_dim as u64, hidden_dim as u64],
-            make_f32_bytes(hidden_dim * hidden_dim, 0.40, weight_offset * 0.7),
+            to_le_bytes(&down_v),
         ),
         (
             "blk.0.ffn_gate.weight",
             vec![hidden_dim as u64, hidden_dim as u64],
-            make_f32_bytes(hidden_dim * hidden_dim, 0.40, -weight_offset * 0.5),
+            to_le_bytes(&gate_v),
         ),
         (
             "blk.0.attn_output.weight",
             vec![hidden_dim as u64, hidden_dim as u64],
-            make_f32_bytes(hidden_dim * hidden_dim, 0.35, weight_offset * 0.4),
+            to_le_bytes(&attn_v),
         ),
         (
             "output.weight",
             vec![hidden_dim as u64, vocab_size as u64],
-            make_f32_bytes(hidden_dim * vocab_size, 0.35, weight_offset * 0.9),
+            to_le_bytes(&out_v),
         ),
     ];
 

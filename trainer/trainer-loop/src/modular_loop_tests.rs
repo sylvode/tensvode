@@ -121,7 +121,7 @@ fn t_b1_06_pos() {
         ModularStage::S2JointSubnets,
         4,
         4,
-        9999, // different initial seed — must be completely overwritten by snapshot!
+        9999, // different initial seed -- must be completely overwritten by snapshot!
         topo,
         "sha256:g-b106",
         "sha256:p-b106",
@@ -737,4 +737,145 @@ fn tv21_distributed_split_step_distinct_shards_matches_single_rank_batch() {
     );
     assert_eq!(ext_tr.params, snap);
     assert_eq!(ext_tr.scaler.scale, scale_before * 0.5);
+}
+
+#[test]
+fn tv02_router_hit_counts_u64_lossless_and_post_rename_fsync_status() {
+    use tensvode_trainer_checkpoint::sharded::{
+        POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG, ShardedSaveCommitState, ShardedSaveFaultPoint,
+        ShardedSaveOutcome, classify_sharded_save_error,
+    };
+
+    let dir = std::env::temp_dir().join(format!("tv02_modular_u64_hits_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let topo = CheckpointTopology {
+        dp_size: 1,
+        tp_size: 1,
+        cp_size: 1,
+        rank: 0,
+    };
+    let mut tr = ModularSupernetTrainer::try_new(
+        ModularStage::S2JointSubnets,
+        4,
+        4,
+        77,
+        topo,
+        "sha256:g-tv02-u64",
+        "sha256:p-tv02-u64",
+        "sha256:d-tv02-u64",
+    )
+    .unwrap();
+
+    // Exact boundary counts around 2^24 (16_777_216) and beyond f32 precision!
+    let expected_counts = BTreeMap::from([
+        (0_usize, 16_777_215_u64),
+        (1_usize, 16_777_216_u64),
+        (2_usize, 16_777_217_u64),
+        (3_usize, 1_000_000_000_001_u64),
+    ]);
+    tr.router_hit_counts = expected_counts.clone();
+
+    // 1. Durable gen 1 save + restore must preserve EVERY u64 count with ZERO precision loss.
+    let gen1_outcome = tr.save_supernet_snapshot_detailed(&dir, 256).unwrap();
+    assert_eq!(
+        gen1_outcome.commit_state(),
+        ShardedSaveCommitState::CommittedDurable
+    );
+    assert!(gen1_outcome.is_durably_committed());
+
+    let mut restored = ModularSupernetTrainer::try_new(
+        ModularStage::S2JointSubnets,
+        4,
+        4,
+        999,
+        topo,
+        "sha256:g-tv02-u64",
+        "sha256:p-tv02-u64",
+        "sha256:d-tv02-u64",
+    )
+    .unwrap();
+    restored.restore_supernet_snapshot(&dir).unwrap();
+    assert_eq!(
+        restored.router_hit_counts, expected_counts,
+        "u64 router hit counts must survive sharded save/restore with zero f32 rounding"
+    );
+    assert_eq!(restored.router_hit_counts.get(&2), Some(&16_777_217_u64));
+    assert_eq!(
+        restored.router_hit_counts.get(&3),
+        Some(&1_000_000_000_001_u64)
+    );
+
+    // 2. Advance step & bump counts; pre-commit fault leaves gen 1 active and classifies as PreCommitPreviousActive.
+    let x = [0.4_f32, -0.3, 0.5, -0.2];
+    let y = [0.2_f32, 0.1, -0.4, 0.3];
+    let subnets = vec![ActiveSubnetConfig {
+        subnet_id: "full".to_string(),
+        expert_ids: vec![0, 1, 2, 3],
+        loss_weight: 1.0,
+    }];
+    tr.run_modular_step(&x, &y, &subnets, None, &SingleProcessComm)
+        .unwrap();
+    let gen2_counts = BTreeMap::from([
+        (0_usize, 16_777_215_u64),
+        (1_usize, 16_777_216_u64),
+        (2_usize, 16_777_217_u64),
+        (3_usize, 1_000_000_000_001_u64),
+    ]);
+    tr.router_hit_counts = gen2_counts.clone();
+
+    let pre_err = tr
+        .save_supernet_snapshot_with_fault(
+            &dir,
+            256,
+            Some(&ShardedSaveFaultPoint::RenameManifestPointer),
+        )
+        .unwrap_err();
+    assert_eq!(
+        classify_sharded_save_error(&pre_err),
+        ShardedSaveCommitState::PreCommitPreviousActive
+    );
+    assert!(
+        !pre_err
+            .to_string()
+            .contains(POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG)
+    );
+    restored.restore_supernet_snapshot(&dir).unwrap();
+    assert_eq!(restored.global_step, 0);
+
+    // 3. Post-rename parent dir fsync fault surfaces explicit PointerSwitchedDurabilityUnconfirmed
+    //    while gen 2 (step 1 + exact u64 counts) is ALREADY active!
+    let post_outcome = tr
+        .save_supernet_snapshot_with_fault(
+            &dir,
+            256,
+            Some(&ShardedSaveFaultPoint::AFTER_POINTER_RENAME_PARENT_DIR_FSYNC),
+        )
+        .unwrap();
+    assert_eq!(
+        post_outcome.commit_state(),
+        ShardedSaveCommitState::PointerSwitchedDurabilityUnconfirmed
+    );
+    assert_eq!(
+        post_outcome.commit_state().status_str(),
+        "pointer_switched_durability_unconfirmed"
+    );
+    assert!(!post_outcome.is_durably_committed());
+    match post_outcome {
+        ShardedSaveOutcome::PointerSwitchedDurabilityUnconfirmed {
+            manifest,
+            generation,
+            ..
+        } => {
+            assert_eq!(generation, 2);
+            assert_eq!(manifest.global_step, 1);
+        }
+        ShardedSaveOutcome::CommittedDurable(_) => {
+            panic!("expected PointerSwitchedDurabilityUnconfirmed after parent dir fsync fault")
+        }
+    }
+    restored.restore_supernet_snapshot(&dir).unwrap();
+    assert_eq!(restored.global_step, 1);
+    assert_eq!(restored.router_hit_counts, gen2_counts);
+
+    let _ = fs::remove_dir_all(&dir);
 }

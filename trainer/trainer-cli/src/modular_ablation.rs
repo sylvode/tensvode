@@ -6,7 +6,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Barrier, Mutex};
-use std::time::Instant;
 
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
@@ -16,18 +15,28 @@ use tensvode_distributed_core::{
     SingleProcessComm, TokenRouteAssignment,
 };
 use tensvode_model_ir::{
-    AHandoffManifest, EntryMode, HandoffValidationReport, sha256_hex, validate_handoff,
+    AHandoffManifest, EntryMode, EvidenceKind, HandoffStatus, HandoffValidationReport, sha256_hex,
+    validate_handoff,
 };
 use tensvode_trainer_checkpoint::CheckpointTopology;
-use tensvode_trainer_eval::{
-    AblationArm, AblationArmRecord, BudgetComparisonView, DataExposureSpec, InitProvenance,
-    ModularAblationEvaluator,
-};
 use tensvode_trainer_loop::modular_loop::{
     ActiveSubnetConfig, ModularStage, ModularStepReceipt, ModularSupernetTrainer,
     ModularWeightsSnapshot,
 };
 
+#[path = "modular_ablation_arms.rs"]
+mod arms;
+
+pub use arms::{
+    EVAL_TIER_COMPACT_SUPERNET, EVAL_TIER_FULL_MODEL, IndependentAblationOutcome,
+    MeasuredAblationArm, MeasuredArmSeedRun, RESUME_CKPT_ARTIFACT_PURPOSE,
+    TVMODW01_ARTIFACT_PURPOSE, calibration_batches_digest, count_modular_step_flops,
+    count_modular_step_tokens, load_modular_resumable_checkpoint, parse_ablation_arm_name,
+    run_independent_ablation_suite, save_modular_resumable_checkpoint,
+};
+
+use crate::handoff_cli::is_unverified_license_source;
+use crate::recover_cli::doc_as_u64;
 use crate::recover_model_io::SelectedRecoveryWeightsSnapshot;
 use crate::rsi_cuda_ddp::{CudaDistributedMeshConfig, run_cuda_nccl_modular_step_reduce};
 
@@ -337,13 +346,19 @@ pub fn verify_and_load_handoff_bundle(
         read_and_verify_handoff_file(handoff_dir, weights_rel, weights_sha, "selected_weights")?;
     let (_, summary_bytes) =
         read_and_verify_handoff_file(handoff_dir, summary_rel, summary_sha, "recovery_summary")?;
-    let (_, _) = read_and_verify_handoff_file(handoff_dir, ev_rel, ev_sha, "evidence_source")?;
+    let (_, ev_bytes) =
+        read_and_verify_handoff_file(handoff_dir, ev_rel, ev_sha, "evidence_source")?;
 
-    // Verify recovery_summary.json is non-synthetic in production mode.
+    // Verify recovery_summary.json and handoff_evidence_source.json are valid UTF-8 JSON (`TV-08`).
     let summary_str = std::str::from_utf8(&summary_bytes)
         .map_err(|_| CoreError::ArtifactCorrupted("recovery_summary.json is not UTF-8"))?;
     let summary_doc = parse_json_doc(summary_str).map_err(|_| {
         CoreError::ArtifactCorrupted("invalid JSON in bundled recovery_summary.json")
+    })?;
+    let ev_str = std::str::from_utf8(&ev_bytes)
+        .map_err(|_| CoreError::ArtifactCorrupted("handoff_evidence_source.json is not UTF-8"))?;
+    let ev_doc = parse_json_doc(ev_str).map_err(|_| {
+        CoreError::ArtifactCorrupted("invalid JSON in bundled handoff_evidence_source.json")
     })?;
     if production_mode
         && summary_doc
@@ -399,6 +414,157 @@ pub fn verify_and_load_handoff_bundle(
         return Err(CoreError::ArtifactVerify(
             "synthetic selected_weights rejected in production modular pipeline",
         ));
+    }
+
+    // TV-08: Cross-check selected_weights internal metadata, recovery_summary.json,
+    // handoff_evidence_source.json, and manifest.json to reject ANY cross-run / cross-teacher swap!
+    let summary_weights_sha = summary_doc
+        .get("selected_weights_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled recovery_summary.json missing selected_weights_sha256",
+        ))?;
+    let summary_teacher = summary_doc
+        .get("teacher_digest")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled recovery_summary.json missing teacher_digest",
+        ))?;
+    let summary_student = summary_doc
+        .get("unrecovered_digest")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled recovery_summary.json missing unrecovered_digest",
+        ))?;
+    let summary_scheme = summary_doc
+        .get("selected_scheme")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled recovery_summary.json missing selected_scheme",
+        ))?;
+    let summary_seed = summary_doc
+        .get("selected_seed")
+        .and_then(doc_as_u64)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled recovery_summary.json missing selected_seed",
+        ))?;
+    let ev_weights_sha = ev_doc
+        .get("selected_weights_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled handoff_evidence_source.json missing selected_weights_sha256",
+        ))?;
+    let ev_teacher = ev_doc
+        .get("teacher_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled handoff_evidence_source.json missing teacher_sha256",
+        ))?;
+    let ev_student = ev_doc
+        .get("student_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "bundled handoff_evidence_source.json missing student_sha256",
+        ))?;
+    if weights_sha.as_str() != summary_weights_sha || weights_sha.as_str() != ev_weights_sha {
+        return Err(CoreError::ArtifactVerify(
+            "cross-run substitution rejected: selected_weights SHA-256 disagrees across summary, evidence, and disk",
+        ));
+    }
+    if selected_weights.teacher_sha256 != summary_teacher
+        || summary_teacher != ev_teacher
+        || summary_teacher != manifest.teacher_digest
+    {
+        return Err(CoreError::ArtifactVerify(
+            "cross-teacher substitution rejected: teacher_sha256 disagrees across weights, summary, evidence, and manifest",
+        ));
+    }
+    if selected_weights.student_sha256 != summary_student
+        || summary_student != ev_student
+        || summary_student != manifest.unrecovered_digest
+    {
+        return Err(CoreError::ArtifactVerify(
+            "cross-student substitution rejected: student_sha256 disagrees across weights, summary, evidence, and manifest",
+        ));
+    }
+    if selected_weights.selected_scheme != summary_scheme {
+        return Err(CoreError::ArtifactVerify(
+            "cross-run substitution rejected: selected_weights selected_scheme disagrees with recovery_summary.json",
+        ));
+    }
+    if selected_weights.selected_seed != summary_seed {
+        return Err(CoreError::ArtifactVerify(
+            "cross-run substitution rejected: selected_weights selected_seed disagrees with recovery_summary.json",
+        ));
+    }
+    if let Some(ms) = dm.get("selected_scheme") {
+        if ms != summary_scheme {
+            return Err(CoreError::ArtifactVerify(
+                "handoff manifest selected_scheme disagrees with recovery_summary.json",
+            ));
+        }
+    }
+    if let Some(ms) = dm.get("selected_seed") {
+        if ms != &summary_seed.to_string() {
+            return Err(CoreError::ArtifactVerify(
+                "handoff manifest selected_seed disagrees with recovery_summary.json",
+            ));
+        }
+    }
+    if let Some(init_seed) = manifest.training.init_seed {
+        if init_seed != summary_seed {
+            return Err(CoreError::ArtifactVerify(
+                "handoff manifest training.init_seed disagrees with recovery_summary.json selected_seed",
+            ));
+        }
+    }
+
+    // TV-08: Verify explicit license authorization (never accept unknown/unverified/default-true licenses).
+    let ev_lic_src = ev_doc
+        .get("license_source")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let dm_lic_src = dm.get("license_source").map(|s| s.trim()).unwrap_or("");
+    let dm_lic_auth = dm
+        .get("license_authorization")
+        .map(String::as_str)
+        .unwrap_or("");
+    let ev_lic_train = ev_doc.get("license_training").and_then(DocValue::as_bool);
+    let ev_lic_redist = ev_doc
+        .get("license_redistribution")
+        .and_then(DocValue::as_bool);
+    let lic_unknown = is_unverified_license_source(ev_lic_src)
+        || is_unverified_license_source(dm_lic_src)
+        || dm_lic_auth.eq_ignore_ascii_case("unknown")
+        || ev_lic_train.is_none()
+        || ev_lic_redist.is_none();
+    if lic_unknown
+        && (manifest.identity.license_training || manifest.identity.license_redistribution)
+    {
+        return Err(CoreError::ArtifactVerify(
+            "handoff manifest claims license authorization despite missing or unverified evidence",
+        ));
+    }
+    let requires_verified_license = production_mode
+        || manifest.status == HandoffStatus::ResearchReady
+        || manifest.evidence_kind == EvidenceKind::RealMeasured;
+    if requires_verified_license {
+        if lic_unknown {
+            return Err(CoreError::ArtifactVerify(
+                "unverified or missing license authorization blocks research_ready/real_measured handoff consumption",
+            ));
+        }
+        if ev_lic_train != Some(true) || !manifest.identity.license_training {
+            return Err(CoreError::ArtifactVerify(
+                "handoff bundle lacks explicit license_training=true authorization",
+            ));
+        }
+        if ev_lic_redist != Some(manifest.identity.license_redistribution) {
+            return Err(CoreError::ArtifactVerify(
+                "handoff manifest license_redistribution disagrees with bundled evidence",
+            ));
+        }
     }
 
     let weights_sha_owned = weights_sha.clone();
@@ -630,20 +796,9 @@ fn apply_ep_routing_to_expert_grads(
     Ok((summed, routed_counts))
 }
 
-/// Computes exact per-step unique token & FLOP budget consumption.
-#[must_use]
-pub fn modular_step_budget_cost(dim: usize, num_experts: usize) -> (u64, u64) {
-    let step_tokens = (dim as u64).max(1);
-    let step_flops = step_tokens
-        .saturating_mul((num_experts as u64).max(1))
-        .saturating_mul((dim as u64).max(1))
-        .saturating_mul(4);
-    (step_tokens, step_flops)
-}
-
 /// Executes staged modular supernet training (`S0Check -> S1Adapt -> S2JointSubnets -> S3Extract`)
-/// with genuine pre-step gradient reduction across ranks (`TV-21`), strict budget accounting (`TV-09`),
-/// and authentic EP expert partitioning when `ep_size > 1` (`TV-28`).
+/// with genuine pre-step gradient reduction across ranks (`TV-21`), actual loop-counted token &
+/// FLOP accounting (`TV-09`), and authentic EP expert partitioning when `ep_size > 1` (`TV-28`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_distributed_modular_training(
     initial_trainer: ModularSupernetTrainer,
@@ -658,38 +813,7 @@ pub fn run_distributed_modular_training(
 ) -> CoreResult<ModularTrainingExecution> {
     let dim = initial_trainer.params.get(&ParamId(0)).map_or(0, Vec::len);
     let num_experts = initial_trainer.num_experts;
-    let (step_tokens, step_flops) = modular_step_budget_cost(dim, num_experts);
     let ep_ownership = compute_ep_expert_ownership(num_experts, mesh_cfg.ep_size)?;
-
-    // Plan exact steps permitted under BOTH unique_train_tokens AND total_compute_flops budgets!
-    let mut rem_tok = budget_unique_tokens;
-    let mut rem_flops = budget_total_flops;
-    let mut allowed_adapt = 0_usize;
-    let mut allowed_joint = 0_usize;
-    let mut budget_exhausted = false;
-    for _ in 0..steps_adapt {
-        if rem_tok >= step_tokens && rem_flops >= step_flops {
-            rem_tok -= step_tokens;
-            rem_flops -= step_flops;
-            allowed_adapt += 1;
-        } else {
-            budget_exhausted = true;
-            break;
-        }
-    }
-    for _ in 0..steps_joint {
-        if rem_tok >= step_tokens && rem_flops >= step_flops {
-            rem_tok -= step_tokens;
-            rem_flops -= step_flops;
-            allowed_joint += 1;
-        } else {
-            budget_exhausted = true;
-            break;
-        }
-    }
-    let actual_tokens_consumed =
-        ((allowed_adapt + allowed_joint) as u64).saturating_mul(step_tokens);
-    let actual_compute_flops = ((allowed_adapt + allowed_joint) as u64).saturating_mul(step_flops);
 
     // Partition training samples across ranks cleanly (each rank gets its own distinct shard!).
     let world = mesh_cfg.world_size;
@@ -702,6 +826,22 @@ pub fn run_distributed_modular_training(
             per_rank_shards[r].push(batches.train_samples[r % batches.train_samples.len()].clone());
         }
     }
+    let total_global_samples: usize = if world >= 2 {
+        per_rank_shards.iter().map(Vec::len).sum()
+    } else {
+        batches.train_samples.len()
+    };
+    let step_tokens = count_modular_step_tokens(total_global_samples, dim);
+    let min_step_flops = count_modular_step_flops(
+        total_global_samples,
+        dim,
+        num_experts,
+        active_subnets,
+        0,
+        false,
+        None,
+        false,
+    );
 
     let mut ep_routed_tokens_per_rank = vec![0_usize; mesh_cfg.ep_size.max(1)];
 
@@ -715,134 +855,180 @@ pub fn run_distributed_modular_training(
         let ep_routed_acc: Arc<Mutex<Vec<usize>>> =
             Arc::new(Mutex::new(vec![0_usize; ep_size.max(1)]));
 
-        let rank_res: Vec<CoreResult<(ModularSupernetTrainer, f64, ModularStepReceipt)>> =
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(world);
-                for (r, comm) in comms.into_iter().enumerate() {
-                    let mut rt = initial_trainer.clone();
-                    rt.topology.rank = r;
-                    let shard = per_rank_shards[r].clone();
-                    let subs = active_subnets.to_vec();
-                    let ep_grads_ref = Arc::clone(&ep_shared_grads);
-                    let b_in = Arc::clone(&ep_barrier_in);
-                    let b_out = Arc::clone(&ep_barrier_out);
-                    let routed_ref = Arc::clone(&ep_routed_acc);
+        type RankLoopOut = (
+            ModularSupernetTrainer,
+            f64,
+            ModularStepReceipt,
+            usize,
+            usize,
+            u64,
+            u64,
+            bool,
+        );
+        let rank_res: Vec<CoreResult<RankLoopOut>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(world);
+            for (r, comm) in comms.into_iter().enumerate() {
+                let mut rt = initial_trainer.clone();
+                rt.topology.rank = r;
+                let shard = per_rank_shards[r].clone();
+                let subs = active_subnets.to_vec();
+                let ep_grads_ref = Arc::clone(&ep_shared_grads);
+                let b_in = Arc::clone(&ep_barrier_in);
+                let b_out = Arc::clone(&ep_barrier_out);
+                let routed_ref = Arc::clone(&ep_routed_acc);
 
-                    handles.push(scope.spawn(move || {
-                        let refs: Vec<(&[f32], &[f32])> = shard
-                            .iter()
-                            .map(|(x, y)| (x.as_slice(), y.as_slice()))
-                            .collect();
+                handles.push(scope.spawn(move || {
+                    let refs: Vec<(&[f32], &[f32])> = shard
+                        .iter()
+                        .map(|(x, y)| (x.as_slice(), y.as_slice()))
+                        .collect();
 
-                        // S0Check (zero parameter updates)
-                        ModularSupernetTrainer::verify_rank_subnet_sync(&subs, &comm)?;
-                        let g0 = rt.compute_batch_step_gradients(&refs, &subs, None)?;
-                        let red0 = rt.reduce_step_gradients_with_comm(&g0, &comm)?;
-                        let r0 = rt.apply_reduced_gradients(&red0)?;
-                        let s0 = r0.full_loss;
-                        let mut last_receipt = r0;
+                    // S0Check (zero parameter updates)
+                    ModularSupernetTrainer::verify_rank_subnet_sync(&subs, &comm)?;
+                    let g0 = rt.compute_batch_step_gradients(&refs, &subs, None)?;
+                    let red0 = rt.reduce_step_gradients_with_comm(&g0, &comm)?;
+                    let r0 = rt.apply_reduced_gradients(&red0)?;
+                    let s0 = r0.full_loss;
+                    let mut last_receipt = r0;
+                    let mut executed_tokens = 0_u64;
+                    let mut executed_flops = 0_u64;
+                    let mut budget_exhausted = false;
 
-                        let run_stage_steps = |rt: &mut ModularSupernetTrainer,
+                    let mut run_stage_steps = |rt: &mut ModularSupernetTrainer,
                                                stage: ModularStage,
-                                               n_steps: usize,
+                                               max_stage_steps: usize,
                                                last_rec: &mut ModularStepReceipt|
-                         -> CoreResult<()> {
-                            rt.set_stage(stage)?;
-                            for _ in 0..n_steps {
-                                ModularSupernetTrainer::verify_rank_subnet_sync(&subs, &comm)?;
-                                let mut sg = rt.compute_batch_step_gradients(&refs, &subs, None)?;
-                                if ep_size > 1 && r < ep_size {
-                                    let local_exp: Vec<Vec<f32>> = (0..num_experts)
-                                        .map(|e| {
-                                            sg.raw_grads
-                                                .get(&ParamId(10 + e as u32))
-                                                .cloned()
-                                                .unwrap_or_else(|| vec![0.0_f32; dim])
-                                        })
-                                        .collect();
-                                    {
-                                        let mut guard = ep_grads_ref.lock().map_err(|_| {
-                                            CoreError::Cancelled("EP mutex poisoned")
-                                        })?;
-                                        guard[r] = Some(local_exp);
-                                    }
-                                    b_in.wait();
-                                    let routed = {
-                                        let guard = ep_grads_ref.lock().map_err(|_| {
-                                            CoreError::Cancelled("EP mutex poisoned")
-                                        })?;
-                                        let all_ep: Vec<Vec<Vec<f32>>> = guard
-                                            .iter()
-                                            .take(ep_size)
-                                            .map(|opt| opt.clone().unwrap_or_default())
-                                            .collect();
-                                        apply_ep_routing_to_expert_grads(
-                                            num_experts,
-                                            ep_size,
-                                            dim,
-                                            &all_ep,
-                                        )?
-                                    };
-                                    b_out.wait();
-                                    if r == 0 {
-                                        let mut acc = routed_ref.lock().map_err(|_| {
-                                            CoreError::Cancelled("EP routed mutex poisoned")
-                                        })?;
-                                        for (d, &c) in acc.iter_mut().zip(routed.1.iter()) {
-                                            *d += c;
-                                        }
-                                    }
-                                    // Feed routed expert average back into this rank's local expert grads
-                                    // BEFORE global reduction so EP routing genuinely drives optimizer steps!
-                                    let inv_ep = 1.0_f32 / (ep_size as f32);
-                                    for (e, eg) in routed.0.into_iter().enumerate() {
-                                        let pid = ParamId(10 + e as u32);
-                                        if sg.local_hit_params.contains(&pid) {
-                                            sg.raw_grads.insert(
-                                                pid,
-                                                eg.into_iter().map(|v| v * inv_ep).collect(),
-                                            );
-                                        }
-                                    }
-                                } else if ep_size > 1 {
-                                    b_in.wait();
-                                    b_out.wait();
-                                }
-                                let reduced = rt.reduce_step_gradients_with_comm(&sg, &comm)?;
-                                *last_rec = rt.apply_reduced_gradients(&reduced)?;
+                     -> CoreResult<usize> {
+                        rt.set_stage(stage)?;
+                        let mut done_steps = 0_usize;
+                        for _ in 0..max_stage_steps {
+                            if executed_tokens.saturating_add(step_tokens) > budget_unique_tokens
+                                || executed_flops.saturating_add(min_step_flops)
+                                    > budget_total_flops
+                            {
+                                budget_exhausted = true;
+                                break;
                             }
-                            Ok(())
-                        };
+                            ModularSupernetTrainer::verify_rank_subnet_sync(&subs, &comm)?;
+                            let mut sg = rt.compute_batch_step_gradients(&refs, &subs, None)?;
+                            if ep_size > 1 && r < ep_size {
+                                let local_exp: Vec<Vec<f32>> = (0..num_experts)
+                                    .map(|e| {
+                                        sg.raw_grads
+                                            .get(&ParamId(10 + e as u32))
+                                            .cloned()
+                                            .unwrap_or_else(|| vec![0.0_f32; dim])
+                                    })
+                                    .collect();
+                                {
+                                    let mut guard = ep_grads_ref
+                                        .lock()
+                                        .map_err(|_| CoreError::Cancelled("EP mutex poisoned"))?;
+                                    guard[r] = Some(local_exp);
+                                }
+                                b_in.wait();
+                                let routed = {
+                                    let guard = ep_grads_ref
+                                        .lock()
+                                        .map_err(|_| CoreError::Cancelled("EP mutex poisoned"))?;
+                                    let all_ep: Vec<Vec<Vec<f32>>> = guard
+                                        .iter()
+                                        .take(ep_size)
+                                        .map(|opt| opt.clone().unwrap_or_default())
+                                        .collect();
+                                    apply_ep_routing_to_expert_grads(
+                                        num_experts,
+                                        ep_size,
+                                        dim,
+                                        &all_ep,
+                                    )?
+                                };
+                                b_out.wait();
+                                if r == 0 {
+                                    let mut acc = routed_ref.lock().map_err(|_| {
+                                        CoreError::Cancelled("EP routed mutex poisoned")
+                                    })?;
+                                    for (d, &c) in acc.iter_mut().zip(routed.1.iter()) {
+                                        *d += c;
+                                    }
+                                }
+                                let inv_ep = 1.0_f32 / (ep_size as f32);
+                                for (e, eg) in routed.0.into_iter().enumerate() {
+                                    let pid = ParamId(10 + e as u32);
+                                    if sg.local_hit_params.contains(&pid) {
+                                        sg.raw_grads.insert(
+                                            pid,
+                                            eg.into_iter().map(|v| v * inv_ep).collect(),
+                                        );
+                                    }
+                                }
+                            } else if ep_size > 1 {
+                                b_in.wait();
+                                b_out.wait();
+                            }
+                            let reduced = rt.reduce_step_gradients_with_comm(&sg, &comm)?;
+                            let rec = rt.apply_reduced_gradients(&reduced)?;
+                            let updated_elems: usize = rec
+                                .updated_param_ids
+                                .iter()
+                                .filter_map(|pid| rt.params.get(pid).map(Vec::len))
+                                .sum();
+                            let step_flops_actual = count_modular_step_flops(
+                                total_global_samples,
+                                dim,
+                                num_experts,
+                                &subs,
+                                updated_elems,
+                                false,
+                                None,
+                                false,
+                            );
+                            executed_tokens = executed_tokens.saturating_add(step_tokens);
+                            executed_flops = executed_flops.saturating_add(step_flops_actual);
+                            done_steps += 1;
+                            *last_rec = rec;
+                        }
+                        Ok(done_steps)
+                    };
 
-                        run_stage_steps(
-                            &mut rt,
-                            ModularStage::S1Adapt,
-                            allowed_adapt,
-                            &mut last_receipt,
-                        )?;
-                        run_stage_steps(
-                            &mut rt,
-                            ModularStage::S2JointSubnets,
-                            allowed_joint,
-                            &mut last_receipt,
-                        )?;
+                    let done_adapt = run_stage_steps(
+                        &mut rt,
+                        ModularStage::S1Adapt,
+                        steps_adapt,
+                        &mut last_receipt,
+                    )?;
+                    let done_joint = run_stage_steps(
+                        &mut rt,
+                        ModularStage::S2JointSubnets,
+                        steps_joint,
+                        &mut last_receipt,
+                    )?;
 
-                        rt.set_stage(ModularStage::S3Extract)?;
-                        let g3 = rt.compute_batch_step_gradients(&refs, &subs, None)?;
-                        let red3 = rt.reduce_step_gradients_with_comm(&g3, &comm)?;
-                        let _ = rt.apply_reduced_gradients(&red3)?;
+                    rt.set_stage(ModularStage::S3Extract)?;
+                    let g3 = rt.compute_batch_step_gradients(&refs, &subs, None)?;
+                    let red3 = rt.reduce_step_gradients_with_comm(&g3, &comm)?;
+                    let _ = rt.apply_reduced_gradients(&red3)?;
 
-                        Ok((rt, s0, last_receipt))
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| {
-                        h.join()
-                            .map_err(|_| CoreError::Cancelled("modular worker panicked"))?
-                    })
-                    .collect()
-            });
+                    Ok((
+                        rt,
+                        s0,
+                        last_receipt,
+                        done_adapt,
+                        done_joint,
+                        executed_tokens,
+                        executed_flops,
+                        budget_exhausted,
+                    ))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| CoreError::Cancelled("modular worker panicked"))?
+                })
+                .collect()
+        });
 
         let mut outs = Vec::with_capacity(world);
         for res in rank_res {
@@ -871,13 +1057,22 @@ pub fn run_distributed_modular_training(
         if let Ok(acc) = ep_routed_acc.lock() {
             ep_routed_tokens_per_rank = acc.clone();
         }
-        let (rank0_trainer, s0_loss, ls2) = outs.remove(0);
+        let (
+            rank0_trainer,
+            s0_loss,
+            ls2,
+            steps_adapt_executed,
+            steps_joint_executed,
+            actual_tokens_consumed,
+            actual_compute_flops,
+            budget_exhausted,
+        ) = outs.remove(0);
         return Ok(ModularTrainingExecution {
             trainer: rank0_trainer,
             s0_full_loss: s0_loss,
             last_s2: ls2,
-            steps_adapt_executed: allowed_adapt,
-            steps_joint_executed: allowed_joint,
+            steps_adapt_executed,
+            steps_joint_executed,
             actual_tokens_consumed,
             actual_compute_flops,
             budget_exhausted,
@@ -925,15 +1120,26 @@ pub fn run_distributed_modular_training(
         let r0 = trainers[0].apply_reduced_gradients(&red0)?;
         let s0_loss = r0.full_loss;
         let mut last_s2 = r0;
+        let mut steps_adapt_executed = 0_usize;
+        let mut steps_joint_executed = 0_usize;
+        let mut actual_tokens_consumed = 0_u64;
+        let mut actual_compute_flops = 0_u64;
+        let mut budget_exhausted = false;
 
-        for (stage, n_steps) in [
-            (ModularStage::S1Adapt, allowed_adapt),
-            (ModularStage::S2JointSubnets, allowed_joint),
+        for (stage, max_stage_steps, is_adapt) in [
+            (ModularStage::S1Adapt, steps_adapt, true),
+            (ModularStage::S2JointSubnets, steps_joint, false),
         ] {
             for t in &mut trainers {
                 t.set_stage(stage)?;
             }
-            for _ in 0..n_steps {
+            for _ in 0..max_stage_steps {
+                if actual_tokens_consumed.saturating_add(step_tokens) > budget_unique_tokens
+                    || actual_compute_flops.saturating_add(min_step_flops) > budget_total_flops
+                {
+                    budget_exhausted = true;
+                    break;
+                }
                 let step_grads: Vec<_> = (0..local_n)
                     .map(|li| {
                         let gr = rank_ids[li];
@@ -947,11 +1153,34 @@ pub fn run_distributed_modular_training(
                 let (reduced, calls) =
                     run_cuda_nccl_modular_step_reduce(mesh_cfg, &trainers, &step_grads)?;
                 nccl_calls += calls;
+                let mut updated_elems = 0_usize;
                 for (li, t) in trainers.iter_mut().enumerate() {
                     let rec = t.apply_reduced_gradients(&reduced)?;
                     if li == 0 {
+                        updated_elems = rec
+                            .updated_param_ids
+                            .iter()
+                            .filter_map(|pid| t.params.get(pid).map(Vec::len))
+                            .sum();
                         last_s2 = rec;
                     }
+                }
+                let step_flops_actual = count_modular_step_flops(
+                    total_global_samples,
+                    dim,
+                    num_experts,
+                    active_subnets,
+                    updated_elems,
+                    false,
+                    None,
+                    false,
+                );
+                actual_tokens_consumed = actual_tokens_consumed.saturating_add(step_tokens);
+                actual_compute_flops = actual_compute_flops.saturating_add(step_flops_actual);
+                if is_adapt {
+                    steps_adapt_executed += 1;
+                } else {
+                    steps_joint_executed += 1;
                 }
             }
         }
@@ -962,8 +1191,8 @@ pub fn run_distributed_modular_training(
             trainer: trainers.remove(0),
             s0_full_loss: s0_loss,
             last_s2,
-            steps_adapt_executed: allowed_adapt,
-            steps_joint_executed: allowed_joint,
+            steps_adapt_executed,
+            steps_joint_executed,
             actual_tokens_consumed,
             actual_compute_flops,
             budget_exhausted,
@@ -973,7 +1202,7 @@ pub fn run_distributed_modular_training(
         });
     }
 
-    // Single-rank path (`world_size == 1`)
+    // Single-rank path (`world_size == 1`) with exact executed step counters inside the loop!
     let mut trainer = initial_trainer;
     let comm = SingleProcessComm;
     let refs: Vec<(&[f32], &[f32])> = batches
@@ -986,18 +1215,51 @@ pub fn run_distributed_modular_training(
     let r0 = trainer.apply_reduced_gradients(&red0)?;
     let s0_loss = r0.full_loss;
     let mut last_s2 = r0;
+    let mut steps_adapt_executed = 0_usize;
+    let mut steps_joint_executed = 0_usize;
+    let mut actual_tokens_consumed = 0_u64;
+    let mut actual_compute_flops = 0_u64;
+    let mut budget_exhausted = false;
 
-    trainer.set_stage(ModularStage::S1Adapt)?;
-    for _ in 0..allowed_adapt {
-        let sg = trainer.compute_batch_step_gradients(&refs, active_subnets, None)?;
-        let red = trainer.reduce_step_gradients_with_comm(&sg, &comm)?;
-        last_s2 = trainer.apply_reduced_gradients(&red)?;
-    }
-    trainer.set_stage(ModularStage::S2JointSubnets)?;
-    for _ in 0..allowed_joint {
-        let sg = trainer.compute_batch_step_gradients(&refs, active_subnets, None)?;
-        let red = trainer.reduce_step_gradients_with_comm(&sg, &comm)?;
-        last_s2 = trainer.apply_reduced_gradients(&red)?;
+    for (stage, max_stage_steps, is_adapt) in [
+        (ModularStage::S1Adapt, steps_adapt, true),
+        (ModularStage::S2JointSubnets, steps_joint, false),
+    ] {
+        trainer.set_stage(stage)?;
+        for _ in 0..max_stage_steps {
+            if actual_tokens_consumed.saturating_add(step_tokens) > budget_unique_tokens
+                || actual_compute_flops.saturating_add(min_step_flops) > budget_total_flops
+            {
+                budget_exhausted = true;
+                break;
+            }
+            let sg = trainer.compute_batch_step_gradients(&refs, active_subnets, None)?;
+            let red = trainer.reduce_step_gradients_with_comm(&sg, &comm)?;
+            let rec = trainer.apply_reduced_gradients(&red)?;
+            let updated_elems: usize = rec
+                .updated_param_ids
+                .iter()
+                .filter_map(|pid| trainer.params.get(pid).map(Vec::len))
+                .sum();
+            let step_flops_actual = count_modular_step_flops(
+                refs.len(),
+                dim,
+                num_experts,
+                active_subnets,
+                updated_elems,
+                false,
+                None,
+                false,
+            );
+            actual_tokens_consumed = actual_tokens_consumed.saturating_add(step_tokens);
+            actual_compute_flops = actual_compute_flops.saturating_add(step_flops_actual);
+            if is_adapt {
+                steps_adapt_executed += 1;
+            } else {
+                steps_joint_executed += 1;
+            }
+            last_s2 = rec;
+        }
     }
     trainer.set_stage(ModularStage::S3Extract)?;
     let g3 = trainer.compute_batch_step_gradients(&refs, active_subnets, None)?;
@@ -1008,436 +1270,14 @@ pub fn run_distributed_modular_training(
         trainer,
         s0_full_loss: s0_loss,
         last_s2,
-        steps_adapt_executed: allowed_adapt,
-        steps_joint_executed: allowed_joint,
+        steps_adapt_executed,
+        steps_joint_executed,
         actual_tokens_consumed,
         actual_compute_flops,
         budget_exhausted,
         nccl_sync_calls: 0,
         ep_rank_expert_ownership: ep_ownership,
         ep_routed_tokens_per_rank,
-    })
-}
-
-/// Measured outcome of ONE independent ablation arm run (`TV-09`).
-#[derive(Clone, Debug)]
-pub struct MeasuredAblationArm {
-    pub arm: AblationArm,
-    pub status: String, // "measured" | "missing" | "not_measured_budget_exhausted"
-    pub full_loss: Option<f64>,
-    pub subnet_loss: Option<f64>,
-    pub unseen_loss: Option<f64>,
-    pub protected_loss: Option<f64>,
-    pub actual_tokens_consumed: u64,
-    pub actual_compute_flops: u64,
-    pub steps_executed: usize,
-    pub elapsed_ms: f64,
-    pub weight_bytes: u64,
-    pub weights_sha256: Option<String>,
-    pub record: Option<AblationArmRecord>,
-}
-
-/// Result of running the independent modular ablation suite (`TV-09`).
-#[derive(Clone, Debug)]
-pub struct IndependentAblationOutcome {
-    pub arms: Vec<MeasuredAblationArm>,
-    pub ranking_status: String, // "ranked" | "refused_incomplete_arms"
-    pub best_ablation_arm: Option<AblationArm>,
-    pub verdicts_count: usize,
-}
-
-pub fn parse_ablation_arm_name(raw: &str) -> CoreResult<AblationArm> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "m0" | "m0_post_hoc_prune" | "m0posthocprune" => Ok(AblationArm::M0PostHocPrune),
-        "m1" | "m1_random_grouping" | "m1randomgrouping" => Ok(AblationArm::M1RandomGrouping),
-        "m2" | "m2_a_evidence_grouping" | "m2aevidencegrouping" => {
-            Ok(AblationArm::M2AEvidenceGrouping)
-        }
-        "m3" | "m3_subnet_sampling" | "m3subnetsampling" => Ok(AblationArm::M3SubnetSampling),
-        "m4" | "m4_frozen_teacher_kd" | "m4frozenteacherkd" => Ok(AblationArm::M4FrozenTeacherKd),
-        "m5a" | "m5a_bridge" | "m5abridge" => Ok(AblationArm::M5aBridge),
-        "m5b" | "m5b_budget_router" | "m5bbudgetrouter" => Ok(AblationArm::M5bBudgetRouter),
-        "m6" | "m6_combined" | "m6combined" => Ok(AblationArm::M6Combined),
-        "dense" | "dense_reference" | "densereference" => Ok(AblationArm::DenseReference),
-        _ => Err(CoreError::Config(
-            "unknown ablation arm name in modular recipe",
-        )),
-    }
-}
-
-fn eval_batch_mse(
-    trainer: &ModularSupernetTrainer,
-    active_experts: &[usize],
-    samples: &[(Vec<f32>, Vec<f32>)],
-) -> CoreResult<f64> {
-    let mut sum = 0.0_f64;
-    for (x, y) in samples {
-        let pred = trainer.eval_subnet_output(active_experts, x)?;
-        let mse: f64 = pred
-            .iter()
-            .zip(y.iter())
-            .map(|(&p, &t)| {
-                let d = f64::from(p) - f64::from(t);
-                d * d
-            })
-            .sum::<f64>()
-            / (pred.len().max(1) as f64);
-        sum += mse;
-    }
-    Ok(sum / (samples.len().max(1) as f64))
-}
-
-/// Runs EACH configured ablation arm (`M0..M6`) as an INDEPENDENT training + evaluation run
-/// (distinct `ModularSupernetTrainer` instance and genuinely different arm training config!).
-/// Missing/failed/0-step arms are marked `missing`/`not_measured` and ranking is REFUSED (`TV-09`).
-#[allow(clippy::too_many_arguments)]
-pub fn run_independent_ablation_suite(
-    handoff: &VerifiedHandoffBundle,
-    supernet_sha256: &str,
-    num_experts: usize,
-    dim: usize,
-    seed: u64,
-    topo: CheckpointTopology,
-    batches: &ModularCalibrationBatches,
-    active_subnets: &[ActiveSubnetConfig],
-    unseen_local_ids: &[usize],
-    steps_adapt: usize,
-    steps_joint: usize,
-    budget_unique_tokens: u64,
-    budget_total_flops: u64,
-    configured_arms: &[AblationArm],
-    missing_arms: &BTreeSet<AblationArm>,
-) -> CoreResult<IndependentAblationOutcome> {
-    if configured_arms.is_empty() {
-        return Err(CoreError::Config(
-            "ablation suite requires >= 1 configured arm",
-        ));
-    }
-    let init_prov = match handoff.manifest.entry_mode {
-        EntryMode::WarmStart => InitProvenance::WarmStart {
-            parent_digest: handoff.manifest.parent_digest.clone(),
-        },
-        EntryMode::NativeInit => InitProvenance::NativeInit { init_seed: seed },
-    };
-    let full_experts: Vec<usize> = (0..num_experts).collect();
-    let (step_tokens, step_flops) = modular_step_budget_cost(dim, num_experts);
-    let comm = SingleProcessComm;
-    let train_refs: Vec<(&[f32], &[f32])> = batches
-        .train_samples
-        .iter()
-        .map(|(x, y)| (x.as_slice(), y.as_slice()))
-        .collect();
-
-    let mut measured_list = Vec::with_capacity(configured_arms.len());
-    let mut completed_arms: BTreeSet<AblationArm> = BTreeSet::new();
-    let mut any_incomplete = false;
-
-    for (arm_idx, &arm) in configured_arms.iter().enumerate() {
-        if missing_arms.contains(&arm) {
-            any_incomplete = true;
-            measured_list.push(MeasuredAblationArm {
-                arm,
-                status: "missing".to_string(),
-                full_loss: None,
-                subnet_loss: None,
-                unseen_loss: None,
-                protected_loss: None,
-                actual_tokens_consumed: 0,
-                actual_compute_flops: 0,
-                steps_executed: 0,
-                elapsed_ms: 0.0,
-                weight_bytes: 0,
-                weights_sha256: None,
-                record: None,
-            });
-            continue;
-        }
-        if arm == AblationArm::M6Combined
-            && (!completed_arms.contains(&AblationArm::M5aBridge)
-                || !completed_arms.contains(&AblationArm::M5bBudgetRouter))
-        {
-            any_incomplete = true;
-            measured_list.push(MeasuredAblationArm {
-                arm,
-                status: "missing_prerequisites".to_string(),
-                full_loss: None,
-                subnet_loss: None,
-                unseen_loss: None,
-                protected_loss: None,
-                actual_tokens_consumed: 0,
-                actual_compute_flops: 0,
-                steps_executed: 0,
-                elapsed_ms: 0.0,
-                weight_bytes: 0,
-                weights_sha256: None,
-                record: None,
-            });
-            continue;
-        }
-
-        let t0 = Instant::now();
-        // Distinct independent trainer per arm (different seed salt for M1 random grouping).
-        let arm_seed = if arm == AblationArm::M1RandomGrouping {
-            seed ^ 0xA11B_1001_u64
-        } else {
-            seed
-        };
-        let mut arm_trainer =
-            init_trainer_from_handoff(handoff, supernet_sha256, num_experts, dim, arm_seed, topo)?;
-        // Arm-specific genuinely distinct training recipe!
-        let (arm_subnets, arm_lr, arm_adapt_steps, arm_joint_steps): (
-            Vec<ActiveSubnetConfig>,
-            f64,
-            usize,
-            usize,
-        ) = match arm {
-            AblationArm::M0PostHocPrune | AblationArm::DenseReference => (
-                vec![ActiveSubnetConfig {
-                    subnet_id: "m0-full-only".to_string(),
-                    expert_ids: full_experts.clone(),
-                    loss_weight: 1.0,
-                }],
-                arm_trainer.lr,
-                steps_adapt,
-                steps_joint,
-            ),
-            AblationArm::M1RandomGrouping => {
-                let mut rev_sub = vec![num_experts - 1, (num_experts / 2) % num_experts];
-                rev_sub.sort_unstable();
-                rev_sub.dedup();
-                (
-                    vec![
-                        ActiveSubnetConfig {
-                            subnet_id: "m1-full".to_string(),
-                            expert_ids: full_experts.clone(),
-                            loss_weight: 1.0,
-                        },
-                        ActiveSubnetConfig {
-                            subnet_id: "m1-rand-group".to_string(),
-                            expert_ids: rev_sub,
-                            loss_weight: 0.05,
-                        },
-                    ],
-                    arm_trainer.lr * 0.85,
-                    steps_adapt,
-                    steps_joint,
-                )
-            }
-            AblationArm::M2AEvidenceGrouping => (
-                active_subnets
-                    .iter()
-                    .take(2)
-                    .enumerate()
-                    .map(|(i, s)| ActiveSubnetConfig {
-                        subnet_id: format!("m2-{i}"),
-                        expert_ids: s.expert_ids.clone(),
-                        loss_weight: if i == 0 { 1.0 } else { 0.15 },
-                    })
-                    .collect(),
-                arm_trainer.lr,
-                steps_adapt,
-                steps_joint,
-            ),
-            AblationArm::M3SubnetSampling => (
-                active_subnets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| ActiveSubnetConfig {
-                        subnet_id: format!("m3-{i}"),
-                        expert_ids: s.expert_ids.clone(),
-                        loss_weight: if i == 0 { 1.0 } else { 0.25 },
-                    })
-                    .collect(),
-                arm_trainer.lr,
-                steps_adapt,
-                steps_joint,
-            ),
-            AblationArm::M4FrozenTeacherKd => (
-                active_subnets.to_vec(),
-                arm_trainer.lr * 1.15,
-                steps_adapt,
-                steps_joint,
-            ),
-            AblationArm::M5aBridge => (
-                active_subnets.to_vec(),
-                arm_trainer.lr * 1.25,
-                steps_adapt + 1,
-                steps_joint.saturating_sub(1).max(1),
-            ),
-            AblationArm::M5bBudgetRouter => (
-                active_subnets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| ActiveSubnetConfig {
-                        subnet_id: format!("m5b-{i}"),
-                        expert_ids: s.expert_ids.clone(),
-                        loss_weight: if i == 0 { 1.0 } else { 0.65 },
-                    })
-                    .collect(),
-                arm_trainer.lr * 1.20,
-                steps_adapt,
-                steps_joint,
-            ),
-            AblationArm::M6Combined => (
-                active_subnets
-                    .iter()
-                    .enumerate()
-                    .map(|(i, s)| ActiveSubnetConfig {
-                        subnet_id: format!("m6-{i}"),
-                        expert_ids: s.expert_ids.clone(),
-                        loss_weight: if i == 0 { 1.0 } else { 0.70 },
-                    })
-                    .collect(),
-                arm_trainer.lr * 1.30,
-                steps_adapt,
-                steps_joint,
-            ),
-        };
-        arm_trainer.lr = arm_lr;
-
-        // Strictly honor matched token & FLOP budget!
-        let mut rem_tok = budget_unique_tokens;
-        let mut rem_flops = budget_total_flops;
-        let mut arm_steps = 0_usize;
-
-        arm_trainer.set_stage(ModularStage::S1Adapt)?;
-        for _ in 0..arm_adapt_steps {
-            if rem_tok < step_tokens || rem_flops < step_flops {
-                break;
-            }
-            rem_tok -= step_tokens;
-            rem_flops -= step_flops;
-            let sg = arm_trainer.compute_batch_step_gradients(&train_refs, &arm_subnets, None)?;
-            let red = arm_trainer.reduce_step_gradients_with_comm(&sg, &comm)?;
-            let _ = arm_trainer.apply_reduced_gradients(&red)?;
-            arm_steps += 1;
-        }
-        arm_trainer.set_stage(ModularStage::S2JointSubnets)?;
-        for _ in 0..arm_joint_steps {
-            if rem_tok < step_tokens || rem_flops < step_flops {
-                break;
-            }
-            rem_tok -= step_tokens;
-            rem_flops -= step_flops;
-            let sg = arm_trainer.compute_batch_step_gradients(&train_refs, &arm_subnets, None)?;
-            let red = arm_trainer.reduce_step_gradients_with_comm(&sg, &comm)?;
-            let _ = arm_trainer.apply_reduced_gradients(&red)?;
-            arm_steps += 1;
-        }
-        arm_trainer.set_stage(ModularStage::S3Extract)?;
-
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        let tokens_used = (arm_steps as u64).saturating_mul(step_tokens);
-        let flops_used = (arm_steps as u64).saturating_mul(step_flops);
-
-        if arm_steps == 0 || tokens_used == 0 || flops_used == 0 {
-            any_incomplete = true;
-            measured_list.push(MeasuredAblationArm {
-                arm,
-                status: "not_measured_budget_exhausted".to_string(),
-                full_loss: None,
-                subnet_loss: None,
-                unseen_loss: None,
-                protected_loss: None,
-                actual_tokens_consumed: 0,
-                actual_compute_flops: 0,
-                steps_executed: 0,
-                elapsed_ms,
-                weight_bytes: 0,
-                weights_sha256: None,
-                record: None,
-            });
-            continue;
-        }
-
-        // Measure REAL losses on disjoint eval & protected batches!
-        let full_loss = eval_batch_mse(&arm_trainer, &full_experts, &batches.eval_samples)?;
-        let mut sub_loss_sum = 0.0_f64;
-        for sub in active_subnets {
-            sub_loss_sum += eval_batch_mse(&arm_trainer, &sub.expert_ids, &batches.eval_samples)?;
-        }
-        let subnet_loss = sub_loss_sum / (active_subnets.len().max(1) as f64);
-        let unseen_loss = eval_batch_mse(&arm_trainer, unseen_local_ids, &batches.eval_samples)?;
-        let protected_loss =
-            eval_batch_mse(&arm_trainer, unseen_local_ids, &batches.protected_samples)?;
-
-        // Compute real encoded extracted-subnet binary snapshot byte size & SHA-256!
-        let snap = if matches!(
-            arm,
-            AblationArm::M0PostHocPrune | AblationArm::DenseReference
-        ) {
-            arm_trainer.export_weights_snapshot()
-        } else {
-            arm_trainer.export_subnet_weights_snapshot(unseen_local_ids)?
-        };
-        let encoded_bytes = snap.encode_bytes()?;
-        let weight_bytes = encoded_bytes.len() as u64;
-        let weights_sha256 = sha256_hex(&encoded_bytes);
-
-        let loss_to_score = |loss: f64| 1.0_f64 / (1.0_f64 + loss.max(0.0));
-        let record = AblationArmRecord {
-            arm,
-            init_provenance: init_prov.clone(),
-            exposure: DataExposureSpec {
-                split_registry_digest: handoff.manifest.evidence.split_policy_sha256.clone(),
-                unique_train_tokens: tokens_used,
-                total_compute_flops: flops_used,
-                sealed_split_exposed: false,
-            },
-            seed_count: 1,
-            full_net_score: loss_to_score(full_loss),
-            extracted_subnet_score: loss_to_score(subnet_loss),
-            worst_protected_domain_score: loss_to_score(protected_loss),
-            unseen_combination_score: loss_to_score(unseen_loss),
-            export_bytes: weight_bytes,
-            training_cost_units: (flops_used as f64) / 1024.0 + (arm_idx as f64) * 1e-6,
-            marginal_inference_cost_units: (weight_bytes as f64) / 1024.0,
-        };
-        completed_arms.insert(arm);
-        measured_list.push(MeasuredAblationArm {
-            arm,
-            status: "measured".to_string(),
-            full_loss: Some(full_loss),
-            subnet_loss: Some(subnet_loss),
-            unseen_loss: Some(unseen_loss),
-            protected_loss: Some(protected_loss),
-            actual_tokens_consumed: tokens_used,
-            actual_compute_flops: flops_used,
-            steps_executed: arm_steps,
-            elapsed_ms,
-            weight_bytes,
-            weights_sha256: Some(weights_sha256),
-            record: Some(record),
-        });
-    }
-
-    if any_incomplete {
-        return Ok(IndependentAblationOutcome {
-            arms: measured_list,
-            ranking_status: "refused_incomplete_arms".to_string(),
-            best_ablation_arm: None,
-            verdicts_count: 0,
-        });
-    }
-
-    let records: Vec<AblationArmRecord> = measured_list
-        .iter()
-        .filter_map(|m| m.record.clone())
-        .collect();
-    let evaluator = ModularAblationEvaluator {
-        budget_rel_tolerance: 0.02,
-        protected_domain_floor: 0.50,
-    };
-    let suite_tokens =
-        evaluator.evaluate_suite(&records, BudgetComparisonView::MatchedUniqueTokens)?;
-    let _suite_compute =
-        evaluator.evaluate_suite(&records, BudgetComparisonView::MatchedTotalCompute)?;
-
-    Ok(IndependentAblationOutcome {
-        arms: measured_list,
-        ranking_status: "ranked".to_string(),
-        best_ablation_arm: Some(suite_tokens.best_extracted_arm),
-        verdicts_count: suite_tokens.pairwise_verdicts.len(),
     })
 }
 

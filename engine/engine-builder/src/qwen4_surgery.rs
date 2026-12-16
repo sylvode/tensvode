@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::TokenId;
 use tensvode_loader_gguf::moe_rewrite::MoeRewritePlan;
@@ -14,6 +14,7 @@ use tensvode_model_ir::DEFAULT_CONTEXT_BASELINE_1M;
 use crate::qwen4_gguf::{
     Qwen4ExpGgufEngine, Qwen4MemoryMode, argmax_logits, derive_hc_stream_count,
 };
+use crate::qwen4_math::check_ggml_tensor_layout;
 use crate::qwen4_mtp::{MtpExecutionReceipt, Qwen4MtpKind, Qwen4NativeMtpPredictor};
 
 /// Pre-selection logical expert mask (`A1.10`) applied BEFORE softmax/top-k/renorm
@@ -157,6 +158,771 @@ pub(crate) fn resolve_sharded_gguf_path(path: &Path) -> std::path::PathBuf {
     path.to_path_buf()
 }
 
+/// Hyper-Connection architecture variant discovered for a Qwen4 GGUF artifact (`TV-13`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Qwen4HcMode {
+    /// Single-stream model without Hyper-Connection tensors (`hc_streams == 1`).
+    #[default]
+    Absent,
+    /// Full multi-stream HC modules (`output_hc_{norm,down,up}` + per-layer `hc_{attn,ffn}_*`).
+    FullModule,
+    /// Legacy linear HC (`output_hc.weight` + per-layer `{attn,ffn}_hc_{in,out}.weight`).
+    LegacyLinear,
+}
+
+/// Structured localization of a missing or shape/dtype-corrupted Qwen4 HC or GDN item (`TV-13`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Qwen4HcGdnIssue {
+    pub layer: Option<usize>,
+    pub component: &'static str,
+    pub tensor_name: String,
+    pub expected: String,
+    pub actual: String,
+}
+
+impl Qwen4HcGdnIssue {
+    pub(crate) fn to_core_error(&self) -> CoreError {
+        CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::WeightDigest,
+            "",
+            self.layer.map(|l| format!("blk.{l}")),
+            Some(self.tensor_name.clone()),
+            self.expected.clone(),
+            self.actual.clone(),
+            "restore missing or invalid Qwen4 HC/GDN tensor or metadata before strict load",
+        ))
+    }
+
+    pub(crate) fn to_missing_entry(&self) -> String {
+        match self.layer {
+            Some(l) => format!(
+                "blk.{l}: {} ({}: expected {}, got {})",
+                self.component, self.tensor_name, self.expected, self.actual
+            ),
+            None => format!(
+                "global: {} ({}: expected {}, got {})",
+                self.component, self.tensor_name, self.expected, self.actual
+            ),
+        }
+    }
+}
+
+/// Canonical Qwen4 Hyper-Connections + Gated DeltaNet completeness audit result (`TV-13`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Qwen4HcGdnAudit {
+    pub hc_streams: usize,
+    pub hc_mode: Qwen4HcMode,
+    pub gdn_layers: Vec<usize>,
+    pub require_gdn_conv_and_decay: bool,
+    pub issues: Vec<Qwen4HcGdnIssue>,
+    pub degradation_notes: Vec<String>,
+}
+
+const HC_META_KEYS: &[&str] = &[
+    "qwen4exp.hyper_connection.count",
+    "qwen4exp.hc.stream_count",
+    "qwen4exp.hyper_connection_streams",
+    "qwen4exp.num_hc_streams",
+];
+
+const GDN_LAYER_TENSOR_SUFFIXES: &[&str] = &[
+    "attn_qkv_gate.weight",
+    "attn_qkv.weight",
+    "ssm_in.weight",
+    "ssm_out.weight",
+    "ssm_ba.weight",
+    "ssm_beta_alpha.weight",
+    "ssm_alpha.weight",
+    "ssm_beta.weight",
+    "ssm_conv1d.weight",
+    "ssm_a",
+    "ssm_dt.bias",
+    "ssm_norm.weight",
+];
+
+fn check_qwen4_1d_tensor(
+    reader: &ShardedGgufReader,
+    layer: Option<usize>,
+    component: &'static str,
+    name: &str,
+    expected_len: Option<usize>,
+    issues: &mut Vec<Qwen4HcGdnIssue>,
+) -> Option<usize> {
+    let exp_desc = match expected_len {
+        Some(n) => format!("1D [{n}]"),
+        None => "1D [len > 0]".to_string(),
+    };
+    let Some(loc) = reader.tensor_info(name) else {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: exp_desc,
+            actual: "missing".to_string(),
+        });
+        return None;
+    };
+    if let Err(reason) = check_ggml_tensor_layout(loc) {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: format!("valid GGML {exp_desc}"),
+            actual: reason,
+        });
+        return None;
+    }
+    if loc.dims.len() != 1 || expected_len.is_some_and(|n| n > 0 && loc.dims[0] != n) {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: exp_desc,
+            actual: format!("{:?}", loc.dims),
+        });
+        return None;
+    }
+    Some(loc.dims[0])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_qwen4_2d_tensor(
+    reader: &ShardedGgufReader,
+    layer: Option<usize>,
+    component: &'static str,
+    name: &str,
+    expected_in: Option<usize>,
+    expected_out: Option<usize>,
+    issues: &mut Vec<Qwen4HcGdnIssue>,
+) -> Option<(usize, usize)> {
+    let exp_desc = format!(
+        "2D [{}, {}]",
+        expected_in.map_or_else(|| "in_dim".to_string(), |v| v.to_string()),
+        expected_out.map_or_else(|| "out_dim".to_string(), |v| v.to_string()),
+    );
+    let Some(loc) = reader.tensor_info(name) else {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: exp_desc,
+            actual: "missing".to_string(),
+        });
+        return None;
+    };
+    if let Err(reason) = check_ggml_tensor_layout(loc) {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: format!("valid GGML {exp_desc}"),
+            actual: reason,
+        });
+        return None;
+    }
+    if loc.dims.len() != 2
+        || expected_in.is_some_and(|ei| ei > 0 && loc.dims[0] != ei)
+        || expected_out.is_some_and(|eo| eo > 0 && loc.dims[1] != eo)
+    {
+        issues.push(Qwen4HcGdnIssue {
+            layer,
+            component,
+            tensor_name: name.to_string(),
+            expected: exp_desc,
+            actual: format!("{:?}", loc.dims),
+        });
+        return None;
+    }
+    Some((loc.dims[0], loc.dims[1]))
+}
+
+/// Single canonical Qwen4 Hyper-Connections (HC) + Gated DeltaNet (GDN) completeness audit
+/// shared identically across `family_preflight`, `preflight_qwen4_gguf_strict`, and
+/// `Qwen4ExpGgufEngine::open_with_mode_strict*` (`TV-13`).
+#[must_use]
+pub(crate) fn audit_qwen4_hc_and_gdn(
+    reader: &ShardedGgufReader,
+    main_layers: usize,
+    hidden_dim: usize,
+) -> Qwen4HcGdnAudit {
+    let meta = reader.metadata();
+    let mut issues = Vec::new();
+    let mut degradation_notes = Vec::new();
+
+    for key in HC_META_KEYS {
+        if let Some(raw_val) = meta.get(*key) {
+            let parsed = read_meta_usize_strict(meta, key);
+            if parsed.is_none_or(|n| n == 0 || n > 16) {
+                issues.push(Qwen4HcGdnIssue {
+                    layer: None,
+                    component: "hc_metadata",
+                    tensor_name: (*key).to_string(),
+                    expected: "integer in 1..=16".to_string(),
+                    actual: format!("{raw_val:?}"),
+                });
+            }
+        }
+    }
+
+    let hc_streams = derive_hc_stream_count(reader, hidden_dim);
+    let hc_dim = hc_streams.max(1).saturating_mul(hidden_dim);
+
+    let has_full_hc_head = reader.tensor_info("output_hc_norm.weight").is_some()
+        || reader.tensor_info("output_hc_down.weight").is_some()
+        || reader.tensor_info("output_hc_up.weight").is_some();
+
+    let mut has_full_hc_layer = false;
+    let mut has_legacy_attn_hc = false;
+    let mut has_legacy_ffn_hc = false;
+    for l in 0..main_layers {
+        let p = format!("blk.{l}");
+        for kind in ["hc_attn", "hc_ffn"] {
+            for suf in [
+                "norm.weight",
+                "up.weight",
+                "down_inject.weight",
+                "down.weight",
+                "inject.weight",
+            ] {
+                if reader.tensor_info(&format!("{p}.{kind}_{suf}")).is_some() {
+                    has_full_hc_layer = true;
+                }
+            }
+        }
+        if reader
+            .tensor_info(&format!("{p}.attn_hc_in.weight"))
+            .is_some()
+            || reader
+                .tensor_info(&format!("{p}.attn_hc_out.weight"))
+                .is_some()
+        {
+            has_legacy_attn_hc = true;
+        }
+        if reader
+            .tensor_info(&format!("{p}.ffn_hc_in.weight"))
+            .is_some()
+            || reader
+                .tensor_info(&format!("{p}.ffn_hc_out.weight"))
+                .is_some()
+        {
+            has_legacy_ffn_hc = true;
+        }
+    }
+    let has_legacy_hc =
+        reader.tensor_info("output_hc.weight").is_some() || has_legacy_attn_hc || has_legacy_ffn_hc;
+
+    let hc_mode = if has_full_hc_head || has_full_hc_layer || (hc_streams > 1 && !has_legacy_hc) {
+        Qwen4HcMode::FullModule
+    } else if has_legacy_hc {
+        Qwen4HcMode::LegacyLinear
+    } else {
+        Qwen4HcMode::Absent
+    };
+
+    match hc_mode {
+        Qwen4HcMode::FullModule => {
+            // Global HC output head: ALL 3 tensors required with exact shapes.
+            let _ = check_qwen4_1d_tensor(
+                reader,
+                None,
+                "hc_head",
+                "output_hc_norm.weight",
+                Some(hc_dim),
+                &mut issues,
+            );
+            let down_dims = check_qwen4_2d_tensor(
+                reader,
+                None,
+                "hc_head",
+                "output_hc_down.weight",
+                Some(hc_dim),
+                None,
+                &mut issues,
+            );
+            let expected_lo = down_dims.map(|(_, lo)| lo);
+            let _ = check_qwen4_2d_tensor(
+                reader,
+                None,
+                "hc_head",
+                "output_hc_up.weight",
+                expected_lo,
+                Some(hc_dim),
+                &mut issues,
+            );
+
+            // Per-layer HC modules: BOTH hc_attn and hc_ffn required on every main layer.
+            for l in 0..main_layers {
+                let p = format!("blk.{l}");
+                for kind in ["hc_attn", "hc_ffn"] {
+                    let norm_name = format!("{p}.{kind}_norm.weight");
+                    let up_name = format!("{p}.{kind}_up.weight");
+                    let di_name = format!("{p}.{kind}_down_inject.weight");
+                    let d_name = format!("{p}.{kind}_down.weight");
+                    let inj_name = format!("{p}.{kind}_inject.weight");
+
+                    let _ = check_qwen4_1d_tensor(
+                        reader,
+                        Some(l),
+                        kind,
+                        &norm_name,
+                        Some(hc_dim),
+                        &mut issues,
+                    );
+                    let up_dims = check_qwen4_2d_tensor(
+                        reader,
+                        Some(l),
+                        kind,
+                        &up_name,
+                        None,
+                        Some(hc_dim),
+                        &mut issues,
+                    );
+                    let expected_n_lo = up_dims.map(|(lo, _)| lo);
+                    if reader.tensor_info(&di_name).is_some() {
+                        let exp_out = expected_n_lo.map(|lo| lo.saturating_add(hc_streams));
+                        if let Some((_, out_d)) = check_qwen4_2d_tensor(
+                            reader,
+                            Some(l),
+                            kind,
+                            &di_name,
+                            Some(hc_dim),
+                            exp_out,
+                            &mut issues,
+                        ) {
+                            if out_d <= hc_streams {
+                                issues.push(Qwen4HcGdnIssue {
+                                    layer: Some(l),
+                                    component: kind,
+                                    tensor_name: di_name,
+                                    expected: format!("2D [{hc_dim}, n_lo + {hc_streams}] with out_dim > {hc_streams}"),
+                                    actual: format!("2D [{hc_dim}, {out_d}]"),
+                                });
+                            }
+                        }
+                    } else if reader.tensor_info(&d_name).is_some()
+                        || reader.tensor_info(&inj_name).is_some()
+                    {
+                        let _ = check_qwen4_2d_tensor(
+                            reader,
+                            Some(l),
+                            kind,
+                            &d_name,
+                            Some(hc_dim),
+                            expected_n_lo,
+                            &mut issues,
+                        );
+                        let _ = check_qwen4_2d_tensor(
+                            reader,
+                            Some(l),
+                            kind,
+                            &inj_name,
+                            Some(hc_dim),
+                            Some(hc_streams),
+                            &mut issues,
+                        );
+                    } else {
+                        let exp_out = expected_n_lo.map_or_else(
+                            || format!("n_lo + {hc_streams}"),
+                            |lo| lo.saturating_add(hc_streams).to_string(),
+                        );
+                        issues.push(Qwen4HcGdnIssue {
+                            layer: Some(l),
+                            component: kind,
+                            tensor_name: di_name,
+                            expected: format!(
+                                "2D [{hc_dim}, {exp_out}] (or split {kind}_down + {kind}_inject)"
+                            ),
+                            actual: "missing".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        Qwen4HcMode::LegacyLinear => {
+            let _ = check_qwen4_1d_tensor(
+                reader,
+                None,
+                "hc_legacy",
+                "output_hc.weight",
+                Some(hc_streams),
+                &mut issues,
+            );
+            let _ = check_qwen4_1d_tensor(
+                reader,
+                None,
+                "final_norm",
+                "output_norm.weight",
+                Some(hidden_dim),
+                &mut issues,
+            );
+            for l in 0..main_layers {
+                let p = format!("blk.{l}");
+                if has_legacy_attn_hc {
+                    let _ = check_qwen4_1d_tensor(
+                        reader,
+                        Some(l),
+                        "hc_legacy",
+                        &format!("{p}.attn_hc_in.weight"),
+                        Some(hc_streams),
+                        &mut issues,
+                    );
+                    let _ = check_qwen4_1d_tensor(
+                        reader,
+                        Some(l),
+                        "hc_legacy",
+                        &format!("{p}.attn_hc_out.weight"),
+                        Some(hc_streams),
+                        &mut issues,
+                    );
+                }
+                if has_legacy_ffn_hc {
+                    let _ = check_qwen4_1d_tensor(
+                        reader,
+                        Some(l),
+                        "hc_legacy",
+                        &format!("{p}.ffn_hc_in.weight"),
+                        Some(hc_streams),
+                        &mut issues,
+                    );
+                    let _ = check_qwen4_1d_tensor(
+                        reader,
+                        Some(l),
+                        "hc_legacy",
+                        &format!("{p}.ffn_hc_out.weight"),
+                        Some(hc_streams),
+                        &mut issues,
+                    );
+                }
+            }
+        }
+        Qwen4HcMode::Absent => {}
+    }
+
+    // Discover ALL Gated DeltaNet layers across 0..main_layers and determine conv/decay regime.
+    let mut gdn_layers = Vec::new();
+    let has_ssm_meta = meta.keys().any(|k| k.starts_with("qwen4exp.ssm."));
+    let meta_conv_k = read_meta_usize_strict(meta, "qwen4exp.ssm.conv_kernel");
+    let mut any_conv_or_decay = has_ssm_meta;
+    let mut any_modern_fused_gdn = hc_mode == Qwen4HcMode::FullModule;
+
+    for l in 0..main_layers {
+        let p = format!("blk.{l}");
+        let is_gdn = GDN_LAYER_TENSOR_SUFFIXES
+            .iter()
+            .any(|suf| reader.tensor_info(&format!("{p}.{suf}")).is_some());
+        if is_gdn {
+            gdn_layers.push(l);
+            if reader
+                .tensor_info(&format!("{p}.ssm_conv1d.weight"))
+                .is_some()
+                || reader.tensor_info(&format!("{p}.ssm_a")).is_some()
+                || reader.tensor_info(&format!("{p}.ssm_dt.bias")).is_some()
+            {
+                any_conv_or_decay = true;
+            }
+            if reader
+                .tensor_info(&format!("{p}.attn_qkv_gate.weight"))
+                .is_some()
+                || reader.tensor_info(&format!("{p}.ssm_ba.weight")).is_some()
+                || reader
+                    .tensor_info(&format!("{p}.ssm_beta_alpha.weight"))
+                    .is_some()
+            {
+                any_modern_fused_gdn = true;
+            }
+        }
+    }
+    let require_gdn_conv_and_decay = any_conv_or_decay || any_modern_fused_gdn;
+
+    for &l in &gdn_layers {
+        let p = format!("blk.{l}");
+        let ssm_out_name = format!("{p}.ssm_out.weight");
+        let v_total = check_qwen4_2d_tensor(
+            reader,
+            Some(l),
+            "gdn",
+            &ssm_out_name,
+            None,
+            Some(hidden_dim),
+            &mut issues,
+        )
+        .map(|(v_in, _)| v_in);
+
+        // 1) QKV (+ Gate) projection.
+        let qkv_gate_name = format!("{p}.attn_qkv_gate.weight");
+        let qkv_name = format!("{p}.attn_qkv.weight");
+        let ssm_in_name = format!("{p}.ssm_in.weight");
+        let gate_name = format!("{p}.attn_gate.weight");
+        let mut conv_channels: Option<usize> = None;
+
+        if reader.tensor_info(&qkv_gate_name).is_some() {
+            if let Some((_, out_d)) = check_qwen4_2d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                &qkv_gate_name,
+                Some(hidden_dim),
+                None,
+                &mut issues,
+            ) {
+                if let Some(vt) = v_total {
+                    if out_d <= 2 * vt || (out_d - 2 * vt) % 2 != 0 {
+                        issues.push(Qwen4HcGdnIssue {
+                            layer: Some(l),
+                            component: "gdn",
+                            tensor_name: qkv_gate_name,
+                            expected: format!("2D [{hidden_dim}, 2*k_total + 2*{vt}]"),
+                            actual: format!("2D [{hidden_dim}, {out_d}]"),
+                        });
+                    } else {
+                        conv_channels = Some(out_d - vt);
+                    }
+                }
+            }
+        } else {
+            let unfused_in = if reader.tensor_info(&qkv_name).is_some() {
+                Some(&qkv_name)
+            } else if reader.tensor_info(&ssm_in_name).is_some() {
+                Some(&ssm_in_name)
+            } else {
+                None
+            };
+            if let Some(in_name) = unfused_in {
+                if let Some((_, out_d)) = check_qwen4_2d_tensor(
+                    reader,
+                    Some(l),
+                    "gdn",
+                    in_name,
+                    Some(hidden_dim),
+                    None,
+                    &mut issues,
+                ) {
+                    if let Some(vt) = v_total {
+                        if out_d <= vt || (out_d - vt) % 2 != 0 {
+                            issues.push(Qwen4HcGdnIssue {
+                                layer: Some(l),
+                                component: "gdn",
+                                tensor_name: in_name.clone(),
+                                expected: format!("2D [{hidden_dim}, 2*k_total + {vt}]"),
+                                actual: format!("2D [{hidden_dim}, {out_d}]"),
+                            });
+                        } else {
+                            conv_channels = Some(out_d);
+                        }
+                    }
+                }
+                let _ = check_qwen4_2d_tensor(
+                    reader,
+                    Some(l),
+                    "gdn",
+                    &gate_name,
+                    Some(hidden_dim),
+                    v_total,
+                    &mut issues,
+                );
+            } else {
+                issues.push(Qwen4HcGdnIssue {
+                    layer: Some(l),
+                    component: "gdn",
+                    tensor_name: qkv_gate_name,
+                    expected: format!(
+                        "2D [{hidden_dim}, qkv_gate_out] (or attn_qkv.weight + attn_gate.weight)"
+                    ),
+                    actual: "missing".to_string(),
+                });
+            }
+        }
+
+        // 2) Beta / Alpha recurrence control projections.
+        let ba_name = format!("{p}.ssm_ba.weight");
+        let beta_alpha_name = format!("{p}.ssm_beta_alpha.weight");
+        let alpha_name = format!("{p}.ssm_alpha.weight");
+        let beta_name = format!("{p}.ssm_beta.weight");
+        let mut num_v_heads: Option<usize> = None;
+
+        let fused_ba = if reader.tensor_info(&ba_name).is_some() {
+            Some(&ba_name)
+        } else if reader.tensor_info(&beta_alpha_name).is_some() {
+            Some(&beta_alpha_name)
+        } else {
+            None
+        };
+        if let Some(fused_name) = fused_ba {
+            if let Some((_, out_d)) = check_qwen4_2d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                fused_name,
+                Some(hidden_dim),
+                None,
+                &mut issues,
+            ) {
+                if out_d < 2 || out_d % 2 != 0 {
+                    issues.push(Qwen4HcGdnIssue {
+                        layer: Some(l),
+                        component: "gdn",
+                        tensor_name: fused_name.clone(),
+                        expected: format!("2D [{hidden_dim}, 2 * num_v_heads] (even out_dim >= 2)"),
+                        actual: format!("2D [{hidden_dim}, {out_d}]"),
+                    });
+                } else {
+                    num_v_heads = Some(out_d / 2);
+                }
+            }
+        } else if reader.tensor_info(&alpha_name).is_some()
+            || reader.tensor_info(&beta_name).is_some()
+        {
+            let a_dims = check_qwen4_2d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                &alpha_name,
+                Some(hidden_dim),
+                None,
+                &mut issues,
+            );
+            let exp_vh = a_dims.map(|(_, vh)| vh);
+            let b_dims = check_qwen4_2d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                &beta_name,
+                Some(hidden_dim),
+                exp_vh,
+                &mut issues,
+            );
+            num_v_heads = a_dims.or(b_dims).map(|(_, vh)| vh);
+        } else {
+            issues.push(Qwen4HcGdnIssue {
+                layer: Some(l),
+                component: "gdn",
+                tensor_name: ba_name,
+                expected: format!(
+                    "2D [{hidden_dim}, 2 * num_v_heads] (or split ssm_alpha.weight + ssm_beta.weight)"
+                ),
+                actual: "missing".to_string(),
+            });
+        }
+
+        let v_dim = match (v_total, num_v_heads) {
+            (Some(vt), Some(n_vh)) if n_vh > 0 && vt % n_vh == 0 => Some(vt / n_vh),
+            (Some(vt), Some(n_vh)) => {
+                issues.push(Qwen4HcGdnIssue {
+                    layer: Some(l),
+                    component: "gdn",
+                    tensor_name: ssm_out_name.clone(),
+                    expected: format!("v_total divisible by num_v_heads ({n_vh})"),
+                    actual: format!("v_total={vt}"),
+                });
+                None
+            }
+            _ => None,
+        };
+
+        // 3) Post-recurrence RMSNorm (`ssm_norm.weight`): required on every GDN layer.
+        let ssm_norm_name = format!("{p}.ssm_norm.weight");
+        if let Some(norm_len) =
+            check_qwen4_1d_tensor(reader, Some(l), "gdn", &ssm_norm_name, None, &mut issues)
+        {
+            let shape_ok = match (v_dim, v_total) {
+                (Some(vd), Some(vt)) => norm_len == vd || norm_len == vt,
+                (None, Some(vt)) => norm_len == vt || (norm_len > 0 && vt % norm_len == 0),
+                _ => true,
+            };
+            if !shape_ok {
+                issues.push(Qwen4HcGdnIssue {
+                    layer: Some(l),
+                    component: "gdn",
+                    tensor_name: ssm_norm_name,
+                    expected: format!("1D [v_dim={v_dim:?}] or [v_total={v_total:?}]"),
+                    actual: format!("1D [{norm_len}]"),
+                });
+            }
+        }
+
+        // 4) Conv1d + Mamba/DeltaNet decay parameters (`ssm_conv1d.weight`, `ssm_a`, `ssm_dt.bias`).
+        if require_gdn_conv_and_decay {
+            let conv_name = format!("{p}.ssm_conv1d.weight");
+            match reader.tensor_info(&conv_name) {
+                None => issues.push(Qwen4HcGdnIssue {
+                    layer: Some(l),
+                    component: "gdn",
+                    tensor_name: conv_name,
+                    expected: match (meta_conv_k, conv_channels) {
+                        (Some(k), Some(c)) => format!("2D [{k}, {c}]"),
+                        (None, Some(c)) => format!("2D [conv_kernel, {c}]"),
+                        _ => "2D [conv_kernel, conv_channels]".to_string(),
+                    },
+                    actual: "missing".to_string(),
+                }),
+                Some(loc) => {
+                    if let Err(reason) = check_ggml_tensor_layout(loc) {
+                        issues.push(Qwen4HcGdnIssue {
+                            layer: Some(l),
+                            component: "gdn",
+                            tensor_name: conv_name,
+                            expected: "valid GGML 2D [conv_kernel, conv_channels]".to_string(),
+                            actual: reason,
+                        });
+                    } else {
+                        let ok_2d = loc.dims.len() == 2
+                            && loc.dims[0] > 0
+                            && meta_conv_k.is_none_or(|k| loc.dims[0] == k)
+                            && conv_channels.is_none_or(|c| loc.dims[1] == c);
+                        let ok_1d = loc.dims.len() == 1
+                            && conv_channels.is_some_and(|c| c > 0 && loc.dims[0] % c == 0)
+                            && meta_conv_k.is_none_or(|k| {
+                                conv_channels.is_some_and(|c| loc.dims[0] == k.saturating_mul(c))
+                            });
+                        if !(ok_2d || ok_1d) {
+                            issues.push(Qwen4HcGdnIssue {
+                                layer: Some(l),
+                                component: "gdn",
+                                tensor_name: conv_name,
+                                expected: match (meta_conv_k, conv_channels) {
+                                    (Some(k), Some(c)) => format!("2D [{k}, {c}]"),
+                                    (None, Some(c)) => format!("2D [conv_kernel, {c}]"),
+                                    _ => "2D [conv_kernel, conv_channels]".to_string(),
+                                },
+                                actual: format!("{:?}", loc.dims),
+                            });
+                        }
+                    }
+                }
+            }
+            let _ = check_qwen4_1d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                &format!("{p}.ssm_a"),
+                num_v_heads,
+                &mut issues,
+            );
+            let _ = check_qwen4_1d_tensor(
+                reader,
+                Some(l),
+                "gdn",
+                &format!("{p}.ssm_dt.bias"),
+                num_v_heads,
+                &mut issues,
+            );
+        } else {
+            degradation_notes.push(format!(
+                "legacy_gdn_no_conv_decay blk.{l}: ssm_conv1d.weight, ssm_a, and ssm_dt.bias absent (identity conv pass-through, sigmoid(alpha) decay)"
+            ));
+        }
+    }
+
+    Qwen4HcGdnAudit {
+        hc_streams,
+        hc_mode,
+        gdn_layers,
+        require_gdn_conv_and_decay,
+        issues,
+        degradation_notes,
+    }
+}
+
 /// Fail-closed preflight inspection for real and synthetic `qwen4exp` GGUF artifacts (`A1.10`, `A2.08`).
 ///
 /// Enforces:
@@ -267,32 +1033,27 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
         ));
     }
 
-    let hc_streams = derive_hc_stream_count(&reader, hidden_dim);
-    if let Some(out_norm_loc) = reader.tensor_info("output_norm.weight") {
+    // Canonical unified HC + GDN audit (`TV-13`: identical across adapter, preflight, strict open).
+    let hc_gdn_audit = audit_qwen4_hc_and_gdn(&reader, main_layers, hidden_dim);
+    if let Some(first_issue) = hc_gdn_audit.issues.first() {
+        return Err(first_issue.to_core_error());
+    }
+    let hc_streams = hc_gdn_audit.hc_streams;
+    let hc_present = hc_gdn_audit.hc_mode != Qwen4HcMode::Absent;
+    if hc_gdn_audit.hc_mode == Qwen4HcMode::Absent {
+        let out_norm_loc =
+            reader
+                .tensor_info("output_norm.weight")
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "strict Qwen4 GGUF missing output_norm.weight or output_hc_norm.weight",
+                ))?;
         if out_norm_loc.dims != [hidden_dim] {
             return Err(CoreError::InvalidLayout(
                 "strict Qwen4 output_norm.weight length mismatch with hidden_dim",
             ));
         }
-    } else if let Some(out_hc_norm_loc) = reader.tensor_info("output_hc_norm.weight") {
-        let expected_hc_dim = hidden_dim.saturating_mul(hc_streams.max(1));
-        if out_hc_norm_loc.dims.len() != 1
-            || out_hc_norm_loc.dims[0] == 0
-            || out_hc_norm_loc.dims[0] % hidden_dim != 0
-            || out_hc_norm_loc.dims[0] != expected_hc_dim
-        {
-            return Err(CoreError::InvalidLayout(
-                "strict Qwen4 output_hc_norm.weight length mismatch with hidden_dim * hc_streams",
-            ));
-        }
-    } else {
-        return Err(CoreError::ArtifactCorrupted(
-            "strict Qwen4 GGUF missing output_norm.weight or output_hc_norm.weight",
-        ));
     }
 
-    let mut hc_present = reader.tensor_info("output_hc.weight").is_some()
-        || reader.tensor_info("output_hc_norm.weight").is_some();
     // Joint metadata + tensor-name strict PLE audit (`TV-13`).
     let ple_audit = crate::qwen4_math::audit_qwen4_ple(
         &reader,
@@ -305,7 +1066,8 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
         return Err(first_issue.to_core_error());
     }
     let ple_layers = ple_audit.ple_layers.len();
-    let mut gdn_layers = 0_usize;
+    let gdn_layer_set: BTreeSet<usize> = hc_gdn_audit.gdn_layers.iter().copied().collect();
+    let gdn_layers = gdn_layer_set.len();
     let mut gqa_layers = 0_usize;
     let mut moe_only_layers = 0_usize;
     let mut shared_expert_layers = 0_usize;
@@ -313,38 +1075,17 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
 
     for l in 0..main_layers {
         let p = format!("blk.{l}");
-        if reader
-            .tensor_info(&format!("{p}.hc_attn_norm.weight"))
-            .is_some()
-            || reader
-                .tensor_info(&format!("{p}.attn_hc_in.weight"))
-                .is_some()
-        {
-            hc_present = true;
-        }
-
-        // Mixer classification & partial-tensor rejection.
-        let has_ssm_out = reader.tensor_info(&format!("{p}.ssm_out.weight")).is_some();
-        let has_qkv = reader
-            .tensor_info(&format!("{p}.attn_qkv.weight"))
-            .is_some()
-            || reader
-                .tensor_info(&format!("{p}.attn_qkv_gate.weight"))
-                .is_some();
+        let is_gdn = gdn_layer_set.contains(&l);
         let has_q = reader.tensor_info(&format!("{p}.attn_q.weight")).is_some();
         let has_k = reader.tensor_info(&format!("{p}.attn_k.weight")).is_some();
         let has_v = reader.tensor_info(&format!("{p}.attn_v.weight")).is_some();
         let has_o = reader
             .tensor_info(&format!("{p}.attn_output.weight"))
             .is_some();
-        if has_ssm_out || has_qkv {
-            if !(has_ssm_out && has_qkv) {
-                return Err(CoreError::ArtifactCorrupted(
-                    "strict Qwen4 GatedDeltaNet layer missing ssm_out or attn_qkv",
-                ));
-            }
-            gdn_layers += 1;
-        } else if has_q || has_k || has_v || has_o {
+        let is_gqa = has_q || has_k || has_v || has_o;
+        if is_gdn {
+            // Fully validated by `audit_qwen4_hc_and_gdn` above.
+        } else if is_gqa {
             if !(has_q && has_k && has_v && has_o) {
                 return Err(CoreError::ArtifactCorrupted(
                     "strict Qwen4 PartialRopeGqa layer has incomplete Q/K/V/O attention tensors",
@@ -353,6 +1094,41 @@ pub fn preflight_qwen4_gguf_strict(path: &Path) -> CoreResult<Qwen4StrictPreflig
             gqa_layers += 1;
         } else {
             moe_only_layers += 1;
+        }
+
+        // On non-FullModule layers that have a real mixer (GDN or GQA), require standard layer norms.
+        if hc_gdn_audit.hc_mode != Qwen4HcMode::FullModule && (is_gdn || is_gqa) {
+            let mut norm_issues = Vec::new();
+            let _ = check_qwen4_1d_tensor(
+                &reader,
+                Some(l),
+                "attn_norm",
+                &format!("{p}.attn_norm.weight"),
+                Some(hidden_dim),
+                &mut norm_issues,
+            );
+            let ffn_norm_name = if reader
+                .tensor_info(&format!("{p}.ffn_norm.weight"))
+                .is_some()
+                || reader
+                    .tensor_info(&format!("{p}.post_attention_norm.weight"))
+                    .is_none()
+            {
+                format!("{p}.ffn_norm.weight")
+            } else {
+                format!("{p}.post_attention_norm.weight")
+            };
+            let _ = check_qwen4_1d_tensor(
+                &reader,
+                Some(l),
+                "ffn_norm",
+                &ffn_norm_name,
+                Some(hidden_dim),
+                &mut norm_issues,
+            );
+            if let Some(first_norm_issue) = norm_issues.first() {
+                return Err(first_norm_issue.to_core_error());
+            }
         }
 
         // Routed MoE 4-piece validation.

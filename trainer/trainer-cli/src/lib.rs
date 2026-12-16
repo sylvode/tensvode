@@ -1,4 +1,4 @@
-//! `tensvode-trainer-cli` — Unified `tv-train` command-line entrypoint (`smoke | train | sft | dpo |
+//! `tensvode-trainer-cli` -- Unified `tv-train` command-line entrypoint (`smoke | train | sft | dpo |
 //! lora | qlora | distill | prune | eval | export | verify`) and sole architectural adapter bridging
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
@@ -37,6 +37,8 @@ pub mod rsi_sft;
 pub mod rsi_templates_scorer;
 pub mod rsi_train_loop;
 pub mod shard_schedule;
+
+pub use shard_schedule::short_sha;
 
 use std::path::Path;
 
@@ -458,6 +460,11 @@ fn run_jsonl_dataset_training(
             Some(&micro_model_sha),
             Some(&dataset_sha256),
         )?;
+        if loaded.schema_version >= 2 && loaded.seed != seed {
+            return Err(CoreError::Config(
+                "resume checkpoint seed differs from live --seed; refusing resume",
+            ));
+        }
         driver.restore_from_checkpoint(&loaded.inner);
         sampler_cursor = loaded.inner.sampler_cursor;
     }
@@ -700,7 +707,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         let diff_str = drep.max_rank_adapter_diff.map_or_else(|| "unverified".to_string(), |v| format!("{v:.3e}"));
                         return Ok(format!(
                             "tv-train sft: mode=real-sft-lora-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp requested_topology={} actual_topology={} world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={diff_str} nccl_allreduce_calls={} precision={} artifact_id={} model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} start_step={} steps_executed={} end_step={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} sync_count={} diag_loss_before={:.6} diag_loss_after={:.6}",
-                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.diag_loss_before, mrep.diag_loss_after,
+                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, short_sha(&mrep.base_sha256_after), short_sha(&mrep.bundle_sha256), mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.diag_loss_before, mrep.diag_loss_after,
                         ));
                     }
                     let mrep = match act_be {
@@ -746,8 +753,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.precision,
                         mrep.artifact_id,
                         mrep.base_model_id,
-                        &mrep.base_sha256_after[..12],
-                        &mrep.bundle_sha256[..12],
+                        short_sha(&mrep.base_sha256_after),
+                        short_sha(&mrep.bundle_sha256),
                         mrep.target_stats.len(),
                         mrep.requested_grad_ckpt,
                         mrep.effective_grad_ckpt,
@@ -811,7 +818,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                 return Ok(format!(
                     "tv-train sft: mode=real-sft requested_backend={req_be} actual_backend={act_be} step_status={step_status} model={} base_sha256={} accepted={} quarantined={} rejected={} truncated_samples={} truncated_tokens={} zero_sup_skipped={} supervised_tokens={} start_step={} steps_executed={} end_step={} steps={} global_step={} cursor={} trainable_scope=lm_head_only forward_dev={fwd_dev} bwd_dev={act_be} opt_dev={act_be} loss_start={:.6} loss_end={:.6} param_l2_delta={:.6}",
                     rep.model_id,
-                    &rep.base_sha256[..12],
+                    short_sha(&rep.base_sha256),
                     rep.accepted_samples,
                     rep.quarantined_samples,
                     rep.rejected_samples,
@@ -957,8 +964,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.schema_version,
                     rep.artifact_id,
                     rep.model_id,
-                    &rep.base_sha256_after[..12],
-                    &rep.bundle_sha256[..12],
+                    short_sha(&rep.base_sha256_after),
+                    short_sha(&rep.bundle_sha256),
                     rep.base_sha256_before == rep.base_sha256_after,
                     rep.target_stats.len(),
                     rep.pairs_used,
@@ -1007,7 +1014,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             Ok(format!(
                 "tv-train dpo: mode=real-dpo requested_backend={req_be} actual_backend={act_be} model={} base_sha256={} ref_frozen={} pairs={} steps={} loss_init={:.6} loss_final={:.6} margin_before={:.6} margin_after={:.6} param_l2_delta={:.6}",
                 rep.model_id,
-                &rep.base_sha256[..12],
+                short_sha(&rep.base_sha256),
                 rep.reference_sha256_before == rep.reference_sha256_after,
                 rep.pairs_used,
                 rep.steps_executed,
@@ -1120,7 +1127,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         let diff_str = drep.max_rank_adapter_diff.map_or_else(|| "unverified".to_string(), |v| format!("{v:.3e}"));
                         return Ok(format!(
                             "tv-train lora: mode=real-lora-multi-ddp schema={} requested_backend={req_be} actual_backend=cuda-nccl-ddp requested_topology={} actual_topology={} world_size={} dp={} cp={} tp={} ep={} ctx_baseline={} max_rank_adapter_diff={diff_str} nccl_allreduce_calls={} precision={} artifact_id={} base_model={} base_sha256={} bundle_sha256={} targets={} requested_grad_ckpt={} effective_grad_ckpt={} grad_ckpt={} start_step={} steps_executed={} end_step={} steps={} supervised_tokens={} trainable_scope=lora_multi forward_dev=cuda bwd_dev=cuda opt_dev=cuda base_weight_bytes={} attn_workspace_bytes={} ce_chunk_tokens={} peak_vram_alloc_bytes={} host_rss_bytes={rss_str} cuda_sync_count={} step_ms={:.2} tok_per_s={:.1} diag_loss_before={:.6} diag_loss_after={:.6}",
-                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, &mrep.base_sha256_after[..12], &mrep.bundle_sha256[..12], mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.steps_executed, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.attn_workspace_bytes, mrep.ce_chunk_tokens, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.step_ms, mrep.tok_per_s, mrep.diag_loss_before, mrep.diag_loss_after,
+                            mrep.schema_version, drep.requested_topology.format_compact(), drep.actual_topology.format_compact(), drep.world_size, drep.actual_topology.dp_size, drep.actual_topology.cp_size, drep.actual_topology.tp_size, drep.actual_topology.ep_size, mesh_cfg.context_baseline_tokens, drep.nccl_allreduce_calls, mrep.precision, mrep.artifact_id, mrep.base_model_id, short_sha(&mrep.base_sha256_after), short_sha(&mrep.bundle_sha256), mrep.target_stats.len(), mrep.requested_grad_ckpt, mrep.effective_grad_ckpt, mrep.effective_grad_ckpt, mrep.start_step, mrep.steps_executed, mrep.end_step, mrep.steps_executed, mrep.supervised_tokens, mrep.base_weight_bytes, mrep.attn_workspace_bytes, mrep.ce_chunk_tokens, mrep.peak_vram_alloc_bytes, mrep.cuda_sync_count, mrep.step_ms, mrep.tok_per_s, mrep.diag_loss_before, mrep.diag_loss_after,
                         ));
                     }
                     let mrep = match act_be {
@@ -1166,8 +1173,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.precision,
                         mrep.artifact_id,
                         mrep.base_model_id,
-                        &mrep.base_sha256_after[..12],
-                        &mrep.bundle_sha256[..12],
+                        short_sha(&mrep.base_sha256_after),
+                        short_sha(&mrep.bundle_sha256),
                         mrep.target_stats.len(),
                         mrep.requested_grad_ckpt,
                         mrep.effective_grad_ckpt,
@@ -1233,8 +1240,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "tv-train lora: mode=real-lora requested_backend={req_be} actual_backend={act_be} artifact_id={} base_model={} base_sha256={} adapter_sha256={} target_layer={} rank={} steps={} supervised_tokens={} loss_start={:.6} loss_end={:.6} lora_a_delta={:.6} lora_b_delta={:.6}",
                     rep.artifact_id,
                     rep.base_model_id,
-                    &rep.base_sha256_after[..12],
-                    &rep.adapter_sha256[..12],
+                    short_sha(&rep.base_sha256_after),
+                    short_sha(&rep.adapter_sha256),
                     rep.target_layer,
                     rep.rank,
                     rep.steps_executed,
@@ -1362,8 +1369,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                         mrep.schema_version,
                         mrep.artifact_id,
                         mrep.base_model_id,
-                        &mrep.base_sha256_after[..12],
-                        &mrep.bundle_sha256[..12],
+                        short_sha(&mrep.base_sha256_after),
+                        short_sha(&mrep.bundle_sha256),
                         mrep.base_weight_bytes,
                         mrep.fp32_equiv_base_bytes,
                         mrep.target_stats.len(),
@@ -1398,8 +1405,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.schema_version,
                     rep.artifact_id,
                     rep.base_model_id,
-                    &rep.base_sha256_after[..12],
-                    &rep.bundle_sha256[..12],
+                    short_sha(&rep.base_sha256_after),
+                    short_sha(&rep.bundle_sha256),
                     rep.quantized_layers,
                     rep.nf4_base_bytes,
                     rep.fp32_equiv_bytes,
@@ -1582,8 +1589,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     rep.artifact_id,
                     rep.artifact_kind,
                     rep.run_id,
-                    &rep.parent_base_sha256[..rep.parent_base_sha256.len().min(12)],
-                    &rep.candidate_sha256[..rep.candidate_sha256.len().min(12)],
+                    short_sha(&rep.parent_base_sha256),
+                    short_sha(&rep.candidate_sha256),
                     rep.tolerance,
                     rep.out_dir,
                 ));
@@ -1609,7 +1616,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     "tv-train verify: mode=candidate verified=true artifact_id={} kind={} candidate_sha256={} max_abs_diff={:.8} tolerance={} probe_exact={}",
                     rep.artifact_id,
                     rep.artifact_kind,
-                    &rep.candidate_sha256[..rep.candidate_sha256.len().min(12)],
+                    short_sha(&rep.candidate_sha256),
                     rep.max_abs_diff,
                     rep.tolerance,
                     rep.probe_exact_match,
@@ -1645,7 +1652,7 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") — subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
+            ") -- subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
         )
         .to_string()),
         other => {

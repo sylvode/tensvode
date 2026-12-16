@@ -349,8 +349,8 @@ mod cuda_impl {
         build_prx_assistant_sft_mask, compute_backbone_hiddens, l2_diff,
     };
     use crate::shard_schedule::{
-        GlobalRankParityReport, SHARD_POLICY_VERSION, nonneg_f32_to_ordered_u32,
-        ordered_u32_to_nonneg_f32,
+        GlobalRankParityReport, PublishCoordinatorComm, SHARD_POLICY_VERSION,
+        coordinate_rank0_publish_status, nonneg_f32_to_ordered_u32, ordered_u32_to_nonneg_f32,
     };
     use std::{
         collections::{BTreeMap, BTreeSet},
@@ -713,6 +713,45 @@ mod cuda_impl {
         }
     }
 
+    impl PublishCoordinatorComm for CudaNcclCluster {
+        fn barrier_pre_publish(&self) -> CoreResult<()> {
+            let _ = self.all_reduce_vote_min_u32(&vec![1_u32; self.local_ranks()])?;
+            Ok(())
+        }
+
+        fn all_reduce_commit_vote(&self, local_ok: bool) -> CoreResult<bool> {
+            let votes = vec![u32::from(local_ok); self.local_ranks()];
+            Ok(self.all_reduce_vote_min_u32(&votes)?[0] == 1)
+        }
+
+        fn broadcast_digest_from_writer(
+            &self,
+            is_writer: bool,
+            digest: Option<[u8; 32]>,
+        ) -> CoreResult<[u8; 32]> {
+            let n = self.local_ranks();
+            let src_bytes = if is_writer {
+                Some(digest.ok_or(CoreError::ArtifactVerify(
+                    "writer rank missing 32-byte digest for NCCL broadcast",
+                ))?)
+            } else {
+                None
+            };
+            let mut out = [0_u8; 32];
+            for wi in 0..8 {
+                let word = match src_bytes {
+                    Some(ref b) => {
+                        u32::from_le_bytes([b[wi * 4], b[wi * 4 + 1], b[wi * 4 + 2], b[wi * 4 + 3]])
+                    }
+                    None => u32::MAX,
+                };
+                let recv = self.all_reduce_vote_min_u32(&vec![word; n])?[0];
+                out[wi * 4..(wi + 1) * 4].copy_from_slice(&recv.to_le_bytes());
+            }
+            Ok(out)
+        }
+    }
+
     pub(super) fn load_masked_prx_dataset(
         model_dir: &Path,
         ds: &Path,
@@ -1013,8 +1052,8 @@ mod cuda_impl {
 
         let ddp_binding = CheckpointSemanticBinding {
             algorithm: format!(
-                "ddp-lm-head:shard_v{SHARD_POLICY_VERSION}:ws={}:rem=pad_masked",
-                cfg.world_size
+                "ddp-lm-head:shard_v{SHARD_POLICY_VERSION}:ws={}:rem=pad_masked:seed={}",
+                cfg.world_size, cfg.seed
             ),
             rank: None,
             alpha_bits: None,
@@ -1028,10 +1067,11 @@ mod cuda_impl {
         let (mut init_step_t, mut init_global_step) = (0_u64, 0_u64);
         let (mut init_m, mut init_v) = (vec![0.0_f32; init_w.len()], vec![0.0_f32; init_w.len()]);
         if let Some(rp) = resume_ckpt {
-            let loaded = VersionedResumeCheckpoint::load_verified_with_binding(
+            let loaded = VersionedResumeCheckpoint::load_verified_with_binding_and_seed(
                 rp,
                 Some(&base_sha),
                 Some(&ds_sha),
+                cfg.seed,
                 &ddp_binding,
             )?;
             init_w.clone_from(loaded.inner.master_weights.get(&PARAM_DDP_HEAD).ok_or(
@@ -1228,55 +1268,45 @@ mod cuda_impl {
         let global_parity = cluster.verify_global_weights_consistency(world, &per_rank_w)?;
         let verified_max_diff = global_parity.max_rank_weight_diff;
         let max_rank_diff = verified_max_diff.unwrap_or(f64::NAN);
-        let (mut final_m, mut final_v) = (vec![0.0_f32; param_len], vec![0.0_f32; param_len]);
         let is_global_rank_0 = mesh_cfg.nccl_unique_id.is_none() || mesh_cfg.rank == 0;
-        if save_ckpt.is_some() && is_global_rank_0 {
-            cluster.sessions[0].download_f32(rbufs[0][3], &mut final_m)?;
-            cluster.sessions[0].download_f32(rbufs[0][4], &mut final_v)?;
-        }
-        // TV-22: Global rank 0 ONLY writes checkpoint + broadcasts commit status via NCCL MIN u32!
+        // TV-22: Capture ALL rank-0 checkpoint operations (moment download + save_m4_ckpt) inside
+        // the coordinator closure BEFORE the collective vote so NO local error can hang peer ranks!
         let end_step = init_global_step + steps_applied as u64;
-        let _ = cluster.all_reduce_vote_min_u32(&vec![1_u32; local_n])?;
-        let save_res: CoreResult<()> = if let Some(sp) = save_ckpt {
-            if is_global_rank_0 {
-                let mut opt = AdamWOptimizer::new(AdamWConfig {
-                    weight_decay: 0.0,
-                    ..AdamWConfig::default()
-                });
-                opt.step_t = init_step_t + steps_applied as u64;
-                opt.states.insert(
-                    PARAM_DDP_HEAD,
-                    tensvode_optimizer_adamw::AdamWMoments {
-                        m: final_m,
-                        v: final_v,
-                    },
-                );
-                save_m4_ckpt(
-                    sp,
-                    &base_sha,
-                    &ds_sha,
-                    cfg.seed,
-                    &cfg.run_id,
-                    end_step,
-                    BTreeMap::from([(PARAM_DDP_HEAD, per_rank_w[0].clone())]),
-                    &opt,
-                    &ddp_binding,
-                )
-            } else {
+        let publish_res =
+            coordinate_rank0_publish_status(is_global_rank_0, &cluster, || -> CoreResult<()> {
+                if let Some(sp) = save_ckpt {
+                    let (mut final_m, mut final_v) =
+                        (vec![0.0_f32; param_len], vec![0.0_f32; param_len]);
+                    cluster.sessions[0].download_f32(rbufs[0][3], &mut final_m)?;
+                    cluster.sessions[0].download_f32(rbufs[0][4], &mut final_v)?;
+                    let mut opt = AdamWOptimizer::new(AdamWConfig {
+                        weight_decay: 0.0,
+                        ..AdamWConfig::default()
+                    });
+                    opt.step_t = init_step_t + steps_applied as u64;
+                    opt.states.insert(
+                        PARAM_DDP_HEAD,
+                        tensvode_optimizer_adamw::AdamWMoments {
+                            m: final_m,
+                            v: final_v,
+                        },
+                    );
+                    save_m4_ckpt(
+                        sp,
+                        &base_sha,
+                        &ds_sha,
+                        cfg.seed,
+                        &cfg.run_id,
+                        end_step,
+                        BTreeMap::from([(PARAM_DDP_HEAD, per_rank_w[0].clone())]),
+                        &opt,
+                        &ddp_binding,
+                    )?;
+                }
                 Ok(())
-            }
-        } else {
-            Ok(())
-        };
-        let commit_ok =
-            cluster.all_reduce_vote_min_u32(&vec![u32::from(save_res.is_ok()); local_n])?[0];
+            });
         drop(cluster);
-        if commit_ok == 0 {
-            save_res?;
-            return Err(CoreError::IoError(
-                "global rank 0 DDP checkpoint commit failed (propagated via NCCL)".to_string(),
-            ));
-        }
+        publish_res?;
 
         let parity_diff = if cfg.verify_parity && cfg.inject_fault == DdpFaultInjection::None {
             let mom = if init_step_t > 0 {

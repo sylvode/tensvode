@@ -107,14 +107,46 @@ fn write_complete_gguf(
         }
         match family {
             SupportedModelFamily::Qwen4Exp => {
-                // Legitimate hybrid: layer 0 DeltaNet, layer 1 FullAttn GQA.
+                // Legitimate hybrid: layer 0 complete Gated DeltaNet, layer 1 FullAttn GQA.
                 if l % 2 == 0 {
+                    let conv_ch = q_out + 2 * kv_out;
+                    let conv_k = 4_usize;
                     w.add_f32_tensor(
                         format!("{p}.attn_qkv.weight"),
-                        vec![hidden, q_out + 2 * kv_out],
-                        &vec![0.05; hidden * (q_out + 2 * kv_out)],
+                        vec![hidden, conv_ch],
+                        &vec![0.05; hidden * conv_ch],
                     )
                     .unwrap();
+                    w.add_f32_tensor(
+                        format!("{p}.attn_gate.weight"),
+                        vec![hidden, q_out],
+                        &vec![0.05; hidden * q_out],
+                    )
+                    .unwrap();
+                    w.add_f32_tensor(
+                        format!("{p}.ssm_alpha.weight"),
+                        vec![hidden, qh],
+                        &vec![0.05; hidden * qh],
+                    )
+                    .unwrap();
+                    w.add_f32_tensor(
+                        format!("{p}.ssm_beta.weight"),
+                        vec![hidden, qh],
+                        &vec![0.05; hidden * qh],
+                    )
+                    .unwrap();
+                    w.add_f32_tensor(
+                        format!("{p}.ssm_conv1d.weight"),
+                        vec![conv_k, conv_ch],
+                        &vec![0.05; conv_k * conv_ch],
+                    )
+                    .unwrap();
+                    w.add_f32_tensor(format!("{p}.ssm_a"), vec![qh], &vec![-0.5; qh])
+                        .unwrap();
+                    w.add_f32_tensor(format!("{p}.ssm_dt.bias"), vec![qh], &vec![0.1; qh])
+                        .unwrap();
+                    w.add_f32_tensor(format!("{p}.ssm_norm.weight"), vec![hd], &vec![1.0; hd])
+                        .unwrap();
                     w.add_f32_tensor(
                         format!("{p}.ssm_out.weight"),
                         vec![q_out, hidden],
@@ -1279,5 +1311,96 @@ fn tv19_single_deleted_tensor_and_corrupted_shape_fail_with_exact_localization()
         r4.missing_tensors
     );
 
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tv13_family_auto_adapter_matches_qwen4_strict_preflight_and_open_on_hc_and_gdn_removals() {
+    use crate::qwen4_gguf::{Qwen4ExpGgufEngine, Qwen4MemoryMode};
+    use crate::qwen4_surgery::preflight_qwen4_gguf_strict;
+
+    let base = temp_test_dir("tv13_hc_gdn_parity");
+    let full_dir = crate::qwen4_resident_wire::tests::write_full_hc_ple_qwen4exp("fam_tv13_hc_gdn");
+    let full_gguf = full_dir.join("qwen4-full-hc-ple.gguf");
+
+    let clone_without = |drop_name: &str, out_file: &Path| {
+        let reader = ShardedGgufReader::open(&full_gguf).unwrap();
+        let mut writer = GgufV3Writer::new();
+        for (k, v) in reader.metadata() {
+            if !k.starts_with("split.") {
+                writer.add_metadata(k.clone(), v.clone());
+            }
+        }
+        let names: Vec<String> = reader.tensor_names().map(ToOwned::to_owned).collect();
+        for name in names {
+            if name == drop_name {
+                continue;
+            }
+            let loc = reader.tensor_info(&name).unwrap();
+            let raw = reader.read_tensor_subrange(&name, 0, loc.byte_len).unwrap();
+            writer
+                .add_raw_tensor(name, loc.dims.clone(), loc.ggml_type, raw)
+                .unwrap();
+        }
+        fs::write(out_file, writer.serialize().unwrap()).unwrap();
+    };
+
+    // Baseline passes all three entrypoints.
+    let base_rep = auto_adapt_model_path(&full_gguf).unwrap();
+    assert!(base_rep.preflight_ok, "{:?}", base_rep.missing_tensors);
+    assert_eq!(base_rep.readiness, ArtifactReadiness::Executable);
+    assert!(preflight_qwen4_gguf_strict(&full_gguf).is_ok());
+    assert!(
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&full_gguf, Qwen4MemoryMode::FullResident)
+            .is_ok()
+    );
+
+    // Every HC and GDN contradiction reported in TV-13 audit must be rejected consistently across
+    // family_auto_adapter, preflight_qwen4_gguf_strict, and Qwen4ExpGgufEngine::open_with_mode_strict*.
+    for drop_name in [
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        "output_hc_norm.weight",
+        "blk.0.hc_attn_norm.weight",
+        "blk.0.hc_ffn_norm.weight",
+        "blk.1.hc_ffn_norm.weight",
+        "blk.0.ssm_ba.weight",
+        "blk.0.ssm_norm.weight",
+        "blk.0.ssm_conv1d.weight",
+        "blk.0.ssm_a",
+        "blk.0.ssm_dt.bias",
+    ] {
+        let mut_path = base.join(format!("drop_{}.gguf", drop_name.replace('.', "_")));
+        clone_without(drop_name, &mut_path);
+
+        let adapt = auto_adapt_model_path(&mut_path).unwrap();
+        let pre = preflight_qwen4_gguf_strict(&mut_path);
+        let open =
+            Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&mut_path, Qwen4MemoryMode::FullResident);
+
+        assert!(
+            !adapt.preflight_ok && adapt.readiness == ArtifactReadiness::MetadataOnly,
+            "adapter must reject missing `{drop_name}`, got preflight_ok={} readiness={:?}",
+            adapt.preflight_ok,
+            adapt.readiness
+        );
+        assert!(
+            adapt.missing_tensors.iter().any(|m| m.contains(drop_name)),
+            "adapter missing_tensors must name `{drop_name}`, got {:?}",
+            adapt.missing_tensors
+        );
+        assert!(
+            pre.is_err() && pre.as_ref().unwrap_err().to_string().contains(drop_name),
+            "preflight_qwen4_gguf_strict must reject missing `{drop_name}`, got {:?}",
+            pre
+        );
+        assert!(
+            open.is_err() && open.as_ref().unwrap_err().to_string().contains(drop_name),
+            "open_with_mode_strict_cpu must reject missing `{drop_name}`, got {:?}",
+            open
+        );
+    }
+
+    let _ = fs::remove_dir_all(&full_dir);
     let _ = fs::remove_dir_all(&base);
 }

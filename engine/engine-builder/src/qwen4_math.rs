@@ -31,40 +31,85 @@ pub(crate) struct HcModuleWeights {
 }
 
 impl HcModuleWeights {
-    /// Loads a layer Hyper-Connection module (`kind` is `"hc_attn"` or `"hc_ffn"`),
-    /// returning `Ok(None)` when the GGUF omits Hyper-Connection tensors.
+    fn missing_hc_err(
+        layer_prefix: Option<&str>,
+        tensor_name: String,
+        expected: &str,
+    ) -> CoreError {
+        CoreError::compose(ComposeDiagnostic::new(
+            ComposeErrorCode::WeightDigest,
+            "",
+            layer_prefix.map(ToOwned::to_owned),
+            Some(tensor_name),
+            expected,
+            "missing",
+            "restore missing Qwen4 Hyper-Connection tensor before load",
+        ))
+    }
+
+    /// Loads a layer Hyper-Connection module (`kind` is `"hc_attn"` or `"hc_ffn"`).
+    ///
+    /// Returns `Ok(None)` ONLY when ALL tensors for this HC module are absent. If ANY
+    /// sibling tensor (`_norm`, `_up`, `_down_inject`, `_down`, `_inject`) is present while
+    /// another required tensor in the module is missing, fails closed with exact tensor
+    /// localization (`TV-13`).
     pub(crate) fn try_from_reader_layer(
         reader: &ShardedGgufReader,
         prefix: &str,
         kind: &str,
     ) -> CoreResult<Option<Self>> {
         let norm_name = format!("{prefix}.{kind}_norm.weight");
-        let Some(norm) = read_optional_1d_f32(reader, &norm_name)? else {
+        let up_name = format!("{prefix}.{kind}_up.weight");
+        let di_name = format!("{prefix}.{kind}_down_inject.weight");
+        let down_name = format!("{prefix}.{kind}_down.weight");
+        let inject_name = format!("{prefix}.{kind}_inject.weight");
+
+        let any_present = reader.tensor_info(&norm_name).is_some()
+            || reader.tensor_info(&up_name).is_some()
+            || reader.tensor_info(&di_name).is_some()
+            || reader.tensor_info(&down_name).is_some()
+            || reader.tensor_info(&inject_name).is_some();
+        if !any_present {
             return Ok(None);
-        };
-        let up = QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.{kind}_up.weight"))?;
-        let down_inject = QuantizedGgmlMatrix::try_from_reader(
-            reader,
-            &format!("{prefix}.{kind}_down_inject.weight"),
-        )?;
+        }
+
+        let norm = read_optional_1d_f32(reader, &norm_name)?.ok_or_else(|| {
+            Self::missing_hc_err(Some(prefix), norm_name.clone(), "1D [hc_dim] HC norm")
+        })?;
+        let up = QuantizedGgmlMatrix::try_from_reader(reader, &up_name)?.ok_or_else(|| {
+            Self::missing_hc_err(Some(prefix), up_name.clone(), "2D [n_lo, hc_dim] HC up")
+        })?;
+        let down_inject = QuantizedGgmlMatrix::try_from_reader(reader, &di_name)?;
         let (down, inject) = if down_inject.is_some() {
             (None, None)
         } else {
-            let d = QuantizedGgmlMatrix::try_from_reader(
-                reader,
-                &format!("{prefix}.{kind}_down.weight"),
-            )?;
-            let inj = QuantizedGgmlMatrix::try_from_reader(
-                reader,
-                &format!("{prefix}.{kind}_inject.weight"),
-            )?;
-            (d, inj)
+            let d = QuantizedGgmlMatrix::try_from_reader(reader, &down_name)?;
+            let inj = QuantizedGgmlMatrix::try_from_reader(reader, &inject_name)?;
+            match (d, inj) {
+                (Some(d), Some(inj)) => (Some(d), Some(inj)),
+                (None, Some(_)) => {
+                    return Err(Self::missing_hc_err(
+                        Some(prefix),
+                        down_name,
+                        "2D [hc_dim, n_lo] HC down",
+                    ));
+                }
+                (Some(_), None) => {
+                    return Err(Self::missing_hc_err(
+                        Some(prefix),
+                        inject_name,
+                        "2D [hc_dim, hc_streams] HC inject",
+                    ));
+                }
+                (None, None) => {
+                    return Err(Self::missing_hc_err(
+                        Some(prefix),
+                        di_name,
+                        "2D [hc_dim, n_lo + hc_streams] HC down_inject (or split down + inject)",
+                    ));
+                }
+            }
         };
-        if down_inject.is_none() && down.is_none() {
-            return Err(CoreError::ArtifactCorrupted(
-                "Hyper-Connection module missing both down_inject and down projection",
-            ));
-        }
         Ok(Some(Self {
             norm,
             down_inject,
@@ -75,13 +120,33 @@ impl HcModuleWeights {
     }
 
     /// Loads the final output-head Hyper-Connection module (`output_hc_norm`, `output_hc_down`,
-    /// `output_hc_up`), returning `Ok(None)` when absent.
+    /// `output_hc_up`).
+    ///
+    /// Returns `Ok(None)` ONLY when ALL 3 output HC tensors are absent; fails closed with
+    /// exact tensor localization whenever only a partial subset is present (`TV-13`).
     pub(crate) fn try_from_reader_head(reader: &ShardedGgufReader) -> CoreResult<Option<Self>> {
-        let Some(norm) = read_optional_1d_f32(reader, "output_hc_norm.weight")? else {
+        let norm_name = "output_hc_norm.weight";
+        let down_name = "output_hc_down.weight";
+        let up_name = "output_hc_up.weight";
+        let any_present = reader.tensor_info(norm_name).is_some()
+            || reader.tensor_info(down_name).is_some()
+            || reader.tensor_info(up_name).is_some();
+        if !any_present {
             return Ok(None);
-        };
-        let down = QuantizedGgmlMatrix::from_reader(reader, "output_hc_down.weight")?;
-        let up = QuantizedGgmlMatrix::from_reader(reader, "output_hc_up.weight")?;
+        }
+        let norm = read_optional_1d_f32(reader, norm_name)?.ok_or_else(|| {
+            Self::missing_hc_err(None, norm_name.to_string(), "1D [hc_dim] output HC norm")
+        })?;
+        let down = QuantizedGgmlMatrix::try_from_reader(reader, down_name)?.ok_or_else(|| {
+            Self::missing_hc_err(
+                None,
+                down_name.to_string(),
+                "2D [hc_dim, n_lo] output HC down",
+            )
+        })?;
+        let up = QuantizedGgmlMatrix::try_from_reader(reader, up_name)?.ok_or_else(|| {
+            Self::missing_hc_err(None, up_name.to_string(), "2D [n_lo, hc_dim] output HC up")
+        })?;
         Ok(Some(Self {
             norm,
             down_inject: None,
@@ -460,7 +525,7 @@ const PLE_LAYER_TENSOR_SUFFIXES: &[&str] = &[
     "ple_conv1d.weight",
 ];
 
-fn check_ggml_tensor_layout(
+pub(crate) fn check_ggml_tensor_layout(
     loc: &tensvode_loader_gguf::ShardedTensorLocation,
 ) -> Result<(), String> {
     if loc.dims.is_empty() || loc.dims.contains(&0) {

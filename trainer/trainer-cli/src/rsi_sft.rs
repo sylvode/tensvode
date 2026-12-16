@@ -24,6 +24,7 @@ use tensvode_trainer_checkpoint::TrainingCheckpoint;
 use tensvode_trainer_rng::TrainerRngSuite;
 
 use crate::rsi_data::{PrxTrajectorySample, TrajectoryRole, ingest_prx_trajectory_jsonl};
+use crate::shard_schedule::{RemainderPolicy, ShardScheduleState, WorldSizeResumePolicy};
 
 pub const TV_CKPT_V2_MAGIC: &[u8; 8] = b"TVCKPT17";
 pub const TV_CKPT_KIND_RESUME: &str = "training_resume_checkpoint";
@@ -66,6 +67,39 @@ impl CheckpointSemanticBinding {
     pub fn descriptor_sha256(&self) -> String {
         hex_lower(&sha256(self.canonical_descriptor().as_bytes()))
     }
+
+    /// Returns a copy of this semantic binding augmented with canonical `TV-23` shard-schedule
+    /// identity (`seed`, `dataset_sha256`, `dataset_len`, `world_size`, `shard_policy_version`,
+    /// `remainder_policy`) so cross-seed, cross-dataset, cross-policy, or cross-topology resume
+    /// ALWAYS fails closed (`TV-23`).
+    #[must_use]
+    pub fn with_shard_identity(
+        mut self,
+        seed: u64,
+        dataset_sha256: &str,
+        dataset_len: usize,
+        world_size: usize,
+        shard_policy_version: u32,
+        remainder_policy: RemainderPolicy,
+    ) -> Self {
+        self.algorithm = format!(
+            "{}:shard_v{shard_policy_version}:ws={world_size}:rem={}:seed={seed}:dlen={dataset_len}:ds={dataset_sha256}",
+            self.algorithm,
+            remainder_policy.as_str(),
+        );
+        self
+    }
+
+    /// Strictly verifies semantic compatibility between a saved binding and an expected live
+    /// binding (`TV-23`), failing closed with `CoreError::Config` on any mismatch.
+    pub fn validate_compatibility(&self, expected: &Self) -> CoreResult<()> {
+        if self.canonical_descriptor() != expected.canonical_descriptor() {
+            return Err(CoreError::Config(
+                "checkpoint semantic/shard binding mismatch (algorithm/seed/dataset/policy/targets); refusing resume",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Versioned training resume checkpoint wrapping [`TrainingCheckpoint`] with model/dataset bindings.
@@ -84,7 +118,7 @@ impl VersionedResumeCheckpoint {
     /// Atomically writes a `TVCKPT17` resume checkpoint to `dst_path` using pure in-memory inner
     /// encoding and a unique same-directory temporary file with `fsync` + parent-dir sync.
     pub fn save_atomic(&self, dst_path: &Path) -> CoreResult<()> {
-        self.save_atomic_impl(dst_path, None)
+        self.save_atomic_impl(dst_path, None, None)
     }
 
     /// Atomically writes a `TVCKPT17` schema v3 resume checkpoint with full semantic config binding
@@ -94,16 +128,50 @@ impl VersionedResumeCheckpoint {
         dst_path: &Path,
         binding: &CheckpointSemanticBinding,
     ) -> CoreResult<()> {
-        self.save_atomic_impl(dst_path, Some(binding))
+        self.save_atomic_impl(dst_path, Some(binding), None)
+    }
+
+    /// Atomically writes a `TVCKPT17` schema v4 resume checkpoint persisting BOTH the semantic
+    /// config binding AND the full `TV-23` [`ShardScheduleState`] (`seed`, `dataset_sha256`,
+    /// `dataset_len`, `world_size`, `shard_policy_version`, `remainder_policy`, `epoch`,
+    /// `global_cursor`, `in_epoch_cursor`, `step`).
+    pub fn save_atomic_with_binding_and_shard(
+        &self,
+        dst_path: &Path,
+        binding: &CheckpointSemanticBinding,
+        shard_state: &ShardScheduleState,
+    ) -> CoreResult<()> {
+        if shard_state.seed != self.seed {
+            return Err(CoreError::Config(
+                "ShardScheduleState seed disagrees with checkpoint seed",
+            ));
+        }
+        if shard_state.dataset_sha256 != self.dataset_sha256 {
+            return Err(CoreError::Config(
+                "ShardScheduleState dataset_sha256 disagrees with checkpoint dataset_sha256",
+            ));
+        }
+        if shard_state.epoch != self.inner.epoch
+            || shard_state.global_cursor != self.inner.sampler_cursor
+            || shard_state.step != self.inner.global_step
+        {
+            return Err(CoreError::Config(
+                "ShardScheduleState epoch/cursor/step disagrees with TrainingCheckpoint header",
+            ));
+        }
+        self.save_atomic_impl(dst_path, Some(binding), Some(shard_state))
     }
 
     fn save_atomic_impl(
         &self,
         dst_path: &Path,
         binding: Option<&CheckpointSemanticBinding>,
+        shard_state: Option<&ShardScheduleState>,
     ) -> CoreResult<()> {
         let inner_bytes = self.inner.encode_bytes();
-        let schema_ver = if binding.is_some() {
+        let schema_ver = if shard_state.is_some() {
+            4_u32
+        } else if binding.is_some() {
             3_u32
         } else {
             self.schema_version
@@ -121,6 +189,9 @@ impl VersionedResumeCheckpoint {
         buf.extend_from_slice(&inner_bytes);
         if let Some(b) = binding {
             write_len_str(&mut buf, &b.canonical_descriptor());
+        }
+        if let Some(st) = shard_state {
+            write_len_str(&mut buf, &st.encode_tag());
         }
         let checksum = sha256(&buf);
         buf.extend_from_slice(&checksum);
@@ -176,10 +247,18 @@ impl VersionedResumeCheckpoint {
         expected_model_sha: Option<&str>,
         expected_dataset_sha: Option<&str>,
     ) -> CoreResult<Self> {
-        Self::load_verified_impl(path, expected_model_sha, expected_dataset_sha, None)
+        let (ckpt, _) = Self::load_verified_impl(
+            path,
+            expected_model_sha,
+            expected_dataset_sha,
+            None,
+            None,
+            false,
+        )?;
+        Ok(ckpt)
     }
 
-    /// Strictly loads a `TVCKPT17` schema v3 checkpoint and verifies semantic config binding
+    /// Strictly loads a `TVCKPT17` schema v3+ checkpoint and verifies semantic config binding
     /// (algorithm, ordered parameter names/layers/shapes, rank, alpha, registry digest) plus
     /// complete parameter & optimizer moment state (`P0-2`).
     pub fn load_verified_with_binding(
@@ -188,26 +267,116 @@ impl VersionedResumeCheckpoint {
         expected_dataset_sha: Option<&str>,
         expected_binding: &CheckpointSemanticBinding,
     ) -> CoreResult<Self> {
-        Self::load_verified_impl(
+        let (ckpt, _) = Self::load_verified_impl(
             path,
             expected_model_sha,
             expected_dataset_sha,
+            None,
             Some(expected_binding),
-        )
+            false,
+        )?;
+        Ok(ckpt)
+    }
+
+    /// Strictly loads a `TVCKPT17` schema v3+ checkpoint and validates exact seed equality
+    /// (`CoreError::Config` on seed mismatch) alongside model/dataset digests and semantic
+    /// config binding (`TV-23`).
+    pub fn load_verified_with_binding_and_seed(
+        path: &Path,
+        expected_model_sha: Option<&str>,
+        expected_dataset_sha: Option<&str>,
+        expected_seed: u64,
+        expected_binding: &CheckpointSemanticBinding,
+    ) -> CoreResult<Self> {
+        let (ckpt, _) = Self::load_verified_impl(
+            path,
+            expected_model_sha,
+            expected_dataset_sha,
+            Some(expected_seed),
+            Some(expected_binding),
+            true,
+        )?;
+        Ok(ckpt)
+    }
+
+    /// Strictly loads a `TVCKPT17` schema v4 checkpoint, verifying model/dataset digests, seed,
+    /// semantic config binding, AND full `TV-23` [`ShardScheduleState`] compatibility
+    /// (`seed`, `dataset_sha256`, `dataset_len`, `world_size`, `shard_policy_version`,
+    /// `remainder_policy`, `epoch`, `global_cursor`, `in_epoch_cursor`, `step`).
+    /// Fails closed with `CoreError::Config` on ANY resume-compatibility mismatch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_verified_with_binding_and_shard(
+        path: &Path,
+        expected_model_sha: Option<&str>,
+        expected_dataset_sha: Option<&str>,
+        expected_seed: u64,
+        expected_binding: &CheckpointSemanticBinding,
+        dataset_len: usize,
+        live_world_size: usize,
+        expected_remainder_policy: Option<RemainderPolicy>,
+        world_size_policy: WorldSizeResumePolicy,
+    ) -> CoreResult<(Self, ShardScheduleState)> {
+        let (ckpt, shard_tag_opt) = Self::load_verified_impl(
+            path,
+            expected_model_sha,
+            expected_dataset_sha,
+            Some(expected_seed),
+            None,
+            true,
+        )?;
+        let Some(shard_tag) = shard_tag_opt else {
+            return Err(CoreError::Config(
+                "checkpoint lacks persisted TV-23 shard schedule state (schema v4 required); refusing resume",
+            ));
+        };
+        let saved_shard = ShardScheduleState::decode_tag(&shard_tag)?;
+        if saved_shard.seed != ckpt.seed
+            || saved_shard.dataset_sha256 != ckpt.dataset_sha256
+            || saved_shard.epoch != ckpt.inner.epoch
+            || saved_shard.global_cursor != ckpt.inner.sampler_cursor
+            || saved_shard.step != ckpt.inner.global_step
+        {
+            return Err(CoreError::Config(
+                "checkpoint ShardScheduleState header disagrees with TrainingCheckpoint metadata; refusing resume",
+            ));
+        }
+        let exp_ds = expected_dataset_sha
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&ckpt.dataset_sha256);
+        saved_shard.validate_compatibility(
+            dataset_len,
+            live_world_size,
+            expected_seed,
+            exp_ds,
+            expected_remainder_policy,
+            world_size_policy,
+        )?;
+        let (verified_ckpt, _) = Self::load_verified_impl(
+            path,
+            expected_model_sha,
+            expected_dataset_sha,
+            Some(expected_seed),
+            Some(expected_binding),
+            true,
+        )?;
+        Ok((verified_ckpt, saved_shard))
     }
 
     fn load_verified_impl(
         path: &Path,
         expected_model_sha: Option<&str>,
         expected_dataset_sha: Option<&str>,
+        expected_seed: Option<u64>,
         expected_binding: Option<&CheckpointSemanticBinding>,
-    ) -> CoreResult<Self> {
+        strict_config_err: bool,
+    ) -> CoreResult<(Self, Option<String>)> {
         let raw = std::fs::read(path).map_err(|e| {
             CoreError::IoError(format!("failed to read checkpoint {}: {e}", path.display()))
         })?;
         if raw.len() >= 8 && &raw[..8] == b"TVCKPT16" {
             if expected_model_sha.is_some()
                 || expected_dataset_sha.is_some()
+                || expected_seed.is_some()
                 || expected_binding.is_some()
             {
                 return Err(CoreError::ArtifactVerify(
@@ -215,15 +384,18 @@ impl VersionedResumeCheckpoint {
                 ));
             }
             let inner = TrainingCheckpoint::decode_bytes(&raw)?;
-            return Ok(Self {
-                schema_version: 1,
-                artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
-                model_sha256: String::new(),
-                dataset_sha256: String::new(),
-                seed: 0,
-                run_id: String::new(),
-                inner,
-            });
+            return Ok((
+                Self {
+                    schema_version: 1,
+                    artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+                    model_sha256: String::new(),
+                    dataset_sha256: String::new(),
+                    seed: 0,
+                    run_id: String::new(),
+                    inner,
+                },
+                None,
+            ));
         }
         if raw.len() < 48 || &raw[..8] != TV_CKPT_V2_MAGIC {
             return Err(CoreError::ArtifactCorrupted(
@@ -264,21 +436,30 @@ impl VersionedResumeCheckpoint {
         let inner_slice = &body[pos..inner_end];
         pos = inner_end;
 
-        let stored_descriptor = if schema_version >= 3 {
+        let (stored_descriptor, stored_shard_tag) = if schema_version >= 4 {
+            let desc = read_len_str(body, &mut pos)?;
+            let shard_tag = read_len_str(body, &mut pos)?;
+            if pos != body.len() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "trailing bytes after TVCKPT17 v4 shard schedule tag",
+                ));
+            }
+            (Some(desc), Some(shard_tag))
+        } else if schema_version == 3 {
             let desc = read_len_str(body, &mut pos)?;
             if pos != body.len() {
                 return Err(CoreError::ArtifactCorrupted(
                     "trailing bytes after TVCKPT17 v3 semantic descriptor",
                 ));
             }
-            Some(desc)
+            (Some(desc), None)
         } else {
             if pos != body.len() {
                 return Err(CoreError::ArtifactCorrupted(
                     "truncated TVCKPT17 inner payload",
                 ));
             }
-            None
+            (None, None)
         };
 
         if let Some(exp_m) = expected_model_sha {
@@ -290,8 +471,17 @@ impl VersionedResumeCheckpoint {
         }
         if let Some(exp_d) = expected_dataset_sha {
             if !exp_d.is_empty() && dataset_sha256 != exp_d {
-                return Err(CoreError::ArtifactVerify(
-                    "checkpoint dataset_sha256 mismatch; refusing resume",
+                return Err(if strict_config_err {
+                    CoreError::Config("checkpoint dataset_sha256 mismatch; refusing resume")
+                } else {
+                    CoreError::ArtifactVerify("checkpoint dataset_sha256 mismatch; refusing resume")
+                });
+            }
+        }
+        if let Some(exp_seed) = expected_seed {
+            if seed != exp_seed {
+                return Err(CoreError::Config(
+                    "checkpoint seed differs from live seed; refusing resume",
                 ));
             }
         }
@@ -305,9 +495,15 @@ impl VersionedResumeCheckpoint {
             };
             let exp_desc = exp_b.canonical_descriptor();
             if actual_desc != exp_desc {
-                return Err(CoreError::ArtifactVerify(
-                    "checkpoint semantic config mismatch (algorithm/target/layer/shape/rank/alpha/registry); refusing cross-config resume",
-                ));
+                return Err(if strict_config_err {
+                    CoreError::Config(
+                        "checkpoint semantic config mismatch (algorithm/seed/dataset/policy/target/layer/shape/rank/alpha/registry); refusing cross-config resume",
+                    )
+                } else {
+                    CoreError::ArtifactVerify(
+                        "checkpoint semantic config mismatch (algorithm/target/layer/shape/rank/alpha/registry); refusing cross-config resume",
+                    )
+                });
             }
             if inner.master_weights.len() != exp_b.params.len() {
                 return Err(CoreError::ArtifactVerify(
@@ -340,15 +536,18 @@ impl VersionedResumeCheckpoint {
             }
         }
 
-        Ok(Self {
-            schema_version,
-            artifact_kind,
-            model_sha256,
-            dataset_sha256,
-            seed,
-            run_id,
-            inner,
-        })
+        Ok((
+            Self {
+                schema_version,
+                artifact_kind,
+                model_sha256,
+                dataset_sha256,
+                seed,
+                run_id,
+                inner,
+            },
+            stored_shard_tag,
+        ))
     }
 }
 
@@ -575,6 +774,11 @@ pub fn run_real_model_sft(
             Some(&receipt.base_sha256),
             Some(&ingest.dataset_sha256),
         )?;
+        if loaded.schema_version >= 2 && loaded.seed != cfg.seed {
+            return Err(CoreError::Config(
+                "resume checkpoint seed differs from live --seed; refusing resume",
+            ));
+        }
         let Some(restored_w) = loaded.inner.master_weights.get(&ParamId(0)) else {
             return Err(CoreError::ArtifactCorrupted(
                 "resume checkpoint missing ParamId(0) lm_head weights",
@@ -842,4 +1046,261 @@ fn read_len_str(b: &[u8], pos: &mut usize) -> CoreResult<String> {
     *pos += len;
     String::from_utf8(slice.to_vec())
         .map_err(|_| CoreError::ArtifactCorrupted("non-UTF8 string in TVCKPT17"))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::shard_schedule::{GlobalShardSchedule, SHARD_POLICY_VERSION};
+
+    #[test]
+    fn t_tv23_v4_checkpoint_persists_and_validates_seed_dataset_policy_epoch_cursor() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv23_sft_ckpt_v4_{}_{}",
+            std::process::id(),
+            V17_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ckpt_path = dir.join("lora_ddp_step1.v17");
+
+        let ds_sha = "ds";
+        let model_sha = "m".repeat(64);
+        let mut sched =
+            GlobalShardSchedule::new(5, 2, 42, ds_sha, RemainderPolicy::PadMasked).unwrap();
+        let step0 = sched.next_step_assignments().unwrap();
+        assert_eq!(step0, vec![Some(1), Some(3)]);
+        let saved_st = sched.state().clone();
+        let expected_rest = vec![
+            sched.next_step_assignments().unwrap(),
+            sched.next_step_assignments().unwrap(),
+        ];
+
+        let base_binding = CheckpointSemanticBinding {
+            algorithm: "lora-multi-v2".to_string(),
+            rank: Some(4),
+            alpha_bits: Some(8.0_f32.to_bits()),
+            registry_digest: "r".repeat(64),
+            params: vec![(ParamId(1), "gqa_blocks.0.o_proj.lora_a".to_string(), 4)],
+        };
+        let binding_42 = base_binding.clone().with_shard_identity(
+            42,
+            ds_sha,
+            5,
+            2,
+            SHARD_POLICY_VERSION,
+            RemainderPolicy::PadMasked,
+        );
+        let binding_43 = base_binding.clone().with_shard_identity(
+            43,
+            ds_sha,
+            5,
+            2,
+            SHARD_POLICY_VERSION,
+            RemainderPolicy::PadMasked,
+        );
+        assert!(matches!(
+            binding_42.validate_compatibility(&binding_43),
+            Err(CoreError::Config(_))
+        ));
+
+        let mut weights = BTreeMap::new();
+        weights.insert(ParamId(1), vec![0.1, 0.2, 0.3, 0.4]);
+        let mut moments = BTreeMap::new();
+        moments.insert(
+            ParamId(1),
+            ParamMomentState {
+                exp_avg: vec![0.01; 4],
+                exp_avg_sq: vec![0.001; 4],
+            },
+        );
+        let ckpt = VersionedResumeCheckpoint {
+            schema_version: 4,
+            artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+            model_sha256: model_sha.clone(),
+            dataset_sha256: ds_sha.to_string(),
+            seed: 42,
+            run_id: "tv23-test".to_string(),
+            inner: TrainingCheckpoint {
+                global_step: saved_st.step,
+                epoch: saved_st.epoch,
+                sampler_cursor: saved_st.global_cursor,
+                loss_scaler_scale: 1.0,
+                loss_scaler_consecutive_finite: 1,
+                rng_states: [1, 2, 3, 4],
+                master_weights: weights,
+                optimizer: OptimizerStateSnapshot {
+                    step_count: 1,
+                    moments,
+                },
+            },
+        };
+        ckpt.save_atomic_with_binding_and_shard(&ckpt_path, &binding_42, &saved_st)
+            .unwrap();
+
+        // Resuming with seed=43 MUST fail closed with CoreError::Config!
+        let err_seed = VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+            &ckpt_path,
+            Some(&model_sha),
+            Some(ds_sha),
+            43,
+            &binding_43,
+            5,
+            2,
+            Some(RemainderPolicy::PadMasked),
+            WorldSizeResumePolicy::FailClosed,
+        )
+        .unwrap_err();
+        assert!(matches!(err_seed, CoreError::Config(_)), "got {err_seed:?}");
+
+        // Resuming with mismatched dataset MUST fail closed with CoreError::Config!
+        let err_ds = VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+            &ckpt_path,
+            Some(&model_sha),
+            Some("ds-other"),
+            42,
+            &binding_42,
+            5,
+            2,
+            Some(RemainderPolicy::PadMasked),
+            WorldSizeResumePolicy::FailClosed,
+        )
+        .unwrap_err();
+        assert!(matches!(err_ds, CoreError::Config(_)), "got {err_ds:?}");
+
+        // Resuming with mismatched remainder policy MUST fail closed with CoreError::Config!
+        let err_rem = VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+            &ckpt_path,
+            Some(&model_sha),
+            Some(ds_sha),
+            42,
+            &binding_42,
+            5,
+            2,
+            Some(RemainderPolicy::WeightedCycle),
+            WorldSizeResumePolicy::FailClosed,
+        )
+        .unwrap_err();
+        assert!(matches!(err_rem, CoreError::Config(_)), "got {err_rem:?}");
+
+        // Resuming with mismatched world_size under FailClosed MUST fail closed with CoreError::Config!
+        let err_ws = VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+            &ckpt_path,
+            Some(&model_sha),
+            Some(ds_sha),
+            42,
+            &binding_42,
+            5,
+            4,
+            Some(RemainderPolicy::PadMasked),
+            WorldSizeResumePolicy::FailClosed,
+        )
+        .unwrap_err();
+        assert!(matches!(err_ws, CoreError::Config(_)), "got {err_ws:?}");
+
+        // Matching seed=42 resume succeeds and produces exact remaining sequence [2, 4, 0]!
+        let (loaded, restored_st) =
+            VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+                &ckpt_path,
+                Some(&model_sha),
+                Some(ds_sha),
+                42,
+                &binding_42,
+                5,
+                2,
+                Some(RemainderPolicy::PadMasked),
+                WorldSizeResumePolicy::FailClosed,
+            )
+            .unwrap();
+        assert_eq!(loaded.seed, 42);
+        assert_eq!(restored_st, saved_st);
+        let mut resumed_sched = GlobalShardSchedule::resume_from_state_strict(
+            5,
+            2,
+            42,
+            ds_sha,
+            RemainderPolicy::PadMasked,
+            &restored_st,
+            WorldSizeResumePolicy::FailClosed,
+        )
+        .unwrap();
+        let resumed_rest = vec![
+            resumed_sched.next_step_assignments().unwrap(),
+            resumed_sched.next_step_assignments().unwrap(),
+        ];
+        assert_eq!(resumed_rest, expected_rest);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_tv23_cli_resume_rejects_changed_seed_fail_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv23_cli_seed_resume_{}_{}",
+            std::process::id(),
+            V17_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ds = dir.join("train.jsonl");
+        let content = concat!(
+            "{\"sample_id\":1,\"event_group_id\":\"g1\",\"timestamp\":1710000001,\"label\":1,\"payload\":\"ALERT sshd failed root login\"}\n",
+            "{\"sample_id\":2,\"event_group_id\":\"g2\",\"timestamp\":1710000002,\"label\":2,\"payload\":\"ALERT waf sqli union select\"}\n",
+            "{\"sample_id\":3,\"event_group_id\":\"g3\",\"timestamp\":1710000003,\"label\":0,\"payload\":\"INFO systemd ok\"}\n"
+        );
+        std::fs::write(&ds, content).unwrap();
+        let ckpt = dir.join("seed42.v17");
+        let ds_str = ds.to_string_lossy().to_string();
+        let ck_str = ckpt.to_string_lossy().to_string();
+
+        crate::execute_tv_train_args(&[
+            "tv-train".into(),
+            "train".into(),
+            "--dataset".into(),
+            ds_str.clone(),
+            "--steps".into(),
+            "2".into(),
+            "--seed".into(),
+            "42".into(),
+            "--save-ckpt".into(),
+            ck_str.clone(),
+        ])
+        .unwrap();
+
+        let err = crate::execute_tv_train_args(&[
+            "tv-train".into(),
+            "train".into(),
+            "--dataset".into(),
+            ds_str.clone(),
+            "--steps".into(),
+            "4".into(),
+            "--seed".into(),
+            "43".into(),
+            "--resume-ckpt".into(),
+            ck_str.clone(),
+        ])
+        .unwrap_err();
+        assert!(
+            matches!(err, CoreError::Config(_)),
+            "changing --seed 42 -> 43 on resume must fail closed with CoreError::Config, got {err:?}"
+        );
+
+        let ok_res = crate::execute_tv_train_args(&[
+            "tv-train".into(),
+            "train".into(),
+            "--dataset".into(),
+            ds_str,
+            "--steps".into(),
+            "4".into(),
+            "--seed".into(),
+            "42".into(),
+            "--resume-ckpt".into(),
+            ck_str,
+        ]);
+        assert!(
+            ok_res.is_ok(),
+            "matching --seed 42 resume must succeed: {ok_res:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

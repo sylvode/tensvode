@@ -1,4 +1,4 @@
-//! `tv-train handoff` (`A4.10`, `TV-08`) — Strict A->B handoff bundle builder & CLI.
+//! `tv-train handoff` (`A4.10`, `TV-08`) -- Strict A->B handoff bundle builder & CLI.
 //!
 //! Refuses empty/incomplete evidence JSON (`{}`), refuses promoting `synthetic_demo` runs to
 //! `real_measured` or `research_ready`, opens and SHA-256-hashes the actual `selected_weights`,
@@ -20,6 +20,19 @@ use tensvode_model_ir::{
 use crate::recover_cli::{doc_as_u64, extract_flag};
 use crate::recover_model_io::{SelectedRecoveryWeightsSnapshot, write_bytes_atomic};
 use crate::validate_known_flags;
+
+/// Returns `true` when `license_source` is empty or explicitly unverified/unknown (`TV-08`).
+pub(crate) fn is_unverified_license_source(raw: &str) -> bool {
+    let norm = raw.trim().to_ascii_lowercase();
+    norm.is_empty()
+        || norm == "unknown"
+        || norm == "unverified"
+        || norm == "none"
+        || norm == "unspecified"
+        || norm == "tbd"
+        || norm.starts_with("unverified")
+        || norm.starts_with("unknown")
+}
 
 /// Report returned by [`build_and_write_handoff_bundle`].
 #[derive(Clone, Debug)]
@@ -193,7 +206,53 @@ pub fn build_and_write_handoff_bundle(
     let teacher_digest = require_nonempty_str(&ev_doc, "teacher_sha256")?.to_string();
     let selected_weights_path_raw = require_nonempty_str(&ev_doc, "selected_weights_path")?;
     let expected_weights_sha = require_nonempty_str(&ev_doc, "selected_weights_sha256")?;
-    let license_source = require_nonempty_str(&ev_doc, "license_source")?.to_string();
+
+    // TV-08: NEVER default license_training or license_redistribution to true!
+    // Missing booleans or empty/unknown/unverified license_source resolve to false ("unknown")
+    // and strictly block promotion to research_ready / real_measured.
+    let raw_license_source = ev_doc
+        .get("license_source")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let license_source_verified = !is_unverified_license_source(raw_license_source);
+    let raw_license_training = ev_doc.get("license_training").and_then(DocValue::as_bool);
+    let raw_license_redistribution = ev_doc
+        .get("license_redistribution")
+        .and_then(DocValue::as_bool);
+    let license_is_unknown = !license_source_verified
+        || raw_license_training.is_none()
+        || raw_license_redistribution.is_none();
+    let (license_source, license_training, license_redistribution, license_auth_status) =
+        if license_is_unknown {
+            let src = if raw_license_source.is_empty() {
+                "unknown".to_string()
+            } else {
+                raw_license_source.to_string()
+            };
+            (src, false, false, "unknown")
+        } else {
+            let lt = raw_license_training.unwrap_or(false);
+            let lr = raw_license_redistribution.unwrap_or(false);
+            let st = if lt && lr {
+                "verified_authorized"
+            } else {
+                "restricted"
+            };
+            (raw_license_source.to_string(), lt, lr, st)
+        };
+    if license_is_unknown
+        && (status == HandoffStatus::ResearchReady || evidence_kind == EvidenceKind::RealMeasured)
+    {
+        return Err(CoreError::Config(
+            "unverified or missing license authorization (license_source, license_training, license_redistribution) blocks promotion to research_ready/real_measured",
+        ));
+    }
+    if !license_training && status == HandoffStatus::ResearchReady {
+        return Err(CoreError::Config(
+            "license_training=false blocks promotion to research_ready handoff",
+        ));
+    }
 
     let nonzero_hits = require_u64(&ev_doc, "nonzero_hits")?;
     let mask_match = require_bool(&ev_doc, "mask_match")?;
@@ -261,7 +320,7 @@ pub fn build_and_write_handoff_bundle(
         ));
     }
 
-    // 3. Cross-check student & teacher digests against recovery_summary.json!
+    // 3. Cross-check student, teacher, weights digest, scheme, and seed against recovery_summary.json (`TV-08`)!
     let summary_student = summary_doc
         .get("unrecovered_digest")
         .and_then(DocValue::as_str)
@@ -274,6 +333,24 @@ pub fn build_and_write_handoff_bundle(
         .ok_or(CoreError::ArtifactCorrupted(
             "recovery_summary.json missing teacher_digest",
         ))?;
+    let summary_weights_sha = summary_doc
+        .get("selected_weights_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "recovery_summary.json missing selected_weights_sha256",
+        ))?;
+    let summary_selected_scheme = summary_doc
+        .get("selected_scheme")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "recovery_summary.json missing selected_scheme",
+        ))?;
+    let summary_selected_seed = summary_doc
+        .get("selected_seed")
+        .and_then(doc_as_u64)
+        .ok_or(CoreError::ArtifactCorrupted(
+            "recovery_summary.json missing selected_seed",
+        ))?;
     if student_digest != summary_student {
         return Err(CoreError::ArtifactVerify(
             "handoff evidence student_sha256 disagrees with recovery_summary.json",
@@ -282,6 +359,11 @@ pub fn build_and_write_handoff_bundle(
     if teacher_digest != summary_teacher {
         return Err(CoreError::ArtifactVerify(
             "handoff evidence teacher_sha256 disagrees with recovery_summary.json",
+        ));
+    }
+    if expected_weights_sha != summary_weights_sha {
+        return Err(CoreError::ArtifactVerify(
+            "handoff evidence selected_weights_sha256 disagrees with recovery_summary.json selected_weights_sha256",
         ));
     }
 
@@ -306,13 +388,42 @@ pub fn build_and_write_handoff_bundle(
             "selected_weights on-disk SHA-256 disagrees with evidence selected_weights_sha256",
         ));
     }
-    // Verify the weights file is genuinely parseable and non-synthetic for real handoffs.
+    if actual_weights_sha != summary_weights_sha {
+        return Err(CoreError::ArtifactVerify(
+            "selected_weights on-disk SHA-256 disagrees with recovery_summary.json selected_weights_sha256",
+        ));
+    }
+    // Verify the weights file is genuinely parseable, non-synthetic, and bound to THIS exact run (`TV-08`).
     let parsed_weights = SelectedRecoveryWeightsSnapshot::load_from_path(&weights_disk_path)?;
     if parsed_weights.is_synthetic
         && (evidence_kind == EvidenceKind::RealMeasured || status == HandoffStatus::ResearchReady)
     {
         return Err(CoreError::Config(
             "synthetic selected_weights snapshot cannot enter real_measured/research_ready handoff",
+        ));
+    }
+    if parsed_weights.teacher_sha256 != summary_teacher
+        || parsed_weights.teacher_sha256 != teacher_digest
+    {
+        return Err(CoreError::ArtifactVerify(
+            "cross-teacher substitution rejected: selected_weights teacher_sha256 disagrees with recovery_summary/evidence",
+        ));
+    }
+    if parsed_weights.student_sha256 != summary_student
+        || parsed_weights.student_sha256 != student_digest
+    {
+        return Err(CoreError::ArtifactVerify(
+            "cross-student substitution rejected: selected_weights student_sha256 disagrees with recovery_summary/evidence",
+        ));
+    }
+    if parsed_weights.selected_scheme != summary_selected_scheme {
+        return Err(CoreError::ArtifactVerify(
+            "cross-run substitution rejected: selected_weights selected_scheme disagrees with recovery_summary.json",
+        ));
+    }
+    if parsed_weights.selected_seed != summary_selected_seed {
+        return Err(CoreError::ArtifactVerify(
+            "cross-run substitution rejected: selected_weights selected_seed disagrees with recovery_summary.json",
         ));
     }
 
@@ -397,6 +508,10 @@ pub fn build_and_write_handoff_bundle(
     );
     dev_metrics.insert("license_source".to_string(), license_source);
     dev_metrics.insert(
+        "license_authorization".to_string(),
+        license_auth_status.to_string(),
+    );
+    dev_metrics.insert(
         "selected_weights_rel_path".to_string(),
         bundle_weights_rel.clone(),
     );
@@ -447,8 +562,8 @@ pub fn build_and_write_handoff_bundle(
             engine_version: env!("CARGO_PKG_VERSION").to_string(),
             template_digest: str_or(&ev_doc, "template_digest", &sha256_hex(b"tv-template-v1")),
             tokenizer_sha256: identity_tokenizer_sha256,
-            license_training: bool_or(&ev_doc, "license_training", true),
-            license_redistribution: bool_or(&ev_doc, "license_redistribution", true),
+            license_training,
+            license_redistribution,
             tenant: str_or(&ev_doc, "tenant", "research"),
             producer: str_or(&ev_doc, "producer", "tv-train-handoff"),
             created_at_unix: ev_doc
@@ -695,7 +810,9 @@ pub(crate) mod test_support {
   "teacher_sha256": "{}",
   "selected_weights_path": "{}",
   "selected_weights_sha256": "{}",
-  "license_source": "apache-2.0-verified"
+  "license_source": "verified_apache_2_0",
+  "license_training": true,
+  "license_redistribution": true
 }}"#,
             rep.teacher_digest,
             rep.unrecovered_digest,

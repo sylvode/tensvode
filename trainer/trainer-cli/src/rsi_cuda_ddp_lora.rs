@@ -1,7 +1,7 @@
 use super::cuda_impl::{CudaNcclCluster, load_masked_prx_dataset};
 use super::{CudaDistributedMeshConfig, MultiGpuLoraDdpReport};
 use crate::rsi_cuda_lora::{
-    load_lora_resume_checkpoint_bound, save_lora_resume_checkpoint_bound_with_epoch,
+    load_lora_resume_checkpoint_bound_with_shard, save_lora_resume_checkpoint_bound_with_shard,
 };
 use crate::rsi_lora_multi::{
     MultiLayerLoraConfig, MultiLayerLoraReport, MultiLayerLoraScope, MultiLayerLoraTarget,
@@ -10,8 +10,8 @@ use crate::rsi_lora_multi::{
 use crate::rsi_post_train::DeterministicParamRegistry;
 use crate::rsi_sft::l2_diff;
 use crate::shard_schedule::{
-    GlobalShardSchedule, RemainderPolicy, SHARD_POLICY_VERSION, ShardScheduleState,
-    WorldSizeResumePolicy, commit_generation_staging_dir, create_generation_staging_dir,
+    GlobalShardSchedule, RemainderPolicy, SHARD_POLICY_VERSION, WorldSizeResumePolicy,
+    coordinate_rank0_generation_publish,
 };
 use std::{collections::BTreeMap, path::Path};
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
@@ -740,12 +740,15 @@ pub(super) fn run_cuda_multi_gpu_lora_ddp_impl(
     }
     let registry = DeterministicParamRegistry::from_canonical_keys(&reg_keys);
     let remainder_policy = RemainderPolicy::PadMasked;
-    let ckpt_binding = build_multilayer_lora_binding_with_shard(
+    let mut ckpt_binding = build_multilayer_lora_binding_with_shard(
         cfg,
         &registry,
         &targets,
         Some((mesh_cfg.world_size, SHARD_POLICY_VERSION, remainder_policy)),
     );
+    ckpt_binding
+        .algorithm
+        .push_str(&format!(":dlen={}:ds={ds_sha}", prefix_hiddens.len()));
     let mut init_m: Vec<[Vec<f32>; 4]> = targets
         .iter()
         .map(|t| {
@@ -768,26 +771,24 @@ pub(super) fn run_cuda_multi_gpu_lora_ddp_impl(
         )?,
     );
     if let Some(rp) = resume_ckpt {
-        let loaded = load_lora_resume_checkpoint_bound(
+        let (loaded, saved_state) = load_lora_resume_checkpoint_bound_with_shard(
             rp,
             &receipt_before.base_sha256,
             &ds_sha,
+            cfg.seed,
             &ckpt_binding,
+            prefix_hiddens.len(),
+            mesh_cfg.world_size,
+            Some(remainder_policy),
+            WorldSizeResumePolicy::FailClosed,
         )?;
         global_step = loaded.inner.global_step;
-        let saved_state = ShardScheduleState {
-            global_cursor: loaded.inner.sampler_cursor,
-            epoch: loaded.inner.epoch,
-            in_epoch_cursor: loaded.inner.sampler_cursor % prefix_hiddens.len(),
-            world_size: mesh_cfg.world_size,
-            shard_policy_version: SHARD_POLICY_VERSION,
-            remainder_policy,
-        };
-        shard_sched = GlobalShardSchedule::resume_from_state(
+        shard_sched = GlobalShardSchedule::resume_from_state_strict(
             prefix_hiddens.len(),
             mesh_cfg.world_size,
             cfg.seed,
             &ds_sha,
+            remainder_policy,
             &saved_state,
             WorldSizeResumePolicy::FailClosed,
         )?;
@@ -1195,12 +1196,6 @@ pub(super) fn run_cuda_multi_gpu_lora_ddp_impl(
         cluster.sessions[0].download_f32(tb0[1], &mut t.lora_b)?;
         per_rank_flat[0].extend_from_slice(&t.lora_a);
         per_rank_flat[0].extend_from_slice(&t.lora_b);
-        if save_ckpt.is_some() {
-            cluster.sessions[0].download_f32(tb0[6], &mut init_m[ti][0])?;
-            cluster.sessions[0].download_f32(tb0[7], &mut init_m[ti][1])?;
-            cluster.sessions[0].download_f32(tb0[8], &mut init_m[ti][2])?;
-            cluster.sessions[0].download_f32(tb0[9], &mut init_m[ti][3])?;
-        }
         for r in 1..local_n {
             let (mut ra, mut rb) = (vec![0.0_f32; t.lora_a.len()], vec![0.0_f32; t.lora_b.len()]);
             cluster.sessions[r].download_f32(rank_states[r].targets[ti].0[0], &mut ra)?;
@@ -1271,67 +1266,65 @@ pub(super) fn run_cuda_multi_gpu_lora_ddp_impl(
             .collect(),
     };
 
-    // TV-22: Global rank 0 ONLY writes checkpoint & generation-stamped bundle, then broadcasts
-    // commit status via NCCL `MIN u32` BEFORE dropping `cluster`!
-    let _ = cluster.all_reduce_vote_min_u32(&vec![1_u32; local_n])?;
-    let publish_res: CoreResult<()> = if is_global_rank_0 {
-        if let Some(sp) = save_ckpt {
-            let (mut tensors, mut moments) =
-                (Vec::with_capacity(targets.len() * 2), BTreeMap::new());
-            for (i, t) in targets.iter().enumerate() {
-                let (pa, pb) = (
-                    registry.key_to_id[&format!("{}.lora_a", t.canonical_key)],
-                    registry.key_to_id[&format!("{}.lora_b", t.canonical_key)],
-                );
-                tensors.extend([(pa.0, t.lora_a.clone()), (pb.0, t.lora_b.clone())]);
-                moments.insert(
-                    pa,
-                    ParamMomentState {
-                        exp_avg: std::mem::take(&mut init_m[i][0]),
-                        exp_avg_sq: std::mem::take(&mut init_m[i][1]),
-                    },
-                );
-                moments.insert(
-                    pb,
-                    ParamMomentState {
-                        exp_avg: std::mem::take(&mut init_m[i][2]),
-                        exp_avg_sq: std::mem::take(&mut init_m[i][3]),
-                    },
-                );
+    // TV-22: Global rank 0 ONLY writes immutable generation bundle & v4 checkpoint inside the
+    // coordinator closure BEFORE the collective vote so NO local error can bypass the vote or
+    // hang non-writer ranks, then broadcasts commit status + 32-byte bundle_sha256 to ALL ranks!
+    let publish_outcome = coordinate_rank0_generation_publish(
+        is_global_rank_0,
+        &cluster,
+        out_dir,
+        global_step,
+        |staging| {
+            bundle.save_to_dir(staging)?;
+            if let Some(sp) = save_ckpt {
+                let (mut tensors, mut moments) =
+                    (Vec::with_capacity(targets.len() * 2), BTreeMap::new());
+                for (i, t) in targets.iter().enumerate() {
+                    let tb0 = rank_states[0].targets[i].0;
+                    cluster.sessions[0].download_f32(tb0[6], &mut init_m[i][0])?;
+                    cluster.sessions[0].download_f32(tb0[7], &mut init_m[i][1])?;
+                    cluster.sessions[0].download_f32(tb0[8], &mut init_m[i][2])?;
+                    cluster.sessions[0].download_f32(tb0[9], &mut init_m[i][3])?;
+                    let (pa, pb) = (
+                        registry.key_to_id[&format!("{}.lora_a", t.canonical_key)],
+                        registry.key_to_id[&format!("{}.lora_b", t.canonical_key)],
+                    );
+                    tensors.extend([(pa.0, t.lora_a.clone()), (pb.0, t.lora_b.clone())]);
+                    moments.insert(
+                        pa,
+                        ParamMomentState {
+                            exp_avg: std::mem::take(&mut init_m[i][0]),
+                            exp_avg_sq: std::mem::take(&mut init_m[i][1]),
+                        },
+                    );
+                    moments.insert(
+                        pb,
+                        ParamMomentState {
+                            exp_avg: std::mem::take(&mut init_m[i][2]),
+                            exp_avg_sq: std::mem::take(&mut init_m[i][3]),
+                        },
+                    );
+                }
+                save_lora_resume_checkpoint_bound_with_shard(
+                    sp,
+                    &receipt_before.base_sha256,
+                    &ds_sha,
+                    &cfg.run_id,
+                    global_step,
+                    shard_sched.state(),
+                    tensors,
+                    moments,
+                    global_step,
+                    &ckpt_binding,
+                )?;
             }
-            let st = shard_sched.state();
-            save_lora_resume_checkpoint_bound_with_epoch(
-                sp,
-                &receipt_before.base_sha256,
-                &ds_sha,
-                &cfg.run_id,
-                global_step,
-                st.epoch,
-                st.global_cursor,
-                cfg.seed,
-                tensors,
-                moments,
-                global_step,
-                &ckpt_binding,
-            )?;
-        }
-        let staging = create_generation_staging_dir(out_dir, global_step)?;
-        bundle.save_to_dir(&staging)?;
-        commit_generation_staging_dir(&staging, out_dir, global_step)?;
-        Ok(())
-    } else {
-        Ok(())
-    };
-    let commit_ok =
-        cluster.all_reduce_vote_min_u32(&vec![u32::from(publish_res.is_ok()); local_n])?[0];
+            Ok(bundle.bundle_sha256.clone())
+        },
+    );
     drop(rank_states);
     drop(cluster);
-    if commit_ok == 0 {
-        publish_res?;
-        return Err(CoreError::IoError(
-            "global rank 0 LoRA DDP publish failed (propagated via NCCL)".to_string(),
-        ));
-    }
+    let publish_outcome = publish_outcome?;
+    bundle.bundle_sha256 = publish_outcome.bundle_sha256;
 
     Ok(MultiGpuLoraDdpReport {
         inner: MultiLayerLoraReport {

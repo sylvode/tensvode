@@ -31,7 +31,7 @@ pub use crate::handoff_cli::{
     HandoffBundleReport, build_and_write_handoff_bundle, run_handoff_cli,
 };
 use crate::recover_model_io::{
-    SelectedRecoveryWeightsSnapshot, build_real_recovery_dataset, load_recovery_model,
+    SelectedRecoveryWeightsSnapshot, build_real_recovery_dataset, load_recovery_model_pair,
     write_bytes_atomic,
 };
 use crate::rsi_json::write_escaped_str;
@@ -91,8 +91,9 @@ pub struct RecoveryRecipe {
     pub lr: f32,
     pub temperature: f32,
     pub max_steps: usize,
-    pub student_dim: usize,
-    pub proj_vocab: usize,
+    pub student_dim: Option<usize>,
+    pub proj_vocab: Option<usize>,
+    pub projection_experiment: bool,
     pub tokens_per_example: u64,
     pub require_controls: bool,
 }
@@ -144,6 +145,13 @@ pub struct RecoveryExperimentReport {
     pub recipe_digest: String,
     pub provenance: RecoveryMeasurementProvenance,
     pub is_synthetic: bool,
+    pub recovery_scope: String,
+    pub eval_vocab_size: usize,
+    pub eval_hidden_dim: usize,
+    pub model_vocab_size: usize,
+    pub model_hidden_dim: usize,
+    pub total_weight_elements: u64,
+    pub unsampled_weight_elements: u64,
     pub token_budget: u64,
     pub tokens_processed_total: u64,
     pub seeds: Vec<u64>,
@@ -350,16 +358,18 @@ pub fn parse_recovery_recipe(raw: &str) -> CoreResult<RecoveryRecipe> {
         .get("max_steps")
         .and_then(DocValue::as_usize)
         .unwrap_or_else(|| ((token_budget / 64).clamp(4, 32)) as usize);
+    let projection_experiment = doc
+        .get("projection_experiment")
+        .and_then(DocValue::as_bool)
+        .unwrap_or(false);
     let student_dim = doc
         .get("student_dim")
         .and_then(DocValue::as_usize)
-        .unwrap_or(8)
-        .clamp(4, 32);
+        .map(|v| v.clamp(1, 256));
     let proj_vocab = doc
         .get("proj_vocab")
         .and_then(DocValue::as_usize)
-        .unwrap_or(12)
-        .clamp(4, 64);
+        .map(|v| v.clamp(2, 512));
     let tokens_per_example = doc
         .get("tokens_per_example")
         .and_then(doc_as_u64)
@@ -380,6 +390,7 @@ pub fn parse_recovery_recipe(raw: &str) -> CoreResult<RecoveryRecipe> {
         max_steps,
         student_dim,
         proj_vocab,
+        projection_experiment,
         tokens_per_example,
         require_controls,
     })
@@ -663,13 +674,27 @@ pub fn run_recovery_experiment(
     let recipe = parse_recovery_recipe(&recipe_raw)?;
 
     // 1. Validate & load REAL model weights from student & teacher (rejects fake/text/corrupt!).
-    let student = load_recovery_model(student_path, recipe.proj_vocab, recipe.student_dim)?;
-    let teacher = load_recovery_model(teacher_path, recipe.proj_vocab, recipe.student_dim)?;
+    //    Default mode (`projection_experiment == false`) performs full-tensor sequence recovery
+    //    consuming 100% of every weight element (`unsampled_weight_elements == 0`).
+    let (student, teacher) = load_recovery_model_pair(
+        student_path,
+        teacher_path,
+        recipe.proj_vocab,
+        recipe.student_dim,
+        recipe.projection_experiment,
+    )?;
     if student.content_sha256 == teacher.content_sha256 {
         return Err(CoreError::Config(
             "student unrecovered baseline cannot alias teacher artifact digest",
         ));
     }
+    let recovery_scope = student.recovery_scope.clone();
+    let total_weight_elements = student
+        .total_weight_elements
+        .saturating_add(teacher.total_weight_elements);
+    let unsampled_weight_elements = student
+        .unsampled_weight_elements
+        .saturating_add(teacher.unsampled_weight_elements);
 
     fs::create_dir_all(out_dir)
         .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", out_dir.display())))?;
@@ -857,6 +882,13 @@ pub fn run_recovery_experiment(
         recipe_digest: &recipe_digest,
         provenance: RecoveryMeasurementProvenance::RealTeacherStudentKl,
         is_synthetic: false,
+        recovery_scope: &recovery_scope,
+        eval_vocab_size: student.proj_vocab,
+        eval_hidden_dim: student.proj_dim,
+        model_vocab_size: student.vocab_size,
+        model_hidden_dim: student.hidden_dim,
+        total_weight_elements,
+        unsampled_weight_elements,
         recipe: &recipe,
         sorted_seeds: &sorted_seeds,
         tokens_processed_total,
@@ -889,6 +921,13 @@ pub fn run_recovery_experiment(
         recipe_digest,
         provenance: RecoveryMeasurementProvenance::RealTeacherStudentKl,
         is_synthetic: false,
+        recovery_scope,
+        eval_vocab_size: student.proj_vocab,
+        eval_hidden_dim: student.proj_dim,
+        model_vocab_size: student.vocab_size,
+        model_hidden_dim: student.hidden_dim,
+        total_weight_elements,
+        unsampled_weight_elements,
         token_budget: recipe.token_budget,
         tokens_processed_total,
         seeds: sorted_seeds,
@@ -948,8 +987,9 @@ pub fn run_recovery_experiment_demo(
         fs::create_dir_all(&seed_dir)
             .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", seed_dir.display())))?;
 
+        let demo_dim = recipe.student_dim.unwrap_or(8).clamp(4, 32);
         for &scheme in &sorted_schemes {
-            let prob = build_synthetic_demo_problem(seed, recipe.student_dim, scheme);
+            let prob = build_synthetic_demo_problem(seed, demo_dim, scheme);
             let (trainer, grad_sign) = trainer_for_scheme(&recipe, scheme);
             let outcome = trainer.run_synthetic_demo_and_reload(
                 &prob.r0,
@@ -1032,9 +1072,10 @@ pub fn run_recovery_experiment_demo(
         selected_scheme == RecoveryScheme::R0Unrecovered || winner.fell_back_to_r0;
     let selected_delivery_dev_kl = winner.delivery_eval.dev_kl_to_teacher;
 
+    let demo_dim = recipe.student_dim.unwrap_or(8).clamp(4, 32);
     let snapshot = SelectedRecoveryWeightsSnapshot {
         vocab_size: 2,
-        input_dim: recipe.student_dim,
+        input_dim: demo_dim,
         temperature: recipe.temperature,
         delivery_format: recipe.delivery_format,
         provenance: RecoveryMeasurementProvenance::SyntheticDemo,
@@ -1065,6 +1106,13 @@ pub fn run_recovery_experiment_demo(
         recipe_digest: &recipe_digest,
         provenance: RecoveryMeasurementProvenance::SyntheticDemo,
         is_synthetic: true,
+        recovery_scope: "synthetic_demo",
+        eval_vocab_size: 2,
+        eval_hidden_dim: demo_dim,
+        model_vocab_size: 2,
+        model_hidden_dim: demo_dim,
+        total_weight_elements: 0,
+        unsampled_weight_elements: 0,
         recipe: &recipe,
         sorted_seeds: &sorted_seeds,
         tokens_processed_total: 0,
@@ -1097,6 +1145,13 @@ pub fn run_recovery_experiment_demo(
         recipe_digest,
         provenance: RecoveryMeasurementProvenance::SyntheticDemo,
         is_synthetic: true,
+        recovery_scope: "synthetic_demo".to_string(),
+        eval_vocab_size: 2,
+        eval_hidden_dim: demo_dim,
+        model_vocab_size: 2,
+        model_hidden_dim: demo_dim,
+        total_weight_elements: 0,
+        unsampled_weight_elements: 0,
         token_budget: recipe.token_budget,
         tokens_processed_total: 0,
         seeds: sorted_seeds,
@@ -1130,8 +1185,13 @@ pub fn reload_and_recompute_recovery_dev_kl(
     let recipe_raw = fs::read_to_string(recipe_path)
         .map_err(|e| CoreError::IoError(format!("read recipe {}: {e}", recipe_path.display())))?;
     let recipe = parse_recovery_recipe(&recipe_raw)?;
-    let student = load_recovery_model(student_path, recipe.proj_vocab, recipe.student_dim)?;
-    let teacher = load_recovery_model(teacher_path, recipe.proj_vocab, recipe.student_dim)?;
+    let (student, teacher) = load_recovery_model_pair(
+        student_path,
+        teacher_path,
+        recipe.proj_vocab,
+        recipe.student_dim,
+        recipe.projection_experiment,
+    )?;
     let snap =
         SelectedRecoveryWeightsSnapshot::load_from_path(&run_dir.join("selected_weights.tvrec"))?;
     if snap.is_synthetic || snap.provenance != RecoveryMeasurementProvenance::RealTeacherStudentKl {
@@ -1209,6 +1269,13 @@ struct SummaryRenderArgs<'a> {
     recipe_digest: &'a str,
     provenance: RecoveryMeasurementProvenance,
     is_synthetic: bool,
+    recovery_scope: &'a str,
+    eval_vocab_size: usize,
+    eval_hidden_dim: usize,
+    model_vocab_size: usize,
+    model_hidden_dim: usize,
+    total_weight_elements: u64,
+    unsampled_weight_elements: u64,
     recipe: &'a RecoveryRecipe,
     sorted_seeds: &'a [u64],
     tokens_processed_total: u64,
@@ -1229,6 +1296,17 @@ fn render_recovery_summary_json(a: &SummaryRenderArgs<'_>) -> String {
     s.push_str("  \"provenance\": ");
     write_escaped_str(&mut s, provenance_str(a.provenance));
     s.push_str(&format!(",\n  \"is_synthetic\": {},\n", a.is_synthetic));
+    s.push_str("  \"recovery_scope\": ");
+    write_escaped_str(&mut s, a.recovery_scope);
+    s.push_str(&format!(
+        ",\n  \"eval_vocab_size\": {},\n  \"eval_hidden_dim\": {},\n  \"model_vocab_size\": {},\n  \"model_hidden_dim\": {},\n  \"total_weight_elements\": {},\n  \"unsampled_weight_elements\": {},\n",
+        a.eval_vocab_size,
+        a.eval_hidden_dim,
+        a.model_vocab_size,
+        a.model_hidden_dim,
+        a.total_weight_elements,
+        a.unsampled_weight_elements
+    ));
     s.push_str("  \"unrecovered_digest\": ");
     write_escaped_str(&mut s, a.unrecovered_digest);
     s.push_str(",\n  \"teacher_digest\": ");
@@ -1346,8 +1424,10 @@ pub fn run_recover_cli(args: &[String]) -> CoreResult<String> {
         )?
     };
     Ok(format!(
-        "tv-train recover: provenance={} is_synthetic={} selected={} seed={} dev_kl={:.6} fell_back_to_r0={} seeds={} archived={} token_budget={} tokens_processed={} weights_sha256={} summary_sha256={} out={}",
+        "tv-train recover: provenance={} scope={} unsampled={} is_synthetic={} selected={} seed={} dev_kl={:.6} fell_back_to_r0={} seeds={} archived={} token_budget={} tokens_processed={} weights_sha256={} summary_sha256={} out={}",
         provenance_str(rep.provenance),
+        rep.recovery_scope,
+        rep.unsampled_weight_elements,
         rep.is_synthetic,
         rep.selected_scheme.as_str(),
         rep.selected_seed,

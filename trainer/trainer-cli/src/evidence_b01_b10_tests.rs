@@ -519,7 +519,9 @@ fn t_tv11_disk_evidence_verification_and_cli_rejection() {
                     arm: arm.to_string(),
                 });
                 let rel = format!("{proj}_{i}_{arm}.json");
-                let payload = format!("{{\"project\":\"{proj}\",\"arm\":\"{arm}\",\"ok\":{ok}}}\n");
+                let payload = format!(
+                    "{{\"project\":\"{proj}\",\"root_task\":\"{root}\",\"seed\":7,\"arm\":\"{arm}\",\"status\":\"completed\",\"runner\":\"runner-a\",\"proposer\":\"proposer-a\",\"ok\":{ok}}}\n"
+                );
                 fs::write(dir.join(&rel), &payload).unwrap();
                 let digest = sha256_hex(payload.as_bytes());
                 expected_jsonl.push_str(&format!(
@@ -685,6 +687,274 @@ fn t_tv11_disk_evidence_verification_and_cli_rejection() {
             "--evidence-root".into(),
             dir.to_string_lossy().to_string(),
         ])
+        .is_err()
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn t_tv11_per_trial_content_parsing_empty_json_flip_fail_closed_and_shared_jsonl() {
+    let dir = std::env::temp_dir().join(format!("tv11_content_parse_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 3 project clusters x 2 arms = 6 rows (exact TV-11 audit regression shape!).
+    let mut expected = Vec::new();
+    let mut base_rows = Vec::new();
+    for j in 0..3_usize {
+        let proj = format!("P{j}");
+        for arm in ["control", "candidate"] {
+            let ok = arm == "candidate";
+            expected.push(ExpectedTrialKey {
+                project: proj.clone(),
+                root_task: "root".to_string(),
+                seed: 42,
+                arm: arm.to_string(),
+            });
+            base_rows.push(ObservedTrialRow {
+                project: proj.clone(),
+                root_task: "root".to_string(),
+                seed: 42,
+                arm: arm.to_string(),
+                success: Some(ok),
+                status: "completed".to_string(),
+                evidence_ref: String::new(),
+                evidence_sha256: None,
+                runner: "run".to_string(),
+                proposer: "author".to_string(),
+                sealed_leak_marker: false,
+            });
+        }
+    }
+
+    // (a) 6 rows referencing a shared `{}` empty JSON file with matching SHA-256 ->
+    //     MUST downgrade to UNVERIFIED_STATS_ONLY, NEVER CONFIRMED_GAIN!
+    let empty_file = dir.join("empty.json");
+    fs::write(&empty_file, "{}").unwrap();
+    let empty_sha = sha256_hex(b"{}");
+    let empty_rows: Vec<ObservedTrialRow> = base_rows
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            c.evidence_ref = "empty.json".to_string();
+            c.evidence_sha256 = Some(empty_sha.clone());
+            c
+        })
+        .collect();
+    let rep_empty = evaluate_independent_review_with_evidence(
+        &expected,
+        &empty_rows,
+        "judge",
+        1000,
+        42,
+        0.0,
+        3,
+        Some(&dir),
+    )
+    .unwrap();
+    assert_eq!(rep_empty.verdict, "UNVERIFIED_STATS_ONLY");
+    assert!(!rep_empty.evidence_verified_on_disk);
+    assert!(!rep_empty.meets_gain_threshold);
+
+    // (b) Complete per-trial evidence files succeed with CONFIRMED_GAIN, while keeping evidence
+    //     intact and flipping inline `success` MUST fail closed!
+    let mut per_file_rows = Vec::new();
+    for (idx, r) in base_rows.iter().enumerate() {
+        let fname = format!("r{idx}.json");
+        let rec_json = format!(
+            "{{\"project\":\"{}\",\"root_task\":\"{}\",\"seed\":{},\"arm\":\"{}\",\"success\":{},\"status\":\"completed\",\"runner\":\"{}\",\"proposer\":\"{}\"}}\n",
+            r.project,
+            r.root_task,
+            r.seed,
+            r.arm,
+            r.success.unwrap(),
+            r.runner,
+            r.proposer
+        );
+        fs::write(dir.join(&fname), &rec_json).unwrap();
+        let mut c = r.clone();
+        c.evidence_ref = fname;
+        c.evidence_sha256 = Some(sha256_hex(rec_json.as_bytes()));
+        per_file_rows.push(c);
+    }
+    let rep_per_file = evaluate_independent_review_with_evidence(
+        &expected,
+        &per_file_rows,
+        "judge",
+        1000,
+        42,
+        0.0,
+        3,
+        Some(&dir),
+    )
+    .unwrap();
+    assert_eq!(rep_per_file.verdict, "CONFIRMED_GAIN");
+    assert!(rep_per_file.evidence_verified_on_disk);
+    assert!(rep_per_file.meets_gain_threshold);
+
+    // Flip inline `success` without modifying on-disk evidence -> MUST fail closed!
+    let flipped_rows: Vec<ObservedTrialRow> = per_file_rows
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            c.success = Some(!r.success.unwrap());
+            c
+        })
+        .collect();
+    assert!(
+        evaluate_independent_review_with_evidence(
+            &expected,
+            &flipped_rows,
+            "judge",
+            1000,
+            42,
+            0.0,
+            3,
+            Some(&dir),
+        )
+        .is_err(),
+        "flipping inline success against intact on-disk evidence MUST fail closed"
+    );
+
+    // Runner mismatch / proposer mismatch against on-disk evidence -> MUST fail closed!
+    let mut bad_runner = per_file_rows.clone();
+    bad_runner[0].runner = "different-runner".to_string();
+    assert!(
+        evaluate_independent_review_with_evidence(
+            &expected,
+            &bad_runner,
+            "judge",
+            500,
+            42,
+            0.0,
+            3,
+            Some(&dir),
+        )
+        .is_err()
+    );
+    let mut bad_proposer = per_file_rows;
+    bad_proposer[0].proposer = "different-proposer".to_string();
+    assert!(
+        evaluate_independent_review_with_evidence(
+            &expected,
+            &bad_proposer,
+            "judge",
+            500,
+            42,
+            0.0,
+            3,
+            Some(&dir),
+        )
+        .is_err()
+    );
+
+    // (c) Shared multi-record JSONL log containing all 6 matching records -> emits CONFIRMED_GAIN!
+    let mut shared_jsonl = String::new();
+    for r in &base_rows {
+        shared_jsonl.push_str(&format!(
+            "{{\"project\":\"{}\",\"root_task\":\"{}\",\"seed\":{},\"arm\":\"{}\",\"ok\":{},\"status\":\"completed\",\"runner\":\"{}\",\"proposer\":\"{}\"}}\n",
+            r.project,
+            r.root_task,
+            r.seed,
+            r.arm,
+            r.success.unwrap(),
+            r.runner,
+            r.proposer
+        ));
+    }
+    fs::write(dir.join("shared_trials.jsonl"), &shared_jsonl).unwrap();
+    let shared_sha = sha256_hex(shared_jsonl.as_bytes());
+    let shared_rows: Vec<ObservedTrialRow> = base_rows
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            c.evidence_ref = "shared_trials.jsonl".to_string();
+            c.evidence_sha256 = Some(shared_sha.clone());
+            c
+        })
+        .collect();
+    let rep_shared = evaluate_independent_review_with_evidence(
+        &expected,
+        &shared_rows,
+        "judge",
+        1000,
+        42,
+        0.0,
+        3,
+        Some(&dir),
+    )
+    .unwrap();
+    assert_eq!(rep_shared.verdict, "CONFIRMED_GAIN");
+    assert!(rep_shared.evidence_verified_on_disk);
+    assert!(rep_shared.meets_gain_threshold);
+
+    // Shared JSON array log with all 6 matching records -> also emits CONFIRMED_GAIN!
+    let array_entries: Vec<String> = base_rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{{\"project\":\"{}\",\"root_task\":\"{}\",\"seed\":{},\"arm\":\"{}\",\"success\":{},\"status\":\"completed\",\"runner\":\"{}\",\"proposer\":\"{}\"}}",
+                r.project,
+                r.root_task,
+                r.seed,
+                r.arm,
+                r.success.unwrap(),
+                r.runner,
+                r.proposer
+            )
+        })
+        .collect();
+    let shared_arr_json = format!("[{}]\n", array_entries.join(","));
+    fs::write(dir.join("shared_trials_arr.json"), &shared_arr_json).unwrap();
+    let arr_sha = sha256_hex(shared_arr_json.as_bytes());
+    let arr_rows: Vec<ObservedTrialRow> = base_rows
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            c.evidence_ref = "shared_trials_arr.json".to_string();
+            c.evidence_sha256 = Some(arr_sha.clone());
+            c
+        })
+        .collect();
+    let rep_arr = evaluate_independent_review_with_evidence(
+        &expected,
+        &arr_rows,
+        "judge",
+        1000,
+        42,
+        0.0,
+        3,
+        Some(&dir),
+    )
+    .unwrap();
+    assert_eq!(rep_arr.verdict, "CONFIRMED_GAIN");
+    assert!(rep_arr.evidence_verified_on_disk);
+
+    // Shared JSONL log where one record's status is `"failed"` -> MUST fail closed!
+    let bad_status_jsonl = shared_jsonl.replacen("\"completed\"", "\"failed\"", 1);
+    fs::write(dir.join("bad_status.jsonl"), &bad_status_jsonl).unwrap();
+    let bad_status_sha = sha256_hex(bad_status_jsonl.as_bytes());
+    let bad_status_rows: Vec<ObservedTrialRow> = base_rows
+        .iter()
+        .map(|r| {
+            let mut c = r.clone();
+            c.evidence_ref = "bad_status.jsonl".to_string();
+            c.evidence_sha256 = Some(bad_status_sha.clone());
+            c
+        })
+        .collect();
+    assert!(
+        evaluate_independent_review_with_evidence(
+            &expected,
+            &bad_status_rows,
+            "judge",
+            500,
+            42,
+            0.0,
+            3,
+            Some(&dir),
+        )
         .is_err()
     );
 

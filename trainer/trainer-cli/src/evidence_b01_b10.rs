@@ -1,9 +1,9 @@
-//! Cross-repo Evidence Contracts (`B01`–`B07`, `B2.01-TV`), Exact Decision Data Join (`A4.01`),
-//! and Independent Paired Cluster Statistical Review (`B08`–`B10`, `B2.06`, `tv-train review-stats`).
+//! Cross-repo Evidence Contracts (`B01`-`B07`, `B2.01-TV`), Exact Decision Data Join (`A4.01`),
+//! and Independent Paired Cluster Statistical Review (`B08`-`B10`, `B2.06`, `tv-train review-stats`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
@@ -47,7 +47,7 @@ impl JoinIdentityKey {
     }
 }
 
-/// Bidirectional PRX <-> TV evidence contract row (`B01`–`B03`).
+/// Bidirectional PRX <-> TV evidence contract row (`B01`-`B03`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PrxTvEvidenceRow {
     pub schema_version: String,
@@ -521,7 +521,7 @@ impl SignedSplitRegistry {
     }
 }
 
-/// Rollout training sample joined 1-to-1 against `PrxTvEvidenceRow` (`B04`–`B06`).
+/// Rollout training sample joined 1-to-1 against `PrxTvEvidenceRow` (`B04`-`B06`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RolloutExportCandidate {
     pub key: JoinIdentityKey,
@@ -530,7 +530,7 @@ pub struct RolloutExportCandidate {
     pub completion: String,
 }
 
-/// Receipt emitted by `export_run_isolated_rft_positives` (`B04`–`B07`).
+/// Receipt emitted by `export_run_isolated_rft_positives` (`B04`-`B07`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunIsolatedExportReceipt {
     pub run_id: String,
@@ -902,7 +902,7 @@ pub fn join_and_canonicalize_decision_dataset(
 }
 
 // =========================================================================
-// B2.06 / B08–B10: Independent Statistical Review & Reconciliation
+// B2.06 / B08-B10: Independent Statistical Review & Reconciliation
 // =========================================================================
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1015,7 +1015,7 @@ impl IndependentStatsReviewReport {
     }
 }
 
-/// Executes `B2.06` full bidirectional trial reconciliation and paired cluster bootstrap (`B08`–`B10`, `TV-11`).
+/// Executes `B2.06` full bidirectional trial reconciliation and paired cluster bootstrap (`B08`-`B10`, `TV-11`).
 pub fn evaluate_independent_review(
     expected_trials: &[ExpectedTrialKey],
     observed_rows: &[ObservedTrialRow],
@@ -1056,9 +1056,205 @@ fn looks_like_disk_path(ev_ref: &str) -> bool {
     )
 }
 
+type CachedEvidenceFile = (String, Option<Vec<DocValue>>);
+
+fn parse_evidence_trial_records(bytes: &[u8]) -> Option<Vec<DocValue>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with('[') {
+        reject_duplicate_json_keys(trimmed).ok()?;
+        let doc = parse_json_doc(trimmed).ok()?;
+        let arr = doc.as_array()?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            item.as_table()?;
+            out.push(item.clone());
+        }
+        return Some(out);
+    }
+    if reject_duplicate_json_keys(trimmed).is_ok() {
+        if let Ok(doc) = parse_json_doc(trimmed) {
+            if doc.as_table().is_some() {
+                if let Some(arr) = doc
+                    .get("records")
+                    .or_else(|| doc.get("trials"))
+                    .and_then(DocValue::as_array)
+                {
+                    let mut out = Vec::with_capacity(arr.len());
+                    let mut all_tables = !arr.is_empty();
+                    for item in arr {
+                        if item.as_table().is_none() {
+                            all_tables = false;
+                            break;
+                        }
+                        out.push(item.clone());
+                    }
+                    if all_tables {
+                        return Some(out);
+                    }
+                }
+                return Some(vec![doc]);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() {
+            continue;
+        }
+        reject_duplicate_json_keys(l).ok()?;
+        let doc = parse_json_doc(l).ok()?;
+        doc.as_table()?;
+        out.push(doc);
+    }
+    if out.is_empty() { None } else { Some(out) }
+}
+
+fn record_matches_trial_key(rec: &DocValue, r: &ObservedTrialRow) -> bool {
+    let project_ok =
+        rec.get("project").and_then(DocValue::as_str).map(str::trim) == Some(r.project.trim());
+    let root_ok = rec
+        .get("root_task")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        == Some(r.root_task.trim());
+    let seed_ok = rec
+        .get("seed")
+        .and_then(DocValue::as_i64)
+        .and_then(|v| u64::try_from(v).ok())
+        == Some(r.seed);
+    let arm_ok = rec.get("arm").and_then(DocValue::as_str).map(str::trim) == Some(r.arm.trim());
+    project_ok && root_ok && seed_ok && arm_ok
+}
+
+fn verify_evidence_content_for_row(
+    records: Option<&[DocValue]>,
+    r: &ObservedTrialRow,
+    reviewer: &str,
+) -> CoreResult<bool> {
+    let Some(records) = records else {
+        // File bytes verified, but file is not structured JSON/JSONL trial records.
+        return Ok(false);
+    };
+    let matching: Vec<&DocValue> = records
+        .iter()
+        .filter(|rec| record_matches_trial_key(rec, r))
+        .collect();
+    if matching.is_empty() {
+        // File bytes verified (e.g. `{}` empty JSON or log without this trial key) ->
+        // MUST downgrade to UNVERIFIED_STATS_ONLY, NEVER CONFIRMED_GAIN (`TV-11`).
+        return Ok(false);
+    }
+    if matching.len() > 1 {
+        return Err(CoreError::ArtifactVerify(
+            "EVIDENCE_DUPLICATE_RECORD (TV-11): multiple on-disk evidence records match the same trial key",
+        ));
+    }
+    let rec = matching[0];
+    if rec.get("sealed_leak_marker").and_then(DocValue::as_bool) == Some(true) {
+        return Err(CoreError::ArtifactVerify(
+            "HOLDOUT_EXPOSED (B10): on-disk evidence record carries sealed_leak_marker=true",
+        ));
+    }
+
+    let s_val = rec.get("success").and_then(DocValue::as_bool);
+    let ok_val = rec.get("ok").and_then(DocValue::as_bool);
+    if let (Some(a), Some(b)) = (s_val, ok_val) {
+        if a != b {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_CONTENT_MISMATCH (TV-11): on-disk evidence record has conflicting success and ok values",
+            ));
+        }
+    }
+    let ev_success = s_val.or(ok_val);
+    if let Some(ev_ok) = ev_success {
+        if Some(ev_ok) != r.success {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_CONTENT_MISMATCH (TV-11): inline row success contradicts on-disk evidence record",
+            ));
+        }
+    }
+
+    let ev_status = rec
+        .get("status")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(st) = ev_status {
+        if !st.eq_ignore_ascii_case("completed") {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_CONTENT_MISMATCH (TV-11): on-disk evidence record status is not completed",
+            ));
+        }
+    }
+
+    let ev_runner = rec
+        .get("runner")
+        .or_else(|| rec.get("runner_id"))
+        .or_else(|| rec.get("executor_id"))
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(rn) = ev_runner {
+        if rn == reviewer {
+            return Err(CoreError::ArtifactVerify(
+                "SELF_REVIEW: reviewer cannot equal on-disk evidence runner",
+            ));
+        }
+        if rn != r.runner.trim() {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_CONTENT_MISMATCH (TV-11): on-disk evidence runner disagrees with observed row",
+            ));
+        }
+    }
+
+    let ev_proposer = rec
+        .get("proposer")
+        .or_else(|| rec.get("proposer_id"))
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(pr) = ev_proposer {
+        if pr == reviewer {
+            return Err(CoreError::ArtifactVerify(
+                "SELF_REVIEW: reviewer cannot equal on-disk evidence proposer",
+            ));
+        }
+        if pr != r.proposer.trim() {
+            return Err(CoreError::ArtifactVerify(
+                "EVIDENCE_CONTENT_MISMATCH (TV-11): on-disk evidence proposer disagrees with observed row",
+            ));
+        }
+    }
+
+    Ok(ev_success.is_some() && ev_status.is_some() && ev_runner.is_some() && ev_proposer.is_some())
+}
+
+fn load_cached_evidence_file<'a>(
+    full: &Path,
+    cache: &'a mut BTreeMap<PathBuf, CachedEvidenceFile>,
+) -> CoreResult<&'a CachedEvidenceFile> {
+    if !cache.contains_key(full) {
+        let bytes = fs::read(full)
+            .map_err(|e| CoreError::IoError(format!("read evidence {}: {e}", full.display())))?;
+        let sha = sha256_hex(&bytes);
+        let parsed = parse_evidence_trial_records(&bytes);
+        cache.insert(full.to_path_buf(), (sha, parsed));
+    }
+    cache
+        .get(full)
+        .ok_or(CoreError::ArtifactVerify("evidence cache lookup failed"))
+}
+
 fn verify_row_evidence_on_disk(
     r: &ObservedTrialRow,
+    reviewer: &str,
     evidence_root: Option<&Path>,
+    cache: &mut BTreeMap<PathBuf, CachedEvidenceFile>,
 ) -> CoreResult<bool> {
     let ev_ref = r.evidence_ref.trim();
     let expected_sha = r
@@ -1090,9 +1286,7 @@ fn verify_row_evidence_on_disk(
                 "EVIDENCE_MISSING: referenced evidence file does not exist on disk",
             ));
         }
-        let bytes = fs::read(&full)
-            .map_err(|e| CoreError::IoError(format!("read evidence {}: {e}", full.display())))?;
-        let actual_sha = sha256_hex(&bytes);
+        let (actual_sha, parsed) = load_cached_evidence_file(&full, cache)?;
         let exp = expected_sha.ok_or(CoreError::ArtifactVerify(
             "EVIDENCE_DIGEST_MISSING: on-disk evidence verification requires evidence_sha256",
         ))?;
@@ -1101,7 +1295,7 @@ fn verify_row_evidence_on_disk(
                 "EVIDENCE_DIGEST_MISMATCH: on-disk evidence SHA-256 disagrees with row evidence_sha256",
             ));
         }
-        return Ok(true);
+        return verify_evidence_content_for_row(parsed.as_deref(), r, reviewer);
     }
 
     if looks_like_disk_path(ev_ref) {
@@ -1112,16 +1306,18 @@ fn verify_row_evidence_on_disk(
                 "EVIDENCE_MISSING: referenced filesystem evidence file does not exist on disk",
             ));
         }
-        let bytes = fs::read(full)
-            .map_err(|e| CoreError::IoError(format!("read evidence {}: {e}", full.display())))?;
+        let (actual_sha, parsed) = load_cached_evidence_file(full, cache)?;
         if let Some(exp) = expected_sha {
-            if sha256_hex(&bytes) != exp {
+            if actual_sha != exp {
                 return Err(CoreError::ArtifactVerify(
                     "EVIDENCE_DIGEST_MISMATCH: filesystem evidence SHA-256 mismatch",
                 ));
             }
-            return Ok(true);
+            return verify_evidence_content_for_row(parsed.as_deref(), r, reviewer);
         }
+        // Without a digest, still fail closed on explicit content contradiction, but never upgrade
+        // to verified on-disk evidence.
+        let _ = verify_evidence_content_for_row(parsed.as_deref(), r, reviewer)?;
         return Ok(false);
     }
 
@@ -1168,6 +1364,7 @@ pub fn evaluate_independent_review_with_evidence(
     }
 
     let mut observed_map: BTreeMap<ExpectedTrialKey, bool> = BTreeMap::new();
+    let mut evidence_cache: BTreeMap<PathBuf, CachedEvidenceFile> = BTreeMap::new();
     let mut all_evidence_verified = !observed_rows.is_empty();
     for r in observed_rows {
         // B10: sealed leakage marker rejection!
@@ -1201,8 +1398,8 @@ pub fn evaluate_independent_review_with_evidence(
                 "SELF_REVIEW: reviewer cannot equal runner or proposer",
             ));
         }
-        // TV-11: Verify disk evidence file & SHA-256 when evidence_root or disk path is supplied!
-        if !verify_row_evidence_on_disk(r, evidence_root)? {
+        // TV-11: Verify disk evidence file SHA-256 AND parse per-trial record content!
+        if !verify_row_evidence_on_disk(r, rev, evidence_root, &mut evidence_cache)? {
             all_evidence_verified = false;
         }
         let key = ExpectedTrialKey {
@@ -1283,7 +1480,7 @@ pub fn evaluate_independent_review_with_evidence(
     // Estimand 1: Row-weighted delta (pp).
     let row_weighted_delta_pp = (total_diff / (total_pairs as f64)) * 100.0;
 
-    // Estimand 2: Project-equal-weight delta (pp) — Spec §10.5 primary estimand!
+    // Estimand 2: Project-equal-weight delta (pp) -- Spec Sec. 10.5 primary estimand!
     let cluster_stats: Vec<(f64, usize, f64)> = by_project
         .values()
         .map(|ds| {

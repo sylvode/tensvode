@@ -19,6 +19,9 @@ use tensvode_optimizer_clip::{SingleRankAxisReducer, clip_grad_norm_orthogonal};
 use tensvode_optimizer_core::{SHARD_AXIS_REPLICATED, ShardedParamGrad};
 use tensvode_optimizer_state::ParamMomentState;
 use tensvode_trainer_amp::{AmpStepAction, DynamicLossScaler};
+use tensvode_trainer_checkpoint::sharded::{
+    ROUTER_HIT_COUNTS_U64_SLOT, ShardedSaveFaultPoint, ShardedSaveOutcome,
+};
 use tensvode_trainer_checkpoint::{
     CheckpointRestoreBinding, CheckpointTopology, ShardedCheckpointManifest,
     ShardedCheckpointState, hex_lower, sha256_bytes,
@@ -1296,13 +1299,7 @@ impl ModularSupernetTrainer {
         Ok(())
     }
 
-    /// Saves full supernet state (params, moments, active steps, scaler, sampler cursor,
-    /// router stats/masks, ALL RNGs) atomically via [`ShardedCheckpointManifest`].
-    pub fn save_supernet_snapshot(
-        &self,
-        dir: &Path,
-        max_shard_bytes: usize,
-    ) -> CoreResult<ShardedCheckpointManifest> {
+    fn build_checkpoint_state(&self) -> ShardedCheckpointState {
         let mut alias_table = BTreeMap::new();
         for (&pid, role) in &self.roles {
             alias_table.insert(pid, (pid, format!("{role:?}")));
@@ -1317,13 +1314,6 @@ impl ModularSupernetTrainer {
                 },
             );
         }
-        let mut pb_weights = BTreeMap::new();
-        pb_weights.insert(
-            "router_hit_counts".to_string(),
-            (0..self.num_experts)
-                .map(|e| self.router_hit_counts.get(&e).copied().unwrap_or(0) as f32)
-                .collect(),
-        );
         let rng_streams = BTreeMap::from([
             ("sampler".to_string(), self.rng.sampler.raw_state()),
             ("dropout".to_string(), self.rng.dropout.raw_state()),
@@ -1331,7 +1321,7 @@ impl ModularSupernetTrainer {
             ("init".to_string(), self.rng.init.raw_state()),
         ]);
 
-        let state = ShardedCheckpointState {
+        ShardedCheckpointState {
             global_step: self.global_step,
             graph_digest: self.graph_digest.clone(),
             plan_digest: self.plan_digest.clone(),
@@ -1349,10 +1339,48 @@ impl ModularSupernetTrainer {
             sampler_cursor: self.sampler_cursor,
             sampler_permutation: self.sampler_permutation.clone(),
             router_subnet_masks: self.subnet_masks_history.clone(),
-            predictor_bridge_weights: pb_weights,
+            predictor_bridge_weights: BTreeMap::new(),
             rng_streams,
-        };
+            router_hit_counts: self.router_hit_counts.clone(),
+        }
+    }
+
+    /// Saves full supernet state (params, moments, active steps, scaler, sampler cursor,
+    /// lossless `u64` router hit counts, masks, ALL RNGs) atomically via [`ShardedCheckpointManifest`].
+    pub fn save_supernet_snapshot(
+        &self,
+        dir: &Path,
+        max_shard_bytes: usize,
+    ) -> CoreResult<ShardedCheckpointManifest> {
+        let state = self.build_checkpoint_state();
         ShardedCheckpointManifest::save_sharded_atomic(&state, dir, max_shard_bytes)
+    }
+
+    /// Saves full supernet state atomically and returns a structured [`ShardedSaveOutcome`]
+    /// distinguishing `CommittedDurable` from `PointerSwitchedDurabilityUnconfirmed` (`TV-02`).
+    pub fn save_supernet_snapshot_detailed(
+        &self,
+        dir: &Path,
+        max_shard_bytes: usize,
+    ) -> CoreResult<ShardedSaveOutcome> {
+        let state = self.build_checkpoint_state();
+        ShardedCheckpointManifest::save_sharded_atomic_detailed(&state, dir, max_shard_bytes)
+    }
+
+    /// Fault-injectable supernet snapshot save for crash-consistency and durability verification (`TV-02`).
+    pub fn save_supernet_snapshot_with_fault(
+        &self,
+        dir: &Path,
+        max_shard_bytes: usize,
+        fault: Option<&ShardedSaveFaultPoint>,
+    ) -> CoreResult<ShardedSaveOutcome> {
+        let state = self.build_checkpoint_state();
+        ShardedCheckpointManifest::save_sharded_atomic_detailed_with_fault(
+            &state,
+            dir,
+            max_shard_bytes,
+            fault,
+        )
     }
 
     /// Restores full supernet state from a verified sharded checkpoint directory!
@@ -1363,7 +1391,7 @@ impl ModularSupernetTrainer {
             &self.dataset_digest,
             self.topology,
         );
-        let (_manifest, st) = ShardedCheckpointManifest::load_sharded_verified(dir, &binding)?;
+        let (manifest, st) = ShardedCheckpointManifest::load_sharded_verified(dir, &binding)?;
         self.global_step = st.global_step;
         self.params = st.master_weights;
         self.optimizer.moments.clear();
@@ -1384,11 +1412,23 @@ impl ModularSupernetTrainer {
         self.sampler_cursor = st.sampler_cursor;
         self.sampler_permutation = st.sampler_permutation;
         self.subnet_masks_history = st.router_subnet_masks;
-        if let Some(hits) = st.predictor_bridge_weights.get("router_hit_counts") {
-            self.router_hit_counts.clear();
-            for (e, &cnt) in hits.iter().enumerate() {
+        self.router_hit_counts.clear();
+        if manifest
+            .present_slots
+            .iter()
+            .any(|s| s == ROUTER_HIT_COUNTS_U64_SLOT)
+            || !st.router_hit_counts.is_empty()
+        {
+            for (e, cnt) in st.router_hit_counts {
+                if cnt > 0 {
+                    self.router_hit_counts.insert(e, cnt);
+                }
+            }
+        } else if let Some(legacy_hits) = st.predictor_bridge_weights.get("router_hit_counts") {
+            for (e, &cnt) in legacy_hits.iter().enumerate() {
                 if cnt > 0.0 {
-                    self.router_hit_counts.insert(e, cnt.round() as u64);
+                    self.router_hit_counts
+                        .insert(e, f64::from(cnt).round() as u64);
                 }
             }
         }

@@ -985,3 +985,360 @@ fn tv18_zero_layer_trace_rejected_and_resident_gpu_engine_blocks_empty_host_sess
 
     let _ = fs::remove_dir_all(&full_dir);
 }
+
+#[test]
+fn tv13_qwen4_hc_and_gdn_unified_contract_rejects_every_missing_tensor_across_all_three_entrypoints()
+ {
+    use crate::artifact_binder::ArtifactReadiness;
+    use crate::family_auto_adapter::auto_adapt_model_path;
+
+    let base_dir = temp_test_dir("tv13_hc_gdn_unified");
+    let full_dir = crate::qwen4_resident_wire::tests::write_full_hc_ple_qwen4exp("tv13_hc_gdn");
+    let full_gguf = full_dir.join("qwen4-full-hc-ple.gguf");
+
+    // Baseline valid full HC + GDN + PLE model passes ALL THREE entrypoints identically.
+    let pre_ok = preflight_qwen4_gguf_strict(&full_gguf).expect("valid strict preflight");
+    assert_eq!(pre_ok.components.hc_streams, 4);
+    assert!(pre_ok.components.hc_present);
+    assert_eq!(pre_ok.components.gdn_layers, 1);
+    assert_eq!(pre_ok.components.gqa_layers, 1);
+    assert_eq!(pre_ok.components.ple_layers, 1);
+    let adapt_ok = auto_adapt_model_path(&full_gguf).expect("valid family_auto_adapter");
+    assert!(adapt_ok.preflight_ok, "{:?}", adapt_ok.missing_tensors);
+    assert_eq!(adapt_ok.readiness, ArtifactReadiness::Executable);
+    let _open_ok =
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&full_gguf, Qwen4MemoryMode::FullResident)
+            .expect("valid strict CPU open");
+
+    let required_hc_and_gdn_tensors = [
+        // Output HC head
+        "output_hc_norm.weight",
+        "output_hc_down.weight",
+        "output_hc_up.weight",
+        // Layer 0 HC modules
+        "blk.0.hc_attn_norm.weight",
+        "blk.0.hc_attn_down_inject.weight",
+        "blk.0.hc_attn_up.weight",
+        "blk.0.hc_ffn_norm.weight",
+        "blk.0.hc_ffn_down_inject.weight",
+        "blk.0.hc_ffn_up.weight",
+        // Layer 1 HC modules
+        "blk.1.hc_attn_norm.weight",
+        "blk.1.hc_attn_down_inject.weight",
+        "blk.1.hc_attn_up.weight",
+        "blk.1.hc_ffn_norm.weight",
+        "blk.1.hc_ffn_down_inject.weight",
+        "blk.1.hc_ffn_up.weight",
+        // Layer 0 Gated DeltaNet
+        "blk.0.attn_qkv_gate.weight",
+        "blk.0.ssm_ba.weight",
+        "blk.0.ssm_conv1d.weight",
+        "blk.0.ssm_a",
+        "blk.0.ssm_dt.bias",
+        "blk.0.ssm_norm.weight",
+        "blk.0.ssm_out.weight",
+    ];
+
+    for missing_tensor in required_hc_and_gdn_tensors {
+        let mut_path = base_dir.join(format!("drop_{}.gguf", missing_tensor.replace('.', "_")));
+        clone_single_shard_with_mutation(&full_gguf, &mut_path, Some(missing_tensor), None, None);
+
+        // 1. preflight_qwen4_gguf_strict MUST reject and name exact missing tensor.
+        let pre_err = preflight_qwen4_gguf_strict(&mut_path)
+            .expect_err(&format!("preflight must reject missing `{missing_tensor}`"));
+        assert!(
+            pre_err.to_string().contains(missing_tensor),
+            "preflight error must name `{missing_tensor}`, got: {pre_err}"
+        );
+
+        // 2. open_with_mode_strict & open_with_mode_strict_cpu MUST reject identically.
+        let open_err =
+            Qwen4ExpGgufEngine::open_with_mode_strict(&mut_path, Qwen4MemoryMode::FullResident)
+                .expect_err(&format!(
+                    "open_with_mode_strict must reject missing `{missing_tensor}`"
+                ));
+        assert!(
+            open_err.to_string().contains(missing_tensor),
+            "open_with_mode_strict error must name `{missing_tensor}`, got: {open_err}"
+        );
+        let open_cpu_err =
+            Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&mut_path, Qwen4MemoryMode::FullResident)
+                .expect_err(&format!(
+                    "open_with_mode_strict_cpu must reject missing `{missing_tensor}`"
+                ));
+        assert!(
+            open_cpu_err.to_string().contains(missing_tensor),
+            "open_with_mode_strict_cpu error must name `{missing_tensor}`, got: {open_cpu_err}"
+        );
+
+        // 3. family_auto_adapter MUST reject consistently (`MetadataOnly`, exact missing tensor).
+        let adapt_rep = auto_adapt_model_path(&mut_path).expect("auto_adapt_model_path");
+        assert!(
+            !adapt_rep.preflight_ok,
+            "family_auto_adapter must fail preflight when `{missing_tensor}` is missing"
+        );
+        assert_eq!(
+            adapt_rep.readiness,
+            ArtifactReadiness::MetadataOnly,
+            "incomplete HC/GDN fixture (`{missing_tensor}`) must be MetadataOnly, got {:?}",
+            adapt_rep.readiness
+        );
+        assert!(
+            adapt_rep
+                .missing_tensors
+                .iter()
+                .any(|m| m.contains(missing_tensor)),
+            "family_auto_adapter missing_tensors must name `{missing_tensor}`, got: {:?}",
+            adapt_rep.missing_tensors
+        );
+    }
+
+    // 4. Non-strict open_with_mode records explicit degradation notices for missing HC/GDN parts.
+    for (tensor_name, expected_tag) in [
+        ("blk.0.hc_attn_norm.weight", "degraded_hc_layer"),
+        ("blk.0.ssm_ba.weight", "degraded_gdn_layer"),
+        ("blk.0.ssm_norm.weight", "degraded_gdn_layer"),
+    ] {
+        let mut_path = base_dir.join(format!("drop_{}.gguf", tensor_name.replace('.', "_")));
+        let eng =
+            Qwen4ExpGgufEngine::open_with_mode(&mut_path, Qwen4MemoryMode::StreamingExperts32Gb)
+                .expect("non-strict open should record degradation");
+        assert!(
+            eng.degraded_warnings()
+                .iter()
+                .any(|w| w.contains(expected_tag) && w.contains(tensor_name)),
+            "expected degradation warning `{expected_tag}` naming `{tensor_name}`, got: {:?}",
+            eng.degraded_warnings()
+        );
+    }
+
+    let _ = fs::remove_dir_all(&full_dir);
+    let _ = fs::remove_dir_all(&base_dir);
+}
+
+#[test]
+fn tv13_qwen4_split_hc_and_unfused_gdn_variants_consistent_across_all_three_entrypoints() {
+    use crate::artifact_binder::ArtifactReadiness;
+    use crate::family_auto_adapter::auto_adapt_model_path;
+    use tensvode_loader_gguf::GgufValue;
+
+    let base_dir = temp_test_dir("tv13_split_hc_unfused_gdn");
+    let valid_path = base_dir.join("split_hc_unfused_gdn.gguf");
+
+    let h = 16_usize;
+    let hc = 2_usize;
+    let hc_dim = h * hc;
+    let hc_lo = 8_usize;
+    let q_heads = 2_usize;
+    let kv_heads = 2_usize;
+    let hd = 8_usize;
+    let k_total = kv_heads * hd;
+    let v_total = q_heads * hd;
+    let conv_ch = 2 * k_total + v_total;
+    let conv_k = 4_usize;
+    let ffn_d = 8_usize;
+    let exps = 4_usize;
+    let vocab = 8_usize;
+
+    let mut w = GgufV3Writer::new();
+    w.add_metadata("general.architecture", GgufValue::Str("qwen4exp".into()));
+    w.add_metadata("qwen4exp.block_count", GgufValue::U32(1));
+    w.add_metadata("qwen4exp.embedding_length", GgufValue::U32(h as u32));
+    w.add_metadata("qwen4exp.hyper_connection.count", GgufValue::U32(hc as u32));
+    w.add_metadata(
+        "qwen4exp.attention.head_count",
+        GgufValue::U32(q_heads as u32),
+    );
+    w.add_metadata(
+        "qwen4exp.attention.head_count_kv",
+        GgufValue::U32(kv_heads as u32),
+    );
+    w.add_metadata("qwen4exp.attention.key_length", GgufValue::U32(hd as u32));
+    w.add_metadata(
+        "qwen4exp.expert_feed_forward_length",
+        GgufValue::U32(ffn_d as u32),
+    );
+    w.add_metadata("qwen4exp.expert_count", GgufValue::U32(exps as u32));
+    w.add_metadata("qwen4exp.expert_used_count", GgufValue::U32(2));
+    w.add_metadata("qwen4exp.context_length", GgufValue::U32(128));
+    let toks: Vec<GgufValue> = (0..vocab)
+        .map(|i| GgufValue::Str(format!("t{i}")))
+        .collect();
+    w.add_metadata("tokenizer.ggml.tokens", GgufValue::Array(toks));
+
+    w.add_f32_tensor("token_embd.weight", vec![h, vocab], &vec![0.1; h * vocab])
+        .unwrap();
+    w.add_f32_tensor("output_hc_norm.weight", vec![hc_dim], &vec![1.0; hc_dim])
+        .unwrap();
+    w.add_f32_tensor(
+        "output_hc_down.weight",
+        vec![hc_dim, hc_lo],
+        &vec![0.05; hc_dim * hc_lo],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "output_hc_up.weight",
+        vec![hc_lo, hc_dim],
+        &vec![0.05; hc_lo * hc_dim],
+    )
+    .unwrap();
+    w.add_f32_tensor("output.weight", vec![h, vocab], &vec![0.1; h * vocab])
+        .unwrap();
+
+    // Split HC (down + inject) for BOTH hc_attn and hc_ffn on blk.0
+    for kind in ["hc_attn", "hc_ffn"] {
+        w.add_f32_tensor(
+            format!("blk.0.{kind}_norm.weight"),
+            vec![hc_dim],
+            &vec![1.0; hc_dim],
+        )
+        .unwrap();
+        w.add_f32_tensor(
+            format!("blk.0.{kind}_down.weight"),
+            vec![hc_dim, hc_lo],
+            &vec![0.05; hc_dim * hc_lo],
+        )
+        .unwrap();
+        w.add_f32_tensor(
+            format!("blk.0.{kind}_inject.weight"),
+            vec![hc_dim, hc],
+            &vec![0.05; hc_dim * hc],
+        )
+        .unwrap();
+        w.add_f32_tensor(
+            format!("blk.0.{kind}_up.weight"),
+            vec![hc_lo, hc_dim],
+            &vec![0.05; hc_lo * hc_dim],
+        )
+        .unwrap();
+    }
+    // Unfused GDN (`attn_qkv` + `attn_gate` + `ssm_alpha` + `ssm_beta` + conv1d + decay + norm + out)
+    w.add_f32_tensor(
+        "blk.0.attn_qkv.weight",
+        vec![h, conv_ch],
+        &vec![0.02; h * conv_ch],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.attn_gate.weight",
+        vec![h, v_total],
+        &vec![0.02; h * v_total],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ssm_alpha.weight",
+        vec![h, q_heads],
+        &vec![0.02; h * q_heads],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ssm_beta.weight",
+        vec![h, q_heads],
+        &vec![0.02; h * q_heads],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ssm_conv1d.weight",
+        vec![conv_k, conv_ch],
+        &vec![0.02; conv_k * conv_ch],
+    )
+    .unwrap();
+    w.add_f32_tensor("blk.0.ssm_a", vec![q_heads], &vec![-0.5; q_heads])
+        .unwrap();
+    w.add_f32_tensor("blk.0.ssm_dt.bias", vec![q_heads], &vec![0.1; q_heads])
+        .unwrap();
+    w.add_f32_tensor("blk.0.ssm_norm.weight", vec![hd], &vec![1.0; hd])
+        .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ssm_out.weight",
+        vec![v_total, h],
+        &vec![0.02; v_total * h],
+    )
+    .unwrap();
+
+    // MoE + shared expert
+    w.add_f32_tensor(
+        "blk.0.ffn_gate_inp.weight",
+        vec![h, exps],
+        &vec![0.05; h * exps],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_gate_exps.weight",
+        vec![h, ffn_d, exps],
+        &vec![0.02; h * ffn_d * exps],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_up_exps.weight",
+        vec![h, ffn_d, exps],
+        &vec![0.02; h * ffn_d * exps],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_down_exps.weight",
+        vec![ffn_d, h, exps],
+        &vec![0.02; ffn_d * h * exps],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_gate_shexp.weight",
+        vec![h, ffn_d],
+        &vec![0.02; h * ffn_d],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_up_shexp.weight",
+        vec![h, ffn_d],
+        &vec![0.02; h * ffn_d],
+    )
+    .unwrap();
+    w.add_f32_tensor(
+        "blk.0.ffn_down_shexp.weight",
+        vec![ffn_d, h],
+        &vec![0.02; ffn_d * h],
+    )
+    .unwrap();
+    w.add_f32_tensor("blk.0.ffn_gate_inp_shexp.weight", vec![h], &vec![0.02; h])
+        .unwrap();
+    fs::write(&valid_path, w.serialize().unwrap()).unwrap();
+
+    // Valid split-HC + unfused-GDN passes ALL THREE entrypoints!
+    assert!(preflight_qwen4_gguf_strict(&valid_path).is_ok());
+    assert!(
+        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&valid_path, Qwen4MemoryMode::FullResident)
+            .is_ok()
+    );
+    let rep = auto_adapt_model_path(&valid_path).unwrap();
+    assert!(rep.preflight_ok, "{:?}", rep.missing_tensors);
+    assert_eq!(rep.readiness, ArtifactReadiness::Executable);
+
+    // Dropping ANY split HC or unfused GDN companion tensor rejects consistently across ALL THREE!
+    for drop_name in [
+        "blk.0.hc_attn_down.weight",
+        "blk.0.hc_attn_inject.weight",
+        "blk.0.attn_gate.weight",
+        "blk.0.ssm_alpha.weight",
+        "blk.0.ssm_beta.weight",
+    ] {
+        let mut_path = base_dir.join(format!("drop_{}.gguf", drop_name.replace('.', "_")));
+        clone_single_shard_with_mutation(&valid_path, &mut_path, Some(drop_name), None, None);
+
+        let pe = preflight_qwen4_gguf_strict(&mut_path).unwrap_err();
+        assert!(pe.to_string().contains(drop_name), "got: {pe}");
+        let oe =
+            Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&mut_path, Qwen4MemoryMode::FullResident)
+                .unwrap_err();
+        assert!(oe.to_string().contains(drop_name), "got: {oe}");
+        let ar = auto_adapt_model_path(&mut_path).unwrap();
+        assert!(!ar.preflight_ok);
+        assert_eq!(ar.readiness, ArtifactReadiness::MetadataOnly);
+        assert!(
+            ar.missing_tensors.iter().any(|m| m.contains(drop_name)),
+            "expected `{drop_name}` in {:?}",
+            ar.missing_tensors
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base_dir);
+}

@@ -2,7 +2,6 @@
 //! and live concurrent Metal multi-slot shared-weight batch coalescing (`Qwen4ServeBatcher`).
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,7 +18,7 @@ use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
 use super::{
     BackendGenerateOutput, ChatMessage, JsonValue, ServeBackend, ServerState, ToolCallSpec,
     parse_json, parse_tool_call_json, render_inkling2_chat_prompt, render_qwen4_chat_prompt,
-    write_http_response, write_json_error, write_json_string,
+    route_admission, write_http_response, write_json_error, write_json_string,
 };
 
 pub(super) fn validate_json_schema_node(v: &JsonValue) -> Result<(), String> {
@@ -446,13 +445,6 @@ fn parse_string_or_array(v: &JsonValue, field: &str) -> Result<Vec<String>, Stri
     }
 }
 
-fn finish_reason_openai(reason: &str) -> &'static str {
-    match reason {
-        "Eos" | "Stop" | "StopSequence" => "stop",
-        _ => "length",
-    }
-}
-
 /// Handles `POST /v1/completions` (both non-streaming JSON and SSE streaming).
 pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8]) {
     let Ok(body_str) = std::str::from_utf8(raw_body) else {
@@ -493,16 +485,11 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_output_cap = state
-        .active_payload()
-        .backend
-        .context_length()
-        .clamp(1, 32_768);
     let max_tokens = root
         .get("max_tokens")
         .and_then(JsonValue::as_usize)
         .unwrap_or(128)
-        .clamp(1, max_output_cap);
+        .max(1);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -515,6 +502,8 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let priority = route_admission::parse_request_priority(&root);
+    let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
     let mut stop = Vec::new();
     if let Some(sv) = root.get("stop") {
         if let Some(s) = sv.as_str() {
@@ -546,8 +535,34 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
                 return;
             }
         };
+    let rendered_prompts: Vec<&str> = if stream_mode {
+        vec![prompts[0].as_str()]
+    } else {
+        prompts.iter().map(String::as_str).collect()
+    };
+    for p in &rendered_prompts {
+        let _ = state
+            .compose_hotswap
+            .observe_isolated_prefix(&compose_prov, p);
+    }
     let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(mut admission) = route_admission::AdmittedHttpInference::admit_or_write_error(
+        stream,
+        state,
+        &snap.backend,
+        route_admission::HttpInferenceAdmissionRequest {
+            request_id: req_seq,
+            isolation_domain: compose_prov.isolation_domain_id,
+            shared_prefix: String::new(),
+            rendered_prompts: &rendered_prompts,
+            max_new_tokens_per_prompt: max_tokens,
+            priority,
+            queue_timeout_ms,
+        },
+    ) else {
+        return;
+    };
     let cmpl_id = format!("cmpl-tv-{req_seq}");
     let created = unix_now_secs();
     let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature)
@@ -555,65 +570,24 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
     opts.stop_sequences = stop;
 
     if stream_mode {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(hdr.as_bytes());
-        let _ = stream.flush();
-        let prompt = &prompts[0];
-        let mut write_failed = false;
-        let mut on_delta = |delta: &str| -> CoreResult<()> {
-            if delta.is_empty() {
-                return Ok(());
-            }
-            let mut chunk = String::from("data: {\"id\":");
-            write_json_string(&mut chunk, &cmpl_id);
-            chunk.push_str(",\"object\":\"text_completion\",\"created\":");
-            chunk.push_str(&created.to_string());
-            chunk.push_str(",\"model\":");
-            write_json_string(&mut chunk, model_name);
-            chunk.push_str(",\"choices\":[{\"text\":");
-            write_json_string(&mut chunk, delta);
-            chunk.push_str(",\"index\":0,\"finish_reason\":null}]}\n\n");
-            if stream.write_all(chunk.as_bytes()).is_err() || stream.flush().is_err() {
-                write_failed = true;
-                return Err(CoreError::IoError("SSE client disconnected".to_string()));
-            }
-            Ok(())
-        };
-        match snap.backend.generate_with_callback_and_domain(
-            prompt,
-            &[],
+        route_admission::stream_completions_sse(
+            stream,
+            &snap.backend,
+            &prompts[0],
             &opts,
             req_seq,
             compose_prov.isolation_domain_id,
-            Some(&mut on_delta),
-        ) {
-            Ok(out) => {
-                let mut fin = String::from("data: {\"id\":");
-                write_json_string(&mut fin, &cmpl_id);
-                fin.push_str(",\"object\":\"text_completion\",\"created\":");
-                fin.push_str(&created.to_string());
-                fin.push_str(",\"model\":");
-                write_json_string(&mut fin, model_name);
-                fin.push_str(",\"choices\":[{\"text\":\"\",\"index\":0,\"finish_reason\":");
-                write_json_string(&mut fin, finish_reason_openai(out.finish_reason));
-                fin.push_str("}]}\n\ndata: [DONE]\n\n");
-                let _ = stream.write_all(fin.as_bytes());
-                let _ = stream.flush();
-            }
-            Err(e) if !write_failed => {
-                let mut err_sse = String::from("data: {\"error\":{\"message\":");
-                write_json_string(&mut err_sse, &e.to_string());
-                err_sse.push_str(",\"type\":\"server_error\"}}\n\ndata: [DONE]\n\n");
-                let _ = stream.write_all(err_sse.as_bytes());
-                let _ = stream.flush();
-            }
-            Err(_) => {}
-        }
+            &cmpl_id,
+            created,
+            model_name,
+            &mut admission,
+        );
         return;
     }
 
     let mut prompt_tokens_total = 0_usize;
     let mut comp_tokens_total = 0_usize;
+    let mut restored_prefix_total = 0_usize;
     let mut choices_json = String::from("[");
     for (idx, prompt) in prompts.iter().enumerate() {
         let out = match state.generate_batched_or_single_on_snap(
@@ -638,6 +612,7 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         };
         prompt_tokens_total = prompt_tokens_total.saturating_add(out.prompt_tokens);
         comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
+        restored_prefix_total = restored_prefix_total.saturating_add(out.restored_prefix);
         let full_text = if echo {
             format!("{prompt}{}", out.text)
         } else {
@@ -651,10 +626,18 @@ pub(super) fn handle_completions(stream: &mut TcpStream, state: &ServerState, ra
         choices_json.push_str(&format!(
             ",\"index\":{idx},\"logprobs\":null,\"finish_reason\":"
         ));
-        write_json_string(&mut choices_json, finish_reason_openai(out.finish_reason));
+        write_json_string(
+            &mut choices_json,
+            route_admission::finish_reason_openai(out.finish_reason),
+        );
         choices_json.push('}');
     }
     choices_json.push(']');
+    admission.settle_once(
+        prompt_tokens_total,
+        comp_tokens_total,
+        restored_prefix_total,
+    );
 
     let mut body = String::from("{\"id\":");
     write_json_string(&mut body, &cmpl_id);
@@ -905,21 +888,23 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_output_cap = state
-        .active_payload()
-        .backend
-        .context_length()
-        .clamp(1, 32_768);
     let max_tokens = root
         .get("max_output_tokens")
         .or_else(|| root.get("max_tokens"))
         .and_then(JsonValue::as_usize)
         .unwrap_or(256)
-        .clamp(1, max_output_cap);
+        .max(1);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
         .map_or(0.0_f32, |v| (v as f32).max(0.0));
+    let stream_mode = root
+        .get("stream")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let enable_thinking = route_admission::parse_enable_thinking(&root);
+    let priority = route_admission::parse_request_priority(&root);
+    let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
 
     let iso_domain_req = root
         .get("tensvode_isolation_domain")
@@ -941,14 +926,54 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         };
     let prompt = match &snap_resp.backend {
         ServeBackend::Inkling2(_) => render_inkling2_chat_prompt(&messages),
-        _ => render_qwen4_chat_prompt(&messages, &[]),
+        _ => apply_enable_thinking(render_qwen4_chat_prompt(&messages, &[]), enable_thinking),
     };
+    let _ = state
+        .compose_hotswap
+        .observe_isolated_prefix(&compose_prov, &prompt);
     let cache_ctx_digest = state.qwen4_cache_context_digest(&snap_resp, &compose_prov);
     let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
+    let rendered_prompts = [prompt.as_str()];
+    let Some(mut admission) = route_admission::AdmittedHttpInference::admit_or_write_error(
+        stream,
+        state,
+        &snap_resp.backend,
+        route_admission::HttpInferenceAdmissionRequest {
+            request_id: req_seq,
+            isolation_domain: compose_prov.isolation_domain_id,
+            shared_prefix: super::extract_shared_prefix(&messages, &[]),
+            rendered_prompts: &rendered_prompts,
+            max_new_tokens_per_prompt: max_tokens,
+            priority,
+            queue_timeout_ms,
+        },
+    ) else {
+        return;
+    };
     let mut opts = Qwen4GenerateOptions::new(max_tokens, temperature)
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     opts.json_grammar = json_grammar;
     opts.json_schema = json_schema;
+
+    let resp_id = format!("resp-tv-{req_seq}");
+    let msg_id = format!("msg-tv-{req_seq}");
+    let created = unix_now_secs();
+    if stream_mode {
+        route_admission::stream_responses_sse(
+            stream,
+            &snap_resp.backend,
+            &prompt,
+            &opts,
+            req_seq,
+            compose_prov.isolation_domain_id,
+            &resp_id,
+            &msg_id,
+            created,
+            model_name,
+            &mut admission,
+        );
+        return;
+    }
 
     let out = match state.generate_batched_or_single_on_snap(
         &snap_resp,
@@ -958,7 +983,10 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         req_seq,
         compose_prov.isolation_domain_id,
     ) {
-        Ok(v) => v,
+        Ok(v) => {
+            admission.settle_once(v.prompt_tokens, v.completion_tokens, v.restored_prefix);
+            v
+        }
         Err(e) => {
             write_json_error(
                 stream,
@@ -971,29 +999,7 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
         }
     };
 
-    let resp_id = format!("resp-tv-{req_seq}");
-    let msg_id = format!("msg-tv-{req_seq}");
-    let created = unix_now_secs();
-    let mut body = String::from("{\"id\":");
-    write_json_string(&mut body, &resp_id);
-    body.push_str(",\"object\":\"response\",\"created_at\":");
-    body.push_str(&created.to_string());
-    body.push_str(",\"status\":\"completed\",\"model\":");
-    write_json_string(&mut body, model_name);
-    body.push_str(",\"output\":[{\"id\":");
-    write_json_string(&mut body, &msg_id);
-    body.push_str(
-        ",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":",
-    );
-    write_json_string(&mut body, &out.text);
-    body.push_str(",\"annotations\":[]}]}],\"output_text\":");
-    write_json_string(&mut body, &out.text);
-    body.push_str(&format!(
-        ",\"usage\":{{\"input_tokens\":{},\"output_tokens\":{},\"total_tokens\":{}}}}}",
-        out.prompt_tokens,
-        out.completion_tokens,
-        out.prompt_tokens.saturating_add(out.completion_tokens)
-    ));
+    let body = route_admission::format_responses_json(&resp_id, &msg_id, created, model_name, &out);
     write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
 }
 
@@ -1001,7 +1007,7 @@ pub(super) fn handle_responses(stream: &mut TcpStream, state: &ServerState, raw_
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::TcpListener;
 
     fn send_http(addr: std::net::SocketAddr, req: &str) -> String {

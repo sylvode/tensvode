@@ -126,6 +126,21 @@ RESULT_SUMMARY_RE = re.compile(
     r"^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;",
     re.MULTILINE,
 )
+RUNNING_COUNT_RE = re.compile(r"^running\s+(\d+)\s+tests?\b")
+CARGO_BANNER_UNIT_RE = re.compile(r"^\s*Running\s+unittests\s+(\S+)\s+\(([^)]+)\)\s*$")
+CARGO_BANNER_BIN_RE = re.compile(r"^\s*Running\s+(\S+\.rs)\s+\(([^)]+)\)\s*$")
+CARGO_BANNER_DOCTEST_RE = re.compile(r"^\s*Doc-tests\s+([A-Za-z0-9_\-]+)\s*$")
+CARGO_BUILD_PKG_RE = re.compile(r"/build/([^/]+)/[0-9a-fA-F]{8,}/out/")
+CARGO_BIN_HASH_SUFFIX_RE = re.compile(r"-[0-9a-fA-F]{8,}$")
+CARGO_REPO_URL_RE = re.compile(r'^\s*repository\s*=\s*"([^"]+)"', re.MULTILINE)
+NODE_EXPECTED_BACKEND: dict[str, str] = {
+    "V01": "cpu", "V02": "cpu", "V03": "metal", "V04": "cuda",
+    "V05": "cuda_multi_gpu", "V06": "cpu", "V07": "cpu", "V08": "cpu",
+}
+NODE_ALL_CHECKS: dict[str, list[dict[str, Any]]] = {
+    "V01": V01_CHECKS, "V02": V02_CORE_CHECKS, "V03": V03_METAL_CHECKS, "V04": V04_CUDA_CHECKS,
+    "V05": V05_MULTI_GPU_CHECKS, "V06": V06_CHECKS, "V07": V07_CHECKS, "V08": V08_CHECKS,
+}
 
 # Minimal SM70 PTX 7.8 2x2 FP32 GEMM probe kernel (matches cuda-kernels tv_gemm_splitk_f32 ABI).
 PTX_PROBE_MATMUL_F32 = (
@@ -177,6 +192,202 @@ def run_cmd(cmd: list[str], cwd: Path) -> tuple[int, str, str, float]:
     return proc.returncode, proc.stdout, proc.stderr, time.monotonic() - t0
 
 
+def run_cmd_merged(cmd: list[str], cwd: Path) -> tuple[int, str, float]:
+    """Run command with stderr merged into stdout so Cargo Running banners directly precede test blocks."""
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    return proc.returncode, proc.stdout, time.monotonic() - t0
+
+
+def detect_repo_id(repo: Path) -> str:
+    """Detect canonical repository name (e.g. 'tensvode') from Cargo.toml, git origin, or dir name."""
+    cargo_toml = repo / "Cargo.toml"
+    if cargo_toml.is_file():
+        m = CARGO_REPO_URL_RE.search(cargo_toml.read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            seg = m.group(1).rstrip("/").rsplit("/", 1)[-1]
+            if seg.endswith(".git"):
+                seg = seg[:-4]
+            if seg:
+                return seg
+    rc, origin, _, _ = run_cmd(["git", "remote", "get-url", "origin"], repo)
+    if rc == 0 and origin.strip():
+        seg = origin.strip().rstrip("/").rsplit("/", 1)[-1]
+        if seg.endswith(".git"):
+            seg = seg[:-4]
+        if seg:
+            return seg
+    return repo.name
+
+
+def _single_command_package(command: list[str] | None) -> str | None:
+    """Return the sole `-p`/`--package` arg from a single cargo command, or None if 0, >1, or chained."""
+    if not isinstance(command, list) or "&&" in command:
+        return None
+    pkgs: list[str] = []
+    i = 0
+    while i < len(command):
+        tok = command[i]
+        if tok in ("-p", "--package") and i + 1 < len(command):
+            pkgs.append(str(command[i + 1]))
+            i += 2
+            continue
+        if isinstance(tok, str) and tok.startswith("--package="):
+            pkgs.append(tok.split("=", 1)[1])
+        i += 1
+    return pkgs[0] if len(pkgs) == 1 else None
+
+
+def _parse_cargo_banner_line(line: str, single_cmd_pkg: str | None = None) -> tuple[str, str] | None:
+    """Parse Cargo test binary banner line into `(package, target)`, or None if not a banner."""
+    m_unit = CARGO_BANNER_UNIT_RE.match(line)
+    if m_unit:
+        src_path = m_unit.group(1).replace("\\", "/")
+        bin_path = m_unit.group(2).replace("\\", "/")
+        if src_path == "src/lib.rs" or src_path.endswith("/src/lib.rs") or src_path == "lib.rs":
+            target = "lib"
+        elif src_path == "src/main.rs" or src_path.endswith("/src/main.rs"):
+            target = "src/main.rs"
+        else:
+            target = src_path
+        m_build = CARGO_BUILD_PKG_RE.search(bin_path)
+        if m_build:
+            return m_build.group(1), target
+        stem = bin_path.rsplit("/", 1)[-1]
+        if stem.endswith(".exe"):
+            stem = stem[:-4]
+        stem = CARGO_BIN_HASH_SUFFIX_RE.sub("", stem)
+        if target == "lib" and stem:
+            return stem.replace("_", "-"), target
+        if single_cmd_pkg:
+            return single_cmd_pkg, target
+        return (stem.replace("_", "-") if stem else ""), target
+
+    m_bin = CARGO_BANNER_BIN_RE.match(line)
+    if m_bin:
+        src_path = m_bin.group(1).replace("\\", "/")
+        bin_path = m_bin.group(2).replace("\\", "/")
+        target = ("tests/" + src_path.split("/tests/", 1)[1]) if "/tests/" in src_path else src_path
+        m_build = CARGO_BUILD_PKG_RE.search(bin_path)
+        if m_build:
+            return m_build.group(1), target
+        if single_cmd_pkg:
+            return single_cmd_pkg, target
+        return "", target
+
+    m_doc = CARGO_BANNER_DOCTEST_RE.match(line)
+    if m_doc:
+        return m_doc.group(1).replace("_", "-"), "doctest"
+    return None
+
+
+def _parse_interleaved_cargo_records(
+    text: str, single_cmd_pkg: str | None,
+) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], int, int]:
+    """3-state parser (IDLE -> LISTING -> OUTPUT -> IDLE) binding Cargo banners to test outcomes."""
+    passed: set[tuple[str, str, str]] = set()
+    failed: set[tuple[str, str, str]] = set()
+    state = "IDLE"
+    current_banner: tuple[str, str] | None = None
+    unattributed = 0
+    line_executed = 0
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        stripped = line.strip()
+        if state == "IDLE":
+            banner = _parse_cargo_banner_line(line, single_cmd_pkg)
+            if banner is not None:
+                current_banner = banner
+                continue
+            if RUNNING_COUNT_RE.match(line):
+                state = "LISTING"
+                continue
+        elif state == "LISTING":
+            if stripped in ("successes:", "failures:"):
+                state = "OUTPUT"
+                continue
+            if RESULT_SUMMARY_RE.match(line):
+                state = "IDLE"
+                current_banner = None
+                continue
+            m_test = TEST_LINE_RE.match(line)
+            if m_test and m_test.group(2) in ("ok", "FAILED"):
+                tid, outcome = m_test.group(1), m_test.group(2)
+                line_executed += 1
+                pkg, tgt = current_banner if current_banner is not None else ("", "")
+                if not pkg or not tgt:
+                    unattributed += 1
+                (passed if outcome == "ok" else failed).add((pkg, tgt, tid))
+        elif state == "OUTPUT":
+            if RESULT_SUMMARY_RE.match(line):
+                state = "IDLE"
+                current_banner = None
+    summary_executed = sum(int(m.group(1)) + int(m.group(2)) for m in RESULT_SUMMARY_RE.finditer(text))
+    return passed, failed, max(summary_executed, line_executed), unattributed
+
+
+def parse_cargo_test_records(
+    raw_log_text: str, command: list[str] | None = None,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]], int, int]:
+    """Parse `(package, target, test_id)` records from interleaved OR split-STDERR cargo test logs."""
+    single_cmd_pkg = _single_command_package(command)
+    if "\n--- STDERR ---\n" in raw_log_text:
+        stdout_part, stderr_part = raw_log_text.split("\n--- STDERR ---\n", 1)
+        if any(_parse_cargo_banner_line(ln, single_cmd_pkg) is not None for ln in stdout_part.splitlines()):
+            passed, failed, executed, unattr = _parse_interleaved_cargo_records(stdout_part, single_cmd_pkg)
+            return sorted(passed), sorted(failed), executed, unattr
+
+        banners = [
+            b for ln in stderr_part.splitlines()
+            if (b := _parse_cargo_banner_line(ln, single_cmd_pkg)) is not None
+        ]
+        blocks: list[list[tuple[str, str]]] = []
+        state = "IDLE"
+        cur_block: list[tuple[str, str]] | None = None
+        line_executed = 0
+        for raw_line in stdout_part.splitlines():
+            line = raw_line.rstrip("\r\n")
+            stripped = line.strip()
+            if state == "IDLE":
+                if RUNNING_COUNT_RE.match(line):
+                    cur_block = []
+                    state = "LISTING"
+            elif state == "LISTING":
+                if stripped in ("successes:", "failures:"):
+                    state = "OUTPUT"
+                elif RESULT_SUMMARY_RE.match(line):
+                    if cur_block is not None:
+                        blocks.append(cur_block)
+                    cur_block = None
+                    state = "IDLE"
+                else:
+                    m_test = TEST_LINE_RE.match(line)
+                    if m_test and m_test.group(2) in ("ok", "FAILED") and cur_block is not None:
+                        line_executed += 1
+                        cur_block.append((m_test.group(1), m_test.group(2)))
+            elif state == "OUTPUT":
+                if RESULT_SUMMARY_RE.match(line):
+                    if cur_block is not None:
+                        blocks.append(cur_block)
+                    cur_block = None
+                    state = "IDLE"
+        passed_s: set[tuple[str, str, str]] = set()
+        failed_s: set[tuple[str, str, str]] = set()
+        unattr = 0
+        paired = bool(banners) and len(blocks) == len(banners)
+        for idx, blk in enumerate(blocks):
+            pkg, tgt = banners[idx] if paired else ("", "")
+            for tid, outcome in blk:
+                if not pkg or not tgt:
+                    unattr += 1
+                (passed_s if outcome == "ok" else failed_s).add((pkg, tgt, tid))
+        summary_executed = sum(int(m.group(1)) + int(m.group(2)) for m in RESULT_SUMMARY_RE.finditer(stdout_part))
+        return sorted(passed_s), sorted(failed_s), max(summary_executed, line_executed), unattr
+
+    passed, failed, executed, unattr = _parse_interleaved_cargo_records(raw_log_text, single_cmd_pkg)
+    return sorted(passed), sorted(failed), executed, unattr
+
+
 def parse_cargo_test_output(stdout: str, stderr: str) -> tuple[list[str], list[str], int]:
     """Parse strictly fully-qualified passed/failed test IDs from cargo test output (NO short names)."""
     combined = stdout + "\n" + stderr
@@ -193,24 +404,38 @@ def parse_cargo_test_output(stdout: str, stderr: str) -> tuple[list[str], list[s
     return sorted(passed_set), sorted(failed_set), max(summary_executed, line_executed)
 
 
-def parse_node_raw_log(node: str, raw_log_text: str) -> tuple[list[str], list[str], int]:
-    """Re-parse executed test/check IDs directly from a node's immutable raw log on disk."""
+def parse_node_raw_log_records(
+    node: str, raw_log_text: str, command: list[str] | None = None,
+) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]], int, int, str | None]:
+    """Re-parse `(package, target, test_id)` records directly from a node's immutable raw log on disk."""
     if node == "V01":
         try:
             rep = json.loads(raw_log_text)
         except Exception:
-            return [], ["gate_s0::invalid_json"], 0
+            return [], [("tensvode-gate-s0", "gate_s0", "gate_s0::invalid_json")], 0, 0, None
         if not isinstance(rep, dict) or rep.get("gate") != "Gate_S0" or not isinstance(rep.get("checks"), list):
-            return [], ["gate_s0::invalid_schema"], 0
-        passed_s: set[str] = set()
-        failed_s: set[str] = set()
+            return [], [("tensvode-gate-s0", "gate_s0", "gate_s0::invalid_schema")], 0, 0, None
+        pkg = rep.get("package", "tensvode-gate-s0")
+        tgt = rep.get("target", "gate_s0")
+        log_repo = rep.get("repo") if isinstance(rep.get("repo"), str) else None
+        if not isinstance(pkg, str) or not isinstance(tgt, str):
+            return [], [("tensvode-gate-s0", "gate_s0", "gate_s0::invalid_schema")], 0, 0, log_repo
+        passed_s: set[tuple[str, str, str]] = set()
+        failed_s: set[tuple[str, str, str]] = set()
         for chk in rep["checks"]:
             if not isinstance(chk, dict) or not isinstance(chk.get("name"), str):
-                failed_s.add("gate_s0::malformed_check")
+                failed_s.add((pkg, tgt, "gate_s0::malformed_check"))
                 continue
-            (passed_s if chk.get("status") == "PASS" else failed_s).add(f"gate_s0::{chk['name']}")
-        return sorted(passed_s), sorted(failed_s), len(passed_s) + len(failed_s)
-    return parse_cargo_test_output(raw_log_text, "")
+            (passed_s if chk.get("status") == "PASS" else failed_s).add((pkg, tgt, f"gate_s0::{chk['name']}"))
+        return sorted(passed_s), sorted(failed_s), len(passed_s) + len(failed_s), 0, log_repo
+    passed_r, failed_r, executed, unattr = parse_cargo_test_records(raw_log_text, command=command)
+    return passed_r, failed_r, executed, unattr, None
+
+
+def parse_node_raw_log(node: str, raw_log_text: str) -> tuple[list[str], list[str], int]:
+    """Re-parse executed test/check IDs directly from a node's immutable raw log on disk."""
+    passed_r, failed_r, executed, _, _ = parse_node_raw_log_records(node, raw_log_text)
+    return sorted({t for _, _, t in passed_r}), sorted({t for _, _, t in failed_r}), executed
 
 
 def evaluate_cargo_test_status(rc: int, stdout: str, stderr: str) -> tuple[str, str, list[str], list[str], int]:
@@ -305,8 +530,40 @@ def probe_nccl_library() -> bool:
     return False
 
 
+def _nccl_allreduce_input_vec(rank: int) -> tuple[float, float, float, float]:
+    """Distinct per-GPU FP32 input vector `[(r+1)*1, (r+1)*2, (r+1)*3, (r+1)*4]` for NCCL AllReduce sum."""
+    scale = float(rank + 1)
+    return (scale * 1.0, scale * 2.0, scale * 3.0, scale * 4.0)
+
+
+def _nccl_allreduce_expected_vec(required_gpus: int) -> tuple[float, float, float, float]:
+    """Exact analytical AllReduce sum `S * [1, 2, 3, 4]` where `S = required_gpus * (required_gpus + 1) / 2`."""
+    s = required_gpus * (required_gpus + 1) / 2.0
+    return (s * 1.0, s * 2.0, s * 3.0, s * 4.0)
+
+
+def _verify_nccl_allreduce_outputs(
+    per_gpu_outputs: list[tuple[float, float, float, float]], required_gpus: int, tol: float = 1e-5,
+) -> tuple[bool, float, str]:
+    """Verify every GPU received the exact analytical multi-GPU NCCL AllReduce FP32 sum."""
+    if required_gpus < 2 or len(per_gpu_outputs) != required_gpus:
+        return False, float("nan"), f"expected {required_gpus} GPU AllReduce outputs, got {len(per_gpu_outputs)}"
+    expected = _nccl_allreduce_expected_vec(required_gpus)
+    max_abs = 0.0
+    for r, vec in enumerate(per_gpu_outputs):
+        if len(vec) != 4:
+            return False, float("nan"), f"gpu {r} AllReduce output len={len(vec)} != 4"
+        for got, exp in zip(vec, expected):
+            if not math.isfinite(got):
+                return False, float("nan"), f"non-finite AllReduce output on gpu {r}"
+            max_abs = max(max_abs, abs(float(got) - exp))
+    if max_abs > tol:
+        return False, max_abs, f"AllReduce sum max_abs_diff={max_abs:.6e} > {tol:.1e}"
+    return True, max_abs, "OK"
+
+
 def _run_live_cuda_kernel_probe(required_gpus: int, require_nccl: bool) -> tuple[bool, str]:
-    """Launch real SM70 PTX matmul kernel via libcuda.so.1 on >= required_gpus live NVIDIA GPUs."""
+    """Launch real SM70 PTX matmul kernel (and live multi-GPU NCCL AllReduce sum when require_nccl=True)."""
     try:
         cuda = ctypes.CDLL("libcuda.so.1")
         cuda.cuInit.argtypes = [ctypes.c_uint]
@@ -337,6 +594,12 @@ def _run_live_cuda_kernel_probe(required_gpus: int, require_nccl: bool) -> tuple
         cuda.cuMemcpyHtoD_v2.restype = ctypes.c_int
         cuda.cuMemcpyDtoH_v2.argtypes = [ctypes.c_void_p, ctypes.c_uint64, ctypes.c_size_t]
         cuda.cuMemcpyDtoH_v2.restype = ctypes.c_int
+        cuda.cuStreamCreate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_uint]
+        cuda.cuStreamCreate.restype = ctypes.c_int
+        cuda.cuStreamDestroy_v2.argtypes = [ctypes.c_void_p]
+        cuda.cuStreamDestroy_v2.restype = ctypes.c_int
+        cuda.cuStreamSynchronize.argtypes = [ctypes.c_void_p]
+        cuda.cuStreamSynchronize.restype = ctypes.c_int
         cuda.cuLaunchKernel.argtypes = [
             ctypes.c_void_p,
             ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
@@ -414,6 +677,8 @@ def _run_live_cuda_kernel_probe(required_gpus: int, require_nccl: bool) -> tuple
                 cuda.cuDevicePrimaryCtxRelease(dev)
 
         nccl_verified = False
+        nccl_reduce_verified = False
+        nccl_reduce_max_abs_diff = float("nan")
         if require_nccl:
             nccl = ctypes.CDLL(os.environ.get("TV_NCCL_LIB_PATH") or "libnccl.so.2")
             nccl.ncclGetVersion.argtypes = [ctypes.POINTER(ctypes.c_int)]
@@ -426,24 +691,133 @@ def _run_live_cuda_kernel_probe(required_gpus: int, require_nccl: bool) -> tuple
             nccl.ncclCommInitAll.restype = ctypes.c_int
             nccl.ncclCommDestroy.argtypes = [ctypes.c_void_p]
             nccl.ncclCommDestroy.restype = ctypes.c_int
+            nccl.ncclGroupStart.argtypes = []
+            nccl.ncclGroupStart.restype = ctypes.c_int
+            nccl.ncclGroupEnd.argtypes = []
+            nccl.ncclGroupEnd.restype = ctypes.c_int
+            nccl.ncclAllReduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_size_t,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+            ]
+            nccl.ncclAllReduce.restype = ctypes.c_int
+
             ver = ctypes.c_int(0)
-            comms = (ctypes.c_void_p * required_gpus)()
-            devlist = (ctypes.c_int * required_gpus)(*range(required_gpus))
             if nccl.ncclGetVersion(ctypes.byref(ver)) != 0 or ver.value <= 0:
                 return False, "LIVE_CUDA_PROBE_FAILED: ncclGetVersion failed"
-            if nccl.ncclCommInitAll(comms, required_gpus, devlist) != 0:
-                return False, "LIVE_CUDA_PROBE_FAILED: ncclCommInitAll failed"
-            for i in range(required_gpus):
-                if comms[i]:
-                    nccl.ncclCommDestroy(ctypes.c_void_p(comms[i]))
-            nccl_verified = True
+
+            comms = (ctypes.c_void_p * required_gpus)()
+            devlist = (ctypes.c_int * required_gpus)(*range(required_gpus))
+            devs = [ctypes.c_int(0) for _ in range(required_gpus)]
+            ctxs = [ctypes.c_void_p(0) for _ in range(required_gpus)]
+            streams = [ctypes.c_void_p(0) for _ in range(required_gpus)]
+            send_ptrs = [ctypes.c_uint64(0) for _ in range(required_gpus)]
+            recv_ptrs = [ctypes.c_uint64(0) for _ in range(required_gpus)]
+            retained = [False] * required_gpus
+            try:
+                for r in range(required_gpus):
+                    if cuda.cuDeviceGet(ctypes.byref(devs[r]), r) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuDeviceGet({r}) for NCCL AllReduce"
+                    if cuda.cuDevicePrimaryCtxRetain(ctypes.byref(ctxs[r]), devs[r]) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuDevicePrimaryCtxRetain({r}) for NCCL AllReduce"
+                    retained[r] = True
+                if nccl.ncclCommInitAll(comms, required_gpus, devlist) != 0:
+                    return False, "LIVE_CUDA_PROBE_FAILED: ncclCommInitAll failed"
+                nccl_verified = True
+
+                zero_vec = (ctypes.c_float * 4)(0.0, 0.0, 0.0, 0.0)
+                for r in range(required_gpus):
+                    if cuda.cuCtxSetCurrent(ctxs[r]) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuCtxSetCurrent({r}) before NCCL alloc"
+                    if cuda.cuStreamCreate(ctypes.byref(streams[r]), 0) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuStreamCreate({r})"
+                    if (
+                        cuda.cuMemAlloc_v2(ctypes.byref(send_ptrs[r]), ctypes.c_size_t(256)) != 0
+                        or cuda.cuMemAlloc_v2(ctypes.byref(recv_ptrs[r]), ctypes.c_size_t(256)) != 0
+                    ):
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuMemAlloc_v2({r}) for NCCL AllReduce"
+                    in_vec = (ctypes.c_float * 4)(*_nccl_allreduce_input_vec(r))
+                    if (
+                        cuda.cuMemcpyHtoD_v2(send_ptrs[r], in_vec, ctypes.c_size_t(16)) != 0
+                        or cuda.cuMemcpyHtoD_v2(recv_ptrs[r], zero_vec, ctypes.c_size_t(16)) != 0
+                    ):
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuMemcpyHtoD_v2({r}) for NCCL AllReduce"
+
+                if nccl.ncclGroupStart() != 0:
+                    return False, "LIVE_CUDA_PROBE_FAILED: ncclGroupStart failed"
+                enq_err = ""
+                for r in range(required_gpus):
+                    if cuda.cuCtxSetCurrent(ctxs[r]) != 0:
+                        enq_err = f"LIVE_CUDA_PROBE_FAILED: cuCtxSetCurrent({r}) inside ncclGroup"
+                        break
+                    rc_ar = nccl.ncclAllReduce(
+                        ctypes.c_void_p(send_ptrs[r].value),
+                        ctypes.c_void_p(recv_ptrs[r].value),
+                        ctypes.c_size_t(4),
+                        ctypes.c_int(7),  # ncclFloat32
+                        ctypes.c_int(0),  # ncclSum
+                        ctypes.c_void_p(comms[r]),
+                        streams[r],
+                    )
+                    if rc_ar != 0:
+                        enq_err = f"LIVE_CUDA_PROBE_FAILED: ncclAllReduce({r}) returned {rc_ar}"
+                        break
+                rc_end = nccl.ncclGroupEnd()
+                if enq_err:
+                    return False, enq_err
+                if rc_end != 0:
+                    return False, f"LIVE_CUDA_PROBE_FAILED: ncclGroupEnd returned {rc_end}"
+
+                per_gpu_outputs: list[tuple[float, float, float, float]] = []
+                for r in range(required_gpus):
+                    if cuda.cuCtxSetCurrent(ctxs[r]) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuCtxSetCurrent({r}) before sync"
+                    if cuda.cuStreamSynchronize(streams[r]) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuStreamSynchronize({r})"
+                    out_vec = (ctypes.c_float * 4)()
+                    if cuda.cuMemcpyDtoH_v2(out_vec, recv_ptrs[r], ctypes.c_size_t(16)) != 0:
+                        return False, f"LIVE_CUDA_PROBE_FAILED: cuMemcpyDtoH_v2({r}) for NCCL AllReduce"
+                    per_gpu_outputs.append((float(out_vec[0]), float(out_vec[1]), float(out_vec[2]), float(out_vec[3])))
+
+                ok_ar, nccl_reduce_max_abs_diff, ar_msg = _verify_nccl_allreduce_outputs(
+                    per_gpu_outputs, required_gpus, tol=1e-5
+                )
+                if not ok_ar:
+                    return False, f"LIVE_CUDA_PROBE_FAILED: {ar_msg}"
+                nccl_reduce_verified = True
+            finally:
+                for r in range(required_gpus):
+                    if ctxs[r].value:
+                        cuda.cuCtxSetCurrent(ctxs[r])
+                    if recv_ptrs[r].value:
+                        cuda.cuMemFree_v2(recv_ptrs[r])
+                    if send_ptrs[r].value:
+                        cuda.cuMemFree_v2(send_ptrs[r])
+                    if streams[r].value:
+                        cuda.cuStreamDestroy_v2(streams[r])
+                for r in range(required_gpus):
+                    if comms[r]:
+                        nccl.ncclCommDestroy(ctypes.c_void_p(comms[r]))
+                for r in range(required_gpus):
+                    if retained[r]:
+                        cuda.cuDevicePrimaryCtxRelease(devs[r])
 
         backend_tag = "cuda_multi_gpu" if require_nccl else "cuda"
+        reduce_part = (
+            f"nccl_reduce_verified=true nccl_reduce_max_abs_diff={nccl_reduce_max_abs_diff:.6e} "
+            if nccl_reduce_verified
+            else "nccl_reduce_verified=false "
+        )
         return True, (
             f"TV_LIVE_HARDWARE_EVIDENCE backend={backend_tag} execution_mode=LiveNvidiaGpu "
             f"device={json.dumps(' | '.join(names))} live_device_probe_ok=true live_kernel_launches={launches} "
             f"kernel_dispatches={launches} gpu_count={dev_count.value} "
-            f"nccl_verified={'true' if nccl_verified else 'false'} numerical_max_abs_diff={max_diff:.6e}"
+            f"nccl_verified={'true' if nccl_verified else 'false'} {reduce_part}"
+            f"numerical_max_abs_diff={max_diff:.6e}"
         )
     except Exception as exc:
         return False, f"LIVE_CUDA_PROBE_FAILED: {exc}"
@@ -491,6 +865,7 @@ def verify_live_hardware_evidence_in_log(node: str, raw_log_text: str, hw_probe:
         return True, "OK"
 
     exp_backend, exp_mode, min_launches, min_gpus, require_nccl, missing_err = spec
+    saw_init_only_nccl = False
     for raw_line in raw_log_text.splitlines():
         s = raw_line.strip()
         if not s.startswith("TV_LIVE_HARDWARE_EVIDENCE "):
@@ -512,10 +887,25 @@ def verify_live_hardware_evidence_in_log(node: str, raw_log_text: str, hw_probe:
             continue
         if launches < min_launches or dispatches < min_launches or gpu_count < min_gpus:
             continue
-        if require_nccl and kv.get("nccl_verified") != "true":
+        if not (math.isfinite(max_diff) and 0.0 <= max_diff <= 1e-2):
             continue
-        if math.isfinite(max_diff) and 0.0 <= max_diff <= 1e-2:
-            return True, "OK"
+        if require_nccl:
+            if kv.get("nccl_verified") != "true":
+                continue
+            if kv.get("nccl_reduce_verified") != "true":
+                saw_init_only_nccl = True
+                continue
+            try:
+                reduce_diff = float(kv.get("nccl_reduce_max_abs_diff", "nan"))
+            except ValueError:
+                saw_init_only_nccl = True
+                continue
+            if not (math.isfinite(reduce_diff) and 0.0 <= reduce_diff <= 1e-4):
+                saw_init_only_nccl = True
+                continue
+        return True, "OK"
+    if require_nccl and saw_init_only_nccl:
+        return False, "V05:NCCL_ALLREDUCE_NOT_VERIFIED"
     return False, missing_err
 
 
@@ -567,7 +957,8 @@ def freeze_manifest(repo: Path, out_path: Path | None = None) -> dict[str, Any]:
     """Freeze immutable eligibility & verification manifest bound to commit, tree, toolchain & hardware."""
     g, tc, hw = git_info(repo), toolchain_info(repo), hardware_probe()
     body = {
-        "schema": MANIFEST_SCHEMA_V1, "git_commit_sha": g["git_commit_sha"], "git_tree_sha": g["git_tree_sha"],
+        "schema": MANIFEST_SCHEMA_V1, "repo": detect_repo_id(repo),
+        "git_commit_sha": g["git_commit_sha"], "git_tree_sha": g["git_tree_sha"],
         "git_dirty": g["git_dirty"], "rustc_version": tc["rustc_version"], "cargo_version": tc["cargo_version"],
         "hardware_probe": hw, "contracts_sha256": contracts_suite_digest(repo), "node_dag": NODE_DAG,
         "capabilities": CAPABILITY_SPECS, "nodes_initial_state": {node: "NOT_RUN" for node in ALL_NODES},
@@ -612,7 +1003,10 @@ def gate_s0_check(repo: Path) -> dict[str, Any]:
         if any(("todo!(" in s or "unimplemented!(" in s) for s in (l.strip() for l in txt.splitlines()) if not s.startswith("//")):
             hygiene_issues.append(f"{rel}: contains todo!/unimplemented!")
     checks.append({"name": "rust_source_hygiene", "status": "PASS" if not hygiene_issues else "FAIL", "sec": 0.0, "detail": "clean" if not hygiene_issues else "; ".join(hygiene_issues[:10])})
-    return {"gate": "Gate_S0", "status": "PASS" if all(c["status"] == "PASS" for c in checks) else "FAIL", "checks": checks}
+    return {
+        "gate": "Gate_S0", "repo": detect_repo_id(repo), "package": "tensvode-gate-s0", "target": "gate_s0",
+        "status": "PASS" if all(c["status"] == "PASS" for c in checks) else "FAIL", "checks": checks,
+    }
 
 
 def _write_non_overwriting_receipt(run_dir: Path, filename: str, payload: dict[str, Any]) -> Path:
@@ -646,6 +1040,8 @@ def run_node(repo: Path, node: str, run_dir: Path, run_id: str, manifest: dict[s
     cmd: list[str] = []
     status, reason, exit_code, dt = "NOT_RUN", "", -1, 0.0
     passed_ids, failed_ids, matched_count, raw_log_text = [], [], 0, ""
+    repo_id = detect_repo_id(repo)
+    actual_backend = NODE_EXPECTED_BACKEND[node]
 
     hw_ready, block_reason, block_log = check_node_hardware_precondition(node, hw, _cuda_env_explicitly_disabled())
     if not hw_ready:
@@ -665,15 +1061,15 @@ def run_node(repo: Path, node: str, run_dir: Path, run_id: str, manifest: dict[s
             "V08": ["cargo", "test", "--locked", "-p", "tensvode-engine-plan", "--test", "compose_matrix_integration", "--no-default-features"],
         }
         cmd = node_cmds[node]
-        exit_code, out, err, dt = run_cmd(cmd, repo)
-        status, reason, passed_ids, failed_ids, matched_count = evaluate_cargo_test_status(exit_code, out, err)
+        exit_code, merged, dt = run_cmd_merged(cmd, repo)
+        status, reason, passed_ids, failed_ids, matched_count = evaluate_cargo_test_status(exit_code, merged, "")
         extra_out = ""
         if node == "V04":
             probe_ok, probe_line = _run_live_cuda_kernel_probe(required_gpus=1, require_nccl=False)
             extra_out = "\n" + probe_line
             if status == "PASS" and not probe_ok:
                 status, reason, exit_code = "FAIL", "LIVE_CUDA_KERNEL_LAUNCH_FAILED", 1
-        raw_log_text = out + extra_out + "\n--- STDERR ---\n" + err
+        raw_log_text = merged + extra_out + ("\n" if not (merged + extra_out).endswith("\n") else "")
         if status == "PASS" and node in ("V03", "V04"):
             ok_hw, hw_err = verify_live_hardware_evidence_in_log(node, raw_log_text, hw)
             if not ok_hw:
@@ -682,15 +1078,14 @@ def run_node(repo: Path, node: str, run_dir: Path, run_id: str, manifest: dict[s
         cmd1 = ["cargo", "test", "--locked", "-p", "tensvode-distributed-core", "-p", "tensvode-distributed-nccl", "--", "--show-output"]
         cmd2 = ["cargo", "test", "--locked", "-p", "tensvode-cuda-kernels", "cuda_resident_tp::tests::", "--", "--show-output"]
         cmd = cmd1 + ["&&"] + cmd2
-        rc1, out1, err1, dt1 = run_cmd(cmd1, repo)
-        rc2, out2, err2, dt2 = run_cmd(cmd2, repo)
+        rc1, merged1, dt1 = run_cmd_merged(cmd1, repo)
+        rc2, merged2, dt2 = run_cmd_merged(cmd2, repo)
         dt = dt1 + dt2
-        st1, why1, _, _, cnt1 = evaluate_cargo_test_status(rc1, out1, err1)
-        st2, why2, _, _, cnt2 = evaluate_cargo_test_status(rc2, out2, err2)
+        st1, why1, _, _, cnt1 = evaluate_cargo_test_status(rc1, merged1, "")
+        st2, why2, _, _, cnt2 = evaluate_cargo_test_status(rc2, merged2, "")
         probe_ok, probe_line = _run_live_cuda_kernel_probe(required_gpus=2, require_nccl=True)
-        combined_out, combined_err = out1 + "\n" + out2 + "\n" + probe_line, err1 + "\n" + err2
-        raw_log_text = combined_out + "\n--- STDERR ---\n" + combined_err
-        passed_ids, failed_ids, matched_count = parse_cargo_test_output(combined_out, combined_err)
+        raw_log_text = merged1 + "\n" + merged2 + "\n" + probe_line + "\n"
+        passed_ids, failed_ids, matched_count = parse_cargo_test_output(raw_log_text, "")
         if st1 != "PASS":
             status, reason, exit_code = "FAIL", f"V05_DIST:{why1}", rc1 or 1
         elif st2 != "PASS":
@@ -703,14 +1098,20 @@ def run_node(repo: Path, node: str, run_dir: Path, run_id: str, manifest: dict[s
             ok_hw, hw_err = verify_live_hardware_evidence_in_log("V05", raw_log_text, hw)
             status, reason, exit_code = ("PASS", "OK", 0) if ok_hw else ("FAIL", hw_err, 1)
 
+    parsed_passed_records = (
+        parse_node_raw_log_records(node, raw_log_text, command=cmd)[0] if status == "PASS" else []
+    )
     raw_bytes = raw_log_text.encode("utf-8")
     raw_log_path.write_bytes(raw_bytes)
     receipt = {
-        "schema": RECEIPT_SCHEMA_V1, "run_id": run_id, "node": node, "status": status, "reason": reason,
+        "schema": RECEIPT_SCHEMA_V1, "repo": repo_id, "actual_backend": actual_backend,
+        "run_id": run_id, "node": node, "status": status, "reason": reason,
         "git_commit_sha": g["git_commit_sha"], "git_tree_sha": g["git_tree_sha"],
         "rustc_version": tc["rustc_version"], "cargo_version": tc["cargo_version"],
         "hardware_probe": hw, "command": cmd, "exit_code": exit_code, "matched_test_count": matched_count,
-        "executed_unique_test_ids": passed_ids, "failed_test_ids": failed_ids,
+        "executed_unique_test_ids": passed_ids,
+        "executed_test_records": [[p, t, tid] for p, t, tid in parsed_passed_records],
+        "failed_test_ids": failed_ids,
         "raw_log_file": raw_log_name, "raw_log_sha256": sha256_bytes(raw_bytes), "elapsed_sec": round(dt, 2),
     }
     _write_non_overwriting_receipt(run_dir, f"{node}_receipt.json", receipt)
@@ -753,8 +1154,10 @@ def verify_release_eligibility(manifest: dict[str, Any], receipts_dir: Path, cap
             elif chk["designated_node"] not in required_nodes:
                 errors.append(f"MANIFEST_CHECK_NODE_NOT_REQUIRED:{chk['designated_node']}")
 
+    manifest_repo = manifest.get("repo", "tensvode")
     node_states: dict[str, str] = {}
     per_node_verified_passed: dict[str, set[str]] = {}
+    per_node_verified_tuples: dict[str, set[tuple[str, str, str, str, str, str]]] = {}
 
     def _fail(n: str, code: str) -> None:
         node_states[n] = "FAIL"
@@ -773,6 +1176,11 @@ def verify_release_eligibility(manifest: dict[str, Any], receipts_dir: Path, cap
         if rec.get("node") != node:
             _fail(node, f"{node}:NODE_IDENTITY_MISMATCH")
             continue
+        rec_repo = rec.get("repo")
+        if rec_repo is not None and rec_repo != manifest_repo:
+            _fail(node, f"{node}:REPO_IDENTITY_MISMATCH")
+            continue
+        node_repo = rec_repo if isinstance(rec_repo, str) and rec_repo else manifest_repo
         st = rec.get("status", "NOT_RUN")
         if st not in VALID_STATUSES:
             _fail(node, f"{node}:INVALID_STATUS:{st}")
@@ -798,24 +1206,57 @@ def verify_release_eligibility(manifest: dict[str, Any], receipts_dir: Path, cap
                 _fail(node, f"{node}:PASS_WITH_NONZERO_EXIT")
                 continue
             raw_text = raw_bytes.decode("utf-8", errors="replace")
-            log_passed, log_failed, log_executed = parse_node_raw_log(node, raw_text)
-            if log_failed:
+            log_passed_recs, log_failed_recs, log_executed, _, log_repo = parse_node_raw_log_records(
+                node, raw_text, command=rec.get("command")
+            )
+            if log_repo is not None and log_repo != manifest_repo:
+                _fail(node, f"{node}:RAW_LOG_REPO_MISMATCH")
+                continue
+            if log_failed_recs:
                 _fail(node, f"{node}:RAW_LOG_HAS_FAILED_TESTS")
                 continue
+            log_passed = sorted({tid for _, _, tid in log_passed_recs})
             rec_ids = rec.get("executed_unique_test_ids")
             if int(rec.get("matched_test_count", 0)) <= 0 or log_executed <= 0 or not log_passed or not isinstance(rec_ids, list) or not rec_ids:
                 _fail(node, f"{node}:ZERO_MATCHED_TESTS")
                 continue
+            ok_hw, hw_err = verify_live_hardware_evidence_in_log(node, raw_text, rec.get("hardware_probe", {}))
+            actual_backend = NODE_EXPECTED_BACKEND[node]
             log_set, rec_set = set(log_passed), set(rec_ids)
             if rec_set != log_set:
                 _fail(node, f"{node}:RECEIPT_RAW_LOG_TEST_SET_MISMATCH")
-                per_node_verified_passed[node] = log_set & rec_set
+                inter = log_set & rec_set
+                per_node_verified_passed[node] = inter
+                if ok_hw:
+                    per_node_verified_tuples[node] = {
+                        (node_repo, pkg, tgt, tid, node, actual_backend)
+                        for pkg, tgt, tid in log_passed_recs
+                        if pkg and tgt and tid in inter
+                    }
                 continue
-            ok_hw, hw_err = verify_live_hardware_evidence_in_log(node, raw_text, rec.get("hardware_probe", {}))
+            rec_records = rec.get("executed_test_records")
+            if rec_records is not None:
+                norm_rec_records = (
+                    {(str(r[0]), str(r[1]), str(r[2])) for r in rec_records if isinstance(r, list) and len(r) == 3}
+                    if isinstance(rec_records, list)
+                    else set()
+                )
+                if norm_rec_records != set(log_passed_recs):
+                    _fail(node, f"{node}:RECEIPT_RAW_LOG_RECORD_SET_MISMATCH")
+                    continue
             if not ok_hw:
                 _fail(node, hw_err)
                 continue
+            rec_backend = rec.get("actual_backend")
+            if rec_backend is not None and rec_backend != actual_backend:
+                _fail(node, f"{node}:ACTUAL_BACKEND_MISMATCH")
+                continue
             per_node_verified_passed[node] = log_set
+            per_node_verified_tuples[node] = {
+                (node_repo, pkg, tgt, tid, node, actual_backend)
+                for pkg, tgt, tid in log_passed_recs
+                if pkg and tgt
+            }
         node_states[node] = st
 
     for node in required_nodes:
@@ -835,18 +1276,34 @@ def verify_release_eligibility(manifest: dict[str, Any], receipts_dir: Path, cap
 
     missing_tests: list[str] = []
     for chk in required_checks:
-        if not isinstance(chk, dict) or "designated_node" not in chk or "fully_qualified_test_id" not in chk:
+        if not isinstance(chk, dict) or any(k not in chk for k in REQUIRED_CHECK_KEYS):
             continue
-        dnode, fq_id = chk["designated_node"], chk["fully_qualified_test_id"]
-        node_passed = per_node_verified_passed.get(dnode, set())
-        if fq_id not in node_passed:
+        req_repo, req_pkg, req_tgt = chk["repo"], chk["package"], chk["target"]
+        fq_id, dnode, req_backend = chk["fully_qualified_test_id"], chk["designated_node"], chk["required_backend"]
+        expected_tuple = (req_repo, req_pkg, req_tgt, fq_id, dnode, req_backend)
+        node_tuples = per_node_verified_tuples.get(dnode, set())
+        if expected_tuple not in node_tuples:
             scoped = f"{dnode}::{fq_id}"
             missing_tests.append(scoped)
-            short_id = fq_id.split("::")[-1]
-            if short_id != fq_id and short_id in node_passed:
-                errors.append(f"SHORT_NAME_MATCH_REJECTED:{scoped}")
-            if any(fq_id in pset for other, pset in per_node_verified_passed.items() if other != dnode):
-                errors.append(f"CROSS_NODE_BACKFILL_REJECTED:{scoped}")
+            same_id_tuples = [t for t in node_tuples if t[3] == fq_id]
+            if same_id_tuples:
+                if not any(t[0] == req_repo for t in same_id_tuples):
+                    errors.append(f"REPO_MISMATCH_REJECTED:{scoped}:expected={req_repo}")
+                if not any(t[1] == req_pkg for t in same_id_tuples):
+                    errors.append(f"PACKAGE_MISMATCH_REJECTED:{scoped}:expected={req_pkg}")
+                if not any(t[2] == req_tgt for t in same_id_tuples):
+                    errors.append(f"TARGET_MISMATCH_REJECTED:{scoped}:expected={req_tgt}")
+                if not any(t[5] == req_backend for t in same_id_tuples):
+                    errors.append(f"BACKEND_MISMATCH_REJECTED:{scoped}:expected={req_backend}")
+            else:
+                node_passed = per_node_verified_passed.get(dnode, set())
+                if fq_id in node_passed:
+                    errors.append(f"UNATTRIBUTED_CARGO_BANNER_REJECTED:{scoped}")
+                short_id = fq_id.split("::")[-1]
+                if short_id != fq_id and short_id in node_passed:
+                    errors.append(f"SHORT_NAME_MATCH_REJECTED:{scoped}")
+                if any(fq_id in pset for other, pset in per_node_verified_passed.items() if other != dnode):
+                    errors.append(f"CROSS_NODE_BACKFILL_REJECTED:{scoped}")
 
     missing_tests = sorted(set(missing_tests))
     if missing_tests:
@@ -918,15 +1375,62 @@ def run_batch(repo: Path, batch: str, out_dir: Path) -> dict[str, Any]:
     return res
 
 
-def _format_synthetic_raw_log(node: str, status: str, test_ids: list[str], extra_lines: list[str] | None = None) -> bytes:
+def _default_records_for_node(
+    node: str, test_ids: list[str],
+    pkg_overrides: dict[str, str] | None = None,
+    tgt_overrides: dict[str, str] | None = None,
+) -> list[tuple[str, str, str]]:
+    checks = NODE_ALL_CHECKS.get(node, [])
+    lookup = {c["fully_qualified_test_id"]: (c["package"], c["target"]) for c in checks}
+    fallback_pt = (checks[0]["package"], checks[0]["target"]) if checks else (f"tensvode-{node.lower()}", "lib")
+    out: list[tuple[str, str, str]] = []
+    for tid in test_ids:
+        pkg, tgt = lookup.get(tid, fallback_pt)
+        if pkg_overrides and tid in pkg_overrides:
+            pkg = pkg_overrides[tid]
+        if tgt_overrides and tid in tgt_overrides:
+            tgt = tgt_overrides[tid]
+        out.append((pkg, tgt, tid))
+    return out
+
+
+def _cargo_banner_for_target(pkg: str, target: str) -> str:
+    h = "0123456789abcdef"
+    if target == "lib":
+        return f"     Running unittests src/lib.rs (target/debug/build/{pkg}/{h}/out/{pkg.replace('-', '_')}-{h})"
+    if target.endswith(".rs"):
+        stem = Path(target).stem
+        return f"     Running {target} (target/debug/build/{pkg}/{h}/out/{stem}-{h})"
+    return f"     Running unittests {target} (target/debug/build/{pkg}/{h}/out/{pkg.replace('-', '_')}-{h})"
+
+
+def _format_synthetic_raw_log(
+    node: str, status: str, test_ids: list[str], extra_lines: list[str] | None = None,
+    repo_name: str = "tensvode", pkg_overrides: dict[str, str] | None = None,
+    tgt_overrides: dict[str, str] | None = None, omit_banners: bool = False,
+) -> bytes:
     if node == "V01":
         checks = [{"name": t.removeprefix("gate_s0::"), "status": "PASS" if status == "PASS" else "FAIL", "sec": 0.01, "detail": "ok"} for t in test_ids]
-        return (json.dumps({"gate": "Gate_S0", "status": status, "checks": checks}, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    lines = (
-        [f"running {len(test_ids)} tests", *[f"test {t} ... ok" for t in test_ids], f"test result: ok. {len(test_ids)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"]
-        if status == "PASS"
-        else [f"{status}: node={node}"]
-    )
+        return (json.dumps({
+            "gate": "Gate_S0", "repo": repo_name, "package": "tensvode-gate-s0", "target": "gate_s0",
+            "status": status, "checks": checks,
+        }, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    lines: list[str] = []
+    if status == "PASS":
+        if not test_ids:
+            lines.extend(["running 0 tests", "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"])
+        else:
+            grouped: dict[tuple[str, str], list[str]] = {}
+            for pkg, tgt, tid in _default_records_for_node(node, test_ids, pkg_overrides, tgt_overrides):
+                grouped.setdefault((pkg, tgt), []).append(tid)
+            for (pkg, tgt), tids in grouped.items():
+                if not omit_banners:
+                    lines.append(_cargo_banner_for_target(pkg, tgt))
+                lines.append(f"running {len(tids)} tests")
+                lines.extend(f"test {t} ... ok" for t in tids)
+                lines.append(f"test result: ok. {len(tids)} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+    else:
+        lines.append(f"{status}: node={node}")
     if extra_lines:
         lines.extend(extra_lines)
     return ("\n".join(lines) + "\n").encode("utf-8")
@@ -936,14 +1440,20 @@ def _write_synthetic_receipt(
     run_dir: Path, node: str, manifest: dict[str, Any], status: str, test_ids: list[str],
     commit_override: str | None = None, tree_override: str | None = None,
     hw_override: dict[str, Any] | None = None, extra_log_lines: list[str] | None = None,
-    json_test_ids_override: list[str] | None = None,
+    json_test_ids_override: list[str] | None = None, repo_override: str | None = None,
+    pkg_overrides: dict[str, str] | None = None, tgt_overrides: dict[str, str] | None = None,
+    omit_banners: bool = False,
 ) -> Path:
     run_dir.mkdir(parents=True, exist_ok=True)
     log_name = f"{node}.log"
     log_path, receipt_path = run_dir / log_name, run_dir / f"{node}_receipt.json"
     if log_path.exists() or receipt_path.exists():
         raise FileExistsError(f"refusing to overwrite existing immutable receipt: {receipt_path}")
-    log_bytes = _format_synthetic_raw_log(node, status, test_ids, extra_log_lines)
+    repo_name = repo_override or manifest.get("repo", "tensvode")
+    log_bytes = _format_synthetic_raw_log(
+        node, status, test_ids, extra_log_lines, repo_name=repo_name,
+        pkg_overrides=pkg_overrides, tgt_overrides=tgt_overrides, omit_banners=omit_banners,
+    )
     log_path.write_bytes(log_bytes)
     hw = {
         "platform": "darwin", "machine": "arm64", "cpu_count": 8,
@@ -956,7 +1466,8 @@ def _write_synthetic_receipt(
         hw.update(hw_override)
     rec_ids = json_test_ids_override if json_test_ids_override is not None else (test_ids if status == "PASS" else [])
     rec = {
-        "schema": RECEIPT_SCHEMA_V1, "run_id": run_dir.name, "node": node, "status": status,
+        "schema": RECEIPT_SCHEMA_V1, "repo": repo_name, "actual_backend": NODE_EXPECTED_BACKEND[node],
+        "run_id": run_dir.name, "node": node, "status": status,
         "reason": "OK" if status == "PASS" else status,
         "git_commit_sha": commit_override or manifest["git_commit_sha"],
         "git_tree_sha": tree_override or manifest["git_tree_sha"],
@@ -980,22 +1491,26 @@ def _clone_run_dir(src: Path, dst: Path, skip_prefix: str | None = None) -> None
 def _rewrite_node(
     run_dir: Path, node: str, manifest: dict[str, Any], status: str, test_ids: list[str],
     hw_override: dict[str, Any] | None = None, extra_log_lines: list[str] | None = None,
-    json_test_ids_override: list[str] | None = None,
+    json_test_ids_override: list[str] | None = None, repo_override: str | None = None,
+    pkg_overrides: dict[str, str] | None = None, tgt_overrides: dict[str, str] | None = None,
+    omit_banners: bool = False,
 ) -> None:
     for name in (f"{node}.log", f"{node}_receipt.json"):
         (run_dir / name).unlink(missing_ok=True)
     _write_synthetic_receipt(
         run_dir, node, manifest, status, test_ids,
         hw_override=hw_override, extra_log_lines=extra_log_lines, json_test_ids_override=json_test_ids_override,
+        repo_override=repo_override, pkg_overrides=pkg_overrides, tgt_overrides=tgt_overrides,
+        omit_banners=omit_banners,
     )
 
 
 def run_self_test_gating(repo: Path) -> int:
-    """Self-test suite covering TV-16 strict per-node FQ binding, raw-log re-parsing, and real HW gating."""
+    """Self-test suite covering TV-16 6-tuple log binding, V05 NCCL AllReduce verification & HW gating."""
     with tempfile.TemporaryDirectory(prefix="tv_gating_selftest_") as tmp:
         root = Path(tmp)
         manifest = freeze_manifest(repo, root / "manifest.json")
-        assert manifest["schema"] == MANIFEST_SCHEMA_V1
+        assert manifest["schema"] == MANIFEST_SCHEMA_V1 and manifest["repo"] == "tensvode"
         assert manifest["hardware_probe"]["context_baseline_tokens"] == 1_048_576
         assert all(v == "NOT_RUN" for v in manifest["nodes_initial_state"].values())
         for cap_name in ("core_compose_cpu", "metal_compose", "cuda_compose", "cuda_multi_gpu_compose"):
@@ -1046,7 +1561,7 @@ def run_self_test_gating(repo: Path) -> int:
         }
         cuda_1gpu_ev = [
             'TV_LIVE_HARDWARE_EVIDENCE backend=cuda execution_mode=LiveNvidiaGpu device="Tesla V100-SXM2-32GB" '
-            "live_device_probe_ok=true live_kernel_launches=1 kernel_dispatches=1 gpu_count=1 nccl_verified=false numerical_max_abs_diff=0.000000e0"
+            "live_device_probe_ok=true live_kernel_launches=1 kernel_dispatches=1 gpu_count=1 nccl_verified=false nccl_reduce_verified=false numerical_max_abs_diff=0.000000e0"
         ]
         cuda_2gpu_hw = {
             "platform": "linux", "cuda_gpu_count": 2, "cuda_gpu_names": ["NVIDIA H100 80GB HBM3", "NVIDIA H100 80GB HBM3"],
@@ -1054,6 +1569,11 @@ def run_self_test_gating(repo: Path) -> int:
             "cuda_multi_gpu_available": True, "cuda_host_ready": True,
         }
         cuda_2gpu_ev = [
+            'TV_LIVE_HARDWARE_EVIDENCE backend=cuda_multi_gpu execution_mode=LiveNvidiaGpu device="NVIDIA H100 80GB HBM3 | NVIDIA H100 80GB HBM3" '
+            "live_device_probe_ok=true live_kernel_launches=2 kernel_dispatches=2 gpu_count=2 nccl_verified=true "
+            "nccl_reduce_verified=true nccl_reduce_max_abs_diff=0.000000e0 numerical_max_abs_diff=0.000000e0"
+        ]
+        cuda_2gpu_init_only_ev = [
             'TV_LIVE_HARDWARE_EVIDENCE backend=cuda_multi_gpu execution_mode=LiveNvidiaGpu device="NVIDIA H100 80GB HBM3 | NVIDIA H100 80GB HBM3" '
             "live_device_probe_ok=true live_kernel_launches=2 kernel_dispatches=2 gpu_count=2 nccl_verified=true numerical_max_abs_diff=0.000000e0"
         ]
@@ -1134,17 +1654,30 @@ def run_self_test_gating(repo: Path) -> int:
         _rewrite_node(run_c_nl, "V04", manifest, "PASS", v04_ids, hw_override=cuda_1gpu_hw, extra_log_lines=[])
         assert "V04:NO_LIVE_CUDA_KERNEL_EXECUTION" in verify_release_eligibility(manifest, run_c_nl, "cuda_compose")["errors"]
 
-        # 8) NEGATIVE: 1-GPU rejected for V05 multi-GPU; 2-GPU without NCCL or without live 2-GPU evidence rejected!
+        # 8) NEGATIVE: 1-GPU rejected for V05 multi-GPU; 2-GPU without NCCL, without live evidence, or init-only NCCL rejected!
         for name, hw_ov, ev_ov, exp_err in (
             ("v05_1gpu", cuda_1gpu_hw, cuda_2gpu_ev, "V05:MULTI_GPU_PASS_WITHOUT_2_GPUS_AND_NCCL"),
             ("v05_nonccl", {**cuda_2gpu_hw, "nccl_available": False}, cuda_2gpu_ev, "V05:MULTI_GPU_PASS_WITHOUT_2_GPUS_AND_NCCL"),
             ("v05_nolive", cuda_2gpu_hw, cuda_1gpu_ev, "V05:NO_LIVE_MULTI_GPU_CUDA_EXECUTION"),
+            ("v05_init_only", cuda_2gpu_hw, cuda_2gpu_init_only_ev, "V05:NCCL_ALLREDUCE_NOT_VERIFIED"),
+            (
+                "v05_reduce_false",
+                cuda_2gpu_hw,
+                [cuda_2gpu_ev[0].replace("nccl_reduce_verified=true", "nccl_reduce_verified=false")],
+                "V05:NCCL_ALLREDUCE_NOT_VERIFIED",
+            ),
+            (
+                "v05_reduce_bad_diff",
+                cuda_2gpu_hw,
+                [cuda_2gpu_ev[0].replace("nccl_reduce_max_abs_diff=0.000000e0", "nccl_reduce_max_abs_diff=1.000000e-02")],
+                "V05:NCCL_ALLREDUCE_NOT_VERIFIED",
+            ),
         ):
             rd = root / "runs" / name
             _clone_run_dir(run_hw, rd)
             _rewrite_node(rd, "V05", manifest, "PASS", v05_ids, hw_override=hw_ov, extra_log_lines=ev_ov)
             res = verify_release_eligibility(manifest, rd, "cuda_multi_gpu_compose")
-            assert not res["approved"] and exp_err in res["errors"]
+            assert not res["approved"] and exp_err in res["errors"], f"{name}: expected {exp_err}, got {res}"
 
         # 9) NEGATIVE: Nil Metal device rejected for V03 even on darwin arm64; host-only V03 log rejected!
         for name, hw_ov, ev_ov, exp_err in (
@@ -1175,13 +1708,97 @@ def run_self_test_gating(repo: Path) -> int:
         _clone_run_dir(run_cpu, run_miss, skip_prefix="V07")
         assert "REQUIRED_NODE_NOT_PASS:V07=NOT_RUN" in verify_release_eligibility(manifest, run_miss, "core_compose_cpu")["errors"]
 
+        # 11) NEGATIVE: Same fully_qualified_test_id under a DIFFERENT package MUST be REJECTED!
+        run_wrong_pkg = root / "runs" / "run_wrong_pkg_neg"
+        _clone_run_dir(run_cpu, run_wrong_pkg)
+        _rewrite_node(
+            run_wrong_pkg, "V02", manifest, "PASS", v02_ids,
+            pkg_overrides={"compose_cli::fail_closed_tests::t_a1_08_pos": "tensvode-wrong-pkg"},
+        )
+        v_wp = verify_release_eligibility(manifest, run_wrong_pkg, "core_compose_cpu")
+        assert not v_wp["approved"]
+        assert "PACKAGE_MISMATCH_REJECTED:V02::compose_cli::fail_closed_tests::t_a1_08_pos:expected=tensvode-cli-core" in v_wp["errors"]
+        assert "V02::compose_cli::fail_closed_tests::t_a1_08_pos" in v_wp["missing_tests"]
+
+        # 12) NEGATIVE: Wrong target, missing Cargo banner, wrong repo, and mismatched actual_backend REJECTED!
+        run_wrong_tgt = root / "runs" / "run_wrong_tgt_neg"
+        _clone_run_dir(run_cpu, run_wrong_tgt)
+        _rewrite_node(
+            run_wrong_tgt, "V08", manifest, "PASS", v08_ids,
+            tgt_overrides={v08_ids[0]: "tests/wrong_integration.rs"},
+        )
+        v_wt = verify_release_eligibility(manifest, run_wrong_tgt, "core_compose_cpu")
+        assert not v_wt["approved"]
+        assert f"TARGET_MISMATCH_REJECTED:V08::{v08_ids[0]}:expected=tests/compose_matrix_integration.rs" in v_wt["errors"]
+
+        run_noban = root / "runs" / "run_noban_neg"
+        _clone_run_dir(run_cpu, run_noban)
+        _rewrite_node(run_noban, "V06", manifest, "PASS", v06_ids, omit_banners=True)
+        v_nb = verify_release_eligibility(manifest, run_noban, "core_compose_cpu")
+        assert not v_nb["approved"] and f"UNATTRIBUTED_CARGO_BANNER_REJECTED:V06::{v06_ids[0]}" in v_nb["errors"]
+
+        run_wrepo = root / "runs" / "run_wrepo_neg"
+        _clone_run_dir(run_cpu, run_wrepo)
+        _rewrite_node(run_wrepo, "V06", manifest, "PASS", v06_ids, repo_override="other-repo")
+        v_wr = verify_release_eligibility(manifest, run_wrepo, "core_compose_cpu")
+        assert not v_wr["approved"] and "V06:REPO_IDENTITY_MISMATCH" in v_wr["errors"]
+
+        run_wbe = root / "runs" / "run_wbe_neg"
+        _clone_run_dir(run_hw, run_wbe)
+        v04_p = run_wbe / "V04_receipt.json"
+        v04_d = json.loads(v04_p.read_text(encoding="utf-8"))
+        v04_d["actual_backend"] = "cpu"
+        v04_p.write_text(json.dumps(v04_d, indent=2) + "\n", encoding="utf-8")
+        v_wbe = verify_release_eligibility(manifest, run_wbe, "cuda_compose")
+        assert not v_wbe["approved"] and "V04:ACTUAL_BACKEND_MISMATCH" in v_wbe["errors"]
+
+        # 13) Split-STDERR & Cargo 1.85 deps/ banner parser + spoofed stdout inside --show-output immunity.
+        split_log = (
+            "running 1 test\ntest compose_cli::fail_closed_tests::t_a1_08_pos ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n"
+            "running 0 tests\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n\n"
+            "running 1 test\ntest diy_actions::tests::t_a3_10_pos ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+            "\n--- STDERR ---\n"
+            "     Running unittests src/lib.rs (target/debug/deps/tensvode_cli_core-0123456789abcdef)\n"
+            "     Running unittests src/main.rs (target/debug/build/tensvode-cli-core/0123456789abcdef/out/tv-0123456789abcdef)\n"
+            "     Running unittests src/lib.rs (target/debug/deps/tensvode_engine_sdk-fedcba9876543210)\n"
+        )
+        sp_passed, sp_failed, sp_exec, sp_unattr = parse_cargo_test_records(split_log)
+        assert not sp_failed and sp_exec == 2 and sp_unattr == 0
+        assert ("tensvode-cli-core", "lib", "compose_cli::fail_closed_tests::t_a1_08_pos") in sp_passed
+        assert ("tensvode-engine-sdk", "lib", "diy_actions::tests::t_a3_10_pos") in sp_passed
+        spoof_log = (
+            "     Running unittests src/lib.rs (target/debug/deps/tensvode_cli_core-0123456789abcdef)\n"
+            "running 1 test\ntest compose_cli::fail_closed_tests::t_a1_08_pos ... ok\n\n"
+            "successes:\n\n---- compose_cli::fail_closed_tests::t_a1_08_pos stdout ----\n"
+            "     Running unittests src/lib.rs (target/debug/deps/tensvode_engine_sdk-0123456789abcdef)\n"
+            "test diy_actions::tests::t_a3_10_pos ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        )
+        sf_passed, _, _, _ = parse_cargo_test_records(spoof_log)
+        assert sf_passed == [("tensvode-cli-core", "lib", "compose_cli::fail_closed_tests::t_a1_08_pos")]
+
+        # 14) Multi-GPU NCCL AllReduce analytical sum verification helper (2, 4, 8 GPUs + tampered negative).
+        for ngpu in (2, 4, 8):
+            vecs = [_nccl_allreduce_input_vec(r) for r in range(ngpu)]
+            reduced = tuple(sum(v[i] for v in vecs) for i in range(4))
+            ok_ar, diff_ar, _ = _verify_nccl_allreduce_outputs([reduced] * ngpu, ngpu)
+            assert ok_ar and diff_ar == 0.0
+            tampered = [reduced] * (ngpu - 1) + [(reduced[0] + 0.1, reduced[1], reduced[2], reduced[3])]
+            assert not _verify_nccl_allreduce_outputs(tampered, ngpu)[0]
+            nan_out = [reduced] * (ngpu - 1) + [(float("nan"), reduced[1], reduced[2], reduced[3])]
+            assert not _verify_nccl_allreduce_outputs(nan_out, ngpu)[0]
+
     print(json.dumps({
-        "self_test": "PASS", "checks_passed": 24,
+        "self_test": "PASS", "checks_passed": 32,
         "verified_cases": [
             "T-A1.01-pos", "T-A1.01-neg", "T-B2.10-pos", "T-B2.10-neg",
             "TV-16-cross-node-backfill-rejected", "TV-16-short-name-mismatch-rejected",
+            "TV-16-same-name-different-package-rejected", "TV-16-target-banner-repo-backend-6tuple-rejected",
             "TV-16-raw-log-tamper-and-forged-json-rejected", "TV-16-cuda-0gpu-and-host-only-rejected",
-            "TV-16-v05-1gpu-and-no-nccl-rejected", "TV-16-metal-nil-device-and-host-only-rejected",
+            "TV-16-v05-1gpu-and-no-nccl-rejected", "TV-16-v05-init-only-without-nccl-allreduce-rejected",
+            "TV-16-metal-nil-device-and-host-only-rejected",
         ],
     }, indent=2, sort_keys=True))
     return 0

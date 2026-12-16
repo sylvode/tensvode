@@ -294,13 +294,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         _ => {}
     }
 
-    let enable_thinking = root
-        .get("enable_thinking")
-        .or_else(|| {
-            root.get("chat_template_kwargs")
-                .and_then(|k| k.get("enable_thinking"))
-        })
-        .and_then(JsonValue::as_bool);
+    let enable_thinking = route_admission::parse_enable_thinking(&root);
 
     let tensvode_isolation_domain = root
         .get("tensvode_isolation_domain")
@@ -308,17 +302,8 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
-    let priority = root
-        .get("priority")
-        .or_else(|| root.get("tensvode_priority"))
-        .and_then(JsonValue::as_f64)
-        .filter(|n| n.is_finite())
-        .map_or(0, |n| n.clamp(-1000.0, 1000.0) as i32);
-    let queue_timeout_ms = root
-        .get("queue_timeout_ms")
-        .or_else(|| root.get("tensvode_queue_timeout_ms"))
-        .and_then(JsonValue::as_usize)
-        .map(|v| v as u64);
+    let priority = route_admission::parse_request_priority(&root);
+    let queue_timeout_ms = route_admission::parse_queue_timeout_ms(&root);
 
     Ok(ChatCompletionRequest {
         model,
@@ -667,8 +652,8 @@ impl ServeBackend {
     /// Counts prompt tokens for KV admission control (`TV-25`).
     /// Uses the conservative upper bound `prompt.len().max(1)` (1 UTF-8 byte = 1 token,
     /// which is exact for Tier0's byte-level tokenizer and guaranteed >= BPE token count
-    /// for Qwen4/Inkling2) — NEVER dividing bytes by 4.
-    fn count_prompt_tokens(&self, prompt: &str) -> usize {
+    /// for Qwen4/Inkling2) -- NEVER dividing bytes by 4.
+    pub(super) fn count_prompt_tokens(&self, prompt: &str) -> usize {
         continuous_batch::conservative_prompt_token_upper_bound(prompt)
     }
 
@@ -924,6 +909,8 @@ mod ext;
 mod hotswap_http;
 #[path = "serve_identity.rs"]
 mod identity;
+#[path = "serve_route_admission.rs"]
+mod route_admission;
 
 struct ServerState {
     model_id: String,
@@ -1216,37 +1203,23 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                 .compose_hotswap
                 .observe_isolated_prefix(&compose_prov, &prompt);
             let req_seq = state.request_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let prompt_tokens = snap.backend.count_prompt_tokens(&prompt);
-            let mut slot_guard =
-                match state
-                    .batch_scheduler()
-                    .submit_request(continuous_batch::BatchRequestSpec {
-                        request_id: req_seq,
-                        isolation_domain: compose_prov.isolation_domain_id,
-                        shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
-                        prompt_tokens,
-                        max_new_tokens: chat_req.max_tokens,
-                        priority: chat_req.priority,
-                        wait_timeout: chat_req.queue_timeout_ms.map(Duration::from_millis),
-                    }) {
-                    Ok(guard) => guard,
-                    Err(err) => {
-                        let status = err.http_status();
-                        let reason = if status == 429 {
-                            "Too Many Requests"
-                        } else {
-                            "Internal Server Error"
-                        };
-                        write_json_error(
-                            &mut stream,
-                            status,
-                            reason,
-                            &err.to_string(),
-                            err.error_code(),
-                        );
-                        return;
-                    }
-                };
+            let rendered_prompts = [prompt.as_str()];
+            let Some(mut admission) = route_admission::AdmittedHttpInference::admit_or_write_error(
+                &mut stream,
+                state,
+                &snap.backend,
+                route_admission::HttpInferenceAdmissionRequest {
+                    request_id: req_seq,
+                    isolation_domain: compose_prov.isolation_domain_id,
+                    shared_prefix: extract_shared_prefix(&chat_req.messages, &chat_req.tools),
+                    rendered_prompts: &rendered_prompts,
+                    max_new_tokens_per_prompt: chat_req.max_tokens,
+                    priority: chat_req.priority,
+                    queue_timeout_ms: chat_req.queue_timeout_ms,
+                },
+            ) else {
+                return;
+            };
             eprintln!(
                 "[tv-serve] req={req_seq} start stream={} msgs={} tools={} prompt_bytes={} max_tokens={} temp={:.2}",
                 chat_req.stream,
@@ -1270,8 +1243,9 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
 
             if chat_req.stream {
                 let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: tv-prefill\n\n";
-                let _ = stream.write_all(hdr.as_bytes());
-                let _ = stream.flush();
+                if stream.write_all(hdr.as_bytes()).is_err() || stream.flush().is_err() {
+                    return;
+                }
                 let hb_stop = Arc::new(AtomicBool::new(false));
                 let hb_handle = stream.try_clone().ok().map(|mut hb_stream| {
                     let stop_flag = Arc::clone(&hb_stop);
@@ -1312,15 +1286,8 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     first_content_ms: None,
                     write_failed: false,
                 };
-                let mut prefill_recorded = false;
                 let mut on_delta = |delta: &str| -> CoreResult<()> {
-                    if !delta.is_empty() {
-                        if !prefill_recorded {
-                            slot_guard.record_prefill_complete(prompt_tokens);
-                            prefill_recorded = true;
-                        }
-                        slot_guard.record_decode_step(1);
-                    }
+                    admission.on_stream_delta(delta);
                     emitter.push_delta(delta)
                 };
                 let gen_res = snap.backend.generate_with_callback_and_domain(
@@ -1332,14 +1299,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     Some(&mut on_delta),
                 );
                 let metrics = match gen_res {
-                    Ok(out) => {
-                        slot_guard.settle_completion(
-                            out.prompt_tokens,
-                            out.completion_tokens,
-                            out.restored_prefix,
-                        );
-                        out
-                    }
+                    Ok(out) => out,
                     Err(e) => {
                         eprintln!("[tv-serve] req={req_seq} error={e}");
                         emitter.stop_heartbeat();
@@ -1390,6 +1350,15 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     );
                 }
                 emitter.finish(&parsed, &metrics);
+                let write_failed = emitter.write_failed;
+                drop(emitter);
+                if !write_failed {
+                    admission.settle_once(
+                        metrics.prompt_tokens,
+                        metrics.completion_tokens,
+                        metrics.restored_prefix,
+                    );
+                }
             } else {
                 let metrics = match state.generate_batched_or_single_on_snap(
                     &snap,
@@ -1400,7 +1369,7 @@ fn handle_connection(mut stream: TcpStream, state: &ServerState) {
                     compose_prov.isolation_domain_id,
                 ) {
                     Ok(out) => {
-                        slot_guard.settle_completion(
+                        admission.settle_once(
                             out.prompt_tokens,
                             out.completion_tokens,
                             out.restored_prefix,
@@ -1589,3 +1558,7 @@ pub fn run_cli_serve_with_runtime(
 #[cfg(test)]
 #[path = "openai_serve_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "openai_serve_tv25_tests.rs"]
+mod tv25_tests;

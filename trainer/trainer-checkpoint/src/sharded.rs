@@ -17,6 +17,10 @@ pub const SHARDED_MANIFEST_MAGIC: &[u8; 8] = b"TVSHMF02";
 pub const SHARD_WEIGHTS_MAGIC: &[u8; 8] = b"TVSHWT02";
 pub const SHARD_MOMENTS_MAGIC: &[u8; 8] = b"TVSHMM02";
 pub const SHARD_META_MAGIC: &[u8; 8] = b"TVSHMT02";
+pub const SHARD_META_MAGIC_V3: &[u8; 8] = b"TVSHMT03";
+pub const ROUTER_HIT_COUNTS_U64_SLOT: &str = "router_hit_counts_u64";
+pub const POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG: &str =
+    "pointer_switched_durability_unconfirmed";
 pub const CURRENT_MANIFEST_POINTER_FILE: &str = "current_manifest.json";
 pub const CURRENT_MANIFEST_POINTER_SCHEMA: &str = "tv-sharded-checkpoint-pointer/v1";
 
@@ -47,6 +51,88 @@ pub enum ShardedSaveFaultPoint {
     RenameManifestPointer,
     /// Fail immediately AFTER `current_manifest.json` is atomically renamed (during parent dir fsync).
     AfterCommitSyncParentDir,
+}
+
+impl ShardedSaveFaultPoint {
+    /// Explicit alias for [`Self::AfterCommitSyncParentDir`] highlighting that the atomic
+    /// `current_manifest.json` rename already succeeded before parent-dir `sync_all()` failed.
+    pub const AFTER_POINTER_RENAME_PARENT_DIR_FSYNC: Self = Self::AfterCommitSyncParentDir;
+}
+
+/// Commit/durability classification for a sharded checkpoint save (`TV-02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardedSaveCommitState {
+    /// Shards, generation manifest, pointer rename, and parent-dir fsync all succeeded.
+    CommittedDurable,
+    /// `current_manifest.json` was atomically renamed to the new generation, but parent-dir fsync
+    /// failed so directory-entry crash durability is unconfirmed.
+    PointerSwitchedDurabilityUnconfirmed,
+    /// Failure occurred before `current_manifest.json` was renamed; previous generation stays active.
+    PreCommitPreviousActive,
+}
+
+impl ShardedSaveCommitState {
+    #[must_use]
+    pub const fn status_str(self) -> &'static str {
+        match self {
+            Self::CommittedDurable => "committed_durable",
+            Self::PointerSwitchedDurabilityUnconfirmed => {
+                POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG
+            }
+            Self::PreCommitPreviousActive => "pre_commit_previous_active",
+        }
+    }
+}
+
+/// Structured outcome of [`ShardedCheckpointManifest::save_sharded_atomic_detailed`] distinguishing
+/// a fully durable commit from a pointer-switched-but-parent-fsync-unconfirmed commit (`TV-02`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ShardedSaveOutcome {
+    CommittedDurable(ShardedCheckpointManifest),
+    PointerSwitchedDurabilityUnconfirmed {
+        manifest: ShardedCheckpointManifest,
+        generation: u64,
+        generation_dir: String,
+        io_error: String,
+    },
+}
+
+impl ShardedSaveOutcome {
+    #[must_use]
+    pub const fn commit_state(&self) -> ShardedSaveCommitState {
+        match self {
+            Self::CommittedDurable(_) => ShardedSaveCommitState::CommittedDurable,
+            Self::PointerSwitchedDurabilityUnconfirmed { .. } => {
+                ShardedSaveCommitState::PointerSwitchedDurabilityUnconfirmed
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn manifest(&self) -> &ShardedCheckpointManifest {
+        match self {
+            Self::CommittedDurable(m)
+            | Self::PointerSwitchedDurabilityUnconfirmed { manifest: m, .. } => m,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_durably_committed(&self) -> bool {
+        matches!(self, Self::CommittedDurable(_))
+    }
+}
+
+/// Classifies an error returned by [`ShardedCheckpointManifest::save_sharded_atomic`] or
+/// [`ShardedCheckpointManifest::save_sharded_atomic_with_fault`] into post-rename unconfirmed vs
+/// pre-commit failure (`TV-02`).
+#[must_use]
+pub fn classify_sharded_save_error(err: &CoreError) -> ShardedSaveCommitState {
+    match err {
+        CoreError::IoError(msg) if msg.contains(POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG) => {
+            ShardedSaveCommitState::PointerSwitchedDurabilityUnconfirmed
+        }
+        _ => ShardedSaveCommitState::PreCommitPreviousActive,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -164,6 +250,8 @@ pub struct ShardedCheckpointState {
     pub router_subnet_masks: BTreeMap<String, Vec<bool>>,
     pub predictor_bridge_weights: BTreeMap<String, Vec<f32>>,
     pub rng_streams: BTreeMap<String, u64>,
+    /// Lossless `u64` per-expert routing hit counts (`TV-02`, persisted in `TVSHMT03` metadata shard).
+    pub router_hit_counts: BTreeMap<usize, u64>,
 }
 
 /// Atomic manifest written LAST after every shard file is fsynced and SHA-256 verified (`A4.05`).
@@ -200,12 +288,49 @@ impl ShardedCheckpointManifest {
     }
 
     /// Fault-injectable implementation of [`Self::save_sharded_atomic`] for crash-consistency tests.
+    ///
+    /// Returns an `Err(CoreError::IoError)` tagged with [`POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG`]
+    /// if `current_manifest.json` was already atomically renamed but parent directory fsync failed,
+    /// distinguishing post-rename durability uncertainty from pre-commit failures via
+    /// [`classify_sharded_save_error`].
     pub fn save_sharded_atomic_with_fault(
         state: &ShardedCheckpointState,
         dir: &Path,
         max_shard_bytes: usize,
         fault: Option<&ShardedSaveFaultPoint>,
     ) -> CoreResult<Self> {
+        match Self::save_sharded_atomic_detailed_with_fault(state, dir, max_shard_bytes, fault)? {
+            ShardedSaveOutcome::CommittedDurable(manifest) => Ok(manifest),
+            ShardedSaveOutcome::PointerSwitchedDurabilityUnconfirmed {
+                manifest,
+                generation,
+                generation_dir,
+                io_error,
+            } => Err(CoreError::IoError(format!(
+                "{POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG}: current_manifest.json switched to generation={generation} step={} manifest_sha256={} generation_dir={generation_dir}, parent dir fsync unconfirmed: {io_error}",
+                manifest.global_step, manifest.manifest_sha256_hex
+            ))),
+        }
+    }
+
+    /// Atomically publishes a full sharded checkpoint and returns a structured [`ShardedSaveOutcome`].
+    pub fn save_sharded_atomic_detailed(
+        state: &ShardedCheckpointState,
+        dir: &Path,
+        max_shard_bytes: usize,
+    ) -> CoreResult<ShardedSaveOutcome> {
+        Self::save_sharded_atomic_detailed_with_fault(state, dir, max_shard_bytes, None)
+    }
+
+    /// Fault-injectable structured publish returning [`ShardedSaveOutcome::PointerSwitchedDurabilityUnconfirmed`]
+    /// when `current_manifest.json` was atomically switched to the new generation before parent-dir
+    /// `sync_all()` failed (`TV-02`).
+    pub fn save_sharded_atomic_detailed_with_fault(
+        state: &ShardedCheckpointState,
+        dir: &Path,
+        max_shard_bytes: usize,
+        fault: Option<&ShardedSaveFaultPoint>,
+    ) -> CoreResult<ShardedSaveOutcome> {
         validate_state_for_save(state)?;
         let shard_limit = max_shard_bytes.max(128);
         fs::create_dir_all(dir).map_err(|e| {
@@ -222,56 +347,56 @@ impl ShardedCheckpointManifest {
         let mut shard_seq = 0_usize;
 
         // 1. Master weights shards (isolated inside immutable generation directory)
-        let weight_groups = partition_weights(&state.master_weights, shard_limit);
-        for grp in weight_groups {
-            let shard_base = format!("weights_{shard_seq:04}.shard");
-            shard_seq += 1;
-            let bytes = encode_weights_shard(&grp);
-            let sha = write_verify_and_hash_shard(&gen_dir_path, &shard_base, &bytes, fault)?;
-            shards.push(CheckpointShardEntry {
-                file_name: format!("{gen_dir_name}/{shard_base}"),
-                kind: CheckpointShardKind::MasterWeights,
-                byte_len: bytes.len() as u64,
-                sha256_hex: sha,
-            });
-        }
+        let mut push_shard =
+            |base: String, kind: CheckpointShardKind, bytes: Vec<u8>| -> CoreResult<()> {
+                let sha = write_verify_and_hash_shard(&gen_dir_path, &base, &bytes, fault)?;
+                shards.push(CheckpointShardEntry {
+                    file_name: format!("{gen_dir_name}/{base}"),
+                    kind,
+                    byte_len: bytes.len() as u64,
+                    sha256_hex: sha,
+                });
+                Ok(())
+            };
 
+        // 1. Master weights shards (isolated inside immutable generation directory)
+        for grp in partition_weights(&state.master_weights, shard_limit) {
+            let base = format!("weights_{shard_seq:04}.shard");
+            shard_seq += 1;
+            push_shard(
+                base,
+                CheckpointShardKind::MasterWeights,
+                encode_weights_shard(&grp),
+            )?;
+        }
         // 2. AdamW moments shards
-        let moment_groups = partition_moments(&state.adamw_moments, shard_limit);
-        for grp in moment_groups {
-            let shard_base = format!("moments_{shard_seq:04}.shard");
+        for grp in partition_moments(&state.adamw_moments, shard_limit) {
+            let base = format!("moments_{shard_seq:04}.shard");
             shard_seq += 1;
-            let bytes = encode_moments_shard(&grp);
-            let sha = write_verify_and_hash_shard(&gen_dir_path, &shard_base, &bytes, fault)?;
-            shards.push(CheckpointShardEntry {
-                file_name: format!("{gen_dir_name}/{shard_base}"),
-                kind: CheckpointShardKind::AdamWMoments,
-                byte_len: bytes.len() as u64,
-                sha256_hex: sha,
-            });
+            push_shard(
+                base,
+                CheckpointShardKind::AdamWMoments,
+                encode_moments_shard(&grp),
+            )?;
         }
-
-        // 3. Metadata shard (alias table, active steps, AMP, sampler cursor+perm, masks, predictor/bridge, ALL RNGs)
-        let meta_base = format!("meta_{shard_seq:04}.shard");
-        let meta_bytes = encode_meta_shard(state)?;
-        let meta_sha = write_verify_and_hash_shard(&gen_dir_path, &meta_base, &meta_bytes, fault)?;
-        shards.push(CheckpointShardEntry {
-            file_name: format!("{gen_dir_name}/{meta_base}"),
-            kind: CheckpointShardKind::MetadataState,
-            byte_len: meta_bytes.len() as u64,
-            sha256_hex: meta_sha,
-        });
+        // 3. Metadata shard (alias table, active steps, AMP, sampler, masks, bridge, RNGs, u64 router hits)
+        push_shard(
+            format!("meta_{shard_seq:04}.shard"),
+            CheckpointShardKind::MetadataState,
+            encode_meta_shard(state)?,
+        )?;
 
         // Re-verify EVERY shard file on disk (length + SHA-256) prior to publishing manifest!
         verify_all_shards_on_disk(dir, &shards)?;
 
-        let present_slots: Vec<String> = DEFAULT_REQUIRED_SLOTS
+        let mut present_slots: Vec<String> = DEFAULT_REQUIRED_SLOTS
             .iter()
             .map(|s| (*s).to_string())
             .collect();
+        present_slots.push(ROUTER_HIT_COUNTS_U64_SLOT.to_string());
 
         let mut manifest = Self {
-            schema_version: 2,
+            schema_version: 3,
             global_step: state.global_step,
             graph_digest: state.graph_digest.clone(),
             plan_digest: state.plan_digest.clone(),
@@ -332,19 +457,27 @@ impl ShardedCheckpointManifest {
             matches!(fault, Some(ShardedSaveFaultPoint::RenameManifestPointer)),
             "current_manifest.json",
         )?;
-        if matches!(fault, Some(ShardedSaveFaultPoint::AfterCommitSyncParentDir)) {
-            return Err(CoreError::IoError(
-                "injected fault after current_manifest.json atomic rename".to_string(),
-            ));
+        let parent_sync_err =
+            if matches!(fault, Some(ShardedSaveFaultPoint::AfterCommitSyncParentDir)) {
+                Some("injected fault after current_manifest.json atomic rename".to_string())
+            } else {
+                sync_dir(dir).err().map(|e| e.to_string())
+            };
+        if let Some(io_error) = parent_sync_err {
+            return Ok(ShardedSaveOutcome::PointerSwitchedDurabilityUnconfirmed {
+                manifest,
+                generation: next_generation,
+                generation_dir: gen_dir_name,
+                io_error,
+            });
         }
-        sync_dir(dir)?;
 
         // 6. Only AFTER the new pointer is committed and parent dir fsynced, GC unreferenced
         //    generations older than the immediately preceding committed generation.
         let keep_prev = prev_pointer.as_ref().map(|p| p.generation_dir.as_str());
         gc_stale_generations(dir, &gen_dir_name, keep_prev);
 
-        Ok(manifest)
+        Ok(ShardedSaveOutcome::CommittedDurable(manifest))
     }
 
     /// Loads the committed sharded checkpoint via `current_manifest.json` (or legacy `manifest.tvckpt`),
@@ -385,26 +518,26 @@ impl ShardedCheckpointManifest {
         }
 
         // Verify graph, plan, dataset digests and topology BEFORE trusting any shard payload!
-        if manifest.graph_digest != binding.expected_graph_digest {
-            return Err(digest_mismatch_err(
+        for (field, exp, act) in [
+            (
                 "graph_digest",
                 &binding.expected_graph_digest,
                 &manifest.graph_digest,
-            ));
-        }
-        if manifest.plan_digest != binding.expected_plan_digest {
-            return Err(digest_mismatch_err(
+            ),
+            (
                 "plan_digest",
                 &binding.expected_plan_digest,
                 &manifest.plan_digest,
-            ));
-        }
-        if manifest.dataset_digest != binding.expected_dataset_digest {
-            return Err(digest_mismatch_err(
+            ),
+            (
                 "dataset_digest",
                 &binding.expected_dataset_digest,
                 &manifest.dataset_digest,
-            ));
+            ),
+        ] {
+            if act != exp {
+                return Err(digest_mismatch_err(field, exp, act));
+            }
         }
         if manifest.topology != binding.expected_topology {
             return Err(CoreError::ArtifactVerify(
@@ -464,6 +597,11 @@ impl ShardedCheckpointManifest {
         let meta = meta_decoded.ok_or(CoreError::ArtifactCorrupted(
             "checkpoint manifest missing metadata shard",
         ))?;
+        if present_set.contains(ROUTER_HIT_COUNTS_U64_SLOT) && !meta.has_u64_router_hit_counts {
+            return Err(CoreError::ArtifactCorrupted(
+                "checkpoint manifest declares router_hit_counts_u64 slot without TVSHMT03 metadata",
+            ));
+        }
 
         let state = ShardedCheckpointState {
             global_step: manifest.global_step,
@@ -485,6 +623,7 @@ impl ShardedCheckpointManifest {
             router_subnet_masks: meta.router_subnet_masks,
             predictor_bridge_weights: meta.predictor_bridge_weights,
             rng_streams: meta.rng_streams,
+            router_hit_counts: meta.router_hit_counts,
         };
         Ok((manifest, state))
     }
@@ -503,6 +642,8 @@ struct MetaDecoded {
     router_subnet_masks: BTreeMap<String, Vec<bool>>,
     predictor_bridge_weights: BTreeMap<String, Vec<f32>>,
     rng_streams: BTreeMap<String, u64>,
+    router_hit_counts: BTreeMap<usize, u64>,
+    has_u64_router_hit_counts: bool,
 }
 
 fn validate_state_for_save(state: &ShardedCheckpointState) -> CoreResult<()> {
@@ -717,87 +858,70 @@ fn encode_pointer_json(ptr: &CurrentManifestPointer) -> Vec<u8> {
 }
 
 fn decode_pointer_json(raw: &[u8]) -> CoreResult<CurrentManifestPointer> {
-    let text = std::str::from_utf8(raw)
-        .map_err(|_| CoreError::ArtifactCorrupted("invalid UTF-8 in current_manifest.json"))?;
+    let err = CoreError::ArtifactCorrupted;
+    let text =
+        std::str::from_utf8(raw).map_err(|_| err("invalid UTF-8 in current_manifest.json"))?;
     let trimmed = text.trim();
     if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-        return Err(CoreError::ArtifactCorrupted(
-            "malformed JSON object in current_manifest.json",
-        ));
+        return Err(err("malformed JSON object in current_manifest.json"));
     }
-    let inner = &trimmed[1..trimmed.len() - 1];
-    let mut schema: Option<String> = None;
-    let mut generation: Option<u64> = None;
-    let mut generation_dir: Option<String> = None;
-    let mut manifest_rel_path: Option<String> = None;
-    let mut manifest_sha256_hex: Option<String> = None;
-    let mut global_step: Option<u64> = None;
-
-    for raw_entry in inner.split(',') {
-        let entry = raw_entry.trim();
-        if entry.is_empty() {
-            continue;
-        }
-        let (k_raw, v_raw) = entry.split_once(':').ok_or(CoreError::ArtifactCorrupted(
-            "missing colon in current_manifest.json",
-        ))?;
-        let key = parse_json_plain_str(k_raw.trim())?;
-        let val = v_raw.trim();
+    let (
+        mut schema,
+        mut generation,
+        mut generation_dir,
+        mut manifest_rel_path,
+        mut manifest_sha256_hex,
+        mut global_step,
+    ) = (None, None, None, None, None, None);
+    for entry in trimmed[1..trimmed.len() - 1]
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        let (k_raw, v_raw) = entry
+            .split_once(':')
+            .ok_or(err("missing colon in current_manifest.json"))?;
+        let (key, val) = (parse_json_plain_str(k_raw.trim())?, v_raw.trim());
         match key.as_str() {
             "schema" => schema = Some(parse_json_plain_str(val)?),
             "generation" => {
-                generation = Some(val.parse::<u64>().map_err(|_| {
-                    CoreError::ArtifactCorrupted("invalid generation in current_manifest.json")
-                })?);
+                generation = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| err("invalid generation in current_manifest.json"))?,
+                )
             }
             "generation_dir" => generation_dir = Some(parse_json_plain_str(val)?),
             "manifest_rel_path" => manifest_rel_path = Some(parse_json_plain_str(val)?),
             "manifest_sha256_hex" => manifest_sha256_hex = Some(parse_json_plain_str(val)?),
             "global_step" => {
-                global_step = Some(val.parse::<u64>().map_err(|_| {
-                    CoreError::ArtifactCorrupted("invalid global_step in current_manifest.json")
-                })?);
+                global_step = Some(
+                    val.parse::<u64>()
+                        .map_err(|_| err("invalid global_step in current_manifest.json"))?,
+                )
             }
             _ => {}
         }
     }
-
-    let schema_val = schema.ok_or(CoreError::ArtifactCorrupted(
-        "missing schema in current_manifest.json",
-    ))?;
-    if schema_val != CURRENT_MANIFEST_POINTER_SCHEMA {
-        return Err(CoreError::ArtifactCorrupted(
-            "unsupported schema in current_manifest.json",
-        ));
+    if schema.ok_or(err("missing schema in current_manifest.json"))?
+        != CURRENT_MANIFEST_POINTER_SCHEMA
+    {
+        return Err(err("unsupported schema in current_manifest.json"));
     }
-    let gen_num = generation.ok_or(CoreError::ArtifactCorrupted(
-        "missing generation in current_manifest.json",
-    ))?;
+    let gen_num = generation.ok_or(err("missing generation in current_manifest.json"))?;
     if gen_num == 0 {
-        return Err(CoreError::ArtifactCorrupted(
-            "zero generation in current_manifest.json",
-        ));
+        return Err(err("zero generation in current_manifest.json"));
     }
-    let gen_dir = generation_dir.ok_or(CoreError::ArtifactCorrupted(
-        "missing generation_dir in current_manifest.json",
-    ))?;
+    let gen_dir = generation_dir.ok_or(err("missing generation_dir in current_manifest.json"))?;
     validate_safe_rel_path(&gen_dir)?;
-    let rel_path = manifest_rel_path.ok_or(CoreError::ArtifactCorrupted(
-        "missing manifest_rel_path in current_manifest.json",
-    ))?;
+    let rel_path =
+        manifest_rel_path.ok_or(err("missing manifest_rel_path in current_manifest.json"))?;
     validate_safe_rel_path(&rel_path)?;
-    let sha_hex = manifest_sha256_hex.ok_or(CoreError::ArtifactCorrupted(
-        "missing manifest_sha256_hex in current_manifest.json",
-    ))?;
+    let sha_hex =
+        manifest_sha256_hex.ok_or(err("missing manifest_sha256_hex in current_manifest.json"))?;
     if sha_hex.len() != 64 || !sha_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(CoreError::ArtifactCorrupted(
-            "invalid manifest_sha256_hex in current_manifest.json",
-        ));
+        return Err(err("invalid manifest_sha256_hex in current_manifest.json"));
     }
-    let step = global_step.ok_or(CoreError::ArtifactCorrupted(
-        "missing global_step in current_manifest.json",
-    ))?;
-
+    let step = global_step.ok_or(err("missing global_step in current_manifest.json"))?;
     Ok(CurrentManifestPointer {
         generation: gen_num,
         generation_dir: gen_dir,
@@ -862,21 +986,20 @@ fn gc_stale_generations(dir: &Path, current_gen_dir: &str, prev_gen_dir: Option<
     }
 }
 
-fn partition_weights(
-    weights: &BTreeMap<ParamId, Vec<f32>>,
+fn partition_param_map<T: Clone>(
+    map: &BTreeMap<ParamId, T>,
     max_bytes: usize,
-) -> Vec<Vec<(ParamId, Vec<f32>)>> {
-    let mut groups: Vec<Vec<(ParamId, Vec<f32>)>> = Vec::new();
-    let mut cur = Vec::new();
-    let mut cur_bytes = 12_usize;
-    for (&pid, vals) in weights {
-        let item_bytes = 8 + vals.len() * 4;
+    item_bytes_fn: impl Fn(&T) -> usize,
+) -> Vec<Vec<(ParamId, T)>> {
+    let (mut groups, mut cur, mut cur_bytes) = (Vec::new(), Vec::new(), 12_usize);
+    for (&pid, val) in map {
+        let item_bytes = item_bytes_fn(val);
         if !cur.is_empty() && cur_bytes + item_bytes > max_bytes {
             groups.push(cur);
             cur = Vec::new();
             cur_bytes = 12;
         }
-        cur.push((pid, vals.clone()));
+        cur.push((pid, val.clone()));
         cur_bytes += item_bytes;
     }
     if !cur.is_empty() || groups.is_empty() {
@@ -885,27 +1008,18 @@ fn partition_weights(
     groups
 }
 
+fn partition_weights(
+    weights: &BTreeMap<ParamId, Vec<f32>>,
+    max_bytes: usize,
+) -> Vec<Vec<(ParamId, Vec<f32>)>> {
+    partition_param_map(weights, max_bytes, |v| 8 + v.len() * 4)
+}
+
 fn partition_moments(
     moments: &BTreeMap<ParamId, ParamMomentState>,
     max_bytes: usize,
 ) -> Vec<Vec<(ParamId, ParamMomentState)>> {
-    let mut groups: Vec<Vec<(ParamId, ParamMomentState)>> = Vec::new();
-    let mut cur = Vec::new();
-    let mut cur_bytes = 12_usize;
-    for (&pid, mom) in moments {
-        let item_bytes = 8 + mom.exp_avg.len() * 8;
-        if !cur.is_empty() && cur_bytes + item_bytes > max_bytes {
-            groups.push(cur);
-            cur = Vec::new();
-            cur_bytes = 12;
-        }
-        cur.push((pid, mom.clone()));
-        cur_bytes += item_bytes;
-    }
-    if !cur.is_empty() || groups.is_empty() {
-        groups.push(cur);
-    }
-    groups
+    partition_param_map(moments, max_bytes, |m| 8 + m.exp_avg.len() * 8)
 }
 
 fn encode_weights_shard(items: &[(ParamId, Vec<f32>)]) -> Vec<u8> {
@@ -922,6 +1036,24 @@ fn encode_weights_shard(items: &[(ParamId, Vec<f32>)]) -> Vec<u8> {
     buf
 }
 
+fn read_finite_f32_vec(
+    raw: &[u8],
+    off: &mut usize,
+    len: usize,
+    require_non_neg: bool,
+    err_msg: &'static str,
+) -> CoreResult<Vec<f32>> {
+    let mut vals = Vec::with_capacity(len);
+    for _ in 0..len {
+        let v = f32::from_bits(read_u32(raw, off)?);
+        if !v.is_finite() || (require_non_neg && v < 0.0) {
+            return Err(CoreError::ArtifactCorrupted(err_msg));
+        }
+        vals.push(v);
+    }
+    Ok(vals)
+}
+
 fn decode_weights_shard(raw: &[u8], out: &mut BTreeMap<ParamId, Vec<f32>>) -> CoreResult<()> {
     if raw.len() < 12 || &raw[..8] != SHARD_WEIGHTS_MAGIC {
         return Err(CoreError::ArtifactCorrupted("invalid weights shard magic"));
@@ -936,14 +1068,7 @@ fn decode_weights_shard(raw: &[u8], out: &mut BTreeMap<ParamId, Vec<f32>>) -> Co
                 "truncated weight tensor in shard",
             ));
         }
-        let mut vals = Vec::with_capacity(len);
-        for _ in 0..len {
-            let v = f32::from_bits(read_u32(raw, &mut off)?);
-            if !v.is_finite() {
-                return Err(CoreError::ArtifactCorrupted("non-finite weight in shard"));
-            }
-            vals.push(v);
-        }
+        let vals = read_finite_f32_vec(raw, &mut off, len, false, "non-finite weight in shard")?;
         if out.insert(pid, vals).is_some() {
             return Err(CoreError::ArtifactCorrupted(
                 "duplicate ParamId across weight shards",
@@ -965,10 +1090,7 @@ fn encode_moments_shard(items: &[(ParamId, ParamMomentState)]) -> Vec<u8> {
     for (pid, mom) in items {
         buf.extend_from_slice(&pid.0.to_le_bytes());
         buf.extend_from_slice(&(mom.exp_avg.len() as u32).to_le_bytes());
-        for &v in &mom.exp_avg {
-            buf.extend_from_slice(&v.to_bits().to_le_bytes());
-        }
-        for &v in &mom.exp_avg_sq {
+        for &v in mom.exp_avg.iter().chain(mom.exp_avg_sq.iter()) {
             buf.extend_from_slice(&v.to_bits().to_le_bytes());
         }
     }
@@ -992,22 +1114,10 @@ fn decode_moments_shard(
                 "truncated moment tensor in shard",
             ));
         }
-        let mut exp_avg = Vec::with_capacity(len);
-        let mut exp_avg_sq = Vec::with_capacity(len);
-        for _ in 0..len {
-            let v = f32::from_bits(read_u32(raw, &mut off)?);
-            if !v.is_finite() {
-                return Err(CoreError::ArtifactCorrupted("non-finite exp_avg in shard"));
-            }
-            exp_avg.push(v);
-        }
-        for _ in 0..len {
-            let v = f32::from_bits(read_u32(raw, &mut off)?);
-            if !v.is_finite() || v < 0.0 {
-                return Err(CoreError::ArtifactCorrupted("invalid exp_avg_sq in shard"));
-            }
-            exp_avg_sq.push(v);
-        }
+        let exp_avg =
+            read_finite_f32_vec(raw, &mut off, len, false, "non-finite exp_avg in shard")?;
+        let exp_avg_sq =
+            read_finite_f32_vec(raw, &mut off, len, true, "invalid exp_avg_sq in shard")?;
         if out
             .insert(
                 pid,
@@ -1033,7 +1143,7 @@ fn decode_moments_shard(
 
 fn encode_meta_shard(state: &ShardedCheckpointState) -> CoreResult<Vec<u8>> {
     let mut buf = Vec::new();
-    buf.extend_from_slice(SHARD_META_MAGIC);
+    buf.extend_from_slice(SHARD_META_MAGIC_V3);
     buf.extend_from_slice(&state.optimizer_global_step.to_le_bytes());
     buf.extend_from_slice(&state.amp_scale.to_bits().to_le_bytes());
     buf.extend_from_slice(&state.amp_consecutive_finite.to_le_bytes());
@@ -1083,13 +1193,26 @@ fn encode_meta_shard(state: &ShardedCheckpointState) -> CoreResult<Vec<u8>> {
         buf.extend_from_slice(&rng.to_le_bytes());
     }
 
+    buf.extend_from_slice(&(state.router_hit_counts.len() as u32).to_le_bytes());
+    for (&expert_id, &hits) in &state.router_hit_counts {
+        buf.extend_from_slice(&(expert_id as u64).to_le_bytes());
+        buf.extend_from_slice(&hits.to_le_bytes());
+    }
+
     Ok(buf)
 }
 
 fn decode_meta_shard(raw: &[u8]) -> CoreResult<MetaDecoded> {
-    if raw.len() < 8 || &raw[..8] != SHARD_META_MAGIC {
+    if raw.len() < 8 {
         return Err(CoreError::ArtifactCorrupted("invalid meta shard magic"));
     }
+    let has_u64_router_hit_counts = if &raw[..8] == SHARD_META_MAGIC_V3 {
+        true
+    } else if &raw[..8] == SHARD_META_MAGIC {
+        false
+    } else {
+        return Err(CoreError::ArtifactCorrupted("invalid meta shard magic"));
+    };
     let mut off = 8_usize;
     let optimizer_global_step = read_u64(raw, &mut off)?;
     let amp_scale = f64::from_bits(read_u64(raw, &mut off)?);
@@ -1147,14 +1270,7 @@ fn decode_meta_shard(raw: &[u8]) -> CoreResult<MetaDecoded> {
     for _ in 0..n_pb {
         let name = read_str(raw, &mut off)?;
         let len = read_u32(raw, &mut off)? as usize;
-        let mut vals = Vec::with_capacity(len);
-        for _ in 0..len {
-            let v = f32::from_bits(read_u32(raw, &mut off)?);
-            if !v.is_finite() {
-                return Err(CoreError::ArtifactCorrupted("non-finite bridge weight"));
-            }
-            vals.push(v);
-        }
+        let vals = read_finite_f32_vec(raw, &mut off, len, false, "non-finite bridge weight")?;
         predictor_bridge_weights.insert(name, vals);
     }
 
@@ -1164,6 +1280,29 @@ fn decode_meta_shard(raw: &[u8]) -> CoreResult<MetaDecoded> {
         let name = read_str(raw, &mut off)?;
         let st = read_u64(raw, &mut off)?;
         rng_streams.insert(name, st);
+    }
+
+    let mut router_hit_counts = BTreeMap::new();
+    if has_u64_router_hit_counts {
+        let n_hits = read_u32(raw, &mut off)? as usize;
+        for _ in 0..n_hits {
+            let expert_id = usize::try_from(read_u64(raw, &mut off)?).map_err(|_| {
+                CoreError::ArtifactCorrupted("router_hit_counts expert_id overflow")
+            })?;
+            let hits = read_u64(raw, &mut off)?;
+            if router_hit_counts.insert(expert_id, hits).is_some() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "duplicate expert_id in router_hit_counts",
+                ));
+            }
+        }
+    } else if let Some(legacy_hits) = predictor_bridge_weights.get("router_hit_counts") {
+        // Legacy TVSHMT02 backward-compatibility fallback from f32 bridge slot.
+        for (e, &cnt) in legacy_hits.iter().enumerate() {
+            if cnt > 0.0 {
+                router_hit_counts.insert(e, f64::from(cnt).round() as u64);
+            }
+        }
     }
 
     if off != raw.len() {
@@ -1182,6 +1321,8 @@ fn decode_meta_shard(raw: &[u8]) -> CoreResult<MetaDecoded> {
         router_subnet_masks,
         predictor_bridge_weights,
         rng_streams,
+        router_hit_counts,
+        has_u64_router_hit_counts,
     })
 }
 
@@ -1301,55 +1442,43 @@ fn write_str(buf: &mut Vec<u8>, s: &str) -> CoreResult<()> {
 }
 
 fn read_u8(raw: &[u8], off: &mut usize) -> CoreResult<u8> {
-    if raw.len() - *off < 1 {
-        return Err(CoreError::ArtifactCorrupted(
-            "truncated u8 in sharded checkpoint",
-        ));
-    }
-    let v = raw[*off];
+    let b = *raw.get(*off).ok_or(CoreError::ArtifactCorrupted(
+        "truncated u8 in sharded checkpoint",
+    ))?;
     *off += 1;
-    Ok(v)
+    Ok(b)
 }
 
 fn read_u32(raw: &[u8], off: &mut usize) -> CoreResult<u32> {
-    if raw.len() - *off < 4 {
-        return Err(CoreError::ArtifactCorrupted(
+    let bytes: [u8; 4] = raw
+        .get(*off..*off + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(CoreError::ArtifactCorrupted(
             "truncated u32 in sharded checkpoint",
-        ));
-    }
-    let v = u32::from_le_bytes([raw[*off], raw[*off + 1], raw[*off + 2], raw[*off + 3]]);
+        ))?;
     *off += 4;
-    Ok(v)
+    Ok(u32::from_le_bytes(bytes))
 }
 
 fn read_u64(raw: &[u8], off: &mut usize) -> CoreResult<u64> {
-    if raw.len() - *off < 8 {
-        return Err(CoreError::ArtifactCorrupted(
+    let bytes: [u8; 8] = raw
+        .get(*off..*off + 8)
+        .and_then(|s| s.try_into().ok())
+        .ok_or(CoreError::ArtifactCorrupted(
             "truncated u64 in sharded checkpoint",
-        ));
-    }
-    let v = u64::from_le_bytes([
-        raw[*off],
-        raw[*off + 1],
-        raw[*off + 2],
-        raw[*off + 3],
-        raw[*off + 4],
-        raw[*off + 5],
-        raw[*off + 6],
-        raw[*off + 7],
-    ]);
+        ))?;
     *off += 8;
-    Ok(v)
+    Ok(u64::from_le_bytes(bytes))
 }
 
 fn read_str(raw: &[u8], off: &mut usize) -> CoreResult<String> {
     let len = read_u32(raw, off)? as usize;
-    if raw.len() - *off < len {
-        return Err(CoreError::ArtifactCorrupted(
+    let slice = raw
+        .get(*off..*off + len)
+        .ok_or(CoreError::ArtifactCorrupted(
             "truncated string in sharded checkpoint",
-        ));
-    }
-    let s = std::str::from_utf8(&raw[*off..*off + len])
+        ))?;
+    let s = std::str::from_utf8(slice)
         .map_err(|_| CoreError::ArtifactCorrupted("invalid UTF-8 in sharded checkpoint"))?
         .to_string();
     *off += len;
@@ -1358,81 +1487,21 @@ fn read_str(raw: &[u8], off: &mut usize) -> CoreResult<String> {
 
 /// Pure-Rust FIPS 180-4 SHA-256 digest.
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    #[rustfmt::skip]
     const K: [u32; 64] = [
-        0x428a_2f98,
-        0x7137_4491,
-        0xb5c0_fbcf,
-        0xe9b5_dba5,
-        0x3956_c25b,
-        0x59f1_11f1,
-        0x923f_82a4,
-        0xab1c_5ed5,
-        0xd807_aa98,
-        0x1283_5b01,
-        0x2431_85be,
-        0x550c_7dc3,
-        0x72be_5d74,
-        0x80de_b1fe,
-        0x9bdc_06a7,
-        0xc19b_f174,
-        0xe49b_69c1,
-        0xefbe_4786,
-        0x0fc1_9dc6,
-        0x240c_a1cc,
-        0x2de9_2c6f,
-        0x4a74_84aa,
-        0x5cb0_a9dc,
-        0x76f9_88da,
-        0x983e_5152,
-        0xa831_c66d,
-        0xb003_27c8,
-        0xbf59_7fc7,
-        0xc6e0_0bf3,
-        0xd5a7_9147,
-        0x06ca_6351,
-        0x1429_2967,
-        0x27b7_0a85,
-        0x2e1b_2138,
-        0x4d2c_6dfc,
-        0x5338_0d13,
-        0x650a_7354,
-        0x766a_0abb,
-        0x81c2_c92e,
-        0x9272_2c85,
-        0xa2bf_e8a1,
-        0xa81a_664b,
-        0xc24b_8b70,
-        0xc76c_51a3,
-        0xd192_e819,
-        0xd699_0624,
-        0xf40e_3585,
-        0x106a_a070,
-        0x19a4_c116,
-        0x1e37_6c08,
-        0x2748_774c,
-        0x34b0_bcb5,
-        0x391c_0cb3,
-        0x4ed8_aa4a,
-        0x5b9c_ca4f,
-        0x682e_6ff3,
-        0x748f_82ee,
-        0x78a5_636f,
-        0x84c8_7814,
-        0x8cc7_0208,
-        0x90be_fffa,
-        0xa450_6ceb,
-        0xbef9_a3f7,
-        0xc671_78f2,
+        0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4, 0xab1c_5ed5,
+        0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe, 0x9bdc_06a7, 0xc19b_f174,
+        0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f, 0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da,
+        0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7, 0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967,
+        0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc, 0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85,
+        0xa2bf_e8a1, 0xa81a_664b, 0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070,
+        0x19a4_c116, 0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
+        0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7, 0xc671_78f2,
     ];
+    #[rustfmt::skip]
     let mut h: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
+        0x6a09_e667, 0xbb67_ae85, 0x3c6e_f372, 0xa54f_f53a,
+        0x510e_527f, 0x9b05_688c, 0x1f83_d9ab, 0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut padded = Vec::with_capacity(data.len() + 72);
@@ -1442,7 +1511,6 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-
     for block in padded.chunks_exact(64) {
         let mut w = [0_u32; 64];
         for i in 0..16 {
@@ -1482,14 +1550,9 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+        for (dst, add) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *dst = dst.wrapping_add(add);
+        }
     }
     let mut out = [0_u8; 32];
     for (i, word) in h.iter().enumerate() {
@@ -1579,6 +1642,7 @@ mod tests {
                 ("init".to_string(), 404),
                 ("subnet".to_string(), 505),
             ]),
+            router_hit_counts: BTreeMap::from([(0, 16_777_215), (1, 16_777_216), (2, 16_777_217)]),
         }
     }
 
@@ -1621,43 +1685,35 @@ mod tests {
         (batch_sample, route_pick, grad_sq.sqrt().to_bits())
     }
 
+    fn binding_for(st: &ShardedCheckpointState) -> CheckpointRestoreBinding {
+        CheckpointRestoreBinding::with_default_slots(
+            &st.graph_digest,
+            &st.plan_digest,
+            &st.dataset_digest,
+            st.topology,
+        )
+    }
+
+    fn run_steps(st: &mut ShardedCheckpointState, n: usize) -> Vec<(usize, u32, u64)> {
+        (0..n).map(|_| advance_step(st)).collect()
+    }
+
     #[test]
     fn t_a4_05_pos() {
         let dir = std::env::temp_dir().join(format!("tv_a4_05_pos_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-
-        // Run A: 10 continuous steps, saving multi-shard checkpoint at step 5!
         let mut run_a = init_state();
-        let mut trace_a = Vec::new();
-        for s in 0..10 {
-            trace_a.push(advance_step(&mut run_a));
-            if s == 4 {
-                // Small max_shard_bytes forces multiple weight & moment shards!
-                let manifest =
-                    ShardedCheckpointManifest::save_sharded_atomic(&run_a, &dir, 200).unwrap();
-                assert!(manifest.shards.len() >= 4);
-            }
-        }
+        let mut trace_a = run_steps(&mut run_a, 5);
+        let manifest = ShardedCheckpointManifest::save_sharded_atomic(&run_a, &dir, 200).unwrap();
+        assert!(manifest.shards.len() >= 4);
+        trace_a.extend(run_steps(&mut run_a, 5));
 
-        // Run B: restore at step 5 and execute steps 5..10 -> BIT-EXACT parity!
-        let binding = CheckpointRestoreBinding::with_default_slots(
-            "sha256:graph-a405",
-            "sha256:plan-a405",
-            "sha256:data-a405",
-            run_a.topology,
-        );
-        let (_manifest, mut run_b) =
+        let binding = binding_for(&run_a);
+        let (_, mut run_b) =
             ShardedCheckpointManifest::load_sharded_verified(&dir, &binding).unwrap();
         assert_eq!(run_b.global_step, 5);
-
-        let mut trace_b = Vec::new();
-        for _ in 5..10 {
-            trace_b.push(advance_step(&mut run_b));
-        }
-
-        assert_eq!(&trace_a[5..10], &trace_b[..]);
+        assert_eq!(&trace_a[5..10], &run_steps(&mut run_b, 5)[..]);
         assert_eq!(run_a, run_b);
-
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1665,57 +1721,38 @@ mod tests {
     fn t_a4_05_neg() {
         let dir = std::env::temp_dir().join(format!("tv_a4_05_neg_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-
         let st = init_state();
         let manifest = ShardedCheckpointManifest::save_sharded_atomic(&st, &dir, 200).unwrap();
-        let ok_binding = CheckpointRestoreBinding::with_default_slots(
-            &st.graph_digest,
-            &st.plan_digest,
-            &st.dataset_digest,
-            st.topology,
-        );
+        let ok = binding_for(&st);
 
-        // 1. Mismatched graph digest rejected
-        let mut bad_graph = ok_binding.clone();
-        bad_graph.expected_graph_digest = "sha256:wrong-graph".to_string();
+        let mut bad = ok.clone();
+        bad.expected_graph_digest = "sha256:wrong-graph".to_string();
         assert_eq!(
-            ShardedCheckpointManifest::load_sharded_verified(&dir, &bad_graph)
+            ShardedCheckpointManifest::load_sharded_verified(&dir, &bad)
                 .unwrap_err()
                 .compose_code(),
             Some(ComposeErrorCode::WeightDigest)
         );
+        for idx in 0..3 {
+            let mut b = ok.clone();
+            match idx {
+                0 => b.expected_plan_digest = "sha256:wrong-plan".into(),
+                1 => b.expected_dataset_digest = "sha256:changed-dataset".into(),
+                _ => b.required_slots.push("nonexistent_slot".into()),
+            }
+            assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &b).is_err());
+        }
 
-        // 2. Mismatched plan digest rejected
-        let mut bad_plan = ok_binding.clone();
-        bad_plan.expected_plan_digest = "sha256:wrong-plan".to_string();
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &bad_plan).is_err());
-
-        // 3. Changed dataset digest rejected
-        let mut bad_data = ok_binding.clone();
-        bad_data.expected_dataset_digest = "sha256:changed-dataset".to_string();
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &bad_data).is_err());
-
-        // 4. Missing required slot rejected
-        let mut bad_slot = ok_binding.clone();
-        bad_slot.required_slots.push("nonexistent_slot".to_string());
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &bad_slot).is_err());
-
-        // 5. Corrupt 1-bit flip in first shard rejected
         let first_shard = dir.join(&manifest.shards[0].file_name);
-        let orig_bytes = fs::read(&first_shard).unwrap();
-        let mut corrupted = orig_bytes.clone();
-        corrupted[10] ^= 0x01;
-        fs::write(&first_shard, &corrupted).unwrap();
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok_binding).is_err());
-
-        // 6. Truncated shard write rejected
-        fs::write(&first_shard, &orig_bytes[..orig_bytes.len() - 4]).unwrap();
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok_binding).is_err());
-
-        // 7. Missing shard rejected
+        let orig = fs::read(&first_shard).unwrap();
+        let mut flipped = orig.clone();
+        flipped[10] ^= 0x01;
+        fs::write(&first_shard, &flipped).unwrap();
+        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok).is_err());
+        fs::write(&first_shard, &orig[..orig.len() - 4]).unwrap();
+        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok).is_err());
         fs::remove_file(&first_shard).unwrap();
-        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok_binding).is_err());
-
+        assert!(ShardedCheckpointManifest::load_sharded_verified(&dir, &ok).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1723,55 +1760,33 @@ mod tests {
     fn tv02_save_failure_never_corrupts_previous_generation() {
         let dir = std::env::temp_dir().join(format!("tv02_ckpt_atomic_gen_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-
-        // Reference uninterrupted 15-step training run, capturing exact state at step 5 (gen 1)
-        // and step 10 (gen 2).
         let mut ref_run = init_state();
-        let mut ref_trace = Vec::new();
-        let mut gen1_state = None;
-        let mut gen2_state = None;
-        for step in 0..15 {
-            ref_trace.push(advance_step(&mut ref_run));
-            if step == 4 {
-                gen1_state = Some(ref_run.clone());
-            }
-            if step == 9 {
-                gen2_state = Some(ref_run.clone());
-            }
-        }
-        let gen1_state = gen1_state.unwrap();
-        let gen2_state = gen2_state.unwrap();
-        let binding = CheckpointRestoreBinding::with_default_slots(
-            &gen1_state.graph_digest,
-            &gen1_state.plan_digest,
-            &gen1_state.dataset_digest,
-            gen1_state.topology,
-        );
+        let mut ref_trace = run_steps(&mut ref_run, 5);
+        let gen1_state = ref_run.clone();
+        ref_trace.extend(run_steps(&mut ref_run, 5));
+        let gen2_state = ref_run.clone();
+        ref_trace.extend(run_steps(&mut ref_run, 5));
+        let binding = binding_for(&gen1_state);
 
-        // Save generation 1 with max_shard_bytes = 300 so moments_0003.shard exists!
         let m1 = ShardedCheckpointManifest::save_sharded_atomic(&gen1_state, &dir, 300).unwrap();
         assert!(
             m1.shards
                 .iter()
-                .any(|s| s.file_name.ends_with("/moments_0003.shard")),
-            "expected gen 1 to include moments_0003.shard, got: {:?}",
-            m1.shards.iter().map(|s| &s.file_name).collect::<Vec<_>>()
+                .any(|s| s.file_name.ends_with("/moments_0003.shard"))
         );
-        let gen1_shard_snapshots: Vec<(PathBuf, Vec<u8>)> = m1
+        let gen1_snaps: Vec<(PathBuf, Vec<u8>)> = m1
             .shards
             .iter()
             .map(|s| {
                 let p = dir.join(&s.file_name);
-                let b = fs::read(&p).unwrap();
-                (p, b)
+                (p.clone(), fs::read(&p).unwrap())
             })
             .collect();
 
-        // Simulate crashes at EVERY pre-commit failure point during generation 2 save!
         let pre_commit_faults = [
-            ShardedSaveFaultPoint::WriteShard("moments_0003.shard".to_string()),
-            ShardedSaveFaultPoint::SyncShard("moments_0003.shard".to_string()),
-            ShardedSaveFaultPoint::RenameShard("moments_0003.shard".to_string()),
+            ShardedSaveFaultPoint::WriteShard("moments_0003.shard".into()),
+            ShardedSaveFaultPoint::SyncShard("moments_0003.shard".into()),
+            ShardedSaveFaultPoint::RenameShard("moments_0003.shard".into()),
             ShardedSaveFaultPoint::WriteGenManifest,
             ShardedSaveFaultPoint::SyncGenManifest,
             ShardedSaveFaultPoint::RenameGenManifest,
@@ -1780,82 +1795,193 @@ mod tests {
             ShardedSaveFaultPoint::SyncManifestPointer,
             ShardedSaveFaultPoint::RenameManifestPointer,
         ];
-
         for fault in &pre_commit_faults {
             let err = ShardedCheckpointManifest::save_sharded_atomic_with_fault(
                 &gen2_state,
                 &dir,
                 300,
                 Some(fault),
+            )
+            .unwrap_err();
+            assert_eq!(
+                classify_sharded_save_error(&err),
+                ShardedSaveCommitState::PreCommitPreviousActive,
+                "pre-commit fault {fault:?} misclassified: {err}"
             );
-            assert!(
-                err.is_err(),
-                "expected injected fault {fault:?} to fail save"
-            );
-
-            // Restoring MUST return 100% intact generation 1 and match full training continuation!
-            let (restored_manifest, mut restored_state) =
+            let (rm, mut rs) =
                 ShardedCheckpointManifest::load_sharded_verified(&dir, &binding).unwrap();
-            assert_eq!(restored_manifest, m1, "manifest drifted after {fault:?}");
-            assert_eq!(restored_state, gen1_state, "state drifted after {fault:?}");
-
-            // Every generation 1 shard file on disk MUST remain byte-identical!
-            for (path, orig_bytes) in &gen1_shard_snapshots {
-                assert_eq!(
-                    &fs::read(path).unwrap(),
-                    orig_bytes,
-                    "gen 1 shard {} was mutated by failed gen 2 save ({fault:?})",
-                    path.display()
-                );
+            assert_eq!((rm, &rs), (m1.clone(), &gen1_state));
+            for (path, orig_bytes) in &gen1_snaps {
+                assert_eq!(&fs::read(path).unwrap(), orig_bytes);
             }
-
-            let mut resumed_trace = Vec::new();
-            for _ in 5..15 {
-                resumed_trace.push(advance_step(&mut restored_state));
-            }
-            assert_eq!(&resumed_trace[..], &ref_trace[5..15]);
-            assert_eq!(restored_state, ref_run);
+            assert_eq!(&run_steps(&mut rs, 10)[..], &ref_trace[5..15]);
+            assert_eq!(rs, ref_run);
         }
 
-        // Crash AFTER atomic pointer rename: restoring MUST return 100% intact generation 2!
-        let post_commit_err = ShardedCheckpointManifest::save_sharded_atomic_with_fault(
+        // Crash AFTER atomic pointer rename: explicit pointer_switched_durability_unconfirmed state!
+        let post_err = ShardedCheckpointManifest::save_sharded_atomic_with_fault(
+            &gen2_state,
+            &dir,
+            300,
+            Some(&ShardedSaveFaultPoint::AFTER_POINTER_RENAME_PARENT_DIR_FSYNC),
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_sharded_save_error(&post_err),
+            ShardedSaveCommitState::PointerSwitchedDurabilityUnconfirmed
+        );
+        assert!(
+            post_err
+                .to_string()
+                .contains(POINTER_SWITCHED_DURABILITY_UNCONFIRMED_TAG)
+        );
+        let outcome = ShardedCheckpointManifest::save_sharded_atomic_detailed_with_fault(
             &gen2_state,
             &dir,
             300,
             Some(&ShardedSaveFaultPoint::AfterCommitSyncParentDir),
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.commit_state(),
+            ShardedSaveCommitState::PointerSwitchedDurabilityUnconfirmed
         );
-        assert!(post_commit_err.is_err());
+        assert_eq!(
+            outcome.commit_state().status_str(),
+            "pointer_switched_durability_unconfirmed"
+        );
+        assert!(!outcome.is_durably_committed());
+        assert_eq!(outcome.manifest().global_step, gen2_state.global_step);
 
         let (m2_loaded, mut gen2_restored) =
             ShardedCheckpointManifest::load_sharded_verified(&dir, &binding).unwrap();
         assert_eq!(gen2_restored, gen2_state);
         assert_ne!(m2_loaded.shards[0].file_name, m1.shards[0].file_name);
-        let mut gen2_trace = Vec::new();
-        for _ in 10..15 {
-            gen2_trace.push(advance_step(&mut gen2_restored));
-        }
-        assert_eq!(&gen2_trace[..], &ref_trace[10..15]);
+        assert_eq!(&run_steps(&mut gen2_restored, 5)[..], &ref_trace[10..15]);
         assert_eq!(gen2_restored, ref_run);
 
-        // Subsequent clean generation 3 save succeeds, preserves gen 2 as previous, and GC cleans failed dirs!
         let m3 = ShardedCheckpointManifest::save_sharded_atomic(&ref_run, &dir, 300).unwrap();
         let (m3_loaded, restored_final) =
             ShardedCheckpointManifest::load_sharded_verified(&dir, &binding).unwrap();
-        assert_eq!(m3_loaded, m3);
-        assert_eq!(restored_final, ref_run);
-        let remaining_gen_dirs: Vec<String> = fs::read_dir(&dir)
+        assert_eq!((m3_loaded, restored_final), (m3, ref_run));
+        let gen_dirs = fs::read_dir(&dir)
             .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_dir())
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|name| name.starts_with("gen_"))
-            .collect();
-        assert_eq!(
-            remaining_gen_dirs.len(),
-            2,
-            "expected current + previous generation dirs retained after GC, got: {remaining_gen_dirs:?}"
-        );
-
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.path().is_dir()
+                    && e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("gen_"))
+            })
+            .count();
+        assert_eq!(gen_dirs, 2);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tv02_u64_router_hit_counts_roundtrip_lossless_and_legacy_v2_compat() {
+        let dir = std::env::temp_dir().join(format!("tv02_u64_hits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut st = init_state();
+        st.router_hit_counts = BTreeMap::from([
+            (0, 16_777_215_u64),
+            (1, 16_777_216_u64),
+            (2, 16_777_217_u64),
+            (3, 1_000_000_000_001_u64),
+        ]);
+        let outcome =
+            ShardedCheckpointManifest::save_sharded_atomic_detailed(&st, &dir, 512).unwrap();
+        assert_eq!(
+            outcome.commit_state(),
+            ShardedSaveCommitState::CommittedDurable
+        );
+        assert_eq!(outcome.manifest().schema_version, 3);
+        assert!(
+            outcome
+                .manifest()
+                .present_slots
+                .iter()
+                .any(|s| s == ROUTER_HIT_COUNTS_U64_SLOT)
+        );
+        let binding = CheckpointRestoreBinding::with_default_slots(
+            &st.graph_digest,
+            &st.plan_digest,
+            &st.dataset_digest,
+            st.topology,
+        );
+        let (_, loaded) = ShardedCheckpointManifest::load_sharded_verified(&dir, &binding).unwrap();
+        assert_eq!(loaded.router_hit_counts, st.router_hit_counts);
+
+        // Legacy TVSHMT02 checkpoint (f32 bridge slot only, schema_version=2, no u64 slot) still loads
+        // and cleanly upgrades to lossless v3 on re-save!
+        let legacy_dir =
+            std::env::temp_dir().join(format!("tv02_legacy_v2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&legacy_dir);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let mut leg = init_state();
+        leg.router_hit_counts.clear();
+        leg.predictor_bridge_weights.insert(
+            "router_hit_counts".to_string(),
+            vec![16_777_215.0, 16_777_216.0, 0.0, 42.0],
+        );
+        let w_bytes = encode_weights_shard(
+            &leg.master_weights
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let m_bytes = encode_moments_shard(
+            &leg.adamw_moments
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect::<Vec<_>>(),
+        );
+        let mut meta_v2 = encode_meta_shard(&leg).unwrap();
+        meta_v2[..8].copy_from_slice(SHARD_META_MAGIC);
+        meta_v2.truncate(meta_v2.len() - 4);
+        let mk_entry = |fname: &str, kind: CheckpointShardKind, data: &[u8]| {
+            fs::write(legacy_dir.join(fname), data).unwrap();
+            CheckpointShardEntry {
+                file_name: fname.to_string(),
+                kind,
+                byte_len: data.len() as u64,
+                sha256_hex: hex_lower(&sha256_bytes(data)),
+            }
+        };
+        let leg_manifest = ShardedCheckpointManifest {
+            schema_version: 2,
+            global_step: leg.global_step,
+            graph_digest: leg.graph_digest.clone(),
+            plan_digest: leg.plan_digest.clone(),
+            dataset_digest: leg.dataset_digest.clone(),
+            topology: leg.topology,
+            present_slots: DEFAULT_REQUIRED_SLOTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            shards: vec![
+                mk_entry("w.shard", CheckpointShardKind::MasterWeights, &w_bytes),
+                mk_entry("m.shard", CheckpointShardKind::AdamWMoments, &m_bytes),
+                mk_entry("meta.shard", CheckpointShardKind::MetadataState, &meta_v2),
+            ],
+            manifest_sha256_hex: String::new(),
+        };
+        let (leg_mf_bytes, _) = encode_manifest(&leg_manifest).unwrap();
+        fs::write(legacy_dir.join("manifest.tvckpt"), leg_mf_bytes).unwrap();
+        let (lm, mut ls) =
+            ShardedCheckpointManifest::load_sharded_verified(&legacy_dir, &binding).unwrap();
+        assert_eq!(lm.schema_version, 2);
+        assert_eq!(
+            ls.router_hit_counts,
+            BTreeMap::from([(0, 16_777_215), (1, 16_777_216), (3, 42)])
+        );
+        ls.router_hit_counts.insert(2, 16_777_217);
+        ShardedCheckpointManifest::save_sharded_atomic(&ls, &legacy_dir, 512).unwrap();
+        let (up_m, up_s) =
+            ShardedCheckpointManifest::load_sharded_verified(&legacy_dir, &binding).unwrap();
+        assert_eq!(up_m.schema_version, 3);
+        assert_eq!(up_s.router_hit_counts.get(&2), Some(&16_777_217));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy_dir);
     }
 }

@@ -1,9 +1,9 @@
-//! File-identity overlap guards, atomic staging/publish with rollback, real source license
-//! extraction, strict parent-to-selection binding, and per-(family, format) capability matrix
-//! (`TV-01`, `TV-05`, `TV-20`).
+//! File-identity overlap guards, atomic staging/publish with non-empty dir protection, real
+//! source license extraction, strict parent-to-selection binding, and per-(family, format)
+//! capability matrix (`TV-01`, `TV-05`, `TV-20`).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -13,8 +13,8 @@ use tensvode_engine_builder::SupportedModelFamily;
 use tensvode_model_ir::{canonical_doc_sha256, sha256_hex};
 
 use crate::component_gguf_rewrite::{
-    ParsedGgufShard, discover_gguf_shards, parse_gguf_shard_header, parse_moe_expert_tensor_layer,
-    read_gguf_kv_str, read_gguf_kv_usize,
+    ComponentInverseMode, ParsedGgufShard, discover_gguf_shards, parse_gguf_shard_header,
+    parse_moe_expert_tensor_layer, read_gguf_kv_str, read_gguf_kv_usize,
 };
 
 static STAGE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -37,6 +37,20 @@ fn file_identity(path: &Path) -> Option<FileIdentity> {
 
 #[cfg(not(unix))]
 fn file_identity(_path: &Path) -> Option<FileIdentity> {
+    None
+}
+
+#[cfg(unix)]
+fn symlink_file_identity(path: &Path) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).ok().map(|m| FileIdentity {
+        dev: m.dev(),
+        ino: m.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn symlink_file_identity(_path: &Path) -> Option<FileIdentity> {
     None
 }
 
@@ -99,90 +113,185 @@ fn normalize_lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// Complete canonical path + `(dev, ino)` inventory of an input artifact (`TV-01`).
-#[derive(Clone, Debug)]
-pub(crate) struct InputArtifactIdentity {
-    pub(crate) input_root_canon: PathBuf,
-    pub(crate) input_dir_canon: PathBuf,
-    pub(crate) shard_paths_canon: BTreeSet<PathBuf>,
-    pub(crate) dir_identities: BTreeSet<FileIdentity>,
-    pub(crate) shard_identities: BTreeSet<FileIdentity>,
+/// Shared canonical-path and Unix `(dev, ino)` file-identity alias guard (`TV-01`).
+///
+/// Protects every registered input file and input directory (including discovered sibling GGUF
+/// shards and files inside input directories) against same-path overwrites, symlink aliases,
+/// hardlink aliases, and writing outputs inside any input directory.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OutputAliasGuard {
+    pub(crate) protected_dirs_canon: BTreeSet<PathBuf>,
+    pub(crate) protected_dir_ids: BTreeSet<FileIdentity>,
+    pub(crate) protected_files_canon: BTreeSet<PathBuf>,
+    pub(crate) protected_file_ids: BTreeSet<FileIdentity>,
 }
 
-impl InputArtifactIdentity {
-    pub(crate) fn collect(input: &Path) -> CoreResult<Self> {
-        let input_root_canon = fs::canonicalize(input).map_err(|e| {
-            CoreError::IoError(format!("canonicalize input {}: {e}", input.display()))
-        })?;
-        let input_dir_canon = if input_root_canon.is_dir() {
-            input_root_canon.clone()
-        } else {
-            input_root_canon
-                .parent()
-                .map(Path::to_path_buf)
-                .ok_or(CoreError::Config(
-                    "input model path has no parent directory",
-                ))?
-        };
-        let mut dir_identities = BTreeSet::new();
-        if let Some(id) = file_identity(&input_dir_canon) {
-            dir_identities.insert(id);
-        }
-        if let Some(id) = file_identity(&input_root_canon) {
-            if input_root_canon.is_dir() {
-                dir_identities.insert(id);
-            }
-        }
-
-        let mut shard_paths_canon = BTreeSet::new();
-        let mut shard_identities = BTreeSet::new();
-        if let Ok(shards) = discover_gguf_shards(input) {
-            for sp in shards {
-                if let Ok(canon) = fs::canonicalize(&sp) {
-                    if let Some(p) = canon.parent() {
-                        if let Some(did) = file_identity(p) {
-                            dir_identities.insert(did);
-                        }
-                    }
-                    shard_paths_canon.insert(canon);
-                }
-                if let Some(fid) = file_identity(&sp) {
-                    shard_identities.insert(fid);
-                }
-            }
-        } else if input_root_canon.is_file() {
-            shard_paths_canon.insert(input_root_canon.clone());
-            if let Some(fid) = file_identity(&input_root_canon) {
-                shard_identities.insert(fid);
-            }
-        }
-        // Also record all regular files directly inside `input_dir_canon` (e.g. SafeTensors shards,
-        // config.json, tokenizer.json) so no input artifact file can be aliased via hardlink.
-        if let Ok(rd) = fs::read_dir(&input_dir_canon) {
-            for ent in rd.flatten() {
-                let ep = ent.path();
-                if ep.is_file() {
-                    if let Ok(c) = fs::canonicalize(&ep) {
-                        shard_paths_canon.insert(c);
-                    }
-                    if let Some(fid) = file_identity(&ep) {
-                        shard_identities.insert(fid);
-                    }
-                }
-            }
-        }
-
-        Ok(Self {
-            input_root_canon,
-            input_dir_canon,
-            shard_paths_canon,
-            dir_identities,
-            shard_identities,
-        })
+impl OutputAliasGuard {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    /// Rejects ANY output directory or planned output file that overlaps, symlinks, or hardlinks
-    /// any input model directory or input artifact file BEFORE opening any file for write (`TV-01`).
+    /// Registers an input file or directory path for protection. Silently skips non-existent
+    /// virtual identifiers (e.g. `"tier0"`) when absent on disk.
+    pub(crate) fn add_input_path(&mut self, input: &Path) -> CoreResult<()> {
+        if input.as_os_str().is_empty() {
+            return Ok(());
+        }
+        let Ok(lmeta) = fs::symlink_metadata(input) else {
+            return Ok(());
+        };
+        if let Some(lid) = symlink_file_identity(input) {
+            if lmeta.file_type().is_dir() {
+                self.protected_dir_ids.insert(lid);
+            } else {
+                self.protected_file_ids.insert(lid);
+            }
+        }
+        let canon = match fs::canonicalize(input) {
+            Ok(c) => c,
+            Err(_) => {
+                // Dangling symlink or unreadable target: still protect resolved path.
+                let resolved = resolve_path_preserving_tail(input)?;
+                self.protected_files_canon.insert(resolved);
+                return Ok(());
+            }
+        };
+        if canon.is_dir() {
+            self.protected_dirs_canon.insert(canon.clone());
+            if let Some(did) = file_identity(&canon) {
+                self.protected_dir_ids.insert(did);
+            }
+            self.collect_dir_contents(&canon, 0);
+        } else {
+            self.protected_files_canon.insert(canon.clone());
+            if let Some(fid) = file_identity(&canon) {
+                self.protected_file_ids.insert(fid);
+            }
+            // If this file is a split GGUF shard, protect all discovered sibling shards too.
+            if let Ok(shards) = discover_gguf_shards(input) {
+                for sp in shards {
+                    if let Ok(sc) = fs::canonicalize(&sp) {
+                        self.protected_files_canon.insert(sc);
+                    }
+                    if let Some(fid) = file_identity(&sp) {
+                        self.protected_file_ids.insert(fid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_dir_contents(&mut self, dir: &Path, depth: usize) {
+        if depth > 4 {
+            return;
+        }
+        let Ok(rd) = fs::read_dir(dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let ep = ent.path();
+            let Ok(lmeta) = fs::symlink_metadata(&ep) else {
+                continue;
+            };
+            if let Some(lid) = symlink_file_identity(&ep) {
+                if lmeta.file_type().is_dir() {
+                    self.protected_dir_ids.insert(lid);
+                } else {
+                    self.protected_file_ids.insert(lid);
+                }
+            }
+            if let Some(fid) = file_identity(&ep) {
+                if ep.is_dir() {
+                    self.protected_dir_ids.insert(fid);
+                } else {
+                    self.protected_file_ids.insert(fid);
+                }
+            }
+            if let Ok(ec) = fs::canonicalize(&ep) {
+                if ec.is_dir() {
+                    self.protected_dirs_canon.insert(ec.clone());
+                    if !lmeta.file_type().is_symlink() {
+                        self.collect_dir_contents(&ec, depth + 1);
+                    }
+                } else {
+                    self.protected_files_canon.insert(ec);
+                }
+            }
+        }
+    }
+
+    /// Rejects any output file path that matches, symlinks, hardlinks, or resolves inside any
+    /// protected input file or directory BEFORE opening or creating any file (`TV-01`).
+    pub(crate) fn guard_output_file(&self, out_file: &Path) -> CoreResult<()> {
+        if out_file.as_os_str().is_empty() {
+            return Err(CoreError::Config("output file path cannot be empty"));
+        }
+        if let Ok(lmeta) = fs::symlink_metadata(out_file) {
+            if lmeta.file_type().is_dir() {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_OVERLAP_REJECTED: output file path points to an existing directory",
+                ));
+            }
+            if let Some(fid) = file_identity(out_file) {
+                if self.protected_file_ids.contains(&fid) || self.protected_dir_ids.contains(&fid) {
+                    return Err(CoreError::ArtifactVerify(
+                        "OUTPUT_OVERLAP_REJECTED: output file aliases an input file or directory via same path, symlink, or hardlink",
+                    ));
+                }
+            }
+            if let Some(lid) = symlink_file_identity(out_file) {
+                if self.protected_file_ids.contains(&lid) || self.protected_dir_ids.contains(&lid) {
+                    return Err(CoreError::ArtifactVerify(
+                        "OUTPUT_OVERLAP_REJECTED: output file inode aliases a protected input",
+                    ));
+                }
+            }
+            if lmeta.file_type().is_symlink() {
+                if let Ok(target) = fs::read_link(out_file) {
+                    let target_path = if target.is_absolute() {
+                        target
+                    } else {
+                        out_file
+                            .parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(target)
+                    };
+                    if let Ok(tc) = resolve_path_preserving_tail(&target_path) {
+                        if self.path_hits_protected(&tc) {
+                            return Err(CoreError::ArtifactVerify(
+                                "OUTPUT_OVERLAP_REJECTED: output symlink points to a protected input",
+                            ));
+                        }
+                    }
+                }
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_OVERLAP_REJECTED: refusing to write output over an existing symlink",
+                ));
+            }
+        }
+
+        let out_canon = resolve_path_preserving_tail(out_file)?;
+        if self.path_hits_protected(&out_canon) {
+            return Err(CoreError::ArtifactVerify(
+                "OUTPUT_OVERLAP_REJECTED: output file overlaps or resides inside a protected input path",
+            ));
+        }
+        if let Some(parent) = out_canon.parent() {
+            if let Some(pid) = file_identity(parent) {
+                if self.protected_dir_ids.contains(&pid) {
+                    return Err(CoreError::ArtifactVerify(
+                        "OUTPUT_OVERLAP_REJECTED: output file parent directory aliases an input directory",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Rejects any output directory that overlaps, nests, symlinks, hardlinks any protected input,
+    /// OR already exists and is non-empty (`OUTPUT_DIR_NOT_EMPTY`, `TV-01`).
     pub(crate) fn guard_output_dir(
         &self,
         out_dir: &Path,
@@ -200,23 +309,33 @@ impl InputArtifactIdentity {
                 ));
             }
             if let Some(oid) = file_identity(out_dir) {
-                if self.dir_identities.contains(&oid) || self.shard_identities.contains(&oid) {
+                if self.protected_dir_ids.contains(&oid) || self.protected_file_ids.contains(&oid) {
                     return Err(CoreError::ArtifactVerify(
                         "OUTPUT_OVERLAP_REJECTED: output directory aliases input model directory or shard",
                     ));
                 }
             }
+            if lmeta.file_type().is_symlink() {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_OVERLAP_REJECTED: output directory path is a symlink",
+                ));
+            }
         }
 
         let out_canon = resolve_path_preserving_tail(out_dir)?;
-        if out_canon == self.input_dir_canon
-            || out_canon == self.input_root_canon
-            || self.input_dir_canon.starts_with(&out_canon)
-            || out_canon.starts_with(&self.input_dir_canon)
-        {
-            return Err(CoreError::ArtifactVerify(
-                "OUTPUT_OVERLAP_REJECTED: output directory overlaps or nests input model directory",
-            ));
+        for pdir in &self.protected_dirs_canon {
+            if out_canon == *pdir || pdir.starts_with(&out_canon) || out_canon.starts_with(pdir) {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_OVERLAP_REJECTED: output directory overlaps or nests input model directory",
+                ));
+            }
+        }
+        for pfile in &self.protected_files_canon {
+            if out_canon == *pfile || pfile.starts_with(&out_canon) {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_OVERLAP_REJECTED: output directory overlaps or contains an input file",
+                ));
+            }
         }
 
         // Check every planned output file path (resolving symlinks and checking (dev, ino)).
@@ -229,17 +348,16 @@ impl InputArtifactIdentity {
             let target_file = out_dir.join(fname);
             if fs::symlink_metadata(&target_file).is_ok() {
                 if let Some(fid) = file_identity(&target_file) {
-                    if self.shard_identities.contains(&fid) || self.dir_identities.contains(&fid) {
+                    if self.protected_file_ids.contains(&fid)
+                        || self.protected_dir_ids.contains(&fid)
+                    {
                         return Err(CoreError::ArtifactVerify(
                             "OUTPUT_OVERLAP_REJECTED: planned output file hardlinks or aliases an input shard",
                         ));
                     }
                 }
                 if let Ok(fc) = fs::canonicalize(&target_file) {
-                    if self.shard_paths_canon.contains(&fc)
-                        || fc == self.input_dir_canon
-                        || fc.starts_with(&self.input_dir_canon)
-                    {
+                    if self.path_hits_protected(&fc) {
                         return Err(CoreError::ArtifactVerify(
                             "OUTPUT_OVERLAP_REJECTED: planned output file resolves inside input model directory",
                         ));
@@ -248,34 +366,83 @@ impl InputArtifactIdentity {
             }
         }
 
-        // If out_dir already exists, scan every entry inside it for hardlink/symlink aliases
-        // to ANY input shard or input directory (even under a different filename!).
+        // If out_dir already exists as a directory, first scan entries for aliases (so overlap
+        // errors report OUTPUT_OVERLAP_REJECTED), then reject any non-empty target directory!
         if out_dir.is_dir() {
+            let mut has_any_entry = false;
             for ent in fs::read_dir(out_dir)
                 .map_err(|e| CoreError::IoError(format!("readdir {}: {e}", out_dir.display())))?
             {
                 let ep = ent.map_err(|e| CoreError::IoError(e.to_string()))?.path();
+                has_any_entry = true;
                 if let Some(fid) = file_identity(&ep) {
-                    if self.shard_identities.contains(&fid) || self.dir_identities.contains(&fid) {
+                    if self.protected_file_ids.contains(&fid)
+                        || self.protected_dir_ids.contains(&fid)
+                    {
                         return Err(CoreError::ArtifactVerify(
                             "OUTPUT_OVERLAP_REJECTED: existing file in target directory aliases an input shard via hardlink or symlink",
                         ));
                     }
                 }
                 if let Ok(ec) = fs::canonicalize(&ep) {
-                    if self.shard_paths_canon.contains(&ec)
-                        || ec == self.input_dir_canon
-                        || ec.starts_with(&self.input_dir_canon)
-                    {
+                    if self.path_hits_protected(&ec) {
                         return Err(CoreError::ArtifactVerify(
                             "OUTPUT_OVERLAP_REJECTED: existing entry in target directory resolves into input model directory",
                         ));
                     }
                 }
             }
+            if has_any_entry {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_DIR_NOT_EMPTY: refusing to overwrite existing non-empty target directory",
+                ));
+            }
         }
 
         Ok(())
+    }
+
+    fn path_hits_protected(&self, canon: &Path) -> bool {
+        if self.protected_files_canon.contains(canon) || self.protected_dirs_canon.contains(canon) {
+            return true;
+        }
+        for pdir in &self.protected_dirs_canon {
+            if canon.starts_with(pdir) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Complete canonical path + `(dev, ino)` inventory of an input artifact (`TV-01`).
+#[derive(Clone, Debug)]
+pub(crate) struct InputArtifactIdentity {
+    guard: OutputAliasGuard,
+}
+
+impl InputArtifactIdentity {
+    pub(crate) fn collect(input: &Path) -> CoreResult<Self> {
+        let _ = fs::canonicalize(input).map_err(|e| {
+            CoreError::IoError(format!("canonicalize input {}: {e}", input.display()))
+        })?;
+        let mut guard = OutputAliasGuard::new();
+        guard.add_input_path(input)?;
+        Ok(Self { guard })
+    }
+
+    pub(crate) fn add_input_path(&mut self, extra: &Path) -> CoreResult<()> {
+        self.guard.add_input_path(extra)
+    }
+
+    /// Rejects ANY output directory or planned output file that overlaps, symlinks, hardlinks
+    /// any input model directory or input artifact file, or is non-empty (`TV-01`).
+    pub(crate) fn guard_output_dir(
+        &self,
+        out_dir: &Path,
+        planned_filenames: &[String],
+    ) -> CoreResult<()> {
+        self.guard.guard_output_dir(out_dir, planned_filenames)
     }
 }
 
@@ -317,9 +484,12 @@ impl StagedDirGuard {
         &self.stage_dir
     }
 
-    /// Atomically publishes the verified staging directory to `target_dir`.
-    /// Never overwrites `target_dir` in place: if `target_dir` already exists, swaps through a
-    /// sibling backup directory and restores `target_dir` intact if rename fails (`TV-01`).
+    /// Atomically publishes the verified staging directory to `target_dir` (`TV-01`).
+    ///
+    /// Strictly refuses existing symlinks, regular files, and ANY existing non-empty directory
+    /// (`OUTPUT_DIR_NOT_EMPTY`) so unrelated user files are NEVER wiped or replaced.
+    /// Publishes only into a non-existent or strictly empty target directory via direct atomic
+    /// `rename`.
     pub(crate) fn publish_atomic(mut self, target_dir: &Path) -> CoreResult<()> {
         let abs_target = if target_dir.is_absolute() {
             target_dir.to_path_buf()
@@ -329,44 +499,35 @@ impl StagedDirGuard {
                 .join(target_dir)
         };
         if let Ok(lmeta) = fs::symlink_metadata(&abs_target) {
-            if lmeta.file_type().is_symlink() || lmeta.file_type().is_file() {
+            if lmeta.file_type().is_symlink() || !lmeta.file_type().is_dir() {
                 return Err(CoreError::ArtifactVerify(
                     "OUTPUT_OVERLAP_REJECTED: refusing to clobber symlink or file at output target",
                 ));
             }
-            let parent = abs_target
-                .parent()
-                .ok_or(CoreError::Config("target output directory has no parent"))?;
-            let pid = std::process::id();
-            let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
-            let backup_dir = parent.join(format!(".tv_backup_{pid}_{nonce}"));
-            fs::rename(&abs_target, &backup_dir).map_err(|e| {
-                CoreError::IoError(format!(
-                    "stage backup rename {} -> {}: {e}",
-                    abs_target.display(),
-                    backup_dir.display()
-                ))
+            let mut entries = fs::read_dir(&abs_target).map_err(|e| {
+                CoreError::IoError(format!("readdir {}: {e}", abs_target.display()))
             })?;
-            if let Err(err) = fs::rename(&self.stage_dir, &abs_target) {
-                // Roll back prior target completely intact.
-                let _ = fs::rename(&backup_dir, &abs_target);
-                return Err(CoreError::IoError(format!(
-                    "atomic publish rename {} -> {}: {err}",
-                    self.stage_dir.display(),
-                    abs_target.display()
-                )));
+            if entries.next().is_some() {
+                return Err(CoreError::ArtifactVerify(
+                    "OUTPUT_DIR_NOT_EMPTY: refusing to overwrite existing non-empty target directory",
+                ));
             }
-            self.committed = true;
-            let _ = fs::remove_dir_all(&backup_dir);
-            return Ok(());
         }
 
         fs::rename(&self.stage_dir, &abs_target).map_err(|e| {
-            CoreError::IoError(format!(
-                "atomic publish rename {} -> {}: {e}",
-                self.stage_dir.display(),
-                abs_target.display()
-            ))
+            if e.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                || e.kind() == std::io::ErrorKind::AlreadyExists
+            {
+                CoreError::ArtifactVerify(
+                    "OUTPUT_DIR_NOT_EMPTY: target directory became non-empty before atomic publish",
+                )
+            } else {
+                CoreError::IoError(format!(
+                    "atomic publish rename {} -> {}: {e}",
+                    self.stage_dir.display(),
+                    abs_target.display()
+                ))
+            }
         })?;
         self.committed = true;
         Ok(())
@@ -381,21 +542,92 @@ impl Drop for StagedDirGuard {
     }
 }
 
-/// Writes bytes to `path` and calls `sync_all()` so staged files are durable before publish.
+/// Atomically writes `bytes` to `path` via a unique sibling temp file (`create_new(true)`),
+/// `sync_all()`, and atomic `rename` (`TV-01`).
+///
+/// Never opens `path` directly with `File::create`, and refuses existing symlinks or directories
+/// so no symlink or hardlink alias can ever be overwritten in place.
 pub(crate) fn write_bytes_synced(path: &Path, bytes: &[u8]) -> CoreResult<()> {
     use std::io::Write;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", parent.display())))?;
+    if path.as_os_str().is_empty() {
+        return Err(CoreError::Config("output file path cannot be empty"));
+    }
+    if let Ok(lmeta) = fs::symlink_metadata(path) {
+        if lmeta.file_type().is_dir() {
+            return Err(CoreError::ArtifactVerify(
+                "OUTPUT_OVERLAP_REJECTED: refusing to write file over existing directory",
+            ));
+        }
+        if lmeta.file_type().is_symlink() {
+            return Err(CoreError::ArtifactVerify(
+                "OUTPUT_OVERLAP_REJECTED: refusing to write file over existing symlink",
+            ));
         }
     }
-    let mut f = File::create(path)
-        .map_err(|e| CoreError::IoError(format!("create {}: {e}", path.display())))?;
-    f.write_all(bytes)
-        .map_err(|e| CoreError::IoError(format!("write {}: {e}", path.display())))?;
-    f.sync_all()
-        .map_err(|e| CoreError::IoError(format!("fsync {}: {e}", path.display())))
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if parent != Path::new(".") {
+        fs::create_dir_all(parent)
+            .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", parent.display())))?;
+    }
+
+    let pid = std::process::id();
+    let mut created: Option<(PathBuf, File)> = None;
+    for _ in 0..64 {
+        let nonce = STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".tv_tmp_{pid}_{nonce}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CoreError::IoError(format!(
+                    "create temp {}: {e}",
+                    tmp_path.display()
+                )));
+            }
+        }
+    }
+    let (tmp_path, mut f) = created.ok_or_else(|| {
+        CoreError::IoError(format!(
+            "failed to allocate unique temp file in {}",
+            parent.display()
+        ))
+    })?;
+
+    let write_res = (|| -> CoreResult<()> {
+        f.write_all(bytes)
+            .map_err(|e| CoreError::IoError(format!("write {}: {e}", tmp_path.display())))?;
+        f.sync_all()
+            .map_err(|e| CoreError::IoError(format!("fsync {}: {e}", tmp_path.display())))?;
+        Ok(())
+    })();
+    drop(f);
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(CoreError::IoError(format!(
+            "atomic rename {} -> {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+    if let Ok(dir_file) = File::open(parent) {
+        let _ = dir_file.sync_all();
+    }
+    Ok(())
 }
 
 /// Real license metadata extracted strictly from source artifact metadata / LICENSE files (`TV-05`).
@@ -692,6 +924,93 @@ impl ValidatedParentSelection {
     }
 }
 
+/// Strictly enforces verified `observed_stateful_forward` provenance & `production_eligible=true`
+/// for production `select` / `extract` / `materialize` (`TV-20`).
+///
+/// Legacy profiles/selections missing `provenance` or `production_eligible` default to read-only
+/// (`production_eligible = false`) and are explicitly rejected.
+pub(crate) fn require_production_observed_provenance(
+    doc: &DocValue,
+    artifact_label: &str,
+) -> CoreResult<()> {
+    let synthetic = doc.get("synthetic").and_then(DocValue::as_bool);
+    let provenance = doc.get("provenance").and_then(DocValue::as_str);
+    let status = doc.get("status").and_then(DocValue::as_str);
+    let production_eligible = doc
+        .get("production_eligible")
+        .and_then(DocValue::as_bool)
+        .unwrap_or(false);
+
+    if synthetic == Some(true)
+        || provenance == Some("synthetic_demo")
+        || status == Some("synthetic_unverified")
+    {
+        return Err(CoreError::ArtifactVerify(if artifact_label == "profile" {
+            "SYNTHETIC_PROFILE_REJECTED: synthetic_demo profile cannot be used for production expert selection"
+        } else {
+            "SYNTHETIC_SELECTION_REJECTED: synthetic_demo selection cannot be extracted or materialized"
+        }));
+    }
+    if provenance != Some("observed_stateful_forward")
+        || !production_eligible
+        || synthetic != Some(false)
+    {
+        return Err(CoreError::ArtifactVerify(if artifact_label == "profile" {
+            "LEGACY_PROFILE_READ_ONLY: profile missing verified observed_stateful_forward provenance or production_eligible=true (defaults to read-only); re-profile parent model before production select"
+        } else {
+            "LEGACY_SELECTION_READ_ONLY: selection missing verified observed_stateful_forward provenance or production_eligible=true (defaults to read-only); re-select from verified profile"
+        }));
+    }
+    Ok(())
+}
+
+/// Discovers the sorted list of all routed MoE layer indices from parent GGUF headers (`TV-20`).
+pub(crate) fn discover_routed_moe_layers(input: &Path) -> CoreResult<Vec<usize>> {
+    let src_paths = discover_gguf_shards(input)?;
+    let mut layers = BTreeSet::new();
+    for sp in &src_paths {
+        let parsed = parse_gguf_shard_header(sp)?;
+        for t in &parsed.tensors {
+            if let Some((layer, _)) = parse_moe_expert_tensor_layer(&t.name) {
+                layers.insert(layer);
+            }
+        }
+    }
+    if layers.is_empty() {
+        return Err(CoreError::ArtifactCorrupted(
+            "parent GGUF contains zero routed MoE layers",
+        ));
+    }
+    Ok(layers.into_iter().collect())
+}
+
+/// Parses an `expected_routed_layers` JSON array, enforcing non-empty unique layer indices (`TV-20`).
+pub(crate) fn parse_expected_routed_layers_array(val: &DocValue) -> CoreResult<Vec<usize>> {
+    let arr = val.as_array().ok_or(CoreError::ArtifactVerify(
+        "EXPECTED_ROUTED_LAYERS_INVALID: expected_routed_layers must be an integer array",
+    ))?;
+    if arr.is_empty() {
+        return Err(CoreError::ArtifactVerify(
+            "EXPECTED_ROUTED_LAYERS_INVALID: expected_routed_layers cannot be empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen = BTreeSet::new();
+    for item in arr {
+        let l = item.as_usize().ok_or(CoreError::ArtifactVerify(
+            "EXPECTED_ROUTED_LAYERS_INVALID: non-integer layer index in expected_routed_layers",
+        ))?;
+        if !seen.insert(l) {
+            return Err(CoreError::ArtifactVerify(
+                "EXPECTED_ROUTED_LAYERS_INVALID: duplicate layer index in expected_routed_layers",
+            ));
+        }
+        out.push(l);
+    }
+    out.sort_unstable();
+    Ok(out)
+}
+
 /// Validates a selection document strictly against the actual parent GGUF shards BEFORE any
 /// extract or materialize writes occur (`TV-05`, `TV-20`).
 pub(crate) fn validate_selection_against_parent_gguf(
@@ -699,18 +1018,8 @@ pub(crate) fn validate_selection_against_parent_gguf(
     actual_parent_digest: &str,
     sel_doc: &DocValue,
 ) -> CoreResult<ValidatedParentSelection> {
-    // Reject any synthetic/non-production selection immediately (`TV-20`).
-    if sel_doc.get("synthetic").and_then(DocValue::as_bool) == Some(true)
-        || sel_doc
-            .get("production_eligible")
-            .and_then(DocValue::as_bool)
-            == Some(false)
-        || sel_doc.get("provenance").and_then(DocValue::as_str) == Some("synthetic_demo")
-    {
-        return Err(CoreError::ArtifactVerify(
-            "SYNTHETIC_SELECTION_REJECTED: synthetic_demo profile/selection cannot be extracted or materialized",
-        ));
-    }
+    // Reject any synthetic, legacy, or unverified selection immediately (`TV-20`).
+    require_production_observed_provenance(sel_doc, "selection")?;
 
     // 1. Verify parent digest binding (`parent_digest` / `parent_sha256`).
     let sel_parent_digest = sel_doc
@@ -839,6 +1148,19 @@ pub(crate) fn validate_selection_against_parent_gguf(
     let top_protected_set: BTreeSet<usize> = top_protected.iter().copied().collect();
 
     // 4. Validate EVERY routed MoE layer (main + MTP) is covered with NO missing or extra layers.
+    let expected_vec: Vec<usize> = discovered_moe_layers.iter().copied().collect();
+    let declared_expected_val =
+        sel_doc
+            .get("expected_routed_layers")
+            .ok_or(CoreError::ArtifactVerify(
+                "EXPECTED_ROUTED_LAYERS_MISSING: selection must declare expected_routed_layers matching parent GGUF",
+            ))?;
+    let declared_expected = parse_expected_routed_layers_array(declared_expected_val)?;
+    if declared_expected != expected_vec {
+        return Err(CoreError::InvalidLayout(
+            "SELECTION_LAYER_MISMATCH: selection expected_routed_layers disagrees with parent GGUF routed layers",
+        ));
+    }
     let layers_tbl = sel_doc
         .get("layers")
         .and_then(DocValue::as_table)
@@ -848,7 +1170,11 @@ pub(crate) fn validate_selection_against_parent_gguf(
         let layer_idx = lk
             .parse::<usize>()
             .map_err(|_| CoreError::Config("invalid non-integer layer key in selection"))?;
-        declared_layers.insert(layer_idx);
+        if !declared_layers.insert(layer_idx) {
+            return Err(CoreError::InvalidLayout(
+                "SELECTION_LAYER_DUPLICATE: duplicate routed layer key in selection",
+            ));
+        }
     }
     for &req_layer in &discovered_moe_layers {
         if !declared_layers.contains(&req_layer) {
@@ -984,7 +1310,7 @@ pub(crate) fn validate_selection_against_parent_gguf(
     Ok(validated)
 }
 
-fn parse_unique_expert_ids(
+pub(crate) fn parse_unique_expert_ids(
     val: Option<&DocValue>,
     orig_expert_count: usize,
     _field: &str,
@@ -1011,7 +1337,7 @@ fn parse_unique_expert_ids(
     Ok(out)
 }
 
-fn verify_old_to_new_bijection(
+pub(crate) fn verify_old_to_new_bijection(
     val: &DocValue,
     expected_inv: &BTreeMap<usize, usize>,
     orig_expert_count: usize,
@@ -1063,43 +1389,165 @@ fn verify_old_to_new_bijection(
     ))
 }
 
-/// Validates an optional `component_manifest.json` against the actual parent & selection (`TV-05`).
+/// Strictly validates `component_manifest.json` against the actual parent, selection, layer
+/// bijection, rights/license metadata, and optional expected inverse mode (`TV-05`).
 pub(crate) fn verify_component_manifest_binding(
     manifest_doc: &DocValue,
     validated: &ValidatedParentSelection,
+    expected_inverse_mode: Option<ComponentInverseMode>,
 ) -> CoreResult<()> {
-    if let Some(p_sha) = manifest_doc
+    let top_p_sha = manifest_doc
         .get("parent_artifact_sha256")
-        .or_else(|| {
-            manifest_doc
-                .get("rights")
-                .and_then(|r| r.get("parent_artifact_sha256"))
-        })
         .and_then(DocValue::as_str)
-    {
-        if !p_sha.eq_ignore_ascii_case(&validated.parent_digest) {
-            return Err(CoreError::ArtifactVerify(
-                "COMPONENT_MANIFEST_MISMATCH: component_manifest parent_artifact_sha256 disagrees with input parent",
-            ));
-        }
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest.json missing parent_artifact_sha256",
+        ))?;
+    if !top_p_sha.eq_ignore_ascii_case(&validated.parent_digest) {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest parent_artifact_sha256 disagrees with input parent",
+        ));
     }
-    if let Some(sel_sha) = manifest_doc
+
+    let rights = manifest_doc
+        .get("rights")
+        .and_then(DocValue::as_table)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest.json missing rights table",
+        ))?;
+    let rights_parent = rights
+        .get("parent_artifact_sha256")
+        .and_then(DocValue::as_str)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest rights missing parent_artifact_sha256",
+        ))?;
+    if !rights_parent.eq_ignore_ascii_case(&validated.parent_digest) {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest rights.parent_artifact_sha256 disagrees with parent",
+        ));
+    }
+    let rights_lic = rights
+        .get("license_id")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest rights missing license_id",
+        ))?;
+    let top_lic = manifest_doc
+        .get("license")
+        .and_then(DocValue::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing license",
+        ))?;
+    if rights_lic != top_lic {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest license disagrees with rights.license_id",
+        ));
+    }
+    let lic_verified = manifest_doc
+        .get("license_verified")
+        .and_then(DocValue::as_bool)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing license_verified",
+        ))?;
+    let allow_training = rights
+        .get("allow_training")
+        .and_then(DocValue::as_bool)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest rights missing allow_training",
+        ))?;
+    let allow_redistribution = rights
+        .get("allow_redistribution")
+        .and_then(DocValue::as_bool)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest rights missing allow_redistribution",
+        ))?;
+    if (!lic_verified || rights_lic.eq_ignore_ascii_case("unknown"))
+        && (allow_training || allow_redistribution)
+    {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: unverified or unknown license cannot assert allow_training or allow_redistribution",
+        ));
+    }
+
+    let sel_sha = manifest_doc
         .get("selection_sha256")
         .and_then(DocValue::as_str)
-    {
-        if !sel_sha.eq_ignore_ascii_case(&validated.selection_sha256) {
-            return Err(CoreError::ArtifactVerify(
-                "COMPONENT_MANIFEST_MISMATCH: component_manifest selection_sha256 disagrees with surgery_map.json",
-            ));
-        }
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing selection_sha256",
+        ))?;
+    if !sel_sha.eq_ignore_ascii_case(&validated.selection_sha256) {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest selection_sha256 disagrees with surgery_map.json",
+        ));
     }
-    if let Some(te) = manifest_doc
+    let te = manifest_doc
         .get("target_experts")
         .and_then(DocValue::as_usize)
-    {
-        if te != validated.target_experts {
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing target_experts",
+        ))?;
+    if te != validated.target_experts {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest target_experts disagrees with surgery_map.json",
+        ));
+    }
+    let orig_e = manifest_doc
+        .get("orig_expert_count")
+        .and_then(DocValue::as_usize)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing orig_expert_count",
+        ))?;
+    if orig_e != validated.orig_expert_count {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest orig_expert_count disagrees with parent",
+        ));
+    }
+    let k = manifest_doc
+        .get("expert_used_count")
+        .and_then(DocValue::as_usize)
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing expert_used_count",
+        ))?;
+    if k != validated.expert_used_count {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest expert_used_count disagrees with selection",
+        ));
+    }
+    let layer_sel = manifest_doc
+        .get("layer_selection")
+        .ok_or(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest missing layer_selection",
+        ))?;
+    if layer_sel.to_canonical_json() != validated.layer_selection_doc().to_canonical_json() {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest layer_selection disagrees with surgery_map.json",
+        ));
+    }
+    let cm_prot = parse_unique_expert_ids(
+        manifest_doc.get("protected"),
+        validated.orig_expert_count,
+        "component_manifest.protected",
+    )?;
+    let cm_prot_set: BTreeSet<usize> = cm_prot.into_iter().collect();
+    let val_prot_set: BTreeSet<usize> = validated.protected.iter().copied().collect();
+    if cm_prot_set != val_prot_set {
+        return Err(CoreError::ArtifactVerify(
+            "COMPONENT_MANIFEST_MISMATCH: component_manifest protected set disagrees with surgery_map.json",
+        ));
+    }
+    if let Some(exp_mode) = expected_inverse_mode {
+        let cm_mode = manifest_doc
+            .get("inverse_mode")
+            .and_then(DocValue::as_str)
+            .ok_or(CoreError::ArtifactVerify(
+                "COMPONENT_MANIFEST_MISMATCH: component_manifest missing inverse_mode",
+            ))?;
+        if cm_mode != exp_mode.as_str() {
             return Err(CoreError::ArtifactVerify(
-                "COMPONENT_MANIFEST_MISMATCH: component_manifest target_experts disagrees with surgery_map.json",
+                "COMPONENT_MANIFEST_MISMATCH: component_manifest inverse_mode disagrees with bundle inverse_mode",
             ));
         }
     }

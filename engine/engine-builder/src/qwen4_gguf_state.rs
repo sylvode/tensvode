@@ -192,23 +192,76 @@ pub(crate) fn derive_hc_stream_count(reader: &ShardedGgufReader, hidden_dim: usi
         }
     }
     if hidden_dim > 0 {
-        for name in ["output_hc_norm.weight", "blk.0.hc_attn_norm.weight"] {
+        let ratio_from_dim = |total: usize| -> Option<usize> {
+            if total >= hidden_dim && total % hidden_dim == 0 {
+                let s = total / hidden_dim;
+                if s > 0 && s <= 16 {
+                    return Some(s);
+                }
+            }
+            None
+        };
+        for name in [
+            "output_hc_norm.weight",
+            "output_hc_down.weight",
+            "blk.0.hc_attn_norm.weight",
+        ] {
             if let Some(loc) = reader.tensor_info(name) {
                 if let Some(&total) = loc.dims.first() {
-                    if total >= hidden_dim && total % hidden_dim == 0 {
-                        let s = total / hidden_dim;
-                        if s > 0 && s <= 16 {
-                            return s;
-                        }
+                    if let Some(s) = ratio_from_dim(total) {
+                        return s;
                     }
                 }
             }
         }
+        if let Some(loc) = reader.tensor_info("output_hc_up.weight") {
+            if let Some(&total) = loc.dims.get(1) {
+                if let Some(s) = ratio_from_dim(total) {
+                    return s;
+                }
+            }
+        }
+        for name in reader.tensor_names() {
+            let Some(rest) = name.strip_prefix("blk.") else {
+                continue;
+            };
+            let Some((_, suffix)) = rest.split_once('.') else {
+                continue;
+            };
+            let Some(loc) = reader.tensor_info(name) else {
+                continue;
+            };
+            let candidate_total = match suffix {
+                "hc_attn_norm.weight"
+                | "hc_ffn_norm.weight"
+                | "hc_attn_down_inject.weight"
+                | "hc_ffn_down_inject.weight"
+                | "hc_attn_down.weight"
+                | "hc_ffn_down.weight"
+                | "hc_attn_inject.weight"
+                | "hc_ffn_inject.weight" => loc.dims.first().copied(),
+                "hc_attn_up.weight" | "hc_ffn_up.weight" => loc.dims.get(1).copied(),
+                _ => None,
+            };
+            if let Some(total) = candidate_total {
+                if let Some(s) = ratio_from_dim(total) {
+                    return s;
+                }
+            }
+        }
     }
-    if let Some(loc) = reader.tensor_info("blk.0.attn_hc_in.weight") {
-        if let Some(&n) = loc.dims.first() {
-            if n > 0 && n <= 16 {
-                return n;
+    for name in reader.tensor_names() {
+        let is_legacy = name.ends_with(".attn_hc_in.weight")
+            || name.ends_with(".attn_hc_out.weight")
+            || name.ends_with(".ffn_hc_in.weight")
+            || name.ends_with(".ffn_hc_out.weight");
+        if is_legacy {
+            if let Some(loc) = reader.tensor_info(name) {
+                if let Some(&n) = loc.dims.first() {
+                    if n > 0 && n <= 16 {
+                        return n;
+                    }
+                }
             }
         }
     }
@@ -271,13 +324,27 @@ pub(super) fn load_qwen4_layer_checked(
     degraded_warnings: &mut Vec<String>,
 ) -> CoreResult<Qwen4LayerWeights> {
     let prefix = format!("blk.{layer_idx}");
-    let attn_norm = read_optional_1d_f32(reader, &format!("{prefix}.attn_norm.weight"))?
+    let strict_missing_err = |tensor_name: String, expected: &str| {
+        CoreError::compose(tensvode_core_error::ComposeDiagnostic::new(
+            tensvode_core_error::ComposeErrorCode::WeightDigest,
+            "",
+            Some(prefix.clone()),
+            Some(tensor_name),
+            expected,
+            "missing",
+            "restore missing Qwen4 HC/GDN/norm tensor before strict load",
+        ))
+    };
+
+    let attn_norm_opt = read_optional_1d_f32(reader, &format!("{prefix}.attn_norm.weight"))?;
+    let ffn_norm_opt = read_optional_1d_f32(reader, &format!("{prefix}.ffn_norm.weight"))?.or(
+        read_optional_1d_f32(reader, &format!("{prefix}.post_attention_norm.weight"))?,
+    );
+    let attn_norm = attn_norm_opt
+        .clone()
         .unwrap_or_else(|| vec![1.0_f32; hidden_dim]);
-    let ffn_norm = read_optional_1d_f32(reader, &format!("{prefix}.ffn_norm.weight"))?
-        .or(read_optional_1d_f32(
-            reader,
-            &format!("{prefix}.post_attention_norm.weight"),
-        )?)
+    let ffn_norm = ffn_norm_opt
+        .clone()
         .unwrap_or_else(|| vec![1.0_f32; hidden_dim]);
 
     let attn_hc_in = read_optional_1d_f32(reader, &format!("{prefix}.attn_hc_in.weight"))?;
@@ -285,8 +352,45 @@ pub(super) fn load_qwen4_layer_checked(
     let ffn_hc_in = read_optional_1d_f32(reader, &format!("{prefix}.ffn_hc_in.weight"))?;
     let ffn_hc_out = read_optional_1d_f32(reader, &format!("{prefix}.ffn_hc_out.weight"))?;
 
-    let hc_attn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_attn")?;
-    let hc_ffn = HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_ffn")?;
+    let hc_attn = match HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_attn") {
+        Ok(w) => w,
+        Err(err) if strict => return Err(err),
+        Err(err) => {
+            degraded_warnings.push(format!("degraded_hc_layer {prefix} hc_attn: {err}"));
+            None
+        }
+    };
+    let hc_ffn = match HcModuleWeights::try_from_reader_layer(reader, &prefix, "hc_ffn") {
+        Ok(w) => w,
+        Err(err) if strict => return Err(err),
+        Err(err) => {
+            degraded_warnings.push(format!("degraded_hc_layer {prefix} hc_ffn: {err}"));
+            None
+        }
+    };
+    let has_full_hc_model = reader.tensor_info("output_hc_norm.weight").is_some()
+        || reader.tensor_info("output_hc_down.weight").is_some()
+        || reader.tensor_info("output_hc_up.weight").is_some()
+        || hc_attn.is_some()
+        || hc_ffn.is_some();
+    if has_full_hc_model && hc_attn.is_none() {
+        let name = format!("{prefix}.hc_attn_norm.weight");
+        if strict {
+            return Err(strict_missing_err(name, "complete hc_attn HC module"));
+        }
+        degraded_warnings.push(format!(
+            "degraded_hc_layer {prefix}: missing {name} (falling back to uniform stream mix + unit norm)"
+        ));
+    }
+    if has_full_hc_model && hc_ffn.is_none() {
+        let name = format!("{prefix}.hc_ffn_norm.weight");
+        if strict {
+            return Err(strict_missing_err(name, "complete hc_ffn HC module"));
+        }
+        degraded_warnings.push(format!(
+            "degraded_hc_layer {prefix}: missing {name} (falling back to uniform stream mix + unit norm)"
+        ));
+    }
     let hc_dim = hc_streams.max(1).saturating_mul(hidden_dim);
     let ple = match ple_config {
         Some(cfg) if cfg.is_ple_layer(layer_idx) => {
@@ -323,6 +427,31 @@ pub(super) fn load_qwen4_layer_checked(
             .is_some()
         || reader
             .tensor_info(&format!("{prefix}.attn_qkv.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_in.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_ba.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_beta_alpha.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_alpha.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_beta.weight"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_conv1d.weight"))
+            .is_some()
+        || reader.tensor_info(&format!("{prefix}.ssm_a")).is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_dt.bias"))
+            .is_some()
+        || reader
+            .tensor_info(&format!("{prefix}.ssm_norm.weight"))
             .is_some();
 
     let has_gqa = reader
@@ -337,6 +466,27 @@ pub(super) fn load_qwen4_layer_checked(
         || reader
             .tensor_info(&format!("{prefix}.attn_output.weight"))
             .is_some();
+
+    if !has_full_hc_model && (is_deltanet || has_gqa) {
+        if attn_norm_opt.is_none() {
+            let name = format!("{prefix}.attn_norm.weight");
+            if strict {
+                return Err(strict_missing_err(name, "1D [hidden_dim] attn_norm"));
+            }
+            degraded_warnings.push(format!(
+                "degraded_norm {prefix}: missing {name} (defaulting to unit weights)"
+            ));
+        }
+        if ffn_norm_opt.is_none() {
+            let name = format!("{prefix}.ffn_norm.weight");
+            if strict {
+                return Err(strict_missing_err(name, "1D [hidden_dim] ffn_norm"));
+            }
+            degraded_warnings.push(format!(
+                "degraded_norm {prefix}: missing {name} (defaulting to unit weights)"
+            ));
+        }
+    }
 
     let mixer = if is_deltanet {
         let (qkv_proj, fused_qkv_gate) = if let Some(m) =
@@ -379,6 +529,76 @@ pub(super) fn load_qwen4_layer_checked(
         let ssm_norm = read_optional_1d_f32(reader, &format!("{prefix}.ssm_norm.weight"))?;
         let ssm_out =
             QuantizedGgmlMatrix::from_reader(reader, &format!("{prefix}.ssm_out.weight"))?;
+
+        if !fused_qkv_gate && gate_proj.is_none() {
+            let name = format!("{prefix}.attn_gate.weight");
+            if strict {
+                return Err(strict_missing_err(
+                    name,
+                    "2D [hidden_dim, v_total] GDN gate",
+                ));
+            }
+            degraded_warnings.push(format!(
+                "degraded_gdn_layer {prefix}: missing {name} (z defaults to 0.0 -> gate=0.5)"
+            ));
+        }
+        let has_beta_alpha =
+            beta_alpha_proj.is_some() || (alpha_proj.is_some() && beta_proj.is_some());
+        if !has_beta_alpha {
+            let missing_name = if alpha_proj.is_some() {
+                format!("{prefix}.ssm_beta.weight")
+            } else if beta_proj.is_some() {
+                format!("{prefix}.ssm_alpha.weight")
+            } else {
+                format!("{prefix}.ssm_ba.weight")
+            };
+            if strict {
+                return Err(strict_missing_err(
+                    missing_name,
+                    "2D [hidden_dim, 2*num_v_heads] ssm_ba (or split ssm_alpha + ssm_beta)",
+                ));
+            }
+            degraded_warnings.push(format!(
+                "degraded_gdn_layer {prefix}: missing {missing_name} (falling back to alpha=0.0, beta=0.1)"
+            ));
+        }
+        if ssm_norm.is_none() {
+            let name = format!("{prefix}.ssm_norm.weight");
+            if strict {
+                return Err(strict_missing_err(name, "1D [v_dim] or [v_total] ssm_norm"));
+            }
+            degraded_warnings.push(format!(
+                "degraded_gdn_layer {prefix}: missing {name} (post-recurrence RMSNorm skipped)"
+            ));
+        }
+        let require_conv_decay = has_full_hc_model
+            || fused_qkv_gate
+            || beta_alpha_proj.is_some()
+            || ssm_conv1d.is_some()
+            || ssm_a.is_some()
+            || ssm_dt_bias.is_some()
+            || reader
+                .metadata()
+                .keys()
+                .any(|k| k.starts_with("qwen4exp.ssm."));
+        if ssm_conv1d.is_none() || ssm_a.is_none() || ssm_dt_bias.is_none() {
+            let missing_conv_decay = if ssm_conv1d.is_none() {
+                conv_name.clone()
+            } else if ssm_a.is_none() {
+                format!("{prefix}.ssm_a")
+            } else {
+                format!("{prefix}.ssm_dt.bias")
+            };
+            if strict && require_conv_decay {
+                return Err(strict_missing_err(
+                    missing_conv_decay,
+                    "required GDN conv1d/decay tensor (ssm_conv1d.weight, ssm_a, ssm_dt.bias)",
+                ));
+            }
+            degraded_warnings.push(format!(
+                "degraded_gdn_layer {prefix}: {missing_conv_decay} absent (identity conv pass-through / sigmoid(alpha) decay)"
+            ));
+        }
 
         let v_total = ssm_out.in_dim;
         let num_v_heads = beta_alpha_proj

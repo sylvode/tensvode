@@ -10,7 +10,12 @@ use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ir::{content_sha256_with_sidecar, sha256_hex};
 
-use crate::component_safety::{InputArtifactIdentity, StagedDirGuard, write_bytes_synced};
+use crate::component_cli::bundle_verify::{
+    aggregate_tensor_payload_sha256, compute_gguf_tensor_payload_sha256, decode_lower_hex,
+    inspect_parent_shard_record, required_bundle_files, verify_bundle_companions,
+    verify_inverse_patch_completeness, verify_staged_reconstructed_parent,
+};
+use crate::component_safety::{OutputAliasGuard, StagedDirGuard, write_bytes_synced};
 
 pub(crate) const GGML_TYPE_F32: u32 = 0;
 #[cfg(test)]
@@ -70,6 +75,11 @@ pub struct ReconstructParentSummary {
     pub shard_sha256s: BTreeMap<String, String>,
     pub orig_expert_count: usize,
     pub output_path: PathBuf,
+    pub strict_reload_verified: bool,
+    pub file_bytes_exact_match: bool,
+    pub tensor_payload_exact_match: bool,
+    pub reconstructed_parent_digest: String,
+    pub reconstructed_tensor_payload_sha256: String,
 }
 
 #[derive(Clone)]
@@ -567,6 +577,8 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
     layer_maps: &BTreeMap<usize, Vec<usize>>,
     parent_digest: &str,
     selection_sha256: &str,
+    surgery_map_sha256: &str,
+    component_manifest_sha256: &str,
     inverse_mode: ComponentInverseMode,
     write_byte_fault_limit: Option<u64>,
 ) -> CoreResult<LocalRewriteSummary> {
@@ -591,7 +603,12 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
 
     let expert_count_key = format!("{architecture}.expert_count");
     let mut shard_docs = Vec::new();
+    let mut child_shard_names = Vec::new();
     let mut parent_shard_docs = Vec::new();
+    let mut parent_shard_payload_shas = Vec::new();
+    let mut total_parent_file_bytes = 0_u64;
+    let mut total_parent_trailing_pad_bytes = 0_u64;
+    let mut single_parent_file_sha: Option<String> = None;
     let mut inverse_deleted_records = Vec::new();
     let mut total_payload_bytes = 0_u64;
     let mut written_total = 0_u64;
@@ -624,14 +641,21 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
                 )
             });
 
-        if inverse_mode == ComponentInverseMode::ParentDependent {
-            let (pbytes, psha) = content_sha256_with_sidecar(&shard.path)?;
-            let mut pdoc = BTreeMap::new();
-            pdoc.insert("file_bytes".to_string(), DocValue::Int(pbytes as i64));
-            pdoc.insert("filename".to_string(), DocValue::Str(filename.clone()));
-            pdoc.insert("sha256_hex".to_string(), DocValue::Str(psha));
-            parent_shard_docs.push(DocValue::Table(pdoc));
+        let p_rec = inspect_parent_shard_record(shard, &filename)?;
+        total_parent_file_bytes = total_parent_file_bytes
+            .checked_add(p_rec.parent_file_bytes)
+            .ok_or(CoreError::InvalidLayout("parent_file_bytes overflow"))?;
+        total_parent_trailing_pad_bytes = total_parent_trailing_pad_bytes
+            .checked_add(p_rec.parent_trailing_pad_bytes)
+            .ok_or(CoreError::InvalidLayout(
+                "parent_trailing_pad_bytes overflow",
+            ))?;
+        if parsed_shards.len() == 1 {
+            single_parent_file_sha = Some(p_rec.parent_file_sha256.clone());
         }
+        parent_shard_payload_shas
+            .push((filename.clone(), p_rec.parent_tensor_payload_sha256.clone()));
+        parent_shard_docs.push(p_rec.to_doc());
 
         let mut new_kvs = shard.kvs.clone();
         for kv in &mut new_kvs {
@@ -842,12 +866,16 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
             .map_err(|e| CoreError::IoError(format!("fsync {}: {e}", dst_path.display())))?;
 
         let (file_bytes, file_sha) = content_sha256_with_sidecar(&dst_path)?;
+        child_shard_names.push(filename.clone());
         let mut sdoc = BTreeMap::new();
         sdoc.insert("file_bytes".to_string(), DocValue::Int(file_bytes as i64));
         sdoc.insert("filename".to_string(), DocValue::Str(filename));
         sdoc.insert("sha256_hex".to_string(), DocValue::Str(file_sha));
         shard_docs.push(DocValue::Table(sdoc));
     }
+
+    let parent_tensor_payload_sha256 = aggregate_tensor_payload_sha256(&parent_shard_payload_shas);
+    let parent_file_sha256 = single_parent_file_sha.unwrap_or_else(|| parent_digest.to_string());
 
     let (removed_weights_bytes, removed_weights_sha256) = if let Some(mut rw) = removed_writer {
         rw.flush().map_err(|e| CoreError::IoError(e.to_string()))?;
@@ -891,12 +919,26 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
                 "parent_digest".to_string(),
                 DocValue::Str(parent_digest.to_string()),
             );
-            if inverse_mode == ComponentInverseMode::ParentDependent {
-                inv_patch.insert(
-                    "parent_shards".to_string(),
-                    DocValue::Array(parent_shard_docs),
-                );
-            }
+            inv_patch.insert(
+                "parent_file_bytes".to_string(),
+                DocValue::Int(total_parent_file_bytes as i64),
+            );
+            inv_patch.insert(
+                "parent_file_sha256".to_string(),
+                DocValue::Str(parent_file_sha256.clone()),
+            );
+            inv_patch.insert(
+                "parent_shards".to_string(),
+                DocValue::Array(parent_shard_docs.clone()),
+            );
+            inv_patch.insert(
+                "parent_tensor_payload_sha256".to_string(),
+                DocValue::Str(parent_tensor_payload_sha256.clone()),
+            );
+            inv_patch.insert(
+                "parent_trailing_pad_bytes".to_string(),
+                DocValue::Int(total_parent_trailing_pad_bytes as i64),
+            );
             inv_patch.insert(
                 "removed_weights_bytes".to_string(),
                 removed_weights_bytes.map_or(DocValue::Null, |b| DocValue::Int(b as i64)),
@@ -927,6 +969,7 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
         }
     };
 
+    let req_files = required_bundle_files(&child_shard_names, inverse_mode);
     let mut lmaps_doc = BTreeMap::new();
     for (&layer, ids) in layer_maps {
         lmaps_doc.insert(
@@ -938,6 +981,14 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
     man.insert(
         "architecture".to_string(),
         DocValue::Str(architecture.to_string()),
+    );
+    man.insert(
+        "component_manifest_file".to_string(),
+        DocValue::Str("component_manifest.json".to_string()),
+    );
+    man.insert(
+        "component_manifest_sha256".to_string(),
+        DocValue::Str(component_manifest_sha256.to_string()),
     );
     man.insert(
         "inverse_mode".to_string(),
@@ -962,7 +1013,27 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
         "parent_digest".to_string(),
         DocValue::Str(parent_digest.to_string()),
     );
+    man.insert(
+        "parent_file_bytes".to_string(),
+        DocValue::Int(total_parent_file_bytes as i64),
+    );
+    man.insert(
+        "parent_file_sha256".to_string(),
+        DocValue::Str(parent_file_sha256),
+    );
     man.insert("parent_reads".to_string(), DocValue::Int(0));
+    man.insert(
+        "parent_shards".to_string(),
+        DocValue::Array(parent_shard_docs),
+    );
+    man.insert(
+        "parent_tensor_payload_sha256".to_string(),
+        DocValue::Str(parent_tensor_payload_sha256),
+    );
+    man.insert(
+        "parent_trailing_pad_bytes".to_string(),
+        DocValue::Int(total_parent_trailing_pad_bytes as i64),
+    );
     man.insert(
         "removed_weights_file".to_string(),
         if inverse_mode == ComponentInverseMode::SelfContained {
@@ -978,6 +1049,10 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
             .map_or(DocValue::Null, |s| DocValue::Str(s.clone())),
     );
     man.insert(
+        "required_files".to_string(),
+        DocValue::Array(req_files.into_iter().map(DocValue::Str).collect()),
+    );
+    man.insert(
         "reversible".to_string(),
         DocValue::Bool(inverse_mode == ComponentInverseMode::SelfContained),
     );
@@ -991,6 +1066,14 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
     );
     man.insert("shards".to_string(), DocValue::Array(shard_docs));
     man.insert("standalone".to_string(), DocValue::Bool(true));
+    man.insert(
+        "surgery_map_file".to_string(),
+        DocValue::Str("surgery_map.json".to_string()),
+    );
+    man.insert(
+        "surgery_map_sha256".to_string(),
+        DocValue::Str(surgery_map_sha256.to_string()),
+    );
     man.insert(
         "total_payload_bytes".to_string(),
         DocValue::Int(total_payload_bytes as i64),
@@ -1012,12 +1095,13 @@ pub(crate) fn rewrite_gguf_moe_sharded_staged(
     })
 }
 
-/// Reconstructs the original parent GGUF shard(s) bit-exact from a `self_contained` child bundle
-/// by splicing the removed expert slabs from `inverse_removed_experts.bin` back into every
-/// rewritten MoE tensor axis (`TV-15`).
+/// Reconstructs the original parent GGUF shard(s) from a `self_contained` child bundle by splicing
+/// every removed expert slab from `inverse_removed_experts.bin` back into every rewritten MoE
+/// tensor axis, restoring recorded trailing padding, and strictly reloading the staged parent
+/// BEFORE atomic publish (`TV-01`, `TV-05`, `TV-15`).
 ///
 /// Accepts either a target `.gguf` file path (for single-shard bundles) or a target directory path
-/// (for single- or multi-shard bundles), writing via sibling staging + fsync + atomic publish.
+/// (for single- or multi-shard bundles).
 pub fn reconstruct_parent_from_self_contained_patch(
     child_dir: &Path,
     out_reconstructed_gguf: &Path,
@@ -1043,6 +1127,14 @@ pub fn reconstruct_parent_from_self_contained_patch(
             "rewrite_manifest.json missing inverse_patch_sha256",
         ))?;
 
+    // TV-05: Verify companion manifests & child GGUF shards before trusting inverse_patch.json.
+    let companions = verify_bundle_companions(
+        child_dir,
+        &manifest_doc,
+        ComponentInverseMode::SelfContained,
+        false,
+    )?;
+
     let inv_path = child_dir.join("inverse_patch.json");
     let inv_bytes = fs::read(&inv_path)
         .map_err(|e| CoreError::IoError(format!("read {}: {e}", inv_path.display())))?;
@@ -1056,58 +1148,30 @@ pub fn reconstruct_parent_from_self_contained_patch(
         .map_err(|_| CoreError::ArtifactCorrupted("inverse_patch.json is not valid UTF-8"))?;
     let inv_doc = parse_json_doc(inv_str)?;
 
-    let architecture = inv_doc
-        .get("architecture")
-        .and_then(DocValue::as_str)
-        .ok_or(CoreError::ArtifactCorrupted(
-            "inverse_patch.json missing architecture",
-        ))?;
-    let orig_expert_count = inv_doc
-        .get("orig_expert_count")
-        .and_then(DocValue::as_usize)
-        .filter(|&e| e > 0)
-        .ok_or(CoreError::ArtifactCorrupted(
-            "inverse_patch.json missing orig_expert_count",
-        ))?;
+    // TV-15: Independently derive expected routed tensors & deleted experts from child GGUF +
+    // surgery_map.json and verify complete, duplicate-free coverage BEFORE writing any bytes!
+    let _ = verify_inverse_patch_completeness(
+        child_dir,
+        ComponentInverseMode::SelfContained,
+        &companions,
+        &inv_doc,
+        manifest_doc
+            .get("removed_weights_sha256")
+            .and_then(DocValue::as_str),
+    )?;
+
+    let architecture = companions.validated_selection.architecture.as_str();
+    let orig_expert_count = companions.validated_selection.orig_expert_count;
+    let parent_digest = companions.validated_selection.parent_digest.as_str();
     let removed_file_name = inv_doc
         .get("removed_weights_file")
         .and_then(DocValue::as_str)
         .ok_or(CoreError::ArtifactCorrupted(
             "self_contained inverse_patch.json missing removed_weights_file",
         ))?;
-    if removed_file_name.contains("..")
-        || removed_file_name.contains('/')
-        || removed_file_name.contains('\\')
-    {
-        return Err(CoreError::ArtifactVerify(
-            "unsafe removed_weights_file path in inverse_patch.json",
-        ));
-    }
-    let expected_removed_sha = inv_doc
-        .get("removed_weights_sha256")
-        .and_then(DocValue::as_str)
-        .ok_or(CoreError::ArtifactCorrupted(
-            "inverse_patch.json missing removed_weights_sha256",
-        ))?;
     let removed_bin_path = child_dir.join(removed_file_name);
-    let (removed_len, actual_removed_sha) = content_sha256_with_sidecar(&removed_bin_path)?;
-    if actual_removed_sha != expected_removed_sha {
-        return Err(CoreError::ArtifactCorrupted(
-            "inverse_removed_experts.bin SHA-256 mismatch against inverse_patch.json",
-        ));
-    }
-    if let Some(expected_len) = inv_doc
-        .get("removed_weights_bytes")
-        .and_then(DocValue::as_usize)
-    {
-        if expected_len as u64 != removed_len {
-            return Err(CoreError::ArtifactCorrupted(
-                "inverse_removed_experts.bin byte length mismatch",
-            ));
-        }
-    }
 
-    // Index deleted slab descriptors by (shard_filename, tensor_name).
+    // Index verified deleted slab descriptors by (shard_filename, tensor_name).
     struct TensorRestorePlan {
         orig_experts: usize,
         slab_bytes: usize,
@@ -1176,14 +1240,6 @@ pub fn reconstruct_parent_from_self_contained_patch(
                     "deleted_experts missing sha256_hex",
                 ))?
                 .to_string();
-            let end = offset
-                .checked_add(slab_bytes as u64)
-                .ok_or(CoreError::InvalidLayout("deleted slab offset overflow"))?;
-            if end > removed_len {
-                return Err(CoreError::ArtifactCorrupted(
-                    "deleted slab offset exceeds inverse_removed_experts.bin bounds",
-                ));
-            }
             deleted.insert(old_id, (offset, sha));
         }
         restore_map.insert(
@@ -1195,6 +1251,51 @@ pub fn reconstruct_parent_from_self_contained_patch(
                 deleted,
             },
         );
+    }
+
+    // Index optional recorded parent shard padding & digest metadata (`TV-15`).
+    struct RecordedParentShard {
+        parent_file_bytes: Option<u64>,
+        parent_trailing_pad_bytes: u64,
+        parent_trailing_bytes_hex: Option<String>,
+        parent_file_sha256: Option<String>,
+        parent_tensor_payload_sha256: Option<String>,
+    }
+    let mut parent_meta: BTreeMap<String, RecordedParentShard> = BTreeMap::new();
+    let parent_shards_arr = inv_doc
+        .get("parent_shards")
+        .or_else(|| manifest_doc.get("parent_shards"))
+        .and_then(DocValue::as_array);
+    if let Some(arr) = parent_shards_arr {
+        for ps in arr {
+            if let Some(fname) = ps.get("filename").and_then(DocValue::as_str) {
+                parent_meta.insert(
+                    fname.to_string(),
+                    RecordedParentShard {
+                        parent_file_bytes: ps
+                            .get("parent_file_bytes")
+                            .and_then(DocValue::as_usize)
+                            .map(|v| v as u64),
+                        parent_trailing_pad_bytes: ps
+                            .get("parent_trailing_pad_bytes")
+                            .and_then(DocValue::as_usize)
+                            .unwrap_or(0) as u64,
+                        parent_trailing_bytes_hex: ps
+                            .get("parent_trailing_bytes_hex")
+                            .and_then(DocValue::as_str)
+                            .map(ToOwned::to_owned),
+                        parent_file_sha256: ps
+                            .get("parent_file_sha256")
+                            .and_then(DocValue::as_str)
+                            .map(ToOwned::to_owned),
+                        parent_tensor_payload_sha256: ps
+                            .get("parent_tensor_payload_sha256")
+                            .and_then(DocValue::as_str)
+                            .map(ToOwned::to_owned),
+                    },
+                );
+            }
+        }
     }
 
     let shards_arr = manifest_doc
@@ -1214,52 +1315,30 @@ pub fn reconstruct_parent_from_self_contained_patch(
         ));
     }
 
-    let child_identity = InputArtifactIdentity::collect(child_dir)?;
-    let target_dir_for_guard = if single_file_mode {
-        out_reconstructed_gguf
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or(CoreError::Config(
-                "output GGUF file path has no parent directory",
-            ))?
+    // TV-01: Guard output file or output directory against child bundle aliases & non-empty dirs.
+    let mut alias_guard = OutputAliasGuard::new();
+    alias_guard.add_input_path(child_dir)?;
+    let planned_shard_names: Vec<String> = companions
+        .parsed_child_shards
+        .iter()
+        .map(|(n, _)| n.clone())
+        .collect();
+    if single_file_mode {
+        alias_guard.guard_output_file(out_reconstructed_gguf)?;
     } else {
-        out_reconstructed_gguf
-    };
-    let stage_guard = if single_file_mode {
-        if let Ok(canon_out) =
-            crate::component_safety::resolve_path_preserving_tail(out_reconstructed_gguf)
-        {
-            if child_identity.shard_paths_canon.contains(&canon_out)
-                || canon_out.starts_with(&child_identity.input_dir_canon)
-            {
-                return Err(CoreError::ArtifactVerify(
-                    "OUTPUT_OVERLAP_REJECTED: reconstructed GGUF path overlaps child bundle",
-                ));
-            }
-        }
-        StagedDirGuard::create_sibling(out_reconstructed_gguf)?
-    } else {
-        child_identity.guard_output_dir(target_dir_for_guard, &[])?;
-        StagedDirGuard::create_sibling(out_reconstructed_gguf)?
-    };
+        alias_guard.guard_output_dir(out_reconstructed_gguf, &planned_shard_names)?;
+    }
+    let stage_guard = StagedDirGuard::create_sibling(out_reconstructed_gguf)?;
 
     let mut removed_file = File::open(&removed_bin_path)
         .map_err(|e| CoreError::IoError(format!("open {}: {e}", removed_bin_path.display())))?;
     let expert_count_key = format!("{architecture}.expert_count");
     let mut shard_sha256s = BTreeMap::new();
+    let mut shard_payload_shas = Vec::new();
+    let mut shard_file_match_all = true;
 
-    for s in shards_arr {
-        let fname = s
-            .get("filename")
-            .and_then(DocValue::as_str)
-            .ok_or(CoreError::ArtifactCorrupted("shard entry missing filename"))?;
-        if fname.contains("..") || fname.contains('/') || fname.contains('\\') {
-            return Err(CoreError::ArtifactVerify(
-                "unsafe shard filename in manifest",
-            ));
-        }
+    for (fname, parsed) in &companions.parsed_child_shards {
         let child_shard_path = child_dir.join(fname);
-        let parsed = parse_gguf_shard_header(&child_shard_path)?;
         let mut new_kvs = parsed.kvs.clone();
         for kv in &mut new_kvs {
             if kv.key == expert_count_key {
@@ -1271,7 +1350,12 @@ pub fn reconstruct_parent_from_self_contained_patch(
         let mut cur_rel = 0_u64;
         let mut planned = Vec::with_capacity(parsed.tensors.len());
         for t in &parsed.tensors {
-            let plan_opt = restore_map.get(&(fname.to_string(), t.name.clone()));
+            let plan_opt = restore_map.get(&(fname.clone(), t.name.clone()));
+            if parse_moe_expert_tensor_layer(&t.name).is_some() && plan_opt.is_none() {
+                return Err(CoreError::ArtifactCorrupted(
+                    "INVERSE_PATCH_INCOMPLETE_TENSORS: routed MoE tensor missing from inverse_patch.json",
+                ));
+            }
             let mut restored_dims = t.dims.clone();
             let new_byte_len = if let Some(rp) = plan_opt {
                 if let Some(last) = restored_dims.last_mut() {
@@ -1368,6 +1452,27 @@ pub fn reconstruct_parent_from_self_contained_patch(
                 cur_data += t.byte_len as u64;
             }
         }
+
+        // TV-15: Restore recorded trailing padding bytes when present in parent shard record.
+        if let Some(pmeta) = parent_meta.get(fname) {
+            if let Some(ref tail_hex) = pmeta.parent_trailing_bytes_hex {
+                let tail_bytes = decode_lower_hex(tail_hex)?;
+                writer
+                    .write_all(&tail_bytes)
+                    .map_err(|e| CoreError::IoError(e.to_string()))?;
+            } else if pmeta.parent_trailing_pad_bytes > 0 {
+                let mut rem = pmeta.parent_trailing_pad_bytes;
+                let zeros = [0_u8; 65_536];
+                while rem > 0 {
+                    let take = (rem as usize).min(zeros.len());
+                    writer
+                        .write_all(&zeros[..take])
+                        .map_err(|e| CoreError::IoError(e.to_string()))?;
+                    rem -= take as u64;
+                }
+            }
+        }
+
         writer
             .flush()
             .map_err(|e| CoreError::IoError(e.to_string()))?;
@@ -1377,9 +1482,44 @@ pub fn reconstruct_parent_from_self_contained_patch(
         inner
             .sync_all()
             .map_err(|e| CoreError::IoError(format!("fsync {}: {e}", dst_path.display())))?;
-        let (_, sha) = content_sha256_with_sidecar(&dst_path)?;
-        shard_sha256s.insert(fname.to_string(), sha);
+        let (recon_len, sha) = content_sha256_with_sidecar(&dst_path)?;
+        let recon_payload_sha = compute_gguf_tensor_payload_sha256(&dst_path)?;
+        if let Some(pmeta) = parent_meta.get(fname) {
+            if let Some(ref exp_p) = pmeta.parent_tensor_payload_sha256 {
+                if !recon_payload_sha.eq_ignore_ascii_case(exp_p) {
+                    return Err(CoreError::ArtifactCorrupted(
+                        "RECONSTRUCT_PAYLOAD_DIGEST_MISMATCH: reconstructed shard tensor payload disagrees with parent",
+                    ));
+                }
+            }
+            if let Some(exp_len) = pmeta.parent_file_bytes {
+                if recon_len != exp_len {
+                    shard_file_match_all = false;
+                }
+            }
+            if let Some(ref exp_fsha) = pmeta.parent_file_sha256 {
+                if !sha.eq_ignore_ascii_case(exp_fsha) {
+                    shard_file_match_all = false;
+                }
+            }
+        }
+        shard_payload_shas.push((fname.clone(), recon_payload_sha));
+        shard_sha256s.insert(fname.clone(), sha);
     }
+
+    // TV-15: Strictly reload staged reconstructed parent BEFORE publishing to final output!
+    let recorded_agg_payload_sha = inv_doc
+        .get("parent_tensor_payload_sha256")
+        .or_else(|| manifest_doc.get("parent_tensor_payload_sha256"))
+        .and_then(DocValue::as_str);
+    let reload_ver = verify_staged_reconstructed_parent(
+        stage_guard.path(),
+        orig_expert_count,
+        parent_digest,
+        recorded_agg_payload_sha,
+        shard_file_match_all,
+        &shard_payload_shas,
+    )?;
 
     if single_file_mode {
         let only_fname = shard_sha256s
@@ -1394,7 +1534,7 @@ pub fn reconstruct_parent_from_self_contained_patch(
                 out_reconstructed_gguf.display()
             ))
         })?;
-        // stage_guard drops and removes empty sibling staging dir.
+        // stage_guard drops and removes sibling staging dir + any staged sidecar.
     } else {
         stage_guard.publish_atomic(out_reconstructed_gguf)?;
     }
@@ -1404,6 +1544,11 @@ pub fn reconstruct_parent_from_self_contained_patch(
         shard_sha256s,
         orig_expert_count,
         output_path: out_reconstructed_gguf.to_path_buf(),
+        strict_reload_verified: true,
+        file_bytes_exact_match: reload_ver.file_bytes_exact_match,
+        tensor_payload_exact_match: reload_ver.tensor_payload_exact_match,
+        reconstructed_parent_digest: reload_ver.reconstructed_parent_digest,
+        reconstructed_tensor_payload_sha256: reload_ver.reconstructed_tensor_payload_sha256,
     })
 }
 

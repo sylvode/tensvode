@@ -220,7 +220,53 @@ pub fn save_lora_resume_checkpoint_bound_with_epoch(
     ckpt.save_atomic_with_binding(path, binding)
 }
 
-/// Loads and cryptographically verifies a `TVCKPT17` v3 LoRA resume checkpoint against expected
+/// Saves a `TVCKPT17` schema v4 resume checkpoint persisting explicit `TV-23`
+/// [`crate::shard_schedule::ShardScheduleState`] (`seed`, `dataset_sha256`, `dataset_len`,
+/// `world_size`, `shard_policy_version`, `remainder_policy`, `epoch`, `global_cursor`,
+/// `in_epoch_cursor`, `step`) alongside semantic config binding (`P0-2` + `TV-23`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_lora_resume_checkpoint_bound_with_shard(
+    path: &Path,
+    base_sha256: &str,
+    dataset_sha256: &str,
+    run_id: &str,
+    global_step: u64,
+    shard_state: &crate::shard_schedule::ShardScheduleState,
+    tensors: Vec<(u32, Vec<f32>)>,
+    moments_in: BTreeMap<ParamId, ParamMomentState>,
+    opt_step_count: u64,
+    binding: &crate::rsi_sft::CheckpointSemanticBinding,
+) -> CoreResult<()> {
+    let mut master_weights = BTreeMap::new();
+    for (id, w) in tensors {
+        master_weights.insert(ParamId(id), w);
+    }
+    let rng = TrainerRngSuite::new(shard_state.seed, global_step as usize);
+    let ckpt = VersionedResumeCheckpoint {
+        schema_version: 4,
+        artifact_kind: TV_CKPT_KIND_RESUME.to_string(),
+        model_sha256: base_sha256.to_string(),
+        dataset_sha256: dataset_sha256.to_string(),
+        seed: shard_state.seed,
+        run_id: run_id.to_string(),
+        inner: TrainingCheckpoint {
+            global_step,
+            epoch: shard_state.epoch,
+            sampler_cursor: shard_state.global_cursor,
+            loss_scaler_scale: 1.0,
+            loss_scaler_consecutive_finite: global_step,
+            rng_states: TrainingCheckpoint::capture_rng(&rng),
+            master_weights,
+            optimizer: OptimizerStateSnapshot {
+                step_count: opt_step_count,
+                moments: moments_in,
+            },
+        },
+    };
+    ckpt.save_atomic_with_binding_and_shard(path, binding, shard_state)
+}
+
+/// Loads and cryptographically verifies a `TVCKPT17` v3+ LoRA resume checkpoint against expected
 /// `(base_sha256, dataset_sha256)` AND semantic config binding (`P0-2`).
 pub fn load_lora_resume_checkpoint_bound(
     path: &Path,
@@ -233,6 +279,56 @@ pub fn load_lora_resume_checkpoint_bound(
         Some(expected_base_sha256),
         Some(expected_dataset_sha256),
         expected_binding,
+    )
+}
+
+/// Loads and strictly verifies a `TVCKPT17` v3+ LoRA resume checkpoint enforcing exact `seed`
+/// match (`CoreError::Config` on seed change) alongside model/dataset digests and semantic
+/// config binding (`TV-23`).
+pub fn load_lora_resume_checkpoint_bound_with_seed(
+    path: &Path,
+    expected_base_sha256: &str,
+    expected_dataset_sha256: &str,
+    expected_seed: u64,
+    expected_binding: &crate::rsi_sft::CheckpointSemanticBinding,
+) -> CoreResult<VersionedResumeCheckpoint> {
+    VersionedResumeCheckpoint::load_verified_with_binding_and_seed(
+        path,
+        Some(expected_base_sha256),
+        Some(expected_dataset_sha256),
+        expected_seed,
+        expected_binding,
+    )
+}
+
+/// Loads and strictly verifies a `TVCKPT17` v4 distributed LoRA resume checkpoint enforcing
+/// exact equality of `seed`, `dataset_sha256`, `dataset_len`, `remainder_policy`,
+/// `shard_policy_version`, `world_size` (under policy), `epoch`, and cursor (`TV-23`).
+#[allow(clippy::too_many_arguments)]
+pub fn load_lora_resume_checkpoint_bound_with_shard(
+    path: &Path,
+    expected_base_sha256: &str,
+    expected_dataset_sha256: &str,
+    expected_seed: u64,
+    expected_binding: &crate::rsi_sft::CheckpointSemanticBinding,
+    dataset_len: usize,
+    live_world_size: usize,
+    expected_remainder_policy: Option<crate::shard_schedule::RemainderPolicy>,
+    world_size_policy: crate::shard_schedule::WorldSizeResumePolicy,
+) -> CoreResult<(
+    VersionedResumeCheckpoint,
+    crate::shard_schedule::ShardScheduleState,
+)> {
+    VersionedResumeCheckpoint::load_verified_with_binding_and_shard(
+        path,
+        Some(expected_base_sha256),
+        Some(expected_dataset_sha256),
+        expected_seed,
+        expected_binding,
+        dataset_len,
+        live_world_size,
+        expected_remainder_policy,
+        world_size_policy,
     )
 }
 
@@ -372,7 +468,7 @@ pub fn run_cuda_lm_head_lora_training(
     }
 
     let single_binding = crate::rsi_sft::CheckpointSemanticBinding {
-        algorithm: "lora-single-cuda-lm-head".to_string(),
+        algorithm: format!("lora-single-cuda-lm-head:seed={}", cfg.seed),
         rank: Some(cfg.rank),
         alpha_bits: Some(cfg.alpha.to_bits()),
         registry_digest: tensvode_loader_manifest::sha2::hex_lower(
@@ -390,10 +486,11 @@ pub fn run_cuda_lm_head_lora_training(
     let mut init_vb = vec![0.0_f32; lora_b.len()];
     let mut start_step = 0_u64;
     if let Some(rp) = resume_ckpt {
-        let loaded = load_lora_resume_checkpoint_bound(
+        let loaded = load_lora_resume_checkpoint_bound_with_seed(
             rp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
+            cfg.seed,
             &single_binding,
         )?;
         let a_w = loaded

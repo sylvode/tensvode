@@ -235,8 +235,8 @@ pub fn build_multilayer_lora_binding(
 }
 
 /// Builds the canonical `P0-2` + `TV-23` semantic checkpoint binding for multi-layer LoRA,
-/// optionally binding `(world_size, shard_policy_version, remainder_policy)` into the checkpoint
-/// descriptor so cross-topology resume fails closed unless explicitly re-sharded.
+/// binding `seed` and optionally `(world_size, shard_policy_version, remainder_policy)` into the
+/// checkpoint descriptor so cross-seed / cross-topology resume fails closed.
 #[must_use]
 pub fn build_multilayer_lora_binding_with_shard(
     cfg: &MultiLayerLoraConfig,
@@ -252,8 +252,12 @@ pub fn build_multilayer_lora_binding_with_shard(
         params.push((registry.key_to_id[&kb], kb, t.lora_b.len()));
     }
     let algorithm = match shard {
-        Some((ws, ver, rem)) => format!("lora-multi-v2:shard_v{ver}:ws={ws}:rem={}", rem.as_str()),
-        None => "lora-multi-v2".to_string(),
+        Some((ws, ver, rem)) => format!(
+            "lora-multi-v2:shard_v{ver}:ws={ws}:rem={}:seed={}",
+            rem.as_str(),
+            cfg.seed
+        ),
+        None => format!("lora-multi-v2:seed={}", cfg.seed),
     };
     crate::rsi_sft::CheckpointSemanticBinding {
         algorithm,
@@ -459,10 +463,11 @@ pub fn run_multilayer_lora_training_with_scope(
     let mut sampler_cursor = 0_usize;
 
     if let Some(rp) = resume_ckpt {
-        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint_bound(
+        let loaded = crate::rsi_cuda_lora::load_lora_resume_checkpoint_bound_with_seed(
             rp,
             &receipt_before.base_sha256,
             &ingest.dataset_sha256,
+            cfg.seed,
             &ckpt_binding,
         )?;
         global_step = loaded.inner.global_step;
