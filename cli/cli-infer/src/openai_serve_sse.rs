@@ -99,6 +99,7 @@ impl<W: Write> LiveSseEmitter<'_, W> {
     fn stop_heartbeat(&mut self) {
         self.hb_stop.store(true, Ordering::Release);
         if let Some(h) = self.hb_handle.take() {
+            h.thread().unpark();
             let _ = h.join();
         }
     }

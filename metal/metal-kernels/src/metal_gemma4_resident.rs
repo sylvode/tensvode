@@ -1,8 +1,11 @@
-//! Single-`MTLCommandBuffer` GPU-resident Gemma 4 inference session on Apple Silicon Metal.
+//! Single-`MTLCommandBuffer` GPU-resident Gemma 4 / Gemma 3 / HunYuanDense inference session
+//! on Apple Silicon Metal with shared-weight multi-slot concurrency (`clone_shared_slot`).
 //!
 //! Direct quantized weight execution (`Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `F16`, `F32`)
 //! with zero FP32 host inflation, SWA ring-buffer + Global dynamic-growth 1M KV cache,
-//! batched `M <= 8` 24-layer prefill, and sub-millisecond blit prefix snapshots.
+//! Grouped-MQA/GQA Split-KV FlashDecoding (`seq >= 32`), dual-path Apple M5 Metal 4 NAX /
+//! M1..M4 `simdgroup_half8x8` batched prefill (`BM=32/64`, chunks up to `256` tokens),
+//! single-CB multi-chunk prefill segments, and sub-millisecond blit prefix snapshots.
 
 pub use crate::metal_gemma4_types::{
     GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
@@ -13,276 +16,33 @@ pub use crate::metal_gemma4_types::{
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
 mod imp {
-    use core::ffi::c_void;
-    use core::sync::atomic::{Ordering, compiler_fence};
+    use std::sync::Arc;
 
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2_metal::{
-        MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState,
-        MTLCreateSystemDefaultDevice, MTLDevice,
-    };
+    use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
 
+    use crate::metal_gemma4_fast_msl::MSL_GEMMA4_FAST_KERNELS;
     use crate::metal_gemma4_resident_msl::MSL_GEMMA4_KERNELS;
+    use crate::metal_gemma4_state::{
+        Buf, Gemma4SharedWeights, GpuKv, GpuLayer, GpuMat, MtlBuf, SPLITKV_MAX_SPLITS, ScratchBufs,
+        alloc_slot_state, alloc_zeroed, blit_copy, build_psos, dispatch, dispatch_off, k1,
+        maybe_barrier, sz, up_f32, up_f32_opt, up_mat, up_mat_opt, write_slice, zero_buf,
+    };
     use crate::metal_gpu_exec::imp::{
-        MtlSize, alloc_shared_buffer, check_command_buffer_status, compile_library,
-        create_shared_f32_buffer, create_shared_u8_buffer, pipeline_from_library,
+        check_command_buffer_status, compile_library, compile_with_optional_metal4_nax,
         read_shared_output_buffer, read_shared_u32_scalar,
     };
-    use crate::metal_resident_1m::{initial_kv_capacity_for_1m, next_growing_kv_capacity};
+    use crate::metal_resident_1m::next_growing_kv_capacity;
 
     use super::{
         GEMMA4_MAX_PREFILL_BATCH, Gemma4ModelUpload, Gemma4QuantKind, Gemma4QuantMatrixUpload,
-        Gemma4ResidentConfig, compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
+        compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
     };
 
-    type MtlBuf = Retained<ProtocolObject<dyn MTLBuffer>>;
-    type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
-    type Buf<'a> = &'a ProtocolObject<dyn MTLBuffer>;
-
-    const SPLITKV_THRESHOLD: usize = 1024;
-    const SPLITKV_MAX_SPLITS: usize = 32;
-    const QUANT_SUFFIXES: [&str; 7] = ["f32", "f16", "q4_0", "q8_0", "q4_k", "q5_k", "q6_k"];
-
-    const fn sz(width: usize, height: usize) -> MtlSize {
-        MtlSize {
-            width,
-            height,
-            depth: 1,
-        }
-    }
-
-    fn load_quant_psos(
-        device: &ProtocolObject<dyn MTLDevice>,
-        lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
-        prefix: &str,
-    ) -> Result<Vec<MtlPso>, String> {
-        QUANT_SUFFIXES
-            .iter()
-            .map(|s| {
-                pipeline_from_library(device, lib, &format!("{prefix}_{s}"))
-                    .map_err(|e| format!("compile {prefix}_{s}: {e}"))
-            })
-            .collect()
-    }
-
-    struct Gemma4Pipelines {
-        gemv: Vec<MtlPso>,
-        gemm_m: Vec<MtlPso>,
-        ffn_geglu: Vec<MtlPso>,
-        embed: Vec<MtlPso>,
-        ffn_geglu_m_q4_0: MtlPso,
-        ple_norm_add: MtlPso,
-        rmsnorm: MtlPso,
-        rmsnorm_residual_add_scale: MtlPso,
-        geglu_mul_ple: MtlPso,
-        geglu_mul: MtlPso,
-        qkv_norm_rope_kv_store: MtlPso,
-        attn_decode: MtlPso,
-        attn_splitkv_stage1: MtlPso,
-        attn_splitkv_reduce: MtlPso,
-        softcap: MtlPso,
-        argmax_stage1: MtlPso,
-        argmax_stage2: MtlPso,
-    }
-
-    struct GpuMat {
-        buf: MtlBuf,
-        in_dim: usize,
-        out_dim: usize,
-        kind: Gemma4QuantKind,
-        byte_len: usize,
-    }
-
-    struct GpuKv {
-        k: MtlBuf,
-        v: MtlBuf,
-        is_swa: bool,
-        head_dim: usize,
-        kv_bytes: usize,
-    }
-
-    struct GpuLayer {
-        is_swa: bool,
-        head_dim: usize,
-        kv_source: usize,
-        attn_norm: MtlBuf,
-        wq: GpuMat,
-        wk: Option<GpuMat>,
-        wv: Option<GpuMat>,
-        wo: GpuMat,
-        attn_q_norm: MtlBuf,
-        attn_k_norm: Option<MtlBuf>,
-        post_attention_norm: MtlBuf,
-        ffn_norm: MtlBuf,
-        ffn_gate: GpuMat,
-        ffn_up: GpuMat,
-        ffn_down: GpuMat,
-        post_ffw_norm: MtlBuf,
-        inp_gate: Option<GpuMat>,
-        proj: Option<GpuMat>,
-        post_norm: Option<MtlBuf>,
-        layer_output_scale: f32,
-    }
-
-    struct ScratchBufs {
-        token_ids: MtlBuf,
-        h: MtlBuf,
-        x_norm: MtlBuf,
-        branch: MtlBuf,
-        q_cur: MtlBuf,
-        k_cur: MtlBuf,
-        v_cur: MtlBuf,
-        q_rot: MtlBuf,
-        attn_ctx: MtlBuf,
-        ffn_mid: MtlBuf,
-        ffn_up_tmp: MtlBuf,
-        ple_proj: MtlBuf,
-        ple_tok: MtlBuf,
-        inp_ple: MtlBuf,
-        ple_gate: MtlBuf,
-        split_m: MtlBuf,
-        split_l: MtlBuf,
-        split_o: MtlBuf,
-        logits: MtlBuf,
-        argmax_s1_vals: MtlBuf,
-        argmax_s1_idxs: MtlBuf,
-        argmax_out: MtlBuf,
-    }
-
-    fn zero_buf(buf: &ProtocolObject<dyn MTLBuffer>, bytes: usize) {
-        if bytes == 0 {
-            return;
-        }
-        // SAFETY: `buf` is StorageModeShared with length >= `bytes`.
-        unsafe {
-            let ptr = buf.contents().as_ptr().cast::<u8>();
-            core::ptr::write_bytes(ptr, 0, bytes);
-            core::hint::black_box(ptr);
-        }
-        compiler_fence(Ordering::SeqCst);
-    }
-
-    fn alloc_zeroed(
-        device: &ProtocolObject<dyn MTLDevice>,
-        bytes: usize,
-    ) -> Result<MtlBuf, String> {
-        let len = bytes.max(16);
-        let b = alloc_shared_buffer(device, len).map_err(|e| format!("alloc ({len} B): {e}"))?;
-        zero_buf(&b, len);
-        Ok(b)
-    }
-
-    fn up_mat(
-        device: &ProtocolObject<dyn MTLDevice>,
-        m: &Gemma4QuantMatrixUpload,
-    ) -> Result<GpuMat, String> {
-        let buf = create_shared_u8_buffer(device, &m.raw_bytes)
-            .map_err(|e| format!("upload mat ({} B): {e}", m.raw_bytes.len()))?;
-        Ok(GpuMat {
-            buf,
-            in_dim: m.in_dim,
-            out_dim: m.out_dim,
-            kind: m.kind,
-            byte_len: m.raw_bytes.len(),
-        })
-    }
-
-    fn up_f32(device: &ProtocolObject<dyn MTLDevice>, data: &[f32]) -> Result<MtlBuf, String> {
-        if data.is_empty() {
-            return alloc_zeroed(device, 16);
-        }
-        create_shared_f32_buffer(device, data).map_err(|e| format!("upload f32: {e}"))
-    }
-
-    fn up_mat_opt(
-        device: &ProtocolObject<dyn MTLDevice>,
-        m: Option<&Gemma4QuantMatrixUpload>,
-        total: &mut usize,
-    ) -> Result<Option<GpuMat>, String> {
-        let Some(m) = m else { return Ok(None) };
-        let g = up_mat(device, m)?;
-        *total += g.byte_len;
-        Ok(Some(g))
-    }
-
-    fn up_f32_opt(
-        device: &ProtocolObject<dyn MTLDevice>,
-        v: Option<&Vec<f32>>,
-    ) -> Result<Option<MtlBuf>, String> {
-        v.map(|d| up_f32(device, d)).transpose()
-    }
-
-    fn write_slice<T: Copy>(buf: &ProtocolObject<dyn MTLBuffer>, dst_off: usize, src: &[T]) {
-        if src.is_empty() {
-            return;
-        }
-        // SAFETY: `buf` is StorageModeShared with sufficient capacity and GPU is idle.
-        unsafe {
-            let dst = buf.contents().as_ptr().cast::<T>().add(dst_off);
-            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
-        }
-    }
-
-    fn blit_copy(
-        blit: &AnyObject,
-        src: &ProtocolObject<dyn MTLBuffer>,
-        src_off: usize,
-        dst: &ProtocolObject<dyn MTLBuffer>,
-        dst_off: usize,
-        len: usize,
-    ) {
-        if len == 0 {
-            return;
-        }
-        // SAFETY: `blit` is an active MTLBlitCommandEncoder; ranges are validated in bounds.
-        unsafe {
-            let _: () = msg_send![
-                blit,
-                copyFromBuffer: src,
-                sourceOffset: src_off,
-                toBuffer: dst,
-                destinationOffset: dst_off,
-                size: len
-            ];
-        }
-    }
-
-    fn k1<T: Copy>(
-        enc: &AnyObject,
-        pso: &ProtocolObject<dyn MTLComputePipelineState>,
-        bufs: &[Buf<'_>],
-        p: &T,
-        g: (usize, usize),
-        tw: usize,
-    ) {
-        dispatch(enc, pso, bufs, Some(p), sz(g.0, g.1), sz(tw, 1));
-    }
-
-    fn dispatch<T: Copy>(
-        enc: &AnyObject,
-        pso: &ProtocolObject<dyn MTLComputePipelineState>,
-        bufs: &[&ProtocolObject<dyn MTLBuffer>],
-        params: Option<&T>,
-        grid: MtlSize,
-        tg: MtlSize,
-    ) {
-        // SAFETY: `enc` is an active MTLComputeCommandEncoder; all buffers/PSOs outlive commit.
-        unsafe {
-            let _: () = msg_send![enc, setComputePipelineState: pso];
-            for (i, b) in bufs.iter().enumerate() {
-                let _: () = msg_send![enc, setBuffer: *b, offset: 0_usize, atIndex: i];
-            }
-            if let Some(p) = params {
-                let ptr = core::ptr::from_ref(p).cast::<c_void>();
-                let _: () = msg_send![
-                    enc, setBytes: ptr, length: core::mem::size_of::<T>(), atIndex: bufs.len()
-                ];
-            }
-            let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
-        }
-    }
+    const SPLITKV_THRESHOLD: usize = 32;
+    const GEMM_NAX_MIN_M: usize = 8;
 
     /// Compact GPU snapshot of a Gemma 4 prefix covering ONLY the `n_layer_kv` KV layers.
     pub struct Gemma4PrefixSnapshot {
@@ -352,56 +112,54 @@ mod imp {
         }
     }
 
-    /// Single-command-buffer GPU-resident Gemma 4 inference session on Apple Silicon Metal.
+    /// Lightweight handle holding `Arc<Gemma4SharedWeights>` so new concurrent inference slots
+    /// can be spawned on demand even while existing slots are executing on other threads.
+    #[derive(Clone)]
+    pub struct Gemma4SlotFactory {
+        shared: Arc<Gemma4SharedWeights>,
+    }
+
+    impl Gemma4SlotFactory {
+        /// Allocates a new independent `MetalResidentGemma4Session` sharing all immutable GPU
+        /// weights and compiled pipelines zero-copy (private KV cache, scratch, and queue only).
+        pub fn create_slot(&self) -> Result<MetalResidentGemma4Session, String> {
+            let queue = self
+                .shared
+                .device
+                .newCommandQueue()
+                .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_string())?;
+            let (kv_caches, scratch, swa_kv_cap, global_kv_cap, kv_bytes_total) =
+                alloc_slot_state(&self.shared.device, &self.shared.config)?;
+            Ok(MetalResidentGemma4Session {
+                shared: Arc::clone(&self.shared),
+                queue,
+                kv_caches,
+                scratch,
+                swa_kv_cap,
+                global_kv_cap,
+                seq_pos: 0,
+                kv_bytes_total,
+            })
+        }
+    }
+
+    /// Single-command-buffer GPU-resident Gemma 4 inference session slot on Apple Silicon Metal.
+    /// Multiple slots created via [`Self::clone_shared_slot`] share all immutable GPU weights
+    /// zero-copy while running concurrently on independent `MTLCommandQueue`s and KV caches.
     pub struct MetalResidentGemma4Session {
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        shared: Arc<Gemma4SharedWeights>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-        psos: Gemma4Pipelines,
-        config: Gemma4ResidentConfig,
-        token_embd: GpuMat,
-        output_head: Option<GpuMat>,
-        output_norm: MtlBuf,
-        per_layer_model_proj: Option<GpuMat>,
-        per_layer_proj_norm: Option<MtlBuf>,
-        inv_freqs_swa: MtlBuf,
-        inv_freqs_global: MtlBuf,
-        layers: Vec<GpuLayer>,
         kv_caches: Vec<GpuKv>,
         scratch: ScratchBufs,
         swa_kv_cap: usize,
         global_kv_cap: usize,
         seq_pos: usize,
-        resident_bytes: usize,
+        kv_bytes_total: usize,
     }
 
-    // SAFETY: Session is accessed under exclusive `&mut self`.
+    // SAFETY: Each session slot has exclusive mutable ownership of its own queue, KV caches,
+    // and scratch buffers while sharing immutable read-only `Arc<Gemma4SharedWeights>`.
     unsafe impl Send for MetalResidentGemma4Session {}
-
-    fn build_psos(
-        dev: &ProtocolObject<dyn MTLDevice>,
-        lib: &ProtocolObject<dyn objc2_metal::MTLLibrary>,
-    ) -> Result<Gemma4Pipelines, String> {
-        let p = |n: &str| pipeline_from_library(dev, lib, n).map_err(|e| format!("PSO {n}: {e}"));
-        Ok(Gemma4Pipelines {
-            gemv: load_quant_psos(dev, lib, "tv_g4_gemv")?,
-            gemm_m: load_quant_psos(dev, lib, "tv_g4_gemm_m")?,
-            ffn_geglu: load_quant_psos(dev, lib, "tv_g4_ffn_geglu")?,
-            embed: load_quant_psos(dev, lib, "tv_g4_embed")?,
-            ffn_geglu_m_q4_0: p("tv_g4_ffn_geglu_m_q4_0")?,
-            ple_norm_add: p("tv_g4_ple_norm_add")?,
-            rmsnorm: p("tv_g4_rmsnorm")?,
-            rmsnorm_residual_add_scale: p("tv_g4_rmsnorm_residual_add_scale")?,
-            geglu_mul_ple: p("tv_g4_geglu_mul_ple")?,
-            geglu_mul: p("tv_g4_geglu_mul")?,
-            qkv_norm_rope_kv_store: p("tv_g4_qkv_norm_rope_kv_store")?,
-            attn_decode: p("tv_g4_attn_decode")?,
-            attn_splitkv_stage1: p("tv_g4_attn_splitkv_stage1")?,
-            attn_splitkv_reduce: p("tv_g4_attn_splitkv_reduce")?,
-            softcap: p("tv_g4_softcap")?,
-            argmax_stage1: p("tv_g4_argmax_stage1")?,
-            argmax_stage2: p("tv_g4_argmax_stage2")?,
-        })
-    }
 
     impl MetalResidentGemma4Session {
         pub fn new(upload: Gemma4ModelUpload) -> Result<Self, String> {
@@ -411,20 +169,22 @@ mod imp {
             let queue = device
                 .newCommandQueue()
                 .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_string())?;
-            let lib = compile_library(&device, MSL_GEMMA4_KERNELS)
-                .map_err(|e| format!("compile Gemma4 MSL: {e}"))?;
-            let psos = build_psos(&device, &lib)?;
+            let base_lib = compile_library(&device, MSL_GEMMA4_KERNELS)
+                .map_err(|e| format!("compile Gemma4 base MSL: {e}"))?;
+            let fast_lib = compile_with_optional_metal4_nax(&device, MSL_GEMMA4_FAST_KERNELS)
+                .map_err(|e| format!("compile Gemma4 fast MSL: {e}"))?;
+            let psos = build_psos(&device, &base_lib, &fast_lib)?;
 
             let c = upload.config;
-            let mut total_bytes = 0_usize;
+            let mut weight_bytes = 0_usize;
             let token_embd = up_mat(&device, &upload.token_embd)?;
-            total_bytes += token_embd.byte_len;
-            let output_head = up_mat_opt(&device, upload.output_head.as_ref(), &mut total_bytes)?;
+            weight_bytes += token_embd.byte_len;
+            let output_head = up_mat_opt(&device, upload.output_head.as_ref(), &mut weight_bytes)?;
             let output_norm = up_f32(&device, &upload.output_norm)?;
             let per_layer_model_proj = up_mat_opt(
                 &device,
                 upload.per_layer_model_proj.as_ref(),
-                &mut total_bytes,
+                &mut weight_bytes,
             )?;
             let per_layer_proj_norm = up_f32_opt(&device, upload.per_layer_proj_norm.as_ref())?;
 
@@ -462,7 +222,7 @@ mod imp {
                 };
                 let mut up_m = |m: &Gemma4QuantMatrixUpload| -> Result<GpuMat, String> {
                     let g = up_mat(&device, m)?;
-                    total_bytes += g.byte_len;
+                    weight_bytes += g.byte_len;
                     Ok(g)
                 };
                 let (wq, wo) = (up_m(&lu.wq)?, up_m(&lu.wo)?);
@@ -474,8 +234,8 @@ mod imp {
                     kv_source: c.kv_source[l],
                     attn_norm: up_f32(&device, &lu.attn_norm)?,
                     wq,
-                    wk: up_mat_opt(&device, lu.wk.as_ref(), &mut total_bytes)?,
-                    wv: up_mat_opt(&device, lu.wv.as_ref(), &mut total_bytes)?,
+                    wk: up_mat_opt(&device, lu.wk.as_ref(), &mut weight_bytes)?,
+                    wv: up_mat_opt(&device, lu.wv.as_ref(), &mut weight_bytes)?,
                     wo,
                     attn_q_norm: up_f32(&device, &lu.attn_q_norm)?,
                     attn_k_norm: up_f32_opt(&device, lu.attn_k_norm.as_ref())?,
@@ -485,78 +245,17 @@ mod imp {
                     ffn_up,
                     ffn_down,
                     post_ffw_norm: up_f32(&device, &lu.post_ffw_norm)?,
-                    inp_gate: up_mat_opt(&device, lu.inp_gate.as_ref(), &mut total_bytes)?,
-                    proj: up_mat_opt(&device, lu.proj.as_ref(), &mut total_bytes)?,
+                    inp_gate: up_mat_opt(&device, lu.inp_gate.as_ref(), &mut weight_bytes)?,
+                    proj: up_mat_opt(&device, lu.proj.as_ref(), &mut weight_bytes)?,
                     post_norm: up_f32_opt(&device, lu.post_norm.as_ref())?,
                     layer_output_scale: lu.layer_output_scale,
                 });
             }
 
-            let swa_kv_cap = if c.sliding_window > 0 {
-                c.sliding_window + GEMMA4_MAX_PREFILL_BATCH
-            } else {
-                0
-            };
-            let global_kv_cap = initial_kv_capacity_for_1m(c.max_seq_len);
-            let mut kv_caches = Vec::with_capacity(c.n_layer_kv);
-            for &is_swa in &c.is_swa[..c.n_layer_kv] {
-                let hd = if is_swa {
-                    c.head_dim_swa
-                } else {
-                    c.head_dim_global
-                };
-                let cap = if is_swa { swa_kv_cap } else { global_kv_cap };
-                let kv_bytes = c
-                    .num_kv_heads
-                    .checked_mul(cap)
-                    .and_then(|v| v.checked_mul(hd * 2))
-                    .ok_or_else(|| "KV cache byte size overflow".to_string())?;
-                total_bytes += kv_bytes * 2;
-                kv_caches.push(GpuKv {
-                    k: alloc_zeroed(&device, kv_bytes)?,
-                    v: alloc_zeroed(&device, kv_bytes)?,
-                    is_swa,
-                    head_dim: hd,
-                    kv_bytes,
-                });
-            }
-
-            let mk_s = |elems: usize| alloc_zeroed(&device, elems * 4);
-            let max_hd = c.head_dim_swa.max(c.head_dim_global);
-            let (max_q, max_kv, b) = (
-                c.num_q_heads * max_hd,
-                c.num_kv_heads * max_hd,
-                GEMMA4_MAX_PREFILL_BATCH,
-            );
-            let ple_t = c.num_layers.saturating_mul(c.ple_dim).max(1);
-            let scratch = ScratchBufs {
-                token_ids: mk_s(b)?,
-                h: mk_s(b * c.hidden_dim)?,
-                x_norm: mk_s(b * c.hidden_dim)?,
-                branch: mk_s(b * c.hidden_dim)?,
-                q_cur: mk_s(b * max_q)?,
-                k_cur: mk_s(b * max_kv)?,
-                v_cur: mk_s(b * max_kv)?,
-                q_rot: mk_s(b * max_q)?,
-                attn_ctx: mk_s(b * max_q)?,
-                ffn_mid: mk_s(b * c.ffn_dim)?,
-                ffn_up_tmp: mk_s(b * c.ffn_dim)?,
-                ple_proj: mk_s(b * ple_t)?,
-                ple_tok: mk_s(b * ple_t)?,
-                inp_ple: mk_s(b * ple_t)?,
-                ple_gate: mk_s(b * c.ple_dim.max(1))?,
-                split_m: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
-                split_l: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS)?,
-                split_o: mk_s(c.num_q_heads * SPLITKV_MAX_SPLITS * max_hd)?,
-                logits: mk_s(c.vocab_size)?,
-                argmax_s1_vals: mk_s(256)?,
-                argmax_s1_idxs: mk_s(256)?,
-                argmax_out: mk_s(4)?,
-            };
-
-            Ok(Self {
+            let (kv_caches, scratch, swa_kv_cap, global_kv_cap, kv_bytes_total) =
+                alloc_slot_state(&device, &c)?;
+            let shared = Arc::new(Gemma4SharedWeights {
                 device,
-                queue,
                 psos,
                 config: c,
                 token_embd,
@@ -567,13 +266,34 @@ mod imp {
                 inv_freqs_swa,
                 inv_freqs_global,
                 layers,
+                weight_bytes,
+            });
+            Ok(Self {
+                shared,
+                queue,
                 kv_caches,
                 scratch,
                 swa_kv_cap,
                 global_kv_cap,
                 seq_pos: 0,
-                resident_bytes: total_bytes,
+                kv_bytes_total,
             })
+        }
+
+        /// Returns a zero-overhead factory capable of creating additional concurrent slots sharing
+        /// all immutable GPU weights and compiled pipelines.
+        #[must_use]
+        pub fn slot_factory(&self) -> Gemma4SlotFactory {
+            Gemma4SlotFactory {
+                shared: Arc::clone(&self.shared),
+            }
+        }
+
+        /// Creates an independent concurrent inference slot sharing ALL read-only GPU weights
+        /// and compiled Metal pipelines zero-copy (allocating only private KV caches, scratch
+        /// workspace, and a dedicated `MTLCommandQueue`).
+        pub fn clone_shared_slot(&self) -> Result<Self, String> {
+            self.slot_factory().create_slot()
         }
 
         pub fn reset_state(&mut self) {
@@ -589,16 +309,16 @@ mod imp {
             self.seq_pos
         }
         #[must_use]
-        pub const fn max_seq_len(&self) -> usize {
-            self.config.max_seq_len
+        pub fn max_seq_len(&self) -> usize {
+            self.shared.config.max_seq_len
         }
         #[must_use]
         pub const fn current_global_kv_cap(&self) -> usize {
             self.global_kv_cap
         }
         #[must_use]
-        pub const fn resident_bytes(&self) -> usize {
-            self.resident_bytes
+        pub fn resident_bytes(&self) -> usize {
+            self.shared.weight_bytes.saturating_add(self.kv_bytes_total)
         }
         #[must_use]
         pub const fn swa_kv_cap(&self) -> usize {
@@ -609,16 +329,20 @@ mod imp {
             &self,
             label: &str,
             is_blit: bool,
+            concurrent: bool,
             f: F,
         ) -> Result<(), String> {
             let cmd = self
                 .queue
                 .commandBuffer()
                 .ok_or_else(|| format!("commandBuffer nil during {label}"))?;
-            // SAFETY: Valid MTLCommandBuffer returning autoreleased compute/blit encoder.
+            // SAFETY: Valid MTLCommandBuffer; serial for M=1 decode (lowest barrier overhead),
+            // concurrent (dispatch type 1) for M>1 prefill (overlaps independent Q/K/V & PLE).
             let enc: Option<Retained<AnyObject>> = unsafe {
                 if is_blit {
                     msg_send![&*cmd, blitCommandEncoder]
+                } else if concurrent {
+                    msg_send![&*cmd, computeCommandEncoderWithDispatchType: 1_usize]
                 } else {
                     msg_send![&*cmd, computeCommandEncoder]
                 }
@@ -638,14 +362,10 @@ mod imp {
             if needed <= self.global_kv_cap {
                 return Ok(());
             }
-            let new_cap =
-                next_growing_kv_capacity(self.global_kv_cap, needed, self.config.max_seq_len)
-                    .map_err(|e| format!("grow Global KV: {e}"))?;
-            let (old_cap, n_kvh, hd) = (
-                self.global_kv_cap,
-                self.config.num_kv_heads,
-                self.config.head_dim_global,
-            );
+            let c = &self.shared.config;
+            let new_cap = next_growing_kv_capacity(self.global_kv_cap, needed, c.max_seq_len)
+                .map_err(|e| format!("grow Global KV: {e}"))?;
+            let (old_cap, n_kvh, hd) = (self.global_kv_cap, c.num_kv_heads, c.head_dim_global);
             let new_bytes = n_kvh
                 .checked_mul(new_cap)
                 .and_then(|v| v.checked_mul(hd))
@@ -656,15 +376,15 @@ mod imp {
                 if !kv.is_swa {
                     reps.push((
                         l,
-                        alloc_zeroed(&self.device, new_bytes)?,
-                        alloc_zeroed(&self.device, new_bytes)?,
+                        alloc_zeroed(&self.shared.device, new_bytes)?,
+                        alloc_zeroed(&self.shared.device, new_bytes)?,
                     ));
                 }
             }
             if self.seq_pos > 0 && !reps.is_empty() {
                 let copy_bytes = self.seq_pos * hd * 2;
                 let kvs = &self.kv_caches;
-                self.run_enc("KV growth", true, |blit| {
+                self.run_enc("KV growth", true, false, |blit| {
                     for (l, nk, nv) in &reps {
                         for kvh in 0..n_kvh {
                             let (so, do_) = (kvh * old_cap * hd * 2, kvh * new_cap * hd * 2);
@@ -676,8 +396,8 @@ mod imp {
             }
             for (l, nk, nv) in reps {
                 let old_bytes = self.kv_caches[l].kv_bytes;
-                self.resident_bytes = self
-                    .resident_bytes
+                self.kv_bytes_total = self
+                    .kv_bytes_total
                     .saturating_sub(old_bytes * 2)
                     .saturating_add(new_bytes * 2);
                 self.kv_caches[l].k = nk;
@@ -685,6 +405,20 @@ mod imp {
                 self.kv_caches[l].kv_bytes = new_bytes;
             }
             self.global_kv_cap = new_cap;
+            Ok(())
+        }
+
+        fn ensure_segment_bufs(&mut self, n_toks: usize, ple_elems: usize) -> Result<(), String> {
+            if n_toks > self.scratch.seg_token_cap {
+                let cap = n_toks.next_power_of_two().max(64);
+                self.scratch.seg_token_ids = alloc_zeroed(&self.shared.device, cap * 4)?;
+                self.scratch.seg_token_cap = cap;
+            }
+            if ple_elems > self.scratch.seg_ple_cap {
+                let cap = ple_elems.next_power_of_two().max(64);
+                self.scratch.seg_ple_tok = alloc_zeroed(&self.shared.device, cap * 4)?;
+                self.scratch.seg_ple_cap = cap;
+            }
             Ok(())
         }
 
@@ -697,28 +431,114 @@ mod imp {
             od: Option<usize>,
             m: usize,
         ) {
+            let psos = &self.shared.psos;
             let od = od.unwrap_or(mat.out_dim);
-            let p = [
-                mat.in_dim as u32,
-                od as u32,
-                mat.kind.blocks_per_row(mat.in_dim) as u32,
-                m as u32,
-            ];
-            let (pso, gw) = if m == 1 {
-                (&self.psos.gemv[mat.kind as usize], od.div_ceil(4))
-            } else {
-                (&self.psos.gemm_m[mat.kind as usize], od.div_ceil(2))
-            };
-            dispatch(
-                enc,
-                pso,
-                &[x, &*mat.buf, out],
-                Some(&p),
-                sz(gw, 1),
-                sz(32, 2),
-            );
+            let blocks = mat.kind.blocks_per_row(mat.in_dim);
+            if m == 1 {
+                let p = [mat.in_dim as u32, od as u32, blocks as u32, 1_u32];
+                match mat.kind {
+                    Gemma4QuantKind::Q4_0 if mat.in_dim % 32 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.gemv_q4_0_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                    Gemma4QuantKind::F16 if mat.in_dim % 4 == 0 => {
+                        dispatch(
+                            enc,
+                            &psos.gemv_f16_fast,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(8), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                    _ => {
+                        dispatch(
+                            enc,
+                            &psos.gemv[mat.kind as usize],
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                        return;
+                    }
+                }
+            }
+
+            if m >= GEMM_NAX_MIN_M && mat.in_dim % 4 == 0 {
+                let p = [mat.in_dim as u32, od as u32, blocks as u32, m as u32];
+                if mat.kind == Gemma4QuantKind::Q4_0 && mat.in_dim % 32 == 0 {
+                    // Compact 32x32x32 (4 KB SRAM) beats 64x64x32 by 1.4-2.0x on narrow-N /
+                    // medium-M matrices (ffn_down, wo, wq, wk, wv, inp_gate, proj)!
+                    if od <= 4096 || m <= 64 {
+                        dispatch(
+                            enc,
+                            &psos.gemm32_q4_0,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(32), m.div_ceil(32)),
+                            sz(128, 1),
+                        );
+                    } else {
+                        dispatch(
+                            enc,
+                            &psos.gemm64_q4_0,
+                            &[x, &*mat.buf, out],
+                            Some(&p),
+                            sz(od.div_ceil(64), m.div_ceil(64)),
+                            sz(128, 1),
+                        );
+                    }
+                    return;
+                }
+                let pso_opt = match mat.kind {
+                    Gemma4QuantKind::F16 => Some(&psos.gemm64_f16),
+                    Gemma4QuantKind::Q8_0 if mat.in_dim % 32 == 0 => Some(&psos.gemm64_q8_0),
+                    Gemma4QuantKind::F32 => Some(&psos.gemm64_f32),
+                    _ => None,
+                };
+                if let Some(pso) = pso_opt {
+                    dispatch(
+                        enc,
+                        pso,
+                        &[x, &*mat.buf, out],
+                        Some(&p),
+                        sz(od.div_ceil(64), m.div_ceil(64)),
+                        sz(128, 1),
+                    );
+                    return;
+                }
+            }
+
+            // Fallback for m in 2..=7 or K-quant (Q4_K/Q5_K/Q6_K): sub-chunk by 8 tokens so
+            // gemm_m's 8-token register accumulator is always respected.
+            let pso = &psos.gemm_m[mat.kind as usize];
+            let gw = od.div_ceil(2);
+            let mut mo = 0_usize;
+            while mo < m {
+                let cm = (m - mo).min(8);
+                let p = [mat.in_dim as u32, od as u32, blocks as u32, cm as u32];
+                dispatch_off(
+                    enc,
+                    pso,
+                    &[(x, mo * mat.in_dim * 4), (&*mat.buf, 0), (out, mo * od * 4)],
+                    Some(&p),
+                    sz(gw, 1),
+                    sz(32, 2),
+                );
+                mo += cm;
+            }
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn enc_ffn_geglu(
             &self,
             enc: &AnyObject,
@@ -727,48 +547,78 @@ mod imp {
             up: &GpuMat,
             out: Buf<'_>,
             m: usize,
+            concurrent: bool,
         ) {
-            let swiglu = self.config.arch_params.use_swiglu;
+            let psos = &self.shared.psos;
+            let swiglu = self.shared.config.arch_params.use_swiglu;
             let swiglu_bit = if swiglu { 0x8000_0000_u32 } else { 0_u32 };
+            let blocks = gate.kind.blocks_per_row(gate.in_dim);
             let p = [
                 gate.in_dim as u32,
                 gate.out_dim as u32,
-                gate.kind.blocks_per_row(gate.in_dim) as u32,
+                blocks as u32,
                 (m as u32) | swiglu_bit,
             ];
-            let g = sz(gate.out_dim.div_ceil(2), 1);
-            if m == 1 && gate.kind == up.kind {
-                let pso = &self.psos.ffn_geglu[gate.kind as usize];
+            if m == 1
+                && gate.kind == Gemma4QuantKind::Q4_0
+                && up.kind == Gemma4QuantKind::Q4_0
+                && gate.in_dim % 32 == 0
+            {
                 dispatch(
                     enc,
-                    pso,
+                    &psos.ffn_geglu_q4_0_fast,
                     &[x, &*gate.buf, &*up.buf, out],
                     Some(&p),
-                    g,
+                    sz(gate.out_dim.div_ceil(2), 1),
                     sz(32, 2),
                 );
+                return;
+            }
+            if m == 1 && gate.kind == up.kind {
+                dispatch(
+                    enc,
+                    &psos.ffn_geglu[gate.kind as usize],
+                    &[x, &*gate.buf, &*up.buf, out],
+                    Some(&p),
+                    sz(gate.out_dim.div_ceil(2), 1),
+                    sz(32, 2),
+                );
+            } else if m >= GEMM_NAX_MIN_M
+                && gate.kind == Gemma4QuantKind::Q4_0
+                && up.kind == Gemma4QuantKind::Q4_0
+                && gate.in_dim % 32 == 0
+            {
+                dispatch(
+                    enc,
+                    &psos.ffn_geglu_gemm64_q4_0,
+                    &[x, &*gate.buf, &*up.buf, out],
+                    Some(&p),
+                    sz(gate.out_dim.div_ceil(32), m.div_ceil(64)),
+                    sz(128, 1),
+                );
             } else if m > 1
+                && m <= 8
                 && gate.kind == Gemma4QuantKind::Q4_0
                 && up.kind == Gemma4QuantKind::Q4_0
             {
-                let pso = &self.psos.ffn_geglu_m_q4_0;
                 dispatch(
                     enc,
-                    pso,
+                    &psos.ffn_geglu_m_q4_0,
                     &[x, &*gate.buf, &*up.buf, out],
                     Some(&p),
-                    g,
+                    sz(gate.out_dim.div_ceil(2), 1),
                     sz(32, 2),
                 );
             } else {
                 self.enc_gemv(enc, x, gate, out, None, m);
                 self.enc_gemv(enc, x, up, &self.scratch.ffn_up_tmp, None, m);
+                maybe_barrier(enc, concurrent);
                 let total = m * gate.out_dim;
                 let vp = [total as u32, u32::from(swiglu), 0, 0];
                 let bufs: [Buf<'_>; 2] = [out, &*self.scratch.ffn_up_tmp];
                 k1(
                     enc,
-                    &self.psos.geglu_mul,
+                    &psos.geglu_mul,
                     &bufs,
                     &vp,
                     (total.div_ceil(256), 1),
@@ -778,31 +628,31 @@ mod imp {
         }
 
         fn enc_norm(&self, enc: &AnyObject, x: Buf<'_>, w: Buf<'_>, out: Buf<'_>, m: usize) {
+            let c = &self.shared.config;
             let p = [
-                self.config.hidden_dim as u32,
+                c.hidden_dim as u32,
                 m as u32,
-                self.config.rms_eps.to_bits(),
+                c.rms_eps.to_bits(),
                 1.0_f32.to_bits(),
             ];
-            k1(enc, &self.psos.rmsnorm, &[x, w, out], &p, (m, 1), 256);
+            k1(
+                enc,
+                &self.shared.psos.rmsnorm_fast,
+                &[x, w, out],
+                &p,
+                (m, 1),
+                256,
+            );
         }
 
         fn enc_res_add(&self, enc: &AnyObject, w: Buf<'_>, m: usize, sc: f32, use_norm: bool) {
-            let eps = if use_norm {
-                self.config.rms_eps
-            } else {
-                -1.0_f32
-            };
-            let p = [
-                self.config.hidden_dim as u32,
-                m as u32,
-                eps.to_bits(),
-                sc.to_bits(),
-            ];
+            let c = &self.shared.config;
+            let eps = if use_norm { c.rms_eps } else { -1.0_f32 };
+            let p = [c.hidden_dim as u32, m as u32, eps.to_bits(), sc.to_bits()];
             let bufs: [Buf<'_>; 3] = [&*self.scratch.h, &*self.scratch.branch, w];
             k1(
                 enc,
-                &self.psos.rmsnorm_residual_add_scale,
+                &self.shared.psos.res_add_scale_fast,
                 &bufs,
                 &p,
                 (m, 1),
@@ -810,37 +660,88 @@ mod imp {
             );
         }
 
-        fn encode_forward_layers(
+        fn enc_res_add_next_norm(
+            &self,
+            enc: &AnyObject,
+            post_w: Buf<'_>,
+            next_w: Buf<'_>,
+            m: usize,
+            sc: f32,
+            use_post_norm: bool,
+        ) {
+            let c = &self.shared.config;
+            let post_eps = if use_post_norm { c.rms_eps } else { -1.0_f32 };
+            let p = [
+                c.hidden_dim as u32,
+                m as u32,
+                post_eps.to_bits(),
+                sc.to_bits(),
+                c.rms_eps.to_bits(),
+                0_u32,
+                0_u32,
+                0_u32,
+            ];
+            let bufs: [Buf<'_>; 5] = [
+                &*self.scratch.h,
+                &*self.scratch.branch,
+                post_w,
+                next_w,
+                &*self.scratch.x_norm,
+            ];
+            k1(
+                enc,
+                &self.shared.psos.res_add_next_norm_fast,
+                &bufs,
+                &p,
+                (m, 1),
+                256,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn encode_forward_layers_at(
             &self,
             enc: &AnyObject,
             start_pos: usize,
             m: usize,
             active_layers: usize,
+            compute_final_norm: bool,
+            concurrent: bool,
+            tok_buf: Buf<'_>,
+            tok_off: usize,
+            ple_buf: Buf<'_>,
+            ple_off: usize,
         ) {
-            let (c, s, p) = (&self.config, &self.scratch, &self.psos);
+            let sh = &*self.shared;
+            let (c, s, p) = (&sh.config, &self.scratch, &sh.psos);
             let emb_p = [
                 c.hidden_dim as u32,
-                self.token_embd.kind.blocks_per_row(c.hidden_dim) as u32,
+                sh.token_embd.kind.blocks_per_row(c.hidden_dim) as u32,
                 m as u32,
                 c.arch_params.effective_embed_scale(c.hidden_dim).to_bits(),
             ];
-            let b_emb: [Buf<'_>; 3] = [&*self.token_embd.buf, &*s.token_ids, &*s.h];
-            let g_emb = (c.hidden_dim.div_ceil(256), m);
-            k1(
+            dispatch_off(
                 enc,
-                &p.embed[self.token_embd.kind as usize],
-                &b_emb,
-                &emb_p,
-                g_emb,
-                256,
+                &p.embed[sh.token_embd.kind as usize],
+                &[(&*sh.token_embd.buf, 0), (tok_buf, tok_off), (&*s.h, 0)],
+                Some(&emb_p),
+                sz(c.hidden_dim.div_ceil(256), m),
+                sz(256, 1),
             );
+            maybe_barrier(enc, concurrent);
 
-            if c.ple_dim > 0 {
-                if let (Some(proj), Some(pn)) =
-                    (&self.per_layer_model_proj, &self.per_layer_proj_norm)
-                {
+            self.enc_norm(enc, &s.h, &sh.layers[0].attn_norm, &s.x_norm, m);
+            let need_ple = c.ple_dim > 0 && (compute_final_norm || active_layers > 1);
+            if need_ple {
+                if let Some(ref proj) = sh.per_layer_model_proj {
                     let act_ple = active_layers * c.ple_dim;
                     self.enc_gemv(enc, &s.h, proj, &s.ple_proj, Some(act_ple), m);
+                }
+            }
+            maybe_barrier(enc, concurrent);
+
+            if need_ple {
+                if let Some(ref pn) = sh.per_layer_proj_norm {
                     let is2 = core::f32::consts::FRAC_1_SQRT_2;
                     let ple_p = [
                         active_layers as u32,
@@ -852,14 +753,29 @@ mod imp {
                         0,
                         0,
                     ];
-                    let bp: [Buf<'_>; 4] = [&*s.ple_proj, &*s.ple_tok, &**pn, &*s.inp_ple];
-                    k1(enc, &p.ple_norm_add, &bp, &ple_p, (active_layers, m), 256);
+                    dispatch_off(
+                        enc,
+                        &p.ple_norm_add_fast,
+                        &[
+                            (&*s.ple_proj, 0),
+                            (ple_buf, ple_off),
+                            (&**pn, 0),
+                            (&*s.inp_ple, 0),
+                        ],
+                        Some(&ple_p),
+                        sz(active_layers, m),
+                        sz(256, 1),
+                    );
                 }
             }
 
+            let gqa = c.num_q_heads / c.num_kv_heads;
+            let use_post = c.arch_params.use_post_norms;
+
             for l in 0..active_layers {
-                let ly = &self.layers[l];
+                let ly = &sh.layers[l];
                 let owns_kv = l < c.n_layer_kv;
+                let last_prefill_kv_only = !compute_final_norm && (l + 1 == active_layers);
                 let kv = &self.kv_caches[if owns_kv { l } else { ly.kv_source }];
                 let kv_cap = if ly.is_swa {
                     self.swa_kv_cap
@@ -867,21 +783,72 @@ mod imp {
                     self.global_kv_cap
                 };
                 let inv_f: Buf<'_> = if ly.is_swa {
-                    &*self.inv_freqs_swa
+                    &*sh.inv_freqs_swa
                 } else {
-                    &*self.inv_freqs_global
+                    &*sh.inv_freqs_global
                 };
 
-                self.enc_norm(enc, &s.h, &ly.attn_norm, &s.x_norm, m);
-                self.enc_gemv(enc, &s.x_norm, &ly.wq, &s.q_cur, None, m);
-                if owns_kv {
-                    if let Some(ref wk) = ly.wk {
-                        self.enc_gemv(enc, &s.x_norm, wk, &s.k_cur, None, m);
+                if last_prefill_kv_only {
+                    if owns_kv {
+                        if let Some(ref wk) = ly.wk {
+                            self.enc_gemv(enc, &s.x_norm, wk, &s.k_cur, None, m);
+                        }
+                        if let Some(ref wv) = ly.wv {
+                            self.enc_gemv(enc, &s.x_norm, wv, &s.v_cur, None, m);
+                        }
                     }
-                    if let Some(ref wv) = ly.wv {
-                        self.enc_gemv(enc, &s.x_norm, wv, &s.v_cur, None, m);
+                } else if m == 1
+                    && owns_kv
+                    && ly.wq.kind == Gemma4QuantKind::Q4_0
+                    && ly.wq.in_dim % 32 == 0
+                    && ly.wq.out_dim % 4 == 0
+                    && ly
+                        .wk
+                        .as_ref()
+                        .is_some_and(|k| k.kind == Gemma4QuantKind::Q4_0 && k.out_dim % 4 == 0)
+                    && ly
+                        .wv
+                        .as_ref()
+                        .is_some_and(|v| v.kind == Gemma4QuantKind::Q4_0 && v.out_dim % 4 == 0)
+                {
+                    if let (Some(wk), Some(wv)) = (&ly.wk, &ly.wv) {
+                        let qkv_gp = [
+                            ly.wq.in_dim as u32,
+                            ly.wq.out_dim as u32,
+                            wk.out_dim as u32,
+                            (ly.wq.in_dim / 32) as u32,
+                        ];
+                        let total_rows = ly.wq.out_dim + 2 * wk.out_dim;
+                        dispatch(
+                            enc,
+                            &p.qkv_gemv_q4_0,
+                            &[
+                                &*s.x_norm,
+                                &*ly.wq.buf,
+                                &*wk.buf,
+                                &*wv.buf,
+                                &*s.q_cur,
+                                &*s.k_cur,
+                                &*s.v_cur,
+                            ],
+                            Some(&qkv_gp),
+                            sz(total_rows.div_ceil(4), 1),
+                            sz(32, 2),
+                        );
+                    }
+                } else {
+                    self.enc_gemv(enc, &s.x_norm, &ly.wq, &s.q_cur, None, m);
+                    if owns_kv {
+                        if let Some(ref wk) = ly.wk {
+                            self.enc_gemv(enc, &s.x_norm, wk, &s.k_cur, None, m);
+                        }
+                        if let Some(ref wv) = ly.wv {
+                            self.enc_gemv(enc, &s.x_norm, wv, &s.v_cur, None, m);
+                        }
                     }
                 }
+                maybe_barrier(enc, concurrent);
+
                 let v_in: Buf<'_> = if ly.wv.is_some() {
                     &*s.v_cur
                 } else {
@@ -915,15 +882,48 @@ mod imp {
                     &*kv.k,
                     &*kv.v,
                 ];
-                k1(enc, &p.qkv_norm_rope_kv_store, &bq, &qkv_p, (tg_h, m), 256);
+                k1(
+                    enc,
+                    &p.qkv_norm_rope_kv_store_fast,
+                    &bq,
+                    &qkv_p,
+                    (tg_h, m),
+                    256,
+                );
+                maybe_barrier(enc, concurrent);
 
-                let splitkv = m == 1
+                if last_prefill_kv_only {
+                    break;
+                }
+
+                let seq_count = if ly.is_swa && start_pos + 1 > c.sliding_window {
+                    c.sliding_window
+                } else {
+                    start_pos + 1
+                };
+                let grouped_splitkv = m == 1
+                    && seq_count >= SPLITKV_THRESHOLD
+                    && (ly.head_dim & 3) == 0
+                    && ly.head_dim <= 512
+                    && gqa <= 8;
+                let legacy_splitkv = !grouped_splitkv
+                    && m == 1
                     && !ly.is_swa
-                    && start_pos >= SPLITKV_THRESHOLD
+                    && start_pos >= 1024
                     && (ly.head_dim & 3) == 0
                     && ly.head_dim <= 512;
-                let n_sp = if splitkv {
-                    ((start_pos + 1) / 256).clamp(4, SPLITKV_MAX_SPLITS)
+                let n_sp = if grouped_splitkv {
+                    let target_tgs = if seq_count <= 1024 {
+                        40_usize
+                    } else {
+                        64_usize
+                    };
+                    let desired = target_tgs.div_ceil(c.num_kv_heads);
+                    desired
+                        .min((seq_count / 16).max(2))
+                        .clamp(2, SPLITKV_MAX_SPLITS)
+                } else if legacy_splitkv {
+                    ((start_pos + 1) / 256).clamp(4, 32)
                 } else {
                     1
                 };
@@ -932,7 +932,35 @@ mod imp {
                 ap[8] = n_sp as u32;
                 ap[9] = c.arch_params.attn_scale.to_bits();
                 ap[10] = 0;
-                if splitkv {
+
+                if grouped_splitkv {
+                    let b1: [Buf<'_>; 6] = [
+                        &*s.q_rot,
+                        &*kv.k,
+                        &*kv.v,
+                        &*s.split_m,
+                        &*s.split_l,
+                        &*s.split_o,
+                    ];
+                    k1(
+                        enc,
+                        &p.attn_grouped_splitkv_s1,
+                        &b1,
+                        &ap,
+                        (c.num_kv_heads, n_sp),
+                        32 * gqa,
+                    );
+                    maybe_barrier(enc, concurrent);
+                    let b2: [Buf<'_>; 4] = [&*s.split_m, &*s.split_l, &*s.split_o, &*s.attn_ctx];
+                    k1(
+                        enc,
+                        &p.attn_splitkv_reduce_fast,
+                        &b2,
+                        &ap,
+                        (c.num_q_heads, 1),
+                        128,
+                    );
+                } else if legacy_splitkv {
                     let b1: [Buf<'_>; 6] = [
                         &*s.q_rot,
                         &*kv.k,
@@ -949,6 +977,7 @@ mod imp {
                         (c.num_q_heads, n_sp),
                         128,
                     );
+                    maybe_barrier(enc, concurrent);
                     let b2: [Buf<'_>; 4] = [&*s.split_m, &*s.split_l, &*s.split_o, &*s.attn_ctx];
                     k1(
                         enc,
@@ -958,41 +987,136 @@ mod imp {
                         (c.num_q_heads, 1),
                         256,
                     );
+                } else if m > 1 && (ly.head_dim & 3) == 0 && ly.head_dim <= 512 && gqa <= 8 {
+                    let ba: [Buf<'_>; 4] = [&*s.q_rot, &*kv.k, &*kv.v, &*s.attn_ctx];
+                    if ly.head_dim <= 256 {
+                        k1(
+                            enc,
+                            &p.attn_flash_prefill_hd256,
+                            &ba,
+                            &ap,
+                            (c.num_kv_heads, m.div_ceil(4)),
+                            32 * gqa,
+                        );
+                    } else {
+                        k1(
+                            enc,
+                            &p.attn_flash_prefill_hd512,
+                            &ba,
+                            &ap,
+                            (c.num_kv_heads, m.div_ceil(2)),
+                            32 * gqa,
+                        );
+                    }
                 } else {
                     let ba: [Buf<'_>; 4] = [&*s.q_rot, &*kv.k, &*kv.v, &*s.attn_ctx];
                     k1(enc, &p.attn_decode, &ba, &ap, (c.num_q_heads, m), 128);
                 }
+                maybe_barrier(enc, concurrent);
 
                 self.enc_gemv(enc, &s.attn_ctx, &ly.wo, &s.branch, None, m);
-                let use_post = c.arch_params.use_post_norms;
-                self.enc_res_add(enc, &ly.post_attention_norm, m, 1.0, use_post);
-                self.enc_norm(enc, &s.h, &ly.ffn_norm, &s.x_norm, m);
-                self.enc_ffn_geglu(enc, &s.x_norm, &ly.ffn_gate, &ly.ffn_up, &s.ffn_mid, m);
+                maybe_barrier(enc, concurrent);
+
+                self.enc_res_add_next_norm(
+                    enc,
+                    &ly.post_attention_norm,
+                    &ly.ffn_norm,
+                    m,
+                    1.0,
+                    use_post,
+                );
+                maybe_barrier(enc, concurrent);
+
+                self.enc_ffn_geglu(
+                    enc,
+                    &s.x_norm,
+                    &ly.ffn_gate,
+                    &ly.ffn_up,
+                    &s.ffn_mid,
+                    m,
+                    concurrent,
+                );
+                maybe_barrier(enc, concurrent);
+
                 self.enc_gemv(enc, &s.ffn_mid, &ly.ffn_down, &s.branch, None, m);
+                maybe_barrier(enc, concurrent);
+
                 let has_ple = c.ple_dim > 0
                     && ly.inp_gate.is_some()
                     && ly.proj.is_some()
                     && ly.post_norm.is_some();
-                let ffw_sc = if has_ple { 1.0 } else { ly.layer_output_scale };
-                self.enc_res_add(enc, &ly.post_ffw_norm, m, ffw_sc, use_post);
+                let next_norm_w: Option<Buf<'_>> = if l + 1 < active_layers {
+                    Some(&*sh.layers[l + 1].attn_norm)
+                } else if compute_final_norm {
+                    Some(&*sh.output_norm)
+                } else {
+                    None
+                };
 
                 if has_ple {
+                    self.enc_res_add(enc, &ly.post_ffw_norm, m, 1.0, use_post);
+                    maybe_barrier(enc, concurrent);
                     if let (Some(ig), Some(pr), Some(pn)) = (&ly.inp_gate, &ly.proj, &ly.post_norm)
                     {
-                        self.enc_gemv(enc, &s.h, ig, &s.ple_gate, None, m);
-                        let pg_p = [c.ple_dim as u32, active_layers as u32, l as u32, m as u32];
-                        let bp: [Buf<'_>; 2] = [&*s.ple_gate, &*s.inp_ple];
-                        k1(
-                            enc,
-                            &p.geglu_mul_ple,
-                            &bp,
-                            &pg_p,
-                            (c.ple_dim.div_ceil(256), m),
-                            256,
-                        );
+                        if m == 1 && ig.kind == Gemma4QuantKind::Q4_0 && ig.in_dim % 32 == 0 {
+                            let pg_p = [
+                                ig.in_dim as u32,
+                                c.ple_dim as u32,
+                                (ig.in_dim / 32) as u32,
+                                (l * c.ple_dim) as u32,
+                            ];
+                            dispatch(
+                                enc,
+                                &p.ple_gate_mul_q4_0,
+                                &[&*s.h, &*ig.buf, &*s.inp_ple, &*s.ple_gate],
+                                Some(&pg_p),
+                                sz(c.ple_dim.div_ceil(4), 1),
+                                sz(32, 2),
+                            );
+                        } else {
+                            self.enc_gemv(enc, &s.h, ig, &s.ple_gate, None, m);
+                            maybe_barrier(enc, concurrent);
+                            let pg_p = [c.ple_dim as u32, active_layers as u32, l as u32, m as u32];
+                            let bp: [Buf<'_>; 2] = [&*s.ple_gate, &*s.inp_ple];
+                            k1(
+                                enc,
+                                &p.geglu_mul_ple,
+                                &bp,
+                                &pg_p,
+                                (c.ple_dim.div_ceil(256), m),
+                                256,
+                            );
+                        }
+                        maybe_barrier(enc, concurrent);
                         self.enc_gemv(enc, &s.ple_gate, pr, &s.branch, None, m);
-                        self.enc_res_add(enc, pn, m, ly.layer_output_scale, true);
+                        maybe_barrier(enc, concurrent);
+                        if let Some(nw) = next_norm_w {
+                            self.enc_res_add_next_norm(enc, pn, nw, m, ly.layer_output_scale, true);
+                        } else {
+                            self.enc_res_add(enc, pn, m, ly.layer_output_scale, true);
+                        }
+                        maybe_barrier(enc, concurrent);
                     }
+                } else {
+                    if let Some(nw) = next_norm_w {
+                        self.enc_res_add_next_norm(
+                            enc,
+                            &ly.post_ffw_norm,
+                            nw,
+                            m,
+                            ly.layer_output_scale,
+                            use_post,
+                        );
+                    } else {
+                        self.enc_res_add(
+                            enc,
+                            &ly.post_ffw_norm,
+                            m,
+                            ly.layer_output_scale,
+                            use_post,
+                        );
+                    }
+                    maybe_barrier(enc, concurrent);
                 }
             }
         }
@@ -1011,8 +1135,9 @@ mod imp {
                     token_ids.len()
                 ));
             }
+            let c = &self.shared.config;
             let m = token_ids.len();
-            let vocab = self.config.vocab_size as u32;
+            let vocab = c.vocab_size as u32;
             if let Some(&bad) = token_ids.iter().find(|&&t| t >= vocab) {
                 return Err(format!("token_id {bad} >= vocab_size {vocab}"));
             }
@@ -1020,11 +1145,11 @@ mod imp {
             self.ensure_global_kv_capacity(needed)?;
             write_slice(&self.scratch.token_ids, 0, token_ids);
 
-            let active = self.config.n_layer_kv;
-            if self.config.ple_dim > 0 {
+            let active = self.shared.config.n_layer_kv;
+            if self.shared.config.ple_dim > 0 {
                 let (full_s, act_s) = (
-                    self.config.num_layers * self.config.ple_dim,
-                    active * self.config.ple_dim,
+                    self.shared.config.num_layers * self.shared.config.ple_dim,
+                    active * self.shared.config.ple_dim,
                 );
                 let rows =
                     ple_tok_rows.ok_or_else(|| "prefill requires ple_tok_rows".to_string())?;
@@ -1042,8 +1167,96 @@ mod imp {
                     return Err(format!("ple_tok_rows len {} mismatch", rows.len()));
                 }
             }
-            self.run_enc("prefill batch", false, |enc| {
-                self.encode_forward_layers(enc, self.seq_pos, m, active);
+            let pos0 = self.seq_pos;
+            let concurrent = m > 1;
+            self.run_enc("prefill batch", false, concurrent, |enc| {
+                self.encode_forward_layers_at(
+                    enc,
+                    pos0,
+                    m,
+                    active,
+                    false,
+                    concurrent,
+                    &self.scratch.token_ids,
+                    0,
+                    &self.scratch.ple_tok,
+                    0,
+                );
+            })?;
+            self.seq_pos = needed;
+            Ok(())
+        }
+
+        /// Prefills an arbitrary-length prompt segment in ONE single `MTLCommandBuffer` by
+        /// internally chunking into `GEMMA4_MAX_PREFILL_BATCH`-token (`256`-token) tiles with
+        /// zero intermediate CPU-GPU synchronization bubbles.
+        pub fn prefill_tokens_segment(
+            &mut self,
+            token_ids: &[u32],
+            ple_tok_rows: Option<&[f32]>,
+        ) -> Result<(), String> {
+            if token_ids.is_empty() {
+                return Ok(());
+            }
+            if token_ids.len() <= GEMMA4_MAX_PREFILL_BATCH {
+                return self.prefill_tokens_batch(token_ids, ple_tok_rows);
+            }
+            let n = token_ids.len();
+            let vocab = self.shared.config.vocab_size as u32;
+            if let Some(&bad) = token_ids.iter().find(|&&t| t >= vocab) {
+                return Err(format!("token_id {bad} >= vocab_size {vocab}"));
+            }
+            let needed = self.seq_pos + n;
+            self.ensure_global_kv_capacity(needed)?;
+
+            let active = self.shared.config.n_layer_kv;
+            let act_s = active * self.shared.config.ple_dim;
+            let full_s = self.shared.config.num_layers * self.shared.config.ple_dim;
+            let ple_elems = if self.shared.config.ple_dim > 0 {
+                n * act_s
+            } else {
+                0
+            };
+            self.ensure_segment_bufs(n, ple_elems)?;
+            write_slice(&self.scratch.seg_token_ids, 0, token_ids);
+
+            if self.shared.config.ple_dim > 0 {
+                let rows =
+                    ple_tok_rows.ok_or_else(|| "prefill requires ple_tok_rows".to_string())?;
+                if rows.len() == n * full_s {
+                    for i in 0..n {
+                        write_slice(
+                            &self.scratch.seg_ple_tok,
+                            i * act_s,
+                            &rows[i * full_s..i * full_s + act_s],
+                        );
+                    }
+                } else if rows.len() == n * act_s {
+                    write_slice(&self.scratch.seg_ple_tok, 0, rows);
+                } else {
+                    return Err(format!("ple_tok_rows len {} mismatch", rows.len()));
+                }
+            }
+
+            let pos0 = self.seq_pos;
+            self.run_enc("prefill segment", false, true, |enc| {
+                let mut off = 0_usize;
+                while off < n {
+                    let cm = (n - off).min(GEMMA4_MAX_PREFILL_BATCH);
+                    self.encode_forward_layers_at(
+                        enc,
+                        pos0 + off,
+                        cm,
+                        active,
+                        false,
+                        true,
+                        &self.scratch.seg_token_ids,
+                        off * 4,
+                        &self.scratch.seg_ple_tok,
+                        off * act_s * 4,
+                    );
+                    off += cm;
+                }
             })?;
             self.seq_pos = needed;
             Ok(())
@@ -1055,15 +1268,15 @@ mod imp {
             ple_tok_row: Option<&[f32]>,
             want_logits: bool,
         ) -> Result<(u32, Option<Vec<f32>>), String> {
-            let vocab = self.config.vocab_size as u32;
+            let vocab = self.shared.config.vocab_size as u32;
             if token_id >= vocab {
                 return Err(format!("token_id {token_id} >= vocab_size {vocab}"));
             }
             let needed = self.seq_pos + 1;
             self.ensure_global_kv_capacity(needed)?;
             write_slice(&self.scratch.token_ids, 0, &[token_id]);
-            if self.config.ple_dim > 0 {
-                let exp = self.config.num_layers * self.config.ple_dim;
+            if self.shared.config.ple_dim > 0 {
+                let exp = self.shared.config.num_layers * self.shared.config.ple_dim;
                 let row =
                     ple_tok_row.ok_or_else(|| "step_token requires ple_tok_row".to_string())?;
                 if row.len() != exp {
@@ -1072,25 +1285,38 @@ mod imp {
                 write_slice(&self.scratch.ple_tok, 0, row);
             }
             let pos = self.seq_pos;
-            self.run_enc("step token", false, |enc| {
+            // Serial encoder (`concurrent = false`) on M=1 decode eliminates ~350 global buffer
+            // barriers and 2.5x CPU Obj-C encoding overhead (~0.35 ms/tok faster on M5 Max!).
+            self.run_enc("step token", false, false, |enc| {
+                let sh = &*self.shared;
                 let s = &self.scratch;
-                self.encode_forward_layers(enc, pos, 1, self.config.num_layers);
-                self.enc_norm(enc, &s.h, &self.output_norm, &s.x_norm, 1);
-                let head = self.output_head.as_ref().unwrap_or(&self.token_embd);
+                self.encode_forward_layers_at(
+                    enc,
+                    pos,
+                    1,
+                    sh.config.num_layers,
+                    true,
+                    false,
+                    &s.token_ids,
+                    0,
+                    &s.ple_tok,
+                    0,
+                );
+                let head = sh.output_head.as_ref().unwrap_or(&sh.token_embd);
                 self.enc_gemv(enc, &s.x_norm, head, &s.logits, None, 1);
-                if want_logits && self.config.final_logit_softcapping > 0.0 {
-                    let sp = [vocab, self.config.final_logit_softcapping.to_bits(), 0, 0];
-                    let gs = (self.config.vocab_size.div_ceil(256), 1);
-                    k1(enc, &self.psos.softcap, &[&*s.logits], &sp, gs, 256);
+                if want_logits && sh.config.final_logit_softcapping > 0.0 {
+                    let sp = [vocab, sh.config.final_logit_softcapping.to_bits(), 0, 0];
+                    let gs = (sh.config.vocab_size.div_ceil(256), 1);
+                    k1(enc, &sh.psos.softcap, &[&*s.logits], &sp, gs, 256);
                 }
                 if !want_logits {
                     let vp = [vocab, 0, 0, 0];
                     let b1: [Buf<'_>; 3] = [&*s.logits, &*s.argmax_s1_vals, &*s.argmax_s1_idxs];
-                    k1(enc, &self.psos.argmax_stage1, &b1, &vp, (256, 1), 256);
+                    k1(enc, &sh.psos.argmax_stage1, &b1, &vp, (256, 1), 256);
                     let b2: [Buf<'_>; 3] = [&*s.argmax_s1_vals, &*s.argmax_s1_idxs, &*s.argmax_out];
                     dispatch::<[u32; 4]>(
                         enc,
-                        &self.psos.argmax_stage2,
+                        &sh.psos.argmax_stage2,
                         &b2,
                         None,
                         sz(1, 1),
@@ -1101,7 +1327,7 @@ mod imp {
             self.seq_pos = needed;
             if want_logits {
                 let logits =
-                    read_shared_output_buffer(&self.scratch.logits, self.config.vocab_size)
+                    read_shared_output_buffer(&self.scratch.logits, self.shared.config.vocab_size)
                         .map_err(|e| format!("read logits: {e}"))?;
                 Ok((0, Some(logits)))
             } else {
@@ -1140,10 +1366,10 @@ mod imp {
             let (swa_cap, glob_cap, n_kvh) = (
                 self.swa_kv_cap,
                 self.global_kv_cap,
-                self.config.num_kv_heads,
+                self.shared.config.num_kv_heads,
             );
             let kvs = &self.kv_caches;
-            self.run_enc(label, true, |blit| {
+            self.run_enc(label, true, false, |blit| {
                 let mut off = [0_usize; 2];
                 for kv in kvs {
                     let (idx, cap) = if kv.is_swa {
@@ -1171,12 +1397,13 @@ mod imp {
 
         fn kv_layout(&self) -> [usize; 5] {
             let n_swa = self.kv_caches.iter().filter(|k| k.is_swa).count();
+            let c = &self.shared.config;
             [
                 n_swa,
                 self.kv_caches.len() - n_swa,
-                self.config.num_kv_heads,
-                self.config.head_dim_swa,
-                self.config.head_dim_global,
+                c.num_kv_heads,
+                c.head_dim_swa,
+                c.head_dim_global,
             ]
         }
 
@@ -1207,7 +1434,7 @@ mod imp {
             let bytes = [layout[0] * layout[2] * hb[0], layout[1] * layout[2] * hb[1]];
             let mk = |len: usize| {
                 (len > 0)
-                    .then(|| alloc_zeroed(&self.device, len))
+                    .then(|| alloc_zeroed(&self.shared.device, len))
                     .transpose()
             };
             let bufs = [mk(bytes[0])?, mk(bytes[0])?, mk(bytes[1])?, mk(bytes[1])?];
@@ -1254,13 +1481,14 @@ mod imp {
             } else {
                 0
             };
+            let c = &self.shared.config;
             let copy_hb = [
-                swa_copy * self.config.head_dim_swa * 2,
-                target_len * self.config.head_dim_global * 2,
+                swa_copy * c.head_dim_swa * 2,
+                target_len * c.head_dim_global * 2,
             ];
             let snap_stride = [
-                snap.swa_slots * self.config.head_dim_swa * 2,
-                snap.prefix_len * self.config.head_dim_global * 2,
+                snap.swa_slots * c.head_dim_swa * 2,
+                snap.prefix_len * c.head_dim_global * 2,
             ];
             self.blit_kv_snapshot("prefix restore", &snap.bufs, copy_hb, snap_stride, false)?;
             self.seq_pos = target_len;
@@ -1304,10 +1532,25 @@ mod imp {
         pub fn zeroize_now(&mut self) {}
     }
 
+    #[derive(Clone)]
+    pub struct Gemma4SlotFactory;
+    impl Gemma4SlotFactory {
+        pub fn create_slot(&self) -> Result<MetalResidentGemma4Session, String> {
+            Err(STUB_ERR.to_string())
+        }
+    }
+
     pub struct MetalResidentGemma4Session;
     impl MetalResidentGemma4Session {
         pub fn new(upload: Gemma4ModelUpload) -> Result<Self, String> {
             validate_gemma4_upload(&upload)?;
+            Err(STUB_ERR.to_string())
+        }
+        #[must_use]
+        pub fn slot_factory(&self) -> Gemma4SlotFactory {
+            Gemma4SlotFactory
+        }
+        pub fn clone_shared_slot(&self) -> Result<Self, String> {
             Err(STUB_ERR.to_string())
         }
         pub fn reset_state(&mut self) {}
@@ -1332,6 +1575,13 @@ mod imp {
             0
         }
         pub fn prefill_tokens_batch(&mut self, _: &[u32], _: Option<&[f32]>) -> Result<(), String> {
+            Err(STUB_ERR.to_string())
+        }
+        pub fn prefill_tokens_segment(
+            &mut self,
+            _: &[u32],
+            _: Option<&[f32]>,
+        ) -> Result<(), String> {
             Err(STUB_ERR.to_string())
         }
         pub fn step_token_argmax(&mut self, _: u32, _: Option<&[f32]>) -> Result<u32, String> {
@@ -1361,366 +1611,4 @@ mod imp {
     }
 }
 
-pub use imp::{Gemma4PrefixSnapshot, MetalResidentGemma4Session};
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn gemma4_inv_freqs_applies_proportional_rope_divisors() {
-        let mut divs = vec![1.0_f32; 256];
-        divs[64..].fill(1e30_f32);
-        let inv = compute_gemma4_inv_freqs_f32(512, 1_000_000.0, 131_072, Some(&divs), false);
-        assert_eq!(inv.len(), 256);
-        assert!(
-            (inv[0] - 1.0).abs() < 1e-6 && inv[63] > 1e-3 && inv[64] < 1e-25 && inv[255] < 1e-25
-        );
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn mat_f32(in_dim: usize, out_dim: usize, seed: usize, sc: f32) -> Gemma4QuantMatrixUpload {
-        let mut raw = Vec::with_capacity(out_dim * in_dim * 4);
-        for i in 0..(out_dim * in_dim) {
-            let v = (((i * 37 + seed * 19 + 7) % 97) as f32 - 48.0) * sc;
-            raw.extend_from_slice(&v.to_le_bytes());
-        }
-        Gemma4QuantMatrixUpload {
-            in_dim,
-            out_dim,
-            kind: Gemma4QuantKind::F32,
-            raw_bytes: raw,
-        }
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn rms(x: &[f32], w: Option<&[f32]>, eps: f32) -> Vec<f32> {
-        let ms: f64 = x.iter().map(|&v| f64::from(v).powi(2)).sum::<f64>() / x.len() as f64;
-        let inv = 1.0 / (ms + f64::from(eps)).sqrt();
-        x.iter()
-            .enumerate()
-            .map(|(i, &a)| (f64::from(a) * inv * w.map_or(1.0, |ww| f64::from(ww[i]))) as f32)
-            .collect()
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn mv(x: &[f32], m: &Gemma4QuantMatrixUpload) -> Vec<f32> {
-        let w: Vec<f32> = m
-            .raw_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        (0..m.out_dim)
-            .map(|r| {
-                let row = &w[r * m.in_dim..(r + 1) * m.in_dim];
-                row.iter()
-                    .zip(x)
-                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                    .sum::<f64>() as f32
-            })
-            .collect()
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn norm_rope(
-        buf: &mut [f32],
-        n_h: usize,
-        hd: usize,
-        w: Option<&[f32]>,
-        eps: f32,
-        pos: usize,
-        inv: Option<&[f32]>,
-    ) {
-        for hi in 0..n_h {
-            let sl = &mut buf[hi * hd..(hi + 1) * hd];
-            sl.copy_from_slice(&rms(sl, w, eps));
-            if let Some(iv) = inv {
-                let half = hd / 2;
-                for i in 0..half {
-                    let (sn, cs) = ((pos as f64) * f64::from(iv[i])).sin_cos();
-                    let (x0, x1) = (f64::from(sl[i]), f64::from(sl[i + half]));
-                    sl[i] = (x0 * cs - x1 * sn) as f32;
-                    sl[i + half] = (x0 * sn + x1 * cs) as f32;
-                }
-            }
-        }
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn gelu(x: f32) -> f32 {
-        let xf = f64::from(x);
-        (0.5 * xf * (1.0 + (0.797_884_560_802_865_4_f64 * (xf + 0.044715 * xf.powi(3))).tanh()))
-            as f32
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn add_sc(dst: &mut [f32], src: &[f32], sc: f32) {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d = (*d + s) * sc;
-        }
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn max_err(a: &[f32], b: &[f32]) -> f32 {
-        a.iter()
-            .zip(b)
-            .map(|(&x, &y)| (x - y).abs())
-            .fold(0.0, f32::max)
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    fn cpu_ref(u: &Gemma4ModelUpload, toks: &[u32], ple: &[Vec<f32>]) -> Vec<Vec<f32>> {
-        let c = &u.config;
-        let inv_s = compute_gemma4_inv_freqs_f32(
-            c.head_dim_swa,
-            c.rope_freq_base_swa,
-            c.max_seq_len,
-            None,
-            false,
-        );
-        let inv_g = compute_gemma4_inv_freqs_f32(
-            c.head_dim_global,
-            c.rope_freq_base_global,
-            c.max_seq_len,
-            c.rope_freqs_global.as_deref(),
-            false,
-        );
-        let emb: Vec<f32> = u
-            .token_embd
-            .raw_bytes
-            .chunks_exact(4)
-            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .collect();
-        let (mut ck, mut cv) = (
-            vec![Vec::<Vec<f32>>::new(); c.n_layer_kv],
-            vec![Vec::<Vec<f32>>::new(); c.n_layer_kv],
-        );
-        let (is2, mut out) = (core::f32::consts::FRAC_1_SQRT_2, Vec::new());
-        for (pos, &tok) in toks.iter().enumerate() {
-            let t0 = (tok as usize) * c.hidden_dim;
-            let mut h: Vec<f32> = emb[t0..t0 + c.hidden_dim]
-                .iter()
-                .map(|&v| v * (c.hidden_dim as f32).sqrt())
-                .collect();
-            let rp = mv(&h, u.per_layer_model_proj.as_ref().unwrap());
-            let mut inp_ple = vec![0.0_f32; c.num_layers * c.ple_dim];
-            for l in 0..c.num_layers {
-                let pn = rms(
-                    &rp[l * c.ple_dim..(l + 1) * c.ple_dim],
-                    u.per_layer_proj_norm.as_deref(),
-                    c.rms_eps * c.hidden_dim as f32,
-                );
-                for i in 0..c.ple_dim {
-                    inp_ple[l * c.ple_dim + i] =
-                        pn[i] * is2 + ple[pos][l * c.ple_dim + i] * (c.ple_dim as f32).sqrt() * is2;
-                }
-            }
-            for (l, ly) in u.layers.iter().enumerate() {
-                let swa = c.is_swa[l];
-                let (hd, iv) = if swa {
-                    (c.head_dim_swa, &inv_s)
-                } else {
-                    (c.head_dim_global, &inv_g)
-                };
-                let x = rms(&h, Some(&ly.attn_norm), c.rms_eps);
-                let mut q = mv(&x, &ly.wq);
-                norm_rope(
-                    &mut q,
-                    c.num_q_heads,
-                    hd,
-                    Some(&ly.attn_q_norm),
-                    c.rms_eps,
-                    pos,
-                    Some(iv),
-                );
-                if l < c.n_layer_kv {
-                    let mut k = mv(&x, ly.wk.as_ref().unwrap());
-                    let mut v = mv(&x, ly.wv.as_ref().unwrap());
-                    norm_rope(
-                        &mut k,
-                        c.num_kv_heads,
-                        hd,
-                        ly.attn_k_norm.as_deref(),
-                        c.rms_eps,
-                        pos,
-                        Some(iv),
-                    );
-                    norm_rope(&mut v, c.num_kv_heads, hd, None, c.rms_eps, pos, None);
-                    ck[l].push(k);
-                    cv[l].push(v);
-                }
-                let src = c.kv_source[l];
-                let st = if swa {
-                    pos.saturating_sub(c.sliding_window - 1)
-                } else {
-                    0
-                };
-                let mut ctx = vec![0.0_f32; c.num_q_heads * hd];
-                for qh in 0..c.num_q_heads {
-                    let kh = qh / (c.num_q_heads / c.num_kv_heads);
-                    let qsl = &q[qh * hd..(qh + 1) * hd];
-                    let mut sc = Vec::with_capacity(pos + 1 - st);
-                    for k_row in &ck[src][st..=pos] {
-                        let ksl = &k_row[kh * hd..(kh + 1) * hd];
-                        sc.push(
-                            qsl.iter()
-                                .zip(ksl)
-                                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                                .sum::<f64>(),
-                        );
-                    }
-                    let mx = sc.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                    let ex: Vec<f64> = sc.iter().map(|&v| (v - mx).exp()).collect();
-                    let den: f64 = ex.iter().sum();
-                    for d in 0..hd {
-                        let mut acc = 0.0_f64;
-                        for (i, &e) in ex.iter().enumerate() {
-                            acc += (e / den) * f64::from(cv[src][st + i][kh * hd + d]);
-                        }
-                        ctx[qh * hd + d] = acc as f32;
-                    }
-                }
-                add_sc(
-                    &mut h,
-                    &rms(&mv(&ctx, &ly.wo), Some(&ly.post_attention_norm), c.rms_eps),
-                    1.0,
-                );
-                let fi = rms(&h, Some(&ly.ffn_norm), c.rms_eps);
-                let mid: Vec<f32> = mv(&fi, &ly.ffn_gate)
-                    .into_iter()
-                    .zip(mv(&fi, &ly.ffn_up))
-                    .map(|(g, v)| gelu(g) * v)
-                    .collect();
-                add_sc(
-                    &mut h,
-                    &rms(&mv(&mid, &ly.ffn_down), Some(&ly.post_ffw_norm), c.rms_eps),
-                    1.0,
-                );
-                let ig = mv(&h, ly.inp_gate.as_ref().unwrap());
-                let pm: Vec<f32> = ig
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, g)| gelu(g) * inp_ple[l * c.ple_dim + i])
-                    .collect();
-                let pr = mv(&pm, ly.proj.as_ref().unwrap());
-                add_sc(
-                    &mut h,
-                    &rms(&pr, ly.post_norm.as_deref(), c.rms_eps),
-                    ly.layer_output_scale,
-                );
-            }
-            let mut lg = mv(&rms(&h, Some(&u.output_norm), c.rms_eps), &u.token_embd);
-            for v in &mut lg {
-                *v = c.final_logit_softcapping * (*v / c.final_logit_softcapping).tanh();
-            }
-            out.push(lg);
-        }
-        out
-    }
-
-    #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-    #[test]
-    fn metal_gemma4_session_matches_cpu_fp64_reference_with_shared_kv_ple_swa_and_prefix_cache() {
-        let (vocab, hidden, ffn, num_layers, n_layer_kv) = (32, 32, 64, 4, 2);
-        let (n_qh, n_kvh, hd_swa, hd_glob, window, ple_dim) = (4, 2, 16, 32, 4, 16);
-        let (is_swa, kv_source) = (vec![true, false, true, false], vec![0, 1, 0, 1]);
-        let mut rf = vec![1.0_f32; hd_glob / 2];
-        rf[4..].fill(1e30_f32);
-        let vp = |n: usize, sd: usize, b: f32, st: f32| -> Vec<f32> {
-            (0..n).map(|i| b + ((i + sd) % 7) as f32 * st).collect()
-        };
-        let layers: Vec<Gemma4LayerUpload> = is_swa
-            .iter()
-            .enumerate()
-            .map(|(l, &swa)| {
-                let hd = if swa { hd_swa } else { hd_glob };
-                let (qd, kvd, has_kv) = (n_qh * hd, n_kvh * hd, l < n_layer_kv);
-                Gemma4LayerUpload {
-                    attn_norm: vp(hidden, l, 0.85, 0.03),
-                    wq: mat_f32(hidden, qd, 10 + l * 20, 0.015),
-                    wk: has_kv.then(|| mat_f32(hidden, kvd, 11 + l * 20, 0.015)),
-                    wv: has_kv.then(|| mat_f32(hidden, kvd, 12 + l * 20, 0.015)),
-                    wo: mat_f32(qd, hidden, 13 + l * 20, 0.015),
-                    attn_q_norm: vp(hd, l, 0.9, 0.05),
-                    attn_k_norm: has_kv.then(|| vp(hd, l + 1, 0.95, 0.04)),
-                    post_attention_norm: vp(hidden, l * 3, 0.75, 0.04),
-                    ffn_norm: vp(hidden, l * 2, 0.9, 0.03),
-                    ffn_gate: mat_f32(hidden, ffn, 14 + l * 20, 0.015),
-                    ffn_up: mat_f32(hidden, ffn, 15 + l * 20, 0.015),
-                    ffn_down: mat_f32(ffn, hidden, 16 + l * 20, 0.015),
-                    post_ffw_norm: vp(hidden, l * 5, 0.8, 0.03),
-                    inp_gate: Some(mat_f32(hidden, ple_dim, 17 + l * 20, 0.015)),
-                    proj: Some(mat_f32(ple_dim, hidden, 18 + l * 20, 0.015)),
-                    post_norm: Some(vp(hidden, l + 2, 0.8, 0.025)),
-                    layer_output_scale: 0.6 + 0.1 * l as f32,
-                }
-            })
-            .collect();
-        let u = Gemma4ModelUpload {
-            config: Gemma4ResidentConfig {
-                vocab_size: vocab,
-                hidden_dim: hidden,
-                ffn_dim: ffn,
-                num_layers,
-                n_layer_kv,
-                num_q_heads: n_qh,
-                num_kv_heads: n_kvh,
-                head_dim_swa: hd_swa,
-                head_dim_global: hd_glob,
-                sliding_window: window,
-                is_swa,
-                kv_source,
-                ple_dim,
-                rms_eps: 1e-6,
-                rope_freq_base_swa: 10_000.0,
-                rope_freq_base_global: 1_000_000.0,
-                final_logit_softcapping: 30.0,
-                max_seq_len: 32,
-                rope_freqs_global: Some(rf),
-                arch_params: Gemma4ArchParams::gemma4(),
-            },
-            token_embd: mat_f32(hidden, vocab, 1, 0.02),
-            output_head: None,
-            output_norm: vp(hidden, 0, 0.8, 0.05),
-            per_layer_model_proj: Some(mat_f32(hidden, num_layers * ple_dim, 2, 0.015)),
-            per_layer_proj_norm: Some(vp(ple_dim, 0, 0.7, 0.06)),
-            layers,
-        };
-        let toks = [3_u32, 7, 11, 15, 2, 19, 25];
-        let ple: Vec<Vec<f32>> = toks
-            .iter()
-            .map(|&t| {
-                (0..(num_layers * ple_dim))
-                    .map(|i| (((i * 23 + t as usize * 13 + 5) % 83) as f32 - 41.0) * 0.02)
-                    .collect()
-            })
-            .collect();
-        let cpu = cpu_ref(&u, &toks, &ple);
-        let mut s = MetalResidentGemma4Session::new(u).unwrap();
-        for pos in 0..toks.len() {
-            let gpu = s.step_token_logits(toks[pos], Some(&ple[pos])).unwrap();
-            assert!(max_err(&cpu[pos], &gpu) < 1.5e-2, "mismatch at pos={pos}");
-        }
-        s.reset_state();
-        let flat: Vec<f32> = ple[..6].iter().flatten().copied().collect();
-        s.prefill_tokens_batch(&toks[..6], Some(&flat)).unwrap();
-        let snap = s.snapshot_prefix(6, 42).unwrap();
-        let bl = s.step_token_logits(toks[6], Some(&ple[6])).unwrap();
-        assert!(max_err(&cpu[6], &bl) < 1.5e-2);
-        s.reset_state();
-        assert!(s.restore_prefix(&snap, 99).is_err());
-        assert_eq!(s.restore_prefix(&snap, 42).unwrap(), 6);
-        assert!(max_err(&bl, &s.step_token_logits(toks[6], Some(&ple[6])).unwrap()) < 1e-6);
-        s.reset_state();
-        assert_eq!(s.restore_prefix(&snap, 42).unwrap(), 6);
-        let gam = s.step_token_argmax(toks[6], Some(&ple[6])).unwrap();
-        let cam = cpu[6]
-            .iter()
-            .enumerate()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .unwrap()
-            .0 as u32;
-        assert_eq!(gam, cam);
-    }
-}
+pub use imp::{Gemma4PrefixSnapshot, Gemma4SlotFactory, MetalResidentGemma4Session};

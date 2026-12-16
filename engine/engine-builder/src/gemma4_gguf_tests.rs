@@ -324,6 +324,33 @@ fn streaming_utf8_emitter_handles_multibyte_splits_and_stop_sequences() {
 }
 
 #[test]
+fn streaming_utf8_emitter_flushes_first_token_immediately_without_false_holdback() {
+    let stops = vec!["<turn|>".to_string(), "<|im_end|>".to_string()];
+    let mut em = StreamingUtf8Emitter::new(&stops);
+    let chunks = std::cell::RefCell::new(Vec::new());
+    let mut cb = |d: &str| {
+        chunks.borrow_mut().push(d.to_string());
+        Ok(())
+    };
+    let mut opt_cb: Option<DeltaCallback<'_>> = Some(&mut cb);
+    // Token 1 ("Hello") does not end with any prefix of `<turn|>` or `<|im_end|>`:
+    // MUST flush immediately with ZERO holdback latency!
+    assert!(!em.push_bytes(b"Hello", &mut opt_cb).unwrap());
+    assert_eq!(*chunks.borrow(), vec!["Hello".to_string()]);
+    // Partial stop prefix `<tu` is held back while ` world` flushes immediately:
+    assert!(!em.push_bytes(b" world<tu", &mut opt_cb).unwrap());
+    assert_eq!(
+        *chunks.borrow(),
+        vec!["Hello".to_string(), " world".to_string()]
+    );
+    // Completing `<turn|>` halts cleanly without leaking `<turn|>`:
+    assert!(em.push_bytes(b"rn|>extra", &mut opt_cb).unwrap());
+    let text = em.finish(&mut opt_cb).unwrap();
+    assert_eq!(text, "Hello world");
+    assert_eq!(chunks.borrow().concat(), "Hello world");
+}
+
+#[test]
 fn synthetic_gemma4_gguf_cpu_and_metal_parity_prefix_cache_and_cancel() {
     let path = temp_gguf_path("parity");
     std::fs::write(&path, build_synthetic_gemma4_gguf()).unwrap();

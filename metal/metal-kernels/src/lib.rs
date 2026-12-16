@@ -4,8 +4,13 @@
 pub mod metal_apple_plan;
 pub mod metal_device_receipt;
 pub mod metal_expert_map;
+mod metal_gemma4_fast_msl;
 mod metal_gemma4_resident;
 mod metal_gemma4_resident_msl;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
+mod metal_gemma4_state;
+#[cfg(test)]
+mod metal_gemma4_tests;
 mod metal_gemma4_types;
 mod metal_generic_gguf_resident;
 pub mod metal_gpu_exec;

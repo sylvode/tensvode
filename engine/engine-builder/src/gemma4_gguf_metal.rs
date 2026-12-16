@@ -3,9 +3,9 @@
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 mod imp {
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
-    use std::time::Instant;
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     use tensvode_core_error::{CoreError, CoreResult};
     use tensvode_core_traits::Tokenizer;
@@ -14,7 +14,7 @@ mod imp {
     use tensvode_metal_core::{
         GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
         Gemma4PrefixSnapshot, Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig,
-        MetalResidentGemma4Session,
+        Gemma4SlotFactory, MetalResidentGemma4Session,
     };
 
     use crate::gemma4_gguf::{
@@ -32,6 +32,27 @@ mod imp {
         prune_pinned_boundaries, resolve_prefix_cache_scope, resolve_shared_prefix_hint_boundary,
         strict_serve_isolation_enabled,
     };
+
+    /// Maximum prompt tokens dispatched in a single Metal prefill command buffer before polling
+    /// cancellation (`256` tokens = ~22 ms on M5 Max, keeping well under the 50 ms cancel SLA).
+    const GEMMA4_PREFILL_SEGMENT_TOKENS: usize = GEMMA4_MAX_PREFILL_BATCH;
+
+    fn configured_gemma4_slot_limits() -> (usize, bool) {
+        if let Ok(v) = std::env::var("TV_GEMMA4_SLOTS") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                let clamped = n.clamp(1, 4);
+                return (clamped, clamped >= 2);
+            }
+        }
+        if let Ok(v) = std::env::var("TV_SERVE_MAX_BATCH") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                let clamped = n.clamp(1, 4);
+                return (clamped, clamped >= 2);
+            }
+        }
+        // Default: 1 slot eager (zero extra RAM on CLI) + lazy 2nd slot on first concurrent overlap.
+        (2, false)
+    }
 
     impl PrefixSnapshotHandle for Gemma4PrefixSnapshot {
         fn approx_bytes(&self) -> usize {
@@ -105,13 +126,129 @@ mod imp {
         load_upload_matrix_optional(reader, name)
     }
 
-    struct Gemma4MetalState {
-        session: MetalResidentGemma4Session,
-        prefix_cache: BoundedPrefixLruCache<Gemma4PrefixSnapshot>,
+    struct SlotPoolInner {
+        idle: Vec<MetalResidentGemma4Session>,
+        created: usize,
+        max_slots: usize,
+    }
+
+    struct Gemma4SlotPool {
+        inner: Mutex<SlotPoolInner>,
+        cv: Condvar,
+        factory: Gemma4SlotFactory,
+    }
+
+    struct SlotLease<'a> {
+        pool: &'a Gemma4SlotPool,
+        session: Option<MetalResidentGemma4Session>,
+    }
+
+    impl SlotLease<'_> {
+        fn session_mut(&mut self) -> CoreResult<&mut MetalResidentGemma4Session> {
+            self.session.as_mut().ok_or(CoreError::HandlePoisoned(
+                "gemma4 slot lease missing live session",
+            ))
+        }
+    }
+
+    impl Drop for SlotLease<'_> {
+        fn drop(&mut self) {
+            if let Some(sess) = self.session.take() {
+                if let Ok(mut guard) = self.pool.inner.lock() {
+                    guard.idle.push(sess);
+                    self.pool.cv.notify_one();
+                }
+            }
+        }
+    }
+
+    impl Gemma4SlotPool {
+        fn new(primary: MetalResidentGemma4Session, max_slots: usize, prewarm_all: bool) -> Self {
+            let factory = primary.slot_factory();
+            let mut idle = Vec::with_capacity(max_slots);
+            idle.push(primary);
+            let mut created = 1_usize;
+            if prewarm_all {
+                while created < max_slots {
+                    match factory.create_slot() {
+                        Ok(slot) => {
+                            idle.push(slot);
+                            created += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Self {
+                inner: Mutex::new(SlotPoolInner {
+                    idle,
+                    created,
+                    max_slots,
+                }),
+                cv: Condvar::new(),
+                factory,
+            }
+        }
+
+        fn acquire(
+            &self,
+            opts: Option<&Qwen4GenerateOptions>,
+            cancel: Option<&AtomicBool>,
+        ) -> CoreResult<SlotLease<'_>> {
+            let mut guard = self
+                .inner
+                .lock()
+                .map_err(|_| CoreError::HandlePoisoned("Gemma4 Metal slot pool mutex poisoned"))?;
+            loop {
+                if opts.is_some_and(|o| is_cancelled(o, cancel))
+                    || cancel.is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+                {
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
+                if let Some(sess) = guard.idle.pop() {
+                    return Ok(SlotLease {
+                        pool: self,
+                        session: Some(sess),
+                    });
+                }
+                if guard.created < guard.max_slots {
+                    // Reserve slot count before dropping the lock so concurrent callers do not
+                    // overshoot `max_slots` while `create_slot()` allocates KV/scratch buffers.
+                    guard.created += 1;
+                    drop(guard);
+                    match self.factory.create_slot() {
+                        Ok(sess) => {
+                            return Ok(SlotLease {
+                                pool: self,
+                                session: Some(sess),
+                            });
+                        }
+                        Err(_) => {
+                            if let Ok(mut g) = self.inner.lock() {
+                                g.created = g.created.saturating_sub(1);
+                                self.cv.notify_all();
+                            }
+                            return Err(CoreError::DeviceFault {
+                                device: DeviceId(0),
+                                reason: "Gemma4 Metal shared slot allocation failed",
+                            });
+                        }
+                    }
+                }
+                let (next_guard, _) = self
+                    .cv
+                    .wait_timeout(guard, Duration::from_millis(10))
+                    .map_err(|_| {
+                        CoreError::HandlePoisoned("Gemma4 Metal slot pool condvar poisoned")
+                    })?;
+                guard = next_guard;
+            }
+        }
     }
 
     pub(crate) struct Gemma4MetalDriver {
-        state: Mutex<Gemma4MetalState>,
+        pool: Gemma4SlotPool,
+        prefix_cache: Mutex<BoundedPrefixLruCache<Gemma4PrefixSnapshot>>,
         default_context_digest: String,
         n_layer_kv: usize,
         num_layers: usize,
@@ -306,15 +443,15 @@ mod imp {
                 return Ok(None);
             };
             let resident_bytes = session.resident_bytes();
+            let (max_slots, prewarm_all) = configured_gemma4_slot_limits();
+            let pool = Gemma4SlotPool::new(session, max_slots, prewarm_all);
             let prefix_cache = BoundedPrefixLruCache::with_limits(
                 prefix_cache_max_slots(),
                 prefix_cache_max_bytes(),
             );
             Ok(Some(Self {
-                state: Mutex::new(Gemma4MetalState {
-                    session,
-                    prefix_cache,
-                }),
+                pool,
+                prefix_cache: Mutex::new(prefix_cache),
                 default_context_digest: format!("gemma4-model-fp:{model_fingerprint:016x}"),
                 n_layer_kv: meta.n_layer_kv,
                 num_layers: meta.block_count,
@@ -328,19 +465,19 @@ mod imp {
         }
 
         pub(crate) fn prefix_cache_slot_count(&self) -> usize {
-            self.state.lock().map(|g| g.prefix_cache.len()).unwrap_or(0)
+            self.prefix_cache.lock().map(|g| g.len()).unwrap_or(0)
         }
 
         pub(crate) fn prefix_cache_total_bytes(&self) -> usize {
-            self.state
+            self.prefix_cache
                 .lock()
-                .map(|g| g.prefix_cache.total_bytes())
+                .map(|g| g.total_bytes())
                 .unwrap_or(0)
         }
 
         pub(crate) fn clear_prefix_cache(&self) {
-            if let Ok(mut guard) = self.state.lock() {
-                guard.prefix_cache = BoundedPrefixLruCache::with_limits(
+            if let Ok(mut guard) = self.prefix_cache.lock() {
+                *guard = BoundedPrefixLruCache::with_limits(
                     prefix_cache_max_slots(),
                     prefix_cache_max_bytes(),
                 );
@@ -357,36 +494,32 @@ mod imp {
                 return Err(CoreError::Config("prompt must produce at least one token"));
             }
             let prompt_u32: Vec<u32> = prompt_ids.iter().map(|t| t.0).collect();
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| CoreError::HandlePoisoned("Gemma4 Metal session mutex poisoned"))?;
-            guard.session.reset_state();
+            let mut lease = self.pool.acquire(None, None)?;
+            let session = lease.session_mut()?;
+            session.reset_state();
             let prefix_len = prompt_u32.len() - 1;
             let mut cursor = 0_usize;
             let mut ple_batch = Vec::new();
             while cursor < prefix_len {
-                let end = (cursor + GEMMA4_MAX_PREFILL_BATCH).min(prefix_len);
+                let end = (cursor + GEMMA4_PREFILL_SEGMENT_TOKENS).min(prefix_len);
                 let ple_opt = self.gather_ple_batch(
                     ple_cache,
                     reader,
                     &prompt_u32[cursor..end],
                     &mut ple_batch,
                 )?;
-                guard
-                    .session
-                    .prefill_tokens_batch(&prompt_u32[cursor..end], ple_opt)
+                session
+                    .prefill_tokens_segment(&prompt_u32[cursor..end], ple_opt)
                     .map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
-                        reason: "Gemma4 Metal prefill batch failed",
+                        reason: "Gemma4 Metal prefill segment failed",
                     })?;
                 cursor = end;
             }
             let last_tok = prompt_u32[prefix_len];
             let mut ple_one = Vec::new();
             let ple_opt = self.gather_ple_one(ple_cache, reader, last_tok, &mut ple_one)?;
-            guard
-                .session
+            session
                 .step_token_logits(last_tok, ple_opt)
                 .map_err(|_| CoreError::DeviceFault {
                     device: DeviceId(0),
@@ -424,24 +557,12 @@ mod imp {
                 strict_serve_isolation_enabled(),
             );
 
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| CoreError::HandlePoisoned("Gemma4 Metal session mutex poisoned"))?;
+            let mut lease = self.pool.acquire(Some(opts), cancel)?;
+            let session = lease.session_mut()?;
             if is_cancelled(opts, cancel) {
                 return Err(CoreError::Cancelled("SSE client disconnected"));
             }
 
-            let substantial_lcp = scope.as_ref().and_then(|sc| {
-                guard
-                    .prefix_cache
-                    .discover_lcp_boundary_with_ref_len(
-                        sc.domain_id,
-                        &sc.context_digest,
-                        &prompt_u32,
-                    )
-                    .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp))
-            });
             let shared_hint_boundary = scope.as_ref().and_then(|_| {
                 resolve_shared_prefix_hint_boundary(
                     &prompt_u32,
@@ -449,6 +570,50 @@ mod imp {
                     opts.shared_prefix_hint.as_deref(),
                 )
             });
+
+            // Briefly lock shared prefix_cache ONLY for lookup + 0.3 ms GPU blit restore +
+            // prompt history recording; unlock immediately so concurrent duplex slots execute
+            // prefill and decode in parallel without ever serializing on prefix_cache!
+            let (substantial_lcp, restored_prefix, promoted_partial_lcp) =
+                if let Some(ref sc) = scope {
+                    let swa_cap = session.swa_kv_cap();
+                    let mut cache = self.prefix_cache.lock().map_err(|_| {
+                        CoreError::HandlePoisoned("Gemma4 Metal prefix cache mutex poisoned")
+                    })?;
+                    let sub_lcp = cache
+                        .discover_lcp_boundary_with_ref_len(
+                            sc.domain_id,
+                            &sc.context_digest,
+                            &prompt_u32,
+                        )
+                        .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp));
+                    let mut matched_len = 0_usize;
+                    let mut promoted = false;
+                    if let Some((snap, _, matched, is_exact)) = cache.find_best_prefix_lcp(
+                        sc.domain_id,
+                        &sc.context_digest,
+                        &prompt_u32,
+                        |s, target_len| s.can_partial_restore(target_len, swa_cap),
+                    ) {
+                        let snap_len = snap.prefix_len();
+                        if session
+                            .restore_prefix_len(snap, matched, sc.domain_id)
+                            .is_ok()
+                        {
+                            matched_len = matched;
+                            promoted = !is_exact && is_substantial_lcp(matched, snap_len);
+                        }
+                    }
+                    cache.record_prompt_history(
+                        sc.domain_id,
+                        sc.context_digest.clone(),
+                        &prompt_u32[..prefix_len_total],
+                    );
+                    (sub_lcp, matched_len, promoted)
+                } else {
+                    (None, 0_usize, false)
+                };
+
             let pinned_boundaries = if scope.is_some() {
                 let raw =
                     collect_pinned_prefix_boundaries(&prompt_u32, tokenizer, opts, substantial_lcp);
@@ -457,52 +622,22 @@ mod imp {
                 Vec::new()
             };
 
-            let mut restored_prefix = 0_usize;
-            let mut promoted_partial_lcp = false;
-            if let Some(ref sc) = scope {
-                let swa_cap = guard.session.swa_kv_cap();
-                let state = &mut *guard;
-                if let Some((snap, _, matched, is_exact)) = state.prefix_cache.find_best_prefix_lcp(
-                    sc.domain_id,
-                    &sc.context_digest,
-                    &prompt_u32,
-                    |s, target_len| s.can_partial_restore(target_len, swa_cap),
-                ) {
-                    let snap_len = snap.prefix_len();
-                    if state
-                        .session
-                        .restore_prefix_len(snap, matched, sc.domain_id)
-                        .is_ok()
-                    {
-                        restored_prefix = matched;
-                        promoted_partial_lcp = !is_exact && is_substantial_lcp(matched, snap_len);
-                    }
-                }
-            }
             if restored_prefix == 0 {
-                guard.session.reset_state();
+                session.reset_state();
             } else if promoted_partial_lcp {
-                // Promote newly discovered substantial shared LCP prefix into a dedicated pinned
-                // snapshot with initial hit_count = 1 so directional roots and [context] headers
-                // stay protected against eviction by single-turn rolling-context snapshots.
                 if let Some(ref sc) = scope {
-                    if let Ok(snap) = guard.session.snapshot_prefix(restored_prefix, sc.domain_id) {
-                        guard.prefix_cache.insert_promoted_lcp(
-                            sc.domain_id,
-                            sc.context_digest.clone(),
-                            prompt_u32[..restored_prefix].to_vec(),
-                            Vec::new(),
-                            snap,
-                        );
+                    if let Ok(snap) = session.snapshot_prefix(restored_prefix, sc.domain_id) {
+                        if let Ok(mut cache) = self.prefix_cache.lock() {
+                            cache.insert_promoted_lcp(
+                                sc.domain_id,
+                                sc.context_digest.clone(),
+                                prompt_u32[..restored_prefix].to_vec(),
+                                Vec::new(),
+                                snap,
+                            );
+                        }
                     }
                 }
-            }
-            if let Some(ref sc) = scope {
-                guard.prefix_cache.record_prompt_history(
-                    sc.domain_id,
-                    sc.context_digest.clone(),
-                    &prompt_u32[..prefix_len_total],
-                );
             }
 
             let mut ple_batch = Vec::new();
@@ -522,19 +657,18 @@ mod imp {
                 } else {
                     prefix_len_total
                 };
-                let end = (cursor + GEMMA4_MAX_PREFILL_BATCH).min(target);
+                let end = (cursor + GEMMA4_PREFILL_SEGMENT_TOKENS).min(target);
                 let ple_opt = self.gather_ple_batch(
                     ple_cache,
                     reader,
                     &prompt_u32[cursor..end],
                     &mut ple_batch,
                 )?;
-                guard
-                    .session
-                    .prefill_tokens_batch(&prompt_u32[cursor..end], ple_opt)
+                session
+                    .prefill_tokens_segment(&prompt_u32[cursor..end], ple_opt)
                     .map_err(|_| CoreError::DeviceFault {
                         device: DeviceId(0),
-                        reason: "Gemma4 Metal prefill batch failed",
+                        reason: "Gemma4 Metal prefill segment failed",
                     })?;
                 cursor = end;
 
@@ -542,24 +676,26 @@ mod imp {
                     && cursor == pinned_boundaries[next_pin_idx]
                 {
                     if let Some(ref sc) = scope {
-                        if let Ok(snap) = guard.session.snapshot_prefix(cursor, sc.domain_id) {
-                            if substantial_lcp == Some(cursor) {
-                                guard.prefix_cache.insert_promoted_lcp(
-                                    sc.domain_id,
-                                    sc.context_digest.clone(),
-                                    prompt_u32[..cursor].to_vec(),
-                                    Vec::new(),
-                                    snap,
-                                );
-                            } else {
-                                guard.prefix_cache.insert_with_priority(
-                                    sc.domain_id,
-                                    sc.context_digest.clone(),
-                                    prompt_u32[..cursor].to_vec(),
-                                    Vec::new(),
-                                    snap,
-                                    true,
-                                );
+                        if let Ok(snap) = session.snapshot_prefix(cursor, sc.domain_id) {
+                            if let Ok(mut cache) = self.prefix_cache.lock() {
+                                if substantial_lcp == Some(cursor) {
+                                    cache.insert_promoted_lcp(
+                                        sc.domain_id,
+                                        sc.context_digest.clone(),
+                                        prompt_u32[..cursor].to_vec(),
+                                        Vec::new(),
+                                        snap,
+                                    );
+                                } else {
+                                    cache.insert_with_priority(
+                                        sc.domain_id,
+                                        sc.context_digest.clone(),
+                                        prompt_u32[..cursor].to_vec(),
+                                        Vec::new(),
+                                        snap,
+                                        true,
+                                    );
+                                }
                             }
                             last_captured_boundary = cursor;
                         }
@@ -572,18 +708,17 @@ mod imp {
                 if prefix_len_total >= MIN_PREFIX_MATCH_LEN
                     && prefix_len_total > last_captured_boundary
                 {
-                    if let Ok(snap) = guard
-                        .session
-                        .snapshot_prefix(prefix_len_total, sc.domain_id)
-                    {
-                        guard.prefix_cache.insert_with_priority(
-                            sc.domain_id,
-                            sc.context_digest.clone(),
-                            prompt_u32[..prefix_len_total].to_vec(),
-                            Vec::new(),
-                            snap,
-                            false,
-                        );
+                    if let Ok(snap) = session.snapshot_prefix(prefix_len_total, sc.domain_id) {
+                        if let Ok(mut cache) = self.prefix_cache.lock() {
+                            cache.insert_with_priority(
+                                sc.domain_id,
+                                sc.context_digest.clone(),
+                                prompt_u32[..prefix_len_total].to_vec(),
+                                Vec::new(),
+                                snap,
+                                false,
+                            );
+                        }
                     }
                 }
             }
@@ -610,13 +745,12 @@ mod imp {
 
             if max_new == 0 {
                 let ple_opt = self.gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?;
-                let _ = guard
-                    .session
-                    .step_token_argmax(cur_tok, ple_opt)
-                    .map_err(|_| CoreError::DeviceFault {
+                let _ = session.step_token_argmax(cur_tok, ple_opt).map_err(|_| {
+                    CoreError::DeviceFault {
                         device: DeviceId(0),
                         reason: "Gemma4 Metal frontier step failed",
-                    })?;
+                    }
+                })?;
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
                 return Ok(Qwen4GenerateReport {
                     prompt_tokens: prompt_ids.len(),
@@ -639,23 +773,20 @@ mod imp {
                 }
                 let ple_opt = self.gather_ple_one(ple_cache, reader, cur_tok, &mut ple_one)?;
                 let next_tok = if fast_gpu_argmax {
-                    let id = guard
-                        .session
-                        .step_token_argmax(cur_tok, ple_opt)
-                        .map_err(|_| CoreError::DeviceFault {
+                    let id = session.step_token_argmax(cur_tok, ple_opt).map_err(|_| {
+                        CoreError::DeviceFault {
                             device: DeviceId(0),
                             reason: "Gemma4 Metal step_token_argmax failed",
-                        })?;
+                        }
+                    })?;
                     TokenId(id)
                 } else {
-                    let mut logits =
-                        guard
-                            .session
-                            .step_token_logits(cur_tok, ple_opt)
-                            .map_err(|_| CoreError::DeviceFault {
-                                device: DeviceId(0),
-                                reason: "Gemma4 Metal step_token_logits failed",
-                            })?;
+                    let mut logits = session.step_token_logits(cur_tok, ple_opt).map_err(|_| {
+                        CoreError::DeviceFault {
+                            device: DeviceId(0),
+                            reason: "Gemma4 Metal step_token_logits failed",
+                        }
+                    })?;
                     apply_repetition_penalty(&mut logits, &generated, rep_penalty);
                     apply_presence_frequency_penalties(
                         &mut logits,
@@ -908,7 +1039,7 @@ mod tests {
                 rope_freq_base_swa: 10_000.0,
                 rope_freq_base_global: 1_000_000.0,
                 final_logit_softcapping: 30.0,
-                max_seq_len: 128,
+                max_seq_len: 512,
                 rope_freqs_global: None,
                 arch_params: Gemma4ArchParams::gemma4(),
             },

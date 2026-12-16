@@ -4,8 +4,9 @@
 
 use crate::metal_resident_1m::compute_yarn_inv_freqs_f32;
 
-/// Maximum prompt tokens processed in one batched GEMM prefill chunk.
-pub const GEMMA4_MAX_PREFILL_BATCH: usize = 8;
+/// Maximum prompt tokens processed in one batched GEMM prefill chunk (`256` tokens saturates all
+/// GPU cores on `BM=32/64` NAX / simdgroup GEMMs while staying well under the 50 ms cancel SLA).
+pub const GEMMA4_MAX_PREFILL_BATCH: usize = 256;
 
 /// Supported GGML quantization / dense storage kinds for Gemma 4 / Gemma 3 / HunYuanDense
 /// Metal resident matrices.

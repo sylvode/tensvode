@@ -1292,6 +1292,7 @@ fn handle_connection(
     security: &serve_security::ServeSecurityConfig,
     started_at: Instant,
 ) {
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
 
@@ -1532,13 +1533,16 @@ fn handle_connection(
                         while !stop_flag.load(Ordering::Acquire)
                             && !hb_cancel.load(Ordering::Acquire)
                         {
-                            for _ in 0..1000 {
+                            let wait_start = Instant::now();
+                            let keepalive_interval = Duration::from_secs(5);
+                            while wait_start.elapsed() < keepalive_interval {
                                 if stop_flag.load(Ordering::Acquire)
                                     || hb_cancel.load(Ordering::Acquire)
                                 {
                                     return;
                                 }
-                                std::thread::sleep(Duration::from_millis(5));
+                                let rem = keepalive_interval.saturating_sub(wait_start.elapsed());
+                                std::thread::park_timeout(rem.min(Duration::from_millis(250)));
                             }
                             if stop_flag.load(Ordering::Acquire)
                                 || hb_cancel.load(Ordering::Acquire)

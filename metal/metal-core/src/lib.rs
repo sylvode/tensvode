@@ -49,7 +49,8 @@ pub use tensvode_metal_kernels::metal_weight_repack::{
 pub use tensvode_metal_kernels::{
     GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4LayerUpload, Gemma4ModelUpload,
     Gemma4PrefixSnapshot, Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig,
-    MetalResidentGemma4Session, compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
+    Gemma4SlotFactory, MetalResidentGemma4Session, compute_gemma4_inv_freqs_f32,
+    validate_gemma4_upload,
 };
 pub use tensvode_metal_kernels::{
     KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,

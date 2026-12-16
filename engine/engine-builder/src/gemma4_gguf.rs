@@ -512,10 +512,32 @@ fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
 }
 
 /// Incremental UTF-8-safe streaming text emitter with stop-sequence holdback so multi-byte UTF-8
-/// byte-fallback tokens never emit split characters and stop sequences never leak to SSE clients.
+/// Returns the byte length of the longest trailing suffix of `s` that is a proper prefix of any
+/// configured stop sequence, so non-matching tokens flush immediately with zero artificial latency.
+fn partial_stop_suffix_len(s: &str, stops: &[String]) -> usize {
+    let sb = s.as_bytes();
+    let mut keep = 0_usize;
+    for stop in stops {
+        if stop.is_empty() {
+            continue;
+        }
+        let tb = stop.as_bytes();
+        let max_n = sb.len().min(tb.len().saturating_sub(1));
+        for n in (keep + 1..=max_n).rev() {
+            if s.is_char_boundary(sb.len() - n) && tb.starts_with(&sb[sb.len() - n..]) {
+                keep = n;
+                break;
+            }
+        }
+    }
+    keep
+}
+
+/// Incremental UTF-8 & stop-sequence-safe token byte emitter shared by CPU and Metal paths so
+/// byte-fallback tokens never emit split characters and stop sequences never leak to SSE clients
+/// without holding back ordinary non-matching tokens.
 pub(crate) struct StreamingUtf8Emitter {
     stop_sequences: Vec<String>,
-    holdback_bytes: usize,
     raw_bytes: Vec<u8>,
     emitted_len: usize,
     stopped_text: Option<String>,
@@ -523,15 +545,8 @@ pub(crate) struct StreamingUtf8Emitter {
 
 impl StreamingUtf8Emitter {
     pub(crate) fn new(stop_sequences: &[String]) -> Self {
-        let holdback_bytes = stop_sequences
-            .iter()
-            .map(String::len)
-            .max()
-            .unwrap_or(0)
-            .saturating_sub(1);
         Self {
             stop_sequences: stop_sequences.to_vec(),
-            holdback_bytes,
             raw_bytes: Vec::with_capacity(256),
             emitted_len: 0,
             stopped_text: None,
@@ -565,10 +580,8 @@ impl StreamingUtf8Emitter {
             return Ok(true);
         }
 
-        let safe_end = floor_char_boundary(
-            valid_str,
-            valid_str.len().saturating_sub(self.holdback_bytes),
-        );
+        let hold = partial_stop_suffix_len(valid_str, &self.stop_sequences);
+        let safe_end = floor_char_boundary(valid_str, valid_str.len().saturating_sub(hold));
         if safe_end > self.emitted_len {
             if let Some(cb) = on_delta.as_deref_mut() {
                 cb(&valid_str[self.emitted_len..safe_end])?;
