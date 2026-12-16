@@ -6,8 +6,10 @@
 pub mod sharded;
 pub use sharded::{
     CheckpointRestoreBinding, CheckpointShardEntry, CheckpointShardKind, CheckpointTopology,
-    DEFAULT_REQUIRED_SLOTS, SHARDED_MANIFEST_MAGIC, ShardedCheckpointManifest,
-    ShardedCheckpointState, hex_lower, sha256_bytes,
+    DEFAULT_REQUIRED_SLOTS, QuantCheckpointState, QuantOptimizer8BitMoments,
+    SHARDED_MANIFEST_MAGIC, ShardedCheckpointManifest, ShardedCheckpointState, TVCKPT17_MAGIC,
+    TVCKPT17_MANIFEST_FILE, Tvckpt17Manifest, Tvckpt17ShardEntry, hex_lower,
+    load_tvckpt17_verified, save_tvckpt17_atomic, sha256_bytes,
 };
 
 use std::collections::BTreeMap;

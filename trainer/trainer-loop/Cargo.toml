@@ -29,3 +29,4 @@ tensvode-trainer-checkpoint.workspace = true
 tensvode-trainer-config.workspace = true
 tensvode-trainer-metrics.workspace = true
 tensvode-trainer-rng.workspace = true
+tensvode-quant-recovery.workspace = true

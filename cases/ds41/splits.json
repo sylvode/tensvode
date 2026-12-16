@@ -1,0 +1,360 @@
+{
+  "schema": "tv-ds-splits/v1",
+  "family": "deepseek-v41-flash-1214",
+  "clustering_unit": "source_id",
+  "disjoint_enforced": true,
+  "forbidden_selection_splits": [
+    "sealed_holdout",
+    "sealed",
+    "holdout",
+    "test",
+    "blind"
+  ],
+  "holdout_exposure_exit_code": 32,
+  "domains": [
+    "chat",
+    "code",
+    "math",
+    "prose"
+  ],
+  "eval_protocol": {
+    "full_target_sequences_per_domain": 12,
+    "full_target_tokens_per_sequence": 1024,
+    "full_target_total_predictions": 49104,
+    "offline_ci_synthetic": true
+  },
+  "splits": {
+    "train": {
+      "role": "train",
+      "allowed_uses": [
+        "codebook_training",
+        "recovery_training",
+        "qat"
+      ],
+      "forbidden_uses": [
+        "final_blind_evaluation"
+      ],
+      "source_clusters": [
+        "src-train-chat-01",
+        "src-train-chat-02",
+        "src-train-code-01",
+        "src-train-code-02",
+        "src-train-math-01",
+        "src-train-math-02",
+        "src-train-prose-01",
+        "src-train-prose-02"
+      ],
+      "sample_count": 8,
+      "samples": [
+        {
+          "sample_id": "trn-chat-001",
+          "source_id": "src-train-chat-01",
+          "domain": "chat",
+          "text": "User: Summarize how sliding-window attention bounds memory growth during long conversations.\nAssistant: Sliding-window attention restricts each query token to a fixed recent ring buffer so per-layer KV memory remains constant with sequence length.",
+          "sha256": "c74c20dcc12067ee03503ebfa5e227966d3ffd6faf2fe05e4857fba41937b1c4"
+        },
+        {
+          "sample_id": "trn-chat-002",
+          "source_id": "src-train-chat-02",
+          "domain": "chat",
+          "text": "User: Why separate resident fixed weights from streamed SSD tables?\nAssistant: Fixed layers execute on every token while large sparse tables are accessed only on sparse hashed rows, so keeping dense projections resident eliminates per-token I/O stalls.",
+          "sha256": "8258a6214b4e395f5cd633ede34257a60356bf60e8c79558da846ad1a42d251a"
+        },
+        {
+          "sample_id": "trn-code-001",
+          "source_id": "src-train-code-01",
+          "domain": "code",
+          "text": "def binary_search(arr: list[int], target: int) -> int:\n    lo, hi = 0, len(arr) - 1\n    while lo <= hi:\n        mid = (lo + hi) // 2\n        if arr[mid] == target:\n            return mid\n        if arr[mid] < target:\n            lo = mid + 1\n        else:\n            hi = mid - 1\n    return -1\nassert binary_search([1, 3, 5, 7, 9], 7) == 3\nassert binary_search([1, 3, 5, 7, 9], 2) == -1",
+          "sha256": "7c69486fa7a0531445e420eb30dc25e938387a9353760273901cfa5247485c75"
+        },
+        {
+          "sample_id": "trn-code-002",
+          "source_id": "src-train-code-02",
+          "domain": "code",
+          "text": "def prefix_sums(xs: list[int]) -> list[int]:\n    out, acc = [], 0\n    for x in xs:\n        out.append(acc)\n        acc += x\n    return out\nassert prefix_sums([2, 3, 5]) == [0, 2, 5]",
+          "sha256": "e5f99d48547ff5aae0ecda250d8181c6b7f8e8d95ff987b9bd2b8c53c6521a50"
+        },
+        {
+          "sample_id": "trn-math-001",
+          "source_id": "src-train-math-01",
+          "domain": "math",
+          "text": "Problem: Compute the exact integer ceiling of 17.17 * 2^30.\nSolution: Multiply 1717 by 1,073,741,824 to obtain 1,843,614,711,808, then compute ceil(1843614711808 / 100) = 18,436,147,119.",
+          "sha256": "bcc28e2ab39d9af392b9ec9b76af0833fb06c52fe8cf4105a3c4d2e26e4f925f"
+        },
+        {
+          "sample_id": "trn-math-002",
+          "source_id": "src-train-math-02",
+          "domain": "math",
+          "text": "Problem: Show that H_4 / 2 is self-inverse.\nSolution: Every pair of distinct rows in H_4 has inner product 0 and every row has squared norm 4, so (H_4 / 2)^2 = I_4.",
+          "sha256": "7c76d85251d6c670fba3cf8ef995b02df2af721d9f28d27d6438d72881ec9821"
+        },
+        {
+          "sample_id": "trn-prose-001",
+          "source_id": "src-train-prose-01",
+          "domain": "prose",
+          "text": "The observatory archive recorded barometer readings every six hours across four coastal stations, preserving continuous weather series through seasonal gales and calm winter mornings.",
+          "sha256": "8ae84acbf0cfe92a9eb096f46e893fa05d0599bc036840b18c85d37b4e3d46ab"
+        },
+        {
+          "sample_id": "trn-prose-002",
+          "source_id": "src-train-prose-02",
+          "domain": "prose",
+          "text": "Before steel bridges spanned the estuary, timber ferries crossed on slack tide, relying on brass bell signals whenever harbor fog obscured the stone jetty.",
+          "sha256": "e4642f3556e385791cf710c63c62329ae1fd8c8a54b383778764b0db15fcb5b2"
+        }
+      ],
+      "split_sha256": "ea4f798e3f3853be5979eecd909226951a21546653d2b0fcabc8c4a7614c7812"
+    },
+    "calib": {
+      "role": "calibration",
+      "allowed_uses": [
+        "ptq_activation_moments",
+        "awq_channel_scales",
+        "gptq_hessian",
+        "ldlq_hessian",
+        "routing_frequency_audit"
+      ],
+      "forbidden_uses": [
+        "model_selection",
+        "final_blind_evaluation"
+      ],
+      "source_clusters": [
+        "src-calib-chat-01",
+        "src-calib-chat-02",
+        "src-calib-code-01",
+        "src-calib-code-02",
+        "src-calib-math-01",
+        "src-calib-math-02",
+        "src-calib-prose-01",
+        "src-calib-prose-02"
+      ],
+      "sample_count": 8,
+      "samples": [
+        {
+          "sample_id": "cal-chat-001",
+          "source_id": "src-calib-chat-01",
+          "domain": "chat",
+          "text": "User: Explain why route weights must multiply expert activations before down-projection quantization.\nAssistant: Multiplying before down-projection shifts the dynamic activation group scale exponent, keeping power-of-two quantization aligned with the native forward pass.",
+          "sha256": "f816d2b2e42deae77e2366583b61710055ef2ef9c2040ab756f7bc2915a6b604"
+        },
+        {
+          "sample_id": "cal-chat-002",
+          "source_id": "src-calib-chat-02",
+          "domain": "chat",
+          "text": "User: What happens when a cold expert receives zero calibration hits?\nAssistant: Assigning zero loss would push it to the lowest bit rate; instead it receives the layer p90 conservative sensitivity prior.",
+          "sha256": "40b1910c870952bd3c5dc65475e62c02edeb4a1f3691e758f3d7bc9e5e52f4bd"
+        },
+        {
+          "sample_id": "cal-code-001",
+          "source_id": "src-calib-code-01",
+          "domain": "code",
+          "text": "def rne_half_even(x: float) -> int:\n    return round(x)\nassert rne_half_even(2.5) == 2\nassert rne_half_even(3.5) == 4",
+          "sha256": "c7cf466f6df186a2490308308f9ca14f888aafc7121c976f563206f82be638f8"
+        },
+        {
+          "sample_id": "cal-code-002",
+          "source_id": "src-calib-code-02",
+          "domain": "code",
+          "text": "def decode_ue8m0(u: int) -> float:\n    assert 0 <= u < 255\n    return float(2.0 ** (u - 127))\nassert decode_ue8m0(127) == 1.0\nassert decode_ue8m0(128) == 2.0",
+          "sha256": "22ac35384e80d9bde2cc6992d053e30b79dc4c5570917d819e7a103552370433"
+        },
+        {
+          "sample_id": "cal-math-001",
+          "source_id": "src-calib-math-01",
+          "domain": "math",
+          "text": "Problem: For a 4-point Hadamard butterfly on c = (3, -1, 2, 0), compute w = H_4 c.\nSolution: t = (2, 4, 2, 2), giving w = (4, 6, 0, 2) and (4 + 6 + 0 + 2) / 4 = 3.",
+          "sha256": "aec65839673946f5b09a567bdc0025ca2924425bbb244532b6f7e1fdbe312b35"
+        },
+        {
+          "sample_id": "cal-math-002",
+          "source_id": "src-calib-math-02",
+          "domain": "math",
+          "text": "Problem: How many complete 264-byte rows fit inside a 16,384-byte page?\nSolution: floor(16384 / 264) = 62 rows using 16,368 bytes, leaving 16 zero-padded tail bytes.",
+          "sha256": "0f3819df876dacdabc6c8f5744d36ed8c4dce3bc2065b4d009d1c0a01c3cf1d7"
+        },
+        {
+          "sample_id": "cal-prose-001",
+          "source_id": "src-calib-prose-01",
+          "domain": "prose",
+          "text": "Botanical illustrators in the nineteenth century mixed mineral pigments with gum arabic to capture the translucent veins of alpine saxifrages collected above the snowline.",
+          "sha256": "19ef5c3dda9f4b7189a01fd7975f16c854baf20f67fa7c0a0d1a3cf8cad546a7"
+        },
+        {
+          "sample_id": "cal-prose-002",
+          "source_id": "src-calib-prose-02",
+          "domain": "prose",
+          "text": "After the canal locks were widened in spring, grain barges moved twice as much barley from inland mills to the port granaries before autumn frost.",
+          "sha256": "d303ad193df1f86ae5a1c2d831235c8f21e14f6ebfb35e659a7c2322a69e2531"
+        }
+      ],
+      "split_sha256": "8db022c9af98b1dc06fd040696136d55e624dc72c430255ec002c5498f591e94"
+    },
+    "dev_select": {
+      "role": "dev",
+      "allowed_uses": [
+        "mckp_budget_selection",
+        "early_stopping",
+        "ablation_comparison",
+        "subprocess_recovery_eval"
+      ],
+      "forbidden_uses": [
+        "final_blind_evaluation"
+      ],
+      "source_clusters": [
+        "src-dev-chat-01",
+        "src-dev-chat-02",
+        "src-dev-code-01",
+        "src-dev-code-02",
+        "src-dev-math-01",
+        "src-dev-math-02",
+        "src-dev-prose-01",
+        "src-dev-prose-02"
+      ],
+      "sample_count": 8,
+      "samples": [
+        {
+          "sample_id": "dev-chat-001",
+          "source_id": "src-dev-chat-01",
+          "domain": "chat",
+          "text": "User: Compare 4 KiB and 16 KiB Engram page sizes for SSD streaming.\nAssistant: 4 KiB lowers worst-case 48-read amplification to 192 KiB with a 1.526 GiB leaf table, whereas 16 KiB matches Apple Silicon bytesNoCopy alignment with a 378.04 MiB resident leaf table.",
+          "sha256": "723eae31f46699614424cba2d6c35c5fce1265886d358542a78ee914d3d2b87b"
+        },
+        {
+          "sample_id": "dev-chat-002",
+          "source_id": "src-dev-chat-02",
+          "domain": "chat",
+          "text": "User: Why reject literal control tokens inside user prompts?\nAssistant: Encoding user text through a literal vocabulary span prevents prompt injection of system delimiters or out-of-bounds image markers.",
+          "sha256": "bf3f375f3f70163d8a439712ef374e8e764b40ca49f3b147d5d96613bfcf087e"
+        },
+        {
+          "sample_id": "dev-code-001",
+          "source_id": "src-dev-code-01",
+          "domain": "code",
+          "text": "def hadamard4(c: tuple[int, int, int, int]) -> tuple[int, int, int, int]:\n    t0, t1 = c[0] + c[1], c[0] - c[1]\n    t2, t3 = c[2] + c[3], c[2] - c[3]\n    return (t0 + t2, t1 + t3, t0 - t2, t1 - t3)\nassert hadamard4((3, -1, 2, 0)) == (4, 6, 0, 2)",
+          "sha256": "7b5010ce4c0fe1cfd7a9c5a82e3d7cdba18b207757f9ba4e694ef3ff0bd123c0"
+        },
+        {
+          "sample_id": "dev-code-002",
+          "source_id": "src-dev-code-02",
+          "domain": "code",
+          "text": "def clamp_swiglu_pair(g: float, u: float, lim: float = 10.0) -> tuple[float, float]:\n    return (min(g, lim), max(-lim, min(u, lim)))\nassert clamp_swiglu_pair(-25.0, -25.0) == (-25.0, -10.0)\nassert clamp_swiglu_pair(15.0, 15.0) == (10.0, 10.0)",
+          "sha256": "f8266ff3648924a3df4302879392fc0b330a33a4da0077ef5f7af33acef7cb6b"
+        },
+        {
+          "sample_id": "dev-math-001",
+          "source_id": "src-dev-math-01",
+          "domain": "math",
+          "text": "Problem: Evaluate the total number of routed expert scalars in 40 layers with 384 experts, 3 projections, hidden 5120, intermediate 2304.\nSolution: 40 * 384 * 3 * 5120 * 2304 = 543,581,798,400 scalars.",
+          "sha256": "49deb0be9aaae45ec9871e7edb89cfa1340171678405833f2d09f36892df917a"
+        },
+        {
+          "sample_id": "dev-math-002",
+          "source_id": "src-dev-math-02",
+          "domain": "math",
+          "text": "Problem: Compute the exact 96 GiB byte ceiling and the deficit of 103,085,475,759 bytes.\nSolution: 96 * 2^30 = 103,079,215,104 bytes; 103,085,475,759 - 103,079,215,104 = 6,260,655 bytes.",
+          "sha256": "627d565b53d98e85430125ae5d489d3c6a4d67af6d9e601d9b88d06dd0b72bff"
+        },
+        {
+          "sample_id": "dev-prose-001",
+          "source_id": "src-dev-prose-01",
+          "domain": "prose",
+          "text": "Surveyors triangulated the limestone ridge from three copper bench marks hammered into granite outcrops, correcting their angles for morning refraction across the valley.",
+          "sha256": "e6a60c15854f89170b7e3edf4f7cb51cd91ea77bdcafd810540d60cd849ba2f0"
+        },
+        {
+          "sample_id": "dev-prose-002",
+          "source_id": "src-dev-prose-02",
+          "domain": "prose",
+          "text": "Clockmakers balanced long-case pendulums with mercury-filled glass cylinders so thermal expansion of the steel rod was offset by upward expansion of the liquid column.",
+          "sha256": "074976db7c1af4e64218a51e61fadbfc82e1451f6b584d81f9441315596f0050"
+        }
+      ],
+      "split_sha256": "5a972d0885fd916e2c854270ba7f376c3d51c59cf9b42c8dd6e68065b8477914"
+    },
+    "sealed_holdout": {
+      "role": "sealed",
+      "allowed_uses": [
+        "single_final_pre_release_blind_eval"
+      ],
+      "forbidden_uses": [
+        "training",
+        "calibration",
+        "codebook_training",
+        "mckp_budget_selection",
+        "early_stopping",
+        "hyperparameter_tuning"
+      ],
+      "source_clusters": [
+        "src-holdout-chat-01",
+        "src-holdout-chat-02",
+        "src-holdout-code-01",
+        "src-holdout-code-02",
+        "src-holdout-math-01",
+        "src-holdout-math-02",
+        "src-holdout-prose-01",
+        "src-holdout-prose-02"
+      ],
+      "sample_count": 8,
+      "samples": [
+        {
+          "sample_id": "hld-chat-001",
+          "source_id": "src-holdout-chat-01",
+          "domain": "chat",
+          "text": "User: What guarantees that a Delta package materialization matches a direct Standalone build?\nAssistant: Materialization walks the parent chain, deduplicates verified segments, and asserts identical logical binding_id and forward outputs after removing the parent directory.",
+          "sha256": "87a17eb7b9da598b8ce31bd96d157be8293a922aa5a7fa2f26d0acc78727ba89"
+        },
+        {
+          "sample_id": "hld-chat-002",
+          "source_id": "src-holdout-chat-02",
+          "domain": "chat",
+          "text": "User: How does two-phase batching avoid stalling GPU decode during SSD reads?\nAssistant: Phase A deduplicates and verifies NVMe pages outside the GPU coordinator lock, and Phase B enters the shared-weight batch dispatch only after page leases are ready.",
+          "sha256": "56f0be83f88899db631d00cf8a50bf63e97ad88046f6c9c58b122dc62d368a70"
+        },
+        {
+          "sample_id": "hld-code-001",
+          "source_id": "src-holdout-code-01",
+          "domain": "code",
+          "text": "def pack_lsb0(codes: list[int], width: int) -> bytes:\n    acc, bits, out = 0, 0, bytearray()\n    mask = (1 << width) - 1\n    for c in codes:\n        acc |= (c & mask) << bits\n        bits += width\n        while bits >= 8:\n            out.append(acc & 0xFF)\n            acc >>= 8\n            bits -= 8\n    if bits:\n        out.append(acc & 0xFF)\n    return bytes(out)\nassert pack_lsb0([0, 1, 2, 63], 6).hex() == \"4020fc\"",
+          "sha256": "8be09a3f48817be4c30106d8ef865b7ffabe6612c2f87252b0453633bee53cc7"
+        },
+        {
+          "sample_id": "hld-code-002",
+          "source_id": "src-holdout-code-02",
+          "domain": "code",
+          "text": "def is_prime(n: int) -> bool:\n    if n < 2 or n % 2 == 0:\n        return n == 2\n    d = 3\n    while d * d <= n:\n        if n % d == 0:\n            return False\n        d += 2\n    return True\nassert is_prime(16000057) and is_prime(16000889)",
+          "sha256": "53e8dbe1f69964d2d03e6aabdb7658a4684a1203687b1d2745dc9e6f2a6100f4"
+        },
+        {
+          "sample_id": "hld-math-001",
+          "source_id": "src-holdout-math-01",
+          "domain": "math",
+          "text": "Problem: Given 4,246,732,800 groups and one 4-byte rank entry per 512 groups, compute the exact rank index byte size.\nSolution: 4,246,732,800 / 512 = 8,294,400 rank blocks; 8,294,400 * 4 = 33,177,600 bytes.",
+          "sha256": "51f6d9b829ba8a84325141c3830d7b88e08158230fd7dd0a8ee4330ce5ffaac8"
+        },
+        {
+          "sample_id": "hld-math-002",
+          "source_id": "src-holdout-math-02",
+          "domain": "math",
+          "text": "Problem: Decode MXFP4 byte 0xD5 with UE8M0 scale u = 128.\nSolution: Scale is 2^(128-127) = 2.0. Low nibble 0x5 gives +3.0 * 2.0 = +6.0; high nibble 0xD gives -3.0 * 2.0 = -6.0.",
+          "sha256": "561d77da5d8f225de601396d458f0c56ed74e62678857ac9a43982084f7679b0"
+        },
+        {
+          "sample_id": "hld-prose-001",
+          "source_id": "src-holdout-prose-01",
+          "domain": "prose",
+          "text": "Deep ocean moorings suspended acoustic transponders two kilometers below the thermocline, logging current reversals along the continental slope for fourteen consecutive months.",
+          "sha256": "a3816ce27956e7dd39d36b1ceb7600f8b7f755564bc15f0a9bfde16a5566f415"
+        },
+        {
+          "sample_id": "hld-prose-002",
+          "source_id": "src-holdout-prose-02",
+          "domain": "prose",
+          "text": "Archivists stabilized iron-gall ink manuscripts in low-humidity vaults, photographing watermarks with transmitted green light before rebinding the fragile rag-paper signatures.",
+          "sha256": "ed4f4319b923b46f27ca1bb16e3ea1cc66478d7a3cc52336bdffbc750d71215e"
+        }
+      ],
+      "split_sha256": "9e2c27cdecff204d268390a6fac1d12c18a17347a9a3e0cfc2e1b8c439f9ec02"
+    }
+  },
+  "split_policy_sha256": "a034ae1aefacadddeeb48135c9a9023315b8dcabc420e9e2f42b3624a33aced3"
+}

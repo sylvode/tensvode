@@ -58,16 +58,14 @@ pub fn content_sha256_with_sidecar(path: &Path) -> CoreResult<(u64, String)> {
         .map_or((0_u64, 0_u32), |d| (d.as_secs(), d.subsec_nanos()));
 
     let sidecar = sidecar_path_for(path);
-    if let Ok(raw) = fs::read_to_string(&sidecar) {
-        if let Some((cached_len, cached_secs, cached_nanos, cached_hex)) = parse_sidecar(&raw) {
-            if cached_len == file_len
-                && cached_secs == mtime_secs
-                && cached_nanos == mtime_nanos
-                && hex_decode_exact::<32>(&cached_hex).is_ok()
-            {
-                return Ok((file_len, cached_hex));
-            }
-        }
+    if let Ok(raw) = fs::read_to_string(&sidecar)
+        && let Some((cached_len, cached_secs, cached_nanos, cached_hex)) = parse_sidecar(&raw)
+        && cached_len == file_len
+        && cached_secs == mtime_secs
+        && cached_nanos == mtime_nanos
+        && hex_decode_exact::<32>(&cached_hex).is_ok()
+    {
+        return Ok((file_len, cached_hex));
     }
 
     let (read_len, digest) = sha256_file(path)

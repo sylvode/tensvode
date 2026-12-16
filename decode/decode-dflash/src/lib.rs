@@ -3,11 +3,16 @@
 
 pub mod draft_loader;
 pub mod draft_weights;
+pub mod quant_draft_commit;
 
 pub use draft_loader::{DFLASH2_ARCHITECTURE, DFlash2DraftSpec, DFlash2ParallelDrafter};
 pub use draft_weights::{
     DFlash2CandidateSelector, DFlash2ConvMixingWeights, DFlash2DraftLayerWeights,
     DFlash2DraftModelRuntime,
+};
+pub use quant_draft_commit::{
+    DraftCommitSpec, DraftVerifyCase, DraftVerifyOutcome, verify_and_commit_draft_prefix,
+    verify_dflash_proposal, verify_fused_dflash_proposal,
 };
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
@@ -371,7 +376,7 @@ mod tests {
             let remaining = total_steps - emitted.len();
             let width = remaining.min(6);
             // MTP first token matches target on even rounds, mismatches on odd rounds.
-            let mtp_tok = if (pos % 2) == 0 {
+            let mtp_tok = if pos.is_multiple_of(2) {
                 k0_baseline[pos]
             } else {
                 TokenId((k0_baseline[pos].0 + 1) % 8)

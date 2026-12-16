@@ -790,7 +790,10 @@ fn validate_spec_dimensions(spec: &DFlash2DraftSpec) -> CoreResult<()> {
             "DFlash2DraftSpec dimensions, block_size, and selector parameters must be > 0",
         ));
     }
-    if spec.num_attention_heads % spec.num_key_value_heads != 0 {
+    if !spec
+        .num_attention_heads
+        .is_multiple_of(spec.num_key_value_heads)
+    {
         return Err(CoreError::Config(
             "DFlash2DraftSpec num_attention_heads must be divisible by num_key_value_heads",
         ));
@@ -811,7 +814,7 @@ fn validate_spec_dimensions(spec: &DFlash2DraftSpec) -> CoreResult<()> {
 fn compute_conv_dims(spec: &DFlash2DraftSpec) -> Option<(usize, usize)> {
     if spec.conv_kernel_size == 0
         || spec.conv_group_size == 0
-        || spec.hidden_size % spec.conv_group_size != 0
+        || !spec.hidden_size.is_multiple_of(spec.conv_group_size)
     {
         return None;
     }

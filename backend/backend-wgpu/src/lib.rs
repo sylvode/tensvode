@@ -1,6 +1,13 @@
 //! `tensvode-backend-wgpu` — WebGPU WGSL reserved backend adapter.
 //! Compiles with zero external `wgpu` crate/SDK dependency and enforces WebGPU storage buffer limit checks.
 
+pub mod quant_subset;
+
+pub use quant_subset::{
+    WgpuQuantGateReport, WgpuQuantSubsetDispatcher, WgpuQuantSubsetOutcome,
+    WgpuQueueCallbackReceipt,
+};
+
 use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
 use tensvode_backend_device::{
     BackendKind, CapabilityMaturityTier, DeviceDescriptor, OrthogonalCapabilityAxes,

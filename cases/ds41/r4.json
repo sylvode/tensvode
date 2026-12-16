@@ -1,0 +1,25 @@
+{
+  "schema": "tv-ds-profile/v1",
+  "family": "deepseek-v41-flash-1214",
+  "candidate": "R4",
+  "source": "ds-base",
+  "editable_roles": ["routed.gate", "routed.up", "routed.down"],
+  "other_roles": "preserve_source",
+  "codec": "tv.ds_ih4_swar_v1",
+  "comparison_codec": "tv.ds_pair_v1",
+  "rates_bpw": [0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5],
+  "hadamard_block": 128,
+  "index_bpw_ceiling": {"numerator": 115, "denominator": 100},
+  "activation": "a8_hadamard",
+  "residency": {
+    "engram": "ssd",
+    "engram_page_bytes": 16384,
+    "routed": "resident",
+    "kv": "resident"
+  },
+  "constraints": {
+    "preserve_router_k": true,
+    "allow_requantize": true
+  },
+  "release_scope": "research"
+}

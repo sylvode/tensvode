@@ -5,7 +5,10 @@
 //! modular supernet joint optimization (`B1.06`).
 
 pub mod amp_txn;
+#[allow(clippy::collapsible_if)]
 pub mod modular_loop;
+pub mod quant_recovery_driver;
+#[allow(clippy::collapsible_if)]
 pub mod recovery_loop;
 
 pub use amp_txn::{
@@ -13,6 +16,11 @@ pub use amp_txn::{
 };
 pub use modular_loop::{
     ActiveSubnetConfig, ModularStage, ModularStepReceipt, ModularSupernetTrainer, SupernetParamRole,
+};
+pub use quant_recovery_driver::{
+    MAX_V100_RECOVERY_SECS, QuantRecoveryTrainConfig, QuantRecoveryTrainOutcome,
+    RecoveryTimeoutCleanupGuard, SupernetHandoffDriver, run_four_arm_recovery_comparison,
+    run_quant_recovery_qat_training,
 };
 pub use recovery_loop::{
     DeliveryQuantFormat, RecoveryEvalReceipt, RecoveryRunOutcome, RecoveryStage,

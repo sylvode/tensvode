@@ -351,6 +351,7 @@ fn write_complete_gguf(
                 }
             }
             SupportedModelFamily::Qwen3MoE
+            | SupportedModelFamily::DeepSeekV41Flash
             | SupportedModelFamily::Mixtral
             | SupportedModelFamily::Inkling2 => {
                 w.add_f32_tensor(
@@ -403,9 +404,13 @@ fn write_complete_gguf(
                 .unwrap();
             }
             SupportedModelFamily::Qwen2
+            | SupportedModelFamily::Qwen35
             | SupportedModelFamily::Llama3
+            | SupportedModelFamily::Gemma4
             | SupportedModelFamily::Gemma3
+            | SupportedModelFamily::HunYuanDense
             | SupportedModelFamily::Mistral
+            | SupportedModelFamily::SenseNovaLoop
             | SupportedModelFamily::Unknown => {
                 w.add_f32_tensor(
                     format!("{p}.attn_q.weight"),
@@ -750,7 +755,9 @@ fn build_complete_hf_tensors(
                     ));
                 }
             }
-            SupportedModelFamily::Qwen3MoE | SupportedModelFamily::Inkling2 => {
+            SupportedModelFamily::Qwen3MoE
+            | SupportedModelFamily::DeepSeekV41Flash
+            | SupportedModelFamily::Inkling2 => {
                 t.push((
                     format!("model.layers.{l}.self_attn.q_proj.weight"),
                     vec![q_out, hidden],
@@ -787,9 +794,13 @@ fn build_complete_hf_tensors(
                 }
             }
             SupportedModelFamily::Qwen2
+            | SupportedModelFamily::Qwen35
             | SupportedModelFamily::Llama3
+            | SupportedModelFamily::Gemma4
             | SupportedModelFamily::Gemma3
+            | SupportedModelFamily::HunYuanDense
             | SupportedModelFamily::Mistral
+            | SupportedModelFamily::SenseNovaLoop
             | SupportedModelFamily::NemotronH
             | SupportedModelFamily::Unknown => {
                 t.push((
@@ -827,9 +838,9 @@ fn build_complete_hf_tensors(
 }
 
 #[test]
-fn list_supported_families_covers_all_10_families_with_1m_baseline() {
+fn list_supported_families_covers_all_15_families_with_1m_baseline() {
     let catalog = list_supported_families();
-    assert_eq!(catalog.len(), 10);
+    assert_eq!(catalog.len(), 15);
     for e in &catalog {
         assert_eq!(e.baseline_context_tokens, 1_048_576);
         assert!(e.supports_inspect && e.supports_1m_rope_yarn);
@@ -837,7 +848,7 @@ fn list_supported_families_covers_all_10_families_with_1m_baseline() {
     let doc = parse_json_doc(&supported_families_to_canonical_json()).unwrap();
     assert_eq!(
         doc.get("family_count").and_then(DocValue::as_usize),
-        Some(10)
+        Some(15)
     );
 }
 
@@ -1261,8 +1272,7 @@ fn tv19_single_deleted_tensor_and_corrupted_shape_fail_with_exact_localization()
     let d1 = base.join("drop_exp3_w2");
     write_hf_dir(&d1, cfg, &drop_exp);
     let r1 = auto_adapt_model_path(&d1).unwrap();
-    assert!(!r1.preflight_ok);
-    assert_eq!(r1.readiness, ArtifactReadiness::MetadataOnly);
+    assert!(!r1.preflight_ok && r1.readiness == ArtifactReadiness::MetadataOnly);
     assert!(
         r1.missing_tensors
             .iter()
@@ -1281,8 +1291,7 @@ fn tv19_single_deleted_tensor_and_corrupted_shape_fail_with_exact_localization()
     let d2 = base.join("bad_k_shape");
     write_hf_dir(&d2, cfg, &bad_shape);
     let r2 = auto_adapt_model_path(&d2).unwrap();
-    assert!(!r2.preflight_ok);
-    assert_eq!(r2.readiness, ArtifactReadiness::MetadataOnly);
+    assert!(!r2.preflight_ok && r2.readiness == ArtifactReadiness::MetadataOnly);
     assert!(
         r2.missing_tensors
             .iter()
@@ -1298,8 +1307,7 @@ fn tv19_single_deleted_tensor_and_corrupted_shape_fail_with_exact_localization()
     let d3 = base.join("missing_lm_untied");
     write_hf_dir(&d3, cfg, &no_lm);
     let r3 = auto_adapt_model_path(&d3).unwrap();
-    assert!(!r3.preflight_ok);
-    assert!(r3.missing_tensors.iter().any(|m| m.contains("lm_head")));
+    assert!(!r3.preflight_ok && r3.missing_tensors.iter().any(|m| m.contains("lm_head")));
 
     let cfg_tied = r#"{"model_type":"mixtral","hidden_size":32,"num_hidden_layers":2,"vocab_size":16,"num_attention_heads":4,"num_key_value_heads":2,"num_local_experts":4,"num_experts_per_tok":2,"tie_word_embeddings":true}"#;
     let d4 = base.join("legit_tied_lm");
@@ -1372,12 +1380,10 @@ fn tv13_family_auto_adapter_matches_qwen4_strict_preflight_and_open_on_hc_and_gd
     ] {
         let mut_path = base.join(format!("drop_{}.gguf", drop_name.replace('.', "_")));
         clone_without(drop_name, &mut_path);
-
         let adapt = auto_adapt_model_path(&mut_path).unwrap();
         let pre = preflight_qwen4_gguf_strict(&mut_path);
         let open =
             Qwen4ExpGgufEngine::open_with_mode_strict_cpu(&mut_path, Qwen4MemoryMode::FullResident);
-
         assert!(
             !adapt.preflight_ok && adapt.readiness == ArtifactReadiness::MetadataOnly,
             "adapter must reject missing `{drop_name}`, got preflight_ok={} readiness={:?}",

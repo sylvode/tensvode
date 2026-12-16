@@ -395,10 +395,10 @@ impl ComponentCutValidator {
         if !cut.target_layers.is_empty() {
             let layer_set: BTreeSet<usize> = cut.target_layers.iter().copied().collect();
             for node in &spec.nodes {
-                if let Some(l) = node.physical_layer {
-                    if layer_set.contains(&l) {
-                        selected_set.insert(node.stable_id.clone());
-                    }
+                if let Some(l) = node.physical_layer
+                    && layer_set.contains(&l)
+                {
+                    selected_set.insert(node.stable_id.clone());
                 }
             }
         }

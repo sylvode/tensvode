@@ -1,6 +1,7 @@
 //! `SurgeryMap`, multi-round source-ID composition, and pre-selection masked
-//! routing (`softmax_first` and `sigmoid_bias`) with canonical ascending
-//! original source-ID tie-breaking (`A2.05`).
+//! routing (`softmax_first`, `sigmoid_bias`, and DeepSeek-V4.1 dual-bias
+//! `sqrtsoftplus`) with canonical ascending original source-ID tie-breaking
+//! (`A2.05`, `DS.1`, `Q16`, `Q68`).
 
 use std::collections::BTreeSet;
 use tensvode_core_error::{CoreError, CoreResult};
@@ -482,6 +483,190 @@ fn sigmoid_bias_canonical(
         .collect())
 }
 
+/// Default unbiased routing weight scale for DeepSeek-V4.1 `sqrtsoftplus` routing (`DS.3`).
+pub const DS41_SQRT_SOFTPLUS_DEFAULT_SCALE: f32 = 1.5;
+
+/// Stabilization epsilon added to unbiased score denominator in DeepSeek-V4.1 `sqrtsoftplus` routing.
+pub const DS41_SQRT_SOFTPLUS_EPS: f64 = 1e-20;
+
+/// Pre-selection masked DeepSeek-V4.1 dual-bias `sqrtsoftplus` routing over full parent logits
+/// (`len == surgery.e_original`) (`DS.1`, `DS.3`, `Q16`, `Q68`).
+///
+/// 1. Computes FP32 `z = logit / gate_temp` and overflow-safe `s_e = sqrt(softplus(z))`
+///    where `softplus(z) = z.max(0.0) + (-z.abs()).exp().ln_1p()`.
+/// 2. Selects `b_e = bias_vl[orig_id]` when `image_mask` is `true` (requiring `bias_vl.is_some()`),
+///    otherwise `bias[orig_id]`.
+/// 3. Masks eliminated experts to `-inf` BEFORE top-k selection, sorts surviving experts by
+///    `s_e + b_e` descending with strict ascending `orig_id` tie-breaking, and takes `top_k = surgery.k`.
+/// 4. Computes unbiased weights `w_i = scale * s_{e_i} / (sum(s_{e_j}) + 1e-20)` (default `scale = 1.5`),
+///    NEVER including `b_e` in numerator or denominator.
+#[allow(clippy::too_many_arguments)]
+pub fn route_masked_sqrtsoftplus_bias(
+    full_logits: &[f32],
+    bias: &[f32],
+    bias_vl: Option<&[f32]>,
+    image_mask: bool,
+    gate_temp: f32,
+    scale: f32,
+    surgery: &SurgeryMap,
+) -> CoreResult<Vec<(usize, f32)>> {
+    surgery.validate()?;
+    if full_logits.len() != surgery.e_original || bias.len() != surgery.e_original {
+        return Err(CoreError::InvalidLayout(
+            "route_masked_sqrtsoftplus_bias logits or bias length mismatch with e_original",
+        ));
+    }
+    if let Some(bvl) = bias_vl
+        && bvl.len() != surgery.e_original
+    {
+        return Err(CoreError::InvalidLayout(
+            "route_masked_sqrtsoftplus_bias bias_vl length mismatch with e_original",
+        ));
+    }
+    if !gate_temp.is_finite() || gate_temp <= 0.0 {
+        return Err(CoreError::Config(
+            "route_masked_sqrtsoftplus_bias requires finite positive gate_temp",
+        ));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(CoreError::Config(
+            "route_masked_sqrtsoftplus_bias requires finite positive scale",
+        ));
+    }
+    let active_bias = if image_mask {
+        bias_vl.ok_or(CoreError::Config(
+            "route_masked_sqrtsoftplus_bias requires bias_vl when image_mask is true",
+        ))?
+    } else {
+        bias
+    };
+
+    let mut surviving: Vec<(usize, f32, f32)> = Vec::with_capacity(surgery.new_to_old.len());
+    for orig_id in 0..surgery.e_original {
+        if surgery.old_to_new[orig_id].is_some() {
+            let l = full_logits[orig_id];
+            let b = active_bias[orig_id];
+            if !l.is_finite() || !b.is_finite() {
+                return Err(CoreError::NumericalFault(
+                    "non-finite logit or bias on surviving expert in route_masked_sqrtsoftplus_bias",
+                ));
+            }
+            surviving.push((orig_id, l, b));
+        } else {
+            let _masked = f32::NEG_INFINITY;
+        }
+    }
+    sqrtsoftplus_bias_canonical(&surviving, gate_temp, scale, surgery.k)
+}
+
+/// Physical compact DeepSeek-V4.1 dual-bias `sqrtsoftplus` routing over retained logits
+/// (`len == surgery.retained_count()`), guaranteed bit-for-bit identical to
+/// [`route_masked_sqrtsoftplus_bias`] regardless of physical slot permutation (`DS.1`, `Q16`, `Q68`).
+#[allow(clippy::too_many_arguments)]
+pub fn route_physical_sqrtsoftplus_bias(
+    compact_logits: &[f32],
+    compact_bias: &[f32],
+    compact_bias_vl: Option<&[f32]>,
+    image_mask: bool,
+    gate_temp: f32,
+    scale: f32,
+    surgery: &SurgeryMap,
+) -> CoreResult<Vec<(usize, f32)>> {
+    surgery.validate()?;
+    let retained = surgery.new_to_old.len();
+    if compact_logits.len() != retained || compact_bias.len() != retained {
+        return Err(CoreError::InvalidLayout(
+            "route_physical_sqrtsoftplus_bias compact length mismatch with retained count",
+        ));
+    }
+    if let Some(bvl) = compact_bias_vl
+        && bvl.len() != retained
+    {
+        return Err(CoreError::InvalidLayout(
+            "route_physical_sqrtsoftplus_bias compact bias_vl length mismatch with retained count",
+        ));
+    }
+    if !gate_temp.is_finite() || gate_temp <= 0.0 {
+        return Err(CoreError::Config(
+            "route_physical_sqrtsoftplus_bias requires finite positive gate_temp",
+        ));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(CoreError::Config(
+            "route_physical_sqrtsoftplus_bias requires finite positive scale",
+        ));
+    }
+    let active_bias = if image_mask {
+        compact_bias_vl.ok_or(CoreError::Config(
+            "route_physical_sqrtsoftplus_bias requires compact_bias_vl when image_mask is true",
+        ))?
+    } else {
+        compact_bias
+    };
+
+    let mut surviving: Vec<(usize, f32, f32)> = Vec::with_capacity(retained);
+    for slot in 0..retained {
+        let l = compact_logits[slot];
+        let b = active_bias[slot];
+        if !l.is_finite() || !b.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite compact logit or bias in route_physical_sqrtsoftplus_bias",
+            ));
+        }
+        surviving.push((surgery.new_to_old[slot], l, b));
+    }
+    surviving.sort_unstable_by_key(|&(orig_id, _, _)| orig_id);
+    sqrtsoftplus_bias_canonical(&surviving, gate_temp, scale, surgery.k)
+}
+
+fn sqrtsoftplus_bias_canonical(
+    surviving_asc: &[(usize, f32, f32)],
+    gate_temp: f32,
+    scale: f32,
+    k: usize,
+) -> CoreResult<Vec<(usize, f32)>> {
+    if surviving_asc.len() < k || k == 0 {
+        return Err(CoreError::Config(
+            "surviving expert count smaller than top-k",
+        ));
+    }
+    let mut scored: Vec<(usize, f64, f64)> = Vec::with_capacity(surviving_asc.len());
+    for &(orig_id, logit, bias) in surviving_asc {
+        let z = logit / gate_temp;
+        if !z.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "scaled logit (logit / gate_temp) overflowed FP32",
+            ));
+        }
+        let z64 = f64::from(z);
+        let softplus = z64.max(0.0_f64) + (-z64.abs()).exp().ln_1p();
+        let s_e = softplus.max(0.0_f64).sqrt();
+        let sel = s_e + f64::from(bias);
+        if !s_e.is_finite() || !sel.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite sqrtsoftplus score or selection value",
+            ));
+        }
+        scored.push((orig_id, sel, s_e));
+    }
+
+    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    scored.truncate(k);
+
+    let s_sum: f64 = scored.iter().map(|item| item.2).sum();
+    let denom = s_sum + DS41_SQRT_SOFTPLUS_EPS;
+    if !denom.is_finite() || denom <= 0.0 {
+        return Err(CoreError::NumericalFault(
+            "invalid unbiased sqrtsoftplus denominator",
+        ));
+    }
+    let scale_f64 = f64::from(scale);
+    Ok(scored
+        .into_iter()
+        .map(|(orig_id, _, s_e)| (orig_id, ((scale_f64 * s_e) / denom) as f32))
+        .collect())
+}
+
 /// Validates that a candidate routing result matches pre-selection masking and rejects
 /// illegal post-top-k removal (where eliminated experts were dropped after top-k selection).
 pub fn verify_pre_selection_route_contract(
@@ -723,5 +908,276 @@ mod tests {
         )
         .unwrap();
         assert!(round1.compose(&drops_prot).is_err());
+    }
+
+    #[test]
+    fn t_q68_surgery_pos() {
+        // Surviving subset [0, 2, 4, 7] over E=8, k=2; eliminated #1/#3 have huge logits & biases.
+        let map_asc = SurgeryMap::from_new_to_old(
+            14,
+            8,
+            2,
+            vec![0, 2, 4, 7],
+            vec![2],
+            Vec::new(),
+            true,
+            "ds41_fp8_v1",
+            "ds41_fp8_v1",
+        )
+        .unwrap();
+        // Permuted physical slot ordering [7, 4, 2, 0] MUST produce bit-identical output!
+        let map_perm = SurgeryMap::from_new_to_old(
+            14,
+            8,
+            2,
+            vec![7, 4, 2, 0],
+            vec![2],
+            Vec::new(),
+            true,
+            "ds41_fp8_v1",
+            "ds41_fp8_v1",
+        )
+        .unwrap();
+
+        let full_logits = [0.6_f32, 99.0, 2.0, 88.0, 1.4, 50.0, 40.0, 1.8];
+        // Text bias boosts #0 strongly (+5.0) so #0 beats #4 and #7 in selection!
+        let bias_text = [5.0_f32, 99.0, 0.1, 99.0, 0.0, 0.0, 0.0, 0.0];
+        // Slightly larger bias on #0 (+8.0) keeps the same selected pair (#0, #2):
+        // weights MUST remain bit-for-bit identical because bias NEVER enters weights!
+        let bias_text_shifted = [8.0_f32, 99.0, 0.1, 99.0, 0.0, 0.0, 0.0, 0.0];
+        // Vision bias promotes #4 (+6.0) and #7 (+4.0) instead of #0/#2 when image_mask=true.
+        let bias_vl = [0.0_f32, 99.0, 0.0, 99.0, 6.0, 0.0, 0.0, 4.0];
+
+        let gate_temp = 2.0_f32;
+        let scale = DS41_SQRT_SOFTPLUS_DEFAULT_SCALE;
+
+        let r_text = route_masked_sqrtsoftplus_bias(
+            &full_logits,
+            &bias_text,
+            Some(&bias_vl),
+            false,
+            gate_temp,
+            scale,
+            &map_asc,
+        )
+        .unwrap();
+        let r_text_shifted = route_masked_sqrtsoftplus_bias(
+            &full_logits,
+            &bias_text_shifted,
+            Some(&bias_vl),
+            false,
+            gate_temp,
+            scale,
+            &map_asc,
+        )
+        .unwrap();
+        assert_eq!(r_text[0].0, 0);
+        assert_eq!(r_text[1].0, 2);
+        // Bias flipped selection to (#0, #2), and shifting bias did not change weights by a single bit!
+        assert_eq!(r_text.len(), r_text_shifted.len());
+        for (a, b) in r_text.iter().zip(r_text_shifted.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+        // Verify exact DS.3 unbiased weight formula and sum == 1.5.
+        let sp = |l: f32| -> f64 {
+            let z = f64::from(l / gate_temp);
+            (z.max(0.0) + (-z.abs()).exp().ln_1p()).sqrt()
+        };
+        let s0 = sp(full_logits[0]);
+        let s2 = sp(full_logits[2]);
+        let exp_w0 = (1.5_f64 * s0 / (s0 + s2 + DS41_SQRT_SOFTPLUS_EPS)) as f32;
+        let exp_w2 = (1.5_f64 * s2 / (s0 + s2 + DS41_SQRT_SOFTPLUS_EPS)) as f32;
+        assert_eq!(r_text[0].1.to_bits(), exp_w0.to_bits());
+        assert_eq!(r_text[1].1.to_bits(), exp_w2.to_bits());
+        assert!(((r_text[0].1 + r_text[1].1) - 1.5).abs() < 1e-6);
+
+        // Switching image_mask=true uses bias_vl and selects (#4, #7).
+        let r_vl = route_masked_sqrtsoftplus_bias(
+            &full_logits,
+            &bias_text,
+            Some(&bias_vl),
+            true,
+            gate_temp,
+            scale,
+            &map_asc,
+        )
+        .unwrap();
+        assert_eq!(r_vl[0].0, 4);
+        assert_eq!(r_vl[1].0, 7);
+
+        // Permuted physical slots [7, 4, 2, 0] produce bit-for-bit identical output for both text and VL!
+        let perm_logits = [
+            full_logits[7],
+            full_logits[4],
+            full_logits[2],
+            full_logits[0],
+        ];
+        let perm_bias = [bias_text[7], bias_text[4], bias_text[2], bias_text[0]];
+        let perm_bias_vl = [bias_vl[7], bias_vl[4], bias_vl[2], bias_vl[0]];
+        let r_phys_text = route_physical_sqrtsoftplus_bias(
+            &perm_logits,
+            &perm_bias,
+            Some(&perm_bias_vl),
+            false,
+            gate_temp,
+            scale,
+            &map_perm,
+        )
+        .unwrap();
+        let r_phys_vl = route_physical_sqrtsoftplus_bias(
+            &perm_logits,
+            &perm_bias,
+            Some(&perm_bias_vl),
+            true,
+            gate_temp,
+            scale,
+            &map_perm,
+        )
+        .unwrap();
+        for (a, b) in r_text.iter().zip(r_phys_text.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+        for (a, b) in r_vl.iter().zip(r_phys_vl.iter()) {
+            assert_eq!(a.0, b.0);
+            assert_eq!(a.1.to_bits(), b.1.to_bits());
+        }
+
+        // Exact tie broken strictly by ascending orig_id across reversed physical slots.
+        let tie_logits = [1.0_f32; 8];
+        let zero_bias = [0.0_f32; 8];
+        let r_tie_masked = route_masked_sqrtsoftplus_bias(
+            &tie_logits,
+            &zero_bias,
+            None,
+            false,
+            1.0,
+            1.5,
+            &map_asc,
+        )
+        .unwrap();
+        let r_tie_phys = route_physical_sqrtsoftplus_bias(
+            &[1.0_f32; 4],
+            &[0.0_f32; 4],
+            None,
+            false,
+            1.0,
+            1.5,
+            &map_perm,
+        )
+        .unwrap();
+        assert_eq!(r_tie_masked, r_tie_phys);
+        assert_eq!(r_tie_masked[0].0, 0);
+        assert_eq!(r_tie_masked[1].0, 2);
+
+        // Overflow-safe check on extreme positive/negative logits.
+        let ext_logits = [1e20_f32, 0.0, -1e20_f32, 0.0, 1e18_f32, 0.0, 0.0, -1e18_f32];
+        let r_ext = route_masked_sqrtsoftplus_bias(
+            &ext_logits,
+            &zero_bias,
+            None,
+            false,
+            1.0,
+            1.5,
+            &map_asc,
+        )
+        .unwrap();
+        assert!(r_ext.iter().all(|(_, w)| w.is_finite() && *w >= 0.0));
+    }
+
+    #[test]
+    fn t_q68_surgery_neg() {
+        let valid_map = SurgeryMap::from_new_to_old(
+            14,
+            8,
+            2,
+            vec![0, 2, 4, 7],
+            vec![2],
+            Vec::new(),
+            true,
+            "ds41_fp8_v1",
+            "ds41_fp8_v1",
+        )
+        .unwrap();
+        let logits8 = [0.5_f32; 8];
+        let bias8 = [0.1_f32; 8];
+
+        // 1. Surviving < k rejected (both via tampered SurgeryMap and direct canonical guard).
+        let mut too_few = valid_map.clone();
+        too_few.k = 5;
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &bias8, None, false, 1.0, 1.5, &too_few)
+                .is_err()
+        );
+        assert!(
+            route_physical_sqrtsoftplus_bias(
+                &[0.5_f32; 4],
+                &[0.1_f32; 4],
+                None,
+                false,
+                1.0,
+                1.5,
+                &too_few
+            )
+            .is_err()
+        );
+        assert!(sqrtsoftplus_bias_canonical(&[(0, 1.0, 0.0)], 1.0, 1.5, 2).is_err());
+
+        // 2. image_mask=true with bias_vl=None rejected on both masked and physical paths.
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &bias8, None, true, 1.0, 1.5, &valid_map)
+                .is_err()
+        );
+        assert!(
+            route_physical_sqrtsoftplus_bias(
+                &[0.5_f32; 4],
+                &[0.1_f32; 4],
+                None,
+                true,
+                1.0,
+                1.5,
+                &valid_map
+            )
+            .is_err()
+        );
+
+        // 3. Invalid gate_temp / scale / non-finite values / length mismatches rejected.
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &bias8, None, false, 0.0, 1.5, &valid_map)
+                .is_err()
+        );
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &bias8, None, false, -1.0, 1.5, &valid_map)
+                .is_err()
+        );
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &bias8, None, false, 1.0, 0.0, &valid_map)
+                .is_err()
+        );
+        let mut nan_logits = logits8;
+        nan_logits[2] = f32::NAN;
+        assert!(
+            route_masked_sqrtsoftplus_bias(&nan_logits, &bias8, None, false, 1.0, 1.5, &valid_map)
+                .is_err()
+        );
+        let mut inf_bias = bias8;
+        inf_bias[4] = f32::INFINITY;
+        assert!(
+            route_masked_sqrtsoftplus_bias(&logits8, &inf_bias, None, false, 1.0, 1.5, &valid_map)
+                .is_err()
+        );
+        assert!(
+            route_masked_sqrtsoftplus_bias(
+                &logits8,
+                &bias8,
+                Some(&[0.0_f32; 3]),
+                true,
+                1.0,
+                1.5,
+                &valid_map
+            )
+            .is_err()
+        );
     }
 }

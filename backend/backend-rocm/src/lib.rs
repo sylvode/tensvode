@@ -5,12 +5,16 @@
 //! and live C11 `dlopen` ABI verification.
 
 pub mod hip_ffi;
+pub mod quant_subset;
 pub mod rocm_kernels;
 
 pub use hip_ffi::{
     DynamicHipDriver, HIP_HOST_MALLOC_COHERENT, HIP_HOST_MALLOC_DEFAULT, HIP_HOST_MALLOC_MAPPED,
     HIP_MEMCPY_DEVICE_TO_DEVICE, HIP_MEMCPY_DEVICE_TO_HOST, HIP_MEMCPY_HOST_TO_DEVICE,
     HIP_MEMCPY_HOST_TO_HOST, HIP_SUCCESS,
+};
+pub use quant_subset::{
+    HipEventReceipt, RocmQuantGateReport, RocmQuantSubsetDispatcher, RocmQuantSubsetOutcome,
 };
 pub use rocm_kernels::{
     HIP_FUSED_RMSNORM_SWIGLU_KERNEL, HIP_GATED_DELTANET_KERNEL,
@@ -307,10 +311,10 @@ impl RocmBackendHandle {
     #[must_use]
     pub fn new_auto() -> Self {
         #[cfg(unix)]
-        if let Ok(drv) = DynamicHipDriver::open_system_or_env() {
-            if let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0) {
-                return handle;
-            }
+        if let Ok(drv) = DynamicHipDriver::open_system_or_env()
+            && let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0)
+        {
+            return handle;
         }
         Self::new_driverless(DeviceId(0))
     }
@@ -434,7 +438,7 @@ fn validate_matmul_dims(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> C
 }
 
 fn validate_rmsnorm_dims(x: &[f32], weight: &[f32], hidden: usize) -> CoreResult<()> {
-    if hidden == 0 || x.is_empty() || x.len() % hidden != 0 || weight.len() != hidden {
+    if hidden == 0 || x.is_empty() || !x.len().is_multiple_of(hidden) || weight.len() != hidden {
         return Err(CoreError::InvalidLayout(
             "rmsnorm input/weight dimensions are invalid",
         ));

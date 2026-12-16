@@ -3,40 +3,57 @@
 //! `engine-sdk::EvalInspectionApi` to `distillation-core::TeacherPredictor`.
 
 pub mod capabilities_manifest;
+#[allow(clippy::collapsible_if)]
 pub mod compose_train;
+#[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod evidence_b01_b10;
 pub mod handoff_cli;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;
 pub mod modular_cli;
 pub mod quant_recover_cmd;
 pub mod recover_cli;
+#[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod recover_model_io;
 pub mod rsi_advanced_pt;
 pub mod rsi_cli_eval_release;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_cli_post_train;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_contracts;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod rsi_cuda_ddp;
 pub mod rsi_cuda_grpo;
 pub mod rsi_cuda_lora;
 pub mod rsi_cuda_lora_multi;
 pub mod rsi_cuda_train;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_data;
 pub mod rsi_dpo_lora;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_eval;
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub mod rsi_export;
 pub mod rsi_json;
 pub mod rsi_lora;
 pub mod rsi_lora_attn;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod rsi_lora_multi;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod rsi_m4_trainers;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_m5_trainers;
 pub mod rsi_metal_lora_multi;
 pub mod rsi_post_train;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod rsi_qlora;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_rollout_grpo;
+#[allow(clippy::collapsible_if)]
 pub mod rsi_sft;
 pub mod rsi_templates_scorer;
 pub mod rsi_train_loop;
+#[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod shard_schedule;
 
 pub use shard_schedule::short_sha;
@@ -200,10 +217,10 @@ pub(crate) fn parse_opt_f64_strict(
             if !v.is_finite() {
                 return Err(CoreError::Config("non-finite (NaN/Inf) CLI float rejected"));
             }
-            if let Some(lo) = min_exclusive {
-                if v <= lo {
-                    return Err(CoreError::Config("CLI float argument out of allowed range"));
-                }
+            if let Some(lo) = min_exclusive
+                && v <= lo
+            {
+                return Err(CoreError::Config("CLI float argument out of allowed range"));
             }
             Ok(v)
         }
@@ -1020,12 +1037,14 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "capabilities" => quant_recover_cmd::execute_capabilities_subcmd(args),
         "recover" => quant_recover_cmd::execute_recover_subcmd(args),
         "handoff" => quant_recover_cmd::execute_handoff_subcmd(args),
+        "quant-recover" => quant_recover_cmd::execute_quant_recover_subcmd(args),
+        "quant-handoff" => quant_recover_cmd::execute_quant_handoff_subcmd(args),
         "modular" => modular_cli::run_modular_cli(args),
         "review-stats" => evidence_b01_b10::run_review_stats_cli(args),
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") -- subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
+            ") -- subcommands: capabilities | smoke | ingest | train | sft | dpo | lora | qlora | distill | prune | recover | handoff | quant-recover | quant-handoff | modular | review-stats | eval | pair | bootstrap | release-approve | export | verify | score | rft | grpo | rm | prm | ppo | ddp | inkling | moe | help"
         )
         .to_string()),
         other => {

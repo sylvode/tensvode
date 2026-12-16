@@ -230,15 +230,14 @@ impl SupernetMoeLayer {
             }
             exp.validate(self.hidden_dim)?;
         }
-        if let Some(shared) = &self.shared_expert {
-            if shared.hidden_dim != self.hidden_dim
+        if let Some(shared) = &self.shared_expert
+            && (shared.hidden_dim != self.hidden_dim
                 || shared.intermediate_dim == 0
-                || shared.shared_expert_gate.len() != self.hidden_dim
-            {
-                return Err(CoreError::InvalidLayout(
-                    "SupernetMoeLayer invalid shared_expert dimensions",
-                ));
-            }
+                || shared.shared_expert_gate.len() != self.hidden_dim)
+        {
+            return Err(CoreError::InvalidLayout(
+                "SupernetMoeLayer invalid shared_expert dimensions",
+            ));
         }
         Ok(())
     }
@@ -289,7 +288,7 @@ impl SupernetMoeLayer {
                 "duplicate shared expert branch addition rejected",
             ));
         }
-        if x.is_empty() || x.len() % self.hidden_dim != 0 {
+        if x.is_empty() || !x.len().is_multiple_of(self.hidden_dim) {
             return Err(CoreError::InvalidLayout(
                 "SupernetMoeLayer input length must be a positive multiple of hidden_dim",
             ));

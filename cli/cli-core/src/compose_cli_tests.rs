@@ -530,8 +530,20 @@ fn tv_compose_families_and_adapt_cli_subcommands() {
     let fam_doc = parse_json_doc(&fam_out).unwrap();
     assert_eq!(
         fam_doc.get("family_count").and_then(DocValue::as_usize),
-        Some(10)
+        Some(15)
     );
+    for expected_family in [
+        "deepseek_v41_flash",
+        "gemma4",
+        "qwen3_5",
+        "hunyuan_dense",
+        "sensenova_loop",
+    ] {
+        assert!(
+            fam_out.contains(expected_family),
+            "expected supported family `{expected_family}` in `tv compose families` output"
+        );
+    }
     assert_eq!(
         fam_doc
             .get("baseline_context_tokens")

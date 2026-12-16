@@ -13,3 +13,4 @@ workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-core-dtype.workspace = true
+tensvode-quant-core.workspace = true

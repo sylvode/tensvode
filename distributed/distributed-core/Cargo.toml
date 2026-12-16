@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-quant-core.workspace = true

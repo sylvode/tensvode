@@ -3,7 +3,15 @@
 
 pub mod metal_apple_plan;
 mod metal_batch_decode_msl;
+#[allow(clippy::collapsible_if)]
 pub mod metal_device_receipt;
+pub mod metal_ds_quant_gpu;
+pub mod metal_ds_quant_msl;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod metal_expert_map;
 mod metal_gemma4_fast_msl;
 mod metal_gemma4_ffn_var_msl;
@@ -14,9 +22,16 @@ mod metal_gemma4_resident_msl;
 mod metal_gemma4_state;
 #[cfg(test)]
 mod metal_gemma4_tests;
+#[allow(clippy::manual_is_multiple_of)]
 mod metal_gemma4_types;
 mod metal_generic_gguf_resident;
+#[allow(clippy::manual_is_multiple_of, clippy::collapsible_if)]
 mod metal_generic_quant_plan;
+#[allow(
+    clippy::chunks_exact_to_as_chunks,
+    clippy::manual_is_multiple_of,
+    clippy::collapsible_if
+)]
 pub mod metal_gpu_exec;
 pub mod metal_inkling2_dspark;
 mod metal_inkling2_dspark_msl;
@@ -28,6 +43,7 @@ pub mod metal_inkling2_resident_types;
 pub mod metal_inkling2_tap;
 mod metal_inkling2_verify_moe_msl;
 mod metal_inkling2_verify_msl;
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub mod metal_iq4_gpu;
 pub mod metal_kquant_gpu;
 mod metal_loop_nvfp4_msl;
@@ -35,15 +51,19 @@ pub mod metal_lora_train;
 pub mod metal_nvfp4_gpu;
 pub mod metal_q3k_gpu;
 pub mod metal_qlora_train;
+pub mod metal_quant_provider;
 mod metal_qwen35_msl;
 mod metal_qwen4_2tok_msl;
 mod metal_qwen4_dedup_msl;
 mod metal_qwen4_deltanet_chunk_msl;
 pub mod metal_qwen4_gpu;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod metal_qwen4_indexer;
 mod metal_qwen4_indexer_msl;
 pub mod metal_qwen4_kv_quant_msl;
+#[allow(clippy::manual_is_multiple_of)]
 mod metal_qwen4_kv_sparse_wire;
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub mod metal_qwen4_mtp;
 mod metal_qwen4_mtp_msl;
 mod metal_qwen4_prefill16;
@@ -57,8 +77,10 @@ mod metal_qwen4_quant_dispatch;
 pub mod metal_qwen4_resident;
 mod metal_qwen4_resident_msl;
 mod metal_qwen4_resident_quant_msl;
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 mod metal_qwen4_resident_types;
 mod metal_qwen4_sparse_gqa_msl;
+#[allow(clippy::manual_is_multiple_of, clippy::collapsible_if)]
 pub mod metal_resident;
 pub mod metal_resident_1m;
 mod metal_resident_prefill;
@@ -68,12 +90,19 @@ pub mod metal_resident_quant;
 mod metal_resident_repack_cache;
 pub mod metal_shared_msl;
 pub mod metal_sparse_kv_pool;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod metal_weight_repack;
 
 pub use metal_device_receipt::{
     MetalActualBackend, MetalExecutionReceipt, MetalLayerDiff, MetalReceiptExpectation,
     compute_metal_layer_diff, execute_verified_metal_matmul_receipt,
     verify_metal_receipt_authentic,
+};
+pub use metal_ds_quant_msl::{
+    DsQuantMslKernelSpec, MSL_A8_HADAMARD_W4_GEMV_SOURCE, MSL_DS_IH4_SWAR_GEMV_SOURCE,
+    MSL_DS_PAIR_GEMV_SOURCE, MSL_IQ2_S_GEMV_SOURCE, MSL_MXFP4_UE8M0_GEMV_SOURCE,
+    ds_quant_msl_catalog, find_ds_quant_msl_kernel, verify_ih4_msl_zero_lut,
+    verify_pair_msl_u16_index,
 };
 pub use metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,
@@ -100,6 +129,18 @@ pub use metal_q3k_gpu::{
 pub use metal_qlora_train::{
     MSL_TRAIN_QLORA_SOURCE, MetalBaseMatrix, MetalTrainPrecision, MetalTrainQloraExt,
     metal_f32_to_bf16_bits, metal_f32_to_f16_bits,
+};
+pub use metal_quant_provider::{
+    Gemma4FfnProjectionBinding, Gemma4VarFfnLayerBinding, METAL_BYTES_NO_COPY_PAGE_ALIGN,
+    MetalBufferKind, MetalBufferLeaseGuard, MetalLiveQuantDispatchReceipt, MetalMatrixDispatchMode,
+    MetalMatrixDispatchPlan, MetalPairExecutionTier, MetalPairTierClassification,
+    MetalPinnedBufferRecord, MetalQuantFormatKind, MetalSharedEventLease, Qwen35SlotLeaseBinding,
+    classify_metal_pair_tier, compile_all_ds_quant_msl_pipelines,
+    dispatch_metal_a8_hadamard_w4_gemv_live, dispatch_metal_ih4_swar_gemv_live,
+    dispatch_metal_iq2_s_gemv_live, dispatch_metal_mxfp4_ue8m0_gemv_live,
+    dispatch_metal_pair_gemv_live, metal_ds_quant_entry_points, select_metal_matrix_dispatch,
+    select_metal_matrix_dispatch_with_env, validate_bytes_no_copy_alignment,
+    validate_gemma4_variable_ffn_bindings, validate_qwen35_multislot_leases,
 };
 pub use metal_qwen4_gpu::{
     gpu_gated_deltanet_step_f32, gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv,
@@ -398,10 +439,10 @@ impl MetalPsoCache {
         &self,
         key: MslSpecializationKey,
     ) -> CoreResult<(SpecializedMetalPso, bool)> {
-        if let Ok(read_guard) = self.entries.read() {
-            if let Some(existing) = read_guard.get(&key) {
-                return Ok((existing.clone(), true));
-            }
+        if let Ok(read_guard) = self.entries.read()
+            && let Some(existing) = read_guard.get(&key)
+        {
+            return Ok((existing.clone(), true));
         }
         let spec = builtin_msl_kernels()
             .iter()

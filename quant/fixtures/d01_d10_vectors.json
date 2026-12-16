@@ -1,0 +1,602 @@
+{
+  "schema": "tv-quant-golden-d01-d10/v1",
+  "description": "Deterministic byte-exact regression test vectors for baseline quantization defects D01 through D10 (spec sections 2.1, 5.2, DS.2, DS.10).",
+  "vectors": {
+    "D01": {
+      "title": "Standard GGML Q4_0 (18 B) and Q8_0 (34 B) wire geometry vs isolated legacy v0 (20 B / 36 B)",
+      "work_order": "Q03",
+      "standard_q4_0": {
+        "format_key": "ggml.q4_0_v1",
+        "ggml_type_id": 2,
+        "block_elems": 32,
+        "block_bytes": 18,
+        "scale_dtype": "FP16",
+        "bit_order": "split_half_32",
+        "raw_hex": "003c97888888888888888888888888888888",
+        "expected_nonzero_indices": [
+          {
+            "index": 0,
+            "value": -1.0
+          },
+          {
+            "index": 16,
+            "value": 1.0
+          }
+        ]
+      },
+      "standard_q8_0": {
+        "format_key": "ggml.q8_0_v1",
+        "ggml_type_id": 8,
+        "block_elems": 32,
+        "block_bytes": 34,
+        "scale_dtype": "FP16",
+        "raw_hex": "0034fc02000000000000000000000000000000000000000000000000000000000000",
+        "expected_nonzero_indices": [
+          {
+            "index": 0,
+            "value": -1.0
+          },
+          {
+            "index": 1,
+            "value": 0.5
+          }
+        ]
+      },
+      "legacy_v0_isolation": {
+        "q4_0_legacy_format_key": "legacy.tv_q40_f32s_v0",
+        "q4_0_legacy_block_bytes": 20,
+        "q4_0_legacy_raw_hex": "0000003f97888888888888888888888888888888",
+        "q4_0_legacy_expected_with_proof": [
+          {
+            "index": 0,
+            "value": -0.5
+          },
+          {
+            "index": 16,
+            "value": 0.5
+          }
+        ],
+        "q8_0_legacy_format_key": "legacy.tv_q80_f32s_v0",
+        "q8_0_legacy_block_bytes": 36,
+        "q8_0_legacy_raw_hex": "0000803efc00000000000000000000000000000000000000000000000000000000000000",
+        "q8_0_legacy_expected_with_proof": [
+          {
+            "index": 0,
+            "value": -1.0
+          }
+        ],
+        "negative_probes": [
+          {
+            "case": "legacy_20b_without_provenance_proof",
+            "expected_error": "AmbiguousLegacy",
+            "expected_exit_code": 51
+          },
+          {
+            "case": "feed_20b_block_to_standard_18b_q4_0_decoder",
+            "expected_error": "BlockGeometry",
+            "expected_exit_code": 52
+          }
+        ]
+      }
+    },
+    "D02": {
+      "title": "GGML type 30 uniquely bound to BF16; NF4 prohibited from GGUF type 30; no fallback to Q4_K",
+      "work_order": "Q04",
+      "ggml_type_30": {
+        "format_key": "ggml.bf16_v1",
+        "ggml_type_id": 30,
+        "element_bytes": 2,
+        "sample_value": -3.5,
+        "bf16_le_hex": "60c0"
+      },
+      "nf4_tvqpack_only": {
+        "single_format_key": "tv.nf4_v1",
+        "double_quant_format_key": "tv.nf4_dq_v1",
+        "ggml_type_id": null,
+        "block_elems": 64,
+        "single_block_bytes": 36,
+        "codebook": [
+          -1.0,
+          -0.6961928009986877,
+          -0.5250730514526367,
+          -0.39491748809814453,
+          -0.28444138169288635,
+          -0.18477343022823334,
+          -0.09105003625154495,
+          0.0,
+          0.07958029955625534,
+          0.16093020141124725,
+          0.24611230194568634,
+          0.33791524171829224,
+          0.44070982933044434,
+          0.5626170039176941,
+          0.7229568362236023,
+          1.0
+        ],
+        "midpoint_tie_break_probe": {
+          "input": -0.045525018125772476,
+          "expected_nibble": 6
+        }
+      },
+      "negative_probes": [
+        {
+          "case": "unknown_ggml_type_id_999_must_not_fallback_to_q4_k",
+          "ggml_type_id": 999,
+          "expected_error": "UnknownFormat",
+          "expected_exit_code": 50
+        },
+        {
+          "case": "nf4_negative_absmax_scale",
+          "expected_error": "ScaleUnderflowOrNan",
+          "expected_exit_code": 53
+        }
+      ]
+    },
+    "D03": {
+      "title": "Standard GGML four-quadrant interleaved Q6_K vs legacy linear layout and FP16 scale underflow",
+      "work_order": "Q05",
+      "q6_k_interleaved_probe": {
+        "format_key": "ggml.q6_k_v1",
+        "ggml_type_id": 14,
+        "block_elems": 256,
+        "block_bytes": 210,
+        "ql_byte_0_hex": "10",
+        "ql_remaining_127_bytes_fill_hex": "00",
+        "qh_64_bytes_fill_hex": "aa",
+        "scales_16_bytes_fill_hex": "01",
+        "d_f16_le_hex": "003c",
+        "d_f16_u16": "0x3c00",
+        "standard_interleaved_nonzero": [
+          {
+            "index": 64,
+            "value": 1.0
+          }
+        ],
+        "standard_interleaved_at_128": 0.0,
+        "legacy_linear_nonzero": [
+          {
+            "index": 128,
+            "value": 1.0
+          }
+        ],
+        "legacy_linear_at_64": 0.0
+      },
+      "negative_probes": [
+        {
+          "case": "q6_k_nonzero_group_fp16_super_scale_underflow",
+          "input_first_element": 1e-10,
+          "remaining_255_elements": 0.0,
+          "expected_error": "ScaleUnderflowOrNan",
+          "expected_exit_code": 53
+        }
+      ]
+    },
+    "D04": {
+      "title": "Single-step bit-level RNE floating-point conversions (FP8 E4M3FN, FP8 E5M2, FP4 E2M1)",
+      "work_order": "Q06",
+      "fp8_e4m3fn": {
+        "rne_tie_to_even_probes": [
+          {
+            "input_f32": 1.0625,
+            "saturate": true,
+            "expected_hex": "38",
+            "expected_decoded_f32": 1.0,
+            "note": "Exact midpoint between 1.0 (0x38, even mantissa 0) and 1.125 (0x39, odd mantissa 1)."
+          },
+          {
+            "input_f32": 0.01513671875,
+            "saturate": true,
+            "expected_hex": "08",
+            "expected_decoded_f32": 0.015625,
+            "note": "Exact 31/2048 subnormal-to-normal carry into 2^-6 (0x08)."
+          },
+          {
+            "input_f32": -0.0,
+            "saturate": true,
+            "expected_hex": "80",
+            "expected_decoded_f32": -0.0,
+            "note": "Signed negative zero must be preserved, never collapsed to +0.0."
+          }
+        ],
+        "special_value_probes": [
+          {
+            "input": "+Inf",
+            "saturate": true,
+            "expected_hex": "7e",
+            "expected_decoded_f32": 448.0
+          },
+          {
+            "input": "+Inf",
+            "saturate": false,
+            "expected_hex": "7f",
+            "expected_decoded": "NaN"
+          },
+          {
+            "input": "NaN",
+            "saturate": true,
+            "expected_hex": "7f",
+            "expected_decoded": "NaN"
+          }
+        ]
+      },
+      "fp8_e5m2": {
+        "single_step_rne_no_fp16_double_rounding": {
+          "input_f32": 1.374755859375,
+          "input_expression": "1.375 - 2^-12",
+          "expected_hex": "3d",
+          "expected_decoded_f32": 1.25,
+          "wrong_double_rounded_hex": "3e"
+        }
+      },
+      "fp4_e2m1": {
+        "codebook": [
+          0.0,
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          3.0,
+          4.0,
+          6.0,
+          -0.0,
+          -0.5,
+          -1.0,
+          -1.5,
+          -2.0,
+          -3.0,
+          -4.0,
+          -6.0
+        ],
+        "positive_midpoints_rne_ties_to_even_lsb": [
+          {
+            "midpoint": 0.25,
+            "expected_nibble": 0,
+            "expected_value": 0.0
+          },
+          {
+            "midpoint": 0.75,
+            "expected_nibble": 2,
+            "expected_value": 1.0
+          },
+          {
+            "midpoint": 1.25,
+            "expected_nibble": 2,
+            "expected_value": 1.0
+          },
+          {
+            "midpoint": 1.75,
+            "expected_nibble": 4,
+            "expected_value": 2.0
+          },
+          {
+            "midpoint": 2.5,
+            "expected_nibble": 4,
+            "expected_value": 2.0
+          },
+          {
+            "midpoint": 3.5,
+            "expected_nibble": 6,
+            "expected_value": 4.0
+          },
+          {
+            "midpoint": 5.0,
+            "expected_nibble": 6,
+            "expected_value": 4.0,
+            "note": "Code 6 (0b0110 = 4.0) has even LSB 0 while code 7 (0b0111 = 6.0) has odd LSB 1; exact IEEE-754 RNE ties 5.0 to 4.0."
+          }
+        ],
+        "negative_probes": [
+          {
+            "input": "NaN",
+            "expected_error": "ScaleUnderflowOrNan",
+            "expected_exit_code": 53
+          },
+          {
+            "input": "+Inf",
+            "expected_error": "ScaleUnderflowOrNan",
+            "expected_exit_code": 53
+          }
+        ]
+      }
+    },
+    "D05": {
+      "title": "Separation of GGML type 40 NVFP4 (G=64, 36 B UE4M3*0.5) and Blackwell tcgen05 NVFP4 (G=16, 9 B E4M3 + FP32 global)",
+      "work_order": "Q51",
+      "ggml_nvfp4_g64": {
+        "format_key": "ggml.nvfp4.g64_ue4m3_v1",
+        "ggml_type_id": 40,
+        "group_size": 64,
+        "block_bytes": 36,
+        "sub_scale_bytes": 4,
+        "nibble_payload_bytes": 32,
+        "sub_scales_hex": "38403838",
+        "payload_byte_0_hex": "d5",
+        "payload_byte_8_hex": "72",
+        "expected_samples": [
+          {
+            "index": 0,
+            "value": 3.0
+          },
+          {
+            "index": 8,
+            "value": -3.0
+          },
+          {
+            "index": 16,
+            "value": 2.0
+          },
+          {
+            "index": 24,
+            "value": 12.0
+          }
+        ]
+      },
+      "blackwell_nvfp4_g16": {
+        "format_key": "tv.nvfp4.g16_e4m3_global_v1",
+        "ggml_type_id": null,
+        "group_size": 16,
+        "block_bytes": 9,
+        "micro_scale_bytes": 1,
+        "nibble_payload_bytes": 8,
+        "global_scale_f32": 2.0,
+        "raw_block_hex": "38d500000000000000",
+        "expected_samples": [
+          {
+            "index": 0,
+            "value": 6.0
+          },
+          {
+            "index": 1,
+            "value": -6.0
+          }
+        ]
+      },
+      "negative_probes": [
+        {
+          "case": "feed_36b_ggml_block_to_blackwell_g16",
+          "expected_error": "BlockGeometry",
+          "expected_exit_code": 52
+        },
+        {
+          "case": "feed_18b_buffer_to_ggml_g64",
+          "expected_error": "BlockGeometry",
+          "expected_exit_code": 52
+        },
+        {
+          "case": "ggml_nvfp4_nan_subscale_0x7f",
+          "expected_error": "ScaleUnderflowOrNan",
+          "expected_exit_code": 53
+        },
+        {
+          "case": "blackwell_nvfp4_negative_global_scale",
+          "expected_error": "ScaleUnderflowOrNan",
+          "expected_exit_code": 53
+        }
+      ]
+    },
+    "D06": {
+      "title": "Device execution provenance isolation (forbid host simulation masquerading as hardware execution)",
+      "work_order": "Q28",
+      "invariants": {
+        "require_queue_completions_gt_zero": true,
+        "forbid_software_rasterizer_pass": true,
+        "missing_kernel_with_fallback_deny_exit_code": 60
+      }
+    },
+    "D07": {
+      "title": "Symmetric integer [-m, m] FP16 store-then-read scales and 3-stage 1-bit binary residual recovery",
+      "work_order": "Q09",
+      "sym_int4_store_then_read": {
+        "format_key": "tv.sym_int4_v1",
+        "bits": 4,
+        "group_size": 8,
+        "max_abs_code": 7,
+        "reserved_illegal_code": -8,
+        "input_f32": [
+          6.9986,
+          2.5,
+          -2.5
+        ],
+        "scale_f16_le_hex": "003c",
+        "scale_effective_f32": 1.0,
+        "packed_codes_hex": "270e0000",
+        "decoded_f32": [
+          7.0,
+          2.0,
+          -2.0
+        ],
+        "qat_fold_max_abs_error": 0.0,
+        "negative_probes": [
+          {
+            "case": "reserved_most_negative_code_minus_8",
+            "packed_codes_hex": "08000000",
+            "expected_error": "BlockGeometry",
+            "expected_exit_code": 52
+          },
+          {
+            "case": "dirty_nonzero_tail_padding_bits",
+            "packed_codes_hex": "271e0000",
+            "expected_error": "BlockGeometry",
+            "expected_exit_code": 52
+          },
+          {
+            "case": "negative_zero_fp16_scale",
+            "scale_f16_le_hex": "0080",
+            "expected_error": "ScaleUnderflowOrNan",
+            "expected_exit_code": 53
+          }
+        ]
+      },
+      "bin1_three_stage_residual": {
+        "format_key": "tv.bin1_v1",
+        "group_size": 128,
+        "input_f32": [
+          1.0,
+          -3.0,
+          0.0,
+          4.0
+        ],
+        "stages": [
+          {
+            "stage_index": 0,
+            "scale_f32": 2.0,
+            "scale_f16_le_hex": "0040",
+            "first_code_byte_hex": "02",
+            "packed_bytes_len": 16,
+            "reconstructed_f32": [
+              2.0,
+              -2.0,
+              2.0,
+              2.0
+            ]
+          },
+          {
+            "stage_index": 1,
+            "scale_f32": 1.5,
+            "scale_f16_le_hex": "003e",
+            "first_code_byte_hex": "07",
+            "packed_bytes_len": 16,
+            "reconstructed_f32": [
+              0.5,
+              -3.5,
+              0.5,
+              3.5
+            ]
+          },
+          {
+            "stage_index": 2,
+            "scale_f32": 0.5,
+            "scale_f16_le_hex": "0038",
+            "first_code_byte_hex": "04",
+            "packed_bytes_len": 16,
+            "reconstructed_f32": [
+              1.0,
+              -3.0,
+              0.0,
+              4.0
+            ]
+          }
+        ],
+        "final_max_abs_error": 0.0
+      }
+    },
+    "D08": {
+      "title": "Five-axis semantic PortSpec compatibility check (device, layout, act quant, pair scale, rotation domain)",
+      "work_order": "Q07",
+      "required_port_axes": [
+        "device_domain",
+        "physical_layout",
+        "activation_quant_protocol",
+        "unfolded_pair_scale",
+        "hadamard_rotation_domain"
+      ],
+      "mismatch_without_bridge_error": "DomainMismatch",
+      "mismatch_without_bridge_exit_code": 54
+    },
+    "D09": {
+      "title": "Zero direct mmap on untrusted external files; bounded positional reads with 4 MiB Merkle verification",
+      "work_order": "Q18",
+      "merkle_4m_leaf_vector": {
+        "leaf_domain_byte_hex": "00",
+        "internal_domain_byte_hex": "01",
+        "shard_id": 1,
+        "leaf_idx": 0,
+        "payload_ascii": "TVQPACK_LEAF_VECTOR",
+        "payload_len": 19,
+        "expected_leaf_sha256": "b82339290b65ea04a57a95c3936ca460697bebc219994faf39b8e0ebc90849a2",
+        "tamper_expected_error": "MerkleVerifyFailed",
+        "tamper_expected_exit_code": 62
+      }
+    },
+    "D10": {
+      "title": "F8_E8M0 (UE8M0) power-of-two scales, MXFP4 low-nibble-first decoding, DeepSeek act_quant, and u64 streaming SafeTensors headers",
+      "work_order": "Q65",
+      "ue8m0_codepoints": [
+        {
+          "u8": 0,
+          "hex": "00",
+          "f32_bits_hex": "00400000",
+          "power_of_two_exp": -127
+        },
+        {
+          "u8": 127,
+          "hex": "7f",
+          "f32_bits_hex": "3f800000",
+          "value": 1.0,
+          "power_of_two_exp": 0
+        },
+        {
+          "u8": 128,
+          "hex": "80",
+          "f32_bits_hex": "40000000",
+          "value": 2.0,
+          "power_of_two_exp": 1
+        },
+        {
+          "u8": 254,
+          "hex": "fe",
+          "f32_bits_hex": "7f000000",
+          "power_of_two_exp": 127
+        },
+        {
+          "u8": 255,
+          "hex": "ff",
+          "decoded": "NaN",
+          "expected_error": "ScaleUnderflowOrNan",
+          "expected_exit_code": 53
+        }
+      ],
+      "mxfp4_pair_vector": {
+        "packed_byte_hex": "d5",
+        "packed_byte_u8": 213,
+        "ue8m0_u8": 128,
+        "low_nibble": 5,
+        "high_nibble": 13,
+        "scale_f32": 2.0,
+        "expected_even_col": 6.0,
+        "expected_odd_col": -6.0,
+        "wrong_inverted_scale_even_col": 1.5,
+        "nan_scale_ue8m0_u8": 255,
+        "nan_scale_expected_exit_code": 53
+      },
+      "ds_act_quant_ue8m0_vector": {
+        "group_input_f32": [
+          448.0,
+          -224.0,
+          0.0,
+          1.0
+        ],
+        "expected_ue8m0_u8": 127,
+        "ceil_pow2_probes": [
+          {
+            "value": 1.0,
+            "expected_ue8m0_u8": 127
+          },
+          {
+            "value": 1.0001,
+            "expected_ue8m0_u8": 128
+          },
+          {
+            "value": 2.0,
+            "expected_ue8m0_u8": 128
+          }
+        ]
+      },
+      "large_shard_streaming_header_bounds": {
+        "reference_engram_shard_bytes": 101535150936,
+        "max_header_bytes": 16777216,
+        "requires_zero_whole_file_allocation": true,
+        "supported_wire_dtypes": [
+          "F32",
+          "F16",
+          "BF16",
+          "F8_E4M3",
+          "F8_E5M2",
+          "F8_E8M0",
+          "I8",
+          "I32"
+        ]
+      }
+    }
+  }
+}

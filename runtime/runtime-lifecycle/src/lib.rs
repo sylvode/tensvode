@@ -3,9 +3,15 @@
 //! `StopAdmission -> CancelInFlight -> WaitCompletionSetAndZeroize -> JoinWorkers`.
 
 pub mod compose_hotswap;
+pub mod quant_hotswap;
 pub use compose_hotswap::{
     AuthorizedStageRequest, HotSwapOverlayManager, OverlayHotSwapStatus, OverlaySnapshot,
     PinnedComposeSnapshot, RollbackAuditRecord, StageToken,
+};
+pub use quant_hotswap::{
+    ActiveSnapshotLease, BadPageCircuitBreakerConfig, CircuitBreakerTripReport,
+    DEFAULT_STAGE_TOKEN_TTL_TICKS, QuantHotSwapManager, QuantHotSwapStatus,
+    QuantRollbackAuditRecord, StageToken as QuantStageToken,
 };
 
 use std::sync::atomic::{AtomicU8, Ordering};

@@ -2,8 +2,13 @@
 //! covering Core Ultra Unified Memory iGPUs (Lunar Lake `xe2_lpg`, Arrow Lake-H `xe2_lpg_plus`,
 //! Panther Lake `xe3_lpg`), Intel Arc Battlemage (`xe2_hpg`), and Data Center GPU Max (`xe_hpc`).
 
+pub mod quant_subset;
 pub mod xmx_kernels;
 pub mod ze_ffi;
+
+pub use quant_subset::{
+    IntelQuantGateReport, IntelQuantSubsetDispatcher, IntelQuantSubsetOutcome, ZeEventReceipt,
+};
 
 use std::sync::Arc;
 use tensvode_backend_core::{ComputeBackend, ExecutionContext, LogicalOpKind};
@@ -337,7 +342,7 @@ impl ComputeBackend for IntelXpuBackendHandle {
     ) -> CoreResult<Vec<f32>> {
         if hidden == 0
             || x.is_empty()
-            || x.len() % hidden != 0
+            || !x.len().is_multiple_of(hidden)
             || weight.len() != hidden
             || !eps.is_finite()
             || eps < 0.0

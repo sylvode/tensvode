@@ -39,18 +39,18 @@ fn validate_port_shape(
                         "provide a valid symbolic dimension identifier",
                     )));
                 }
-                if let Some(mx) = max {
-                    if min > mx {
-                        return Err(CoreError::compose(ComposeDiagnostic::new(
-                            ComposeErrorCode::PortSemantics,
-                            digest,
-                            Some(node_or_region.to_string()),
-                            Some(port_name.to_string()),
-                            format!("min <= max ({mx})"),
-                            format!("min={min} > max={mx}"),
-                            "fix symbolic dimension bounds so min <= max",
-                        )));
-                    }
+                if let Some(mx) = max
+                    && min > mx
+                {
+                    return Err(CoreError::compose(ComposeDiagnostic::new(
+                        ComposeErrorCode::PortSemantics,
+                        digest,
+                        Some(node_or_region.to_string()),
+                        Some(port_name.to_string()),
+                        format!("min <= max ({mx})"),
+                        format!("min={min} > max={mx}"),
+                        "fix symbolic dimension bounds so min <= max",
+                    )));
                 }
             }
             DimExpr::Static(_) => {}
@@ -219,20 +219,18 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
 
         if let (Some(layer), Some(max_layers_raw)) =
             (node.physical_layer, node.attrs.get("max_physical_layers"))
+            && let Ok(max_layers) = max_layers_raw.parse::<usize>()
+            && layer >= max_layers
         {
-            if let Ok(max_layers) = max_layers_raw.parse::<usize>() {
-                if layer >= max_layers {
-                    return Err(CoreError::compose(ComposeDiagnostic::new(
-                        ComposeErrorCode::PortSemantics,
-                        &digest,
-                        Some(node.stable_id.clone()),
-                        Some("physical_layer".to_string()),
-                        format!("< {max_layers}"),
-                        layer.to_string(),
-                        "assign physical_layer within declared model depth bounds",
-                    )));
-                }
-            }
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::PortSemantics,
+                &digest,
+                Some(node.stable_id.clone()),
+                Some("physical_layer".to_string()),
+                format!("< {max_layers}"),
+                layer.to_string(),
+                "assign physical_layer within declared model depth bounds",
+            )));
         }
 
         for out in &node.outputs {
@@ -339,21 +337,21 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
     // 6. Enforce no forward references in declared node order.
     for (dst, node) in spec.nodes.iter().enumerate() {
         for inp in &node.inputs {
-            if let Some(&src) = value_producer.get(inp.as_str()) {
-                if src > dst {
-                    return Err(CoreError::compose(ComposeDiagnostic::new(
-                        ComposeErrorCode::ValueUnknown,
-                        &digest,
-                        Some(node.stable_id.clone()),
-                        Some(inp.clone()),
-                        format!("producer index < consumer index ({dst})"),
-                        format!(
-                            "forward reference to downstream node `{}` at index {src}",
-                            spec.nodes[src].stable_id
-                        ),
-                        "order producer nodes strictly before their consumers",
-                    )));
-                }
+            if let Some(&src) = value_producer.get(inp.as_str())
+                && src > dst
+            {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::ValueUnknown,
+                    &digest,
+                    Some(node.stable_id.clone()),
+                    Some(inp.clone()),
+                    format!("producer index < consumer index ({dst})"),
+                    format!(
+                        "forward reference to downstream node `{}` at index {src}",
+                        spec.nodes[src].stable_id
+                    ),
+                    "order producer nodes strictly before their consumers",
+                )));
             }
         }
     }
@@ -517,21 +515,20 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
         let kind_key = format!("{:?}", st.kind);
         if let Some(prev_id) =
             slot_owner.insert((st.slot_index, kind_key.clone()), st.state_id.clone())
+            && prev_id != st.state_id
         {
-            if prev_id != st.state_id {
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::StateIncompatible,
-                    &digest,
-                    None,
-                    Some(st.state_id.clone()),
-                    "exclusive (slot_index, state_kind) ownership",
-                    format!(
-                        "slot {} ({kind_key}) already owned by {prev_id}",
-                        st.slot_index
-                    ),
-                    "allocate distinct slot indices for distinct state entries",
-                )));
-            }
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StateIncompatible,
+                &digest,
+                None,
+                Some(st.state_id.clone()),
+                "exclusive (slot_index, state_kind) ownership",
+                format!(
+                    "slot {} ({kind_key}) already owned by {prev_id}",
+                    st.slot_index
+                ),
+                "allocate distinct slot indices for distinct state entries",
+            )));
         }
 
         for reader in &st.readers {

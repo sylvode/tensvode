@@ -61,7 +61,7 @@ impl QuantLayoutId {
     /// Computes exact checked byte length for `num_elements` under this layout.
     pub fn checked_byte_len(self, num_elements: usize) -> CoreResult<usize> {
         let blk_elems = self.block_elements();
-        if num_elements % blk_elems != 0 {
+        if !num_elements.is_multiple_of(blk_elems) {
             return Err(CoreError::InvalidLayout(
                 "element count not aligned to QuantLayoutId block_elements",
             ));
@@ -95,15 +95,17 @@ pub enum ChannelNarrowMode {
 /// Lossless exact nibble transcode from `TvQ4_0AdjacentV1` (`(2j, 2j+1)`)
 /// to `GgufQ4_0SplitV1` (`(j, j+16)`) per 18-byte 32-element block.
 pub fn transcode_q4_0_tv_to_gguf(tv_bytes: &[u8]) -> CoreResult<Vec<u8>> {
-    if tv_bytes.len() % Q4_0_BLOCK_BYTES != 0 {
+    if !tv_bytes.len().is_multiple_of(Q4_0_BLOCK_BYTES) {
         return Err(CoreError::InvalidLayout(
             "transcode_q4_0_tv_to_gguf requires multiple of 18-byte Q4_0 blocks",
         ));
     }
     let mut out = vec![0_u8; tv_bytes.len()];
     for (src, dst) in tv_bytes
-        .chunks_exact(Q4_0_BLOCK_BYTES)
-        .zip(out.chunks_exact_mut(Q4_0_BLOCK_BYTES))
+        .as_chunks::<Q4_0_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<Q4_0_BLOCK_BYTES>().0.iter_mut())
     {
         let scale_bits = u16::from_le_bytes([src[0], src[1]]);
         if !f16_bits_to_f32(scale_bits).is_finite() {
@@ -129,15 +131,17 @@ pub fn transcode_q4_0_tv_to_gguf(tv_bytes: &[u8]) -> CoreResult<Vec<u8>> {
 /// Lossless exact nibble transcode from `GgufQ4_0SplitV1` (`(j, j+16)`)
 /// to `TvQ4_0AdjacentV1` (`(2j, 2j+1)`) per 18-byte 32-element block.
 pub fn transcode_q4_0_gguf_to_tv(gguf_bytes: &[u8]) -> CoreResult<Vec<u8>> {
-    if gguf_bytes.len() % Q4_0_BLOCK_BYTES != 0 {
+    if !gguf_bytes.len().is_multiple_of(Q4_0_BLOCK_BYTES) {
         return Err(CoreError::InvalidLayout(
             "transcode_q4_0_gguf_to_tv requires multiple of 18-byte Q4_0 blocks",
         ));
     }
     let mut out = vec![0_u8; gguf_bytes.len()];
     for (src, dst) in gguf_bytes
-        .chunks_exact(Q4_0_BLOCK_BYTES)
-        .zip(out.chunks_exact_mut(Q4_0_BLOCK_BYTES))
+        .as_chunks::<Q4_0_BLOCK_BYTES>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<Q4_0_BLOCK_BYTES>().0.iter_mut())
     {
         let scale_bits = u16::from_le_bytes([src[0], src[1]]);
         if !f16_bits_to_f32(scale_bits).is_finite() {
@@ -169,7 +173,7 @@ pub fn transfer_quant_payload(
     layout_out: QuantLayoutId,
     allow_transcode: bool,
 ) -> CoreResult<Vec<u8>> {
-    if src.len() % layout_in.block_bytes() != 0 {
+    if !src.len().is_multiple_of(layout_in.block_bytes()) {
         return Err(CoreError::InvalidLayout(
             "source payload byte length is not aligned to layout_in block_bytes",
         ));
@@ -208,13 +212,13 @@ pub fn serialize_tv_q4_0_blocks(blocks: &[Q4_0Block]) -> Vec<u8> {
 
 /// Deserializes `TvQ4_0AdjacentV1` wire bytes into `Q4_0Block` structs.
 pub fn deserialize_tv_q4_0_blocks(bytes: &[u8]) -> CoreResult<Vec<Q4_0Block>> {
-    if bytes.len() % Q4_0_BLOCK_BYTES != 0 {
+    if !bytes.len().is_multiple_of(Q4_0_BLOCK_BYTES) {
         return Err(CoreError::InvalidLayout(
             "deserialize_tv_q4_0_blocks requires multiple of 18 bytes",
         ));
     }
     let mut blocks = Vec::with_capacity(bytes.len() / Q4_0_BLOCK_BYTES);
-    for chunk in bytes.chunks_exact(Q4_0_BLOCK_BYTES) {
+    for chunk in bytes.as_chunks::<Q4_0_BLOCK_BYTES>().0 {
         let scale_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
         if !f16_bits_to_f32(scale_f16).is_finite() {
             return Err(CoreError::NumericalFault("non-finite Q4_0 scale"));
@@ -235,7 +239,7 @@ pub fn decode_gguf_q4_0_split(bytes: &[u8], num_elements: usize) -> CoreResult<V
         ));
     }
     let mut out = vec![0.0_f32; num_elements];
-    for (b, chunk) in bytes.chunks_exact(Q4_0_BLOCK_BYTES).enumerate() {
+    for (b, chunk) in bytes.as_chunks::<Q4_0_BLOCK_BYTES>().0.iter().enumerate() {
         let scale = f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
         if !scale.is_finite() {
             return Err(CoreError::NumericalFault("non-finite GGUF Q4_0 scale"));
@@ -254,13 +258,13 @@ pub fn decode_gguf_q4_0_split(bytes: &[u8], num_elements: usize) -> CoreResult<V
 
 /// Encodes `f32` values into `GgufQ4_0SplitV1` blocks.
 pub fn encode_gguf_q4_0_split(values: &[f32]) -> CoreResult<Vec<u8>> {
-    if values.len() % Q4_0_BLOCK_SIZE != 0 {
+    if !values.len().is_multiple_of(Q4_0_BLOCK_SIZE) {
         return Err(CoreError::InvalidLayout(
             "encode_gguf_q4_0_split requires element count divisible by 32",
         ));
     }
     let mut out = Vec::with_capacity((values.len() / Q4_0_BLOCK_SIZE) * Q4_0_BLOCK_BYTES);
-    for blk in values.chunks_exact(Q4_0_BLOCK_SIZE) {
+    for blk in values.as_chunks::<Q4_0_BLOCK_SIZE>().0 {
         let mut max_abs = 0.0_f32;
         for &v in blk {
             if !v.is_finite() {
@@ -372,12 +376,12 @@ pub fn narrow_expert_channels(
             "up/down payload byte length mismatch with dimensions and layout",
         ));
     }
-    if let Some(gb) = gate_bytes {
-        if gb.len() != expected_up {
-            return Err(CoreError::InvalidLayout(
-                "gate payload byte length mismatch with dimensions and layout",
-            ));
-        }
+    if let Some(gb) = gate_bytes
+        && gb.len() != expected_up
+    {
+        return Err(CoreError::InvalidLayout(
+            "gate payload byte length mismatch with dimensions and layout",
+        ));
     }
 
     let new_inter_dim = up_channels.len();
@@ -431,7 +435,7 @@ pub fn narrow_expert_channels(
             })
         }
         ChannelNarrowMode::ExplicitDequantRequant => {
-            if new_inter_dim % blk_elems != 0 {
+            if !new_inter_dim.is_multiple_of(blk_elems) {
                 return Err(CoreError::InvalidLayout(
                     "ExplicitDequantRequant requires kept channel count divisible by block_elements",
                 ));
@@ -480,12 +484,12 @@ fn is_whole_quant_block_selection(channels: &[usize], blk_elems: usize) -> bool 
     if blk_elems <= 1 {
         return true;
     }
-    if channels.len() % blk_elems != 0 {
+    if !channels.len().is_multiple_of(blk_elems) {
         return false;
     }
     for chunk in channels.chunks_exact(blk_elems) {
         let base = chunk[0];
-        if base % blk_elems != 0 {
+        if !base.is_multiple_of(blk_elems) {
             return false;
         }
         for (offset, &ch) in chunk.iter().enumerate() {
@@ -504,7 +508,7 @@ fn decode_layout_to_f32(layout: QuantLayoutId, bytes: &[u8], elems: usize) -> Co
                 return Err(CoreError::InvalidLayout("F32Row byte length mismatch"));
             }
             let mut out = Vec::with_capacity(elems);
-            for c in bytes.chunks_exact(4) {
+            for c in bytes.as_chunks::<4>().0 {
                 let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
                 if !v.is_finite() {
                     return Err(CoreError::NumericalFault("non-finite F32Row value"));
@@ -546,14 +550,16 @@ fn encode_f32_to_layout(layout: QuantLayoutId, values: &[f32]) -> CoreResult<Vec
             Ok(out)
         }
         QuantLayoutId::TvQ4_0AdjacentV1 => {
-            if values.len() % Q4_0_BLOCK_SIZE != 0 {
+            if !values.len().is_multiple_of(Q4_0_BLOCK_SIZE) {
                 return Err(CoreError::InvalidLayout(
                     "TvQ4_0AdjacentV1 requires 32-aligned values",
                 ));
             }
             let blocks: Vec<Q4_0Block> = values
-                .chunks_exact(Q4_0_BLOCK_SIZE)
-                .map(Q4_0Block::quantize)
+                .as_chunks::<Q4_0_BLOCK_SIZE>()
+                .0
+                .iter()
+                .map(|blk| Q4_0Block::quantize(blk))
                 .collect();
             Ok(serialize_tv_q4_0_blocks(&blocks))
         }

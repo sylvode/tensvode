@@ -301,18 +301,18 @@ pub fn evaluate_splice_compatibility(
         });
     } else {
         for (axis, (a, b)) in source.shape.iter().zip(target.shape.iter()).enumerate() {
-            if let (DimExpr::Static(sa), DimExpr::Static(sb)) = (a, b) {
-                if sa != sb {
-                    verdict = verdict.combine(SpliceVerdict::AdapterRequired);
-                    mismatches.push(SpliceMismatch {
-                        dimension: format!("shape.axis_{axis}"),
-                        source_value: sa.to_string(),
-                        target_value: sb.to_string(),
-                        required_action: SpliceVerdict::AdapterRequired,
-                        reason: "static dimension mismatch requires explicit projection adapter"
-                            .to_string(),
-                    });
-                }
+            if let (DimExpr::Static(sa), DimExpr::Static(sb)) = (a, b)
+                && sa != sb
+            {
+                verdict = verdict.combine(SpliceVerdict::AdapterRequired);
+                mismatches.push(SpliceMismatch {
+                    dimension: format!("shape.axis_{axis}"),
+                    source_value: sa.to_string(),
+                    target_value: sb.to_string(),
+                    required_action: SpliceVerdict::AdapterRequired,
+                    reason: "static dimension mismatch requires explicit projection adapter"
+                        .to_string(),
+                });
             }
         }
     }

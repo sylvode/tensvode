@@ -1,6 +1,11 @@
 //! Host-side multi-threaded weight packers for `FP8 E4M3FN` and Blackwell `NVFP4` (`E2M1` + `E4M3`
 //! micro-block scale), SM90/SM100 dispatch-plan packing bridge, plus CPU reference decoders.
 
+use tensvode_core_dtype::{
+    f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3 as core_f32_to_fp8_e4m3,
+    f32_to_fp8_e5m2 as core_f32_to_fp8_e5m2, fp4_e2m1_to_f32 as core_fp4_e2m1_to_f32,
+    fp8_e4m3_to_f32 as core_fp8_e4m3_to_f32,
+};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::SmVersion;
 
@@ -11,87 +16,47 @@ use crate::cuda_sm90_sm100_tc::{
 /// Number of weights per Blackwell NVFP4 micro-block.
 pub const CUDA_NVFP4_BLOCK_ELEMS: usize = 16;
 
-/// Converts an `f32` value into IEEE FP8 `E4M3FN` (no infinity, max finite = 448.0).
+/// Converts an `f32` value into saturating OCP FP8 `E4M3FN` via canonical single-step bit-level RNE (D04).
 #[must_use]
 pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
-    if !val.is_finite() || val == 0.0 {
-        return 0;
-    }
-    let sign = if val.is_sign_negative() { 0x80_u8 } else { 0 };
-    let abs = val.abs().min(448.0_f32);
-    // Subnormal range: < 2^-6 = 0.015625 (steps of 2^-9 = 0.001953125).
-    if abs < 0.015_625_f32 {
-        let mant = (abs * 512.0_f32).round().clamp(0.0, 7.0) as u8;
-        return if mant == 0 { 0 } else { sign | mant };
-    }
-    let bits = abs.to_bits();
-    let exp_f32 = ((bits >> 23) & 0xFF) as i32 - 127;
-    let frac = bits & 0x007F_FFFF;
-    let mut e = exp_f32 + 7; // E4M3 bias = 7
-    let mut m = ((frac + (1 << 19)) >> 20) as i32; // round to nearest 3-bit mantissa
-    if m >= 8 {
-        m = 0;
-        e += 1;
-    }
-    if e > 15 || (e == 15 && m >= 7) {
-        // Max finite E4M3FN is exp=15, mant=6 (448.0); exp=15, mant=7 is NaN.
-        return sign | (15_u8 << 3) | 6_u8;
-    }
-    if e <= 0 {
-        return sign | 1_u8;
-    }
-    sign | ((e as u8) << 3) | (m as u8)
+    core_f32_to_fp8_e4m3(val)
 }
 
-/// Decodes IEEE FP8 `E4M3FN` byte to `f32` (matches GPU `tv_fp8_e4m3_to_f32` bit-for-bit).
+/// Converts an `f32` value into OCP FP8 `E5M2` via canonical single-step bit-level RNE (D04).
+#[must_use]
+pub fn f32_to_fp8_e5m2(val: f32) -> u8 {
+    core_f32_to_fp8_e5m2(val)
+}
+
+/// Decodes OCP FP8 `E4M3FN` byte to `f32` via canonical `tensvode_core_dtype::fp8_e4m3_to_f32`
+/// (preserving `NaN` on `0x7F`/`0xFF` and signed zero on `0x80`, D04).
 #[must_use]
 pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
-    let sign = u32::from(b & 0x80) << 24;
-    let exp = u32::from((b >> 3) & 0x0F);
-    let mant = u32::from(b & 0x07);
-    if exp == 0 {
-        let mag = (mant as f32) * 0.001_953_125_f32;
-        return if sign != 0 { -mag } else { mag };
-    }
-    if exp == 15 && mant == 7 {
-        return 0.0;
-    }
-    f32::from_bits(sign | ((exp + 120) << 23) | (mant << 20))
+    core_fp8_e4m3_to_f32(b)
 }
 
-/// Quantizes a single `f32` value (pre-scaled into `[-6.0, 6.0]`) to a 4-bit IEEE `E2M1` nibble.
+/// Quantizes a single `f32` value (pre-scaled into `[-6.0, 6.0]`) to a 4-bit OCP `E2M1` nibble
+/// using exact IEEE-754 RNE (ties to even LSB, D04). Non-finite infinities saturate to `±6.0`
+/// and `NaN` maps to `0` for non-fallible CUDA packing call sites; use
+/// `tensvode_core_dtype::f32_to_fp4_e2m1_rne` directly when strict `NaN`/`Inf` rejection is required.
 #[must_use]
 pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
-    let sign = if val.is_sign_negative() { 0x08_u8 } else { 0 };
-    let a = val.abs();
-    // Midpoints between {0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}:
-    // {0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}
-    let mag: u8 = if a < 0.25 {
+    if let Some(nib) = f32_to_fp4_e2m1_rne(val) {
+        return nib;
+    }
+    if val.is_nan() {
         0
-    } else if a < 0.75 {
-        1
-    } else if a < 1.25 {
-        2
-    } else if a < 1.75 {
-        3
-    } else if a < 2.5 {
-        4
-    } else if a < 3.5 {
-        5
-    } else if a < 5.0 {
-        6
+    } else if val.is_sign_negative() {
+        0x0f
     } else {
-        7
-    };
-    sign | mag
+        0x07
+    }
 }
 
-/// Decodes a 4-bit IEEE `E2M1` nibble to `f32` (matches GPU `tv_fp4_e2m1_to_f32`).
+/// Decodes a 4-bit OCP `E2M1` nibble to `f32` via canonical `tensvode_core_dtype::fp4_e2m1_to_f32` (D04).
 #[must_use]
 pub fn fp4_e2m1_to_f32(nib: u8) -> f32 {
-    const TABLE: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
-    let v = TABLE[usize::from(nib & 0x07)];
-    if (nib & 0x08) != 0 { -v } else { v }
+    core_fp4_e2m1_to_f32(nib)
 }
 
 /// Multi-threaded transpose + pack of `[in_features, out_features]` FP32 weights into
@@ -424,5 +389,47 @@ mod tests {
         assert!(!nv4_v100.dispatch.uses_native_tensor_core);
         assert_eq!(nv4_v100.primary_bytes.len(), out_f * 2 * 8);
         assert_eq!(nv4_v100.scale_bytes.len(), out_f * 2);
+    }
+
+    #[test]
+    fn d04_fp8_and_fp4_e2m1_match_core_dtype_rne_and_preserve_nan_and_neg_zero() {
+        // FP8 E4M3FN RNE tie-to-even, subnormal carry, NaN, signed zero, saturation.
+        assert_eq!(f32_to_fp8_e4m3(1.0625), 0x38);
+        assert_eq!(f32_to_fp8_e4m3(0.015_136_719), 0x08);
+        assert_eq!(f32_to_fp8_e4m3(-0.0), 0x80);
+        assert_eq!(f32_to_fp8_e4m3(f32::NAN), 0x7f);
+        assert_eq!(f32_to_fp8_e4m3(f32::INFINITY), 0x7e);
+        assert_eq!(f32_to_fp8_e4m3(f32::NEG_INFINITY), 0xfe);
+        assert!(fp8_e4m3_to_f32(0x7f).is_nan());
+        assert!(fp8_e4m3_to_f32(0xff).is_nan());
+        assert!(fp8_e4m3_to_f32(0x80).is_sign_negative() && fp8_e4m3_to_f32(0x80) == 0.0);
+
+        // FP8 E5M2 exact single-step RNE delegation.
+        assert_eq!(f32_to_fp8_e5m2(1.0), 0x3c);
+        assert_eq!(f32_to_fp8_e5m2(f32::INFINITY), 0x7c);
+
+        // FP4 E2M1 all 7 positive and negative midpoints tie-break to even-LSB codepoints!
+        let midpoints = [
+            (0.25_f32, 0.0_f32),
+            (0.75, 1.0),
+            (1.25, 1.0),
+            (1.75, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (5.0, 4.0),
+        ];
+        for (mid, expected) in midpoints {
+            assert_eq!(
+                fp4_e2m1_to_f32(f32_to_fp4_e2m1(mid)),
+                expected,
+                "positive E2M1 midpoint {mid}"
+            );
+            assert_eq!(
+                fp4_e2m1_to_f32(f32_to_fp4_e2m1(-mid)),
+                -expected,
+                "negative E2M1 midpoint -{mid}"
+            );
+        }
+        assert_eq!(f32_to_fp4_e2m1_rne(f32::NAN), None);
     }
 }

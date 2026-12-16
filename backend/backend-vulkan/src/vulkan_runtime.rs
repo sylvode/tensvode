@@ -678,10 +678,10 @@ impl VulkanDeviceExpertMap {
     pub fn retire_batch_with_leases(&mut self, tokens: &[SlotLeaseToken]) -> CoreResult<()> {
         let mut first_err: Option<CoreError> = None;
         for &tok in tokens {
-            if let Err(err) = self.retire_with_lease(tok) {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
+            if let Err(err) = self.retire_with_lease(tok)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
             }
         }
         match first_err {
@@ -924,7 +924,7 @@ impl VulkanComputeBackend {
         seq_len: usize,
         head_dim: usize,
     ) -> CoreResult<(Vec<f32>, VulkanDispatchGrid)> {
-        if n_heads == 0 || n_kv_heads == 0 || n_heads % n_kv_heads != 0 || head_dim == 0 {
+        if n_heads == 0 || n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) || head_dim == 0 {
             return Err(CoreError::InvalidLayout(
                 "invalid GQA head configuration in Vulkan attention",
             ));
@@ -1031,7 +1031,7 @@ impl ComputeBackend for VulkanComputeBackend {
         h: usize,
         _ctx: &mut ExecutionContext<'_>,
     ) -> CoreResult<Vec<f32>> {
-        if h == 0 || w.len() != h || x.len() % h != 0 {
+        if h == 0 || w.len() != h || !x.len().is_multiple_of(h) {
             return Err(CoreError::InvalidLayout(
                 "Vulkan rmsnorm_f32 shape mismatch",
             ));
@@ -1066,7 +1066,7 @@ fn vk_ggml_row_bytes(ggml_type: u32, in_dim: usize) -> CoreResult<usize> {
             ));
         }
     };
-    if in_dim % blk_elems != 0 {
+    if !in_dim.is_multiple_of(blk_elems) {
         return Err(CoreError::InvalidLayout(
             "in_dim not divisible by GGML block size",
         ));
@@ -1097,10 +1097,12 @@ fn vk_gemv_quant(
         let row = &raw[r * row_bytes..(r + 1) * row_bytes];
         *dst = match ggml_type {
             0 => row
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .zip(x.iter())
                 .fold(0.0_f32, |acc, (b, &xv)| {
-                    f32::from_le_bytes([b[0], b[1], b[2], b[3]]).mul_add(xv, acc)
+                    f32::from_le_bytes(*b).mul_add(xv, acc)
                 }),
             10 => dot_q2_k_vk(row, x),
             12 => dot_q4_k_vk(row, x),
@@ -1123,7 +1125,7 @@ fn get_scale_min_k4_vk(j: usize, q: &[u8]) -> (u8, u8) {
 
 fn dot_q4_k_vk(row: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0_f32;
-    for (b, blk) in row.chunks_exact(144).enumerate() {
+    for (b, blk) in row.as_chunks::<144>().0.iter().enumerate() {
         let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
         let dmin = f16_to_f32(u16::from_le_bytes([blk[2], blk[3]]));
         let scales = &blk[4..16];
@@ -1159,7 +1161,7 @@ fn dot_q4_k_vk(row: &[u8], x: &[f32]) -> f32 {
 
 fn dot_q2_k_vk(row: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0_f32;
-    for (b, blk) in row.chunks_exact(84).enumerate() {
+    for (b, blk) in row.as_chunks::<84>().0.iter().enumerate() {
         let scales = &blk[0..16];
         let qs = &blk[16..80];
         let d = f16_to_f32(u16::from_le_bytes([blk[80], blk[81]]));

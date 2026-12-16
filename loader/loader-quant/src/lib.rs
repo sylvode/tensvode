@@ -49,7 +49,10 @@ pub fn audit_and_promote_scales(
     for b in 0..num_blocks {
         let off = b * blk_bytes;
         let sc = match format {
-            QuantFormat::Q40 | QuantFormat::Q80 | QuantFormat::Nf4 => {
+            QuantFormat::Q40 | QuantFormat::Q80 => {
+                f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]))
+            }
+            QuantFormat::Nf4 => {
                 f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]])
             }
             QuantFormat::Q4K => {
@@ -102,9 +105,9 @@ pub fn dequantize_for_target_dtype(
     let fp32_vals = match format {
         QuantFormat::Q80 => {
             let mut v = Vec::with_capacity(num_elements);
-            for chunk in raw.chunks_exact(36) {
-                let sc = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                for &b in &chunk[4..36] {
+            for chunk in raw.chunks_exact(34) {
+                let sc = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
+                for &b in &chunk[2..34] {
                     v.push(f32::from(b as i8) * sc);
                 }
             }
@@ -112,10 +115,10 @@ pub fn dequantize_for_target_dtype(
         }
         QuantFormat::Q40 => {
             let mut v = vec![0.0_f32; num_elements];
-            for (bi, chunk) in raw.chunks_exact(20).enumerate() {
-                let sc = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            for (bi, chunk) in raw.chunks_exact(18).enumerate() {
+                let sc = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
                 for i in 0..16 {
-                    let byte = chunk[4 + i];
+                    let byte = chunk[2 + i];
                     v[bi * 32 + i] = ((i32::from(byte & 0x0f) - 8) as f32) * sc;
                     v[bi * 32 + 16 + i] = ((i32::from((byte >> 4) & 0x0f) - 8) as f32) * sc;
                 }
@@ -193,10 +196,10 @@ mod tests {
 
     #[test]
     fn rejects_nan_scale_and_promotes_q80_to_bf16_cleanly() {
-        let mut raw = vec![0_u8; 36];
-        raw[0..4].copy_from_slice(&0.25_f32.to_le_bytes());
+        let mut raw = vec![0_u8; 34];
+        raw[0..2].copy_from_slice(&f32_to_f16(0.25_f32).to_le_bytes());
         for i in 0..32 {
-            raw[4 + i] = (i as i8) as u8;
+            raw[2 + i] = (i as i8) as u8;
         }
         let (scales, audit) = audit_and_promote_scales(QuantFormat::Q80, 32, &raw).unwrap();
         assert_eq!(scales, vec![0.25]);
@@ -208,8 +211,20 @@ mod tests {
         assert_eq!(promoted.len(), 32);
         assert!((promoted[4] - 1.0).abs() < 1e-3);
 
-        // Corrupt scale to NaN -> must fail deterministically
-        raw[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        // Standard 18B Q4_0 FP16-scale promotion check.
+        let mut raw_q4 = vec![0_u8; 18];
+        raw_q4[0..2].copy_from_slice(&f32_to_f16(0.5_f32).to_le_bytes());
+        raw_q4[2..18].fill(0x99); // +1 * 0.5 = 0.5 everywhere
+        let q4_f32_bytes =
+            dequantize_for_target_dtype(QuantFormat::Q40, 32, &raw_q4, DType::FP32).unwrap();
+        let q4_vals: Vec<f32> = q4_f32_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        assert_eq!(q4_vals, vec![0.5_f32; 32]);
+
+        // Corrupt FP16 scale to NaN (0x7e00) -> must fail deterministically
+        raw[0..2].copy_from_slice(&0x7e00_u16.to_le_bytes());
         assert!(matches!(
             verify_quantized_payload(QuantFormat::Q80, 32, &raw),
             Err(CoreError::ArtifactCorrupted(_))

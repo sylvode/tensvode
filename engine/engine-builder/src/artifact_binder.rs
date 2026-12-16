@@ -24,6 +24,9 @@ use tensvode_model_ir::{
     WeightByteBinding, ct_eq, sha256_hex,
 };
 
+use crate::artifact_tvqpack_binder::{
+    bind_tvqpack_strict, check_ambiguous_artifact_dir, inspect_tvqpack_strict,
+};
 use crate::qwen4_expert_pool::ggml_type_name;
 
 /// Authoritative artifact readiness lattice separating metadata-only configs from bound/executable
@@ -269,15 +272,29 @@ impl StrictArtifactBinder {
             return self.inspect_gguf_strict(path);
         }
         if path.is_dir() {
+            let has_tvqpack = path.join("quant.manifest.json").is_file();
             let gguf_files = discover_gguf_files_in_dir(path)?;
-            if !gguf_files.is_empty() {
+            let has_gguf = !gguf_files.is_empty();
+            let has_safetensors = !discover_safetensors_in_dir(path)?.is_empty();
+            let has_hf_config = path.join("config.json").is_file();
+            check_ambiguous_artifact_dir(
+                path,
+                has_tvqpack,
+                has_gguf,
+                has_safetensors,
+                has_hf_config,
+            )?;
+            if has_tvqpack {
+                return inspect_tvqpack_strict(self, path);
+            }
+            if has_gguf {
                 return self.inspect_gguf_strict(path);
             }
-            if path.join("config.json").is_file() {
+            if has_hf_config {
                 return self.inspect_hf_dir_strict(path);
             }
             return Err(CoreError::ArtifactCorrupted(
-                "empty or unrecognized artifact directory (no GGUF shards or config.json)",
+                "empty or unrecognized artifact directory (no TVQPACK manifest, GGUF shards, or config.json)",
             ));
         }
         Err(CoreError::Config(
@@ -299,11 +316,25 @@ impl StrictArtifactBinder {
             return self.bind_gguf_strict(path);
         }
         if path.is_dir() {
+            let has_tvqpack = path.join("quant.manifest.json").is_file();
             let gguf_files = discover_gguf_files_in_dir(path)?;
-            if !gguf_files.is_empty() {
+            let has_gguf = !gguf_files.is_empty();
+            let has_safetensors = !discover_safetensors_in_dir(path)?.is_empty();
+            let has_hf_config = path.join("config.json").is_file();
+            check_ambiguous_artifact_dir(
+                path,
+                has_tvqpack,
+                has_gguf,
+                has_safetensors,
+                has_hf_config,
+            )?;
+            if has_tvqpack {
+                return bind_tvqpack_strict(self, path);
+            }
+            if has_gguf {
                 return self.bind_gguf_strict(path);
             }
-            if path.join("config.json").is_file() {
+            if has_hf_config {
                 return self.bind_hf_dir_strict(path);
             }
             return Err(CoreError::ArtifactCorrupted(
@@ -592,18 +623,18 @@ impl StrictArtifactBinder {
                 "wrong or swapped tokenizer detected; supply matching tokenizer artifact",
             )));
         }
-        if let Some(ref expected) = self.expected_tokenizer_sha256 {
-            if !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes()) {
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::WeightDigest,
-                    &aggregate_content_sha256,
-                    None,
-                    Some("tokenizer_sha256".to_string()),
-                    expected.as_str(),
-                    tokenizer_sha256.as_str(),
-                    "tokenizer digest mismatch (wrong or swapped tokenizer)",
-                )));
-            }
+        if let Some(ref expected) = self.expected_tokenizer_sha256
+            && !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes())
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::WeightDigest,
+                &aggregate_content_sha256,
+                None,
+                Some("tokenizer_sha256".to_string()),
+                expected.as_str(),
+                tokenizer_sha256.as_str(),
+                "tokenizer digest mismatch (wrong or swapped tokenizer)",
+            )));
         }
         let chat_template_sha256 = gguf_meta_str(meta, "tokenizer.chat_template")
             .filter(|s| !s.is_empty())
@@ -1013,18 +1044,18 @@ impl StrictArtifactBinder {
                 "wrong or swapped tokenizer detected; supply matching tokenizer.json",
             )));
         }
-        if let Some(ref expected) = self.expected_tokenizer_sha256 {
-            if !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes()) {
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::WeightDigest,
-                    &aggregate_content_sha256,
-                    None,
-                    Some("tokenizer_sha256".to_string()),
-                    expected.as_str(),
-                    tokenizer_sha256.as_str(),
-                    "tokenizer digest mismatch (wrong or swapped tokenizer)",
-                )));
-            }
+        if let Some(ref expected) = self.expected_tokenizer_sha256
+            && !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes())
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::WeightDigest,
+                &aggregate_content_sha256,
+                None,
+                Some("tokenizer_sha256".to_string()),
+                expected.as_str(),
+                tokenizer_sha256.as_str(),
+                "tokenizer digest mismatch (wrong or swapped tokenizer)",
+            )));
         }
         let chat_template_sha256 = extract_hf_chat_template_digest(dir)?;
 

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-quant-ir.workspace = true
 tensvode-backend-event.workspace = true
 tensvode-backend-memory.workspace = true
 tensvode-runtime-core.workspace = true

@@ -1,0 +1,616 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tensvode:quant:tv-handoff:v1",
+  "title": "A->B Modular Supernet Handoff Manifest (AHandoffManifest / tv-handoff/v1)",
+  "description": "Formal contract for A->B modular supernet handoff manifests linking approved quantized expert/layer variant pools, bidirectional SurgeryMaps, measured device costs, and isolated training boundaries without exposing sealed holdout splits.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "version",
+    "purpose",
+    "status",
+    "evidence_kind",
+    "entry_mode",
+    "previous_sha256",
+    "parent_digest",
+    "teacher_digest",
+    "teacher_tokenizer_sha256",
+    "unrecovered_digest",
+    "nonzero_hits",
+    "mask_match",
+    "revert_match",
+    "access_granted",
+    "revoked_artifacts",
+    "data_roles",
+    "identity",
+    "components",
+    "maps",
+    "evidence",
+    "constraints",
+    "training",
+    "quality"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-handoff/v1"
+    },
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "purpose": {
+      "type": "string",
+      "enum": [
+        "production",
+        "research",
+        "supernet_handoff",
+        "fixture_only"
+      ],
+      "description": "fixture_only manifests are unconditionally blocked from formal B-side training or release."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "rejected",
+        "blocked",
+        "simulation_only",
+        "research_ready"
+      ]
+    },
+    "evidence_kind": {
+      "type": "string",
+      "enum": [
+        "fixture",
+        "real_measured"
+      ]
+    },
+    "entry_mode": {
+      "type": "string",
+      "enum": [
+        "warm_start",
+        "native_init"
+      ]
+    },
+    "previous_sha256": {
+      "$ref": "#/$defs/sha256Hex"
+    },
+    "parent_digest": {
+      "$ref": "#/$defs/sha256Hex"
+    },
+    "teacher_digest": {
+      "$ref": "#/$defs/sha256Hex"
+    },
+    "teacher_tokenizer_sha256": {
+      "$ref": "#/$defs/sha256Hex"
+    },
+    "unrecovered_digest": {
+      "$ref": "#/$defs/sha256Hex"
+    },
+    "nonzero_hits": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "mask_match": {
+      "type": "boolean"
+    },
+    "revert_match": {
+      "type": "boolean"
+    },
+    "access_granted": {
+      "type": "boolean"
+    },
+    "revoked_artifacts": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128
+      }
+    },
+    "data_roles": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "train",
+          "calibration",
+          "dev",
+          "replication"
+        ]
+      },
+      "description": "Authorized dataset roles for B-side consumption. The sealed holdout split is strictly excluded."
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent_digest",
+        "graph_semantic_digest",
+        "family",
+        "engine_version",
+        "template_digest",
+        "tokenizer_sha256",
+        "license_training",
+        "license_redistribution",
+        "tenant",
+        "producer",
+        "created_at_unix"
+      ],
+      "properties": {
+        "parent_digest": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "graph_semantic_digest": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "family": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "engine_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "template_digest": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "tokenizer_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "license_training": {
+          "type": "boolean"
+        },
+        "license_redistribution": {
+          "type": "boolean"
+        },
+        "tenant": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "producer": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "created_at_unix": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/componentRef"
+      }
+    },
+    "maps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/surgeryMapRef"
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "negative_case_sha256",
+        "ablation_sha256",
+        "split_policy_sha256",
+        "has_causal_intervention",
+        "has_random_control",
+        "dev_metrics"
+      ],
+      "properties": {
+        "negative_case_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "ablation_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "split_policy_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "recovered_baseline_sha256": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/sha256Hex"
+            }
+          ]
+        },
+        "has_causal_intervention": {
+          "type": "boolean"
+        },
+        "has_random_control": {
+          "type": "boolean"
+        },
+        "dev_metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_experts_per_layer",
+        "min_k",
+        "mutex_pairs",
+        "coupled_groups",
+        "state_protocol",
+        "hardware_memory_cap_bytes"
+      ],
+      "properties": {
+        "max_experts_per_layer": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "min_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        },
+        "mutex_pairs": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 2,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "coupled_groups": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "state_protocol": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "hardware_memory_cap_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "training": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "entry_mode",
+        "trainable_params",
+        "frozen_params",
+        "loss_version",
+        "has_fp_master_weights"
+      ],
+      "properties": {
+        "entry_mode": {
+          "type": "string",
+          "enum": [
+            "warm_start",
+            "native_init"
+          ]
+        },
+        "trainable_params": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "frozen_params": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "loss_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "has_fp_master_weights": {
+          "type": "boolean"
+        },
+        "init_seed": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "nonzero_hits",
+        "mask_match",
+        "revert_match",
+        "isolated_reload_match",
+        "reinsertion_match"
+      ],
+      "properties": {
+        "nonzero_hits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "mask_match": {
+          "type": "boolean"
+        },
+        "revert_match": {
+          "type": "boolean"
+        },
+        "isolated_reload_match": {
+          "type": "boolean"
+        },
+        "reinsertion_match": {
+          "type": "boolean"
+        }
+      }
+    },
+    "quant_variant_pool": {
+      "type": "array",
+      "description": "Optional Q41 approved quantized multi-precision expert/layer variant pool and measured hardware cost ledger.",
+      "items": {
+        "$ref": "#/$defs/quantVariantEntry"
+      }
+    }
+  },
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "componentRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "component_id",
+        "mode",
+        "payload_sha256",
+        "layout_id",
+        "trainable_whitelist",
+        "alias_groups",
+        "source_provenance"
+      ],
+      "properties": {
+        "component_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payload_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "layout_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "trainable_whitelist": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "alias_groups": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "source_provenance": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "surgeryMapRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "map_id",
+        "layer_index",
+        "schema_version",
+        "e_original",
+        "k",
+        "new_to_old",
+        "old_to_new",
+        "protected",
+        "shared_preserved",
+        "width_parent",
+        "width_child",
+        "channel_indices",
+        "state_protocol",
+        "quant_version",
+        "digest_sha256"
+      ],
+      "properties": {
+        "map_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer_index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "schema_version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "e_original": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "k": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "new_to_old": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "old_to_new": {
+          "type": "array",
+          "items": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": -1
+          }
+        },
+        "protected": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "shared_preserved": {
+          "type": "boolean"
+        },
+        "width_parent": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "width_child": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "channel_indices": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "state_protocol": {
+          "type": "string",
+          "minLength": 1
+        },
+        "quant_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "digest_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      }
+    },
+    "quantVariantEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "variant_id",
+        "format_key",
+        "bpw_x100",
+        "binding_id",
+        "byte_len",
+        "measured_device_costs"
+      ],
+      "properties": {
+        "variant_id": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "format_key": {
+          "type": "string",
+          "minLength": 1
+        },
+        "bpw_x100": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 3200
+        },
+        "binding_id": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "measured_device_costs": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "target_id",
+              "latency_us",
+              "peak_bytes",
+              "receipt_sha256"
+            ],
+            "properties": {
+              "target_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "latency_us": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "peak_bytes": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              "receipt_sha256": {
+                "$ref": "#/$defs/sha256Hex"
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

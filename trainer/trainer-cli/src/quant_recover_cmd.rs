@@ -737,3 +737,23 @@ fn run_legacy_tier0_export_verify(subcmd: &str) -> CoreResult<String> {
         rep.min_same_id_embedding_cosine, rep.legacy_topk_exact_match
     ))
 }
+
+#[path = "quant_recover_q39_q41.rs"]
+pub mod quant_recover_q39_q41;
+
+pub use quant_recover_q39_q41::{
+    QUANT_RECOVER_WORKER_EVAL_ENV, QUANT_RECOVER_WORKER_PKG_ENV, QUANT_RECOVER_WORKER_PREFIX,
+    QuantRecoverEvalInput, QuantRecoverWorkerOutput,
+};
+
+pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String> {
+    quant_recover_q39_q41::execute_quant_recover_subcmd(args)
+}
+
+pub(crate) fn execute_quant_handoff_subcmd(args: &[String]) -> CoreResult<String> {
+    quant_recover_q39_q41::execute_quant_handoff_subcmd(args)
+}
+
+#[cfg(test)]
+#[path = "quant_recover_cli_tests.rs"]
+mod quant_recover_cli_tests;

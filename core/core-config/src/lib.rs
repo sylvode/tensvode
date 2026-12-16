@@ -220,6 +220,7 @@ impl LayeredConfig {
                     "BF16" => Ok(DType::BF16),
                     "FP8E4M3" | "F8_E4M3" => Ok(DType::FP8E4M3),
                     "FP8E5M2" | "F8_E5M2" => Ok(DType::FP8E5M2),
+                    "FP8E8M0" | "F8_E8M0" | "UE8M0" => Ok(DType::FP8E8M0),
                     "INT8" | "I8" => Ok(DType::INT8),
                     "INT32" | "I32" => Ok(DType::INT32),
                     _ => Err(CoreError::Config("unknown compute_dtype string")),

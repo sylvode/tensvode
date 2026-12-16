@@ -3,6 +3,7 @@
 //! independent Tensor Parallelism (`TP`) verifier, and full Expert Parallelism (`EP`) engine.
 
 pub mod expert_parallel;
+pub mod quant_sharding;
 
 pub use expert_parallel::{
     DistributedStepFault, EpCombineOutcome, EpCountExchange, EpDispatchPlan, EpDispatchedItem,
@@ -10,6 +11,12 @@ pub use expert_parallel::{
     EpStepStats, EpStepTransaction, ExpertOwnerLocation, ExpertOwnerMap, ExpertParallelEngine,
     RankLocalBatch, TensorParallelSlicePlan, TokenRouteAssignment, TpRankCommittedState,
     TpStepTransaction,
+};
+pub use quant_sharding::{
+    PerGpuBudgetAudit, PerGpuMemoryBudget, QUANT_SHARD_PLAN_DOMAIN, QuantActivationCoordinator,
+    QuantActivationPhase, QuantShardAxis, QuantShardSlice, QuantShardTensorSpec, QuantShardingPlan,
+    SplitKReductionOutcome, checked_lcm_u64, gcd_u64, k_axis_alignment_lcm, plan_quant_sharding,
+    split_k_descaled_reduce, validate_explicit_quant_sharding, validate_per_gpu_ceilings,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

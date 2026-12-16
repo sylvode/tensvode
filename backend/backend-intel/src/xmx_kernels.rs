@@ -284,7 +284,7 @@ pub fn plan_w4a16_xmx_gemv(
     group_size: u32,
 ) -> CoreResult<XmxLaunchPlan> {
     let (sg, dm, dn, dk) = require_probed(profile)?;
-    if m == 0 || n == 0 || k == 0 || group_size == 0 || group_size % 32 != 0 {
+    if m == 0 || n == 0 || k == 0 || group_size == 0 || !group_size.is_multiple_of(32) {
         return Err(CoreError::InvalidLayout(
             "W4A16 XMX GEMV requires non-zero M, N, K and group_size multiple of 32",
         ));
@@ -347,7 +347,7 @@ pub fn plan_gated_deltanet(
     seq_len: u32,
 ) -> CoreResult<XmxLaunchPlan> {
     let (sg, dm, dn, dk) = require_probed(profile)?;
-    if batch == 0 || heads == 0 || head_dim == 0 || seq_len == 0 || head_dim % sg != 0 {
+    if batch == 0 || heads == 0 || head_dim == 0 || seq_len == 0 || !head_dim.is_multiple_of(sg) {
         return Err(CoreError::InvalidLayout(
             "Gated DeltaNet requires non-zero dims and head_dim divisible by sub_group_width",
         ));
@@ -384,7 +384,7 @@ pub fn plan_paged_flash_attention_swa(
     if batch == 0
         || num_q_heads == 0
         || num_kv_heads == 0
-        || num_q_heads % num_kv_heads != 0
+        || !num_q_heads.is_multiple_of(num_kv_heads)
         || head_dim == 0
         || page_size == 0
         || swa_window == 0

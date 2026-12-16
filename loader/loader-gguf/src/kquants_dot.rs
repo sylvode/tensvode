@@ -8,11 +8,12 @@
 use tensvode_core_dtype::{bf16_to_f32, f16_to_f32};
 use tensvode_core_error::{CoreError, CoreResult};
 
+use crate::iq2s_grid::IQ2S_GRID;
 use crate::kquants::{
-    GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS,
-    GGML_TYPE_NVFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1,
-    GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
-    KVALUES_IQ4NL, QK_K, decode_ggml_bytes_to_f32, dot_nvfp4_f32, get_scale_min_k4,
+    GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL,
+    GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K, GGML_TYPE_Q4_0,
+    GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K,
+    GGML_TYPE_Q8_0, KVALUES_IQ4NL, QK_K, decode_ggml_bytes_to_f32, dot_nvfp4_f32, get_scale_min_k4,
     ggml_tensor_byte_len, unpack_q3_k_scales,
 };
 
@@ -42,6 +43,7 @@ pub fn dot_ggml_row_f32(ggml_type: u32, row_bytes: &[u8], x: &[f32]) -> CoreResu
         GGML_TYPE_Q5_K => Ok(dot_q5_k_row(row_bytes, x)),
         GGML_TYPE_Q6_K => Ok(dot_q6_k_row(row_bytes, x)),
         GGML_TYPE_IQ4_NL => Ok(dot_iq4_nl_row(row_bytes, x)),
+        GGML_TYPE_IQ2_S => Ok(dot_iq2_s_row(row_bytes, x)),
         GGML_TYPE_IQ4_XS => Ok(dot_iq4_xs_row(row_bytes, x)),
         GGML_TYPE_NVFP4 => dot_nvfp4_f32(row_bytes, x),
         _ => {
@@ -574,6 +576,52 @@ fn dot_iq4_nl_row(row: &[u8], x: &[f32]) -> f32 {
 }
 
 #[inline]
+fn dot_iq2_s_row(row: &[u8], x: &[f32]) -> f32 {
+    let mut total = 0.0_f32;
+    for (b, blk) in row.chunks_exact(82).enumerate() {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_lo = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let xb = &x[b * QK_K..(b + 1) * QK_K];
+
+        for ib32 in 0..8 {
+            let db0 = d * (0.5_f32 + f32::from(scales[ib32] & 0x0f)) * 0.25_f32;
+            let db1 = d * (0.5_f32 + f32::from(scales[ib32] >> 4)) * 0.25_f32;
+            let qs_grp = &qs_lo[ib32 * 4..(ib32 + 1) * 4];
+            let signs_grp = &signs[ib32 * 4..(ib32 + 1) * 4];
+            let qh_byte = usize::from(qh[ib32]);
+
+            let mut s0 = 0.0_f32;
+            let mut s1 = 0.0_f32;
+            for l in 0..4 {
+                let grid_idx = usize::from(qs_grp[l]) | ((qh_byte << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[grid_idx].to_le_bytes();
+                let sign_mask = signs_grp[l];
+                let x_sub = &xb[ib32 * 32 + l * 8..ib32 * 32 + (l + 1) * 8];
+                let mut acc = 0.0_f32;
+                for j in 0..8 {
+                    let g = if (sign_mask & (1_u8 << j)) != 0 {
+                        -f32::from(grid[j])
+                    } else {
+                        f32::from(grid[j])
+                    };
+                    acc = g.mul_add(x_sub[j], acc);
+                }
+                if l < 2 {
+                    s0 += acc;
+                } else {
+                    s1 += acc;
+                }
+            }
+            total = db0.mul_add(s0, db1.mul_add(s1, total));
+        }
+    }
+    total
+}
+
+#[inline]
 fn dot_iq4_xs_row(row: &[u8], x: &[f32]) -> f32 {
     let mut total = 0.0_f32;
     for (b, blk) in row.chunks_exact(136).enumerate() {
@@ -696,6 +744,11 @@ mod tests {
                     blk[208..210].copy_from_slice(&finite_scale);
                 }
             }
+            GGML_TYPE_IQ2_S => {
+                for blk in raw.chunks_exact_mut(82) {
+                    blk[0..2].copy_from_slice(&finite_scale);
+                }
+            }
             GGML_TYPE_IQ4_XS => {
                 for blk in raw.chunks_exact_mut(136) {
                     blk[0..2].copy_from_slice(&finite_scale);
@@ -732,6 +785,7 @@ mod tests {
             GGML_TYPE_Q5_K,
             GGML_TYPE_Q6_K,
             GGML_TYPE_IQ4_NL,
+            GGML_TYPE_IQ2_S,
             GGML_TYPE_IQ4_XS,
             GGML_TYPE_NVFP4,
         ];

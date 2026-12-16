@@ -1,0 +1,25 @@
+{
+  "schema": "tv-ds-edit/v1",
+  "base_lock": "source.lock.json",
+  "expected_revision": 0,
+  "operations": [
+    {
+      "op": "reorder_storage",
+      "layer": 14,
+      "swap_origin_ids": [7, 91]
+    },
+    {
+      "op": "replace_expert",
+      "layer": 14,
+      "origin_id": 7,
+      "donor": "donors/l14-e91",
+      "router_policy": "keep_target",
+      "projections": ["gate", "up", "down"]
+    }
+  ],
+  "require": {
+    "top_k": 6,
+    "shared": 1,
+    "allow_dangling_edges": false
+  }
+}

@@ -1,8 +1,17 @@
 //! `tensvode-cpu-quant` — Complete block quantization, dequantization, and fused quantized GEMV/GEMM
-//! for `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, and `NF4`.
+//! for `Q4_0`, `Q4_K`, `Q6_K`, `Q8_0`, `NF4`, blocked `tv.sym_int4_v1` `G=32`, and `tv.ds_ih4_swar_v1`.
+
+pub mod simd_quant;
+
+pub use simd_quant::{
+    CancelToken, CpuIsaMask, Ih4SwarMatrix, SYM_INT4_GROUP_BYTES, SYM_INT4_GROUP_SIZE,
+    SimdQuantDispatchReceipt, SymInt4MatrixG32, pack_activations_f16, simd_gemm_sym_int4_g32_w4a16,
+    simd_gemm_sym_int4_g32_with_caps, simd_gemv_ih4_swar_pure_alu, simd_gemv_ih4_swar_with_caps,
+    simd_gemv_sym_int4_g32_w4a16, simd_gemv_sym_int4_g32_with_caps,
+};
 
 use tensvode_core_dtype::{QuantFormat, f16_to_f32, f32_to_f16};
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_cpu_simd::dispatch_dot_i8;
 
 /// Canonical 16-level NormalFloat4 (`NF4`) information-theoretically optimal quantile table for `N(0, 1)` weights.
@@ -25,24 +34,50 @@ pub const NF4_CODEBOOK: [f32; 16] = [
     1.0,
 ];
 
-/// Quantizes a multiple-of-32 `f32` slice into `Q80` blocks (4B `f32` scale + 32 `i8` values = 36B).
+/// Quantizes a multiple-of-32 `f32` slice into standard GGUF `Q8_0` blocks (2B `f16` scale + 32 `i8` values = 34B).
+///
+/// Uses store-then-read FP16 scaling (`d_eff = f16_to_f32(f32_to_f16(max_abs / 127.0))`) with symmetric
+/// `[-127, 127]` codes (D01/D07), rejecting non-finite values and non-zero block scale underflow with
+/// `QuantErrorCode::ScaleUnderflowOrNan`.
 pub fn quantize_q8_0(src: &[f32]) -> CoreResult<Vec<u8>> {
     let blk = QuantFormat::Q80.elements_per_block();
-    if src.len() % blk != 0 {
+    if !src.len().is_multiple_of(blk) {
         return Err(CoreError::InvalidLayout(
             "Q80 source length must be a multiple of 32",
         ));
     }
     let mut out = Vec::with_capacity((src.len() / blk) * QuantFormat::Q80.bytes_per_block());
     for chunk in src.chunks_exact(blk) {
-        let max_abs = chunk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-        let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
-        out.extend_from_slice(&scale.to_le_bytes());
+        let mut max_abs = 0.0_f32;
         for &v in chunk {
-            let q = if scale == 0.0 {
+            if !v.is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "cpu-quant::quantize_q8_0",
+                    "non-finite input value in Q8_0 block",
+                ));
+            }
+            max_abs = max_abs.max(v.abs());
+        }
+        let scale_f16 = if max_abs == 0.0 {
+            0_u16
+        } else {
+            f32_to_f16(max_abs / 127.0_f32)
+        };
+        let d_eff = f16_to_f32(scale_f16);
+        if max_abs > 0.0 && (!d_eff.is_finite() || d_eff == 0.0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::quantize_q8_0",
+                "non-zero Q8_0 block FP16 scale underflowed to zero or overflowed",
+            ));
+        }
+        out.extend_from_slice(&scale_f16.to_le_bytes());
+        for &v in chunk {
+            let q = if d_eff == 0.0 {
                 0_i8
             } else {
-                (v / scale).round().clamp(-127.0, 127.0) as i8
+                (v / d_eff).round().clamp(-127.0, 127.0) as i8
             };
             out.push(q as u8);
         }
@@ -59,37 +94,69 @@ pub fn dequantize_q8_0(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> 
     let mut out = Vec::with_capacity(num_elements);
     for b in 0..(num_elements / blk) {
         let off = b * blk_bytes;
-        let scale = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let scale = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+        if !scale.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::dequantize_q8_0",
+                "non-finite FP16 scale in Q8_0 block",
+            ));
+        }
         for i in 0..blk {
-            out.push(f32::from(raw[off + 4 + i] as i8) * scale);
+            out.push(f32::from(raw[off + 2 + i] as i8) * scale);
         }
     }
     Ok(out)
 }
 
-/// Quantizes a multiple-of-32 `f32` slice into `Q40` blocks (4B `f32` scale + 16B unsigned-4bit offset-8 nibbles = 20B).
+/// Quantizes a multiple-of-32 `f32` slice into standard GGUF `Q4_0` blocks (2B `f16` scale + 16B split-half nibbles = 18B).
+///
+/// Low nibble stores element `j`, high nibble stores element `j + 16`, symmetric `[-7, 7]` offset by `+8`,
+/// using store-then-read FP16 scale `d_eff = f16_to_f32(f32_to_f16(max_abs / 7.0))` (D01/D07).
 pub fn quantize_q4_0(src: &[f32]) -> CoreResult<Vec<u8>> {
     let blk = QuantFormat::Q40.elements_per_block();
-    if src.len() % blk != 0 {
+    if !src.len().is_multiple_of(blk) {
         return Err(CoreError::InvalidLayout(
             "Q40 source length must be a multiple of 32",
         ));
     }
     let mut out = Vec::with_capacity((src.len() / blk) * QuantFormat::Q40.bytes_per_block());
     for chunk in src.chunks_exact(blk) {
-        let max_abs = chunk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-        let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 7.0 };
-        out.extend_from_slice(&scale.to_le_bytes());
+        let mut max_abs = 0.0_f32;
+        for &v in chunk {
+            if !v.is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "cpu-quant::quantize_q4_0",
+                    "non-finite input value in Q4_0 block",
+                ));
+            }
+            max_abs = max_abs.max(v.abs());
+        }
+        let scale_f16 = if max_abs == 0.0 {
+            0_u16
+        } else {
+            f32_to_f16(max_abs / 7.0_f32)
+        };
+        let d_eff = f16_to_f32(scale_f16);
+        if max_abs > 0.0 && (!d_eff.is_finite() || d_eff == 0.0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::quantize_q4_0",
+                "non-zero Q4_0 block FP16 scale underflowed to zero or overflowed",
+            ));
+        }
+        out.extend_from_slice(&scale_f16.to_le_bytes());
         for i in 0..16 {
-            let q0 = if scale == 0.0 {
+            let q0 = if d_eff == 0.0 {
                 8_u8
             } else {
-                ((chunk[i] / scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8
+                ((chunk[i] / d_eff).round().clamp(-7.0, 7.0) as i8 + 8) as u8
             };
-            let q1 = if scale == 0.0 {
+            let q1 = if d_eff == 0.0 {
                 8_u8
             } else {
-                ((chunk[i + 16] / scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8
+                ((chunk[i + 16] / d_eff).round().clamp(-7.0, 7.0) as i8 + 8) as u8
             };
             out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
         }
@@ -106,10 +173,17 @@ pub fn dequantize_q4_0(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> 
     let mut out = vec![0.0_f32; num_elements];
     for b in 0..(num_elements / blk) {
         let off = b * blk_bytes;
-        let scale = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        let scale = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
+        if !scale.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::dequantize_q4_0",
+                "non-finite FP16 scale in Q4_0 block",
+            ));
+        }
         let dst = &mut out[b * blk..(b + 1) * blk];
         for i in 0..16 {
-            let byte = raw[off + 4 + i];
+            let byte = raw[off + 2 + i];
             let q0 = i32::from(byte & 0x0f) - 8;
             let q1 = i32::from((byte >> 4) & 0x0f) - 8;
             dst[i] = (q0 as f32) * scale;
@@ -122,7 +196,7 @@ pub fn dequantize_q4_0(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> 
 /// Quantizes a multiple-of-64 `f32` slice into `NF4` blocks (4B `f32` absmax + 32B 4-bit codebook indices = 36B).
 pub fn quantize_nf4(src: &[f32]) -> CoreResult<Vec<u8>> {
     let blk = QuantFormat::Nf4.elements_per_block();
-    if src.len() % blk != 0 {
+    if !src.len().is_multiple_of(blk) {
         return Err(CoreError::InvalidLayout(
             "NF4 source length must be a multiple of 64",
         ));
@@ -131,7 +205,7 @@ pub fn quantize_nf4(src: &[f32]) -> CoreResult<Vec<u8>> {
     for chunk in src.chunks_exact(blk) {
         let absmax = chunk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
         out.extend_from_slice(&absmax.to_le_bytes());
-        for pair in chunk.chunks_exact(2) {
+        for pair in chunk.as_chunks::<2>().0 {
             let idx0 = nearest_nf4_index(if absmax == 0.0 { 0.0 } else { pair[0] / absmax });
             let idx1 = nearest_nf4_index(if absmax == 0.0 { 0.0 } else { pair[1] / absmax });
             out.push((idx0 & 0x0f) | ((idx1 & 0x0f) << 4));
@@ -176,7 +250,7 @@ fn nearest_nf4_index(norm_val: f32) -> u8 {
 /// `[d: f16 (2B), dmin: f16 (2B), packed_6bit_scales_mins: 12B, qs: 128B]`.
 pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
     let blk = QuantFormat::Q4K.elements_per_block();
-    if src.len() % blk != 0 {
+    if !src.len().is_multiple_of(blk) {
         return Err(CoreError::InvalidLayout(
             "Q4_K source length must be a multiple of 256",
         ));
@@ -185,7 +259,7 @@ pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
     for super_chunk in src.chunks_exact(blk) {
         let mut sub_scales = [0.0_f32; 8];
         let mut sub_mins = [0.0_f32; 8];
-        for (sb, sub) in super_chunk.chunks_exact(32).enumerate() {
+        for (sb, sub) in super_chunk.as_chunks::<32>().0.iter().enumerate() {
             let min_v = sub.iter().copied().fold(0.0_f32, f32::min);
             let max_v = sub.iter().copied().fold(0.0_f32, f32::max);
             sub_mins[sb] = (-min_v).max(0.0);
@@ -304,11 +378,11 @@ fn unpack_q4k_scales_mins(p: &[u8]) -> ([u8; 8], [u8; 8]) {
     (sc, mn)
 }
 
-/// Quantizes a multiple-of-256 `f32` slice into GGUF `Q6_K` 210-byte superblocks:
-/// `[ql: 128B, qh: 64B, scales: 16B (i8), d: f16 (2B)]`.
+/// Quantizes a multiple-of-256 `f32` slice into standard GGML `Q6_K` 210-byte superblocks:
+/// `[ql: 128B, qh: 64B, scales: 16B (i8), d: f16 (2B)]` using the exact 4-quadrant interleaved layout (D03).
 pub fn quantize_q6_k(src: &[f32]) -> CoreResult<Vec<u8>> {
     let blk = QuantFormat::Q6K.elements_per_block();
-    if src.len() % blk != 0 {
+    if !src.len().is_multiple_of(blk) {
         return Err(CoreError::InvalidLayout(
             "Q6_K source length must be a multiple of 256",
         ));
@@ -316,14 +390,34 @@ pub fn quantize_q6_k(src: &[f32]) -> CoreResult<Vec<u8>> {
     let mut out = Vec::with_capacity((src.len() / blk) * QuantFormat::Q6K.bytes_per_block());
     for super_chunk in src.chunks_exact(blk) {
         let mut sub_scales = [0.0_f32; 16];
-        for (sb, sub) in super_chunk.chunks_exact(16).enumerate() {
-            let max_abs = sub.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+        for (sb, sub) in super_chunk.as_chunks::<16>().0.iter().enumerate() {
+            let mut max_abs = 0.0_f32;
+            for &v in sub {
+                if !v.is_finite() {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ScaleUnderflowOrNan,
+                        "cpu-quant::quantize_q6_k",
+                        "non-finite input value in Q6_K superblock",
+                    ));
+                }
+                max_abs = max_abs.max(v.abs());
+            }
             sub_scales[sb] = max_abs / 31.0;
         }
         let max_sub = sub_scales.iter().copied().fold(0.0_f32, f32::max);
-        let d = if max_sub == 0.0 { 0.0 } else { max_sub / 127.0 };
-        let d_f16 = f32_to_f16(d);
+        let d_f16 = if max_sub == 0.0 {
+            0_u16
+        } else {
+            f32_to_f16(max_sub / 127.0)
+        };
         let d_eff = f16_to_f32(d_f16);
+        if max_sub > 0.0 && (!d_eff.is_finite() || d_eff == 0.0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::quantize_q6_k",
+                "non-zero Q6_K superblock FP16 scale underflowed to zero or overflowed",
+            ));
+        }
 
         let mut sc_i8 = [0_i8; 16];
         for sb in 0..16 {
@@ -342,22 +436,31 @@ pub fn quantize_q6_k(src: &[f32]) -> CoreResult<Vec<u8>> {
                 let q = if eff == 0.0 {
                     32_u8
                 } else {
-                    ((super_chunk[idx] / eff).round().clamp(-32.0, 31.0) as i8 + 32) as u8
+                    ((super_chunk[idx] / eff).round().clamp(-31.0, 31.0) as i8 + 32) as u8
                 };
                 q6[idx] = q & 0x3f;
             }
         }
 
+        // Exact GGML 4-quadrant interleaved bit layout matching `loader-gguf::decode_q6_k_blocks`.
         let mut ql = [0_u8; 128];
         let mut qh = [0_u8; 64];
-        for i in 0..128 {
-            ql[i] = (q6[i] & 0x0f) | ((q6[i + 128] & 0x0f) << 4);
-        }
-        for i in 0..64 {
-            qh[i] = ((q6[i] >> 4) & 0x03)
-                | (((q6[i + 64] >> 4) & 0x03) << 2)
-                | (((q6[i + 128] >> 4) & 0x03) << 4)
-                | (((q6[i + 192] >> 4) & 0x03) << 6);
+        for half in 0..2 {
+            let y_base = half * 128;
+            let ql_h = &mut ql[half * 64..(half + 1) * 64];
+            let qh_h = &mut qh[half * 32..(half + 1) * 32];
+            for l in 0..32 {
+                let q1 = q6[y_base + l];
+                let q2 = q6[y_base + l + 32];
+                let q3 = q6[y_base + l + 64];
+                let q4 = q6[y_base + l + 96];
+                ql_h[l] = (q1 & 0x0f) | ((q3 & 0x0f) << 4);
+                ql_h[l + 32] = (q2 & 0x0f) | ((q4 & 0x0f) << 4);
+                qh_h[l] = ((q1 >> 4) & 0x03)
+                    | (((q2 >> 4) & 0x03) << 2)
+                    | (((q3 >> 4) & 0x03) << 4)
+                    | (((q4 >> 4) & 0x03) << 6);
+            }
         }
 
         out.extend_from_slice(&ql);
@@ -383,25 +486,30 @@ pub fn dequantize_q6_k(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> 
         let qh = &raw[off + 128..off + 192];
         let sc = &raw[off + 192..off + 208];
         let d = f16_to_f32(u16::from_le_bytes([raw[off + 208], raw[off + 209]]));
-
-        let mut q6 = [0_u8; 256];
-        for i in 0..128 {
-            q6[i] = ql[i] & 0x0f;
-            q6[i + 128] = (ql[i] >> 4) & 0x0f;
-        }
-        for i in 0..64 {
-            q6[i] |= (qh[i] & 0x03) << 4;
-            q6[i + 64] |= ((qh[i] >> 2) & 0x03) << 4;
-            q6[i + 128] |= ((qh[i] >> 4) & 0x03) << 4;
-            q6[i + 192] |= ((qh[i] >> 6) & 0x03) << 4;
+        if !d.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "cpu-quant::dequantize_q6_k",
+                "non-finite FP16 super-scale in Q6_K block",
+            ));
         }
 
-        let dst = &mut out[b * blk..(b + 1) * blk];
-        for (sb, &sc_byte) in sc.iter().enumerate().take(16) {
-            let eff = d * f32::from(sc_byte as i8);
-            for i in 0..16 {
-                let idx = sb * 16 + i;
-                dst[idx] = (i32::from(q6[idx]) - 32) as f32 * eff;
+        for half in 0..2 {
+            let y_base = b * blk + half * 128;
+            let ql_h = &ql[half * 64..(half + 1) * 64];
+            let qh_h = &qh[half * 32..(half + 1) * 32];
+            let sc_h = &sc[half * 8..(half + 1) * 8];
+            for l in 0..32 {
+                let is = l / 16;
+                let q1 = i32::from((ql_h[l] & 0x0f) | ((qh_h[l] & 0x03) << 4)) - 32;
+                let q2 = i32::from((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 0x03) << 4)) - 32;
+                let q3 = i32::from((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) - 32;
+                let q4 = i32::from((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) - 32;
+
+                out[y_base + l] = d * f32::from(sc_h[is] as i8) * (q1 as f32);
+                out[y_base + l + 32] = d * f32::from(sc_h[is + 2] as i8) * (q2 as f32);
+                out[y_base + l + 64] = d * f32::from(sc_h[is + 4] as i8) * (q3 as f32);
+                out[y_base + l + 96] = d * f32::from(sc_h[is + 6] as i8) * (q4 as f32);
             }
         }
     }
@@ -439,7 +547,7 @@ pub fn dequantize_blocks(
 pub fn gemv_q8_0_f32(w_q8: &[u8], x: &[f32], rows: usize, cols: usize) -> CoreResult<Vec<f32>> {
     let blk = QuantFormat::Q80.elements_per_block();
     let blk_bytes = QuantFormat::Q80.bytes_per_block();
-    if cols % blk != 0 || x.len() != cols {
+    if !cols.is_multiple_of(blk) || x.len() != cols {
         return Err(CoreError::InvalidLayout("gemv_q8_0_f32 cols mismatch"));
     }
     let blocks_per_row = cols / blk;
@@ -456,23 +564,20 @@ pub fn gemv_q8_0_f32(w_q8: &[u8], x: &[f32], rows: usize, cols: usize) -> CoreRe
         for b in 0..blocks_per_row {
             let w_off = (r * blocks_per_row + b) * blk_bytes;
             let x_off = b * blk_bytes;
-            let w_scale = f32::from_le_bytes([
-                w_q8[w_off],
-                w_q8[w_off + 1],
-                w_q8[w_off + 2],
-                w_q8[w_off + 3],
-            ]);
-            let x_scale = f32::from_le_bytes([
-                x_q8[x_off],
-                x_q8[x_off + 1],
-                x_q8[x_off + 2],
-                x_q8[x_off + 3],
-            ]);
+            let w_scale = f16_to_f32(u16::from_le_bytes([w_q8[w_off], w_q8[w_off + 1]]));
+            let x_scale = f16_to_f32(u16::from_le_bytes([x_q8[x_off], x_q8[x_off + 1]]));
+            if !w_scale.is_finite() || !x_scale.is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "cpu-quant::gemv_q8_0_f32",
+                    "non-finite FP16 scale in Q8_0 GEMV block",
+                ));
+            }
             let mut w_i8 = [0_i8; 32];
             let mut x_i8 = [0_i8; 32];
             for i in 0..32 {
-                w_i8[i] = w_q8[w_off + 4 + i] as i8;
-                x_i8[i] = x_q8[x_off + 4 + i] as i8;
+                w_i8[i] = w_q8[w_off + 2 + i] as i8;
+                x_i8[i] = x_q8[x_off + 2 + i] as i8;
             }
             let isum = dispatch_dot_i8(&w_i8, &x_i8)?;
             acc += f64::from(w_scale) * f64::from(x_scale) * f64::from(isum);
@@ -496,7 +601,7 @@ pub fn gemv_quant_f32(
     }
     let blk = format.elements_per_block();
     let blk_bytes = format.bytes_per_block();
-    if cols % blk != 0 || x.len() != cols {
+    if !cols.is_multiple_of(blk) || x.len() != cols {
         return Err(CoreError::InvalidLayout(
             "gemv_quant_f32 column alignment mismatch",
         ));
@@ -564,5 +669,120 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn d03_q6_k_interleaved_probe_and_all_256_basis_positions_match_ggml() {
+        // Exact D03 probe: ql[0]=0x10, qh=[0xaa; 64], sc=[1; 16], d=0x3c00 (1.0)
+        // MUST place +1.0 at index 64 and 0.0 at index 128 (and every other position)!
+        let mut probe = vec![0_u8; 210];
+        probe[0] = 0x10;
+        probe[128..192].fill(0xaa);
+        probe[192..208].fill(1);
+        probe[208..210].copy_from_slice(&0x3c00_u16.to_le_bytes());
+        let dec = dequantize_q6_k(&probe, 256).unwrap();
+        assert!(
+            (dec[64] - 1.0).abs() < 1e-6,
+            "expected 1.0 at 64, got {}",
+            dec[64]
+        );
+        assert_eq!(dec[128], 0.0, "must NOT be non-zero at 128");
+        for (i, &v) in dec.iter().enumerate() {
+            if i != 64 {
+                assert_eq!(v, 0.0, "unexpected non-zero at index {i}: {v}");
+            }
+        }
+
+        // Verify ALL 256 basis positions roundtrip cleanly and match GGML 4-quadrant reference.
+        for pos in 0..256 {
+            let mut basis = vec![0.0_f32; 256];
+            basis[pos] = 3.1;
+            let packed = quantize_q6_k(&basis).unwrap();
+            assert_eq!(packed.len(), 210);
+            let decoded = dequantize_q6_k(&packed, 256).unwrap();
+
+            // Independent GGML 4-quadrant decoder check against `packed`.
+            let ql = &packed[0..128];
+            let qh = &packed[128..192];
+            let sc = &packed[192..208];
+            let d = f16_to_f32(u16::from_le_bytes([packed[208], packed[209]]));
+            let mut ggml_ref = vec![0.0_f32; 256];
+            for half in 0..2 {
+                let y_base = half * 128;
+                let ql_h = &ql[half * 64..(half + 1) * 64];
+                let qh_h = &qh[half * 32..(half + 1) * 32];
+                let sc_h = &sc[half * 8..(half + 1) * 8];
+                for l in 0..32 {
+                    let is = l / 16;
+                    let q1 = i32::from((ql_h[l] & 0x0f) | ((qh_h[l] & 0x03) << 4)) - 32;
+                    let q2 = i32::from((ql_h[l + 32] & 0x0f) | (((qh_h[l] >> 2) & 0x03) << 4)) - 32;
+                    let q3 = i32::from((ql_h[l] >> 4) | (((qh_h[l] >> 4) & 0x03) << 4)) - 32;
+                    let q4 = i32::from((ql_h[l + 32] >> 4) | (((qh_h[l] >> 6) & 0x03) << 4)) - 32;
+                    ggml_ref[y_base + l] = d * f32::from(sc_h[is] as i8) * (q1 as f32);
+                    ggml_ref[y_base + l + 32] = d * f32::from(sc_h[is + 2] as i8) * (q2 as f32);
+                    ggml_ref[y_base + l + 64] = d * f32::from(sc_h[is + 4] as i8) * (q3 as f32);
+                    ggml_ref[y_base + l + 96] = d * f32::from(sc_h[is + 6] as i8) * (q4 as f32);
+                }
+            }
+            assert_eq!(decoded, ggml_ref, "GGML mismatch at basis pos {pos}");
+            for (i, &v) in decoded.iter().enumerate() {
+                if i == pos {
+                    assert!(
+                        (v - 3.1).abs() < 0.15,
+                        "basis pos {pos} magnitude drifted: {v}"
+                    );
+                } else {
+                    assert_eq!(v, 0.0, "basis pos {pos} leaked into index {i}: {v}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn d01_d07_q4_0_q8_0_standard_wire_sizes_zero_folding_drift_and_scale_underflow_rejection() {
+        let mut vals = vec![0.0_f32; 32];
+        vals[0] = 6.9986;
+        vals[1] = 2.5;
+        vals[2] = -2.5;
+        vals[16] = -6.9986;
+        vals[17] = 1.0;
+
+        let q4 = quantize_q4_0(&vals).unwrap();
+        assert_eq!(q4.len(), 18);
+        let dq4 = dequantize_q4_0(&q4, 32).unwrap();
+        // Zero folding drift: re-quantizing dequantized values yields bit-identical bytes.
+        assert_eq!(quantize_q4_0(&dq4).unwrap(), q4);
+        // Symmetric [-7, 7]: nibble 0 (-8) is never emitted.
+        for &byte in &q4[2..18] {
+            assert_ne!(byte & 0x0f, 0);
+            assert_ne!(byte >> 4, 0);
+        }
+
+        let q8 = quantize_q8_0(&vals).unwrap();
+        assert_eq!(q8.len(), 34);
+        let dq8 = dequantize_q8_0(&q8, 32).unwrap();
+        assert_eq!(quantize_q8_0(&dq8).unwrap(), q8);
+
+        // Non-zero tiny block underflowing FP16 scale -> ScaleUnderflowOrNan (exit 53).
+        let mut tiny = vec![0.0_f32; 32];
+        tiny[0] = 1e-10;
+        assert_eq!(
+            quantize_q8_0(&tiny).unwrap_err().quant_code(),
+            Some(QuantErrorCode::ScaleUnderflowOrNan)
+        );
+        assert_eq!(
+            quantize_q4_0(&tiny).unwrap_err().quant_code(),
+            Some(QuantErrorCode::ScaleUnderflowOrNan)
+        );
+        let mut bad_nan = vec![0.0_f32; 32];
+        bad_nan[3] = f32::NAN;
+        assert_eq!(
+            quantize_q8_0(&bad_nan).unwrap_err().quant_code(),
+            Some(QuantErrorCode::ScaleUnderflowOrNan)
+        );
+        assert_eq!(
+            quantize_q4_0(&bad_nan).unwrap_err().quant_code(),
+            Some(QuantErrorCode::ScaleUnderflowOrNan)
+        );
     }
 }

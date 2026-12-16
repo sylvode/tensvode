@@ -3,12 +3,14 @@
 
 pub mod canonical;
 pub mod component_cut;
+pub mod ds41_ir;
 pub mod graph;
 pub mod graph_verify;
 pub mod handoff;
 mod handoff_codec;
 pub mod op_registry;
 pub mod plan;
+pub mod port_quant;
 pub mod splice;
 pub mod supernet;
 mod supernet_codec;
@@ -21,6 +23,13 @@ pub use canonical::{
 pub use component_cut::{
     BoundaryPort, ComponentCutValidator, ComponentManifest, ComponentMode, CutSpec, InverseMode,
     RightsChain, StateProtocolBoundary, TV_COMPONENT_MANIFEST_SCHEMA_V1,
+};
+pub use ds41_ir::{
+    CandidateMaskEdge, CompressedKvEdge, DS41_CANDIDATE_TOP_K, DS41_DSPARK_TAP_LAYERS,
+    DS41_ENGRAM_LAYERS, DS41_HC_STREAMS, DS41_NUM_LAYERS, DS41_SECONDARY_INDEX_LAYERS,
+    DS41_SOURCE_LAYERS, DS41_SWA_ROPE_THETA, DS41_YARN_ROPE_THETA, Ds41AttentionClass,
+    Ds41LayerSpec, Ds41SpliceOperation, Ds41TopologySpec, HcCollapseSite, HcStreamPort,
+    IndexerKeyEdge, RouteWeightSite, check_splice_layer_impact, validate_ds41_topology,
 };
 pub use graph::{
     ComposeFamilyId, DimExpr, ExecutionSite, GraphSpec, MissingPolicy, NodeSpec, NormStage,
@@ -48,6 +57,7 @@ pub use plan::{
     LegalActionLattice, NativeRegionPlan, PlanReceipt, ResidentGpuBackend, TrainingPlan,
     TrainingTier,
 };
+pub use port_quant::{PORT_QUANT_SEMANTICS_PREFIX, PortQuantSemantics};
 pub use splice::{
     SpliceCompatibilityReport, SpliceMismatch, SplicePortContract, SpliceVerdict,
     evaluate_splice_compatibility, verify_homologous_reinsertion, verify_same_family_replacement,

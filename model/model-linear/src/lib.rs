@@ -2,8 +2,8 @@
 //! Multi-LoRA / DoRA side-branch superposition contract.
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
-use tensvode_core_dtype::QuantFormat;
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_dtype::{QuantFormat, f16_to_f32};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
 #[derive(Clone, Debug)]
 pub struct LoraBranch {
@@ -140,7 +140,8 @@ impl QuantizedLinearLayer {
             ));
         }
         let blocks_per_out = self.in_features / 32;
-        if self.packed_weights.len() != self.out_features * blocks_per_out * 36 {
+        let blk_bytes = QuantFormat::Q80.bytes_per_block();
+        if self.packed_weights.len() != self.out_features * blocks_per_out * blk_bytes {
             return Err(CoreError::InvalidLayout(
                 "QuantizedLinearLayer Q80 buffer length mismatch",
             ));
@@ -151,16 +152,21 @@ impl QuantizedLinearLayer {
             for o in 0..self.out_features {
                 let mut acc = 0.0_f64;
                 for b in 0..blocks_per_out {
-                    let off = (o * blocks_per_out + b) * 36;
-                    let sc = f32::from_le_bytes([
+                    let off = (o * blocks_per_out + b) * blk_bytes;
+                    let sc = f16_to_f32(u16::from_le_bytes([
                         self.packed_weights[off],
                         self.packed_weights[off + 1],
-                        self.packed_weights[off + 2],
-                        self.packed_weights[off + 3],
-                    ]);
+                    ]));
+                    if !sc.is_finite() {
+                        return Err(CoreError::quant(
+                            QuantErrorCode::ScaleUnderflowOrNan,
+                            "model-linear::forward_q8_0",
+                            "non-finite FP16 scale in Q8_0 linear layer",
+                        ));
+                    }
                     let mut sub = 0.0_f64;
                     for i in 0..32 {
-                        sub += f64::from(self.packed_weights[off + 4 + i] as i8)
+                        sub += f64::from(self.packed_weights[off + 2 + i] as i8)
                             * f64::from(x_row[b * 32 + i]);
                     }
                     acc += f64::from(sc) * sub;
@@ -256,5 +262,34 @@ mod tests {
         // Base: [2, 1]; + lora1 (0.5 * (2+1) * [2, 0] = [3, 0]) -> [5, 1];
         // + lora2 (1.0 * 2 * [0, 3] = [0, 6]) -> [5, 7]; * dora [1, 2] -> [5, 14]
         assert_eq!(y, vec![5.0, 14.0]);
+    }
+
+    #[test]
+    fn quantized_linear_q8_0_uses_standard_34b_fp16_scale_blocks() {
+        let b = MiniBackend(DeviceDescriptor {
+            id: DeviceId(0),
+            generation: 1,
+            kind: BackendKind::Cpu,
+            name: "mini".to_string(),
+            arch_tag: "scalar".to_string(),
+            unified_memory: true,
+            total_memory: ByteSize(1024),
+            warp_or_simd_width: 1,
+            supported_dtypes: vec![DType::FP32],
+        });
+        let mut packed = vec![0_u8; 34];
+        packed[0..2].copy_from_slice(&tensvode_core_dtype::f32_to_f16(0.25_f32).to_le_bytes());
+        packed[2..34].fill(2); // weight = 0.5 everywhere
+        let layer = QuantizedLinearLayer {
+            format: QuantFormat::Q80,
+            packed_weights: packed,
+            in_features: 32,
+            out_features: 1,
+        };
+        let mut ctx = ExecutionContext::eager();
+        let y = layer
+            .forward_q8_0(&[1.0_f32; 32], 1, &[], &b, &mut ctx)
+            .unwrap();
+        assert!((y[0] - 16.0).abs() < 1e-5);
     }
 }

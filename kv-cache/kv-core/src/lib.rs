@@ -1,5 +1,12 @@
-//! `tensvode-kv-core` — Composite `CacheIsolationKey`, `producer_ticket` page fence metadata,
-//! `PrivateTainted` stop-string tainting, and paired `RecurrentCheckpoint` descriptors.
+//! `tensvode-kv-core` — Composite `CacheIsolationKey`, `QuantPrefixCacheKey` / `QuantPrefixCachePool`,
+//! `producer_ticket` page fence metadata, `PrivateTainted` stop-string tainting, and paired
+//! `RecurrentCheckpoint` descriptors.
+
+pub mod quant_prefix_key;
+pub use quant_prefix_key::{
+    DEFAULT_QUANT_PREFIX_MAX_ENTRIES, KV_PREFIX_KEY_DOMAIN, QuantPrefixCacheEntry,
+    QuantPrefixCacheKey, QuantPrefixCachePool, QuantPrefixLease,
+};
 
 use std::collections::BTreeMap;
 

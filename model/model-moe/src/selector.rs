@@ -57,7 +57,7 @@ impl SelectionConstraints {
                 "SelectionConstraints requires block_align >= 1",
             ));
         }
-        if self.block_align > 1 && self.e_target % self.block_align != 0 {
+        if self.block_align > 1 && !self.e_target.is_multiple_of(self.block_align) {
             return Err(CoreError::Config(
                 "SelectionConstraints e_target violates block_align",
             ));
@@ -355,12 +355,12 @@ pub fn select_retain_set(
             CoreError::ResourceExhausted("retained expert storage byte count overflow"),
         )?;
     }
-    if let Some(cap) = constraints.memory_cap_bytes {
-        if total_bytes > cap {
-            return Err(CoreError::ResourceExhausted(
-                "selected retain set exceeds memory_cap_bytes",
-            ));
-        }
+    if let Some(cap) = constraints.memory_cap_bytes
+        && total_bytes > cap
+    {
+        return Err(CoreError::ResourceExhausted(
+            "selected retain set exceeds memory_cap_bytes",
+        ));
     }
 
     // Step 5: Canonical ascending original-ID ordering + bijective old_to_new + elimination reasons.

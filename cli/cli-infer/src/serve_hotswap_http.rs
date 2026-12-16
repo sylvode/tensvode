@@ -63,7 +63,7 @@ fn identity_from_receipt(receipt: &ModelIdentityReceipt) -> SnapshotExecutionIde
 }
 
 impl ServerState {
-    pub(super) fn new_state(
+    pub(crate) fn new_state(
         model_id: String,
         model_path: Option<PathBuf>,
         backend: ServeBackend,
@@ -101,6 +101,13 @@ impl ServerState {
             tensvode_engine_sdk::inspect_model_path(&inspect_target, &env_for_compose)
                 .map(|(idx, g)| (idx.content_sha256, g.semantic_digest()))
                 .unwrap_or_else(|_| (receipt.base_sha256.clone(), receipt.base_sha256.clone()));
+        let default_backend_label = backend.backend_label();
+        let quant_control = crate::quant_control_http::LiveQuantControlPlane::new(
+            &model_id,
+            default_backend_label,
+            &base_sha_for_compose,
+            &sem_for_compose,
+        );
         let payload = Arc::new(LiveSnapshotPayload {
             backend,
             receipt,
@@ -122,6 +129,7 @@ impl ServerState {
             },
             compose_hotswap,
             component_jobs: super::component_http::ComponentJobStore::new(),
+            quant_control,
             request_counter: AtomicU64::new(0),
             batcher: ext::Qwen4ServeBatcher::from_env(),
             pd,

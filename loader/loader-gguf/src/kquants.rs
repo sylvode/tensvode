@@ -1,8 +1,9 @@
 //! GGML K-Quant (`Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`) and IQ4 (`IQ4_NL`, `IQ4_XS`) block
 //! geometry specifications and exact reference decoders to `f32`.
 
+use crate::iq2s_grid::IQ2S_GRID;
 use tensvode_core_dtype::{decode_bf16_le_bytes_to_f32, decode_f16_le_bytes_to_f32, f16_to_f32};
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
@@ -17,6 +18,7 @@ pub const GGML_TYPE_Q4_K: u32 = 12;
 pub const GGML_TYPE_Q5_K: u32 = 13;
 pub const GGML_TYPE_Q6_K: u32 = 14;
 pub const GGML_TYPE_IQ4_NL: u32 = 20;
+pub const GGML_TYPE_IQ2_S: u32 = 22;
 pub const GGML_TYPE_IQ4_XS: u32 = 23;
 pub const GGML_TYPE_I8: u32 = 24;
 pub const GGML_TYPE_I32: u32 = 26;
@@ -79,13 +81,16 @@ pub fn ggml_type_block_spec(ggml_type: u32) -> CoreResult<(usize, usize)> {
         GGML_TYPE_Q5_K => Ok((256, 176)),
         GGML_TYPE_Q6_K => Ok((256, 210)),
         GGML_TYPE_IQ4_NL => Ok((32, 18)),
+        GGML_TYPE_IQ2_S => Ok((256, 82)),
         GGML_TYPE_IQ4_XS => Ok((256, 136)),
         GGML_TYPE_I8 => Ok((1, 1)),
         GGML_TYPE_I32 => Ok((1, 4)),
         GGML_TYPE_BF16 => Ok((1, 2)),
         GGML_TYPE_NVFP4 => Ok((QK_NVFP4, BLOCK_NVFP4_BYTES)),
-        _ => Err(CoreError::Unsupported(
-            "unsupported GGML tensor type ID in block spec",
+        _ => Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "loader-gguf",
+            format!("unsupported GGML tensor type ID {ggml_type} in block spec"),
         )),
     }
 }
@@ -471,6 +476,63 @@ pub fn decode_iq4_nl_blocks(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f
     Ok(out)
 }
 
+/// Decodes GGML `IQ2_S` blocks (`block_iq2_s`: 82 bytes per 256 elements, type 22) into `f32`.
+///
+/// Layout per block (exact GGML `block_iq2_s`):
+/// - `d: f16` (bytes `0..2`)
+/// - `qs: [u8; 64]` (bytes `2..66`: `2..34` = low 8 bits of 32 grid indices, `34..66` = 32 sign masks)
+/// - `qh: [u8; 8]` (bytes `66..74`: high 2 bits of 4 grid indices per 32-element group)
+/// - `scales: [u8; 8]` (bytes `74..82`: low/high 4-bit unsigned sub-block scales per 16 elements)
+pub fn decode_iq2_s_blocks(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
+    if num_elements % QK_K != 0 {
+        return Err(CoreError::ArtifactCorrupted(
+            "IQ2_S element count must be divisible by 256",
+        ));
+    }
+    let blocks = num_elements / QK_K;
+    let expected_bytes = blocks
+        .checked_mul(82)
+        .ok_or(CoreError::ArtifactCorrupted("IQ2_S byte count overflow"))?;
+    if raw.len() != expected_bytes {
+        return Err(CoreError::ArtifactCorrupted(
+            "GGUF IQ2_S tensor byte length mismatch",
+        ));
+    }
+
+    let mut out = Vec::with_capacity(num_elements);
+    for blk in raw.chunks_exact(82) {
+        let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+        let qs_lo = &blk[2..34];
+        let signs = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+
+        for ib32 in 0..8 {
+            let db0 = d * (0.5_f32 + f32::from(scales[ib32] & 0x0f)) * 0.25_f32;
+            let db1 = d * (0.5_f32 + f32::from(scales[ib32] >> 4)) * 0.25_f32;
+            let qs_grp = &qs_lo[ib32 * 4..(ib32 + 1) * 4];
+            let signs_grp = &signs[ib32 * 4..(ib32 + 1) * 4];
+            let qh_byte = usize::from(qh[ib32]);
+
+            for l in 0..4 {
+                let dl = if l < 2 { db0 } else { db1 };
+                let grid_idx = usize::from(qs_grp[l]) | ((qh_byte << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[grid_idx].to_le_bytes();
+                let sign_mask = signs_grp[l];
+                for (j, &g_val) in grid.iter().enumerate() {
+                    let sign = if (sign_mask & (1_u8 << j)) != 0 {
+                        -1.0_f32
+                    } else {
+                        1.0_f32
+                    };
+                    out.push(dl * f32::from(g_val) * sign);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Decodes GGML `IQ4_XS` blocks (`block_iq4_xs`: 136 bytes per 256 elements) into `f32`.
 ///
 /// Layout per block:
@@ -738,11 +800,14 @@ pub fn decode_ggml_bytes_to_f32(
         GGML_TYPE_Q5_K => decode_q5_k_blocks(raw, num_elements)?,
         GGML_TYPE_Q6_K => decode_q6_k_blocks(raw, num_elements)?,
         GGML_TYPE_IQ4_NL => decode_iq4_nl_blocks(raw, num_elements)?,
+        GGML_TYPE_IQ2_S => decode_iq2_s_blocks(raw, num_elements)?,
         GGML_TYPE_IQ4_XS => decode_iq4_xs_blocks(raw, num_elements)?,
         GGML_TYPE_NVFP4 => decode_nvfp4_blocks(raw, num_elements)?,
         _ => {
-            return Err(CoreError::Unsupported(
-                "unsupported GGUF tensor type for f32 decoding",
+            return Err(CoreError::quant(
+                QuantErrorCode::UnknownFormat,
+                "loader-gguf",
+                format!("unsupported GGUF tensor type {ggml_type} for f32 decoding"),
             ));
         }
     };
@@ -800,11 +865,15 @@ mod tests {
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q5_K).unwrap(), (256, 176));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_Q6_K).unwrap(), (256, 210));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_IQ4_NL).unwrap(), (32, 18));
+        assert_eq!(ggml_type_block_spec(GGML_TYPE_IQ2_S).unwrap(), (256, 82));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_IQ4_XS).unwrap(), (256, 136));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_BF16).unwrap(), (1, 2));
         assert_eq!(ggml_type_block_spec(GGML_TYPE_NVFP4).unwrap(), (64, 36));
         assert_eq!(ggml_type_block_size(GGML_TYPE_NVFP4).unwrap(), (64, 36));
-        assert!(ggml_type_block_spec(999).is_err());
+        assert_eq!(
+            ggml_type_block_spec(999).unwrap_err().quant_code(),
+            Some(QuantErrorCode::UnknownFormat)
+        );
 
         // Verify Q4_1 / Q5_0 / Q5_1 exact block decoding on 32-element reference blocks.
         let d_bits = f32_to_f16(0.5).to_le_bytes();
@@ -1232,5 +1301,80 @@ mod tests {
         for (a, b) in decoded.iter().zip(expected.iter()) {
             assert!((a - b).abs() < 1e-6, "q3_k mismatch: {a} vs {b}");
         }
+    }
+
+    #[test]
+    fn q56_iq2_s_decoder_matches_exact_ggml_reference_with_sign_flips_and_high_bits() {
+        assert_eq!(ggml_tensor_byte_len(GGML_TYPE_IQ2_S, 512).unwrap(), 164);
+
+        let d0_bits = f32_to_f16(0.5);
+        let d1_bits = f32_to_f16(0.25);
+        let mut raw = vec![0_u8; 164];
+
+        // Block 0: exercise all 4 high-bit pairs in qh, distinct low/high scale nibbles, and signs.
+        raw[0..2].copy_from_slice(&d0_bits.to_le_bytes());
+        for i in 0..32 {
+            raw[2 + i] = ((i * 29 + 1) & 0xff) as u8; // qs_lo
+            raw[34 + i] = ((i * 17 + 0x55) & 0xff) as u8; // signs
+        }
+        for ib in 0..8 {
+            raw[66 + ib] = ((ib * 0x39 + 0x1b) & 0xff) as u8; // qh
+            raw[74 + ib] = ((ib as u8) & 0x0f) | ((((15 - ib) as u8) & 0x0f) << 4); // scales
+        }
+        // Block 1: spot-check index 0 (0x0808080808080808) and index 1023 (0x2b2b2b2b2b2b2b2b)
+        raw[82..84].copy_from_slice(&d1_bits.to_le_bytes());
+        raw[84] = 0x00; // l=0 -> grid_idx = 0
+        raw[85] = 0xff; // l=1 -> with qh bit 2..3 = 0b11 -> grid_idx = 1023
+        raw[82 + 34] = 0b1010_0101; // signs for l=0
+        raw[82 + 35] = 0b0000_0001; // sign flip on element 0 of l=1
+        raw[82 + 66] = 0b0000_1100; // qh[0]: bits 0..1=0 for l=0, bits 2..3=3 for l=1
+        raw[82 + 74] = 0x31; // scales[0]: lo=1 (db0 = 0.25 * 1.5 * 0.25 = 0.09375), hi=3
+
+        let decoded = decode_iq2_s_blocks(&raw, 512).unwrap();
+        let via_dispatch = dequantize_row_ggml(GGML_TYPE_IQ2_S, &raw, 512).unwrap();
+        assert_eq!(decoded, via_dispatch);
+
+        // Hand-verify block 1, l=0 (elements 256..264): grid[0] = [8; 8], db0 = 0.09375 -> ±0.75.
+        let db0_b1 = f16_to_f32(d1_bits) * (0.5 + 1.0) * 0.25;
+        for j in 0..8 {
+            let sign = if (0b1010_0101_u8 & (1 << j)) != 0 {
+                -1.0_f32
+            } else {
+                1.0_f32
+            };
+            assert!((decoded[256 + j] - db0_b1 * 8.0 * sign).abs() < 1e-6);
+        }
+        // Hand-verify block 1, l=1 (elements 264..272): grid[1023] = [0x2b = 43; 8], sign flip on j=0.
+        assert!((decoded[264] - (-db0_b1 * 43.0)).abs() < 1e-6);
+        assert!((decoded[265] - (db0_b1 * 43.0)).abs() < 1e-6);
+
+        // Verify block 0 exhaustively against independent C-formula reference.
+        let d0 = f16_to_f32(d0_bits);
+        for ib32 in 0..8 {
+            let sc = raw[74 + ib32];
+            let db = [
+                d0 * (0.5 + f32::from(sc & 0x0f)) * 0.25,
+                d0 * (0.5 + f32::from(sc >> 4)) * 0.25,
+            ];
+            for l in 0..4 {
+                let q_lo = raw[2 + ib32 * 4 + l];
+                let q_hi = (usize::from(raw[66 + ib32]) << (8 - 2 * l)) & 0x300;
+                let g = IQ2S_GRID[usize::from(q_lo) | q_hi].to_le_bytes();
+                let sm = raw[34 + ib32 * 4 + l];
+                for (j, &gv) in g.iter().enumerate() {
+                    let s = if (sm & (1 << j)) != 0 { -1.0 } else { 1.0 };
+                    let expected = db[l / 2] * f32::from(gv) * s;
+                    let idx = ib32 * 32 + l * 8 + j;
+                    assert!(
+                        (decoded[idx] - expected).abs() < 1e-6,
+                        "iq2_s mismatch at {idx}"
+                    );
+                }
+            }
+        }
+
+        // Reject unaligned element count or mismatched byte length.
+        assert!(decode_iq2_s_blocks(&raw, 255).is_err());
+        assert!(decode_iq2_s_blocks(&raw[..160], 512).is_err());
     }
 }

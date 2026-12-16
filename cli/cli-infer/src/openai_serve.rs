@@ -649,7 +649,7 @@ fn append_usage_and_metrics(out: &mut String, m: &BackendGenerateOutput) {
 
 #[path = "serve_snapshot_lease.rs"]
 mod serve_snapshot_lease;
-use serve_snapshot_lease::ServeBackend;
+pub(crate) use serve_snapshot_lease::ServeBackend;
 
 include!("openai_serve_sse.rs");
 
@@ -660,7 +660,7 @@ mod compose_http;
 #[path = "continuous_batch.rs"]
 pub mod continuous_batch;
 #[path = "openai_serve_ext.rs"]
-mod ext;
+pub(crate) mod ext;
 #[path = "serve_hotswap_http.rs"]
 mod hotswap_http;
 #[path = "serve_identity.rs"]
@@ -674,12 +674,13 @@ mod serve_security;
 #[path = "serve_voice_ext.rs"]
 mod serve_voice_ext;
 
-struct ServerState {
+pub(crate) struct ServerState {
     model_id: String,
     model_path: Option<PathBuf>,
     hotswap: hotswap_http::LiveHotSwapRuntime,
     compose_hotswap: compose_http::LiveComposeHotSwap,
     component_jobs: component_http::ComponentJobStore,
+    pub(crate) quant_control: crate::quant_control_http::LiveQuantControlPlane,
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
@@ -721,6 +722,7 @@ fn extract_shared_prefix(
 struct HttpRequest {
     method: String,
     path: String,
+    query: Option<String>,
     version: String,
     headers: HashMap<String, String>,
     duplicate_host: bool,
@@ -743,10 +745,10 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
         .ok_or((400, "missing HTTP method"))?
         .to_string();
     let raw_target = parts.next().ok_or((400, "missing HTTP path"))?;
-    let path = raw_target
-        .split_once('?')
-        .map_or(raw_target, |(p, _)| p)
-        .to_string();
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (raw_target.to_string(), None),
+    };
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
 
     let mut headers: HashMap<String, String> = HashMap::new();
@@ -791,6 +793,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
     Ok(HttpRequest {
         method,
         path,
+        query,
         version,
         headers,
         duplicate_host,
@@ -835,7 +838,7 @@ fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, (u16, &'stat
     Ok(body)
 }
 
-fn write_http_response(
+pub(crate) fn write_http_response(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -852,7 +855,13 @@ fn write_http_response(
     let _ = stream.flush();
 }
 
-fn write_json_error(stream: &mut TcpStream, status: u16, reason: &str, msg: &str, err_type: &str) {
+pub(crate) fn write_json_error(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    msg: &str,
+    err_type: &str,
+) {
     let mut out = String::from("{\"error\":{\"message\":");
     write_json_string(&mut out, msg);
     out.push_str(",\"type\":");
@@ -908,6 +917,18 @@ fn handle_connection(
 
     if req.method == "GET" && req.path == "/metrics" {
         serve_security::handle_metrics(&mut stream, state, started_at);
+        return;
+    }
+
+    if crate::quant_control_http::try_handle_quant_route(
+        req.method.as_str(),
+        req.path.as_str(),
+        req.query.as_deref(),
+        &req.headers,
+        &req.body,
+        &mut stream,
+        state,
+    ) {
         return;
     }
 
@@ -992,7 +1013,7 @@ impl Drop for ActiveConnGuard {
 }
 
 #[cfg(test)]
-fn serve_on_listener(
+pub(crate) fn serve_on_listener(
     listener: &TcpListener,
     state: Arc<ServerState>,
     max_requests: Option<usize>,

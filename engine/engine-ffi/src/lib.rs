@@ -20,6 +20,7 @@ use tensvode_runtime_cancel::CancellationToken;
 use tensvode_runtime_request::{ClassifyRequest, GenerateRequest, LengthOverflowPolicy};
 
 pub mod mobile_session;
+pub mod quant_pressure;
 pub use mobile_session::{
     TV_BACKEND_AUTO, TV_BACKEND_CPU, TV_BACKEND_METAL, TV_BACKEND_VULKAN,
     TV_EFFECTIVE_CPU_FULL_RESIDENT, TV_EFFECTIVE_CPU_QUANT_STREAMING,
@@ -32,6 +33,10 @@ pub use mobile_session::{
     TvSessionConfig, TvSessionMetrics, tv_model_probe, tv_session_cancel,
     tv_session_generate_stream, tv_session_get_metrics, tv_session_notify_memory_pressure,
     tv_session_open,
+};
+pub use quant_pressure::{
+    AndroidTrimTier, IosJetsamTier, MobileMemoryPressureManager, MobilePressureSignal,
+    PressureEvictionReport, QuantPageEntry, QuantPageKind, SessionPrecisionSnapshot, TvQuantHandle,
 };
 
 pub type TvHandle = u64;
@@ -286,10 +291,10 @@ pub(crate) struct CallbackScopeGuard {
 
 impl CallbackScopeGuard {
     pub(crate) fn enter(slot_idx: usize, handle: TvHandle) -> Self {
-        if let Ok(mut st) = table().mu.lock() {
-            if let Some(slot) = st.slots.get_mut(slot_idx) {
-                slot.in_flight_callbacks += 1;
-            }
+        if let Ok(mut st) = table().mu.lock()
+            && let Some(slot) = st.slots.get_mut(slot_idx)
+        {
+            slot.in_flight_callbacks += 1;
         }
         ACTIVE_CALLBACK_HANDLES.with(|stack| stack.borrow_mut().push(handle));
         Self { slot_idx }

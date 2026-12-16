@@ -1,5 +1,11 @@
 //! `tensvode-backend-dispatch` — Deterministic selection and diagnostic auditing of verified compute backends.
 
+pub mod quant_dispatch;
+
+pub use quant_dispatch::{
+    QuantDispatchDecision, QuantDispatchRequest, QuantDispatcher, validate_and_classify_ports,
+};
+
 use std::sync::Arc;
 use tensvode_backend_core::{ComputeBackend, LogicalOpKind};
 use tensvode_backend_device::BackendKind;
@@ -69,16 +75,16 @@ impl BackendRegistry {
 
         for (idx, cand) in self.providers.iter().enumerate() {
             let desc = cand.descriptor();
-            if let Some(pref) = req.preferred_kind {
-                if desc.kind != pref {
-                    audit.push(DispatchAuditEntry {
-                        backend_name: desc.name.clone(),
-                        kind: desc.kind,
-                        accepted: false,
-                        reason: "backend kind does not match explicit preference",
-                    });
-                    continue;
-                }
+            if let Some(pref) = req.preferred_kind
+                && desc.kind != pref
+            {
+                audit.push(DispatchAuditEntry {
+                    backend_name: desc.name.clone(),
+                    kind: desc.kind,
+                    accepted: false,
+                    reason: "backend kind does not match explicit preference",
+                });
+                continue;
             }
             if !desc.supports_dtype(req.required_dtype) {
                 audit.push(DispatchAuditEntry {

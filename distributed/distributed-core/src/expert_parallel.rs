@@ -105,7 +105,7 @@ impl TensorParallelSlicePlan {
                 "TensorParallelSlicePlan requires non-zero tp_size and matrix dimensions",
             ));
         }
-        if mid_dim % tp_size != 0 {
+        if !mid_dim.is_multiple_of(tp_size) {
             return Err(CoreError::Config(
                 "TensorParallelSlicePlan requires mid_dim divisible by tp_size",
             ));

@@ -89,13 +89,22 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         ComposeFamilyId::ExternalOpaque("nemotron_h".to_string())
     } else {
         match model_type.as_str() {
+            "deepseek_v41" | "deepseek_v41_text" => {
+                ComposeFamilyId::ExternalOpaque("deepseek_v41".to_string())
+            }
             "deepseek_v3" => ComposeFamilyId::DeepSeekMla,
             "modernbert" => ComposeFamilyId::ModernBert,
             "qwen3_moe" | "qwen3_5_moe" => ComposeFamilyId::Generic(GenericModelFamily::Qwen3MoE),
-            "gemma3" | "gemma3_text" => ComposeFamilyId::Generic(GenericModelFamily::Gemma3),
+            "gemma4" | "gemma4_text" | "hunyuan_dense" | "hunyuan" => ComposeFamilyId::DenseHf,
+            "gemma3" | "gemma3_text" | "translategemma" => {
+                ComposeFamilyId::Generic(GenericModelFamily::Gemma3)
+            }
             "mistral" => ComposeFamilyId::Generic(GenericModelFamily::Mistral),
+            "sensenova_loop" => ComposeFamilyId::Generic(GenericModelFamily::SenseNovaLoop),
             "qwen4_moe" | "qwen4_hybrid" | "qwen4exp" => ComposeFamilyId::Qwen4Reference,
-            "qwen2" | "qwen2_5" | "qwen3" | "llama" | "smollm2" => ComposeFamilyId::DenseHf,
+            "qwen2" | "qwen2_5" | "qwen3" | "qwen3_5" | "qwen3_8" | "llama" | "smollm2" => {
+                ComposeFamilyId::DenseHf
+            }
             other => ComposeFamilyId::ExternalOpaque(other.to_string()),
         }
     };
@@ -214,12 +223,11 @@ pub(super) fn extract_hf_chat_template_digest(dir: &Path) -> CoreResult<Option<S
     if tc_path.is_file() {
         let raw = fs::read_to_string(&tc_path)
             .map_err(|e| CoreError::IoError(format!("read tokenizer_config.json: {e}")))?;
-        if let Ok(doc) = parse_json_doc(&raw) {
-            if let Some(tmpl) = doc.get("chat_template").and_then(DocValue::as_str) {
-                if !tmpl.is_empty() {
-                    return Ok(Some(sha256_hex(tmpl.as_bytes())));
-                }
-            }
+        if let Ok(doc) = parse_json_doc(&raw)
+            && let Some(tmpl) = doc.get("chat_template").and_then(DocValue::as_str)
+            && !tmpl.is_empty()
+        {
+            return Ok(Some(sha256_hex(tmpl.as_bytes())));
         }
     }
     Ok(None)
@@ -236,10 +244,10 @@ pub(super) fn tokenizer_vocab_compatible(
     if tok_vocab == model_vocab {
         return true;
     }
-    if let Some(unpad) = unpadded_vocab {
-        if tok_vocab == unpad {
-            return true;
-        }
+    if let Some(unpad) = unpadded_vocab
+        && tok_vocab == unpad
+    {
+        return true;
     }
     let diff = model_vocab - tok_vocab;
     diff.saturating_mul(20) <= model_vocab
@@ -568,6 +576,7 @@ fn parse_safetensors_dtype_str(s: &str) -> CoreResult<DType> {
         "BF16" => Ok(DType::BF16),
         "F8_E4M3" => Ok(DType::FP8E4M3),
         "F8_E5M2" => Ok(DType::FP8E5M2),
+        "F8_E8M0" => Ok(DType::FP8E8M0),
         "I8" => Ok(DType::INT8),
         "I32" => Ok(DType::INT32),
         _ => Err(CoreError::ArtifactCorrupted(
@@ -583,25 +592,24 @@ pub(crate) fn discover_all_gguf_shards(path: &Path) -> CoreResult<Vec<PathBuf>> 
     if path.is_file() && has_extension_ci(path, "gguf") {
         if let (Some(parent), Some(fname)) =
             (path.parent(), path.file_name().and_then(|n| n.to_str()))
+            && let Some(prefix) = split_shard_prefix(fname)
         {
-            if let Some(prefix) = split_shard_prefix(fname) {
-                let mut siblings = Vec::new();
-                if let Ok(rd) = fs::read_dir(parent) {
-                    for ent in rd.flatten() {
-                        let p = ent.path();
-                        if p.is_file() && has_extension_ci(&p, "gguf") {
-                            if let Some(sname) = p.file_name().and_then(|n| n.to_str()) {
-                                if split_shard_prefix(sname) == Some(prefix) {
-                                    siblings.push(p);
-                                }
-                            }
-                        }
+            let mut siblings = Vec::new();
+            if let Ok(rd) = fs::read_dir(parent) {
+                for ent in rd.flatten() {
+                    let p = ent.path();
+                    if p.is_file()
+                        && has_extension_ci(&p, "gguf")
+                        && let Some(sname) = p.file_name().and_then(|n| n.to_str())
+                        && split_shard_prefix(sname) == Some(prefix)
+                    {
+                        siblings.push(p);
                     }
                 }
-                siblings.sort();
-                if !siblings.is_empty() {
-                    return Ok(siblings);
-                }
+            }
+            siblings.sort();
+            if !siblings.is_empty() {
+                return Ok(siblings);
             }
         }
         return Ok(vec![path.to_path_buf()]);
@@ -718,10 +726,10 @@ pub(crate) fn hash_all_shards_streaming(
 ) -> CoreResult<(Vec<BoundShardInfo>, String)> {
     let mut per_shard_counts = vec![0_usize; ordered_shards.len()];
     for name in reader.tensor_names() {
-        if let Some(loc) = reader.tensor_info(name) {
-            if loc.shard_idx < per_shard_counts.len() {
-                per_shard_counts[loc.shard_idx] += 1;
-            }
+        if let Some(loc) = reader.tensor_info(name)
+            && loc.shard_idx < per_shard_counts.len()
+        {
+            per_shard_counts[loc.shard_idx] += 1;
         }
     }
 
@@ -826,10 +834,10 @@ pub(super) fn gguf_vocab_size(reader: &ShardedGgufReader, arch: &str) -> Option<
     if let Some(v) = gguf_meta_usize(reader.metadata(), &format!("{arch}.vocab_size")) {
         return Some(v);
     }
-    if let Some(loc) = reader.tensor_info("token_embd.weight") {
-        if let Some(&v) = loc.dims.last() {
-            return Some(v);
-        }
+    if let Some(loc) = reader.tensor_info("token_embd.weight")
+        && let Some(&v) = loc.dims.last()
+    {
+        return Some(v);
     }
     if let Some(GgufValue::Array(arr)) = reader.metadata().get("tokenizer.ggml.tokens") {
         return Some(arr.len());

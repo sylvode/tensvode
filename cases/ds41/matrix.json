@@ -1,0 +1,333 @@
+{
+  "schema": "tv-ds-matrix/v1",
+  "family": "deepseek-v41-flash-1214",
+  "source_model_rev": "1589ebaad349c28fa53ee02584ff0b48c1728522",
+  "context_baseline_tokens": 1048576,
+  "context_boundary_probes": [
+    1,
+    2,
+    3,
+    4,
+    7,
+    8,
+    9,
+    127,
+    128,
+    129,
+    511,
+    512,
+    513,
+    4096,
+    32768,
+    1048576
+  ],
+  "dimensions": {
+    "residency_modes": ["A", "B", "C", "D"],
+    "engram_page_bytes": [4096, 16384],
+    "codecs": ["tv.ds_ih4_swar_v1", "tv.ds_pair_v1"],
+    "activations": ["a16", "a8_hadamard"],
+    "profiles": ["R1", "R2", "R3", "R4", "R5", "R6"]
+  },
+  "hardware_targets": [
+    {
+      "target_id": "m5-max-128g",
+      "backend": "metal4_nax",
+      "arch_tag": "apple_m5_max",
+      "memory_topology": "uma_single_domain",
+      "memory_domains": [
+        {
+          "domain": "uma0",
+          "ceiling_bytes": 137438953472
+        }
+      ],
+      "primary_residency_modes": ["B", "C"],
+      "supported_engram_page_bytes": [4096, 16384],
+      "supports_bytes_no_copy_16k": true,
+      "notes": "128 GB unified memory; Mode B (Engram SSD + routed resident) for R4/R5, Mode C (hybrid hot resident + cold SSD stream) for R3."
+    },
+    {
+      "target_id": "m2-max-32g",
+      "backend": "metal",
+      "arch_tag": "apple_m2_max",
+      "memory_topology": "uma_single_domain",
+      "memory_domains": [
+        {
+          "domain": "uma0",
+          "ceiling_bytes": 34359738368
+        }
+      ],
+      "primary_residency_modes": ["C", "D"],
+      "supported_engram_page_bytes": [4096, 16384],
+      "supports_bytes_no_copy_16k": true,
+      "notes": "32 GB unified memory; fixed backbone resident, Engram and routed experts streamed via SegmentedQuantPool, Mode D adds paged SSD KV."
+    },
+    {
+      "target_id": "v100x4-32g",
+      "backend": "cuda",
+      "arch_tag": "sm70_volta",
+      "memory_topology": "discrete_multi_gpu_independent",
+      "memory_domains": [
+        {
+          "domain": "cuda0",
+          "ceiling_bytes": 34359738368
+        },
+        {
+          "domain": "cuda1",
+          "ceiling_bytes": 34359738368
+        },
+        {
+          "domain": "cuda2",
+          "ceiling_bytes": 34359738368
+        },
+        {
+          "domain": "cuda3",
+          "ceiling_bytes": 34359738368
+        }
+      ],
+      "merge_discrete_domains_forbidden": true,
+      "parallelism": ["EP4", "TP4"],
+      "primary_residency_modes": ["B", "C"],
+      "supported_engram_page_bytes": [4096, 16384],
+      "forbidden_native_instructions": ["bf16_mma", "fp8_tc", "mxfp4_tcgen05"],
+      "notes": "4x32 GiB independent HBM2 domains (never merged into a 128 GiB virtual pool). Uses SM70 FP16 unpack MMA and dp4a kernels only."
+    }
+  ],
+  "ds_cases": [
+    {
+      "id": "DS01",
+      "node": "V01",
+      "work_orders": ["Q65", "Q67"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "description": "Streaming u64 SafeTensors header parsing (including 101.54 GB shard headers and F8_E8M0) and complete 96,085-key inventory with separated Engram dense projections and MTP/vision branches.",
+      "negative_exit_codes": [50, 52, 58]
+    },
+    {
+      "id": "DS02",
+      "node": "V02",
+      "work_orders": ["Q66", "Q68"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice"],
+      "description": "MXFP4 low-nibble-first decoding, UE8M0 direct multiplication, IEEE-754 bit-level dynamic FP8 activation power-of-two scaling, dual-bias sqrtsoftplus routing, asymmetric swiglu_limit=10, and BeforeDownCast route weighting.",
+      "negative_exit_codes": [52, 53]
+    },
+    {
+      "id": "DS03",
+      "node": "V02",
+      "work_orders": ["Q65", "Q70"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice"],
+      "description": "129,280 -> 99,092 vocabulary folding (U+FFFD and U+E000 space guard), frozen odd multipliers and 48 distinct primes, DEAD=-1 image barrier, 4-stream independent RMS gating, and V4.1 control-token span isolation.",
+      "negative_exit_codes": [52, 53]
+    },
+    {
+      "id": "DS04",
+      "node": "V03",
+      "work_orders": ["Q73"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "description": "cases/ds41/edit.json physical reorder [7,91] followed by logical origin_id=7 replace and --undo recovery; mask vs physical prune parity; cross-layer source removal blocking.",
+      "negative_exit_codes": [55, 58, 64]
+    },
+    {
+      "id": "DS05",
+      "node": "V03",
+      "work_orders": ["Q69", "Q74"],
+      "acceptance_kind": "fp",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "description": "Official R0 vs TV R1 lossless roundtrip, R6 in-memory vs reloaded package parity, and Standalone vs Delta-materialized parity after removing source snapshot and parent package.",
+      "negative_exit_codes": [31, 58]
+    },
+    {
+      "id": "DS06",
+      "node": "V04",
+      "work_orders": ["Q71", "Q72"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "residency_modes": ["A", "B", "C", "D"],
+      "engram_page_bytes": [4096, 16384],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "description": "Same-package residency parity across modes A/B/C/D and 4 KiB / 16 KiB Engram pages under cold cache (F_NOCACHE / O_DIRECT), concurrent read coalescing, and bad-page / short-read injection.",
+      "negative_exit_codes": [50, 62, 63]
+    },
+    {
+      "id": "DS07",
+      "node": "V04",
+      "work_orders": ["Q69", "Q72"],
+      "acceptance_kind": "fp",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "description": "Causal equivalence across full prefill, odd/even chunked prefill (ratio=2 compressor partial states, block_size=8 newest +inf candidate block, 128-slot ring wrap, 512 top-k boundary), decode, and LCP prefix fork up to measured 1M context boundary.",
+      "negative_exit_codes": [54, 61]
+    },
+    {
+      "id": "DS08",
+      "node": "V04",
+      "work_orders": ["Q77"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "official_slice", "full_model"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "description": "DSpark 3-layer asymmetric MTP speculative draft (full accept, partial reject, full reject, EOS, cancel) greedy token identity and atomic rollback across all caches plus multimodal ViT + biased Aligner image_mask linkage.",
+      "negative_exit_codes": [50, 58]
+    },
+    {
+      "id": "DS09",
+      "node": "V05",
+      "work_orders": ["Q37", "Q38", "Q39"],
+      "acceptance_kind": "quality",
+      "tiers": ["synthetic_micro", "official_slice"],
+      "targets": ["m5-max-128g", "v100x4-32g"],
+      "description": "Four-arm recovery training on edited R6 (none / LoRA-only / scales-and-codebook / joint) with frozen base SHA-256 verification, TVCKPT17 resume parity, and isolated subprocess TVQPACK reload evaluation.",
+      "negative_exit_codes": [32, 54, 59]
+    },
+    {
+      "id": "DS10",
+      "node": "V06",
+      "work_orders": ["Q75", "Q76", "Q79"],
+      "acceptance_kind": "quality",
+      "tiers": ["official_slice", "full_model"],
+      "profiles": ["R1", "R2", "R3", "R4", "R5", "R6"],
+      "codecs": ["tv.ds_ih4_swar_v1", "tv.ds_pair_v1"],
+      "activations": ["a16", "a8_hadamard"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "description": "4-domain (chat/code/math/prose, 48x1024 = 49,104 predictions) FP64 KL, rev_KL, Top-1/5, delta_NLL with 2000-resample cluster bootstrap 95% UB, PPL, and live generated code compile/exec pass rate.",
+      "production_gate": {
+        "delta_nll_ci95_ub": 0.03,
+        "code_exec_drop_pp": 2.0
+      },
+      "negative_exit_codes": [32, 59]
+    },
+    {
+      "id": "DS11",
+      "node": "V07",
+      "work_orders": ["Q41"],
+      "acceptance_kind": "quality",
+      "tiers": ["synthetic_micro", "official_slice"],
+      "targets": ["m5-max-128g", "v100x4-32g"],
+      "description": "A->B AHandoffManifest supernet subnet extraction into standalone TVQPACK, blind evaluation after removing supernet parent package, and zero sealed_holdout leakage.",
+      "negative_exit_codes": [31, 32, 58]
+    },
+    {
+      "id": "DS12",
+      "node": "V08",
+      "work_orders": ["Q43", "Q63", "Q78", "Q80"],
+      "acceptance_kind": "exact",
+      "tiers": ["synthetic_micro", "full_model"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "description": "Clean isolated process tv quant import, tv infer, engine-sdk, tv serve (OpenAI + Anthropic streaming), two-phase out-of-lock SSD batching, >=100 CAS hot swaps with >=1000 concurrent requests, and live bad-page rollback.",
+      "negative_exit_codes": [62, 63, 64]
+    }
+  ],
+  "ablations": [
+    {
+      "id": "E01",
+      "title": "Zero-LUT Pure-ALU IH-4 SWAR vs 2D Output-Row Pair VQ",
+      "node": "V06",
+      "fixed_variables": {
+        "activation": "a8_hadamard",
+        "hadamard_block": 128,
+        "engram_page_bytes": 16384,
+        "budget_profiles": ["R3", "R4", "R5"]
+      },
+      "varied_factor": "codec",
+      "arms": ["tv.ds_ih4_swar_v1", "tv.ds_pair_v1"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "primary_metrics": ["kl_fp64", "delta_nll_ci95_ub", "code_exec_pass_rate", "decode_tok_s", "shared_mem_bank_conflicts"]
+    },
+    {
+      "id": "E02",
+      "title": "Cross-Layer Perturbation MCKP Objective vs Local Reconstruction MSE",
+      "node": "V06",
+      "fixed_variables": {
+        "codec": "tv.ds_ih4_swar_v1",
+        "activation": "a8_hadamard",
+        "budget_profiles": ["R3", "R4", "R5"]
+      },
+      "varied_factor": "allocation_objective",
+      "arms": ["coupled_cross_layer_mckp", "local_mse_only_mckp"],
+      "targets": ["m5-max-128g", "v100x4-32g"],
+      "primary_metrics": ["kl_fp64", "prose_ppl", "edge_layer_bpw_l00_l01_l38_l39", "middle_layer_bpw"]
+    },
+    {
+      "id": "E03",
+      "title": "Online Block Walsh-Hadamard A8 vs A16 Activation Protocol",
+      "node": "V06",
+      "fixed_variables": {
+        "codec": "tv.ds_ih4_swar_v1",
+        "hadamard_block": 128,
+        "budget_profiles": ["R3", "R4", "R5"]
+      },
+      "varied_factor": "activation",
+      "arms": ["a16", "a8_hadamard"],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "primary_metrics": ["kl_fp64", "top1_acc", "prefill_tok_s", "decode_tok_s"]
+    },
+    {
+      "id": "E04",
+      "title": "Reverse-Order LDLQ vs Column-Order GPTQ vs RTN",
+      "node": "V06",
+      "fixed_variables": {
+        "codec": "tv.ds_ih4_swar_v1",
+        "hadamard_block": 128,
+        "cold_expert_prior": "layer_p90_conservative"
+      },
+      "varied_factor": "error_feedback_solver",
+      "arms": ["ldlq_reverse_post_clamp", "gptq_forward_cholesky", "rtn_no_feedback"],
+      "targets": ["m5-max-128g", "v100x4-32g"],
+      "primary_metrics": ["trace_hessian_loss", "kl_fp64", "delta_nll_ci95_ub"]
+    },
+    {
+      "id": "E05",
+      "title": "Engram Small-Page Size (4 KiB vs 16 KiB) and Residency Modes A-D",
+      "node": "V04",
+      "fixed_variables": {
+        "codec": "tv.ds_ih4_swar_v1",
+        "activation": "a8_hadamard"
+      },
+      "varied_factor": "residency_and_page_bytes",
+      "arms": [
+        {"mode": "A", "engram_page_bytes": 16384},
+        {"mode": "B", "engram_page_bytes": 4096},
+        {"mode": "B", "engram_page_bytes": 16384},
+        {"mode": "C", "engram_page_bytes": 4096},
+        {"mode": "C", "engram_page_bytes": 16384},
+        {"mode": "D", "engram_page_bytes": 16384}
+      ],
+      "targets": ["m5-max-128g", "m2-max-32g", "v100x4-32g"],
+      "primary_metrics": ["ttft_ms", "decode_tok_s", "read_amplification", "peak_memory_bytes", "greedy_token_parity"]
+    },
+    {
+      "id": "E06",
+      "title": "Four-Arm Recovery Training with Subprocess TVQPACK Reload",
+      "node": "V05",
+      "fixed_variables": {
+        "base_profile": "R6",
+        "subprocess_reload_required": true
+      },
+      "varied_factor": "recovery_arm",
+      "arms": ["parent_baseline_r1", "unrecovered_ptq", "short_budget_control", "full_recovery_scales_and_lora"],
+      "targets": ["m5-max-128g", "v100x4-32g"],
+      "primary_metrics": ["dev_select_delta_nll", "reloaded_kl_fp64", "code_exec_pass_rate", "frozen_base_sha256_unchanged"]
+    },
+    {
+      "id": "E07",
+      "title": "Six-Path Sanitized Expert Routing Trace Replay",
+      "node": "V06",
+      "fixed_variables": {
+        "op_id": "expert.replay_trace.v1",
+        "oracle_forbidden_as_online_speedup": true
+      },
+      "varied_factor": "pool_replay_path",
+      "arms": [
+        "full_resident",
+        "slot_swap_index_only",
+        "materialized_pool",
+        "real_ssd_stream",
+        "ideal_hit_bound",
+        "future_oracle_upper_bound"
+      ],
+      "targets": ["m5-max-128g", "m2-max-32g"],
+      "primary_metrics": ["slot_hit_rate", "physical_read_bytes", "prefetched_eq_consumed_plus_wasted_plus_outstanding", "tpot_ms"]
+    }
+  ]
+}

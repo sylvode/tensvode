@@ -2,8 +2,12 @@
 //! and `tv rerank` local inference & OpenAI-compatible HTTP serving subcommands.
 
 pub mod chat_repl;
+#[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod hotswap_manager;
+#[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod openai_serve;
+pub mod quant_control_http;
+mod quant_control_verifier;
 pub use chat_repl::run_cli_chat;
 pub use hotswap_manager::{
     HotSwapSnapshotManager, HotSwapStatus, ServedSnapshot, SnapshotExecutionIdentity,
@@ -11,6 +15,12 @@ pub use hotswap_manager::{
 pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
     run_cli_serve_with_pd, run_cli_serve_with_runtime,
+};
+pub use quant_control_http::{
+    DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,
+    QUANT_TICKET_DOMAIN_ACTIVATE, QUANT_TICKET_DOMAIN_ROLLBACK, QUANT_TICKET_DOMAIN_STAGE,
+    QuantControlTicket, QuantEd25519Verifier, QuantTenantArtifact, QuantTicketDomain,
+    derive_quant_isolation_domain_id, is_ops_role, scrub_sensitive_text, sign_quant_control_ticket,
 };
 
 use std::path::Path;

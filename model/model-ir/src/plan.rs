@@ -413,18 +413,18 @@ impl LegalActionLattice {
                 "restrict control vector action to the declared LegalActionLattice",
             )));
         }
-        if let Some(depth) = control.target_loop_passes {
-            if !self.allowed_depths.contains(&depth) {
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::DepthUnsupported,
-                    graph_digest,
-                    None,
-                    Some("control.target_loop_passes".to_string()),
-                    format!("one of {:?}", self.allowed_depths),
-                    depth.to_string(),
-                    "select a loop depth from the model's permitted depth set",
-                )));
-            }
+        if let Some(depth) = control.target_loop_passes
+            && !self.allowed_depths.contains(&depth)
+        {
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::DepthUnsupported,
+                graph_digest,
+                None,
+                Some("control.target_loop_passes".to_string()),
+                format!("one of {:?}", self.allowed_depths),
+                depth.to_string(),
+                "select a loop depth from the model's permitted depth set",
+            )));
         }
         Ok(())
     }

@@ -12,11 +12,15 @@ use tensvode_core_error::{CoreError, CoreResult};
 use crate::unique_sibling_tmp;
 
 #[path = "sharded_quant_state.rs"]
-mod sharded_quant_state;
+pub(crate) mod sharded_quant_state;
+#[path = "tvckpt17_codec.rs"]
+mod tvckpt17_codec;
 
 pub use sharded_quant_state::{
     CheckpointRestoreBinding, CheckpointShardEntry, CheckpointShardKind, CheckpointTopology,
-    DEFAULT_REQUIRED_SLOTS, ShardedCheckpointState, hex_lower, sha256_bytes,
+    DEFAULT_REQUIRED_SLOTS, QuantCheckpointState, QuantOptimizer8BitMoments,
+    ShardedCheckpointState, TVCKPT17_MAGIC, TVCKPT17_MANIFEST_FILE, Tvckpt17Manifest,
+    Tvckpt17ShardEntry, hex_lower, load_tvckpt17_verified, save_tvckpt17_atomic, sha256_bytes,
 };
 use sharded_quant_state::{
     MetaDecoded, decode_manifest, decode_meta_shard, decode_moments_shard, decode_weights_shard,
@@ -403,19 +407,19 @@ impl ShardedCheckpointManifest {
         let raw_manifest = fs::read(&manifest_path)
             .map_err(|e| CoreError::IoError(format!("read {}: {e}", manifest_path.display())))?;
         let manifest = decode_manifest(&raw_manifest)?;
-        if let Some(exp_sha) = expected_pointer_sha {
-            if manifest.manifest_sha256_hex != exp_sha {
-                return Err(CoreError::ArtifactVerify(
-                    "current_manifest.json SHA-256 does not match target manifest.tvckpt",
-                ));
-            }
+        if let Some(exp_sha) = expected_pointer_sha
+            && manifest.manifest_sha256_hex != exp_sha
+        {
+            return Err(CoreError::ArtifactVerify(
+                "current_manifest.json SHA-256 does not match target manifest.tvckpt",
+            ));
         }
-        if let Some(exp_step) = expected_pointer_step {
-            if manifest.global_step != exp_step {
-                return Err(CoreError::ArtifactVerify(
-                    "current_manifest.json global_step does not match target manifest.tvckpt",
-                ));
-            }
+        if let Some(exp_step) = expected_pointer_step
+            && manifest.global_step != exp_step
+        {
+            return Err(CoreError::ArtifactVerify(
+                "current_manifest.json global_step does not match target manifest.tvckpt",
+            ));
         }
 
         // Verify graph, plan, dataset digests and topology BEFORE trusting any shard payload!
@@ -822,10 +826,10 @@ fn gc_stale_generations(dir: &Path, current_gen_dir: &str, prev_gen_dir: Option<
         if name_str == current_gen_dir {
             continue;
         }
-        if let Some(prev) = prev_gen_dir {
-            if name_str == prev {
-                continue;
-            }
+        if let Some(prev) = prev_gen_dir
+            && name_str == prev
+        {
+            continue;
         }
         let _ = fs::remove_dir_all(&path);
     }

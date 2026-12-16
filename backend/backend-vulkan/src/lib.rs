@@ -3,8 +3,13 @@
 //! provides `VulkanComputeBackend` (F32/Q4_K/Q2_K GEMV, RMSNorm, GQA FlashAttention) and
 //! `VulkanDeviceExpertMap`, and reports explicit 4-state orthogonal capabilities.
 
+pub mod quant_subset;
 pub mod spirv_kernels;
 pub mod vulkan_runtime;
+
+pub use quant_subset::{
+    VkFenceReceipt, VulkanQuantGateReport, VulkanQuantSubsetDispatcher, VulkanQuantSubsetOutcome,
+};
 
 pub use spirv_kernels::{
     SPIRV_MAGIC, SPIRV_VERSION_1_6, SpirvValidationSummary, VK_GLSL_FLASH_ATTN_DECODE,
@@ -191,7 +196,7 @@ mod tests {
         let x: Vec<f32> = (0..in_dim).map(|i| ((i % 7) as f32) * 0.1).collect();
         let mut q4k = vec![0_u8; out_dim * 144];
         let d_bits = tensvode_core_dtype::f32_to_f16(0.25).to_le_bytes();
-        for row in q4k.chunks_exact_mut(144) {
+        for row in q4k.as_chunks_mut::<144>().0 {
             row[0..2].copy_from_slice(&d_bits);
             row[4..8].fill(1);
             row[16..144].fill(0x21);
@@ -202,7 +207,7 @@ mod tests {
         assert!(y4.iter().all(|v| v.is_finite() && *v > 0.0));
 
         let mut q2k = vec![0_u8; out_dim * 84];
-        for row in q2k.chunks_exact_mut(84) {
+        for row in q2k.as_chunks_mut::<84>().0 {
             row[0..16].fill(0x01);
             row[16..80].fill(0x55);
             row[80..82].copy_from_slice(&d_bits);

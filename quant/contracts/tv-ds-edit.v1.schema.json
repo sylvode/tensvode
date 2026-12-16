@@ -1,0 +1,766 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tensvode:quant:tv-ds-edit:v1",
+  "title": "DeepSeek-V4.1 Transactional Component Edit Patch (tv-ds-edit/v1)",
+  "description": "Schema for replayable transactional component edits (Workspace -> Draft -> Checked -> Committed) supporting all 15 DS.4 edit primitives addressed by stable logical origin_id.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "base_lock",
+    "expected_revision",
+    "operations",
+    "require"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-ds-edit/v1"
+    },
+    "base_lock": {
+      "$ref": "#/$defs/safeRelPath",
+      "description": "Relative path to the pinned source.lock.json base workspace lock."
+    },
+    "expected_revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991,
+      "description": "CAS revision precondition; stale revisions fail with exit code 64 (SnapshotLeaseConflict)."
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024
+    },
+    "allow_requantize": {
+      "type": "boolean",
+      "default": false,
+      "description": "Explicit authorization required when slice_channels, merge_adapter, or set_variant triggers lossy re-encoding (otherwise exit 59)."
+    },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/editOperation"
+      }
+    },
+    "require": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "top_k",
+        "shared",
+        "allow_dangling_edges"
+      ],
+      "properties": {
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 384,
+          "description": "Minimum surviving routed experts required per backbone MoE layer (6 for DS4.1 backbone)."
+        },
+        "shared": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16,
+          "description": "Required preserved shared experts per layer (1 for DS4.1)."
+        },
+        "allow_dangling_edges": {
+          "type": "boolean",
+          "description": "When false, any broken cross-layer compressed KV, indexer key, or candidate mask edge rejects the patch (exit 58)."
+        },
+        "mtp_top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 128
+        },
+        "preserve_shared_experts": {
+          "type": "boolean"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "safeRelPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*\\\\)(?!~)(?![A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))(?!.*//)(?!.*/$)[^\\x00-\\x1f\\x7f]+$"
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "layerId": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1024
+    },
+    "originId": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535
+    },
+    "projectionRole": {
+      "type": "string",
+      "enum": [
+        "gate",
+        "up",
+        "down"
+      ]
+    },
+    "routerPolicy": {
+      "type": "string",
+      "enum": [
+        "keep_target",
+        "copy_donor_row_and_bias"
+      ]
+    },
+    "editOperation": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/opReorderStorage"
+        },
+        {
+          "$ref": "#/$defs/opRelocate"
+        },
+        {
+          "$ref": "#/$defs/opExtract"
+        },
+        {
+          "$ref": "#/$defs/opReplaceExpert"
+        },
+        {
+          "$ref": "#/$defs/opReplaceProjection"
+        },
+        {
+          "$ref": "#/$defs/opMask"
+        },
+        {
+          "$ref": "#/$defs/opPrune"
+        },
+        {
+          "$ref": "#/$defs/opRestore"
+        },
+        {
+          "$ref": "#/$defs/opSliceChannels"
+        },
+        {
+          "$ref": "#/$defs/opMergeAdapter"
+        },
+        {
+          "$ref": "#/$defs/opSpliceLayer"
+        },
+        {
+          "$ref": "#/$defs/opBindTable"
+        },
+        {
+          "$ref": "#/$defs/opAttachDraft"
+        },
+        {
+          "$ref": "#/$defs/opSetVariant"
+        },
+        {
+          "$ref": "#/$defs/opSetResidency"
+        }
+      ]
+    },
+    "opReorderStorage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer"
+      ],
+      "properties": {
+        "op": {
+          "const": "reorder_storage"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "swap_origin_ids": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        },
+        "physical_order": {
+          "type": "array",
+          "minItems": 2,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "required": [
+            "swap_origin_ids"
+          ]
+        },
+        {
+          "required": [
+            "physical_order"
+          ]
+        }
+      ]
+    },
+    "opRelocate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_ids",
+        "target_shard"
+      ],
+      "properties": {
+        "op": {
+          "const": "relocate"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        },
+        "target_shard": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "alignment": {
+          "type": "integer",
+          "enum": [
+            64,
+            4096,
+            16384
+          ]
+        }
+      }
+    },
+    "opExtract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_id",
+        "out"
+      ],
+      "properties": {
+        "op": {
+          "const": "extract"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "out": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "projections": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/projectionRole"
+          }
+        },
+        "include_router_row": {
+          "type": "boolean"
+        }
+      }
+    },
+    "opReplaceExpert": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_id",
+        "donor",
+        "router_policy",
+        "projections"
+      ],
+      "properties": {
+        "op": {
+          "const": "replace_expert"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "donor": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "router_policy": {
+          "$ref": "#/$defs/routerPolicy"
+        },
+        "projections": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/projectionRole"
+          }
+        }
+      }
+    },
+    "opReplaceProjection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_id",
+        "projection",
+        "donor",
+        "coordinate_frame_verified"
+      ],
+      "properties": {
+        "op": {
+          "const": "replace_projection"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "projection": {
+          "$ref": "#/$defs/projectionRole"
+        },
+        "donor": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "coordinate_frame_verified": {
+          "type": "boolean",
+          "const": true
+        },
+        "router_policy": {
+          "$ref": "#/$defs/routerPolicy"
+        }
+      }
+    },
+    "opMask": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_ids"
+      ],
+      "properties": {
+        "op": {
+          "const": "mask"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        }
+      }
+    },
+    "opPrune": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_ids"
+      ],
+      "properties": {
+        "op": {
+          "const": "prune"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        },
+        "save_inverse_payload": {
+          "type": "boolean"
+        }
+      }
+    },
+    "opRestore": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_ids"
+      ],
+      "properties": {
+        "op": {
+          "const": "restore"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        },
+        "from_revision": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "opSliceChannels": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "origin_id",
+        "kept_channels",
+        "projections"
+      ],
+      "properties": {
+        "op": {
+          "const": "slice_channels"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "kept_channels": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 65535
+          }
+        },
+        "projections": {
+          "type": "array",
+          "minItems": 3,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/projectionRole"
+          },
+          "description": "Must synchronize identical channel indices S across gate, up, and down (mismatch fails with exit 55 ProjectionDesync)."
+        },
+        "allow_requantize": {
+          "type": "boolean"
+        },
+        "save_inverse_payload": {
+          "type": "boolean"
+        }
+      }
+    },
+    "opMergeAdapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "adapter_ref",
+        "rank",
+        "alpha"
+      ],
+      "properties": {
+        "op": {
+          "const": "merge_adapter"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "target_role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "adapter_ref": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "rank": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4096
+        },
+        "alpha": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "allow_requantize": {
+          "type": "boolean"
+        },
+        "preserve_business_lora_ledger": {
+          "type": "boolean"
+        }
+      }
+    },
+    "opSpliceLayer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "action",
+        "layer"
+      ],
+      "properties": {
+        "op": {
+          "const": "splice_layer"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "insert",
+            "remove",
+            "replace",
+            "move"
+          ]
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "target_layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "donor_layer": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "rebind_consumers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "edge_kind",
+              "consumer_layer",
+              "new_source_layer"
+            ],
+            "properties": {
+              "edge_kind": {
+                "type": "string",
+                "enum": [
+                  "compressed_kv",
+                  "indexer_key",
+                  "candidate_mask"
+                ]
+              },
+              "consumer_layer": {
+                "$ref": "#/$defs/layerId"
+              },
+              "new_source_layer": {
+                "$ref": "#/$defs/layerId"
+              }
+            }
+          }
+        }
+      }
+    },
+    "opBindTable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "layer",
+        "table_ref",
+        "primes_sha256",
+        "multipliers_sha256"
+      ],
+      "properties": {
+        "op": {
+          "const": "bind_table"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "table_ref": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "primes_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "multipliers_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "token_map_sha256": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "page_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        }
+      }
+    },
+    "opAttachDraft": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "draft_ref",
+        "target_layers"
+      ],
+      "properties": {
+        "op": {
+          "const": "attach_draft"
+        },
+        "draft_ref": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "target_layers": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/layerId"
+          }
+        },
+        "block_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32
+        },
+        "noise_token_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000
+        }
+      }
+    },
+    "opSetVariant": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "format_key"
+      ],
+      "properties": {
+        "op": {
+          "const": "set_variant"
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_id": {
+          "$ref": "#/$defs/originId"
+        },
+        "projections": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/projectionRole"
+          }
+        },
+        "format_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "variant_id": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "allow_requantize": {
+          "type": "boolean"
+        }
+      }
+    },
+    "opSetResidency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "op",
+        "target",
+        "residency"
+      ],
+      "properties": {
+        "op": {
+          "const": "set_residency"
+        },
+        "target": {
+          "type": "string",
+          "enum": [
+            "engram",
+            "routed",
+            "kv",
+            "fixed"
+          ]
+        },
+        "layer": {
+          "$ref": "#/$defs/layerId"
+        },
+        "origin_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/originId"
+          }
+        },
+        "residency": {
+          "type": "string",
+          "enum": [
+            "resident",
+            "ssd",
+            "ssd_paged",
+            "ssd_expert_stream",
+            "host_pinned"
+          ]
+        },
+        "engram_page_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        },
+        "pool_slots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536
+        }
+      }
+    }
+  }
+}

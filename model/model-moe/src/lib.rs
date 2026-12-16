@@ -34,9 +34,10 @@ pub use supernet_moe::{
     SupernetMoeLayer, SupernetRouteTrace, SupernetStateRole, SupernetStateScope,
 };
 pub use surgery_map::{
-    SurgeryMap, TieBreakPolicy, route_masked_sigmoid_bias, route_masked_softmax_first,
-    route_physical_sigmoid_bias, route_physical_softmax_first, simulate_illegal_post_topk_pruning,
-    verify_pre_selection_route_contract,
+    DS41_SQRT_SOFTPLUS_DEFAULT_SCALE, DS41_SQRT_SOFTPLUS_EPS, SurgeryMap, TieBreakPolicy,
+    route_masked_sigmoid_bias, route_masked_softmax_first, route_masked_sqrtsoftplus_bias,
+    route_physical_sigmoid_bias, route_physical_softmax_first, route_physical_sqrtsoftplus_bias,
+    simulate_illegal_post_topk_pruning, verify_pre_selection_route_contract,
 };
 
 pub type TokenExpertRoutes = Vec<Vec<(usize, f32)>>;

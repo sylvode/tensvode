@@ -230,6 +230,18 @@ pub(crate) fn enforce_family_capability(
             ))),
             _ => Ok(()),
         },
+        ComposeFamilyId::DeepSeekV41Flash => match op {
+            PatchOp::SetLoopPasses { .. } => Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::DepthUnsupported,
+                graph_digest,
+                None,
+                Some("SetLoopPasses".to_string()),
+                "looped family",
+                family.as_str(),
+                "DeepSeek-V4.1 Flash does not have a Repeat loop region",
+            ))),
+            _ => Ok(()),
+        },
         ComposeFamilyId::MicroSecHybrid => Ok(()),
     }
 }
@@ -348,7 +360,7 @@ pub(crate) fn dtype_byte_width(dt: DType) -> usize {
     match dt {
         DType::FP32 | DType::INT32 => 4,
         DType::FP16 | DType::BF16 => 2,
-        DType::FP8E4M3 | DType::FP8E5M2 | DType::INT8 => 1,
+        DType::FP8E4M3 | DType::FP8E5M2 | DType::FP8E8M0 | DType::INT8 => 1,
     }
 }
 

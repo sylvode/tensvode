@@ -1,6 +1,10 @@
 //! `tensvode-engine-ios` — iOS / Swift / Objective-C lifecycle bridge (`cfg(target_os = "ios")` + zero-Xcode-SDK
 //! host testability) enforcing the 4-level memory-pressure backoff and generational `TvHandle` drain.
 
+pub mod quant_pressure;
+
+pub use quant_pressure::{IosQuantPressureAdapter, to_ios_jetsam_tier};
+
 use tensvode_core_error::CoreResult;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_ffi::{

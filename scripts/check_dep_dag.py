@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tensvode 5-tuple dependency graph & architectural layer boundary auditor."""
+from __future__ import annotations
 from pathlib import Path
 import argparse
 import json
@@ -16,6 +17,7 @@ except ModuleNotFoundError:
 # Domain ordering ranks (higher rank may depend on allowed lower/peer domains; never reverse)
 SUBSYSTEM_DOMAIN = {
     "core": "core",
+    "quant": "quant_contract",
     "backend": "backend_impl_or_contract",
     "cpu": "hw_impl",
     "metal": "hw_impl",
@@ -48,8 +50,79 @@ BACKEND_STUBS = {
 }
 
 
+QUANT_ORCH_CRATES = {
+    "tensvode-quant-calibration",
+    "tensvode-quant-planner",
+    "tensvode-quant-lowering",
+    "tensvode-quant-recovery",
+}
+
+EXPECTED_WORKSPACE_MEMBERS = 229
+
+# Reviewed 40-edge whitelist for existing crates -> quant/* direct normal/build dependencies (§3.2).
+# Domain budgets: backend_contract <= 2, hw_impl <= 10, data_model <= 8, infer_orch <= 1,
+# train_low <= 3, train_export <= 4, train_high/entry <= 2, engine_facade <= 7, entry_tool <= 3.
+ALLOWED_EXISTING_TO_QUANT_EDGES: set[tuple[str, str]] = {
+    # backend_contract (2)
+    ("tensvode-backend-device", "tensvode-quant-core"),
+    ("tensvode-backend-dispatch", "tensvode-quant-ir"),
+    # hw_impl (10)
+    ("tensvode-cpu-quant", "tensvode-quant-ops"),
+    ("tensvode-cpu-quant", "tensvode-quant-codec"),
+    ("tensvode-metal-quant", "tensvode-quant-ops"),
+    ("tensvode-metal-kernels", "tensvode-quant-codec"),
+    ("tensvode-cuda-quant", "tensvode-quant-ops"),
+    ("tensvode-cuda-kernels", "tensvode-quant-codec"),
+    ("tensvode-backend-rocm", "tensvode-quant-core"),
+    ("tensvode-backend-vulkan", "tensvode-quant-core"),
+    ("tensvode-backend-wgpu", "tensvode-quant-core"),
+    ("tensvode-backend-intel", "tensvode-quant-core"),
+    # data_model (8)
+    ("tensvode-model-ir", "tensvode-quant-ir"),
+    ("tensvode-model-moe", "tensvode-quant-ops"),
+    ("tensvode-model-linear", "tensvode-quant-ops"),
+    ("tensvode-loader-quant", "tensvode-quant-codec"),
+    ("tensvode-loader-gguf", "tensvode-quant-core"),
+    ("tensvode-loader-safetensors", "tensvode-quant-core"),
+    ("tensvode-kv-core", "tensvode-quant-core"),
+    ("tensvode-kv-simd", "tensvode-quant-codec"),
+    # infer_orch (1)
+    ("tensvode-runtime-lifecycle", "tensvode-quant-ir"),
+    # train_low (3)
+    ("tensvode-optimizer-quant", "tensvode-quant-core"),
+    ("tensvode-finetune-qlora", "tensvode-quant-codec"),
+    ("tensvode-distributed-core", "tensvode-quant-core"),
+    # train_export (4)
+    ("tensvode-export-gguf", "tensvode-quant-codec"),
+    ("tensvode-export-quantize", "tensvode-quant-calibration"),
+    ("tensvode-export-qat", "tensvode-quant-recovery"),
+    ("tensvode-export-layout", "tensvode-quant-pack"),
+    # train_high / train_entry (2)
+    ("tensvode-trainer-loop", "tensvode-quant-recovery"),
+    ("tensvode-trainer-cli", "tensvode-quant-recovery"),
+    # engine_facade (7)
+    ("tensvode-engine-plan", "tensvode-quant-lowering"),
+    ("tensvode-engine-plan", "tensvode-quant-ir"),
+    ("tensvode-engine-builder", "tensvode-quant-pack"),
+    ("tensvode-engine-builder", "tensvode-quant-calibration"),
+    ("tensvode-engine-builder", "tensvode-quant-ops"),
+    ("tensvode-engine-builder", "tensvode-quant-lowering"),
+    ("tensvode-engine-sdk", "tensvode-quant-ir"),
+    # entry_tool (3)
+    ("tensvode-cli-core", "tensvode-quant-bench"),
+    ("tensvode-cli-core", "tensvode-quant-pack"),
+    ("tensvode-cli-infer", "tensvode-quant-ir"),
+}
+
+
 def classify_pkg(pkg_name: str, rel_dir: str) -> str:
     top = rel_dir.split("/")[0]
+    if pkg_name == "tensvode-quant-bench":
+        return "bench_tool"
+    if pkg_name in QUANT_ORCH_CRATES:
+        return "quant_orch"
+    if top == "quant":
+        return "quant_contract"
     if pkg_name in BACKEND_STUBS:
         return "hw_impl"
     if top == "backend":
@@ -65,21 +138,37 @@ def classify_pkg(pkg_name: str, rel_dir: str) -> str:
 
 ALLOWED_DOMAIN_DEPS = {
     "core": {"core"},
-    "backend_contract": {"core", "backend_contract"},
-    "hw_impl": {"core", "backend_contract", "hw_impl"},
-    "data_model": {"core", "backend_contract", "data_model"},
-    "infer_orch": {"core", "backend_contract", "data_model", "infer_orch"},
-    "engine_facade": {"core", "backend_contract", "hw_impl", "data_model", "infer_orch", "engine_facade"},
-    "entry_service": {"core", "infer_orch", "engine_facade", "entry_service"},
-    "entry_tool": {"core", "data_model", "infer_orch", "engine_facade", "bench_tool", "entry_tool"},
-    "bench_tool": {"core", "backend_contract", "hw_impl", "data_model", "infer_orch", "engine_facade", "bench_tool"},
-    "train_low": {"core", "backend_contract", "hw_impl", "data_model", "train_low"},
-    "train_high": {"core", "backend_contract", "data_model", "train_low", "train_high"},
-    "train_export": {"core", "data_model", "train_low", "train_export"},
-    "export_verify": {"core", "data_model", "engine_facade", "train_export", "export_verify"},
+    "quant_contract": {"core", "quant_contract"},
+    "backend_contract": {"core", "quant_contract", "backend_contract"},
+    "quant_orch": {"core", "quant_contract", "backend_contract", "quant_orch"},
+    "hw_impl": {"core", "quant_contract", "backend_contract", "hw_impl"},
+    "data_model": {"core", "quant_contract", "backend_contract", "data_model"},
+    "infer_orch": {"core", "quant_contract", "backend_contract", "data_model", "infer_orch"},
+    "engine_facade": {
+        "core", "quant_contract", "backend_contract", "quant_orch",
+        "hw_impl", "data_model", "infer_orch", "engine_facade",
+    },
+    "entry_service": {"core", "quant_contract", "infer_orch", "engine_facade", "entry_service"},
+    "entry_tool": {
+        "core", "quant_contract", "quant_orch", "data_model",
+        "infer_orch", "engine_facade", "bench_tool", "entry_tool",
+    },
+    "bench_tool": {
+        "core", "quant_contract", "backend_contract", "quant_orch",
+        "hw_impl", "data_model", "infer_orch", "engine_facade", "bench_tool",
+    },
+    "train_low": {"core", "quant_contract", "backend_contract", "hw_impl", "data_model", "train_low"},
+    "train_high": {
+        "core", "quant_contract", "quant_orch", "backend_contract",
+        "data_model", "train_low", "train_high",
+    },
+    "train_export": {
+        "core", "quant_contract", "quant_orch", "data_model", "train_low", "train_export",
+    },
+    "export_verify": {"core", "quant_contract", "data_model", "engine_facade", "train_export", "export_verify"},
     "train_entry": {
-        "core", "backend_contract", "hw_impl", "data_model", "engine_facade",
-        "train_low", "train_high", "train_export", "export_verify", "train_entry",
+        "core", "quant_contract", "quant_orch", "backend_contract", "hw_impl", "data_model",
+        "engine_facade", "train_low", "train_high", "train_export", "export_verify", "train_entry",
     },
 }
 
@@ -111,6 +200,9 @@ def validate_edge(edge: tuple[str, str, str, str, str], pkg_domains: dict[str, s
     if kind in ("normal", "build"):
         if d_dst not in ALLOWED_DOMAIN_DEPS[d_src]:
             return f"forbidden domain edge ({kind}): {src} [{d_src}] -> {dst} [{d_dst}]"
+        if not src.startswith("tensvode-quant-") and dst.startswith("tensvode-quant-"):
+            if (src, dst) not in ALLOWED_EXISTING_TO_QUANT_EDGES:
+                return f"unreviewed existing->quant edge ({kind}): {src} [{d_src}] -> {dst} [{d_dst}]"
     return None
 
 
@@ -150,8 +242,8 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
     root_toml = tomllib.loads((repo_root / "Cargo.toml").read_text(encoding="utf-8"))
     members = root_toml["workspace"]["members"]
     errors: list[str] = []
-    if len(members) != 216 or len(set(members)) != 216:
-        errors.append(f"Expected 216 unique workspace members, got {len(members)}")
+    if len(members) != EXPECTED_WORKSPACE_MEMBERS or len(set(members)) != EXPECTED_WORKSPACE_MEMBERS:
+        errors.append(f"Expected {EXPECTED_WORKSPACE_MEMBERS} unique workspace members, got {len(members)}")
 
     pkg_domains: dict[str, str] = {}
     pkg_top: dict[str, str] = {}
@@ -203,8 +295,12 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
         check=True,
     )
     meta = json.loads(meta_out.stdout)
-    if len(meta["packages"]) != 216:
-        errors.append(f"cargo metadata reported {len(meta['packages'])} packages instead of 216")
+    meta_names = {pkg["name"] for pkg in meta["packages"]}
+    static_names = set(pkg_domains.keys())
+    if len(meta["packages"]) != EXPECTED_WORKSPACE_MEMBERS or meta_names != static_names:
+        errors.append(
+            f"cargo metadata packages ({len(meta['packages'])}) mismatch expected {EXPECTED_WORKSPACE_MEMBERS} or static member set"
+        )
 
     for pkg in meta["packages"]:
         src = pkg["name"]
@@ -246,6 +342,13 @@ def run_self_tests(pkg_domains: dict[str, str], pkg_top: dict[str, str]) -> None
     assert validate_edge(("tensvode-runtime-executor", "tensvode-cli-infer", "normal", "*", "always"), pkg_domains, pkg_top) is not None
     assert validate_edge(("tensvode-trainer-loop", "tensvode-export-verify", "normal", "*", "always"), pkg_domains, pkg_top) is not None
     assert validate_edge(("tensvode-cpu-core", "tensvode-cuda-core", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    # Q01 mandatory 5 quant reverse-edge negative self-tests (§3.2)
+    assert validate_edge(("tensvode-core-dtype", "tensvode-quant-core", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    assert validate_edge(("tensvode-quant-core", "tensvode-backend-device", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    assert validate_edge(("tensvode-quant-ops", "tensvode-cpu-quant", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    assert validate_edge(("tensvode-metal-quant", "tensvode-cuda-quant", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    assert validate_edge(("tensvode-engine-sdk", "tensvode-quant-bench", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    assert len(ALLOWED_EXISTING_TO_QUANT_EDGES) <= 40
     assert detect_cycle({"a": {"b"}, "b": {"c"}, "c": {"a"}}) is not None
 
 

@@ -6,9 +6,10 @@ use tensvode_core_dtype::{
     DType, QuantFormat, encode_f32_to_bf16_le_bytes, encode_f32_to_f16_le_bytes, f16_to_f32,
     f32_to_f16,
 };
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
 pub mod digest;
+pub mod iq2s_grid;
 pub mod kquants;
 pub mod kquants_dot;
 pub mod moe_rewrite;
@@ -18,14 +19,15 @@ pub mod tokenizer;
 pub use digest::{Sha256, bytes_to_hex, sha256_file_hex, sha256_hex};
 pub use kquants::{
     BLOCK_NVFP4_BYTES, GGML_TYPE_BF16, GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_I8, GGML_TYPE_I32,
-    GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
-    GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K,
-    GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, KVALUES_FP4, KVALUES_IQ4NL, QK_K, QK_NVFP4, QK_NVFP4_SUB,
-    decode_ggml_bytes_to_f32, decode_iq4_nl_blocks, decode_iq4_xs_blocks, decode_nvfp4_blocks,
-    decode_q2_k_blocks, decode_q3_k_blocks, decode_q4_1_blocks, decode_q4_k_blocks,
-    decode_q5_0_blocks, decode_q5_1_blocks, decode_q5_k_blocks, decode_q6_k_blocks,
-    dequantize_nvfp4_row, dequantize_row_ggml, dot_nvfp4_f32, get_scale_min_k4,
-    ggml_tensor_byte_len, ggml_type_block_size, ggml_type_block_spec, ue4m3_to_f32,
+    GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_XS, GGML_TYPE_NVFP4, GGML_TYPE_Q2_K,
+    GGML_TYPE_Q3_K, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1,
+    GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, KVALUES_FP4, KVALUES_IQ4NL, QK_K, QK_NVFP4,
+    QK_NVFP4_SUB, decode_ggml_bytes_to_f32, decode_iq2_s_blocks, decode_iq4_nl_blocks,
+    decode_iq4_xs_blocks, decode_nvfp4_blocks, decode_q2_k_blocks, decode_q3_k_blocks,
+    decode_q4_1_blocks, decode_q4_k_blocks, decode_q5_0_blocks, decode_q5_1_blocks,
+    decode_q5_k_blocks, decode_q6_k_blocks, dequantize_nvfp4_row, dequantize_row_ggml,
+    dot_nvfp4_f32, get_scale_min_k4, ggml_tensor_byte_len, ggml_type_block_size,
+    ggml_type_block_spec, ue4m3_to_f32,
 };
 pub use kquants_dot::{dot_ggml_row_f32, gemv_ggml_parallel_into};
 pub use moe_rewrite::{
@@ -88,6 +90,9 @@ pub enum GgufValue {
 pub enum GgufStorageType {
     Dense(DType),
     Quantized(QuantFormat),
+    /// Standard GGML quantized wire type IDs not represented in the 5-variant `QuantFormat` enum
+    /// (e.g., `Q4_1`, `Q5_0`, `Q5_1`, `Q2_K`, `Q3_K`, `Q5_K`, `IQ4_NL`, `IQ2_S`, `IQ4_XS`, `NVFP4`).
+    GgmlType(u32),
 }
 
 impl GgufStorageType {
@@ -98,11 +103,19 @@ impl GgufStorageType {
             24 => Ok(Self::Dense(DType::INT8)),
             26 => Ok(Self::Dense(DType::INT32)),
             30 => Ok(Self::Dense(DType::BF16)),
-            other => QuantFormat::from_gguf_tensor_type_id(other)
-                .map(Self::Quantized)
-                .ok_or(CoreError::Unsupported(
-                    "unsupported GGML tensor type ID in GGUF",
-                )),
+            other => {
+                if let Some(qf) = QuantFormat::from_gguf_tensor_type_id(other) {
+                    Ok(Self::Quantized(qf))
+                } else if ggml_type_block_spec(other).is_ok() {
+                    Ok(Self::GgmlType(other))
+                } else {
+                    Err(CoreError::quant(
+                        QuantErrorCode::UnknownFormat,
+                        "loader-gguf",
+                        format!("unsupported GGML tensor type ID {other} in GGUF"),
+                    ))
+                }
+            }
         }
     }
 
@@ -128,6 +141,7 @@ impl GgufStorageType {
                         "GGUF quantized tensor byte overflow",
                     ))
             }
+            Self::GgmlType(type_id) => ggml_tensor_byte_len(type_id, num_elements),
         }
     }
 
@@ -136,33 +150,7 @@ impl GgufStorageType {
     /// Standard GGUF Q4_0 uses 18 bytes per 32-element block (2-byte FP16 scale + 16 packed nibble bytes)
     /// and Q8_0 uses 34 bytes per 32-element block (2-byte FP16 scale + 32 signed 8-bit weights).
     pub fn gguf_wire_byte_len_for_elements(self, num_elements: usize) -> CoreResult<usize> {
-        match self {
-            Self::Quantized(QuantFormat::Q40) => {
-                if num_elements % 32 != 0 {
-                    return Err(CoreError::ArtifactCorrupted(
-                        "GGUF Q4_0 tensor element count not divisible by 32",
-                    ));
-                }
-                (num_elements / 32)
-                    .checked_mul(18)
-                    .ok_or(CoreError::ArtifactCorrupted(
-                        "GGUF Q4_0 tensor byte overflow",
-                    ))
-            }
-            Self::Quantized(QuantFormat::Q80) => {
-                if num_elements % 32 != 0 {
-                    return Err(CoreError::ArtifactCorrupted(
-                        "GGUF Q8_0 tensor element count not divisible by 32",
-                    ));
-                }
-                (num_elements / 32)
-                    .checked_mul(34)
-                    .ok_or(CoreError::ArtifactCorrupted(
-                        "GGUF Q8_0 tensor byte overflow",
-                    ))
-            }
-            _ => self.byte_len_for_elements(num_elements),
-        }
+        self.byte_len_for_elements(num_elements)
     }
 }
 
@@ -468,8 +456,11 @@ pub(crate) fn decode_q4_0_bytes(bytes: &[u8], elem_count: usize) -> CoreResult<V
         ));
     }
     let blocks = elem_count / 32;
-    let mut out = vec![0.0_f32; elem_count];
-    if bytes.len() == blocks.saturating_mul(18) {
+    let wire_bytes = blocks
+        .checked_mul(18)
+        .ok_or(CoreError::ArtifactCorrupted("Q4_0 byte length overflow"))?;
+    if bytes.len() == wire_bytes {
+        let mut out = vec![0.0_f32; elem_count];
         for (b, chunk) in bytes.chunks_exact(18).enumerate() {
             let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
             let base = b * 32;
@@ -483,19 +474,12 @@ pub(crate) fn decode_q4_0_bytes(bytes: &[u8], elem_count: usize) -> CoreResult<V
         }
         return Ok(out);
     }
-    if bytes.len() == blocks.saturating_mul(20) {
-        for (b, chunk) in bytes.chunks_exact(20).enumerate() {
-            let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let base = b * 32;
-            for j in 0..16 {
-                let packed = chunk[4 + j];
-                let lo = i32::from(packed & 0x0f) - 8;
-                let hi = i32::from(packed >> 4) - 8;
-                out[base + j] = (lo as f32) * scale;
-                out[base + j + 16] = (hi as f32) * scale;
-            }
-        }
-        return Ok(out);
+    if blocks > 0 && bytes.len() == blocks.saturating_mul(20) {
+        return Err(CoreError::quant(
+            QuantErrorCode::AmbiguousLegacy,
+            "loader-gguf",
+            "unproven legacy 20B FP32-scale Q4_0 payload refused; standard GGUF Q4_0 is 18B/block",
+        ));
     }
     Err(CoreError::ArtifactCorrupted(
         "GGUF Q4_0 tensor byte length mismatch",
@@ -509,8 +493,11 @@ pub(crate) fn decode_q8_0_bytes(bytes: &[u8], elem_count: usize) -> CoreResult<V
         ));
     }
     let blocks = elem_count / 32;
-    let mut out = vec![0.0_f32; elem_count];
-    if bytes.len() == blocks.saturating_mul(34) {
+    let wire_bytes = blocks
+        .checked_mul(34)
+        .ok_or(CoreError::ArtifactCorrupted("Q8_0 byte length overflow"))?;
+    if bytes.len() == wire_bytes {
+        let mut out = vec![0.0_f32; elem_count];
         for (b, chunk) in bytes.chunks_exact(34).enumerate() {
             let scale = f16_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
             let base = b * 32;
@@ -520,15 +507,12 @@ pub(crate) fn decode_q8_0_bytes(bytes: &[u8], elem_count: usize) -> CoreResult<V
         }
         return Ok(out);
     }
-    if bytes.len() == blocks.saturating_mul(36) {
-        for (b, chunk) in bytes.chunks_exact(36).enumerate() {
-            let scale = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let base = b * 32;
-            for j in 0..32 {
-                out[base + j] = f32::from(chunk[4 + j] as i8) * scale;
-            }
-        }
-        return Ok(out);
+    if blocks > 0 && bytes.len() == blocks.saturating_mul(36) {
+        return Err(CoreError::quant(
+            QuantErrorCode::AmbiguousLegacy,
+            "loader-gguf",
+            "unproven legacy 36B FP32-scale Q8_0 payload refused; standard GGUF Q8_0 is 34B/block",
+        ));
     }
     Err(CoreError::ArtifactCorrupted(
         "GGUF Q8_0 tensor byte length mismatch",
@@ -556,17 +540,24 @@ pub fn encode_q4_0_blocks(values: &[f32]) -> CoreResult<Vec<u8>> {
         let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 7.0 };
         let scale_f16 = f32_to_f16(scale);
         let eff_scale = f16_to_f32(scale_f16);
+        if max_abs > 0.0 && (!eff_scale.is_finite() || eff_scale == 0.0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "loader-gguf",
+                "non-zero Q4_0 block FP16 scale underflowed to zero or overflowed",
+            ));
+        }
         out.extend_from_slice(&scale_f16.to_le_bytes());
         for j in 0..16 {
             let q0 = if eff_scale == 0.0 {
                 8_u8
             } else {
-                ((blk[j] / eff_scale).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+                ((blk[j] / eff_scale).round().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             let q1 = if eff_scale == 0.0 {
                 8_u8
             } else {
-                ((blk[j + 16] / eff_scale).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+                ((blk[j + 16] / eff_scale).round().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
         }
@@ -595,6 +586,13 @@ pub fn encode_q8_0_blocks(values: &[f32]) -> CoreResult<Vec<u8>> {
         let scale = if max_abs == 0.0 { 0.0 } else { max_abs / 127.0 };
         let scale_f16 = f32_to_f16(scale);
         let eff_scale = f16_to_f32(scale_f16);
+        if max_abs > 0.0 && (!eff_scale.is_finite() || eff_scale == 0.0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "loader-gguf",
+                "non-zero Q8_0 block FP16 scale underflowed to zero or overflowed",
+            ));
+        }
         out.extend_from_slice(&scale_f16.to_le_bytes());
         for &v in blk {
             let q = if eff_scale == 0.0 {
@@ -703,8 +701,7 @@ pub fn parse_gguf_complete(raw: &[u8]) -> CoreResult<ParsedGgufFile> {
         }
         let type_id = cur.read_u32()?;
         let _ = ggml_type_block_spec(type_id)?;
-        let storage = GgufStorageType::from_ggml_type_id(type_id)
-            .unwrap_or(GgufStorageType::Quantized(QuantFormat::Q4K));
+        let storage = GgufStorageType::from_ggml_type_id(type_id)?;
         let rel_offset = usize::try_from(cur.read_u64()?)
             .map_err(|_| CoreError::ArtifactCorrupted("GGUF offset overflow"))?;
         if rel_offset % alignment != 0 {
@@ -733,33 +730,14 @@ pub fn parse_gguf_complete(raw: &[u8]) -> CoreResult<ParsedGgufFile> {
         ));
     }
 
-    let data_section_len = raw.len() - data_section_offset;
     let mut order: Vec<usize> = (0..raw_entries.len()).collect();
     order.sort_unstable_by_key(|&idx| raw_entries[idx].rel_offset);
 
     let mut tensors = BTreeMap::new();
     let mut prev_end = 0_usize;
-    for (pos, &idx) in order.iter().enumerate() {
+    for &idx in &order {
         let entry = &raw_entries[idx];
-        let wire_len = ggml_tensor_byte_len(entry.ggml_type, entry.elem_count)?;
-        let legacy_len = match entry.ggml_type {
-            GGML_TYPE_Q4_0 | GGML_TYPE_Q8_0 => {
-                entry.storage.byte_len_for_elements(entry.elem_count)?
-            }
-            _ => wire_len,
-        };
-        let next_limit = if pos + 1 < order.len() {
-            raw_entries[order[pos + 1]].rel_offset
-        } else {
-            data_section_len
-        };
-        let available = next_limit.saturating_sub(entry.rel_offset);
-        let byte_len =
-            if wire_len != legacy_len && pos + 1 == order.len() && available == legacy_len {
-                legacy_len
-            } else {
-                wire_len
-            };
+        let byte_len = ggml_tensor_byte_len(entry.ggml_type, entry.elem_count)?;
         if entry.rel_offset < prev_end {
             return Err(CoreError::ArtifactCorrupted(
                 "overlapping tensor payloads in GGUF data section",
@@ -1403,5 +1381,138 @@ mod tests {
         let d_iq4xs = parsed.decode_tensor_to_f32(&bytes, "t.iq4xs").unwrap();
         assert!((d_iq4xs[0] - f32::from(KVALUES_IQ4NL[8])).abs() < 1e-6);
         assert!((d_iq4xs[16] - f32::from(KVALUES_IQ4NL[9])).abs() < 1e-6);
+    }
+
+    #[test]
+    fn d01_two_tensor_aligned_q4_0_and_q8_0_roundtrip_exact_half_and_rejects_ambiguous_legacy() {
+        // Construct exact 0.5 weights for both first and last tensors in 32B-aligned GGUF streams.
+        let mut q4_blk = vec![0_u8; 18];
+        q4_blk[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        q4_blk[2..18].fill(0x99); // lo = 9-8 = +1 -> 0.5, hi = 9-8 = +1 -> 0.5
+
+        let mut q8_blk = vec![0_u8; 34];
+        q8_blk[0..2].copy_from_slice(&f32_to_f16(0.25).to_le_bytes());
+        q8_blk[2..34].fill(2); // 2 * 0.25 = 0.5
+
+        let mut w_q4 = GgufV3Writer::new();
+        w_q4.add_metadata("general.architecture", GgufValue::Str("qwen2".to_string()));
+        w_q4.add_raw_tensor("first.q4", vec![32], GGML_TYPE_Q4_0, q4_blk.clone())
+            .unwrap();
+        w_q4.add_raw_tensor("last.q4", vec![32], GGML_TYPE_Q4_0, q4_blk)
+            .unwrap();
+        let bytes_q4 = w_q4.serialize().unwrap();
+        let parsed_q4 = ParsedGgufFile::parse_and_validate(&bytes_q4).unwrap();
+        assert_eq!(parsed_q4.tensors.get("first.q4").unwrap().byte_len, 18);
+        assert_eq!(parsed_q4.tensors.get("last.q4").unwrap().byte_len, 18);
+        assert_eq!(
+            parsed_q4
+                .decode_tensor_to_f32(&bytes_q4, "first.q4")
+                .unwrap(),
+            vec![0.5_f32; 32]
+        );
+        assert_eq!(
+            parsed_q4
+                .decode_tensor_to_f32(&bytes_q4, "last.q4")
+                .unwrap(),
+            vec![0.5_f32; 32]
+        );
+
+        let mut w_q8 = GgufV3Writer::new();
+        w_q8.add_metadata("general.architecture", GgufValue::Str("qwen2".to_string()));
+        w_q8.add_raw_tensor("first.q8", vec![32], GGML_TYPE_Q8_0, q8_blk.clone())
+            .unwrap();
+        w_q8.add_raw_tensor("last.q8", vec![32], GGML_TYPE_Q8_0, q8_blk)
+            .unwrap();
+        let bytes_q8 = w_q8.serialize().unwrap();
+        let parsed_q8 = ParsedGgufFile::parse_and_validate(&bytes_q8).unwrap();
+        assert_eq!(parsed_q8.tensors.get("first.q8").unwrap().byte_len, 34);
+        assert_eq!(parsed_q8.tensors.get("last.q8").unwrap().byte_len, 34);
+        assert_eq!(
+            parsed_q8
+                .decode_tensor_to_f32(&bytes_q8, "first.q8")
+                .unwrap(),
+            vec![0.5_f32; 32]
+        );
+        assert_eq!(
+            parsed_q8
+                .decode_tensor_to_f32(&bytes_q8, "last.q8")
+                .unwrap(),
+            vec![0.5_f32; 32]
+        );
+
+        // Unproven legacy 20B Q4_0 / 36B Q8_0 payloads must fail with AmbiguousLegacy (exit 51).
+        let legacy_q4 = vec![0_u8; 20];
+        assert_eq!(
+            decode_ggml_bytes_to_f32(GGML_TYPE_Q4_0, &legacy_q4, 32)
+                .unwrap_err()
+                .quant_code(),
+            Some(QuantErrorCode::AmbiguousLegacy)
+        );
+        let legacy_q8 = vec![0_u8; 36];
+        assert_eq!(
+            decode_ggml_bytes_to_f32(GGML_TYPE_Q8_0, &legacy_q8, 32)
+                .unwrap_err()
+                .quant_code(),
+            Some(QuantErrorCode::AmbiguousLegacy)
+        );
+    }
+
+    #[test]
+    fn d02_and_q56_unknown_type_id_fails_type_30_is_bf16_and_iq2_s_roundtrips() {
+        // Type 30 strictly decodes as Dense(BF16), NEVER NF4.
+        assert_eq!(
+            GgufStorageType::from_ggml_type_id(30).unwrap(),
+            GgufStorageType::Dense(DType::BF16)
+        );
+        // Unknown type_id fails cleanly with UnknownFormat (exit 50), NEVER defaults to Q4K.
+        assert_eq!(
+            GgufStorageType::from_ggml_type_id(99)
+                .unwrap_err()
+                .quant_code(),
+            Some(QuantErrorCode::UnknownFormat)
+        );
+        assert_eq!(
+            GgufStorageType::from_ggml_type_id(GGML_TYPE_IQ2_S).unwrap(),
+            GgufStorageType::GgmlType(GGML_TYPE_IQ2_S)
+        );
+
+        // Craft raw GGUF with unknown type_id = 99 -> parse_gguf_complete MUST return UnknownFormat!
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&3_u32.to_le_bytes());
+        raw.extend_from_slice(&1_u64.to_le_bytes()); // 1 tensor
+        raw.extend_from_slice(&0_u64.to_le_bytes()); // 0 kv
+        write_gguf_str(&mut raw, "bad.weight");
+        raw.extend_from_slice(&1_u32.to_le_bytes()); // ndims = 1
+        raw.extend_from_slice(&32_u64.to_le_bytes()); // dim = 32
+        raw.extend_from_slice(&99_u32.to_le_bytes()); // unknown type_id
+        raw.extend_from_slice(&0_u64.to_le_bytes()); // rel_offset
+        let err = ParsedGgufFile::parse_and_validate(&raw).unwrap_err();
+        assert_eq!(err.quant_code(), Some(QuantErrorCode::UnknownFormat));
+
+        // Craft GGUF with BF16 (type 30) and IQ2_S (type 22) -> both parse and decode cleanly!
+        let mut writer = GgufV3Writer::new();
+        writer.add_metadata("general.architecture", GgufValue::Str("qwen2".to_string()));
+        writer
+            .add_bf16_tensor("norm.bf16", vec![4], &[1.0, -2.5, 0.25, 4.0])
+            .unwrap();
+        let mut iq2s = vec![0_u8; 82];
+        iq2s[0..2].copy_from_slice(&f32_to_f16(1.0).to_le_bytes());
+        iq2s[74] = 0x01; // scales[0] lo = 1 -> db0 = 1.0 * 1.5 * 0.25 = 0.375; grid[0] = [8; 8] -> 3.0
+        writer
+            .add_raw_tensor("blk.0.iq2s", vec![256], GGML_TYPE_IQ2_S, iq2s)
+            .unwrap();
+        let bytes = writer.serialize().unwrap();
+        let parsed = ParsedGgufFile::parse_and_validate(&bytes).unwrap();
+        assert_eq!(
+            parsed.tensors.get("norm.bf16").unwrap().storage,
+            GgufStorageType::Dense(DType::BF16)
+        );
+        assert_eq!(
+            parsed.decode_tensor_to_f32(&bytes, "norm.bf16").unwrap(),
+            vec![1.0, -2.5, 0.25, 4.0]
+        );
+        let dec_iq2s = parsed.decode_tensor_to_f32(&bytes, "blk.0.iq2s").unwrap();
+        assert!((dec_iq2s[0] - 3.0).abs() < 1e-6);
     }
 }

@@ -1,0 +1,627 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tensvode:quant:quant-verify-receipt:v1",
+  "title": "Quantization Verification Receipt (quant/v1)",
+  "description": "Schema for read-only out-of-tree quant/v1 verification receipts covering nodes V01-V08 and DeepSeek-V4.1 cases DS01-DS12. Enforces anti-simulation rules: SIMULATED runs can never be marked PASS, and BLOCKED receipts must explain the missing hardware or prerequisite.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "receipt_id",
+    "candidate_sha256",
+    "node",
+    "status",
+    "evidence_level",
+    "model_family",
+    "hardware",
+    "cases",
+    "generated_at_unix"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "quant/v1"
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "candidate_sha256": {
+      "$ref": "#/$defs/sha256Hex",
+      "description": "Immutable candidate tree or package digest bound to this receipt. Cross-SHA receipt splicing is forbidden."
+    },
+    "candidate_git_sha": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$",
+      "description": "Optional immutable 40-hex Git commit SHA locked at Gate S0-Quant."
+    },
+    "node": {
+      "type": "string",
+      "enum": [
+        "V01",
+        "V02",
+        "V03",
+        "V04",
+        "V05",
+        "V06",
+        "V07",
+        "V08"
+      ]
+    },
+    "ds_cases": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "DS01",
+          "DS02",
+          "DS03",
+          "DS04",
+          "DS05",
+          "DS06",
+          "DS07",
+          "DS08",
+          "DS09",
+          "DS10",
+          "DS11",
+          "DS12"
+        ]
+      }
+    },
+    "ablation_cases": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "E01",
+          "E02",
+          "E03",
+          "E04",
+          "E05",
+          "E06",
+          "E07"
+        ]
+      }
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "PASS",
+        "FAIL",
+        "BLOCKED",
+        "NOT_RUN"
+      ]
+    },
+    "evidence_level": {
+      "type": "string",
+      "enum": [
+        "hardware_measured",
+        "SIMULATED",
+        "static_only"
+      ],
+      "description": "Distinguishes real hardware queue measurements (hardware_measured) from software rasterizers or host mocks (SIMULATED) and V01 static gates (static_only)."
+    },
+    "model_family": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "profile": {
+      "type": "string",
+      "enum": [
+        "R0",
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ]
+    },
+    "release_scope": {
+      "type": "string",
+      "enum": [
+        "production",
+        "research",
+        "static_gate"
+      ]
+    },
+    "package_root_digest": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      ]
+    },
+    "binding_id": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      ]
+    },
+    "plan_id": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      ]
+    },
+    "hardware": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_id",
+        "backend",
+        "arch_tag",
+        "device_name",
+        "queue_completions",
+        "is_software_rasterizer",
+        "memory_ceiling_bytes"
+      ],
+      "properties": {
+        "target_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "backend": {
+          "type": "string",
+          "enum": [
+            "cpu",
+            "metal",
+            "metal4_nax",
+            "cuda",
+            "rocm",
+            "vulkan",
+            "wgpu",
+            "intel_l0",
+            "cann",
+            "apple_neural_region",
+            "static"
+          ]
+        },
+        "arch_tag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "device_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "queue_completions": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "is_software_rasterizer": {
+          "type": "boolean"
+        },
+        "memory_ceiling_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      }
+    },
+    "discovery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile",
+        "expected_cases",
+        "discovered_cases",
+        "unique_match_all_eq_1",
+        "ignored_count"
+      ],
+      "properties": {
+        "profile": {
+          "type": "string",
+          "const": "quant/v1"
+        },
+        "expected_cases": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "discovered_cases": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unique_match_all_eq_1": {
+          "type": "boolean"
+        },
+        "ignored_count": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "cases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/caseOutcome"
+      }
+    },
+    "quality_metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kl_fp64": {
+          "type": "number",
+          "minimum": 0
+        },
+        "rev_kl_fp64": {
+          "type": "number",
+          "minimum": 0
+        },
+        "top1_acc": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "top5_acc": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "delta_nll": {
+          "type": "number"
+        },
+        "delta_nll_ci95_ub": {
+          "type": "number"
+        },
+        "ppl_total": {
+          "type": "number",
+          "minimum": 1
+        },
+        "code_exec_pass_rate": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1
+        },
+        "code_exec_drop_pp": {
+          "type": "number"
+        },
+        "bootstrap_resamples": {
+          "type": "integer",
+          "minimum": 100
+        },
+        "domain_breakdown": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "kl_fp64",
+              "top1_acc",
+              "ppl"
+            ],
+            "properties": {
+              "kl_fp64": {
+                "type": "number",
+                "minimum": 0
+              },
+              "top1_acc": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              },
+              "ppl": {
+                "type": "number",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "memory_ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "predicted_peak_bytes",
+        "measured_peak_bytes",
+        "reserve_bytes",
+        "ceiling_bytes",
+        "within_tolerance"
+      ],
+      "properties": {
+        "predicted_peak_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "measured_peak_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "reserve_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "ceiling_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "within_tolerance": {
+          "type": "boolean"
+        }
+      }
+    },
+    "io_ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "residency_mode",
+        "engram_page_bytes",
+        "prefetched",
+        "consumed",
+        "wasted",
+        "outstanding",
+        "bad_pages_blocked",
+        "bad_data_entered_kernel"
+      ],
+      "properties": {
+        "residency_mode": {
+          "type": "string",
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D"
+          ]
+        },
+        "engram_page_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        },
+        "prefetched": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "consumed": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "wasted": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outstanding": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bad_pages_blocked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "bad_data_entered_kernel": {
+          "type": "integer",
+          "const": 0
+        }
+      }
+    },
+    "blocked_reason": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 1024
+    },
+    "generated_at_unix": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "evidence_level": {
+            "const": "SIMULATED"
+          }
+        },
+        "required": [
+          "evidence_level"
+        ]
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "enum": [
+              "FAIL",
+              "BLOCKED",
+              "NOT_RUN"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "BLOCKED"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "required": [
+          "blocked_reason"
+        ],
+        "properties": {
+          "blocked_reason": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "node": {
+            "enum": [
+              "V04",
+              "V08"
+            ]
+          },
+          "status": {
+            "const": "PASS"
+          }
+        },
+        "required": [
+          "node",
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "evidence_level": {
+            "const": "hardware_measured"
+          },
+          "hardware": {
+            "properties": {
+              "is_software_rasterizer": {
+                "const": false
+              },
+              "queue_completions": {
+                "minimum": 1
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "caseOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "case_id",
+        "work_order",
+        "acceptance_kind",
+        "status",
+        "elapsed_ms"
+      ],
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "work_order": {
+          "type": "string",
+          "pattern": "^Q(0[1-9]|[1-7][0-9]|80)$"
+        },
+        "ds_case": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "DS01",
+            "DS02",
+            "DS03",
+            "DS04",
+            "DS05",
+            "DS06",
+            "DS07",
+            "DS08",
+            "DS09",
+            "DS10",
+            "DS11",
+            "DS12",
+            null
+          ]
+        },
+        "acceptance_kind": {
+          "type": "string",
+          "enum": [
+            "exact",
+            "fp",
+            "quality"
+          ]
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "PASS",
+            "FAIL",
+            "BLOCKED",
+            "NOT_RUN"
+          ]
+        },
+        "expected_exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 255
+        },
+        "observed_exit_code": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 255
+        },
+        "elapsed_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "metrics": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "number",
+              "integer",
+              "string",
+              "boolean",
+              "null"
+            ]
+          }
+        },
+        "failure_reason": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "maxLength": 1024
+        }
+      }
+    }
+  }
+}

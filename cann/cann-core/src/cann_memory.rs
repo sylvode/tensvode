@@ -103,7 +103,7 @@ impl CannBuffer {
                 "CANN buffer slice alignment must be a non-zero power of two",
             ));
         }
-        if offset % align != 0 {
+        if !offset.is_multiple_of(align) {
             return Err(CoreError::InvalidLayout(
                 "CANN buffer slice offset violates required alignment",
             ));

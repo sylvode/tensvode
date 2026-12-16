@@ -1,0 +1,40 @@
+{
+  "schema": "tv-ds-profile/v1",
+  "family": "deepseek-v41-flash-1214",
+  "candidate": "R3",
+  "source": "ds-base",
+  "description": "Production mixed-precision profile (1.5-4.5 bpw) with zero-LUT pure-ALU IH-4 SWAR, online A8 Hadamard activation rotation, and enforced quality and code-execution release gates.",
+  "editable_roles": ["routed.gate", "routed.up", "routed.down"],
+  "other_roles": "preserve_source",
+  "codec": "tv.ds_ih4_swar_v1",
+  "comparison_codec": "tv.ds_pair_v1",
+  "rates_bpw": [1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5],
+  "hadamard_block": 128,
+  "hadamard_order": "signs_then_hadamard.v1",
+  "index_bpw_ceiling": {"numerator": 225, "denominator": 100},
+  "activation": "a8_hadamard",
+  "residency": {
+    "mode": "C",
+    "engram": "ssd",
+    "engram_page_bytes": 16384,
+    "routed": "hybrid_hot_resident",
+    "kv": "resident",
+    "engram_leaf_table_resident": true
+  },
+  "constraints": {
+    "preserve_router_k": true,
+    "allow_requantize": true,
+    "preserve_shared_experts": true,
+    "preserve_engram_dense_proj": true,
+    "cold_expert_prior": "layer_p90_conservative",
+    "allow_low_rank_correction": true
+  },
+  "quality_gate": {
+    "delta_nll_ci95_ub": 0.03,
+    "code_exec_drop_pp": 2.0,
+    "main_task_drop_pp": 1.0,
+    "bootstrap_resamples": 2000,
+    "enforced_for_release": true
+  },
+  "release_scope": "production"
+}

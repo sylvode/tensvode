@@ -188,6 +188,23 @@ pub const CANONICAL_CAPABILITIES: &[CapabilityRow] = &[
         notes: "Unified typed DIY action layer (A3.10), acyclic module lineage registry (B1.10), independent model compare (A1.08), stage-token & isolation-domain HTTP hot-swap (B2.09), B01-B10 PRX/TV evidence & dual-estimand cluster bootstrap (B2.01/B2.06), fixed-budget multi-seed recovery & A->B handoff (A4.07/A4.10), and frozen V01..V08 verification gating (A1.01/B2.10).",
     },
     CapabilityRow {
+        model: "Unified Quantization & TVQPACK (tv.sym_int*, tv.ds_ih4_swar_v1, tv.ds_pair_v1, IQ2_S, Dual NVFP4, DeepSeek-V4.1-Flash-1214)",
+        device: "Apple Silicon M5 Max (live MSL dispatch for ih4_swar / ds_pair / a8_hadamard / mxfp4 / iq2_s); CPU / CUDA / ROCm / Vulkan / WGPU / Intel / CANN / ANE contracts",
+        operation: "quant_decompose_edit_calibrate_plan_build_verify_import_serve_recover",
+        format: "TVQPACK v1.0, tv.engram.pages.v1 (4 KiB / 16 KiB), tv-ds-edit/v1, tv-ds-profile/v1, tv-handoff/v1, TVCKPT17",
+        actual_backend: "quant-* (13 crates) + engine-builder + engine-sdk + cli-core + cli-infer + trainer-cli + metal-kernels",
+        artifact_kind: "TVQPACK / Delta / AHandoffManifest",
+        loadable_by: &[
+            "tv quant",
+            "tv infer",
+            "tv serve /v1/quant/*",
+            "tv-train quant-recover",
+            "tv-train quant-handoff",
+        ],
+        verified_level: "unit_verified",
+        notes: "Full 13-crate unified quantization stack with 64 .v1 operators, exit codes 50..=64, D01-D10 fixes, live Apple M5 Max Metal execution for ih4_swar/ds_pair/mxfp4/iq2_s/a8_hadamard kernels, and offline synthetic DeepSeek-V4.1-Flash-1214 pipeline. Hardware-measured production release receipts and full 510 GB snapshot results are published out-of-tree under release/<candidate_sha>/ per quant/v1 V01..V08 verification; absent hardware targets remain honestly BLOCKED.",
+    },
+    CapabilityRow {
         model: "Any Model",
         device: "Huawei Ascend CANN / AMD ROCm / Intel Level Zero",
         operation: "runtime_dlopen_accelerator_backend",

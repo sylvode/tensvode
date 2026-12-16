@@ -359,6 +359,7 @@ fn parse_dtype_str(s: &str) -> CoreResult<DType> {
         "BF16" => Ok(DType::BF16),
         "FP8E4M3" => Ok(DType::FP8E4M3),
         "FP8E5M2" => Ok(DType::FP8E5M2),
+        "FP8E8M0" | "F8_E8M0" | "UE8M0" => Ok(DType::FP8E8M0),
         "INT8" => Ok(DType::INT8),
         "INT32" => Ok(DType::INT32),
         _ => Err(CoreError::ArtifactCorrupted(

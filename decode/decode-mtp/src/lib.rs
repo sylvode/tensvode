@@ -1,6 +1,12 @@
 //! `tensvode-decode-mtp` — Native Multi-Token Prediction (MTP) drafter conditioned on target
 //! `HiddenTapBuffer` frontier hidden features or lightweight draft chain.
 
+pub mod quant_draft_commit;
+pub use quant_draft_commit::{
+    DraftCommitSpec, DraftVerifyCase, DraftVerifyOutcome, verify_and_commit_draft_prefix,
+    verify_fused_mtp_proposal, verify_mtp_proposal,
+};
+
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::TokenId;

@@ -2,10 +2,23 @@
 //! (weights, AdamW moments, v2/v3 metadata, and manifest), and FIPS 180-4 SHA-256 helpers.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use serde::{Deserialize, Serialize};
+use tensvode_core_error::{
+    ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult, QuantErrorCode,
+};
 use tensvode_core_types::ParamId;
 use tensvode_optimizer_state::ParamMomentState;
+
+use super::tvckpt17_codec::{
+    decode_tvq17_moments_shard, decode_tvq17_scales_shard, decode_tvq17_weights_meta_shard,
+    encode_tvq17_moments_shard, encode_tvq17_scales_shard, encode_tvq17_weights_meta_shard,
+    validate_f16_scale_bits,
+};
 
 use super::{
     SHARD_META_MAGIC, SHARD_META_MAGIC_V3, SHARD_MOMENTS_MAGIC, SHARD_WEIGHTS_MAGIC,
@@ -630,7 +643,7 @@ pub(super) fn digest_mismatch_err(field: &str, expected: &str, actual: &str) -> 
     ))
 }
 
-fn write_str(buf: &mut Vec<u8>, s: &str) -> CoreResult<()> {
+pub(crate) fn write_str(buf: &mut Vec<u8>, s: &str) -> CoreResult<()> {
     let len = u32::try_from(s.len())
         .map_err(|_| CoreError::InvalidLayout("checkpoint string too long"))?;
     buf.extend_from_slice(&len.to_le_bytes());
@@ -638,7 +651,7 @@ fn write_str(buf: &mut Vec<u8>, s: &str) -> CoreResult<()> {
     Ok(())
 }
 
-fn read_u8(raw: &[u8], off: &mut usize) -> CoreResult<u8> {
+pub(crate) fn read_u8(raw: &[u8], off: &mut usize) -> CoreResult<u8> {
     let b = *raw.get(*off).ok_or(CoreError::ArtifactCorrupted(
         "truncated u8 in sharded checkpoint",
     ))?;
@@ -646,7 +659,7 @@ fn read_u8(raw: &[u8], off: &mut usize) -> CoreResult<u8> {
     Ok(b)
 }
 
-fn read_u32(raw: &[u8], off: &mut usize) -> CoreResult<u32> {
+pub(crate) fn read_u32(raw: &[u8], off: &mut usize) -> CoreResult<u32> {
     let bytes: [u8; 4] = raw
         .get(*off..*off + 4)
         .and_then(|s| s.try_into().ok())
@@ -657,7 +670,7 @@ fn read_u32(raw: &[u8], off: &mut usize) -> CoreResult<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
-fn read_u64(raw: &[u8], off: &mut usize) -> CoreResult<u64> {
+pub(crate) fn read_u64(raw: &[u8], off: &mut usize) -> CoreResult<u64> {
     let bytes: [u8; 8] = raw
         .get(*off..*off + 8)
         .and_then(|s| s.try_into().ok())
@@ -668,7 +681,7 @@ fn read_u64(raw: &[u8], off: &mut usize) -> CoreResult<u64> {
     Ok(u64::from_le_bytes(bytes))
 }
 
-fn read_str(raw: &[u8], off: &mut usize) -> CoreResult<String> {
+pub(crate) fn read_str(raw: &[u8], off: &mut usize) -> CoreResult<String> {
     let len = read_u32(raw, off)? as usize;
     let slice = raw
         .get(*off..*off + len)
@@ -708,7 +721,7 @@ pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
         padded.push(0);
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
-    for block in padded.chunks_exact(64) {
+    for block in padded.as_chunks::<64>().0 {
         let mut w = [0_u32; 64];
         for i in 0..16 {
             w[i] = u32::from_be_bytes([
@@ -767,4 +780,568 @@ pub fn hex_lower(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0x0f) as usize] as char);
     }
     s
+}
+
+// =============================================================================
+// Q38: TVCKPT17 Atomic Sharded Quantization Checkpoint State
+// =============================================================================
+
+/// Magic identifier for atomic sharded quantization checkpoints (`Q38`).
+pub const TVCKPT17_MAGIC: &str = "TVCKPT17";
+/// Atomic manifest filename published LAST after all shards are fsynced and SHA-256 verified.
+pub const TVCKPT17_MANIFEST_FILE: &str = "tvckpt17_manifest.json";
+/// Current schema version for `TVCKPT17` quantization checkpoint manifests.
+const TVCKPT17_SCHEMA_VERSION: u32 = 1;
+
+static TVCKPT17_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 8-bit quantized first (`m`) and second (`v`) optimizer moment state for one parameter (`Q38`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuantOptimizer8BitMoments {
+    pub m_q8: Vec<i8>,
+    pub m_scale: f32,
+    pub v_q8: Vec<i8>,
+    pub v_scale: f32,
+}
+
+impl QuantOptimizer8BitMoments {
+    /// Quantizes FP32 `(m, v)` moment vectors to 8-bit storage, strictly enforcing
+    /// `m.len() == v.len()` (`BlockGeometry` 52) and `v >= 0.0` + finite values (`ScaleUnderflowOrNan` 53).
+    pub fn from_f32_moments(m: &[f32], v: &[f32]) -> CoreResult<Self> {
+        if m.len() != v.len() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "QuantOptimizer8BitMoments::from_f32_moments",
+                format!(
+                    "optimizer moment length mismatch: m={} != v={}",
+                    m.len(),
+                    v.len()
+                ),
+            ));
+        }
+        let mut max_m = 0.0_f32;
+        let mut max_v = 0.0_f32;
+        for (idx, (&mv, &vv)) in m.iter().zip(v.iter()).enumerate() {
+            if !mv.is_finite() || !vv.is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "QuantOptimizer8BitMoments::from_f32_moments",
+                    format!("non-finite optimizer moment at index {idx}"),
+                ));
+            }
+            if vv < 0.0 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "QuantOptimizer8BitMoments::from_f32_moments",
+                    format!("negative second moment v[{idx}]={vv:e} rejected"),
+                ));
+            }
+            max_m = max_m.max(mv.abs());
+            max_v = max_v.max(vv);
+        }
+        let m_scale = if max_m > 0.0 { max_m / 127.0 } else { 0.0 };
+        let v_scale = if max_v > 0.0 { max_v / 127.0 } else { 0.0 };
+        let m_q8: Vec<i8> = if m_scale > 0.0 {
+            m.iter()
+                .map(|&mv| (mv / m_scale).round_ties_even().clamp(-127.0, 127.0) as i8)
+                .collect()
+        } else {
+            vec![0_i8; m.len()]
+        };
+        let v_q8: Vec<i8> = if v_scale > 0.0 {
+            v.iter()
+                .map(|&vv| (vv / v_scale).round_ties_even().clamp(0.0, 127.0) as i8)
+                .collect()
+        } else {
+            vec![0_i8; v.len()]
+        };
+        let out = Self {
+            m_q8,
+            m_scale,
+            v_q8,
+            v_scale,
+        };
+        out.validate("from_f32_moments")?;
+        Ok(out)
+    }
+
+    /// Validates `m.len() == v.len()` (`BlockGeometry` 52), `v >= 0`, and finite non-negative scales
+    /// (`ScaleUnderflowOrNan` 53).
+    pub fn validate(&self, param_name: &str) -> CoreResult<()> {
+        if param_name.trim().is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "QuantOptimizer8BitMoments::validate",
+                "parameter name must be non-empty",
+            ));
+        }
+        if self.m_q8.len() != self.v_q8.len() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "QuantOptimizer8BitMoments::validate",
+                format!(
+                    "param `{param_name}` moment length mismatch: m={} != v={}",
+                    self.m_q8.len(),
+                    self.v_q8.len()
+                ),
+            ));
+        }
+        for (label, s) in [("m_scale", self.m_scale), ("v_scale", self.v_scale)] {
+            if !s.is_finite() || s < 0.0 || s.to_bits() == 0x8000_0000 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "QuantOptimizer8BitMoments::validate",
+                    format!("param `{param_name}` invalid {label}={s:e}"),
+                ));
+            }
+        }
+        if self.m_q8.contains(&i8::MIN) {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "QuantOptimizer8BitMoments::validate",
+                format!("param `{param_name}` contains reserved symmetric min code -128 in m_q8"),
+            ));
+        }
+        if let Some((idx, &vq)) = self.v_q8.iter().enumerate().find(|&(_, &q)| q < 0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "QuantOptimizer8BitMoments::validate",
+                format!("param `{param_name}` has negative 8-bit second moment v_q8[{idx}]={vq}"),
+            ));
+        }
+        if self.m_scale == 0.0 && self.m_q8.iter().any(|&q| q != 0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "QuantOptimizer8BitMoments::validate",
+                format!("param `{param_name}` has zero m_scale with non-zero m_q8"),
+            ));
+        }
+        if self.v_scale == 0.0 && self.v_q8.iter().any(|&q| q != 0) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "QuantOptimizer8BitMoments::validate",
+                format!("param `{param_name}` has zero v_scale with non-zero v_q8"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Reconstructs dequantized `(m, v)` FP32 moment vectors after validating invariants.
+    pub fn dequantize_moments(&self) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        self.validate("dequantize_moments")?;
+        let m: Vec<f32> = self
+            .m_q8
+            .iter()
+            .map(|&q| f32::from(q) * self.m_scale)
+            .collect();
+        let v: Vec<f32> = self
+            .v_q8
+            .iter()
+            .map(|&q| f32::from(q) * self.v_scale)
+            .collect();
+        Ok((m, v))
+    }
+}
+
+/// Complete sharded quantization checkpoint state persisted atomically under `TVCKPT17` (`Q38`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuantCheckpointState {
+    pub global_step: u64,
+    pub global_data_cursor: u64,
+    pub rng_state: u64,
+    /// Per-parameter IEEE-754 binary16 group scales stored as raw `u16` bits.
+    pub fp16_group_scales: BTreeMap<String, Vec<u16>>,
+    /// Immutable frozen base weight segment SHA-256 hex digests.
+    pub frozen_base_sha256: BTreeMap<String, String>,
+    /// 8-bit quantized AdamW `(m, v)` moment vectors + scales.
+    pub optimizer_8bit_moments: BTreeMap<String, QuantOptimizer8BitMoments>,
+    /// Trainable FP32 master/adapter weights paired with quantized recovery training.
+    pub trainable_weights: BTreeMap<String, Vec<f32>>,
+}
+
+impl QuantCheckpointState {
+    /// Strictly validates FP16 group scales, frozen base SHA-256 hex map, 8-bit optimizer moments,
+    /// and trainable FP32 weights prior to save or after load.
+    pub fn validate(&self) -> CoreResult<()> {
+        for (name, scales) in &self.fp16_group_scales {
+            if name.trim().is_empty() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QuantCheckpointState::validate",
+                    "fp16_group_scales key must be non-empty",
+                ));
+            }
+            for (g, &bits) in scales.iter().enumerate() {
+                validate_f16_scale_bits(bits, name, g)?;
+            }
+        }
+        for (seg, hex) in &self.frozen_base_sha256 {
+            if seg.trim().is_empty() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "QuantCheckpointState::validate",
+                    "frozen_base_sha256 segment name must be non-empty",
+                ));
+            }
+            if hex.len() != 64
+                || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+                || hex.bytes().all(|b| b == b'0')
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "QuantCheckpointState::validate",
+                    format!("frozen base segment `{seg}` has invalid SHA-256 hex"),
+                ));
+            }
+        }
+        for (name, mom) in &self.optimizer_8bit_moments {
+            mom.validate(name)?;
+        }
+        for (name, w) in &self.trainable_weights {
+            if name.trim().is_empty() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QuantCheckpointState::validate",
+                    "trainable_weights key must be non-empty",
+                ));
+            }
+            if w.iter().any(|v| !v.is_finite()) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "QuantCheckpointState::validate",
+                    format!("trainable_weights `{name}` contains non-finite value"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One SHA-256 verified shard referenced by `tvckpt17_manifest.json` (`Q38`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tvckpt17ShardEntry {
+    pub file_name: String,
+    pub kind: String,
+    pub byte_len: u64,
+    pub sha256_hex: String,
+}
+
+/// Atomic manifest published LAST in `tvckpt17_manifest.json` (`Q38`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tvckpt17Manifest {
+    pub magic: String,
+    pub schema_version: u32,
+    pub generation: u64,
+    pub global_step: u64,
+    pub global_data_cursor: u64,
+    pub rng_state: u64,
+    pub frozen_base_sha256: BTreeMap<String, String>,
+    pub shards: Vec<Tvckpt17ShardEntry>,
+    pub manifest_sha256_hex: String,
+}
+
+impl Tvckpt17Manifest {
+    fn compute_digest_hex(&self) -> CoreResult<String> {
+        let mut copy = self.clone();
+        copy.manifest_sha256_hex.clear();
+        let bytes = serde_json::to_vec(&copy).map_err(|e| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Tvckpt17Manifest::compute_digest_hex",
+                format!("manifest canonical JSON encode failed: {e}"),
+            )
+        })?;
+        Ok(hex_lower(&sha256_bytes(&bytes)))
+    }
+}
+
+fn validate_tvckpt17_rel_path(rel: &str) -> CoreResult<()> {
+    if rel.is_empty() || rel.contains('\\') || rel.starts_with('/') {
+        return Err(CoreError::quant(
+            QuantErrorCode::MerkleVerifyFailed,
+            "validate_tvckpt17_rel_path",
+            format!("unsafe shard relative path `{rel}`"),
+        ));
+    }
+    for comp in Path::new(rel).components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "validate_tvckpt17_rel_path",
+                format!("non-normal component in shard path `{rel}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn sync_tvckpt17_dir(dir: &Path) -> CoreResult<()> {
+    let f = fs::File::open(dir)
+        .map_err(|e| CoreError::IoError(format!("open TVCKPT17 dir {}: {e}", dir.display())))?;
+    f.sync_all()
+        .map_err(|e| CoreError::IoError(format!("fsync TVCKPT17 dir {}: {e}", dir.display())))?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_tvckpt17_dir(_dir: &Path) -> CoreResult<()> {
+    Ok(())
+}
+
+fn write_fsync_rename(tmp_path: &Path, dst_path: &Path, bytes: &[u8]) -> CoreResult<()> {
+    {
+        let mut file = fs::File::create(tmp_path)
+            .map_err(|e| CoreError::IoError(format!("create {}: {e}", tmp_path.display())))?;
+        file.write_all(bytes)
+            .map_err(|e| CoreError::IoError(format!("write {}: {e}", tmp_path.display())))?;
+        file.sync_all()
+            .map_err(|e| CoreError::IoError(format!("fsync {}: {e}", tmp_path.display())))?;
+    }
+    fs::rename(tmp_path, dst_path)
+        .map_err(|e| CoreError::IoError(format!("rename {}: {e}", dst_path.display())))?;
+    Ok(())
+}
+
+/// Atomically writes all `TVCKPT17` shards inside a brand-new immutable generation directory,
+/// calls `fsync`, re-verifies every shard's byte length and SHA-256 on disk, and ONLY THEN
+/// atomically publishes `tvckpt17_manifest.json` advancing `global_data_cursor` (`Q38`).
+///
+/// If `inject_shard_fail_idx` triggers on any shard, no manifest update occurs and any prior
+/// committed `tvckpt17_manifest.json` and its `global_data_cursor` remain 100% intact.
+pub fn save_tvckpt17_atomic(
+    dir: &Path,
+    state: &QuantCheckpointState,
+    inject_shard_fail_idx: Option<usize>,
+) -> CoreResult<Tvckpt17Manifest> {
+    state.validate()?;
+    fs::create_dir_all(dir)
+        .map_err(|e| CoreError::IoError(format!("mkdir TVCKPT17 dir {}: {e}", dir.display())))?;
+
+    let prev_gen = match fs::read(dir.join(TVCKPT17_MANIFEST_FILE)) {
+        Ok(raw) => serde_json::from_slice::<Tvckpt17Manifest>(&raw)
+            .map(|m| m.generation)
+            .unwrap_or(0),
+        Err(_) => 0,
+    };
+    let next_gen = prev_gen.saturating_add(1);
+    let seq = TVCKPT17_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let gen_name = format!(
+        "tvckpt17_gen_{next_gen:08}_{:08x}_{seq:08x}",
+        std::process::id()
+    );
+    let gen_dir = dir.join(&gen_name);
+    fs::create_dir(&gen_dir)
+        .map_err(|e| CoreError::IoError(format!("create {}: {e}", gen_dir.display())))?;
+
+    let shard_payloads = [
+        (
+            "fp16_scales.tvq17",
+            "fp16_group_scales",
+            encode_tvq17_scales_shard(&state.fp16_group_scales)?,
+        ),
+        (
+            "moments_8bit.tvq17",
+            "optimizer_8bit_moments",
+            encode_tvq17_moments_shard(&state.optimizer_8bit_moments)?,
+        ),
+        (
+            "weights_meta.tvq17",
+            "weights_meta",
+            encode_tvq17_weights_meta_shard(state)?,
+        ),
+    ];
+
+    let mut shard_entries = Vec::with_capacity(shard_payloads.len());
+    for (idx, (base_name, kind, bytes)) in shard_payloads.iter().enumerate() {
+        let dst = gen_dir.join(base_name);
+        let tmp = gen_dir.join(format!(".{base_name}.{seq}.tmp"));
+        if inject_shard_fail_idx == Some(idx) {
+            if let Ok(mut partial) = fs::File::create(&tmp) {
+                let _ = partial.write_all(&bytes[..bytes.len() / 2]);
+            }
+            let _ = fs::remove_dir_all(&gen_dir);
+            return Err(CoreError::IoError(format!(
+                "injected TVCKPT17 shard write failure at shard {idx} ({base_name}); global_data_cursor not advanced"
+            )));
+        }
+        write_fsync_rename(&tmp, &dst, bytes)?;
+        let expected_sha = hex_lower(&sha256_bytes(bytes));
+        shard_entries.push(Tvckpt17ShardEntry {
+            file_name: format!("{gen_name}/{base_name}"),
+            kind: (*kind).to_owned(),
+            byte_len: bytes.len() as u64,
+            sha256_hex: expected_sha,
+        });
+    }
+
+    // Re-verify EVERY shard on disk (exact length + SHA-256) BEFORE publishing tvckpt17_manifest.json!
+    for entry in &shard_entries {
+        let on_disk = fs::read(dir.join(&entry.file_name)).map_err(|e| {
+            CoreError::IoError(format!("re-read TVCKPT17 shard {}: {e}", entry.file_name))
+        })?;
+        if on_disk.len() as u64 != entry.byte_len
+            || hex_lower(&sha256_bytes(&on_disk)) != entry.sha256_hex
+        {
+            let _ = fs::remove_dir_all(&gen_dir);
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "save_tvckpt17_atomic",
+                format!(
+                    "shard `{}` failed SHA-256 readback prior to manifest publish",
+                    entry.file_name
+                ),
+            ));
+        }
+    }
+    sync_tvckpt17_dir(&gen_dir)?;
+
+    let mut manifest = Tvckpt17Manifest {
+        magic: TVCKPT17_MAGIC.to_owned(),
+        schema_version: TVCKPT17_SCHEMA_VERSION,
+        generation: next_gen,
+        global_step: state.global_step,
+        global_data_cursor: state.global_data_cursor,
+        rng_state: state.rng_state,
+        frozen_base_sha256: state.frozen_base_sha256.clone(),
+        shards: shard_entries,
+        manifest_sha256_hex: String::new(),
+    };
+    manifest.manifest_sha256_hex = manifest.compute_digest_hex()?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|e| {
+        CoreError::quant(
+            QuantErrorCode::BlockGeometry,
+            "save_tvckpt17_atomic",
+            format!("serialize tvckpt17_manifest.json failed: {e}"),
+        )
+    })?;
+
+    let manifest_dst = dir.join(TVCKPT17_MANIFEST_FILE);
+    let manifest_tmp = dir.join(format!(".{TVCKPT17_MANIFEST_FILE}.{seq}.tmp"));
+    write_fsync_rename(&manifest_tmp, &manifest_dst, &manifest_bytes)?;
+    sync_tvckpt17_dir(dir)?;
+    Ok(manifest)
+}
+
+/// Loads and cryptographically verifies a `TVCKPT17` checkpoint from `dir` (`Q38`).
+pub fn load_tvckpt17_verified(dir: &Path) -> CoreResult<(Tvckpt17Manifest, QuantCheckpointState)> {
+    let manifest_path = dir.join(TVCKPT17_MANIFEST_FILE);
+    let raw_manifest = fs::read(&manifest_path)
+        .map_err(|e| CoreError::IoError(format!("read {}: {e}", manifest_path.display())))?;
+    let manifest: Tvckpt17Manifest = serde_json::from_slice(&raw_manifest).map_err(|e| {
+        CoreError::quant(
+            QuantErrorCode::MerkleVerifyFailed,
+            "load_tvckpt17_verified",
+            format!("malformed tvckpt17_manifest.json: {e}"),
+        )
+    })?;
+    if manifest.magic != TVCKPT17_MAGIC || manifest.schema_version != TVCKPT17_SCHEMA_VERSION {
+        return Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "load_tvckpt17_verified",
+            format!(
+                "unsupported TVCKPT17 magic/schema ({}, v{})",
+                manifest.magic, manifest.schema_version
+            ),
+        ));
+    }
+    if manifest.compute_digest_hex()? != manifest.manifest_sha256_hex {
+        return Err(CoreError::quant(
+            QuantErrorCode::MerkleVerifyFailed,
+            "load_tvckpt17_verified",
+            "tvckpt17_manifest.json SHA-256 verification failed",
+        ));
+    }
+
+    let mut fp16_group_scales = None;
+    let mut optimizer_8bit_moments = None;
+    let mut weights_meta = None;
+    for entry in &manifest.shards {
+        validate_tvckpt17_rel_path(&entry.file_name)?;
+        let shard_path = dir.join(&entry.file_name);
+        let raw = fs::read(&shard_path).map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "load_tvckpt17_verified",
+                format!("missing TVCKPT17 shard `{}`", entry.file_name),
+            )
+        })?;
+        if raw.len() as u64 != entry.byte_len {
+            return Err(CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "load_tvckpt17_verified",
+                format!("TVCKPT17 shard `{}` byte length mismatch", entry.file_name),
+            ));
+        }
+        if hex_lower(&sha256_bytes(&raw)) != entry.sha256_hex {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "load_tvckpt17_verified",
+                format!(
+                    "TVCKPT17 shard `{}` SHA-256 verification failed",
+                    entry.file_name
+                ),
+            ));
+        }
+        match entry.kind.as_str() {
+            "fp16_group_scales" => fp16_group_scales = Some(decode_tvq17_scales_shard(&raw)?),
+            "optimizer_8bit_moments" => {
+                optimizer_8bit_moments = Some(decode_tvq17_moments_shard(&raw)?)
+            }
+            "weights_meta" => weights_meta = Some(decode_tvq17_weights_meta_shard(&raw)?),
+            other => {
+                return Err(CoreError::quant(
+                    QuantErrorCode::UnknownFormat,
+                    "load_tvckpt17_verified",
+                    format!("unknown TVCKPT17 shard kind `{other}`"),
+                ));
+            }
+        }
+    }
+
+    let (step, cursor, rng_state, frozen_base_sha256, trainable_weights) = weights_meta
+        .ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "load_tvckpt17_verified",
+                "TVCKPT17 missing weights_meta shard",
+            )
+        })?;
+    if step != manifest.global_step
+        || cursor != manifest.global_data_cursor
+        || rng_state != manifest.rng_state
+        || frozen_base_sha256 != manifest.frozen_base_sha256
+    {
+        return Err(CoreError::quant(
+            QuantErrorCode::MerkleVerifyFailed,
+            "load_tvckpt17_verified",
+            "TVCKPT17 shard metadata disagrees with manifest",
+        ));
+    }
+    let state = QuantCheckpointState {
+        global_step: step,
+        global_data_cursor: cursor,
+        rng_state,
+        fp16_group_scales: fp16_group_scales.ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "load_tvckpt17_verified",
+                "TVCKPT17 missing fp16_group_scales shard",
+            )
+        })?,
+        frozen_base_sha256,
+        optimizer_8bit_moments: optimizer_8bit_moments.ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "load_tvckpt17_verified",
+                "TVCKPT17 missing optimizer_8bit_moments shard",
+            )
+        })?,
+        trainable_weights,
+    };
+    state.validate()?;
+    Ok((manifest, state))
 }

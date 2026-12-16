@@ -15,3 +15,4 @@ tensvode-core-error.workspace = true
 tensvode-core-dtype.workspace = true
 tensvode-core-shape.workspace = true
 tensvode-loader-layout.workspace = true
+tensvode-quant-pack.workspace = true

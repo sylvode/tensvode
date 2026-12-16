@@ -1,0 +1,524 @@
+{
+  "schema": "tv-quant-golden-iq2s-outpair-ih4/v1",
+  "description": "Deterministic byte-exact golden regression vectors for GGML IQ2_S (Q56), 2D output-row pair VQ OutPair (Q53), and zero-LUT pure-ALU 4D implicit lattice IH-4 SWAR (Q75).",
+  "iq2_s": {
+    "format_key": "ggml.iq2_s_v1",
+    "ggml_type_id": 22,
+    "block_elems": 256,
+    "block_bytes": 82,
+    "exact_bpw": 2.5625,
+    "layout_bytes": {
+      "d_f16": 2,
+      "qs": 64,
+      "qh": 8,
+      "scales": 8
+    },
+    "two_block_vector": {
+      "num_blocks": 2,
+      "num_elements": 512,
+      "total_bytes": 164,
+      "non_zero_byte_overrides": [
+        {
+          "offset": 0,
+          "hex": "00",
+          "note": "block 0 d_f16 low byte (1.0 = 0x3c00)"
+        },
+        {
+          "offset": 1,
+          "hex": "3c",
+          "note": "block 0 d_f16 high byte"
+        },
+        {
+          "offset": 2,
+          "hex": "01",
+          "note": "block 0 qs[0]"
+        },
+        {
+          "offset": 3,
+          "hex": "ff",
+          "note": "block 0 qs[1]"
+        },
+        {
+          "offset": 34,
+          "hex": "05",
+          "note": "block 0 signs[0] (bits 0 and 2 negative)"
+        },
+        {
+          "offset": 35,
+          "hex": "ff",
+          "note": "block 0 signs[1] (all 8 negative)"
+        },
+        {
+          "offset": 66,
+          "hex": "0c",
+          "note": "block 0 qh[0] (high 2 bits = 3 for group 1)"
+        },
+        {
+          "offset": 74,
+          "hex": "31",
+          "note": "block 0 scales[0] (low nibble 1 -> db0=0.375, high nibble 3 -> db1=0.875)"
+        },
+        {
+          "offset": 82,
+          "hex": "00",
+          "note": "block 1 d_f16 low byte (2.0 = 0x4000)"
+        },
+        {
+          "offset": 83,
+          "hex": "40",
+          "note": "block 1 d_f16 high byte"
+        }
+      ],
+      "expected_values": [
+        {
+          "index": 0,
+          "value": -16.125
+        },
+        {
+          "index": 1,
+          "value": 3.0
+        },
+        {
+          "index": 2,
+          "value": -3.0
+        },
+        {
+          "index": 8,
+          "value": -16.125
+        },
+        {
+          "index": 15,
+          "value": -16.125
+        },
+        {
+          "index": 16,
+          "value": 7.0
+        },
+        {
+          "index": 256,
+          "value": 2.0
+        }
+      ]
+    },
+    "negative_probes": [
+      {
+        "case": "wrong_2_75_bpw_stride_88_bytes",
+        "block_bytes": 88,
+        "expected_error": "BlockGeometry",
+        "expected_exit_code": 52
+      },
+      {
+        "case": "nan_fp16_super_scale_0x7e00",
+        "d_f16_le_hex": "007e",
+        "expected_error": "ScaleUnderflowOrNan",
+        "expected_exit_code": 53
+      }
+    ]
+  },
+  "out_pair": {
+    "format_key": "tv.ds_pair_v1",
+    "supported_bits_per_pair": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9
+    ],
+    "golden_b6_vector": {
+      "rows": 4,
+      "cols": 2,
+      "bits_per_pair": 6,
+      "codebook_size": 64,
+      "indices": [
+        0,
+        1,
+        2,
+        63
+      ],
+      "packed_indices_hex": "4020fc",
+      "packed_indices_bytes": 3,
+      "row_scales_f32": [
+        1.0,
+        2.0,
+        0.5,
+        1.0
+      ],
+      "row_scales_f16_le_hex": "003c00400038003c",
+      "row_scales_bytes": 8,
+      "codebook_formula": "centroid[i] = [float(i), -float(i)] for i in 0..64",
+      "codebook_bytes": 256,
+      "total_payload_bytes": 267,
+      "expected_matrix": [
+        [
+          0.0,
+          1.0
+        ],
+        [
+          0.0,
+          -2.0
+        ],
+        [
+          1.0,
+          31.5
+        ],
+        [
+          -2.0,
+          -63.0
+        ]
+      ]
+    },
+    "golden_b9_512_centroids_vector": {
+      "rows": 4,
+      "cols": 2,
+      "bits_per_pair": 9,
+      "codebook_size": 512,
+      "indices": [
+        0,
+        255,
+        256,
+        511
+      ],
+      "packed_indices_hex": "00fe01fc0f",
+      "packed_indices_bytes": 5,
+      "row_scales_f32": [
+        1.0,
+        1.0,
+        2.0,
+        0.5
+      ],
+      "row_scales_bytes": 8,
+      "codebook_formula": "centroid[i] = [i * 0.25, -i * 0.5] for i in 0..512",
+      "codebook_bytes": 2048,
+      "total_payload_bytes": 2061,
+      "expected_pair_1_col_1": {
+        "row_2_col_1": 255.5,
+        "row_3_col_1": -127.75
+      },
+      "u8_truncation_guard": "Index 511 requires u16 intermediate indexing and 5 packed bytes (not 4)."
+    },
+    "odd_row_masking_vector": {
+      "rows": 3,
+      "cols": 3,
+      "bits_per_pair": 2,
+      "codebook_f32": [
+        [
+          1.0,
+          99.0
+        ],
+        [
+          -1.0,
+          -99.0
+        ],
+        [
+          2.0,
+          50.0
+        ],
+        [
+          -2.0,
+          -50.0
+        ]
+      ],
+      "row_scales_f32": [
+        1.0,
+        0.5,
+        3.0
+      ],
+      "indices": [
+        0,
+        1,
+        2,
+        3,
+        0,
+        2
+      ],
+      "expected_matrix": [
+        [
+          1.0,
+          -1.0,
+          2.0
+        ],
+        [
+          49.5,
+          -49.5,
+          25.0
+        ],
+        [
+          -6.0,
+          3.0,
+          6.0
+        ]
+      ]
+    },
+    "negative_probes": [
+      {
+        "case": "k_axis_pairing_instead_of_output_row_pairing",
+        "expected_error": "BlockGeometry",
+        "expected_exit_code": 52
+      },
+      {
+        "case": "dirty_nonzero_trailing_padding_bits",
+        "expected_error": "BlockGeometry",
+        "expected_exit_code": 52
+      },
+      {
+        "case": "b9_stream_truncated_to_u8_byte_length",
+        "expected_error": "CodebookInvalid",
+        "expected_exit_code": 57
+      },
+      {
+        "case": "negative_zero_fp16_row_scale",
+        "scale_f16_le_hex": "0080",
+        "expected_error": "ScaleUnderflowOrNan",
+        "expected_exit_code": 53
+      }
+    ]
+  },
+  "ih4_swar": {
+    "format_key": "tv.ds_ih4_swar_v1",
+    "zero_shared_memory_lut": true,
+    "butterfly_vector": {
+      "c": [
+        3,
+        -1,
+        2,
+        0
+      ],
+      "intermediate_t": [
+        2,
+        4,
+        2,
+        2
+      ],
+      "expected_w": [
+        4,
+        6,
+        0,
+        2
+      ],
+      "inverse_c0_check": 3
+    },
+    "orthogonal_self_inverse_vector": {
+      "x": [
+        1.5,
+        -2.5,
+        0.75,
+        4.0
+      ],
+      "formula": "T(T(x)) == x where T(x) = 0.5 * H_4 * x"
+    },
+    "bpw05_orthogonal_half_lattice_alu": {
+      "bits_per_4": 2,
+      "scale": 1.0,
+      "quads": [
+        {
+          "code": 0,
+          "decoded": [
+            -1.0,
+            0.0,
+            -1.0,
+            0.0
+          ]
+        },
+        {
+          "code": 1,
+          "decoded": [
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ]
+        },
+        {
+          "code": 2,
+          "decoded": [
+            0.0,
+            -1.0,
+            0.0,
+            -1.0
+          ]
+        },
+        {
+          "code": 3,
+          "decoded": [
+            1.0,
+            0.0,
+            1.0,
+            0.0
+          ]
+        }
+      ]
+    },
+    "bpw15_quad_alu_vector": {
+      "bits_per_4": 6,
+      "bit_allocation": [
+        2,
+        2,
+        1,
+        1
+      ],
+      "code_hex": "17",
+      "code_u32": 23,
+      "scale": 1.0,
+      "decoded_coords_c": [
+        3.0,
+        -1.0,
+        2.0,
+        -2.0
+      ],
+      "expected_w": [
+        1.0,
+        4.0,
+        1.0,
+        0.0
+      ]
+    },
+    "nine_half_bit_rates": [
+      {
+        "rate_id": "Bpw05",
+        "bpw": 0.5,
+        "bpw_x100": 50,
+        "bits_per_4": 2,
+        "bit_allocation": [
+          1,
+          1,
+          0,
+          0
+        ],
+        "swar_u32_words_per_128_elems": 2
+      },
+      {
+        "rate_id": "Bpw10",
+        "bpw": 1.0,
+        "bpw_x100": 100,
+        "bits_per_4": 4,
+        "bit_allocation": [
+          1,
+          1,
+          1,
+          1
+        ],
+        "swar_u32_words_per_128_elems": 4
+      },
+      {
+        "rate_id": "Bpw15",
+        "bpw": 1.5,
+        "bpw_x100": 150,
+        "bits_per_4": 6,
+        "bit_allocation": [
+          2,
+          2,
+          1,
+          1
+        ],
+        "swar_u32_words_per_128_elems": 6
+      },
+      {
+        "rate_id": "Bpw20",
+        "bpw": 2.0,
+        "bpw_x100": 200,
+        "bits_per_4": 8,
+        "bit_allocation": [
+          2,
+          2,
+          2,
+          2
+        ],
+        "swar_u32_words_per_128_elems": 8
+      },
+      {
+        "rate_id": "Bpw25",
+        "bpw": 2.5,
+        "bpw_x100": 250,
+        "bits_per_4": 10,
+        "bit_allocation": [
+          3,
+          3,
+          2,
+          2
+        ],
+        "swar_u32_words_per_128_elems": 10
+      },
+      {
+        "rate_id": "Bpw30",
+        "bpw": 3.0,
+        "bpw_x100": 300,
+        "bits_per_4": 12,
+        "bit_allocation": [
+          3,
+          3,
+          3,
+          3
+        ],
+        "swar_u32_words_per_128_elems": 12
+      },
+      {
+        "rate_id": "Bpw35",
+        "bpw": 3.5,
+        "bpw_x100": 350,
+        "bits_per_4": 14,
+        "bit_allocation": [
+          4,
+          4,
+          3,
+          3
+        ],
+        "swar_u32_words_per_128_elems": 14
+      },
+      {
+        "rate_id": "Bpw40",
+        "bpw": 4.0,
+        "bpw_x100": 400,
+        "bits_per_4": 16,
+        "bit_allocation": [
+          4,
+          4,
+          4,
+          4
+        ],
+        "swar_u32_words_per_128_elems": 16
+      },
+      {
+        "rate_id": "Bpw45",
+        "bpw": 4.5,
+        "bpw_x100": 450,
+        "bits_per_4": 18,
+        "bit_allocation": [
+          5,
+          5,
+          4,
+          4
+        ],
+        "swar_u32_words_per_128_elems": 18
+      }
+    ],
+    "negative_probes": [
+      {
+        "case": "num_elements_not_multiple_of_4",
+        "num_elements": 3,
+        "expected_error": "BlockGeometry",
+        "expected_exit_code": 52
+      },
+      {
+        "case": "dirty_nonzero_high_swar_tail_bit",
+        "expected_error": "BlockGeometry",
+        "expected_exit_code": 52
+      },
+      {
+        "case": "negative_zero_fp16_scale",
+        "scale_f16_le_hex": "0080",
+        "expected_error": "ScaleUnderflowOrNan",
+        "expected_exit_code": 53
+      },
+      {
+        "case": "odd_unsupported_bits_per_4",
+        "bits_per_4": 5,
+        "expected_error": "UnknownFormat",
+        "expected_exit_code": 50
+      }
+    ]
+  }
+}

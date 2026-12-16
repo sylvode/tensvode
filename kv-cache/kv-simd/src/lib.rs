@@ -12,6 +12,7 @@ pub use cacheblend::{
     apply_delta_rope_inplace, compute_hkvd_scores, select_hkvd_recompute_indices,
 };
 
+use tensvode_core_dtype::{f32_to_fp8_e4m3, fp8_e4m3_to_f32};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::TokenId;
 use tensvode_kv_core::{CacheIsolationKey, KV_FLASH_PAGE_BYTES};
@@ -378,72 +379,11 @@ impl SharedKv4KPage {
         Ok(Self { data })
     }
 
-    /// Unpacks all 4096 FP8 E4M3FN elements back to FP32.
+    /// Unpacks all 4096 FP8 E4M3FN elements back to FP32 via canonical `tensvode_core_dtype::fp8_e4m3_to_f32`.
     #[must_use]
     pub fn unpack_f32(&self) -> Vec<f32> {
         self.data.iter().map(|&b| fp8_e4m3_to_f32(b)).collect()
     }
-}
-
-/// Converts an `f32` value to OCP FP8 E4M3FN (1 sign, 4 exponent bias-7, 3 mantissa, no infinities).
-#[must_use]
-fn f32_to_fp8_e4m3(val: f32) -> u8 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 24) & 0x80) as u8;
-    if val.is_nan() {
-        return sign | 0x7F;
-    }
-    let abs_val = val.abs();
-    if abs_val >= 448.0 {
-        return sign | 0x7E;
-    }
-    if abs_val == 0.0 {
-        return sign;
-    }
-    // Smallest normal FP8 E4M3 value is 2^-6 = 0.015625.
-    if abs_val < 0.015_625 {
-        let mant = (abs_val * 512.0).round() as u8;
-        if mant >= 8 {
-            return sign | (1 << 3);
-        }
-        return sign | mant;
-    }
-    let abs_bits = abs_val.to_bits();
-    let f32_exp = ((abs_bits >> 23) & 0xFF) as i32 - 127;
-    let f32_mant = abs_bits & 0x007F_FFFF;
-    let mut mant = (f32_mant >> 20) as u8;
-    let rem = f32_mant & 0x000F_FFFF;
-    let round_up = rem > 0x0008_0000 || (rem == 0x0008_0000 && (mant & 1) == 1);
-    if round_up {
-        mant += 1;
-    }
-    let mut exp = (f32_exp + 7) as u8;
-    if mant == 8 {
-        mant = 0;
-        exp += 1;
-    }
-    if exp > 15 || (exp == 15 && mant >= 7) {
-        return sign | 0x7E;
-    }
-    sign | (exp << 3) | mant
-}
-
-/// Converts an OCP FP8 E4M3FN byte back to `f32`.
-#[must_use]
-fn fp8_e4m3_to_f32(bits: u8) -> f32 {
-    let sign = (bits >> 7) & 1;
-    let exp = (bits >> 3) & 0x0F;
-    let mant = bits & 0x07;
-    if exp == 0x0F && mant == 0x07 {
-        return f32::NAN;
-    }
-    if exp == 0 {
-        let val = f32::from(mant) * (1.0_f32 / 512.0_f32);
-        return if sign != 0 { -val } else { val };
-    }
-    let f32_exp = (u32::from(exp) + 120) << 23;
-    let f32_mant = u32::from(mant) << 20;
-    f32::from_bits((u32::from(sign) << 31) | f32_exp | f32_mant)
 }
 
 #[cfg(test)]
@@ -610,5 +550,22 @@ mod tests {
         }
 
         assert!(SharedKv4KPage::pack_f32_fp8_e4m3(&input[..100]).is_err());
+
+        // D04: Verify exact single-step RNE tie-to-even and subnormal carry via core-dtype.
+        let mut probe = vec![0.0_f32; KV_FLASH_PAGE_BYTES];
+        probe[0] = 1.0625; // midpoint between 1.0 (0x38, even) and 1.125 (0x39, odd) -> 0x38
+        probe[1] = 0.015_136_719; // subnormal carry to smallest normal 2^-6 (0x08)
+        probe[2] = -0.0; // signed zero preserved (0x80)
+        probe[3] = f32::NAN; // NaN preserved (0x7F -> NaN)
+        let probe_page = SharedKv4KPage::pack_f32_fp8_e4m3(&probe).unwrap();
+        assert_eq!(probe_page.data[0], 0x38);
+        assert_eq!(probe_page.data[1], 0x08);
+        assert_eq!(probe_page.data[2], 0x80);
+        assert_eq!(probe_page.data[3], 0x7f);
+        let probe_dec = probe_page.unpack_f32();
+        assert_eq!(probe_dec[0], 1.0);
+        assert_eq!(probe_dec[1], 0.015_625);
+        assert!(probe_dec[2].is_sign_negative() && probe_dec[2] == 0.0);
+        assert!(probe_dec[3].is_nan());
     }
 }

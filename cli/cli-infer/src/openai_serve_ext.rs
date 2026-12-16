@@ -836,7 +836,7 @@ pub struct ServePdOptions {
 }
 
 /// Live P/D TCP wire state tracker attached to [`ServerState`].
-pub(super) struct PdRuntimeTracker {
+pub(crate) struct PdRuntimeTracker {
     role: Option<PdServeRole>,
     listen_addr: Option<String>,
     peer_addr: Option<String>,
@@ -849,7 +849,7 @@ pub(super) struct PdRuntimeTracker {
 impl PdRuntimeTracker {
     #[cfg(test)]
     #[must_use]
-    pub(super) fn disabled() -> Self {
+    pub(crate) fn disabled() -> Self {
         Self {
             role: None,
             listen_addr: None,

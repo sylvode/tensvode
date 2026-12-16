@@ -233,16 +233,17 @@ impl LegalSubnetIndex {
         }
 
         // Try the minimal mandatory legal completion deterministically.
-        if let Ok(min_cfg) = validate_candidate_subnet(supernet, &base_mandatory) {
-            if !self.heldout_keys.contains(&min_cfg.key) && seen_keys.insert(min_cfg.key.clone()) {
-                results.push(SampledSubnet {
-                    config: min_cfg,
-                    proposal_prob: 1.0,
-                    rejected_before_accept: 0,
-                });
-                if results.len() >= max_count {
-                    return Ok(results);
-                }
+        if let Ok(min_cfg) = validate_candidate_subnet(supernet, &base_mandatory)
+            && !self.heldout_keys.contains(&min_cfg.key)
+            && seen_keys.insert(min_cfg.key.clone())
+        {
+            results.push(SampledSubnet {
+                config: min_cfg,
+                proposal_prob: 1.0,
+                rejected_before_accept: 0,
+            });
+            if results.len() >= max_count {
+                return Ok(results);
             }
         }
 

@@ -196,6 +196,191 @@ impl fmt::Display for ComposeDiagnostic {
     }
 }
 
+/// Deterministic 15-variant error code taxonomy for unified quantization, `TVQPACK` containers,
+/// streaming Merkle verification, DeepSeek-V4.1 editing, and hot-swap governance
+/// (CLI exit codes `50..=64`, zero overlap with `ComposeErrorCode` `10..=23` or `ResearchErrorCode` `30..=38`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QuantErrorCode {
+    /// Unregistered `FormatKey`, unknown `major_ver`, unknown required capability, or unmapped GGUF `type_id` (exit 50).
+    UnknownFormat,
+    /// Ambiguous legacy artifact (e.g., unproven 20B/36B Q40/Q80 or NF4/30 confusion) refused without guessing (exit 51).
+    AmbiguousLegacy,
+    /// Dimension product overflow, non-zero tail padding, reserved symmetric min code, or segment length mismatch (exit 52).
+    BlockGeometry,
+    /// Non-finite input/scale (including `UE8M0 0xFF`), negative-zero scale, or non-zero group scale underflow to 0 (exit 53).
+    ScaleUnderflowOrNan,
+    /// Weight/activation/KV/optimizer domain mismatch, double-folded paired scaling, or misaligned Hadamard block (exit 54).
+    DomainMismatch,
+    /// Expert `gate`/`up`/`down` retained channel sequence or `origin_id` desynchronization (exit 55).
+    ProjectionDesync,
+    /// Sparse residual missing parent digest, skipped/duplicate stage, or 512-group `popcnt` rank index mismatch (exit 56).
+    ResidualChainBroken,
+    /// VQ/`OutPair` empty codebook, out-of-range index, `b=9` truncated to `u8`, or illegal cross-layer codebook reuse (exit 57).
+    CodebookInvalid,
+    /// Standalone package missing scales/codebooks/rotation signs/resident projections/cross-layer edges or leaking parent path (exit 58).
+    ClosureIncomplete,
+    /// Secondary lossy re-encoding without explicit `--allow-requantize` or `--allow-lossy-export` (exit 59).
+    LossyNotAuthorized,
+    /// Target hardware/phase/shape lacks matching kernel under `fallback=deny` or unattributed forced ANE (exit 60).
+    KernelUnsupported,
+    /// Any memory domain or per-GPU peak exceeds ceiling with provable byte deficit or search exhaustion (exit 61).
+    BudgetInfeasible,
+    /// Root manifest signature, 4 MiB shard leaf, or `tv.engram.pages.v1` small-page SHA-256 verification failure (exit 62).
+    MerkleVerifyFailed,
+    /// Direct-I/O 4 KiB / `bytesNoCopy` 16 KiB misalignment, version drift, or exhausted short-read retries (exit 63).
+    IoAlignmentOrShortRead,
+    /// Edit revision or hot-swap generation CAS conflict, active-lease eviction attempt, or mid-session model swap (exit 64).
+    SnapshotLeaseConflict,
+}
+
+impl QuantErrorCode {
+    /// Stable machine-readable `E_QUANT_*` identifier.
+    #[must_use]
+    pub const fn code_str(self) -> &'static str {
+        match self {
+            Self::UnknownFormat => "E_QUANT_FORMAT_UNKNOWN",
+            Self::AmbiguousLegacy => "E_QUANT_LEGACY_AMBIGUOUS",
+            Self::BlockGeometry => "E_QUANT_BLOCK_GEOMETRY",
+            Self::ScaleUnderflowOrNan => "E_QUANT_NUMERICAL_SCALE",
+            Self::DomainMismatch => "E_QUANT_DOMAIN_MISMATCH",
+            Self::ProjectionDesync => "E_QUANT_PROJ_DESYNC",
+            Self::ResidualChainBroken => "E_QUANT_RESIDUAL_CHAIN",
+            Self::CodebookInvalid => "E_QUANT_CODEBOOK_INVALID",
+            Self::ClosureIncomplete => "E_QUANT_CLOSURE_INCOMPLETE",
+            Self::LossyNotAuthorized => "E_QUANT_LOSSY_DENIED",
+            Self::KernelUnsupported => "E_QUANT_KERNEL_UNSUPPORTED",
+            Self::BudgetInfeasible => "E_QUANT_BUDGET_INFEASIBLE",
+            Self::MerkleVerifyFailed => "E_QUANT_MERKLE_VERIFY",
+            Self::IoAlignmentOrShortRead => "E_QUANT_IO_ALIGNMENT",
+            Self::SnapshotLeaseConflict => "E_QUANT_LEASE_CONFLICT",
+        }
+    }
+
+    /// Stable CLI process exit code (`50..=64`).
+    #[must_use]
+    pub const fn exit_code(self) -> u8 {
+        match self {
+            Self::UnknownFormat => 50,
+            Self::AmbiguousLegacy => 51,
+            Self::BlockGeometry => 52,
+            Self::ScaleUnderflowOrNan => 53,
+            Self::DomainMismatch => 54,
+            Self::ProjectionDesync => 55,
+            Self::ResidualChainBroken => 56,
+            Self::CodebookInvalid => 57,
+            Self::ClosureIncomplete => 58,
+            Self::LossyNotAuthorized => 59,
+            Self::KernelUnsupported => 60,
+            Self::BudgetInfeasible => 61,
+            Self::MerkleVerifyFailed => 62,
+            Self::IoAlignmentOrShortRead => 63,
+            Self::SnapshotLeaseConflict => 64,
+        }
+    }
+
+    /// HTTP status code mapping for `/v1/quant/*` control-plane endpoints.
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::UnknownFormat
+            | Self::BlockGeometry
+            | Self::ScaleUnderflowOrNan
+            | Self::DomainMismatch
+            | Self::ProjectionDesync
+            | Self::ResidualChainBroken
+            | Self::CodebookInvalid
+            | Self::ClosureIncomplete
+            | Self::MerkleVerifyFailed => 422,
+            Self::AmbiguousLegacy | Self::SnapshotLeaseConflict => 409,
+            Self::LossyNotAuthorized => 403,
+            Self::KernelUnsupported => 501,
+            Self::BudgetInfeasible => 507,
+            Self::IoAlignmentOrShortRead => 503,
+        }
+    }
+
+    /// All 15 canonical quantization error codes in ascending exit-code order (`50..=64`).
+    pub const ALL: [Self; 15] = [
+        Self::UnknownFormat,
+        Self::AmbiguousLegacy,
+        Self::BlockGeometry,
+        Self::ScaleUnderflowOrNan,
+        Self::DomainMismatch,
+        Self::ProjectionDesync,
+        Self::ResidualChainBroken,
+        Self::CodebookInvalid,
+        Self::ClosureIncomplete,
+        Self::LossyNotAuthorized,
+        Self::KernelUnsupported,
+        Self::BudgetInfeasible,
+        Self::MerkleVerifyFailed,
+        Self::IoAlignmentOrShortRead,
+        Self::SnapshotLeaseConflict,
+    ];
+}
+
+impl fmt::Display for QuantErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code_str())
+    }
+}
+
+/// Structured diagnostic payload carried by [`CoreError::Quant`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuantDiagnostic {
+    pub code: QuantErrorCode,
+    pub context: String,
+    pub detail: String,
+}
+
+impl QuantDiagnostic {
+    #[must_use]
+    pub fn new(
+        code: QuantErrorCode,
+        context: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            context: context.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Serializes this quantization diagnostic as canonical deterministic JSON.
+    #[must_use]
+    pub fn to_canonical_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        out.push('{');
+        out.push_str("\"code\":");
+        push_json_escaped(&mut out, self.code.code_str());
+        out.push_str(",\"context\":");
+        push_json_escaped(&mut out, &self.context);
+        out.push_str(",\"detail\":");
+        push_json_escaped(&mut out, &self.detail);
+        out.push_str(",\"exit_code\":");
+        out.push_str(&self.code.exit_code().to_string());
+        out.push_str(",\"http_status\":");
+        out.push_str(&self.code.http_status().to_string());
+        out.push('}');
+        out
+    }
+}
+
+impl fmt::Display for QuantDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (exit {}, http {}): {} [{}]",
+            self.code.code_str(),
+            self.code.exit_code(),
+            self.code.http_status(),
+            self.detail,
+            self.context
+        )
+    }
+}
+
 fn push_json_escaped(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
@@ -239,6 +424,7 @@ pub enum CoreError {
     IoError(String),
     Unsupported(&'static str),
     Compose(Box<ComposeDiagnostic>),
+    Quant(Box<QuantDiagnostic>),
 }
 
 impl CoreError {
@@ -246,6 +432,16 @@ impl CoreError {
     #[must_use]
     pub fn compose(diag: ComposeDiagnostic) -> Self {
         Self::Compose(Box::new(diag))
+    }
+
+    /// Constructs a boxed [`CoreError::Quant`] diagnostic without bloating `sizeof(CoreError)`.
+    #[must_use]
+    pub fn quant(
+        code: QuantErrorCode,
+        context: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::Quant(Box::new(QuantDiagnostic::new(code, context, detail)))
     }
 
     /// Returns the structured [`ComposeErrorCode`] if this is a composition diagnostic.
@@ -257,11 +453,21 @@ impl CoreError {
         }
     }
 
-    /// Maps any `CoreError` to the stable `tv compose` / `tv-train compose` CLI exit code.
+    /// Returns the structured [`QuantErrorCode`] if this is a quantization diagnostic.
+    #[must_use]
+    pub fn quant_code(&self) -> Option<QuantErrorCode> {
+        match self {
+            Self::Quant(diag) => Some(diag.code),
+            _ => None,
+        }
+    }
+
+    /// Maps any `CoreError` to the stable `tv compose` / `tv quant` / `tv-train` CLI exit code.
     #[must_use]
     pub fn cli_exit_code(&self) -> u8 {
         match self {
             Self::Compose(diag) => diag.code.exit_code(),
+            Self::Quant(diag) => diag.code.exit_code(),
             Self::Config(_) | Self::InvalidLayout(_) => 2,
             Self::ArtifactVerify(_) | Self::ArtifactCorrupted(_) => 3,
             Self::ResourceExhausted(_) | Self::InputLengthExceeded { .. } => 5,
@@ -298,6 +504,7 @@ impl fmt::Display for CoreError {
             Self::IoError(msg) => write!(f, "I/O failure: {msg}"),
             Self::Unsupported(msg) => write!(f, "unsupported capability: {msg}"),
             Self::Compose(diag) => write!(f, "{diag}"),
+            Self::Quant(diag) => write!(f, "{diag}"),
         }
     }
 }
@@ -333,6 +540,23 @@ mod tests {
             };
             assert!(json.contains(code.code_str()));
             assert!(json.contains("\"exit_code\":"));
+        }
+    }
+
+    #[test]
+    fn quant_error_codes_span_exit_50_to_64_uniquely() {
+        for (idx, code) in QuantErrorCode::ALL.iter().enumerate() {
+            assert_eq!(code.exit_code(), 50 + idx as u8);
+            assert!(code.code_str().starts_with("E_QUANT_"));
+            let err = CoreError::quant(*code, "unit-test", "synthetic check");
+            assert_eq!(err.quant_code(), Some(*code));
+            assert_eq!(err.cli_exit_code(), code.exit_code());
+            let json = match &err {
+                CoreError::Quant(d) => d.to_canonical_json(),
+                _ => String::new(),
+            };
+            assert!(json.contains(code.code_str()));
+            assert!(json.contains("\"http_status\":"));
         }
     }
 }

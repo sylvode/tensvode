@@ -1,5 +1,18 @@
 //! `tensvode-backend-device` — Hardware topology, 4-state orthogonal capability matrix, and capability maturity tuples.
 
+pub mod quant_caps;
+pub mod quant_subset_common;
+
+pub use quant_caps::{
+    FallbackPolicy, QuantKernelAuditEntry, QuantKernelQuery, QuantKernelRegistration,
+    QuantKernelRegistry, QuantKernelTier, QuantMathKind, QuantPhase,
+};
+pub use quant_subset_common::{
+    COMMON_SUBSET_FORMAT_ID, COMMON_SUBSET_GROUP_CODE_BYTES, COMMON_SUBSET_GROUP_SIZE,
+    HardwareGateStatus, QuantSubsetOp, SymInt4G32SubsetMatrix, detect_software_adapter,
+    require_native_hardware_pass,
+};
+
 use tensvode_core_dtype::DType;
 use tensvode_core_types::{ByteSize, DeviceId};
 

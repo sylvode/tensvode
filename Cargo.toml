@@ -10,6 +10,19 @@ members = [
     "core/core-tensor",
     "core/core-tracing",
     "core/core-traits",
+    "quant/quant-core",
+    "quant/quant-ir",
+    "quant/quant-codec",
+    "quant/quant-transform",
+    "quant/quant-residual",
+    "quant/quant-vector",
+    "quant/quant-ops",
+    "quant/quant-pack",
+    "quant/quant-calibration",
+    "quant/quant-planner",
+    "quant/quant-lowering",
+    "quant/quant-recovery",
+    "quant/quant-bench",
     "backend/backend-core",
     "backend/backend-device",
     "backend/backend-buffer",
@@ -223,7 +236,7 @@ members = [
 [workspace.package]
 version = "0.3.0"
 edition = "2024"
-rust-version = "1.85.0"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 authors = ["Sylvode <info@sylvode.org>"]
 repository = "https://github.com/sylvode/tensvode"
@@ -235,6 +248,10 @@ missing_debug_implementations = "allow"
 [workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+# Benign Rust 1.87+ style lints newly activated when bumping workspace rust-version to 1.100.1
+manual_is_multiple_of = "allow"
+collapsible_if = "allow"
+chunks_exact_to_as_chunks = "allow"
 
 [workspace.dependencies]
 tensvode-core-types = { path = "core/core-types", version = "0.3.0" }
@@ -245,6 +262,19 @@ tensvode-core-shape = { path = "core/core-shape", version = "0.3.0" }
 tensvode-core-tensor = { path = "core/core-tensor", version = "0.3.0" }
 tensvode-core-tracing = { path = "core/core-tracing", version = "0.3.0" }
 tensvode-core-traits = { path = "core/core-traits", version = "0.3.0" }
+tensvode-quant-core = { path = "quant/quant-core", version = "0.3.0" }
+tensvode-quant-ir = { path = "quant/quant-ir", version = "0.3.0" }
+tensvode-quant-codec = { path = "quant/quant-codec", version = "0.3.0" }
+tensvode-quant-transform = { path = "quant/quant-transform", version = "0.3.0" }
+tensvode-quant-residual = { path = "quant/quant-residual", version = "0.3.0" }
+tensvode-quant-vector = { path = "quant/quant-vector", version = "0.3.0" }
+tensvode-quant-ops = { path = "quant/quant-ops", version = "0.3.0" }
+tensvode-quant-pack = { path = "quant/quant-pack", version = "0.3.0" }
+tensvode-quant-calibration = { path = "quant/quant-calibration", version = "0.3.0" }
+tensvode-quant-planner = { path = "quant/quant-planner", version = "0.3.0" }
+tensvode-quant-lowering = { path = "quant/quant-lowering", version = "0.3.0" }
+tensvode-quant-recovery = { path = "quant/quant-recovery", version = "0.3.0" }
+tensvode-quant-bench = { path = "quant/quant-bench", version = "0.3.0" }
 tensvode-backend-core = { path = "backend/backend-core", version = "0.3.0" }
 tensvode-backend-device = { path = "backend/backend-device", version = "0.3.0" }
 tensvode-backend-buffer = { path = "backend/backend-buffer", version = "0.3.0" }
@@ -454,7 +484,7 @@ tensvode-export-layout = { path = "export/export-layout", version = "0.3.0" }
 tensvode-export-strip = { path = "export/export-strip", version = "0.3.0" }
 tensvode-export-verify = { path = "export/export-verify", version = "0.3.0" }
 
-# --- Open-Source Ecosystem Dependencies (MSRV 1.85.0 Locked) ---
+# --- Open-Source Ecosystem Dependencies (Rust 1.100.1 Locked) ---
 bytemuck = { version = "1.21", features = ["derive"] }
 half = { version = "2.4", features = ["bytemuck"] }
 matrixmultiply = { version = "0.3", features = ["threading"] }

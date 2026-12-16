@@ -1,60 +1,249 @@
 //! `tensvode-engine-builder` -- Verified artifact & Tier-0 fixture builder assembling `TensvodeEngine`.
 
+pub mod apple_quant_region;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod arch_frontier;
 pub mod artifact_binder;
+pub mod artifact_tvqpack_binder;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod compose_importers;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 mod cuda_gguf_wire;
+pub mod ds41_attend;
+pub mod ds41_dspark;
+pub mod ds41_editor;
+pub mod ds41_editor_schema;
+pub mod ds41_prompt;
+pub mod ds41_vision;
+pub mod family_12_matrix;
 pub mod family_auto_adapter;
 pub(crate) mod family_preflight;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod family_preflight_layers;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod gemma4_gguf;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod hw_autotune;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     feature = "cuda"
 ))]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod inkling2_cuda_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod inkling2_gguf;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod inkling2_resident_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod inkling2_strict;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod inkling2_tap;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod inkling2_varloop;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod lora_adapter;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod lora_v2;
 #[cfg_attr(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     allow(dead_code)
 )]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod metal_batch_coord;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod mobile_probe;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod multimodal_av;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod multimodal_av_encoder;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod nemotron_h;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     feature = "cuda"
 ))]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen35_cuda_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen35_slot_pool;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_agent_cache;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     feature = "cuda"
 ))]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_cuda_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_dflash_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_domain_profile;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_expert_async_io;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_expert_les;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_expert_pool;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_gguf;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_indexer_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_math;
 #[cfg(test)]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 mod qwen4_mobile_audit_tests;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_mtp;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_mtp_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_multislot_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_pool_parity;
 #[cfg_attr(
     not(any(
@@ -63,16 +252,79 @@ pub mod qwen4_pool_parity;
     )),
     allow(dead_code)
 )]
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_prefix_cache;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_resident_wire;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_slot_scheduler;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_ssd_kv_bridge;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub(crate) mod qwen4_suffix_draft;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod qwen4_surgery;
+pub mod segmented_engram_kv_pools;
+pub mod segmented_quant_pool;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod sensenova_loop;
+pub mod two_phase_batch;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod vision_gguf;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod vision_image;
+#[allow(
+    clippy::collapsible_if,
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks
+)]
 pub mod vision_mmproj;
+
+#[cfg(test)]
+mod quant_builder_ds41_tests;
+#[cfg(test)]
+mod quant_builder_tests;
+pub use apple_quant_region::{
+    ALLOWED_APPLE_PUBLIC_FRAMEWORKS, APPLE_ANE_CACHE_KEY_DOMAIN, AneCompileCache,
+    AneOneShotCompletionBarrier, AnePlacementEvidence, AneRegionExecutionReceipt,
+    ApplePlatformFingerprint, AppleQuantRegionExecutor, AppleQuantRegionSpec, CompiledAneRegion,
+};
 pub use arch_frontier::{
     DeepSeekMlaConfig, Gemma3AttentionConfig, Llama4IropeConfig, MlaCompressedKvCache,
     gemma3_gqa_decode_step,
@@ -81,8 +333,56 @@ pub use artifact_binder::{
     ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, BoundShardInfo, BoundTensorRecord,
     StrictArtifactBinder, bind_artifact_strict, inspect_artifact_strict,
 };
+pub use artifact_tvqpack_binder::{DEFAULT_TVQPACK_CAPABILITIES, default_tvqpack_capabilities};
 pub use compose_importers::{
     UniversalFamilyImporter, build_graph_spec_for_artifact, inspect_model_path,
+};
+pub use ds41_attend::{
+    CompressedKvCache, CompressedKvEntry, CompressorPartialState, DS41_INDEX_BLOCK_SIZE,
+    DS41_INDEX_TOP_K_BLOCKS, DS41_KV_PRODUCER_LAYERS, DS41_L20_REUSE_LAYERS, DS41_NUM_LAYERS,
+    DS41_ONLINE_SOFTMAX_INIT_MAX, DS41_ROPE_TAIL_DIM, DS41_WINDOW_SIZE, DS41_WO_A_GROUPS,
+    Ds41AttendLayerWeights, Ds41AttendTokenInputs, Ds41AttentionClass, Ds41CrossLayerEdge,
+    Ds41CrossLayerEdgeKind, Ds41RopeConfig, DsSessionSnapshot, DsSessionState, IndexKCache,
+    WindowKvEntry, WindowKvRingCache, apply_rope_tail, ds41_attend_output_project,
+    ds41_attend_step_chunk, ds41_canonical_cross_layer_edges, ds41_layer_attention_class,
+    ds41_layer_rope_config, online_softmax_sparse_attn_head,
+};
+pub use ds41_dspark::{
+    DS41_DSPARK_DRAFT_LEN, DS41_DSPARK_NUM_EXPERTS, DS41_DSPARK_TARGET_LAYERS, DS41_DSPARK_TOP_K,
+    DS41_DSPARK_WINDOW_SIZE, DS41_MTP_REQUIRED_TENSORS, DraftVerifyCommitOutcome,
+    Ds41DraftProposal, Ds41DsparkDrafter, Ds41DsparkPrefillReceipt, Ds41MtpLayerWeights,
+    draft_verify_commit, extract_dspark_main_hiddens, validate_ds41_mtp_binding,
+};
+pub use ds41_editor::{
+    AttachedDraftBinding, DS41_BACKBONE_EXPERTS, DS41_BACKBONE_LAYERS, DS41_BACKBONE_MIN_SURVIVING,
+    DS41_EXPERT_HIDDEN_DIM, DS41_EXPERT_INTERMEDIATE_DIM, DS41_MTP_MIN_SURVIVING,
+    DS41_ROUTED_PROJECTION_COUNT, DS41_TOTAL_ROUTED_SCALARS, DS41_TOTAL_SCHEMA_KEYS,
+    DonorExpertPayload, Ds41CheckedPatch, Ds41CommitReceipt, Ds41EditDraft, Ds41EditOp,
+    Ds41EditPatch, Ds41EditWorkspace, Ds41Inventory, EditEdgeKind, EditProjectionRole,
+    EditRequirements, EditTransactionPhase, EditableLayerState, EngramTableBinding,
+    LogicalExpertRecord, RebindConsumerSpec, ResidencyTarget, ResidencyTier, RouterPolicy,
+    SHARED_EXPERT_SENTINEL_ORIGIN_ID, SpliceAction, WorkspaceCrossLayerEdge,
+    canonical_engram_digests,
+};
+pub use ds41_prompt::{
+    DS41_ASSISTANT_STR, DS41_BOS_STR, DS41_DSML_CALLS_CLOSE, DS41_DSML_CALLS_OPEN,
+    DS41_DSML_INVOKE_CLOSE, DS41_DSML_INVOKE_OPEN_PREFIX, DS41_DSML_PARAM_CLOSE,
+    DS41_DSML_PARAM_OPEN_PREFIX, DS41_DSPARK_NOISE_TOKEN_ID, DS41_EOS_STR, DS41_IMAGE_STR,
+    DS41_REASONING_EFFORT_DEFAULT, DS41_REASONING_EFFORT_MAX, DS41_REASONING_EFFORT_MIN,
+    DS41_SYSTEM_STR, DS41_THINK_CLOSE_STR, DS41_THINK_OPEN_STR, DS41_USER_STR,
+    Ds41ByteFallbackTokenizer, Ds41ControlToken, Ds41EncodedPrompt, Ds41Message, Ds41PromptMode,
+    Ds41SpanTokenizer, Ds41SpecialTokenIds, Ds41ToolCall, Ds41UserPart, EncodedSpanKind,
+    EncodedSpanTrace, ReasoningEffort, encode_ds41_prompt, format_dsml_tool_calls,
+};
+pub use ds41_vision::{
+    DS41_ALIGNER_FOLD, DS41_ALIGNER_IN_DIM, DS41_LLM_HIDDEN_DIM, DS41_VIT_HIDDEN_DIM,
+    DS41_VIT_NUM_LAYERS, DS41_VIT_PATCH_SIZE, Ds41AlignerWeights, Ds41EncodedVisionSpan,
+    Ds41MultimodalBarrierOutput, Ds41VisionConfig, Ds41VisionEncoder, Ds41VisionSeparators,
+    Ds41VitLayerWeights, apply_2d_rope, apply_ds41_multimodal_barriers, gelu_unclamped,
+};
+pub use family_12_matrix::{
+    DS41_TENSOR_SIGNATURES, Family12MatrixRow, FamilyGroup12, detect_family_12,
+    evaluate_honest_readiness, family_12_matrix,
 };
 pub use family_auto_adapter::*;
 pub use gemma4_gguf::{
@@ -159,6 +459,15 @@ pub use qwen4_surgery::{
     ExpertLayerMask, Qwen4ComponentBreakdown, Qwen4ParityReport, Qwen4StrictPreflightReport,
     preflight_qwen4_gguf_strict, run_qwen4_mtp_verified_generation, validate_qwen4_trace_counts,
     verify_logical_vs_physical_qwen4_parity,
+};
+pub use segmented_quant_pool::{
+    BackingEngramPageRead, BackingSegmentRead, BatchCoalesceKey, BatchPhase, EngramPageKey,
+    EngramPageLease, EngramPagePool, ExpertTripleKey, ExpertTripleLease,
+    MAX_POOL_SHORT_READ_RETRIES, PoolLookaheadMode, PoolSlotState, QuantProjRole,
+    SegmentedBackingStore, SegmentedPoolMetrics, SegmentedQuantPool, SegmentedSlotKey,
+    SessionKvPool, ThreePoolBudgets, ThreePoolMemoryManager, TwoPhaseBatchCoordinator,
+    TwoPhaseBatchExecutor, TwoPhaseBatchRequest, TwoPhaseBatchResult, TwoPhasePreparedLeases,
+    VerifiedExpertTriplePayload,
 };
 pub use tensvode_engine_registry::PortableScalarBackend;
 pub use tensvode_kv_persist::{
@@ -638,16 +947,16 @@ impl EngineBuilder {
 }
 
 fn normalize_gguf_canonical_name(name: &str) -> String {
-    if let Some(rest) = name.strip_prefix("layers.") {
-        if let Some((idx, suffix)) = rest.split_once('.') {
-            let mapped = match suffix {
-                "attn_q.bias" => "attn.q_proj.bias",
-                "attn_k.bias" => "attn.k_proj.bias",
-                "attn_v.bias" => "attn.v_proj.bias",
-                other => other,
-            };
-            return format!("layers.{idx}.{mapped}");
-        }
+    if let Some(rest) = name.strip_prefix("layers.")
+        && let Some((idx, suffix)) = rest.split_once('.')
+    {
+        let mapped = match suffix {
+            "attn_q.bias" => "attn.q_proj.bias",
+            "attn_k.bias" => "attn.k_proj.bias",
+            "attn_v.bias" => "attn.v_proj.bias",
+            other => other,
+        };
+        return format!("layers.{idx}.{mapped}");
     }
     name.to_string()
 }

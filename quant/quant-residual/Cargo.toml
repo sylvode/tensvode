@@ -1,0 +1,16 @@
+[package]
+name = "tensvode-quant-residual"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-error.workspace = true
+tensvode-quant-core.workspace = true
+tensvode-quant-codec.workspace = true
+sha2.workspace = true

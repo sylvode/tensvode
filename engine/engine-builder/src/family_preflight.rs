@@ -517,18 +517,18 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
         out.warnings
             .extend(hc_gdn.degradation_notes.iter().cloned());
     }
-    if ctx.family == SupportedModelFamily::Qwen4Exp {
-        if let Some(reader) = ctx.gguf_reader {
-            let ple_audit = audit_qwen4_ple(
-                reader,
-                ctx.num_layers,
-                ctx.hidden_size,
-                hc_streams,
-                ctx.vocab_size,
-            );
-            for issue in &ple_audit.issues {
-                out.missing_tensors.push(issue.to_missing_entry());
-            }
+    if ctx.family == SupportedModelFamily::Qwen4Exp
+        && let Some(reader) = ctx.gguf_reader
+    {
+        let ple_audit = audit_qwen4_ple(
+            reader,
+            ctx.num_layers,
+            ctx.hidden_size,
+            hc_streams,
+            ctx.vocab_size,
+        );
+        for issue in &ple_audit.issues {
+            out.missing_tensors.push(issue.to_missing_entry());
         }
     }
 
@@ -539,22 +539,22 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
     let mut nemotron_any_mixer = false;
     let mut nemotron_any_moe = false;
 
-    if ctx.family == SupportedModelFamily::NemotronH {
-        if let Some(pat) = ctx.hybrid_pattern {
-            if !pat.is_empty() && pat.chars().count() != ctx.num_layers {
-                push_missing(
-                    &mut out.missing_tensors,
-                    "global",
-                    "hybrid_override_pattern",
-                    "hybrid_override_pattern",
-                    &format!(
-                        "pattern length {} != num_layers {}",
-                        pat.chars().count(),
-                        ctx.num_layers
-                    ),
-                );
-            }
-        }
+    if ctx.family == SupportedModelFamily::NemotronH
+        && let Some(pat) = ctx.hybrid_pattern
+        && !pat.is_empty()
+        && pat.chars().count() != ctx.num_layers
+    {
+        push_missing(
+            &mut out.missing_tensors,
+            "global",
+            "hybrid_override_pattern",
+            "hybrid_override_pattern",
+            &format!(
+                "pattern length {} != num_layers {}",
+                pat.chars().count(),
+                ctx.num_layers
+            ),
+        );
     }
 
     for l in 0..ctx.num_layers {
@@ -582,9 +582,13 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
 
         match ctx.family {
             SupportedModelFamily::Qwen2
+            | SupportedModelFamily::Qwen35
             | SupportedModelFamily::Llama3
             | SupportedModelFamily::Mistral
-            | SupportedModelFamily::Gemma3 => {
+            | SupportedModelFamily::Gemma4
+            | SupportedModelFamily::Gemma3
+            | SupportedModelFamily::HunYuanDense
+            | SupportedModelFamily::SenseNovaLoop => {
                 validate_standard_norms(
                     &tmap,
                     ctx.is_gguf,
@@ -605,6 +609,18 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
                     gqa_layers.insert(l);
                 }
                 let _ = validate_dense_ffn_layer(&tmap, ctx, l, &scope, &mut out.missing_tensors);
+            }
+            SupportedModelFamily::DeepSeekV41Flash => {
+                validate_ds41_layer(
+                    &tmap,
+                    ctx,
+                    l,
+                    &scope,
+                    &mut out.missing_tensors,
+                    &mut gqa_layers,
+                    &mut router_layers,
+                    &mut out.detected_expert_tensors,
+                );
             }
             SupportedModelFamily::Mixtral => {
                 validate_standard_norms(
@@ -1086,5 +1102,47 @@ fn validate_qwen4_layer(
         if ok {
             router_layers.insert(layer);
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_ds41_layer(
+    tmap: &TensorMap<'_>,
+    ctx: &PreflightContext<'_>,
+    layer: usize,
+    scope: &str,
+    missing: &mut Vec<String>,
+    gqa_layers: &mut BTreeSet<usize>,
+    router_layers: &mut BTreeSet<usize>,
+    expert_tensors: &mut usize,
+) {
+    let has_hc_attn = tmap.contains_key(format!("model.layers.{layer}.hc_attn_fn").as_str())
+        || tmap.contains_key(format!("blk.{layer}.hc_attn_fn.weight").as_str());
+    if !has_hc_attn {
+        validate_standard_norms(tmap, ctx.is_gguf, layer, ctx.hidden_size, scope, missing);
+    }
+    let has_ds41_attn = tmap
+        .contains_key(format!("model.layers.{layer}.self_attn.wq.weight").as_str())
+        || tmap.contains_key(format!("blk.{layer}.attn_wq.weight").as_str());
+    if has_ds41_attn
+        || validate_gqa_attention_layer(
+            tmap,
+            ctx,
+            layer,
+            &format!("model.layers.{layer}.self_attn"),
+            scope,
+            missing,
+        )
+    {
+        gqa_layers.insert(layer);
+    }
+    let (ok, cnt) = if ctx.is_gguf {
+        validate_gguf_moe_layer(tmap, ctx, layer, false, scope, missing)
+    } else {
+        validate_st_moe_layer(tmap, ctx, layer, StMoeNaming::StandardMlp, scope, missing)
+    };
+    *expert_tensors += cnt;
+    if ok {
+        router_layers.insert(layer);
     }
 }

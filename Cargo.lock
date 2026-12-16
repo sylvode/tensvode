@@ -827,6 +827,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -838,6 +839,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-ir",
 ]
 
 [[package]]
@@ -857,6 +859,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -878,6 +881,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -889,6 +893,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -900,6 +905,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -1036,6 +1042,9 @@ dependencies = [
 name = "tensvode-cli-core"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-cli-bench",
  "tensvode-cli-infer",
  "tensvode-cli-inspect",
@@ -1048,15 +1057,22 @@ dependencies = [
  "tensvode-engine-builder",
  "tensvode-engine-plan",
  "tensvode-engine-sdk",
+ "tensvode-loader-gguf",
  "tensvode-model-core",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-quant-bench",
+ "tensvode-quant-pack",
 ]
 
 [[package]]
 name = "tensvode-cli-infer"
 version = "0.3.0"
 dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-core-config",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1067,6 +1083,7 @@ dependencies = [
  "tensvode-engine-sdk",
  "tensvode-model-head",
  "tensvode-model-ir",
+ "tensvode-quant-ir",
  "tensvode-runtime-lifecycle",
  "tensvode-runtime-request",
 ]
@@ -1245,6 +1262,7 @@ dependencies = [
  "tensvode-core-types",
  "tensvode-cpu-scalar",
  "tensvode-cpu-simd",
+ "tensvode-quant-codec",
 ]
 
 [[package]]
@@ -1379,9 +1397,11 @@ dependencies = [
 name = "tensvode-cuda-kernels"
 version = "0.3.0"
 dependencies = [
+ "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-cuda-device",
+ "tensvode-quant-codec",
 ]
 
 [[package]]
@@ -1773,6 +1793,7 @@ version = "0.3.0"
 dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -1858,6 +1879,8 @@ dependencies = [
 name = "tensvode-engine-builder"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tensvode-backend-core",
  "tensvode-backend-dispatch",
  "tensvode-cann-core",
@@ -1888,6 +1911,9 @@ dependencies = [
  "tensvode-model-ir",
  "tensvode-model-linear",
  "tensvode-model-registry",
+ "tensvode-quant-lowering",
+ "tensvode-quant-ops",
+ "tensvode-quant-pack",
  "tensvode-runtime-core",
  "tensvode-runtime-lifecycle",
 ]
@@ -1974,6 +2000,10 @@ dependencies = [
 name = "tensvode-engine-sdk"
 version = "0.3.0"
 dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-engine-builder",
@@ -1983,6 +2013,8 @@ dependencies = [
  "tensvode-model-config",
  "tensvode-model-core",
  "tensvode-model-ir",
+ "tensvode-quant-ir",
+ "tensvode-runtime-lifecycle",
  "tensvode-runtime-request",
 ]
 
@@ -2022,6 +2054,7 @@ dependencies = [
  "tensvode-core-shape",
  "tensvode-core-types",
  "tensvode-loader-layout",
+ "tensvode-quant-pack",
 ]
 
 [[package]]
@@ -2041,6 +2074,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-recovery",
 ]
 
 [[package]]
@@ -2050,6 +2084,7 @@ dependencies = [
  "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-calibration",
 ]
 
 [[package]]
@@ -2189,6 +2224,7 @@ dependencies = [
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-model-ir",
+ "tensvode-quant-core",
 ]
 
 [[package]]
@@ -2256,6 +2292,7 @@ dependencies = [
 name = "tensvode-kv-simd"
 version = "0.3.0"
 dependencies = [
+ "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-kv-core",
@@ -2493,9 +2530,11 @@ dependencies = [
  "objc2",
  "objc2-foundation",
  "objc2-metal",
+ "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-metal-device",
+ "tensvode-quant-codec",
 ]
 
 [[package]]
@@ -2822,6 +2861,180 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensvode-quant-bench"
+version = "0.3.0"
+dependencies = [
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-device",
+ "tensvode-core-error",
+ "tensvode-quant-calibration",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+ "tensvode-quant-lowering",
+ "tensvode-quant-ops",
+ "tensvode-quant-pack",
+ "tensvode-quant-planner",
+ "tensvode-quant-recovery",
+]
+
+[[package]]
+name = "tensvode-quant-calibration"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+ "tensvode-quant-ops",
+]
+
+[[package]]
+name = "tensvode-quant-codec"
+version = "0.3.0"
+dependencies = [
+ "half",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+]
+
+[[package]]
+name = "tensvode-quant-core"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+]
+
+[[package]]
+name = "tensvode-quant-ir"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+]
+
+[[package]]
+name = "tensvode-quant-lowering"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-device",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+ "tensvode-quant-planner",
+]
+
+[[package]]
+name = "tensvode-quant-ops"
+version = "0.3.0"
+dependencies = [
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-codec",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+ "tensvode-quant-residual",
+ "tensvode-quant-transform",
+ "tensvode-quant-vector",
+]
+
+[[package]]
+name = "tensvode-quant-pack"
+version = "0.3.0"
+dependencies = [
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-codec",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+]
+
+[[package]]
+name = "tensvode-quant-planner"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-backend-device",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+]
+
+[[package]]
+name = "tensvode-quant-recovery"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-calibration",
+ "tensvode-quant-codec",
+ "tensvode-quant-core",
+ "tensvode-quant-ir",
+ "tensvode-quant-ops",
+ "tensvode-quant-pack",
+]
+
+[[package]]
+name = "tensvode-quant-residual"
+version = "0.3.0"
+dependencies = [
+ "sha2",
+ "tensvode-core-error",
+ "tensvode-quant-codec",
+ "tensvode-quant-core",
+]
+
+[[package]]
+name = "tensvode-quant-transform"
+version = "0.3.0"
+dependencies = [
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "sha2",
+ "tensvode-core-error",
+ "tensvode-quant-core",
+]
+
+[[package]]
+name = "tensvode-quant-vector"
+version = "0.3.0"
+dependencies = [
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "sha2",
+ "tensvode-core-dtype",
+ "tensvode-core-error",
+ "tensvode-quant-codec",
+ "tensvode-quant-core",
+]
+
+[[package]]
 name = "tensvode-runtime-admission"
 version = "0.3.0"
 dependencies = [
@@ -2906,6 +3119,7 @@ dependencies = [
  "tensvode-backend-memory",
  "tensvode-core-error",
  "tensvode-core-types",
+ "tensvode-quant-ir",
  "tensvode-runtime-cancel",
  "tensvode-runtime-core",
 ]
@@ -3068,6 +3282,9 @@ dependencies = [
 name = "tensvode-trainer-checkpoint"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "tensvode-core-dtype",
  "tensvode-core-error",
  "tensvode-core-types",
  "tensvode-optimizer-state",
@@ -3078,6 +3295,8 @@ dependencies = [
 name = "tensvode-trainer-cli"
 version = "0.3.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tensvode-autodiff-core",
  "tensvode-autodiff-tape",
  "tensvode-backend-core",
@@ -3106,6 +3325,7 @@ dependencies = [
  "tensvode-engine-plan",
  "tensvode-engine-sdk",
  "tensvode-export-core",
+ "tensvode-export-layout",
  "tensvode-export-manifest",
  "tensvode-export-safetensors",
  "tensvode-export-verify",
@@ -3127,6 +3347,7 @@ dependencies = [
  "tensvode-optimizer-core",
  "tensvode-optimizer-schedule",
  "tensvode-optimizer-state",
+ "tensvode-quant-recovery",
  "tensvode-trainer-amp",
  "tensvode-trainer-checkpoint",
  "tensvode-trainer-config",
@@ -3189,6 +3410,7 @@ dependencies = [
  "tensvode-optimizer-core",
  "tensvode-optimizer-schedule",
  "tensvode-optimizer-state",
+ "tensvode-quant-recovery",
  "tensvode-trainer-amp",
  "tensvode-trainer-checkpoint",
  "tensvode-trainer-config",

@@ -2,6 +2,10 @@
 //! sharing the exact `engine-ffi` 64-bit generational `TvHandle` & drain contract with full
 //! host-side testability and 1-to-1 `Java_org_sylvode_tensvode_TensvodeSession_*` JNI exports.
 
+pub mod quant_pressure;
+
+pub use quant_pressure::{AndroidQuantPressureAdapter, to_android_trim_tier};
+
 use std::ffi::{CString, c_char, c_void};
 
 use tensvode_core_error::CoreResult;

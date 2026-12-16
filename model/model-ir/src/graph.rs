@@ -12,6 +12,7 @@ use tensvode_model_config::loop_models::GenericModelFamily;
 
 use crate::TV_COMPOSE_SCHEMA_V1;
 use crate::canonical::canonical_doc_sha256;
+use crate::port_quant::{PortQuantSemantics, check_port_d08_compose, check_port_d08_quant};
 
 /// Superset model family identifier covering every Tensvode production and reference family (`F27`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -19,6 +20,7 @@ pub enum ComposeFamilyId {
     Generic(GenericModelFamily),
     MicroSecHybrid,
     DeepSeekMla,
+    DeepSeekV41Flash,
     ModernBert,
     Qwen4Reference,
     Qwen4Production,
@@ -36,6 +38,7 @@ impl ComposeFamilyId {
             Self::Generic(g) => format!("generic:{g:?}"),
             Self::MicroSecHybrid => "micro_sec_hybrid".to_string(),
             Self::DeepSeekMla => "deepseek_mla".to_string(),
+            Self::DeepSeekV41Flash => "deepseek_v41_flash".to_string(),
             Self::ModernBert => "modernbert".to_string(),
             Self::Qwen4Reference => "qwen4_reference".to_string(),
             Self::Qwen4Production => "qwen4_production".to_string(),
@@ -52,6 +55,9 @@ impl ComposeFamilyId {
         match s.trim().to_ascii_lowercase().as_str() {
             "micro_sec_hybrid" | "tv-micro-sec-hybrid" => Self::MicroSecHybrid,
             "deepseek_mla" | "deepseek_v3" => Self::DeepSeekMla,
+            "deepseek_v41_flash" | "deepseek_v4_1_flash" | "deepseek-v4.1-flash" | "ds41_flash" => {
+                Self::DeepSeekV41Flash
+            }
             "modernbert" => Self::ModernBert,
             "qwen4_reference" | "qwen4_hybrid" => Self::Qwen4Reference,
             "qwen4_production" | "qwen4exp" => Self::Qwen4Production,
@@ -170,7 +176,52 @@ pub struct PortSpec {
 }
 
 impl PortSpec {
-    /// Checks semantic compatibility between a producer output port and consumer input port.
+    /// Parses structured D08 quantization semantics carried by [`Self::quant_scale`].
+    pub fn quant_semantics(&self) -> CoreResult<PortQuantSemantics> {
+        PortQuantSemantics::parse(self.quant_scale.as_deref())
+    }
+
+    /// Returns a copy of this port with structured D08 quantization semantics encoded canonically.
+    pub fn with_quant_semantics(mut self, sem: &PortQuantSemantics) -> CoreResult<Self> {
+        self.quant_scale = sem.encode()?;
+        Ok(self)
+    }
+
+    /// Attaches or updates the D08 activation quantization protocol on this port.
+    pub fn with_activation_protocol(self, protocol: impl Into<String>) -> CoreResult<Self> {
+        let mut sem = self.quant_semantics()?;
+        sem.activation_protocol = Some(protocol.into());
+        self.with_quant_semantics(&sem)
+    }
+
+    /// Attaches or updates the D08 unfolded paired channel-scale identifier on this port.
+    pub fn with_unfolded_paired_scale(self, scale_id: impl Into<String>) -> CoreResult<Self> {
+        let mut sem = self.quant_semantics()?;
+        sem.unfolded_paired_scale = Some(scale_id.into());
+        self.with_quant_semantics(&sem)
+    }
+
+    /// Attaches or updates the D08 orthogonal Hadamard rotation domain identifier on this port.
+    pub fn with_hadamard_domain(self, domain_id: impl Into<String>) -> CoreResult<Self> {
+        let mut sem = self.quant_semantics()?;
+        sem.hadamard_domain = Some(domain_id.into());
+        self.with_quant_semantics(&sem)
+    }
+
+    /// Enforces all 5 D08 quantized port dimensions (`device`, `layout`, `activation_protocol`,
+    /// `unfolded_paired_scale`, `hadamard_domain`) alongside base dtype/shape/tag/norm/pos checks,
+    /// returning `QuantErrorCode::DomainMismatch` (exit 54) on mismatch.
+    pub fn check_quant_port_compatible(
+        &self,
+        expected: &PortSpec,
+        context: &str,
+    ) -> CoreResult<()> {
+        check_port_d08_quant(self, expected, context)
+    }
+
+    /// Checks semantic compatibility between a producer output port and consumer input port,
+    /// including all 5 D08 dimensions (`device`, `layout`, `activation_protocol`,
+    /// `unfolded_paired_scale`, `hadamard_domain`).
     pub fn check_compatible(
         &self,
         expected: &PortSpec,
@@ -209,21 +260,21 @@ impl PortSpec {
             )));
         }
         for (a, b) in self.shape.iter().zip(expected.shape.iter()) {
-            if let (DimExpr::Static(sa), DimExpr::Static(sb)) = (a, b) {
-                if sa != sb {
-                    return Err(CoreError::compose(ComposeDiagnostic::new(
-                        ComposeErrorCode::PortSemantics,
-                        graph_digest,
-                        Some(node_or_region.to_string()),
-                        Some(port_name.to_string()),
-                        format!("static dim {sb}"),
-                        format!("static dim {sa}"),
-                        "insert an explicit projection bridge matching hidden dimensions",
-                    )));
-                }
+            if let (DimExpr::Static(sa), DimExpr::Static(sb)) = (a, b)
+                && sa != sb
+            {
+                return Err(CoreError::compose(ComposeDiagnostic::new(
+                    ComposeErrorCode::PortSemantics,
+                    graph_digest,
+                    Some(node_or_region.to_string()),
+                    Some(port_name.to_string()),
+                    format!("static dim {sb}"),
+                    format!("static dim {sa}"),
+                    "insert an explicit projection bridge matching hidden dimensions",
+                )));
             }
         }
-        Ok(())
+        check_port_d08_compose(self, expected, graph_digest, node_or_region, port_name)
     }
 
     #[must_use]
@@ -826,6 +877,7 @@ impl GraphSpec {
                 "BF16" => DType::BF16,
                 "FP8E4M3" => DType::FP8E4M3,
                 "FP8E5M2" => DType::FP8E5M2,
+                "FP8E8M0" | "F8_E8M0" | "UE8M0" => DType::FP8E8M0,
                 "INT8" => DType::INT8,
                 "INT32" => DType::INT32,
                 _ => return Err(CoreError::Config("unknown dtype in GraphSpec port JSON")),
@@ -880,6 +932,17 @@ impl GraphSpec {
                 "PostMixNorm" => NormStage::PostMixNorm,
                 _ => NormStage::Unnormalized,
             };
+            let mut quant_sem =
+                PortQuantSemantics::parse(v.get("quant_scale").and_then(DocValue::as_str))?;
+            if let Some(act) = v.get("activation_protocol").and_then(DocValue::as_str) {
+                quant_sem.activation_protocol = Some(act.to_string());
+            }
+            if let Some(ups) = v.get("unfolded_paired_scale").and_then(DocValue::as_str) {
+                quant_sem.unfolded_paired_scale = Some(ups.to_string());
+            }
+            if let Some(had) = v.get("hadamard_domain").and_then(DocValue::as_str) {
+                quant_sem.hadamard_domain = Some(had.to_string());
+            }
             Ok(PortSpec {
                 dtype,
                 shape,
@@ -896,10 +959,7 @@ impl GraphSpec {
                 semantic_tag,
                 pos_encoding: PosEncodingSpec::None,
                 norm_stage,
-                quant_scale: v
-                    .get("quant_scale")
-                    .and_then(DocValue::as_str)
-                    .map(ToOwned::to_owned),
+                quant_scale: quant_sem.encode()?,
             })
         };
         let parse_port_map =

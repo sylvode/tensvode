@@ -1,0 +1,327 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tensvode:quant:tv-ds-profile:v1",
+  "title": "DeepSeek-V4.1 Mixed-Precision Quantization Profile (tv-ds-profile/v1)",
+  "description": "Schema for R1-R6 quantization policy profiles covering tv.ds_ih4_swar_v1, tv.ds_pair_v1, activation protocols (a16 / a8_hadamard), residency modes A-D, and production vs research release scopes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "family",
+    "candidate",
+    "source",
+    "editable_roles",
+    "other_roles",
+    "codec",
+    "rates_bpw",
+    "hadamard_block",
+    "activation",
+    "residency",
+    "constraints",
+    "release_scope"
+  ],
+  "properties": {
+    "schema": {
+      "type": "string",
+      "const": "tv-ds-profile/v1"
+    },
+    "family": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "candidate": {
+      "type": "string",
+      "enum": [
+        "R1",
+        "R2",
+        "R3",
+        "R4",
+        "R5",
+        "R6"
+      ],
+      "description": "R1 lossless native repack, R2 fixed 4-bit control, R3 production mixed-precision, R4 1.15 bpw research, R5 1.00 bpw research, R6 transactional edit/recovery candidate."
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^(?!/)(?!.*\\\\)(?!~)(?![A-Za-z]:)[^\\x00-\\x1f\\x7f]+$"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 1024
+    },
+    "editable_roles": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "routed.gate",
+          "routed.up",
+          "routed.down",
+          "shared.gate",
+          "shared.up",
+          "shared.down",
+          "mtp.routed.gate",
+          "mtp.routed.up",
+          "mtp.routed.down"
+        ]
+      }
+    },
+    "other_roles": {
+      "type": "string",
+      "enum": [
+        "preserve_source",
+        "freeze_native"
+      ]
+    },
+    "codec": {
+      "$ref": "#/$defs/codecId"
+    },
+    "comparison_codec": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/codecId"
+        }
+      ],
+      "description": "Optional head-to-head E01 comparison codec (e.g. tv.ds_pair_v1 alongside tv.ds_ih4_swar_v1)."
+    },
+    "rates_bpw": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 9,
+      "uniqueItems": true,
+      "items": {
+        "type": "number",
+        "enum": [
+          0.5,
+          1.0,
+          1.5,
+          2.0,
+          2.5,
+          3.0,
+          3.5,
+          4.0,
+          4.5
+        ]
+      }
+    },
+    "hadamard_block": {
+      "type": "integer",
+      "enum": [
+        0,
+        64,
+        128,
+        256
+      ],
+      "description": "Block Walsh-Hadamard rotation size (0 when disabled for native R1)."
+    },
+    "hadamard_order": {
+      "type": "string",
+      "enum": [
+        "signs_then_hadamard.v1",
+        "hadamard_then_signs.v1"
+      ]
+    },
+    "index_bpw_ceiling": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "numerator",
+        "denominator"
+      ],
+      "properties": {
+        "numerator": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 1600
+        },
+        "denominator": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "description": "Exact rational upper bound on nominal index/lattice bits per scalar (e.g. 115/100 for 1.15 bpw)."
+    },
+    "activation": {
+      "type": "string",
+      "enum": [
+        "native_fp8_ue8m0",
+        "a16",
+        "a8_hadamard"
+      ]
+    },
+    "residency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "engram",
+        "engram_page_bytes",
+        "routed",
+        "kv"
+      ],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": [
+            "A",
+            "B",
+            "C",
+            "D"
+          ],
+          "description": "Residency mode: A bounded reference, B Engram SSD + routed resident, C Engram SSD + routed SSD stream/hybrid, D Mode C + paged SSD KV."
+        },
+        "engram": {
+          "type": "string",
+          "enum": [
+            "resident",
+            "ssd"
+          ]
+        },
+        "engram_page_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        },
+        "routed": {
+          "type": "string",
+          "enum": [
+            "resident",
+            "ssd_stream",
+            "hybrid_hot_resident"
+          ]
+        },
+        "kv": {
+          "type": "string",
+          "enum": [
+            "resident",
+            "ssd_paged"
+          ]
+        },
+        "expert_pool_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "engram_leaf_table_resident": {
+          "type": "boolean"
+        }
+      }
+    },
+    "constraints": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "preserve_router_k",
+        "allow_requantize"
+      ],
+      "properties": {
+        "preserve_router_k": {
+          "type": "boolean"
+        },
+        "allow_requantize": {
+          "type": "boolean"
+        },
+        "preserve_shared_experts": {
+          "type": "boolean"
+        },
+        "preserve_engram_dense_proj": {
+          "type": "boolean"
+        },
+        "cold_expert_prior": {
+          "type": "string",
+          "enum": [
+            "layer_p90_conservative"
+          ]
+        },
+        "allow_low_rank_correction": {
+          "type": "boolean"
+        },
+        "max_correction_rank": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 512
+        }
+      }
+    },
+    "quality_gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "delta_nll_ci95_ub",
+        "code_exec_drop_pp"
+      ],
+      "properties": {
+        "delta_nll_ci95_ub": {
+          "type": "number",
+          "minimum": 0
+        },
+        "code_exec_drop_pp": {
+          "type": "number",
+          "minimum": 0
+        },
+        "main_task_drop_pp": {
+          "type": "number",
+          "minimum": 0
+        },
+        "bootstrap_resamples": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 100000
+        },
+        "enforced_for_release": {
+          "type": "boolean"
+        }
+      }
+    },
+    "release_scope": {
+      "type": "string",
+      "enum": [
+        "production",
+        "research"
+      ]
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "candidate": {
+            "enum": [
+              "R4",
+              "R5"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "release_scope": {
+            "const": "research"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "codecId": {
+      "type": "string",
+      "enum": [
+        "tv.ds_mxfp4_v1",
+        "tv.sym_int4_v1",
+        "ggml.q4_k_v1",
+        "tv.ds_ih4_swar_v1",
+        "tv.ds_pair_v1"
+      ]
+    }
+  }
+}

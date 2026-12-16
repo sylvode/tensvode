@@ -1,23 +1,54 @@
 //! `tensvode-cuda-kernels` -- Embedded SM70+ PTX 7.8 / 8.x kernel modules, occupancy estimator, and
 //! Volta (`SM70` synchronous shared-memory) vs Ampere/Hopper/Blackwell (`SM80+` / `SM100`) pipeline selector.
 
+#[allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
 pub mod cuda_device_receipt;
+pub mod cuda_ds_quant_src;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_gemma4;
 pub mod cuda_gemma4_src;
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_gguf_batch;
 pub mod cuda_gguf_batch_src;
 pub mod cuda_gguf_dp4a_src;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_gguf_kquant;
 pub mod cuda_gguf_kquant_src;
 pub mod cuda_gguf_prefill;
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_inkling2;
 pub mod cuda_inkling2_src;
 pub mod cuda_inkling2_tap;
+#[allow(clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_quant_fa;
+pub mod cuda_quant_provider;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_qwen35_dense;
 pub mod cuda_qwen35_src;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_qwen4;
 pub mod cuda_qwen4_src;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_resident;
 pub mod cuda_resident_1m;
 pub mod cuda_resident_prefill;
@@ -25,10 +56,17 @@ pub mod cuda_resident_prefill_src;
 pub mod cuda_resident_quant;
 pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;
+#[allow(
+    clippy::manual_is_multiple_of,
+    clippy::chunks_exact_to_as_chunks,
+    clippy::collapsible_if
+)]
 pub mod cuda_resident_tp;
 pub mod cuda_sm100_nvfp4_tcgen05_src;
 pub mod cuda_sm90_fp8_wgmma_src;
+#[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_sm90_sm100_tc;
+#[allow(clippy::manual_is_multiple_of)]
 pub mod cuda_train_bwd;
 pub mod cuda_train_bwd_src;
 pub mod cuda_train_qlora;
@@ -38,6 +76,12 @@ pub use cuda_device_receipt::{
     CudaReceiptExpectation, CudaStepControlCoordinator, CudaStepControlFrame,
     StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
     precision_supported_on_sm, verify_cuda_receipt_authentic,
+};
+pub use cuda_ds_quant_src::{
+    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_IQ2_S_GEMV_SOURCE,
+    CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE, DsQuantCudaKernelSpec,
+    ds_quant_cuda_catalog, find_ds_quant_cuda_kernel, verify_cuda_ih4_zero_shared_lut,
+    verify_cuda_nvrtc_header_free, verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
 };
 pub use cuda_gemma4::{
     CUDA_GEMMA4_MAX_PREFILL_BATCH, CudaGemma4ArchParams, CudaGemma4Config, CudaGemma4LayerUpload,
@@ -61,6 +105,13 @@ pub use cuda_quant_fa::{
     CUDA_SRC_FLASH_ATTN3_GQA_QUANT_KV, CUDA_SRC_FP8_NVFP4_TENSORCORE, CUDA_SRC_KQUANT_MOE_GEMV,
     CudaDeviceExpertMap, CudaExpertKey, CudaQuantKernelSpec, CudaSlotBinding,
     cuda_quant_fa_kernel_catalog, validate_ptx_module,
+};
+pub use cuda_quant_provider::{
+    CudaEventLeaseHandle, CudaEventLeaseTracker, CudaPairExecutionTier, CudaQuantDispatchDecision,
+    CudaQuantDispatchRequest, FORMAT_GGML_NVFP4_G64, FORMAT_TV_NVFP4_G16_BLACKWELL,
+    HOPPER_TMA_MIN_ALIGN_BYTES, HOPPER_TMA_SWIZZLE_128B, Nvfp4ExecutionTarget, Nvfp4WireFormat,
+    classify_cuda_pair_tier, select_cuda_quant_dispatch, validate_hopper_tma_alignment,
+    validate_nvfp4_dispatch_format,
 };
 pub use cuda_qwen4::{
     CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload,

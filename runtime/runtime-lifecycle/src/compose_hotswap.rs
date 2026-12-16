@@ -436,21 +436,21 @@ impl<T> HotSwapOverlayManager<T> {
             req.plan_digest,
             req.expires_at_unix
         );
-        if let Some(ref idem_key) = req.idempotency_key {
-            if let Some(prev) = guard.stage_idempotency.get(idem_key) {
-                if prev.payload_fingerprint == payload_fp {
-                    return Ok(prev.token.clone());
-                }
-                return Err(CoreError::compose(ComposeDiagnostic::new(
-                    ComposeErrorCode::StaleSnapshot,
-                    &guard.active.overlay_sha256,
-                    Some(idem_key.clone()),
-                    Some("idempotency_key".to_string()),
-                    prev.payload_fingerprint.clone(),
-                    payload_fp,
-                    "idempotency_key already bound to a different payload; use a fresh key",
-                )));
+        if let Some(ref idem_key) = req.idempotency_key
+            && let Some(prev) = guard.stage_idempotency.get(idem_key)
+        {
+            if prev.payload_fingerprint == payload_fp {
+                return Ok(prev.token.clone());
             }
+            return Err(CoreError::compose(ComposeDiagnostic::new(
+                ComposeErrorCode::StaleSnapshot,
+                &guard.active.overlay_sha256,
+                Some(idem_key.clone()),
+                Some("idempotency_key".to_string()),
+                prev.payload_fingerprint.clone(),
+                payload_fp,
+                "idempotency_key already bound to a different payload; use a fresh key",
+            )));
         }
 
         let gen_base = guard.active.generation;
@@ -776,13 +776,12 @@ impl<T> HotSwapOverlayManager<T> {
             .inner
             .write()
             .map_err(|_| CoreError::HandlePoisoned("HotSwapOverlayManager write lock poisoned"))?;
-        if let Some(key) = idempotency_key {
-            if let Some(&gen_done) = guard.applied_idempotency_keys.get(key) {
-                if gen_done == guard.active.generation {
-                    drop(guard);
-                    return self.status();
-                }
-            }
+        if let Some(key) = idempotency_key
+            && let Some(&gen_done) = guard.applied_idempotency_keys.get(key)
+            && gen_done == guard.active.generation
+        {
+            drop(guard);
+            return self.status();
         }
         if guard.active.generation != expected_generation {
             return Err(CoreError::compose(ComposeDiagnostic::new(

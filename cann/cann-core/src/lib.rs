@@ -8,6 +8,11 @@ pub mod acl_ffi;
 pub mod ascend_c_kernels;
 pub mod cann_device;
 pub mod cann_memory;
+pub mod quant_subset;
+
+pub use quant_subset::{
+    AclStreamSyncReceipt, CannQuantGateReport, CannQuantSubsetDispatcher, CannQuantSubsetOutcome,
+};
 
 pub use acl_ffi::{
     ACL_HBM_MEM, ACL_MEM_MALLOC_HUGE_FIRST, ACL_MEMCPY_DEVICE_TO_DEVICE, ACL_MEMCPY_DEVICE_TO_HOST,
@@ -84,10 +89,10 @@ impl CannBackendHandle {
     /// Probes `DynamicAscendClDriver::open_system_or_env()` at runtime without any compile-time CANN SDK.
     #[must_use]
     pub fn new_ascend910b2() -> Self {
-        if let Ok(drv) = DynamicAscendClDriver::open_system_or_env() {
-            if let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0) {
-                return handle;
-            }
+        if let Ok(drv) = DynamicAscendClDriver::open_system_or_env()
+            && let Ok(handle) = Self::try_from_dynamic_driver(Arc::new(drv), 0)
+        {
+            return handle;
         }
         let probe = probe_host_cann_runtime();
         let driver_ready = probe.is_runtime_ready();
@@ -277,8 +282,10 @@ impl CannBackendHandle {
 
     fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
         bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     }
 
@@ -392,7 +399,7 @@ impl ComputeBackend for CannBackendHandle {
     ) -> CoreResult<Vec<f32>> {
         self.ensure_ready()?;
         ctx.notify_op(LogicalOpKind::RmsNorm, &[1, 2], 3)?;
-        if hidden == 0 || x.len() % hidden != 0 || weight.len() != hidden {
+        if hidden == 0 || !x.len().is_multiple_of(hidden) || weight.len() != hidden {
             return Err(CoreError::InvalidLayout(
                 "CANN rmsnorm_f32 dimension mismatch",
             ));

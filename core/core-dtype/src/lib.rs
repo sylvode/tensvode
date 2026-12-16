@@ -11,6 +11,8 @@ pub enum DType {
     BF16,
     FP8E4M3,
     FP8E5M2,
+    /// Unsigned power-of-two exponent-only scale (`F8_E8M0` / `UE8M0`): `0..=254` encodes `2^(u-127)`, `255` is `NaN`.
+    FP8E8M0,
     INT8,
     INT32,
 }
@@ -21,7 +23,7 @@ impl DType {
         match self {
             Self::FP32 | Self::INT32 => 4,
             Self::FP16 | Self::BF16 => 2,
-            Self::FP8E4M3 | Self::FP8E5M2 | Self::INT8 => 1,
+            Self::FP8E4M3 | Self::FP8E5M2 | Self::FP8E8M0 | Self::INT8 => 1,
         }
     }
 
@@ -43,6 +45,7 @@ impl DType {
             Self::BF16 => "BF16",
             Self::FP8E4M3 => "F8_E4M3",
             Self::FP8E5M2 => "F8_E5M2",
+            Self::FP8E8M0 => "F8_E8M0",
             Self::INT8 => "I8",
             Self::INT32 => "I32",
         }
@@ -56,6 +59,7 @@ impl DType {
             "BF16" => Some(Self::BF16),
             "F8_E4M3" => Some(Self::FP8E4M3),
             "F8_E5M2" => Some(Self::FP8E5M2),
+            "F8_E8M0" => Some(Self::FP8E8M0),
             "I8" => Some(Self::INT8),
             "I32" => Some(Self::INT32),
             _ => None,
@@ -163,7 +167,7 @@ pub fn encode_f32_to_bf16_le_bytes(values: &[f32]) -> Vec<u8> {
     out
 }
 
-/// Converts OCP `FP8 E4M3` (bias 7, no Inf, `0x7F`/`0xFF` = NaN, max finite `±448.0`) to `f32`.
+/// Converts OCP `FP8 E4M3FN` (bias 7, no Inf, `0x7F`/`0xFF` = NaN, max finite `±448.0`) to `f32`.
 #[must_use]
 pub fn fp8_e4m3_to_f32(byte: u8) -> f32 {
     let sign = if (byte & 0x80) != 0 {
@@ -185,42 +189,65 @@ pub fn fp8_e4m3_to_f32(byte: u8) -> f32 {
     sign * (1.0 + f32::from(mant) / 8.0) * 2.0_f32.powi(i32::from(exp) - 7)
 }
 
-/// Converts `f32` to saturating OCP `FP8 E4M3` byte.
+/// Converts `f32` to OCP `FP8 E4M3FN` using exact single-step bit-level round-to-nearest-even (RNE).
+///
+/// When `saturate` is `true`, overflows and `±Inf` clamp to `±448.0` (`0x7E`/`0xFE`);
+/// when `saturate` is `false`, overflows and `±Inf` produce `NaN` (`0x7F`/`0xFF`).
 #[must_use]
-pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
-    if val.is_nan() {
-        return 0x7f;
+pub fn f32_to_fp8_e4m3_rne(val: f32, saturate: bool) -> u8 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 31) as u8) << 7;
+    let exp32 = ((bits >> 23) & 0xff) as i32;
+    let mant32 = bits & 0x007f_ffff;
+    if exp32 == 0xff {
+        if mant32 != 0 {
+            return sign | 0x7f;
+        }
+        return if saturate { sign | 0x7e } else { sign | 0x7f };
     }
-    let sign = if val.is_sign_negative() {
-        0x80_u8
-    } else {
-        0x00_u8
-    };
-    let abs_v = val.abs();
-    if abs_v == 0.0 {
+    if exp32 == 0 {
+        // Zero and IEEE-754 f32 subnormals (|v| < 2^-126 << 2^-10) round to signed zero.
         return sign;
     }
-    if abs_v >= 448.0 {
-        return sign | 0x7e;
+    let unbiased = exp32 - 127;
+    if unbiased < -10 {
+        return sign;
     }
-    let min_normal = 2.0_f32.powi(-6);
-    if abs_v < min_normal {
-        let sub = (abs_v / (2.0_f32.powi(-9))).round().clamp(0.0, 7.0) as u8;
-        return sign | sub;
+    if unbiased < -6 {
+        // Subnormal E4M3FN range: steps of 2^-9, midpoint to 1*2^-9 is 2^-10.
+        let sig = 0x0080_0000_u32 | mant32;
+        let shift = (14 - unbiased) as u32; // in 21..=24
+        let q = sig >> shift;
+        let guard_bit = 1_u32 << (shift - 1);
+        let guard = (sig & guard_bit) != 0;
+        let sticky = (sig & (guard_bit - 1)) != 0;
+        let round_up = guard && (sticky || (q & 1) != 0);
+        let q_rounded = q + u32::from(round_up);
+        if q_rounded >= 8 {
+            return sign | (1_u8 << 3);
+        }
+        return sign | (q_rounded as u8);
     }
-    let e = abs_v.log2().floor() as i32;
-    let biased = (e + 7).clamp(1, 15);
-    let norm = abs_v / 2.0_f32.powi(biased - 7) - 1.0;
-    let mut m = (norm * 8.0).round() as i32;
-    let mut exp_out = biased;
-    if m >= 8 {
-        m = 0;
+    let mut exp_out = unbiased + 7;
+    let guard = (mant32 & (1_u32 << 19)) != 0;
+    let sticky = (mant32 & ((1_u32 << 19) - 1)) != 0;
+    let lsb = ((mant32 >> 20) & 1) != 0;
+    let round_up = guard && (sticky || lsb);
+    let mut mant_out = (mant32 >> 20) + u32::from(round_up);
+    if mant_out >= 8 {
+        mant_out = 0;
         exp_out += 1;
     }
-    if exp_out > 15 || (exp_out == 15 && m >= 7) {
-        return sign | 0x7e;
+    if exp_out > 15 || (exp_out == 15 && mant_out >= 7) {
+        return if saturate { sign | 0x7e } else { sign | 0x7f };
     }
-    sign | ((exp_out as u8) << 3) | (m as u8 & 0x07)
+    sign | ((exp_out as u8) << 3) | (mant_out as u8)
+}
+
+/// Converts `f32` to saturating OCP `FP8 E4M3FN` byte via exact single-step bit-level RNE.
+#[must_use]
+pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
+    f32_to_fp8_e4m3_rne(val, true)
 }
 
 /// Converts `FP8 E5M2` (bias 15, IEEE-754 Inf/NaN rules) to `f32`.
@@ -229,24 +256,142 @@ pub fn fp8_e5m2_to_f32(byte: u8) -> f32 {
     f16_to_f32(u16::from(byte) << 8)
 }
 
-/// Converts `f32` to `FP8 E5M2` via round-to-nearest-even over binary16 upper byte.
+/// Converts `f32` to `FP8 E5M2` using exact single-step bit-level RNE (no FP16 double rounding).
 #[must_use]
 pub fn f32_to_fp8_e5m2(val: f32) -> u8 {
-    let h = f32_to_f16(val);
-    let exp = (h >> 10) & 0x1f;
-    let mant = h & 0x03ff;
-    if exp == 0x1f {
-        if mant != 0 {
-            return ((h >> 8) as u8) | 0x01;
+    let bits = val.to_bits();
+    let sign = ((bits >> 31) as u8) << 7;
+    let exp32 = ((bits >> 23) & 0xff) as i32;
+    let mant32 = bits & 0x007f_ffff;
+    if exp32 == 0xff {
+        if mant32 != 0 {
+            let payload = ((mant32 >> 21) as u8) & 0x03;
+            return sign | 0x7c | payload.max(1);
         }
-        return (h >> 8) as u8;
+        return sign | 0x7c;
     }
-    let lsb = (h >> 8) & 1;
-    let rounded = h.wrapping_add(0x007f + lsb);
-    (rounded >> 8) as u8
+    if exp32 == 0 {
+        return sign;
+    }
+    let unbiased = exp32 - 127;
+    if unbiased < -17 {
+        return sign;
+    }
+    if unbiased < -14 {
+        let sig = 0x0080_0000_u32 | mant32;
+        let shift = (7 - unbiased) as u32; // in 22..=24
+        let q = sig >> shift;
+        let guard_bit = 1_u32 << (shift - 1);
+        let guard = (sig & guard_bit) != 0;
+        let sticky = (sig & (guard_bit - 1)) != 0;
+        let round_up = guard && (sticky || (q & 1) != 0);
+        let q_rounded = q + u32::from(round_up);
+        if q_rounded >= 4 {
+            return sign | (1_u8 << 2);
+        }
+        return sign | (q_rounded as u8);
+    }
+    let mut exp_out = unbiased + 15;
+    let guard = (mant32 & (1_u32 << 20)) != 0;
+    let sticky = (mant32 & ((1_u32 << 20) - 1)) != 0;
+    let lsb = ((mant32 >> 21) & 1) != 0;
+    let round_up = guard && (sticky || lsb);
+    let mut mant_out = (mant32 >> 21) + u32::from(round_up);
+    if mant_out >= 4 {
+        mant_out = 0;
+        exp_out += 1;
+    }
+    if exp_out >= 31 {
+        return sign | 0x7c;
+    }
+    sign | ((exp_out as u8) << 2) | (mant_out as u8)
 }
 
-/// Block quantization layouts.
+/// Decodes an OCP `F8_E8M0` (`UE8M0`) unsigned power-of-two scale byte to `f32`.
+///
+/// - `u == 255` (`0xFF`) decodes to `f32::NAN`.
+/// - `u == 0` decodes to `2^-127` (`0x0040_0000`, IEEE-754 subnormal).
+/// - `u in 1..=254` decodes exactly to `2^(u - 127)` via `f32::from_bits(u32::from(u) << 23)`.
+#[must_use]
+pub fn ue8m0_to_f32(byte: u8) -> f32 {
+    match byte {
+        255 => f32::NAN,
+        0 => f32::from_bits(0x0040_0000),
+        u => f32::from_bits(u32::from(u) << 23),
+    }
+}
+
+/// Computes exact IEEE-754 bit-level `ceil(log2(v))` power-of-two `UE8M0` exponent byte for positive finite `v`.
+///
+/// Matches DeepSeek-V4.1 `act_quant` scale formula `s = 2^ceil(log2(max(amax, 1e-4) / 448.0))`
+/// without floating-point `log2f` boundary drift. Returns `None` for non-positive, non-finite,
+/// or out-of-range (`u > 254`) values.
+#[must_use]
+pub fn f32_to_ue8m0_ceil_pow2(val: f32) -> Option<u8> {
+    if !val.is_finite() || val <= 0.0 {
+        return None;
+    }
+    let bits = val.to_bits();
+    let exp_bits = ((bits >> 23) & 0xff) as i32;
+    let mant_bits = bits & 0x007f_ffff;
+    let biased = if exp_bits == 0 {
+        // Positive subnormal: val <= 2^-126 -> ceil(log2(val)) <= -126.
+        // Only values in (2^-128, 2^-127] map to u=0, and (2^-127, 2^-126) map to u=1.
+        if bits > 0x0040_0000 { 1 } else { 0 }
+    } else {
+        exp_bits + i32::from(mant_bits != 0)
+    };
+    if (0..=254).contains(&biased) {
+        Some(biased as u8)
+    } else {
+        None
+    }
+}
+
+/// Canonical 16-entry OCP `FP4 E2M1` lookup table (bit 3 = sign, bits 2..0 = magnitude).
+pub const FP4_E2M1_TABLE: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Decodes a 4-bit OCP `FP4 E2M1` nibble (`0..16`) to `f32`.
+#[must_use]
+pub fn fp4_e2m1_to_f32(nibble: u8) -> f32 {
+    FP4_E2M1_TABLE[usize::from(nibble & 0x0f)]
+}
+
+/// Converts a finite `f32` to OCP `FP4 E2M1` nibble using exact IEEE-754 RNE (ties to even LSB).
+///
+/// The 7 positive midpoints `{0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0}` tie-break to the even-LSB
+/// codepoints `{0.0, 1.0, 1.0, 2.0, 2.0, 4.0, 4.0}` (`codes 0, 2, 2, 4, 4, 6, 6`).
+/// Returns `None` for non-finite inputs (`NaN` / `±Inf`) when strict validation is required.
+#[must_use]
+pub fn f32_to_fp4_e2m1_rne(val: f32) -> Option<u8> {
+    if !val.is_finite() {
+        return None;
+    }
+    let sign = if val.is_sign_negative() { 0x08_u8 } else { 0 };
+    let a = val.abs();
+    let mag: u8 = if a <= 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a <= 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a <= 2.5 {
+        4
+    } else if a < 3.5 {
+        5
+    } else if a <= 5.0 {
+        6
+    } else {
+        7
+    };
+    Some(sign | mag)
+}
+
+/// Block quantization layouts (standard wire geometry: `Q40 = 18 B`, `Q80 = 34 B` with FP16 scales).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantFormat {
     Q40,
@@ -266,25 +411,39 @@ impl QuantFormat {
         }
     }
 
+    /// Standard wire bytes per block (`Q4_0 = 18 B` FP16 scale, `Q8_0 = 34 B` FP16 scale,
+    /// `NF4 = 36 B` in TVQPACK, `Q4_K = 144 B`, `Q6_K = 210 B`).
     #[must_use]
     pub const fn bytes_per_block(self) -> usize {
         match self {
-            Self::Q40 => 20,
-            Self::Q80 => 36,
+            Self::Q40 => 18,
+            Self::Q80 => 34,
             Self::Nf4 => 36,
             Self::Q4K => 144,
             Self::Q6K => 210,
         }
     }
 
+    /// Legacy v0 read-only FP32-scale block byte length (`20 B` for Q40, `36 B` for Q80),
+    /// isolated strictly for migration of proven legacy artifacts (`legacy.tv_q{40,80}_f32s_v0`).
     #[must_use]
-    pub const fn gguf_tensor_type_id(self) -> u32 {
+    pub const fn legacy_f32s_bytes_per_block(self) -> Option<usize> {
         match self {
-            Self::Q40 => 2,
-            Self::Q80 => 8,
-            Self::Q4K => 12,
-            Self::Q6K => 14,
-            Self::Nf4 => 30,
+            Self::Q40 => Some(20),
+            Self::Q80 => Some(36),
+            _ => None,
+        }
+    }
+
+    /// Fallible GGUF wire type ID mapping (D02 fix: `NF4` has NO standard GGUF type ID; type `30` is `BF16`).
+    #[must_use]
+    pub const fn try_gguf_tensor_type_id(self) -> Option<u32> {
+        match self {
+            Self::Q40 => Some(2),
+            Self::Q80 => Some(8),
+            Self::Q4K => Some(12),
+            Self::Q6K => Some(14),
+            Self::Nf4 => None,
         }
     }
 
@@ -295,7 +454,6 @@ impl QuantFormat {
             8 => Some(Self::Q80),
             12 => Some(Self::Q4K),
             14 => Some(Self::Q6K),
-            30 => Some(Self::Nf4),
             _ => None,
         }
     }
@@ -329,9 +487,56 @@ mod tests {
     fn bf16_roundtrip_and_quant_alignment() {
         let v = -3.5_f32;
         assert!((bf16_to_f32(f32_to_bf16(v)) - v).abs() < 1e-3);
-        assert!(QuantFormat::Q80.validate_block_storage(64, 32, 72));
-        assert!(!QuantFormat::Q80.validate_block_storage(64, 16, 72));
-        assert!(!QuantFormat::Q80.validate_block_storage(64, 0, 70));
+        // Standard GGUF Q8_0 is 34B/32 elems -> 64 elems = 68B.
+        assert!(QuantFormat::Q80.validate_block_storage(64, 32, 68));
+        assert!(!QuantFormat::Q80.validate_block_storage(64, 16, 68));
+        assert!(!QuantFormat::Q80.validate_block_storage(64, 0, 66));
+        assert_eq!(QuantFormat::Q40.bytes_per_block(), 18);
+        assert_eq!(QuantFormat::Q80.bytes_per_block(), 34);
+        assert_eq!(QuantFormat::Nf4.try_gguf_tensor_type_id(), None);
+        assert_eq!(QuantFormat::from_gguf_tensor_type_id(30), None);
+    }
+
+    #[test]
+    fn d04_d10_exact_bit_level_rne_and_ue8m0_exhaustive() {
+        // D04 probe: E4M3FN RNE tie-to-even at 1.0625 -> 0x38 (1.0), subnormal carry at 0.01513671875 -> 0x08.
+        assert_eq!(f32_to_fp8_e4m3(1.0625), 0x38);
+        assert_eq!(f32_to_fp8_e4m3(0.015_136_719), 0x08);
+        assert_eq!(f32_to_fp8_e4m3_rne(f32::INFINITY, false), 0x7f);
+        assert_eq!(f32_to_fp8_e4m3_rne(f32::INFINITY, true), 0x7e);
+        assert_eq!(f32_to_fp8_e4m3(-0.0), 0x80);
+        // E5M2 single-step RNE (no double rounding through FP16).
+        for b in 0..=255_u8 {
+            let v = fp8_e5m2_to_f32(b);
+            if !v.is_nan() {
+                assert_eq!(f32_to_fp8_e5m2(v), b, "E5M2 roundtrip failed for 0x{b:02x}");
+            }
+        }
+        // D10 UE8M0 exhaustive 256 codepoints.
+        assert!(ue8m0_to_f32(255).is_nan());
+        for u in 0..=254_u8 {
+            let expected = 2.0_f32.powi(i32::from(u) - 127);
+            assert_eq!(ue8m0_to_f32(u).to_bits(), expected.to_bits(), "UE8M0 u={u}");
+        }
+        // DeepSeek act_quant ceil-pow2 bit formula.
+        assert_eq!(f32_to_ue8m0_ceil_pow2(1.0), Some(127));
+        assert_eq!(f32_to_ue8m0_ceil_pow2(1.0001), Some(128));
+        assert_eq!(f32_to_ue8m0_ceil_pow2(2.0), Some(128));
+        // E2M1 all 7 positive midpoints tie-to-even LSB.
+        let mids = [
+            (0.25_f32, 0.0_f32),
+            (0.75, 1.0),
+            (1.25, 1.0),
+            (1.75, 2.0),
+            (2.5, 2.0),
+            (3.5, 4.0),
+            (5.0, 4.0),
+        ];
+        for (x, exp) in mids {
+            let c = f32_to_fp4_e2m1_rne(x).unwrap();
+            assert_eq!(fp4_e2m1_to_f32(c), exp, "E2M1 midpoint {x}");
+        }
+        assert_eq!(f32_to_fp4_e2m1_rne(f32::NAN), None);
     }
 
     #[test]

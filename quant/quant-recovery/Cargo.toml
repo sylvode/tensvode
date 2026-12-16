@@ -1,0 +1,23 @@
+[package]
+name = "tensvode-quant-recovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tensvode-core-dtype.workspace = true
+tensvode-core-error.workspace = true
+tensvode-quant-core.workspace = true
+tensvode-quant-ir.workspace = true
+tensvode-quant-codec.workspace = true
+tensvode-quant-ops.workspace = true
+tensvode-quant-pack.workspace = true
+tensvode-quant-calibration.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

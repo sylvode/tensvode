@@ -10,7 +10,15 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("tv-train error: {e}");
-            ExitCode::from(e.cli_exit_code())
+            let code = match &e {
+                tensvode_core_error::CoreError::ArtifactVerify(msg)
+                    if msg.contains("HOLDOUT_EXPOSED") =>
+                {
+                    32
+                }
+                _ => e.cli_exit_code(),
+            };
+            ExitCode::from(code)
         }
     }
 }

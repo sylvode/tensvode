@@ -47,7 +47,7 @@ pub(super) type MockBackendStreamFn = Box<
         + Sync,
 >;
 
-pub(super) enum ServeBackend {
+pub(crate) enum ServeBackend {
     Gemma4(Box<Gemma4GgufEngine>),
     Qwen4(Box<Qwen4ExpGgufEngine>),
     Inkling2(Box<Inkling2GgufEngine>),
@@ -492,6 +492,11 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             return;
         }
     };
+    // Q43/Q78: pin the active quant generation ONCE at request start so concurrent CAS hot-swaps
+    // or rollbacks switch ONLY new arrivals while this request completes on its pinned generation.
+    let quant_lease = state
+        .quant_control
+        .acquire_request_lease_opt(&compose_prov.isolation_domain_label);
     let prompt = serve_voice_ext::render_chat_prompt_for_backend(
         &snap.backend,
         &state.model_id,
@@ -544,7 +549,16 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
         .map_or(0, |d| d.as_secs());
     let model_name = chat_req.model.as_deref().unwrap_or(&state.model_id);
     let has_tools = !chat_req.tools.is_empty();
-    let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
+    let mut cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
+    if let Some(ref ql) = quant_lease {
+        let qs = ql.snapshot();
+        cache_ctx_digest = format!(
+            "{cache_ctx_digest}|qgen={}|qbind={}|qplan={}",
+            qs.generation,
+            qs.binding_id.to_hex(),
+            qs.plan_id.to_hex()
+        );
+    }
     let mut gen_opts = chat_req
         .to_qwen4_options_with_isolation(compose_prov.isolation_domain_id, cache_ctx_digest);
     serve_voice_ext::ensure_backend_stop_sequences(
@@ -710,6 +724,7 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
                 metrics.restored_prefix,
             );
         }
+        drop(quant_lease);
     } else {
         let metrics = match state.generate_batched_or_single_on_snap(
             &snap,
@@ -762,8 +777,12 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
         if json.ends_with('}') {
             json.pop();
             compose_prov.append_json_field(&mut json);
+            if let Some(ref ql) = quant_lease {
+                crate::quant_control_http::append_quant_provenance_json(&mut json, ql);
+            }
             json.push('}');
         }
+        drop(quant_lease);
         write_http_response(&mut stream, 200, "OK", "application/json", json.as_bytes());
     }
 }

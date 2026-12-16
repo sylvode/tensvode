@@ -1,0 +1,360 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:sylvode:tensvode:quant:tvqpack-manifest:v1",
+  "title": "TVQPACK v1.0 Root Manifest (quant.manifest.json)",
+  "description": "Strict schema for TVQPACK v1.0 root manifests (hard cap 1,048,576 bytes / 1 MiB). Parsers must also reject duplicate keys, floating-point numbers, negative integers, and JSON integers above 2^53 - 1.",
+  "x-tv-max-bytes": 1048576,
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "magic",
+    "major",
+    "minor",
+    "model_family",
+    "source_model_rev",
+    "graph_ref",
+    "binding_id",
+    "required_capabilities",
+    "excluded_branches",
+    "index_root_sha256",
+    "shards",
+    "engram_page_tables",
+    "parent_dependency",
+    "signature_key_id"
+  ],
+  "properties": {
+    "magic": {
+      "type": "string",
+      "const": "TVQPACK",
+      "description": "Canonical container magic string for TVQPACK root manifests."
+    },
+    "major": {
+      "type": "integer",
+      "const": 1,
+      "description": "Supported TVQPACK major version. Unknown major versions fail with exit code 50 (UnknownFormat)."
+    },
+    "minor": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 65535,
+      "description": "TVQPACK minor version (0 for v1.0)."
+    },
+    "model_family": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^/\\\\~\\r\\n]+$",
+      "description": "Canonical model family identifier (e.g. deepseek-v41-flash-1214). Host paths are forbidden."
+    },
+    "source_model_rev": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^/\\\\~\\r\\n]+$",
+      "description": "Pinned upstream source model revision or commit digest."
+    },
+    "graph_ref": {
+      "$ref": "#/$defs/sha256Hex",
+      "description": "Canonical TVQ1 graph topology digest (graph_id)."
+    },
+    "binding_id": {
+      "$ref": "#/$defs/sha256Hex",
+      "description": "Canonical TVQ1 logical quantization binding digest (QuantBindingTable)."
+    },
+    "required_capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 256,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[a-z0-9][a-z0-9._-]*$"
+      },
+      "description": "Capabilities a loader must implement to open this package (e.g. tv.ds41.text.v1, tv.engram.pages.v1, tv.ds_ih4_swar_v1, tv.ds41.dspark.v1). Unknown capabilities fail with exit code 50."
+    },
+    "excluded_branches": {
+      "type": "array",
+      "uniqueItems": true,
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 128,
+        "pattern": "^[a-z0-9][a-z0-9._-]*$"
+      },
+      "description": "Optional model branches explicitly excluded from this standalone package (e.g. vision, aligner, mtp) with statically proven zero dangling edges."
+    },
+    "index_root_sha256": {
+      "$ref": "#/$defs/sha256Hex",
+      "description": "SHA-256 root digest of the bounded B-Tree segment index (index/*.qidx, page <= 256 KiB, depth <= 4)."
+    },
+    "shards": {
+      "type": "array",
+      "maxItems": 4096,
+      "items": {
+        "$ref": "#/$defs/shardRecord"
+      },
+      "description": "Physical weight and table shard descriptors with 4 MiB Merkle roots and three-tier alignment metadata."
+    },
+    "engram_page_tables": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "$ref": "#/$defs/engramPageTableRef"
+      },
+      "description": "Signed small-page Engram table anchors (tv.engram.pages.v1). When non-empty, required_capabilities must contain tv.engram.pages.v1."
+    },
+    "parent_dependency": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/parentDependency"
+        }
+      ],
+      "description": "Null for Standalone packages; explicit parent root and binding anchor for Delta packages (--delta-from)."
+    },
+    "signature_key_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^/\\\\~\\r\\n]+$",
+      "description": "Trusted Ed25519 verifying key identifier. Must be paired with signature_ed25519_hex."
+    },
+    "signature_ed25519_hex": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[0-9a-f]{128}$",
+      "description": "Lowercase 64-byte Ed25519 signature over canonical_unsigned_payload (TVQ1:tvqpack_manifest_sig). Must be null or absent iff signature_key_id is null."
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "engram_page_tables": {
+            "minItems": 1
+          }
+        },
+        "required": [
+          "engram_page_tables"
+        ]
+      },
+      "then": {
+        "properties": {
+          "required_capabilities": {
+            "contains": {
+              "const": "tv.engram.pages.v1"
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "signature_key_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "signature_key_id"
+        ]
+      },
+      "then": {
+        "required": [
+          "signature_ed25519_hex"
+        ],
+        "properties": {
+          "signature_ed25519_hex": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{128}$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "signature_ed25519_hex": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "safeRelPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "pattern": "^(?!/)(?!.*\\\\)(?!~)(?![A-Za-z]:)(?!.*(?:^|/)\\.\\.(?:/|$))(?!.*(?:^|/)\\.(?:/|$))(?!.*//)(?!.*/$)[^\\x00-\\x1f\\x7f]+$"
+    },
+    "safeUint": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "shardRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "shard_id",
+        "relative_path",
+        "byte_len",
+        "merkle_root_4m",
+        "alignment"
+      ],
+      "properties": {
+        "shard_id": {
+          "$ref": "#/$defs/safeUint"
+        },
+        "relative_path": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "merkle_root_4m": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "alignment": {
+          "type": "integer",
+          "enum": [
+            64,
+            4096,
+            16384
+          ],
+          "description": "Physical alignment tier: 64 B compute, 4096 B Direct-I/O / 4 KiB Engram, or 16384 B Apple Silicon bytesNoCopy / 16 KiB Engram."
+        }
+      }
+    },
+    "engramPageTableRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "layer_id",
+        "shard_id",
+        "relative_path",
+        "row_count",
+        "row_bytes",
+        "page_bytes",
+        "rows_per_page",
+        "page_count",
+        "small_page_root",
+        "shard_root_4m"
+      ],
+      "properties": {
+        "layer_id": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        },
+        "shard_id": {
+          "$ref": "#/$defs/safeUint"
+        },
+        "relative_path": {
+          "$ref": "#/$defs/safeRelPath"
+        },
+        "row_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "row_bytes": {
+          "type": "integer",
+          "const": 264,
+          "description": "Interleaved row size: 256 B F8_E4M3 weights + 8 B F8_E8M0 scales."
+        },
+        "page_bytes": {
+          "type": "integer",
+          "enum": [
+            4096,
+            16384
+          ]
+        },
+        "rows_per_page": {
+          "type": "integer",
+          "enum": [
+            15,
+            62
+          ]
+        },
+        "page_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "small_page_root": {
+          "$ref": "#/$defs/sha256Hex",
+          "description": "Merkle root using leaf domain byte 0x20 and internal domain byte 0x21."
+        },
+        "shard_root_4m": {
+          "$ref": "#/$defs/sha256Hex",
+          "description": "Cross-check 4 MiB shard Merkle root using domain bytes 0x00 and 0x01."
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "page_bytes": {
+                "const": 4096
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rows_per_page": {
+                "const": 15
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "page_bytes": {
+                "const": 16384
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "rows_per_page": {
+                "const": 62
+              }
+            }
+          }
+        }
+      ]
+    },
+    "parentDependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "parent_root_digest",
+        "parent_binding_id"
+      ],
+      "properties": {
+        "parent_root_digest": {
+          "$ref": "#/$defs/sha256Hex"
+        },
+        "parent_binding_id": {
+          "$ref": "#/$defs/sha256Hex"
+        }
+      }
+    }
+  }
+}

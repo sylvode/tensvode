@@ -694,10 +694,10 @@ impl JsonParser<'_> {
 fn parse_architecture(obj: &BTreeMap<String, JsonValue>) -> CoreResult<String> {
     if let Some(arr) = obj.get("architectures").and_then(JsonValue::as_array) {
         for item in arr {
-            if let Some(name) = item.as_str() {
-                if name == DFLASH2_ARCHITECTURE {
-                    return Ok(name.to_string());
-                }
+            if let Some(name) = item.as_str()
+                && name == DFLASH2_ARCHITECTURE
+            {
+                return Ok(name.to_string());
             }
         }
         if let Some(first) = arr.first().and_then(JsonValue::as_str) {
@@ -743,10 +743,10 @@ fn opt_eos_token_id(obj: &BTreeMap<String, JsonValue>) -> CoreResult<Option<u32>
             if let Some(id) = v.as_u32() {
                 return Ok(Some(id));
             }
-            if let Some(arr) = v.as_array() {
-                if let Some(first) = arr.first().and_then(JsonValue::as_u32) {
-                    return Ok(Some(first));
-                }
+            if let Some(arr) = v.as_array()
+                && let Some(first) = arr.first().and_then(JsonValue::as_u32)
+            {
+                return Ok(Some(first));
             }
             Err(CoreError::Config(
                 "DFlash2 config.json has invalid `eos_token_id` field",

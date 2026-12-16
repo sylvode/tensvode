@@ -599,6 +599,12 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
         }
     };
 
+    // Q43/Q78: pin the active quant generation ONCE at request start so concurrent CAS hot-swaps
+    // or rollbacks switch ONLY new arrivals while this Anthropic request completes on its pinned generation.
+    let quant_lease = state
+        .quant_control
+        .acquire_request_lease_opt(&compose_prov.isolation_domain_label);
+
     let (prompt, use_gemma4) = render_prompt_for_backend(&snap.backend, &state.model_id, &req);
     let rendered_shared_prefix = extract_shared_prefix(
         &snap.backend,
@@ -638,7 +644,16 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
     let model_name = req.model.as_deref().unwrap_or(&state.model_id);
     let has_tools = !req.tools.is_empty();
 
-    let cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
+    let mut cache_ctx_digest = state.qwen4_cache_context_digest(&snap, &compose_prov);
+    if let Some(ref ql) = quant_lease {
+        let qs = ql.snapshot();
+        cache_ctx_digest = format!(
+            "{cache_ctx_digest}|qgen={}|qbind={}|qplan={}",
+            qs.generation,
+            qs.binding_id.to_hex(),
+            qs.plan_id.to_hex()
+        );
+    }
     let mut gen_opts = Qwen4GenerateOptions::new(req.max_tokens.max(1), req.temperature)
         .with_cache_isolation(compose_prov.isolation_domain_id.raw(), cache_ctx_digest);
     gen_opts.top_p = req.top_p;
@@ -677,6 +692,7 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
             &exec_hints,
             &mut admission,
         );
+        drop(quant_lease);
     } else {
         let metrics = match state.generate_batched_or_single_on_snap(
             &snap,
@@ -715,13 +731,21 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
         for (idx, tc) in parsed.tool_calls.iter_mut().enumerate() {
             tc.id = format!("toolu_tv_{created}_{req_seq}_{idx}");
         }
-        let json = format_anthropic_message_json(
+        let mut json = format_anthropic_message_json(
             &msg_id,
             model_name,
             &parsed,
             &metrics,
             matched_stop.as_deref(),
         );
+        if let Some(ref ql) = quant_lease
+            && json.ends_with('}')
+        {
+            json.pop();
+            crate::quant_control_http::append_quant_provenance_json(&mut json, ql);
+            json.push('}');
+        }
+        drop(quant_lease);
         write_http_response(stream, 200, "OK", "application/json", json.as_bytes());
     }
 }

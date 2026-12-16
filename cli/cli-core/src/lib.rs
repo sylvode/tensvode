@@ -1,11 +1,16 @@
 //! `tensvode-cli-core` -- Top-level command router, redacted audit logger initialization,
 //! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
 
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod component_cli;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_gguf_rewrite;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_safety;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_txn;
 pub mod compose_cli;
+pub mod quant_cli;
 
 use std::path::{Path, PathBuf};
 use tensvode_cli_bench::{
@@ -710,11 +715,38 @@ fn parse_infer_metrics_for_p1p6(
     )
 }
 
+const fn const_bytes_contains(hay: &[u8], needle: &[u8]) -> bool {
+    let mut i = 0;
+    while !needle.is_empty() && i + needle.len() <= hay.len() {
+        let mut j = 0;
+        while j < needle.len() && hay[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Standardized POSIX / CI exit codes distinguishing usage, artifact signature, and runtime errors.
 #[must_use]
 pub const fn map_error_to_exit_code(err: &CoreError) -> u8 {
     match err {
         CoreError::Compose(diag) => diag.code.exit_code(),
+        CoreError::Quant(diag) => diag.code.exit_code(),
+        CoreError::ArtifactVerify(msg)
+            if const_bytes_contains(msg.as_bytes(), b"HOLDOUT_EXPOSED") =>
+        {
+            32
+        }
+        CoreError::ArtifactVerify(msg)
+            if const_bytes_contains(msg.as_bytes(), b"delta parent")
+                || const_bytes_contains(msg.as_bytes(), b"parent_dependency") =>
+        {
+            tensvode_quant_pack::DELTA_PARENT_VERIFY_EXIT_CODE
+        }
         CoreError::Config(_) => 2,
         CoreError::ArtifactVerify(_) | CoreError::ArtifactCorrupted(_) => 3,
         CoreError::InputLengthExceeded { .. } | CoreError::GrammarDeadlock(_) => 4,
@@ -738,6 +770,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
     match sub {
         "component" => component_cli::execute_tv_component(args),
         "compose" => compose_cli::execute_tv_compose(args),
+        "quant" => quant_cli::execute_tv_quant(args),
         "pull" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let spec = opts
@@ -993,7 +1026,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose | quant [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),
@@ -1002,10 +1035,10 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
 
 fn resolve_model_or_ollama_manifest(spec: &str) -> PathBuf {
     let resolved = resolve_model_path(spec);
-    if resolved.is_file() {
-        if let Ok(blob) = resolve_ollama_manifest_gguf(&resolved) {
-            return blob;
-        }
+    if resolved.is_file()
+        && let Ok(blob) = resolve_ollama_manifest_gguf(&resolved)
+    {
+        return blob;
     }
     resolved
 }

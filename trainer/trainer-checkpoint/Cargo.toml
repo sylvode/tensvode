@@ -12,5 +12,8 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
+tensvode-core-dtype.workspace = true
 tensvode-optimizer-state.workspace = true
 tensvode-trainer-rng.workspace = true
+serde.workspace = true
+serde_json.workspace = true

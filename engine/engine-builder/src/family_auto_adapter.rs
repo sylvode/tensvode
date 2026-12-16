@@ -12,6 +12,7 @@ use tensvode_loader_gguf::{GgufValue, ShardedGgufReader};
 use tensvode_model_ir::DEFAULT_CONTEXT_BASELINE_1M;
 
 use crate::artifact_binder::{ArtifactReadiness, inspect_artifact_strict};
+use crate::family_12_matrix::{FamilyGroup12, detect_family_12, spec_for_family};
 use crate::family_preflight::{PreflightContext, PreflightTensorInfo, validate_family_preflight};
 use crate::qwen4_surgery::resolve_sharded_gguf_path;
 
@@ -23,13 +24,18 @@ pub const FAMILY_ADAPTER_BASELINE_CONTEXT_1M: usize = DEFAULT_CONTEXT_BASELINE_1
 pub enum SupportedModelFamily {
     Qwen4Exp,
     Qwen3MoE,
+    Qwen35,
     Qwen2,
     Llama3,
     DeepSeekV3,
+    DeepSeekV41Flash,
     Mixtral,
+    Gemma4,
     Gemma3,
+    HunYuanDense,
     Mistral,
     Inkling2,
+    SenseNovaLoop,
     NemotronH,
     Unknown,
 }
@@ -40,15 +46,25 @@ impl SupportedModelFamily {
         &[
             Self::Qwen4Exp,
             Self::Qwen3MoE,
+            Self::Qwen35,
             Self::Qwen2,
             Self::Llama3,
             Self::DeepSeekV3,
+            Self::DeepSeekV41Flash,
             Self::Mixtral,
+            Self::Gemma4,
             Self::Gemma3,
+            Self::HunYuanDense,
             Self::Mistral,
             Self::Inkling2,
+            Self::SenseNovaLoop,
             Self::NemotronH,
         ]
+    }
+
+    #[must_use]
+    pub const fn group12(self) -> Option<FamilyGroup12> {
+        FamilyGroup12::from_supported(self)
     }
 
     #[must_use]
@@ -56,13 +72,18 @@ impl SupportedModelFamily {
         match self {
             Self::Qwen4Exp => "qwen4exp",
             Self::Qwen3MoE => "qwen3_moe",
+            Self::Qwen35 => "qwen3_5",
             Self::Qwen2 => "qwen2",
             Self::Llama3 => "llama3",
             Self::DeepSeekV3 => "deepseek_v3",
+            Self::DeepSeekV41Flash => "deepseek_v41_flash",
             Self::Mixtral => "mixtral",
+            Self::Gemma4 => "gemma4",
             Self::Gemma3 => "gemma3",
+            Self::HunYuanDense => "hunyuan_dense",
             Self::Mistral => "mistral",
             Self::Inkling2 => "inkling2",
+            Self::SenseNovaLoop => "sensenova_loop",
             Self::NemotronH => "nemotron_h",
             Self::Unknown => "unknown",
         }
@@ -73,13 +94,20 @@ impl SupportedModelFamily {
         match self {
             Self::Qwen4Exp => "Qwen4Exp (DeltaNet + GQA + Shared/Routed MoE)",
             Self::Qwen3MoE => "Qwen3-MoE (GQA + QK-Norm Sparse MoE)",
-            Self::Qwen2 => "Qwen2 / Qwen2.5 (Dense GQA)",
+            Self::Qwen35 => "Qwen3.5 (DeltaNet + FullAttn Hybrid)",
+            Self::Qwen2 => "Qwen2 / Qwen2.5 / Qwen3 / Qwen3.8-27B (Dense GQA)",
             Self::Llama3 => "Llama 3 / Llama 4 (GQA / iRoPE)",
             Self::DeepSeekV3 => "DeepSeek-V2 / V3 / R1 (MLA + Sparse/Shared MoE)",
+            Self::DeepSeekV41Flash => {
+                "DeepSeek-V4.1-Flash-1214 (4-Stream HC + Sparse Indexer + Engram + 384-Exp MoE + DSpark)"
+            }
             Self::Mixtral => "Mixtral (Sliding-Window GQA Sparse MoE)",
-            Self::Gemma3 => "Gemma 2 / Gemma 3 (Interleaved Local/Global GQA)",
+            Self::Gemma4 => "Gemma 4 (Interleaved SWA/FullAttn + PLE Dense)",
+            Self::Gemma3 => "Gemma 2 / Gemma 3 / TranslateGemma (Interleaved Local/Global GQA)",
+            Self::HunYuanDense => "HunYuanDense / HY-MT1.5 (Dense GQA)",
             Self::Mistral => "Mistral (Sliding-Window Dense GQA)",
             Self::Inkling2 => "Inkling2 (Looped SWA + ShortConv MoE)",
+            Self::SenseNovaLoop => "SenseNovaLoop (Looped Transformer Hybrid)",
             Self::NemotronH => "Nemotron-H (Mamba2 + GQA + Latent ReLU^2 MoE)",
             Self::Unknown => "Unknown",
         }
@@ -92,6 +120,7 @@ impl SupportedModelFamily {
             Self::Qwen4Exp
                 | Self::Qwen3MoE
                 | Self::DeepSeekV3
+                | Self::DeepSeekV41Flash
                 | Self::Mixtral
                 | Self::Inkling2
                 | Self::NemotronH
@@ -108,8 +137,10 @@ impl SupportedModelFamily {
 pub enum AttentionMechanism {
     Gqa,
     Mla,
+    Ds41SparseIndexHybrid,
     DeltaNetGqaHybrid,
     SwaShortConvLoop,
+    LoopedHybrid,
     Mamba2GqaHybrid,
     SlidingWindowGqa,
     InterleavedLocalGlobalGqa,
@@ -122,8 +153,10 @@ impl AttentionMechanism {
         match self {
             Self::Gqa => "gqa",
             Self::Mla => "mla",
+            Self::Ds41SparseIndexHybrid => "ds41_sparse_index_hybrid",
             Self::DeltaNetGqaHybrid => "deltanet_gqa_hybrid",
             Self::SwaShortConvLoop => "swa_shortconv_loop",
+            Self::LoopedHybrid => "looped_hybrid",
             Self::Mamba2GqaHybrid => "mamba2_gqa_hybrid",
             Self::SlidingWindowGqa => "sliding_window_gqa",
             Self::InterleavedLocalGlobalGqa => "interleaved_local_global_gqa",
@@ -957,77 +990,7 @@ pub fn detect_family(
     tensor_names: &[&str],
     expert_count: usize,
 ) -> SupportedModelFamily {
-    let (a, mt) = (
-        arch_hint.trim().to_ascii_lowercase(),
-        model_type_hint.trim().to_ascii_lowercase(),
-    );
-    let has = |keys: &[&str]| keys.iter().any(|n| a.contains(n) || mt.contains(n));
-    let any_t = |needles: &[&str]| {
-        tensor_names
-            .iter()
-            .any(|t| needles.iter().any(|n| t.contains(n)))
-    };
-
-    if has(&["qwen4exp", "qwen4_moe", "qwen4_hybrid", "qwen4"]) {
-        return SupportedModelFamily::Qwen4Exp;
-    }
-    if has(&["inkling2"]) {
-        return SupportedModelFamily::Inkling2;
-    }
-    if has(&["nemotron", "comet"]) {
-        return SupportedModelFamily::NemotronH;
-    }
-    if has(&["deepseek"]) {
-        return SupportedModelFamily::DeepSeekV3;
-    }
-    if has(&["mixtral"]) {
-        return SupportedModelFamily::Mixtral;
-    }
-    if has(&[
-        "qwen3moe",
-        "qwen3_moe",
-        "qwen3_5_moe",
-        "qwen3-moe",
-        "qwen2_moe",
-        "qwen2moe",
-    ]) {
-        return SupportedModelFamily::Qwen3MoE;
-    }
-    if has(&["gemma3", "gemma2", "gemma"]) {
-        return SupportedModelFamily::Gemma3;
-    }
-    if has(&["mistral", "ministral"]) {
-        return SupportedModelFamily::Mistral;
-    }
-    if has(&["qwen3"]) && (expert_count > 0 || any_t(&["experts", "_exps"])) {
-        return SupportedModelFamily::Qwen3MoE;
-    }
-    if has(&["qwen2", "qwen3"]) {
-        return SupportedModelFamily::Qwen2;
-    }
-    if has(&["llama"]) {
-        return if any_t(&["block_sparse_moe"]) {
-            SupportedModelFamily::Mixtral
-        } else {
-            SupportedModelFamily::Llama3
-        };
-    }
-    if any_t(&["output_hc_norm", "hc_attn_norm"]) {
-        return SupportedModelFamily::Qwen4Exp;
-    }
-    if any_t(&["fc1_latent_proj", "mixer.A_log"]) {
-        return SupportedModelFamily::NemotronH;
-    }
-    if any_t(&["kv_a_proj_with_mqa", "attn_kv_a_mqa"]) {
-        return SupportedModelFamily::DeepSeekV3;
-    }
-    if any_t(&["shortconv_q", "loop_gate"]) {
-        return SupportedModelFamily::Inkling2;
-    }
-    if any_t(&["block_sparse_moe"]) {
-        return SupportedModelFamily::Mixtral;
-    }
-    SupportedModelFamily::Unknown
+    detect_family_12(arch_hint, model_type_hint, tensor_names, expert_count)
 }
 
 fn effective_kv_layers(
@@ -1050,8 +1013,14 @@ fn effective_kv_layers(
                 num_layers.div_ceil(4).max(usize::from(num_layers > 0))
             }
         }
-        SupportedModelFamily::Qwen4Exp if detected_gqa > 0 && detected_gqa < num_layers => {
+        SupportedModelFamily::Qwen4Exp | SupportedModelFamily::Qwen35
+            if detected_gqa > 0 && detected_gqa < num_layers =>
+        {
             detected_gqa
+        }
+        SupportedModelFamily::DeepSeekV41Flash => {
+            // 4 compressed KV + indexer producers (L2/8/14/20) plus constant 128-slot SWA rings.
+            4.min(num_layers.max(1))
         }
         _ => num_layers,
     }
@@ -1069,6 +1038,10 @@ fn project_1m_kv(
     let per_tok_layer: u128 = match family {
         SupportedModelFamily::DeepSeekV3 => {
             mla_lora.unwrap_or(512) as u128 + mla_rope.unwrap_or(64) as u128
+        }
+        SupportedModelFamily::DeepSeekV41Flash => {
+            // 3 ratio=2 + 1 ratio=1 compressed KV caches + index_k per producer layer.
+            (mla_lora.unwrap_or(512) as u128 + mla_rope.unwrap_or(64) as u128) * 5 / 8
         }
         _ => 2_u128 * (kvh as u128) * (hd as u128),
     };
@@ -1173,309 +1146,6 @@ fn dsa(items: &[&str]) -> DocValue {
 }
 fn dsv(items: &[String]) -> DocValue {
     DocValue::Array(items.iter().map(|s| ds(s)).collect())
-}
-
-const GGUF_STD_ATTN: &[&str] = &[
-    "blk.{l}.attn_q.weight",
-    "blk.{l}.attn_k.weight",
-    "blk.{l}.attn_v.weight",
-    "blk.{l}.attn_output.weight",
-];
-const GGUF_QKNORM_ATTN: &[&str] = &[
-    "blk.{l}.attn_q.weight",
-    "blk.{l}.attn_k.weight",
-    "blk.{l}.attn_v.weight",
-    "blk.{l}.attn_output.weight",
-    "blk.{l}.attn_q_norm.weight",
-    "blk.{l}.attn_k_norm.weight",
-];
-const ST_STD_ATTN: &[&str] = &[
-    "model.layers.{l}.self_attn.q_proj.weight",
-    "model.layers.{l}.self_attn.k_proj.weight",
-    "model.layers.{l}.self_attn.v_proj.weight",
-    "model.layers.{l}.self_attn.o_proj.weight",
-];
-const ST_QKNORM_ATTN: &[&str] = &[
-    "model.layers.{l}.self_attn.q_proj.weight",
-    "model.layers.{l}.self_attn.k_proj.weight",
-    "model.layers.{l}.self_attn.v_proj.weight",
-    "model.layers.{l}.self_attn.o_proj.weight",
-    "model.layers.{l}.self_attn.q_norm.weight",
-    "model.layers.{l}.self_attn.k_norm.weight",
-];
-const GGUF_EXPS: &[&str] = &[
-    "blk.{l}.ffn_gate_exps.weight",
-    "blk.{l}.ffn_up_exps.weight",
-    "blk.{l}.ffn_down_exps.weight",
-];
-const ST_EXPS: &[&str] = &[
-    "model.layers.{l}.mlp.experts.{e}.gate_proj.weight",
-    "model.layers.{l}.mlp.experts.{e}.up_proj.weight",
-    "model.layers.{l}.mlp.experts.{e}.down_proj.weight",
-];
-
-const fn dense_spec(
-    family: SupportedModelFamily,
-    attention_kind: AttentionMechanism,
-    ga: &'static [&'static str],
-    sa: &'static [&'static str],
-    ctx: usize,
-) -> FamilyTensorSpec {
-    FamilyTensorSpec {
-        family,
-        attention_kind,
-        expert_layout: ExpertLayoutKind::Dense,
-        gguf_embedding: "token_embd.weight",
-        safetensors_embedding: "model.embed_tokens.weight",
-        gguf_final_norm: "output_norm.weight",
-        safetensors_final_norm: "model.norm.weight",
-        gguf_attention_patterns: ga,
-        safetensors_attention_patterns: sa,
-        gguf_router_pattern: None,
-        safetensors_router_pattern: None,
-        gguf_routed_expert_patterns: &[],
-        safetensors_routed_expert_patterns: &[],
-        gguf_shared_expert_patterns: &[],
-        safetensors_shared_expert_patterns: &[],
-        gguf_lm_head: "output.weight",
-        safetensors_lm_head: "lm_head.weight",
-        supports_expert_surgery: false,
-        supports_width_surgery: true,
-        supports_1m_rope_yarn: true,
-        default_native_context: ctx,
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-const fn moe_spec(
-    family: SupportedModelFamily,
-    attn: AttentionMechanism,
-    layout: ExpertLayoutKind,
-    ga: &'static [&'static str],
-    sa: &'static [&'static str],
-    st_router: &'static str,
-    ge: &'static [&'static str],
-    se: &'static [&'static str],
-    gsh: &'static [&'static str],
-    ssh: &'static [&'static str],
-    ctx: usize,
-) -> FamilyTensorSpec {
-    let mut s = dense_spec(family, attn, ga, sa, ctx);
-    s.expert_layout = layout;
-    s.gguf_router_pattern = Some("blk.{l}.ffn_gate_inp.weight");
-    s.safetensors_router_pattern = Some(st_router);
-    s.gguf_routed_expert_patterns = ge;
-    s.safetensors_routed_expert_patterns = se;
-    s.gguf_shared_expert_patterns = gsh;
-    s.safetensors_shared_expert_patterns = ssh;
-    s.supports_expert_surgery = true;
-    s
-}
-
-const fn spec_for_family(family: SupportedModelFamily) -> FamilyTensorSpec {
-    match family {
-        SupportedModelFamily::Qwen4Exp => moe_spec(
-            family,
-            AttentionMechanism::DeltaNetGqaHybrid,
-            ExpertLayoutKind::Stacked3DOrPerExpert,
-            &[
-                "blk.{l}.attn_qkv.weight",
-                "blk.{l}.ssm_out.weight",
-                "blk.{l}.attn_q.weight",
-                "blk.{l}.attn_k.weight",
-                "blk.{l}.attn_v.weight",
-                "blk.{l}.attn_output.weight",
-            ],
-            &[
-                "model.layers.{l}.linear_attn.in_proj_qkvz.weight",
-                "model.layers.{l}.linear_attn.out_proj.weight",
-                "model.layers.{l}.self_attn.q_proj.weight",
-                "model.layers.{l}.self_attn.k_proj.weight",
-                "model.layers.{l}.self_attn.v_proj.weight",
-                "model.layers.{l}.self_attn.o_proj.weight",
-            ],
-            "model.layers.{l}.mlp.gate.weight",
-            GGUF_EXPS,
-            ST_EXPS,
-            &[
-                "blk.{l}.ffn_gate_shexp.weight",
-                "blk.{l}.ffn_up_shexp.weight",
-                "blk.{l}.ffn_down_shexp.weight",
-                "blk.{l}.ffn_gate_inp_shexp.weight",
-            ],
-            &[
-                "model.layers.{l}.mlp.shared_expert.gate_proj.weight",
-                "model.layers.{l}.mlp.shared_expert.up_proj.weight",
-                "model.layers.{l}.mlp.shared_expert.down_proj.weight",
-                "model.layers.{l}.mlp.shared_expert_gate.weight",
-            ],
-            262_144,
-        ),
-        SupportedModelFamily::Qwen3MoE => moe_spec(
-            family,
-            AttentionMechanism::Gqa,
-            ExpertLayoutKind::Stacked3DOrPerExpert,
-            GGUF_QKNORM_ATTN,
-            ST_QKNORM_ATTN,
-            "model.layers.{l}.mlp.gate.weight",
-            GGUF_EXPS,
-            ST_EXPS,
-            &[],
-            &[],
-            40_960,
-        ),
-        SupportedModelFamily::Qwen2 => dense_spec(
-            family,
-            AttentionMechanism::Gqa,
-            GGUF_STD_ATTN,
-            ST_STD_ATTN,
-            131_072,
-        ),
-        SupportedModelFamily::Llama3 => dense_spec(
-            family,
-            AttentionMechanism::Gqa,
-            GGUF_STD_ATTN,
-            ST_STD_ATTN,
-            131_072,
-        ),
-        SupportedModelFamily::DeepSeekV3 => moe_spec(
-            family,
-            AttentionMechanism::Mla,
-            ExpertLayoutKind::Stacked3DOrPerExpert,
-            &[
-                "blk.{l}.attn_q_a.weight",
-                "blk.{l}.attn_q_b.weight",
-                "blk.{l}.attn_kv_a_mqa.weight",
-                "blk.{l}.attn_kv_b.weight",
-                "blk.{l}.attn_output.weight",
-            ],
-            &[
-                "model.layers.{l}.self_attn.q_a_proj.weight",
-                "model.layers.{l}.self_attn.q_b_proj.weight",
-                "model.layers.{l}.self_attn.kv_a_proj_with_mqa.weight",
-                "model.layers.{l}.self_attn.kv_b_proj.weight",
-                "model.layers.{l}.self_attn.o_proj.weight",
-            ],
-            "model.layers.{l}.mlp.gate.weight",
-            GGUF_EXPS,
-            ST_EXPS,
-            &[
-                "blk.{l}.ffn_gate_shexp.weight",
-                "blk.{l}.ffn_up_shexp.weight",
-                "blk.{l}.ffn_down_shexp.weight",
-            ],
-            &[
-                "model.layers.{l}.mlp.shared_experts.gate_proj.weight",
-                "model.layers.{l}.mlp.shared_experts.up_proj.weight",
-                "model.layers.{l}.mlp.shared_experts.down_proj.weight",
-            ],
-            163_840,
-        ),
-        SupportedModelFamily::Mixtral => moe_spec(
-            family,
-            AttentionMechanism::SlidingWindowGqa,
-            ExpertLayoutKind::Stacked3DOrPerExpert,
-            GGUF_STD_ATTN,
-            ST_STD_ATTN,
-            "model.layers.{l}.block_sparse_moe.gate.weight",
-            GGUF_EXPS,
-            &[
-                "model.layers.{l}.block_sparse_moe.experts.{e}.w1.weight",
-                "model.layers.{l}.block_sparse_moe.experts.{e}.w3.weight",
-                "model.layers.{l}.block_sparse_moe.experts.{e}.w2.weight",
-            ],
-            &[],
-            &[],
-            32_768,
-        ),
-        SupportedModelFamily::Gemma3 => dense_spec(
-            family,
-            AttentionMechanism::InterleavedLocalGlobalGqa,
-            GGUF_QKNORM_ATTN,
-            ST_QKNORM_ATTN,
-            131_072,
-        ),
-        SupportedModelFamily::Mistral => dense_spec(
-            family,
-            AttentionMechanism::SlidingWindowGqa,
-            GGUF_STD_ATTN,
-            ST_STD_ATTN,
-            32_768,
-        ),
-        SupportedModelFamily::Inkling2 => moe_spec(
-            family,
-            AttentionMechanism::SwaShortConvLoop,
-            ExpertLayoutKind::Stacked3DOrPerExpert,
-            &[
-                "blk.{l}.attn_q.weight",
-                "blk.{l}.attn_k.weight",
-                "blk.{l}.attn_v.weight",
-                "blk.{l}.attn_output.weight",
-                "blk.{l}.shortconv_q.weight",
-            ],
-            ST_STD_ATTN,
-            "model.layers.{l}.mlp.gate.weight",
-            GGUF_EXPS,
-            ST_EXPS,
-            &[
-                "blk.{l}.ffn_gate_shexp.weight",
-                "blk.{l}.ffn_up_shexp.weight",
-                "blk.{l}.ffn_down_shexp.weight",
-            ],
-            &[],
-            131_072,
-        ),
-        SupportedModelFamily::NemotronH => {
-            let mut s = moe_spec(
-                family,
-                AttentionMechanism::Mamba2GqaHybrid,
-                ExpertLayoutKind::LatentRelu2PerExpert,
-                &[
-                    "blk.{l}.ssm_in.weight",
-                    "blk.{l}.ssm_out.weight",
-                    "blk.{l}.attn_q.weight",
-                    "blk.{l}.attn_k.weight",
-                    "blk.{l}.attn_v.weight",
-                    "blk.{l}.attn_output.weight",
-                ],
-                &[
-                    "backbone.layers.{l}.mixer.in_proj.weight",
-                    "backbone.layers.{l}.mixer.A_log",
-                    "backbone.layers.{l}.mixer.q_proj.weight",
-                    "backbone.layers.{l}.mixer.k_proj.weight",
-                    "backbone.layers.{l}.mixer.v_proj.weight",
-                    "backbone.layers.{l}.mixer.o_proj.weight",
-                ],
-                "backbone.layers.{l}.mixer.gate.weight",
-                &["blk.{l}.ffn_up_exps.weight", "blk.{l}.ffn_down_exps.weight"],
-                &[
-                    "backbone.layers.{l}.mixer.fc1_latent_proj.weight",
-                    "backbone.layers.{l}.mixer.experts.{e}.up_proj.weight",
-                    "backbone.layers.{l}.mixer.experts.{e}.down_proj.weight",
-                    "backbone.layers.{l}.mixer.fc2_latent_proj.weight",
-                ],
-                &[
-                    "blk.{l}.ffn_up_shexp.weight",
-                    "blk.{l}.ffn_down_shexp.weight",
-                ],
-                &[
-                    "backbone.layers.{l}.mixer.shared_experts.up_proj.weight",
-                    "backbone.layers.{l}.mixer.shared_experts.down_proj.weight",
-                ],
-                1_048_576,
-            );
-            s.safetensors_embedding = "backbone.embeddings.weight";
-            s.safetensors_final_norm = "backbone.norm_f.weight";
-            s
-        }
-        SupportedModelFamily::Unknown => {
-            let mut s = dense_spec(family, AttentionMechanism::Unknown, &[], &[], 4096);
-            s.expert_layout = ExpertLayoutKind::Unknown;
-            s.supports_width_surgery = false;
-            s.supports_1m_rope_yarn = false;
-            s
-        }
-    }
 }
 
 #[cfg(test)]

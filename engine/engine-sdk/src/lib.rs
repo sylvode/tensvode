@@ -4,6 +4,10 @@
 
 pub mod diy_actions;
 pub mod module_registry;
+pub mod quant_sdk;
+mod quant_sdk_lifecycle;
+mod quant_sdk_types;
+mod quant_sdk_verify;
 
 pub use diy_actions::{
     DiyActionEngine, DiyActionError, DiyActionKind, DiyActionPlan, DiyActionPreview,
@@ -11,6 +15,17 @@ pub use diy_actions::{
 };
 pub use module_registry::{
     A1ReentrySpec, ModuleIndexKey, ModuleLifecycleState, ModuleLineageRecord, ModuleRegistry,
+};
+pub use quant_sdk::{
+    ActivateArtifactOutcome, ActivateArtifactRequest, ActiveSnapshotLease,
+    BadPageCircuitBreakerConfig, CircuitBreakerTripReport, CompiledDevicePlan,
+    CompiledExecutionTier, DeviceTargetProfile, Ds41EditorWorkspace, FallbackPolicy, ImportMode,
+    ImportedArtifactRecord, PrxQuantRouteDecision, PrxQuantRouteRequest, PublishedPrxRoute,
+    QUANT_SDK_SCHEMA_V1, QuantEngramSummary, QuantHotSwapManager, QuantHotSwapStatus,
+    QuantPackageDiff, QuantPackageInspection, QuantRollbackAuditRecord, QuantSdkFlags,
+    QuantSdkService, QuantShardSummary, QuantStageToken, RollbackArtifactOutcome,
+    RollbackArtifactRequest, StageArtifactOutcome, StageArtifactRequest,
+    canonical_cli_parity_digest,
 };
 
 use tensvode_core_error::{CoreError, CoreResult};

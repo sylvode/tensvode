@@ -293,10 +293,10 @@ mod unix_loader {
         /// Attempts to load `TV_INTEL_ZE_LIB` or standard system `libze_loader` shared libraries.
         pub fn open_system() -> CoreResult<Self> {
             let mut candidates = Vec::new();
-            if let Ok(custom) = std::env::var("TV_INTEL_ZE_LIB") {
-                if !custom.is_empty() {
-                    candidates.push(custom);
-                }
+            if let Ok(custom) = std::env::var("TV_INTEL_ZE_LIB")
+                && !custom.is_empty()
+            {
+                candidates.push(custom);
             }
             for name in [
                 "libze_loader.so.1",
