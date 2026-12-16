@@ -40,6 +40,7 @@ pub(crate) mod imp {
         Qwen4QuantKind, Qwen4ResidentConfig, Qwen35AttnUpload, Qwen35DenseConfig,
         Qwen35DenseModelUpload, validate_qwen35_dense_upload,
     };
+    use crate::metal_resident_1m::{initial_kv_capacity_for_1m, next_growing_kv_capacity};
 
     const MSL_QWEN35_DENSE_KERNELS: &str = r#"
 #include <metal_stdlib>
@@ -487,6 +488,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
         scratch: Qwen35Scratch,
         batch_staging: Option<(MtlBuf, usize)>,
         pub(crate) conv_step: usize,
+        pub(crate) kv_cap: usize,
         pub(crate) kv_high_water_pos: usize,
     }
 
@@ -533,6 +535,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                 argmax_stage2: p_lib(&arch_lib, "tv_q4r_argmax_stage2")?,
             };
 
+            let kv_cap = initial_kv_capacity_for_1m(config.max_seq_len);
             let mut layers = Vec::with_capacity(config.num_layers);
             for layer in upload.layers {
                 let attn_norm = upload_f32_vec(&device, layer.attn_norm)?;
@@ -569,10 +572,10 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                     Qwen35AttnUpload::FullAttn(fa) => {
                         let q_total = config.full_attn_heads * config.full_attn_head_dim;
                         let fused_q_gate = fa.wq.rows == 2 * q_total;
-                        let kv_rows = config.full_attn_kv_heads * config.max_seq_len;
+                        let kv_rows = config.full_attn_kv_heads * kv_cap;
                         let kv_cache_bytes =
                             kv_rows * config.full_attn_head_dim * core::mem::size_of::<u16>();
-                        // Allocate virtual shared buffers without faulting untouched tail pages.
+                        // Start compact and grow dynamically up to 1M (`config.max_seq_len`).
                         let k_cache = alloc_shared_buffer(&device, kv_cache_bytes.max(16))
                             .map_err(|e| format!("alloc Qwen35 k_cache: {e}"))?;
                         let v_cache = alloc_shared_buffer(&device, kv_cache_bytes.max(16))
@@ -665,8 +668,91 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                 scratch,
                 batch_staging: None,
                 conv_step: 0,
+                kv_cap,
                 kv_high_water_pos: 0,
             })
+        }
+
+        pub(crate) fn ensure_kv_capacity(&mut self, needed: usize) -> Result<(), String> {
+            if needed <= self.kv_cap {
+                return Ok(());
+            }
+            let new_cap = next_growing_kv_capacity(self.kv_cap, needed, self.config.max_seq_len)
+                .map_err(|e| format!("grow Qwen35 KV cache: {e}"))?;
+            let old_cap = self.kv_cap;
+            let n_kvh = self.config.full_attn_kv_heads;
+            let hd = self.config.full_attn_head_dim;
+            let new_bytes = n_kvh
+                .checked_mul(new_cap)
+                .and_then(|v| v.checked_mul(hd))
+                .and_then(|v| v.checked_mul(core::mem::size_of::<u16>()))
+                .ok_or_else(|| "grown Qwen35 KV cache byte size overflow".to_string())?;
+            let mut replacements = Vec::new();
+            for (idx, layer) in self.layers.iter().enumerate() {
+                if matches!(layer.attn, GpuQwen35AttnLayer::FullAttn(_)) {
+                    let nk = alloc_shared_buffer(&self.device, new_bytes.max(16))
+                        .map_err(|e| format!("alloc grown Qwen35 k_cache: {e}"))?;
+                    let nv = alloc_shared_buffer(&self.device, new_bytes.max(16))
+                        .map_err(|e| format!("alloc grown Qwen35 v_cache: {e}"))?;
+                    replacements.push((idx, nk, nv));
+                }
+            }
+            let active = self.kv_high_water_pos.min(old_cap);
+            if active > 0 && !replacements.is_empty() {
+                let copy_bytes = active * hd * core::mem::size_of::<u16>();
+                let cmd_buf = self
+                    .queue
+                    .commandBuffer()
+                    .ok_or_else(|| "MTLCommandQueue::commandBuffer returned nil".to_string())?;
+                // SAFETY: Valid MTLCommandBuffer returning autoreleased blit encoder.
+                let blit: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*cmd_buf, blitCommandEncoder] };
+                let blit = blit.ok_or_else(|| "blitCommandEncoder returned nil".to_string())?;
+                for (idx, nk, nv) in &replacements {
+                    if let GpuQwen35AttnLayer::FullAttn(fa) = &self.layers[*idx].attn {
+                        for kvh in 0..n_kvh {
+                            let src_off = kvh * old_cap * hd * core::mem::size_of::<u16>();
+                            let dst_off = kvh * new_cap * hd * core::mem::size_of::<u16>();
+                            // SAFETY: Blit ranges are strictly within old/new KV buffers.
+                            unsafe {
+                                let _: () = msg_send![
+                                    &*blit,
+                                    copyFromBuffer: &*fa.k_cache,
+                                    sourceOffset: src_off,
+                                    toBuffer: &**nk,
+                                    destinationOffset: dst_off,
+                                    size: copy_bytes
+                                ];
+                                let _: () = msg_send![
+                                    &*blit,
+                                    copyFromBuffer: &*fa.v_cache,
+                                    sourceOffset: src_off,
+                                    toBuffer: &**nv,
+                                    destinationOffset: dst_off,
+                                    size: copy_bytes
+                                ];
+                            }
+                        }
+                    }
+                }
+                // SAFETY: Ends the active blit encoder.
+                unsafe {
+                    let _: () = msg_send![&*blit, endEncoding];
+                }
+                cmd_buf.commit();
+                cmd_buf.waitUntilCompleted();
+                check_command_buffer_status(&cmd_buf)
+                    .map_err(|e| format!("Qwen35 KV growth blit failed: {e}"))?;
+            }
+            for (idx, nk, nv) in replacements {
+                if let GpuQwen35AttnLayer::FullAttn(fa) = &mut self.layers[idx].attn {
+                    fa.k_cache = nk;
+                    fa.v_cache = nv;
+                    fa.kv_cache_bytes = new_bytes;
+                }
+            }
+            self.kv_cap = new_cap;
+            Ok(())
         }
 
         pub(crate) fn total_kv_cache_bytes(&self) -> usize {
@@ -680,10 +766,9 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
         }
 
         pub(crate) fn reset_state(&mut self) {
-            let active_tokens = self.kv_high_water_pos.min(self.config.max_seq_len);
-            let head_stride_bytes = self.config.max_seq_len
-                * self.config.full_attn_head_dim
-                * core::mem::size_of::<u16>();
+            let active_tokens = self.kv_high_water_pos.min(self.kv_cap);
+            let head_stride_bytes =
+                self.kv_cap * self.config.full_attn_head_dim * core::mem::size_of::<u16>();
             let active_head_bytes =
                 active_tokens * self.config.full_attn_head_dim * core::mem::size_of::<u16>();
 
@@ -934,7 +1019,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                 head_dim: c.full_attn_head_dim as u32,
                 rotary_dim: c.partial_rotary_dim as u32,
                 pos: pos as u32,
-                max_seq_len: c.max_seq_len as u32,
+                max_seq_len: self.kv_cap as u32,
                 fused_q_gate: u32::from(fa.fused_q_gate),
                 rope_neox: u32::from(c.rope_neox),
                 eps: c.rms_eps,
@@ -975,7 +1060,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                     head_dim: c.full_attn_head_dim as u32,
                     rotary_dim: c.partial_rotary_dim as u32,
                     pos0: pos as u32,
-                    max_seq_len: c.max_seq_len as u32,
+                    max_seq_len: self.kv_cap as u32,
                     fused_q_gate: u32::from(fa.fused_q_gate),
                     eps: c.rms_eps,
                     rope_theta: c.rope_theta,
@@ -1045,7 +1130,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                     head_dim: c.full_attn_head_dim as u32,
                     rotary_dim: c.partial_rotary_dim as u32,
                     pos: pos as u32,
-                    max_seq_len: c.max_seq_len as u32,
+                    max_seq_len: self.kv_cap as u32,
                     fused_q_gate: u32::from(fa.fused_q_gate),
                     eps: c.rms_eps,
                     rope_theta: c.rope_theta,
@@ -1185,6 +1270,8 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                     c.max_seq_len
                 ));
             }
+            self.ensure_kv_capacity(pos + 1)?;
+            let c = &self.config;
             write_shared_f32(&self.scratch.hidden, token_embd);
 
             let cmd_buf = self
@@ -1314,6 +1401,7 @@ kernel void tv_q35_gqa_qknorm_rope_kv_store(
                     self.config.max_seq_len
                 ));
             }
+            self.ensure_kv_capacity(start_pos + n_tokens)?;
             for (i, tok) in token_embds.iter().enumerate() {
                 if tok.len() != hidden {
                     return Err(format!(

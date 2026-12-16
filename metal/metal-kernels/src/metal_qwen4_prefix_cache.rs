@@ -460,9 +460,12 @@ mod imp {
                 }
             };
 
-            let kv_head_stride = self.config.max_seq_len
-                * self.config.full_attn_head_dim
-                * core::mem::size_of::<u16>();
+            let kv_stride_tokens = self
+                .qwen35_dense
+                .as_ref()
+                .map_or(self.config.max_seq_len, |rt| rt.kv_cap);
+            let kv_head_stride =
+                kv_stride_tokens * self.config.full_attn_head_dim * core::mem::size_of::<u16>();
             let (mut dn_state_off, mut dn_conv_off, mut ple_conv_off, mut fa_kv_off) = (0, 0, 0, 0);
 
             if let Some(rt) = &self.qwen35_dense {
@@ -628,6 +631,9 @@ mod imp {
                 return Err("snapshot layer layout does not match session config".to_string());
             }
 
+            if let Some(rt) = &mut self.qwen35_dense {
+                rt.ensure_kv_capacity(snap.prefix_len)?;
+            }
             if let Some(mtp) = &self.mtp {
                 mtp.reset_kv_cache();
             }

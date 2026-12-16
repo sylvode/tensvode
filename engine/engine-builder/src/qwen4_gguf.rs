@@ -834,6 +834,9 @@ impl Qwen4ExpGgufEngine {
         let output_norm = read_optional_1d_f32(&reader, "output_norm.weight")?
             .unwrap_or_else(|| vec![1.0_f32; hidden_dim]);
         let mut output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "output.weight")?;
+        if output_head.is_none() && hyperparams.architecture == "qwen35" {
+            output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "token_embd.weight")?;
+        }
         let mtp_predictor =
             Qwen4NativeMtpPredictor::try_from_reader(&reader, main_layers, hidden_dim)?;
 
@@ -980,6 +983,9 @@ impl Qwen4ExpGgufEngine {
             }
         };
         let mut output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "output.weight")?;
+        if output_head.is_none() && hyperparams.architecture == "qwen35" {
+            output_head = QuantizedGgmlMatrix::try_from_reader(&reader, "token_embd.weight")?;
+        }
         let mtp_predictor = if preflight.nextn_predict_layers > 0 {
             Some(Qwen4NativeMtpPredictor::try_from_reader_strict(
                 &reader,

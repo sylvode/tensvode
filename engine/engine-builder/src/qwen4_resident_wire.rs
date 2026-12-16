@@ -26,7 +26,7 @@ pub(crate) fn resolve_effective_max_seq_len_with_override(
     if let Some(raw) = env_override {
         if let Ok(parsed) = raw.trim().parse::<usize>() {
             if parsed > 0 {
-                return parsed.min(model_cap);
+                return parsed.min(DEFAULT_QWEN4_MAX_SEQ_LEN);
             }
         }
     }
