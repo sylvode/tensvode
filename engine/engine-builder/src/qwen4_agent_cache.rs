@@ -462,17 +462,17 @@ impl Qwen4PrefixLruCache {
         }
     }
 
-    /// Discovers the longest reusable token-level LCP boundary across L1 snapshots and
-    /// domain-scoped recent prompt histories.
+    /// Discovers the longest reusable token-level LCP boundary and reference length across L1
+    /// snapshots and domain-scoped recent prompt histories.
     #[must_use]
-    pub(crate) fn discover_lcp_boundary(
+    pub(crate) fn discover_lcp_boundary_with_ref_len(
         &self,
         domain_id: u64,
         context_digest: &str,
         prompt_ids: &[u32],
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         self.l1
-            .discover_lcp_boundary(domain_id, context_digest, prompt_ids)
+            .discover_lcp_boundary_with_ref_len(domain_id, context_digest, prompt_ids)
     }
 
     /// Records a lightweight domain-scoped prompt token sequence for future LCP boundary discovery.
@@ -551,33 +551,8 @@ impl Qwen4PrefixLruCache {
         self.find_best_prefix(domain_id, context_digest, prompt_ids)
     }
 
-    /// Inserts an ephemeral (non-pinned) snapshot into the bounded LRU cache (and write-through
-    /// persists to MFlashKV when enabled), zeroizing any replaced or evicted snapshot.
-    #[allow(dead_code)]
-    pub(crate) fn insert(
-        &mut self,
-        domain_id: u64,
-        context_digest: String,
-        allow_l2_ssd: bool,
-        tokens: Vec<u32>,
-        prev_tokens_tail: Vec<u32>,
-        snapshot: Qwen4PrefixSnapshot,
-    ) {
-        self.insert_with_priority(
-            domain_id,
-            context_digest,
-            allow_l2_ssd,
-            tokens,
-            prev_tokens_tail,
-            snapshot,
-            false,
-        );
-    }
-
     /// Inserts a snapshot into the bounded LRU cache with explicit pinned-boundary priority
-    /// (and write-through persists to MFlashKV 4 KiB encrypted NVMe slab when
-    /// `allow_l2_ssd && TV_QWEN4_SSD_CACHE_DIR` is enabled), explicitly calling `zeroize_now()`
-    /// on any replaced or evicted snapshot.
+    /// (and optional promoted-LCP initial hit weight) plus optional MFlashKV L2 SSD persistence.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert_with_priority(
         &mut self,
@@ -588,6 +563,7 @@ impl Qwen4PrefixLruCache {
         prev_tokens_tail: Vec<u32>,
         snapshot: Qwen4PrefixSnapshot,
         is_pinned_boundary: bool,
+        promoted_lcp: bool,
     ) {
         if allow_l2_ssd {
             if let Some(bridge) = self.ssd_bridge.as_mut() {
@@ -611,14 +587,24 @@ impl Qwen4PrefixLruCache {
                 }
             }
         }
-        self.l1.insert_with_priority(
-            domain_id,
-            context_digest,
-            tokens,
-            prev_tokens_tail,
-            snapshot,
-            is_pinned_boundary,
-        );
+        if promoted_lcp {
+            self.l1.insert_promoted_lcp(
+                domain_id,
+                context_digest,
+                tokens,
+                prev_tokens_tail,
+                snapshot,
+            );
+        } else {
+            self.l1.insert_with_priority(
+                domain_id,
+                context_digest,
+                tokens,
+                prev_tokens_tail,
+                snapshot,
+                is_pinned_boundary,
+            );
+        }
     }
 }
 
@@ -1293,7 +1279,9 @@ pub(crate) mod metal_hooks {
         select_constrained_token, trim_at_stop_sequence,
     };
     use crate::qwen4_prefix_cache::{
-        default_model_context_digest, resolve_prefix_cache_scope, strict_serve_isolation_enabled,
+        default_model_context_digest, is_substantial_lcp, prune_pinned_boundaries,
+        resolve_prefix_cache_scope, resolve_shared_prefix_hint_boundary,
+        strict_serve_isolation_enabled,
     };
     use crate::qwen4_resident_wire::{
         ResidentQwen4State, ResidentRunContext, prepare_step_inputs_into,
@@ -1453,20 +1441,22 @@ pub(crate) mod metal_hooks {
         let mut captured_full_pinned = false;
 
         if let Some(ref sc) = scope {
-            let discovered_lcp = st.prefix_cache.discover_lcp_boundary(
-                sc.domain_id,
-                &sc.context_digest,
+            let substantial_lcp = st
+                .prefix_cache
+                .discover_lcp_boundary_with_ref_len(sc.domain_id, &sc.context_digest, &prompt_u32)
+                .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp))
+                .filter(|&b| b <= prefix_len_total);
+            let shared_hint = resolve_shared_prefix_hint_boundary(
                 &prompt_u32,
+                ctx.tokenizer,
+                opts.shared_prefix_hint.as_deref(),
             );
-            let mut candidates =
+            let mut raw =
                 collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, extra_boundary);
-            if let Some(lcp) =
-                discovered_lcp.filter(|&b| b >= MIN_PREFIX_MATCH_LEN && b <= prefix_len_total)
-            {
-                candidates.push(lcp);
-                candidates.sort_unstable();
-                candidates.dedup();
+            if let Some(lcp) = substantial_lcp {
+                raw.push(lcp);
             }
+            let candidates = prune_pinned_boundaries(&raw, shared_hint, substantial_lcp);
             st.prefix_cache.record_prompt_history(
                 sc.domain_id,
                 sc.context_digest.clone(),
@@ -1492,6 +1482,7 @@ pub(crate) mod metal_hooks {
                             st.prev_tokens.clone(),
                             snap,
                             true,
+                            substantial_lcp == Some(candidate),
                         );
                         if candidate == prefix_len_total {
                             captured_full_pinned = true;
@@ -1528,6 +1519,7 @@ pub(crate) mod metal_hooks {
                         prompt_u32[..prefix_len_total].to_vec(),
                         st.prev_tokens.clone(),
                         snap,
+                        false,
                         false,
                     );
                 }

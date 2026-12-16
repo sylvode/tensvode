@@ -33,7 +33,8 @@ use crate::qwen4_gguf::{
 use crate::qwen4_math::{HcModuleWeights, PleLayerWeights, compute_ple_ngram_rows};
 use crate::qwen4_prefix_cache::{
     BoundedPrefixLruCache, PrefixSnapshotHandle, collect_pinned_prefix_boundaries,
-    default_model_context_digest, resolve_prefix_cache_scope, strict_serve_isolation_enabled,
+    default_model_context_digest, prune_pinned_boundaries, resolve_prefix_cache_scope,
+    resolve_shared_prefix_hint_boundary, strict_serve_isolation_enabled,
 };
 use crate::qwen4_resident_wire::{
     DeltaCallback, ResidentBuildParams, ResidentRunContext, emit_decoded_delta,
@@ -967,8 +968,13 @@ impl ResidentQwen4CudaDriver {
         let mut captured_full_pinned = false;
 
         if let Some(ref sc) = scope {
-            let candidates =
-                collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, None);
+            let shared_hint = resolve_shared_prefix_hint_boundary(
+                &prompt_u32,
+                ctx.tokenizer,
+                opts.shared_prefix_hint.as_deref(),
+            );
+            let raw = collect_pinned_prefix_boundaries(&prompt_u32, ctx.tokenizer, opts, None);
+            let candidates = prune_pinned_boundaries(&raw, shared_hint, None);
             for candidate in candidates {
                 if candidate > cur_pos && candidate <= prefix_len_total {
                     prefill_token_slice(

@@ -27,7 +27,8 @@ mod imp {
     use crate::qwen4_gguf::Qwen4GenerateReport;
     use crate::qwen4_prefix_cache::{
         BoundedPrefixLruCache, PrefixSnapshotHandle, collect_pinned_prefix_boundaries,
-        prefix_cache_max_bytes, prefix_cache_max_slots, resolve_prefix_cache_scope,
+        is_substantial_lcp, prefix_cache_max_bytes, prefix_cache_max_slots,
+        prune_pinned_boundaries, resolve_prefix_cache_scope, resolve_shared_prefix_hint_boundary,
         strict_serve_isolation_enabled,
     };
 
@@ -417,15 +418,27 @@ mod imp {
                 return Err(CoreError::Cancelled("SSE client disconnected"));
             }
 
-            let lcp_boundary = scope.as_ref().and_then(|sc| {
-                guard.prefix_cache.discover_lcp_boundary(
-                    sc.domain_id,
-                    &sc.context_digest,
+            let substantial_lcp = scope.as_ref().and_then(|sc| {
+                guard
+                    .prefix_cache
+                    .discover_lcp_boundary_with_ref_len(
+                        sc.domain_id,
+                        &sc.context_digest,
+                        &prompt_u32,
+                    )
+                    .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp))
+            });
+            let shared_hint_boundary = scope.as_ref().and_then(|_| {
+                resolve_shared_prefix_hint_boundary(
                     &prompt_u32,
+                    tokenizer,
+                    opts.shared_prefix_hint.as_deref(),
                 )
             });
             let pinned_boundaries = if scope.is_some() {
-                collect_pinned_prefix_boundaries(&prompt_u32, tokenizer, opts, lcp_boundary)
+                let raw =
+                    collect_pinned_prefix_boundaries(&prompt_u32, tokenizer, opts, substantial_lcp);
+                prune_pinned_boundaries(&raw, shared_hint_boundary, substantial_lcp)
             } else {
                 Vec::new()
             };
@@ -441,30 +454,31 @@ mod imp {
                     &prompt_u32,
                     |s, target_len| s.can_partial_restore(target_len, swa_cap),
                 ) {
+                    let snap_len = snap.prefix_len();
                     if state
                         .session
                         .restore_prefix_len(snap, matched, sc.domain_id)
                         .is_ok()
                     {
                         restored_prefix = matched;
-                        promoted_partial_lcp = !is_exact;
+                        promoted_partial_lcp = !is_exact && is_substantial_lcp(matched, snap_len);
                     }
                 }
             }
             if restored_prefix == 0 {
                 guard.session.reset_state();
             } else if promoted_partial_lcp {
-                // Promote newly discovered shared LCP prefix into a dedicated pinned snapshot
-                // so future turns reuse it even after ephemeral rolling-context snapshots evict.
+                // Promote newly discovered substantial shared LCP prefix into a dedicated pinned
+                // snapshot with initial hit_count = 1 so directional roots and [context] headers
+                // stay protected against eviction by single-turn rolling-context snapshots.
                 if let Some(ref sc) = scope {
                     if let Ok(snap) = guard.session.snapshot_prefix(restored_prefix, sc.domain_id) {
-                        guard.prefix_cache.insert_with_priority(
+                        guard.prefix_cache.insert_promoted_lcp(
                             sc.domain_id,
                             sc.context_digest.clone(),
                             prompt_u32[..restored_prefix].to_vec(),
                             Vec::new(),
                             snap,
-                            true,
                         );
                     }
                 }
@@ -515,14 +529,24 @@ mod imp {
                 {
                     if let Some(ref sc) = scope {
                         if let Ok(snap) = guard.session.snapshot_prefix(cursor, sc.domain_id) {
-                            guard.prefix_cache.insert_with_priority(
-                                sc.domain_id,
-                                sc.context_digest.clone(),
-                                prompt_u32[..cursor].to_vec(),
-                                Vec::new(),
-                                snap,
-                                true,
-                            );
+                            if substantial_lcp == Some(cursor) {
+                                guard.prefix_cache.insert_promoted_lcp(
+                                    sc.domain_id,
+                                    sc.context_digest.clone(),
+                                    prompt_u32[..cursor].to_vec(),
+                                    Vec::new(),
+                                    snap,
+                                );
+                            } else {
+                                guard.prefix_cache.insert_with_priority(
+                                    sc.domain_id,
+                                    sc.context_digest.clone(),
+                                    prompt_u32[..cursor].to_vec(),
+                                    Vec::new(),
+                                    snap,
+                                    true,
+                                );
+                            }
                             last_captured_boundary = cursor;
                         }
                     }

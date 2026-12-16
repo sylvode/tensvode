@@ -213,6 +213,55 @@ pub(crate) fn collect_pinned_prefix_boundaries(
     candidates
 }
 
+/// Returns `true` when `lcp` represents a substantial reusable shared prefix rather than a
+/// trivial cross-direction boilerplate intro (e.g., 26 shared tokens out of a 372-token prompt).
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn is_substantial_lcp(lcp: usize, reference_len: usize) -> bool {
+    lcp >= MIN_PREFIX_MATCH_LEN
+        && (lcp >= 128 || (reference_len > 0 && lcp.saturating_mul(4) >= reference_len))
+}
+
+/// Deduplicates tight clusters of pinned boundary candidates (within `<= 4` tokens, such as
+/// `<turn|>` at `N` and `<turn|>\n` at `N + 1`, or a discovered LCP at `372` right next to
+/// `<turn|>` at `373` and `<turn|>\n` at `374`) so each logical boundary consumes at most one
+/// pinned L1 cache slot. Within each cluster, prefers `substantial_lcp`, then
+/// `shared_hint_boundary`, then the longest boundary.
+#[allow(dead_code)]
+#[must_use]
+pub(crate) fn prune_pinned_boundaries(
+    raw: &[usize],
+    shared_hint_boundary: Option<usize>,
+    substantial_lcp: Option<usize>,
+) -> Vec<usize> {
+    const CLUSTER_GAP: usize = 4;
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = raw.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = Vec::with_capacity(sorted.len());
+    let mut i = 0_usize;
+    while i < sorted.len() {
+        let mut end = i + 1;
+        while end < sorted.len() && sorted[end].saturating_sub(sorted[end - 1]) <= CLUSTER_GAP {
+            end += 1;
+        }
+        let cluster = &sorted[i..end];
+        let chosen = if let Some(lcp) = substantial_lcp.filter(|b| cluster.contains(b)) {
+            lcp
+        } else if let Some(hint) = shared_hint_boundary.filter(|b| cluster.contains(b)) {
+            hint
+        } else {
+            cluster[cluster.len() - 1]
+        };
+        out.push(chosen);
+        i = end;
+    }
+    out
+}
+
 /// Trait implemented by Metal & CUDA GPU prefix snapshots for real byte accounting and
 /// explicit buffer zeroization on eviction or drop.
 pub(crate) trait PrefixSnapshotHandle {
@@ -229,6 +278,7 @@ struct BoundedPrefixEntry<S: PrefixSnapshotHandle> {
     snapshot_bytes: usize,
     last_use_tick: u64,
     is_pinned_boundary: bool,
+    hit_count: u64,
 }
 
 /// Maximum number of lightweight domain-scoped recent prompt token histories kept for
@@ -342,6 +392,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         self.tick = self.tick.saturating_add(1);
         let entry = &mut self.entries[idx];
         entry.last_use_tick = self.tick;
+        entry.hit_count = entry.hit_count.saturating_add(1);
         Some((
             &entry.snapshot,
             entry.prev_tokens_tail.as_slice(),
@@ -404,12 +455,58 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         self.tick = self.tick.saturating_add(1);
         let entry = &mut self.entries[idx];
         entry.last_use_tick = self.tick;
+        if is_exact {
+            entry.hit_count = entry.hit_count.saturating_add(1);
+        }
         Some((
             &entry.snapshot,
             entry.prev_tokens_tail.as_slice(),
             lcp,
             is_exact,
         ))
+    }
+
+    /// Discovers the longest reusable token-level LCP boundary (`MIN_PREFIX_MATCH_LEN <= lcp < prompt_ids.len()`)
+    /// together with the length of the reference entry/history that produced it, scoped strictly
+    /// to `(domain_id, context_digest)`.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn discover_lcp_boundary_with_ref_len(
+        &self,
+        domain_id: u64,
+        context_digest: &str,
+        prompt_ids: &[u32],
+    ) -> Option<(usize, usize)> {
+        let max_usable = prompt_ids.len().saturating_sub(1);
+        if max_usable < MIN_PREFIX_MATCH_LEN {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        let mut consider = |tokens: &[u32]| {
+            let lcp = common_prefix_len(tokens, prompt_ids).min(max_usable);
+            if lcp < MIN_PREFIX_MATCH_LEN {
+                return;
+            }
+            let ref_len = tokens.len();
+            let better = match best {
+                None => true,
+                Some((b_lcp, b_ref)) => lcp > b_lcp || (lcp == b_lcp && ref_len < b_ref),
+            };
+            if better {
+                best = Some((lcp, ref_len));
+            }
+        };
+        for entry in &self.entries {
+            if entry.domain_id == domain_id && entry.context_digest == context_digest {
+                consider(&entry.tokens);
+            }
+        }
+        for hist in &self.recent_prompts {
+            if hist.domain_id == domain_id && hist.context_digest == context_digest {
+                consider(&hist.tokens);
+            }
+        }
+        best
     }
 
     /// Discovers the longest reusable token-level LCP boundary (`MIN_PREFIX_MATCH_LEN <= lcp < prompt_ids.len()`)
@@ -426,28 +523,8 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         context_digest: &str,
         prompt_ids: &[u32],
     ) -> Option<usize> {
-        let max_usable = prompt_ids.len().saturating_sub(1);
-        if max_usable < MIN_PREFIX_MATCH_LEN {
-            return None;
-        }
-        let mut best = 0_usize;
-        for entry in &self.entries {
-            if entry.domain_id == domain_id && entry.context_digest == context_digest {
-                let lcp = common_prefix_len(&entry.tokens, prompt_ids).min(max_usable);
-                if lcp > best {
-                    best = lcp;
-                }
-            }
-        }
-        for hist in &self.recent_prompts {
-            if hist.domain_id == domain_id && hist.context_digest == context_digest {
-                let lcp = common_prefix_len(&hist.tokens, prompt_ids).min(max_usable);
-                if lcp > best {
-                    best = lcp;
-                }
-            }
-        }
-        (best >= MIN_PREFIX_MATCH_LEN).then_some(best)
+        self.discover_lcp_boundary_with_ref_len(domain_id, context_digest, prompt_ids)
+            .map(|(lcp, _)| lcp)
     }
 
     /// Records a lightweight domain-scoped prompt token sequence for future LCP boundary discovery.
@@ -490,33 +567,142 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         });
     }
 
-    /// Two-tier LRU eviction: always evicts the oldest non-pinned (`!is_pinned_boundary`)
-    /// ephemeral entry first under entry-count or byte-budget pressure; only evicts the oldest
-    /// pinned boundary entry when zero non-pinned entries remain.
-    fn evict_if_needed(&mut self, incoming_bytes: usize) {
+    /// Counts how many other pinned entries in `(domain_id, context_digest)` are proper prefixes
+    /// (length `>= MIN_PREFIX_MATCH_LEN`) of `tokens`.
+    fn pinned_prefix_depth(
+        &self,
+        domain_id: u64,
+        context_digest: &str,
+        tokens: &[u32],
+        skip_idx: Option<usize>,
+    ) -> usize {
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|&(idx, p)| {
+                skip_idx != Some(idx)
+                    && p.is_pinned_boundary
+                    && p.domain_id == domain_id
+                    && p.context_digest == context_digest
+                    && p.tokens.len() >= MIN_PREFIX_MATCH_LEN
+                    && tokens.len() > p.tokens.len()
+                    && tokens.starts_with(&p.tokens)
+            })
+            .count()
+    }
+
+    /// Maps `(is_pinned_boundary, pinned_prefix_depth, hit_count)` to an eviction protection tier
+    /// (`0` evicted first, `6` protected strongest):
+    /// - `0`: ephemeral full-prompt leaf (`!is_pinned_boundary`)
+    /// - `1`: unhit deep rolling-context extension (`depth >= 2, hit == 0`)
+    /// - `2`: unhit first-level extension (`depth == 1, hit == 0`)
+    /// - `3`: hit deep rolling-context extension (`depth >= 2, hit >= 1`)
+    /// - `4`: proven first-level shared prefix (`depth == 1, hit >= 1`, e.g., `[context]` header)
+    /// - `5`: distinct new direction/session root (`depth == 0, hit == 0`)
+    /// - `6`: proven distinct direction/session root (`depth == 0, hit >= 1`)
+    const fn eviction_tier(is_pinned: bool, depth: usize, hit_count: u64) -> u8 {
+        if !is_pinned {
+            return 0;
+        }
+        match (depth, hit_count > 0) {
+            (0, true) => 6,
+            (0, false) => 5,
+            (1, true) => 4,
+            (_, true) => 3,
+            (1, false) => 2,
+            (_, false) => 1,
+        }
+    }
+
+    fn current_tiers(&self) -> Vec<u8> {
+        self.entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                let depth = if e.is_pinned_boundary {
+                    self.pinned_prefix_depth(e.domain_id, &e.context_digest, &e.tokens, Some(idx))
+                } else {
+                    0
+                };
+                Self::eviction_tier(e.is_pinned_boundary, depth, e.hit_count)
+            })
+            .collect()
+    }
+
+    /// Prefix-depth-aware root-protected LRU eviction.
+    ///
+    /// Returns `true` when space and byte budget were secured for the incoming entry, or `false`
+    /// (without evicting any protected entries) when admitting `incoming_tier` would violate root
+    /// or proven-prefix protection.
+    fn evict_if_needed(&mut self, incoming_bytes: usize, incoming_tier: u8) -> bool {
+        if self.entries.len() < self.max_entries
+            && self.total_bytes.saturating_add(incoming_bytes) <= self.max_bytes
+        {
+            return true;
+        }
+
+        // Pre-check atomically whether enough lower-or-equal evictable entries exist before
+        // evicting anything, preventing partial evictions when an incoming snapshot cannot fit.
+        let initial_tiers = self.current_tiers();
+        let initial_t0 = initial_tiers.iter().filter(|&&t| t == 0).count();
+        let initial_t12 = initial_tiers.iter().filter(|&&t| t == 1 || t == 2).count();
+        let max_evictable = match incoming_tier {
+            0 => {
+                if initial_t0 == 0 && initial_t12 >= 1 {
+                    2
+                } else {
+                    0
+                }
+            }
+            1 | 2 => 2,
+            3 => 3,
+            4 => 4,
+            _ => 6,
+        };
+        let mut protected_count = 0_usize;
+        let mut protected_bytes = 0_usize;
+        for (idx, &t) in initial_tiers.iter().enumerate() {
+            if t > max_evictable {
+                protected_count += 1;
+                protected_bytes = protected_bytes.saturating_add(self.entries[idx].snapshot_bytes);
+            }
+        }
+        if protected_count >= self.max_entries
+            || protected_bytes.saturating_add(incoming_bytes) > self.max_bytes
+        {
+            return false;
+        }
+
         while self.entries.len() >= self.max_entries
             || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes
         {
+            let tiers = self.current_tiers();
+            let t0_count = tiers.iter().filter(|&&t| t == 0).count();
+            let t12_count = tiers.iter().filter(|&&t| t == 1 || t == 2).count();
+            let allow_tier = |t: u8| -> bool {
+                match incoming_tier {
+                    0 => t == 0 || (t0_count == 0 && t12_count >= 1 && (t == 1 || t == 2)),
+                    1 | 2 => t <= 2 && !(t == 0 && t0_count <= 1 && t12_count >= 1),
+                    3 => t <= 3,
+                    4 => t <= 4,
+                    _ => true,
+                }
+            };
             let evict_idx = self
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| !e.is_pinned_boundary)
-                .min_by_key(|(_, e)| e.last_use_tick)
-                .or_else(|| {
-                    self.entries
-                        .iter()
-                        .enumerate()
-                        .min_by_key(|(_, e)| e.last_use_tick)
-                })
+                .filter(|&(idx, _)| allow_tier(tiers[idx]))
+                .min_by_key(|&(idx, e)| (tiers[idx], e.last_use_tick))
                 .map(|(idx, _)| idx);
             let Some(idx) = evict_idx else {
-                break;
+                return false;
             };
             let mut evicted = self.entries.swap_remove(idx);
             self.total_bytes = self.total_bytes.saturating_sub(evicted.snapshot_bytes);
             evicted.snapshot.zeroize_snapshot();
         }
+        true
     }
 
     /// Inserts an ephemeral (non-pinned) snapshot into the bounded LRU cache, evicting and
@@ -530,22 +716,67 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         prev_tokens_tail: Vec<u32>,
         snapshot: S,
     ) {
-        self.insert_with_priority(
+        self.insert_internal(
             domain_id,
             context_digest,
             tokens,
             prev_tokens_tail,
             snapshot,
             false,
+            0,
+        );
+    }
+
+    /// Inserts a promoted shared LCP prefix boundary (already proven across `>= 2` requests)
+    /// into the bounded LRU cache with initial `hit_count = 1` so directional base roots and
+    /// shared `[context]` headers immediately enter root/proven protection tiers.
+    #[allow(dead_code)]
+    pub(crate) fn insert_promoted_lcp(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        tokens: Vec<u32>,
+        prev_tokens_tail: Vec<u32>,
+        snapshot: S,
+    ) {
+        self.insert_internal(
+            domain_id,
+            context_digest,
+            tokens,
+            prev_tokens_tail,
+            snapshot,
+            true,
+            1,
         );
     }
 
     /// Inserts a snapshot into the bounded LRU cache with explicit pinned-boundary priority.
     ///
     /// Pinned boundary entries (`is_pinned_boundary = true`, e.g., system prompt or turn
-    /// boundaries) are protected by two-tier LRU eviction so alternating voice/chat directions
-    /// never mutually evict each other's reusable system prompt KV snapshots.
+    /// boundaries) are protected by prefix-depth-aware LRU eviction so alternating voice/chat
+    /// directions and rolling-context bursts never evict distinct direction base roots.
     pub(crate) fn insert_with_priority(
+        &mut self,
+        domain_id: u64,
+        context_digest: String,
+        tokens: Vec<u32>,
+        prev_tokens_tail: Vec<u32>,
+        snapshot: S,
+        is_pinned_boundary: bool,
+    ) {
+        self.insert_internal(
+            domain_id,
+            context_digest,
+            tokens,
+            prev_tokens_tail,
+            snapshot,
+            is_pinned_boundary,
+            0,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_internal(
         &mut self,
         domain_id: u64,
         context_digest: String,
@@ -553,6 +784,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         prev_tokens_tail: Vec<u32>,
         mut snapshot: S,
         is_pinned_boundary: bool,
+        initial_hits: u64,
     ) {
         let snap_bytes = snapshot.approx_bytes();
         // If a single snapshot exceeds the configured byte budget, zeroize immediately and skip.
@@ -565,20 +797,60 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
         let now = self.tick;
 
         // Remove existing exact entry first so byte accounting and eviction are uniform.
-        // Preserve pinned status if the exact prefix was already pinned as a reusable boundary.
-        let effective_pinned = if let Some(pos) = self.entries.iter().position(|e| {
-            e.domain_id == domain_id && e.context_digest == context_digest && e.tokens == tokens
-        }) {
+        // Preserve pinned status and hit count if the exact prefix was already cached.
+        let (effective_pinned, effective_hits) = if let Some(pos) =
+            self.entries.iter().position(|e| {
+                e.domain_id == domain_id && e.context_digest == context_digest && e.tokens == tokens
+            }) {
             let mut old = self.entries.swap_remove(pos);
             let was_pinned = old.is_pinned_boundary;
+            let prev_hits = old.hit_count;
             self.total_bytes = self.total_bytes.saturating_sub(old.snapshot_bytes);
             old.snapshot.zeroize_snapshot();
-            is_pinned_boundary || was_pinned
+            (
+                is_pinned_boundary || was_pinned,
+                prev_hits.max(initial_hits),
+            )
         } else {
-            is_pinned_boundary
+            (is_pinned_boundary, initial_hits)
         };
 
-        self.evict_if_needed(snap_bytes);
+        // When promoting a substantial shared LCP root (e.g., 372 tokens), supersede any
+        // near-duplicate pinned entry within `<= 4` tokens (e.g., 374-token `<turn|>\n` from a
+        // no-context turn) so redundant 1-4 token suffixes never consume extra Tier-4 slots.
+        if initial_hits > 0 && effective_pinned {
+            let mut idx = 0_usize;
+            while idx < self.entries.len() {
+                let near_dup = {
+                    let e = &self.entries[idx];
+                    e.is_pinned_boundary
+                        && e.domain_id == domain_id
+                        && e.context_digest == context_digest
+                        && e.tokens.len() > tokens.len()
+                        && e.tokens.len() <= tokens.len().saturating_add(4)
+                        && e.tokens.starts_with(&tokens)
+                };
+                if near_dup {
+                    let mut removed = self.entries.swap_remove(idx);
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.snapshot_bytes);
+                    removed.snapshot.zeroize_snapshot();
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        let incoming_depth = if effective_pinned {
+            self.pinned_prefix_depth(domain_id, &context_digest, &tokens, None)
+        } else {
+            0
+        };
+        let incoming_tier = Self::eviction_tier(effective_pinned, incoming_depth, effective_hits);
+
+        if !self.evict_if_needed(snap_bytes, incoming_tier) {
+            snapshot.zeroize_snapshot();
+            return;
+        }
 
         self.total_bytes = self.total_bytes.saturating_add(snap_bytes);
         self.entries.push(BoundedPrefixEntry {
@@ -590,6 +862,7 @@ impl<S: PrefixSnapshotHandle> BoundedPrefixLruCache<S> {
             snapshot_bytes: snap_bytes,
             last_use_tick: now,
             is_pinned_boundary: effective_pinned,
+            hit_count: effective_hits,
         });
     }
 }
@@ -1158,5 +1431,248 @@ mod tests {
         }
         assert!(!pin_zh_zero.load(Ordering::SeqCst));
         assert!(!pin_en_zero.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn voice_bidirectional_rolling_context_switches_never_degrade_to_26_token_intro() {
+        // Verify helper guards against trivial cross-direction intro pinning and tight cluster bloat.
+        assert!(!is_substantial_lcp(26, 372));
+        assert!(!is_substantial_lcp(26, 441));
+        assert!(!is_substantial_lcp(70, 400));
+        assert!(is_substantial_lcp(372, 374));
+        assert!(is_substantial_lcp(441, 466));
+        assert!(is_substantial_lcp(20, 28));
+        assert!(is_substantial_lcp(128, 10_000));
+        assert_eq!(
+            prune_pinned_boundaries(&[372, 373, 374, 466, 467], Some(467), Some(372)),
+            vec![372, 467]
+        );
+        assert_eq!(
+            prune_pinned_boundaries(&[373, 374], Some(374), None),
+            vec![374]
+        );
+
+        let mut cache: BoundedPrefixLruCache<TrackedSnap> =
+            BoundedPrefixLruCache::with_limits(MAX_PREFIX_SNAPSHOTS, 512 * 1024 * 1024);
+
+        // Exact Voice Gemma 4 translate_gemma4.txt topology:
+        // - [0..26]: shared intro identical for BOTH directions
+        // - [26..372]: directional rules + examples (372 tokens total)
+        // - [372..442] (Out) / [372..441] (In): fixed [context] header
+        // - rolling {pairs} + <turn|> + \n + user <source>...</source> (~485-500 tokens total)
+        let shared_intro: Vec<u32> = (1..=26).collect();
+        let mut base_out = shared_intro.clone();
+        base_out.extend(1_000..1_346);
+        assert_eq!(base_out.len(), 372);
+        let mut base_in = shared_intro;
+        base_in.extend(2_000..2_346);
+        assert_eq!(base_in.len(), 372);
+
+        let mut ctx_hdr_out = base_out.clone();
+        ctx_hdr_out.extend(3_000..3_070);
+        assert_eq!(ctx_hdr_out.len(), 442);
+        let mut ctx_hdr_in = base_in.clone();
+        ctx_hdr_in.extend(4_000..4_069);
+        assert_eq!(ctx_hdr_in.len(), 441);
+
+        let build_prompt = |is_out: bool, with_ctx: bool, turn_id: u32| -> (Vec<u32>, usize) {
+            let mut p = if with_ctx {
+                if is_out {
+                    ctx_hdr_out.clone()
+                } else {
+                    ctx_hdr_in.clone()
+                }
+            } else if is_out {
+                base_out.clone()
+            } else {
+                base_in.clone()
+            };
+            if with_ctx {
+                let base_tok = 20_000 + turn_id * 100;
+                p.extend(base_tok..(base_tok + 24));
+            }
+            p.push(106); // <turn|>
+            p.push(107); // \n (shared_prefix_hint boundary)
+            let hint_boundary = p.len();
+            let user_tok = 80_000 + turn_id * 100;
+            p.extend(user_tok..(user_tok + 20));
+            (p, hint_boundary)
+        };
+
+        // Simulates exact Gemma4MetalDriver::generate prefix cache lifecycle.
+        let mut run_req = |prompt: &[u32], hint_boundary: usize| -> usize {
+            let prefix_len_total = prompt.len() - 1;
+            let substantial_lcp = cache
+                .discover_lcp_boundary_with_ref_len(7, "gemma4-voice", prompt)
+                .and_then(|(lcp, ref_len)| is_substantial_lcp(lcp, ref_len).then_some(lcp));
+            let mut raw = vec![hint_boundary - 1, hint_boundary];
+            if let Some(lcp) = substantial_lcp {
+                raw.push(lcp);
+            }
+            let pinned = prune_pinned_boundaries(&raw, Some(hint_boundary), substantial_lcp);
+
+            let (restored, promoted) = if let Some((snap, _, matched, is_exact)) =
+                cache.find_best_prefix_lcp(7, "gemma4-voice", prompt, |_, _| true)
+            {
+                let snap_len = snap.reported_bytes; // store token len in reported_bytes
+                (matched, !is_exact && is_substantial_lcp(matched, snap_len))
+            } else {
+                (0, false)
+            };
+            if promoted {
+                let (s, _) = TrackedSnap::new(1, restored);
+                cache.insert_promoted_lcp(
+                    7,
+                    "gemma4-voice".into(),
+                    prompt[..restored].to_vec(),
+                    Vec::new(),
+                    s,
+                );
+            }
+            cache.record_prompt_history(7, "gemma4-voice".into(), &prompt[..prefix_len_total]);
+            let mut last_cap = restored;
+            for b in pinned {
+                if b > restored && b <= prefix_len_total {
+                    let (s, _) = TrackedSnap::new(2, b);
+                    if substantial_lcp == Some(b) {
+                        cache.insert_promoted_lcp(
+                            7,
+                            "gemma4-voice".into(),
+                            prompt[..b].to_vec(),
+                            Vec::new(),
+                            s,
+                        );
+                    } else {
+                        cache.insert_with_priority(
+                            7,
+                            "gemma4-voice".into(),
+                            prompt[..b].to_vec(),
+                            Vec::new(),
+                            s,
+                            true,
+                        );
+                    }
+                    last_cap = b;
+                }
+            }
+            if prefix_len_total > last_cap {
+                let (s, _) = TrackedSnap::new(3, prefix_len_total);
+                cache.insert_with_priority(
+                    7,
+                    "gemma4-voice".into(),
+                    prompt[..prefix_len_total].to_vec(),
+                    Vec::new(),
+                    s,
+                    false,
+                );
+            }
+            assert!(cache.len() <= MAX_PREFIX_SNAPSHOTS);
+            restored
+        };
+
+        // 1. Out cold (no ctx) -> Out with ctx -> Out with ctx (establishes 372_Out & 442_Out)
+        let (p1, h1) = build_prompt(true, false, 1);
+        assert_eq!(run_req(&p1, h1), 0);
+        let (p2, h2) = build_prompt(true, true, 2);
+        assert_eq!(run_req(&p2, h2), 372);
+        let (p3, h3) = build_prompt(true, true, 3);
+        assert_eq!(run_req(&p3, h3), 442);
+
+        // 2. First-ever In turn (no ctx): only 26-token shared intro exists; MUST NOT pin 26!
+        let (p4, h4) = build_prompt(false, false, 4);
+        assert_eq!(run_req(&p4, h4), 26);
+
+        // 3. Long 20-turn Out monologue with changing rolling contexts: EVERY turn hits 442!
+        for t in 5..25_u32 {
+            let (p, h) = build_prompt(true, true, t);
+            assert_eq!(
+                run_req(&p, h),
+                442,
+                "Out burst turn {t} must keep hitting 442"
+            );
+        }
+
+        // 4. Switch to In WITH rolling context after 20 Out turns: MUST hit >= 372 (NEVER 26!)
+        let (p25, h25) = build_prompt(false, true, 25);
+        assert_eq!(run_req(&p25, h25), 372);
+        // Second In turn with different rolling context: promotes & hits 441!
+        let (p26, h26) = build_prompt(false, true, 26);
+        assert_eq!(run_req(&p26, h26), 441);
+
+        // 5. Long 20-turn In monologue with changing rolling contexts: EVERY turn hits 441!
+        for t in 27..47_u32 {
+            let (p, h) = build_prompt(false, true, t);
+            assert_eq!(
+                run_req(&p, h),
+                441,
+                "In burst turn {t} must keep hitting 441"
+            );
+        }
+
+        // 6. Switch back to Out WITH context: MUST hit 442 directly (NEVER 26!)
+        let (p47, h47) = build_prompt(true, true, 47);
+        assert_eq!(run_req(&p47, h47), 442);
+        // Switch back to Out WITHOUT context & In WITHOUT context: BOTH hit >= 372 (exact 372 or full 374)!
+        let (p48, h48) = build_prompt(true, false, 48);
+        assert!(run_req(&p48, h48) >= 372);
+        let (p49, h49) = build_prompt(false, false, 49);
+        assert!(run_req(&p49, h49) >= 372);
+
+        // 7. Interleave 4-turn Voice Assistant chat (different 60-tok system prompt):
+        //    ephemeral leaf reuse MUST work AND both translation directions MUST survive!
+        let mut assist: Vec<u32> = (9_000..9_060).collect();
+        let assist_hint = assist.len();
+        assist.extend(9_100..9_197); // 157 tokens
+        assert_eq!(run_req(&assist, assist_hint), 0);
+        assist.extend(9_200..9_236); // 193 tokens
+        assert_eq!(run_req(&assist, assist_hint), 156);
+        assist.extend(9_300..9_338); // 231 tokens
+        assert_eq!(run_req(&assist, assist_hint), 192);
+        assist.extend(9_400..9_435); // 266 tokens
+        assert_eq!(run_req(&assist, assist_hint), 230);
+
+        // 8. Return to BOTH translation directions after interleaved chat: STILL hit 442 & 441!
+        let (p50, h50) = build_prompt(true, true, 50);
+        assert_eq!(run_req(&p50, h50), 442);
+        let (p51, h51) = build_prompt(false, true, 51);
+        assert_eq!(run_req(&p51, h51), 441);
+
+        // 9. Extreme 2-slot capacity test (`TV_PREFIX_CACHE_SLOTS=2`): ephemeral leaves and
+        //    rolling extensions must NEVER evict the two distinct direction base roots!
+        let mut tiny: BoundedPrefixLruCache<TrackedSnap> =
+            BoundedPrefixLruCache::with_limits(2, 64 * 1024 * 1024);
+        let (s_out, z_out) = TrackedSnap::new(1, 372);
+        let (s_in, z_in) = TrackedSnap::new(2, 372);
+        tiny.insert_promoted_lcp(7, "tiny".into(), base_out.clone(), Vec::new(), s_out);
+        tiny.insert_promoted_lcp(7, "tiny".into(), base_in.clone(), Vec::new(), s_in);
+        for t in 1..=10_u32 {
+            let (p, h) = build_prompt(t % 2 == 0, true, t);
+            let (s_ext, z_ext) = TrackedSnap::new(3, h);
+            tiny.insert_with_priority(7, "tiny".into(), p[..h].to_vec(), Vec::new(), s_ext, true);
+            assert!(
+                z_ext.load(Ordering::SeqCst),
+                "unhit rolling ext must not evict root in 2-slot cache"
+            );
+            let (s_leaf, z_leaf) = TrackedSnap::new(4, p.len() - 1);
+            tiny.insert_with_priority(
+                7,
+                "tiny".into(),
+                p[..p.len() - 1].to_vec(),
+                Vec::new(),
+                s_leaf,
+                false,
+            );
+            assert!(
+                z_leaf.load(Ordering::SeqCst),
+                "ephemeral leaf must not evict root in 2-slot cache"
+            );
+            let (_, _, hit_len, exact) = tiny
+                .find_best_prefix_lcp(7, "tiny", &p, |_, _| true)
+                .unwrap();
+            assert_eq!(hit_len, 372);
+            assert!(exact);
+        }
+        assert!(!z_out.load(Ordering::SeqCst));
+        assert!(!z_in.load(Ordering::SeqCst));
     }
 }
