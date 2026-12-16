@@ -1117,7 +1117,8 @@ mod metal_parity {
     fn kquant_fast_kernels_match_cpu_dequant() {
         use crate::metal_gemma4_kquant_msl::MSL_KQUANT_FAST_KERNELS;
         use crate::metal_gpu_exec::imp::{
-            MtlSize, alloc_shared_buffer, compile_with_optional_metal4_nax, pipeline_from_library,
+            MtlSize, alloc_shared_buffer, compile_library, compile_with_optional_metal4_nax,
+            pipeline_from_library,
         };
         use core::ffi::c_void;
         use objc2::msg_send;
@@ -1125,6 +1126,7 @@ mod metal_parity {
         use objc2::runtime::{AnyObject, ProtocolObject};
         use objc2_metal::{
             MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice,
+            MTLLibrary,
         };
 
         let Some(dev) = MTLCreateSystemDefaultDevice() else {
@@ -1132,6 +1134,7 @@ mod metal_parity {
         };
         let q = dev.newCommandQueue().unwrap();
         let lib = compile_with_optional_metal4_nax(&dev, MSL_KQUANT_FAST_KERNELS).unwrap();
+        let lib_sg = compile_library(&dev, MSL_KQUANT_FAST_KERNELS).unwrap();
 
         let f16_to_f32 = |bits: u16| -> f32 {
             let s = u32::from((bits >> 15) & 1);
@@ -1357,14 +1360,15 @@ mod metal_parity {
         let bw8 = upload(&raw_q8);
         let bout = alloc_shared_buffer(&dev, max_m * out_dim * 4).unwrap();
 
-        let run_k = |name: &str,
-                     bufs: &[&ProtocolObject<dyn MTLBuffer>],
-                     params: &[u32],
-                     grid: (usize, usize),
-                     tg: (usize, usize),
-                     n_out: usize|
+        let run_k_with = |target_lib: &ProtocolObject<dyn MTLLibrary>,
+                          name: &str,
+                          bufs: &[&ProtocolObject<dyn MTLBuffer>],
+                          params: &[u32],
+                          grid: (usize, usize),
+                          tg: (usize, usize),
+                          n_out: usize|
          -> Vec<f32> {
-            let pso = pipeline_from_library(&dev, &lib, name).unwrap();
+            let pso = pipeline_from_library(&dev, target_lib, name).unwrap();
             let cmd = q.commandBuffer().unwrap();
             let enc: Retained<AnyObject> = unsafe { msg_send![&*cmd, computeCommandEncoder] };
             unsafe {
@@ -1397,6 +1401,13 @@ mod metal_parity {
                 core::slice::from_raw_parts(bout.contents().as_ptr().cast::<f32>(), n_out).to_vec()
             }
         };
+        let run_k = |name: &str,
+                     bufs: &[&ProtocolObject<dyn MTLBuffer>],
+                     params: &[u32],
+                     grid: (usize, usize),
+                     tg: (usize, usize),
+                     n_out: usize|
+         -> Vec<f32> { run_k_with(&lib, name, bufs, params, grid, tg, n_out) };
 
         let cpu_mm = |w: &[f32], rows: usize, m: usize| -> Vec<f32> {
             let mut out = vec![0.0_f32; m * rows];
@@ -1495,105 +1506,111 @@ mod metal_parity {
             assert!(max_rel(&cpu_mm(wv, out_dim, 1), gv) < 1e-4);
         }
 
-        // 2) Batched Metal 4 NAX / simdgroup GEMMs across m=4, 40, 72 (both 32x32 and 64x32 tiles)
-        for &m in &[4_usize, 40, 72] {
-            for (name32, name64, bw, w) in [
-                ("tv_kq_gemm32_q4_k", "tv_kq_gemm64_q4_k", &*bw4, &w_q4k),
-                ("tv_kq_gemm32_q5_k", "tv_kq_gemm64_q5_k", &*bw5, &w_q5k),
-                ("tv_kq_gemm32_q6_k", "tv_kq_gemm64_q6_k", &*bw6, &w_q6k),
-            ] {
-                let want = cpu_mm(w, out_dim, m);
-                let g32 = run_k(
-                    name32,
-                    &[&*bx, bw, &*bout],
-                    &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
+        // 2) Batched GEMMs on BOTH Metal 4 NAX and simdgroup_half8x8 fallback paths (m=4, 40, 72)
+        for (tag, target_lib) in [("nax_or_default", &*lib), ("simdgroup_fallback", &*lib_sg)] {
+            for &m in &[4_usize, 40, 72] {
+                for (name32, name64, bw, w) in [
+                    ("tv_kq_gemm32_q4_k", "tv_kq_gemm64_q4_k", &*bw4, &w_q4k),
+                    ("tv_kq_gemm32_q5_k", "tv_kq_gemm64_q5_k", &*bw5, &w_q5k),
+                    ("tv_kq_gemm32_q6_k", "tv_kq_gemm64_q6_k", &*bw6, &w_q6k),
+                ] {
+                    let want = cpu_mm(w, out_dim, m);
+                    let g32 = run_k_with(
+                        target_lib,
+                        name32,
+                        &[&*bx, bw, &*bout],
+                        &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
+                        (out_dim.div_ceil(32), m.div_ceil(32)),
+                        (128, 1),
+                        m * out_dim,
+                    );
+                    assert!(
+                        max_rel(&want, &g32) < 2e-3,
+                        "[{tag}] {name32} m={m} max_rel={}",
+                        max_rel(&want, &g32)
+                    );
+                    let g64 = run_k_with(
+                        target_lib,
+                        name64,
+                        &[&*bx, bw, &*bout],
+                        &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
+                        (out_dim.div_ceil(32), m.div_ceil(64)),
+                        (128, 1),
+                        m * out_dim,
+                    );
+                    assert!(
+                        max_rel(&want, &g64) < 2e-3,
+                        "[{tag}] {name64} m={m} max_rel={}",
+                        max_rel(&want, &g64)
+                    );
+                }
+                let want8 = cpu_mm(&w_q8, out_dim, m);
+                let g8 = run_k_with(
+                    target_lib,
+                    "tv_kq_gemm32_q8_0",
+                    &[&*bx, &*bw8, &*bout],
+                    &[in_dim as u32, out_dim as u32, blocks_q8 as u32, m as u32],
                     (out_dim.div_ceil(32), m.div_ceil(32)),
                     (128, 1),
                     m * out_dim,
                 );
                 assert!(
-                    max_rel(&want, &g32) < 2e-3,
-                    "{name32} m={m} max_rel={}",
-                    max_rel(&want, &g32)
-                );
-                let g64 = run_k(
-                    name64,
-                    &[&*bx, bw, &*bout],
-                    &[in_dim as u32, out_dim as u32, blocks_k as u32, m as u32],
-                    (out_dim.div_ceil(32), m.div_ceil(64)),
-                    (128, 1),
-                    m * out_dim,
-                );
-                assert!(
-                    max_rel(&want, &g64) < 2e-3,
-                    "{name64} m={m} max_rel={}",
-                    max_rel(&want, &g64)
+                    max_rel(&want8, &g8) < 2e-3,
+                    "[{tag}] tv_kq_gemm32_q8_0 m={m} max_rel={}",
+                    max_rel(&want8, &g8)
                 );
             }
-            let want8 = cpu_mm(&w_q8, out_dim, m);
-            let g8 = run_k(
-                "tv_kq_gemm32_q8_0",
-                &[&*bx, &*bw8, &*bout],
-                &[in_dim as u32, out_dim as u32, blocks_q8 as u32, m as u32],
-                (out_dim.div_ceil(32), m.div_ceil(32)),
-                (128, 1),
-                m * out_dim,
-            );
-            assert!(
-                max_rel(&want8, &g8) < 2e-3,
-                "tv_kq_gemm32_q8_0 m={m} max_rel={}",
-                max_rel(&want8, &g8)
-            );
-        }
 
-        // 3) Fused FFN SwiGLU Q4_K: M=1 fast GEMV + M=40 gemm32 + M=72 gemm64
-        let silu = |x: f32| x / (1.0 + (-x).exp());
-        for (m, name, grid, tg) in [
-            (
-                1_usize,
-                "tv_kq_ffn_geglu_q4_k_fast",
-                (out_dim.div_ceil(2), 1),
-                (32, 2),
-            ),
-            (
-                40_usize,
-                "tv_kq_ffn_geglu_gemm32_q4_k",
-                (out_dim.div_ceil(32), 40_usize.div_ceil(32)),
-                (128, 1),
-            ),
-            (
-                72_usize,
-                "tv_kq_ffn_geglu_gemm64_q4_k",
-                (out_dim.div_ceil(32), 72_usize.div_ceil(64)),
-                (128, 1),
-            ),
-        ] {
-            let g_ref = cpu_mm(&w_q4k, out_dim, m);
-            let u_ref = cpu_mm(&w_q4k_up, out_dim, m);
-            let want: Vec<f32> = g_ref
-                .iter()
-                .zip(&u_ref)
-                .map(|(&g, &u)| silu(g) * u)
-                .collect();
-            let got = run_k(
-                name,
-                &[&*bx, &*bw4, &*bw4u, &*bout],
-                &[
-                    in_dim as u32,
-                    out_dim as u32,
-                    blocks_k as u32,
-                    (m as u32) | 0x8000_0000,
-                ],
-                grid,
-                tg,
-                m * out_dim,
-            );
-            let tol = if m == 1 { 1e-4 } else { 3e-3 };
-            assert!(
-                max_rel(&want, &got) < tol,
-                "{name} m={m} max_rel={}",
-                max_rel(&want, &got)
-            );
+            // 3) Fused FFN SwiGLU Q4_K: M=1 fast GEMV + M=40 gemm32 + M=72 gemm64
+            let silu = |x: f32| x / (1.0 + (-x).exp());
+            for (m, name, grid, tg) in [
+                (
+                    1_usize,
+                    "tv_kq_ffn_geglu_q4_k_fast",
+                    (out_dim.div_ceil(2), 1),
+                    (32, 2),
+                ),
+                (
+                    40_usize,
+                    "tv_kq_ffn_geglu_gemm32_q4_k",
+                    (out_dim.div_ceil(32), 40_usize.div_ceil(32)),
+                    (128, 1),
+                ),
+                (
+                    72_usize,
+                    "tv_kq_ffn_geglu_gemm64_q4_k",
+                    (out_dim.div_ceil(32), 72_usize.div_ceil(64)),
+                    (128, 1),
+                ),
+            ] {
+                let g_ref = cpu_mm(&w_q4k, out_dim, m);
+                let u_ref = cpu_mm(&w_q4k_up, out_dim, m);
+                let want: Vec<f32> = g_ref
+                    .iter()
+                    .zip(&u_ref)
+                    .map(|(&g, &u)| silu(g) * u)
+                    .collect();
+                let got = run_k_with(
+                    target_lib,
+                    name,
+                    &[&*bx, &*bw4, &*bw4u, &*bout],
+                    &[
+                        in_dim as u32,
+                        out_dim as u32,
+                        blocks_k as u32,
+                        (m as u32) | 0x8000_0000,
+                    ],
+                    grid,
+                    tg,
+                    m * out_dim,
+                );
+                let tol = if m == 1 { 1e-4 } else { 3e-3 };
+                assert!(
+                    max_rel(&want, &got) < tol,
+                    "[{tag}] {name} m={m} max_rel={}",
+                    max_rel(&want, &got)
+                );
+            }
         }
     }
 }

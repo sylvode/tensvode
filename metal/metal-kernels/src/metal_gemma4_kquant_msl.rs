@@ -742,7 +742,7 @@ inline void kq_dequant_q6_k_half4(
 #define KQ_G32_32_STORE() KQ_G32_64_STORE()
 #else
 #define KQ_G32_64_PROLOGUE() \
-    uint m0 = (sg >> 1u) * 16u, n0 = (sg & 1u) * 16u; \
+    uint sg_m0 = (sg >> 1u) * 16u, sg_n0 = (sg & 1u) * 16u; \
     threadgroup float tg_ep[4 * 64]; \
     simdgroup_float8x8 acc[2][2]; \
     for (uint mi = 0u; mi < 2u; ++mi) for (uint nj = 0u; nj < 2u; ++nj) acc[mi][nj] = simdgroup_float8x8(0.0f);
@@ -750,10 +750,10 @@ inline void kq_dequant_q6_k_half4(
 #define KQ_G32_64_MMA() \
     for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) { \
         simdgroup_half8x8 a0, a1, b0, b1; \
-        simdgroup_load(a0, &tg_x[(m0 + 0u) * 64u + k_sub], 64ul); \
-        simdgroup_load(a1, &tg_x[(m0 + 8u) * 64u + k_sub], 64ul); \
-        simdgroup_load(b0, &tg_w[(n0 + 0u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
-        simdgroup_load(b1, &tg_w[(n0 + 8u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
+        simdgroup_load(a0, &tg_x[(sg_m0 + 0u) * 64u + k_sub], 64ul); \
+        simdgroup_load(a1, &tg_x[(sg_m0 + 8u) * 64u + k_sub], 64ul); \
+        simdgroup_load(b0, &tg_w[(sg_n0 + 0u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
+        simdgroup_load(b1, &tg_w[(sg_n0 + 8u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
         simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]); \
         simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]); \
         simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]); \
@@ -767,14 +767,14 @@ inline void kq_dequant_q6_k_half4(
         simdgroup_store(acc[mi][nj], ep, 8ul); \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint idx = lane; idx < 64u; idx += 32u) { \
-            uint m = m_base + m0 + mi * 8u + (idx >> 3u), n = n_base + n0 + nj * 8u + (idx & 7u); \
+            uint m = m_base + sg_m0 + mi * 8u + (idx >> 3u), n = n_base + sg_n0 + nj * 8u + (idx & 7u); \
             if (m < p.m_tokens && n < p.out_dim) { Out[ulong(m) * ulong(p.out_dim) + ulong(n)] = ep[idx]; } \
         } \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
     }
 
 #define KQ_G64_64_PROLOGUE() \
-    uint m0 = (sg >> 1u) * 32u, n0 = (sg & 1u) * 16u; \
+    uint sg_m0 = (sg >> 1u) * 32u, sg_n0 = (sg & 1u) * 16u; \
     threadgroup float tg_ep[4 * 64]; \
     simdgroup_float8x8 acc[4][2]; \
     for (uint mi = 0u; mi < 4u; ++mi) for (uint nj = 0u; nj < 2u; ++nj) acc[mi][nj] = simdgroup_float8x8(0.0f);
@@ -782,12 +782,12 @@ inline void kq_dequant_q6_k_half4(
 #define KQ_G64_64_MMA() \
     for (uint k_sub = 0u; k_sub < 64u; k_sub += 8u) { \
         simdgroup_half8x8 a[4], b0, b1; \
-        simdgroup_load(a[0], &tg_x[(m0 + 0u)  * 64u + k_sub], 64ul); \
-        simdgroup_load(a[1], &tg_x[(m0 + 8u)  * 64u + k_sub], 64ul); \
-        simdgroup_load(a[2], &tg_x[(m0 + 16u) * 64u + k_sub], 64ul); \
-        simdgroup_load(a[3], &tg_x[(m0 + 24u) * 64u + k_sub], 64ul); \
-        simdgroup_load(b0, &tg_w[(n0 + 0u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
-        simdgroup_load(b1, &tg_w[(n0 + 8u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
+        simdgroup_load(a[0], &tg_x[(sg_m0 + 0u)  * 64u + k_sub], 64ul); \
+        simdgroup_load(a[1], &tg_x[(sg_m0 + 8u)  * 64u + k_sub], 64ul); \
+        simdgroup_load(a[2], &tg_x[(sg_m0 + 16u) * 64u + k_sub], 64ul); \
+        simdgroup_load(a[3], &tg_x[(sg_m0 + 24u) * 64u + k_sub], 64ul); \
+        simdgroup_load(b0, &tg_w[(sg_n0 + 0u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
+        simdgroup_load(b1, &tg_w[(sg_n0 + 8u) * 64u + k_sub], 64ul, ulong2(0ul), true); \
         for (uint mi = 0u; mi < 4u; ++mi) { \
             simdgroup_multiply_accumulate(acc[mi][0], a[mi], b0, acc[mi][0]); \
             simdgroup_multiply_accumulate(acc[mi][1], a[mi], b1, acc[mi][1]); \
@@ -801,7 +801,7 @@ inline void kq_dequant_q6_k_half4(
         simdgroup_store(acc[mi][nj], ep, 8ul); \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
         for (uint idx = lane; idx < 64u; idx += 32u) { \
-            uint m = m_base + m0 + mi * 8u + (idx >> 3u), n = n_base + n0 + nj * 8u + (idx & 7u); \
+            uint m = m_base + sg_m0 + mi * 8u + (idx >> 3u), n = n_base + sg_n0 + nj * 8u + (idx & 7u); \
             if (m < p.m_tokens && n < p.out_dim) { Out[ulong(m) * ulong(p.out_dim) + ulong(n)] = ep[idx]; } \
         } \
         simdgroup_barrier(mem_flags::mem_threadgroup); \
@@ -811,10 +811,10 @@ inline void kq_dequant_q6_k_half4(
 #define KQ_G32_32_MMA() \
     for (uint k_sub = 0u; k_sub < 32u; k_sub += 8u) { \
         simdgroup_half8x8 a0, a1, b0, b1; \
-        simdgroup_load(a0, &tg_x[(m0 + 0u) * 32u + k_sub], 32ul); \
-        simdgroup_load(a1, &tg_x[(m0 + 8u) * 32u + k_sub], 32ul); \
-        simdgroup_load(b0, &tg_w[(n0 + 0u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
-        simdgroup_load(b1, &tg_w[(n0 + 8u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
+        simdgroup_load(a0, &tg_x[(sg_m0 + 0u) * 32u + k_sub], 32ul); \
+        simdgroup_load(a1, &tg_x[(sg_m0 + 8u) * 32u + k_sub], 32ul); \
+        simdgroup_load(b0, &tg_w[(sg_n0 + 0u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
+        simdgroup_load(b1, &tg_w[(sg_n0 + 8u) * 32u + k_sub], 32ul, ulong2(0ul), true); \
         simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]); \
         simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]); \
         simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]); \
@@ -900,14 +900,14 @@ kernel void tv_kq_gemm32_q6_k(KQ_GEMM_SIG()) {
             uint h_base = sb * 256u + half_idx * 128u;
             half4 r0_v0 = half4(0.0h), r0_v1 = half4(0.0h), r0_v2 = half4(0.0h), r0_v3 = half4(0.0h);
             half4 r1_v0 = half4(0.0h), r1_v1 = half4(0.0h), r1_v2 = half4(0.0h), r1_v3 = half4(0.0h);
-            uint n0 = n_base + rn;
-            if (n0 < p.out_dim) {
-                device const uchar* blk = W + (ulong(n0) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
+            uint row0 = n_base + rn;
+            if (row0 < p.out_dim) {
+                device const uchar* blk = W + (ulong(row0) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
                 kq_dequant_q6_k_half4(blk, half_idx, k0, r0_v0, r0_v1, r0_v2, r0_v3);
             }
-            uint n1 = n_base + 16u + rn;
-            if (n1 < p.out_dim) {
-                device const uchar* blk = W + (ulong(n1) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
+            uint row1 = n_base + 16u + rn;
+            if (row1 < p.out_dim) {
+                device const uchar* blk = W + (ulong(row1) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
                 kq_dequant_q6_k_half4(blk, half_idx, k0, r1_v0, r1_v1, r1_v2, r1_v3);
             }
 
@@ -942,14 +942,14 @@ kernel void tv_kq_gemm64_q6_k(KQ_GEMM_SIG()) {
             uint h_base = sb * 256u + half_idx * 128u;
             half4 r0_v0 = half4(0.0h), r0_v1 = half4(0.0h), r0_v2 = half4(0.0h), r0_v3 = half4(0.0h);
             half4 r1_v0 = half4(0.0h), r1_v1 = half4(0.0h), r1_v2 = half4(0.0h), r1_v3 = half4(0.0h);
-            uint n0 = n_base + rn;
-            if (n0 < p.out_dim) {
-                device const uchar* blk = W + (ulong(n0) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
+            uint row0 = n_base + rn;
+            if (row0 < p.out_dim) {
+                device const uchar* blk = W + (ulong(row0) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
                 kq_dequant_q6_k_half4(blk, half_idx, k0, r0_v0, r0_v1, r0_v2, r0_v3);
             }
-            uint n1 = n_base + 16u + rn;
-            if (n1 < p.out_dim) {
-                device const uchar* blk = W + (ulong(n1) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
+            uint row1 = n_base + 16u + rn;
+            if (row1 < p.out_dim) {
+                device const uchar* blk = W + (ulong(row1) * ulong(p.blocks_per_row) + ulong(sb)) * 210ul;
                 kq_dequant_q6_k_half4(blk, half_idx, k0, r1_v0, r1_v1, r1_v2, r1_v3);
             }
 

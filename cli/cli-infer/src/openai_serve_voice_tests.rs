@@ -532,7 +532,12 @@ fn voice_live_sse_barge_in_aborts_chat_prefill_decode_and_releases_slot_under_50
                 }
                 if prompt.contains("BARGE_IN_DECODE") {
                     if let Some(cb) = on_delta.as_deref_mut() {
-                        cb("First ")?;
+                        if let Err(e) = cb("First ") {
+                            if matches!(e, CoreError::Cancelled(_)) {
+                                aborted_c.fetch_add(1, Ordering::AcqRel);
+                            }
+                            return Err(e);
+                        }
                     }
                     let start = Instant::now();
                     while start.elapsed() < Duration::from_secs(3) {
