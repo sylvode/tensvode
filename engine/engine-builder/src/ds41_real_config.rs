@@ -331,18 +331,59 @@ impl Ds41RealConfig {
         let pad_token_id = get_u64(&["pad_token_id"], 2) as u32;
         let image_token_id = get_u64(&["image_token_id"], 129_264) as u32;
 
-        let num_mtp_layers = get_usize(&["num_nextn_predict_layers", "n_mtp_layers"], 0);
-        let dspark_block_size = get_usize(
+        let mtp_cfg = tc.get("mtp_config").or_else(|| root.get("mtp_config"));
+        let get_mtp_usize = |keys: &[&str], mtp_keys: &[&str], default: usize| -> usize {
+            let v = get_usize(keys, usize::MAX);
+            if v != usize::MAX {
+                return v;
+            }
+            if let Some(m) = mtp_cfg {
+                for k in mtp_keys {
+                    if let Some(val) = m.get(k).and_then(DocValue::as_usize) {
+                        return val;
+                    }
+                }
+            }
+            default
+        };
+        let num_mtp_layers = get_mtp_usize(
+            &["num_nextn_predict_layers", "n_mtp_layers"],
+            &["num_layers", "num_nextn_predict_layers"],
+            0,
+        );
+        let dspark_block_size = get_mtp_usize(
             &["dspark_block_size"],
+            &["block_size", "dspark_block_size"],
             if num_mtp_layers > 0 { 5 } else { 0 },
         );
-        let dspark_noise_token_id = get_u64(&["dspark_noise_token_id"], 128_799) as u32;
-        let dspark_target_layer_ids = get_usize_vec(&["dspark_target_layer_ids"]);
-        let dspark_markov_rank = get_usize(&["dspark_markov_rank"], 256);
-        let dspark_n_routed_experts =
-            get_usize(&["dspark_n_routed_experts"], n_routed_experts.min(128));
-        let dspark_num_experts_per_tok =
-            get_usize(&["dspark_num_experts_per_tok"], num_experts_per_tok.min(3));
+        let dspark_noise_token_id = get_mtp_usize(
+            &["dspark_noise_token_id"],
+            &["noise_token_id", "dspark_noise_token_id"],
+            128_799,
+        ) as u32;
+        let mut dspark_target_layer_ids =
+            get_usize_vec(&["dspark_target_layer_ids", "dspark_tap_layers"]);
+        if dspark_target_layer_ids.is_empty()
+            && let Some(m) = mtp_cfg
+            && let Some(arr) = m
+                .get("dspark_target_layer_ids")
+                .or_else(|| m.get("dspark_tap_layers"))
+                .and_then(DocValue::as_array)
+        {
+            dspark_target_layer_ids = arr.iter().filter_map(DocValue::as_usize).collect();
+        }
+        let dspark_markov_rank =
+            get_mtp_usize(&["dspark_markov_rank"], &["markov_rank"], 256);
+        let dspark_n_routed_experts = get_mtp_usize(
+            &["dspark_n_routed_experts"],
+            &["n_routed_experts"],
+            n_routed_experts.min(128),
+        );
+        let dspark_num_experts_per_tok = get_mtp_usize(
+            &["dspark_num_experts_per_tok"],
+            &["num_experts_per_tok"],
+            num_experts_per_tok.min(3),
+        );
 
         if num_hidden_layers == 0 || hidden_size == 0 || vocab_size == 0 || num_attention_heads == 0
         {

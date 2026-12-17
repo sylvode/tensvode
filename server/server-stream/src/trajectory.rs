@@ -180,6 +180,7 @@ impl RealtimeTrajectoryTap {
                                 line.push('\n');
                                 let raw = line.as_bytes();
                                 if writer.write_all(raw).is_ok() {
+                                    let _ = writer.flush();
                                     hasher.update(raw);
                                     record_count = record_count.saturating_add(1);
                                     bytes_written = bytes_written.saturating_add(raw.len() as u64);

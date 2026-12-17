@@ -443,7 +443,7 @@ impl Ds41WeightProvider {
         }
     }
 
-    fn has_tensor(&self, name: &str) -> bool {
+    pub(crate) fn has_tensor(&self, name: &str) -> bool {
         match &self.storage {
             WeightStorage::Hf(hf) => hf.tensors.contains_key(name),
             WeightStorage::Tvq(tvq) => tvq.catalog.contains_key(name),

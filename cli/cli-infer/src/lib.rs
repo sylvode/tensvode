@@ -161,9 +161,10 @@ pub fn run_cli_infer_with_images(
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Ds41RealEngine::open_hf_dir(p)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-            let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            let spec = engine.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?;
+            let report = &spec.base;
             return Ok(format!(
-                "generated_tokens={} finish_reason={} restored_prefix=0 load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} backend={} engram_rows={} output={:?}{}",
+                "generated_tokens={} finish_reason={} restored_prefix=0 load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} backend={} used_dspark={} verify_cycles={} mean_tok_per_cycle={:.2} draft_ms={:.2} verify_ms={:.2} metal4_nax={} engram_rows={} output={:?}{}",
                 report.generated_tokens.len(),
                 report.finish_reason,
                 load_ms,
@@ -172,6 +173,12 @@ pub fn run_cli_infer_with_images(
                 report.decode_tok_s,
                 report.total_ms,
                 report.backend_label,
+                spec.used_dspark,
+                spec.verify_cycles,
+                spec.mean_tokens_per_cycle,
+                spec.total_draft_ms,
+                spec.total_verify_ms,
+                tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active(),
                 report.verified_engram_rows_read,
                 report.text,
                 dflash_suffix

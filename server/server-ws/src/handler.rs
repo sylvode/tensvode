@@ -7,7 +7,7 @@
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
@@ -18,8 +18,9 @@ use tensvode_server_core::{
 };
 use tensvode_server_stream::{
     ActionProposalPayload, CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameKind,
-    RealtimeSessionActor, SessionRegistry, TRACK_CONTROL, WireFrame, openai_event_to_wire_frame,
-    parse_openai_client_json, wire_frame_to_openai_json,
+    PRX_TRAJECTORY_SCHEMA_V1, RealtimeSessionActor, SessionRegistry, TRACK_CONTROL,
+    TrajectoryRecord, WireFrame, openai_event_to_wire_frame, parse_openai_client_json,
+    wire_frame_to_openai_json,
 };
 
 use crate::binary_tcp::{read_wire_frame, write_wire_frame};
@@ -221,6 +222,7 @@ pub fn serve_ws_connection(
     if let Some(h) = decode_worker.take() {
         let _ = h.join();
     }
+    executor.on_session_closed(&active_session_id);
     registry.close_session(&active_session_id);
     Ok(())
 }
@@ -337,6 +339,7 @@ pub fn serve_binary_tcp_connection(
     if let Some(h) = decode_worker.take() {
         let _ = h.join();
     }
+    executor.on_session_closed(&active_session_id);
     registry.close_session(&active_session_id);
     Ok(())
 }
@@ -403,6 +406,7 @@ fn handle_inbound_wire_frame(
                     *active_session_id = req_id.to_string();
                     writer.set_session_id(active_session_id);
                     if old_id != *active_session_id {
+                        executor.on_session_closed(&old_id);
                         registry.close_session(&old_id);
                     }
                     for mf in missed_frames {
@@ -416,13 +420,14 @@ fn handle_inbound_wire_frame(
             Ok(false)
         }
         FrameKind::ControlInterrupt => {
+            let t_barge = Instant::now();
             let body: Value = serde_json::from_slice(&frame.payload).unwrap_or(Value::Null);
             let audio_end_ms = body.get("audio_end_ms").and_then(Value::as_u64);
-            let target_pos = {
+            let (target_pos, turn_idx) = {
                 let mut guard = actor
                     .lock()
                     .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
-                guard.trigger_interrupt(audio_end_ms)
+                (guard.trigger_interrupt(audio_end_ms), guard.turn_index)
             };
             if let Some(h) = decode_worker.take() {
                 let _ = h.join();
@@ -430,6 +435,23 @@ fn handle_inbound_wire_frame(
             match target_pos {
                 Ok(pos) => {
                     let _ = executor.on_interrupt_truncate(active_session_id, pos);
+                    let barge_ms = t_barge.elapsed().as_secs_f64() * 1000.0;
+                    registry.tap_event(TrajectoryRecord {
+                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                        rt_session_id: active_session_id.clone(),
+                        isolation_domain: isolation_domain.raw(),
+                        turn_index: turn_idx,
+                        event_kind: "barge_in_truncated".to_string(),
+                        ts_us: now_us(),
+                        transport,
+                        token_count: pos,
+                        ttft_ms: None,
+                        barge_in_latency_ms: Some(barge_ms),
+                        stale_frames_dropped: 0,
+                        action_status: None,
+                        summary_redacted: format!("truncate_to_pos={pos}"),
+                        media_debug_b64: None,
+                    });
                     let ack = WireFrame::text(
                         FrameKind::TextOutputDelta,
                         FLAG_END_OF_TURN,
@@ -494,7 +516,14 @@ fn handle_inbound_wire_frame(
         }
         FrameKind::TextInputDelta => {
             let text = frame.payload_as_str()?;
-            if !text.is_empty() && !text.starts_with("{\"op\":\"response.create\"") {
+            let mut max_tokens_req = 128_usize;
+            if text.starts_with('{') && text.contains("\"op\":\"response.create\"") {
+                if let Ok(v) = serde_json::from_str::<Value>(text)
+                    && let Some(m) = v.get("max_output_tokens").and_then(Value::as_u64)
+                {
+                    max_tokens_req = (m as usize).clamp(1, 512);
+                }
+            } else if !text.is_empty() {
                 pending_text.push_str(text);
             }
             if (frame.header.flags & FLAG_END_OF_TURN) != 0 {
@@ -505,18 +534,23 @@ fn handle_inbound_wire_frame(
                 let actor_cl = Arc::clone(actor);
                 let exec_cl = Arc::clone(executor);
                 let writer_cl = Arc::clone(writer);
+                let reg_cl = Arc::clone(registry);
                 let sid_cl = active_session_id.clone();
 
-                let cancel_tok = {
+                let (cancel_tok, turn_idx) = {
                     let mut guard = actor_cl
                         .lock()
                         .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+                    guard.turn_index = guard.turn_index.saturating_add(1);
                     let start = guard.active_context_tokens;
                     guard.playback_cursor.reset_for_turn(start);
-                    guard.cancel.clone()
+                    (guard.cancel.clone(), guard.turn_index)
                 };
 
                 let handle = thread::spawn(move || {
+                    let t_turn = Instant::now();
+                    let mut ttft_ms: Option<f64> = None;
+                    let mut emitted_count = 0_usize;
                     let mut char_end = 0_usize;
                     let mut audio_ms = 0_u64;
                     let is_cancelled = || cancel_tok.is_cancelled();
@@ -524,12 +558,16 @@ fn handle_inbound_wire_frame(
                         &sid_cl,
                         isolation_domain,
                         &prompt,
-                        128,
+                        max_tokens_req,
                         &is_cancelled,
                         &mut |delta, step_audio_ms| {
                             if cancel_tok.is_cancelled() {
                                 return Err(CoreError::Cancelled("barge-in cancelled"));
                             }
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(t_turn.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            emitted_count = emitted_count.saturating_add(1);
                             char_end += delta.chars().count();
                             audio_ms = audio_ms.max(step_audio_ms);
                             let out_frame = {
@@ -543,6 +581,22 @@ fn handle_inbound_wire_frame(
                     );
                     match res {
                         Ok(()) => {
+                            reg_cl.tap_event(TrajectoryRecord {
+                                schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                                rt_session_id: sid_cl.clone(),
+                                isolation_domain: isolation_domain.raw(),
+                                turn_index: turn_idx,
+                                event_kind: "assistant_turn".to_string(),
+                                ts_us: now_us(),
+                                transport,
+                                token_count: emitted_count,
+                                ttft_ms,
+                                barge_in_latency_ms: None,
+                                stale_frames_dropped: 0,
+                                action_status: None,
+                                summary_redacted: prompt.chars().take(128).collect(),
+                                media_debug_b64: None,
+                            });
                             if !cancel_tok.is_cancelled()
                                 && let Ok(mut guard) = actor_cl.lock()
                                 && let Ok(done) = guard.emit_text_delta("", audio_ms, char_end, true, now_us())

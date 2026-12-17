@@ -18,21 +18,33 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_quant_ops::{DS41_INIT_PRE_MIX, ds_hc_compute_coeffs_validated, hc_post_comb, hc_pre};
 
 use crate::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, act_quant_fp8_ue8m0_inplace, apply_rotary_emb_tail_sincos,
-    bf16_round, cpu_wo_a_grouped, linear_batch_vecs, linear_vec, precompute_rope_sincos,
-    rms_norm_bf16, sample_logits_deterministic,
+    bf16_round, cpu_wo_a_grouped, linear_batch_group_vecs, linear_batch_vecs, linear_vec,
+    precompute_rope_sincos, rms_norm_bf16, sample_logits_deterministic,
 };
 use crate::ds41_real_metal::{
-    DS41_VERIFY_MAX_BATCH, try_metal_batch_moe_dedup, try_metal_resident_wo_ab,
+    DS41_VERIFY_MAX_BATCH, Ds41WeightBuf, try_metal_batch_bidir_attn_wo_ab,
+    try_metal_batch_moe_dedup, try_metal_resident_wo_ab,
 };
 use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights};
 
-/// Mutable per-stage sliding-window KV cache state for DSpark (`mtp.0..num_mtp_layers`).
+/// O(1) rollback snapshot for DSpark `mtp.0..num_mtp_layers` sliding-window KV slots.
+pub struct Ds41DsparkRollback {
+    start_pos: usize,
+    win_size: usize,
+    head_dim: usize,
+    saved_slots: Vec<Vec<(usize, Vec<f32>)>>,
+}
+
+/// Mutable per-stage sliding-window KV cache state for DSpark (`mtp.0..num_mtp_layers`) stored
+/// directly in zero-copy UMA [`Ds41WeightBuf`] (`MTLBuffer`) for single-sync GPU bidirectional
+/// draft attention + `wo_a`/`wo_b`.
 pub struct Ds41DsparkSession {
-    window_kv: Vec<Vec<f32>>,
+    window_kv: Vec<Ds41WeightBuf>,
     win_size: usize,
     head_dim: usize,
 }
@@ -41,10 +53,59 @@ impl Ds41DsparkSession {
     #[must_use]
     pub fn new(num_mtp_layers: usize, win_size: usize, head_dim: usize) -> Self {
         let win = win_size.max(1);
+        let bytes = win * head_dim * 4;
+        let mut window_kv = Vec::with_capacity(num_mtp_layers);
+        for _ in 0..num_mtp_layers {
+            if let Ok(buf) = Ds41WeightBuf::alloc_zeroed(bytes) {
+                window_kv.push(buf);
+            }
+        }
         Self {
-            window_kv: vec![vec![0.0_f32; win * head_dim]; num_mtp_layers],
+            window_kv,
             win_size: win,
             head_dim,
+        }
+    }
+
+    /// Captures O(1) rollback snapshot for up to `max_tokens` sliding-window slots from `start_pos`.
+    #[must_use]
+    pub fn snapshot_window(&self, start_pos: usize, max_tokens: usize) -> Ds41DsparkRollback {
+        let win = self.win_size;
+        let hd = self.head_dim;
+        let mut saved_slots = Vec::with_capacity(self.window_kv.len());
+        let cap = max_tokens.min(win);
+        for buf in &self.window_kv {
+            let sl = buf.as_f32_slice();
+            let mut entries = Vec::with_capacity(cap);
+            for t in 0..cap {
+                let slot = (start_pos + t) % win;
+                let off = slot * hd;
+                if off + hd <= sl.len() {
+                    entries.push((slot, sl[off..off + hd].to_vec()));
+                }
+            }
+            saved_slots.push(entries);
+        }
+        Ds41DsparkRollback {
+            start_pos,
+            win_size: win,
+            head_dim: hd,
+            saved_slots,
+        }
+    }
+
+    /// Restores rejected sliding-window slots `[start_pos + keep .. start_pos + max_tokens)`.
+    pub fn rollback_to(&mut self, snap: Ds41DsparkRollback, keep: usize) {
+        let hd = snap.head_dim;
+        let _ = (snap.start_pos, snap.win_size);
+        for (buf, entries) in self.window_kv.iter_mut().zip(snap.saved_slots) {
+            let dst = buf.as_f32_slice_mut();
+            for (slot, old_vals) in entries.into_iter().skip(keep) {
+                let off = slot * hd;
+                if off + hd <= dst.len() && old_vals.len() == hd {
+                    dst[off..off + hd].copy_from_slice(&old_vals);
+                }
+            }
         }
     }
 }
@@ -124,7 +185,8 @@ impl Ds41RealEngine {
                 apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
                 act_quant_fp8_ue8m0_inplace(&mut kv);
                 let slot = pos % win;
-                dst_win[slot * hd..(slot + 1) * hd].copy_from_slice(&kv);
+                let dst_slice = dst_win.as_f32_slice_mut();
+                dst_slice[slot * hd..(slot + 1) * hd].copy_from_slice(&kv);
             }
         }
         Ok(())
@@ -217,7 +279,7 @@ impl Ds41RealEngine {
             apply_rotary_emb_tail_sincos(&mut main_kv, &main_sc, false);
             act_quant_fp8_ue8m0_inplace(&mut main_kv);
             let mslot = main_pos % win;
-            wkv_flat[mslot * hd..(mslot + 1) * hd].copy_from_slice(&main_kv);
+            wkv_flat.as_f32_slice_mut()[mslot * hd..(mslot + 1) * hd].copy_from_slice(&main_kv);
 
             // 2b. Attention HC collapse + RMSNorm.
             let mut attn_inputs = Vec::with_capacity(block_size);
@@ -230,9 +292,11 @@ impl Ds41RealEngine {
                 attn_inputs.push(normed);
             }
 
-            // 2c. Batched QKV projections (`wq_a`, `wkv`, `wq_b` on Metal 4 NAX!).
-            let qr_raw_all = linear_batch_vecs(&attn_inputs, &lw.wq_a, true)?;
-            let kv_raw_all = linear_batch_vecs(&attn_inputs, &lw.wkv, true)?;
+            // 2c. Fused batched QKV projections (`wq_a + wkv` in ONE Metal command buffer + `wq_b`).
+            let mut qkv_pair =
+                linear_batch_group_vecs(&attn_inputs, &[(&lw.wq_a, true), (&lw.wkv, true)])?;
+            let kv_raw_all = qkv_pair.pop().unwrap_or_default();
+            let qr_raw_all = qkv_pair.pop().unwrap_or_default();
             let qrs: Vec<Vec<f32>> = qr_raw_all
                 .iter()
                 .map(|qr| rms_norm_bf16(qr, &lw.q_norm, cfg.rms_norm_eps))
@@ -250,88 +314,130 @@ impl Ds41RealEngine {
                 draft_kvs.push(kv);
             }
 
-            // 2d. Bidirectional block attention over `window_kv[0..win_valid] ++ draft_kvs[0..block_size]`.
-            let mut active_keys: Vec<&[f32]> = Vec::with_capacity(win_valid + block_size);
-            for slot in 0..win_valid {
-                active_keys.push(&wkv_flat[slot * hd..(slot + 1) * hd]);
-            }
-            for kv in &draft_kvs {
-                active_keys.push(kv.as_slice());
-            }
-
+            // 2d. Fused GPU batched `M = block_size` bidirectional block attention + grouped
+            //     `wo_a` + `wo_b` in ONE Metal 4 command buffer (replacing CPU 64-head attn +
+            //     5 separate `wo_ab` GPU syncs per MTP stage!).
             let o_groups = cfg.o_groups;
             let o_rank = cfg.o_lora_rank;
             let group_in = lw.wo_a_group_in;
-            let sink = lw.attn_sink.as_slice();
-            let mut attn_outs = Vec::with_capacity(block_size);
+            let half_rd = inv_freqs.len();
+            let mut q_flat_gpu = Vec::with_capacity(block_size * n_heads * hd);
+            let mut kv_flat_gpu = Vec::with_capacity(block_size * hd);
+            let mut sincos_gpu = Vec::with_capacity(block_size * half_rd);
             for t in 0..block_size {
-                let mut o_flat = vec![0.0_f32; n_heads * hd];
-                let q_t = qs[t].as_slice();
-                let sc_t = draft_sincos[t].as_slice();
-                let run_heads = |h_start: usize, out_slice: &mut [f32]| {
-                    let mut scores = vec![0.0_f64; active_keys.len()];
-                    let mut acc = vec![0.0_f64; hd];
-                    let n_local = out_slice.len() / hd;
-                    for lh in 0..n_local {
-                        let h = h_start + lh;
-                        let q_h = &q_t[h * hd..(h + 1) * hd];
-                        let mut max_s = -1e30_f64;
-                        for (ki, &kv_v) in active_keys.iter().enumerate() {
-                            let mut dot = 0.0_f64;
-                            for d in 0..hd {
-                                dot += f64::from(q_h[d]) * f64::from(kv_v[d]);
-                            }
-                            let s = dot * scale;
-                            if s > max_s {
-                                max_s = s;
-                            }
-                            scores[ki] = s;
-                        }
-                        let mut sum_exp = 0.0_f64;
-                        acc.fill(0.0);
-                        for (&kv_v, &s) in active_keys.iter().zip(scores.iter()) {
-                            let w = (s - max_s).exp();
-                            sum_exp += w;
-                            for d in 0..hd {
-                                acc[d] += w * f64::from(kv_v[d]);
-                            }
-                        }
-                        sum_exp += (f64::from(sink[h]) - max_s).exp();
-                        let inv_sum = if sum_exp > 0.0 { sum_exp.recip() } else { 0.0 };
-                        let o_h = &mut out_slice[lh * hd..(lh + 1) * hd];
-                        for d in 0..hd {
-                            o_h[d] = bf16_round((acc[d] * inv_sum) as f32);
-                        }
-                        apply_rotary_emb_tail_sincos(o_h, sc_t, true);
-                    }
-                };
-                if n_heads >= 16 {
-                    let nt = std::thread::available_parallelism()
-                        .map(std::num::NonZeroUsize::get)
-                        .unwrap_or(1)
-                        .min(8);
-                    let hpc = n_heads.div_ceil(nt);
-                    std::thread::scope(|s| {
-                        for (ci, chunk) in o_flat.chunks_mut(hpc * hd).enumerate() {
-                            let hs = ci * hpc;
-                            s.spawn(move || run_heads(hs, chunk));
-                        }
-                    });
-                } else {
-                    run_heads(0, &mut o_flat);
+                q_flat_gpu.extend_from_slice(&qs[t]);
+                kv_flat_gpu.extend_from_slice(&draft_kvs[t]);
+                for &(s, c) in &draft_sincos[t] {
+                    sincos_gpu.push((s as f32, c as f32));
                 }
-
-                let attn_out = if let Some(res) = try_metal_resident_wo_ab(
-                    &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, &o_flat,
-                ) {
-                    res?
-                } else {
-                    act_quant_fp8_ue8m0_inplace(&mut o_flat);
-                    let proj_o = cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, &o_flat)?;
-                    linear_vec(&proj_o, &lw.wo_b, true)?
-                };
-                attn_outs.push(attn_out);
             }
+
+            let attn_outs = if let Some(res) = try_metal_batch_bidir_attn_wo_ab(
+                &q_flat_gpu,
+                &kv_flat_gpu,
+                wkv_flat,
+                win,
+                main_pos + 1,
+                block_size,
+                &lw.attn_sink_buf,
+                &sincos_gpu,
+                half_rd,
+                n_heads,
+                hd,
+                &lw.wo_a,
+                o_groups,
+                o_rank,
+                group_in,
+                &lw.wo_b,
+            ) {
+                let y_flat = res?;
+                let mut outs = Vec::with_capacity(block_size);
+                for t in 0..block_size {
+                    outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+                }
+                outs
+            } else {
+                // CPU fallback for non-Metal builds or non-resident test matrices.
+                let wkv_slice = wkv_flat.as_f32_slice();
+                let mut active_keys: Vec<&[f32]> = Vec::with_capacity(win_valid + block_size);
+                for slot in 0..win_valid {
+                    active_keys.push(&wkv_slice[slot * hd..(slot + 1) * hd]);
+                }
+                for kv in &draft_kvs {
+                    active_keys.push(kv.as_slice());
+                }
+                let sink = lw.attn_sink.as_slice();
+                let mut outs = Vec::with_capacity(block_size);
+                for t in 0..block_size {
+                    let mut o_flat = vec![0.0_f32; n_heads * hd];
+                    let q_t = qs[t].as_slice();
+                    let sc_t = draft_sincos[t].as_slice();
+                    let run_heads = |h_start: usize, out_slice: &mut [f32]| {
+                        let mut scores = vec![0.0_f64; active_keys.len()];
+                        let mut acc = vec![0.0_f64; hd];
+                        let n_local = out_slice.len() / hd;
+                        for lh in 0..n_local {
+                            let h = h_start + lh;
+                            let q_h = &q_t[h * hd..(h + 1) * hd];
+                            let mut max_s = -1e30_f64;
+                            for (ki, &kv_v) in active_keys.iter().enumerate() {
+                                let mut dot = 0.0_f64;
+                                for d in 0..hd {
+                                    dot += f64::from(q_h[d]) * f64::from(kv_v[d]);
+                                }
+                                let s = dot * scale;
+                                if s > max_s {
+                                    max_s = s;
+                                }
+                                scores[ki] = s;
+                            }
+                            let mut sum_exp = 0.0_f64;
+                            acc.fill(0.0);
+                            for (&kv_v, &s) in active_keys.iter().zip(scores.iter()) {
+                                let w = (s - max_s).exp();
+                                sum_exp += w;
+                                for d in 0..hd {
+                                    acc[d] += w * f64::from(kv_v[d]);
+                                }
+                            }
+                            sum_exp += (f64::from(sink[h]) - max_s).exp();
+                            let inv_sum = if sum_exp > 0.0 { sum_exp.recip() } else { 0.0 };
+                            let o_h = &mut out_slice[lh * hd..(lh + 1) * hd];
+                            for d in 0..hd {
+                                o_h[d] = bf16_round((acc[d] * inv_sum) as f32);
+                            }
+                            apply_rotary_emb_tail_sincos(o_h, sc_t, true);
+                        }
+                    };
+                    if n_heads >= 16 {
+                        let nt = std::thread::available_parallelism()
+                            .map(std::num::NonZeroUsize::get)
+                            .unwrap_or(1)
+                            .min(8);
+                        let hpc = n_heads.div_ceil(nt);
+                        std::thread::scope(|s| {
+                            for (ci, chunk) in o_flat.chunks_mut(hpc * hd).enumerate() {
+                                let hs = ci * hpc;
+                                s.spawn(move || run_heads(hs, chunk));
+                            }
+                        });
+                    } else {
+                        run_heads(0, &mut o_flat);
+                    }
+
+                    let attn_out = if let Some(res) = try_metal_resident_wo_ab(
+                        &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, &o_flat,
+                    ) {
+                        res?
+                    } else {
+                        act_quant_fp8_ue8m0_inplace(&mut o_flat);
+                        let proj_o = cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, &o_flat)?;
+                        linear_vec(&proj_o, &lw.wo_b, true)?
+                    };
+                    outs.push(attn_out);
+                }
+                outs
+            };
 
             // 2e. Attention HC post combine.
             for t in 0..block_size {
@@ -595,10 +701,106 @@ impl Ds41RealEngine {
         max_new_tokens: usize,
         temperature: f32,
     ) -> CoreResult<Ds41SpecGenerateOutput> {
-        if !self.weights().has_mtp_weights() {
-            let base = self.generate_tokens(prompt, max_new_tokens, temperature)?;
+        self.generate_tokens_speculative_streaming(prompt, max_new_tokens, temperature, None, None)
+    }
+
+    /// Streaming, barge-in cancellable DSpark + Metal 4 NAX `M = 6` speculative generation.
+    /// Invokes `on_delta(text_piece)` for EVERY verified token immediately upon commit and polls
+    /// `cancel` before every draft/verify cycle for sub-frame SSE/WebSocket/QUIC abort.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_speculative_streaming(
+        &self,
+        prompt: &str,
+        max_new_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
+        mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<Ds41SpecGenerateOutput> {
+        if !temperature.is_finite() || temperature < 0.0 {
+            return Err(CoreError::Config(
+                "temperature must be a finite value >= 0.0",
+            ));
+        }
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled("DS41 generation cancelled before start"));
+        }
+        if !self.weights().has_mtp_weights() || std::env::var_os("TV_DS41_DISABLE_DSPARK").is_some()
+        {
+            // Streaming M=1 fallback when MTP weights are absent or DSpark explicitly disabled.
+            let max_new = max_new_tokens.max(1);
+            let t_start = Instant::now();
+            let prompt_tokens = self.tokenizer().encode_user_prompt(prompt)?;
+            let mut session = self.new_session();
+            let mut logits = self.forward_logits(&prompt_tokens, 0, &mut session)?;
+            let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            let mut generated = Vec::with_capacity(max_new);
+            let mut emitted_text_len = 0_usize;
+            let mut cur_pos = prompt_tokens.len();
+            let mut finish_reason = "length";
+            let mut next_tok = sample_logits_deterministic(&logits, temperature, cur_pos as u64);
+            generated.push(next_tok);
+            if let Some(cb) = on_delta.as_deref_mut()
+                && next_tok != self.config().eos_token_id
+            {
+                let full = self.tokenizer().decode_tokens(&generated);
+                if full.len() > emitted_text_len {
+                    let piece = &full[emitted_text_len..];
+                    emitted_text_len = full.len();
+                    cb(piece)?;
+                }
+            }
+            if next_tok == self.config().eos_token_id {
+                finish_reason = "stop";
+            } else {
+                for step in 1..max_new {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        finish_reason = "cancelled";
+                        break;
+                    }
+                    logits = self.forward_logits(&[next_tok], cur_pos, &mut session)?;
+                    cur_pos += 1;
+                    next_tok =
+                        sample_logits_deterministic(&logits, temperature, (cur_pos + step) as u64);
+                    generated.push(next_tok);
+                    if next_tok == self.config().eos_token_id {
+                        finish_reason = "stop";
+                        break;
+                    }
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        let full = self.tokenizer().decode_tokens(&generated);
+                        if full.len() > emitted_text_len {
+                            let piece = &full[emitted_text_len..];
+                            emitted_text_len = full.len();
+                            cb(piece)?;
+                        }
+                    }
+                }
+            }
+            let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            let decode_ms = (total_ms - ttft_ms).max(0.001);
+            let itl_ms = if generated.len() > 1 {
+                decode_ms / ((generated.len() - 1) as f64)
+            } else {
+                0.0
+            };
+            let decode_tok_s = (generated.len() as f64) / (total_ms / 1000.0).max(1e-6);
+            let (wb, er) = self.weights().stats();
+            let text = self.tokenizer().decode_tokens(&generated);
             return Ok(Ds41SpecGenerateOutput {
-                base,
+                base: Ds41GenerateOutput {
+                    prompt_tokens,
+                    generated_tokens: generated,
+                    last_logits: logits,
+                    text,
+                    finish_reason,
+                    ttft_ms,
+                    itl_ms,
+                    decode_tok_s,
+                    total_ms,
+                    verified_weight_bytes_read: wb,
+                    verified_engram_rows_read: er,
+                    backend_label: self.backend_label(),
+                },
                 used_dspark: false,
                 verify_cycles: 0,
                 total_accepted_drafts: 0,
@@ -606,11 +808,6 @@ impl Ds41RealEngine {
                 total_draft_ms: 0.0,
                 total_verify_ms: 0.0,
             });
-        }
-        if !temperature.is_finite() || temperature < 0.0 {
-            return Err(CoreError::Config(
-                "temperature must be a finite value >= 0.0",
-            ));
         }
 
         let cfg = self.config();
@@ -628,10 +825,21 @@ impl Ds41RealEngine {
         let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut generated = Vec::with_capacity(max_new);
+        let mut emitted_text_len = 0_usize;
         let mut cur_pos = prompt_tokens.len();
         let mut finish_reason = "length";
         let mut cur_tok = sample_logits_deterministic(&last_logits, temperature, cur_pos as u64);
         generated.push(cur_tok);
+        if let Some(cb) = on_delta.as_deref_mut()
+            && cur_tok != cfg.eos_token_id
+        {
+            let full = self.tokenizer().decode_tokens(&generated);
+            if full.len() > emitted_text_len {
+                let piece = &full[emitted_text_len..];
+                emitted_text_len = full.len();
+                cb(piece)?;
+            }
+        }
 
         let mut verify_cycles = 0_usize;
         let mut total_accepted_drafts = 0_usize;
@@ -640,7 +848,7 @@ impl Ds41RealEngine {
 
         if cur_tok == cfg.eos_token_id {
             finish_reason = "stop";
-        } else if generated.len() < max_new {
+        } else if generated.len() < max_new && !cancel.is_some_and(CancellationToken::is_cancelled) {
             // Prime DSpark with first decode token `cur_tok` at `cur_pos` so `last_main_pos > 0`.
             let (step1_logits, step1_hiddens) =
                 self.forward_batch_logits_with_hiddens(&[cur_tok], cur_pos, &mut session, true)?;
@@ -650,11 +858,25 @@ impl Ds41RealEngine {
             cur_pos += 1;
             cur_tok = sample_logits_deterministic(&last_logits, temperature, cur_pos as u64);
             generated.push(cur_tok);
+            if let Some(cb) = on_delta.as_deref_mut()
+                && cur_tok != cfg.eos_token_id
+            {
+                let full = self.tokenizer().decode_tokens(&generated);
+                if full.len() > emitted_text_len {
+                    let piece = &full[emitted_text_len..];
+                    emitted_text_len = full.len();
+                    cb(piece)?;
+                }
+            }
 
             if cur_tok == cfg.eos_token_id {
                 finish_reason = "stop";
             } else {
                 while generated.len() < max_new {
+                    if cancel.is_some_and(CancellationToken::is_cancelled) {
+                        finish_reason = "cancelled";
+                        break;
+                    }
                     let rem = max_new - generated.len();
                     if rem == 1 {
                         let (sl, _) = self.forward_batch_logits_with_hiddens(
@@ -670,6 +892,12 @@ impl Ds41RealEngine {
                         generated.push(cur_tok);
                         if cur_tok == cfg.eos_token_id {
                             finish_reason = "stop";
+                        } else if let Some(cb) = on_delta.as_deref_mut() {
+                            let full = self.tokenizer().decode_tokens(&generated);
+                            if full.len() > emitted_text_len {
+                                let piece = &full[emitted_text_len..];
+                                cb(piece)?;
+                            }
                         }
                         break;
                     }
@@ -708,6 +936,14 @@ impl Ds41RealEngine {
                             finish_reason = "stop";
                             hit_eos = true;
                             break;
+                        }
+                        if let Some(cb) = on_delta.as_deref_mut() {
+                            let full = self.tokenizer().decode_tokens(&generated);
+                            if full.len() > emitted_text_len {
+                                let piece = &full[emitted_text_len..];
+                                emitted_text_len = full.len();
+                                cb(piece)?;
+                            }
                         }
                         if generated.len() >= max_new {
                             break;

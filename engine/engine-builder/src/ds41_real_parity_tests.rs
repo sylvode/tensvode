@@ -641,11 +641,10 @@ fn live_official_ds41_pipe_vs_stage1_exact_parity_and_bench() {
     let _ = engine
         .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_pipe)
         .unwrap();
-    for i in 0..4_usize {
+    for (i, (ref_h, ref_pm)) in ref_steps.iter().enumerate().take(4_usize) {
         let (h, pm) = engine
             .forward_layers_range(&[100 + i as u32], 2 + i, 0..n_layers, &mut s_pipe)
             .unwrap();
-        let (ref_h, ref_pm) = &ref_steps[i];
         let cos = cosine_sim_f32(&h[0], ref_h);
         let max_d = h[0]
             .iter()
@@ -986,9 +985,9 @@ fn ds41_verify_batch_causal_parity_and_o1_atomic_rollback() {
             // verify the next 4 greedy decode steps are BIT-IDENTICAL (`max_diff == 0.0`)!
             let mut s_clean = engine.new_session();
             let _ = engine.forward_logits(&prompt, 0, &mut s_clean).unwrap();
-            for step in 0..=target_accept {
+            for (step, &tok) in oracle_seq.iter().enumerate().take(target_accept + 1) {
                 let _ = engine
-                    .forward_logits(&[oracle_seq[step]], start_pos + step, &mut s_clean)
+                    .forward_logits(&[tok], start_pos + step, &mut s_clean)
                     .unwrap();
             }
             let mut cur_tok = res.next_token;
@@ -1386,5 +1385,507 @@ fn live_official_ds41_phase2c_verify_pipe_parity_and_m5_max_bench() {
         3500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
         4500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
         5500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
+    );
+}
+
+/// Phase 2D verification:
+/// 1. GPU-batched DSpark bidirectional block attention + fused `wo_a`/`wo_b` + fused `wq_a`/`wkv`
+///    inside `generate_tokens_speculative_streaming` matches sequential M=1 greedy output bit-for-bit
+///    AND streams every verified token incrementally with instant `CancellationToken` abort!
+/// 2. `Ds41RealtimeSession` (both HF R0 and sealed `TVQPACK` `IH-4 SWAR` R3) executes real
+///    DSpark 5-token draft + `M = 6` Metal 4 NAX `verify_draft_block` in `decode_until_eot`,
+///    performs mid-turn O(1) `interrupt_and_truncate` rolling back BOTH `Ds41SessionState` AND
+///    `Ds41DsparkSession`, and matches a clean untouched reference session on Turn 2 continuation!
+#[test]
+fn ds41_phase2d_gpu_dspark_bidir_attn_parity_and_realtime_session_o1_rollback() {
+    use std::sync::Arc;
+    use tensvode_engine_core::realtime::CancellationToken;
+    use tensvode_engine_core::{RealtimeDecodeOptions, RealtimeModelSession, StreamInputChunk};
+
+    use crate::realtime_session::Ds41RealtimeSession;
+
+    let gen_script = find_synthetic_generator();
+    let hf_dir = temp_dir("phase2d_hf");
+    let r3_dir = temp_dir("phase2d_r3");
+
+    let status = Command::new(find_python3())
+        .arg(&gen_script)
+        .arg("--out")
+        .arg(&hf_dir)
+        .arg("--seed")
+        .arg("4124")
+        .status()
+        .expect("failed launching generate_synthetic_ds41.py");
+    assert!(status.success(), "synthetic DS4.1 generator failed");
+
+    let engine = Arc::new(Ds41RealEngine::open_hf_dir(&hf_dir).unwrap());
+    assert!(engine.weights().has_mtp_weights());
+
+    // 1. Streaming speculative DSpark + Metal 4 NAX M=6 parity vs M=1 sequential greedy.
+    let prompt = "DS41 Phase 2D GPU DSpark synergy";
+    let base_ref = engine.generate_tokens(prompt, 12, 0.0).unwrap();
+    let mut streamed_pieces = Vec::new();
+    let spec_out = engine
+        .generate_tokens_speculative_streaming(
+            prompt,
+            12,
+            0.0,
+            None,
+            Some(&mut |delta: &str| {
+                streamed_pieces.push(delta.to_string());
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert!(spec_out.used_dspark, "DSpark drafter must be active");
+    assert!(
+        spec_out.verify_cycles >= 1,
+        "expected >= 1 verify cycles, got {}",
+        spec_out.verify_cycles
+    );
+    assert_eq!(
+        spec_out.base.generated_tokens, base_ref.generated_tokens,
+        "Phase 2D GPU batched DSpark + M=6 verify must match M=1 greedy token-for-token"
+    );
+    assert_eq!(streamed_pieces.concat(), spec_out.base.text);
+
+    // 2. Instant barge-in cancellation on `generate_tokens_speculative_streaming`.
+    let cancel_tok = CancellationToken::new();
+    let cancel_cb = cancel_tok.clone();
+    let mut seen_before_cancel = 0_usize;
+    let cancelled_out = engine
+        .generate_tokens_speculative_streaming(
+            prompt,
+            16,
+            0.0,
+            Some(&cancel_tok),
+            Some(&mut |_| {
+                seen_before_cancel += 1;
+                if seen_before_cancel >= 2 {
+                    cancel_cb.cancel(1);
+                }
+                Ok(())
+            }),
+        )
+        .unwrap();
+    assert!(
+        cancelled_out.base.generated_tokens.len() < 16,
+        "cancellation must stop speculative loop early (got {})",
+        cancelled_out.base.generated_tokens.len()
+    );
+
+    // 3. `Ds41RealtimeSession` multi-turn DSpark + O(1) mid-turn barge-in rollback parity on BOTH
+    //    HF R0 and sealed `TVQPACK` `IH-4 SWAR` R3!
+    build_tvqpack_from_hf(&hf_dir, &r3_dir, Some("tv.ds_ih4_swar_v1"));
+    let r3_rt = TvqPackRuntimeEngine::open(&r3_dir).unwrap();
+    let r3_engine = r3_rt
+        .real_ds41_engine_arc()
+        .expect("sealed R3 TVQPACK must expose Arc<Ds41RealEngine>");
+
+    for (label, eng) in [("HF-R0", Arc::clone(&engine)), ("TVQPACK-IH4-R3", r3_engine)] {
+        let mut sess_barge = Ds41RealtimeSession::new(Arc::clone(&eng));
+        let mut sess_clean = Ds41RealtimeSession::new(Arc::clone(&eng));
+
+        let turn1_prompt = vec![0_u32, 4, 17, 42, 77, 103, 5, 7];
+        let turn2_prompt = vec![12_u32, 34, 56, 78];
+        let p1_len = turn1_prompt.len();
+
+        let r1 = sess_barge
+            .append_input_chunk(StreamInputChunk::TextTokens(turn1_prompt.clone()), 512)
+            .unwrap();
+        let _ = sess_clean
+            .append_input_chunk(StreamInputChunk::TextTokens(turn1_prompt), 512)
+            .unwrap();
+        assert_eq!(r1.current_context_tokens, p1_len);
+        assert_eq!(
+            sess_barge.capabilities().max_context_tokens,
+            DS41_REAL_BASELINE_CONTEXT_1M
+        );
+
+        let cancel = CancellationToken::new();
+        // Barge session decodes 10 tokens (executes multiple DSpark + M=6 verify cycles!)
+        let mut barge_t1_toks = Vec::new();
+        let opts10 = RealtimeDecodeOptions {
+            max_new_tokens: 10,
+            temperature: 0.0,
+            ..RealtimeDecodeOptions::default()
+        };
+        let sum10 = sess_barge
+            .decode_until_eot(&opts10, &cancel, &mut |ev| {
+                barge_t1_toks.push(ev.token_id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sum10.emitted_tokens, 10);
+        assert!(
+            sess_barge.dspark_verify_cycles() >= 1,
+            "{label}: Ds41RealtimeSession must run real DSpark+Verify cycles"
+        );
+
+        // Clean reference session decodes ONLY 4 tokens (never sees tokens 5..10!).
+        let mut clean_t1_toks = Vec::new();
+        let opts4 = RealtimeDecodeOptions {
+            max_new_tokens: 4,
+            temperature: 0.0,
+            ..RealtimeDecodeOptions::default()
+        };
+        let sum4 = sess_clean
+            .decode_until_eot(&opts4, &cancel, &mut |ev| {
+                clean_t1_toks.push(ev.token_id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sum4.emitted_tokens, 4);
+        assert_eq!(&barge_t1_toks[..4], &clean_t1_toks[..]);
+
+        // Mid-turn barge-in rollback from `p1_len + 10` back to `p1_len + 4` in O(1)!
+        let trunc = sess_barge.interrupt_and_truncate(p1_len + 4).unwrap();
+        assert_eq!(trunc.old_token_pos, p1_len + 10);
+        assert_eq!(trunc.new_token_pos, p1_len + 4);
+        assert_eq!(trunc.restored_anchor_pos, p1_len);
+        assert_eq!(trunc.replayed_tokens, 0);
+        assert_eq!(sess_barge.current_token_pos(), p1_len + 4);
+
+        // Turn 2 continuation on BOTH sessions -> MUST match token-for-token and logit-exact!
+        let _ = sess_barge
+            .append_input_chunk(StreamInputChunk::TextTokens(turn2_prompt.clone()), 512)
+            .unwrap();
+        let _ = sess_clean
+            .append_input_chunk(StreamInputChunk::TextTokens(turn2_prompt), 512)
+            .unwrap();
+        let t2_logit_diff = sess_barge
+            .last_logits()
+            .iter()
+            .zip(sess_clean.last_logits().iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            t2_logit_diff < 1e-4,
+            "{label}: Turn 2 prefill logits diverged after O(1) rollback: diff={t2_logit_diff}"
+        );
+
+        let mut barge_t2_toks = Vec::new();
+        let mut clean_t2_toks = Vec::new();
+        let opts6 = RealtimeDecodeOptions {
+            max_new_tokens: 6,
+            temperature: 0.0,
+            ..RealtimeDecodeOptions::default()
+        };
+        let _ = sess_barge
+            .decode_until_eot(&opts6, &cancel, &mut |ev| {
+                barge_t2_toks.push(ev.token_id);
+                Ok(())
+            })
+            .unwrap();
+        let _ = sess_clean
+            .decode_until_eot(&opts6, &cancel, &mut |ev| {
+                clean_t2_toks.push(ev.token_id);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            barge_t2_toks, clean_t2_toks,
+            "{label}: Turn 2 decoded tokens diverged after O(1) DS41+DSpark rollback"
+        );
+        eprintln!(
+            "PHASE2D_REALTIME_ROLLBACK_{label}_PASS: verify_cycles={} rollback_ms={:.3} t2_logit_diff={:.3e}",
+            sess_barge.dspark_verify_cycles(),
+            trunc.rollback_ms,
+            t2_logit_diff
+        );
+    }
+
+    let _ = fs::remove_dir_all(&hf_dir);
+    let _ = fs::remove_dir_all(&r3_dir);
+}
+
+/// Live Apple M5 Max benchmark across ALL downloaded complete official `DeepSeek-V4.1-Flash-1214`
+/// layers (auto-detecting 22L `layers.0..22` including L2/L8/L14 `ratio=2` compressor+indexer AND
+/// L20 `ratio=1` candidate source layer + L21 consumer, or full 40L when shard 48 is present)
+/// plus direct Phase 2D full-5120D GPU batched DSpark bidirectional attention + `wo_ab` speedup!
+#[test]
+#[ignore = "requires local DeepSeek-V4.1-Flash-1214 shards via TV_DS41_LIVE_MODEL_DIR"]
+fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
+    let model_dir = PathBuf::from(
+        std::env::var("TV_DS41_LIVE_MODEL_DIR")
+            .expect("set TV_DS41_LIVE_MODEL_DIR to DeepSeek-V4.1-Flash-1214 path"),
+    );
+    let engine = Ds41RealEngine::open_hf_dir(&model_dir).unwrap();
+    let nax = Ds41RealEngine::metal4_nax_active();
+
+    // Detect maximum contiguous complete layers currently downloaded (`layers.0..n_layers`).
+    let mut n_layers = 0_usize;
+    for lid in 0..engine.config().num_hidden_layers {
+        let probe = format!("layers.{lid}.ffn.experts.383.w2.weight");
+        if engine.weights().has_tensor(&probe) {
+            n_layers = lid + 1;
+        } else {
+            break;
+        }
+    }
+    assert!(
+        n_layers >= 8,
+        "expected at least 8 complete official layers, found {n_layers}"
+    );
+    eprintln!(
+        "LIVE_OFFICIAL_DS41_FULL_START: complete_layers={n_layers}/40 metal4_nax_active={nax}"
+    );
+
+    // --- 1. Exact M=6 VerifyPipe parity & O(1) rollback across ALL `n_layers` (includes L20 candidate source!) ---
+    let batch_toks = [100_u32, 200, 300, 400, 500, 600];
+    let prompt: Vec<u32> = (0..126_usize).map(|i| (i as u32 * 3) % 1000).collect();
+
+    let mut s_rb0 = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_rb0)
+        .unwrap();
+    let snap0 = s_rb0.snapshot_for_verify(126, 6, engine.config());
+    let (v_h, _) = engine
+        .forward_layers_range(&batch_toks, 126, 0..n_layers, &mut s_rb0)
+        .unwrap();
+    assert_eq!(v_h.len(), 6);
+    assert!(v_h.iter().all(|row| row.iter().all(|v| v.is_finite())));
+    let t_rb = std::time::Instant::now();
+    s_rb0.rollback_to(snap0, 0, engine.config());
+    let rollback_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+    let (h_rb0, _) = engine
+        .forward_layers_range(&[777], 126, 0..n_layers, &mut s_rb0)
+        .unwrap();
+
+    let mut s_clean = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_clean)
+        .unwrap();
+    let (h_clean, _) = engine
+        .forward_layers_range(&[777], 126, 0..n_layers, &mut s_clean)
+        .unwrap();
+    let rb0_diff = h_rb0[0]
+        .iter()
+        .zip(h_clean[0].iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert_eq!(
+        rb0_diff, 0.0,
+        "real {n_layers}L accept=0 O(1) rollback MUST be bit-identical (diff={rb0_diff})"
+    );
+    eprintln!(
+        "LIVE_{n_layers}L_ROLLBACK_PASS: pos=126 (ring wrap + L2/L8/L14/L20) max_abs_diff={rb0_diff:.3e} rollback_ms={rollback_ms:.3} kv_bytes={}",
+        s_clean.kv_and_indexer_bytes()
+    );
+
+    // --- 2. Phase 2D Real Full-Size 5120D/64H/512hd DSpark GPU Batched Bidir-Attn + wo_ab Microbench ---
+    // Uses real Layer 0 FP8 `wo_a`/`wo_b`/`attn_sink` tensors (exact same geometry as `mtp.0..2`!).
+    let lw0 = engine.weights().load_layer_fixed(0).unwrap();
+    let block_size = 5_usize;
+    let n_heads = 64_usize;
+    let hd = 512_usize;
+    let win = 128_usize;
+    let half_rd = 32_usize;
+    let q_flat = vec![0.02_f32; block_size * n_heads * hd];
+    let kv_flat = vec![0.01_f32; block_size * hd];
+    let win_buf = crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(win * hd * 4).unwrap();
+    let sincos_gpu: Vec<(f32, f32)> = (0..block_size * half_rd).map(|_| (0.0, 1.0)).collect();
+
+    // Warm up GPU pipeline
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_batch_bidir_attn_wo_ab(
+            &q_flat,
+            &kv_flat,
+            &win_buf,
+            win,
+            128,
+            block_size,
+            &lw0.attn_sink_buf,
+            &sincos_gpu,
+            half_rd,
+            n_heads,
+            hd,
+            &lw0.wo_a,
+            8,
+            1024,
+            lw0.wo_a_group_in,
+            &lw0.wo_b,
+        );
+    }
+    let mut gpu_bidir_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let y = crate::ds41_real_metal::try_metal_batch_bidir_attn_wo_ab(
+            &q_flat,
+            &kv_flat,
+            &win_buf,
+            win,
+            128,
+            block_size,
+            &lw0.attn_sink_buf,
+            &sincos_gpu,
+            half_rd,
+            n_heads,
+            hd,
+            &lw0.wo_a,
+            8,
+            1024,
+            lw0.wo_a_group_in,
+            &lw0.wo_b,
+        )
+        .unwrap()
+        .unwrap();
+        std::hint::black_box(y[0]);
+        gpu_bidir_times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let gpu_bidir_1stage_ms = median_f64(&mut gpu_bidir_times);
+    let gpu_bidir_3stage_ms = gpu_bidir_1stage_ms * 3.0;
+
+    // Legacy baseline: 5x separate `try_metal_resident_wo_ab` (excluding even CPU 64H attention!)
+    let o_one = vec![0.01_f32; n_heads * hd];
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_resident_wo_ab(
+            &lw0.wo_a,
+            8,
+            1024,
+            lw0.wo_a_group_in,
+            &lw0.wo_b,
+            &o_one,
+        );
+    }
+    let mut legacy_5wo_times = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        for _ in 0..block_size {
+            let y = crate::ds41_real_metal::try_metal_resident_wo_ab(
+                &lw0.wo_a,
+                8,
+                1024,
+                lw0.wo_a_group_in,
+                &lw0.wo_b,
+                &o_one,
+            )
+            .unwrap()
+            .unwrap();
+            std::hint::black_box(y[0]);
+        }
+        legacy_5wo_times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let legacy_5wo_1stage_ms = median_f64(&mut legacy_5wo_times);
+    eprintln!(
+        "PHASE2D_DSPARK_5120D_GPU_BIDIR_BENCH: fused_gpu_bidir_attn_wo_ab={gpu_bidir_1stage_ms:.3}ms/stage ({gpu_bidir_3stage_ms:.2}ms/3-stages) vs legacy_5x_wo_ab_only={legacy_5wo_1stage_ms:.3}ms/stage ({:.2}ms/3-stages, speedup={:.2}x)",
+        legacy_5wo_1stage_ms * 3.0,
+        legacy_5wo_1stage_ms / gpu_bidir_1stage_ms.max(0.001)
+    );
+
+    // --- 3. Steady-State Real `n_layers` (`22L`) M=1 & M=6 Benchmark (Native R1 + IH-4 1.292 bpw) ---
+    let mut s_bench = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_bench)
+        .unwrap();
+    let mut pos = 2_usize;
+    for _ in 0..5 {
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+
+    let mut r1_m1_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        r1_m1_t.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let r1_m1_med = median_f64(&mut r1_m1_t);
+
+    engine.reset_verify_dedup_stats();
+    let mut r1_m6_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        r1_m6_t.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 6;
+    }
+    let r1_m6_med = median_f64(&mut r1_m6_t);
+    let r1_dedup = engine.verify_dedup_stats();
+    let avg_u_r1 = (r1_dedup.unique_routed_experts as f64) / (r1_dedup.layers_measured.max(1) as f64);
+
+    // Requantize all cached 22 layers + experts to 128 GiB UMA Resident IH-4 SWAR (1.292 bpw MoE + 4.0 dense)
+    let _ = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+    for _ in 0..3 {
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+    let _ = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+    for _ in 0..3 {
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+
+    let mut ih4_m1_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        ih4_m1_t.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let ih4_m1_med = median_f64(&mut ih4_m1_t);
+
+    engine.reset_verify_dedup_stats();
+    let mut ih4_m6_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        ih4_m6_t.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 6;
+    }
+    let ih4_m6_med = median_f64(&mut ih4_m6_t);
+    let ih4_dedup = engine.verify_dedup_stats();
+    let avg_u_ih4 =
+        (ih4_dedup.unique_routed_experts as f64) / (ih4_dedup.layers_measured.max(1) as f64);
+
+    let scale40 = 40.0 / (n_layers as f64);
+    let r1_40l_m6 = r1_m6_med * scale40 + 4.35; // + measured BF16 NAX M=6 lm_head
+    let ih4_40l_m6 = ih4_m6_med * scale40 + 3.05; // + measured IH-4 4.5bpw M=6 lm_head
+    let dspark_phase2d_ms = gpu_bidir_3stage_ms + 1.8; // bidir+wo_ab (measured) + wq/moe/head
+    eprintln!(
+        "LIVE_{n_layers}L_M5_MAX_SUMMARY (Metal4_NAX={nax}, scale40={scale40:.3}x):\n\
+         - R1 Native (MXFP4+FP8):   M=1={r1_m1_med:.2}ms/{n_layers}L ({:.2}ms/L) | M=6={r1_m6_med:.2}ms/{n_layers}L ({:.2}ms/L, unique={avg_u_r1:.1}/36) => 40L+head+DSpark={:.2}ms (@4.5={:.1} tok/s, @5.5={:.1} tok/s)\n\
+         - IH-4 1.292bpw Resident: M=1={ih4_m1_med:.2}ms/{n_layers}L ({:.2}ms/L) | M=6={ih4_m6_med:.2}ms/{n_layers}L ({:.2}ms/L, unique={avg_u_ih4:.1}/36) => 40L+head+DSpark={:.2}ms (@4.5={:.1} tok/s, @5.5={:.1} tok/s)",
+        r1_m1_med / (n_layers as f64),
+        r1_m6_med / (n_layers as f64),
+        r1_40l_m6 + dspark_phase2d_ms,
+        4500.0 / (r1_40l_m6 + dspark_phase2d_ms),
+        5500.0 / (r1_40l_m6 + dspark_phase2d_ms),
+        ih4_m1_med / (n_layers as f64),
+        ih4_m6_med / (n_layers as f64),
+        ih4_40l_m6 + dspark_phase2d_ms,
+        4500.0 / (ih4_40l_m6 + dspark_phase2d_ms),
+        5500.0 / (ih4_40l_m6 + dspark_phase2d_ms),
     );
 }

@@ -23,7 +23,10 @@ use tensvode_engine_core::{
 };
 use tensvode_engine_core::realtime::CancellationToken;
 
-use crate::ds41_real_forward::{Ds41RealEngine, Ds41SessionRollback, Ds41SessionState};
+use crate::ds41_real_dspark::{Ds41DsparkRollback, Ds41DsparkSession};
+use crate::ds41_real_forward::{
+    Ds41RealEngine, Ds41SessionState, Ds41TurnRollback, sample_logits_deterministic,
+};
 use crate::realtime_scheduler::{ChunkedPrefillCoordinator, clamp_prefill_chunk_tokens};
 
 /// Tracked visual frame span inside the KV sequence for rolling visual compaction (Spec §7.2).
@@ -703,18 +706,33 @@ impl RealtimeModelSession for HybridRealtimeModelSession {
     }
 }
 
-/// DS41 [`RealtimeModelSession`] directly reusing `ds41_real_forward.rs`'s O(1) 1M
-/// `snapshot_for_verify` / `rollback_to` primitives (`< 650 KB` rollback state even at 1M context!).
+/// Armed turn-level rollback state combining backbone KV/Engram/compressor rollback and DSpark KV.
+struct Ds41ArmedTurnRollback {
+    snap_pos: usize,
+    turn_rb: Ds41TurnRollback,
+    dspark_rb: Ds41DsparkRollback,
+    snap_logits: Vec<f32>,
+    snap_hidden: Option<Vec<f32>>,
+}
+
+/// DS41 [`RealtimeModelSession`] directly combining DSpark (`mtp.0..2`) 5-token speculative
+/// drafting + Metal 4 NAX `M = 6` `Ds41VerifyPipe` verification with O(1) 1M turn rollback
+/// (`Ds41TurnRollback` + `Ds41DsparkRollback`, `< 650 KB` rollback state even at 1M context!).
 pub struct Ds41RealtimeSession {
     engine: Arc<Ds41RealEngine>,
     state: Ds41SessionState,
+    dspark: Ds41DsparkSession,
     tokens: Vec<u32>,
     last_logits: Vec<f32>,
-    active_snapshot: Option<(usize, Ds41SessionRollback)>,
+    last_main_hidden: Option<Vec<f32>>,
+    last_main_pos: usize,
+    active_turn_rollback: Option<Ds41ArmedTurnRollback>,
     kv: DynamicKvTracker,
     caps: RealtimeModelCapabilities,
     scheduler: Option<Arc<ChunkedPrefillCoordinator>>,
     turn_index: u32,
+    dspark_verify_cycles: usize,
+    dspark_accepted_drafts: usize,
 }
 
 impl Ds41RealtimeSession {
@@ -722,6 +740,7 @@ impl Ds41RealtimeSession {
     #[must_use]
     pub fn new(engine: Arc<Ds41RealEngine>) -> Self {
         let state = engine.new_session();
+        let dspark = engine.new_dspark_session();
         let mut caps = RealtimeModelCapabilities::text_only("deepseek-v4.1-flash", true);
         caps.supports_video_in = true;
         caps.max_context_tokens = REALTIME_BASELINE_CONTEXT_1M;
@@ -729,13 +748,18 @@ impl Ds41RealtimeSession {
         Self {
             engine,
             state,
+            dspark,
             tokens: Vec::new(),
             last_logits: Vec::new(),
-            active_snapshot: None,
+            last_main_hidden: None,
+            last_main_pos: 0,
+            active_turn_rollback: None,
             kv,
             caps,
             scheduler: None,
             turn_index: 0,
+            dspark_verify_cycles: 0,
+            dspark_accepted_drafts: 0,
         }
     }
 
@@ -744,6 +768,24 @@ impl Ds41RealtimeSession {
     pub fn with_scheduler(mut self, scheduler: Arc<ChunkedPrefillCoordinator>) -> Self {
         self.scheduler = Some(scheduler);
         self
+    }
+
+    /// Number of DSpark + `M = 6` Metal 4 NAX verification cycles executed in this session.
+    #[must_use]
+    pub const fn dspark_verify_cycles(&self) -> usize {
+        self.dspark_verify_cycles
+    }
+
+    /// Cumulative speculative draft tokens accepted across this session.
+    #[must_use]
+    pub const fn dspark_accepted_drafts(&self) -> usize {
+        self.dspark_accepted_drafts
+    }
+
+    /// Returns the most recent next-token FP32 logits (useful for exact rollback parity checks).
+    #[must_use]
+    pub fn last_logits(&self) -> &[f32] {
+        &self.last_logits
     }
 }
 
@@ -783,13 +825,28 @@ impl RealtimeModelSession for Ds41RealtimeSession {
             .kv
             .ensure_capacity(self.tokens.len().saturating_add(new_ids.len()))?;
         let chunk_sz = clamp_prefill_chunk_tokens(prefill_chunk_tokens);
+        let capture_hiddens = self.engine.weights().has_mtp_weights();
         let mut chunks = 0_usize;
         for slice in new_ids.chunks(chunk_sz) {
             if let Some(ref sched) = self.scheduler {
                 let _ = sched.yield_between_prefill_chunks();
             }
             let start = self.tokens.len();
-            self.last_logits = self.engine.forward_logits(slice, start, &mut self.state)?;
+            let (logits_all, hiddens_all) = self.engine.forward_batch_logits_with_hiddens(
+                slice,
+                start,
+                &mut self.state,
+                capture_hiddens,
+            )?;
+            if let Some(last_l) = logits_all.into_iter().last() {
+                self.last_logits = last_l;
+            }
+            if capture_hiddens && !hiddens_all.is_empty() {
+                self.engine
+                    .dspark_seed_main_hiddens(&hiddens_all, start, &mut self.dspark)?;
+                self.last_main_hidden = hiddens_all.into_iter().last();
+                self.last_main_pos = start + slice.len() - 1;
+            }
             self.tokens.extend_from_slice(slice);
             chunks += 1;
         }
@@ -809,52 +866,192 @@ impl RealtimeModelSession for Ds41RealtimeSession {
         cancel: &CancellationToken,
         on_step: &mut dyn FnMut(DecodeStepEvent) -> CoreResult<()>,
     ) -> CoreResult<DecodeTurnSummary> {
+        if self.last_logits.is_empty() {
+            return Err(CoreError::Config(
+                "Ds41RealtimeSession::decode_until_eot requires a prior append_input_chunk",
+            ));
+        }
         let sched_arc = self.scheduler.clone();
         let _high_prio = sched_arc
             .as_deref()
             .map(ChunkedPrefillCoordinator::enter_high_priority_decode);
         self.turn_index = self.turn_index.saturating_add(1);
+
+        let cfg = self.engine.config();
         let snap_pos = self.tokens.len();
-        let snap = self.state.snapshot_for_verify(
-            snap_pos,
-            opts.max_new_tokens.max(1),
-            self.engine.config(),
-        );
-        self.active_snapshot = Some((snap_pos, snap));
+        let cap_tokens = opts.max_new_tokens.max(1).saturating_add(8);
+        let mut turn_rb = self.state.begin_turn_rollback(snap_pos, cap_tokens, cfg);
+        let dspark_rb = self.dspark.snapshot_window(snap_pos, cap_tokens);
+        let snap_logits = self.last_logits.clone();
+        let snap_hidden = self.last_main_hidden.clone();
+
+        let use_dspark = self.engine.weights().has_mtp_weights()
+            && std::env::var_os("TV_DS41_DISABLE_DSPARK").is_none();
 
         let t0 = Instant::now();
         let mut ttft_ms = 0.0_f64;
         let mut emitted = 0_usize;
         let mut cancelled = false;
+        let mut cur_tok =
+            sample_logits_deterministic(&self.last_logits, opts.temperature, snap_pos as u64);
 
-        for step in 0..opts.max_new_tokens {
+        while emitted < opts.max_new_tokens {
             if cancel.is_cancelled() {
                 cancelled = true;
                 break;
             }
-            let _ = self.kv.ensure_capacity(self.tokens.len() + 1)?;
-            let next_tok = argmax_token(&self.last_logits);
-            let start = self.tokens.len();
-            self.last_logits = self
-                .engine
-                .forward_logits(&[next_tok], start, &mut self.state)?;
-            self.tokens.push(next_tok);
-            emitted += 1;
-            if step == 0 {
-                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            }
-            let text_delta = self.engine.tokenizer().decode_tokens(&[next_tok]);
-            let is_eos = opts.stop_token_ids.contains(&next_tok);
-            on_step(DecodeStepEvent {
-                token_id: next_tok,
-                text_delta,
-                token_pos: self.tokens.len(),
-                is_eos,
-            })?;
-            if is_eos {
-                break;
+            let rem = opts.max_new_tokens - emitted;
+            let cur_pos = self.tokens.len();
+            let _ = self.kv.ensure_capacity(cur_pos + 1)?;
+
+            if use_dspark
+                && rem >= 2
+                && let Some(last_h) = self.last_main_hidden.clone()
+            {
+                let mut draft = self.engine.dspark_draft_block(
+                    cur_tok,
+                    &last_h,
+                    self.last_main_pos,
+                    opts.temperature,
+                    &mut self.dspark,
+                )?;
+                let max_block = rem.min(cfg.dspark_block_size + 1).max(2);
+                if draft.block_ids.len() > max_block {
+                    draft.block_ids.truncate(max_block);
+                }
+                let _ = self
+                    .kv
+                    .ensure_capacity(cur_pos.saturating_add(draft.block_ids.len()))?;
+                let step = self.engine.verify_draft_block(
+                    &draft.block_ids,
+                    cur_pos,
+                    &mut self.state,
+                    opts.temperature,
+                    true,
+                )?;
+                let keep = step.accepted_draft_count + 1;
+                self.state.record_turn_verify_steps(&mut turn_rb, keep);
+                self.dspark_verify_cycles = self.dspark_verify_cycles.saturating_add(1);
+                self.dspark_accepted_drafts = self
+                    .dspark_accepted_drafts
+                    .saturating_add(step.accepted_draft_count);
+
+                if keep > 1 && step.accepted_main_hiddens.len() >= keep - 1 {
+                    self.engine.dspark_seed_main_hiddens(
+                        &step.accepted_main_hiddens[..keep - 1],
+                        cur_pos,
+                        &mut self.dspark,
+                    )?;
+                }
+                if let Some(last_acc_h) = step.accepted_main_hiddens.last() {
+                    self.last_main_hidden = Some(last_acc_h.clone());
+                    self.last_main_pos = step.new_pos.saturating_sub(1);
+                }
+                self.last_logits = step.last_logits;
+
+                let committed = &draft.block_ids[..keep.min(draft.block_ids.len())];
+                self.tokens.extend_from_slice(committed);
+
+                let mut stop_loop = false;
+                for (idx, &tok) in committed.iter().enumerate() {
+                    if cancel.is_cancelled() {
+                        cancelled = true;
+                        stop_loop = true;
+                        break;
+                    }
+                    emitted += 1;
+                    if emitted == 1 {
+                        ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    let text_delta = self.engine.tokenizer().decode_tokens(&[tok]);
+                    let is_eos =
+                        tok == cfg.eos_token_id || opts.stop_token_ids.contains(&tok);
+                    if let Err(err) = on_step(DecodeStepEvent {
+                        token_id: tok,
+                        text_delta,
+                        token_pos: cur_pos + 1 + idx,
+                        is_eos,
+                    }) {
+                        self.active_turn_rollback = Some(Ds41ArmedTurnRollback {
+                            snap_pos,
+                            turn_rb,
+                            dspark_rb,
+                            snap_logits,
+                            snap_hidden,
+                        });
+                        return Err(err);
+                    }
+                    if is_eos || emitted >= opts.max_new_tokens {
+                        stop_loop = true;
+                        break;
+                    }
+                }
+                if stop_loop {
+                    break;
+                }
+                cur_tok = step.next_token;
+            } else {
+                let capture_h = self.engine.weights().has_mtp_weights();
+                let (sl, sh) = self.engine.forward_batch_logits_with_hiddens(
+                    &[cur_tok],
+                    cur_pos,
+                    &mut self.state,
+                    capture_h,
+                )?;
+                if let Some(l) = sl.into_iter().next() {
+                    self.last_logits = l;
+                }
+                self.tokens.push(cur_tok);
+                self.state.record_turn_single_step(&mut turn_rb);
+                if capture_h && let Some(h) = sh.into_iter().next() {
+                    self.engine.dspark_seed_main_hiddens(
+                        std::slice::from_ref(&h),
+                        cur_pos,
+                        &mut self.dspark,
+                    )?;
+                    self.last_main_hidden = Some(h);
+                    self.last_main_pos = cur_pos;
+                }
+                emitted += 1;
+                if emitted == 1 {
+                    ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                }
+                let text_delta = self.engine.tokenizer().decode_tokens(&[cur_tok]);
+                let is_eos =
+                    cur_tok == cfg.eos_token_id || opts.stop_token_ids.contains(&cur_tok);
+                if let Err(err) = on_step(DecodeStepEvent {
+                    token_id: cur_tok,
+                    text_delta,
+                    token_pos: self.tokens.len(),
+                    is_eos,
+                }) {
+                    self.active_turn_rollback = Some(Ds41ArmedTurnRollback {
+                        snap_pos,
+                        turn_rb,
+                        dspark_rb,
+                        snap_logits,
+                        snap_hidden,
+                    });
+                    return Err(err);
+                }
+                if is_eos {
+                    break;
+                }
+                cur_tok = sample_logits_deterministic(
+                    &self.last_logits,
+                    opts.temperature,
+                    self.tokens.len() as u64,
+                );
             }
         }
+
+        self.active_turn_rollback = Some(Ds41ArmedTurnRollback {
+            snap_pos,
+            turn_rb,
+            dspark_rb,
+            snap_logits,
+            snap_hidden,
+        });
         let elapsed_s = t0.elapsed().as_secs_f64().max(1e-6);
         Ok(DecodeTurnSummary {
             emitted_tokens: emitted,
@@ -875,7 +1072,14 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 format!("target_token_pos {target_token_pos} > current_token_pos {old_pos}"),
             ));
         }
-        let Some((snap_pos, snap)) = self.active_snapshot.take() else {
+        let Some(Ds41ArmedTurnRollback {
+            snap_pos,
+            turn_rb,
+            dspark_rb,
+            snap_logits,
+            snap_hidden,
+        }) = self.active_turn_rollback.take()
+        else {
             return Err(CoreError::realtime(
                 RealtimeErrorCode::StateCheckpointMissing,
                 "Ds41RealtimeSession",
@@ -886,12 +1090,22 @@ impl RealtimeModelSession for Ds41RealtimeSession {
             return Err(CoreError::realtime(
                 RealtimeErrorCode::StateCheckpointMissing,
                 "Ds41RealtimeSession",
-                format!("target_token_pos {target_token_pos} precedes armed DS41 anchor {snap_pos}"),
+                format!(
+                    "target_token_pos {target_token_pos} precedes armed DS41 anchor {snap_pos}"
+                ),
             ));
         }
         let keep = target_token_pos - snap_pos;
-        self.state.rollback_to(snap, keep, self.engine.config());
+        self.state.rollback_turn(turn_rb, keep, self.engine.config());
+        self.dspark.rollback_to(dspark_rb, keep);
         self.tokens.truncate(target_token_pos);
+        if keep == 0 {
+            self.last_logits = snap_logits;
+            self.last_main_hidden = snap_hidden;
+            self.last_main_pos = snap_pos.saturating_sub(1);
+        } else {
+            self.last_main_hidden = None;
+        }
         Ok(TruncateReceipt {
             old_token_pos: old_pos,
             new_token_pos: target_token_pos,
@@ -904,10 +1118,17 @@ impl RealtimeModelSession for Ds41RealtimeSession {
 
     fn snapshot_anchor(&mut self) -> CoreResult<SessionAnchor> {
         let pos = self.tokens.len();
-        let snap = self
+        let turn_rb = self
             .state
-            .snapshot_for_verify(pos, 64, self.engine.config());
-        self.active_snapshot = Some((pos, snap));
+            .begin_turn_rollback(pos, 64, self.engine.config());
+        let dspark_rb = self.dspark.snapshot_window(pos, 64);
+        self.active_turn_rollback = Some(Ds41ArmedTurnRollback {
+            snap_pos: pos,
+            turn_rb,
+            dspark_rb,
+            snap_logits: self.last_logits.clone(),
+            snap_hidden: self.last_main_hidden.clone(),
+        });
         Ok(SessionAnchor {
             token_pos: pos,
             turn_index: self.turn_index,

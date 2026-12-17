@@ -301,7 +301,7 @@ mod imp {
         comp_len: u32,
         half_rd: u32,
         scale: f32,
-        _pad: u32,
+        bidir_mode: u32,
     }
 
     #[repr(C)]
@@ -1457,6 +1457,56 @@ mod imp {
         Ok(outs)
     }
 
+    /// Standalone batched `M = 1..8` bidirectional DSpark draft block attention + grouped `wo_a` +
+    /// `wo_b` fused in ONE Metal 4 command buffer (`bidir_mode = 1`, zero CPU 64-head attention).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_batch_bidir_attn_wo_ab(
+        q_flat: &[f32],
+        draft_kv_flat: &[f32],
+        window_kv: &Ds41SharedBuffer,
+        win_size: usize,
+        main_valid_len: usize,
+        m_tokens: usize,
+        attn_sink: &Ds41SharedBuffer,
+        rope_sincos_flat: &[(f32, f32)],
+        half_rd: usize,
+        n_heads: usize,
+        head_dim: usize,
+        wo_a: Ds41ResidentLinearRef<'_>,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: Ds41ResidentLinearRef<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        gpu_ds41_batch_sparse_attn_wo_ab_impl(
+            q_flat,
+            draft_kv_flat,
+            window_kv,
+            win_size,
+            main_valid_len,
+            m_tokens,
+            false,
+            true,
+            None,
+            None,
+            &[],
+            0,
+            0,
+            0,
+            0,
+            attn_sink,
+            rope_sincos_flat,
+            half_rd,
+            n_heads,
+            head_dim,
+            wo_a,
+            o_groups,
+            o_rank,
+            group_in,
+            wo_b,
+        )
+    }
+
     /// Standalone batched `M = 1..8` causal 64-head sparse attention + optional `WindowKv` ring
     /// commit + grouped `wo_a` + `wo_b` (used by `index_source` / `kv_source` layers `L2/L8/...`).
     #[allow(clippy::too_many_arguments)]
@@ -1468,6 +1518,63 @@ mod imp {
         start_pos: usize,
         m_tokens: usize,
         commit_new_kv: bool,
+        comp_packed: Option<&Ds41SharedBuffer>,
+        comp_scales: Option<&Ds41SharedBuffer>,
+        comp_idxs_flat: &[i32],
+        comp_stride: usize,
+        n_comp: usize,
+        comp_offset: i32,
+        comp_len: usize,
+        attn_sink: &Ds41SharedBuffer,
+        rope_sincos_flat: &[(f32, f32)],
+        half_rd: usize,
+        n_heads: usize,
+        head_dim: usize,
+        wo_a: Ds41ResidentLinearRef<'_>,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: Ds41ResidentLinearRef<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        gpu_ds41_batch_sparse_attn_wo_ab_impl(
+            q_flat,
+            new_kv_flat,
+            window_kv,
+            win_size,
+            start_pos,
+            m_tokens,
+            commit_new_kv,
+            false,
+            comp_packed,
+            comp_scales,
+            comp_idxs_flat,
+            comp_stride,
+            n_comp,
+            comp_offset,
+            comp_len,
+            attn_sink,
+            rope_sincos_flat,
+            half_rd,
+            n_heads,
+            head_dim,
+            wo_a,
+            o_groups,
+            o_rank,
+            group_in,
+            wo_b,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
+        q_flat: &[f32],
+        new_kv_flat: &[f32],
+        window_kv: &Ds41SharedBuffer,
+        win_size: usize,
+        start_pos: usize,
+        m_tokens: usize,
+        commit_new_kv: bool,
+        bidir_mode: bool,
         comp_packed: Option<&Ds41SharedBuffer>,
         comp_scales: Option<&Ds41SharedBuffer>,
         comp_idxs_flat: &[i32],
@@ -1632,7 +1739,7 @@ mod imp {
                 comp_len: comp_len as u32,
                 half_rd: half_rd as u32,
                 scale: (head_dim as f32).sqrt().recip(),
-                _pad: 0,
+                bidir_mode: u32::from(bidir_mode),
             };
             let pso_sa: &AnyObject =
                 &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
@@ -2710,7 +2817,7 @@ mod imp {
                     comp_len: args.comp_len as u32,
                     half_rd: args.half_rd as u32,
                     scale: (args.head_dim as f32).sqrt().recip(),
-                    _pad: 0,
+                    bidir_mode: 0,
                 };
                 let pso_sa: &AnyObject =
                     &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
@@ -3533,6 +3640,28 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_batch_bidir_attn_wo_ab(
+        _q_flat: &[f32],
+        _draft_kv_flat: &[f32],
+        _window_kv: &Ds41SharedBuffer,
+        _win_size: usize,
+        _main_valid_len: usize,
+        _m_tokens: usize,
+        _attn_sink: &Ds41SharedBuffer,
+        _rope_sincos_flat: &[(f32, f32)],
+        _half_rd: usize,
+        _n_heads: usize,
+        _head_dim: usize,
+        _wo_a: Ds41ResidentLinearRef<'_>,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: Ds41ResidentLinearRef<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_batch_bidir_attn_wo_ab"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gpu_ds41_batch_sparse_attn_wo_ab(
         _q_flat: &[f32],
         _new_kv_flat: &[f32],
@@ -3632,7 +3761,7 @@ mod imp {
 
 pub use imp::{
     Ds41MetalVerifyPipe, gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup,
-    gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_metal4_nax_active,
+    gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_metal4_nax_active,
 };
 
 #[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]

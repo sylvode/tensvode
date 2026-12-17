@@ -2,12 +2,13 @@
 //! and verifiable LoRA candidate loading (TV-09 / J3).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_server_core::RealtimeServeConfig;
 use tensvode_engine_sdk::{
-    Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine,
-    TvqPackRuntimeEngine, compute_model_identity_receipt,
+    Ds41RealConfig, Ds41RealEngine, Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt,
+    Qwen4ExpGgufEngine, TvqPackRuntimeEngine, compute_model_identity_receipt,
     compute_model_identity_receipt_with_any_lora, create_tier0_engine, detect_dense_gguf_arch,
     is_inkling2_loop_gguf, is_qwen4exp_gguf, is_tvqpack_dir, load_hf_engine_with_any_lora,
     load_local_model_engine,
@@ -150,6 +151,24 @@ pub(super) fn load_serve_backend_and_receipt(
         return Ok((id, ServeBackend::TvqPack(Box::new(engine)), receipt));
     }
 
+    if Ds41RealConfig::is_ds41_hf_dir(path) {
+        let engine = Ds41RealEngine::open_hf_dir(path)?;
+        let default_id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("deepseek-v4.1-flash");
+        let id = alias_override.unwrap_or(default_id).to_string();
+        let backend = ServeBackend::Ds41(Arc::new(engine));
+        let receipt = compute_model_identity_receipt(
+            Some(path),
+            &id,
+            backend.backend_label(),
+            None,
+            run_id.as_deref(),
+        )?;
+        return Ok((id, backend, receipt));
+    }
+
     let (default_id, backend) = if let Some(dense_arch) = detect_dense_gguf_arch(path) {
         let engine = Gemma4GgufEngine::open(path)?;
         let id = path
@@ -242,8 +261,9 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
         Some(v) => write_json_string(&mut der_json, v),
         None => der_json.push_str("null"),
     }
+    let (ds41_verify_cycles, ds41_rollbacks) = state.realtime.ds41_metrics_snapshot();
     body.push_str(&format!(
-        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"realtime\":{rt_json},\"receipt\":{}}}",
+        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"ds41_verify_cycles\":{ds41_verify_cycles},\"ds41_rollbacks\":{ds41_rollbacks},\"realtime\":{rt_json},\"receipt\":{}}}",
         r.is_demo,
         r.is_demo,
         state.batcher.multi_batches_executed(),

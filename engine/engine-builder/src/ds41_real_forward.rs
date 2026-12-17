@@ -359,7 +359,7 @@ pub(crate) fn linear_batch_vecs(
 /// Executes multiple batched linear projections sharing the SAME `xs[M, K]` concurrently in
 /// ONE Metal command buffer (`1` upload, `1` optional `act_quant`, `1` sync), falling back
 /// cleanly to `linear_batch_vecs` per weight.
-fn linear_batch_group_vecs(
+pub(crate) fn linear_batch_group_vecs(
     xs: &[Vec<f32>],
     ws: &[(&Ds41LinearWeight, bool)],
 ) -> CoreResult<Vec<Vec<Vec<f32>>>> {
@@ -1178,6 +1178,22 @@ pub struct Ds41SessionRollback {
     initial_index_lens: BTreeMap<usize, usize>,
 }
 
+/// Turn-level O(1) rollback checkpoint for full-duplex realtime sessions that run inner
+/// DSpark + `verify_draft_block` (`M = 6`) cycles while remaining interruptible at ANY token
+/// boundary inside the turn without clobbering `step_comp_recorder` / `step_engram_recorder`.
+pub struct Ds41TurnRollback {
+    start_pos: usize,
+    max_tokens: usize,
+    head_dim: usize,
+    saved_window_slots: BTreeMap<usize, Vec<(usize, Vec<f32>)>>,
+    initial_comp_states: BTreeMap<usize, CompressorState>,
+    initial_engram_state: NgramHashState,
+    initial_compress_lens: BTreeMap<usize, usize>,
+    initial_index_lens: BTreeMap<usize, usize>,
+    per_step_comp: Vec<BTreeMap<usize, CompressorState>>,
+    per_step_engram: Vec<NgramHashState>,
+}
+
 /// Dynamic session KV & Engram hash cache supporting arbitrary sequence lengths up to 1M tokens.
 /// All three caches (`window_kv`, `compress_kv` `288 B/slot`, `index_k` `68 B/slot`) live directly
 /// in UMA [`Ds41WeightBuf`] (`MTLBuffer`) for zero-copy GPU Sparse Attention & GPU Indexer!
@@ -1196,6 +1212,10 @@ pub struct Ds41SessionState {
     step_comp_recorder: Option<BTreeMap<usize, Vec<CompressorState>>>,
     /// Per-step Engram state snapshots recorded ONLY while a verify snapshot is armed.
     step_engram_recorder: Option<Vec<NgramHashState>>,
+    /// Kept prefix of per-step compressor states from the most recent `rollback_to` commit.
+    last_verify_comp_steps: BTreeMap<usize, Vec<CompressorState>>,
+    /// Kept prefix of per-step Engram states from the most recent `rollback_to` commit.
+    last_verify_engram_steps: Vec<NgramHashState>,
 }
 
 impl Ds41SessionState {
@@ -1235,6 +1255,8 @@ impl Ds41SessionState {
             engram_state: NgramHashState::new(comp_pad),
             step_comp_recorder: None,
             step_engram_recorder: None,
+            last_verify_comp_steps: BTreeMap::new(),
+            last_verify_engram_steps: Vec::new(),
         }
     }
 
@@ -1362,7 +1384,155 @@ impl Ds41SessionState {
         } else {
             self.engram_state = snap.initial_engram_state;
         }
+        // Preserve kept per-step states so an outer turn-level rollback checkpoint can replay
+        // arbitrary mid-block truncation boundaries without conflicting with inner verify cycles.
+        self.last_verify_comp_steps = recorded_comp
+            .into_iter()
+            .map(|(lid, mut v)| {
+                v.truncate(keep);
+                (lid, v)
+            })
+            .collect();
+        self.last_verify_engram_steps = recorded_eng.into_iter().take(keep).collect();
         let _ = snap.win_size;
+    }
+
+    /// Captures a turn-level O(1) rollback checkpoint without touching inner verify recorders.
+    #[must_use]
+    pub fn begin_turn_rollback(
+        &self,
+        start_pos: usize,
+        max_tokens: usize,
+        cfg: &Ds41RealConfig,
+    ) -> Ds41TurnRollback {
+        let win = cfg.sliding_window.max(1);
+        let cap = max_tokens.min(win);
+        let hd = cfg.head_dim;
+        let mut saved_window_slots = BTreeMap::new();
+        for (&lid, buf) in &self.window_kv {
+            let slice = buf.as_f32_slice();
+            let mut entries = Vec::with_capacity(cap);
+            for t in 0..cap {
+                let slot = (start_pos + t) % win;
+                let off = slot * hd;
+                if off + hd <= slice.len() {
+                    entries.push((slot, slice[off..off + hd].to_vec()));
+                } else {
+                    entries.push((slot, vec![0.0_f32; hd]));
+                }
+            }
+            saved_window_slots.insert(lid, entries);
+        }
+        let initial_compress_lens = self
+            .compress_kv
+            .iter()
+            .map(|(&lid, c)| (lid, c.len()))
+            .collect();
+        let initial_index_lens = self
+            .index_k
+            .iter()
+            .map(|(&lid, k)| (lid, k.len()))
+            .collect();
+        Ds41TurnRollback {
+            start_pos,
+            max_tokens: cap,
+            head_dim: hd,
+            saved_window_slots,
+            initial_comp_states: self.comp_states.clone(),
+            initial_engram_state: self.engram_state,
+            initial_compress_lens,
+            initial_index_lens,
+            per_step_comp: Vec::with_capacity(cap),
+            per_step_engram: Vec::with_capacity(cap),
+        }
+    }
+
+    /// Records the committed per-step compressor + Engram state after one M=1 decode token.
+    pub fn record_turn_single_step(&self, rb: &mut Ds41TurnRollback) {
+        rb.per_step_comp.push(self.comp_states.clone());
+        rb.per_step_engram.push(self.engram_state);
+    }
+
+    /// Records the `keep` committed per-step states produced by the most recent `verify_draft_block`.
+    pub fn record_turn_verify_steps(&self, rb: &mut Ds41TurnRollback, keep: usize) {
+        for k in 0..keep {
+            let mut cs = BTreeMap::new();
+            for (&lid, cur) in &self.comp_states {
+                let snap_c = self
+                    .last_verify_comp_steps
+                    .get(&lid)
+                    .and_then(|v| v.get(k))
+                    .cloned()
+                    .unwrap_or_else(|| cur.clone());
+                cs.insert(lid, snap_c);
+            }
+            let eng = self
+                .last_verify_engram_steps
+                .get(k)
+                .copied()
+                .unwrap_or(self.engram_state);
+            rb.per_step_comp.push(cs);
+            rb.per_step_engram.push(eng);
+        }
+    }
+
+    /// Atomically rolls back a realtime turn to `rb.start_pos + keep` in O(1) time.
+    pub fn rollback_turn(&mut self, rb: Ds41TurnRollback, keep: usize, cfg: &Ds41RealConfig) {
+        let written = rb.per_step_engram.len().min(rb.max_tokens);
+        let kept_clamped = keep.min(written);
+        let hd = rb.head_dim;
+
+        if kept_clamped < written {
+            for (lid, entries) in &rb.saved_window_slots {
+                if let Some(buf) = self.window_kv.get_mut(lid) {
+                    let dst = buf.as_f32_slice_mut();
+                    for t in (kept_clamped..written).rev() {
+                        if let Some((slot, saved)) = entries.get(t) {
+                            let off = slot * hd;
+                            if off + hd <= dst.len() && saved.len() == hd {
+                                dst[off..off + hd].copy_from_slice(saved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let new_end = rb.start_pos + keep;
+        for (&lid, cache) in &mut self.compress_kv {
+            let ratio = cfg.compress_ratio_for(lid);
+            let target = if keep == 0 {
+                rb.initial_compress_lens.get(&lid).copied().unwrap_or(0)
+            } else {
+                new_end.checked_div(ratio).unwrap_or(0)
+            };
+            cache.truncate_to(target);
+        }
+        for (&lid, cache) in &mut self.index_k {
+            let ratio = cfg.compress_ratio_for(lid);
+            let target = if keep == 0 {
+                rb.initial_index_lens.get(&lid).copied().unwrap_or(0)
+            } else {
+                new_end.checked_div(ratio).unwrap_or(0)
+            };
+            cache.truncate_to(target);
+        }
+
+        if keep == 0 {
+            self.comp_states = rb.initial_comp_states;
+            self.engram_state = rb.initial_engram_state;
+        } else {
+            if let Some(exact_comp) = rb.per_step_comp.get(keep - 1) {
+                self.comp_states = exact_comp.clone();
+            } else {
+                self.comp_states = rb.initial_comp_states;
+            }
+            if let Some(&exact_eng) = rb.per_step_engram.get(keep - 1) {
+                self.engram_state = exact_eng;
+            } else {
+                self.engram_state = rb.initial_engram_state;
+            }
+        }
     }
 
     fn ensure_window_kv(

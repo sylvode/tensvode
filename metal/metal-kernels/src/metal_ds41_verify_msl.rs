@@ -176,7 +176,7 @@ struct Ds41BatchSparseAttnParams {
     uint comp_len;
     uint half_rd;
     float scale;
-    uint _pad;
+    uint bidir_mode;
 };
 
 struct Ds41BatchGateDedupParams {
@@ -2204,7 +2204,10 @@ kernel void tv_ds41_v_sparse_attn_64h(
     }
     uint hd = p.head_dim;
     uint pos_m = p.start_pos + m;
-    uint lo_pos = (pos_m + 1u > p.win_size) ? (pos_m + 1u - p.win_size) : 0u;
+    uint lo_pos = (p.bidir_mode != 0u)
+        ? ((p.start_pos > p.win_size) ? (p.start_pos - p.win_size) : 0u)
+        : ((pos_m + 1u > p.win_size) ? (pos_m + 1u - p.win_size) : 0u);
+    uint new_kv_end = (p.bidir_mode != 0u) ? p.m_tokens : (m + 1u);
     ulong q_stride = ulong(p.n_heads) * ulong(hd);
     device const float2* sc_m = SinCos + ulong(m) * ulong(p.half_rd);
     device const int* comp_m = CompIdxs + ulong(m) * ulong(p.comp_stride);
@@ -2241,8 +2244,8 @@ kernel void tv_ds41_v_sparse_attn_64h(
             max_s = new_max;
         }
 
-        // 2. Causal prefix of current batch `[0 ..= m]` in `NewKv`.
-        for (uint k_m = 0u; k_m <= m; ++k_m) {
+        // 2. Causal prefix `[0 ..= m]` or full bidirectional draft block `[0 .. m_tokens)` in `NewKv`.
+        for (uint k_m = 0u; k_m < new_kv_end; ++k_m) {
             device const float4* kv4 = reinterpret_cast<device const float4*>(
                 NewKv + ulong(k_m) * 512ul);
             float4 k0 = kv4[lane];
@@ -2376,7 +2379,7 @@ kernel void tv_ds41_v_sparse_attn_64h(
         sum_exp = fma(sum_exp, alpha, w);
         max_s = new_max;
     }
-    for (uint k_m = 0u; k_m <= m; ++k_m) {
+    for (uint k_m = 0u; k_m < new_kv_end; ++k_m) {
         device const float* kv = NewKv + ulong(k_m) * ulong(hd);
         float kv_l[16], partial = 0.0f;
         for (uint j = 0u; j < 16u; ++j) {

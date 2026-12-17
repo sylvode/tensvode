@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use quinn::{Connection, Endpoint, RecvStream, SendStream, VarInt};
@@ -24,8 +24,8 @@ use tensvode_server_core::{
 };
 use tensvode_server_stream::{
     ActionProposalPayload, CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameHeader, FrameKind,
-    QuicAppCode, RealtimeSessionActor, RealtimeTurnExecutor, SessionRegistry, TRACK_CONTROL,
-    WIRE_HEADER_LEN, WireFrame,
+    PRX_TRAJECTORY_SCHEMA_V1, QuicAppCode, RealtimeSessionActor, RealtimeTurnExecutor,
+    SessionRegistry, TRACK_CONTROL, TrajectoryRecord, WIRE_HEADER_LEN, WireFrame,
 };
 
 use crate::tls::{
@@ -397,6 +397,7 @@ async fn handle_native_quic_connection(
     if let Ok(guard) = actor_cur.lock() {
         guard.cancel.cancel(1);
     }
+    executor.on_session_closed(&sid_cur);
     registry.close_session(&sid_cur);
     Ok(())
 }
@@ -566,6 +567,7 @@ async fn handle_webtransport_connection(
 
     dgram_task.abort();
     uni_task.abort();
+    executor.on_session_closed(&sid_cur);
     registry.close_session(&sid_cur);
     Ok(())
 }
@@ -638,6 +640,7 @@ async fn process_quic_control_frame(
                     *actor = resumed;
                     *active_sid = req_id.to_string();
                     if old_id != *active_sid {
+                        executor.on_session_closed(&old_id);
                         registry.close_session(&old_id);
                     }
                     let mut s = send.lock().await;
@@ -652,17 +655,34 @@ async fn process_quic_control_frame(
             Ok(false)
         }
         FrameKind::ControlInterrupt => {
+            let t_barge = Instant::now();
             let body: Value = serde_json::from_slice(&frame.payload).unwrap_or(Value::Null);
             let audio_end_ms = body.get("audio_end_ms").and_then(Value::as_u64);
-            let res = {
+            let (res, turn_idx) = {
                 let mut guard = actor
                     .lock()
                     .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
-                guard.trigger_interrupt(audio_end_ms)
+                (guard.trigger_interrupt(audio_end_ms), guard.turn_index)
             };
             match res {
                 Ok(pos) => {
                     let _ = executor.on_interrupt_truncate(active_sid, pos);
+                    registry.tap_event(TrajectoryRecord {
+                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                        rt_session_id: active_sid.clone(),
+                        isolation_domain: IsolationDomainId::authorized_public().raw(),
+                        turn_index: turn_idx,
+                        event_kind: "barge_in_truncated".to_string(),
+                        ts_us: now_us(),
+                        transport,
+                        token_count: pos,
+                        ttft_ms: None,
+                        barge_in_latency_ms: Some(t_barge.elapsed().as_secs_f64() * 1000.0),
+                        stale_frames_dropped: 0,
+                        action_status: None,
+                        summary_redacted: format!("truncate_to_pos={pos}"),
+                        media_debug_b64: None,
+                    });
                     let ack = WireFrame::text(
                         FrameKind::TextOutputDelta,
                         FLAG_END_OF_TURN,
@@ -706,22 +726,27 @@ async fn process_quic_control_frame(
                 let actor_cl = Arc::clone(actor);
                 let exec_cl = Arc::clone(executor);
                 let send_cl = Arc::clone(send);
+                let reg_cl = Arc::clone(registry);
                 let sid_cl = active_sid.clone();
-                let cancel_tok = {
+                let (cancel_tok, turn_idx) = {
                     let mut guard = actor_cl
                         .lock()
                         .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+                    guard.turn_index = guard.turn_index.saturating_add(1);
                     let start = guard.active_context_tokens;
                     guard.playback_cursor.reset_for_turn(start);
-                    guard.cancel.clone()
+                    (guard.cancel.clone(), guard.turn_index)
                 };
                 // Run synchronous model executor on blocking pool, forwarding deltas on async stream.
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<WireFrame>(64);
                 tokio::task::spawn_blocking(move || {
+                    let t_turn = Instant::now();
+                    let mut ttft_ms: Option<f64> = None;
+                    let mut emitted_count = 0_usize;
                     let mut char_end = 0_usize;
                     let mut audio_ms = 0_u64;
                     let is_cancelled = || cancel_tok.is_cancelled();
-                    let _ = exec_cl.stream_text_turn(
+                    let turn_res = exec_cl.stream_text_turn(
                         &sid_cl,
                         IsolationDomainId::authorized_public(),
                         &prompt,
@@ -731,6 +756,10 @@ async fn process_quic_control_frame(
                             if cancel_tok.is_cancelled() {
                                 return Err(CoreError::Cancelled("cancelled"));
                             }
+                            if ttft_ms.is_none() {
+                                ttft_ms = Some(t_turn.elapsed().as_secs_f64() * 1000.0);
+                            }
+                            emitted_count = emitted_count.saturating_add(1);
                             char_end += delta.chars().count();
                             audio_ms = audio_ms.max(ms);
                             if let Ok(mut guard) = actor_cl.lock()
@@ -742,6 +771,24 @@ async fn process_quic_control_frame(
                             Ok(())
                         },
                     );
+                    if turn_res.is_ok() {
+                        reg_cl.tap_event(TrajectoryRecord {
+                            schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                            rt_session_id: sid_cl.clone(),
+                            isolation_domain: IsolationDomainId::authorized_public().raw(),
+                            turn_index: turn_idx,
+                            event_kind: "assistant_turn".to_string(),
+                            ts_us: now_us(),
+                            transport,
+                            token_count: emitted_count,
+                            ttft_ms,
+                            barge_in_latency_ms: None,
+                            stale_frames_dropped: 0,
+                            action_status: None,
+                            summary_redacted: prompt.chars().take(128).collect(),
+                            media_debug_b64: None,
+                        });
+                    }
                     if !cancel_tok.is_cancelled()
                         && let Ok(mut guard) = actor_cl.lock()
                         && let Ok(done) = guard.emit_text_delta("", audio_ms, char_end, true, now_us())

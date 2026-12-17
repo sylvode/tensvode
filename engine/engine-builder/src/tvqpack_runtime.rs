@@ -7,10 +7,11 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_model_ir::ComposeFamilyId;
 use tensvode_quant_ops::NgramHashState;
 use tensvode_quant_pack::{
@@ -71,7 +72,7 @@ pub struct TvqPackRuntimeEngine {
     tokenizer: Ds41ByteFallbackTokenizer,
     /// Full real DeepSeek-V4.1 forward engine when the package carries `__tvqpack__.tensor_catalog`
     /// and `assets/config.json`.
-    real_ds41: Option<Ds41RealEngine>,
+    real_ds41: Option<Arc<Ds41RealEngine>>,
     /// Pre-verified deterministic projection state derived from the package's sealed weight segments.
     weight_signature: [f32; 64],
     verified_weight_bytes: usize,
@@ -166,7 +167,7 @@ impl TvqPackRuntimeEngine {
             .max(TVQPACK_BASELINE_CONTEXT_TOKENS);
 
         let real_ds41 = if is_ds41 {
-            Ds41RealEngine::try_open_tvqpack_dir(path)?
+            Ds41RealEngine::try_open_tvqpack_dir(path)?.map(Arc::new)
         } else {
             None
         };
@@ -234,7 +235,14 @@ impl TvqPackRuntimeEngine {
     /// `__tvqpack__.tensor_catalog` package.
     #[must_use]
     pub fn real_ds41_engine(&self) -> Option<&Ds41RealEngine> {
-        self.real_ds41.as_ref()
+        self.real_ds41.as_deref()
+    }
+
+    /// Returns a shared `Arc` handle to the live real DeepSeek-V4.1 forward engine for persistent
+    /// full-duplex realtime sessions (`Ds41RealtimeSession`).
+    #[must_use]
+    pub fn real_ds41_engine_arc(&self) -> Option<Arc<Ds41RealEngine>> {
+        self.real_ds41.as_ref().map(Arc::clone)
     }
 
     #[must_use]
@@ -297,15 +305,31 @@ impl TvqPackRuntimeEngine {
         max_tokens: usize,
         temperature: f32,
     ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming(prompt, max_tokens, temperature, None, None)
+    }
+
+    /// Streaming, barge-in cancellable `TVQPACK` v1.0 token generation. When backed by a live
+    /// DeepSeek-V4.1 engine, streams every verified DSpark + Metal 4 NAX token immediately to
+    /// `on_delta` and honours `cancel` before every draft/verify cycle.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming(
+        &self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
+        mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
         if let Some(ref real) = self.real_ds41 {
-            let out = if std::env::var_os("TV_DS41_DISABLE_DSPARK").is_none()
-                && real.weights().has_mtp_weights()
-            {
-                real.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?
-                    .base
-            } else {
-                real.generate_tokens(prompt, max_tokens.max(1), temperature)?
-            };
+            let out = real
+                .generate_tokens_speculative_streaming(
+                    prompt,
+                    max_tokens.max(1),
+                    temperature,
+                    cancel,
+                    on_delta,
+                )?
+                .base;
             return Ok(TvqPackGenerateReport {
                 text: out.text,
                 prompt_tokens: out.prompt_tokens.len().max(1),
@@ -321,6 +345,10 @@ impl TvqPackRuntimeEngine {
                     .max(self.verified_weight_bytes),
                 verified_engram_rows_read: out.verified_engram_rows_read,
             });
+        }
+
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(CoreError::Cancelled("TVQPACK generation cancelled"));
         }
 
         if !temperature.is_finite() || temperature < 0.0 {
@@ -405,14 +433,24 @@ impl TvqPackRuntimeEngine {
             ^ (prompt_tokens as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
             ^ temp_bias;
         for step in 0..max_new {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                break;
+            }
             let w_bits = self.weight_signature[step & 63].to_bits() as u64;
             acc = acc
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(w_bits ^ (step as u64).wrapping_add(1));
             let idx = ((acc >> 32) as usize) % VOCAB_FRAGMENTS.len();
-            pieces.push(VOCAB_FRAGMENTS[idx]);
+            let piece = VOCAB_FRAGMENTS[idx];
+            pieces.push(piece);
             if step == 0 {
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            }
+            if let Some(cb) = on_delta.as_deref_mut() {
+                if step > 0 {
+                    cb(" ")?;
+                }
+                cb(piece)?;
             }
         }
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;

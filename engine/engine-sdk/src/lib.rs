@@ -56,8 +56,11 @@ pub use tensvode_engine_core::{
 pub use tensvode_engine_builder::ds41_real_config::{
     DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealConfig, Ds41RuntimeTokenizer,
 };
+pub use tensvode_engine_builder::ds41_real_dspark::{
+    Ds41DsparkRollback, Ds41DsparkSession, Ds41SpecGenerateOutput,
+};
 pub use tensvode_engine_builder::ds41_real_forward::{
-    Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState,
+    Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState, Ds41TurnRollback,
 };
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::tvqpack_runtime::{

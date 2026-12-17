@@ -12,8 +12,8 @@ use tensvode_core_types::{IsolationDomainId, RequestId};
 use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::{
-    Gemma4GgufEngine, Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
-    TvqPackRuntimeEngine,
+    DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealEngine, Gemma4GgufEngine, Inkling2GgufEngine,
+    Qwen4ExpGgufEngine, Qwen4GenerateOptions, TvqPackRuntimeEngine,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -52,6 +52,7 @@ pub(crate) enum ServeBackend {
     Gemma4(Box<Gemma4GgufEngine>),
     Qwen4(Box<Qwen4ExpGgufEngine>),
     Inkling2(Box<Inkling2GgufEngine>),
+    Ds41(Arc<Ds41RealEngine>),
     TvqPack(Box<TvqPackRuntimeEngine>),
     Tier0(Box<TensvodeEngine>),
     #[cfg(test)]
@@ -63,6 +64,16 @@ pub(crate) enum ServeBackend {
 }
 
 impl ServeBackend {
+    /// Returns a shared handle to the resident DeepSeek-V4.1 engine when mounted either directly
+    /// from an HF SafeTensors directory or inside a sealed `TVQPACK` v1.0 package.
+    pub(crate) fn ds41_real_engine(&self) -> Option<Arc<Ds41RealEngine>> {
+        match self {
+            Self::Ds41(engine) => Some(Arc::clone(engine)),
+            Self::TvqPack(engine) => engine.real_ds41_engine_arc(),
+            _ => None,
+        }
+    }
+
     /// Counts prompt tokens for KV admission control (`TV-25`) and `/v1/messages/count_tokens`.
     /// Uses the loaded model's exact embedded tokenizer when available, falling back to the
     /// conservative upper bound `prompt.len().max(1)` (exact for Tier0 byte-level tokenization).
@@ -71,6 +82,11 @@ impl ServeBackend {
             Self::Gemma4(engine) => engine.count_prompt_tokens(prompt),
             Self::Qwen4(engine) => engine.count_prompt_tokens(prompt),
             Self::Inkling2(engine) => engine.count_prompt_tokens(prompt),
+            Self::Ds41(engine) => engine
+                .tokenizer()
+                .encode_user_prompt(prompt)
+                .ok()
+                .map(|v| v.len().max(1)),
             Self::TvqPack(engine) => Some(engine.count_prompt_tokens(prompt)),
             _ => None,
         };
@@ -88,6 +104,7 @@ impl ServeBackend {
                 Some(kind) => kind.inkling2_serve_label(),
                 None => "cpu-inkling2",
             },
+            Self::Ds41(engine) => engine.backend_label(),
             Self::TvqPack(engine) => engine.backend_label(),
             Self::Tier0(engine) => {
                 if engine.has_resident_session() {
@@ -113,6 +130,10 @@ impl ServeBackend {
             Self::Gemma4(engine) => engine.effective_max_seq_len(),
             Self::Inkling2(engine) => engine.max_context_length(),
             Self::Qwen4(engine) => engine.effective_max_seq_len(),
+            Self::Ds41(engine) => engine
+                .config()
+                .max_position_embeddings
+                .max(DS41_REAL_BASELINE_CONTEXT_1M),
             Self::TvqPack(engine) => engine.context_length(),
             Self::Tier0(engine) => ext::resolve_tier0_context_length(engine.has_resident_session()),
             #[cfg(test)]
@@ -341,26 +362,101 @@ impl ServeBackend {
                     decode_tok_s: r.decode_tok_s,
                 })
             }
-            Self::TvqPack(engine) => {
+            Self::Ds41(engine) => {
                 let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
+                let cancel_tok = hints.cancel_token.clone().unwrap_or_default();
                 if cancel_flag
                     .as_ref()
                     .is_some_and(|f| f.load(Ordering::Acquire))
+                    || cancel_tok.is_cancelled()
                 {
+                    cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
                     return Err(CoreError::Cancelled("SSE client disconnected"));
                 }
-                let r = engine.generate_tokens(prompt, opts.max_tokens.max(1), opts.temperature)?;
-                if let Some(cb) = on_delta.as_deref_mut()
-                    && !r.text.is_empty()
-                {
-                    if cancel_flag
-                        .as_ref()
-                        .is_some_and(|f| f.load(Ordering::Acquire))
-                    {
-                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                let out = match on_delta {
+                    Some(cb) => {
+                        let cb_flag = cancel_flag.clone();
+                        let cb_tok = cancel_tok.clone();
+                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                            if cb_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+                                || cb_tok.is_cancelled()
+                            {
+                                cb_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                                return Err(CoreError::Cancelled("SSE client disconnected"));
+                            }
+                            cb(delta)
+                        };
+                        engine
+                            .generate_tokens_speculative_streaming(
+                                prompt,
+                                opts.max_tokens.max(1),
+                                opts.temperature,
+                                Some(&cancel_tok),
+                                Some(&mut guarded_cb),
+                            )?
+                            .base
                     }
-                    cb(&r.text)?;
+                    None => engine
+                        .generate_tokens_speculative_streaming(
+                            prompt,
+                            opts.max_tokens.max(1),
+                            opts.temperature,
+                            Some(&cancel_tok),
+                            None,
+                        )?
+                        .base,
+                };
+                Ok(BackendGenerateOutput {
+                    text: out.text,
+                    prompt_tokens: out.prompt_tokens.len().max(1),
+                    completion_tokens: out.generated_tokens.len(),
+                    restored_prefix: 0,
+                    finish_reason: out.finish_reason,
+                    ttft_ms: out.ttft_ms,
+                    itl_ms: out.itl_ms,
+                    decode_tok_s: out.decode_tok_s,
+                })
+            }
+            Self::TvqPack(engine) => {
+                let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
+                let cancel_tok = hints.cancel_token.clone().unwrap_or_default();
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                    || cancel_tok.is_cancelled()
+                {
+                    cancel_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
                 }
+                let r = match on_delta {
+                    Some(cb) => {
+                        let cb_flag = cancel_flag.clone();
+                        let cb_tok = cancel_tok.clone();
+                        let mut guarded_cb = |delta: &str| -> CoreResult<()> {
+                            if cb_flag.as_ref().is_some_and(|f| f.load(Ordering::Acquire))
+                                || cb_tok.is_cancelled()
+                            {
+                                cb_tok.cancel(serve_voice_ext::monotonic_cancel_ts_ns());
+                                return Err(CoreError::Cancelled("SSE client disconnected"));
+                            }
+                            cb(delta)
+                        };
+                        engine.generate_tokens_streaming(
+                            prompt,
+                            opts.max_tokens.max(1),
+                            opts.temperature,
+                            Some(&cancel_tok),
+                            Some(&mut guarded_cb),
+                        )?
+                    }
+                    None => engine.generate_tokens_streaming(
+                        prompt,
+                        opts.max_tokens.max(1),
+                        opts.temperature,
+                        Some(&cancel_tok),
+                        None,
+                    )?,
+                };
                 Ok(BackendGenerateOutput {
                     text: r.text,
                     prompt_tokens: r.prompt_tokens,

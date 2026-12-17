@@ -331,7 +331,10 @@ pub(in super::super) fn handle_embeddings(
                 };
                 engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
             }
-            ServeBackend::Inkling2(_) | ServeBackend::Gemma4(_) | ServeBackend::TvqPack(_) => {
+            ServeBackend::Inkling2(_)
+            | ServeBackend::Gemma4(_)
+            | ServeBackend::Ds41(_)
+            | ServeBackend::TvqPack(_) => {
                 Ok(deterministic_fallback_embedding(text, 64))
             }
             #[cfg(test)]

@@ -10,7 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 use tensvode_core_types::IsolationDomainId;
-use tensvode_engine_sdk::{ChunkedPrefillCoordinator, CheckpointRingLedger, Qwen4GenerateOptions};
+use tensvode_engine_sdk::{
+    CancellationToken, CheckpointRingLedger, ChunkedPrefillCoordinator,
+    DEFAULT_REALTIME_PREFILL_CHUNK, Ds41RealtimeSession, Qwen4GenerateOptions,
+    RealtimeDecodeOptions, RealtimeModelSession, StreamInputChunk,
+};
 use tensvode_server_core::{
     DEFAULT_MAX_CHECKPOINT_RING_MIB, DEFAULT_MAX_REALTIME_SESSIONS, MediaModalityFlags,
     RealtimeHealthStatus, RealtimeServeConfig,
@@ -24,6 +28,15 @@ use tensvode_server_ws::{
 use super::serve_security::{ServeSecurityConfig, constant_time_eq};
 use super::{ServerState, write_json_error};
 
+/// Persistent incremental DS41 session state kept across turns for one `rt_session_id`.
+struct Ds41LiveRealtimeSlot {
+    session: Ds41RealtimeSession,
+    actor_emitted_total: usize,
+    last_turn_actor_start: usize,
+    last_turn_ds41_start: usize,
+    emitted_ds41_positions: Vec<usize>,
+}
+
 /// Live realtime streaming runtime attached to [`ServerState`].
 pub(crate) struct ServeRealtimeRuntime {
     pub(crate) registry: Arc<SessionRegistry>,
@@ -31,6 +44,9 @@ pub(crate) struct ServeRealtimeRuntime {
     pub(crate) health: Mutex<RealtimeHealthStatus>,
     pub(crate) scheduler: Arc<ChunkedPrefillCoordinator>,
     pub(crate) _checkpoint_ledger: CheckpointRingLedger,
+    ds41_sessions: Mutex<HashMap<String, Arc<Mutex<Ds41LiveRealtimeSlot>>>>,
+    ds41_verify_cycles_total: AtomicU64,
+    ds41_rollback_count: AtomicU64,
     turn_seq: AtomicU64,
 }
 
@@ -52,8 +68,20 @@ impl ServeRealtimeRuntime {
             health: Mutex::new(RealtimeHealthStatus::new(0, DEFAULT_MAX_REALTIME_SESSIONS)),
             scheduler: Arc::new(ChunkedPrefillCoordinator::new()),
             _checkpoint_ledger: CheckpointRingLedger::with_max_mib(DEFAULT_MAX_CHECKPOINT_RING_MIB),
+            ds41_sessions: Mutex::new(HashMap::new()),
+            ds41_verify_cycles_total: AtomicU64::new(0),
+            ds41_rollback_count: AtomicU64::new(0),
             turn_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Returns cumulative `(dspark_verify_cycles, o1_rollbacks)` executed across live DS41 sessions.
+    #[must_use]
+    pub(crate) fn ds41_metrics_snapshot(&self) -> (u64, u64) {
+        (
+            self.ds41_verify_cycles_total.load(Ordering::Acquire),
+            self.ds41_rollback_count.load(Ordering::Acquire),
+        )
     }
 
     /// Configures runtime TCP/QUIC readiness metadata, capacity, and optional trajectory tap.
@@ -179,21 +207,113 @@ impl ServerStateTurnExecutor {
 
 impl RealtimeTurnExecutor for ServerStateTurnExecutor {
     fn model_modalities(&self) -> MediaModalityFlags {
+        let snap = self.state.active_payload();
+        if snap.backend.ds41_real_engine().is_some() {
+            // Honest DS41 capability advertisement: native text + 32L ViT vision_in, no audio encoder.
+            return MediaModalityFlags {
+                text_in: true,
+                text_out: true,
+                audio_in: false,
+                audio_out: false,
+                video_in: true,
+            };
+        }
         // Honest default: text-only unless a multimodal audio/vision encoder is explicitly loaded.
         MediaModalityFlags::text_only()
     }
 
     fn stream_text_turn(
         &self,
-        _rt_session_id: &str,
+        rt_session_id: &str,
         isolation_domain: IsolationDomainId,
         prompt_text: &str,
         max_tokens: usize,
         is_cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
     ) -> CoreResult<()> {
-        let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
         let snap = self.state.active_payload();
+
+        // Fast native persistent incremental DS41 path: reuses 1M KV/Indexer/Engram/DSpark state
+        // across turns with Metal 4 NAX M=6 speculative verification and O(1) barge-in rollback!
+        // Note: `Ds41RealtimeSession` itself yields during chunked prefill (`append_input_chunk`)
+        // and enters high-priority decode inside `decode_until_eot`, so we must NOT hold a
+        // high-priority decode guard across its own prefill step!
+        if let Some(ds41_engine) = snap.backend.ds41_real_engine() {
+            let slot_arc = {
+                let mut map = self
+                    .state
+                    .realtime
+                    .ds41_sessions
+                    .lock()
+                    .map_err(|_| CoreError::IoError("ds41_sessions lock poisoned".to_string()))?;
+                Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
+                    let sess = Ds41RealtimeSession::new(Arc::clone(&ds41_engine))
+                        .with_scheduler(Arc::clone(&self.state.realtime.scheduler));
+                    Arc::new(Mutex::new(Ds41LiveRealtimeSlot {
+                        session: sess,
+                        actor_emitted_total: 0,
+                        last_turn_actor_start: 0,
+                        last_turn_ds41_start: 0,
+                        emitted_ds41_positions: Vec::new(),
+                    }))
+                }))
+            };
+
+            let mut slot_guard = slot_arc
+                .lock()
+                .map_err(|_| CoreError::IoError("ds41 slot lock poisoned".to_string()))?;
+            let slot = &mut *slot_guard;
+            let cycles_before = slot.session.dspark_verify_cycles();
+            slot.last_turn_actor_start = slot.actor_emitted_total;
+            slot.emitted_ds41_positions.clear();
+
+            let turn_res: CoreResult<()> = (|| {
+                let _ = slot.session.append_input_chunk(
+                    StreamInputChunk::TextUtf8(prompt_text.to_string()),
+                    DEFAULT_REALTIME_PREFILL_CHUNK,
+                )?;
+                slot.last_turn_ds41_start = slot.session.current_token_pos();
+                let cancel_tok = CancellationToken::new();
+                let opts = RealtimeDecodeOptions {
+                    max_new_tokens: max_tokens.clamp(1, 512),
+                    temperature: 0.0,
+                    ..RealtimeDecodeOptions::default()
+                };
+                let mut turn_idx = 0_u64;
+                let actor_emitted = &mut slot.actor_emitted_total;
+                let emitted_positions = &mut slot.emitted_ds41_positions;
+                let _ = slot.session.decode_until_eot(&opts, &cancel_tok, &mut |ev| {
+                    if is_cancelled() {
+                        cancel_tok.cancel(1);
+                        return Err(CoreError::Cancelled("realtime barge-in cancelled"));
+                    }
+                    let delta = if ev.text_delta.is_empty() {
+                        format!("<tok:{}>", ev.token_id)
+                    } else {
+                        ev.text_delta
+                    };
+                    turn_idx = turn_idx.saturating_add(1);
+                    *actor_emitted = actor_emitted.saturating_add(1);
+                    emitted_positions.push(ev.token_pos);
+                    on_delta(&delta, turn_idx.saturating_mul(40))
+                })?;
+                Ok(())
+            })();
+
+            let new_cycles = slot
+                .session
+                .dspark_verify_cycles()
+                .saturating_sub(cycles_before);
+            if new_cycles > 0 {
+                self.state
+                    .realtime
+                    .ds41_verify_cycles_total
+                    .fetch_add(new_cycles as u64, Ordering::AcqRel);
+            }
+            return turn_res;
+        }
+
+        let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
         let req_seq = self.state.realtime.turn_seq.fetch_add(1, Ordering::AcqRel);
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let mut opts = Qwen4GenerateOptions {
@@ -228,6 +348,47 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             on_delta(&out.text, 40)?;
         }
         Ok(())
+    }
+
+    fn on_interrupt_truncate(&self, rt_session_id: &str, target_token_pos: usize) -> CoreResult<()> {
+        let slot_arc = {
+            let map = self
+                .state
+                .realtime
+                .ds41_sessions
+                .lock()
+                .map_err(|_| CoreError::IoError("ds41_sessions lock poisoned".to_string()))?;
+            map.get(rt_session_id).map(Arc::clone)
+        };
+        if let Some(slot_arc) = slot_arc {
+            let mut slot = slot_arc
+                .lock()
+                .map_err(|_| CoreError::IoError("ds41 slot lock poisoned".to_string()))?;
+            let keep_deltas = target_token_pos.saturating_sub(slot.last_turn_actor_start);
+            let ds41_target = if keep_deltas == 0 {
+                slot.last_turn_ds41_start
+            } else {
+                slot.emitted_ds41_positions
+                    .get(keep_deltas - 1)
+                    .copied()
+                    .unwrap_or_else(|| slot.session.current_token_pos())
+            }
+            .min(slot.session.current_token_pos());
+            let _receipt = slot.session.interrupt_and_truncate(ds41_target)?;
+            slot.actor_emitted_total = target_token_pos;
+            slot.emitted_ds41_positions.truncate(keep_deltas);
+            self.state
+                .realtime
+                .ds41_rollback_count
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    fn on_session_closed(&self, rt_session_id: &str) {
+        if let Ok(mut map) = self.state.realtime.ds41_sessions.lock() {
+            let _ = map.remove(rt_session_id);
+        }
     }
 }
 

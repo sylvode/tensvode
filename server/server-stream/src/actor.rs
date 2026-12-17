@@ -46,6 +46,9 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
     fn on_interrupt_truncate(&self, _rt_session_id: &str, _target_token_pos: usize) -> CoreResult<()> {
         Ok(())
     }
+
+    /// Notifies the engine that a realtime session closed so persistent KV state can be released.
+    fn on_session_closed(&self, _rt_session_id: &str) {}
 }
 
 /// Finite state machine phases of a live full-duplex realtime session.

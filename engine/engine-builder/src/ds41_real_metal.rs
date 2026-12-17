@@ -20,7 +20,8 @@ mod imp {
         Ds41DedupExpertDispatch, Ds41MetalDecodePipe, Ds41MetalVerifyPipe, Ds41PipeLayerAttnArgs,
         Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, Ds41VerifyLayerAttnArgs,
         gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup,
-        gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_indexer_score_fp4, gpu_ds41_metal4_nax_active,
+        gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_sparse_attn_wo_ab,
+        gpu_ds41_indexer_score_fp4, gpu_ds41_metal4_nax_active,
         gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
         gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
         gpu_ds41_resident_sparse_attn_wo_ab, gpu_ds41_resident_wo_ab,
@@ -498,6 +499,57 @@ mod imp {
             return None;
         }
         Some(gpu_ds41_batch_gemm_group(&refs, x_flat, m_tokens))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_metal_batch_bidir_attn_wo_ab(
+        q_flat: &[f32],
+        draft_kv_flat: &[f32],
+        window_kv: &Ds41WeightBuf,
+        win_size: usize,
+        main_valid_len: usize,
+        m_tokens: usize,
+        attn_sink: &Ds41WeightBuf,
+        rope_sincos_flat: &[(f32, f32)],
+        half_rd: usize,
+        n_heads: usize,
+        head_dim: usize,
+        wo_a: &Ds41LinearWeight,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: &Ds41LinearWeight,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        if m_tokens == 0
+            || m_tokens > DS41_VERIFY_MAX_BATCH
+            || head_dim > 512
+            || o_groups.saturating_mul(o_rank).saturating_mul(group_in) < 16_384
+        {
+            return None;
+        }
+        let ra = as_resident_ref(wo_a)?;
+        let rb = as_resident_ref(wo_b)?;
+        if matches!(ra, Ds41ResidentLinearRef::Mxfp4 { .. }) {
+            return None;
+        }
+        Some(gpu_ds41_batch_bidir_attn_wo_ab(
+            q_flat,
+            draft_kv_flat,
+            window_kv,
+            win_size,
+            main_valid_len,
+            m_tokens,
+            attn_sink,
+            rope_sincos_flat,
+            half_rd,
+            n_heads,
+            head_dim,
+            ra,
+            o_groups,
+            o_rank,
+            group_in,
+            rb,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1107,6 +1159,28 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_metal_batch_bidir_attn_wo_ab(
+        _q_flat: &[f32],
+        _draft_kv_flat: &[f32],
+        _window_kv: &Ds41WeightBuf,
+        _win_size: usize,
+        _main_valid_len: usize,
+        _m_tokens: usize,
+        _attn_sink: &Ds41WeightBuf,
+        _rope_sincos_flat: &[(f32, f32)],
+        _half_rd: usize,
+        _n_heads: usize,
+        _head_dim: usize,
+        _wo_a: &Ds41LinearWeight,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: &Ds41LinearWeight,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_metal_batch_sparse_attn_wo_ab(
         _q_flat: &[f32],
         _new_kv_flat: &[f32],
@@ -1244,7 +1318,8 @@ mod imp {
 
 pub(crate) use imp::{
     Ds41DecodePipe, Ds41VerifyPipe, recommended_expert_cache_bytes, try_metal_batch_gemm,
-    try_metal_batch_gemm_group, try_metal_batch_moe_dedup, try_metal_batch_sparse_attn_wo_ab,
+    try_metal_batch_bidir_attn_wo_ab, try_metal_batch_gemm_group, try_metal_batch_moe_dedup,
+    try_metal_batch_sparse_attn_wo_ab,
     try_metal_indexer_score_fp4, try_metal_resident_gemv, try_metal_resident_gemv_pair,
     try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
     try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,

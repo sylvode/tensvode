@@ -784,13 +784,13 @@ mod tests {
                     let mut acc = 0.0_f32;
                     for b in 0..2 {
                         let mut x_rot = [0.0_f32; 32];
-                        for lane in 0..32 {
+                        for (lane, dst) in x_rot.iter_mut().enumerate() {
                             let col = b * 32 + lane;
                             let mut xv = x_a8[col];
                             if use_signs && ((signs[col >> 3] >> (col & 7)) & 1) != 0 {
                                 xv = -xv;
                             }
-                            x_rot[lane] = xv;
+                            *dst = xv;
                         }
                         let mut step = 1_usize;
                         while step < 32 {
