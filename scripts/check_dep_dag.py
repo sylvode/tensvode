@@ -57,7 +57,19 @@ QUANT_ORCH_CRATES = {
     "tensvode-quant-recovery",
 }
 
-EXPECTED_WORKSPACE_MEMBERS = 229
+EXPECTED_WORKSPACE_MEMBERS = 228
+
+# External async/QUIC crates strictly isolated inside `tensvode-server-quic` (Spec §2.2 / §10.2).
+QUIC_ISOLATED_EXTERNAL_DEPS: set[str] = {
+    "tokio",
+    "tokio-util",
+    "tokio-rustls",
+    "tokio-tungstenite",
+    "quinn",
+    "quinn-proto",
+    "quinn-udp",
+}
+QUIC_ISOLATED_OWNER_CRATES: set[str] = {"tensvode-server-quic"}
 
 # Reviewed 40-edge whitelist for existing crates -> quant/* direct normal/build dependencies (§3.2).
 # Domain budgets: backend_contract <= 2, hw_impl <= 10, data_model <= 8, infer_orch <= 1,
@@ -151,11 +163,11 @@ ALLOWED_DOMAIN_DEPS = {
     "entry_service": {"core", "quant_contract", "infer_orch", "engine_facade", "entry_service"},
     "entry_tool": {
         "core", "quant_contract", "quant_orch", "data_model",
-        "infer_orch", "engine_facade", "bench_tool", "entry_tool",
+        "infer_orch", "engine_facade", "entry_service", "bench_tool", "entry_tool",
     },
     "bench_tool": {
         "core", "quant_contract", "backend_contract", "quant_orch",
-        "hw_impl", "data_model", "infer_orch", "engine_facade", "bench_tool",
+        "hw_impl", "data_model", "infer_orch", "engine_facade", "entry_service", "bench_tool",
     },
     "train_low": {"core", "quant_contract", "backend_contract", "hw_impl", "data_model", "train_low"},
     "train_high": {
@@ -196,6 +208,8 @@ def validate_edge(edge: tuple[str, str, str, str, str], pkg_domains: dict[str, s
         return f"decode cannot callback runtime-scheduler: {src} -> {dst}"
     if src.startswith("tensvode-model-") and dst.startswith("tensvode-runtime-"):
         return f"model cannot depend on runtime: {src} -> {dst}"
+    if src.startswith("tensvode-server-") and dst == "tensvode-engine-sdk":
+        return f"server crate cannot depend on engine-sdk (EvalInspectionApi isolation): {src} -> {dst}"
 
     if kind in ("normal", "build"):
         if d_dst not in ALLOWED_DOMAIN_DEPS[d_src]:
@@ -203,6 +217,15 @@ def validate_edge(edge: tuple[str, str, str, str, str], pkg_domains: dict[str, s
         if not src.startswith("tensvode-quant-") and dst.startswith("tensvode-quant-"):
             if (src, dst) not in ALLOWED_EXISTING_TO_QUANT_EDGES:
                 return f"unreviewed existing->quant edge ({kind}): {src} [{d_src}] -> {dst} [{d_dst}]"
+    return None
+
+
+def validate_external_dep(src: str, ext_pkg: str, kind: str) -> str | None:
+    if ext_pkg in QUIC_ISOLATED_EXTERNAL_DEPS and src not in QUIC_ISOLATED_OWNER_CRATES:
+        return (
+            f"forbidden async/QUIC external dependency ({kind}): {src} -> {ext_pkg} "
+            f"(allowed ONLY in {sorted(QUIC_ISOLATED_OWNER_CRATES)})"
+        )
     return None
 
 
@@ -272,6 +295,9 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
             for dep_key, dep_val in sec_dict.items():
                 pkg = dep_val.get("package", dep_key) if isinstance(dep_val, dict) else dep_key
                 if not pkg.startswith("tensvode-"):
+                    ext_err = validate_external_dep(src, pkg, kind)
+                    if ext_err:
+                        errors.append(ext_err)
                     continue
                 is_opt = isinstance(dep_val, dict) and bool(dep_val.get("optional", False))
                 feats = manifest_feature_map.get((src, dep_key), ["optional"] if is_opt else ["always"])
@@ -306,9 +332,12 @@ def audit_workspace(repo_root: Path) -> tuple[int, set[tuple[str, str, str, str,
         src = pkg["name"]
         for dep in pkg["dependencies"]:
             dst = dep["name"]
-            if not dst.startswith("tensvode-"):
-                continue
             kind = dep["kind"] or "normal"
+            if not dst.startswith("tensvode-"):
+                ext_err = validate_external_dep(src, dst, kind)
+                if ext_err:
+                    errors.append(ext_err)
+                continue
             tcfg = dep["target"] or "*"
             ft = "optional" if dep["optional"] else "always"
             # Verify covered in our 5-tuple set
@@ -348,6 +377,14 @@ def run_self_tests(pkg_domains: dict[str, str], pkg_top: dict[str, str]) -> None
     assert validate_edge(("tensvode-quant-ops", "tensvode-cpu-quant", "normal", "*", "always"), pkg_domains, pkg_top) is not None
     assert validate_edge(("tensvode-metal-quant", "tensvode-cuda-quant", "normal", "*", "always"), pkg_domains, pkg_top) is not None
     assert validate_edge(("tensvode-engine-sdk", "tensvode-quant-bench", "normal", "*", "always"), pkg_domains, pkg_top) is not None
+    # Realtime async/QUIC isolation negative & positive self-tests
+    assert validate_external_dep("tensvode-server-quic", "tokio", "normal") is None
+    assert validate_external_dep("tensvode-server-quic", "quinn", "normal") is None
+    assert validate_external_dep("tensvode-server-ws", "tokio", "normal") is not None
+    assert validate_external_dep("tensvode-server-stream", "tokio", "normal") is not None
+    assert validate_external_dep("tensvode-engine-core", "quinn", "normal") is not None
+    assert validate_external_dep("tensvode-cli-infer", "tokio", "normal") is not None
+    assert validate_edge(("tensvode-server-ws", "tensvode-engine-sdk", "normal", "*", "always"), pkg_domains, pkg_top) is not None
     assert len(ALLOWED_EXISTING_TO_QUANT_EDGES) <= 40
     assert detect_cycle({"a": {"b"}, "b": {"c"}, "c": {"a"}}) is not None
 

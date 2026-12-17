@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_server_core::RealtimeServeConfig;
 use tensvode_engine_sdk::{
     Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine,
     TvqPackRuntimeEngine, compute_model_identity_receipt,
@@ -28,6 +29,7 @@ pub struct ServeRuntimeOptions {
     pub cors_origin: Option<String>,
     pub kv_cache_dir: Option<PathBuf>,
     pub kv_cache_max_mib: Option<usize>,
+    pub realtime: RealtimeServeConfig,
 }
 
 impl ServeRuntimeOptions {
@@ -65,29 +67,19 @@ fn env_truthy(key: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
-/// Propagates `--kv-cache-dir` and `--kv-cache-max-mib` into `TV_QWEN4_SSD_CACHE_*`
-/// environment variables before backend initialization so the AEAD-encrypted 4 KiB
-/// MFlashKV L2 cache activates seamlessly.
-#[allow(unsafe_code)]
+/// Propagates `--kv-cache-dir` and `--kv-cache-max-mib` into the safe explicit
+/// `SsdKvRuntimeOverride` registry (zero `unsafe`, zero process-wide `env::set_var`)
+/// before backend initialization so the 4 KiB MFlashKV L2 cache activates seamlessly.
 pub(super) fn apply_kv_cache_env_from_options(opts: &ServeRuntimeOptions) {
-    if let Some(ref dir) = opts.kv_cache_dir {
-        if !dir.as_os_str().is_empty() {
-            // SAFETY: invoked at single-threaded `tv serve` startup before opening
-            // the resident engine backend or spawning listener worker threads.
-            unsafe {
-                std::env::set_var("TV_QWEN4_SSD_CACHE_DIR", dir);
-            }
-        }
-    }
-    if let Some(max_mib) = opts.kv_cache_max_mib {
-        let mib = max_mib.max(1);
-        let max_pages = mib.saturating_mul(256);
-        // SAFETY: invoked at single-threaded `tv serve` startup before opening
-        // the resident engine backend or spawning listener worker threads.
-        unsafe {
-            std::env::set_var("TV_QWEN4_SSD_CACHE_MAX_MIB", mib.to_string());
-            std::env::set_var("TV_QWEN4_SSD_CACHE_MAX_PAGES", max_pages.to_string());
-        }
+    let cache_dir = opts
+        .kv_cache_dir
+        .clone()
+        .filter(|d| !d.as_os_str().is_empty());
+    let max_mib = opts.kv_cache_max_mib.map(|m| m.max(1));
+    if cache_dir.is_some() || max_mib.is_some() {
+        tensvode_engine_sdk::set_ssd_kv_runtime_override(Some(
+            tensvode_engine_sdk::SsdKvRuntimeOverride { cache_dir, max_mib },
+        ));
     }
 }
 
@@ -225,12 +217,44 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
     write_json_string(&mut body, &r.template_sha256);
     body.push_str(",\"run_id\":");
     write_json_string(&mut body, &r.run_id);
+    let rt_health = state.realtime.health_snapshot();
+    let rt_json = serde_json::to_string(&rt_health).unwrap_or_else(|_| "{}".to_string());
+    let quic_port_json = rt_health
+        .quic_port
+        .map_or_else(|| "null".to_string(), |p| p.to_string());
+    let mut quic_adv_json = String::new();
+    match rt_health.quic_advertise_addr.as_deref() {
+        Some(v) => write_json_string(&mut quic_adv_json, v),
+        None => quic_adv_json.push_str("null"),
+    }
+    let mut ws_adv_json = String::new();
+    match rt_health.ws_advertise_url.as_deref() {
+        Some(v) => write_json_string(&mut ws_adv_json, v),
+        None => ws_adv_json.push_str("null"),
+    }
+    let mut spki_json = String::new();
+    match rt_health.cert_spki_sha256.as_deref() {
+        Some(v) => write_json_string(&mut spki_json, v),
+        None => spki_json.push_str("null"),
+    }
+    let mut der_json = String::new();
+    match rt_health.cert_der_sha256.as_deref() {
+        Some(v) => write_json_string(&mut der_json, v),
+        None => der_json.push_str("null"),
+    }
     body.push_str(&format!(
-        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"receipt\":{}}}",
+        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"realtime\":{rt_json},\"receipt\":{}}}",
         r.is_demo,
         r.is_demo,
         state.batcher.multi_batches_executed(),
         state.batcher.weight_reads_saved_total(),
+        rt_health.tcp_ws_ready,
+        rt_health.quic_udp_ready,
+        rt_health.webtransport_ready,
+        rt_health.tcp_port,
+        rt_health.max_datagram_payload_bytes,
+        rt_health.active_realtime_sessions,
+        rt_health.max_realtime_sessions,
         r.to_json_string(),
     ));
     body

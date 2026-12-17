@@ -11,6 +11,7 @@ pub(crate) mod component_safety;
 pub(crate) mod component_txn;
 pub mod compose_cli;
 pub mod quant_cli;
+mod realtime_cli_opts;
 
 use std::path::{Path, PathBuf};
 use tensvode_cli_bench::{
@@ -20,9 +21,10 @@ use tensvode_cli_bench::{
 };
 use tensvode_cli_infer::openai_serve::ServeAccessMode;
 use tensvode_cli_infer::{
-    PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_chat, run_cli_classify_with_model,
-    run_cli_embed_with_model, run_cli_infer_with_images, run_cli_infer_with_options,
-    run_cli_redact_with_model, run_cli_rerank_with_model, run_cli_serve_with_runtime,
+    PdServeRole, RealtimeServeConfig, ServePdOptions, ServeRuntimeOptions, run_cli_chat,
+    run_cli_classify_with_model, run_cli_embed_with_model, run_cli_infer_with_images,
+    run_cli_infer_with_options, run_cli_redact_with_model, run_cli_rerank_with_model,
+    run_cli_serve_with_runtime,
 };
 use tensvode_cli_inspect::run_cli_inspect;
 use tensvode_cli_model::{
@@ -63,6 +65,7 @@ struct SubcommandOptions {
     cors_origin: Option<String>,
     kv_cache_dir: Option<PathBuf>,
     kv_cache_max_mib: Option<usize>,
+    realtime: RealtimeServeConfig,
     positionals: Vec<String>,
 }
 
@@ -607,6 +610,9 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
             i += 1;
             continue;
         }
+        if realtime_cli_opts::try_parse_realtime_serve_flag(raw_args, &mut i, &mut opts.realtime)? {
+            continue;
+        }
         opts.positionals.push(arg.clone());
         i += 1;
     }
@@ -736,6 +742,7 @@ pub const fn map_error_to_exit_code(err: &CoreError) -> u8 {
     match err {
         CoreError::Compose(diag) => diag.code.exit_code(),
         CoreError::Quant(diag) => diag.code.exit_code(),
+        CoreError::Realtime(diag) => diag.code.exit_code(),
         CoreError::ArtifactVerify(msg)
             if const_bytes_contains(msg.as_bytes(), b"HOLDOUT_EXPOSED") =>
         {
@@ -924,6 +931,9 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             probe_model_dir_cli(&target)
         }
         "bench" => {
+            if args.get(2).map(String::as_str) == Some("realtime") {
+                return realtime_cli_opts::execute_tv_bench_realtime(args.get(3..).unwrap_or(&[]));
+            }
             if args.get(2).map(String::as_str) == Some("kv") {
                 let num_blocks = match args.get(3) {
                     Some(raw) => raw
@@ -1020,6 +1030,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 cors_origin: opts.cors_origin,
                 kv_cache_dir: opts.kv_cache_dir,
                 kv_cache_max_mib: opts.kv_cache_max_mib,
+                realtime: opts.realtime,
             };
             run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
         }

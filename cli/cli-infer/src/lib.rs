@@ -16,6 +16,7 @@ pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
     run_cli_serve_with_pd, run_cli_serve_with_runtime,
 };
+pub use tensvode_server_core::{RealtimeServeConfig, TrajectoryTapConfig};
 pub use quant_control_http::{
     DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,
     QUANT_TICKET_DOMAIN_ACTIVATE, QUANT_TICKET_DOMAIN_ROLLBACK, QUANT_TICKET_DOMAIN_STAGE,

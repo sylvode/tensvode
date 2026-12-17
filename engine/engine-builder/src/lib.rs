@@ -135,6 +135,7 @@ pub mod multimodal_av;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod multimodal_av_encoder;
+pub mod multimodal_av_stream;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,
@@ -296,6 +297,8 @@ pub(crate) mod qwen4_suffix_draft;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod qwen4_surgery;
+pub mod realtime_scheduler;
+pub mod realtime_session;
 pub mod segmented_engram_kv_pools;
 pub mod segmented_quant_pool;
 #[allow(

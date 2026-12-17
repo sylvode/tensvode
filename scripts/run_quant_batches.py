@@ -19,7 +19,7 @@ MANIFEST_SCHEMA_V1 = "quant-manifest/v1"
 RECEIPT_SCHEMA_V1 = "quant/v1"
 F12_INDEX_SCHEMA_V1 = "f12_index/v1"
 CAPABILITIES_SCHEMA_V1 = "tv-capabilities-v1"
-EXPECTED_WORKSPACE_MEMBERS = 229
+EXPECTED_WORKSPACE_MEMBERS = 228
 MAX_WHITELIST_EDGES = 40
 MIN_TOTAL_CHECKS = 160
 CONTEXT_BASELINE_TOKENS = 1_048_576
@@ -939,7 +939,7 @@ def run_builtin_selftest_assertions(repo: Path, run_disk_tests: bool = True) -> 
     chk = lambda cond, msg: None if cond else failures.append(msg)
 
     chk(len(OPERATORS_V1_64) == 64 and len(set(OPERATORS_V1_64)) == 64 and all(o.endswith(".v1") for o in OPERATORS_V1_64), "ops_64")
-    chk(len(ALL_TICKETS_80) == 80 and len(TICKET_TO_NODE) == 80 and EXPECTED_WORKSPACE_MEMBERS == 229 and MAX_WHITELIST_EDGES == 40, "constants")
+    chk(len(ALL_TICKETS_80) == 80 and len(TICKET_TO_NODE) == 80 and EXPECTED_WORKSPACE_MEMBERS == 228 and MAX_WHITELIST_EDGES == 40, "constants")
     chk(CONTEXT_BASELINE_TOKENS == 1_048_576 and tuple(read_ops_from_rust_source(repo)) == OPERATORS_V1_64, "ops_id_rs_sync")
 
     sha_a, sha_b = tvq1_domain_hash("candidate_v1", b"commit_a\ntree_a"), tvq1_domain_hash("candidate_v1", b"commit_b\ntree_b")

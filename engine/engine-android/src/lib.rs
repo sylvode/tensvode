@@ -14,8 +14,10 @@ use tensvode_engine_ffi::{
     TV_ERR_INVALID_HANDLE, TV_OK, TV_PRESSURE_CRITICAL, TV_PRESSURE_LOW, TV_PRESSURE_MODERATE,
     TV_SESSION_ABI_VERSION, TvHandle, TvModelProbeInfo, TvSessionConfig, TvSessionMetrics,
     tv_global_shutdown_join, tv_handle_close, tv_handle_drain, tv_last_error_message,
-    tv_model_probe, tv_session_cancel, tv_session_generate_stream, tv_session_get_metrics,
-    tv_session_notify_memory_pressure, tv_session_open,
+    tv_model_probe, tv_session_append_audio, tv_session_append_tokens,
+    tv_session_append_video_frame, tv_session_cancel, tv_session_generate_stream,
+    tv_session_get_metrics, tv_session_interrupt_truncate, tv_session_notify_memory_pressure,
+    tv_session_open, tv_session_open_realtime,
 };
 
 /// Android `ComponentCallbacks2` memory trim constants (`TRIM_MEMORY_*`).
@@ -301,6 +303,76 @@ pub fn android_session_open(
     // SAFETY: `c_path`, `cfg`, and `handle` are valid stack-backed pointers.
     let rc = unsafe { tv_session_open(c_path.as_ptr(), &cfg, &mut handle) };
     if rc == TV_OK { handle } else { 0 }
+}
+
+/// Host-testable Android realtime session open bridge (Spec §8).
+#[must_use]
+pub fn android_session_open_realtime(enable_audio: bool, enable_video: bool) -> TvHandle {
+    tv_session_open_realtime(u8::from(enable_audio), u8::from(enable_video))
+}
+
+/// Host-testable Android incremental token append bridge (`tv_session_append_tokens`).
+pub fn android_session_append_tokens(handle: TvHandle, tokens: &[u32]) -> Result<usize, i32> {
+    let mut ctx_len = 0_usize;
+    #[allow(unsafe_code)]
+    // SAFETY: `tokens` and `ctx_len` are valid Rust slice/stack pointers.
+    let rc = unsafe {
+        tv_session_append_tokens(handle, tokens.as_ptr(), tokens.len(), &mut ctx_len)
+    };
+    if rc == TV_OK { Ok(ctx_len) } else { Err(rc) }
+}
+
+/// Host-testable Android streaming audio append bridge (`tv_session_append_audio`).
+pub fn android_session_append_audio(
+    handle: TvHandle,
+    pcm: &[f32],
+    sample_rate: u32,
+    pts_us: u64,
+) -> i32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `pcm` is a valid Rust slice.
+    unsafe {
+        tv_session_append_audio(handle, pcm.as_ptr(), pcm.len(), sample_rate, pts_us)
+    }
+}
+
+/// Host-testable Android streaming video frame append bridge (`tv_session_append_video_frame`).
+#[allow(clippy::too_many_arguments)]
+pub fn android_session_append_video_frame(
+    handle: TvHandle,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    frame_seq: u32,
+    is_keyframe: bool,
+    pts_us: u64,
+) -> i32 {
+    #[allow(unsafe_code)]
+    // SAFETY: `rgb` is a valid Rust slice.
+    unsafe {
+        tv_session_append_video_frame(
+            handle,
+            rgb.as_ptr(),
+            rgb.len(),
+            width,
+            height,
+            frame_seq,
+            u8::from(is_keyframe),
+            pts_us,
+        )
+    }
+}
+
+/// Host-testable Android barge-in interrupt & truncate bridge (`tv_session_interrupt_truncate`).
+pub fn android_session_interrupt_truncate(
+    handle: TvHandle,
+    target_token_pos: usize,
+) -> Result<usize, i32> {
+    let mut new_pos = 0_usize;
+    #[allow(unsafe_code)]
+    // SAFETY: `new_pos` is a valid writable stack variable.
+    let rc = unsafe { tv_session_interrupt_truncate(handle, target_token_pos, &mut new_pos) };
+    if rc == TV_OK { Ok(new_pos) } else { Err(rc) }
 }
 
 /// Host-testable Android streaming generation bridge backing `TensvodeSession.nativeSessionGenerateStream`.

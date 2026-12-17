@@ -15,6 +15,7 @@ cpu = ["tensvode-engine-sdk/cpu"]
 metal = ["tensvode-engine-sdk/metal"]
 cuda = ["tensvode-engine-sdk/cuda"]
 cann = ["tensvode-engine-sdk/cann"]
+quic = ["dep:tensvode-server-quic", "tensvode-server-quic/quic"]
 
 [dependencies]
 tensvode-core-types.workspace = true
@@ -30,6 +31,10 @@ tensvode-engine-sdk.workspace = true
 tensvode-decode-core.workspace = true
 tensvode-decode-dflash.workspace = true
 tensvode-quant-ir.workspace = true
+tensvode-server-core.workspace = true
+tensvode-server-stream.workspace = true
+tensvode-server-ws.workspace = true
+tensvode-server-quic = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 serde.workspace = true
 serde_json.workspace = true

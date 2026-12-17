@@ -128,6 +128,13 @@ impl CapturedGraphInstance {
     pub fn state(&self) -> GraphState {
         self.inner.lock().map_or(GraphState::Faulted, |g| g.state)
     }
+
+    /// Realtime barge-in / KV-growth invalidation hook (Spec §4.3): transitions `Open -> Draining`
+    /// or `Invalidated` so no stale `CUgraphExec` can execute against rolled-back or reallocated KV pages.
+    /// Returns `true` if invalidation completed immediately (`in_flight_launches == 0`).
+    pub fn invalidate_for_realtime_truncate(&self) -> CoreResult<bool> {
+        Ok(self.try_invalidate_and_drain()?.is_some())
+    }
 }
 
 impl GraphLaunchPermit<'_> {

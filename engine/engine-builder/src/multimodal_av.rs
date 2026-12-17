@@ -278,7 +278,7 @@ fn mel_to_hz_htk(mel: f32) -> f32 {
     700.0_f32 * (10.0_f32.powf(mel / 2595.0_f32) - 1.0_f32)
 }
 
-fn build_mel_filterbank(
+pub(crate) fn build_mel_filterbank(
     sample_rate: f32,
     fft_len: usize,
     n_mels: usize,
@@ -315,7 +315,7 @@ fn build_mel_filterbank(
     bank
 }
 
-fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
+pub(crate) fn fft_radix2_in_place(re: &mut [f32], im: &mut [f32]) {
     let n = re.len();
     let mut j = 0_usize;
     for i in 1..n {

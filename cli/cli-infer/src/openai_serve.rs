@@ -669,6 +669,8 @@ mod identity;
 mod route_admission;
 #[path = "serve_anthropic_http.rs"]
 mod serve_anthropic_http;
+#[path = "serve_realtime_bridge.rs"]
+mod serve_realtime_bridge;
 #[path = "serve_security.rs"]
 mod serve_security;
 #[path = "serve_voice_ext.rs"]
@@ -684,6 +686,7 @@ pub(crate) struct ServerState {
     request_counter: AtomicU64,
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
+    pub(crate) realtime: Arc<serve_realtime_bridge::ServeRealtimeRuntime>,
 }
 
 impl ServerState {
@@ -872,13 +875,19 @@ pub(crate) fn write_json_error(
 
 fn handle_connection(
     mut stream: TcpStream,
-    state: &ServerState,
+    state: Arc<ServerState>,
     security: &serve_security::ServeSecurityConfig,
     started_at: Instant,
 ) {
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+
+    // Same-port raw binary TCP (`tv-tcp/v1`) auto-detection via 2-byte `b"TV"` magic peek.
+    if tensvode_server_ws::is_raw_binary_tcp_stream(&stream) {
+        serve_realtime_bridge::handle_binary_tcp(stream, state, security);
+        return;
+    }
 
     let req = match read_http_request(&mut stream) {
         Ok(r) => r,
@@ -915,8 +924,19 @@ fn handle_connection(
         return;
     }
 
+    // Same-port RFC 6455 WebSocket upgrade on `GET /v1/realtime` (honoring DNS-rebinding & Bearer auth).
+    let Some(mut stream) = serve_realtime_bridge::try_handle_ws_upgrade(
+        req.method.as_str(),
+        req.path.as_str(),
+        &req.headers,
+        stream,
+        Arc::clone(&state),
+    ) else {
+        return;
+    };
+
     if req.method == "GET" && req.path == "/metrics" {
-        serve_security::handle_metrics(&mut stream, state, started_at);
+        serve_security::handle_metrics(&mut stream, &state, started_at);
         return;
     }
 
@@ -927,7 +947,7 @@ fn handle_connection(
         &req.headers,
         &req.body,
         &mut stream,
-        state,
+        &state,
     ) {
         return;
     }
@@ -937,7 +957,7 @@ fn handle_connection(
         req.path.as_str(),
         &req.body,
         &mut stream,
-        state,
+        &state,
     ) {
         return;
     }
@@ -947,7 +967,7 @@ fn handle_connection(
         req.path.as_str(),
         &req.body,
         &mut stream,
-        state,
+        &state,
     ) {
         return;
     }
@@ -957,7 +977,7 @@ fn handle_connection(
         req.path.as_str(),
         &req.body,
         &mut stream,
-        state,
+        &state,
     ) {
         return;
     }
@@ -967,18 +987,18 @@ fn handle_connection(
         req.path.as_str(),
         &req.body,
         &mut stream,
-        state,
+        &state,
     ) {
         return;
     }
 
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/health") => {
-            let body = identity::format_health_json(state);
+            let body = identity::format_health_json(&state);
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/models") => {
-            let body = identity::format_models_json(state);
+            let body = identity::format_models_json(&state);
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("GET", "/v1/tensvode/receipt") => {
@@ -986,13 +1006,13 @@ fn handle_connection(
             write_http_response(&mut stream, 200, "OK", "application/json", body.as_bytes());
         }
         ("POST", "/v1/chat/completions") => {
-            serve_snapshot_lease::handle_chat_completions(stream, state, &req.body);
+            serve_snapshot_lease::handle_chat_completions(stream, &state, &req.body);
         }
-        ("POST", "/v1/completions") => ext::handle_completions(&mut stream, state, &req.body),
-        ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, state, &req.body),
-        ("POST", "/v1/responses") => ext::handle_responses(&mut stream, state, &req.body),
-        ("GET", "/v1/pd/status") => ext::handle_pd_status(&mut stream, state),
-        ("POST", "/v1/pd/handoff") => ext::handle_pd_handoff(&mut stream, state, &req.body),
+        ("POST", "/v1/completions") => ext::handle_completions(&mut stream, &state, &req.body),
+        ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, &state, &req.body),
+        ("POST", "/v1/responses") => ext::handle_responses(&mut stream, &state, &req.body),
+        ("GET", "/v1/pd/status") => ext::handle_pd_status(&mut stream, &state),
+        ("POST", "/v1/pd/handoff") => ext::handle_pd_handoff(&mut stream, &state, &req.body),
         ("POST", "/v1/multimodal/encode") => ext::handle_multimodal_encode(&mut stream, &req.body),
         _ => write_json_error(
             &mut stream,
@@ -1054,7 +1074,7 @@ fn serve_on_listener_with_security(
             let sec = Arc::clone(&security);
             let handle = std::thread::spawn(move || {
                 let _guard = guard;
-                handle_connection(stream, &st, &sec, started_at);
+                handle_connection(stream, st, &sec, started_at);
             });
             if max_requests.is_some() {
                 handles.push(handle);
@@ -1116,6 +1136,15 @@ pub fn run_cli_serve_with_runtime(
     if host.trim().is_empty() {
         return Err(CoreError::Config("expected non-empty --host value"));
     }
+    opts.realtime.validate()?;
+    #[cfg(not(feature = "quic"))]
+    if opts.realtime.enable_quic || opts.realtime.enable_webtransport {
+        return Err(CoreError::realtime(
+            tensvode_core_error::RealtimeErrorCode::QuicFeatureDisabled,
+            "tv serve",
+            "QUIC/WebTransport requested but binary was compiled without `--features quic`",
+        ));
+    }
     let t_load = Instant::now();
     let (model_id, backend, receipt) = identity::load_serve_backend_and_receipt(model_dir, &opts)?;
     let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
@@ -1150,6 +1179,26 @@ pub fn run_cli_serve_with_runtime(
         receipt,
         pd,
     ));
+    state
+        .realtime
+        .configure(local_addr.port(), &opts.realtime)?;
+    #[cfg(feature = "quic")]
+    let _quic_handle = serve_realtime_bridge::start_quic_if_enabled(
+        host,
+        local_addr.port(),
+        &opts,
+        &security,
+        Arc::clone(&state),
+    )?;
+    #[cfg(feature = "quic")]
+    if let Some(ref qh) = _quic_handle {
+        eprintln!(
+            "tensvode QUIC/WebTransport listening on udp://{} | webtransport={} | cert_der_sha256={}",
+            qh.local_addr(),
+            opts.realtime.enable_webtransport,
+            qh.cert_der_sha256()
+        );
+    }
     let served = serve_on_listener_with_security(&listener, state, security, None)?;
     Ok(format!("served_requests={served}"))
 }

@@ -319,6 +319,173 @@ impl QuantErrorCode {
     ];
 }
 
+/// Deterministic real-time streaming protocol, transport, session, and media error codes
+/// (`70..=84`) shared across `tv serve`, `server-stream`, `server-ws`, `server-quic`, and engine
+/// incremental sessions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RealtimeErrorCode {
+    /// WebSocket / Binary TCP / QUIC / WebTransport handshake failed (`exit 70`).
+    HandshakeFailed = 70,
+    /// Missing, invalid, expired, or cross-tenant Bearer / API key / ResumeToken (`exit 71`).
+    UnauthorizedSession = 71,
+    /// Unknown or expired `rt_session_id` (`exit 72`).
+    SessionNotFound = 72,
+    /// Malformed `tv-rt/v1` / RFC 6455 / HTTP/3 WebTransport frame or non-zero reserved bits (`exit 73`).
+    FrameProtocolViolation = 73,
+    /// Audio/video modality pushed to a model without that encoder capability (`exit 74`).
+    UnsupportedModality = 74,
+    /// Active sessions or state checkpoint ring exceeded hard memory/count capacity (`exit 75`).
+    SessionCapacityExceeded = 75,
+    /// Session input queue saturated under bounded backpressure (`exit 76`).
+    InputQueueBackpressure = 76,
+    /// Media frame exceeded `max_frame_staleness_ms` deadline and was dropped (`exit 77`).
+    StaleMediaDropped = 77,
+    /// `conversation.item.truncate` / `InterruptTruncate` requested out-of-range offset (`exit 78`).
+    TruncateOutOfRange = 78,
+    /// DeltaNet/SSM/MTP state checkpoint ring lacks an anchor prior to requested rollback (`exit 79`).
+    StateCheckpointMissing = 79,
+    /// Hot-swap or resume attempted across incompatible generation / binding epoch (`exit 80`).
+    GenerationEpochMismatch = 80,
+    /// RFC 9221 QUIC Datagram exceeded safe MTU / `max_datagram_size` ceiling (`exit 81`).
+    DatagramOversized = 81,
+    /// `--enable-quic` or `--enable-webtransport` requested on a binary built without `--features quic` (`exit 82`).
+    QuicFeatureDisabled = 82,
+    /// Invalid TLS cert/key path, missing PEM, or insecure private key file mode (`!= 0600`) (`exit 83`).
+    TlsConfigInvalid = 83,
+    /// Session hit the 1M (`1,048,576`) context ceiling with no rolling visual retention policy (`exit 84`).
+    ContextCeilingReached = 84,
+}
+
+impl RealtimeErrorCode {
+    /// Stable machine-readable diagnostic identifier.
+    #[must_use]
+    pub const fn code_str(self) -> &'static str {
+        match self {
+            Self::HandshakeFailed => "E_RT_HANDSHAKE_FAILED",
+            Self::UnauthorizedSession => "E_RT_UNAUTHORIZED_SESSION",
+            Self::SessionNotFound => "E_RT_SESSION_NOT_FOUND",
+            Self::FrameProtocolViolation => "E_RT_FRAME_PROTOCOL_VIOLATION",
+            Self::UnsupportedModality => "E_RT_UNSUPPORTED_MODALITY",
+            Self::SessionCapacityExceeded => "E_RT_SESSION_CAPACITY_EXCEEDED",
+            Self::InputQueueBackpressure => "E_RT_INPUT_QUEUE_BACKPRESSURE",
+            Self::StaleMediaDropped => "E_RT_STALE_MEDIA_DROPPED",
+            Self::TruncateOutOfRange => "E_RT_TRUNCATE_OUT_OF_RANGE",
+            Self::StateCheckpointMissing => "E_RT_STATE_CHECKPOINT_MISSING",
+            Self::GenerationEpochMismatch => "E_RT_GENERATION_EPOCH_MISMATCH",
+            Self::DatagramOversized => "E_RT_DATAGRAM_OVERSIZED",
+            Self::QuicFeatureDisabled => "E_RT_QUIC_FEATURE_DISABLED",
+            Self::TlsConfigInvalid => "E_RT_TLS_CONFIG_INVALID",
+            Self::ContextCeilingReached => "E_RT_CONTEXT_CEILING_REACHED",
+        }
+    }
+
+    /// Stable CLI process exit code (`70..=84`).
+    #[must_use]
+    pub const fn exit_code(self) -> u8 {
+        self as u8
+    }
+
+    /// HTTP / WebSocket upgrade status code mapping.
+    #[must_use]
+    pub const fn http_status(self) -> u16 {
+        match self {
+            Self::HandshakeFailed | Self::FrameProtocolViolation | Self::TruncateOutOfRange => 400,
+            Self::UnauthorizedSession => 401,
+            Self::SessionNotFound => 404,
+            Self::GenerationEpochMismatch => 409,
+            Self::DatagramOversized | Self::ContextCeilingReached => 413,
+            Self::UnsupportedModality => 415,
+            Self::StaleMediaDropped | Self::StateCheckpointMissing => 422,
+            Self::InputQueueBackpressure => 429,
+            Self::QuicFeatureDisabled => 501,
+            Self::SessionCapacityExceeded => 503,
+            Self::TlsConfigInvalid => 500,
+        }
+    }
+
+    /// All 15 canonical realtime error codes in ascending exit-code order (`70..=84`).
+    pub const ALL: [Self; 15] = [
+        Self::HandshakeFailed,
+        Self::UnauthorizedSession,
+        Self::SessionNotFound,
+        Self::FrameProtocolViolation,
+        Self::UnsupportedModality,
+        Self::SessionCapacityExceeded,
+        Self::InputQueueBackpressure,
+        Self::StaleMediaDropped,
+        Self::TruncateOutOfRange,
+        Self::StateCheckpointMissing,
+        Self::GenerationEpochMismatch,
+        Self::DatagramOversized,
+        Self::QuicFeatureDisabled,
+        Self::TlsConfigInvalid,
+        Self::ContextCeilingReached,
+    ];
+}
+
+impl fmt::Display for RealtimeErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code_str())
+    }
+}
+
+/// Structured diagnostic payload carried by [`CoreError::Realtime`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RealtimeDiagnostic {
+    pub code: RealtimeErrorCode,
+    pub context: String,
+    pub detail: String,
+}
+
+impl RealtimeDiagnostic {
+    #[must_use]
+    pub fn new(
+        code: RealtimeErrorCode,
+        context: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            code,
+            context: context.into(),
+            detail: detail.into(),
+        }
+    }
+
+    /// Serializes this realtime diagnostic as canonical deterministic JSON.
+    #[must_use]
+    pub fn to_canonical_json(&self) -> String {
+        let mut out = String::with_capacity(192);
+        out.push('{');
+        out.push_str("\"code\":");
+        push_json_escaped(&mut out, self.code.code_str());
+        out.push_str(",\"context\":");
+        push_json_escaped(&mut out, &self.context);
+        out.push_str(",\"detail\":");
+        push_json_escaped(&mut out, &self.detail);
+        out.push_str(",\"exit_code\":");
+        out.push_str(&self.code.exit_code().to_string());
+        out.push_str(",\"http_status\":");
+        out.push_str(&self.code.http_status().to_string());
+        out.push('}');
+        out
+    }
+}
+
+impl fmt::Display for RealtimeDiagnostic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (exit {}, http {}): {} [{}]",
+            self.code.code_str(),
+            self.code.exit_code(),
+            self.code.http_status(),
+            self.detail,
+            self.context
+        )
+    }
+}
+
 impl fmt::Display for QuantErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.code_str())
@@ -425,6 +592,7 @@ pub enum CoreError {
     Unsupported(&'static str),
     Compose(Box<ComposeDiagnostic>),
     Quant(Box<QuantDiagnostic>),
+    Realtime(Box<RealtimeDiagnostic>),
 }
 
 impl CoreError {
@@ -442,6 +610,16 @@ impl CoreError {
         detail: impl Into<String>,
     ) -> Self {
         Self::Quant(Box::new(QuantDiagnostic::new(code, context, detail)))
+    }
+
+    /// Constructs a boxed [`CoreError::Realtime`] diagnostic without bloating `sizeof(CoreError)`.
+    #[must_use]
+    pub fn realtime(
+        code: RealtimeErrorCode,
+        context: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self::Realtime(Box::new(RealtimeDiagnostic::new(code, context, detail)))
     }
 
     /// Returns the structured [`ComposeErrorCode`] if this is a composition diagnostic.
@@ -462,12 +640,22 @@ impl CoreError {
         }
     }
 
-    /// Maps any `CoreError` to the stable `tv compose` / `tv quant` / `tv-train` CLI exit code.
+    /// Returns the structured [`RealtimeErrorCode`] if this is a realtime streaming diagnostic.
+    #[must_use]
+    pub fn realtime_code(&self) -> Option<RealtimeErrorCode> {
+        match self {
+            Self::Realtime(diag) => Some(diag.code),
+            _ => None,
+        }
+    }
+
+    /// Maps any `CoreError` to the stable `tv compose` / `tv quant` / `tv serve` / `tv-train` CLI exit code.
     #[must_use]
     pub fn cli_exit_code(&self) -> u8 {
         match self {
             Self::Compose(diag) => diag.code.exit_code(),
             Self::Quant(diag) => diag.code.exit_code(),
+            Self::Realtime(diag) => diag.code.exit_code(),
             Self::Config(_) | Self::InvalidLayout(_) => 2,
             Self::ArtifactVerify(msg) => {
                 if msg.contains("HOLDOUT_EXPOSED") {
@@ -517,6 +705,7 @@ impl fmt::Display for CoreError {
             Self::Unsupported(msg) => write!(f, "unsupported capability: {msg}"),
             Self::Compose(diag) => write!(f, "{diag}"),
             Self::Quant(diag) => write!(f, "{diag}"),
+            Self::Realtime(diag) => write!(f, "{diag}"),
         }
     }
 }
@@ -565,6 +754,23 @@ mod tests {
             assert_eq!(err.cli_exit_code(), code.exit_code());
             let json = match &err {
                 CoreError::Quant(d) => d.to_canonical_json(),
+                _ => String::new(),
+            };
+            assert!(json.contains(code.code_str()));
+            assert!(json.contains("\"http_status\":"));
+        }
+    }
+
+    #[test]
+    fn realtime_error_codes_span_exit_70_to_84_uniquely() {
+        for (idx, code) in RealtimeErrorCode::ALL.iter().enumerate() {
+            assert_eq!(code.exit_code(), 70 + idx as u8);
+            assert!(code.code_str().starts_with("E_RT_"));
+            let err = CoreError::realtime(*code, "realtime-test", "synthetic check");
+            assert_eq!(err.realtime_code(), Some(*code));
+            assert_eq!(err.cli_exit_code(), code.exit_code());
+            let json = match &err {
+                CoreError::Realtime(d) => d.to_canonical_json(),
                 _ => String::new(),
             };
             assert!(json.contains(code.code_str()));

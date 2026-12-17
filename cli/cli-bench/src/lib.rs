@@ -1,6 +1,9 @@
 //! `tensvode-cli-bench` — `tv bench` driver executing the 490-transition + Holm-Bonferroni
 //! golden correctness gate, single-switch ablation, and dual-denominator SLO Goodput report.
 
+pub mod realtime_bench;
+pub use realtime_bench::run_cli_bench_realtime;
+
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Instant;

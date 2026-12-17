@@ -10,8 +10,10 @@ use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_ffi::{
     TV_OK, TV_PRESSURE_CRITICAL, TV_PRESSURE_LOW, TV_PRESSURE_MODERATE, TV_PRESSURE_NORMAL,
     TvHandle, TvModelProbeInfo, TvSessionConfig, TvSessionMetrics, tv_handle_close,
-    tv_handle_drain, tv_model_probe, tv_session_cancel, tv_session_get_metrics,
-    tv_session_notify_memory_pressure, tv_session_open,
+    tv_handle_drain, tv_model_probe, tv_session_append_audio, tv_session_append_tokens,
+    tv_session_append_video_frame, tv_session_cancel, tv_session_get_metrics,
+    tv_session_interrupt_truncate, tv_session_notify_memory_pressure, tv_session_open,
+    tv_session_open_realtime,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +227,83 @@ pub unsafe extern "C" fn tv_ios_get_metrics(
 ) -> i32 {
     // SAFETY: Forwarded from Swift/ObjC C-ABI caller under identical preconditions.
     unsafe { tv_session_get_metrics(handle, out_metrics) }
+}
+
+/// Swift / Objective-C realtime streaming session open hook (Spec §8).
+pub extern "C" fn tv_ios_session_open_realtime(enable_audio: u8, enable_video: u8) -> TvHandle {
+    tv_session_open_realtime(enable_audio, enable_video)
+}
+
+/// Swift / Objective-C incremental token append hook (`tv_session_append_tokens`).
+///
+/// # Safety
+/// `token_ids` must point to `len` valid `u32` values when `len > 0`.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_session_append_tokens(
+    handle: TvHandle,
+    token_ids: *const u32,
+    len: usize,
+    out_context_tokens: *mut usize,
+) -> i32 {
+    unsafe { tv_session_append_tokens(handle, token_ids, len, out_context_tokens) }
+}
+
+/// Swift / Objective-C streaming audio append hook (`tv_session_append_audio`).
+///
+/// # Safety
+/// `pcm_f32` must point to `sample_count` valid `f32` samples when `sample_count > 0`.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_session_append_audio(
+    handle: TvHandle,
+    pcm_f32: *const f32,
+    sample_count: usize,
+    sample_rate: u32,
+    pts_us: u64,
+) -> i32 {
+    unsafe { tv_session_append_audio(handle, pcm_f32, sample_count, sample_rate, pts_us) }
+}
+
+/// Swift / Objective-C streaming video frame append hook (`tv_session_append_video_frame`).
+///
+/// # Safety
+/// `rgb_bytes` must point to `byte_len` readable bytes.
+#[allow(unsafe_code)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn tv_ios_session_append_video_frame(
+    handle: TvHandle,
+    rgb_bytes: *const u8,
+    byte_len: usize,
+    width: u32,
+    height: u32,
+    frame_seq: u32,
+    is_keyframe: u8,
+    pts_us: u64,
+) -> i32 {
+    unsafe {
+        tv_session_append_video_frame(
+            handle,
+            rgb_bytes,
+            byte_len,
+            width,
+            height,
+            frame_seq,
+            is_keyframe,
+            pts_us,
+        )
+    }
+}
+
+/// Swift / Objective-C barge-in interrupt & truncate hook (`tv_session_interrupt_truncate`).
+///
+/// # Safety
+/// `out_new_pos` may be null or a valid writable pointer.
+#[allow(unsafe_code)]
+pub unsafe extern "C" fn tv_ios_session_interrupt_truncate(
+    handle: TvHandle,
+    target_token_pos: usize,
+    out_new_pos: *mut usize,
+) -> i32 {
+    unsafe { tv_session_interrupt_truncate(handle, target_token_pos, out_new_pos) }
 }
 
 #[cfg(test)]

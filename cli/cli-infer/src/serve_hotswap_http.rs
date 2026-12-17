@@ -118,6 +118,9 @@ impl ServerState {
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
         let compose_hotswap =
             super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
+        let realtime = Arc::new(super::serve_realtime_bridge::ServeRealtimeRuntime::new(
+            &art_id,
+        ));
         Self {
             model_id,
             model_path,
@@ -133,6 +136,7 @@ impl ServerState {
             request_counter: AtomicU64::new(0),
             batcher: ext::Qwen4ServeBatcher::from_env(),
             pd,
+            realtime,
         }
     }
 
@@ -192,6 +196,8 @@ impl ServerState {
             identity,
             payload,
         )?;
+        self.realtime
+            .publish_hotswap_generation(binding_id_hex, generation);
         Ok(())
     }
 

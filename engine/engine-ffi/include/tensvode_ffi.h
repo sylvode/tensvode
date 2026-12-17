@@ -168,6 +168,37 @@ int32_t tv_session_notify_memory_pressure(
 );
 int32_t tv_session_get_metrics(TvHandle handle, TvSessionMetrics* out_metrics);
 
+/* Real-Time Full-Duplex Incremental Streaming ABI (Spec §8) */
+TvHandle tv_session_open_realtime(uint8_t enable_audio, uint8_t enable_video);
+int32_t tv_session_append_tokens(
+    TvHandle handle,
+    const uint32_t* token_ids,
+    size_t len,
+    size_t* out_context_tokens
+);
+int32_t tv_session_append_audio(
+    TvHandle handle,
+    const float* pcm_f32,
+    size_t sample_count,
+    uint32_t sample_rate,
+    uint64_t pts_us
+);
+int32_t tv_session_append_video_frame(
+    TvHandle handle,
+    const uint8_t* rgb_bytes,
+    size_t byte_len,
+    uint32_t width,
+    uint32_t height,
+    uint32_t frame_seq,
+    uint8_t is_keyframe,
+    uint64_t pts_us
+);
+int32_t tv_session_interrupt_truncate(
+    TvHandle handle,
+    size_t target_token_pos,
+    size_t* out_new_pos
+);
+
 #ifdef __cplusplus
 }
 #endif

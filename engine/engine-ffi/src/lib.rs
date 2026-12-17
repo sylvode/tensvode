@@ -21,6 +21,12 @@ use tensvode_runtime_request::{ClassifyRequest, GenerateRequest, LengthOverflowP
 
 pub mod mobile_session;
 pub mod quant_pressure;
+pub mod realtime_ffi;
+pub use realtime_ffi::{
+    TV_ERR_CONTEXT_CEILING, TV_ERR_TRUNCATE_OUT_OF_RANGE, TV_ERR_UNSUPPORTED_MODALITY,
+    tv_session_append_audio, tv_session_append_tokens, tv_session_append_video_frame,
+    tv_session_interrupt_truncate, tv_session_open_realtime,
+};
 pub use mobile_session::{
     TV_BACKEND_AUTO, TV_BACKEND_CPU, TV_BACKEND_METAL, TV_BACKEND_VULKAN,
     TV_EFFECTIVE_CPU_FULL_RESIDENT, TV_EFFECTIVE_CPU_QUANT_STREAMING,
@@ -633,6 +639,7 @@ pub extern "C" fn tv_handle_close(handle: TvHandle) -> i32 {
             tbl.cv.notify_all();
         }
         drop(to_drop);
+        realtime_ffi::remove_realtime_state_for_handle(handle);
         TV_OK
     }));
     res.unwrap_or(TV_ERR_POISONED)
@@ -688,6 +695,7 @@ pub extern "C" fn tv_handle_drain(handle: TvHandle) -> i32 {
             }
         }
         drop(to_drop);
+        realtime_ffi::remove_realtime_state_for_handle(handle);
         TV_OK
     }));
     res.unwrap_or(TV_ERR_POISONED)

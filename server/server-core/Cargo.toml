@@ -12,9 +12,4 @@ workspace = true
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
-tensvode-engine-core.workspace = true
-tensvode-engine-builder.workspace = true
-tensvode-server-api.workspace = true
-tensvode-server-openai.workspace = true
-tensvode-server-http.workspace = true
-tensvode-server-stream.workspace = true
+serde.workspace = true

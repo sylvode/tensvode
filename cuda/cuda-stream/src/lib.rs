@@ -12,6 +12,29 @@ pub enum CudaStreamRole {
     Compute = 0,
     TransferH2D = 1,
     TransferD2H = 2,
+    RealtimeDecodeHighPrio = 3,
+    StateCheckpointD2D = 4,
+}
+
+/// CUDA stream scheduling priority mapped to `cuStreamCreateWithPriority` (lower numeric value =
+/// higher hardware priority on NVIDIA SM architectures).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CudaStreamPriority {
+    HighRealtimeDecode = -1,
+    NormalPrefill = 0,
+    LowBackgroundTransfer = 1,
+}
+
+impl CudaStreamRole {
+    /// Returns the default hardware stream priority for this role.
+    #[must_use]
+    pub const fn default_priority(self) -> CudaStreamPriority {
+        match self {
+            Self::RealtimeDecodeHighPrio => CudaStreamPriority::HighRealtimeDecode,
+            Self::Compute | Self::StateCheckpointD2D => CudaStreamPriority::NormalPrefill,
+            Self::TransferH2D | Self::TransferD2H => CudaStreamPriority::LowBackgroundTransfer,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -102,6 +125,50 @@ impl CudaTriStreamPool {
         let mut cs = CompletionSet::new();
         cs.insert_ticket(compute_producer_ticket);
         self.d2h.wait_on_tickets(&cs, tracker)
+    }
+}
+
+/// Realtime priority CUDA stream bundle isolating high-priority decode preemption (`cuStreamCreateWithPriority`)
+/// and asynchronous GPU-to-GPU DeltaNet state checkpoint blits (`cuMemcpyDtoDAsync_v2`) from chunked prefill.
+#[derive(Debug)]
+pub struct CudaRealtimeStreamBundle {
+    pub decode_high_prio: CudaStreamHandle,
+    pub prefill_normal: CudaStreamHandle,
+    pub checkpoint_d2d: CudaStreamHandle,
+}
+
+impl CudaRealtimeStreamBundle {
+    #[must_use]
+    pub fn new(profile: &CudaDeviceProfile) -> Self {
+        Self {
+            decode_high_prio: CudaStreamHandle::new(profile, CudaStreamRole::RealtimeDecodeHighPrio),
+            prefill_normal: CudaStreamHandle::new(profile, CudaStreamRole::Compute),
+            checkpoint_d2d: CudaStreamHandle::new(profile, CudaStreamRole::StateCheckpointD2D),
+        }
+    }
+
+    /// Schedules an asynchronous D2D DeltaNet/SSM checkpoint snapshot after `producer_ticket`
+    /// without stalling the host CPU or blocking high-priority decode streams.
+    pub fn enqueue_d2d_state_checkpoint(
+        &mut self,
+        producer_ticket: SubmissionTicket,
+        tracker: &dyn EventTracker,
+    ) -> CoreResult<SubmissionTicket> {
+        let mut cs = CompletionSet::new();
+        cs.insert_ticket(producer_ticket);
+        let _ = self.checkpoint_d2d.wait_on_tickets(&cs, tracker)?;
+        Ok(self.checkpoint_d2d.record_event_ticket())
+    }
+
+    /// Inserts a device-side fence so high-priority decode waits for a checkpoint restore blit.
+    pub fn fence_decode_after_restore(
+        &self,
+        restore_ticket: SubmissionTicket,
+        tracker: &dyn EventTracker,
+    ) -> CoreResult<bool> {
+        let mut cs = CompletionSet::new();
+        cs.insert_ticket(restore_ticket);
+        self.decode_high_prio.wait_on_tickets(&cs, tracker)
     }
 }
 

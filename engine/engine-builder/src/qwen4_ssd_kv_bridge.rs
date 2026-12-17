@@ -17,6 +17,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, RwLock};
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
@@ -58,6 +59,36 @@ const SLAB_FILENAME: &str = "mflashkv_slab.bin";
 const MANIFEST_FILENAME: &str = "prefix_index.json";
 const ENC_MANIFEST_MAGIC: &[u8; 8] = b"TVMIDX3\0";
 const BLOCK_FORMAT_VERSION: u32 = 2;
+
+/// Explicit safe runtime override for `Qwen4SsdKvBridge` directory and capacity budget,
+/// avoiding process-wide `unsafe { std::env::set_var(...) }` mutations at `tv serve` startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SsdKvRuntimeOverride {
+    pub cache_dir: Option<PathBuf>,
+    pub max_mib: Option<usize>,
+}
+
+static SSD_KV_RUNTIME_OVERRIDE: OnceLock<RwLock<Option<SsdKvRuntimeOverride>>> = OnceLock::new();
+
+fn ssd_kv_override_lock() -> &'static RwLock<Option<SsdKvRuntimeOverride>> {
+    SSD_KV_RUNTIME_OVERRIDE.get_or_init(|| RwLock::new(None))
+}
+
+/// Installs an explicit process-level `SsdKvRuntimeOverride` using 100% safe synchronized state.
+pub fn set_ssd_kv_runtime_override(override_cfg: Option<SsdKvRuntimeOverride>) {
+    if let Ok(mut guard) = ssd_kv_override_lock().write() {
+        *guard = override_cfg;
+    }
+}
+
+/// Reads the current explicit `SsdKvRuntimeOverride`, if installed.
+#[must_use]
+pub fn current_ssd_kv_runtime_override() -> Option<SsdKvRuntimeOverride> {
+    ssd_kv_override_lock()
+        .read()
+        .ok()
+        .and_then(|guard| guard.clone())
+}
 
 /// Configuration for `Qwen4SsdKvBridge`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,19 +278,32 @@ impl Drop for Qwen4SsdKvBridge {
 }
 
 impl Qwen4SsdKvBridge {
-    /// Opens a bridge when `TV_QWEN4_SSD_CACHE_DIR` is set and non-empty, scoping files by
-    /// `model_fingerprint` so distinct models and quantizations never collide.
+    /// Opens a bridge when an explicit `SsdKvRuntimeOverride` or `TV_QWEN4_SSD_CACHE_DIR`
+    /// is configured and non-empty, scoping files by `model_fingerprint` so distinct models
+    /// and quantizations never collide.
     #[must_use]
     pub fn open_from_env(model_fingerprint: &str) -> Option<Self> {
-        let trimmed = std::env::var(ENV_SSD_CACHE_DIR).ok()?;
-        let trimmed = trimmed.trim();
-        if trimmed.is_empty() {
-            return None;
+        let rt_override = current_ssd_kv_runtime_override();
+        let base_dir = rt_override
+            .as_ref()
+            .and_then(|o| o.cache_dir.clone())
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(|| {
+                let raw = std::env::var(ENV_SSD_CACHE_DIR).ok()?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            })?;
+        let mut cfg = SsdKvBridgeConfig::from_env();
+        if let Some(max_mib) = rt_override.and_then(|o| o.max_mib) {
+            cfg = cfg.with_max_mib(max_mib.max(1) as u64);
         }
-        let cfg = SsdKvBridgeConfig::from_env();
         let fp = sha256(model_fingerprint.as_bytes());
         Self::open_with_config(
-            PathBuf::from(trimmed).join(format!("m_{}", encode_hex(&fp[..8]))),
+            base_dir.join(format!("m_{}", encode_hex(&fp[..8]))),
             model_fingerprint,
             cfg,
         )

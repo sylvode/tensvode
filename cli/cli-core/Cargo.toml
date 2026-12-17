@@ -19,6 +19,7 @@ cpu = ["tensvode-cli-infer/cpu", "tensvode-cli-model/cpu", "tensvode-cli-inspect
 metal = ["tensvode-cli-infer/metal", "tensvode-cli-model/metal", "tensvode-cli-inspect/metal", "tensvode-cli-bench/metal"]
 cuda = ["tensvode-cli-infer/cuda", "tensvode-cli-model/cuda", "tensvode-cli-inspect/cuda", "tensvode-cli-bench/cuda"]
 cann = ["tensvode-cli-infer/cann", "tensvode-cli-model/cann", "tensvode-cli-inspect/cann", "tensvode-cli-bench/cann"]
+quic = ["tensvode-cli-infer/quic", "tensvode-cli-bench/quic"]
 
 [dependencies]
 tensvode-core-types.workspace = true

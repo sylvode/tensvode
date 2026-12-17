@@ -30,6 +30,29 @@ pub use quant_sdk::{
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::qwen4_ssd_kv_bridge::{
+    SsdKvBridgeConfig, SsdKvRuntimeOverride, current_ssd_kv_runtime_override,
+    set_ssd_kv_runtime_override,
+};
+pub use tensvode_engine_builder::multimodal_av::AudioMelConfig;
+pub use tensvode_engine_builder::multimodal_av_stream::{
+    DirtyRect, MRope3dCoord, ServerVadEvent, StreamingAudioMelFrontend, StreamingMelChunk,
+    StreamingServerVad, StreamingVideoFrontend, VideoFrameMeta, VideoGateOutcome,
+};
+pub use tensvode_engine_builder::realtime_scheduler::{
+    ChunkedPrefillCoordinator, DEFAULT_PREFILL_CHUNK_SLICE, HighPriorityDecodeGuard,
+    MAX_PREFILL_CHUNK_SLICE, MIN_PREFILL_CHUNK_SLICE, clamp_prefill_chunk_tokens,
+};
+pub use tensvode_engine_builder::realtime_session::{
+    Ds41RealtimeSession, HybridRealtimeModelSession,
+};
+pub use tensvode_engine_core::{
+    AppendReceipt, CancellationToken, CheckpointRingLedger, DEFAULT_REALTIME_PREFILL_CHUNK,
+    DEFAULT_STATE_CHECKPOINT_STRIDE, DecodeStepEvent, DecodeTurnSummary,
+    REALTIME_BASELINE_CONTEXT_1M, REALTIME_INITIAL_KV_WINDOW, RealtimeDecodeOptions,
+    RealtimeModelCapabilities, RealtimeModelSession, SessionAnchor, StreamInputChunk,
+    TruncateReceipt,
+};
 pub use tensvode_engine_builder::ds41_real_config::{
     DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealConfig, Ds41RuntimeTokenizer,
 };

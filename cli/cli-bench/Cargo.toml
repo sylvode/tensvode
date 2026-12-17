@@ -15,6 +15,12 @@ cpu = ["tensvode-engine-sdk/cpu"]
 metal = ["tensvode-engine-sdk/metal"]
 cuda = ["tensvode-engine-sdk/cuda"]
 cann = ["tensvode-engine-sdk/cann"]
+quic = [
+    "dep:tensvode-server-core",
+    "dep:tensvode-server-stream",
+    "dep:tensvode-server-quic",
+    "tensvode-server-quic/quic",
+]
 
 [dependencies]
 tensvode-core-types.workspace = true
@@ -25,3 +31,7 @@ tensvode-bench-runtime.workspace = true
 tensvode-bench-report.workspace = true
 tensvode-kv-bench.workspace = true
 tensvode-engine-sdk.workspace = true
+tensvode-server-core = { workspace = true, optional = true }
+tensvode-server-stream = { workspace = true, optional = true }
+tensvode-server-quic = { workspace = true, optional = true }
+serde_json.workspace = true

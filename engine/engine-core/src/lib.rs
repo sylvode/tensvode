@@ -1,5 +1,14 @@
 //! `tensvode-engine-core` — Safe Rust `TensvodeEngine` facade over all 5 security task contracts.
 
+pub mod realtime;
+pub use realtime::{
+    AppendReceipt, CheckpointRingLedger, DEFAULT_REALTIME_PREFILL_CHUNK,
+    DEFAULT_STATE_CHECKPOINT_STRIDE, DecodeStepEvent, DecodeTurnSummary,
+    REALTIME_BASELINE_CONTEXT_1M, REALTIME_INITIAL_KV_WINDOW, RealtimeDecodeOptions,
+    RealtimeModelCapabilities, RealtimeModelSession, SessionAnchor, StreamInputChunk,
+    TruncateReceipt,
+};
+
 use std::sync::Arc;
 use tensvode_backend_core::ExecutionContext;
 use tensvode_core_error::{CoreError, CoreResult};

@@ -9,8 +9,17 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Optional libopus codec support; falls back cleanly to built-in PCM16/framed packetizer without C deps.
+opus = []
+
 [dependencies]
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-runtime-cancel.workspace = true
-tensvode-runtime-metrics.workspace = true
+tensvode-server-core.workspace = true
+hmac.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
