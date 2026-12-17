@@ -295,6 +295,12 @@ impl MmprojGgufVisionEncoder {
         self.encode_image(&img)
     }
 
+    /// Encodes raw PNG/BMP/PPM image bytes directly through the vision encoder (`DIY13`).
+    pub fn encode_image_bytes(&self, bytes: &[u8]) -> CoreResult<EncodedVisionTokens> {
+        let img = DecodedRgbImage::from_bytes(bytes)?;
+        self.encode_image(&img)
+    }
+
     /// Runs full ViT + spatial merge + MLP projection on a decoded RGB image.
     pub fn encode_image(&self, image: &DecodedRgbImage) -> CoreResult<EncodedVisionTokens> {
         let p = self.config.patch_size;

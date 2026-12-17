@@ -4,8 +4,8 @@
 use crate::metal_inkling2_dspark::MetalInkling2DsparkDrafter;
 
 use super::{
-    Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload, validate_header,
-    validate_upload,
+    Ink2SlotRouterTrace, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload,
+    validate_header, validate_upload,
 };
 
 /// Stub checkpoint for non-macOS or non-`metal`-feature builds.
@@ -80,11 +80,32 @@ impl MetalResidentInkling2Session {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 
+    pub fn apply_expert_keep_mask(
+        &mut self,
+        _layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,
+    ) -> Result<(), String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
+    pub fn step_token_router_trace(
+        &mut self,
+        _token_id: u32,
+    ) -> Result<Vec<Ink2SlotRouterTrace>, String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
     pub fn step_token_argmax(&mut self, _token_id: u32) -> Result<u32, String> {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 
     pub fn step_token_logits(&mut self, _token_id: u32) -> Result<Vec<f32>, String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
+    pub fn step_token_logits_and_hidden(
+        &mut self,
+        _token_id: u32,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 

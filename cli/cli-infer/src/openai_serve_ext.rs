@@ -27,8 +27,30 @@ pub(super) use serve_quant_http::{
 };
 
 pub(super) fn validate_json_schema_node(v: &JsonValue) -> Result<(), String> {
-    if !matches!(v, JsonValue::Object(_)) {
+    let JsonValue::Object(entries) = v else {
         return Err("invalid json_schema: schema must be an object".into());
+    };
+    const UNSUPPORTED_KEYWORDS: &[&str] = &[
+        "not",
+        "pattern",
+        "patternProperties",
+        "multipleOf",
+        "uniqueItems",
+        "minProperties",
+        "maxProperties",
+        "format",
+        "if",
+        "then",
+        "else",
+        "dependentRequired",
+        "dependentSchemas",
+    ];
+    for (k, _) in entries {
+        if UNSUPPORTED_KEYWORDS.contains(&k.as_str()) {
+            return Err(format!(
+                "invalid json_schema: unsupported constraint keyword '{k}'"
+            ));
+        }
     }
     let valid_type_name = |s: &str| {
         matches!(

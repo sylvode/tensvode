@@ -461,12 +461,16 @@ pub(crate) fn parse_moe_expert_tensor_layer(name: &str) -> Option<(usize, &str)>
             | "ffn_gate_inp.bias"
             | "ffn_gate_exps.weight"
             | "ffn_gate_exps.bias"
+            | "ffn_gate_exps.scale"
             | "ffn_up_exps.weight"
             | "ffn_up_exps.bias"
+            | "ffn_up_exps.scale"
             | "ffn_down_exps.weight"
             | "ffn_down_exps.bias"
+            | "ffn_down_exps.scale"
             | "ffn_gate_up_exps.weight"
             | "ffn_gate_up_exps.bias"
+            | "ffn_gate_up_exps.scale"
             | "exp_probs_b.bias"
     );
     if is_routed {

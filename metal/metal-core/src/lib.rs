@@ -23,8 +23,8 @@ pub use tensvode_metal_kernels::metal_inkling2_dspark::{
     DsparkConfig, DsparkLayerUpload, DsparkModelUpload, MetalInkling2DsparkDrafter,
 };
 pub use tensvode_metal_kernels::metal_inkling2_resident::{
-    Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2LoopLayerUpload,
-    Inkling2ModelUpload, Inkling2PrefixCheckpoint, Inkling2ResidentConfig,
+    Ink2MoeQuantKind, Ink2SlotRouterTrace, Inkling2HeaderUpload, Inkling2LayerUpload,
+    Inkling2LoopLayerUpload, Inkling2ModelUpload, Inkling2PrefixCheckpoint, Inkling2ResidentConfig,
     MetalResidentInkling2Session,
 };
 pub use tensvode_metal_kernels::metal_lora_train::{

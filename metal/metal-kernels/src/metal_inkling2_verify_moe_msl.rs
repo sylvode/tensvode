@@ -170,8 +170,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         float uv = simd_sum(u0) * sc;
         if (lane == 0u) {
             uint slot = UniqueSlot[u * 8u + m0];
-            float g_act = p.situ_beta * tanh(g / p.situ_beta) * tv_sigmoid(g);
-            float u_act = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uv / p.situ_linear_beta)) : uv;
+            float g_act = p.situ_beta * tv_safe_tanh(g / p.situ_beta) * tv_sigmoid(g);
+            float u_act = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uv / p.situ_linear_beta)) : uv;
             HiddenOut[ulong(m0 * p.top_k + slot) * ulong(p.n_ff) + ulong(row)] = g_act * u_act;
         }
         return;
@@ -215,13 +215,13 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
         float gg1 = simd_sum(g1) * sc, uu1 = simd_sum(u1) * sc;
         if (lane == 0u) {
             uint s0 = UniqueSlot[u * 8u + m0];
-            float ga0 = p.situ_beta * tanh(gg0 / p.situ_beta) * tv_sigmoid(gg0);
-            float ua0 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu0 / p.situ_linear_beta)) : uu0;
+            float ga0 = p.situ_beta * tv_safe_tanh(gg0 / p.situ_beta) * tv_sigmoid(gg0);
+            float ua0 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu0 / p.situ_linear_beta)) : uu0;
             HiddenOut[ulong(m0 * p.top_k + s0) * ulong(p.n_ff) + ulong(row)] = ga0 * ua0;
 
             uint s1 = UniqueSlot[u * 8u + m1];
-            float ga1 = p.situ_beta * tanh(gg1 / p.situ_beta) * tv_sigmoid(gg1);
-            float ua1 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu1 / p.situ_linear_beta)) : uu1;
+            float ga1 = p.situ_beta * tv_safe_tanh(gg1 / p.situ_beta) * tv_sigmoid(gg1);
+            float ua1 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu1 / p.situ_linear_beta)) : uu1;
             HiddenOut[ulong(m1 * p.top_k + s1) * ulong(p.n_ff) + ulong(row)] = ga1 * ua1;
         }
         return;
@@ -332,8 +332,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_nvfp4(
             float uu = simd_sum(UR) * sc; \
             if (lane == 0u) { \
                 uint sl = UniqueSlot[u * 8u + (M_IDX)]; \
-                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu; \
                 HiddenOut[ulong((M_IDX) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
             } \
         }
@@ -433,8 +433,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_q5_k(
         float uu = simd_sum(u0) * sc;
         if (lane == 0u) {
             uint sl = UniqueSlot[u * 8u + m0];
-            float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
-            float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
+            float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg);
+            float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu;
             HiddenOut[ulong(m0 * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua;
         }
         return;
@@ -495,13 +495,13 @@ kernel void tv_ink2v_moe_gate_up_dedup_q5_k(
         float gg1 = simd_sum(g1) * sc, uu1 = simd_sum(u1) * sc;
         if (lane == 0u) {
             uint s0 = UniqueSlot[u * 8u + m0];
-            float ga0 = p.situ_beta * tanh(gg0 / p.situ_beta) * tv_sigmoid(gg0);
-            float ua0 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu0 / p.situ_linear_beta)) : uu0;
+            float ga0 = p.situ_beta * tv_safe_tanh(gg0 / p.situ_beta) * tv_sigmoid(gg0);
+            float ua0 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu0 / p.situ_linear_beta)) : uu0;
             HiddenOut[ulong(m0 * p.top_k + s0) * ulong(p.n_ff) + ulong(row)] = ga0 * ua0;
 
             uint s1 = UniqueSlot[u * 8u + m1];
-            float ga1 = p.situ_beta * tanh(gg1 / p.situ_beta) * tv_sigmoid(gg1);
-            float ua1 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu1 / p.situ_linear_beta)) : uu1;
+            float ga1 = p.situ_beta * tv_safe_tanh(gg1 / p.situ_beta) * tv_sigmoid(gg1);
+            float ua1 = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu1 / p.situ_linear_beta)) : uu1;
             HiddenOut[ulong(m1 * p.top_k + s1) * ulong(p.n_ff) + ulong(row)] = ga1 * ua1;
         }
         return;
@@ -597,8 +597,8 @@ kernel void tv_ink2v_moe_gate_up_dedup_q5_k(
             float uu = simd_sum(UR) * sc; \
             if (lane == 0u) { \
                 uint sl = UniqueSlot[u * 8u + (M_IDX)]; \
-                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu; \
                 HiddenOut[ulong((M_IDX) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = ga * ua; \
             } \
         }
@@ -1117,7 +1117,7 @@ kernel void tv_ink2v_lmhead_q8_0_argmax1(
         }
         #define INK2V_SCAP(REG) \
             REG = simd_sum(REG); \
-            if (p.softcap > 0.0f) { REG = p.softcap * tanh(REG / p.softcap); }
+            if (p.softcap > 0.0f) { REG = p.softcap * tv_safe_tanh(REG / p.softcap); }
         INK2V_SCAP(a0)
         if (p.batch_m > 1u) { INK2V_SCAP(a1) }
         if (p.batch_m > 2u) { INK2V_SCAP(a2) }

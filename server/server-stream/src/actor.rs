@@ -47,6 +47,12 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Optional hook invoked when a fresh visual frame (`VideoFrameChunk`) is accepted into the
+    /// session so multimodal engines (e.g. Inkling2 `mmproj` / DS41 ViT) can encode it cleanly.
+    fn on_video_frame_ingested(&self, _rt_session_id: &str, _payload: &[u8]) -> CoreResult<()> {
+        Ok(())
+    }
+
     /// Notifies the engine that a realtime session closed so persistent KV state can be released.
     fn on_session_closed(&self, _rt_session_id: &str) {}
 }

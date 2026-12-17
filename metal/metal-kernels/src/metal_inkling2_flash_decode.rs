@@ -282,6 +282,23 @@ impl MetalResidentInkling2Session {
         }
         Ok(out)
     }
+
+    /// Executes one token forward pass and returns `(logits[vocab_unpadded], epilogue_normed_hidden[n_embd])`.
+    /// Reads the already-computed `self.scratch.ffn_normed` shared Metal buffer with zero extra kernels.
+    pub fn step_token_logits_and_hidden(
+        &mut self,
+        token_id: u32,
+    ) -> Result<(Vec<f32>, Vec<f32>), String> {
+        let logits = self.step_token_logits(token_id)?;
+        let n_embd = self.cfg.n_embd;
+        let mut hidden = vec![0.0_f32; n_embd];
+        // SAFETY: `self.scratch.ffn_normed` is StorageModeShared with >= `n_embd` f32 elements and GPU completed.
+        unsafe {
+            let src = self.scratch.ffn_normed.contents().as_ptr().cast::<f32>();
+            core::ptr::copy_nonoverlapping(src, hidden.as_mut_ptr(), n_embd);
+        }
+        Ok((logits, hidden))
+    }
 }
 
 const MSL_INKLING2_FLASH_DECODE_BODY: &str = r#"

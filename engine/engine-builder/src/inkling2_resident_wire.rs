@@ -535,7 +535,12 @@ impl ResidentInkling2Driver {
             reason: "MetalResidentInkling2Session init failed",
         })?;
 
-        let drafter = try_load_dspark_drafter(model_path, &session, keep_vocab, max_seq_len)?;
+        let no_dspark_env = std::env::var("TV_INKLING2_NO_DSPARK").ok().as_deref() == Some("1");
+        let drafter = if !no_dspark_env && meta.loop_count == 3 {
+            try_load_dspark_drafter(model_path, &session, keep_vocab, max_seq_len)?
+        } else {
+            None
+        };
         let has_dspark = drafter.is_some();
         let max_k = drafter
             .as_ref()
@@ -1106,6 +1111,116 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
+    pub(crate) fn apply_expert_keep_mask(
+        &self,
+        layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,
+    ) -> CoreResult<()> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard
+            .session
+            .apply_expert_keep_mask(layer_keep_masks)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal apply_expert_keep_mask failed",
+            })?;
+        if let Some(ref mut d) = guard.drafter {
+            d.reset_state();
+        }
+        guard.cached_tokens.clear();
+        guard.last_first_token = None;
+        guard.prefix_slots.clear();
+        guard.spec_steps = 0;
+        guard.spec_accepted_total = 0;
+        guard.adaptive_guard.reset();
+        Ok(())
+    }
+
+    pub(crate) fn step_token_router_trace(
+        &self,
+        token_id: u32,
+    ) -> CoreResult<Vec<crate::inkling2_gguf::Inkling2SlotRouterTrace>> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard.cached_tokens.clear();
+        guard.last_first_token = None;
+        let raw = guard
+            .session
+            .step_token_router_trace(token_id)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal step_token_router_trace failed",
+            })?;
+        Ok(raw
+            .into_iter()
+            .map(|r| crate::inkling2_gguf::Inkling2SlotRouterTrace {
+                slot: r.slot,
+                physical_layer: r.physical_layer,
+                pass: r.pass,
+                expert_ids: r.expert_ids,
+                expert_weights: r.expert_weights,
+            })
+            .collect())
+    }
+
+    pub(crate) fn dspark_stats(&self) -> (usize, usize) {
+        self.inner
+            .lock()
+            .map_or((0, 0), |g| (g.spec_steps, g.spec_accepted_total))
+    }
+
+    pub(crate) fn capture_checkpoint_handle(
+        &self,
+    ) -> CoreResult<(usize, Inkling2PrefixCheckpoint)> {
+        let guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        let mut dst = None;
+        guard
+            .session
+            .save_prefix_checkpoint(&mut dst, guard.drafter.as_ref())
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal save_prefix_checkpoint failed",
+            })?;
+        let ckpt = dst.ok_or(CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 Metal checkpoint missing",
+        })?;
+        Ok((ckpt.pos(), ckpt))
+    }
+
+    pub(crate) fn restore_checkpoint_handle(
+        &self,
+        ckpt: &Inkling2PrefixCheckpoint,
+    ) -> CoreResult<usize> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        let ResidentInkling2Inner {
+            session,
+            drafter,
+            cached_tokens,
+            last_first_token,
+            ..
+        } = &mut *guard;
+        let pos = session
+            .restore_prefix_checkpoint(ckpt, drafter.as_mut())
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal restore_prefix_checkpoint failed",
+            })?;
+        cached_tokens.clear();
+        *last_first_token = None;
+        Ok(pos)
+    }
+
     pub(crate) fn step_logits(&self, token_id: u32) -> CoreResult<Vec<f32>> {
         let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
             device: DeviceId(0),
@@ -1121,6 +1236,31 @@ impl ResidentInkling2Driver {
                     device: DeviceId(0),
                     reason: "Inkling2 Metal step_logits failed",
                 })?;
+        if guard.cached_tokens.len() == start_pos {
+            guard.cached_tokens.push(token_id);
+        } else {
+            guard.cached_tokens.clear();
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn step_logits_and_hidden(
+        &self,
+        token_id: u32,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let start_pos = guard.session.seq_pos();
+        let out = guard
+            .session
+            .step_token_logits_and_hidden(token_id)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal step_logits_and_hidden failed",
+            })?;
         if guard.cached_tokens.len() == start_pos {
             guard.cached_tokens.push(token_id);
         } else {
@@ -1430,6 +1570,31 @@ impl ResidentInkling2Driver {
 
     pub(crate) fn step_logits(&self, _token_id: u32) -> CoreResult<Vec<f32>> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn step_logits_and_hidden(
+        &self,
+        _token_id: u32,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn apply_expert_keep_mask(
+        &self,
+        _layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,
+    ) -> CoreResult<()> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn step_token_router_trace(
+        &self,
+        _token_id: u32,
+    ) -> CoreResult<Vec<crate::inkling2_gguf::Inkling2SlotRouterTrace>> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn dspark_stats(&self) -> (usize, usize) {
+        (0, 0)
     }
 
     pub(crate) fn speculative_step(

@@ -71,7 +71,7 @@ pub use supernet::{
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use tensvode_core_dtype::DType;
+pub use tensvode_core_dtype::DType;
 use tensvode_core_error::CoreResult;
 
 /// Schema identifier for Tensvode composition manifests and structural IR.

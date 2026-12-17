@@ -12,8 +12,9 @@ use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 use tensvode_core_types::IsolationDomainId;
 use tensvode_engine_sdk::{
     CancellationToken, CheckpointRingLedger, ChunkedPrefillCoordinator,
-    DEFAULT_REALTIME_PREFILL_CHUNK, Ds41RealtimeSession, Qwen4GenerateOptions,
-    RealtimeDecodeOptions, RealtimeModelSession, StreamInputChunk,
+    DEFAULT_REALTIME_PREFILL_CHUNK, Ds41RealtimeSession, Inkling2ChatSession,
+    Inkling2DiyCheckpoint, Qwen4GenerateOptions, RealtimeDecodeOptions, RealtimeModelSession,
+    StreamInputChunk,
 };
 use tensvode_server_core::{
     DEFAULT_MAX_CHECKPOINT_RING_MIB, DEFAULT_MAX_REALTIME_SESSIONS, MediaModalityFlags,
@@ -37,6 +38,17 @@ struct Ds41LiveRealtimeSlot {
     emitted_ds41_positions: Vec<usize>,
 }
 
+/// Persistent incremental Inkling2 session state kept across turns for one `rt_session_id`.
+struct Inkling2LiveRealtimeSlot {
+    session: Inkling2ChatSession,
+    actor_emitted_total: usize,
+    last_turn_actor_start: usize,
+    turn_start_ckpt: Option<Inkling2DiyCheckpoint>,
+    emitted_token_ids: Vec<u32>,
+    pending_replay_tokens: Vec<u32>,
+    pending_video_frames: Vec<Vec<u8>>,
+}
+
 /// Live realtime streaming runtime attached to [`ServerState`].
 pub(crate) struct ServeRealtimeRuntime {
     pub(crate) registry: Arc<SessionRegistry>,
@@ -45,6 +57,7 @@ pub(crate) struct ServeRealtimeRuntime {
     pub(crate) scheduler: Arc<ChunkedPrefillCoordinator>,
     pub(crate) _checkpoint_ledger: CheckpointRingLedger,
     ds41_sessions: Mutex<HashMap<String, Arc<Mutex<Ds41LiveRealtimeSlot>>>>,
+    inkling2_sessions: Mutex<HashMap<String, Arc<Mutex<Inkling2LiveRealtimeSlot>>>>,
     ds41_verify_cycles_total: AtomicU64,
     ds41_rollback_count: AtomicU64,
     turn_seq: AtomicU64,
@@ -69,6 +82,7 @@ impl ServeRealtimeRuntime {
             scheduler: Arc::new(ChunkedPrefillCoordinator::new()),
             _checkpoint_ledger: CheckpointRingLedger::with_max_mib(DEFAULT_MAX_CHECKPOINT_RING_MIB),
             ds41_sessions: Mutex::new(HashMap::new()),
+            inkling2_sessions: Mutex::new(HashMap::new()),
             ds41_verify_cycles_total: AtomicU64::new(0),
             ds41_rollback_count: AtomicU64::new(0),
             turn_seq: AtomicU64::new(1),
@@ -218,6 +232,15 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 video_in: true,
             };
         }
+        if let Some(ink2) = snap.backend.inkling2_engine() {
+            return MediaModalityFlags {
+                text_in: true,
+                text_out: true,
+                audio_in: false,
+                audio_out: false,
+                video_in: ink2.has_sibling_mmproj(),
+            };
+        }
         // Honest default: text-only unless a multimodal audio/vision encoder is explicitly loaded.
         MediaModalityFlags::text_only()
     }
@@ -313,6 +336,70 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             return turn_res;
         }
 
+        // Fast native persistent incremental Inkling2 path (`DIY13`): reuses 1M KV/SConv state
+        // across turns, injects `mmproj` visual frames when buffered, and supports `< 20ms` O(1)
+        // exact checkpoint rollback on barge-in truncation!
+        if let Some(ink2) = snap.backend.inkling2_engine() {
+            let slot_arc = {
+                let mut map = self
+                    .state
+                    .realtime
+                    .inkling2_sessions
+                    .lock()
+                    .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+                Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
+                    Arc::new(Mutex::new(Inkling2LiveRealtimeSlot {
+                        session: ink2.start_chat_session(),
+                        actor_emitted_total: 0,
+                        last_turn_actor_start: 0,
+                        turn_start_ckpt: None,
+                        emitted_token_ids: Vec::new(),
+                        pending_replay_tokens: Vec::new(),
+                        pending_video_frames: Vec::new(),
+                    }))
+                }))
+            };
+
+            let mut slot_guard = slot_arc
+                .lock()
+                .map_err(|_| CoreError::IoError("inkling2 slot lock poisoned".to_string()))?;
+            let slot = &mut *slot_guard;
+            slot.last_turn_actor_start = slot.actor_emitted_total;
+            slot.emitted_token_ids.clear();
+            let pending_replay = std::mem::take(&mut slot.pending_replay_tokens);
+            let pending_frames = std::mem::take(&mut slot.pending_video_frames);
+
+            let mut turn_idx = 0_u64;
+            let turn_start_slot = &mut slot.turn_start_ckpt;
+            let emitted_ids = &mut slot.emitted_token_ids;
+            let actor_emitted = &mut slot.actor_emitted_total;
+
+            let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
+            return ink2.stream_realtime_incremental_turn(
+                &mut slot.session,
+                &pending_replay,
+                prompt_text,
+                &pending_frames,
+                max_tokens.clamp(1, 512),
+                is_cancelled,
+                &mut |start_ckpt| {
+                    *turn_start_slot = Some(start_ckpt);
+                },
+                &mut |tok_id, delta| {
+                    let emit_str = if delta.is_empty() {
+                        format!("<tok:{tok_id}>")
+                    } else {
+                        delta.to_string()
+                    };
+                    turn_idx = turn_idx.saturating_add(1);
+                    on_delta(&emit_str, turn_idx.saturating_mul(40))?;
+                    *actor_emitted = actor_emitted.saturating_add(1);
+                    emitted_ids.push(tok_id);
+                    Ok(())
+                },
+            );
+        }
+
         let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
         let req_seq = self.state.realtime.turn_seq.fetch_add(1, Ordering::AcqRel);
         let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -381,12 +468,82 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 .realtime
                 .ds41_rollback_count
                 .fetch_add(1, Ordering::AcqRel);
+            return Ok(());
         }
+
+        let ink2_slot_arc = {
+            let map = self
+                .state
+                .realtime
+                .inkling2_sessions
+                .lock()
+                .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+            map.get(rt_session_id).map(Arc::clone)
+        };
+        if let Some(slot_arc) = ink2_slot_arc {
+            let snap = self.state.active_payload();
+            if let Some(ink2) = snap.backend.inkling2_engine() {
+                let mut slot = slot_arc
+                    .lock()
+                    .map_err(|_| CoreError::IoError("inkling2 slot lock poisoned".to_string()))?;
+                let keep_deltas = target_token_pos.saturating_sub(slot.last_turn_actor_start);
+                let slot_ref = &mut *slot;
+                if let Some(ref ckpt) = slot_ref.turn_start_ckpt {
+                    let _ = ink2.restore_realtime_checkpoint(&mut slot_ref.session, ckpt)?;
+                    let keep_n = keep_deltas.min(slot_ref.emitted_token_ids.len());
+                    slot_ref.pending_replay_tokens = slot_ref.emitted_token_ids[..keep_n].to_vec();
+                    slot_ref.emitted_token_ids.truncate(keep_n);
+                    slot_ref.actor_emitted_total = target_token_pos;
+                    self.state
+                        .realtime
+                        .ds41_rollback_count
+                        .fetch_add(1, Ordering::AcqRel);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn on_video_frame_ingested(&self, rt_session_id: &str, payload: &[u8]) -> CoreResult<()> {
+        let snap = self.state.active_payload();
+        let Some(ink2) = snap.backend.inkling2_engine() else {
+            return Ok(());
+        };
+        let slot_arc = {
+            let mut map = self
+                .state
+                .realtime
+                .inkling2_sessions
+                .lock()
+                .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+            Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
+                Arc::new(Mutex::new(Inkling2LiveRealtimeSlot {
+                    session: ink2.start_chat_session(),
+                    actor_emitted_total: 0,
+                    last_turn_actor_start: 0,
+                    turn_start_ckpt: None,
+                    emitted_token_ids: Vec::new(),
+                    pending_replay_tokens: Vec::new(),
+                    pending_video_frames: Vec::new(),
+                }))
+            }))
+        };
+        let mut slot = slot_arc
+            .lock()
+            .map_err(|_| CoreError::IoError("inkling2 slot lock poisoned".to_string()))?;
+        // Keep only the latest 2 visual frames (matching Inkling2 `temporal_patch_size = 2`) to bound RAM.
+        if slot.pending_video_frames.len() >= 2 {
+            slot.pending_video_frames.remove(0);
+        }
+        slot.pending_video_frames.push(payload.to_vec());
         Ok(())
     }
 
     fn on_session_closed(&self, rt_session_id: &str) {
         if let Ok(mut map) = self.state.realtime.ds41_sessions.lock() {
+            let _ = map.remove(rt_session_id);
+        }
+        if let Ok(mut map) = self.state.realtime.inkling2_sessions.lock() {
             let _ = map.remove(rt_session_id);
         }
     }

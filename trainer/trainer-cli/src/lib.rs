@@ -8,6 +8,8 @@ pub mod compose_train;
 #[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod evidence_b01_b10;
 pub mod handoff_cli;
+#[allow(clippy::collapsible_if)]
+pub mod inkling2_recover_cli;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;
 pub mod modular_cli;
@@ -1039,6 +1041,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "handoff" => quant_recover_cmd::execute_handoff_subcmd(args),
         "quant-recover" => quant_recover_cmd::execute_quant_recover_subcmd(args),
         "quant-handoff" => quant_recover_cmd::execute_quant_handoff_subcmd(args),
+        "inkling2-recover" => inkling2_recover_cli::execute_inkling2_recover_subcmd(args),
+        "inkling2-blind-eval" => inkling2_recover_cli::execute_inkling2_blind_eval_subcmd(args),
         "modular" => modular_cli::run_modular_cli(args),
         "review-stats" => evidence_b01_b10::run_review_stats_cli(args),
         "--help" | "-h" | "help" => Ok(concat!(

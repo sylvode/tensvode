@@ -6,6 +6,8 @@ pub mod component_cli;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_gguf_rewrite;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
+pub(crate) mod component_inkling2;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_safety;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_txn;

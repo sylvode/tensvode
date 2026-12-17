@@ -326,16 +326,29 @@ impl Inkling2GgufEngine {
     /// compact quantized weights without FP32 expansion.
     /// Opens a sharded or single-file `inkling2_loop` GGUF with default metadata loop count.
     pub fn open(path: &Path) -> CoreResult<Self> {
-        Self::open_with_loop_passes(path, None)
+        let env_passes = std::env::var("TV_INKLING2_LOOP_PASSES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let allow_override =
+            std::env::var("TV_INKLING2_ALLOW_VARLOOP_OVERRIDE").ok().as_deref() == Some("1");
+        Self::open_with_loop_passes_override(path, env_passes, allow_override)
     }
 
     /// Opens an `inkling2_loop` GGUF validating `inkling2_loop.loop.varying` and requested
     /// depth against the permitted depth set (`F04` / `C04`).
     pub fn open_with_loop_passes(path: &Path, requested_passes: Option<usize>) -> CoreResult<Self> {
+        Self::open_with_loop_passes_inner(path, requested_passes, false)
+    }
+
+    fn open_with_loop_passes_inner(
+        path: &Path,
+        requested_passes: Option<usize>,
+        allow_varloop_override: bool,
+    ) -> CoreResult<Self> {
         let reader = ShardedGgufReader::open(path)?;
         let mut meta = reader.inkling2_loop_metadata()?;
         let effective_passes = requested_passes.unwrap_or(meta.loop_count);
-        let policy = if meta.loop_varying {
+        let policy = if meta.loop_varying || allow_varloop_override {
             tensvode_model_config::loop_models::LoopDepthPolicy::VarLoop {
                 default_passes: meta.loop_count,
                 allowed_depths: vec![1, 2, 3, 4, 5],
@@ -355,6 +368,10 @@ impl Inkling2GgufEngine {
         meta.loop_count = effective_passes;
 
         let tokenizer: Arc<dyn Tokenizer> = Arc::new(reader.extract_embedded_tokenizer()?);
+        let tok_vocab = tokenizer.vocab_size();
+        if tok_vocab > 0 {
+            meta.vocab_size_unpadded = meta.vocab_size_unpadded.min(tok_vocab);
+        }
         let eos_token_id = match reader.metadata().get("tokenizer.ggml.eos_token_id") {
             Some(GgufValue::U32(v)) => *v,
             Some(GgufValue::I32(v)) if *v >= 0 => *v as u32,
@@ -1077,7 +1094,7 @@ impl Inkling2GgufEngine {
     #[allow(clippy::too_many_arguments)]
     fn run_layer(
         &self,
-        _slot: usize,
+        slot: usize,
         ip: usize,
         pos: usize,
         tau: f32,
@@ -1086,6 +1103,23 @@ impl Inkling2GgufEngine {
         loop_ctx: Option<(&[Vec<f32>], &LoopLayerWeights)>,
         state: &mut SlotKvConvState,
     ) -> CoreResult<Vec<f32>> {
+        let (out, _, _) =
+            self.run_layer_traced(slot, ip, pos, tau, cur, blocks_norm, loop_ctx, state)?;
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn run_layer_traced(
+        &self,
+        _slot: usize,
+        ip: usize,
+        pos: usize,
+        tau: f32,
+        cur: Vec<f32>,
+        blocks_norm: &mut Vec<Vec<f32>>,
+        loop_ctx: Option<(&[Vec<f32>], &LoopLayerWeights)>,
+        state: &mut SlotKvConvState,
+    ) -> CoreResult<(Vec<f32>, Vec<usize>, Vec<f32>)> {
         let layer = &self.layers[ip];
         let n_embd = self.meta.embedding_length;
         let eps = self.meta.rms_norm_eps;
@@ -1287,7 +1321,7 @@ impl Inkling2GgufEngine {
         for (d, &s) in ffn_out.iter_mut().zip(ffn_inp.iter()) {
             *d += s;
         }
-        Ok(ffn_out)
+        Ok((ffn_out, exp_ids, exp_weights))
     }
 
     fn run_moe_experts(
@@ -1652,6 +1686,13 @@ impl Inkling2GgufEngine {
         Ok(enc)
     }
 }
+
+#[path = "inkling2_diy_ops.rs"]
+mod inkling2_diy_ops;
+pub use inkling2_diy_ops::{
+    Inkling2DiyCheckpoint, Inkling2LmHeadLora, Inkling2SlotRouterTrace,
+    parse_expert_mask_selection_file,
+};
 
 #[path = "inkling2_gguf_generate.rs"]
 mod inkling2_gguf_generate;

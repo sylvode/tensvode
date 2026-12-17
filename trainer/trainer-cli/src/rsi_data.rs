@@ -166,6 +166,7 @@ pub fn verify_dataset_manifest(
     let val = parse_json(&raw)?;
     let schema = val
         .get("schema_version")
+        .or_else(|| val.get("schema"))
         .and_then(RsiJson::as_str)
         .ok_or(CoreError::Config("manifest missing schema_version"))?;
     if schema != PRX_TRAJECTORY_SCHEMA_V1 {
@@ -173,6 +174,7 @@ pub fn verify_dataset_manifest(
     }
     let expected_sha = val
         .get("dataset_sha256")
+        .or_else(|| val.get("sha256_hex"))
         .and_then(RsiJson::as_str)
         .ok_or(CoreError::Config("manifest missing dataset_sha256"))?;
     if expected_sha != actual_dataset_sha256 {
@@ -232,6 +234,97 @@ pub fn ingest_prx_trajectory_jsonl(
                 continue;
             }
         };
+
+        // Support live `RealtimeTrajectoryTap` events (`schema: "prx-trajectory-v1"` + `rt_session_id` + `event_kind`).
+        if parsed.get("schema_version").is_none()
+            && parsed.get("schema").and_then(RsiJson::as_str) == Some(PRX_TRAJECTORY_SCHEMA_V1)
+            && let Some(rt_sid) = parsed
+                .get("rt_session_id")
+                .and_then(RsiJson::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            && let Some(event_kind) = parsed
+                .get("event_kind")
+                .and_then(RsiJson::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let turn_idx = parsed
+                .get("turn_index")
+                .and_then(RsiJson::as_f64)
+                .map_or(0_u64, |v| v as u64);
+            let ts_us = parsed
+                .get("ts_us")
+                .and_then(RsiJson::as_f64)
+                .map_or(0_u64, |v| v as u64);
+            let tok_cnt = parsed
+                .get("token_count")
+                .and_then(RsiJson::as_f64)
+                .map_or(0_u64, |v| v as u64);
+            let summary = parsed
+                .get("summary_redacted")
+                .and_then(RsiJson::as_str)
+                .unwrap_or("");
+            let sid = format!("{rt_sid}:t{turn_idx}:{event_kind}:{ts_us}");
+            if !seen_ids.insert(sid.clone()) {
+                quarantined.push(RecordIssue {
+                    line_number: line_no,
+                    sample_id: Some(sid),
+                    reason: "duplicate_sample_id".to_string(),
+                });
+                continue;
+            }
+            let rt_split = parsed
+                .get("split")
+                .and_then(RsiJson::as_str)
+                .unwrap_or("train");
+            if !is_training_split(rt_split) {
+                rejected.push(RecordIssue {
+                    line_number: line_no,
+                    sample_id: Some(sid),
+                    reason: "disallowed_split_for_training".to_string(),
+                });
+                continue;
+            }
+            train_groups.insert(rt_sid.to_string());
+            let messages = vec![
+                TrajectoryMessage {
+                    role: TrajectoryRole::User,
+                    content: if summary.is_empty() {
+                        format!("[realtime:{event_kind}]")
+                    } else {
+                        summary.to_string()
+                    },
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                TrajectoryMessage {
+                    role: TrajectoryRole::Assistant,
+                    content: format!("realtime_event={event_kind} token_count={tok_cnt}"),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ];
+            let content_sha256 = compute_messages_content_sha256(&messages);
+            provisional.push((
+                line_no,
+                PrxTrajectorySample {
+                    schema_version: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                    sample_id: sid,
+                    rollout_id: Some(format!("{rt_sid}:t{turn_idx}")),
+                    root_task: Some(format!("realtime_{event_kind}")),
+                    snapshot_id: None,
+                    repo_commit: None,
+                    patch_digest: None,
+                    content_sha256,
+                    task_family: format!("realtime_{event_kind}"),
+                    group_id: rt_sid.to_string(),
+                    split: rt_split.to_string(),
+                    messages,
+                },
+            ));
+            continue;
+        }
 
         let sample_id = parsed
             .get("sample_id")

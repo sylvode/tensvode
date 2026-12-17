@@ -628,7 +628,7 @@ pub fn build_graph_spec_for_artifact(
                 region_id: "prelude_region".to_string(),
                 kind: RegionKind::Sequence,
                 node_ids: vec!["prelude".to_string()],
-                state_ids: vec!["slot.0.kv".to_string()],
+                state_ids: vec!["prelude.kv".to_string(), "prelude.sconv".to_string()],
             });
             regions.push(RegionSpec {
                 region_id: "loop_region".to_string(),
@@ -657,14 +657,30 @@ pub fn build_graph_spec_for_artifact(
                 region_id: "coda_region".to_string(),
                 kind: RegionKind::Sequence,
                 node_ids: vec!["epilogue".to_string()],
-                state_ids: Vec::new(),
+                state_ids: vec!["coda.kv".to_string()],
             });
 
-            // Explicit per-slot state members (`F17`: KV, PosTable, 4 short-convs)
+            // Explicit per-slot state members (`F17`: prelude, loop_core, coda KV + short-convs)
+            states.push(StateSpec {
+                state_id: "prelude.kv".to_string(),
+                kind: StateKind::SlidingRingKv { window: swa_window },
+                slot_index: 0,
+                readers: vec!["prelude".to_string()],
+                writers: vec!["prelude".to_string()],
+                rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
+            });
+            states.push(StateSpec {
+                state_id: "prelude.sconv".to_string(),
+                kind: StateKind::ShortConv { taps: conv_taps },
+                slot_index: 1,
+                readers: vec!["prelude".to_string()],
+                writers: vec!["prelude".to_string()],
+                rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
+            });
             states.push(StateSpec {
                 state_id: "slot.0.kv".to_string(),
                 kind: StateKind::SlidingRingKv { window: swa_window },
-                slot_index: 0,
+                slot_index: 2,
                 readers: vec!["loop_core".to_string()],
                 writers: vec!["loop_core".to_string()],
                 rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
@@ -672,7 +688,7 @@ pub fn build_graph_spec_for_artifact(
             states.push(StateSpec {
                 state_id: "slot.0.pos".to_string(),
                 kind: StateKind::PosTable,
-                slot_index: 1,
+                slot_index: 3,
                 readers: vec!["loop_core".to_string()],
                 writers: vec!["loop_core".to_string()],
                 rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
@@ -681,12 +697,20 @@ pub fn build_graph_spec_for_artifact(
                 states.push(StateSpec {
                     state_id: format!("slot.0.sconv_{ch}"),
                     kind: StateKind::ShortConv { taps: conv_taps },
-                    slot_index: 2 + c_idx,
+                    slot_index: 4 + c_idx,
                     readers: vec!["loop_core".to_string()],
                     writers: vec!["loop_core".to_string()],
                     rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
                 });
             }
+            states.push(StateSpec {
+                state_id: "coda.kv".to_string(),
+                kind: StateKind::SlidingRingKv { window: swa_window },
+                slot_index: 8,
+                readers: vec!["epilogue".to_string()],
+                writers: vec!["epilogue".to_string()],
+                rollback_strategy: RollbackStrategy::TwoPhaseShadowBuffer,
+            });
         }
         ComposeFamilyId::Qwen4Production => {
             outputs.insert(

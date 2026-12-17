@@ -1000,9 +1000,9 @@ kernel void tv_dsp_markov_rnn_update(
     if (gid >= p.rank) { return; }
     float prev_s = (p.draft_idx == 0u) ? 0.0f : State[gid];
     float gate = tv_sigmoid(JointOut[gid]);
-    float cand = tanh(JointOut[p.rank + gid]);
+    float cand = tv_safe_tanh(JointOut[p.rank + gid]);
     State[gid] = fma(gate, prev_s - cand, cand);
-    MarkovOut[gid] = tanh(JointOut[2u * p.rank + gid]);
+    MarkovOut[gid] = tv_safe_tanh(JointOut[2u * p.rank + gid]);
 }
 
 // 13) Fused Q8_0 markov_w2 @ markov + w2_bias + BaseLogitsF16[draft_idx] + Stage-1 Argmax!

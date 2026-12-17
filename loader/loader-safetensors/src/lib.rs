@@ -42,7 +42,7 @@ fn map_official_dtype(dt: safetensors::Dtype) -> CoreResult<DType> {
         safetensors::Dtype::BF16 => Ok(DType::BF16),
         safetensors::Dtype::F8_E4M3 => Ok(DType::FP8E4M3),
         safetensors::Dtype::F8_E5M2 => Ok(DType::FP8E5M2),
-        safetensors::Dtype::I8 => Ok(DType::INT8),
+        safetensors::Dtype::I8 | safetensors::Dtype::U8 => Ok(DType::INT8),
         safetensors::Dtype::I32 => Ok(DType::INT32),
         _ => Err(CoreError::ArtifactCorrupted(
             "unsupported official SafeTensors dtype",
@@ -576,13 +576,17 @@ impl<'a> StrictHeaderJsonParser<'a> {
             "SafeTensors tensor missing data_offsets field",
         ))?;
 
-        let scalar_dtype = DType::from_safetensors_code(&wire_dtype_code).ok_or_else(|| {
-            CoreError::quant(
-                QuantErrorCode::UnknownFormat,
-                "loader-safetensors",
-                format!("unsupported SafeTensors wire dtype `{wire_dtype_code}`"),
-            )
-        })?;
+        let scalar_dtype = if wire_dtype_code == "U8" {
+            DType::INT8
+        } else {
+            DType::from_safetensors_code(&wire_dtype_code).ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::UnknownFormat,
+                    "loader-safetensors",
+                    format!("unsupported SafeTensors wire dtype `{wire_dtype_code}`"),
+                )
+            })?
+        };
         let numel = shape
             .iter()
             .copied()

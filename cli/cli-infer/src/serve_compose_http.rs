@@ -414,6 +414,14 @@ fn handle_status(stream: &mut TcpStream, state: &ServerState, staged_token: Opti
         DocValue::Str(status.active_snapshot_id),
     );
     m.insert(
+        "base_content_sha256".to_string(),
+        DocValue::Str(state.compose_hotswap.base_content_sha256.clone()),
+    );
+    m.insert(
+        "base_overlay_sha256".to_string(),
+        DocValue::Str(state.compose_hotswap.base_overlay_sha256.clone()),
+    );
+    m.insert(
         "effective_backend".to_string(),
         DocValue::Str(state.active_payload().backend.backend_label().to_string()),
     );

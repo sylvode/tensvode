@@ -503,6 +503,37 @@ impl CudaResidentInkling2Driver {
         Ok(logits)
     }
 
+    pub(crate) fn step_logits_and_hidden(
+        &self,
+        _token_id: u32,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        Err(CoreError::Unsupported(
+            "Inkling2 step_logits_and_hidden requires Metal resident session",
+        ))
+    }
+
+    pub(crate) fn apply_expert_keep_mask(
+        &self,
+        _layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,
+    ) -> CoreResult<()> {
+        Err(CoreError::Unsupported(
+            "apply_expert_keep_mask not yet enabled on CUDA Inkling2 resident engine",
+        ))
+    }
+
+    pub(crate) fn step_token_router_trace(
+        &self,
+        _token_id: u32,
+    ) -> CoreResult<Vec<crate::inkling2_gguf::Inkling2SlotRouterTrace>> {
+        Err(CoreError::Unsupported(
+            "step_token_router_trace not yet enabled on CUDA Inkling2 resident engine",
+        ))
+    }
+
+    pub(crate) fn dspark_stats(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
     pub(crate) fn speculative_step(
         &self,
         anchor_tok: u32,

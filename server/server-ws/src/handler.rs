@@ -511,8 +511,17 @@ fn handle_inbound_wire_frame(
                     .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
                 guard.ingest_video_frame(frame.clone(), now_us())
             };
-            if let Err(e) = res {
-                send_error_frame(writer, &e, frame.header.seq)?;
+            match res {
+                Ok(()) => {
+                    if let Err(e) =
+                        executor.on_video_frame_ingested(active_session_id, &frame.payload)
+                    {
+                        send_error_frame(writer, &e, frame.header.seq)?;
+                    }
+                }
+                Err(e) => {
+                    send_error_frame(writer, &e, frame.header.seq)?;
+                }
             }
             Ok(false)
         }

@@ -341,12 +341,16 @@ pub fn parse_moe_expert_tensor_layer(name: &str) -> Option<(usize, &str)> {
             | "ffn_gate_inp.bias"
             | "ffn_gate_exps.weight"
             | "ffn_gate_exps.bias"
+            | "ffn_gate_exps.scale"
             | "ffn_up_exps.weight"
             | "ffn_up_exps.bias"
+            | "ffn_up_exps.scale"
             | "ffn_down_exps.weight"
             | "ffn_down_exps.bias"
+            | "ffn_down_exps.scale"
             | "ffn_gate_up_exps.weight"
             | "ffn_gate_up_exps.bias"
+            | "ffn_gate_up_exps.scale"
             | "exp_probs_b.bias"
     );
     if is_expert_axis {
@@ -365,7 +369,7 @@ pub fn checked_expert_slab_span(
     expert_count: usize,
     expert_id: usize,
 ) -> CoreResult<(usize, u64)> {
-    if dims.len() < 2 || dims.last().copied() != Some(expert_count) || expert_count == 0 {
+    if dims.is_empty() || dims.last().copied() != Some(expert_count) || expert_count == 0 {
         return Err(CoreError::InvalidLayout(
             "MoE expert tensor last dimension mismatch with expert_count",
         ));
@@ -374,7 +378,13 @@ pub fn checked_expert_slab_span(
         return Err(CoreError::Config("expert_id out of range for slab span"));
     }
     let (blk_elems, _blk_bytes) = ggml_type_block_spec(ggml_type)?;
-    if dims[0] % blk_elems != 0 {
+    if dims.len() == 1 {
+        if blk_elems != 1 {
+            return Err(CoreError::InvalidLayout(
+                "1D MoE expert tensor must use scalar element dtype",
+            ));
+        }
+    } else if dims[0] % blk_elems != 0 {
         return Err(CoreError::InvalidLayout(
             "MoE expert tensor dim[0] is not aligned to GGML block_elements",
         ));

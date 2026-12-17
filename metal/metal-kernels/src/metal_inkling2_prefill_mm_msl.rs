@@ -542,8 +542,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
             if (m < rem && row < p.n_ff) {
                 float gg = gT[i] * exp_sc;
                 float uu = uT[i] * exp_sc;
-                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
-                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
+                float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg);
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu;
                 HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = half(ga * ua);
             }
         }
@@ -564,8 +564,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4_mm(
                     if (m < rem && row < p.n_ff) {
                         float gg = ep_g[idx] * exp_sc;
                         float uu = ep_u[idx] * exp_sc;
-                        float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
-                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
+                        float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg);
+                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu;
                         HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = half(ga * ua);
                     }
                 }
@@ -726,8 +726,8 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
             if (m < rem && row < p.n_ff) {
                 float gg = gT[i] * exp_sc;
                 float uu = uT[i] * exp_sc;
-                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
-                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
+                float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg);
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu;
                 HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = half(ga * ua);
             }
         }
@@ -748,8 +748,8 @@ kernel void tv_ink2p_moe_gate_up_q5_k_mm(
                     if (m < rem && row < p.n_ff) {
                         float gg = ep_g[idx] * exp_sc;
                         float uu = ep_u[idx] * exp_sc;
-                        float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg);
-                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu;
+                        float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg);
+                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu;
                         HiddenOut[ulong(tg_tok[m] * p.top_k + tg_slot[m]) * ulong(p.n_ff) + ulong(row)] = half(ga * ua);
                     }
                 }
@@ -1560,7 +1560,7 @@ kernel void tv_ink2p_loop_ctrl_apply64_f16(
                 ulong ci = ulong(m) * ulong(p.cur_tok_stride) + ulong(p.cur_off + row);
                 ulong mi_idx = ulong(m) * ulong(p.msg_tok_stride) + ulong(p.msg_off + row);
                 float cv = Cur[ci];
-                Cur[ci] = cv - tanh(fT[i]) * cv + tanh(gT[i]) * Msg[mi_idx];
+                Cur[ci] = cv - tv_safe_tanh(fT[i]) * cv + tv_safe_tanh(gT[i]) * Msg[mi_idx];
             }
         }
     }
@@ -1579,7 +1579,7 @@ kernel void tv_ink2p_loop_ctrl_apply64_f16(
                     ulong ci = ulong(m) * ulong(p.cur_tok_stride) + ulong(p.cur_off + row);
                     ulong mi_idx = ulong(m) * ulong(p.msg_tok_stride) + ulong(p.msg_off + row);
                     float cv = Cur[ci];
-                    Cur[ci] = cv - tanh(ep_f[idx]) * cv + tanh(ep_g[idx]) * Msg[mi_idx];
+                    Cur[ci] = cv - tv_safe_tanh(ep_f[idx]) * cv + tv_safe_tanh(ep_g[idx]) * Msg[mi_idx];
                 }
             }
             simdgroup_barrier(mem_flags::mem_threadgroup);

@@ -11,7 +11,8 @@ use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::TokenId;
 use tensvode_engine_builder::{
-    Qwen4ExpGgufEngine, Qwen4MemoryMode, StrictArtifactBinder, preflight_qwen4_gguf_strict,
+    Qwen4ExpGgufEngine, Qwen4MemoryMode, StrictArtifactBinder, is_inkling2_loop_gguf,
+    preflight_qwen4_gguf_strict,
 };
 use tensvode_model_ir::{canonical_doc_sha256, content_sha256_with_sidecar, sha256_hex};
 
@@ -1296,34 +1297,44 @@ pub fn verify_materialized_component_bundle(
         isolate_parent,
     )?;
 
-    // Strict independent artifact bind + Qwen4 reload verification.
+    // Strict independent artifact bind + Qwen4/Inkling2 reload verification.
     let bound = StrictArtifactBinder::new().bind_artifact_strict(bundle_dir)?;
-    let preflight = preflight_qwen4_gguf_strict(bundle_dir)?;
-    if preflight.expert_count != companions.validated_selection.target_experts {
-        return Err(CoreError::ArtifactCorrupted(
-            "isolated reload expert_count disagrees with companion manifests",
-        ));
-    }
-    let engine =
-        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(bundle_dir, Qwen4MemoryMode::FullResident)?;
-    let mut sess = engine.new_stateful_cpu_session()?;
-    let probe_tok = TokenId(if preflight.vocab_size > 1 { 1 } else { 0 });
-    let step = sess.step_token_observed(probe_tok, 0, true)?;
-    let logits = step
-        .lm_logits
-        .as_deref()
-        .ok_or(CoreError::ArtifactCorrupted(
-            "isolated reload missing logits",
-        ))?;
-    if logits.is_empty()
-        || !logits.iter().all(|v| v.is_finite())
-        || step.final_hidden.is_empty()
-        || !step.final_hidden.iter().all(|v| v.is_finite())
-    {
-        return Err(CoreError::NumericalFault(
-            "isolated reload produced empty or non-finite outputs",
-        ));
-    }
+    let verified_expert_count = if is_inkling2_loop_gguf(bundle_dir) {
+        crate::component_inkling2::verify_inkling2_bundle_reload(
+            bundle_dir,
+            companions.validated_selection.target_experts,
+        )?
+    } else {
+        let preflight = preflight_qwen4_gguf_strict(bundle_dir)?;
+        if preflight.expert_count != companions.validated_selection.target_experts {
+            return Err(CoreError::ArtifactCorrupted(
+                "isolated reload expert_count disagrees with companion manifests",
+            ));
+        }
+        let engine = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+            bundle_dir,
+            Qwen4MemoryMode::FullResident,
+        )?;
+        let mut sess = engine.new_stateful_cpu_session()?;
+        let probe_tok = TokenId(if preflight.vocab_size > 1 { 1 } else { 0 });
+        let step = sess.step_token_observed(probe_tok, 0, true)?;
+        let logits = step
+            .lm_logits
+            .as_deref()
+            .ok_or(CoreError::ArtifactCorrupted(
+                "isolated reload missing logits",
+            ))?;
+        if logits.is_empty()
+            || !logits.iter().all(|v| v.is_finite())
+            || step.final_hidden.is_empty()
+            || !step.final_hidden.iter().all(|v| v.is_finite())
+        {
+            return Err(CoreError::NumericalFault(
+                "isolated reload produced empty or non-finite outputs",
+            ));
+        }
+        preflight.expert_count
+    };
 
     // Bind weights + rewrite_manifest.json + surgery_map.json + component_manifest.json +
     // required_files + inverse_patch.json + removed_weights payload into `bundle_sha256` (`TV-05`).
@@ -1382,7 +1393,7 @@ pub fn verify_materialized_component_bundle(
     );
     rep.insert(
         "expert_count".to_string(),
-        DocValue::Int(preflight.expert_count as i64),
+        DocValue::Int(verified_expert_count as i64),
     );
     rep.insert(
         "inverse_mode".to_string(),
@@ -1455,31 +1466,40 @@ pub(crate) fn verify_staged_reconstructed_parent(
     shard_file_match_all: bool,
     shard_payload_shas: &[(String, String)],
 ) -> CoreResult<ReconstructedReloadVerification> {
-    let preflight = preflight_qwen4_gguf_strict(stage_dir)?;
-    if preflight.expert_count != orig_expert_count {
-        return Err(CoreError::ArtifactCorrupted(
-            "RECONSTRUCT_EXPERT_COUNT_MISMATCH: reloaded reconstructed GGUF expert_count != orig_expert_count",
-        ));
-    }
-    let engine =
-        Qwen4ExpGgufEngine::open_with_mode_strict_cpu(stage_dir, Qwen4MemoryMode::FullResident)?;
-    let mut sess = engine.new_stateful_cpu_session()?;
-    let probe_tok = TokenId(if preflight.vocab_size > 1 { 1 } else { 0 });
-    let step = sess.step_token_observed(probe_tok, 0, true)?;
-    let logits = step
-        .lm_logits
-        .as_deref()
-        .ok_or(CoreError::ArtifactCorrupted(
-            "reconstructed parent reload missing lm_logits",
-        ))?;
-    if logits.is_empty()
-        || !logits.iter().all(|v| v.is_finite())
-        || step.final_hidden.is_empty()
-        || !step.final_hidden.iter().all(|v| v.is_finite())
-    {
-        return Err(CoreError::NumericalFault(
-            "reconstructed parent reload produced empty or non-finite outputs",
-        ));
+    if is_inkling2_loop_gguf(stage_dir) {
+        let _ = crate::component_inkling2::verify_inkling2_bundle_reload(
+            stage_dir,
+            orig_expert_count,
+        )?;
+    } else {
+        let preflight = preflight_qwen4_gguf_strict(stage_dir)?;
+        if preflight.expert_count != orig_expert_count {
+            return Err(CoreError::ArtifactCorrupted(
+                "RECONSTRUCT_EXPERT_COUNT_MISMATCH: reloaded reconstructed GGUF expert_count != orig_expert_count",
+            ));
+        }
+        let engine = Qwen4ExpGgufEngine::open_with_mode_strict_cpu(
+            stage_dir,
+            Qwen4MemoryMode::FullResident,
+        )?;
+        let mut sess = engine.new_stateful_cpu_session()?;
+        let probe_tok = TokenId(if preflight.vocab_size > 1 { 1 } else { 0 });
+        let step = sess.step_token_observed(probe_tok, 0, true)?;
+        let logits = step
+            .lm_logits
+            .as_deref()
+            .ok_or(CoreError::ArtifactCorrupted(
+                "reconstructed parent reload missing lm_logits",
+            ))?;
+        if logits.is_empty()
+            || !logits.iter().all(|v| v.is_finite())
+            || step.final_hidden.is_empty()
+            || !step.final_hidden.iter().all(|v| v.is_finite())
+        {
+            return Err(CoreError::NumericalFault(
+                "reconstructed parent reload produced empty or non-finite outputs",
+            ));
+        }
     }
 
     let bound = StrictArtifactBinder::new().bind_artifact_strict(stage_dir)?;

@@ -22,6 +22,7 @@ impl MetalResidentInkling2Session {
         n_blocks: &mut usize,
         loop_layer: Option<&GpuInk2LoopLayer>,
         n_bank: usize,
+        record_router_trace: bool,
     ) {
         let layer = &self.layers[ip];
         let slot = &self.slots[slot_idx];
@@ -626,6 +627,25 @@ impl MetalResidentInkling2Session {
                 msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg128];
         }
         memory_barrier(encoder);
+        if record_router_trace {
+            let trace_off = slot_idx * self.cfg.n_expert_used;
+            self.encode_copy(
+                encoder,
+                &self.scratch.exp_ids,
+                0,
+                &self.scratch.router_trace_ids,
+                trace_off,
+                self.cfg.n_expert_used,
+            );
+            self.encode_copy(
+                encoder,
+                &self.scratch.exp_weights,
+                0,
+                &self.scratch.router_trace_weights,
+                trace_off,
+                self.cfg.n_expert_used,
+            );
+        }
 
         // Fused Gate+Up + SITU (2 rows/TG = 64 threads for high occupancy).
         let (gu_pso, gu_blocks) = match layer.ffn_gate_up_kind {

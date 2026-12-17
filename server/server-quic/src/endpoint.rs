@@ -314,9 +314,13 @@ async fn handle_native_quic_connection(
     // Spawn Channel 4: Per-Frame Client Uni Video Stream acceptor with STOP_CODE_STALE_FRAME (0x1001)
     let conn_uni = conn.clone();
     let actor_uni = Arc::clone(&actor);
+    let exec_uni = Arc::clone(&executor);
+    let sid_uni = active_sid.clone();
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let act = Arc::clone(&actor_uni);
+            let exec = Arc::clone(&exec_uni);
+            let sid = sid_uni.clone();
             tokio::spawn(async move {
                 let mut hdr_bytes = [0_u8; WIRE_HEADER_LEN];
                 if recv.read_exact(&mut hdr_bytes).await.is_err() {
@@ -344,9 +348,15 @@ async fn handle_native_quic_connection(
                     hdr.seq,
                     hdr.pts_us,
                     payload,
-                ) && let Ok(mut guard) = act.lock()
-                {
-                    let _ = guard.ingest_video_frame(wf, now_us());
+                ) {
+                    let payload_copy = wf.payload.clone();
+                    let ok = act
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut guard| guard.ingest_video_frame(wf, now_us()).is_ok());
+                    if ok {
+                        let _ = exec.on_video_frame_ingested(&sid, &payload_copy);
+                    }
                 }
             });
         }
@@ -471,9 +481,13 @@ async fn handle_webtransport_connection(
     // WebTransport Uni stream loop (skips client H3 Control Stream 0x00, handles WT Uni 0x54)
     let conn_uni = conn.clone();
     let actor_uni = Arc::clone(&actor);
+    let exec_uni = Arc::clone(&executor);
+    let sid_uni = sid_cur.clone();
     let uni_task = tokio::spawn(async move {
         while let Ok(mut recv) = conn_uni.accept_uni().await {
             let act = Arc::clone(&actor_uni);
+            let exec = Arc::clone(&exec_uni);
+            let sid = sid_uni.clone();
             tokio::spawn(async move {
                 let Ok(stream_type) = read_varint_async(&mut recv).await else {
                     return;
@@ -513,9 +527,15 @@ async fn handle_webtransport_connection(
                     hdr.seq,
                     hdr.pts_us,
                     payload,
-                ) && let Ok(mut guard) = act.lock()
-                {
-                    let _ = guard.ingest_video_frame(wf, now_us());
+                ) {
+                    let payload_copy = wf.payload.clone();
+                    let ok = act
+                        .lock()
+                        .ok()
+                        .is_some_and(|mut guard| guard.ingest_video_frame(wf, now_us()).is_ok());
+                    if ok {
+                        let _ = exec.on_video_frame_ingested(&sid, &payload_copy);
+                    }
                 }
             });
         }

@@ -8,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use tensvode_core_config::{DocValue, parse_json_doc};
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_builder::SupportedModelFamily;
 use tensvode_model_ir::{canonical_doc_sha256, sha256_hex};
 
@@ -1228,6 +1228,39 @@ pub(crate) fn validate_selection_against_parent_gguf(
             new_to_old.push(old_id);
         }
 
+        // Strict gate/up/down projection synchronization guard (`DIY03`, exit code 55).
+        for proj_key in ["gate_experts", "up_experts", "down_experts", "gate_up_experts"] {
+            if let Some(proj_val) = lv.get(proj_key) {
+                let proj_arr = proj_val.as_array().ok_or_else(|| {
+                    CoreError::quant(
+                        QuantErrorCode::ProjectionDesync,
+                        "component_safety.validate_selection",
+                        format!("layer {layer_idx} `{proj_key}` must be an expert ID array"),
+                    )
+                })?;
+                let mut proj_ids = Vec::with_capacity(proj_arr.len());
+                for item in proj_arr {
+                    let eid = item.as_usize().ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ProjectionDesync,
+                            "component_safety.validate_selection",
+                            format!("layer {layer_idx} `{proj_key}` contains invalid expert ID"),
+                        )
+                    })?;
+                    proj_ids.push(eid);
+                }
+                if proj_ids != new_to_old {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ProjectionDesync,
+                        "component_safety.validate_selection",
+                        format!(
+                            "layer {layer_idx} `{proj_key}` channel sequence disagrees with `new_to_old` (gate/up/down projection desync)"
+                        ),
+                    ));
+                }
+            }
+        }
+
         // Strict verification of explicit `old_to_new` inverse bijection!
         let old_to_new_val = lv.get("old_to_new").ok_or(CoreError::InvalidLayout(
             "MAP_NOT_BIJECTIVE: selection layer missing explicit old_to_new inverse mapping",
@@ -1571,7 +1604,11 @@ pub(crate) fn capabilities_for_family_format(
     format: &str,
 ) -> FamilyFormatCapabilities {
     let fmt = format.to_ascii_lowercase();
-    if family == SupportedModelFamily::Qwen4Exp && fmt == "gguf" {
+    if matches!(
+        family,
+        SupportedModelFamily::Qwen4Exp | SupportedModelFamily::Inkling2
+    ) && fmt == "gguf"
+    {
         return FamilyFormatCapabilities {
             profile_real_forward: true,
             select: true,

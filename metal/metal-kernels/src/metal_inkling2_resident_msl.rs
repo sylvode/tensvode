@@ -42,7 +42,15 @@ inline void ink2_decode_fp4x8(uint q, thread float4& wlo, thread float4& whi) {
 }
 
 inline float ink2_sigmoid(float x) {
-    return 1.0f / (1.0f + exp(-x));
+    return 1.0f / (1.0f + exp(clamp(-x, -80.0f, 80.0f)));
+}
+
+inline float ink2_safe_tanh(float x) {
+    return tanh(clamp(x, -20.0f, 20.0f));
+}
+
+inline float4 ink2_safe_tanh4(float4 x) {
+    return tanh(clamp(x, float4(-20.0f), float4(20.0f)));
 }
 
 inline void ink2_unpack_k4_scales(
@@ -977,7 +985,7 @@ kernel void tv_ink2_loop_ctrl_apply_f16(
     if (lane == 0u) {
         float cv = Cur[p.cur_off + row];
         float mv = Msg[p.msg_off + row];
-        Cur[p.cur_off + row] = cv - tanh(f_dot) * cv + tanh(g_dot) * mv;
+        Cur[p.cur_off + row] = cv - ink2_safe_tanh(f_dot) * cv + ink2_safe_tanh(g_dot) * mv;
     }
 }
 
@@ -1474,9 +1482,9 @@ kernel void tv_ink2_moe_gate_up_situ_nvfp4(
         float sc = ExpScales[eid];
         float g = gu.x * sc;
         float u = gu.y * sc;
-        float g_act = p.situ_beta * tanh(g / p.situ_beta) * ink2_sigmoid(g);
+        float g_act = p.situ_beta * ink2_safe_tanh(g / p.situ_beta) * ink2_sigmoid(g);
         float u_act = (p.situ_linear_beta > 0.0f)
-            ? (p.situ_linear_beta * tanh(u / p.situ_linear_beta))
+            ? (p.situ_linear_beta * ink2_safe_tanh(u / p.situ_linear_beta))
             : u;
         HiddenOut[ulong(slot) * ulong(p.n_ff) + ulong(row)] = g_act * u_act;
     }
@@ -1508,9 +1516,9 @@ kernel void tv_ink2_moe_gate_up_situ_q5_k(
         float sc = ExpScales[eid];
         float g = gu.x * sc;
         float u = gu.y * sc;
-        float g_act = p.situ_beta * tanh(g / p.situ_beta) * ink2_sigmoid(g);
+        float g_act = p.situ_beta * ink2_safe_tanh(g / p.situ_beta) * ink2_sigmoid(g);
         float u_act = (p.situ_linear_beta > 0.0f)
-            ? (p.situ_linear_beta * tanh(u / p.situ_linear_beta))
+            ? (p.situ_linear_beta * ink2_safe_tanh(u / p.situ_linear_beta))
             : u;
         HiddenOut[ulong(slot) * ulong(p.n_ff) + ulong(row)] = g_act * u_act;
     }
@@ -1681,10 +1689,10 @@ kernel void tv_ink2_lmhead_q8_0_softcap_argmax1(
             float v[4];
             if (p.softcap > 0.0f) {
                 float inv_sc = 1.0f / p.softcap;
-                v[0] = p.softcap * tanh(res.x * inv_sc);
-                v[1] = p.softcap * tanh(res.y * inv_sc);
-                v[2] = p.softcap * tanh(res.z * inv_sc);
-                v[3] = p.softcap * tanh(res.w * inv_sc);
+                v[0] = p.softcap * ink2_safe_tanh(res.x * inv_sc);
+                v[1] = p.softcap * ink2_safe_tanh(res.y * inv_sc);
+                v[2] = p.softcap * ink2_safe_tanh(res.z * inv_sc);
+                v[3] = p.softcap * ink2_safe_tanh(res.w * inv_sc);
             } else {
                 v[0] = res.x; v[1] = res.y; v[2] = res.z; v[3] = res.w;
             }
@@ -1698,7 +1706,7 @@ kernel void tv_ink2_lmhead_q8_0_softcap_argmax1(
             float raw = simd_sum(ink2_q8_0_row_dot_nosum(
                 X, W + ulong(row0 + k) * row_bytes, p.blocks, p.in_dim, lane));
             if (lane == 0u) {
-                float vk = (p.softcap > 0.0f) ? (p.softcap * tanh(raw / p.softcap)) : raw;
+                float vk = (p.softcap > 0.0f) ? (p.softcap * ink2_safe_tanh(raw / p.softcap)) : raw;
                 if (vk > best_v) { best_v = vk; best_i = row0 + k; }
             }
         }
@@ -1785,7 +1793,7 @@ kernel void tv_ink2_lmhead_q8_0_softcap_logits(
         if (lane == 0u) {
             if (p.softcap > 0.0f) {
                 float inv_sc = 1.0f / p.softcap;
-                res = p.softcap * tanh(res * inv_sc);
+                res = p.softcap * ink2_safe_tanh4(res * inv_sc);
             }
             *reinterpret_cast<device float4*>(OutLogits + row0) = res;
         }
@@ -1794,7 +1802,7 @@ kernel void tv_ink2_lmhead_q8_0_softcap_logits(
             float raw = simd_sum(ink2_q8_0_row_dot_nosum(
                 X, W + ulong(row0 + k) * row_bytes, p.blocks, p.in_dim, lane));
             if (lane == 0u) {
-                OutLogits[row0 + k] = (p.softcap > 0.0f) ? (p.softcap * tanh(raw / p.softcap)) : raw;
+                OutLogits[row0 + k] = (p.softcap > 0.0f) ? (p.softcap * ink2_safe_tanh(raw / p.softcap)) : raw;
             }
         }
     }

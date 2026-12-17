@@ -15,7 +15,8 @@ use tensvode_core_types::TokenId;
 use tensvode_engine_builder::{
     ArtifactReadiness, DomainStatus, ExpertLayerMask, FamilyAutoAdaptReport, Qwen4ExpGgufEngine,
     Qwen4MemoryMode, StreamingDomainProfiler, auto_adapt_model_path, inspect_artifact_strict,
-    inspect_model_path, is_qwen4exp_gguf, preflight_qwen4_gguf_strict, validate_qwen4_trace_counts,
+    inspect_model_path, is_inkling2_loop_gguf, is_qwen4exp_gguf, preflight_qwen4_gguf_strict,
+    validate_qwen4_trace_counts,
 };
 use tensvode_engine_plan::verify_graph;
 use tensvode_engine_sdk::{DiyActionEngine, DiyActionKind, DiyActionRequest};
@@ -145,6 +146,22 @@ fn run_component_profile(args: &[String]) -> CoreResult<String> {
 
     let (readiness, parent_digest, parent_bytes, missing) = inspect_for_diy(input)?;
     let is_qwen4 = is_qwen4exp_gguf(input_path);
+    let is_inkling2 = is_inkling2_loop_gguf(input_path);
+
+    if is_inkling2 {
+        return crate::component_inkling2::run_inkling2_moe_profile(
+            input,
+            split_path,
+            &split_doc,
+            &data_domain,
+            &declared_domains,
+            readiness,
+            parent_digest,
+            parent_bytes,
+            missing,
+            out_path,
+        );
+    }
 
     if !is_qwen4 {
         let adapt = auto_adapt_model_path(input_path)?;
@@ -1274,9 +1291,11 @@ pub(crate) fn materialize_component_internal(
     let input_path = Path::new(input);
     let out_p = Path::new(out_dir);
 
-    if !is_qwen4exp_gguf(input_path) {
+    let is_qwen4 = is_qwen4exp_gguf(input_path);
+    let is_inkling2 = is_inkling2_loop_gguf(input_path);
+    if !is_qwen4 && !is_inkling2 {
         return Err(CoreError::Unsupported(
-            "physical MoE materialize currently supports verified Qwen4 GGUF artifacts",
+            "physical MoE materialize currently supports verified Qwen4 and Inkling2 GGUF artifacts",
         ));
     }
 
@@ -1389,20 +1408,30 @@ pub(crate) fn materialize_component_internal(
             rewrite_summary.removed_weights_sha256.as_deref(),
         )?;
     }
-    // 2. Strict Qwen4 preflight check.
-    let child_preflight = preflight_qwen4_gguf_strict(stage.path())?;
-    if child_preflight.expert_count != validated.target_experts {
-        return Err(CoreError::ArtifactCorrupted(
-            "materialized child GGUF expert_count mismatch after reload",
-        ));
-    }
-    // 3. Layer-by-layer parity against logically masked parent using stateful CPU sessions!
-    verify_staged_child_logical_parity(
-        input_path,
-        stage.path(),
-        &validated.layer_maps,
-        child_preflight.vocab_size,
-    )?;
+    // 2. Strict family preflight + logical-mask vs physical-child parity check!
+    let new_expert_count = if is_inkling2 {
+        crate::component_inkling2::verify_inkling2_staged_child_logical_parity(
+            input_path,
+            stage.path(),
+            &validated.layer_maps,
+            validated.target_experts,
+        )?;
+        validated.target_experts
+    } else {
+        let child_preflight = preflight_qwen4_gguf_strict(stage.path())?;
+        if child_preflight.expert_count != validated.target_experts {
+            return Err(CoreError::ArtifactCorrupted(
+                "materialized child GGUF expert_count mismatch after reload",
+            ));
+        }
+        verify_staged_child_logical_parity(
+            input_path,
+            stage.path(),
+            &validated.layer_maps,
+            child_preflight.vocab_size,
+        )?;
+        child_preflight.expert_count
+    };
 
     // TV-01: Atomically publish verified staged bundle (rejects non-empty target directories!).
     stage.publish_atomic(out_p)?;
@@ -1430,7 +1459,7 @@ pub(crate) fn materialize_component_internal(
     out.insert("logical_parity_verified".to_string(), DocValue::Bool(true));
     out.insert(
         "new_expert_count".to_string(),
-        DocValue::Int(child_preflight.expert_count as i64),
+        DocValue::Int(new_expert_count as i64),
     );
     out.insert(
         "parent_digest".to_string(),

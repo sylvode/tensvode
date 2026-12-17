@@ -619,7 +619,7 @@ kernel void tv_ink2v_loop_ctrl_apply_f16(
                 ulong ci = ulong(M_IDX) * ulong(p.cur_tok_stride) + ulong(p.cur_off + row); \
                 ulong mi = ulong(M_IDX) * ulong(p.msg_tok_stride) + ulong(p.msg_off + row); \
                 float cv = Cur[ci]; \
-                Cur[ci] = cv - tanh(fd) * cv + tanh(gd) * Msg[mi]; \
+                Cur[ci] = cv - tv_safe_tanh(fd) * cv + tv_safe_tanh(gd) * Msg[mi]; \
             } \
         }
     INK2V_APPLY_CTRL(0u, g0, f0)

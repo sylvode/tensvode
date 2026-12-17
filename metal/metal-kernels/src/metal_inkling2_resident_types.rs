@@ -53,6 +53,16 @@ impl Inkling2ResidentConfig {
     }
 }
 
+/// Per-slot observed MoE router dispatch captured during a real Inkling 2 forward step.
+#[derive(Clone, Debug)]
+pub struct Ink2SlotRouterTrace {
+    pub slot: usize,
+    pub physical_layer: usize,
+    pub pass: usize,
+    pub expert_ids: Vec<u32>,
+    pub expert_weights: Vec<f32>,
+}
+
 /// MoE expert slab quantization tag supported by `MetalResidentInkling2Session`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ink2MoeQuantKind {

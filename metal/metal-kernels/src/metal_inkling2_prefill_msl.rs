@@ -343,7 +343,7 @@ kernel void tv_ink2p_loop_ctrl_apply_f16(
                 ulong ci = ulong(m) * ulong(p.cur_tok_stride) + ulong(p.cur_off + row); \
                 ulong mi = ulong(m) * ulong(p.msg_tok_stride) + ulong(p.msg_off + row); \
                 float cv = Cur[ci]; \
-                Cur[ci] = cv - tanh(fd) * cv + tanh(gd) * Msg[mi]; \
+                Cur[ci] = cv - tv_safe_tanh(fd) * cv + tv_safe_tanh(gd) * Msg[mi]; \
             } \
         }
     INK2P_APPLY_CTRL(0u, g0, f0)
@@ -859,8 +859,8 @@ kernel void tv_ink2p_moe_gate_up_nvfp4(
             if (lane == 0u) { \
                 float gg = tg_gate[sg][K]; \
                 uint sl = ExpSlot[e_base + (K)]; \
-                float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu; \
                 HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = half(ga * ua); \
             } \
         }
@@ -972,8 +972,8 @@ kernel void tv_ink2p_moe_gate_up_q5_k(
                     if (lane == 0u) { \
                         float gg = tg_gate[sg][K]; \
                         uint sl = ExpSlot[e_base + (K)]; \
-                        float ga = p.situ_beta * tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
-                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tanh(uu / p.situ_linear_beta)) : uu; \
+                        float ga = p.situ_beta * tv_safe_tanh(gg / p.situ_beta) * tv_sigmoid(gg); \
+                        float ua = (p.situ_linear_beta > 0.0f) ? (p.situ_linear_beta * tv_safe_tanh(uu / p.situ_linear_beta)) : uu; \
                         HiddenOut[ulong((TOK) * p.top_k + sl) * ulong(p.n_ff) + ulong(row)] = half(ga * ua); \
                     } \
                 }

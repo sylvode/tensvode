@@ -4,8 +4,8 @@
 #![allow(dead_code)]
 
 pub use crate::metal_inkling2_resident_types::{
-    Ink2MoeQuantKind, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2LoopLayerUpload,
-    Inkling2ModelUpload, Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
+    Ink2MoeQuantKind, Ink2SlotRouterTrace, Inkling2HeaderUpload, Inkling2LayerUpload,
+    Inkling2LoopLayerUpload, Inkling2ModelUpload, Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS,
 };
 use crate::metal_inkling2_resident_types::{validate_header, validate_upload};
 
@@ -40,8 +40,9 @@ mod imp {
     use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
     use super::{
-        Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload, Inkling2ResidentConfig,
-        MAX_INK2_RES_BLOCKS, flash_decode, prefill, validate_header, validate_upload, verify,
+        Ink2SlotRouterTrace, Inkling2HeaderUpload, Inkling2LayerUpload, Inkling2ModelUpload,
+        Inkling2ResidentConfig, MAX_INK2_RES_BLOCKS, flash_decode, prefill, validate_header,
+        validate_upload, verify,
     };
 
     pub(super) type MtlPso = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -99,6 +100,8 @@ mod imp {
         pub(super) router_logits: MtlBuf, // [n_expert]
         pub(super) exp_ids: MtlBuf,
         pub(super) exp_weights: MtlBuf,
+        pub(super) router_trace_ids: MtlBuf,
+        pub(super) router_trace_weights: MtlBuf,
         pub(super) moe_hidden: MtlBuf,
         pub(super) dummy_f32: MtlBuf,
         pub(super) partial_vals: MtlBuf,
@@ -189,6 +192,7 @@ mod imp {
         pub(super) output_norm: MtlBuf,
         pub(super) output_res_query: MtlBuf,
         pub(super) layers: Vec<GpuInk2Layer>,
+        pub(super) orig_exp_probs_b: Vec<Option<Vec<f32>>>,
         pub(super) loop_layers: Vec<GpuInk2LoopLayer>,
         pub(super) slots: Vec<GpuInk2SlotState>,
         pub(super) scratch: GpuInk2Scratch,
@@ -285,8 +289,10 @@ mod imp {
             drop(header.output_weight_q8);
 
             let mut layers = Vec::with_capacity(cfg.block_count);
+            let mut orig_exp_probs_b = Vec::with_capacity(cfg.block_count);
             for i in 0..cfg.block_count {
                 let l = load_layer(i)?;
+                orig_exp_probs_b.push(l.exp_probs_b.clone());
                 let attn_qkv_inp_norm = if l.is_swa {
                     None
                 } else {
@@ -443,6 +449,8 @@ mod imp {
                 router_logits: alloc_f32(&device, cfg.n_expert)?,
                 exp_ids: alloc_bytes(&device, cfg.n_expert_used * 4)?,
                 exp_weights: alloc_f32(&device, cfg.n_expert_used)?,
+                router_trace_ids: alloc_bytes(&device, n_slots * cfg.n_expert_used * 4)?,
+                router_trace_weights: alloc_f32(&device, n_slots * cfg.n_expert_used)?,
                 moe_hidden: alloc_f32(&device, cfg.n_expert_used * cfg.n_ff_exp)?,
                 dummy_f32: alloc_f32(&device, 4)?,
                 partial_vals: alloc_f32(&device, lm_stage1_groups)?,
@@ -468,6 +476,7 @@ mod imp {
                 output_norm,
                 output_res_query,
                 layers,
+                orig_exp_probs_b,
                 loop_layers,
                 slots,
                 scratch,
@@ -518,6 +527,121 @@ mod imp {
 
         pub(crate) fn shared_device_mtl(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
             &self.device
+        }
+
+        /// Applies a logical per-layer expert keep mask by setting pruned experts' router
+        /// selection bias (`exp_probs_b`) to `-1e9` (idempotent against original biases).
+        pub fn apply_expert_keep_mask(
+            &mut self,
+            layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,
+        ) -> Result<(), String> {
+            let n_exp = self.cfg.n_expert;
+            let top_k = self.cfg.n_expert_used;
+            for (&ip, keep) in layer_keep_masks {
+                if ip >= self.layers.len() {
+                    return Err(format!("expert mask layer {ip} exceeds block_count"));
+                }
+                if keep.len() < top_k {
+                    return Err(format!(
+                        "layer {ip} surviving experts {} < top_k {}",
+                        keep.len(),
+                        top_k
+                    ));
+                }
+                let mut allowed = vec![false; n_exp];
+                for &eid in keep {
+                    if eid >= n_exp {
+                        return Err(format!("expert mask id {eid} >= n_expert {n_exp}"));
+                    }
+                    allowed[eid] = true;
+                }
+                let mut masked = self.orig_exp_probs_b[ip]
+                    .clone()
+                    .unwrap_or_else(|| vec![0.0_f32; n_exp]);
+                for (e, slot) in masked.iter_mut().enumerate() {
+                    if !allowed[e] {
+                        *slot = -1.0e9_f32;
+                    }
+                }
+                self.layers[ip].exp_probs_b = Some(upload_f32(&self.device, &masked)?);
+            }
+            self.reset_state();
+            Ok(())
+        }
+
+        /// Executes one token forward pass (skipping LM head) and captures observed top-K expert
+        /// IDs and routing weights across all effective slots (including all `loop_count` passes
+        /// of `loop_start..loop_end`).
+        pub fn step_token_router_trace(
+            &mut self,
+            token_id: u32,
+        ) -> Result<Vec<Ink2SlotRouterTrace>, String> {
+            if self.seq_pos >= self.cfg.max_seq_len {
+                return Err("Inkling2 session exceeded max_seq_len".to_string());
+            }
+            self.ensure_global_kv_capacity(self.seq_pos + 1)?;
+            let cmd_buf = self
+                .queue
+                .commandBuffer()
+                .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+            // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+            let encoder = encoder
+                .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+            self.encode_full_step_with_trace(&encoder, token_id, self.seq_pos, false, None, true);
+            self.seq_pos += 1;
+            // SAFETY: `encoder` is active.
+            unsafe {
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+
+            let n_slots = self.cfg.effective_layer_count();
+            let top_k = self.cfg.n_expert_used;
+            let total = n_slots * top_k;
+            let mut ids_flat = vec![0_u32; total];
+            let mut wts_flat = vec![0.0_f32; total];
+            // SAFETY: `StorageModeShared` buffers finished GPU write and hold `total` elements.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    self.scratch.router_trace_ids.contents().as_ptr().cast::<u32>(),
+                    ids_flat.as_mut_ptr(),
+                    total,
+                );
+                core::ptr::copy_nonoverlapping(
+                    self.scratch
+                        .router_trace_weights
+                        .contents()
+                        .as_ptr()
+                        .cast::<f32>(),
+                    wts_flat.as_mut_ptr(),
+                    total,
+                );
+            }
+            let n_phys = self.cfg.block_count;
+            let start = self.cfg.loop_start;
+            let core_len = self.cfg.loop_end - start;
+            let mut traces = Vec::with_capacity(n_slots);
+            for slot in 0..n_slots {
+                let (physical_layer, pass) = if slot < n_phys {
+                    (slot, 0)
+                } else {
+                    let rem = slot - n_phys;
+                    (start + rem % core_len, 1 + rem / core_len)
+                };
+                let base = slot * top_k;
+                traces.push(Ink2SlotRouterTrace {
+                    slot,
+                    physical_layer,
+                    pass,
+                    expert_ids: ids_flat[base..base + top_k].to_vec(),
+                    expert_weights: wts_flat[base..base + top_k].to_vec(),
+                });
+            }
+            Ok(traces)
         }
 
         /// Executes one token forward pass through all 48 effective layers + 200K LM head
@@ -1009,6 +1133,25 @@ mod imp {
             compute_argmax: bool,
             logits_dst: Option<&MtlBuf>,
         ) {
+            self.encode_full_step_with_trace(
+                encoder,
+                token_id,
+                pos,
+                compute_argmax,
+                logits_dst,
+                false,
+            );
+        }
+
+        pub(super) fn encode_full_step_with_trace(
+            &self,
+            encoder: &AnyObject,
+            token_id: u32,
+            pos: usize,
+            compute_argmax: bool,
+            logits_dst: Option<&MtlBuf>,
+            record_router_trace: bool,
+        ) {
             let n_embd = self.cfg.n_embd;
             let start = self.cfg.loop_start;
             let end = self.cfg.loop_end;
@@ -1055,7 +1198,17 @@ mod imp {
 
             let mut n_blocks = 0_usize;
             for ip in 0..start {
-                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0);
+                self.encode_layer(
+                    encoder,
+                    ip,
+                    ip,
+                    pos,
+                    tau,
+                    &mut n_blocks,
+                    None,
+                    0,
+                    record_router_trace,
+                );
             }
 
             // Save prelude state & blocks for multi-pass loop core.
@@ -1136,12 +1289,32 @@ mod imp {
                     } else {
                         Some(&self.loop_layers[ip - start])
                     };
-                    self.encode_layer(encoder, slot, ip, pos, tau, &mut n_blocks, ll, n_bank);
+                    self.encode_layer(
+                        encoder,
+                        slot,
+                        ip,
+                        pos,
+                        tau,
+                        &mut n_blocks,
+                        ll,
+                        n_bank,
+                        record_router_trace,
+                    );
                 }
             }
 
             for ip in end..n_phys {
-                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0);
+                self.encode_layer(
+                    encoder,
+                    ip,
+                    ip,
+                    pos,
+                    tau,
+                    &mut n_blocks,
+                    None,
+                    0,
+                    record_router_trace,
+                );
             }
 
             if !compute_argmax && logits_dst.is_none() {

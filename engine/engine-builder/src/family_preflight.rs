@@ -370,6 +370,12 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
         vec!["token_embd.weight"]
     } else if ctx.family == SupportedModelFamily::NemotronH {
         vec!["backbone.embeddings.weight", "model.embed_tokens.weight"]
+    } else if ctx.family == SupportedModelFamily::Inkling2 {
+        vec![
+            "model.llm.embed.weight",
+            "model.embed_tokens.weight",
+            "embed_tokens.weight",
+        ]
     } else {
         vec![
             "model.embed_tokens.weight",
@@ -438,6 +444,12 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
                 "backbone.norm_f.weight".to_string(),
                 "model.norm.weight".to_string(),
             ]
+        } else if ctx.family == SupportedModelFamily::Inkling2 {
+            vec![
+                "model.llm.norm.weight".to_string(),
+                "model.norm.weight".to_string(),
+                "norm.weight".to_string(),
+            ]
         } else {
             vec![
                 "model.norm.weight".to_string(),
@@ -458,6 +470,8 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
     // 3. Global LM head check (respecting legitimate tied embeddings!).
     let lm_candidates: &[&str] = if ctx.is_gguf {
         &["output.weight"]
+    } else if ctx.family == SupportedModelFamily::Inkling2 {
+        &["model.llm.unembed.weight", "lm_head.weight", "output.weight"]
     } else {
         &["lm_head.weight", "output.weight"]
     };
@@ -787,6 +801,144 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
                         "ffn_norm",
                         &mut out.missing_tensors,
                     );
+                } else if tmap
+                    .contains_key(format!("model.llm.layers.{l}.attn.wq_du.weight").as_str())
+                {
+                    let is_full_sep = tmap
+                        .contains_key(format!("model.llm.layers.{l}.q_input_norm.weight").as_str());
+                    if is_full_sep {
+                        for n in [
+                            "q_input_norm.weight",
+                            "k_input_norm.weight",
+                            "v_input_norm.weight",
+                        ] {
+                            let _ = check_1d_norm(
+                                &tmap,
+                                &[format!("model.llm.layers.{l}.{n}")],
+                                ctx.hidden_size,
+                                &scope,
+                                n,
+                                &mut out.missing_tensors,
+                            );
+                        }
+                    } else {
+                        let _ = check_1d_norm(
+                            &tmap,
+                            &[format!("model.llm.layers.{l}.attn_norm.weight")],
+                            ctx.hidden_size,
+                            &scope,
+                            "attn_norm",
+                            &mut out.missing_tensors,
+                        );
+                    }
+                    let _ = check_1d_norm(
+                        &tmap,
+                        &[format!("model.llm.layers.{l}.mlp_norm.weight")],
+                        ctx.hidden_size,
+                        &scope,
+                        "mlp_norm",
+                        &mut out.missing_tensors,
+                    );
+                    let q_ok = check_2d_proj(
+                        &tmap,
+                        &format!("model.llm.layers.{l}.attn.wq_du.weight"),
+                        false,
+                        Some(ctx.hidden_size),
+                        None,
+                        &scope,
+                        "attention.q",
+                        &mut out.missing_tensors,
+                    )
+                    .is_some();
+                    let k_ok = check_2d_proj(
+                        &tmap,
+                        &format!("model.llm.layers.{l}.attn.wk_dv.weight"),
+                        false,
+                        Some(ctx.hidden_size),
+                        None,
+                        &scope,
+                        "attention.k",
+                        &mut out.missing_tensors,
+                    )
+                    .is_some();
+                    let v_ok = check_2d_proj(
+                        &tmap,
+                        &format!("model.llm.layers.{l}.attn.wv_dv.weight"),
+                        false,
+                        Some(ctx.hidden_size),
+                        None,
+                        &scope,
+                        "attention.v",
+                        &mut out.missing_tensors,
+                    )
+                    .is_some();
+                    let o_ok = check_2d_proj(
+                        &tmap,
+                        &format!("model.llm.layers.{l}.attn.wo_ud.weight"),
+                        false,
+                        None,
+                        Some(ctx.hidden_size),
+                        &scope,
+                        "attention.o",
+                        &mut out.missing_tensors,
+                    )
+                    .is_some();
+                    if q_ok && k_ok && v_ok && o_ok {
+                        gqa_layers.insert(l);
+                    }
+                    let router_ok = check_2d_proj(
+                        &tmap,
+                        &format!("model.llm.layers.{l}.mlp.gate.weight"),
+                        false,
+                        Some(ctx.hidden_size),
+                        Some(ctx.num_experts),
+                        &scope,
+                        "moe.router",
+                        &mut out.missing_tensors,
+                    )
+                    .is_some();
+                    let mut exp_ok = true;
+                    let mut exp_cnt = 0_usize;
+                    for suffix in ["w13_weight", "w2_weight"] {
+                        let tname = format!("model.llm.layers.{l}.mlp.experts.{suffix}");
+                        match tmap.get(tname.as_str()) {
+                            Some(t)
+                                if t.shape.len() == 3
+                                    && (ctx.num_experts == 0
+                                        || t.shape[0] == ctx.num_experts) =>
+                            {
+                                exp_cnt += 1;
+                            }
+                            Some(t) => {
+                                push_missing(
+                                    &mut out.missing_tensors,
+                                    &scope,
+                                    "moe.experts",
+                                    &tname,
+                                    &format!(
+                                        "expected 3D [{} , ..], got {:?}",
+                                        ctx.num_experts, t.shape
+                                    ),
+                                );
+                                exp_ok = false;
+                            }
+                            None => {
+                                push_missing(
+                                    &mut out.missing_tensors,
+                                    &scope,
+                                    "moe.experts",
+                                    &tname,
+                                    "missing",
+                                );
+                                exp_ok = false;
+                            }
+                        }
+                    }
+                    out.detected_expert_tensors += exp_cnt;
+                    if router_ok && exp_ok {
+                        router_layers.insert(l);
+                    }
+                    continue;
                 } else {
                     validate_standard_norms(
                         &tmap,

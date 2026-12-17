@@ -74,6 +74,14 @@ impl ServeBackend {
         }
     }
 
+    /// Returns a borrowed reference to the resident `Inkling2GgufEngine` when mounted.
+    pub(crate) fn inkling2_engine(&self) -> Option<&Inkling2GgufEngine> {
+        match self {
+            Self::Inkling2(engine) => Some(engine.as_ref()),
+            _ => None,
+        }
+    }
+
     /// Counts prompt tokens for KV admission control (`TV-25`) and `/v1/messages/count_tokens`.
     /// Uses the loaded model's exact embedded tokenizer when available, falling back to the
     /// conservative upper bound `prompt.len().max(1)` (exact for Tier0 byte-level tokenization).
@@ -894,6 +902,16 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
                     out.restored_prefix,
                 );
                 out
+            }
+            Err(e @ CoreError::Config(_)) => {
+                write_json_error(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &e.to_string(),
+                    "invalid_request_error",
+                );
+                return;
             }
             Err(e) => {
                 write_json_error(

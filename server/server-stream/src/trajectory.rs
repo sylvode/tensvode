@@ -184,6 +184,20 @@ impl RealtimeTrajectoryTap {
                                     hasher.update(raw);
                                     record_count = record_count.saturating_add(1);
                                     bytes_written = bytes_written.saturating_add(raw.len() as u64);
+                                    // Refresh SHA-256 manifest incrementally on the background I/O thread
+                                    // so live consumers (`tv-train ingest --manifest`) see a consistent digest.
+                                    let snap_hex = hex_lower(&hasher.clone().finalize());
+                                    let snap_manifest = TrajectoryDatasetManifest {
+                                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                                        jsonl_path: out_path_clone.display().to_string(),
+                                        record_count,
+                                        dropped_records: dropped_clone.load(Ordering::Acquire),
+                                        bytes_written,
+                                        sha256_hex: snap_hex,
+                                    };
+                                    if let Ok(mj) = serde_json::to_string_pretty(&snap_manifest) {
+                                        let _ = fs::write(&manifest_path_clone, mj.as_bytes());
+                                    }
                                 }
                             }
                         }

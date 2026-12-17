@@ -16,8 +16,9 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 use tensvode_core_types::TokenId;
 use tensvode_engine_builder::{
     ArtifactReadiness, PortableScalarBackend, Qwen4ExpGgufEngine, Qwen4MemoryMode,
-    StrictArtifactBinder, auto_adapt_model_path, inspect_model_path, is_qwen4exp_gguf,
-    preflight_qwen4_gguf_strict, supported_families_to_canonical_json, validate_qwen4_trace_counts,
+    StrictArtifactBinder, auto_adapt_model_path, inspect_model_path, is_inkling2_loop_gguf,
+    is_qwen4exp_gguf, preflight_qwen4_gguf_strict, supported_families_to_canonical_json,
+    validate_qwen4_trace_counts,
 };
 use tensvode_engine_plan::{
     CompileOptions, CpuGraphPlanExecutor, ZeroInitWritebackRuntime, apply_patch_set,
@@ -205,7 +206,7 @@ fn load_spec_from_manifest(
     }
     let model = validate_manifest_fields(&doc)?;
     let (idx, base_graph) = inspect_model_path(model, env)?;
-    if idx.format != "builtin_tier0" {
+    if idx.format != "builtin_tier0" && !is_inkling2_loop_gguf(Path::new(model)) {
         return Err(CoreError::Config(
             "external models are inspect-only until weight binding is supported",
         ));

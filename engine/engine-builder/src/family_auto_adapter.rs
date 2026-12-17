@@ -931,6 +931,7 @@ fn auto_adapt_hf_dir(dir: &Path) -> CoreResult<FamilyAutoAdaptReport> {
         family = SupportedModelFamily::NemotronH;
     }
     let ctx = gu("max_position_embeddings")
+        .or_else(|| gu("model_max_length"))
         .or_else(|| gu("max_sequence_length"))
         .or_else(|| gu("context_length"))
         .or(inspect.declared_context_len)

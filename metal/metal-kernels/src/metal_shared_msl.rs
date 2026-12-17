@@ -59,11 +59,15 @@ constant float TV_UE4M3_LUT[256] = {
 };
 
 inline float tv_sigmoid(float x) {
-    return 1.0f / (1.0f + exp(-x));
+    return 1.0f / (1.0f + exp(clamp(-x, -80.0f, 80.0f)));
+}
+
+inline float tv_safe_tanh(float x) {
+    return tanh(clamp(x, -20.0f, 20.0f));
 }
 
 inline float tv_silu(float x) {
-    return x / (1.0f + exp(-x));
+    return x / (1.0f + exp(clamp(-x, -80.0f, 80.0f)));
 }
 
 // Vectorized 8-element Q8_0 dot product (pre-scaled weight float4 pairs).
