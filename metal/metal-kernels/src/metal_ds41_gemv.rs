@@ -634,24 +634,35 @@ pub enum Ds41ResidentLinearRef<'a> {
         rows: usize,
         cols: usize,
     },
+    /// Zero-LUT 4D implicit lattice SWAR (`tv.ds_ih4_swar_v1`, `0.5..=4.5 bpw`).
+    Ih4Swar {
+        swar_words: &'a Ds41SharedBuffer,
+        scales: &'a Ds41SharedBuffer,
+        rows: usize,
+        cols: usize,
+        group_size: usize,
+        bits_per_4: u8,
+    },
 }
 
 impl Ds41ResidentLinearRef<'_> {
     #[must_use]
     pub const fn rows(&self) -> usize {
         match self {
-            Self::Fp8Block32 { rows, .. } | Self::Mxfp4 { rows, .. } | Self::Bf16 { rows, .. } => {
-                *rows
-            }
+            Self::Fp8Block32 { rows, .. }
+            | Self::Mxfp4 { rows, .. }
+            | Self::Bf16 { rows, .. }
+            | Self::Ih4Swar { rows, .. } => *rows,
         }
     }
 
     #[must_use]
     pub const fn cols(&self) -> usize {
         match self {
-            Self::Fp8Block32 { cols, .. } | Self::Mxfp4 { cols, .. } | Self::Bf16 { cols, .. } => {
-                *cols
-            }
+            Self::Fp8Block32 { cols, .. }
+            | Self::Mxfp4 { cols, .. }
+            | Self::Bf16 { cols, .. }
+            | Self::Ih4Swar { cols, .. } => *cols,
         }
     }
 
@@ -670,11 +681,55 @@ pub struct Ds41ResidentExpertRef<'a> {
     pub route_weight: f32,
 }
 
+/// Resident GPU arguments for one layer's full pipelined
+/// `HC_attn -> QKV -> RoPE -> KV write -> SparseAttn64H -> wo_ab -> HC_post -> HC_ffn -> Gate+TopK`.
+pub struct Ds41PipeLayerAttnArgs<'a> {
+    pub hc_attn_fn_w: &'a Ds41SharedBuffer,
+    pub hc_attn_base: [f32; 24],
+    pub hc_attn_scale: [f32; 3],
+    pub attn_norm: &'a Ds41SharedBuffer,
+    pub wq_a: Ds41ResidentLinearRef<'a>,
+    pub q_norm: &'a Ds41SharedBuffer,
+    pub wq_b: Ds41ResidentLinearRef<'a>,
+    pub wkv: Ds41ResidentLinearRef<'a>,
+    pub kv_norm: &'a Ds41SharedBuffer,
+    pub window_kv: &'a Ds41SharedBuffer,
+    pub window_slot: usize,
+    pub win_valid: usize,
+    pub comp_packed: Option<&'a Ds41SharedBuffer>,
+    pub comp_scales: Option<&'a Ds41SharedBuffer>,
+    pub comp_idxs: &'a [i32],
+    pub comp_offset: i32,
+    pub comp_len: usize,
+    pub attn_sink: &'a Ds41SharedBuffer,
+    pub rope_sincos: &'a [(f32, f32)],
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub wo_a: Ds41ResidentLinearRef<'a>,
+    pub o_groups: usize,
+    pub o_rank: usize,
+    pub group_in: usize,
+    pub wo_b: Ds41ResidentLinearRef<'a>,
+    pub hc_ffn_fn_w: &'a Ds41SharedBuffer,
+    pub hc_ffn_base: [f32; 24],
+    pub hc_ffn_scale: [f32; 3],
+    pub ffn_norm: &'a Ds41SharedBuffer,
+    pub gate_weight: Ds41ResidentLinearRef<'a>,
+    pub gate_bias: &'a Ds41SharedBuffer,
+    pub n_experts: usize,
+    pub top_k: usize,
+    pub gate_inv_temp: f32,
+    pub routed_scaling: f32,
+    pub scoring_mode: u32,
+    pub norm_topk_prob: bool,
+    pub rms_eps: f64,
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
 mod imp {
     use core::ffi::c_void;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     use objc2::msg_send;
     use objc2::rc::Retained;
@@ -685,7 +740,11 @@ mod imp {
     };
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    use super::{Ds41ResidentExpertRef, Ds41ResidentLinearRef, MSL_DS41_REAL_GEMV_SOURCE};
+    use super::{
+        Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+        MSL_DS41_REAL_GEMV_SOURCE,
+    };
+    use crate::metal_ds41_pipe_msl::MSL_DS41_PHASE2_KERNELS;
     use crate::metal_gpu_exec::imp::{
         MtlSize, alloc_shared_buffer, check_command_buffer_status, compile_library,
         create_shared_f32_buffer, create_shared_u8_buffer, create_shared_u16_buffer,
@@ -786,6 +845,111 @@ mod imp {
         ihd: u32,
     }
 
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41Ih4Params {
+        rows: u32,
+        cols: u32,
+        group_size: u32,
+        bits_per_4: u32,
+        words_per_row: u32,
+        groups_per_row: u32,
+        round_bf16: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41WoAIh4Params {
+        o_groups: u32,
+        o_rank: u32,
+        group_in: u32,
+        group_size: u32,
+        bits_per_4: u32,
+        words_per_row: u32,
+        groups_per_row: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41HcDotParams {
+        flat_len: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41HcSinkhornParams {
+        base: [f32; 24],
+        scale: [f32; 3],
+        _pad: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41HcPreNormParams {
+        dim: u32,
+        eps: f32,
+        pre_offset: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41HcPostParams {
+        dim: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41RopeHeadsParams {
+        n_heads: u32,
+        head_dim: u32,
+        half_rd: u32,
+        inverse: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41KvWriteParams {
+        head_dim: u32,
+        half_rd: u32,
+        slot_idx: u32,
+        eps: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41SparseAttnParams {
+        n_heads: u32,
+        head_dim: u32,
+        win_valid: u32,
+        n_comp: u32,
+        comp_offset: i32,
+        comp_len: u32,
+        half_rd: u32,
+        scale: f32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41GateTopkParams {
+        n_experts: u32,
+        top_k: u32,
+        inv_temp: f32,
+        routed_scaling: f32,
+        scoring_mode: u32,
+        norm_topk_prob: u32,
+        _pad0: u32,
+        _pad1: u32,
+    }
+
     struct ScratchSlot {
         buf: Retained<ProtocolObject<dyn MTLBuffer>>,
         cap_bytes: usize,
@@ -827,6 +991,19 @@ mod imp {
         idx_q: Option<ScratchSlot>,
         idx_w: Option<ScratchSlot>,
         idx_scores: Option<ScratchSlot>,
+        pipe_h4_a: Option<ScratchSlot>,
+        pipe_h4_b: Option<ScratchSlot>,
+        pipe_m: Option<ScratchSlot>,
+        pipe_attn_coeffs: Option<ScratchSlot>,
+        pipe_ffn_coeffs: Option<ScratchSlot>,
+        pipe_sincos: Option<ScratchSlot>,
+        pipe_comp_idxs: Option<ScratchSlot>,
+        pipe_o_flat: Option<ScratchSlot>,
+        pipe_o_flat_q: Option<ScratchSlot>,
+        pipe_gate_raw: Option<ScratchSlot>,
+        pipe_route_ids: Option<ScratchSlot>,
+        pipe_route_w: Option<ScratchSlot>,
+        pipe_dummy: Option<ScratchSlot>,
     }
 
     impl Ds41MetalScratch {
@@ -847,6 +1024,19 @@ mod imp {
                 idx_q: None,
                 idx_w: None,
                 idx_scores: None,
+                pipe_h4_a: None,
+                pipe_h4_b: None,
+                pipe_m: None,
+                pipe_attn_coeffs: None,
+                pipe_ffn_coeffs: None,
+                pipe_sincos: None,
+                pipe_comp_idxs: None,
+                pipe_o_flat: None,
+                pipe_o_flat_q: None,
+                pipe_gate_raw: None,
+                pipe_route_ids: None,
+                pipe_route_w: None,
+                pipe_dummy: None,
             }
         }
     }
@@ -857,13 +1047,23 @@ mod imp {
         pso_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_mxfp4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_ih4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_wo_a_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_wo_a_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_wo_a_ih4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_act_quant: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_swiglu_aq: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_moe_accum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_rmsnorm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_indexer: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_hc_dot: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_hc_sinkhorn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_hc_pre_norm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_hc_post: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_rope_heads: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_kv_write: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_sparse_attn: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_gate_topk: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         scratch: Mutex<Ds41MetalScratch>,
     }
 
@@ -882,19 +1082,24 @@ mod imp {
             let queue = device
                 .newCommandQueue()
                 .ok_or_else(|| "failed creating MTLCommandQueue".to_string())?;
-            let lib =
-                compile_library(&device, MSL_DS41_REAL_GEMV_SOURCE).map_err(|e| e.to_string())?;
+            let full_src = format!("{MSL_DS41_REAL_GEMV_SOURCE}\n{MSL_DS41_PHASE2_KERNELS}");
+            let lib = compile_library(&device, &full_src).map_err(|e| e.to_string())?;
             let pso_fp8 = pipeline_from_library(&device, &lib, "tv_ds41_fp8_32x32_gemv")
                 .map_err(|e| e.to_string())?;
             let pso_mxfp4 = pipeline_from_library(&device, &lib, "tv_ds41_mxfp4_gemv")
                 .map_err(|e| e.to_string())?;
             let pso_bf16 = pipeline_from_library(&device, &lib, "tv_ds41_bf16_gemv")
                 .map_err(|e| e.to_string())?;
+            let pso_ih4 = pipeline_from_library(&device, &lib, "tv_ds41_ih4_swar_gemv")
+                .map_err(|e| e.to_string())?;
             let pso_wo_a_fp8 =
                 pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_fp8_gemv")
                     .map_err(|e| e.to_string())?;
             let pso_wo_a_bf16 =
                 pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_bf16_gemv")
+                    .map_err(|e| e.to_string())?;
+            let pso_wo_a_ih4 =
+                pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_ih4_gemv")
                     .map_err(|e| e.to_string())?;
             let pso_act_quant = pipeline_from_library(&device, &lib, "tv_ds41_act_quant_fp8_ue8m0")
                 .map_err(|e| e.to_string())?;
@@ -907,19 +1112,47 @@ mod imp {
                 .map_err(|e| e.to_string())?;
             let pso_indexer = pipeline_from_library(&device, &lib, "tv_ds41_indexer_score_fp4")
                 .map_err(|e| e.to_string())?;
+            let pso_hc_dot = pipeline_from_library(&device, &lib, "tv_ds41_hc_dot24_and_rms")
+                .map_err(|e| e.to_string())?;
+            let pso_hc_sinkhorn = pipeline_from_library(&device, &lib, "tv_ds41_hc_sinkhorn")
+                .map_err(|e| e.to_string())?;
+            let pso_hc_pre_norm =
+                pipeline_from_library(&device, &lib, "tv_ds41_hc_pre_and_rmsnorm")
+                    .map_err(|e| e.to_string())?;
+            let pso_hc_post = pipeline_from_library(&device, &lib, "tv_ds41_hc_post_comb_bf16")
+                .map_err(|e| e.to_string())?;
+            let pso_rope_heads = pipeline_from_library(&device, &lib, "tv_ds41_rope_heads_inplace")
+                .map_err(|e| e.to_string())?;
+            let pso_kv_write =
+                pipeline_from_library(&device, &lib, "tv_ds41_kv_norm_rope_aq_write")
+                    .map_err(|e| e.to_string())?;
+            let pso_sparse_attn = pipeline_from_library(&device, &lib, "tv_ds41_sparse_attn_64h")
+                .map_err(|e| e.to_string())?;
+            let pso_gate_topk = pipeline_from_library(&device, &lib, "tv_ds41_gate_topk_route")
+                .map_err(|e| e.to_string())?;
             Ok(Ds41MetalRuntime {
                 device,
                 queue,
                 pso_fp8,
                 pso_mxfp4,
                 pso_bf16,
+                pso_ih4,
                 pso_wo_a_fp8,
                 pso_wo_a_bf16,
+                pso_wo_a_ih4,
                 pso_act_quant,
                 pso_swiglu_aq,
                 pso_moe_accum,
                 pso_rmsnorm,
                 pso_indexer,
+                pso_hc_dot,
+                pso_hc_sinkhorn,
+                pso_hc_pre_norm,
+                pso_hc_post,
+                pso_rope_heads,
+                pso_kv_write,
+                pso_sparse_attn,
+                pso_gate_topk,
                 scratch: Mutex::new(Ds41MetalScratch::new()),
             })
         });
@@ -1019,6 +1252,70 @@ mod imp {
                 }
             }
             Ok(sb)
+        }
+
+        /// Allocates a UMA `MTLBuffer` from a `u32` slice (native little-endian SWAR words).
+        pub fn from_u32_slice(data: &[u32]) -> CoreResult<Self> {
+            let byte_len = data.len().saturating_mul(4);
+            let sb = Self::alloc_zeroed(byte_len)?;
+            if !data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        sb.buf.contents().as_ptr().cast::<u32>(),
+                        data.len(),
+                    );
+                }
+            }
+            Ok(sb)
+        }
+
+        /// Allocates a UMA `MTLBuffer` from an `f32` slice (norms, biases, HC weights, KV).
+        pub fn from_f32_slice(data: &[f32]) -> CoreResult<Self> {
+            let byte_len = data.len().saturating_mul(4);
+            let sb = Self::alloc_zeroed(byte_len)?;
+            if !data.is_empty() {
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr(),
+                        sb.buf.contents().as_ptr().cast::<f32>(),
+                        data.len(),
+                    );
+                }
+            }
+            Ok(sb)
+        }
+
+        #[must_use]
+        pub fn as_f32_slice(&self) -> &[f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &[];
+            }
+            // SAFETY: `MTLBuffer::contents()` is page-aligned (>= 4096 B, hence 4-byte aligned).
+            unsafe { core::slice::from_raw_parts(self.buf.contents().as_ptr().cast::<f32>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_f32_slice_mut(&mut self) -> &mut [f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &mut [];
+            }
+            // SAFETY: Page-aligned `MTLBuffer`, exclusive `&mut self`.
+            unsafe {
+                core::slice::from_raw_parts_mut(self.buf.contents().as_ptr().cast::<f32>(), n)
+            }
+        }
+
+        #[must_use]
+        pub fn as_u32_slice(&self) -> &[u32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &[];
+            }
+            // SAFETY: Page-aligned `MTLBuffer`.
+            unsafe { core::slice::from_raw_parts(self.buf.contents().as_ptr().cast::<u32>(), n) }
         }
 
         #[must_use]
@@ -1247,6 +1544,59 @@ mod imp {
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
                         length: core::mem::size_of::<Ds41Bf16Params>(),
                         atIndex: 3usize
+                    ];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                }
+            }
+            Ds41ResidentLinearRef::Ih4Swar {
+                swar_words,
+                scales,
+                rows,
+                cols,
+                group_size,
+                bits_per_4,
+            } => {
+                let pso_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(&*rt.pso_ih4).cast::<AnyObject>()) };
+                let w_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(swar_words.mtl_buf()).cast::<AnyObject>()) };
+                let s_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>()) };
+                let quads = cols / 4;
+                let words_per_row = (quads * usize::from(bits_per_4)).div_ceil(32);
+                let groups_per_row = cols.div_ceil(group_size.max(4));
+                let params = Ds41Ih4Params {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    group_size: group_size as u32,
+                    bits_per_4: u32::from(bits_per_4),
+                    words_per_row: words_per_row as u32,
+                    groups_per_row: groups_per_row as u32,
+                    round_bf16: rb,
+                    _pad: 0,
+                };
+                let grid = MtlSize {
+                    width: rows.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg = MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                };
+                unsafe {
+                    let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![
+                        enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41Ih4Params>(),
+                        atIndex: 4usize
                     ];
                     let _: () =
                         msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
@@ -1713,6 +2063,48 @@ mod imp {
                     let _: () =
                         msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
                 }
+                Ds41ResidentLinearRef::Ih4Swar {
+                    swar_words,
+                    scales,
+                    group_size,
+                    bits_per_4,
+                    ..
+                } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_ih4).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(swar_words.mtl_buf()).cast::<AnyObject>());
+                    let s_obj: &AnyObject =
+                        &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                    let quads = group_in / 4;
+                    let words_per_row = (quads * usize::from(bits_per_4)).div_ceil(32);
+                    let groups_per_row = group_in.div_ceil(group_size.max(4));
+                    let params = Ds41WoAIh4Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        group_size: group_size as u32,
+                        bits_per_4: u32::from(bits_per_4),
+                        words_per_row: words_per_row as u32,
+                        groups_per_row: groups_per_row as u32,
+                        _pad: 0,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoAIh4Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
                 Ds41ResidentLinearRef::Mxfp4 { .. } => {
                     let _: () = msg_send![&*enc, endEncoding];
                     return Err(CoreError::quant(
@@ -1724,6 +2116,319 @@ mod imp {
             }
 
             // 3. Optional act_quant + `wo_b` projection (BF16-rounded output).
+            let active_mid = if wo_b.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, mid_buf, 0, mid_q_buf, 0, mid_len);
+                mid_q_buf
+            } else {
+                mid_buf
+            };
+            encode_linear_dispatch(&enc, rt, wo_b, active_mid, 0, y_buf, 0, true);
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { read_f32_from_buf(y_buf, out_len) })
+    }
+
+    /// Executes 64-head zero-barrier GPU Sparse Attention (`WindowKv` + packed 1M FP4 `CompKv` +
+    /// `AttnSink` + inverse RoPE) fused directly with `act_quant -> wo_a -> [act_quant] -> wo_b`
+    /// in **ONE SINGLE `MTLCommandBuffer`** (used by `kv_source`/`index_source` layers `L2, L8, ...`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_resident_sparse_attn_wo_ab(
+        q_flat: &[f32],
+        window_kv: &Ds41SharedBuffer,
+        win_valid: usize,
+        comp_packed: Option<&Ds41SharedBuffer>,
+        comp_scales: Option<&Ds41SharedBuffer>,
+        comp_idxs: &[i32],
+        comp_offset: i32,
+        comp_len: usize,
+        attn_sink: &Ds41SharedBuffer,
+        rope_sincos: &[(f32, f32)],
+        n_heads: usize,
+        head_dim: usize,
+        wo_a: Ds41ResidentLinearRef<'_>,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: Ds41ResidentLinearRef<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        let o_flat_len = n_heads * head_dim;
+        let mid_len = o_groups * o_rank;
+        let out_len = wo_b.rows();
+        if q_flat.len() != o_flat_len || head_dim > 512 || wo_b.cols() != mid_len {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_sparse_attn_wo_ab",
+                "sparse attention + wo_ab shape mismatch",
+            ));
+        }
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_sparse_attn_wo_ab",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        ScratchSlot::ensure(&mut sc.q_out, &rt.device, o_flat_len * 4)?;
+        ScratchSlot::ensure(&mut sc.pipe_o_flat, &rt.device, o_flat_len * 4)?;
+        ScratchSlot::ensure(&mut sc.pipe_o_flat_q, &rt.device, o_flat_len * 4)?;
+        ScratchSlot::ensure(
+            &mut sc.pipe_sincos,
+            &rt.device,
+            rope_sincos.len().max(16) * 8,
+        )?;
+        ScratchSlot::ensure(
+            &mut sc.pipe_comp_idxs,
+            &rt.device,
+            comp_idxs.len().max(16) * 4,
+        )?;
+        ScratchSlot::ensure(&mut sc.pipe_dummy, &rt.device, 64)?;
+        ScratchSlot::ensure(&mut sc.mid, &rt.device, mid_len * 4)?;
+        ScratchSlot::ensure(&mut sc.mid_q, &rt.device, mid_len * 4)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, out_len * 4)?;
+
+        let q_buf = &*sc
+            .q_out
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("q_out"))?
+            .buf;
+        let o_buf = &*sc
+            .pipe_o_flat
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("pipe_o_flat"))?
+            .buf;
+        let o_q_buf = &*sc
+            .pipe_o_flat_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("pipe_o_flat_q"))?
+            .buf;
+        let sc_buf = &*sc
+            .pipe_sincos
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("pipe_sincos"))?
+            .buf;
+        let ci_buf = &*sc
+            .pipe_comp_idxs
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("pipe_comp_idxs"))?
+            .buf;
+        let dummy_buf = &*sc
+            .pipe_dummy
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("pipe_dummy"))?
+            .buf;
+        let mid_buf = &*sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
+        let mid_q_buf = &*sc
+            .mid_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid_q"))?
+            .buf;
+        let y_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+
+        unsafe {
+            write_f32_to_buf(q_buf, q_flat);
+            if !rope_sincos.is_empty() {
+                let dst = sc_buf.contents().as_ptr().cast::<f32>();
+                for (i, &(s, c)) in rope_sincos.iter().enumerate() {
+                    *dst.add(i * 2) = s;
+                    *dst.add(i * 2 + 1) = c;
+                }
+            }
+            if !comp_idxs.is_empty() {
+                core::ptr::copy_nonoverlapping(
+                    comp_idxs.as_ptr(),
+                    ci_buf.contents().as_ptr().cast::<i32>(),
+                    comp_idxs.len(),
+                );
+            }
+        }
+
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_sparse_attn_wo_ab",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+
+            let q_obj: &AnyObject = &*(core::ptr::from_ref(q_buf).cast::<AnyObject>());
+            let wkv_obj: &AnyObject =
+                &*(core::ptr::from_ref(window_kv.mtl_buf()).cast::<AnyObject>());
+            let cp_obj: &AnyObject = match comp_packed {
+                Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
+                None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
+            };
+            let cs_obj: &AnyObject = match comp_scales {
+                Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
+                None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
+            };
+            let ci_obj: &AnyObject = &*(core::ptr::from_ref(ci_buf).cast::<AnyObject>());
+            let sink_obj: &AnyObject =
+                &*(core::ptr::from_ref(attn_sink.mtl_buf()).cast::<AnyObject>());
+            let sc_obj: &AnyObject = &*(core::ptr::from_ref(sc_buf).cast::<AnyObject>());
+            let o_obj: &AnyObject = &*(core::ptr::from_ref(o_buf).cast::<AnyObject>());
+            let o_q_obj: &AnyObject = &*(core::ptr::from_ref(o_q_buf).cast::<AnyObject>());
+            let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
+
+            // 1. Zero-barrier 64-head GPU Sparse Attention + Inverse RoPE -> `o_buf`.
+            let sa_p = Ds41SparseAttnParams {
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                win_valid: win_valid as u32,
+                n_comp: comp_idxs.len() as u32,
+                comp_offset,
+                comp_len: comp_len as u32,
+                half_rd: rope_sincos.len() as u32,
+                scale: (head_dim as f32).sqrt().recip(),
+            };
+            let pso_sa: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
+            let _: () = msg_send![&*enc, setComputePipelineState: pso_sa];
+            let _: () = msg_send![&*enc, setBuffer: q_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![&*enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
+            let _: () = msg_send![&*enc, setBuffer: cp_obj, offset: 0usize, atIndex: 2usize];
+            let _: () = msg_send![&*enc, setBuffer: cs_obj, offset: 0usize, atIndex: 3usize];
+            let _: () = msg_send![&*enc, setBuffer: ci_obj, offset: 0usize, atIndex: 4usize];
+            let _: () = msg_send![&*enc, setBuffer: sink_obj, offset: 0usize, atIndex: 5usize];
+            let _: () = msg_send![&*enc, setBuffer: sc_obj, offset: 0usize, atIndex: 6usize];
+            let _: () = msg_send![&*enc, setBuffer: o_obj, offset: 0usize, atIndex: 7usize];
+            let _: () = msg_send![
+                &*enc,
+                setBytes: core::ptr::from_ref(&sa_p).cast::<c_void>(),
+                length: core::mem::size_of::<Ds41SparseAttnParams>(),
+                atIndex: 8usize
+            ];
+            let _: () = msg_send![
+                &*enc,
+                dispatchThreadgroups: MtlSize { width: n_heads, height: 1, depth: 1 },
+                threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+            ];
+
+            // 2. `act_quant(o_buf) -> grouped wo_a -> [act_quant] -> wo_b -> y_buf`.
+            encode_act_quant_dispatch(&enc, rt, o_buf, 0, o_q_buf, 0, o_flat_len);
+            let grid_a = MtlSize {
+                width: mid_len.div_ceil(4),
+                height: 1,
+                depth: 1,
+            };
+            let tg_a = MtlSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            };
+            match wo_a {
+                Ds41ResidentLinearRef::Fp8Block32 {
+                    weights, scales, ..
+                } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_fp8).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(weights.mtl_buf()).cast::<AnyObject>());
+                    let s_obj: &AnyObject =
+                        &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                    let params = Ds41WoAFp8Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        scale_cols: group_in.div_ceil(32) as u32,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoAFp8Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
+                Ds41ResidentLinearRef::Bf16 { data, .. } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_bf16).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
+                    let params = Ds41WoABf16Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        _pad: 0,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoABf16Params>(),
+                        atIndex: 3usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
+                Ds41ResidentLinearRef::Ih4Swar {
+                    swar_words,
+                    scales,
+                    group_size,
+                    bits_per_4,
+                    ..
+                } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_ih4).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(swar_words.mtl_buf()).cast::<AnyObject>());
+                    let s_obj: &AnyObject =
+                        &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                    let quads = group_in / 4;
+                    let params = Ds41WoAIh4Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        group_size: group_size as u32,
+                        bits_per_4: u32::from(bits_per_4),
+                        words_per_row: (quads * usize::from(bits_per_4)).div_ceil(32) as u32,
+                        groups_per_row: group_in.div_ceil(group_size.max(4)) as u32,
+                        _pad: 0,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoAIh4Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
+                Ds41ResidentLinearRef::Mxfp4 { .. } => {
+                    let _: () = msg_send![&*enc, endEncoding];
+                    return Err(CoreError::quant(
+                        QuantErrorCode::UnknownFormat,
+                        "gpu_ds41_resident_sparse_attn_wo_ab",
+                        "MXFP4 wo_a not supported",
+                    ));
+                }
+            }
             let active_mid = if wo_b.needs_fp8_act_quant() {
                 encode_act_quant_dispatch(&enc, rt, mid_buf, 0, mid_q_buf, 0, mid_len);
                 mid_q_buf
@@ -2050,6 +2755,1242 @@ mod imp {
         Ok(unsafe { read_f32_from_buf(s_buf, avail_k) })
     }
 
+    /// Pipelined zero-sync Apple Metal decode executor: keeps 4-stream `h4` and `pre_mix` resident
+    /// on GPU across layers, overlapping Layer `L`'s `MoE + HC_post` with Layer `L+1`'s
+    /// `HC_attn -> QKV -> RoPE -> SparseAttn64H -> wo_ab -> HC_post -> HC_ffn -> Gate+TopK` inside
+    /// ONE single `MTLCommandBuffer` (1 GPU sync per layer instead of 4, and 0 syncs for `lm_head`).
+    pub struct Ds41MetalDecodePipe {
+        rt: &'static Ds41MetalRuntime,
+        sc: MutexGuard<'static, Ds41MetalScratch>,
+        active_cmd: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+        active_enc: Option<Retained<AnyObject>>,
+        h4_flip: bool,
+        dim: usize,
+        inter_stride: usize,
+        max_comp_idxs: usize,
+    }
+
+    impl Drop for Ds41MetalDecodePipe {
+        fn drop(&mut self) {
+            if let Some(enc) = self.active_enc.take() {
+                unsafe {
+                    let _: () = msg_send![&*enc, endEncoding];
+                }
+            }
+            self.active_cmd = None;
+        }
+    }
+
+    impl Ds41MetalDecodePipe {
+        #[allow(clippy::too_many_arguments)]
+        pub fn begin(
+            h4_init: &[f32],
+            pre_mix_init: &[f32; 4],
+            dim: usize,
+            max_q_out: usize,
+            max_o_flat: usize,
+            max_mid: usize,
+            max_inter: usize,
+            max_routed_plus_shared: usize,
+            max_experts: usize,
+            max_comp_idxs: usize,
+            max_vocab: usize,
+        ) -> CoreResult<Self> {
+            let rt = ds41_runtime()?;
+            let mut sc = rt.scratch.lock().map_err(|_| {
+                CoreError::quant(
+                    QuantErrorCode::SnapshotLeaseConflict,
+                    "Ds41MetalDecodePipe::begin",
+                    "Metal scratch mutex poisoned",
+                )
+            })?;
+            let flat_len = dim * 4;
+            let inter_stride = max_inter.next_multiple_of(64) * 4;
+            let max_y = dim.max(max_vocab).max(max_o_flat).max(max_q_out);
+
+            ScratchSlot::ensure(&mut sc.x, &rt.device, dim.max(max_o_flat) * 4)?;
+            ScratchSlot::ensure(&mut sc.x_q, &rt.device, dim.max(max_o_flat) * 4)?;
+            ScratchSlot::ensure(&mut sc.y, &rt.device, max_y * 4)?;
+            ScratchSlot::ensure(&mut sc.y2, &rt.device, dim.max(max_q_out) * 4)?;
+            ScratchSlot::ensure(&mut sc.mid, &rt.device, max_mid.max(dim) * 4)?;
+            ScratchSlot::ensure(&mut sc.mid_q, &rt.device, max_mid.max(dim) * 4)?;
+            ScratchSlot::ensure(&mut sc.q_out, &rt.device, max_q_out * 4)?;
+            ScratchSlot::ensure(
+                &mut sc.moe_gate,
+                &rt.device,
+                max_routed_plus_shared * inter_stride,
+            )?;
+            ScratchSlot::ensure(
+                &mut sc.moe_up,
+                &rt.device,
+                max_routed_plus_shared * inter_stride,
+            )?;
+            ScratchSlot::ensure(
+                &mut sc.moe_act,
+                &rt.device,
+                max_routed_plus_shared * inter_stride,
+            )?;
+            ScratchSlot::ensure(
+                &mut sc.moe_outs,
+                &rt.device,
+                max_routed_plus_shared * dim * 4,
+            )?;
+
+            ScratchSlot::ensure(&mut sc.pipe_h4_a, &rt.device, flat_len * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_h4_b, &rt.device, flat_len * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_m, &rt.device, 32 * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_attn_coeffs, &rt.device, 32 * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_ffn_coeffs, &rt.device, 32 * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_sincos, &rt.device, 256 * 8)?;
+            ScratchSlot::ensure(
+                &mut sc.pipe_comp_idxs,
+                &rt.device,
+                max_comp_idxs.max(16) * 4,
+            )?;
+            ScratchSlot::ensure(&mut sc.pipe_o_flat, &rt.device, max_o_flat * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_o_flat_q, &rt.device, max_o_flat * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_gate_raw, &rt.device, max_experts.max(16) * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_route_ids, &rt.device, 32 * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_route_w, &rt.device, 32 * 4)?;
+            ScratchSlot::ensure(&mut sc.pipe_dummy, &rt.device, 64)?;
+
+            let h4_a = &*sc
+                .pipe_h4_a
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                .buf;
+            let ffn_c = &*sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            unsafe {
+                write_f32_to_buf(h4_a, h4_init);
+                write_f32_to_buf(ffn_c, pre_mix_init);
+            }
+
+            Ok(Self {
+                rt,
+                sc,
+                active_cmd: None,
+                active_enc: None,
+                h4_flip: false,
+                dim,
+                inter_stride,
+                max_comp_idxs: max_comp_idxs.max(16),
+            })
+        }
+
+        fn ensure_open_encoder(&mut self) -> CoreResult<()> {
+            if self.active_enc.is_some() {
+                return Ok(());
+            }
+            let cmd_buf = self.rt.queue.commandBuffer().ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::KernelUnsupported,
+                    "Ds41MetalDecodePipe",
+                    "failed allocating MTLCommandBuffer",
+                )
+            })?;
+            let enc: Retained<AnyObject> = unsafe {
+                let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+                msg_send![cmd_obj, computeCommandEncoder]
+            };
+            self.active_cmd = Some(cmd_buf);
+            self.active_enc = Some(enc);
+            Ok(())
+        }
+
+        fn commit_and_wait(&mut self) -> CoreResult<()> {
+            if let Some(enc) = self.active_enc.take() {
+                unsafe {
+                    let _: () = msg_send![&*enc, endEncoding];
+                }
+            }
+            if let Some(cmd) = self.active_cmd.take() {
+                cmd.commit();
+                cmd.waitUntilCompleted();
+                check_command_buffer_status(&cmd)?;
+            }
+            Ok(())
+        }
+
+        /// Encodes a full layer from `HC_attn` through `Gate + Top-K` onto the current open
+        /// command buffer (overlapping the previous layer's `MoE + HC_post`), commits ONCE, and
+        /// returns `(expert_ids, route_weights)`.
+        pub fn run_layer_attn_through_gate(
+            &mut self,
+            args: &Ds41PipeLayerAttnArgs<'_>,
+        ) -> CoreResult<(Vec<usize>, Vec<f32>)> {
+            let dim = self.dim;
+            let flat_len = dim * 4;
+            let q_rank = args.wq_a.rows();
+            let o_mid_len = args.o_groups * args.o_rank;
+            let o_flat_len = args.n_heads * args.head_dim;
+            if args.comp_idxs.len() > self.max_comp_idxs {
+                self.commit_and_wait()?;
+                ScratchSlot::ensure(
+                    &mut self.sc.pipe_comp_idxs,
+                    &self.rt.device,
+                    args.comp_idxs.len() * 4,
+                )?;
+                self.max_comp_idxs = args.comp_idxs.len();
+            }
+
+            // Write `sincos` & `comp_idxs` before encoding (idle while previous layer's MoE runs).
+            {
+                let sc_buf = &*self
+                    .sc
+                    .pipe_sincos
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("pipe_sincos"))?
+                    .buf;
+                if !args.rope_sincos.is_empty() {
+                    unsafe {
+                        let dst = sc_buf.contents().as_ptr().cast::<f32>();
+                        for (i, &(s, c)) in args.rope_sincos.iter().enumerate() {
+                            *dst.add(i * 2) = s;
+                            *dst.add(i * 2 + 1) = c;
+                        }
+                    }
+                }
+                if !args.comp_idxs.is_empty() {
+                    let ci_buf = &*self
+                        .sc
+                        .pipe_comp_idxs
+                        .as_ref()
+                        .ok_or(CoreError::InvalidLayout("pipe_comp_idxs"))?
+                        .buf;
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            args.comp_idxs.as_ptr(),
+                            ci_buf.contents().as_ptr().cast::<i32>(),
+                            args.comp_idxs.len(),
+                        );
+                    }
+                }
+            }
+
+            self.ensure_open_encoder()?;
+            let rt = self.rt;
+            let h4_a = &*self
+                .sc
+                .pipe_h4_a
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                .buf;
+            let h4_b = &*self
+                .sc
+                .pipe_h4_b
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_b"))?
+                .buf;
+            let (h4_cur, h4_next) = if self.h4_flip {
+                (h4_b, h4_a)
+            } else {
+                (h4_a, h4_b)
+            };
+            let m_buf = &*self
+                .sc
+                .pipe_m
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_m"))?
+                .buf;
+            let attn_c = &*self
+                .sc
+                .pipe_attn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_attn_coeffs"))?
+                .buf;
+            let ffn_c = &*self
+                .sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+            let x_q_buf = &*self
+                .sc
+                .x_q
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("x_q"))?
+                .buf;
+            let qr_raw_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+            let kv_raw_buf = &*self
+                .sc
+                .y2
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("y2"))?
+                .buf;
+            let mid_buf = &*self
+                .sc
+                .mid
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("mid"))?
+                .buf;
+            let mid_q_buf = &*self
+                .sc
+                .mid_q
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("mid_q"))?
+                .buf;
+            let q_out_buf = &*self
+                .sc
+                .q_out
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("q_out"))?
+                .buf;
+            let sincos_buf = &*self
+                .sc
+                .pipe_sincos
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_sincos"))?
+                .buf;
+            let comp_idxs_buf = &*self
+                .sc
+                .pipe_comp_idxs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_comp_idxs"))?
+                .buf;
+            let o_flat_buf = &*self
+                .sc
+                .pipe_o_flat
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_o_flat"))?
+                .buf;
+            let o_flat_q_buf = &*self
+                .sc
+                .pipe_o_flat_q
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_o_flat_q"))?
+                .buf;
+            let gate_raw_buf = &*self
+                .sc
+                .pipe_gate_raw
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_gate_raw"))?
+                .buf;
+            let route_ids_buf = &*self
+                .sc
+                .pipe_route_ids
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_route_ids"))?
+                .buf;
+            let route_w_buf = &*self
+                .sc
+                .pipe_route_w
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_route_w"))?
+                .buf;
+            let dummy_buf = &*self
+                .sc
+                .pipe_dummy
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_dummy"))?
+                .buf;
+            let enc: &AnyObject = self
+                .active_enc
+                .as_deref()
+                .ok_or(CoreError::InvalidLayout("active_enc"))?;
+
+            unsafe {
+                let h4_cur_obj: &AnyObject = &*(core::ptr::from_ref(h4_cur).cast::<AnyObject>());
+                let h4_next_obj: &AnyObject = &*(core::ptr::from_ref(h4_next).cast::<AnyObject>());
+                let m_obj: &AnyObject = &*(core::ptr::from_ref(m_buf).cast::<AnyObject>());
+                let attn_c_obj: &AnyObject = &*(core::ptr::from_ref(attn_c).cast::<AnyObject>());
+                let ffn_c_obj: &AnyObject = &*(core::ptr::from_ref(ffn_c).cast::<AnyObject>());
+                let x_obj: &AnyObject = &*(core::ptr::from_ref(x_buf).cast::<AnyObject>());
+
+                // 1. Attention HC coeffs (`dot24 + rms` -> `sinkhorn` -> `attn_c`) + collapse & attn_norm (`ffn_c[0..4]` -> `x_buf`).
+                let hc_dot_p = Ds41HcDotParams {
+                    flat_len: flat_len as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let pso_hc_dot: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_dot).cast::<AnyObject>());
+                let fn_attn_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.hc_attn_fn_w.mtl_buf()).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_hc_dot];
+                let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: fn_attn_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&hc_dot_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcDotParams>(),
+                    atIndex: 3usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 25, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                let sk_attn_p = Ds41HcSinkhornParams {
+                    base: args.hc_attn_base,
+                    scale: args.hc_attn_scale,
+                    _pad: 0.0,
+                };
+                let pso_sk: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_sinkhorn).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_sk];
+                let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: attn_c_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&sk_attn_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcSinkhornParams>(),
+                    atIndex: 2usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                ];
+
+                let pre_attn_p = Ds41HcPreNormParams {
+                    dim: dim as u32,
+                    eps: args.rms_eps as f32,
+                    pre_offset: 0,
+                    _pad: 0,
+                };
+                let pso_pre: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
+                let anorm_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.attn_norm.mtl_buf()).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_pre];
+                let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: ffn_c_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: anorm_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: x_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&pre_attn_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcPreNormParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                // 2. QKV projections (`wq_a`, `wkv`, `q_norm`, `wq_b`).
+                if args.wq_a.needs_fp8_act_quant() || args.wkv.needs_fp8_act_quant() {
+                    encode_act_quant_dispatch(enc, rt, x_buf, 0, x_q_buf, 0, dim);
+                }
+                let x_a = if args.wq_a.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                let x_kv = if args.wkv.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_linear_dispatch(enc, rt, args.wq_a, x_a, 0, qr_raw_buf, 0, true);
+                encode_linear_dispatch(enc, rt, args.wkv, x_kv, 0, kv_raw_buf, 0, true);
+
+                let pso_rms: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
+                let qr_raw_obj: &AnyObject =
+                    &*(core::ptr::from_ref(qr_raw_buf).cast::<AnyObject>());
+                let qn_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.q_norm.mtl_buf()).cast::<AnyObject>());
+                let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
+                let rms_q_p = Ds41RmsNormParams {
+                    len: q_rank as u32,
+                    eps: args.rms_eps as f32,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let _: () = msg_send![enc, setComputePipelineState: pso_rms];
+                let _: () = msg_send![enc, setBuffer: qr_raw_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: qn_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&rms_q_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41RmsNormParams>(),
+                    atIndex: 3usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                let x_b = if args.wq_b.needs_fp8_act_quant() {
+                    encode_act_quant_dispatch(enc, rt, mid_buf, 0, mid_q_buf, 0, q_rank);
+                    mid_q_buf
+                } else {
+                    mid_buf
+                };
+                encode_linear_dispatch(enc, rt, args.wq_b, x_b, 0, q_out_buf, 0, true);
+
+                // 3. RoPE on `q_out` + `kv_norm -> RoPE -> act_quant -> window_kv[slot]`.
+                let q_out_obj: &AnyObject = &*(core::ptr::from_ref(q_out_buf).cast::<AnyObject>());
+                let sc_obj: &AnyObject = &*(core::ptr::from_ref(sincos_buf).cast::<AnyObject>());
+                let rope_p = Ds41RopeHeadsParams {
+                    n_heads: args.n_heads as u32,
+                    head_dim: args.head_dim as u32,
+                    half_rd: args.rope_sincos.len() as u32,
+                    inverse: 0,
+                };
+                let pso_rope: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_rope_heads).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_rope];
+                let _: () = msg_send![enc, setBuffer: q_out_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: sc_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&rope_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41RopeHeadsParams>(),
+                    atIndex: 2usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: args.n_heads, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                ];
+
+                let kv_raw_obj: &AnyObject =
+                    &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
+                let kvn_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.kv_norm.mtl_buf()).cast::<AnyObject>());
+                let wkv_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.window_kv.mtl_buf()).cast::<AnyObject>());
+                let kvw_p = Ds41KvWriteParams {
+                    head_dim: args.head_dim as u32,
+                    half_rd: args.rope_sincos.len() as u32,
+                    slot_idx: args.window_slot as u32,
+                    eps: args.rms_eps as f32,
+                };
+                let pso_kvw: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_kv_write).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_kvw];
+                let _: () = msg_send![enc, setBuffer: kv_raw_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: kvn_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: sc_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&kvw_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41KvWriteParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                // 4. 64-head online-softmax sparse attention directly over GPU `window_kv` + packed 1M FP4 KV!
+                let cp_obj: &AnyObject = match args.comp_packed {
+                    Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
+                    None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
+                };
+                let cs_obj: &AnyObject = match args.comp_scales {
+                    Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
+                    None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
+                };
+                let ci_obj: &AnyObject = &*(core::ptr::from_ref(comp_idxs_buf).cast::<AnyObject>());
+                let sink_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.attn_sink.mtl_buf()).cast::<AnyObject>());
+                let oflat_obj: &AnyObject = &*(core::ptr::from_ref(o_flat_buf).cast::<AnyObject>());
+                let sa_p = Ds41SparseAttnParams {
+                    n_heads: args.n_heads as u32,
+                    head_dim: args.head_dim as u32,
+                    win_valid: args.win_valid as u32,
+                    n_comp: args.comp_idxs.len() as u32,
+                    comp_offset: args.comp_offset,
+                    comp_len: args.comp_len as u32,
+                    half_rd: args.rope_sincos.len() as u32,
+                    scale: (args.head_dim as f32).sqrt().recip(),
+                };
+                let pso_sa: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_sa];
+                let _: () = msg_send![enc, setBuffer: q_out_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: cp_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: cs_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![enc, setBuffer: ci_obj, offset: 0usize, atIndex: 4usize];
+                let _: () = msg_send![enc, setBuffer: sink_obj, offset: 0usize, atIndex: 5usize];
+                let _: () = msg_send![enc, setBuffer: sc_obj, offset: 0usize, atIndex: 6usize];
+                let _: () = msg_send![enc, setBuffer: oflat_obj, offset: 0usize, atIndex: 7usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&sa_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41SparseAttnParams>(),
+                    atIndex: 8usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: args.n_heads, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                ];
+
+                // 5. `act_quant(o_flat) -> wo_a -> [act_quant] -> wo_b -> y_buf`.
+                encode_act_quant_dispatch(enc, rt, o_flat_buf, 0, o_flat_q_buf, 0, o_flat_len);
+                let oflat_q_obj: &AnyObject =
+                    &*(core::ptr::from_ref(o_flat_q_buf).cast::<AnyObject>());
+                let grid_a = MtlSize {
+                    width: o_mid_len.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg_a = MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                };
+                match args.wo_a {
+                    Ds41ResidentLinearRef::Fp8Block32 {
+                        weights, scales, ..
+                    } => {
+                        let pso_obj: &AnyObject =
+                            &*(core::ptr::from_ref(&*rt.pso_wo_a_fp8).cast::<AnyObject>());
+                        let w_obj: &AnyObject =
+                            &*(core::ptr::from_ref(weights.mtl_buf()).cast::<AnyObject>());
+                        let s_obj: &AnyObject =
+                            &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                        let p = Ds41WoAFp8Params {
+                            o_groups: args.o_groups as u32,
+                            o_rank: args.o_rank as u32,
+                            group_in: args.group_in as u32,
+                            scale_cols: args.group_in.div_ceil(32) as u32,
+                        };
+                        let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                        let _: () =
+                            msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 2usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                        let _: () = msg_send![
+                            enc,
+                            setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
+                            length: core::mem::size_of::<Ds41WoAFp8Params>(),
+                            atIndex: 4usize
+                        ];
+                        let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    }
+                    Ds41ResidentLinearRef::Bf16 { data, .. } => {
+                        let pso_obj: &AnyObject =
+                            &*(core::ptr::from_ref(&*rt.pso_wo_a_bf16).cast::<AnyObject>());
+                        let w_obj: &AnyObject =
+                            &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
+                        let p = Ds41WoABf16Params {
+                            o_groups: args.o_groups as u32,
+                            o_rank: args.o_rank as u32,
+                            group_in: args.group_in as u32,
+                            _pad: 0,
+                        };
+                        let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                        let _: () =
+                            msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 1usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                        let _: () = msg_send![
+                            enc,
+                            setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
+                            length: core::mem::size_of::<Ds41WoABf16Params>(),
+                            atIndex: 3usize
+                        ];
+                        let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    }
+                    Ds41ResidentLinearRef::Ih4Swar {
+                        swar_words,
+                        scales,
+                        group_size,
+                        bits_per_4,
+                        ..
+                    } => {
+                        let pso_obj: &AnyObject =
+                            &*(core::ptr::from_ref(&*rt.pso_wo_a_ih4).cast::<AnyObject>());
+                        let w_obj: &AnyObject =
+                            &*(core::ptr::from_ref(swar_words.mtl_buf()).cast::<AnyObject>());
+                        let s_obj: &AnyObject =
+                            &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                        let quads = args.group_in / 4;
+                        let p = Ds41WoAIh4Params {
+                            o_groups: args.o_groups as u32,
+                            o_rank: args.o_rank as u32,
+                            group_in: args.group_in as u32,
+                            group_size: group_size as u32,
+                            bits_per_4: u32::from(bits_per_4),
+                            words_per_row: (quads * usize::from(bits_per_4)).div_ceil(32) as u32,
+                            groups_per_row: args.group_in.div_ceil(group_size.max(4)) as u32,
+                            _pad: 0,
+                        };
+                        let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                        let _: () =
+                            msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 2usize];
+                        let _: () =
+                            msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                        let _: () = msg_send![
+                            enc,
+                            setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
+                            length: core::mem::size_of::<Ds41WoAIh4Params>(),
+                            atIndex: 4usize
+                        ];
+                        let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    }
+                    Ds41ResidentLinearRef::Mxfp4 { .. } => {
+                        return Err(CoreError::quant(
+                            QuantErrorCode::UnknownFormat,
+                            "Ds41MetalDecodePipe",
+                            "MXFP4 wo_a unsupported",
+                        ));
+                    }
+                }
+                let active_mid = if args.wo_b.needs_fp8_act_quant() {
+                    encode_act_quant_dispatch(enc, rt, mid_buf, 0, mid_q_buf, 0, o_mid_len);
+                    mid_q_buf
+                } else {
+                    mid_buf
+                };
+                encode_linear_dispatch(enc, rt, args.wo_b, active_mid, 0, qr_raw_buf, 0, true);
+
+                // 6. `hc_post_comb_bf16(h4_cur, attn_out=qr_raw_buf, attn_c -> h4_next)`.
+                let hc_post_p = Ds41HcPostParams {
+                    dim: dim as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let pso_post: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_post).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_post];
+                let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: qr_raw_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: attn_c_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&hc_post_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcPostParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: dim.div_ceil(256), height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                // 7. FFN HC coeffs (`h4_next` -> `ffn_c`) + collapse (`attn_c[0..4]`) & `ffn_norm` -> `x_buf`.
+                let fn_ffn_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.hc_ffn_fn_w.mtl_buf()).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_hc_dot];
+                let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: fn_ffn_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&hc_dot_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcDotParams>(),
+                    atIndex: 3usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 25, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                let sk_ffn_p = Ds41HcSinkhornParams {
+                    base: args.hc_ffn_base,
+                    scale: args.hc_ffn_scale,
+                    _pad: 0.0,
+                };
+                let _: () = msg_send![enc, setComputePipelineState: pso_sk];
+                let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: ffn_c_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&sk_ffn_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcSinkhornParams>(),
+                    atIndex: 2usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                ];
+
+                let fnorm_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.ffn_norm.mtl_buf()).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_pre];
+                let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: attn_c_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: fnorm_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: x_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&pre_attn_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcPreNormParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                // 8. Router gate GEMV + Top-K selection (`out_ids`, `out_weights`).
+                let x_g = if args.gate_weight.needs_fp8_act_quant() {
+                    encode_act_quant_dispatch(enc, rt, x_buf, 0, x_q_buf, 0, dim);
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_linear_dispatch(enc, rt, args.gate_weight, x_g, 0, gate_raw_buf, 0, false);
+
+                let gate_raw_obj: &AnyObject =
+                    &*(core::ptr::from_ref(gate_raw_buf).cast::<AnyObject>());
+                let gbias_obj: &AnyObject =
+                    &*(core::ptr::from_ref(args.gate_bias.mtl_buf()).cast::<AnyObject>());
+                let rids_obj: &AnyObject =
+                    &*(core::ptr::from_ref(route_ids_buf).cast::<AnyObject>());
+                let rw_obj: &AnyObject = &*(core::ptr::from_ref(route_w_buf).cast::<AnyObject>());
+                let gt_p = Ds41GateTopkParams {
+                    n_experts: args.n_experts as u32,
+                    top_k: args.top_k as u32,
+                    inv_temp: args.gate_inv_temp,
+                    routed_scaling: args.routed_scaling,
+                    scoring_mode: args.scoring_mode,
+                    norm_topk_prob: u32::from(args.norm_topk_prob),
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let pso_gt: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_gate_topk).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_gt];
+                let _: () =
+                    msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: gbias_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: rids_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: rw_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&gt_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41GateTopkParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                ];
+            }
+
+            // Flip ping-pong: `h4_next` is now the active post-attention `h4`!
+            self.h4_flip = !self.h4_flip;
+            // Single sync per layer: commits previous layer's MoE + this layer's Attn..Gate!
+            self.commit_and_wait()?;
+
+            let k = args.top_k;
+            let mut ids = Vec::with_capacity(k);
+            let mut ws = Vec::with_capacity(k);
+            let rids_buf = &*self
+                .sc
+                .pipe_route_ids
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_route_ids"))?
+                .buf;
+            let rw_buf = &*self
+                .sc
+                .pipe_route_w
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_route_w"))?
+                .buf;
+            unsafe {
+                let id_ptr = rids_buf.contents().as_ptr().cast::<u32>();
+                let w_ptr = rw_buf.contents().as_ptr().cast::<f32>();
+                for i in 0..k {
+                    ids.push(*id_ptr.add(i) as usize);
+                    ws.push(*w_ptr.add(i));
+                }
+            }
+            Ok((ids, ws))
+        }
+
+        /// Encodes 3-phase fused MoE (`routed` + `shared`) + `hc_post_comb_bf16` onto a fresh open
+        /// command buffer **WITHOUT waiting**, so Layer `L+1`'s attention appends right onto it!
+        pub fn encode_layer_moe_and_hc_post(
+            &mut self,
+            routed: &[Ds41ResidentExpertRef<'_>],
+            shared: Ds41ResidentExpertRef<'_>,
+            swiglu_limit: f32,
+        ) -> CoreResult<()> {
+            self.ensure_open_encoder()?;
+            let rt = self.rt;
+            let dim = self.dim;
+            let inter_stride = self.inter_stride;
+            let out_stride = dim * 4;
+            let n_routed = routed.len();
+
+            let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+            let x_q_buf = &*self
+                .sc
+                .x_q
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("x_q"))?
+                .buf;
+            let gate_buf = &*self
+                .sc
+                .moe_gate
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("moe_gate"))?
+                .buf;
+            let up_buf = &*self
+                .sc
+                .moe_up
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("moe_up"))?
+                .buf;
+            let act_buf = &*self
+                .sc
+                .moe_act
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("moe_act"))?
+                .buf;
+            let outs_buf = &*self
+                .sc
+                .moe_outs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("moe_outs"))?
+                .buf;
+            let moe_y_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+            let ffn_c = &*self
+                .sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            let h4_a = &*self
+                .sc
+                .pipe_h4_a
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                .buf;
+            let h4_b = &*self
+                .sc
+                .pipe_h4_b
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_b"))?
+                .buf;
+            let (h4_cur, h4_next) = if self.h4_flip {
+                (h4_b, h4_a)
+            } else {
+                (h4_a, h4_b)
+            };
+            let enc: &AnyObject = self
+                .active_enc
+                .as_deref()
+                .ok_or(CoreError::InvalidLayout("active_enc"))?;
+
+            unsafe {
+                let any_needs_aq = routed
+                    .iter()
+                    .chain(core::iter::once(&shared))
+                    .any(|e| e.w1.needs_fp8_act_quant() || e.w3.needs_fp8_act_quant());
+                if any_needs_aq {
+                    encode_act_quant_dispatch(enc, rt, x_buf, 0, x_q_buf, 0, dim);
+                }
+
+                // Phase 1: ALL `w1` + `w3` GEMVs.
+                for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                    let inter_off = slot_idx * inter_stride;
+                    let x1 = if exp.w1.needs_fp8_act_quant() {
+                        x_q_buf
+                    } else {
+                        x_buf
+                    };
+                    let x3 = if exp.w3.needs_fp8_act_quant() {
+                        x_q_buf
+                    } else {
+                        x_buf
+                    };
+                    encode_linear_dispatch(enc, rt, exp.w1, x1, 0, gate_buf, inter_off, true);
+                    encode_linear_dispatch(enc, rt, exp.w3, x3, 0, up_buf, inter_off, true);
+                }
+
+                // Phase 2: ALL fused `SwiGLU + act_quant`.
+                let gate_obj: &AnyObject = &*(core::ptr::from_ref(gate_buf).cast::<AnyObject>());
+                let up_obj: &AnyObject = &*(core::ptr::from_ref(up_buf).cast::<AnyObject>());
+                let act_obj: &AnyObject = &*(core::ptr::from_ref(act_buf).cast::<AnyObject>());
+                let pso_sg: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_swiglu_aq).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_sg];
+                for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                    let inter_off = slot_idx * inter_stride;
+                    let inter_len = exp.w1.rows();
+                    let sg_p = Ds41SwiGluParams {
+                        len: inter_len as u32,
+                        limit: swiglu_limit,
+                        route_weight: exp.route_weight,
+                        do_act_quant: u32::from(exp.w2.needs_fp8_act_quant()),
+                    };
+                    let _: () =
+                        msg_send![enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
+                    let _: () =
+                        msg_send![enc, setBuffer: up_obj, offset: inter_off, atIndex: 1usize];
+                    let _: () =
+                        msg_send![enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
+                    let _: () = msg_send![
+                        enc,
+                        setBytes: core::ptr::from_ref(&sg_p).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41SwiGluParams>(),
+                        atIndex: 3usize
+                    ];
+                    let _: () = msg_send![
+                        enc,
+                        dispatchThreadgroups: MtlSize { width: inter_len.div_ceil(32), height: 1, depth: 1 },
+                        threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
+                    ];
+                }
+
+                // Phase 3: ALL `w2` GEMVs.
+                for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                    let inter_off = slot_idx * inter_stride;
+                    let out_off = slot_idx * out_stride;
+                    encode_linear_dispatch(
+                        enc, rt, exp.w2, act_buf, inter_off, outs_buf, out_off, true,
+                    );
+                }
+
+                // Phase 4: MoE accumulate -> `moe_y_buf`.
+                let pso_acc: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_moe_accum).cast::<AnyObject>());
+                let outs_obj: &AnyObject = &*(core::ptr::from_ref(outs_buf).cast::<AnyObject>());
+                let y_obj: &AnyObject = &*(core::ptr::from_ref(moe_y_buf).cast::<AnyObject>());
+                let acc_p = Ds41MoeAccumParams {
+                    dim: dim as u32,
+                    n_routed: n_routed as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                let _: () = msg_send![enc, setComputePipelineState: pso_acc];
+                let _: () = msg_send![enc, setBuffer: outs_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: y_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&acc_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41MoeAccumParams>(),
+                    atIndex: 2usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: dim.div_ceil(256), height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                // Phase 5: `hc_post_comb_bf16(h4_cur, moe_y_buf, ffn_c -> h4_next)`.
+                let hc_post_p = Ds41HcPostParams {
+                    dim: dim as u32,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let pso_post: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_post).cast::<AnyObject>());
+                let h4_cur_obj: &AnyObject = &*(core::ptr::from_ref(h4_cur).cast::<AnyObject>());
+                let h4_next_obj: &AnyObject = &*(core::ptr::from_ref(h4_next).cast::<AnyObject>());
+                let ffn_c_obj: &AnyObject = &*(core::ptr::from_ref(ffn_c).cast::<AnyObject>());
+                let _: () = msg_send![enc, setComputePipelineState: pso_post];
+                let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: y_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: ffn_c_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&hc_post_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcPostParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: dim.div_ceil(256), height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+            }
+
+            self.h4_flip = !self.h4_flip;
+            Ok(())
+        }
+
+        /// Reads the post-FFN-normed `x_buf` back to host (used only if a routed expert is a
+        /// non-GPU `TVRQ` fallback variant).
+        pub fn read_normed_x(&mut self) -> CoreResult<Vec<f32>> {
+            self.commit_and_wait()?;
+            let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+            Ok(unsafe { read_f32_from_buf(x_buf, self.dim) })
+        }
+
+        /// Commits any pending GPU work and returns the current `(h4_streams, pre_mix)`.
+        pub fn sync_read_state(&mut self) -> CoreResult<(Vec<f32>, [f32; 4])> {
+            self.commit_and_wait()?;
+            let h4_cur = if self.h4_flip {
+                &*self
+                    .sc
+                    .pipe_h4_b
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("pipe_h4_b"))?
+                    .buf
+            } else {
+                &*self
+                    .sc
+                    .pipe_h4_a
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                    .buf
+            };
+            let ffn_c = &*self
+                .sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            let h4 = unsafe { read_f32_from_buf(h4_cur, self.dim * 4) };
+            let mut pre = [0.0_f32; 4];
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    ffn_c.contents().as_ptr().cast::<f32>(),
+                    pre.as_mut_ptr(),
+                    4,
+                );
+            }
+            Ok((h4, pre))
+        }
+
+        /// Uploads host `(h4_streams, pre_mix)` back into the GPU pipe after a host-side layer
+        /// (e.g. Engram injection or compressor/indexer layer).
+        pub fn upload_state(&mut self, h4: &[f32], pre_mix: &[f32; 4]) -> CoreResult<()> {
+            self.commit_and_wait()?;
+            self.h4_flip = false;
+            let h4_a = &*self
+                .sc
+                .pipe_h4_a
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                .buf;
+            let ffn_c = &*self
+                .sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            unsafe {
+                write_f32_to_buf(h4_a, h4);
+                write_f32_to_buf(ffn_c, pre_mix);
+            }
+            Ok(())
+        }
+
+        /// Appends final 4-stream collapse + `final_norm` + `lm_head` directly onto the last
+        /// layer's open command buffer (ZERO extra GPU sync!) and returns `[vocab_size]` logits.
+        pub fn finish_with_final_norm_and_lm_head(
+            mut self,
+            final_norm: &Ds41SharedBuffer,
+            rms_eps: f64,
+            lm_head: Ds41ResidentLinearRef<'_>,
+        ) -> CoreResult<Vec<f32>> {
+            let vocab = lm_head.rows();
+            self.ensure_open_encoder()?;
+            let rt = self.rt;
+            let dim = self.dim;
+            let h4_cur = if self.h4_flip {
+                &*self
+                    .sc
+                    .pipe_h4_b
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("pipe_h4_b"))?
+                    .buf
+            } else {
+                &*self
+                    .sc
+                    .pipe_h4_a
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("pipe_h4_a"))?
+                    .buf
+            };
+            let ffn_c = &*self
+                .sc
+                .pipe_ffn_coeffs
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("pipe_ffn_coeffs"))?
+                .buf;
+            let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+            let x_q_buf = &*self
+                .sc
+                .x_q
+                .as_ref()
+                .ok_or(CoreError::InvalidLayout("x_q"))?
+                .buf;
+            let y_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+            let enc: &AnyObject = self
+                .active_enc
+                .as_deref()
+                .ok_or(CoreError::InvalidLayout("active_enc"))?;
+
+            unsafe {
+                let pso_pre: &AnyObject =
+                    &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
+                let h4_obj: &AnyObject = &*(core::ptr::from_ref(h4_cur).cast::<AnyObject>());
+                let pre_obj: &AnyObject = &*(core::ptr::from_ref(ffn_c).cast::<AnyObject>());
+                let fn_obj: &AnyObject =
+                    &*(core::ptr::from_ref(final_norm.mtl_buf()).cast::<AnyObject>());
+                let x_obj: &AnyObject = &*(core::ptr::from_ref(x_buf).cast::<AnyObject>());
+                let pre_p = Ds41HcPreNormParams {
+                    dim: dim as u32,
+                    eps: rms_eps as f32,
+                    pre_offset: 0,
+                    _pad: 0,
+                };
+                let _: () = msg_send![enc, setComputePipelineState: pso_pre];
+                let _: () = msg_send![enc, setBuffer: h4_obj, offset: 0usize, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: pre_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: fn_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: x_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![
+                    enc,
+                    setBytes: core::ptr::from_ref(&pre_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41HcPreNormParams>(),
+                    atIndex: 4usize
+                ];
+                let _: () = msg_send![
+                    enc,
+                    dispatchThreadgroups: MtlSize { width: 1, height: 1, depth: 1 },
+                    threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }
+                ];
+
+                let x_lm = if lm_head.needs_fp8_act_quant() {
+                    encode_act_quant_dispatch(enc, rt, x_buf, 0, x_q_buf, 0, dim);
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_linear_dispatch(enc, rt, lm_head, x_lm, 0, y_buf, 0, false);
+            }
+
+            self.commit_and_wait()?;
+            let y_out = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+            Ok(unsafe { read_f32_from_buf(y_out, vocab) })
+        }
+    }
+
     // --- Legacy slice-based wrappers retained for backward compatibility & unit tests ---
 
     #[allow(clippy::too_many_arguments)]
@@ -2234,7 +4175,7 @@ mod imp {
 mod imp {
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    use super::{Ds41ResidentExpertRef, Ds41ResidentLinearRef};
+    use super::{Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef};
 
     /// 4-byte-aligned host weight buffer (non-Metal fallback for [`Ds41SharedBuffer`]).
     #[derive(Clone)]
@@ -2279,6 +4220,44 @@ mod imp {
                 }
             }
             Ok(sb)
+        }
+
+        pub fn from_u32_slice(data: &[u32]) -> CoreResult<Self> {
+            Ok(Self {
+                words: data.to_vec(),
+                byte_len: data.len().saturating_mul(4),
+            })
+        }
+
+        pub fn from_f32_slice(data: &[f32]) -> CoreResult<Self> {
+            Ok(Self {
+                words: data.iter().map(|&v| v.to_bits()).collect(),
+                byte_len: data.len().saturating_mul(4),
+            })
+        }
+
+        #[must_use]
+        pub fn as_f32_slice(&self) -> &[f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &[];
+            }
+            unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<f32>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_f32_slice_mut(&mut self) -> &mut [f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &mut [];
+            }
+            unsafe { core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<f32>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_u32_slice(&self) -> &[u32] {
+            let n = self.byte_len / 4;
+            &self.words[..n]
         }
 
         #[must_use]
@@ -2419,6 +4398,29 @@ mod imp {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_resident_sparse_attn_wo_ab(
+        _q_flat: &[f32],
+        _window_kv: &Ds41SharedBuffer,
+        _win_valid: usize,
+        _comp_packed: Option<&Ds41SharedBuffer>,
+        _comp_scales: Option<&Ds41SharedBuffer>,
+        _comp_idxs: &[i32],
+        _comp_offset: i32,
+        _comp_len: usize,
+        _attn_sink: &Ds41SharedBuffer,
+        _rope_sincos: &[(f32, f32)],
+        _n_heads: usize,
+        _head_dim: usize,
+        _wo_a: Ds41ResidentLinearRef<'_>,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: Ds41ResidentLinearRef<'_>,
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_resident_sparse_attn_wo_ab"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn gpu_ds41_indexer_score_fp4(
         _k_packed: &Ds41SharedBuffer,
         _k_scales: &Ds41SharedBuffer,
@@ -2431,13 +4433,78 @@ mod imp {
     ) -> CoreResult<Vec<f32>> {
         Err(unsupported("gpu_ds41_indexer_score_fp4"))
     }
+
+    /// Non-Metal stub for [`Ds41MetalDecodePipe`].
+    pub struct Ds41MetalDecodePipe;
+
+    impl Ds41MetalDecodePipe {
+        #[allow(clippy::too_many_arguments)]
+        pub fn begin(
+            _h4_init: &[f32],
+            _pre_mix_init: &[f32; 4],
+            _dim: usize,
+            _max_q_out: usize,
+            _max_o_flat: usize,
+            _max_mid: usize,
+            _max_inter: usize,
+            _max_routed_plus_shared: usize,
+            _max_experts: usize,
+            _max_comp_idxs: usize,
+            _max_vocab: usize,
+        ) -> CoreResult<Self> {
+            Err(unsupported("Ds41MetalDecodePipe::begin"))
+        }
+
+        pub fn run_layer_attn_through_gate(
+            &mut self,
+            _args: &Ds41PipeLayerAttnArgs<'_>,
+        ) -> CoreResult<(Vec<usize>, Vec<f32>)> {
+            Err(unsupported(
+                "Ds41MetalDecodePipe::run_layer_attn_through_gate",
+            ))
+        }
+
+        pub fn encode_layer_moe_and_hc_post(
+            &mut self,
+            _routed: &[Ds41ResidentExpertRef<'_>],
+            _shared: Ds41ResidentExpertRef<'_>,
+            _swiglu_limit: f32,
+        ) -> CoreResult<()> {
+            Err(unsupported(
+                "Ds41MetalDecodePipe::encode_layer_moe_and_hc_post",
+            ))
+        }
+
+        pub fn read_normed_x(&mut self) -> CoreResult<Vec<f32>> {
+            Err(unsupported("Ds41MetalDecodePipe::read_normed_x"))
+        }
+
+        pub fn sync_read_state(&mut self) -> CoreResult<(Vec<f32>, [f32; 4])> {
+            Err(unsupported("Ds41MetalDecodePipe::sync_read_state"))
+        }
+
+        pub fn upload_state(&mut self, _h4: &[f32], _pre_mix: &[f32; 4]) -> CoreResult<()> {
+            Err(unsupported("Ds41MetalDecodePipe::upload_state"))
+        }
+
+        pub fn finish_with_final_norm_and_lm_head(
+            self,
+            _final_norm: &Ds41SharedBuffer,
+            _rms_eps: f64,
+            _lm_head: Ds41ResidentLinearRef<'_>,
+        ) -> CoreResult<Vec<f32>> {
+            Err(unsupported(
+                "Ds41MetalDecodePipe::finish_with_final_norm_and_lm_head",
+            ))
+        }
+    }
 }
 
 pub use imp::{
-    Ds41SharedBuffer, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4,
-    gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
-    gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
-    gpu_ds41_resident_wo_ab,
+    Ds41MetalDecodePipe, Ds41SharedBuffer, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv,
+    gpu_ds41_indexer_score_fp4, gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes,
+    gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused,
+    gpu_ds41_resident_qkv_fused, gpu_ds41_resident_sparse_attn_wo_ab, gpu_ds41_resident_wo_ab,
 };
 
 #[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]
@@ -2617,5 +4684,72 @@ mod tests {
             kp.len() + ks.len(),
             ms
         );
+    }
+
+    #[test]
+    fn metal_ds41_ih4_swar_all_rates_match_cpu_codec() {
+        use tensvode_quant_codec::{Ih4Rate, decode_ih4_swar, encode_ih4_swar};
+
+        let rows = 128_usize;
+        let cols = 512_usize;
+        let group_size = 32_usize;
+        let x: Vec<f32> = (0..cols)
+            .map(|i| (((i * 23 + 7) % 31) as f32 - 15.0) * 0.04)
+            .collect();
+        let w_f32: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 19 + 11) % 37) as f32 - 18.0) * 0.03)
+            .collect();
+
+        for rate in [
+            Ih4Rate::Bpw05,
+            Ih4Rate::Bpw10,
+            Ih4Rate::Bpw15,
+            Ih4Rate::Bpw20,
+            Ih4Rate::Bpw25,
+            Ih4Rate::Bpw30,
+            Ih4Rate::Bpw40,
+            Ih4Rate::Bpw45,
+        ] {
+            let mut all_words = Vec::new();
+            let mut all_scales = Vec::new();
+            let mut ref_y = vec![0.0_f32; rows];
+            for r in 0..rows {
+                let enc =
+                    encode_ih4_swar(&w_f32[r * cols..(r + 1) * cols], rate, group_size).unwrap();
+                let dec = decode_ih4_swar(&enc).unwrap();
+                let mut acc = 0.0_f64;
+                for c in 0..cols {
+                    acc += f64::from(dec[c]) * f64::from(x[c]);
+                }
+                ref_y[r] = acc as f32;
+                all_words.extend_from_slice(&enc.swar_words);
+                all_scales.extend_from_slice(&enc.scales_f16_le);
+            }
+            let sb_w = Ds41SharedBuffer::from_u32_slice(&all_words).unwrap();
+            let sb_s = Ds41SharedBuffer::from_bytes(&all_scales).unwrap();
+            let gpu_y = gpu_ds41_resident_gemv(
+                Ds41ResidentLinearRef::Ih4Swar {
+                    swar_words: &sb_w,
+                    scales: &sb_s,
+                    rows,
+                    cols,
+                    group_size,
+                    bits_per_4: rate.bits_per_4(),
+                },
+                &x,
+                false,
+            )
+            .unwrap();
+            let max_err = gpu_y
+                .iter()
+                .zip(ref_y.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-3,
+                "IH-4 SWAR rate={rate:?} (b4={}) Metal vs CPU err {max_err}",
+                rate.bits_per_4()
+            );
+        }
     }
 }

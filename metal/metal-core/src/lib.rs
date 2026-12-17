@@ -47,10 +47,11 @@ pub use tensvode_metal_kernels::metal_weight_repack::{
     unpack_q4_k_simd_to_ggml,
 };
 pub use tensvode_metal_kernels::{
-    Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, KV_INT4_GROUP_BYTES,
-    KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4,
-    gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
-    gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
+    Ds41MetalDecodePipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+    Ds41SharedBuffer, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv,
+    gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4, gpu_ds41_mxfp4_gemv,
+    gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair,
+    gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused, gpu_ds41_resident_sparse_attn_wo_ab,
     gpu_ds41_resident_wo_ab, gpu_fused_residual_rmsnorm_swiglu, gpu_gated_deltanet_step_f32,
     gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
     gpu_kv_quant_pack_and_attn_fp8_e4m3, gpu_kv_quant_pack_and_attn_int4,

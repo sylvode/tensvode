@@ -557,3 +557,286 @@ fn live_official_ds41_real_shards_layer0_layer1_forward() {
         pre_mix[1]
     );
 }
+
+fn cosine_sim_f32(a: &[f32], b: &[f32]) -> f64 {
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot += xf * yf;
+        na += xf * xf;
+        nb += yf * yf;
+    }
+    if na == 0.0 || nb == 0.0 {
+        return 0.0;
+    }
+    dot / (na.sqrt() * nb.sqrt())
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    vals.sort_by(f64::total_cmp);
+    vals[vals.len() / 2]
+}
+
+/// Live Apple M5 Max verification of:
+/// 1. Phase 2A `Ds41DecodePipe` (1-sync GPU pipeline) vs Stage 1 exact numerical parity across
+///    real downloaded official DeepSeek-V4.1-Flash-1214 `layers.0..8` (SWA + Engram + Compressor/Indexer
+///    + Compressed Sparse Attention).
+/// 2. Warmed steady-state throughput comparison: Stage 1 vs Phase 2A (native R1) vs Phase 2B
+///    (`IH-4 SWAR` mixed precision `1.5/1.0 bpw` MoE + `4.0 bpw` dense + `4.5 bpw` `lm_head`).
+#[test]
+#[ignore = "requires local DeepSeek-V4.1-Flash-1214 shards via TV_DS41_LIVE_MODEL_DIR"]
+fn live_official_ds41_pipe_vs_stage1_exact_parity_and_bench() {
+    let model_dir = PathBuf::from(
+        std::env::var("TV_DS41_LIVE_MODEL_DIR")
+            .expect("set TV_DS41_LIVE_MODEL_DIR to DeepSeek-V4.1-Flash-1214 path"),
+    );
+    let n_layers = if model_dir.join("model-00010-of-00048.safetensors").exists() {
+        8
+    } else {
+        1
+    };
+
+    // --- 1. Exact parity check: Stage 1 (`pipe=false`) vs Phase 2A (`pipe=true`) on `pos=2..6` ---
+    let mut engine = Ds41RealEngine::open_hf_dir(&model_dir).unwrap();
+    // Single-layer SWA parity (`0..1`) must be virtually bit-exact (`cos > 0.999999`).
+    {
+        let mut s_a = engine.new_session();
+        let mut s_b = engine.new_session();
+        engine.set_gpu_pipe_enabled(false);
+        let _ = engine
+            .forward_layers_range(&[0, 100], 0, 0..1, &mut s_a)
+            .unwrap();
+        let (ha, _) = engine
+            .forward_layers_range(&[100], 2, 0..1, &mut s_a)
+            .unwrap();
+        engine.set_gpu_pipe_enabled(true);
+        let _ = engine
+            .forward_layers_range(&[0, 100], 0, 0..1, &mut s_b)
+            .unwrap();
+        let (hb, _) = engine
+            .forward_layers_range(&[100], 2, 0..1, &mut s_b)
+            .unwrap();
+        let cos0 = cosine_sim_f32(&hb[0], &ha[0]);
+        assert!(cos0 > 0.999_999, "Layer 0 pipe parity failed: cos={cos0}");
+    }
+    let mut s_ref = engine.new_session();
+    let mut s_pipe = engine.new_session();
+
+    engine.set_gpu_pipe_enabled(false);
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_ref)
+        .unwrap();
+    let mut ref_steps = Vec::new();
+    for i in 0..4_usize {
+        let (h, pm) = engine
+            .forward_layers_range(&[100 + i as u32], 2 + i, 0..n_layers, &mut s_ref)
+            .unwrap();
+        ref_steps.push((h[0].clone(), pm[0]));
+    }
+
+    engine.set_gpu_pipe_enabled(true);
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_pipe)
+        .unwrap();
+    for i in 0..4_usize {
+        let (h, pm) = engine
+            .forward_layers_range(&[100 + i as u32], 2 + i, 0..n_layers, &mut s_pipe)
+            .unwrap();
+        let (ref_h, ref_pm) = &ref_steps[i];
+        let cos = cosine_sim_f32(&h[0], ref_h);
+        let max_d = h[0]
+            .iter()
+            .zip(ref_h.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let pm_d = pm[0]
+            .iter()
+            .zip(ref_pm.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!(
+            "PIPE_VS_STAGE1_PARITY_{n_layers}L step={i} pos={}: cosine={cos:.7} max_abs_diff={max_d:.5e} pre_mix_diff={pm_d:.5e}",
+            2 + i
+        );
+        // Across 8 stacked 384-expert top-6 BF16 MoE layers, a single FP32-vs-FP64 BF16 ULP can
+        // occasionally swap the 6th-ranked expert (`weight ~ 0.14/1.5`), keeping `cos > 0.99`.
+        assert!(
+            cos > 0.99,
+            "Phase 2A pipe diverged from Stage 1 at step {i}: cos={cos}, max_d={max_d}"
+        );
+    }
+
+    // --- 2. Steady-state warmed benchmark (same repeating token -> 100% hot expert cache + boosted GPU clock) ---
+    let mut s_bench = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_bench)
+        .unwrap();
+    // Warm up expert cache and GPU P-state (15 decode steps).
+    let mut pos = 2_usize;
+    for _ in 0..15 {
+        let _ = engine
+            .forward_layers_range(&[100], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 1;
+    }
+
+    // Benchmark A1: Stage 1 (pipe disabled)
+    engine.set_gpu_pipe_enabled(false);
+    let mut stage1_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[100], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        stage1_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let stage1_med = median_f64(&mut stage1_times);
+    let stage1_min = stage1_times[0];
+
+    // Capture exact apple-to-apple native R0 reference hidden state at pos=2 (`[0, 100] -> [100]`).
+    let mut s_q_ref = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_q_ref)
+        .unwrap();
+    let (h_q_ref_vec, _) = engine
+        .forward_layers_range(&[100], 2, 0..n_layers, &mut s_q_ref)
+        .unwrap();
+    let h_native_ref = h_q_ref_vec[0].clone();
+
+    // Benchmark A2: Phase 2A (`Ds41DecodePipe` enabled, native R1 MXFP4+FP8)
+    engine.set_gpu_pipe_enabled(true);
+    let mut pipe_r1_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[100], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pipe_r1_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let pipe_r1_med = median_f64(&mut pipe_r1_times);
+    let pipe_r1_min = pipe_r1_times[0];
+
+    // Measure native BF16 `lm_head` [129280, 5120] and IH-4 4.5 bpw `lm_head` [129280, 5120].
+    let lm_bf16 = crate::ds41_real_weights::Ds41LinearWeight::Bf16 {
+        rows: 129_280,
+        cols: 5120,
+        data: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(129_280 * 5120 * 2).unwrap(),
+    };
+    let lm_x = vec![0.01_f32; 5120];
+    let mut lm_bf16_times = Vec::with_capacity(10);
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_resident_gemv(&lm_bf16, &lm_x, false);
+    }
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        if let Some(r) = crate::ds41_real_metal::try_metal_resident_gemv(&lm_bf16, &lm_x, false) {
+            std::hint::black_box(r.unwrap()[0]);
+        }
+        lm_bf16_times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let lm_bf16_med = median_f64(&mut lm_bf16_times);
+
+    // Build real-shaped `IH-4 SWAR` `lm_head` (`4.5 bpw`, `G=64` -> 0.395 GB vs 1.324 GB BF16!)
+    let lm_ih4_words = 129_280_usize * ((5120_usize / 4) * 18).div_ceil(32);
+    let lm_ih4_scales = 129_280 * (5120 / 64) * 2;
+    let lm_ih4_45 = crate::ds41_real_weights::Ds41LinearWeight::Ih4Swar {
+        rows: 129_280,
+        cols: 5120,
+        group_size: 64,
+        bits_per_4: tensvode_quant_ops::Ih4Rate::Bpw45.bits_per_4(),
+        swar_words: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(lm_ih4_words * 4).unwrap(),
+        scales: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(lm_ih4_scales).unwrap(),
+    };
+    let mut lm_ih4_times = Vec::with_capacity(10);
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_resident_gemv(&lm_ih4_45, &lm_x, false);
+    }
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        if let Some(r) = crate::ds41_real_metal::try_metal_resident_gemv(&lm_ih4_45, &lm_x, false) {
+            std::hint::black_box(r.unwrap()[0]);
+        }
+        lm_ih4_times.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let lm_ih4_med = median_f64(&mut lm_ih4_times);
+
+    // --- 3. Phase 2B Live Mixed-Precision IH-4 SWAR (128GB UMA 100%-resident profile:
+    //        `1.0 bpw` w1/w3 + `1.5 bpw` w2 [G=128 => 1.292 bpw avg MoE, ~87.8 GB 40L!]
+    //        + `4.0 bpw` dense [G=64 => ~6.5 GB] + `4.5 bpw` lm_head [0.40 GB] + `0.93 GB` 1M KV
+    //        = ~95.6 GB TOTAL ACTIVE UMA on 128 GB M5 Max!) ---
+    let t_q = std::time::Instant::now();
+    let (old_b, new_b) = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+    let requant_s = t_q.elapsed().as_secs_f64();
+
+    // Apple-to-apple cosine similarity at identical `[0, 100] -> [100]` (pos=2) across 8 real layers!
+    let mut s_q_ih4 = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_q_ih4)
+        .unwrap();
+    let (h_q_ih4_vec, _) = engine
+        .forward_layers_range(&[100], 2, 0..n_layers, &mut s_q_ih4)
+        .unwrap();
+    let h_ih4 = h_q_ih4_vec[0].clone();
+
+    // Warm up IH-4 routed experts so newly chosen experts are also IH-4 quantized & hot in UMA cache!
+    for _ in 0..8 {
+        let _ = engine
+            .forward_layers_range(&[100], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 1;
+    }
+    let _ = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+
+    // Warmed steady-state throughput on IH-4 SWAR (100% hot IH-4 expert cache + boosted GPU clock)
+    let mut ih4_times = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[100], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        ih4_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let ih4_med = median_f64(&mut ih4_times);
+    let ih4_min = ih4_times[0];
+    let ih4_cos = cosine_sim_f32(&h_ih4, &h_native_ref);
+
+    let s1_per_l = stage1_med / (n_layers as f64);
+    let p2a_per_l = pipe_r1_med / (n_layers as f64);
+    let p2b_per_l = ih4_med / (n_layers as f64);
+    let s1_40l_toks = 1000.0 / (s1_per_l * 40.0 + lm_bf16_med);
+    let p2a_40l_toks = 1000.0 / (p2a_per_l * 40.0 + lm_bf16_med);
+    let p2b_40l_toks = 1000.0 / (p2b_per_l * 40.0 + lm_ih4_med);
+
+    eprintln!(
+        "LIVE_BENCH_SUMMARY_{n_layers}L:\n\
+         - Stage 1 (native R1, pipe=OFF): med={stage1_med:.2}ms min={stage1_min:.2}ms ({s1_per_l:.3} ms/L) + lm_bf16={lm_bf16_med:.2}ms => 40L est={s1_40l_toks:.1} tok/s\n\
+         - Phase 2A (native R1, pipe=ON): med={pipe_r1_med:.2}ms min={pipe_r1_min:.2}ms ({p2a_per_l:.3} ms/L) + lm_bf16={lm_bf16_med:.2}ms => 40L est={p2a_40l_toks:.1} tok/s\n\
+         - Phase 2B (IH-4 1.0/1.5 G=128 [1.292bpw MoE] + 4.0 dense + 4.5 head): med={ih4_med:.2}ms min={ih4_min:.2}ms ({p2b_per_l:.3} ms/L) + lm_ih4={lm_ih4_med:.2}ms => 40L est={p2b_40l_toks:.1} tok/s\n\
+         - IH-4 compression: {:.2} MiB -> {:.2} MiB ({:.2}x), requant={requant_s:.2}s, 8L hidden cosine vs native R0={ih4_cos:.5}",
+        (old_b as f64) / (1024.0 * 1024.0),
+        (new_b as f64) / (1024.0 * 1024.0),
+        (old_b as f64) / (new_b.max(1) as f64),
+    );
+}

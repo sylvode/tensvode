@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
-    HcLayerParams, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, ue8m0_to_f32,
+    HcLayerParams, Ih4Rate, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp4_e2m1_to_f32,
+    fp8_e4m3_to_f32, ue8m0_to_f32,
 };
 use tensvode_quant_pack::{
     ENGRAM_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES, SegmentRecord, VerifiedPackageHandle,
@@ -61,13 +62,22 @@ pub enum Ds41LinearWeight {
         cols: usize,
         data: Ds41WeightBuf,
     },
+    /// Zero-copy UMA 4D implicit lattice zero-LUT SWAR (`tv.ds_ih4_swar_v1`, `0.5..=4.5 bpw`).
+    Ih4Swar {
+        rows: usize,
+        cols: usize,
+        group_size: usize,
+        bits_per_4: u8,
+        swar_words: Ds41WeightBuf,
+        scales: Ds41WeightBuf,
+    },
     /// Unquantized `F32` row-major `[rows, cols]`.
     F32 {
         rows: usize,
         cols: usize,
         data: Vec<f32>,
     },
-    /// Requantized `TVRQ` weight matrix (`tv.ds_ih4_swar_v1`, `tv.ds_pair_v1`, etc.).
+    /// Requantized `TVRQ` weight matrix (`tv.ds_pair_v1`, etc.).
     QuantMatrix(QuantWeightMatrix),
 }
 
@@ -78,6 +88,7 @@ impl Ds41LinearWeight {
             Self::Fp8Block32 { rows, .. }
             | Self::Mxfp4 { rows, .. }
             | Self::Bf16 { rows, .. }
+            | Self::Ih4Swar { rows, .. }
             | Self::F32 { rows, .. } => *rows,
             Self::QuantMatrix(m) => m.rows(),
         }
@@ -89,6 +100,7 @@ impl Ds41LinearWeight {
             Self::Fp8Block32 { cols, .. }
             | Self::Mxfp4 { cols, .. }
             | Self::Bf16 { cols, .. }
+            | Self::Ih4Swar { cols, .. }
             | Self::F32 { cols, .. } => *cols,
             Self::QuantMatrix(m) => m.cols(),
         }
@@ -104,6 +116,9 @@ impl Ds41LinearWeight {
                 i8_packed, scales, ..
             } => i8_packed.len() + scales.len(),
             Self::Bf16 { data, .. } => data.len(),
+            Self::Ih4Swar {
+                swar_words, scales, ..
+            } => swar_words.len() + scales.len(),
             Self::F32 { data, .. } => data.len() * 4,
             Self::QuantMatrix(m) => m.encoded_payload_bytes() as usize,
         }
@@ -139,17 +154,24 @@ pub struct Ds41EngramResidentWeights {
 #[derive(Clone, Debug)]
 pub struct Ds41LayerFixedWeights {
     pub attn_norm: Vec<f32>,
+    pub attn_norm_buf: Ds41WeightBuf,
     pub ffn_norm: Vec<f32>,
+    pub ffn_norm_buf: Ds41WeightBuf,
     pub hc_attn: HcLayerParams,
+    pub hc_attn_fn_buf: Ds41WeightBuf,
     pub hc_ffn: HcLayerParams,
+    pub hc_ffn_fn_buf: Ds41WeightBuf,
     pub attn_sink: Vec<f32>,
+    pub attn_sink_buf: Ds41WeightBuf,
     pub wq_a: Ds41LinearWeight,
     pub q_norm: Vec<f32>,
+    pub q_norm_buf: Ds41WeightBuf,
     pub wq_b: Ds41LinearWeight,
     pub wkv: Ds41LinearWeight,
     pub kv_norm: Vec<f32>,
+    pub kv_norm_buf: Ds41WeightBuf,
     /// Block-diagonal `wo_a` (`[o_groups * o_lora_rank, group_in]`), kept in native FP8 when
-    /// available (with bit-exact `bf16(fp8 * scale)` on compute) or BF16 otherwise.
+    /// available (with bit-exact `bf16(fp8 * scale)` on compute), IH-4 SWAR, or BF16.
     pub wo_a: Ds41LinearWeight,
     pub wo_a_group_in: usize,
     pub wo_b: Ds41LinearWeight,
@@ -157,7 +179,9 @@ pub struct Ds41LayerFixedWeights {
     pub indexer: Option<Ds41IndexerWeights>,
     pub gate_weight: Ds41LinearWeight,
     pub gate_bias: Vec<f32>,
+    pub gate_bias_buf: Ds41WeightBuf,
     pub gate_bias_vl: Option<Vec<f32>>,
+    pub gate_bias_vl_buf: Option<Ds41WeightBuf>,
     pub shared_w1: Ds41LinearWeight,
     pub shared_w2: Ds41LinearWeight,
     pub shared_w3: Ds41LinearWeight,
@@ -253,6 +277,7 @@ pub struct Ds41WeightProvider {
     layer_cache_cap: usize,
     expert_cache: Mutex<ExpertLruCache>,
     final_norm: Mutex<Option<Arc<Vec<f32>>>>,
+    final_norm_buf: Mutex<Option<Arc<Ds41WeightBuf>>>,
     lm_head: Mutex<Option<Arc<Ds41LinearWeight>>>,
     verified_bytes_read: Mutex<usize>,
     engram_rows_read: Mutex<usize>,
@@ -357,6 +382,7 @@ impl Ds41WeightProvider {
             layer_cache_cap,
             expert_cache: Mutex::new(ExpertLruCache::new(budget_bytes)),
             final_norm: Mutex::new(None),
+            final_norm_buf: Mutex::new(None),
             lm_head: Mutex::new(None),
             verified_bytes_read: Mutex::new(0),
             engram_rows_read: Mutex::new(0),
@@ -386,6 +412,12 @@ impl Ds41WeightProvider {
             WeightStorage::Hf(hf) => hf.tensors.contains_key(name),
             WeightStorage::Tvq(tvq) => tvq.catalog.contains_key(name),
         }
+    }
+
+    /// Returns true if `layer_id` has Engram projection tensors present in the loaded weights.
+    #[must_use]
+    pub fn has_engram_layer(&self, layer_id: usize) -> bool {
+        self.has_tensor(&format!("layers.{layer_id}.engram.q_weight"))
     }
 
     fn read_raw_tensor(&self, name: &str) -> CoreResult<(String, Vec<u64>, Vec<u8>)> {
@@ -541,7 +573,24 @@ impl Ds41WeightProvider {
         match dtype.as_str() {
             "TVRQ" => {
                 let mat = decode_tvrq_blob(w_buf.as_bytes())?;
-                Ok(Ds41LinearWeight::QuantMatrix(mat))
+                match mat {
+                    QuantWeightMatrix::Ih4Swar {
+                        rows,
+                        cols,
+                        rate,
+                        group_size,
+                        scales_f16_le,
+                        swar_words,
+                    } => Ok(Ds41LinearWeight::Ih4Swar {
+                        rows,
+                        cols,
+                        group_size,
+                        bits_per_4: rate.bits_per_4(),
+                        swar_words: Ds41WeightBuf::from_u32_slice(&swar_words)?,
+                        scales: Ds41WeightBuf::from_bytes(&scales_f16_le)?,
+                    }),
+                    other => Ok(Ds41LinearWeight::QuantMatrix(other)),
+                }
             }
             "F8_E4M3" => {
                 if shape.len() != 2 {
@@ -649,7 +698,9 @@ impl Ds41WeightProvider {
         let wo_a_raw = self.load_linear(&format!("{p}.attn.wo_a"))?;
         let wo_a_group_in = wo_a_raw.cols();
         let wo_a = match wo_a_raw {
-            Ds41LinearWeight::Fp8Block32 { .. } | Ds41LinearWeight::Bf16 { .. } => wo_a_raw,
+            Ds41LinearWeight::Fp8Block32 { .. }
+            | Ds41LinearWeight::Bf16 { .. }
+            | Ds41LinearWeight::Ih4Swar { .. } => wo_a_raw,
             Ds41LinearWeight::F32 { rows, cols, data } => {
                 let bf: Vec<u16> = data.iter().map(|&v| f32_to_bf16(v)).collect();
                 Ds41LinearWeight::Bf16 {
@@ -737,17 +788,37 @@ impl Ds41WeightProvider {
             None
         };
 
+        let attn_norm_buf = Ds41WeightBuf::from_f32_slice(&attn_norm)?;
+        let ffn_norm_buf = Ds41WeightBuf::from_f32_slice(&ffn_norm)?;
+        let hc_attn_fn_buf = Ds41WeightBuf::from_f32_slice(&hc_attn.fn_w)?;
+        let hc_ffn_fn_buf = Ds41WeightBuf::from_f32_slice(&hc_ffn.fn_w)?;
+        let attn_sink_buf = Ds41WeightBuf::from_f32_slice(&attn_sink)?;
+        let q_norm_buf = Ds41WeightBuf::from_f32_slice(&q_norm)?;
+        let kv_norm_buf = Ds41WeightBuf::from_f32_slice(&kv_norm)?;
+        let gate_bias_buf = Ds41WeightBuf::from_f32_slice(&gate_bias)?;
+        let gate_bias_vl_buf = match gate_bias_vl.as_ref() {
+            Some(v) => Some(Ds41WeightBuf::from_f32_slice(v)?),
+            None => None,
+        };
+
         let arc = Arc::new(Ds41LayerFixedWeights {
             attn_norm,
+            attn_norm_buf,
             ffn_norm,
+            ffn_norm_buf,
             hc_attn,
+            hc_attn_fn_buf,
             hc_ffn,
+            hc_ffn_fn_buf,
             attn_sink,
+            attn_sink_buf,
             wq_a,
             q_norm,
+            q_norm_buf,
             wq_b,
             wkv,
             kv_norm,
+            kv_norm_buf,
             wo_a,
             wo_a_group_in,
             wo_b,
@@ -755,7 +826,9 @@ impl Ds41WeightProvider {
             indexer,
             gate_weight,
             gate_bias,
+            gate_bias_buf,
             gate_bias_vl,
+            gate_bias_vl_buf,
             shared_w1,
             shared_w2,
             shared_w3,
@@ -985,6 +1058,109 @@ impl Ds41WeightProvider {
         Ok(v)
     }
 
+    pub fn load_final_norm_buf(&self) -> CoreResult<Arc<Ds41WeightBuf>> {
+        if let Ok(g) = self.final_norm_buf.lock()
+            && let Some(ref v) = *g
+        {
+            return Ok(Arc::clone(v));
+        }
+        let f32_v = self.load_final_norm()?;
+        let buf = Arc::new(Ds41WeightBuf::from_f32_slice(&f32_v)?);
+        if let Ok(mut g) = self.final_norm_buf.lock() {
+            *g = Some(Arc::clone(&buf));
+        }
+        Ok(buf)
+    }
+
+    /// Requantizes all currently cached layers (`wq_b`, `wo_a`, `wo_b`, `shared_w1/2/3`) and
+    /// cached routed experts (`w1/w2/w3`) in-place into zero-copy UMA `Ih4Swar` (`tv.ds_ih4_swar_v1`)
+    /// buffers for mixed-precision benchmarking & live compressed serving.
+    /// Returns `(old_total_bytes, new_total_bytes)`.
+    pub fn requantize_cached_to_ih4_mixed(
+        &self,
+        routed_w13_rate: Ih4Rate,
+        routed_w2_rate: Ih4Rate,
+        dense_rate: Ih4Rate,
+        group_size: usize,
+    ) -> CoreResult<(usize, usize)> {
+        let mut old_bytes = 0_usize;
+        let mut new_bytes = 0_usize;
+
+        if let Ok(mut layers) = self.layer_cache.lock() {
+            let keys: Vec<usize> = layers.keys().copied().collect();
+            for lid in keys {
+                if let Some(old_arc) = layers.get(&lid) {
+                    let mut lw = (**old_arc).clone();
+                    let mut changed = false;
+                    for w in [
+                        &mut lw.wq_b,
+                        &mut lw.wo_a,
+                        &mut lw.wo_b,
+                        &mut lw.shared_w1,
+                        &mut lw.shared_w2,
+                        &mut lw.shared_w3,
+                    ] {
+                        old_bytes = old_bytes.saturating_add(w.byte_len());
+                        if !matches!(w, Ds41LinearWeight::Ih4Swar { .. }) {
+                            *w = quantize_linear_to_ih4_swar(w, dense_rate, group_size)?;
+                            changed = true;
+                        }
+                        new_bytes = new_bytes.saturating_add(w.byte_len());
+                    }
+                    if changed {
+                        layers.insert(lid, Arc::new(lw));
+                    }
+                }
+            }
+        }
+
+        if let Ok(mut lru) = self.expert_cache.lock() {
+            let keys: Vec<(usize, usize)> = lru.map.keys().copied().collect();
+            let mut new_used = 0_usize;
+            for k in keys {
+                if let Some(old_exp) = lru.map.get(&k) {
+                    old_bytes = old_bytes.saturating_add(old_exp.byte_len());
+                    if matches!(old_exp.w1, Ds41LinearWeight::Ih4Swar { .. })
+                        && matches!(old_exp.w2, Ds41LinearWeight::Ih4Swar { .. })
+                        && matches!(old_exp.w3, Ds41LinearWeight::Ih4Swar { .. })
+                    {
+                        let nb = old_exp.byte_len();
+                        new_bytes = new_bytes.saturating_add(nb);
+                        new_used = new_used.saturating_add(nb);
+                        continue;
+                    }
+                    let w1 = quantize_linear_to_ih4_swar(&old_exp.w1, routed_w13_rate, group_size)?;
+                    let w2 = quantize_linear_to_ih4_swar(&old_exp.w2, routed_w2_rate, group_size)?;
+                    let w3 = quantize_linear_to_ih4_swar(&old_exp.w3, routed_w13_rate, group_size)?;
+                    let exp = Arc::new(Ds41ExpertWeights { w1, w2, w3 });
+                    let nb = exp.byte_len();
+                    new_bytes = new_bytes.saturating_add(nb);
+                    new_used = new_used.saturating_add(nb);
+                    lru.map.insert(k, exp);
+                }
+            }
+            lru.used_bytes = new_used;
+        }
+        Ok((old_bytes, new_bytes))
+    }
+
+    /// Requantizes the cached `lm_head` in-place to zero-copy UMA `Ih4Swar` (`tv.ds_ih4_swar_v1`),
+    /// returning `(old_bytes, new_bytes)`.
+    pub fn requantize_lm_head_to_ih4(
+        &self,
+        rate: Ih4Rate,
+        group_size: usize,
+    ) -> CoreResult<(usize, usize)> {
+        let cur = self.load_lm_head()?;
+        let old_bytes = cur.byte_len();
+        let q = Arc::new(quantize_linear_to_ih4_swar(&cur, rate, group_size)?);
+        let new_bytes = q.byte_len();
+        if let Ok(mut g) = self.lm_head.lock() {
+            *g = Some(q);
+        }
+        Ok((old_bytes, new_bytes))
+    }
+
     pub fn load_lm_head(&self) -> CoreResult<Arc<Ds41LinearWeight>> {
         if let Ok(g) = self.lm_head.lock()
             && let Some(ref v) = *g
@@ -1093,4 +1269,167 @@ fn hf_read_exact_at_into(
         })?;
     }
     Ok(())
+}
+
+/// Multi-threaded parallel quantization of any [`Ds41LinearWeight`] into zero-copy UMA
+/// `Ds41LinearWeight::Ih4Swar` (`tv.ds_ih4_swar_v1`) at exact half-bit rate `rate`.
+pub fn quantize_linear_to_ih4_swar(
+    w: &Ds41LinearWeight,
+    rate: Ih4Rate,
+    group_size: usize,
+) -> CoreResult<Ds41LinearWeight> {
+    if let Ds41LinearWeight::Ih4Swar { .. } = w {
+        return Ok(w.clone());
+    }
+    let rows = w.rows();
+    let cols = w.cols();
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(4) {
+        return Err(CoreError::quant(
+            QuantErrorCode::BlockGeometry,
+            "quantize_linear_to_ih4_swar",
+            format!("IH-4 SWAR requires cols % 4 == 0, got [{rows}, {cols}]"),
+        ));
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(16)
+        .min(rows);
+    let chunk_rows = rows.div_ceil(n_threads);
+    let parts: Vec<CoreResult<(Vec<u32>, Vec<u8>)>> = std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for t in 0..n_threads {
+            let r0 = t * chunk_rows;
+            if r0 >= rows {
+                break;
+            }
+            let r1 = (r0 + chunk_rows).min(rows);
+            handles.push(s.spawn(move || -> CoreResult<(Vec<u32>, Vec<u8>)> {
+                let nr = r1 - r0;
+                let mut f32_chunk = vec![0.0_f32; nr * cols];
+                dequant_linear_rows_f32(w, r0, r1, &mut f32_chunk)?;
+                let qm =
+                    QuantWeightMatrix::encode_ih4_swar(&f32_chunk, nr, cols, rate, group_size)?;
+                if let QuantWeightMatrix::Ih4Swar {
+                    swar_words,
+                    scales_f16_le,
+                    ..
+                } = qm
+                {
+                    Ok((swar_words, scales_f16_le))
+                } else {
+                    Err(CoreError::InvalidLayout("unexpected non-Ih4Swar encode"))
+                }
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(CoreError::IoError("ih4 quantizer worker panicked".into()))
+                })
+            })
+            .collect()
+    });
+
+    let mut total_words = 0_usize;
+    let mut total_scales = 0_usize;
+    let mut unwrapped = Vec::with_capacity(parts.len());
+    for p in parts {
+        let (ws, sc) = p?;
+        total_words += ws.len();
+        total_scales += sc.len();
+        unwrapped.push((ws, sc));
+    }
+    let mut all_words = Vec::with_capacity(total_words);
+    let mut all_scales = Vec::with_capacity(total_scales);
+    for (ws, sc) in unwrapped {
+        all_words.extend_from_slice(&ws);
+        all_scales.extend_from_slice(&sc);
+    }
+    Ok(Ds41LinearWeight::Ih4Swar {
+        rows,
+        cols,
+        group_size,
+        bits_per_4: rate.bits_per_4(),
+        swar_words: Ds41WeightBuf::from_u32_slice(&all_words)?,
+        scales: Ds41WeightBuf::from_bytes(&all_scales)?,
+    })
+}
+
+fn dequant_linear_rows_f32(
+    w: &Ds41LinearWeight,
+    r0: usize,
+    r1: usize,
+    dst: &mut [f32],
+) -> CoreResult<()> {
+    match w {
+        Ds41LinearWeight::Fp8Block32 {
+            cols,
+            weights,
+            scales,
+            ..
+        } => {
+            let wb = weights.as_bytes();
+            let sb = scales.as_bytes();
+            let s_cols = cols.div_ceil(32);
+            for r in r0..r1 {
+                let sr = r / 32;
+                let w_row = &wb[r * cols..(r + 1) * cols];
+                let s_row = &sb[sr * s_cols..(sr + 1) * s_cols];
+                let out = &mut dst[(r - r0) * cols..(r - r0 + 1) * cols];
+                for c in 0..*cols {
+                    out[c] = fp8_e4m3_to_f32(w_row[c]) * ue8m0_to_f32(s_row[c / 32]);
+                }
+            }
+            Ok(())
+        }
+        Ds41LinearWeight::Mxfp4 {
+            cols,
+            i8_packed,
+            scales,
+            ..
+        } => {
+            let pb = i8_packed.as_bytes();
+            let sb = scales.as_bytes();
+            let p_cols = cols / 2;
+            let s_cols = cols.div_ceil(32);
+            for r in r0..r1 {
+                let w_row = &pb[r * p_cols..(r + 1) * p_cols];
+                let s_row = &sb[r * s_cols..(r + 1) * s_cols];
+                let out = &mut dst[(r - r0) * cols..(r - r0 + 1) * cols];
+                for (j, &byte) in w_row.iter().enumerate().take(p_cols) {
+                    let c0 = j * 2;
+                    let sc = ue8m0_to_f32(s_row[c0 / 32]);
+                    out[c0] = fp4_e2m1_to_f32(byte & 0x0F) * sc;
+                    out[c0 + 1] = fp4_e2m1_to_f32((byte >> 4) & 0x0F) * sc;
+                }
+            }
+            Ok(())
+        }
+        Ds41LinearWeight::Bf16 { cols, data, .. } => {
+            let u16s = data.as_u16_slice();
+            for r in r0..r1 {
+                let w_row = &u16s[r * cols..(r + 1) * cols];
+                let out = &mut dst[(r - r0) * cols..(r - r0 + 1) * cols];
+                for c in 0..*cols {
+                    out[c] = bf16_to_f32(w_row[c]);
+                }
+            }
+            Ok(())
+        }
+        Ds41LinearWeight::F32 { cols, data, .. } => {
+            dst.copy_from_slice(&data[r0 * cols..r1 * cols]);
+            Ok(())
+        }
+        other => Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "dequant_linear_rows_f32",
+            format!(
+                "unsupported source weight for IH-4 requant ({}x{})",
+                other.rows(),
+                other.cols()
+            ),
+        )),
+    }
 }

@@ -1,25 +1,28 @@
-//! Apple Silicon resident Metal GPU adapter + unified zero-copy [`Ds41WeightBuf`] storage for
-//! [`crate::ds41_real_weights`] and [`crate::ds41_real_forward`].
+//! Apple Silicon resident Metal GPU adapter + unified zero-copy [`Ds41WeightBuf`] storage +
+//! pipelined 1-sync-per-layer [`Ds41DecodePipe`] adapter for [`crate::ds41_real_weights`] and
+//! [`crate::ds41_real_forward`].
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 mod imp {
     use tensvode_core_error::CoreResult;
     use tensvode_metal_core::{
-        Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, gpu_ds41_indexer_score_fp4,
-        gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
-        gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
-        gpu_ds41_resident_wo_ab,
+        Ds41MetalDecodePipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+        Ds41SharedBuffer, gpu_ds41_indexer_score_fp4, gpu_ds41_recommended_working_set_bytes,
+        gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused,
+        gpu_ds41_resident_qkv_fused, gpu_ds41_resident_sparse_attn_wo_ab, gpu_ds41_resident_wo_ab,
     };
 
-    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
+    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight};
 
     /// Zero-copy UMA `MTLBuffer` (`StorageModeShared`) backing weight tensors on Apple Silicon.
     pub type Ds41WeightBuf = Ds41SharedBuffer;
 
+    /// Pipelined 1-sync-per-layer Metal GPU decode session.
+    pub(crate) struct Ds41DecodePipe(Ds41MetalDecodePipe);
+
     #[must_use]
     pub fn recommended_expert_cache_bytes() -> Option<usize> {
         let ws = gpu_ds41_recommended_working_set_bytes()?;
-        // Reserve ~28 GiB for fixed 40-layer backbone (~11 GB) + 1M KV (~1 GB) + macOS headroom.
         let reserve = 28_usize * 1024 * 1024 * 1024;
         if ws > reserve + 32 * 1024 * 1024 * 1024 {
             let budget = (ws - reserve).min(80_usize * 1024 * 1024 * 1024);
@@ -29,7 +32,7 @@ mod imp {
         }
     }
 
-    fn as_resident_ref(w: &Ds41LinearWeight) -> Option<Ds41ResidentLinearRef<'_>> {
+    pub(crate) fn as_resident_ref(w: &Ds41LinearWeight) -> Option<Ds41ResidentLinearRef<'_>> {
         match w {
             Ds41LinearWeight::Fp8Block32 {
                 rows,
@@ -58,7 +61,202 @@ mod imp {
                 rows: *rows,
                 cols: *cols,
             }),
+            Ds41LinearWeight::Ih4Swar {
+                rows,
+                cols,
+                group_size,
+                bits_per_4,
+                swar_words,
+                scales,
+            } => Some(Ds41ResidentLinearRef::Ih4Swar {
+                swar_words,
+                scales,
+                rows: *rows,
+                cols: *cols,
+                group_size: *group_size,
+                bits_per_4: *bits_per_4,
+            }),
             Ds41LinearWeight::F32 { .. } | Ds41LinearWeight::QuantMatrix(_) => None,
+        }
+    }
+
+    impl Ds41DecodePipe {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_begin(
+            h4_init: &[f32],
+            pre_mix_init: &[f32; 4],
+            dim: usize,
+            max_q_out: usize,
+            max_o_flat: usize,
+            max_mid: usize,
+            max_inter: usize,
+            max_routed_plus_shared: usize,
+            max_experts: usize,
+            max_comp_idxs: usize,
+            max_vocab: usize,
+        ) -> Option<CoreResult<Self>> {
+            if dim < 256 {
+                return None;
+            }
+            Some(
+                Ds41MetalDecodePipe::begin(
+                    h4_init,
+                    pre_mix_init,
+                    dim,
+                    max_q_out,
+                    max_o_flat,
+                    max_mid,
+                    max_inter,
+                    max_routed_plus_shared,
+                    max_experts,
+                    max_comp_idxs,
+                    max_vocab,
+                )
+                .map(Self),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_attn_through_gate(
+            &mut self,
+            lw: &Ds41LayerFixedWeights,
+            window_kv: &Ds41WeightBuf,
+            window_slot: usize,
+            win_valid: usize,
+            comp_packed: Option<&Ds41WeightBuf>,
+            comp_scales: Option<&Ds41WeightBuf>,
+            comp_idxs: &[i32],
+            comp_offset: i32,
+            comp_len: usize,
+            rope_sincos: &[(f32, f32)],
+            n_heads: usize,
+            head_dim: usize,
+            o_groups: usize,
+            o_rank: usize,
+            is_image: bool,
+            n_experts: usize,
+            top_k: usize,
+            gate_inv_temp: f32,
+            routed_scaling: f32,
+            scoring_mode: u32,
+            norm_topk_prob: bool,
+            rms_eps: f64,
+        ) -> Option<CoreResult<(Vec<usize>, Vec<f32>)>> {
+            if head_dim > 512 || n_experts > 512 {
+                return None;
+            }
+            let wq_a = as_resident_ref(&lw.wq_a)?;
+            let wq_b = as_resident_ref(&lw.wq_b)?;
+            let wkv = as_resident_ref(&lw.wkv)?;
+            let wo_a = as_resident_ref(&lw.wo_a)?;
+            if matches!(wo_a, Ds41ResidentLinearRef::Mxfp4 { .. }) {
+                return None;
+            }
+            let wo_b = as_resident_ref(&lw.wo_b)?;
+            let gate_weight = as_resident_ref(&lw.gate_weight)?;
+            let gate_bias = if is_image {
+                lw.gate_bias_vl_buf.as_ref().unwrap_or(&lw.gate_bias_buf)
+            } else {
+                &lw.gate_bias_buf
+            };
+            let args = Ds41PipeLayerAttnArgs {
+                hc_attn_fn_w: &lw.hc_attn_fn_buf,
+                hc_attn_base: lw.hc_attn.base,
+                hc_attn_scale: lw.hc_attn.scale,
+                attn_norm: &lw.attn_norm_buf,
+                wq_a,
+                q_norm: &lw.q_norm_buf,
+                wq_b,
+                wkv,
+                kv_norm: &lw.kv_norm_buf,
+                window_kv,
+                window_slot,
+                win_valid,
+                comp_packed,
+                comp_scales,
+                comp_idxs,
+                comp_offset,
+                comp_len,
+                attn_sink: &lw.attn_sink_buf,
+                rope_sincos,
+                n_heads,
+                head_dim,
+                wo_a,
+                o_groups,
+                o_rank,
+                group_in: lw.wo_a_group_in,
+                wo_b,
+                hc_ffn_fn_w: &lw.hc_ffn_fn_buf,
+                hc_ffn_base: lw.hc_ffn.base,
+                hc_ffn_scale: lw.hc_ffn.scale,
+                ffn_norm: &lw.ffn_norm_buf,
+                gate_weight,
+                gate_bias,
+                n_experts,
+                top_k,
+                gate_inv_temp,
+                routed_scaling,
+                scoring_mode,
+                norm_topk_prob,
+                rms_eps,
+            };
+            Some(self.0.run_layer_attn_through_gate(&args))
+        }
+
+        pub(crate) fn try_encode_layer_moe_and_hc_post(
+            &mut self,
+            routed: &[(&Ds41ExpertWeights, f32)],
+            shared_w1: &Ds41LinearWeight,
+            shared_w2: &Ds41LinearWeight,
+            shared_w3: &Ds41LinearWeight,
+            swiglu_limit: f32,
+        ) -> Option<CoreResult<()>> {
+            let sh = Ds41ResidentExpertRef {
+                w1: as_resident_ref(shared_w1)?,
+                w2: as_resident_ref(shared_w2)?,
+                w3: as_resident_ref(shared_w3)?,
+                route_weight: 1.0,
+            };
+            let mut r_refs = Vec::with_capacity(routed.len());
+            for &(exp, rw) in routed {
+                r_refs.push(Ds41ResidentExpertRef {
+                    w1: as_resident_ref(&exp.w1)?,
+                    w2: as_resident_ref(&exp.w2)?,
+                    w3: as_resident_ref(&exp.w3)?,
+                    route_weight: rw,
+                });
+            }
+            Some(
+                self.0
+                    .encode_layer_moe_and_hc_post(&r_refs, sh, swiglu_limit),
+            )
+        }
+
+        pub(crate) fn read_normed_x(&mut self) -> CoreResult<Vec<f32>> {
+            self.0.read_normed_x()
+        }
+
+        pub(crate) fn sync_read_state(&mut self) -> CoreResult<(Vec<f32>, [f32; 4])> {
+            self.0.sync_read_state()
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn upload_state(&mut self, h4: &[f32], pre_mix: &[f32; 4]) -> CoreResult<()> {
+            self.0.upload_state(h4, pre_mix)
+        }
+
+        pub(crate) fn try_finish_with_lm_head(
+            self,
+            final_norm: &Ds41WeightBuf,
+            rms_eps: f64,
+            lm_head: &Ds41LinearWeight,
+        ) -> Result<CoreResult<Vec<f32>>, Self> {
+            let Some(lm_ref) = as_resident_ref(lm_head) else {
+                return Err(self);
+            };
+            Ok(self
+                .0
+                .finish_with_final_norm_and_lm_head(final_norm, rms_eps, lm_ref))
         }
     }
 
@@ -68,7 +266,6 @@ mod imp {
         round_bf16: bool,
     ) -> Option<CoreResult<Vec<f32>>> {
         let r = as_resident_ref(w)?;
-        // Dispatch resident Metal GPU for all non-trivial projections (zero buffer copy!).
         if r.rows().saturating_mul(r.cols()) < 16_384 {
             return None;
         }
@@ -107,6 +304,55 @@ mod imp {
             return None;
         }
         Some(gpu_ds41_resident_qkv_fused(ra, q_norm, rms_eps, rb, rkv, x))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_metal_resident_sparse_attn_wo_ab(
+        q_flat: &[f32],
+        window_kv: &Ds41WeightBuf,
+        win_valid: usize,
+        comp_packed: Option<&Ds41WeightBuf>,
+        comp_scales: Option<&Ds41WeightBuf>,
+        comp_idxs: &[i32],
+        comp_offset: i32,
+        comp_len: usize,
+        attn_sink: &Ds41WeightBuf,
+        rope_sincos: &[(f32, f32)],
+        n_heads: usize,
+        head_dim: usize,
+        wo_a: &Ds41LinearWeight,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: &Ds41LinearWeight,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        if head_dim > 512 || o_groups.saturating_mul(o_rank).saturating_mul(group_in) < 16_384 {
+            return None;
+        }
+        let ra = as_resident_ref(wo_a)?;
+        let rb = as_resident_ref(wo_b)?;
+        if matches!(ra, Ds41ResidentLinearRef::Mxfp4 { .. }) {
+            return None;
+        }
+        Some(gpu_ds41_resident_sparse_attn_wo_ab(
+            q_flat,
+            window_kv,
+            win_valid,
+            comp_packed,
+            comp_scales,
+            comp_idxs,
+            comp_offset,
+            comp_len,
+            attn_sink,
+            rope_sincos,
+            n_heads,
+            head_dim,
+            ra,
+            o_groups,
+            o_rank,
+            group_in,
+            rb,
+        ))
     }
 
     pub(crate) fn try_metal_resident_wo_ab(
@@ -187,9 +433,9 @@ mod imp {
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 #[allow(unsafe_code)]
 mod imp {
-    use tensvode_core_error::CoreResult;
+    use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
+    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight};
 
     /// 4-byte-aligned host weight buffer (non-Metal fallback matching `Ds41SharedBuffer`).
     #[derive(Clone)]
@@ -236,6 +482,20 @@ mod imp {
             Ok(sb)
         }
 
+        pub fn from_u32_slice(data: &[u32]) -> CoreResult<Self> {
+            Ok(Self {
+                words: data.to_vec(),
+                byte_len: data.len().saturating_mul(4),
+            })
+        }
+
+        pub fn from_f32_slice(data: &[f32]) -> CoreResult<Self> {
+            Ok(Self {
+                words: data.iter().map(|&v| v.to_bits()).collect(),
+                byte_len: data.len().saturating_mul(4),
+            })
+        }
+
         #[must_use]
         pub const fn len(&self) -> usize {
             self.byte_len
@@ -251,7 +511,6 @@ mod imp {
             if self.byte_len == 0 {
                 return &[];
             }
-            // SAFETY: `words.len() * 4 >= self.byte_len`.
             unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.byte_len) }
         }
 
@@ -260,7 +519,6 @@ mod imp {
             if self.byte_len == 0 {
                 return &mut [];
             }
-            // SAFETY: `words.len() * 4 >= self.byte_len`, exclusive `&mut self`.
             unsafe {
                 core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.byte_len)
             }
@@ -272,8 +530,127 @@ mod imp {
             if n == 0 {
                 return &[];
             }
-            // SAFETY: `Vec<u32>` is 4-byte aligned (>= 2) and `words.len() * 2 >= n`.
             unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u16>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_f32_slice(&self) -> &[f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &[];
+            }
+            unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<f32>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_f32_slice_mut(&mut self) -> &mut [f32] {
+            let n = self.byte_len / 4;
+            if n == 0 {
+                return &mut [];
+            }
+            unsafe { core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<f32>(), n) }
+        }
+
+        #[must_use]
+        pub fn as_u32_slice(&self) -> &[u32] {
+            let n = self.byte_len / 4;
+            &self.words[..n]
+        }
+    }
+
+    /// Non-Metal stub for [`Ds41DecodePipe`].
+    pub(crate) struct Ds41DecodePipe;
+
+    impl Ds41DecodePipe {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_begin(
+            _h4_init: &[f32],
+            _pre_mix_init: &[f32; 4],
+            _dim: usize,
+            _max_q_out: usize,
+            _max_o_flat: usize,
+            _max_mid: usize,
+            _max_inter: usize,
+            _max_routed_plus_shared: usize,
+            _max_experts: usize,
+            _max_comp_idxs: usize,
+            _max_vocab: usize,
+        ) -> Option<CoreResult<Self>> {
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_attn_through_gate(
+            &mut self,
+            _lw: &Ds41LayerFixedWeights,
+            _window_kv: &Ds41WeightBuf,
+            _window_slot: usize,
+            _win_valid: usize,
+            _comp_packed: Option<&Ds41WeightBuf>,
+            _comp_scales: Option<&Ds41WeightBuf>,
+            _comp_idxs: &[i32],
+            _comp_offset: i32,
+            _comp_len: usize,
+            _rope_sincos: &[(f32, f32)],
+            _n_heads: usize,
+            _head_dim: usize,
+            _o_groups: usize,
+            _o_rank: usize,
+            _is_image: bool,
+            _n_experts: usize,
+            _top_k: usize,
+            _gate_inv_temp: f32,
+            _routed_scaling: f32,
+            _scoring_mode: u32,
+            _norm_topk_prob: bool,
+            _rms_eps: f64,
+        ) -> Option<CoreResult<(Vec<usize>, Vec<f32>)>> {
+            None
+        }
+
+        pub(crate) fn try_encode_layer_moe_and_hc_post(
+            &mut self,
+            _routed: &[(&Ds41ExpertWeights, f32)],
+            _shared_w1: &Ds41LinearWeight,
+            _shared_w2: &Ds41LinearWeight,
+            _shared_w3: &Ds41LinearWeight,
+            _swiglu_limit: f32,
+        ) -> Option<CoreResult<()>> {
+            None
+        }
+
+        pub(crate) fn read_normed_x(&mut self) -> CoreResult<Vec<f32>> {
+            Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "Ds41DecodePipe::read_normed_x",
+                "requires Metal",
+            ))
+        }
+
+        pub(crate) fn sync_read_state(&mut self) -> CoreResult<(Vec<f32>, [f32; 4])> {
+            Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "Ds41DecodePipe::sync_read_state",
+                "requires Metal",
+            ))
+        }
+
+        #[allow(dead_code)]
+        pub(crate) fn upload_state(&mut self, _h4: &[f32], _pre_mix: &[f32; 4]) -> CoreResult<()> {
+            Err(CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "Ds41DecodePipe::upload_state",
+                "requires Metal",
+            ))
+        }
+
+        pub(crate) fn try_finish_with_lm_head(
+            self,
+            _final_norm: &Ds41WeightBuf,
+            _rms_eps: f64,
+            _lm_head: &Ds41LinearWeight,
+        ) -> Result<CoreResult<Vec<f32>>, Self> {
+            Err(self)
         }
     }
 
@@ -308,6 +685,29 @@ mod imp {
         _wkv: &Ds41LinearWeight,
         _x: &[f32],
     ) -> Option<CoreResult<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_metal_resident_sparse_attn_wo_ab(
+        _q_flat: &[f32],
+        _window_kv: &Ds41WeightBuf,
+        _win_valid: usize,
+        _comp_packed: Option<&Ds41WeightBuf>,
+        _comp_scales: Option<&Ds41WeightBuf>,
+        _comp_idxs: &[i32],
+        _comp_offset: i32,
+        _comp_len: usize,
+        _attn_sink: &Ds41WeightBuf,
+        _rope_sincos: &[(f32, f32)],
+        _n_heads: usize,
+        _head_dim: usize,
+        _wo_a: &Ds41LinearWeight,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: &Ds41LinearWeight,
+    ) -> Option<CoreResult<Vec<f32>>> {
         None
     }
 
@@ -350,7 +750,7 @@ mod imp {
 
 pub use imp::Ds41WeightBuf;
 pub(crate) use imp::{
-    recommended_expert_cache_bytes, try_metal_indexer_score_fp4, try_metal_resident_gemv,
-    try_metal_resident_gemv_pair, try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
-    try_metal_resident_wo_ab,
+    Ds41DecodePipe, recommended_expert_cache_bytes, try_metal_indexer_score_fp4,
+    try_metal_resident_gemv, try_metal_resident_gemv_pair, try_metal_resident_moe_fused,
+    try_metal_resident_qkv_fused, try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
 };
