@@ -36,6 +36,8 @@ pub(crate) mod lifecycle;
 pub(crate) mod migrate_bench;
 #[path = "quant_cli_ops.rs"]
 pub(crate) mod ops;
+#[path = "quant_cli_stream.rs"]
+pub(crate) mod stream;
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -534,23 +536,28 @@ pub(crate) fn compare_logical_artifacts(
     }
 
     let mut modified_engram = Vec::new();
-    let lhs_eng: BTreeMap<u32, u64> = lhs
+    let lhs_eng: BTreeMap<u32, (u64, u64, Digest)> = lhs
         .manifest()
         .engram_page_tables
         .iter()
-        .map(|e| (e.layer_id, e.row_count))
+        .map(|e| (e.layer_id, (e.row_count, e.page_bytes, e.small_page_root)))
         .collect();
-    let rhs_eng: BTreeMap<u32, u64> = rhs
+    let rhs_eng: BTreeMap<u32, (u64, u64, Digest)> = rhs
         .manifest()
         .engram_page_tables
         .iter()
-        .map(|e| (e.layer_id, e.row_count))
+        .map(|e| (e.layer_id, (e.row_count, e.page_bytes, e.small_page_root)))
         .collect();
     let all_eng_layers: BTreeSet<u32> = lhs_eng.keys().chain(rhs_eng.keys()).copied().collect();
     for lid in all_eng_layers {
         match (lhs_eng.get(&lid), rhs_eng.get(&lid)) {
-            (Some(&l_rows), Some(&r_rows)) if l_rows == r_rows => {
-                // Stream Engram comparison in bounded 64-row batches (never allocating Vec of 220M rows!).
+            (Some(&(l_rows, l_pg, l_root)), Some(&(r_rows, r_pg, r_root)))
+                if l_rows == r_rows && l_pg == r_pg && l_root == r_root =>
+            {
+                // Identical row count, page geometry, and Merkle small_page_root => cryptographically equal in O(1).
+            }
+            (Some(&(l_rows, _, _)), Some(&(r_rows, _, _))) if l_rows == r_rows => {
+                // Different page geometry (e.g. 4 KiB vs 16 KiB) or root: verify row-by-row in bounded 64-row batches.
                 let mut layer_differs = false;
                 let mut start = 0_u64;
                 while start < l_rows {

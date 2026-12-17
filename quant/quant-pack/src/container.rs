@@ -4,7 +4,7 @@
 
 pub use crate::delta::{
     DELTA_PARENT_VERIFY_EXIT_CODE, materialize_standalone, materialize_standalone_chain,
-    seal_delta_from_parent,
+    seal_delta_from_parent, seal_delta_from_parent_sources,
 };
 pub use crate::fs_publish::{open_safe_file_under, open_safe_path_under};
 
@@ -46,12 +46,62 @@ pub const QIDX_REL_PATH: &str = "index/segments.qidx";
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Default maximum byte size per regular `.tvq` weight shard (`4 GiB`).
+pub const DEFAULT_MAX_WEIGHT_SHARD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 /// Segment payload queued for packing by [`PackageBuilder`].
 #[derive(Clone, Debug)]
 pub struct SegmentInput {
     pub key: SegmentKey,
     pub alignment: AlignmentTier,
     pub payload: Vec<u8>,
+}
+
+/// Streaming or in-memory payload source for [`SegmentSource`].
+pub enum SegmentPayload {
+    /// Materialized bytes in memory.
+    InMemory(Vec<u8>),
+    /// Zero-allocation slice streamed directly from a source file (`[offset..offset + byte_len]`).
+    FileSlice {
+        path: PathBuf,
+        offset: u64,
+        byte_len: u64,
+    },
+    /// Lazy per-tensor producer invoked once during shard sealing and immediately dropped.
+    Lazy {
+        estimated_bytes: u64,
+        producer: Box<dyn FnOnce() -> CoreResult<Vec<u8>> + Send>,
+    },
+}
+
+impl SegmentPayload {
+    #[must_use]
+    pub fn estimated_bytes(&self) -> u64 {
+        match self {
+            Self::InMemory(b) => b.len() as u64,
+            Self::FileSlice { byte_len, .. } => *byte_len,
+            Self::Lazy {
+                estimated_bytes, ..
+            } => *estimated_bytes,
+        }
+    }
+}
+
+/// Segment source queued for bounded-RAM streaming packing by [`PackageBuilder`].
+pub struct SegmentSource {
+    pub key: SegmentKey,
+    pub alignment: AlignmentTier,
+    pub payload: SegmentPayload,
+}
+
+impl From<SegmentInput> for SegmentSource {
+    fn from(inp: SegmentInput) -> Self {
+        Self {
+            key: inp.key,
+            alignment: inp.alignment,
+            payload: SegmentPayload::InMemory(inp.payload),
+        }
+    }
 }
 
 /// Engram dual-tensor input (`[row_count, 256]` FP8 weights + `[row_count, 8]` UE8M0 scales)
@@ -132,8 +182,9 @@ pub struct PackageBuilder {
     parent_dependency: Option<ParentDependency>,
     signing: Option<(String, SigningKey)>,
     deduplicate_segments: bool,
+    max_weight_shard_bytes: u64,
     binding_table: Option<QuantBindingTable>,
-    segments: Vec<SegmentInput>,
+    segments: Vec<SegmentSource>,
     engram_tables: Vec<EngramShardSource>,
 }
 
@@ -156,6 +207,7 @@ impl PackageBuilder {
             parent_dependency: None,
             signing: None,
             deduplicate_segments: false,
+            max_weight_shard_bytes: DEFAULT_MAX_WEIGHT_SHARD_BYTES,
             binding_table: None,
             segments: Vec::new(),
             engram_tables: Vec::new(),
@@ -187,6 +239,11 @@ impl PackageBuilder {
         self
     }
 
+    pub fn with_max_weight_shard_bytes(&mut self, max_bytes: u64) -> &mut Self {
+        self.max_weight_shard_bytes = max_bytes.max(64 * 1024);
+        self
+    }
+
     pub fn with_binding_table(&mut self, table: QuantBindingTable) -> &mut Self {
         self.binding_table = Some(table);
         self
@@ -198,11 +255,17 @@ impl PackageBuilder {
         alignment: AlignmentTier,
         payload: Vec<u8>,
     ) -> &mut Self {
-        self.segments.push(SegmentInput {
+        self.segments.push(SegmentSource {
             key,
             alignment,
-            payload,
+            payload: SegmentPayload::InMemory(payload),
         });
+        self
+    }
+
+    /// Queues a streaming file-backed, lazy, or in-memory segment payload.
+    pub fn add_segment_source(&mut self, source: SegmentSource) -> &mut Self {
+        self.segments.push(source);
         self
     }
 
@@ -240,7 +303,9 @@ impl PackageBuilder {
                 let mut available = BTreeSet::new();
                 for seg in &self.segments {
                     available.insert(seg.key.variant_id);
-                    available.insert(Digest::hash_raw(&seg.payload));
+                    if let SegmentPayload::InMemory(ref bytes) = seg.payload {
+                        available.insert(Digest::hash_raw(bytes));
+                    }
                 }
                 table.verify_closure(&available)?;
             }
@@ -284,7 +349,7 @@ impl PackageBuilder {
                 .map_err(|err| CoreError::IoError(format!("failed creating `{sub}`: {err}")))?;
         }
 
-        let mut by_tier: BTreeMap<AlignmentTier, Vec<SegmentInput>> = BTreeMap::new();
+        let mut by_tier: BTreeMap<AlignmentTier, Vec<SegmentSource>> = BTreeMap::new();
         let mut seen_keys = BTreeSet::new();
         for seg in self.segments {
             seg.key.validate()?;
@@ -302,45 +367,71 @@ impl PackageBuilder {
         let mut qidx_records: Vec<SegmentRecord> = Vec::new();
         let mut next_shard_id: u64 = 0;
         let mut total_shard_bytes: u64 = 0;
+        let max_shard_bytes = self.max_weight_shard_bytes.max(64 * 1024);
 
         for (tier, mut list) in by_tier {
             check_cancel(cancel, "package.seal.v1")?;
             list.sort_by(|a, b| a.key.cmp(&b.key));
-            let shard_id = next_shard_id;
-            next_shard_id += 1;
             let align = tier.as_u64();
-            let rel_path = format!("weights/shard_{shard_id:04}_a{align}.tvq");
-            let abs_path = stage_root.join(&rel_path);
 
-            let (written_len, recs) = write_aligned_shard(
-                &abs_path,
-                shard_id,
-                align,
-                &list,
-                self.deduplicate_segments,
-                cancel,
-            )?;
-            let tree_4m = reopen_and_verify_shard_4m(&abs_path, shard_id, written_len, cancel)?;
-            write_file_fsync(
-                &stage_root.join(format!("integrity/shard_{shard_id:04}.mrkl")),
-                &tree_4m.to_mrkl_bytes(),
-            )?;
+            // Partition tier into bounded-size shards (default 4 GiB) while keeping every single
+            // shard small enough for fast 4 MiB Merkle verification and small `.mrkl` footprints.
+            let mut batches: Vec<Vec<SegmentSource>> = Vec::new();
+            let mut cur_batch: Vec<SegmentSource> = Vec::new();
+            let mut cur_est: u64 = 0;
+            for seg in list {
+                let est = seg.payload.estimated_bytes().max(align);
+                let aligned_est = est.saturating_add(align.saturating_sub(1)) & !(align - 1);
+                if !cur_batch.is_empty() && cur_est.saturating_add(aligned_est) > max_shard_bytes {
+                    batches.push(cur_batch);
+                    cur_batch = Vec::new();
+                    cur_est = 0;
+                }
+                cur_est = cur_est.saturating_add(aligned_est);
+                cur_batch.push(seg);
+            }
+            if !cur_batch.is_empty() {
+                batches.push(cur_batch);
+            }
 
-            shards.push(ShardRecord {
-                shard_id,
-                relative_path: rel_path,
-                byte_len: written_len,
-                merkle_root_4m: tree_4m.root(),
-                alignment: align,
-            });
-            total_shard_bytes = total_shard_bytes.checked_add(written_len).ok_or_else(|| {
-                CoreError::quant(
-                    QuantErrorCode::BlockGeometry,
-                    "package.seal.v1",
-                    "total_shard_bytes u64 overflow",
-                )
-            })?;
-            qidx_records.extend(recs);
+            for batch in batches {
+                check_cancel(cancel, "package.seal.v1")?;
+                let shard_id = next_shard_id;
+                next_shard_id += 1;
+                let rel_path = format!("weights/shard_{shard_id:04}_a{align}.tvq");
+                let abs_path = stage_root.join(&rel_path);
+
+                let (written_len, recs) = write_aligned_shard(
+                    &abs_path,
+                    shard_id,
+                    align,
+                    batch,
+                    self.deduplicate_segments,
+                    cancel,
+                )?;
+                let tree_4m = reopen_and_verify_shard_4m(&abs_path, shard_id, written_len, cancel)?;
+                write_file_fsync(
+                    &stage_root.join(format!("integrity/shard_{shard_id:04}.mrkl")),
+                    &tree_4m.to_mrkl_bytes(),
+                )?;
+
+                shards.push(ShardRecord {
+                    shard_id,
+                    relative_path: rel_path,
+                    byte_len: written_len,
+                    merkle_root_4m: tree_4m.root(),
+                    alignment: align,
+                });
+                total_shard_bytes =
+                    total_shard_bytes.checked_add(written_len).ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::BlockGeometry,
+                            "package.seal.v1",
+                            "total_shard_bytes u64 overflow",
+                        )
+                    })?;
+                qidx_records.extend(recs);
+            }
         }
 
         self.engram_tables.sort_by_key(EngramShardSource::layer_id);
@@ -741,6 +832,68 @@ impl VerifiedPackageHandle {
             ));
         }
         Ok(payload)
+    }
+
+    /// Reads and 4 MiB Merkle-verifies a subslice `[sub_offset..sub_offset + sub_len]` within a
+    /// verified [`SegmentRecord`] without materializing the entire tensor (ideal for single-row
+    /// embedding lookups in multi-gigabyte `embed.weight` segments).
+    pub fn read_verified_subslice(
+        &mut self,
+        rec: &SegmentRecord,
+        sub_offset: u64,
+        sub_len: u64,
+        cancel: Option<&CancelToken>,
+    ) -> CoreResult<Vec<u8>> {
+        let sub_end = sub_offset.checked_add(sub_len).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                "subslice offset + len overflow",
+            )
+        })?;
+        if sub_end > rec.payload_bytes {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                format!(
+                    "subslice {}..{} exceeds segment `{}` payload_bytes {}",
+                    sub_offset, sub_end, rec.param_key_id, rec.payload_bytes
+                ),
+            ));
+        }
+        let shard = self.shards_by_id.get(&rec.shard_id).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "package.stream_verify.v1",
+                format!("missing shard {}", rec.shard_id),
+            )
+        })?;
+        let abs_off = rec.offset_bytes.checked_add(sub_offset).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                "subslice shard offset overflow",
+            )
+        })?;
+        let tree = self.shard_trees.get(&rec.shard_id).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "package.stream_verify.v1",
+                format!("missing Merkle tree for shard {}", rec.shard_id),
+            )
+        })?;
+        let mut file = open_safe_file_under(&self.package_dir, &shard.relative_path)?;
+        stream_verify_slice_4m(
+            &mut file,
+            shard.shard_id,
+            shard.byte_len,
+            shard.merkle_root_4m,
+            tree,
+            abs_off,
+            sub_len,
+            Some(&mut self.leaf_cache_4m),
+            cancel,
+        )
     }
 
     /// Performs full offline verification of every 4 MiB shard tree, every Engram small-page tree,

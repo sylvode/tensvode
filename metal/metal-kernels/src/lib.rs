@@ -5,6 +5,7 @@ pub mod metal_apple_plan;
 mod metal_batch_decode_msl;
 #[allow(clippy::collapsible_if)]
 pub mod metal_device_receipt;
+pub mod metal_ds41_gemv;
 pub mod metal_ds_quant_gpu;
 pub mod metal_ds_quant_msl;
 #[allow(
@@ -103,6 +104,9 @@ pub use metal_ds_quant_msl::{
     MSL_DS_PAIR_GEMV_SOURCE, MSL_IQ2_S_GEMV_SOURCE, MSL_MXFP4_UE8M0_GEMV_SOURCE,
     ds_quant_msl_catalog, find_ds_quant_msl_kernel, verify_ih4_msl_zero_lut,
     verify_pair_msl_u16_index,
+};
+pub use metal_ds41_gemv::{
+    MSL_DS41_REAL_GEMV_SOURCE, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_mxfp4_gemv,
 };
 pub use metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,

@@ -99,6 +99,33 @@ impl Digest {
     }
 }
 
+/// Incremental streaming SHA-256 builder producing a raw [`Digest`] in O(1) RAM.
+#[derive(Clone, Default)]
+pub struct StreamingDigest {
+    hasher: Sha256,
+}
+
+impl StreamingDigest {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            hasher: Sha256::new(),
+        }
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.hasher.update(chunk);
+    }
+
+    #[must_use]
+    pub fn finalize(self) -> Digest {
+        let raw = self.hasher.finalize();
+        let mut bytes = [0_u8; 32];
+        bytes.copy_from_slice(&raw);
+        Digest(bytes)
+    }
+}
+
 fn hex_nibble(b: u8) -> CoreResult<u8> {
     match b {
         b'0'..=b'9' => Ok(b - b'0'),

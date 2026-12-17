@@ -156,6 +156,26 @@ pub fn run_cli_infer_with_images(
                 dflash_suffix
             ));
         }
+        if tensvode_engine_sdk::Ds41RealConfig::is_ds41_hf_dir(p) {
+            let t_load = Instant::now();
+            let engine = tensvode_engine_sdk::Ds41RealEngine::open_hf_dir(p)?;
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            return Ok(format!(
+                "generated_tokens={} finish_reason={} restored_prefix=0 load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} backend={} engram_rows={} output={:?}{}",
+                report.generated_tokens.len(),
+                report.finish_reason,
+                load_ms,
+                report.ttft_ms,
+                report.itl_ms,
+                report.decode_tok_s,
+                report.total_ms,
+                report.backend_label,
+                report.verified_engram_rows_read,
+                report.text,
+                dflash_suffix
+            ));
+        }
         if tensvode_engine_sdk::detect_dense_gguf_arch(p).is_some() {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Gemma4GgufEngine::open(p)?;

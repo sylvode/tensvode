@@ -75,9 +75,14 @@ pub use registry::{
     CallShape, HostQuantCall, OpAttrValue, OpAttrs, OpCatalog, OpRunStats, QuantError,
     QuantOutputSpec, ReferenceOp,
 };
+pub use tensvode_core_dtype::{
+    bf16_to_f32, f32_to_bf16, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne, fp4_e2m1_to_f32,
+    fp8_e4m3_to_f32, ue8m0_to_f32,
+};
 pub use tensvode_quant_codec::Ih4Rate;
 pub use tensvode_quant_core::{
     ALL_OP_IDS, AcceptanceKind, CancelToken, CoreError, CoreResult, DType, Digest, OpId,
     OpRegistryMeta, QuantDomain, QuantErrorCode,
 };
 pub use tensvode_quant_ir::ParamKey;
+pub use tensvode_quant_vector::OutPairMatrix;

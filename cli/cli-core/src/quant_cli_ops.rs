@@ -16,7 +16,8 @@ use tensvode_engine_sdk::{QuantSdkService, canonical_cli_parity_digest};
 use tensvode_quant_bench::{CancelToken, SplitRole, stats_observe_activations};
 use tensvode_quant_pack::{
     AlignmentTier, Digest, ENGRAM_PAGE_4K, ENGRAM_PAGE_16K, EngramShardSource, PackageBuilder,
-    SegmentInput, SegmentKey, SegmentRole, materialize_standalone, seal_delta_from_parent,
+    SegmentInput, SegmentKey, SegmentRole, SegmentSource, materialize_standalone,
+    seal_delta_from_parent_sources,
 };
 
 use crate::quant_cli::ds41::{
@@ -609,14 +610,43 @@ pub(crate) fn run_build(
         .map_or("tv.ds_mxfp4_v1", |p| p.codec.as_str())
         .to_string();
 
-    let (composed, engram_base_dir) = resolve_build_source_to_composed(src_path)?;
-    let (segments, engram_sources) = build_segments_and_engram(
-        &composed,
-        &engram_base_dir,
-        &target_codec,
-        engram_page_size,
-        requires_requantize && flags.allow_requantize && !preserve_source,
-    )?;
+    let (mut composed, engram_base_dir) = resolve_build_source_to_composed(src_path)?;
+    let mut tensor_index =
+        crate::quant_cli::stream::load_tensor_index_if_present(&engram_base_dir)?;
+    if tensor_index.is_none()
+        && let Some((direct_idx, direct_assets)) =
+            crate::quant_cli::stream::scan_direct_hf_tensor_index(src_path)?
+    {
+        if composed.asset_files.is_empty() {
+            composed.asset_files = direct_assets;
+        }
+        tensor_index = Some(direct_idx);
+    }
+
+    let do_requant = requires_requantize && flags.allow_requantize && !preserve_source;
+    let (segments, engram_sources): (Vec<SegmentSource>, Vec<EngramShardSource>) =
+        if let Some(ref tidx) = tensor_index {
+            crate::quant_cli::stream::build_streaming_sources_from_tensor_index(
+                tidx,
+                &composed,
+                &engram_base_dir,
+                &target_codec,
+                engram_page_size,
+                do_requant,
+            )?
+        } else {
+            let (in_mem_segs, eng_srcs) = build_segments_and_engram(
+                &composed,
+                &engram_base_dir,
+                &target_codec,
+                engram_page_size,
+                do_requant,
+            )?;
+            (
+                in_mem_segs.into_iter().map(SegmentSource::from).collect(),
+                eng_srcs,
+            )
+        };
 
     if flags.dry_run {
         let dry_digest = canonical_cli_parity_digest(
@@ -664,7 +694,7 @@ pub(crate) fn run_build(
     let sealed = if let Some(parent_str) = delta_from {
         let caps = default_tvqpack_capabilities();
         let trusted = BTreeMap::new();
-        seal_delta_from_parent(
+        seal_delta_from_parent_sources(
             Path::new(parent_str),
             out_path,
             composed.model_family.clone(),
@@ -686,7 +716,7 @@ pub(crate) fn run_build(
         );
         builder.with_capability(target_codec.clone());
         for seg in segments {
-            builder.add_segment(seg.key, seg.alignment, seg.payload);
+            builder.add_segment_source(seg);
         }
         for eng in engram_sources {
             builder.add_engram_source(eng);

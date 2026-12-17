@@ -30,6 +30,12 @@ pub use quant_sdk::{
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::ds41_real_config::{
+    DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealConfig, Ds41RuntimeTokenizer,
+};
+pub use tensvode_engine_builder::ds41_real_forward::{
+    Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState,
+};
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::tvqpack_runtime::{
     TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport, TvqPackRuntimeEngine, is_tvqpack_dir,

@@ -6,9 +6,9 @@ use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
-use tensvode_quant_core::{CancelToken, Digest, checked_align_up};
+use tensvode_quant_core::{CancelToken, Digest, StreamingDigest, checked_align_up};
 
-use crate::container::{EngramShardSource, SegmentInput};
+use crate::container::{EngramShardSource, SegmentPayload, SegmentSource};
 use crate::engram_pages::{
     ENGRAM_SCALE_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES, stream_copy_and_verify_engram_tvp,
 };
@@ -300,11 +300,88 @@ pub fn open_safe_path_under(root: &Path, rel: &str) -> CoreResult<PathBuf> {
     Ok(cur)
 }
 
+fn get_or_open_source_file<'a>(
+    cache: &'a mut BTreeMap<PathBuf, File>,
+    path: &Path,
+) -> CoreResult<&'a mut File> {
+    if !cache.contains_key(path) {
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        let f = File::open(path).map_err(|err| {
+            CoreError::IoError(format!(
+                "failed opening source file `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        cache.insert(path.to_path_buf(), f);
+    }
+    cache.get_mut(path).ok_or_else(|| {
+        CoreError::IoError(format!(
+            "source file cache lookup failed for `{}`",
+            path.display()
+        ))
+    })
+}
+
+fn hash_file_slice_streaming(
+    src: &mut File,
+    offset: u64,
+    byte_len: u64,
+    buf: &mut [u8],
+) -> CoreResult<Digest> {
+    src.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("source seek failed: {err}")))?;
+    let mut hasher = StreamingDigest::new();
+    let mut remaining = byte_len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        src.read_exact(&mut buf[..want]).map_err(|err| {
+            CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "write_aligned_shard",
+                format!("short read hashing source slice: {err}"),
+            )
+        })?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+fn copy_and_hash_file_slice(
+    src: &mut File,
+    offset: u64,
+    byte_len: u64,
+    dst: &mut File,
+    buf: &mut [u8],
+) -> CoreResult<Digest> {
+    src.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("source seek failed: {err}")))?;
+    let mut hasher = StreamingDigest::new();
+    let mut remaining = byte_len;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        src.read_exact(&mut buf[..want]).map_err(|err| {
+            CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "write_aligned_shard",
+                format!("short read streaming source slice: {err}"),
+            )
+        })?;
+        dst.write_all(&buf[..want])
+            .map_err(|err| CoreError::IoError(format!("shard payload write failed: {err}")))?;
+        hasher.update(&buf[..want]);
+        remaining -= want as u64;
+    }
+    Ok(hasher.finalize())
+}
+
 pub(crate) fn write_aligned_shard(
     path: &Path,
     shard_id: u64,
     alignment: u64,
-    segments: &[SegmentInput],
+    segments: Vec<SegmentSource>,
     deduplicate: bool,
     cancel: Option<&CancelToken>,
 ) -> CoreResult<(u64, Vec<SegmentRecord>)> {
@@ -313,38 +390,113 @@ pub(crate) fn write_aligned_shard(
     let mut offset: u64 = 0;
     let mut records = Vec::with_capacity(segments.len());
     let mut dedup_map: BTreeMap<(Digest, u64), (u64, u64)> = BTreeMap::new();
+    let mut src_cache: BTreeMap<PathBuf, File> = BTreeMap::new();
+    let mut stream_buf = vec![0_u8; 64 * 1024];
 
     for seg in segments {
         check_cancel(cancel, "package.seal.v1")?;
-        let payload_len = seg.payload.len() as u64;
-        let content_sha256 = Digest::hash_raw(&seg.payload);
 
-        if deduplicate
-            && let Some(&(prev_off, prev_aligned)) = dedup_map.get(&(content_sha256, payload_len))
-        {
-            records.push(SegmentRecord {
-                param_key_id: seg.key.param_key_id.clone(),
-                variant_id: seg.key.variant_id,
-                role: seg.key.role,
-                stage: seg.key.stage,
-                part: seg.key.part,
-                shard_id,
-                offset_bytes: prev_off,
-                payload_bytes: payload_len,
-                aligned_bytes: prev_aligned,
-                content_sha256,
-            });
-            continue;
-        }
-
-        let aligned_len = if payload_len == 0 {
-            alignment
-        } else {
-            checked_align_up(payload_len, alignment)?
+        let (payload_len, content_sha256, aligned_len) = match seg.payload {
+            SegmentPayload::InMemory(bytes) => {
+                let payload_len = bytes.len() as u64;
+                let content_sha256 = Digest::hash_raw(&bytes);
+                if deduplicate
+                    && let Some(&(prev_off, prev_aligned)) =
+                        dedup_map.get(&(content_sha256, payload_len))
+                {
+                    records.push(SegmentRecord {
+                        param_key_id: seg.key.param_key_id,
+                        variant_id: seg.key.variant_id,
+                        role: seg.key.role,
+                        stage: seg.key.stage,
+                        part: seg.key.part,
+                        shard_id,
+                        offset_bytes: prev_off,
+                        payload_bytes: payload_len,
+                        aligned_bytes: prev_aligned,
+                        content_sha256,
+                    });
+                    continue;
+                }
+                let aligned_len = if payload_len == 0 {
+                    alignment
+                } else {
+                    checked_align_up(payload_len, alignment)?
+                };
+                file.write_all(&bytes).map_err(|err| {
+                    CoreError::IoError(format!("shard payload write failed: {err}"))
+                })?;
+                (payload_len, content_sha256, aligned_len)
+            }
+            SegmentPayload::Lazy { producer, .. } => {
+                let bytes = producer()?;
+                let payload_len = bytes.len() as u64;
+                let content_sha256 = Digest::hash_raw(&bytes);
+                if deduplicate
+                    && let Some(&(prev_off, prev_aligned)) =
+                        dedup_map.get(&(content_sha256, payload_len))
+                {
+                    records.push(SegmentRecord {
+                        param_key_id: seg.key.param_key_id,
+                        variant_id: seg.key.variant_id,
+                        role: seg.key.role,
+                        stage: seg.key.stage,
+                        part: seg.key.part,
+                        shard_id,
+                        offset_bytes: prev_off,
+                        payload_bytes: payload_len,
+                        aligned_bytes: prev_aligned,
+                        content_sha256,
+                    });
+                    continue;
+                }
+                let aligned_len = if payload_len == 0 {
+                    alignment
+                } else {
+                    checked_align_up(payload_len, alignment)?
+                };
+                file.write_all(&bytes).map_err(|err| {
+                    CoreError::IoError(format!("shard payload write failed: {err}"))
+                })?;
+                (payload_len, content_sha256, aligned_len)
+            }
+            SegmentPayload::FileSlice {
+                path: src_path,
+                offset: src_off,
+                byte_len,
+            } => {
+                let src = get_or_open_source_file(&mut src_cache, &src_path)?;
+                if deduplicate {
+                    let pre_sha =
+                        hash_file_slice_streaming(src, src_off, byte_len, &mut stream_buf)?;
+                    if let Some(&(prev_off, prev_aligned)) = dedup_map.get(&(pre_sha, byte_len)) {
+                        records.push(SegmentRecord {
+                            param_key_id: seg.key.param_key_id,
+                            variant_id: seg.key.variant_id,
+                            role: seg.key.role,
+                            stage: seg.key.stage,
+                            part: seg.key.part,
+                            shard_id,
+                            offset_bytes: prev_off,
+                            payload_bytes: byte_len,
+                            aligned_bytes: prev_aligned,
+                            content_sha256: pre_sha,
+                        });
+                        continue;
+                    }
+                }
+                let aligned_len = if byte_len == 0 {
+                    alignment
+                } else {
+                    checked_align_up(byte_len, alignment)?
+                };
+                let content_sha256 =
+                    copy_and_hash_file_slice(src, src_off, byte_len, &mut file, &mut stream_buf)?;
+                (byte_len, content_sha256, aligned_len)
+            }
         };
+
         let pad_len = (aligned_len - payload_len) as usize;
-        file.write_all(&seg.payload)
-            .map_err(|err| CoreError::IoError(format!("shard payload write failed: {err}")))?;
         if pad_len > 0 {
             let zeros = vec![0_u8; pad_len];
             file.write_all(&zeros)
@@ -354,7 +506,7 @@ pub(crate) fn write_aligned_shard(
             dedup_map.insert((content_sha256, payload_len), (offset, aligned_len));
         }
         records.push(SegmentRecord {
-            param_key_id: seg.key.param_key_id.clone(),
+            param_key_id: seg.key.param_key_id,
             variant_id: seg.key.variant_id,
             role: seg.key.role,
             stage: seg.key.stage,

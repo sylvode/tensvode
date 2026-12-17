@@ -6,15 +6,14 @@
 //! zero-side-effect `--dry-run`, logical `origin_id` addressing, and bit-exact `--undo`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_builder::quant_pipeline_bridge::{
-    DiscoveredEngramTensorPair, ObservedTensorBuckets, hash_file_streaming,
+    DiscoveredEngramTensorPair, IndexedSafeTensor, ObservedTensorBuckets, hash_file_streaming,
     hash_source_path_streaming, scan_safetensors_dir_streaming,
 };
 use tensvode_engine_builder::{
@@ -22,10 +21,7 @@ use tensvode_engine_builder::{
     EditTransactionPhase, SupportedModelFamily, auto_adapt_model_path,
 };
 use tensvode_engine_sdk::canonical_cli_parity_digest;
-use tensvode_quant_pack::{
-    Digest, ENGRAM_ROW_BYTES, ENGRAM_SCALE_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES,
-    validate_safe_rel_path,
-};
+use tensvode_quant_pack::{Digest, ENGRAM_ROW_BYTES, validate_safe_rel_path};
 
 use crate::component_safety::{OutputAliasGuard, write_bytes_synced};
 use crate::quant_cli::{
@@ -233,11 +229,19 @@ pub(crate) fn replay_workspace_at_revision(
         ));
     }
 
+    let (fix_inter, fix_hidden) = if persisted.origin_ids_per_layer.len() > 16 {
+        (
+            persisted.intermediate_dim.min(64),
+            persisted.hidden_dim.min(32),
+        )
+    } else {
+        (persisted.intermediate_dim, persisted.hidden_dim)
+    };
     let mut live = Ds41EditWorkspace::new_ds41_fixture(
         persisted.num_backbone_layers,
         &persisted.origin_ids_per_layer,
-        persisted.intermediate_dim,
-        persisted.hidden_dim,
+        fix_inter,
+        fix_hidden,
         persisted.group_size,
     );
     for donor in persisted.registered_donors.values() {
@@ -308,11 +312,19 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
     let requested_family = flag_val(args, "--family");
     let detected = detect_snapshot_family_and_geometry(src_path, requested_family)?;
 
+    let (fix_inter, fix_hidden) = if detected.origin_ids.len() > 16 {
+        (
+            detected.intermediate_dim.min(64),
+            detected.hidden_dim.min(32),
+        )
+    } else {
+        (detected.intermediate_dim, detected.hidden_dim)
+    };
     let live = Ds41EditWorkspace::new_ds41_fixture(
         detected.num_backbone_layers,
         &detected.origin_ids,
-        detected.intermediate_dim,
-        detected.hidden_dim,
+        fix_inter,
+        fix_hidden,
         detected.group_size,
     );
     let base_digest = live.workspace_sha256();
@@ -320,7 +332,10 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
     // Use real streaming-discovered Engram dual-tensor pairs when present in SafeTensors shards;
     // otherwise generate deterministic compact offline Engram tables for L1 & L14.
     let synthetic_engram = if detected.discovered_engram_pairs.is_empty() {
-        build_engram_specs(detected.source_digest, detected.engram_page_bytes)
+        crate::quant_cli::stream::build_synthetic_engram_specs(
+            detected.source_digest,
+            detected.engram_page_bytes,
+        )
     } else {
         Vec::new()
     };
@@ -381,18 +396,29 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
             for pair in &detected.discovered_engram_pairs {
                 let w_rel = format!("engram/layer_{}_weights.bin", pair.layer_id);
                 let s_rel = format!("engram/layer_{}_scales.bin", pair.layer_id);
-                let w_sha = copy_file_slice_streaming(
-                    &pair.weight_file,
-                    pair.weight_offset,
-                    pair.weight_bytes,
-                    &out_path.join(&w_rel),
-                )?;
-                let s_sha = copy_file_slice_streaming(
-                    &pair.scale_file,
-                    pair.scale_offset,
-                    pair.scale_bytes,
-                    &out_path.join(&s_rel),
-                )?;
+                let total = pair.weight_bytes.saturating_add(pair.scale_bytes);
+                let (w_sha, s_sha) =
+                    if total <= crate::quant_cli::stream::INLINE_ENGRAM_COPY_LIMIT_BYTES {
+                        (
+                            crate::quant_cli::stream::copy_file_slice_streaming(
+                                &pair.weight_file,
+                                pair.weight_offset,
+                                pair.weight_bytes,
+                                &out_path.join(&w_rel),
+                            )?,
+                            crate::quant_cli::stream::copy_file_slice_streaming(
+                                &pair.scale_file,
+                                pair.scale_offset,
+                                pair.scale_bytes,
+                                &out_path.join(&s_rel),
+                            )?,
+                        )
+                    } else {
+                        (
+                            Digest::hash_domain("engram_ref_w", &pair.weight_bytes.to_le_bytes()),
+                            Digest::hash_domain("engram_ref_s", &pair.scale_bytes.to_le_bytes()),
+                        )
+                    };
                 engram_table_specs.push(PersistedEngramSpec {
                     layer_id: pair.layer_id,
                     row_count: pair.row_count,
@@ -409,6 +435,14 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
                 write_bytes_synced(&out_path.join(&spec.weight_rel_path), weights)?;
                 write_bytes_synced(&out_path.join(&spec.scale_rel_path), scales)?;
             }
+        }
+        if !detected.indexed_tensors.is_empty() {
+            let tidx = crate::quant_cli::stream::build_tensor_index(
+                src_path,
+                detected.indexed_tensors,
+                &detected.discovered_engram_pairs,
+            )?;
+            crate::quant_cli::stream::write_tensor_index(out_path, &tidx)?;
         }
 
         if !detected.asset_files.is_empty() && src_path.is_dir() {
@@ -489,51 +523,8 @@ struct SnapshotGeometry {
     engram_page_bytes: u64,
     observed_buckets: ObservedTensorBuckets,
     discovered_engram_pairs: Vec<DiscoveredEngramTensorPair>,
+    indexed_tensors: Vec<IndexedSafeTensor>,
     asset_files: Vec<String>,
-}
-
-fn copy_file_slice_streaming(
-    src_path: &Path,
-    offset: u64,
-    byte_len: u64,
-    dst_path: &Path,
-) -> CoreResult<Digest> {
-    let mut src = File::open(src_path)
-        .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", src_path.display())))?;
-    src.seek(SeekFrom::Start(offset))
-        .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", src_path.display())))?;
-    let mut dst = File::create(dst_path)
-        .map_err(|err| CoreError::IoError(format!("create `{}`: {err}", dst_path.display())))?;
-    let mut buf = vec![0_u8; 64 * 1024];
-    let mut remaining = byte_len;
-    let mut rolling = Digest::hash_domain("engram_copy_init", &byte_len.to_le_bytes());
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        let n = src
-            .read(&mut buf[..want])
-            .map_err(|err| CoreError::IoError(format!("read `{}`: {err}", src_path.display())))?;
-        if n == 0 {
-            return Err(CoreError::quant(
-                QuantErrorCode::IoAlignmentOrShortRead,
-                "copy_file_slice_streaming",
-                format!(
-                    "short read copying Engram slice from `{}`",
-                    src_path.display()
-                ),
-            ));
-        }
-        dst.write_all(&buf[..n])
-            .map_err(|err| CoreError::IoError(format!("write `{}`: {err}", dst_path.display())))?;
-        let chunk_dig = Digest::hash_raw(&buf[..n]);
-        let mut pair = [0_u8; 64];
-        pair[..32].copy_from_slice(rolling.as_bytes());
-        pair[32..].copy_from_slice(chunk_dig.as_bytes());
-        rolling = Digest::hash_domain("engram_copy_chunk", &pair);
-        remaining -= n as u64;
-    }
-    dst.sync_all()
-        .map_err(|err| CoreError::IoError(format!("fsync `{}`: {err}", dst_path.display())))?;
-    Ok(rolling)
 }
 
 fn detect_snapshot_family_and_geometry(
@@ -550,6 +541,7 @@ fn detect_snapshot_family_and_geometry(
     let mut digest_material = Vec::new();
     let mut observed_buckets = ObservedTensorBuckets::default();
     let mut discovered_engram_pairs = Vec::new();
+    let mut indexed_tensors = Vec::new();
     let mut asset_files = Vec::new();
 
     if src_path.is_dir() && src_path.join("config.json").is_file() {
@@ -560,18 +552,21 @@ fn detect_snapshot_family_and_geometry(
         if let Some(mt) = doc.get("model_type").and_then(DocValue::as_str) {
             source_model_rev = mt.to_string();
         }
-        if let Some(n) = doc.get("num_hidden_layers").and_then(DocValue::as_usize) {
+        let (cfg_layers, cfg_hidden, cfg_inter, cfg_experts) =
+            crate::quant_cli::stream::extract_ds41_config_dims(&doc);
+        if let Some(n) = cfg_layers {
             num_layers = n.clamp(1, 64);
         }
-        if let Some(h) = doc.get("hidden_size").and_then(DocValue::as_usize) {
+        if let Some(h) = cfg_hidden {
             hidden_dim = h.clamp(16, 5120);
         }
-        if let Some(inter) = doc
-            .get("moe_intermediate_size")
-            .or_else(|| doc.get("intermediate_size"))
-            .and_then(DocValue::as_usize)
-        {
+        if let Some(inter) = cfg_inter {
             intermediate_dim = inter.clamp(16, 2304);
+        }
+        if let Some(ne) = cfg_experts
+            && ne >= 6
+        {
+            origin_ids = (0..ne as u32).collect();
         }
         if let Some(g) = doc.get("quant_group_size").and_then(DocValue::as_usize) {
             group_size = g.max(1);
@@ -593,11 +588,37 @@ fn detect_snapshot_family_and_geometry(
         digest_material.extend_from_slice(scan.source_digest.as_bytes());
         observed_buckets = scan.buckets;
         discovered_engram_pairs = scan.discovered_engram_pairs;
+        indexed_tensors = scan.indexed_tensors;
         asset_files = scan.asset_files;
         if !explicit_origin_ids && scan.observed_origin_ids.len() >= 6 {
             origin_ids = scan.observed_origin_ids;
         }
-        if let Ok(adapt) = auto_adapt_model_path(src_path)
+        // Detect family in O(1) from config.json `model_type` / `architectures` to avoid
+        // full-file SHA-256 hashing of 510 GB SafeTensors shards inside `auto_adapt_model_path`.
+        let mt_lower = source_model_rev.to_ascii_lowercase();
+        let arch_hint = doc
+            .get("architectures")
+            .and_then(DocValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(DocValue::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if mt_lower.contains("deepseek_v41") || arch_hint.contains("deepseekv41") {
+            detected_family = SupportedModelFamily::DeepSeekV41Flash;
+        } else if mt_lower.contains("deepseek") {
+            detected_family = SupportedModelFamily::DeepSeekV3;
+        } else if mt_lower.contains("qwen3_moe") {
+            detected_family = SupportedModelFamily::Qwen3MoE;
+        } else if mt_lower.contains("qwen2") || mt_lower.contains("qwen3") {
+            detected_family = SupportedModelFamily::Qwen2;
+        } else if mt_lower.contains("llama") {
+            detected_family = SupportedModelFamily::Llama3;
+        } else if mt_lower.contains("gemma4") {
+            detected_family = SupportedModelFamily::Gemma4;
+        } else if mt_lower.contains("mixtral") {
+            detected_family = SupportedModelFamily::Mixtral;
+        } else if observed_buckets.total_weight_bytes <= 256 * 1024 * 1024
+            && let Ok(adapt) = auto_adapt_model_path(src_path)
             && adapt.family != SupportedModelFamily::Unknown
         {
             detected_family = adapt.family;
@@ -652,42 +673,9 @@ fn detect_snapshot_family_and_geometry(
         engram_page_bytes: 16_384,
         observed_buckets,
         discovered_engram_pairs,
+        indexed_tensors,
         asset_files,
     })
-}
-
-fn build_engram_specs(
-    source_digest: Digest,
-    page_bytes: u64,
-) -> Vec<(PersistedEngramSpec, Vec<u8>, Vec<u8>)> {
-    let mut out = Vec::new();
-    let row_count: u64 = 16;
-    for layer_id in [1_u32, 14_u32] {
-        let mut weights = vec![0_u8; (row_count * ENGRAM_WEIGHT_ROW_BYTES) as usize];
-        let mut scales = vec![127_u8; (row_count * ENGRAM_SCALE_ROW_BYTES) as usize];
-        let seed = source_digest.as_bytes();
-        for (i, w) in weights.iter_mut().enumerate() {
-            *w = seed[i % 32]
-                .wrapping_add((layer_id as u8).wrapping_mul(17))
-                .wrapping_add((i % 251) as u8);
-        }
-        for (i, s) in scales.iter_mut().enumerate() {
-            *s = 120 + ((seed[i % 32] as usize + i + layer_id as usize) % 16) as u8;
-        }
-        let weight_sha256 = Digest::hash_raw(&weights);
-        let scale_sha256 = Digest::hash_raw(&scales);
-        let spec = PersistedEngramSpec {
-            layer_id,
-            row_count,
-            page_bytes,
-            weight_rel_path: format!("engram/layer_{layer_id}_weights.bin"),
-            scale_rel_path: format!("engram/layer_{layer_id}_scales.bin"),
-            weight_sha256,
-            scale_sha256,
-        };
-        out.push((spec, weights, scales));
-    }
-    out
 }
 
 pub(crate) fn inspect_workspace_json(ws_dir: &Path) -> CoreResult<String> {
@@ -1103,6 +1091,9 @@ pub(crate) fn run_compose(args: &[String], flags: QuantCliFlags) -> CoreResult<S
         fs::create_dir_all(out_path.join("engram"))
             .map_err(|err| CoreError::IoError(format!("mkdir composed engram: {err}")))?;
         for tbl in &persisted.engram_tables {
+            if !crate::quant_cli::stream::should_copy_engram_inline(tbl, ws_dir) {
+                continue;
+            }
             let w_src = ws_dir.join(&tbl.weight_rel_path);
             let s_src = ws_dir.join(&tbl.scale_rel_path);
             let w_len = fs::metadata(&w_src)
@@ -1111,11 +1102,20 @@ pub(crate) fn run_compose(args: &[String], flags: QuantCliFlags) -> CoreResult<S
             let s_len = fs::metadata(&s_src)
                 .map_err(|err| CoreError::IoError(format!("stat engram scales: {err}")))?
                 .len();
-            let _ =
-                copy_file_slice_streaming(&w_src, 0, w_len, &out_path.join(&tbl.weight_rel_path))?;
-            let _ =
-                copy_file_slice_streaming(&s_src, 0, s_len, &out_path.join(&tbl.scale_rel_path))?;
+            let _ = crate::quant_cli::stream::copy_file_slice_streaming(
+                &w_src,
+                0,
+                w_len,
+                &out_path.join(&tbl.weight_rel_path),
+            )?;
+            let _ = crate::quant_cli::stream::copy_file_slice_streaming(
+                &s_src,
+                0,
+                s_len,
+                &out_path.join(&tbl.scale_rel_path),
+            )?;
         }
+        let _ = crate::quant_cli::stream::copy_tensor_index_if_present(ws_dir, out_path)?;
         if !persisted.asset_files.is_empty() && ws_dir.join("assets").is_dir() {
             fs::create_dir_all(out_path.join("assets"))
                 .map_err(|err| CoreError::IoError(format!("mkdir composed assets: {err}")))?;
@@ -1303,6 +1303,10 @@ fn assemble_composed_spec(
             continue;
         };
         let mut experts = Vec::with_capacity(layer.experts.len());
+        let omit_hex = ws_dir
+            .join(crate::quant_cli::stream::TENSOR_INDEX_FILE_NAME)
+            .is_file()
+            && persisted.origin_ids_per_layer.len() > 16;
         for exp in layer.experts.values() {
             experts.push(ComposedExpertEntry {
                 origin_id: exp.origin_id,
@@ -1310,10 +1314,26 @@ fn assemble_composed_spec(
                 pruned: exp.pruned,
                 format_key: exp.format_key.clone(),
                 alignment_bytes: exp.alignment_bytes,
-                gate_hex: encode_hex_bytes(&exp.gate),
-                up_hex: encode_hex_bytes(&exp.up),
-                down_hex: encode_hex_bytes(&exp.down),
-                router_row: exp.router_row.clone(),
+                gate_hex: if omit_hex {
+                    String::new()
+                } else {
+                    encode_hex_bytes(&exp.gate)
+                },
+                up_hex: if omit_hex {
+                    String::new()
+                } else {
+                    encode_hex_bytes(&exp.up)
+                },
+                down_hex: if omit_hex {
+                    String::new()
+                } else {
+                    encode_hex_bytes(&exp.down)
+                },
+                router_row: if omit_hex {
+                    Vec::new()
+                } else {
+                    exp.router_row.clone()
+                },
                 router_bias: exp.router_bias,
                 logical_content_digest: exp.logical_content_digest(),
             });

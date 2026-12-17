@@ -3,15 +3,19 @@
 
 use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
-use tensvode_quant_core::{CancelToken, Digest};
+use tensvode_quant_core::{CancelToken, Digest, StreamingDigest};
 
 use crate::container::{
-    EngramShardSource, PackageBuilder, SealedPackageSummary, SegmentInput, VerifiedPackageHandle,
+    EngramShardSource, PackageBuilder, SealedPackageSummary, SegmentInput, SegmentPayload,
+    SegmentSource, VerifiedPackageHandle,
 };
 use crate::manifest::{AlignmentTier, EngramPageTableRef, ParentDependency, SegmentRole};
-use crate::qidx::SegmentKey;
+use crate::qidx::{SegmentKey, SegmentRecord};
 
 /// Stable CLI exit code mapped by CLI wrappers when a Delta parent is missing or mismatched (DS.7, Q74).
 pub const DELTA_PARENT_VERIFY_EXIT_CODE: u8 = 31;
@@ -46,6 +50,63 @@ pub fn seal_delta_from_parent(
     graph_ref: Digest,
     target_binding_id: Digest,
     target_segments: Vec<SegmentInput>,
+    supported_caps: &BTreeSet<String>,
+    trusted_pubkeys: &BTreeMap<String, [u8; 32]>,
+    signing: Option<(String, SigningKey)>,
+    cancel: Option<&CancelToken>,
+) -> CoreResult<SealedPackageSummary> {
+    let sources: Vec<SegmentSource> = target_segments
+        .into_iter()
+        .map(SegmentSource::from)
+        .collect();
+    seal_delta_from_parent_sources(
+        parent_dir,
+        delta_out_dir,
+        model_family,
+        source_model_rev,
+        graph_ref,
+        target_binding_id,
+        sources,
+        supported_caps,
+        trusted_pubkeys,
+        signing,
+        cancel,
+    )
+}
+
+fn hash_file_slice_for_delta(path: &Path, offset: u64, byte_len: u64) -> CoreResult<Digest> {
+    let mut f = File::open(path)
+        .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", path.display())))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", path.display())))?;
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut hasher = StreamingDigest::new();
+    let mut rem = byte_len;
+    while rem > 0 {
+        let want = (rem as usize).min(buf.len());
+        f.read_exact(&mut buf[..want]).map_err(|err| {
+            CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "seal_delta_from_parent_sources",
+                format!("short read hashing delta slice: {err}"),
+            )
+        })?;
+        hasher.update(&buf[..want]);
+        rem -= want as u64;
+    }
+    Ok(hasher.finalize())
+}
+
+/// Bounded-RAM streaming variant of [`seal_delta_from_parent`] accepting [`SegmentSource`] payloads.
+#[allow(clippy::too_many_arguments)]
+pub fn seal_delta_from_parent_sources(
+    parent_dir: &Path,
+    delta_out_dir: &Path,
+    model_family: impl Into<String>,
+    source_model_rev: impl Into<String>,
+    graph_ref: Digest,
+    target_binding_id: Digest,
+    target_segments: Vec<SegmentSource>,
     supported_caps: &BTreeSet<String>,
     trusted_pubkeys: &BTreeMap<String, [u8; 32]>,
     signing: Option<(String, SigningKey)>,
@@ -86,15 +147,51 @@ pub fn seal_delta_from_parent(
             ));
         }
         target_keys.insert(seg.key.clone());
-        let sha = Digest::hash_raw(&seg.payload);
-        let unchanged = match parent.qidx().lookup(&seg.key)? {
-            Some(prev) => {
-                prev.content_sha256 == sha && prev.payload_bytes == seg.payload.len() as u64
+        let prev_opt = parent.qidx().lookup(&seg.key)?;
+        match seg.payload {
+            SegmentPayload::InMemory(bytes) => {
+                let sha = Digest::hash_raw(&bytes);
+                let unchanged = prev_opt.is_some_and(|prev| {
+                    prev.content_sha256 == sha && prev.payload_bytes == bytes.len() as u64
+                });
+                if !unchanged {
+                    builder.add_segment(seg.key, seg.alignment, bytes);
+                }
             }
-            None => false,
-        };
-        if !unchanged {
-            builder.add_segment(seg.key, seg.alignment, seg.payload);
+            SegmentPayload::FileSlice {
+                path,
+                offset,
+                byte_len,
+            } => {
+                let unchanged = match prev_opt {
+                    Some(prev) if prev.payload_bytes == byte_len => {
+                        let sha = hash_file_slice_for_delta(&path, offset, byte_len)?;
+                        prev.content_sha256 == sha
+                    }
+                    _ => false,
+                };
+                if !unchanged {
+                    builder.add_segment_source(SegmentSource {
+                        key: seg.key,
+                        alignment: seg.alignment,
+                        payload: SegmentPayload::FileSlice {
+                            path,
+                            offset,
+                            byte_len,
+                        },
+                    });
+                }
+            }
+            SegmentPayload::Lazy { producer, .. } => {
+                let bytes = producer()?;
+                let sha = Digest::hash_raw(&bytes);
+                let unchanged = prev_opt.is_some_and(|prev| {
+                    prev.content_sha256 == sha && prev.payload_bytes == bytes.len() as u64
+                });
+                if !unchanged {
+                    builder.add_segment(seg.key, seg.alignment, bytes);
+                }
+            }
         }
     }
 
@@ -181,7 +278,7 @@ pub fn materialize_standalone_chain(
     }
     let require_sig = !trusted_pubkeys.is_empty();
 
-    let mut base = VerifiedPackageHandle::open_and_verify(
+    let base = VerifiedPackageHandle::open_and_verify(
         chain_root_to_leaf[0],
         supported_caps,
         trusted_pubkeys,
@@ -194,28 +291,39 @@ pub fn materialize_standalone_chain(
         ));
     }
 
-    let mut merged: BTreeMap<SegmentKey, (AlignmentTier, Vec<u8>)> = BTreeMap::new();
+    // Stream segment payloads lazily via verified package handles so 510 GB materialization runs
+    // in O(single tensor) RAM rather than loading all shards into heap memory.
+    let mut merged: BTreeMap<
+        SegmentKey,
+        (
+            AlignmentTier,
+            Arc<Mutex<VerifiedPackageHandle>>,
+            SegmentRecord,
+        ),
+    > = BTreeMap::new();
     let mut engram_sources: BTreeMap<u32, (PathBuf, EngramPageTableRef)> = BTreeMap::new();
-    let base_records = base.qidx().records().to_vec();
-    for rec in base_records {
-        let key = rec.key();
-        if is_tombstone_key(&key) {
-            continue;
-        }
-        let tier = base.shard_alignment(rec.shard_id)?;
-        let payload = base.read_verified_record(&rec, cancel)?;
-        merged.insert(key, (tier, payload));
-    }
+    let mut prev_root_digest = base.root_digest();
+    let mut prev_binding_id = base.manifest().binding_id;
+    let mut leaf_manifest = base.manifest().clone();
     for tbl in &base.manifest().engram_page_tables {
         engram_sources.insert(
             tbl.layer_id,
             (base.package_dir().to_path_buf(), tbl.clone()),
         );
     }
-
-    let mut prev_root_digest = base.root_digest();
-    let mut prev_binding_id = base.manifest().binding_id;
-    let mut leaf_manifest = base.manifest().clone();
+    let base_records = base.qidx().records().to_vec();
+    let mut base_tiers = Vec::with_capacity(base_records.len());
+    for rec in &base_records {
+        base_tiers.push(base.shard_alignment(rec.shard_id)?);
+    }
+    let base_arc = Arc::new(Mutex::new(base));
+    for (rec, tier) in base_records.into_iter().zip(base_tiers) {
+        let key = rec.key();
+        if is_tombstone_key(&key) {
+            continue;
+        }
+        merged.insert(key, (tier, Arc::clone(&base_arc), rec));
+    }
 
     for delta_path in &chain_root_to_leaf[1..] {
         let mut delta = VerifiedPackageHandle::open_and_verify(
@@ -256,14 +364,9 @@ pub fn materialize_standalone_chain(
                 }
             }
         }
-        for rec in delta_records {
-            let key = rec.key();
-            if is_tombstone_key(&key) {
-                continue;
-            }
-            let tier = delta.shard_alignment(rec.shard_id)?;
-            let payload = delta.read_verified_record(&rec, cancel)?;
-            merged.insert(key, (tier, payload));
+        let mut delta_tiers = Vec::with_capacity(delta_records.len());
+        for rec in &delta_records {
+            delta_tiers.push(delta.shard_alignment(rec.shard_id)?);
         }
         for tbl in &delta.manifest().engram_page_tables {
             engram_sources.insert(
@@ -271,10 +374,18 @@ pub fn materialize_standalone_chain(
                 (delta.package_dir().to_path_buf(), tbl.clone()),
             );
         }
-
         prev_root_digest = delta.root_digest();
         prev_binding_id = delta.manifest().binding_id;
         leaf_manifest = delta.manifest().clone();
+
+        let delta_arc = Arc::new(Mutex::new(delta));
+        for (rec, tier) in delta_records.into_iter().zip(delta_tiers) {
+            let key = rec.key();
+            if is_tombstone_key(&key) {
+                continue;
+            }
+            merged.insert(key, (tier, Arc::clone(&delta_arc), rec));
+        }
     }
 
     let mut builder = PackageBuilder::new(
@@ -293,8 +404,25 @@ pub fn materialize_standalone_chain(
     if let Some((kid, key)) = signing {
         builder.with_signing_key(kid, key);
     }
-    for (key, (alignment, payload)) in merged {
-        builder.add_segment(key, alignment, payload);
+    for (key, (alignment, handle_arc, rec)) in merged {
+        let est = rec.payload_bytes;
+        builder.add_segment_source(SegmentSource {
+            key,
+            alignment,
+            payload: SegmentPayload::Lazy {
+                estimated_bytes: est,
+                producer: Box::new(move || {
+                    let mut guard = handle_arc.lock().map_err(|_| {
+                        CoreError::quant(
+                            QuantErrorCode::SnapshotLeaseConflict,
+                            "materialize_standalone_chain",
+                            "package handle lock poisoned",
+                        )
+                    })?;
+                    guard.read_verified_record(&rec, None)
+                }),
+            },
+        });
     }
     // Stream Engram shards page-by-page in O(page_bytes) RAM instead of gathering into heap (A2-C4).
     for (_layer, (src_pkg_dir, tbl)) in engram_sources {

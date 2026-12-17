@@ -20,10 +20,11 @@ mod strict_json;
 mod tests;
 
 pub use container::{
-    DELTA_PARENT_VERIFY_EXIT_CODE, EngramShardInput, EngramShardSource, MANIFEST_REL_PATH,
-    PackageBuilder, QIDX_REL_PATH, SealedPackageSummary, SegmentInput, VerifiedPackageHandle,
-    materialize_standalone, materialize_standalone_chain, open_safe_path_under,
-    seal_delta_from_parent,
+    DEFAULT_MAX_WEIGHT_SHARD_BYTES, DELTA_PARENT_VERIFY_EXIT_CODE, EngramShardInput,
+    EngramShardSource, MANIFEST_REL_PATH, PackageBuilder, QIDX_REL_PATH, SealedPackageSummary,
+    SegmentInput, SegmentPayload, SegmentSource, VerifiedPackageHandle, materialize_standalone,
+    materialize_standalone_chain, open_safe_path_under, seal_delta_from_parent,
+    seal_delta_from_parent_sources,
 };
 pub use fs_publish::open_safe_file_under;
 pub use manifest::{
@@ -54,5 +55,7 @@ pub use qidx::{
 pub use repack_cache::{
     CachedRepackedSlab, DeviceRepackCache, PackCacheKey, RepackCacheEntryMeta, inverse_repack_kind,
 };
-pub use tensvode_quant_core::{CancelToken, CoreError, CoreResult, Digest, QuantErrorCode};
+pub use tensvode_quant_core::{
+    CancelToken, CoreError, CoreResult, Digest, QuantErrorCode, StreamingDigest,
+};
 pub use tensvode_quant_ir::{ParamKey, QuantBindingTable};

@@ -53,8 +53,9 @@ pub use tensvode_metal_kernels::{
     MetalResidentGemma4Session, compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
 };
 pub use tensvode_metal_kernels::{
-    KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_fused_residual_rmsnorm_swiglu,
-    gpu_gated_deltanet_step_f32, gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
+    KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv,
+    gpu_ds41_mxfp4_gemv, gpu_fused_residual_rmsnorm_swiglu, gpu_gated_deltanet_step_f32,
+    gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
     gpu_kv_quant_pack_and_attn_fp8_e4m3, gpu_kv_quant_pack_and_attn_int4,
     gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
     gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,

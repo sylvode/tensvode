@@ -60,6 +60,59 @@ pub struct DiscoveredEngramTensorPair {
     pub scale_bytes: u64,
 }
 
+/// Canonical `.qidx` `param_key_id` storing the verified [`TvqTensorCatalog`] JSON payload.
+pub const TVQPACK_TENSOR_CATALOG_KEY: &str = "__tvqpack__.tensor_catalog";
+/// Schema tag for [`TvqTensorCatalog`].
+pub const TVQPACK_TENSOR_CATALOG_SCHEMA_V1: &str = "tv-tvqpack-catalog/v1";
+
+/// Indexed tensor location inside a multi-shard HF SafeTensors snapshot (O(header) metadata only).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexedSafeTensor {
+    pub canonical_name: String,
+    pub raw_name: String,
+    pub shard_rel_path: String,
+    pub file_offset: u64,
+    pub byte_len: u64,
+    pub wire_dtype: String,
+    pub shape: Vec<u64>,
+}
+
+/// Verified per-tensor catalog entry stored inside `TVQPACK` (`__tvqpack__.tensor_catalog`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvqTensorCatalogEntry {
+    pub canonical_name: String,
+    pub param_key_id: String,
+    pub wire_dtype: String,
+    pub shape: Vec<u64>,
+    pub codec: String,
+    pub is_requantized: bool,
+}
+
+/// Complete tensor catalog stored as a Merkle-verified segment inside a `TVQPACK` package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TvqTensorCatalog {
+    pub schema: String,
+    pub model_family: String,
+    pub target_codec: String,
+    pub preserve_source: bool,
+    pub entries: Vec<TvqTensorCatalogEntry>,
+}
+
+/// Canonicalizes DeepSeek-V4.1 / HF SafeTensors parameter names to match `inference/model.py`
+/// (`convert.py` rules: strip `model.`, `self_attn -> attn`, non-vision `mlp -> ffn`,
+/// `weight_scale_inv -> scale`, `e_score_correction_bias -> bias`).
+#[must_use]
+pub fn canonicalize_ds41_tensor_name(raw_name: &str) -> String {
+    let stripped = raw_name.strip_prefix("model.").unwrap_or(raw_name);
+    let mut name = stripped.replace("self_attn", "attn");
+    if !name.starts_with("vision.") {
+        name = name.replace("mlp", "ffn");
+    }
+    name = name.replace("weight_scale_inv", "scale");
+    name = name.replace("e_score_correction_bias", "bias");
+    name
+}
+
 /// Result of O(header) streaming inspection over an HF SafeTensors directory or single file.
 #[derive(Clone, Debug)]
 pub struct StreamingSnapshotScan {
@@ -68,6 +121,7 @@ pub struct StreamingSnapshotScan {
     pub observed_layer_ids: Vec<usize>,
     pub observed_origin_ids: Vec<u32>,
     pub discovered_engram_pairs: Vec<DiscoveredEngramTensorPair>,
+    pub indexed_tensors: Vec<IndexedSafeTensor>,
     pub asset_files: Vec<String>,
 }
 
@@ -198,6 +252,7 @@ pub fn scan_safetensors_dir_streaming(src_dir: &Path) -> CoreResult<StreamingSna
     let mut origin_ids = BTreeSet::new();
     let mut engram_weights: BTreeMap<u32, (PathBuf, u64, u64, u64)> = BTreeMap::new();
     let mut engram_scales: BTreeMap<u32, (PathBuf, u64, u64, u64)> = BTreeMap::new();
+    let mut indexed_tensors = Vec::new();
     let mut header_digest_acc = Vec::new();
 
     for shard in &shard_paths {
@@ -210,14 +265,27 @@ pub fn scan_safetensors_dir_streaming(src_dir: &Path) -> CoreResult<StreamingSna
         let mut reader = BufReader::new(file);
         let parsed = StreamingSafeTensorsHeader::parse_header_streaming(&mut reader, file_len)?;
 
-        if let Some(fname) = shard.file_name().and_then(|s| s.to_str()) {
-            header_digest_acc.extend_from_slice(fname.as_bytes());
-        }
+        let shard_fname = shard
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        header_digest_acc.extend_from_slice(shard_fname.as_bytes());
         header_digest_acc.extend_from_slice(&file_len.to_le_bytes());
 
         for (raw_name, ent) in &parsed.entries {
-            let name = raw_name.strip_prefix("model.").unwrap_or(raw_name.as_str());
+            let name = canonicalize_ds41_tensor_name(raw_name);
             let byte_len = ent.data_end.saturating_sub(ent.data_start);
+            let file_offset = parsed.data_section_offset.saturating_add(ent.data_start);
+            indexed_tensors.push(IndexedSafeTensor {
+                canonical_name: name.clone(),
+                raw_name: raw_name.clone(),
+                shard_rel_path: shard_fname.clone(),
+                file_offset,
+                byte_len,
+                wire_dtype: ent.wire_dtype_code.clone(),
+                shape: ent.shape.clone(),
+            });
             buckets.total_tensors = buckets.total_tensors.saturating_add(1);
             buckets.total_weight_bytes = buckets.total_weight_bytes.saturating_add(byte_len);
             *buckets
@@ -252,30 +320,16 @@ pub fn scan_safetensors_dir_streaming(src_dir: &Path) -> CoreResult<StreamingSna
                     let rows = ent.shape.first().copied().unwrap_or(0);
                     let row_w = ent.shape.get(1).copied().unwrap_or(0);
                     if rows > 0 && row_w == 256 && byte_len == rows.saturating_mul(256) {
-                        engram_weights.insert(
-                            lid as u32,
-                            (
-                                shard.clone(),
-                                parsed.data_section_offset + ent.data_start,
-                                byte_len,
-                                rows,
-                            ),
-                        );
+                        engram_weights
+                            .insert(lid as u32, (shard.clone(), file_offset, byte_len, rows));
                     }
                 } else if tail == "engram.embed.scale" {
                     buckets.engram_ssd_table_keys += 1;
                     let rows = ent.shape.first().copied().unwrap_or(0);
                     let row_s = ent.shape.get(1).copied().unwrap_or(0);
                     if rows > 0 && row_s == 8 && byte_len == rows.saturating_mul(8) {
-                        engram_scales.insert(
-                            lid as u32,
-                            (
-                                shard.clone(),
-                                parsed.data_section_offset + ent.data_start,
-                                byte_len,
-                                rows,
-                            ),
-                        );
+                        engram_scales
+                            .insert(lid as u32, (shard.clone(), file_offset, byte_len, rows));
                     }
                 } else if tail.starts_with("engram.") {
                     buckets.engram_resident_keys += 1;
@@ -327,6 +381,7 @@ pub fn scan_safetensors_dir_streaming(src_dir: &Path) -> CoreResult<StreamingSna
         observed_layer_ids: layer_ids.into_iter().collect(),
         observed_origin_ids: origin_ids.into_iter().collect(),
         discovered_engram_pairs,
+        indexed_tensors,
         asset_files,
     })
 }
@@ -706,6 +761,219 @@ pub fn requantize_expert_bytes(
         }
     }
     Ok(encoded)
+}
+
+/// Magic tag for self-describing requantized matrix blobs stored in `TVQPACK` shards (`TVRQ`).
+pub const TVRQ_BLOB_MAGIC: &[u8; 4] = b"TVRQ";
+
+/// Streaming per-projection requantization from native DeepSeek-V4.1 MXFP4 (`I8 [rows, cols/2]`
+/// and `UE8M0 [rows, cols/32]`) to a self-describing `TVRQ` blob (`tv.ds_ih4_swar_v1`,
+/// `tv.ds_pair_v1`, `tv.sym_int4_v1`, or `ggml.q4_0_v1`), ready for direct runtime execution.
+#[allow(clippy::too_many_arguments)]
+pub fn requantize_mxfp4_projection_to_tvrq(
+    param_name: &str,
+    rows: usize,
+    cols: usize,
+    i8_packed: Vec<u8>,
+    ue8m0_scales: Vec<u8>,
+    target_codec: &str,
+    allow_requantize: bool,
+) -> CoreResult<Vec<u8>> {
+    let src_digest = Digest::hash_raw(&i8_packed);
+    let src_mat = QuantWeightMatrix::DsMxfp4 {
+        rows,
+        cols,
+        i8_packed,
+        ue8m0_scales,
+    };
+    let target = match target_codec {
+        "tv.ds_ih4_swar_v1" => RequantTarget::Ih4Swar {
+            rate: Ih4Rate::Bpw25,
+            group_size: cols.min(128),
+        },
+        "tv.ds_pair_v1" => RequantTarget::OutPair {
+            bits_per_pair: 4,
+            seed: 42,
+            max_iters: 4,
+        },
+        "tv.sym_int4_v1" => RequantTarget::SymInt {
+            bits: 4,
+            group_size: 32,
+        },
+        "ggml.q4_0_v1" => RequantTarget::GgmlQ40,
+        _ => RequantTarget::Ih4Swar {
+            rate: Ih4Rate::Bpw25,
+            group_size: cols.min(128),
+        },
+    };
+    let pk = ParamKey {
+        source_model_rev: "tv_quant_build_stream".to_string(),
+        source_content_sha256: src_digest,
+        logical_node_id: param_name.to_string(),
+        layer_idx: None,
+        role: ParamRole::MoeUp,
+        expert_origin: ExpertOrigin::Routed(0),
+        row_range: None,
+        col_range: None,
+        alias_group: None,
+    };
+    let cancel = CancelToken::new();
+    let out = weight_requantize(&src_mat, None, pk, target, allow_requantize, &cancel)?;
+    let mut blob = Vec::new();
+    blob.extend_from_slice(TVRQ_BLOB_MAGIC);
+    blob.extend_from_slice(&(rows as u32).to_le_bytes());
+    blob.extend_from_slice(&(cols as u32).to_le_bytes());
+    match out.matrix {
+        QuantWeightMatrix::Ih4Swar {
+            rate,
+            group_size,
+            scales_f16_le,
+            swar_words,
+            ..
+        } => {
+            blob.push(1_u8); // tag 1 = Ih4Swar
+            blob.push(rate.bits_per_4());
+            blob.extend_from_slice(&(group_size as u16).to_le_bytes());
+            blob.extend_from_slice(&(scales_f16_le.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&scales_f16_le);
+            for w in swar_words {
+                blob.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        QuantWeightMatrix::OutPair(m) => {
+            blob.push(2_u8); // tag 2 = OutPair
+            blob.push(m.bits_per_pair);
+            blob.extend_from_slice(&(m.codebook_f16.len() as u16).to_le_bytes());
+            blob.extend_from_slice(&(m.row_scales_f16.len() as u32).to_le_bytes());
+            for s in m.row_scales_f16 {
+                blob.extend_from_slice(&s.to_le_bytes());
+            }
+            for pair in m.codebook_f16 {
+                blob.extend_from_slice(&pair[0].to_le_bytes());
+                blob.extend_from_slice(&pair[1].to_le_bytes());
+            }
+            blob.extend_from_slice(&m.packed_indices);
+        }
+        QuantWeightMatrix::SymInt {
+            bits,
+            group_size,
+            scales_f16_le,
+            packed_codes,
+            ..
+        } => {
+            blob.push(3_u8); // tag 3 = SymInt
+            blob.push(bits);
+            blob.extend_from_slice(&(group_size as u16).to_le_bytes());
+            blob.extend_from_slice(&(scales_f16_le.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&scales_f16_le);
+            blob.extend_from_slice(&packed_codes);
+        }
+        QuantWeightMatrix::GgmlQ40 { raw_blocks, .. } => {
+            blob.push(4_u8); // tag 4 = GgmlQ40
+            blob.push(4_u8);
+            blob.extend_from_slice(&32_u16.to_le_bytes());
+            blob.extend_from_slice(&(raw_blocks.len() as u32).to_le_bytes());
+            blob.extend_from_slice(&raw_blocks);
+        }
+        _ => {
+            return Err(CoreError::Unsupported(
+                "unsupported requantized matrix format for TVRQ serialization",
+            ));
+        }
+    }
+    Ok(blob)
+}
+
+/// Decodes a self-describing `TVRQ` blob back into a live [`QuantWeightMatrix`].
+pub fn decode_tvrq_blob(blob: &[u8]) -> CoreResult<QuantWeightMatrix> {
+    if blob.len() < 20 || &blob[0..4] != TVRQ_BLOB_MAGIC {
+        return Err(CoreError::InvalidLayout(
+            "invalid TVRQ requantized weight blob header",
+        ));
+    }
+    let rows = u32::from_le_bytes([blob[4], blob[5], blob[6], blob[7]]) as usize;
+    let cols = u32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]) as usize;
+    let tag = blob[12];
+    let p1 = blob[13];
+    let p2 = u16::from_le_bytes([blob[14], blob[15]]) as usize;
+    let len1 = u32::from_le_bytes([blob[16], blob[17], blob[18], blob[19]]) as usize;
+    let body = &blob[20..];
+    match tag {
+        1 => {
+            if body.len() < len1 || !(body.len() - len1).is_multiple_of(4) {
+                return Err(CoreError::InvalidLayout("truncated TVRQ Ih4Swar payload"));
+            }
+            let rate = Ih4Rate::from_bits_per_4(p1)?;
+            let scales_f16_le = body[..len1].to_vec();
+            let swar_bytes = &body[len1..];
+            let mut swar_words = Vec::with_capacity(swar_bytes.len() / 4);
+            for chunk in swar_bytes.as_chunks::<4>().0 {
+                swar_words.push(u32::from_le_bytes(*chunk));
+            }
+            Ok(QuantWeightMatrix::Ih4Swar {
+                rows,
+                cols,
+                rate,
+                group_size: p2,
+                scales_f16_le,
+                swar_words,
+            })
+        }
+        2 => {
+            let cb_len = p2;
+            let rs_bytes = len1 * 2;
+            let cb_bytes = cb_len * 4;
+            if body.len() < rs_bytes + cb_bytes {
+                return Err(CoreError::InvalidLayout("truncated TVRQ OutPair payload"));
+            }
+            let mut row_scales_f16 = Vec::with_capacity(len1);
+            for c in body[..rs_bytes].as_chunks::<2>().0 {
+                row_scales_f16.push(u16::from_le_bytes(*c));
+            }
+            let mut codebook_f16 = Vec::with_capacity(cb_len);
+            for c in body[rs_bytes..rs_bytes + cb_bytes].as_chunks::<4>().0 {
+                codebook_f16.push([
+                    u16::from_le_bytes([c[0], c[1]]),
+                    u16::from_le_bytes([c[2], c[3]]),
+                ]);
+            }
+            let packed_indices = body[rs_bytes + cb_bytes..].to_vec();
+            Ok(QuantWeightMatrix::OutPair(
+                tensvode_quant_ops::OutPairMatrix {
+                    rows,
+                    cols,
+                    bits_per_pair: p1,
+                    codebook_f16,
+                    row_scales_f16,
+                    packed_indices,
+                },
+            ))
+        }
+        3 => {
+            if body.len() < len1 {
+                return Err(CoreError::InvalidLayout("truncated TVRQ SymInt payload"));
+            }
+            Ok(QuantWeightMatrix::SymInt {
+                rows,
+                cols,
+                bits: p1,
+                group_size: p2,
+                scales_f16_le: body[..len1].to_vec(),
+                packed_codes: body[len1..].to_vec(),
+            })
+        }
+        4 => {
+            if body.len() < len1 {
+                return Err(CoreError::InvalidLayout("truncated TVRQ GgmlQ40 payload"));
+            }
+            Ok(QuantWeightMatrix::GgmlQ40 {
+                rows,
+                cols,
+                raw_blocks: body[..len1].to_vec(),
+            })
+        }
+        _ => Err(CoreError::InvalidLayout("unknown TVRQ codec tag")),
+    }
 }
 
 /// Probes real local host hardware parameters (OS, CPU arch, memory ceiling) without relying on

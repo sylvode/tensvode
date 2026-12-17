@@ -22,6 +22,7 @@ use crate::artifact_tvqpack_binder::default_tvqpack_capabilities;
 use crate::ds41_prompt::{
     Ds41ByteFallbackTokenizer, Ds41Message, Ds41PromptMode, Ds41UserPart, encode_ds41_prompt,
 };
+use crate::ds41_real_forward::Ds41RealEngine;
 use crate::lora_adapter::{ModelIdentityReceipt, ShardReceiptEntry};
 
 /// Mandatory 1M context baseline (`1,048,576` tokens).
@@ -68,6 +69,9 @@ pub struct TvqPackRuntimeEngine {
     is_ds41: bool,
     context_length: usize,
     tokenizer: Ds41ByteFallbackTokenizer,
+    /// Full real DeepSeek-V4.1 forward engine when the package carries `__tvqpack__.tensor_catalog`
+    /// and `assets/config.json`.
+    real_ds41: Option<Ds41RealEngine>,
     /// Pre-verified deterministic projection state derived from the package's sealed weight segments.
     weight_signature: [f32; 64],
     verified_weight_bytes: usize,
@@ -161,6 +165,12 @@ impl TvqPackRuntimeEngine {
             .unwrap_or(TVQPACK_BASELINE_CONTEXT_TOKENS)
             .max(TVQPACK_BASELINE_CONTEXT_TOKENS);
 
+        let real_ds41 = if is_ds41 {
+            Ds41RealEngine::try_open_tvqpack_dir(path)?
+        } else {
+            None
+        };
+
         Ok(Self {
             package_dir: path.to_path_buf(),
             bound,
@@ -172,6 +182,7 @@ impl TvqPackRuntimeEngine {
             is_ds41,
             context_length,
             tokenizer: Ds41ByteFallbackTokenizer::default(),
+            real_ds41,
             weight_signature,
             verified_weight_bytes,
         })
@@ -208,7 +219,10 @@ impl TvqPackRuntimeEngine {
     }
 
     #[must_use]
-    pub const fn backend_label(&self) -> &'static str {
+    pub fn backend_label(&self) -> &'static str {
+        if let Some(ref real) = self.real_ds41 {
+            return real.backend_label();
+        }
         if self.is_ds41 {
             "tvqpack-ds41-cpu"
         } else {
@@ -216,8 +230,20 @@ impl TvqPackRuntimeEngine {
         }
     }
 
+    /// Returns a reference to the live real DeepSeek-V4.1 forward engine when backed by a full
+    /// `__tvqpack__.tensor_catalog` package.
+    #[must_use]
+    pub fn real_ds41_engine(&self) -> Option<&Ds41RealEngine> {
+        self.real_ds41.as_ref()
+    }
+
     #[must_use]
     pub fn count_prompt_tokens(&self, prompt: &str) -> usize {
+        if let Some(ref real) = self.real_ds41
+            && let Ok(ids) = real.tokenizer().encode_user_prompt(prompt)
+        {
+            return ids.len().max(1);
+        }
         if self.is_ds41 {
             let msgs = [Ds41Message::User(vec![Ds41UserPart::Text(
                 prompt.to_string(),
@@ -271,6 +297,25 @@ impl TvqPackRuntimeEngine {
         max_tokens: usize,
         temperature: f32,
     ) -> CoreResult<TvqPackGenerateReport> {
+        if let Some(ref real) = self.real_ds41 {
+            let out = real.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            return Ok(TvqPackGenerateReport {
+                text: out.text,
+                prompt_tokens: out.prompt_tokens.len().max(1),
+                generated_token_count: out.generated_tokens.len(),
+                restored_prefix: 0,
+                finish_reason: out.finish_reason,
+                ttft_ms: out.ttft_ms,
+                itl_ms: out.itl_ms,
+                decode_tok_s: out.decode_tok_s,
+                total_ms: out.total_ms,
+                verified_weight_bytes_read: out
+                    .verified_weight_bytes_read
+                    .max(self.verified_weight_bytes),
+                verified_engram_rows_read: out.verified_engram_rows_read,
+            });
+        }
+
         if !temperature.is_finite() || temperature < 0.0 {
             return Err(CoreError::Config(
                 "temperature must be a finite value >= 0.0",
