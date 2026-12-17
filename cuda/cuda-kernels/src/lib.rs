@@ -3,6 +3,8 @@
 
 #[allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
 pub mod cuda_device_receipt;
+#[allow(clippy::chunks_exact_to_as_chunks, clippy::collapsible_if)]
+pub mod cuda_ds41;
 pub mod cuda_ds_quant_src;
 #[allow(
     clippy::manual_is_multiple_of,
@@ -76,6 +78,11 @@ pub use cuda_device_receipt::{
     CudaReceiptExpectation, CudaStepControlCoordinator, CudaStepControlFrame,
     StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
     precision_supported_on_sm, verify_cuda_receipt_authentic,
+};
+pub use cuda_ds41::{
+    CUDA_DS41_BATCH_SOURCE, CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef, CudaDs41LinearRef,
+    CudaDs41MultiGpuRuntime, CudaDs41RuntimeInfo, CudaDs41SharedExpertRef,
+    cuda_ds41_active_summary, global_cuda_ds41_runtime,
 };
 pub use cuda_ds_quant_src::{
     CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_GGML_NVFP4_G64_GEMV_SOURCE,

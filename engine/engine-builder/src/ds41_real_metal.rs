@@ -50,6 +50,13 @@ mod imp {
     /// Pipelined batched `M = 1..8` Metal 4 NAX + Expert-Deduplicated verification session.
     pub(crate) struct Ds41VerifyPipe(Ds41MetalVerifyPipe);
 
+    /// Returns an ABA-safe cache identifier for resident GPU weight tables.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn weight_buf_cache_id(buf: &Ds41WeightBuf) -> u64 {
+        buf.as_bytes().as_ptr() as u64
+    }
+
     /// Returns `true` when Apple M5 / Metal 4 NAX Tensor Core kernels are active.
     #[must_use]
     pub fn metal4_nax_active() -> bool {
@@ -1064,10 +1071,21 @@ mod imp {
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
 #[allow(unsafe_code)]
 mod imp {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
     use super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRouting, Ds41VerifySourcePrecomp};
     use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight};
+
+    static NEXT_WEIGHT_BUF_ID: AtomicU64 = AtomicU64::new(1);
+
+    /// Returns an ABA-free monotonic buffer ID for resident CUDA VRAM caching.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) const fn weight_buf_cache_id(buf: &Ds41WeightBuf) -> u64 {
+        buf.id
+    }
 
     /// Returns `true` when Apple M5 / Metal 4 NAX Tensor Core kernels are active.
     #[must_use]
@@ -1078,6 +1096,7 @@ mod imp {
     /// 4-byte-aligned host weight buffer (non-Metal fallback matching `Ds41SharedBuffer`).
     #[derive(Clone)]
     pub struct Ds41WeightBuf {
+        id: u64,
         words: Vec<u32>,
         byte_len: usize,
     }
@@ -1094,6 +1113,7 @@ mod imp {
     impl Ds41WeightBuf {
         pub fn alloc_zeroed(byte_len: usize) -> CoreResult<Self> {
             Ok(Self {
+                id: NEXT_WEIGHT_BUF_ID.fetch_add(1, Ordering::Relaxed),
                 words: vec![0_u32; byte_len.div_ceil(4)],
                 byte_len,
             })
@@ -1122,6 +1142,7 @@ mod imp {
 
         pub fn from_u32_slice(data: &[u32]) -> CoreResult<Self> {
             Ok(Self {
+                id: NEXT_WEIGHT_BUF_ID.fetch_add(1, Ordering::Relaxed),
                 words: data.to_vec(),
                 byte_len: data.len().saturating_mul(4),
             })
@@ -1129,6 +1150,7 @@ mod imp {
 
         pub fn from_f32_slice(data: &[f32]) -> CoreResult<Self> {
             Ok(Self {
+                id: NEXT_WEIGHT_BUF_ID.fetch_add(1, Ordering::Relaxed),
                 words: data.iter().map(|&v| v.to_bits()).collect(),
                 byte_len: data.len().saturating_mul(4),
             })
@@ -1607,11 +1629,12 @@ mod imp {
 }
 
 pub(crate) use imp::{
-    Ds41DecodePipe, Ds41VerifyPipe, recommended_expert_cache_bytes, try_metal_batch_gemm,
-    try_metal_batch_bidir_attn_wo_ab, try_metal_batch_gemm_group, try_metal_batch_moe_dedup,
-    try_metal_batch_sparse_attn_wo_ab,
-    try_metal_indexer_score_fp4, try_metal_resident_gemv, try_metal_resident_gemv_pair,
-    try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
-    try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
+    Ds41DecodePipe, Ds41VerifyPipe, recommended_expert_cache_bytes,
+    try_metal_batch_bidir_attn_wo_ab, try_metal_batch_gemm, try_metal_batch_gemm_group,
+    try_metal_batch_moe_dedup, try_metal_batch_sparse_attn_wo_ab, try_metal_indexer_score_fp4,
+    try_metal_resident_gemv, try_metal_resident_gemv_pair, try_metal_resident_moe_fused,
+    try_metal_resident_qkv_fused, try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
 };
+#[cfg(feature = "cuda")]
+pub(crate) use imp::weight_buf_cache_id;
 pub use imp::{Ds41WeightBuf, metal4_nax_active};

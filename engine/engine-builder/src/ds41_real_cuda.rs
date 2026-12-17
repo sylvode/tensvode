@@ -1,0 +1,284 @@
+//! Multi-GPU NVIDIA CUDA Expert-Parallel (`EP`) adapter for [`crate::ds41_real_forward`].
+//!
+//! Automatically binds to [`tensvode_cuda_core::global_cuda_ds41_runtime`] when compiled with
+//! `--features cuda` on hosts with 1..=8 live NVIDIA GPUs (`SM70`..`SM121`). On CPU-only or
+//! Metal-only builds, compiles to zero-overhead `None` stubs.
+
+use tensvode_core_error::CoreResult;
+
+use crate::ds41_real_metal::DS41_VERIFY_MAX_BATCH;
+use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
+
+#[cfg(feature = "cuda")]
+mod imp {
+    use tensvode_core_error::CoreResult;
+    use tensvode_cuda_core::{
+        CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef, CudaDs41LinearRef, CudaDs41SharedExpertRef,
+        global_cuda_ds41_runtime,
+    };
+
+    use crate::ds41_real_metal::{DS41_VERIFY_MAX_BATCH, weight_buf_cache_id};
+    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
+
+    const MIN_CUDA_ELEMS: usize = 4_096;
+
+    #[must_use]
+    pub(crate) fn cuda_ds41_gpu_count() -> usize {
+        global_cuda_ds41_runtime().map_or(0, |rt| rt.gpu_count())
+    }
+
+    fn as_cuda_ref(w: &Ds41LinearWeight) -> Option<CudaDs41LinearRef<'_>> {
+        match w {
+            Ds41LinearWeight::Fp8Block32 {
+                rows,
+                cols,
+                weights,
+                scales,
+            } => Some(CudaDs41LinearRef::Fp8Block32 {
+                id: weight_buf_cache_id(weights),
+                weights: weights.as_bytes(),
+                scales: scales.as_bytes(),
+                rows: *rows,
+                cols: *cols,
+            }),
+            Ds41LinearWeight::Mxfp4 {
+                rows,
+                cols,
+                i8_packed,
+                scales,
+            } => Some(CudaDs41LinearRef::Mxfp4 {
+                id: weight_buf_cache_id(i8_packed),
+                packed: i8_packed.as_bytes(),
+                scales: scales.as_bytes(),
+                rows: *rows,
+                cols: *cols,
+            }),
+            Ds41LinearWeight::Bf16 { rows, cols, data } => Some(CudaDs41LinearRef::Bf16 {
+                id: weight_buf_cache_id(data),
+                data: data.as_bytes(),
+                rows: *rows,
+                cols: *cols,
+            }),
+            Ds41LinearWeight::Ih4Swar {
+                rows,
+                cols,
+                group_size,
+                bits_per_4,
+                swar_words,
+                scales,
+            } => Some(CudaDs41LinearRef::Ih4Swar {
+                id: weight_buf_cache_id(swar_words),
+                swar_words_bytes: swar_words.as_bytes(),
+                scales_bytes: scales.as_bytes(),
+                rows: *rows,
+                cols: *cols,
+                group_size: *group_size,
+                bits_per_4: *bits_per_4,
+            }),
+            Ds41LinearWeight::F32 { .. } | Ds41LinearWeight::QuantMatrix(_) => None,
+        }
+    }
+
+    pub(crate) fn try_cuda_resident_gemv(
+        w: &Ds41LinearWeight,
+        x: &[f32],
+        round_bf16: bool,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        let rt = global_cuda_ds41_runtime()?;
+        let r = as_cuda_ref(w)?;
+        if r.rows().saturating_mul(r.cols()) < MIN_CUDA_ELEMS {
+            return None;
+        }
+        Some(rt.batch_gemm_on_gpu(0, r, x, 1, round_bf16))
+    }
+
+    pub(crate) fn try_cuda_batch_gemm(
+        w: &Ds41LinearWeight,
+        x_flat: &[f32],
+        m_tokens: usize,
+        round_bf16: bool,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return None;
+        }
+        let rt = global_cuda_ds41_runtime()?;
+        let r = as_cuda_ref(w)?;
+        if r.rows().saturating_mul(r.cols()) < MIN_CUDA_ELEMS {
+            return None;
+        }
+        Some(rt.batch_gemm_on_gpu(0, r, x_flat, m_tokens, round_bf16))
+    }
+
+    pub(crate) fn try_cuda_resident_moe_ep(
+        x: &[f32],
+        routed: &[(usize, &Ds41ExpertWeights, f32)],
+        shared_w1: &Ds41LinearWeight,
+        shared_w2: &Ds41LinearWeight,
+        shared_w3: &Ds41LinearWeight,
+        swiglu_limit: f32,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        let rt = global_cuda_ds41_runtime()?;
+        let sh = CudaDs41SharedExpertRef {
+            w1: as_cuda_ref(shared_w1)?,
+            w2: as_cuda_ref(shared_w2)?,
+            w3: as_cuda_ref(shared_w3)?,
+        };
+        if sh.w1.rows().saturating_mul(sh.w1.cols()) < MIN_CUDA_ELEMS {
+            return None;
+        }
+        let mut r_refs = Vec::with_capacity(routed.len());
+        for &(eid, exp, rw) in routed {
+            let mut rw8 = [0.0_f32; CUDA_DS41_MAX_BATCH];
+            rw8[0] = rw;
+            r_refs.push(CudaDs41DedupExpertRef {
+                expert_id: eid,
+                w1: as_cuda_ref(&exp.w1)?,
+                w2: as_cuda_ref(&exp.w2)?,
+                w3: as_cuda_ref(&exp.w3)?,
+                token_mask: 1_u32,
+                route_weights: rw8,
+            });
+        }
+        Some(rt.batch_moe_dedup_ep(x, 1, &r_refs, sh, swiglu_limit))
+    }
+
+    pub(crate) fn try_cuda_batch_moe_dedup_ep(
+        x_flat: &[f32],
+        m_tokens: usize,
+        unique_routed: &[(usize, &Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])],
+        shared_w1: &Ds41LinearWeight,
+        shared_w2: &Ds41LinearWeight,
+        shared_w3: &Ds41LinearWeight,
+        swiglu_limit: f32,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return None;
+        }
+        let rt = global_cuda_ds41_runtime()?;
+        let sh = CudaDs41SharedExpertRef {
+            w1: as_cuda_ref(shared_w1)?,
+            w2: as_cuda_ref(shared_w2)?,
+            w3: as_cuda_ref(shared_w3)?,
+        };
+        if sh.w1.rows().saturating_mul(sh.w1.cols()) < MIN_CUDA_ELEMS {
+            return None;
+        }
+        let mut r_refs = Vec::with_capacity(unique_routed.len());
+        for &(eid, exp, mask, weights) in unique_routed {
+            r_refs.push(CudaDs41DedupExpertRef {
+                expert_id: eid,
+                w1: as_cuda_ref(&exp.w1)?,
+                w2: as_cuda_ref(&exp.w2)?,
+                w3: as_cuda_ref(&exp.w3)?,
+                token_mask: mask,
+                route_weights: weights,
+            });
+        }
+        Some(rt.batch_moe_dedup_ep(x_flat, m_tokens, &r_refs, sh, swiglu_limit))
+    }
+}
+
+#[cfg(not(feature = "cuda"))]
+mod imp {
+    use tensvode_core_error::CoreResult;
+
+    use crate::ds41_real_metal::DS41_VERIFY_MAX_BATCH;
+    use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
+
+    #[must_use]
+    pub(crate) const fn cuda_ds41_gpu_count() -> usize {
+        0
+    }
+
+    pub(crate) fn try_cuda_resident_gemv(
+        _w: &Ds41LinearWeight,
+        _x: &[f32],
+        _round_bf16: bool,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+
+    pub(crate) fn try_cuda_batch_gemm(
+        _w: &Ds41LinearWeight,
+        _x_flat: &[f32],
+        _m_tokens: usize,
+        _round_bf16: bool,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+
+    pub(crate) fn try_cuda_resident_moe_ep(
+        _x: &[f32],
+        _routed: &[(usize, &Ds41ExpertWeights, f32)],
+        _shared_w1: &Ds41LinearWeight,
+        _shared_w2: &Ds41LinearWeight,
+        _shared_w3: &Ds41LinearWeight,
+        _swiglu_limit: f32,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+
+    pub(crate) fn try_cuda_batch_moe_dedup_ep(
+        _x_flat: &[f32],
+        _m_tokens: usize,
+        _unique_routed: &[(usize, &Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])],
+        _shared_w1: &Ds41LinearWeight,
+        _shared_w2: &Ds41LinearWeight,
+        _shared_w3: &Ds41LinearWeight,
+        _swiglu_limit: f32,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+}
+
+pub(crate) fn cuda_ds41_gpu_count() -> usize {
+    imp::cuda_ds41_gpu_count()
+}
+
+pub(crate) fn try_cuda_resident_gemv(
+    w: &Ds41LinearWeight,
+    x: &[f32],
+    round_bf16: bool,
+) -> Option<CoreResult<Vec<f32>>> {
+    imp::try_cuda_resident_gemv(w, x, round_bf16)
+}
+
+pub(crate) fn try_cuda_batch_gemm(
+    w: &Ds41LinearWeight,
+    x_flat: &[f32],
+    m_tokens: usize,
+    round_bf16: bool,
+) -> Option<CoreResult<Vec<f32>>> {
+    imp::try_cuda_batch_gemm(w, x_flat, m_tokens, round_bf16)
+}
+
+pub(crate) fn try_cuda_resident_moe_ep(
+    x: &[f32],
+    routed: &[(usize, &Ds41ExpertWeights, f32)],
+    shared_w1: &Ds41LinearWeight,
+    shared_w2: &Ds41LinearWeight,
+    shared_w3: &Ds41LinearWeight,
+    swiglu_limit: f32,
+) -> Option<CoreResult<Vec<f32>>> {
+    imp::try_cuda_resident_moe_ep(x, routed, shared_w1, shared_w2, shared_w3, swiglu_limit)
+}
+
+pub(crate) fn try_cuda_batch_moe_dedup_ep(
+    x_flat: &[f32],
+    m_tokens: usize,
+    unique_routed: &[(usize, &Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])],
+    shared_w1: &Ds41LinearWeight,
+    shared_w2: &Ds41LinearWeight,
+    shared_w3: &Ds41LinearWeight,
+    swiglu_limit: f32,
+) -> Option<CoreResult<Vec<f32>>> {
+    imp::try_cuda_batch_moe_dedup_ep(
+        x_flat,
+        m_tokens,
+        unique_routed,
+        shared_w1,
+        shared_w2,
+        shared_w3,
+        swiglu_limit,
+    )
+}

@@ -24,6 +24,10 @@ use tensvode_quant_ops::{
 };
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
+use crate::ds41_real_cuda::{
+    cuda_ds41_gpu_count, try_cuda_batch_gemm, try_cuda_batch_moe_dedup_ep, try_cuda_resident_gemv,
+    try_cuda_resident_moe_ep,
+};
 use crate::ds41_real_metal::{
     DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe, Ds41WeightBuf, try_metal_batch_gemm,
     try_metal_batch_gemm_group, try_metal_batch_moe_dedup, try_metal_batch_sparse_attn_wo_ab,
@@ -230,6 +234,9 @@ pub(crate) fn linear_vec(
     if let Some(res) = try_metal_resident_gemv(w, x, round_out_bf16) {
         return res;
     }
+    if let Some(res) = try_cuda_resident_gemv(w, x, round_out_bf16) {
+        return res;
+    }
     linear_vec_cpu(x, w, round_out_bf16)
 }
 
@@ -348,7 +355,9 @@ pub(crate) fn linear_batch_vecs(
         for x in xs {
             x_flat.extend_from_slice(x);
         }
-        if let Some(res) = try_metal_batch_gemm(w, &x_flat, m, round_out_bf16) {
+        if let Some(res) = try_metal_batch_gemm(w, &x_flat, m, round_out_bf16)
+            .or_else(|| try_cuda_batch_gemm(w, &x_flat, m, round_out_bf16))
+        {
             let y_flat = res?;
             let mut out = Vec::with_capacity(m);
             for t in 0..m {
@@ -1705,17 +1714,44 @@ impl Ds41RealEngine {
         &self.weights
     }
 
+    /// Returns the number of live NVIDIA CUDA GPUs participating in DS41 Expert Parallelism (`0` if inactive).
     #[must_use]
-    pub const fn backend_label(&self) -> &'static str {
+    pub fn cuda_ep_gpu_count() -> usize {
+        cuda_ds41_gpu_count()
+    }
+
+    #[must_use]
+    pub fn backend_label(&self) -> &'static str {
         let is_metal = cfg!(all(
             any(target_os = "macos", target_os = "ios"),
             feature = "metal"
         ));
-        match (self.weights.is_tvqpack(), is_metal) {
-            (true, true) => "tvqpack-ds41-metal",
-            (true, false) => "tvqpack-ds41-cpu",
-            (false, true) => "hf-ds41-r0-metal",
-            (false, false) => "hf-ds41-r0-cpu",
+        if is_metal {
+            return if self.weights.is_tvqpack() {
+                "tvqpack-ds41-metal"
+            } else {
+                "hf-ds41-r0-metal"
+            };
+        }
+        let cuda_gpus = cuda_ds41_gpu_count();
+        if cuda_gpus >= 2 {
+            return if self.weights.is_tvqpack() {
+                "tvqpack-ds41-cuda-ep"
+            } else {
+                "hf-ds41-r0-cuda-ep"
+            };
+        }
+        if cuda_gpus == 1 {
+            return if self.weights.is_tvqpack() {
+                "tvqpack-ds41-cuda"
+            } else {
+                "hf-ds41-r0-cuda"
+            };
+        }
+        if self.weights.is_tvqpack() {
+            "tvqpack-ds41-cpu"
+        } else {
+            "hf-ds41-r0-cpu"
         }
     }
 
@@ -4030,6 +4066,30 @@ impl Ds41RealEngine {
             }
             return Ok(outs);
         }
+        let cuda_routed_refs: Vec<(usize, &Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])> =
+            unique_ids
+                .iter()
+                .zip(experts.iter())
+                .zip(unique_masks.iter())
+                .zip(unique_weights.iter())
+                .map(|(((&eid, arc), &mask), &w8)| (eid, arc.as_ref(), mask, w8))
+                .collect();
+        if let Some(res) = try_cuda_batch_moe_dedup_ep(
+            &x_flat,
+            m,
+            &cuda_routed_refs,
+            &lw.shared_w1,
+            &lw.shared_w2,
+            &lw.shared_w3,
+            self.cfg.swiglu_limit,
+        ) {
+            let y_flat = res?;
+            let mut outs = Vec::with_capacity(m);
+            for t in 0..m {
+                outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+            }
+            return Ok(outs);
+        }
 
         // CPU fallback reusing deduplicated loaded experts.
         let mut outs = vec![vec![0.0_f32; dim]; m];
@@ -4145,6 +4205,22 @@ impl Ds41RealEngine {
         if let Some(res) = try_metal_resident_moe_fused(
             x,
             &routed_refs,
+            &lw.shared_w1,
+            &lw.shared_w2,
+            &lw.shared_w3,
+            self.cfg.swiglu_limit,
+        ) {
+            return res;
+        }
+        let cuda_routed_refs: Vec<(usize, &Ds41ExpertWeights, f32)> = indices
+            .iter()
+            .zip(experts.iter())
+            .zip(weights.iter())
+            .map(|((&eid, arc), &rw)| (eid, arc.as_ref(), rw))
+            .collect();
+        if let Some(res) = try_cuda_resident_moe_ep(
+            x,
+            &cuda_routed_refs,
             &lw.shared_w1,
             &lw.shared_w2,
             &lw.shared_w3,
