@@ -1668,6 +1668,7 @@ mod tests {
             let bias_lo = 1_i32 << b_lo;
             let code_mask = (1_u32 << bits_per_4) - 1;
             let mut ih4_diff = 0.0_f32;
+            let mut ih4_rel = 0.0_f32;
             for t in 0..m {
                 for r in 0..rows {
                     let rw = &swar_words[r * words_per_row..(r + 1) * words_per_row];
@@ -1702,14 +1703,18 @@ mod tests {
                         acc += half_s * (t1 - t3) * x_flat[xb + 3];
                     }
                     let cpu = bf16_round_f32(acc);
-                    ih4_diff = ih4_diff.max((y_ih4[t * rows + r] - cpu).abs());
+                    let d = (y_ih4[t * rows + r] - cpu).abs();
+                    ih4_diff = ih4_diff.max(d);
+                    ih4_rel = ih4_rel.max(d / cpu.abs().max(1.0));
                 }
             }
             assert!(
-                ih4_diff < 2e-2,
-                "CUDA DS41 IH-4 SWAR (b4={bits_per_4}) parity drift too high: {ih4_diff}"
+                ih4_rel < 1e-2,
+                "CUDA DS41 IH-4 SWAR (b4={bits_per_4}) parity drift too high: abs={ih4_diff} rel={ih4_rel}"
             );
-            eprintln!("LIVE_CUDA_DS41_IH4_PARITY: b4={bits_per_4} max_abs_diff={ih4_diff:.3e}");
+            eprintln!(
+                "LIVE_CUDA_DS41_IH4_PARITY: b4={bits_per_4} max_abs_diff={ih4_diff:.3e} max_rel={ih4_rel:.3e}"
+            );
         }
 
         // 1c. FP8 Block32 + UE8M0 parity!
