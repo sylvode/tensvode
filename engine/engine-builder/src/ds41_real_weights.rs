@@ -314,6 +314,9 @@ pub struct Ds41WeightProvider {
     final_norm: Mutex<Option<Arc<Vec<f32>>>>,
     final_norm_buf: Mutex<Option<Arc<Ds41WeightBuf>>>,
     lm_head: Mutex<Option<Arc<Ds41LinearWeight>>>,
+    /// Optional automatic on-load IH-4 SWAR mixed-precision policy `(routed_w13, routed_w2, dense, group_size)`
+    /// set by [`Self::requantize_cached_to_ih4_mixed`] so newly loaded experts/layers never regress to MXFP4/FP8!
+    auto_ih4_policy: Mutex<Option<(Ih4Rate, Ih4Rate, Ih4Rate, usize)>>,
     verified_bytes_read: Mutex<usize>,
     engram_rows_read: Mutex<usize>,
 }
@@ -420,6 +423,7 @@ impl Ds41WeightProvider {
             final_norm: Mutex::new(None),
             final_norm_buf: Mutex::new(None),
             lm_head: Mutex::new(None),
+            auto_ih4_policy: Mutex::new(None),
             verified_bytes_read: Mutex::new(0),
             engram_rows_read: Mutex::new(0),
         }
@@ -829,7 +833,7 @@ impl Ds41WeightProvider {
             None => None,
         };
 
-        Ok(Ds41LayerFixedWeights {
+        let mut block = Ds41LayerFixedWeights {
             attn_norm,
             attn_norm_buf,
             ffn_norm,
@@ -861,7 +865,24 @@ impl Ds41WeightProvider {
             shared_w2,
             shared_w3,
             engram,
-        })
+        };
+        if let Ok(pol) = self.auto_ih4_policy.lock()
+            && let Some((_, _, dense_rate, group_size)) = *pol
+        {
+            for w in [
+                &mut block.wq_b,
+                &mut block.wo_a,
+                &mut block.wo_b,
+                &mut block.shared_w1,
+                &mut block.shared_w2,
+                &mut block.shared_w3,
+            ] {
+                if !matches!(w, Ds41LinearWeight::Ih4Swar { .. }) && w.cols().is_multiple_of(4) {
+                    *w = quantize_linear_to_ih4_swar(w, dense_rate, group_size)?;
+                }
+            }
+        }
+        Ok(block)
     }
 
     /// Loads (or returns cached) all fixed weights for backbone `layer_id`.
@@ -953,9 +974,22 @@ impl Ds41WeightProvider {
             let stage = layer_id - self.cfg.num_hidden_layers;
             format!("mtp.{stage}.ffn.experts.{expert_id}")
         };
-        let w1 = self.load_linear(&format!("{base}.w1"))?;
-        let w2 = self.load_linear(&format!("{base}.w2"))?;
-        let w3 = self.load_linear(&format!("{base}.w3"))?;
+        let mut w1 = self.load_linear(&format!("{base}.w1"))?;
+        let mut w2 = self.load_linear(&format!("{base}.w2"))?;
+        let mut w3 = self.load_linear(&format!("{base}.w3"))?;
+        if let Ok(pol) = self.auto_ih4_policy.lock()
+            && let Some((routed_w13_rate, routed_w2_rate, _, group_size)) = *pol
+        {
+            if !matches!(w1, Ds41LinearWeight::Ih4Swar { .. }) && w1.cols().is_multiple_of(4) {
+                w1 = quantize_linear_to_ih4_swar(&w1, routed_w13_rate, group_size)?;
+            }
+            if !matches!(w2, Ds41LinearWeight::Ih4Swar { .. }) && w2.cols().is_multiple_of(4) {
+                w2 = quantize_linear_to_ih4_swar(&w2, routed_w2_rate, group_size)?;
+            }
+            if !matches!(w3, Ds41LinearWeight::Ih4Swar { .. }) && w3.cols().is_multiple_of(4) {
+                w3 = quantize_linear_to_ih4_swar(&w3, routed_w13_rate, group_size)?;
+            }
+        }
         Ok(Arc::new(Ds41ExpertWeights { w1, w2, w3 }))
     }
 
@@ -1183,6 +1217,9 @@ impl Ds41WeightProvider {
         dense_rate: Ih4Rate,
         group_size: usize,
     ) -> CoreResult<(usize, usize)> {
+        if let Ok(mut pol) = self.auto_ih4_policy.lock() {
+            *pol = Some((routed_w13_rate, routed_w2_rate, dense_rate, group_size));
+        }
         let mut old_bytes = 0_usize;
         let mut new_bytes = 0_usize;
 

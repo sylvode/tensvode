@@ -230,6 +230,14 @@ pub(crate) fn linear_vec(
     if let Some(res) = try_metal_resident_gemv(w, x, round_out_bf16) {
         return res;
     }
+    linear_vec_cpu(x, w, round_out_bf16)
+}
+
+fn linear_vec_cpu(
+    x: &[f32],
+    w: &Ds41LinearWeight,
+    round_out_bf16: bool,
+) -> CoreResult<Vec<f32>> {
     match w {
         Ds41LinearWeight::Fp8Block32 {
             rows,
@@ -2194,7 +2202,7 @@ impl Ds41RealEngine {
                         prev_experts.clear();
                         prev_lw = None;
                     }
-                    if let Some(mut vp) = vpipe.take() {
+                    if let Some(ref mut vp) = vpipe {
                         let (hs, pms) = vp.sync_read_state()?;
                         h_streams = hs;
                         pre_mixes = pms;
@@ -2361,10 +2369,9 @@ impl Ds41RealEngine {
                 }
 
                 // Fast path B: Batched `M = 2..=8` Metal 4 NAX + Multi-Token Expert-Deduplicated Verify Pipe!
-                let verify_eligible = use_verify_pipe
-                    && !self.cfg.is_kv_source(layer_id)
-                    && !self.cfg.is_index_source(layer_id);
-                if verify_eligible {
+                // Phase 2E keeps `vpipe` ALIVE across ALL 40 layers including the 8 `kv_source`/`index_source`
+                // layers (`L2, L8, L14, L20, L24, L28, L32, L36`), overlapping MoE across every boundary!
+                if use_verify_pipe {
                     if vpipe.is_none() {
                         let mut h4_flat = Vec::with_capacity(seqlen * hc * dim);
                         for hs in &h_streams {
@@ -2387,68 +2394,212 @@ impl Ds41RealEngine {
                     if let Some(ref mut vp) = vpipe {
                         let t_v0 = Instant::now();
                         let win = self.cfg.sliding_window;
-                        let win_bytes = win * self.cfg.head_dim * 4;
+                        let hd = self.cfg.head_dim;
+                        let win_bytes = win * hd * 4;
                         let _ = session.ensure_window_kv(layer_id, win_bytes)?;
-                        let Some(window_kv_buf) = session.window_kv.get(&layer_id) else {
-                            return Err(CoreError::InvalidLayout("window_kv"));
-                        };
                         let ratio = self.cfg.compress_ratio_for(layer_id);
                         let sincos_flat = if ratio > 0 { &comp_sincos } else { &swa_sincos };
-                        let (
-                            comp_packed,
-                            comp_scales,
-                            comp_len,
-                            comp_stride,
-                            n_comp,
-                            comp_offset,
-                            comp_idxs_flat,
-                        ) = if ratio > 0 {
-                            let kv_src = shared.active_kv_source.unwrap_or(layer_id);
-                            let cc = session.compress_kv.get(&kv_src);
-                            let max_row = shared.topk_idxs.iter().map(Vec::len).max().unwrap_or(0);
-                            let stride = max_row.max(1);
-                            let mut flat = vec![-1_i32; seqlen * stride];
-                            for (m, row) in shared.topk_idxs.iter().enumerate().take(seqlen) {
-                                flat[m * stride..m * stride + row.len()].copy_from_slice(row);
+                        let is_src_layer =
+                            self.cfg.is_kv_source(layer_id) || self.cfg.is_index_source(layer_id);
+
+                        let dedup_opt = if is_src_layer {
+                            let need_comp = ratio > 0
+                                && self.cfg.is_kv_source(layer_id)
+                                && lw.compressor.is_some();
+                            let need_idx = ratio > 0
+                                && self.cfg.is_index_source(layer_id)
+                                && lw.indexer.is_some()
+                                && (start_pos + seqlen) / ratio > 0;
+                            let Some(window_kv_buf) = session.window_kv.get(&layer_id) else {
+                                return Err(CoreError::InvalidLayout("window_kv"));
+                            };
+                            if let Some(pre_res) = vp.try_run_layer_source_qkv_and_precomp(
+                                &lw,
+                                window_kv_buf,
+                                win,
+                                start_pos,
+                                sincos_flat,
+                                half_rd,
+                                self.cfg.num_attention_heads,
+                                hd,
+                                self.cfg.o_groups,
+                                self.cfg.o_lora_rank,
+                                self.cfg.n_routed_experts,
+                                self.cfg.num_experts_per_tok,
+                                gate_inv_temp,
+                                self.cfg.routed_scaling_factor,
+                                scoring_mode,
+                                self.cfg.norm_topk_prob,
+                                self.cfg.rms_norm_eps,
+                                need_comp,
+                                ratio,
+                                need_idx,
+                            ) {
+                                let pre_out = pre_res?;
+                                prev_experts.clear();
+                                prev_lw = None;
+
+                                let precomp = PrecomputedHostAttn {
+                                    comp_kvs: pre_out.comp_kvs,
+                                    comp_scores: pre_out.comp_gates.map(|raw| {
+                                        raw.into_iter()
+                                            .map(|s_raw| {
+                                                if s_raw.len() == 1 {
+                                                    vec![s_raw[0]; hd]
+                                                } else {
+                                                    s_raw
+                                                }
+                                            })
+                                            .collect()
+                                    }),
+                                    idx_q: pre_out.idx_q,
+                                    idx_w_proj: pre_out.idx_w_proj,
+                                };
+                                let (comp_kv_src, comp_idxs_all): (Option<usize>, Vec<Vec<i32>>) =
+                                    if ratio > 0 {
+                                        let (kv_src, idxs) = self.forward_compress_kv(
+                                            layer_id,
+                                            &pre_out.xs,
+                                            &pre_out.qrs,
+                                            start_pos,
+                                            win as i32,
+                                            ratio,
+                                            &self.compress_inv_freqs,
+                                            &lw,
+                                            session,
+                                            &mut shared,
+                                            precomp,
+                                        )?;
+                                        (Some(kv_src), idxs)
+                                    } else {
+                                        (None, Vec::new())
+                                    };
+
+                                let Some(window_kv_buf) = session.window_kv.get(&layer_id) else {
+                                    return Err(CoreError::InvalidLayout("window_kv"));
+                                };
+                                let (
+                                    comp_packed,
+                                    comp_scales,
+                                    comp_len,
+                                    comp_stride,
+                                    n_comp,
+                                    comp_offset,
+                                    comp_idxs_flat,
+                                ) = if ratio > 0 {
+                                    let cc = comp_kv_src.and_then(|s| session.compress_kv.get(&s));
+                                    let max_row =
+                                        comp_idxs_all.iter().map(Vec::len).max().unwrap_or(0);
+                                    let stride = max_row.max(1);
+                                    let mut flat = vec![-1_i32; seqlen * stride];
+                                    for (m, row) in comp_idxs_all.iter().enumerate().take(seqlen) {
+                                        flat[m * stride..m * stride + row.len()]
+                                            .copy_from_slice(row);
+                                    }
+                                    (
+                                        cc.map(|c| &c.packed),
+                                        cc.map(|c| &c.scales),
+                                        cc.map_or(0, PackedCompressKvCache::len),
+                                        stride,
+                                        max_row,
+                                        win as i32,
+                                        flat,
+                                    )
+                                } else {
+                                    (None, None, 0, 1, 0, 0, Vec::new())
+                                };
+                                vp.try_run_layer_post_qkv_through_gate_dedup(
+                                    &lw,
+                                    window_kv_buf,
+                                    win,
+                                    start_pos,
+                                    comp_packed,
+                                    comp_scales,
+                                    &comp_idxs_flat,
+                                    comp_stride,
+                                    n_comp,
+                                    comp_offset,
+                                    comp_len,
+                                    sincos_flat,
+                                    half_rd,
+                                    self.cfg.num_attention_heads,
+                                    hd,
+                                    self.cfg.o_groups,
+                                    self.cfg.o_lora_rank,
+                                    self.cfg.n_routed_experts,
+                                    self.cfg.num_experts_per_tok,
+                                    gate_inv_temp,
+                                    self.cfg.routed_scaling_factor,
+                                    scoring_mode,
+                                    self.cfg.norm_topk_prob,
+                                    self.cfg.rms_norm_eps,
+                                )
+                            } else {
+                                None
                             }
-                            (
-                                cc.map(|c| &c.packed),
-                                cc.map(|c| &c.scales),
-                                cc.map_or(0, PackedCompressKvCache::len),
-                                stride,
-                                max_row,
-                                self.cfg.sliding_window as i32,
-                                flat,
-                            )
                         } else {
-                            (None, None, 0, 1, 0, 0, Vec::new())
+                            let Some(window_kv_buf) = session.window_kv.get(&layer_id) else {
+                                return Err(CoreError::InvalidLayout("window_kv"));
+                            };
+                            let (
+                                comp_packed,
+                                comp_scales,
+                                comp_len,
+                                comp_stride,
+                                n_comp,
+                                comp_offset,
+                                comp_idxs_flat,
+                            ) = if ratio > 0 {
+                                let kv_src = shared.active_kv_source.unwrap_or(layer_id);
+                                let cc = session.compress_kv.get(&kv_src);
+                                let max_row =
+                                    shared.topk_idxs.iter().map(Vec::len).max().unwrap_or(0);
+                                let stride = max_row.max(1);
+                                let mut flat = vec![-1_i32; seqlen * stride];
+                                for (m, row) in shared.topk_idxs.iter().enumerate().take(seqlen) {
+                                    flat[m * stride..m * stride + row.len()].copy_from_slice(row);
+                                }
+                                (
+                                    cc.map(|c| &c.packed),
+                                    cc.map(|c| &c.scales),
+                                    cc.map_or(0, PackedCompressKvCache::len),
+                                    stride,
+                                    max_row,
+                                    win as i32,
+                                    flat,
+                                )
+                            } else {
+                                (None, None, 0, 1, 0, 0, Vec::new())
+                            };
+                            vp.try_run_layer_attn_through_gate_dedup(
+                                &lw,
+                                window_kv_buf,
+                                win,
+                                start_pos,
+                                comp_packed,
+                                comp_scales,
+                                &comp_idxs_flat,
+                                comp_stride,
+                                n_comp,
+                                comp_offset,
+                                comp_len,
+                                sincos_flat,
+                                half_rd,
+                                self.cfg.num_attention_heads,
+                                hd,
+                                self.cfg.o_groups,
+                                self.cfg.o_lora_rank,
+                                self.cfg.n_routed_experts,
+                                self.cfg.num_experts_per_tok,
+                                gate_inv_temp,
+                                self.cfg.routed_scaling_factor,
+                                scoring_mode,
+                                self.cfg.norm_topk_prob,
+                                self.cfg.rms_norm_eps,
+                            )
                         };
-                        if let Some(dedup_res) = vp.try_run_layer_attn_through_gate_dedup(
-                            &lw,
-                            window_kv_buf,
-                            win,
-                            start_pos,
-                            comp_packed,
-                            comp_scales,
-                            &comp_idxs_flat,
-                            comp_stride,
-                            n_comp,
-                            comp_offset,
-                            comp_len,
-                            sincos_flat,
-                            half_rd,
-                            self.cfg.num_attention_heads,
-                            self.cfg.head_dim,
-                            self.cfg.o_groups,
-                            self.cfg.o_lora_rank,
-                            self.cfg.n_routed_experts,
-                            self.cfg.num_experts_per_tok,
-                            gate_inv_temp,
-                            self.cfg.routed_scaling_factor,
-                            scoring_mode,
-                            self.cfg.norm_topk_prob,
-                            self.cfg.rms_norm_eps,
-                        ) {
+
+                        if let Some(dedup_res) = dedup_opt {
                             let dedup = dedup_res?;
                             let attn_gate_us = t_v0.elapsed().as_secs_f64() * 1e6;
                             prev_experts.clear();
@@ -2489,8 +2640,9 @@ impl Ds41RealEngine {
                                 prev_lw = Some(lw);
                                 if prof_layer {
                                     let moe_q_us = t_e0.elapsed().as_secs_f64() * 1e6;
+                                    let tag = if is_src_layer { "VPIPE_SRC" } else { "VPIPE" };
                                     eprintln!(
-                                        "PROFILE_L{layer_id}_VPIPE M={seqlen} pos={start_pos} unique={n_unique}/{}: attn_to_gate={attn_gate_us:.0}us load_and_queue_moe={moe_q_us:.0}us",
+                                        "PROFILE_L{layer_id}_{tag} M={seqlen} pos={start_pos} unique={n_unique}/{}: attn_to_gate={attn_gate_us:.0}us load_and_queue_moe={moe_q_us:.0}us",
                                         seqlen * self.cfg.num_experts_per_tok
                                     );
                                 }
@@ -3553,8 +3705,20 @@ impl Ds41RealEngine {
                 e.insert(PackedIndexKCache::new(ihd)?);
             }
             if let Some(k_cache) = session.index_k.get_mut(&layer_id) {
-                let lat_vecs: Vec<Vec<f32>> = new_latents.iter().map(|(_, v)| v.clone()).collect();
-                let k_raw_all = linear_batch_vecs(&lat_vecs, wk, true)?;
+                // Use direct CPU matvec for tiny `[128, 512]` `wk` whenever `pre_q` came from an
+                // active `Ds41VerifyPipe` (avoids re-locking `DS41_VERIFY_RT.scratch` & GPU dispatch overhead).
+                let k_raw_all: Vec<Vec<f32>> =
+                    if pre_q.is_some() || wk.rows().saturating_mul(wk.cols()) <= 131_072 {
+                        let mut out = Vec::with_capacity(new_latents.len());
+                        for (_, v) in new_latents {
+                            out.push(linear_vec_cpu(v, wk, true)?);
+                        }
+                        out
+                    } else {
+                        let lat_vecs: Vec<Vec<f32>> =
+                            new_latents.iter().map(|(_, v)| v.clone()).collect();
+                        linear_batch_vecs(&lat_vecs, wk, true)?
+                    };
                 for ((g_idx, _), k_raw) in new_latents.iter().zip(k_raw_all) {
                     let rope_pos = g_idx * ratio;
                     let mut k = rms_norm_bf16(&k_raw, k_norm, self.cfg.rms_norm_eps);

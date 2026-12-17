@@ -1701,7 +1701,7 @@ DS41_INST_WO_A_BF16(6)
 DS41_INST_WO_A_BF16(7)
 DS41_INST_WO_A_BF16(8)
 
-// Dedicated `wo_a` IH-4 4.0 bpw (`b16`, standard DS41 dense rate) + general fallback!
+// Dedicated `wo_a` IH-4 4.0 bpw (`b16`, standard DS41 dense rate) with 2-row X-reuse for CNT>=2!
 template<uint CNT>
 inline void ds41_v_wo_a_ih4_impl(
     device const uint* SwarWords,
@@ -1713,21 +1713,51 @@ inline void ds41_v_wo_a_ih4_impl(
     uint2 tptg)
 {
     uint lane = tptg.x;
-    uint row = tgid.x * 4u + tptg.y;
     uint total_rows = p.o_groups * p.o_rank;
+    uint xs4 = p.x_stride >> 2u;
+    uint m0 = 0u, m1 = 1u, m2 = 2u, m3 = 3u, m4 = 4u, m5 = 5u, m6 = 6u, m7 = 7u;
+    DS41_OFF4_SETUP(CNT, xs4)
+
+    uint b4 = p.bits_per_4;
+    bool pow2_grp = (p.group_size >= 16u) && ((p.group_size & (p.group_size - 1u)) == 0u);
+    if (CNT >= 2u && b4 == 16u && (p.group_in & 15u) == 0u && pow2_grp && ((p.o_rank & 1u) == 0u)) {
+        uint row0 = (tgid.x * 4u + tptg.y) * 2u;
+        if (row0 >= total_rows) { return; }
+        uint row1 = row0 + 1u;
+        uint g = row0 / p.o_rank;
+        device const float4* x4 = reinterpret_cast<device const float4*>(X + ulong(g) * ulong(p.group_in));
+        device const uint2* rwA = reinterpret_cast<device const uint2*>(SwarWords + ulong(row0) * ulong(p.words_per_row));
+        device const half* rsA = Scales + ulong(row0) * ulong(p.groups_per_row);
+        device const uint2* rwB = reinterpret_cast<device const uint2*>(SwarWords + ulong(row1) * ulong(p.words_per_row));
+        device const half* rsB = Scales + ulong(row1) * ulong(p.groups_per_row);
+        uint w2_shift = ctz(p.group_size >> 4u);
+        uint n_pairs = p.words_per_row >> 1u;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        float b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f, b4_r = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+        for (uint wi2 = lane; wi2 < n_pairs; wi2 += 32u) {
+            uint2 wwA = rwA[wi2], wwB = rwB[wi2];
+            float hsA = 0.5f * float(rsA[wi2 >> w2_shift]);
+            float hsB = 0.5f * float(rsB[wi2 >> w2_shift]);
+            uint qb = wi2 << 2u;
+            DS41_DOT4_2ROW(CNT, ds41_ih4_decode_w4_b16(wwA.x & 0xFFFFu) * hsA, ds41_ih4_decode_w4_b16(wwB.x & 0xFFFFu) * hsB, qb + 0u);
+            DS41_DOT4_2ROW(CNT, ds41_ih4_decode_w4_b16(wwA.x >> 16u) * hsA, ds41_ih4_decode_w4_b16(wwB.x >> 16u) * hsB, qb + 1u);
+            DS41_DOT4_2ROW(CNT, ds41_ih4_decode_w4_b16(wwA.y & 0xFFFFu) * hsA, ds41_ih4_decode_w4_b16(wwB.y & 0xFFFFu) * hsB, qb + 2u);
+            DS41_DOT4_2ROW(CNT, ds41_ih4_decode_w4_b16(wwA.y >> 16u) * hsA, ds41_ih4_decode_w4_b16(wwB.y >> 16u) * hsB, qb + 3u);
+        }
+        DS41_STORE_SCALAR_Y(CNT, Y, p.y_stride, row0, 1u, lane);
+        DS41_STORE_SCALAR_Y_B(CNT, Y, p.y_stride, row1, 1u, lane);
+        return;
+    }
+
+    uint row = tgid.x * 4u + tptg.y;
     if (row >= total_rows) { return; }
     uint g = row / p.o_rank;
     device const uint* row_words = SwarWords + ulong(row) * ulong(p.words_per_row);
     device const half* row_scales = Scales + ulong(row) * ulong(p.groups_per_row);
     device const float4* x4 = reinterpret_cast<device const float4*>(X + ulong(g) * ulong(p.group_in));
-    uint xs4 = p.x_stride >> 2u;
-    uint m0 = 0u, m1 = 1u, m2 = 2u, m3 = 3u, m4 = 4u, m5 = 5u, m6 = 6u, m7 = 7u;
-    DS41_OFF4_SETUP(CNT, xs4)
 
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
     float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
-    uint b4 = p.bits_per_4;
-    bool pow2_grp = (p.group_size >= 16u) && ((p.group_size & (p.group_size - 1u)) == 0u);
     if (b4 == 16u && (p.group_in & 15u) == 0u && pow2_grp) {
         uint w2_shift = ctz(p.group_size >> 4u);
         uint n_pairs = p.words_per_row >> 1u;

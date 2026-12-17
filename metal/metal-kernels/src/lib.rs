@@ -117,7 +117,8 @@ pub use metal_ds41_gemv::{
 };
 pub use metal_ds41_verify::{
     DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch, Ds41DedupRoutingBatch, Ds41MetalVerifyPipe,
-    Ds41VerifyLayerAttnArgs, gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group,
+    Ds41VerifyLayerAttnArgs, Ds41VerifySourcePrecompArgs, Ds41VerifySourcePrecompOut,
+    gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group,
     gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_moe_dedup, gpu_ds41_batch_sparse_attn_wo_ab,
     gpu_ds41_metal4_nax_active,
 };

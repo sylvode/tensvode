@@ -49,7 +49,8 @@ pub use tensvode_metal_kernels::metal_weight_repack::{
 pub use tensvode_metal_kernels::{
     DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch, Ds41DedupRoutingBatch, Ds41MetalDecodePipe,
     Ds41MetalVerifyPipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
-    Ds41SharedBuffer, Ds41VerifyLayerAttnArgs, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS,
+    Ds41SharedBuffer, Ds41VerifyLayerAttnArgs, Ds41VerifySourcePrecompArgs,
+    Ds41VerifySourcePrecompOut, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS,
     gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup,
     gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_bf16_gemv,
     gpu_ds41_fp8_32x32_gemv,

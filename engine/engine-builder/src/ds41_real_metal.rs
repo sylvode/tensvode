@@ -13,21 +13,32 @@ pub(crate) struct Ds41DedupRouting {
     pub unique_weights: Vec<[f32; DS41_VERIFY_MAX_BATCH]>,
 }
 
+/// Phase 2E Stage 1 readback from a `kv_source`/`index_source` layer executed inside [`Ds41VerifyPipe`].
+#[derive(Clone, Debug)]
+pub(crate) struct Ds41VerifySourcePrecomp {
+    pub xs: Vec<Vec<f32>>,
+    pub qrs: Vec<Vec<f32>>,
+    pub comp_kvs: Option<Vec<Vec<f32>>>,
+    pub comp_gates: Option<Vec<Vec<f32>>>,
+    pub idx_w_proj: Option<Vec<Vec<f32>>>,
+    pub idx_q: Option<Vec<Vec<f32>>>,
+}
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 mod imp {
     use tensvode_core_error::CoreResult;
     use tensvode_metal_core::{
         Ds41DedupExpertDispatch, Ds41MetalDecodePipe, Ds41MetalVerifyPipe, Ds41PipeLayerAttnArgs,
         Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, Ds41VerifyLayerAttnArgs,
-        gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup,
-        gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_sparse_attn_wo_ab,
+        Ds41VerifySourcePrecompArgs, gpu_ds41_batch_bidir_attn_wo_ab, gpu_ds41_batch_gemm,
+        gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup, gpu_ds41_batch_sparse_attn_wo_ab,
         gpu_ds41_indexer_score_fp4, gpu_ds41_metal4_nax_active,
         gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
         gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
         gpu_ds41_resident_sparse_attn_wo_ab, gpu_ds41_resident_wo_ab,
     };
 
-    use super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRouting};
+    use super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRouting, Ds41VerifySourcePrecomp};
     use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight};
 
     /// Zero-copy UMA `MTLBuffer` (`StorageModeShared`) backing weight tensors on Apple Silicon.
@@ -406,6 +417,227 @@ mod imp {
             Some(
                 self.0
                     .run_layer_attn_through_gate_dedup(&args)
+                    .map(|b| Ds41DedupRouting {
+                        unique_expert_ids: b.unique_expert_ids,
+                        unique_masks: b.unique_masks,
+                        unique_weights: b.unique_weights,
+                    }),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_source_qkv_and_precomp(
+            &mut self,
+            lw: &Ds41LayerFixedWeights,
+            window_kv: &Ds41WeightBuf,
+            win_size: usize,
+            start_pos: usize,
+            rope_sincos_flat: &[(f32, f32)],
+            half_rd: usize,
+            n_heads: usize,
+            head_dim: usize,
+            o_groups: usize,
+            o_rank: usize,
+            n_experts: usize,
+            top_k: usize,
+            gate_inv_temp: f32,
+            routed_scaling: f32,
+            scoring_mode: u32,
+            norm_topk_prob: bool,
+            rms_eps: f64,
+            need_comp: bool,
+            ratio: usize,
+            need_idx: bool,
+        ) -> Option<CoreResult<Ds41VerifySourcePrecomp>> {
+            if head_dim > 512 || n_experts > 512 {
+                return None;
+            }
+            let wq_a = as_resident_ref(&lw.wq_a)?;
+            let wq_b = as_resident_ref(&lw.wq_b)?;
+            let wkv = as_resident_ref(&lw.wkv)?;
+            let wo_a = as_resident_ref(&lw.wo_a)?;
+            if matches!(wo_a, Ds41ResidentLinearRef::Mxfp4 { .. }) {
+                return None;
+            }
+            let wo_b = as_resident_ref(&lw.wo_b)?;
+            let gate_weight = as_resident_ref(&lw.gate_weight)?;
+
+            let comp_wkv = if need_comp {
+                let cw = lw.compressor.as_ref()?;
+                Some((as_resident_ref(&cw.wkv)?, ratio == 1))
+            } else {
+                None
+            };
+            let comp_wgate = if need_comp && ratio > 1 {
+                let cw = lw.compressor.as_ref()?;
+                match cw.wgate.as_ref() {
+                    Some(wg) => Some((as_resident_ref(wg)?, false)),
+                    None => None,
+                }
+            } else {
+                None
+            };
+            let (idx_weights_proj, idx_wq_b) = if need_idx {
+                let iw = lw.indexer.as_ref()?;
+                (
+                    Some((as_resident_ref(&iw.weights_proj)?, true)),
+                    Some((as_resident_ref(&iw.wq_b)?, true)),
+                )
+            } else {
+                (None, None)
+            };
+
+            let args = Ds41VerifyLayerAttnArgs {
+                hc_attn_fn_w: &lw.hc_attn_fn_buf,
+                hc_attn_base: lw.hc_attn.base,
+                hc_attn_scale: lw.hc_attn.scale,
+                attn_norm: &lw.attn_norm_buf,
+                wq_a,
+                q_norm: &lw.q_norm_buf,
+                wq_b,
+                wkv,
+                kv_norm: &lw.kv_norm_buf,
+                window_kv,
+                win_size,
+                start_pos,
+                comp_packed: None,
+                comp_scales: None,
+                comp_idxs_flat: &[],
+                comp_stride: 1,
+                n_comp: 0,
+                comp_offset: 0,
+                comp_len: 0,
+                attn_sink: &lw.attn_sink_buf,
+                rope_sincos_flat,
+                half_rd,
+                n_heads,
+                head_dim,
+                wo_a,
+                o_groups,
+                o_rank,
+                group_in: lw.wo_a_group_in,
+                wo_b,
+                hc_ffn_fn_w: &lw.hc_ffn_fn_buf,
+                hc_ffn_base: lw.hc_ffn.base,
+                hc_ffn_scale: lw.hc_ffn.scale,
+                ffn_norm: &lw.ffn_norm_buf,
+                gate_weight,
+                gate_bias: &lw.gate_bias_buf,
+                n_experts,
+                top_k,
+                gate_inv_temp,
+                routed_scaling,
+                scoring_mode,
+                norm_topk_prob,
+                rms_eps,
+            };
+            let pre = Ds41VerifySourcePrecompArgs {
+                comp_wkv,
+                comp_wgate,
+                idx_weights_proj,
+                idx_wq_b,
+            };
+            Some(
+                self.0
+                    .run_layer_source_qkv_and_precomp(&args, &pre)
+                    .map(|o| Ds41VerifySourcePrecomp {
+                        xs: o.xs,
+                        qrs: o.qrs,
+                        comp_kvs: o.comp_kvs,
+                        comp_gates: o.comp_gates,
+                        idx_w_proj: o.idx_w_proj,
+                        idx_q: o.idx_q,
+                    }),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_post_qkv_through_gate_dedup(
+            &mut self,
+            lw: &Ds41LayerFixedWeights,
+            window_kv: &Ds41WeightBuf,
+            win_size: usize,
+            start_pos: usize,
+            comp_packed: Option<&Ds41WeightBuf>,
+            comp_scales: Option<&Ds41WeightBuf>,
+            comp_idxs_flat: &[i32],
+            comp_stride: usize,
+            n_comp: usize,
+            comp_offset: i32,
+            comp_len: usize,
+            rope_sincos_flat: &[(f32, f32)],
+            half_rd: usize,
+            n_heads: usize,
+            head_dim: usize,
+            o_groups: usize,
+            o_rank: usize,
+            n_experts: usize,
+            top_k: usize,
+            gate_inv_temp: f32,
+            routed_scaling: f32,
+            scoring_mode: u32,
+            norm_topk_prob: bool,
+            rms_eps: f64,
+        ) -> Option<CoreResult<Ds41DedupRouting>> {
+            if head_dim > 512 || n_experts > 512 {
+                return None;
+            }
+            let wq_a = as_resident_ref(&lw.wq_a)?;
+            let wq_b = as_resident_ref(&lw.wq_b)?;
+            let wkv = as_resident_ref(&lw.wkv)?;
+            let wo_a = as_resident_ref(&lw.wo_a)?;
+            if matches!(wo_a, Ds41ResidentLinearRef::Mxfp4 { .. }) {
+                return None;
+            }
+            let wo_b = as_resident_ref(&lw.wo_b)?;
+            let gate_weight = as_resident_ref(&lw.gate_weight)?;
+            let args = Ds41VerifyLayerAttnArgs {
+                hc_attn_fn_w: &lw.hc_attn_fn_buf,
+                hc_attn_base: lw.hc_attn.base,
+                hc_attn_scale: lw.hc_attn.scale,
+                attn_norm: &lw.attn_norm_buf,
+                wq_a,
+                q_norm: &lw.q_norm_buf,
+                wq_b,
+                wkv,
+                kv_norm: &lw.kv_norm_buf,
+                window_kv,
+                win_size,
+                start_pos,
+                comp_packed,
+                comp_scales,
+                comp_idxs_flat,
+                comp_stride,
+                n_comp,
+                comp_offset,
+                comp_len,
+                attn_sink: &lw.attn_sink_buf,
+                rope_sincos_flat,
+                half_rd,
+                n_heads,
+                head_dim,
+                wo_a,
+                o_groups,
+                o_rank,
+                group_in: lw.wo_a_group_in,
+                wo_b,
+                hc_ffn_fn_w: &lw.hc_ffn_fn_buf,
+                hc_ffn_base: lw.hc_ffn.base,
+                hc_ffn_scale: lw.hc_ffn.scale,
+                ffn_norm: &lw.ffn_norm_buf,
+                gate_weight,
+                gate_bias: &lw.gate_bias_buf,
+                n_experts,
+                top_k,
+                gate_inv_temp,
+                routed_scaling,
+                scoring_mode,
+                norm_topk_prob,
+                rms_eps,
+            };
+            Some(
+                self.0
+                    .run_layer_post_qkv_through_gate_dedup(&args)
                     .map(|b| Ds41DedupRouting {
                         unique_expert_ids: b.unique_expert_ids,
                         unique_masks: b.unique_masks,
@@ -834,7 +1066,7 @@ mod imp {
 mod imp {
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    use super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRouting};
+    use super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRouting, Ds41VerifySourcePrecomp};
     use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight};
 
     /// Returns `true` when Apple M5 / Metal 4 NAX Tensor Core kernels are active.
@@ -1082,6 +1314,64 @@ mod imp {
 
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn try_run_layer_attn_through_gate_dedup(
+            &mut self,
+            _lw: &Ds41LayerFixedWeights,
+            _window_kv: &Ds41WeightBuf,
+            _win_size: usize,
+            _start_pos: usize,
+            _comp_packed: Option<&Ds41WeightBuf>,
+            _comp_scales: Option<&Ds41WeightBuf>,
+            _comp_idxs_flat: &[i32],
+            _comp_stride: usize,
+            _n_comp: usize,
+            _comp_offset: i32,
+            _comp_len: usize,
+            _rope_sincos_flat: &[(f32, f32)],
+            _half_rd: usize,
+            _n_heads: usize,
+            _head_dim: usize,
+            _o_groups: usize,
+            _o_rank: usize,
+            _n_experts: usize,
+            _top_k: usize,
+            _gate_inv_temp: f32,
+            _routed_scaling: f32,
+            _scoring_mode: u32,
+            _norm_topk_prob: bool,
+            _rms_eps: f64,
+        ) -> Option<CoreResult<Ds41DedupRouting>> {
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_source_qkv_and_precomp(
+            &mut self,
+            _lw: &Ds41LayerFixedWeights,
+            _window_kv: &Ds41WeightBuf,
+            _win_size: usize,
+            _start_pos: usize,
+            _rope_sincos_flat: &[(f32, f32)],
+            _half_rd: usize,
+            _n_heads: usize,
+            _head_dim: usize,
+            _o_groups: usize,
+            _o_rank: usize,
+            _n_experts: usize,
+            _top_k: usize,
+            _gate_inv_temp: f32,
+            _routed_scaling: f32,
+            _scoring_mode: u32,
+            _norm_topk_prob: bool,
+            _rms_eps: f64,
+            _need_comp: bool,
+            _ratio: usize,
+            _need_idx: bool,
+        ) -> Option<CoreResult<Ds41VerifySourcePrecomp>> {
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn try_run_layer_post_qkv_through_gate_dedup(
             &mut self,
             _lw: &Ds41LayerFixedWeights,
             _window_kv: &Ds41WeightBuf,

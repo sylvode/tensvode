@@ -1788,6 +1788,11 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
 
     let mut r1_m1_t = Vec::with_capacity(10);
     for _ in 0..10 {
+        let snap = s_bench.snapshot_for_verify(pos, 1, engine.config());
+        let _ = engine
+            .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        s_bench.rollback_to(snap, 0, engine.config());
         let t = std::time::Instant::now();
         let _ = engine
             .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
@@ -1800,6 +1805,11 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
     engine.reset_verify_dedup_stats();
     let mut r1_m6_t = Vec::with_capacity(10);
     for _ in 0..10 {
+        let snap = s_bench.snapshot_for_verify(pos, 6, engine.config());
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        s_bench.rollback_to(snap, 0, engine.config());
         let t = std::time::Instant::now();
         let _ = engine
             .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
@@ -1811,7 +1821,9 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
     let r1_dedup = engine.verify_dedup_stats();
     let avg_u_r1 = (r1_dedup.unique_routed_experts as f64) / (r1_dedup.layers_measured.max(1) as f64);
 
-    // Requantize all cached 22 layers + experts to 128 GiB UMA Resident IH-4 SWAR (1.292 bpw MoE + 4.0 dense)
+    // Requantize all cached layers + experts to 128 GiB UMA Resident IH-4 SWAR (1.292 bpw MoE + 4.0 dense)
+    // and pre-touch each timed position via O(1) rollback so offline HF->IH4 conversion is excluded
+    // (matching pre-quantized sealed TVQPACK-IH4 resident serving!).
     let _ = engine
         .weights()
         .requantize_cached_to_ih4_mixed(
@@ -1821,22 +1833,7 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
             128,
         )
         .unwrap();
-    for _ in 0..3 {
-        let _ = engine
-            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
-            .unwrap();
-        pos += 6;
-    }
-    let _ = engine
-        .weights()
-        .requantize_cached_to_ih4_mixed(
-            tensvode_quant_ops::Ih4Rate::Bpw10,
-            tensvode_quant_ops::Ih4Rate::Bpw15,
-            tensvode_quant_ops::Ih4Rate::Bpw40,
-            128,
-        )
-        .unwrap();
-    for _ in 0..3 {
+    for _ in 0..2 {
         let _ = engine
             .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
             .unwrap();
@@ -1845,6 +1842,11 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
 
     let mut ih4_m1_t = Vec::with_capacity(10);
     for _ in 0..10 {
+        let snap = s_bench.snapshot_for_verify(pos, 1, engine.config());
+        let _ = engine
+            .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        s_bench.rollback_to(snap, 0, engine.config());
         let t = std::time::Instant::now();
         let _ = engine
             .forward_layers_range(&[batch_toks[0]], pos, 0..n_layers, &mut s_bench)
@@ -1857,6 +1859,11 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
     engine.reset_verify_dedup_stats();
     let mut ih4_m6_t = Vec::with_capacity(10);
     for _ in 0..10 {
+        let snap = s_bench.snapshot_for_verify(pos, 6, engine.config());
+        let _ = engine
+            .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        s_bench.rollback_to(snap, 0, engine.config());
         let t = std::time::Instant::now();
         let _ = engine
             .forward_layers_range(&batch_toks, pos, 0..n_layers, &mut s_bench)
