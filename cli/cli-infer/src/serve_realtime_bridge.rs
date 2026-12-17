@@ -7,6 +7,7 @@ use std::io::Write;
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 use tensvode_core_types::IsolationDomainId;
@@ -20,14 +21,15 @@ use tensvode_server_core::{
     DEFAULT_MAX_CHECKPOINT_RING_MIB, DEFAULT_MAX_REALTIME_SESSIONS, MediaModalityFlags,
     RealtimeHealthStatus, RealtimeServeConfig,
 };
-use tensvode_server_stream::{RealtimeTrajectoryTap, SessionRegistry};
+use tensvode_server_stream::{RealtimeTrajectoryTap, RealtimeTurnParams, SessionRegistry};
 use tensvode_server_ws::{
     RealtimeTurnExecutor, WS_SUBPROTOCOL_REALTIME_V1, build_ws_upgrade_response,
     serve_binary_tcp_connection, serve_ws_connection_with_prefetched,
 };
 
+use super::continuous_batch::BatchRequestSpec;
 use super::serve_security::{ServeSecurityConfig, constant_time_eq};
-use super::{ServerState, write_json_error};
+use super::{ChatMessage, ServeBackend, ServerState, serve_voice_ext, write_json_error};
 
 /// Persistent incremental DS41 session state kept across turns for one `rt_session_id`.
 struct Ds41LiveRealtimeSlot {
@@ -49,6 +51,38 @@ struct Inkling2LiveRealtimeSlot {
     pending_video_frames: Vec<Vec<u8>>,
 }
 
+/// Persistent multi-turn & dual-prefix realtime session slot backing `Gemma4GgufEngine`
+/// (Gemma 4 / Gemma 3 / HY-MT 1.5 / Qwen 3) and `Qwen4ExpGgufEngine` (Qwen 3.5 / Qwen 4).
+///
+/// Reuses the underlying engine's 16-slot GPU-Blit L1 prefix cache, 1M dynamic KV baseline,
+/// `TV_SERVE_MAX_BATCH` continuous-batch slot scheduler, and native `Arc<AtomicBool>` cancel flag
+/// while maintaining exact delta-aligned multi-turn history for deterministic barge-in rollback.
+struct ChatLiveRealtimeSlot {
+    params: RealtimeTurnParams,
+    history: Vec<ChatMessage>,
+    actor_emitted_total: usize,
+    last_turn_actor_start: usize,
+    last_turn_history_len: usize,
+    last_turn_user_text: String,
+    last_turn_emitted_deltas: Vec<String>,
+    last_restored_prefix: usize,
+}
+
+impl ChatLiveRealtimeSlot {
+    fn new() -> Self {
+        Self {
+            params: RealtimeTurnParams::default(),
+            history: Vec::new(),
+            actor_emitted_total: 0,
+            last_turn_actor_start: 0,
+            last_turn_history_len: 0,
+            last_turn_user_text: String::new(),
+            last_turn_emitted_deltas: Vec::new(),
+            last_restored_prefix: 0,
+        }
+    }
+}
+
 /// Live realtime streaming runtime attached to [`ServerState`].
 pub(crate) struct ServeRealtimeRuntime {
     pub(crate) registry: Arc<SessionRegistry>,
@@ -58,8 +92,12 @@ pub(crate) struct ServeRealtimeRuntime {
     pub(crate) _checkpoint_ledger: CheckpointRingLedger,
     ds41_sessions: Mutex<HashMap<String, Arc<Mutex<Ds41LiveRealtimeSlot>>>>,
     inkling2_sessions: Mutex<HashMap<String, Arc<Mutex<Inkling2LiveRealtimeSlot>>>>,
+    chat_sessions: Mutex<HashMap<String, Arc<Mutex<ChatLiveRealtimeSlot>>>>,
+    active_cancel_flags: Mutex<HashMap<String, Arc<AtomicBool>>>,
     ds41_verify_cycles_total: AtomicU64,
     ds41_rollback_count: AtomicU64,
+    chat_rollback_count: AtomicU64,
+    chat_prefix_cache_hits: AtomicU64,
     turn_seq: AtomicU64,
 }
 
@@ -83,8 +121,12 @@ impl ServeRealtimeRuntime {
             _checkpoint_ledger: CheckpointRingLedger::with_max_mib(DEFAULT_MAX_CHECKPOINT_RING_MIB),
             ds41_sessions: Mutex::new(HashMap::new()),
             inkling2_sessions: Mutex::new(HashMap::new()),
+            chat_sessions: Mutex::new(HashMap::new()),
+            active_cancel_flags: Mutex::new(HashMap::new()),
             ds41_verify_cycles_total: AtomicU64::new(0),
             ds41_rollback_count: AtomicU64::new(0),
+            chat_rollback_count: AtomicU64::new(0),
+            chat_prefix_cache_hits: AtomicU64::new(0),
             turn_seq: AtomicU64::new(1),
         }
     }
@@ -96,6 +138,50 @@ impl ServeRealtimeRuntime {
             self.ds41_verify_cycles_total.load(Ordering::Acquire),
             self.ds41_rollback_count.load(Ordering::Acquire),
         )
+    }
+
+    /// Returns cumulative `(chat_rollbacks, chat_prefix_cache_hits)` across Gemma4/Qwen4 realtime slots.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn chat_metrics_snapshot(&self) -> (u64, u64) {
+        (
+            self.chat_rollback_count.load(Ordering::Acquire),
+            self.chat_prefix_cache_hits.load(Ordering::Acquire),
+        )
+    }
+
+    fn get_or_create_chat_slot(
+        &self,
+        rt_session_id: &str,
+    ) -> CoreResult<Arc<Mutex<ChatLiveRealtimeSlot>>> {
+        let mut map = self
+            .chat_sessions
+            .lock()
+            .map_err(|_| CoreError::IoError("chat_sessions lock poisoned".to_string()))?;
+        Ok(Arc::clone(
+            map.entry(rt_session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(ChatLiveRealtimeSlot::new()))),
+        ))
+    }
+
+    fn register_cancel_flag(&self, rt_session_id: &str, flag: Arc<AtomicBool>) {
+        if let Ok(mut map) = self.active_cancel_flags.lock() {
+            map.insert(rt_session_id.to_string(), flag);
+        }
+    }
+
+    fn trigger_cancel_flag(&self, rt_session_id: &str) {
+        if let Ok(map) = self.active_cancel_flags.lock()
+            && let Some(flag) = map.get(rt_session_id)
+        {
+            flag.store(true, Ordering::Release);
+        }
+    }
+
+    fn clear_cancel_flag(&self, rt_session_id: &str) {
+        if let Ok(mut map) = self.active_cancel_flags.lock() {
+            let _ = map.remove(rt_session_id);
+        }
     }
 
     /// Configures runtime TCP/QUIC readiness metadata, capacity, and optional trajectory tap.
@@ -254,7 +340,49 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         is_cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
     ) -> CoreResult<()> {
+        let params = RealtimeTurnParams {
+            max_tokens: Some(max_tokens),
+            ..RealtimeTurnParams::default()
+        };
+        self.stream_text_turn_with_params(
+            rt_session_id,
+            isolation_domain,
+            prompt_text,
+            &params,
+            is_cancelled,
+            on_delta,
+        )
+    }
+
+    fn on_session_updated(
+        &self,
+        rt_session_id: &str,
+        params: &RealtimeTurnParams,
+    ) -> CoreResult<()> {
+        let slot_arc = self.state.realtime.get_or_create_chat_slot(rt_session_id)?;
+        let mut slot = slot_arc
+            .lock()
+            .map_err(|_| CoreError::IoError("chat slot lock poisoned".to_string()))?;
+        slot.params = params.clone();
+        Ok(())
+    }
+
+    fn on_interrupt_cancel(&self, rt_session_id: &str) {
+        self.state.realtime.trigger_cancel_flag(rt_session_id);
+    }
+
+    fn stream_text_turn_with_params(
+        &self,
+        rt_session_id: &str,
+        isolation_domain: IsolationDomainId,
+        prompt_text: &str,
+        params: &RealtimeTurnParams,
+        is_cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
+    ) -> CoreResult<()> {
         let snap = self.state.active_payload();
+        let effective_max_tokens = params.max_tokens.unwrap_or(128).clamp(1, 4096);
+        let effective_temp = params.temperature.unwrap_or(0.0);
 
         // Fast native persistent incremental DS41 path: reuses 1M KV/Indexer/Engram/DSpark state
         // across turns with Metal 4 NAX M=6 speculative verification and O(1) barge-in rollback!
@@ -298,8 +426,8 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 slot.last_turn_ds41_start = slot.session.current_token_pos();
                 let cancel_tok = CancellationToken::new();
                 let opts = RealtimeDecodeOptions {
-                    max_new_tokens: max_tokens.clamp(1, 512),
-                    temperature: 0.0,
+                    max_new_tokens: effective_max_tokens.clamp(1, 512),
+                    temperature: effective_temp,
                     ..RealtimeDecodeOptions::default()
                 };
                 let mut turn_idx = 0_u64;
@@ -380,7 +508,7 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 &pending_replay,
                 prompt_text,
                 &pending_frames,
-                max_tokens.clamp(1, 512),
+                effective_max_tokens.clamp(1, 512),
                 is_cancelled,
                 &mut |start_ckpt| {
                     *turn_start_slot = Some(start_ckpt);
@@ -400,35 +528,293 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             );
         }
 
+        // Persistent multi-turn & dual-prefix realtime session slot for `Gemma4GgufEngine`
+        // (Gemma 4 / Gemma 3 / HY-MT 1.5 / Qwen 3) and `Qwen4ExpGgufEngine` (Qwen 3.5 / Qwen 4),
+        // plus test mock backends verifying chat template, `enable_thinking`, dual-prefix L1
+        // slot isolation, `TV_SERVE_MAX_BATCH` concurrency, and exact barge-in truncation!
+        let use_chat_live_slot = matches!(
+            *snap.backend,
+            ServeBackend::Gemma4(_) | ServeBackend::Qwen4(_)
+        ) || {
+            #[cfg(test)]
+            {
+                matches!(
+                    *snap.backend,
+                    ServeBackend::MockWithOpts(_) | ServeBackend::MockStreaming(_)
+                )
+            }
+            #[cfg(not(test))]
+            {
+                false
+            }
+        };
+
+        if use_chat_live_slot {
+            let slot_arc = self.state.realtime.get_or_create_chat_slot(rt_session_id)?;
+            let mut slot_guard = slot_arc
+                .lock()
+                .map_err(|_| CoreError::IoError("chat slot lock poisoned".to_string()))?;
+            let slot = &mut *slot_guard;
+
+            // Merge per-turn overrides cleanly onto persisted session params without mutating them.
+            let effective_system = params
+                .system_prompt
+                .as_ref()
+                .or(slot.params.system_prompt.as_ref())
+                .cloned();
+            let effective_thinking = params.enable_thinking.or(slot.params.enable_thinking);
+            let effective_hint = params
+                .shared_prefix_hint
+                .as_ref()
+                .or(slot.params.shared_prefix_hint.as_ref())
+                .cloned();
+            let effective_stops = if !params.stop_sequences.is_empty() {
+                params.stop_sequences.clone()
+            } else {
+                slot.params.stop_sequences.clone()
+            };
+            let turn_max_tokens = params
+                .max_tokens
+                .or(slot.params.max_tokens)
+                .unwrap_or(128)
+                .clamp(1, 4096);
+            let turn_temperature = params
+                .temperature
+                .or(slot.params.temperature)
+                .unwrap_or(0.0);
+
+            let mut messages: Vec<ChatMessage> = Vec::with_capacity(slot.history.len() + 2);
+            if let Some(ref sys) = effective_system
+                && !sys.is_empty()
+            {
+                messages.push(ChatMessage {
+                    role: "system".to_string(),
+                    content: sys.clone(),
+                    name: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            messages.extend(slot.history.iter().cloned());
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: prompt_text.to_string(),
+                name: None,
+                tool_calls: Vec::new(),
+            });
+
+            let rendered_prompt = serve_voice_ext::render_chat_prompt_for_backend(
+                &snap.backend,
+                &self.state.model_id,
+                None,
+                &messages,
+                &[],
+                effective_thinking,
+            );
+            let auto_rendered_prefix = serve_voice_ext::extract_rendered_shared_prefix(
+                &snap.backend,
+                &self.state.model_id,
+                None,
+                &messages,
+                &[],
+                effective_thinking,
+            );
+
+            // Resolve BOTH the L1 GPU-Blit prefix pin string AND an isolated slot tag so
+            // simultaneous bidirectional translation (`zh->en` vs `en->zh`) pins two distinct
+            // prefix slots inside the engine's 16-slot GPU-Blit L1 pool without cross-eviction.
+            let (resolved_shared_prefix, cache_slot_key) = match effective_hint.as_deref() {
+                Some(raw_hint) if !raw_hint.is_empty() => {
+                    if rendered_prompt.starts_with(raw_hint) {
+                        (Some(raw_hint.to_string()), format!("slot:{raw_hint}"))
+                    } else if !auto_rendered_prefix.is_empty() {
+                        (Some(auto_rendered_prefix.clone()), format!("slot:{raw_hint}"))
+                    } else {
+                        (Some(raw_hint.to_string()), format!("slot:{raw_hint}"))
+                    }
+                }
+                _ => (
+                    (!auto_rendered_prefix.is_empty()).then_some(auto_rendered_prefix.clone()),
+                    format!("sid:{rt_session_id}"),
+                ),
+            };
+
+            let cache_ctx_digest = format!(
+                "rt-chat|model={}|base={}|think={:?}|{cache_slot_key}",
+                self.state.model_id, snap.receipt.base_sha256, effective_thinking
+            );
+
+            let req_seq = self.state.realtime.turn_seq.fetch_add(1, Ordering::AcqRel);
+            let prompt_tokens = snap.backend.count_prompt_tokens(&rendered_prompt);
+            let mut admitted = self
+                .state
+                .batch_scheduler()
+                .submit_request(BatchRequestSpec {
+                    request_id: req_seq,
+                    isolation_domain,
+                    shared_prefix: resolved_shared_prefix.clone().unwrap_or_default(),
+                    prompt_tokens,
+                    max_new_tokens: turn_max_tokens,
+                    priority: 10,
+                    wait_timeout: Some(Duration::from_secs(30)),
+                })
+                .map_err(|e| {
+                    CoreError::realtime(
+                        RealtimeErrorCode::SessionCapacityExceeded,
+                        "ChatLiveRealtimeSlot",
+                        e.to_string(),
+                    )
+                })?;
+
+            let cancel_flag = Arc::new(AtomicBool::new(is_cancelled()));
+            self.state
+                .realtime
+                .register_cancel_flag(rt_session_id, Arc::clone(&cancel_flag));
+
+            let mut opts = Qwen4GenerateOptions {
+                max_tokens: turn_max_tokens,
+                temperature: turn_temperature,
+                stop_sequences: effective_stops,
+                shared_prefix_hint: resolved_shared_prefix.clone(),
+                cancel: Some(Arc::clone(&cancel_flag)),
+                ..Qwen4GenerateOptions::default()
+            }
+            .with_cache_isolation(isolation_domain.raw(), cache_ctx_digest);
+            serve_voice_ext::ensure_backend_stop_sequences(
+                &snap.backend,
+                &self.state.model_id,
+                None,
+                &mut opts.stop_sequences,
+            );
+            if matches!(*snap.backend, ServeBackend::Qwen4(_)) {
+                for marker in ["<|im_end|>", "<|endoftext|>"] {
+                    if !opts.stop_sequences.iter().any(|s| s == marker) {
+                        opts.stop_sequences.push(marker.to_string());
+                    }
+                }
+            }
+
+            let hints = serve_voice_ext::ServeExecutionHints {
+                shared_prefix_hint: resolved_shared_prefix,
+                cancel: Some(Arc::clone(&cancel_flag)),
+                cancel_token: None,
+            };
+
+            slot.last_turn_actor_start = slot.actor_emitted_total;
+            slot.last_turn_history_len = slot.history.len();
+            slot.last_turn_user_text = prompt_text.to_string();
+            slot.last_turn_emitted_deltas.clear();
+
+            let mut turn_idx = 0_u64;
+            let actor_emitted = &mut slot.actor_emitted_total;
+            let emitted_deltas = &mut slot.last_turn_emitted_deltas;
+            let cb_cancel = Arc::clone(&cancel_flag);
+            let mut prefill_noted = false;
+
+            let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
+            let gen_res = {
+                let mut stream_cb = |delta: &str| -> CoreResult<()> {
+                    if is_cancelled() || cb_cancel.load(Ordering::Acquire) {
+                        cb_cancel.store(true, Ordering::Release);
+                        return Err(CoreError::Cancelled("realtime barge-in cancelled"));
+                    }
+                    if !prefill_noted {
+                        prefill_noted = true;
+                        admitted.record_prefill_complete(prompt_tokens);
+                    }
+                    admitted.record_decode_step(1);
+                    turn_idx = turn_idx.saturating_add(1);
+                    on_delta(delta, turn_idx.saturating_mul(40))?;
+                    *actor_emitted = actor_emitted.saturating_add(1);
+                    emitted_deltas.push(delta.to_string());
+                    Ok(())
+                };
+                snap.backend.generate_with_callback_and_hints(
+                    &rendered_prompt,
+                    &[],
+                    &opts,
+                    req_seq,
+                    isolation_domain,
+                    &hints,
+                    Some(&mut stream_cb),
+                )
+            };
+            self.state.realtime.clear_cancel_flag(rt_session_id);
+
+            let out = gen_res?;
+            if turn_idx == 0 && !out.text.is_empty() && !is_cancelled() && !cancel_flag.load(Ordering::Acquire) {
+                admitted.record_prefill_complete(prompt_tokens);
+                admitted.record_decode_step(out.completion_tokens.max(1));
+                on_delta(&out.text, 40)?;
+                slot.actor_emitted_total = slot.actor_emitted_total.saturating_add(1);
+                slot.last_turn_emitted_deltas.push(out.text.clone());
+            }
+            admitted.settle_completion(out.prompt_tokens, out.completion_tokens, out.restored_prefix);
+            slot.last_restored_prefix = out.restored_prefix;
+            if out.restored_prefix > 0 {
+                self.state
+                    .realtime
+                    .chat_prefix_cache_hits
+                    .fetch_add(1, Ordering::AcqRel);
+            }
+
+            let assistant_text: String = if slot.last_turn_emitted_deltas.is_empty() {
+                out.text
+            } else {
+                slot.last_turn_emitted_deltas.concat()
+            };
+            slot.history.push(ChatMessage {
+                role: "user".to_string(),
+                content: prompt_text.to_string(),
+                name: None,
+                tool_calls: Vec::new(),
+            });
+            slot.history.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: assistant_text,
+                name: None,
+                tool_calls: Vec::new(),
+            });
+            return Ok(());
+        }
+
         let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
         let req_seq = self.state.realtime.turn_seq.fetch_add(1, Ordering::AcqRel);
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(is_cancelled()));
+        self.state
+            .realtime
+            .register_cancel_flag(rt_session_id, Arc::clone(&cancel_flag));
         let mut opts = Qwen4GenerateOptions {
-            max_tokens: max_tokens.clamp(1, 512),
-            temperature: 0.0,
+            max_tokens: effective_max_tokens.clamp(1, 512),
+            temperature: effective_temp,
+            stop_sequences: params.stop_sequences.clone(),
+            shared_prefix_hint: params.shared_prefix_hint.clone(),
             cancel: Some(Arc::clone(&cancel_flag)),
             ..Qwen4GenerateOptions::default()
         };
         opts.isolation_domain_id = Some(isolation_domain.raw());
 
         let mut token_idx = 0_u64;
-        let mut stream_cb = |delta: &str| -> CoreResult<()> {
-            if is_cancelled() {
-                cancel_flag.store(true, Ordering::Release);
-                return Err(CoreError::Cancelled("realtime barge-in cancelled"));
-            }
-            token_idx = token_idx.saturating_add(1);
-            on_delta(delta, token_idx.saturating_mul(40))
+        let cb_cancel = Arc::clone(&cancel_flag);
+        let gen_res = {
+            let mut stream_cb = |delta: &str| -> CoreResult<()> {
+                if is_cancelled() || cb_cancel.load(Ordering::Acquire) {
+                    cb_cancel.store(true, Ordering::Release);
+                    return Err(CoreError::Cancelled("realtime barge-in cancelled"));
+                }
+                token_idx = token_idx.saturating_add(1);
+                on_delta(delta, token_idx.saturating_mul(40))
+            };
+            snap.backend.generate_with_callback_and_domain(
+                prompt_text,
+                &[],
+                &opts,
+                req_seq,
+                isolation_domain,
+                Some(&mut stream_cb),
+            )
         };
-
-        let out = snap.backend.generate_with_callback_and_domain(
-            prompt_text,
-            &[],
-            &opts,
-            req_seq,
-            isolation_domain,
-            Some(&mut stream_cb),
-        )?;
+        self.state.realtime.clear_cancel_flag(rt_session_id);
+        let out = gen_res?;
 
         // Some non-streaming backends emit the full text without per-token callbacks; forward cleanly.
         if token_idx == 0 && !out.text.is_empty() && !is_cancelled() {
@@ -438,6 +824,8 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
     }
 
     fn on_interrupt_truncate(&self, rt_session_id: &str, target_token_pos: usize) -> CoreResult<()> {
+        self.state.realtime.trigger_cancel_flag(rt_session_id);
+
         let slot_arc = {
             let map = self
                 .state
@@ -500,6 +888,48 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         .fetch_add(1, Ordering::AcqRel);
                 }
             }
+            return Ok(());
+        }
+
+        let chat_slot_arc = {
+            let map = self
+                .state
+                .realtime
+                .chat_sessions
+                .lock()
+                .map_err(|_| CoreError::IoError("chat_sessions lock poisoned".to_string()))?;
+            map.get(rt_session_id).map(Arc::clone)
+        };
+        if let Some(slot_arc) = chat_slot_arc {
+            let mut slot = slot_arc
+                .lock()
+                .map_err(|_| CoreError::IoError("chat slot lock poisoned".to_string()))?;
+            let keep_deltas = target_token_pos.saturating_sub(slot.last_turn_actor_start);
+            let prev_history_len = slot.last_turn_history_len;
+            slot.history.truncate(prev_history_len);
+            let keep_n = keep_deltas.min(slot.last_turn_emitted_deltas.len());
+            if keep_n > 0 {
+                let kept_assistant: String = slot.last_turn_emitted_deltas[..keep_n].concat();
+                let kept_user = slot.last_turn_user_text.clone();
+                slot.history.push(ChatMessage {
+                    role: "user".to_string(),
+                    content: kept_user,
+                    name: None,
+                    tool_calls: Vec::new(),
+                });
+                slot.history.push(ChatMessage {
+                    role: "assistant".to_string(),
+                    content: kept_assistant,
+                    name: None,
+                    tool_calls: Vec::new(),
+                });
+            }
+            slot.last_turn_emitted_deltas.truncate(keep_n);
+            slot.actor_emitted_total = target_token_pos;
+            self.state
+                .realtime
+                .chat_rollback_count
+                .fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }
@@ -540,10 +970,14 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
     }
 
     fn on_session_closed(&self, rt_session_id: &str) {
+        self.state.realtime.clear_cancel_flag(rt_session_id);
         if let Ok(mut map) = self.state.realtime.ds41_sessions.lock() {
             let _ = map.remove(rt_session_id);
         }
         if let Ok(mut map) = self.state.realtime.inkling2_sessions.lock() {
+            let _ = map.remove(rt_session_id);
+        }
+        if let Ok(mut map) = self.state.realtime.chat_sessions.lock() {
             let _ = map.remove(rt_session_id);
         }
     }
@@ -640,3 +1074,7 @@ pub(crate) fn handle_binary_tcp(
         );
     }
 }
+
+#[cfg(test)]
+#[path = "serve_realtime_voice_tests.rs"]
+mod serve_realtime_voice_tests;

@@ -19,9 +19,9 @@ use tensvode_server_core::{
 };
 use tensvode_server_stream::{
     ActionProposalPayload, CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameKind,
-    PRX_TRAJECTORY_SCHEMA_V1, RealtimeSessionActor, SessionRegistry, TRACK_CONTROL,
-    TrajectoryRecord, WireFrame, openai_event_to_wire_frame, parse_openai_client_json,
-    wire_frame_to_openai_json,
+    PRX_TRAJECTORY_SCHEMA_V1, RealtimeSessionActor, RealtimeTurnParams, SessionRegistry,
+    TRACK_CONTROL, TrajectoryRecord, WireFrame, openai_event_to_wire_frame,
+    parse_openai_client_json, wire_frame_to_openai_json,
 };
 
 use crate::binary_tcp::{read_wire_frame, write_wire_frame};
@@ -58,6 +58,12 @@ impl SharedWriter {
         if let Ok(mut g) = self.mode.lock() {
             *g = mode;
         }
+    }
+
+    fn is_ws_json_mode(&self) -> bool {
+        self.mode
+            .lock()
+            .is_ok_and(|g| *g == ConnectionWireMode::WebSocketJson)
     }
 
     fn set_session_id(&self, id: &str) {
@@ -395,7 +401,33 @@ fn handle_inbound_wire_frame(
             writer.send_wire_frame(&pong)?;
             Ok(false)
         }
-        FrameKind::SessionInit => Ok(false),
+        FrameKind::SessionInit => {
+            let update_res = {
+                let mut guard = actor
+                    .lock()
+                    .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+                guard.apply_session_update(&frame.payload)
+            };
+            match update_res {
+                Ok((updated, params)) => {
+                    if let Err(e) = executor.on_session_updated(active_session_id, &params) {
+                        send_error_frame(writer, &e, frame.header.seq)?;
+                    } else if updated && writer.is_ws_json_mode() {
+                        let ack = {
+                            let mut guard = actor.lock().map_err(|_| {
+                                CoreError::IoError("actor lock poisoned".to_string())
+                            })?;
+                            guard.emit_session_updated(now_us())?
+                        };
+                        writer.send_wire_frame(&ack)?;
+                    }
+                }
+                Err(e) => {
+                    send_error_frame(writer, &e, frame.header.seq)?;
+                }
+            }
+            Ok(false)
+        }
         FrameKind::SessionClose => {
             let close_ack = WireFrame::new(
                 FrameKind::SessionClose,
@@ -453,6 +485,7 @@ fn handle_inbound_wire_frame(
                     .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
                 (guard.trigger_interrupt(audio_end_ms), guard.turn_index)
             };
+            executor.on_interrupt_cancel(active_session_id);
             if let Some(h) = decode_worker.take() {
                 let _ = h.join();
             }
@@ -549,12 +582,10 @@ fn handle_inbound_wire_frame(
         }
         FrameKind::TextInputDelta => {
             let text = frame.payload_as_str()?;
-            let mut max_tokens_req = 128_usize;
+            let mut turn_override: Option<Value> = None;
             if text.starts_with('{') && text.contains("\"op\":\"response.create\"") {
-                if let Ok(v) = serde_json::from_str::<Value>(text)
-                    && let Some(m) = v.get("max_output_tokens").and_then(Value::as_u64)
-                {
-                    max_tokens_req = (m as usize).clamp(1, 512);
+                if let Ok(v) = serde_json::from_str::<Value>(text) {
+                    turn_override = Some(v);
                 }
             } else if !text.is_empty() {
                 pending_text.push_str(text);
@@ -570,14 +601,28 @@ fn handle_inbound_wire_frame(
                 let reg_cl = Arc::clone(registry);
                 let sid_cl = active_session_id.clone();
 
-                let (cancel_tok, turn_idx) = {
+                let (cancel_tok, turn_idx, base_params) = {
                     let mut guard = actor_cl
                         .lock()
                         .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
                     guard.turn_index = guard.turn_index.saturating_add(1);
                     let start = guard.active_context_tokens;
                     guard.playback_cursor.reset_for_turn(start);
-                    (guard.cancel.clone(), guard.turn_index)
+                    (
+                        guard.cancel.clone(),
+                        guard.turn_index,
+                        guard.turn_params.clone(),
+                    )
+                };
+                let effective_params: RealtimeTurnParams = match turn_override {
+                    Some(ref ov) => match base_params.with_json_overrides(ov) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            send_error_frame(writer, &e, frame.header.seq)?;
+                            return Ok(false);
+                        }
+                    },
+                    None => base_params,
                 };
 
                 let handle = thread::spawn(move || {
@@ -587,11 +632,11 @@ fn handle_inbound_wire_frame(
                     let mut char_end = 0_usize;
                     let mut audio_ms = 0_u64;
                     let is_cancelled = || cancel_tok.is_cancelled();
-                    let res = exec_cl.stream_text_turn(
+                    let res = exec_cl.stream_text_turn_with_params(
                         &sid_cl,
                         isolation_domain,
                         &prompt,
-                        max_tokens_req,
+                        &effective_params,
                         &is_cancelled,
                         &mut |delta, step_audio_ms| {
                             if cancel_tok.is_cancelled() {

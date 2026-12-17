@@ -618,7 +618,25 @@ async fn process_quic_control_frame(
             write_quic_wire_frame(&mut s, &pong).await?;
             Ok(false)
         }
-        FrameKind::SessionInit => Ok(false),
+        FrameKind::SessionInit => {
+            let update_res = {
+                let mut guard = actor
+                    .lock()
+                    .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+                guard.apply_session_update(&frame.payload)
+            };
+            match update_res {
+                Ok((_updated, params)) => {
+                    if let Err(e) = executor.on_session_updated(active_sid, &params) {
+                        send_quic_error(send, &e, frame.header.seq).await?;
+                    }
+                }
+                Err(e) => {
+                    send_quic_error(send, &e, frame.header.seq).await?;
+                }
+            }
+            Ok(false)
+        }
         FrameKind::SessionClose => {
             let ack = WireFrame::new(
                 FrameKind::SessionClose,
@@ -684,6 +702,7 @@ async fn process_quic_control_frame(
                     .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
                 (guard.trigger_interrupt(audio_end_ms), guard.turn_index)
             };
+            executor.on_interrupt_cancel(active_sid);
             match res {
                 Ok(pos) => {
                     let _ = executor.on_interrupt_truncate(active_sid, pos);
@@ -740,7 +759,14 @@ async fn process_quic_control_frame(
         }
         FrameKind::TextInputDelta => {
             let text = frame.payload_as_str()?;
-            pending_text.push_str(text);
+            let mut turn_override: Option<Value> = None;
+            if text.starts_with('{') && text.contains("\"op\":\"response.create\"") {
+                if let Ok(v) = serde_json::from_str::<Value>(text) {
+                    turn_override = Some(v);
+                }
+            } else if !text.is_empty() {
+                pending_text.push_str(text);
+            }
             if (frame.header.flags & FLAG_END_OF_TURN) != 0 {
                 let prompt = std::mem::take(pending_text);
                 let actor_cl = Arc::clone(actor);
@@ -748,14 +774,28 @@ async fn process_quic_control_frame(
                 let send_cl = Arc::clone(send);
                 let reg_cl = Arc::clone(registry);
                 let sid_cl = active_sid.clone();
-                let (cancel_tok, turn_idx) = {
+                let (cancel_tok, turn_idx, base_params) = {
                     let mut guard = actor_cl
                         .lock()
                         .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
                     guard.turn_index = guard.turn_index.saturating_add(1);
                     let start = guard.active_context_tokens;
                     guard.playback_cursor.reset_for_turn(start);
-                    (guard.cancel.clone(), guard.turn_index)
+                    (
+                        guard.cancel.clone(),
+                        guard.turn_index,
+                        guard.turn_params.clone(),
+                    )
+                };
+                let effective_params = match turn_override {
+                    Some(ref ov) => match base_params.with_json_overrides(ov) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            send_quic_error(send, &e, frame.header.seq).await?;
+                            return Ok(false);
+                        }
+                    },
+                    None => base_params,
                 };
                 // Run synchronous model executor on blocking pool, forwarding deltas on async stream.
                 let (tx, mut rx) = tokio::sync::mpsc::channel::<WireFrame>(64);
@@ -766,11 +806,11 @@ async fn process_quic_control_frame(
                     let mut char_end = 0_usize;
                     let mut audio_ms = 0_u64;
                     let is_cancelled = || cancel_tok.is_cancelled();
-                    let turn_res = exec_cl.stream_text_turn(
+                    let turn_res = exec_cl.stream_text_turn_with_params(
                         &sid_cl,
                         IsolationDomainId::authorized_public(),
                         &prompt,
-                        128,
+                        &effective_params,
                         &is_cancelled,
                         &mut |delta, ms| {
                             if cancel_tok.is_cancelled() {

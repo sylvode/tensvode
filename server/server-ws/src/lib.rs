@@ -11,6 +11,7 @@ pub use handler::{
     RealtimeTurnExecutor, serve_binary_tcp_connection, serve_ws_connection,
     serve_ws_connection_with_prefetched,
 };
+pub use tensvode_server_stream::RealtimeTurnParams;
 pub use rfc6455::{
     MAX_WS_MESSAGE_BYTES, RFC6455_GUID, WsClientStream, WsMessage, WsOpcode,
     build_ws_upgrade_response, compute_ws_accept_key, read_ws_message, write_ws_close,

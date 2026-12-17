@@ -56,7 +56,7 @@ impl ContinuousBatchConfig {
                 .filter(|&n| n > 0)
         };
         let mut c = Self::default();
-        if let Some(v) = pos("TV_SERVE_MAX_BATCH_SLOTS") {
+        if let Some(v) = pos("TV_SERVE_MAX_BATCH_SLOTS").or_else(|| pos("TV_SERVE_MAX_BATCH")) {
             c.max_batch_slots = v;
         }
         if let Some(v) = pos("TV_SERVE_PREFILL_CHUNK") {

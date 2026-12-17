@@ -9,6 +9,7 @@
 use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 
+use crate::actor::RealtimeTurnParams;
 use crate::wire::{
     CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameKind, TRACK_AUDIO_IN, TRACK_CONTROL,
     TRACK_TEXT_OUT, WireFrame,
@@ -33,6 +34,7 @@ pub enum OpenAiClientEvent {
     ResponseCreate {
         modalities: Vec<String>,
         max_output_tokens: Option<usize>,
+        turn_params: RealtimeTurnParams,
     },
     ResponseCancel,
 }
@@ -132,9 +134,12 @@ pub fn parse_openai_client_json(raw: &str) -> CoreResult<OpenAiClientEvent> {
         )
     })?;
     match event_type {
-        "session.update" => Ok(OpenAiClientEvent::SessionUpdate(
-            val.get("session").cloned().unwrap_or_else(|| json!({})),
-        )),
+        "session.update" => {
+            let session_val = val.get("session").cloned().unwrap_or_else(|| val.clone());
+            // Validate turn params eagerly so malformed fields fail closed with code 73.
+            let _ = RealtimeTurnParams::from_json_value(&session_val)?;
+            Ok(OpenAiClientEvent::SessionUpdate(session_val))
+        }
         "input_audio_buffer.append" => {
             let b64 = val.get("audio").and_then(Value::as_str).ok_or_else(|| {
                 CoreError::realtime(
@@ -192,6 +197,7 @@ pub fn parse_openai_client_json(raw: &str) -> CoreResult<OpenAiClientEvent> {
         "response.create" => {
             let modalities = val
                 .pointer("/response/modalities")
+                .or_else(|| val.get("modalities"))
                 .and_then(Value::as_array)
                 .map(|arr| {
                     arr.iter()
@@ -200,13 +206,15 @@ pub fn parse_openai_client_json(raw: &str) -> CoreResult<OpenAiClientEvent> {
                         .collect()
                 })
                 .unwrap_or_else(|| vec!["text".to_string()]);
-            let max_output_tokens = val
-                .pointer("/response/max_output_tokens")
-                .and_then(Value::as_u64)
-                .map(|n| n as usize);
+            let mut turn_params = RealtimeTurnParams::from_json_value(&val)?;
+            if let Some(resp_obj) = val.get("response") {
+                let _ = turn_params.merge_from_json_value(resp_obj)?;
+            }
+            let max_output_tokens = turn_params.max_tokens;
             Ok(OpenAiClientEvent::ResponseCreate {
                 modalities,
                 max_output_tokens,
+                turn_params,
             })
         }
         "response.cancel" => Ok(OpenAiClientEvent::ResponseCancel),
@@ -283,13 +291,31 @@ pub fn openai_event_to_wire_frame(
         OpenAiClientEvent::ResponseCreate {
             modalities,
             max_output_tokens,
+            turn_params,
         } => {
-            let body = json!({
-                "op": "response.create",
-                "modalities": modalities,
-                "max_output_tokens": max_output_tokens,
-            })
-            .to_string();
+            let mut obj = serde_json::Map::new();
+            obj.insert("op".to_string(), json!("response.create"));
+            obj.insert("modalities".to_string(), json!(modalities));
+            if let Some(m) = max_output_tokens.or(turn_params.max_tokens) {
+                obj.insert("max_output_tokens".to_string(), json!(m));
+                obj.insert("max_tokens".to_string(), json!(m));
+            }
+            if let Some(ref sys) = turn_params.system_prompt {
+                obj.insert("system_prompt".to_string(), json!(sys));
+            }
+            if let Some(think) = turn_params.enable_thinking {
+                obj.insert("enable_thinking".to_string(), json!(think));
+            }
+            if let Some(temp) = turn_params.temperature {
+                obj.insert("temperature".to_string(), json!(temp));
+            }
+            if let Some(ref hint) = turn_params.shared_prefix_hint {
+                obj.insert("shared_prefix_hint".to_string(), json!(hint));
+            }
+            if !turn_params.stop_sequences.is_empty() {
+                obj.insert("stop_sequences".to_string(), json!(turn_params.stop_sequences));
+            }
+            let body = Value::Object(obj).to_string();
             WireFrame::text(
                 FrameKind::TextInputDelta,
                 FLAG_END_OF_TURN,
@@ -315,8 +341,12 @@ pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> Core
     let val = match frame.header.kind {
         FrameKind::SessionReady => {
             let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let is_updated = parsed
+                .get("updated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             json!({
-                "type": "session.created",
+                "type": if is_updated { "session.updated" } else { "session.created" },
                 "session": {
                     "id": rt_session_id,
                     "details": parsed,
@@ -421,5 +451,74 @@ mod tests {
         let out_json = wire_frame_to_openai_json(&out_frame, "rt_sess_1").unwrap();
         assert!(out_json.contains("\"response.text.delta\""));
         assert!(out_json.contains("\"hi\""));
+    }
+
+    #[test]
+    fn openai_realtime_session_update_and_response_create_params_roundtrip() {
+        let raw_update = json!({
+            "type": "session.update",
+            "session": {
+                "instructions": "Simultaneous translator zh->en.",
+                "enable_thinking": false,
+                "temperature": 0.1,
+                "max_output_tokens": 128,
+                "shared_prefix_hint": "dir:zh->en",
+                "stop_sequences": ["<|end|>"]
+            }
+        })
+        .to_string();
+        let ev_u = parse_openai_client_json(&raw_update).unwrap();
+        let wire_u = openai_event_to_wire_frame(&ev_u, 1, 10_000).unwrap();
+        assert_eq!(wire_u.header.kind, FrameKind::SessionInit);
+        let parsed_params =
+            RealtimeTurnParams::from_json_value(&serde_json::from_slice(&wire_u.payload).unwrap())
+                .unwrap();
+        assert_eq!(parsed_params.enable_thinking, Some(false));
+        assert_eq!(parsed_params.max_tokens, Some(128));
+        assert_eq!(
+            parsed_params.shared_prefix_hint.as_deref(),
+            Some("dir:zh->en")
+        );
+        assert_eq!(parsed_params.stop_sequences, vec!["<|end|>".to_string()]);
+
+        // SessionReady with updated=true serializes to OpenAI `session.updated`
+        let updated_wire = WireFrame::text(
+            FrameKind::SessionReady,
+            0,
+            TRACK_CONTROL,
+            2,
+            20_000,
+            json!({ "updated": true, "turn_params": parsed_params }).to_string(),
+        )
+        .unwrap();
+        let updated_json: Value =
+            serde_json::from_str(&wire_frame_to_openai_json(&updated_wire, "rt_sess_2").unwrap())
+                .unwrap();
+        assert_eq!(updated_json["type"], "session.updated");
+        assert_eq!(updated_json["session"]["id"], "rt_sess_2");
+
+        // response.create carries per-turn overrides in control envelope
+        let raw_resp = json!({
+            "type": "response.create",
+            "response": {
+                "instructions": "Hello world",
+                "enable_thinking": false,
+                "temperature": 0.0,
+                "max_tokens": 64,
+                "shared_prefix_hint": "dir:en->zh",
+                "stop_sequences": ["\n"]
+            }
+        })
+        .to_string();
+        let ev_r = parse_openai_client_json(&raw_resp).unwrap();
+        let wire_r = openai_event_to_wire_frame(&ev_r, 3, 30_000).unwrap();
+        assert_eq!(wire_r.header.kind, FrameKind::TextInputDelta);
+        let env: Value = serde_json::from_slice(&wire_r.payload).unwrap();
+        assert_eq!(env["op"], "response.create");
+        assert_eq!(env["system_prompt"], "Hello world");
+        assert_eq!(env["enable_thinking"], false);
+        assert_eq!(env["max_tokens"], 64);
+        assert_eq!(env["shared_prefix_hint"], "dir:en->zh");
+        assert_eq!(env["stop_sequences"], json!(["\n"]));
     }
 }

@@ -24,6 +24,214 @@ use crate::wire::{
     WireFrame,
 };
 
+/// Per-session and per-turn inference control parameters carried over `SessionInit` /
+/// `session.update` and per-turn control frames (`tv-rt/v1`, `tv-tcp/v1`, WebSocket, QUIC).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RealtimeTurnParams {
+    /// Optional system prompt rendered through the active model's canonical chat template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    /// Explicit reasoning/thinking toggle (`Some(false)` disables `<think>` on Qwen3/3.5/Gemma4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking: Option<bool>,
+    /// Sampling temperature (`0.0` = greedy deterministic decode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    /// Maximum new tokens to generate for a turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<usize>,
+    /// Shared prefix hint (rendered system prefix or logical slot tag such as `"zh->en"` /
+    /// `"en->zh"`) for dual-prefix L1 GPU-Blit KV cache pinning and isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_prefix_hint: Option<String>,
+    /// Additional user stop sequences appended to architecture-canonical turn stop markers.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stop_sequences: Vec<String>,
+}
+
+impl RealtimeTurnParams {
+    /// Parses a fresh [`RealtimeTurnParams`] from a JSON object (accepts canonical field names
+    /// as well as OpenAI Realtime aliases `instructions`, `max_output_tokens`, `stop`, and
+    /// `chat_template_kwargs.enable_thinking`).
+    pub fn from_json_value(val: &serde_json::Value) -> CoreResult<Self> {
+        let mut params = Self::default();
+        let _ = params.merge_from_json_value(val)?;
+        Ok(params)
+    }
+
+    /// Merges any present fields from `val` into `self`, returning `true` if at least one field
+    /// was specified. Fails closed with `73 (FrameProtocolViolation)` on invalid numeric values.
+    pub fn merge_from_json_value(&mut self, val: &serde_json::Value) -> CoreResult<bool> {
+        let obj = if let Some(s) = val.get("session").and_then(serde_json::Value::as_object) {
+            s
+        } else if let Some(r) = val.get("response").and_then(serde_json::Value::as_object) {
+            r
+        } else if let Some(o) = val.as_object() {
+            o
+        } else {
+            return Ok(false);
+        };
+
+        let mut updated = false;
+        if let Some(v) = obj.get("system_prompt").or_else(|| obj.get("instructions")) {
+            updated = true;
+            match v {
+                serde_json::Value::String(s) => {
+                    self.system_prompt = (!s.is_empty()).then(|| s.clone());
+                }
+                serde_json::Value::Null => self.system_prompt = None,
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "system_prompt/instructions must be a string or null",
+                    ));
+                }
+            }
+        }
+
+        let think_val = obj.get("enable_thinking").or_else(|| {
+            obj.get("chat_template_kwargs")
+                .and_then(|kw| kw.get("enable_thinking"))
+        });
+        if let Some(v) = think_val {
+            updated = true;
+            match v {
+                serde_json::Value::Bool(b) => self.enable_thinking = Some(*b),
+                serde_json::Value::Null => self.enable_thinking = None,
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "enable_thinking must be a boolean or null",
+                    ));
+                }
+            }
+        }
+
+        if let Some(v) = obj.get("temperature") {
+            updated = true;
+            match v {
+                serde_json::Value::Number(n) => {
+                    let Some(t) = n.as_f64() else {
+                        return Err(CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "RealtimeTurnParams",
+                            "temperature is not representable as f64",
+                        ));
+                    };
+                    if !t.is_finite() || !(0.0..=10.0).contains(&t) {
+                        return Err(CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "RealtimeTurnParams",
+                            format!("temperature {t} out of valid range [0.0, 10.0]"),
+                        ));
+                    }
+                    self.temperature = Some(t as f32);
+                }
+                serde_json::Value::Null => self.temperature = None,
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "temperature must be a finite number or null",
+                    ));
+                }
+            }
+        }
+
+        if let Some(v) = obj
+            .get("max_tokens")
+            .or_else(|| obj.get("max_output_tokens"))
+        {
+            updated = true;
+            match v {
+                serde_json::Value::Number(n) => {
+                    let Some(m) = n.as_u64() else {
+                        return Err(CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "RealtimeTurnParams",
+                            "max_tokens/max_output_tokens must be a positive integer",
+                        ));
+                    };
+                    self.max_tokens = Some((m as usize).clamp(1, 65_536));
+                }
+                serde_json::Value::Null => self.max_tokens = None,
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "max_tokens/max_output_tokens must be an integer or null",
+                    ));
+                }
+            }
+        }
+
+        if let Some(v) = obj.get("shared_prefix_hint") {
+            updated = true;
+            match v {
+                serde_json::Value::String(s) => {
+                    self.shared_prefix_hint = (!s.is_empty()).then(|| s.clone());
+                }
+                serde_json::Value::Null => self.shared_prefix_hint = None,
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "shared_prefix_hint must be a string or null",
+                    ));
+                }
+            }
+        }
+
+        if let Some(v) = obj.get("stop_sequences").or_else(|| obj.get("stop")) {
+            updated = true;
+            match v {
+                serde_json::Value::Array(arr) => {
+                    let mut stops = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let Some(s) = item.as_str() else {
+                            return Err(CoreError::realtime(
+                                RealtimeErrorCode::FrameProtocolViolation,
+                                "RealtimeTurnParams",
+                                "stop_sequences array elements must be strings",
+                            ));
+                        };
+                        if !s.is_empty() && !stops.iter().any(|x| x == s) {
+                            stops.push(s.to_string());
+                        }
+                    }
+                    self.stop_sequences = stops;
+                }
+                serde_json::Value::String(s) => {
+                    self.stop_sequences = if s.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![s.clone()]
+                    };
+                }
+                serde_json::Value::Null => self.stop_sequences.clear(),
+                _ => {
+                    return Err(CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "RealtimeTurnParams",
+                        "stop_sequences/stop must be an array of strings, a string, or null",
+                    ));
+                }
+            }
+        }
+
+        Ok(updated)
+    }
+
+    /// Returns a copy of `self` with per-turn JSON overrides merged in (without mutating `self`).
+    pub fn with_json_overrides(&self, overrides: &serde_json::Value) -> CoreResult<Self> {
+        let mut copy = self.clone();
+        let _ = copy.merge_from_json_value(overrides)?;
+        Ok(copy)
+    }
+}
+
 /// Backend hook implemented by `tv serve` (or tests) to execute real model decode and truncate
 /// operations across WebSocket, Binary TCP, Native QUIC, and HTTP/3 WebTransport transports.
 pub trait RealtimeTurnExecutor: Send + Sync + 'static {
@@ -41,6 +249,43 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
         is_cancelled: &dyn Fn() -> bool,
         on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
     ) -> CoreResult<()>;
+
+    /// Parameterized streaming turn entrypoint receiving full session/turn controls
+    /// (`system_prompt`, `enable_thinking`, `temperature`, `max_tokens`, `shared_prefix_hint`,
+    /// `stop_sequences`). Defaults to [`Self::stream_text_turn`] for backward compatibility.
+    #[allow(clippy::too_many_arguments)]
+    fn stream_text_turn_with_params(
+        &self,
+        rt_session_id: &str,
+        isolation_domain: IsolationDomainId,
+        prompt_text: &str,
+        params: &RealtimeTurnParams,
+        is_cancelled: &dyn Fn() -> bool,
+        on_delta: &mut dyn FnMut(&str, u64) -> CoreResult<()>,
+    ) -> CoreResult<()> {
+        self.stream_text_turn(
+            rt_session_id,
+            isolation_domain,
+            prompt_text,
+            params.max_tokens.unwrap_or(128),
+            is_cancelled,
+            on_delta,
+        )
+    }
+
+    /// Notifies the engine when session control parameters are updated via `SessionInit` /
+    /// `session.update`.
+    fn on_session_updated(
+        &self,
+        _rt_session_id: &str,
+        _params: &RealtimeTurnParams,
+    ) -> CoreResult<()> {
+        Ok(())
+    }
+
+    /// Notifies the engine immediately when a barge-in interrupt arrives (before joining the
+    /// active decode worker) so native engine `Arc<AtomicBool>` cancel flags flip in `< 0.1ms`.
+    fn on_interrupt_cancel(&self, _rt_session_id: &str) {}
 
     /// Notifies the engine to roll back KV/recurrent state to `target_token_pos`.
     fn on_interrupt_truncate(&self, _rt_session_id: &str, _target_token_pos: usize) -> CoreResult<()> {
@@ -338,6 +583,7 @@ impl Default for RealtimeSessionConfig {
 /// Core transport-agnostic state machine for one full-duplex realtime session.
 pub struct RealtimeSessionActor {
     pub config: RealtimeSessionConfig,
+    pub turn_params: RealtimeTurnParams,
     pub phase: SessionPhase,
     pub cancel: CancellationToken,
     pub playback_cursor: PlaybackCursor,
@@ -359,6 +605,7 @@ impl RealtimeSessionActor {
         let staleness = config.max_frame_staleness_ms;
         Self {
             config,
+            turn_params: RealtimeTurnParams::default(),
             phase: SessionPhase::Initializing,
             cancel: CancellationToken::new(),
             playback_cursor: PlaybackCursor::default(),
@@ -372,6 +619,43 @@ impl RealtimeSessionActor {
             replay_ring: VecDeque::with_capacity(128),
             pressure_notified: false,
         }
+    }
+
+    /// Applies JSON control parameters from a `SessionInit` / `session.update` frame payload onto
+    /// `self.turn_params` and returns `(updated, cloned_params)`.
+    pub fn apply_session_update(&mut self, payload: &[u8]) -> CoreResult<(bool, RealtimeTurnParams)> {
+        if payload.is_empty() {
+            return Ok((false, self.turn_params.clone()));
+        }
+        let val: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
+            CoreError::realtime(
+                RealtimeErrorCode::FrameProtocolViolation,
+                "SessionUpdate",
+                format!("invalid JSON in SessionInit/SessionUpdate payload: {e}"),
+            )
+        })?;
+        let updated = self.turn_params.merge_from_json_value(&val)?;
+        Ok((updated, self.turn_params.clone()))
+    }
+
+    /// Emits a `SessionReady` acknowledgment carrying `"updated": true` and the active
+    /// `turn_params` snapshot for OpenAI Realtime `session.updated` events.
+    pub fn emit_session_updated(&mut self, pts_us: u64) -> CoreResult<WireFrame> {
+        let payload = json!({
+            "updated": true,
+            "rt_session_id": self.config.rt_session_id,
+            "max_context_tokens": self.config.max_context_tokens,
+            "turn_params": self.turn_params,
+        })
+        .to_string();
+        self.emit_outbound(
+            FrameKind::SessionReady,
+            0,
+            TRACK_CONTROL,
+            CodecId::Utf8Json,
+            pts_us,
+            payload.into_bytes(),
+        )
     }
 
     /// Marks handshake complete and transitions `Initializing -> Idle`.
@@ -564,6 +848,10 @@ impl RealtimeSessionActor {
     }
 
     /// Emits a text output delta and records its playback mark.
+    ///
+    /// Empty end-of-turn terminator frames (`delta.is_empty() && end_of_turn`) signal turn
+    /// completion (`response.done`) without consuming a generated token or pushing a phantom
+    /// `PlaybackCursor` mark, keeping `active_context_tokens` aligned with engine token counts.
     pub fn emit_text_delta(
         &mut self,
         delta: &str,
@@ -572,9 +860,11 @@ impl RealtimeSessionActor {
         end_of_turn: bool,
         pts_us: u64,
     ) -> CoreResult<WireFrame> {
-        self.active_context_tokens = self.active_context_tokens.saturating_add(1);
-        self.playback_cursor
-            .push_token(self.active_context_tokens, audio_end_ms, char_end);
+        if !(delta.is_empty() && end_of_turn) {
+            self.active_context_tokens = self.active_context_tokens.saturating_add(1);
+            self.playback_cursor
+                .push_token(self.active_context_tokens, audio_end_ms, char_end);
+        }
         let flags = if end_of_turn { FLAG_END_OF_TURN } else { 0 };
         self.emit_outbound(
             FrameKind::TextOutputDelta,
@@ -1004,5 +1294,105 @@ mod tests {
             .and_then(|e| e.realtime_code()),
             Some(RealtimeErrorCode::GenerationEpochMismatch)
         );
+    }
+
+    #[test]
+    fn phase0_session_update_turn_params_merge_override_and_reject_invalid() {
+        let mut actor = RealtimeSessionActor::new(RealtimeSessionConfig::default());
+        assert_eq!(
+            actor.config.max_context_tokens,
+            DEFAULT_REALTIME_MAX_CONTEXT_TOKENS
+        );
+
+        let init_payload = json!({
+            "system_prompt": "Translate Chinese to English concisely.",
+            "enable_thinking": false,
+            "temperature": 0.15,
+            "max_tokens": 192,
+            "shared_prefix_hint": "dir:zh->en",
+            "stop_sequences": ["</translation>", "\n\n"]
+        })
+        .to_string();
+        let (updated, params) = actor
+            .apply_session_update(init_payload.as_bytes())
+            .unwrap();
+        assert!(updated);
+        assert_eq!(
+            params.system_prompt.as_deref(),
+            Some("Translate Chinese to English concisely.")
+        );
+        assert_eq!(params.enable_thinking, Some(false));
+        assert!((params.temperature.unwrap() - 0.15).abs() < 1e-4);
+        assert_eq!(params.max_tokens, Some(192));
+        assert_eq!(params.shared_prefix_hint.as_deref(), Some("dir:zh->en"));
+        assert_eq!(
+            params.stop_sequences,
+            vec!["</translation>".to_string(), "\n\n".to_string()]
+        );
+
+        // OpenAI Realtime aliases inside nested `session` envelope + partial merge preserves untouched fields
+        let alias_payload = json!({
+            "session": {
+                "instructions": "Translate English to Chinese concisely.",
+                "chat_template_kwargs": { "enable_thinking": false },
+                "max_output_tokens": 256,
+                "stop": "</zh>"
+            }
+        })
+        .to_string();
+        let (updated2, params2) = actor
+            .apply_session_update(alias_payload.as_bytes())
+            .unwrap();
+        assert!(updated2);
+        assert_eq!(
+            params2.system_prompt.as_deref(),
+            Some("Translate English to Chinese concisely.")
+        );
+        assert_eq!(params2.max_tokens, Some(256));
+        assert_eq!(params2.shared_prefix_hint.as_deref(), Some("dir:zh->en"));
+        assert_eq!(params2.stop_sequences, vec!["</zh>".to_string()]);
+
+        // Per-turn override does not mutate actor.turn_params
+        let effective = actor
+            .turn_params
+            .with_json_overrides(&json!({
+                "response": {
+                    "temperature": 0.0,
+                    "max_tokens": 64,
+                    "enable_thinking": true,
+                    "shared_prefix_hint": "dir:en->zh"
+                }
+            }))
+            .unwrap();
+        assert_eq!(effective.temperature, Some(0.0));
+        assert_eq!(effective.max_tokens, Some(64));
+        assert_eq!(effective.enable_thinking, Some(true));
+        assert_eq!(effective.shared_prefix_hint.as_deref(), Some("dir:en->zh"));
+        assert_eq!(actor.turn_params.max_tokens, Some(256));
+        assert_eq!(actor.turn_params.enable_thinking, Some(false));
+
+        // emit_session_updated marks updated=true and carries turn_params snapshot
+        let ack = actor.emit_session_updated(42_000).unwrap();
+        assert_eq!(ack.header.kind, FrameKind::SessionReady);
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack.payload).unwrap();
+        assert_eq!(ack_json["updated"], serde_json::Value::Bool(true));
+        assert_eq!(ack_json["turn_params"]["enable_thinking"], json!(false));
+
+        // Invalid temperature / wrong field types fail closed with code 73
+        for bad in [
+            json!({ "temperature": -0.1 }),
+            json!({ "temperature": 12.5 }),
+            json!({ "enable_thinking": "false" }),
+            json!({ "max_tokens": -5 }),
+            json!({ "stop_sequences": [123] }),
+        ] {
+            let err = actor
+                .apply_session_update(bad.to_string().as_bytes())
+                .unwrap_err();
+            assert_eq!(
+                err.realtime_code(),
+                Some(RealtimeErrorCode::FrameProtocolViolation)
+            );
+        }
     }
 }
