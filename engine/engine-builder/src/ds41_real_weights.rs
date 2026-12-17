@@ -314,6 +314,9 @@ pub struct Ds41WeightProvider {
     final_norm: Mutex<Option<Arc<Vec<f32>>>>,
     final_norm_buf: Mutex<Option<Arc<Ds41WeightBuf>>>,
     lm_head: Mutex<Option<Arc<Ds41LinearWeight>>>,
+    /// Bounded LRU-cleared cache of verified embedding rows (`token_id -> BF16-decoded f32`),
+    /// avoiding repeated 4 MiB Merkle shard re-hashes on `TVQPACK` & DSpark noise tokens.
+    embed_row_cache: Mutex<HashMap<u32, Arc<Vec<f32>>>>,
     /// Optional automatic on-load IH-4 SWAR mixed-precision policy `(routed_w13, routed_w2, dense, group_size)`
     /// set by [`Self::requantize_cached_to_ih4_mixed`] so newly loaded experts/layers never regress to MXFP4/FP8!
     auto_ih4_policy: Mutex<Option<(Ih4Rate, Ih4Rate, Ih4Rate, usize)>>,
@@ -423,6 +426,7 @@ impl Ds41WeightProvider {
             final_norm: Mutex::new(None),
             final_norm_buf: Mutex::new(None),
             lm_head: Mutex::new(None),
+            embed_row_cache: Mutex::new(HashMap::new()),
             auto_ih4_policy: Mutex::new(None),
             verified_bytes_read: Mutex::new(0),
             engram_rows_read: Mutex::new(0),
@@ -538,8 +542,16 @@ impl Ds41WeightProvider {
     }
 
     /// Reads one embedding row (`[hidden_size]` BF16 -> FP32) without loading the full table.
+    /// Caches verified rows (bounded at 16,384 entries) so repeated tokens and DSpark noise
+    /// tokens avoid redundant disk/Merkle shard reads.
     pub fn read_embed_row(&self, token_id: u32) -> CoreResult<Vec<f32>> {
         let tid = (token_id as usize).min(self.cfg.vocab_size.saturating_sub(1));
+        let key = tid as u32;
+        if let Ok(cache) = self.embed_row_cache.lock()
+            && let Some(hit) = cache.get(&key)
+        {
+            return Ok((**hit).clone());
+        }
         let dim = self.cfg.hidden_size;
         let row_bytes = (dim * 2) as u64;
         let row_off = (tid as u64) * row_bytes;
@@ -567,12 +579,12 @@ impl Ds41WeightProvider {
                 bytes
             }
             WeightStorage::Tvq(tvq) => {
-                let key = if tvq.records_by_key.contains_key("embed.weight") {
+                let key_name = if tvq.records_by_key.contains_key("embed.weight") {
                     "embed.weight"
                 } else {
                     "embed_tokens.weight"
                 };
-                let rec = tvq.records_by_key.get(key).ok_or_else(|| {
+                let rec = tvq.records_by_key.get(key_name).ok_or_else(|| {
                     CoreError::quant(
                         QuantErrorCode::ClosureIncomplete,
                         "Ds41WeightProvider::read_embed_row",
@@ -590,7 +602,14 @@ impl Ds41WeightProvider {
             }
         };
         self.record_bytes(raw.len());
-        Ok(decode_bf16_bytes_to_f32(&raw))
+        let decoded = decode_bf16_bytes_to_f32(&raw);
+        if let Ok(mut cache) = self.embed_row_cache.lock() {
+            if cache.len() >= 16_384 {
+                cache.clear();
+            }
+            cache.insert(key, Arc::new(decoded.clone()));
+        }
+        Ok(decoded)
     }
 
     fn load_f32_vec(&self, name: &str) -> CoreResult<Vec<f32>> {

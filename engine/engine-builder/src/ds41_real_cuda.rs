@@ -109,6 +109,33 @@ mod imp {
         Some(rt.batch_gemm_on_gpu(0, r, x_flat, m_tokens, round_bf16))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cuda_batch_wo_ab(
+        wo_a: &Ds41LinearWeight,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: &Ds41LinearWeight,
+        o_flat: &[f32],
+        m_tokens: usize,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return None;
+        }
+        let rt = global_cuda_ds41_runtime()?;
+        let ra = as_cuda_ref(wo_a)?;
+        if matches!(ra, CudaDs41LinearRef::Mxfp4 { .. }) {
+            return None;
+        }
+        let rb = as_cuda_ref(wo_b)?;
+        if ra.rows().saturating_mul(ra.cols()) < MIN_CUDA_ELEMS
+            || rb.rows().saturating_mul(rb.cols()) < MIN_CUDA_ELEMS
+        {
+            return None;
+        }
+        Some(rt.batch_wo_ab_on_gpu(0, ra, o_groups, o_rank, group_in, rb, o_flat, m_tokens))
+    }
+
     pub(crate) fn try_cuda_resident_moe_ep(
         x: &[f32],
         routed: &[(usize, &Ds41ExpertWeights, f32)],
@@ -207,6 +234,19 @@ mod imp {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_cuda_batch_wo_ab(
+        _wo_a: &Ds41LinearWeight,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: &Ds41LinearWeight,
+        _o_flat: &[f32],
+        _m_tokens: usize,
+    ) -> Option<CoreResult<Vec<f32>>> {
+        None
+    }
+
     pub(crate) fn try_cuda_resident_moe_ep(
         _x: &[f32],
         _routed: &[(usize, &Ds41ExpertWeights, f32)],
@@ -250,6 +290,19 @@ pub(crate) fn try_cuda_batch_gemm(
     round_bf16: bool,
 ) -> Option<CoreResult<Vec<f32>>> {
     imp::try_cuda_batch_gemm(w, x_flat, m_tokens, round_bf16)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_cuda_batch_wo_ab(
+    wo_a: &Ds41LinearWeight,
+    o_groups: usize,
+    o_rank: usize,
+    group_in: usize,
+    wo_b: &Ds41LinearWeight,
+    o_flat: &[f32],
+    m_tokens: usize,
+) -> Option<CoreResult<Vec<f32>>> {
+    imp::try_cuda_batch_wo_ab(wo_a, o_groups, o_rank, group_in, wo_b, o_flat, m_tokens)
 }
 
 pub(crate) fn try_cuda_resident_moe_ep(

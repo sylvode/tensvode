@@ -573,6 +573,259 @@ extern "C" __global__ void tv_cuda_ds41_batch_accum_add(
     uint64_t idx = (uint64_t)m * (uint64_t)dim + (uint64_t)d;
     Dst[idx] += Src[idx];
 }
+
+// Grouped block-diagonal `wo_a` FP8 Block32+UE8M0 (`[o_groups * o_rank, group_in]`) batched M=1..8.
+// Applies bit-exact `bf16(fp8 * scale)` matching `convert.py` & Apple Metal kernels.
+extern "C" __global__ void tv_cuda_ds41_batch_wo_a_fp8(
+    const uint8_t* __restrict__ Weights,
+    const uint8_t* __restrict__ Scales,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t o_groups,
+    uint32_t o_rank,
+    uint32_t group_in,
+    uint32_t m_tokens)
+{
+    uint32_t warp_in_block = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t total_rows = o_groups * o_rank;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_in_block;
+    if (row >= total_rows) return;
+
+    uint32_t g = row / o_rank;
+    uint32_t x_stride = o_groups * group_in;
+    uint32_t x_g_off = g * group_in;
+    uint32_t s_cols = (group_in + 31u) >> 5u;
+    const uint8_t* w_row = Weights + (uint64_t)row * (uint64_t)group_in;
+    const uint8_t* s_row = Scales + (uint64_t)(row >> 5u) * (uint64_t)s_cols;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if ((group_in & 127u) == 0u) {
+        const uint32_t* w_row_u32 = (const uint32_t*)w_row;
+        for (uint32_t c_base = 0u; c_base < group_in; c_base += 128u) {
+            uint32_t c0 = c_base + (lane << 2u);
+            uint32_t packed = w_row_u32[(c_base >> 2u) + lane];
+            float sc = tv_ds41_ue8m0_to_f32(s_row[c0 >> 5u]);
+            float w0 = tv_ds41_bf16_round(tv_ds41_fp8_e4m3_to_f32((uint8_t)(packed & 0xFFu)) * sc);
+            float w1 = tv_ds41_bf16_round(tv_ds41_fp8_e4m3_to_f32((uint8_t)((packed >> 8u) & 0xFFu)) * sc);
+            float w2 = tv_ds41_bf16_round(tv_ds41_fp8_e4m3_to_f32((uint8_t)((packed >> 16u) & 0xFFu)) * sc);
+            float w3 = tv_ds41_bf16_round(tv_ds41_fp8_e4m3_to_f32((uint8_t)((packed >> 24u) & 0xFFu)) * sc);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)x_stride + (uint64_t)(x_g_off + c0);
+                    acc[m] = fmaf(w0, X[xb + 0ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                    acc[m] = fmaf(w2, X[xb + 2ULL], acc[m]);
+                    acc[m] = fmaf(w3, X[xb + 3ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t blk = 0u; blk < s_cols; ++blk) {
+            uint32_t c = (blk << 5u) + lane;
+            if (c < group_in) {
+                float sc = tv_ds41_ue8m0_to_f32(s_row[blk]);
+                float w = tv_ds41_bf16_round(tv_ds41_fp8_e4m3_to_f32(w_row[c]) * sc);
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_tokens) {
+                        acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)x_stride + (uint64_t)(x_g_off + c)], acc[m]);
+                    }
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_tokens) {
+            float s = tv_ds41_warp_sum(acc[m]);
+            if (lane == 0u) {
+                Y[(uint64_t)m * (uint64_t)total_rows + (uint64_t)row] = tv_ds41_bf16_round(s);
+            }
+        }
+    }
+}
+
+// Grouped block-diagonal `wo_a` BF16 (`[o_groups * o_rank, group_in]`) batched M=1..8.
+extern "C" __global__ void tv_cuda_ds41_batch_wo_a_bf16(
+    const uint16_t* __restrict__ WeightsBf16,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t o_groups,
+    uint32_t o_rank,
+    uint32_t group_in,
+    uint32_t m_tokens)
+{
+    uint32_t warp_in_block = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t total_rows = o_groups * o_rank;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_in_block;
+    if (row >= total_rows) return;
+
+    uint32_t g = row / o_rank;
+    uint32_t x_stride = o_groups * group_in;
+    uint32_t x_g_off = g * group_in;
+    const uint16_t* w_row = WeightsBf16 + (uint64_t)row * (uint64_t)group_in;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if ((group_in & 63u) == 0u) {
+        const uint32_t* w_row_u32 = (const uint32_t*)w_row;
+        for (uint32_t c_base = 0u; c_base < group_in; c_base += 64u) {
+            uint32_t c0 = c_base + (lane << 1u);
+            uint32_t packed = w_row_u32[(c_base >> 1u) + lane];
+            float w0 = tv_ds41_bf16_to_f32((uint16_t)(packed & 0xFFFFu));
+            float w1 = tv_ds41_bf16_to_f32((uint16_t)(packed >> 16u));
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)x_stride + (uint64_t)(x_g_off + c0);
+                    acc[m] = fmaf(w0, X[xb + 0ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t c = lane; c < group_in; c += 32u) {
+            float w = tv_ds41_bf16_to_f32(w_row[c]);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens) {
+                    acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)x_stride + (uint64_t)(x_g_off + c)], acc[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_tokens) {
+            float s = tv_ds41_warp_sum(acc[m]);
+            if (lane == 0u) {
+                Y[(uint64_t)m * (uint64_t)total_rows + (uint64_t)row] = tv_ds41_bf16_round(s);
+            }
+        }
+    }
+}
+
+// Grouped block-diagonal `wo_a` Zero-LUT 4D Hadamard Butterfly IH-4 SWAR batched M=1..8.
+extern "C" __global__ void tv_cuda_ds41_batch_wo_a_ih4(
+    const uint32_t* __restrict__ SwarWords,
+    const uint16_t* __restrict__ ScalesF16,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t o_groups,
+    uint32_t o_rank,
+    uint32_t group_in,
+    uint32_t group_size,
+    uint32_t bits_per_4,
+    uint32_t words_per_row,
+    uint32_t groups_per_row,
+    uint32_t m_tokens)
+{
+    uint32_t warp_in_block = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t total_rows = o_groups * o_rank;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_in_block;
+    if (row >= total_rows) return;
+
+    uint32_t g = row / o_rank;
+    uint32_t x_stride = o_groups * group_in;
+    uint32_t x_g_off = g * group_in;
+    uint32_t quads_per_row = group_in >> 2u;
+    uint32_t quads_per_group = group_size >> 2u;
+    bool pow2_grp = (quads_per_group != 0u) && ((quads_per_group & (quads_per_group - 1u)) == 0u);
+    uint32_t grp_shift = pow2_grp ? (uint32_t)(__ffs((int32_t)quads_per_group) - 1) : 0u;
+    uint32_t code_mask = (1u << bits_per_4) - 1u;
+
+    const uint32_t* row_words = SwarWords + (uint64_t)row * (uint64_t)words_per_row;
+    const uint16_t* row_scales = ScalesF16 + (uint64_t)row * (uint64_t)groups_per_row;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (bits_per_4 == 2u) {
+        for (uint32_t q_idx = lane; q_idx < quads_per_row; q_idx += 32u) {
+            uint32_t bit_pos = q_idx << 1u;
+            uint32_t code = (row_words[bit_pos >> 5u] >> (bit_pos & 31u)) & 0x3u;
+            uint32_t g_idx = pow2_grp ? (q_idx >> grp_shift) : (q_idx / quads_per_group);
+            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[g_idx]);
+            float c0 = (float)(((int32_t)(code & 1u) * 2) - 1);
+            float c1 = (float)(((int32_t)((code >> 1u) & 1u) * 2) - 1);
+            float w0 = half_s * (c0 + c1);
+            float w1 = half_s * (c0 - c1);
+            uint32_t x_off = x_g_off + (q_idx << 2u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)x_stride + (uint64_t)x_off;
+                    acc[m] = fmaf(w0, X[xb + 0ULL] + X[xb + 2ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL] + X[xb + 3ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        uint32_t b_hi = (bits_per_4 + 2u) >> 2u;
+        uint32_t b_lo = bits_per_4 >> 2u;
+        uint32_t shift_lo = b_hi - b_lo;
+        uint32_t mask_hi = (1u << b_hi) - 1u;
+        uint32_t mask_lo = (1u << b_lo) - 1u;
+        int32_t bias_hi = 1 << (int32_t)b_hi;
+        int32_t bias_lo = 1 << (int32_t)b_lo;
+        uint32_t sh2 = b_hi * 2u;
+        uint32_t sh3 = sh2 + b_lo;
+        int32_t lo_scale = 1 << (int32_t)shift_lo;
+
+        for (uint32_t q_idx = lane; q_idx < quads_per_row; q_idx += 32u) {
+            uint32_t bit_pos = q_idx * bits_per_4;
+            uint32_t word_idx = bit_pos >> 5u;
+            uint32_t bit_off = bit_pos & 31u;
+            uint32_t raw = row_words[word_idx] >> bit_off;
+            if (bit_off + bits_per_4 > 32u) {
+                raw |= row_words[word_idx + 1u] << (32u - bit_off);
+            }
+            uint32_t code = raw & code_mask;
+            int32_t q0 = (int32_t)(code & mask_hi);
+            int32_t q1 = (int32_t)((code >> b_hi) & mask_hi);
+            int32_t q2 = (int32_t)((code >> sh2) & mask_lo);
+            int32_t q3 = (int32_t)((code >> sh3) & mask_lo);
+            float c0 = (float)((q0 * 2 + 1) - bias_hi);
+            float c1 = (float)((q1 * 2 + 1) - bias_hi);
+            float c2 = (float)(((q2 * 2 + 1) - bias_lo) * lo_scale);
+            float c3 = (float)(((q3 * 2 + 1) - bias_lo) * lo_scale);
+            float t0 = c0 + c1;
+            float t1 = c0 - c1;
+            float t2 = c2 + c3;
+            float t3 = c2 - c3;
+            uint32_t g_idx = pow2_grp ? (q_idx >> grp_shift) : (q_idx / quads_per_group);
+            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[g_idx]);
+            float w0 = half_s * (t0 + t2);
+            float w1 = half_s * (t1 + t3);
+            float w2 = half_s * (t0 - t2);
+            float w3 = half_s * (t1 - t3);
+            uint32_t x_off = x_g_off + (q_idx << 2u);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)x_stride + (uint64_t)x_off;
+                    acc[m] = fmaf(w0, X[xb + 0ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                    acc[m] = fmaf(w2, X[xb + 2ULL], acc[m]);
+                    acc[m] = fmaf(w3, X[xb + 3ULL], acc[m]);
+                }
+            }
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t m = 0u; m < 8u; ++m) {
+        if (m < m_tokens) {
+            float s = tv_ds41_warp_sum(acc[m]);
+            if (lane == 0u) {
+                Y[(uint64_t)m * (uint64_t)total_rows + (uint64_t)row] = tv_ds41_bf16_round(s);
+            }
+        }
+    }
+}
 "#;
 
 /// Kernel format discriminator for resident CUDA DS41 linear weights.
@@ -682,6 +935,9 @@ struct Ds41CudaFuncs {
     mxfp4_gemm: usize,
     bf16_gemm: usize,
     ih4_gemm: usize,
+    wo_a_fp8: usize,
+    wo_a_bf16: usize,
+    wo_a_ih4: usize,
     swiglu_mul: usize,
     zero_f32: usize,
     accum_add: usize,
@@ -1251,6 +1507,9 @@ impl CudaDs41MultiGpuRuntime {
                 mxfp4_gemm: driver.get_function(module, b"tv_cuda_ds41_batch_mxfp4_gemm\0")?,
                 bf16_gemm: driver.get_function(module, b"tv_cuda_ds41_batch_bf16_gemm\0")?,
                 ih4_gemm: driver.get_function(module, b"tv_cuda_ds41_batch_ih4_swar_gemm\0")?,
+                wo_a_fp8: driver.get_function(module, b"tv_cuda_ds41_batch_wo_a_fp8\0")?,
+                wo_a_bf16: driver.get_function(module, b"tv_cuda_ds41_batch_wo_a_bf16\0")?,
+                wo_a_ih4: driver.get_function(module, b"tv_cuda_ds41_batch_wo_a_ih4\0")?,
                 swiglu_mul: driver.get_function(module, b"tv_cuda_ds41_batch_swiglu_mul\0")?,
                 zero_f32: driver.get_function(module, b"tv_cuda_ds41_zero_f32\0")?,
                 accum_add: driver.get_function(module, b"tv_cuda_ds41_batch_accum_add\0")?,
@@ -1368,6 +1627,190 @@ impl CudaDs41MultiGpuRuntime {
         st.launch_linear(&self.driver, w, d_in, d_y, m_tokens, full_mask, round_bf16)?;
 
         let out = dtoh_f32_sync(&self.driver, d_y, m_tokens * rows, stream)?;
+        Ok(out)
+    }
+
+    /// Executes fused `act_quant(o_flat) -> grouped block-diagonal wo_a -> [act_quant] -> wo_b`
+    /// for `M = 1..=8` tokens in ONE GPU stream submission (zero intermediate host roundtrip!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_wo_ab_on_gpu(
+        &self,
+        gpu_rank: usize,
+        wo_a: CudaDs41LinearRef<'_>,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: CudaDs41LinearRef<'_>,
+        o_flat: &[f32],
+        m_tokens: usize,
+    ) -> CoreResult<Vec<f32>> {
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_wo_ab_on_gpu",
+                "m_tokens must be in 1..=8",
+            ));
+        }
+        let o_flat_len = o_groups.saturating_mul(group_in);
+        let mid_len = o_groups.saturating_mul(o_rank);
+        let dim = wo_b.rows();
+        if o_flat.len() != m_tokens * o_flat_len
+            || wo_a.rows() != mid_len
+            || wo_a.cols() != group_in
+            || wo_b.cols() != mid_len
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_wo_ab_on_gpu",
+                "wo_a/wo_b shape mismatch",
+            ));
+        }
+        if matches!(wo_a, CudaDs41LinearRef::Mxfp4 { .. }) {
+            return Err(CoreError::quant(
+                QuantErrorCode::UnknownFormat,
+                "CudaDs41MultiGpuRuntime::batch_wo_ab_on_gpu",
+                "MXFP4 wo_a is not supported",
+            ));
+        }
+        let g = gpu_rank % self.workers.len();
+        let mut st = self.workers[g].lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "CudaDs41MultiGpuRuntime::batch_wo_ab_on_gpu",
+                "CUDA worker mutex poisoned",
+            )
+        })?;
+        self.driver.set_current_context(st.ctx)?;
+        let stream = st.stream;
+        let in_bytes = o_flat.len() * 4;
+        let mid_bytes = m_tokens * mid_len * 4;
+        let out_bytes = m_tokens * dim * 4;
+
+        let d_x = st.d_x.ensure(&self.driver, stream, in_bytes)?;
+        let d_xq = st.d_xq.ensure(&self.driver, stream, in_bytes)?;
+        let d_mid = st.d_gate.ensure(&self.driver, stream, mid_bytes)?;
+        let d_mid_q = st.d_up.ensure(&self.driver, stream, mid_bytes)?;
+        let d_y = st.d_y.ensure(&self.driver, stream, out_bytes)?;
+
+        let x_view = f32_as_le_bytes_view(o_flat);
+        self.driver
+            .memcpy_htod_async(d_x, x_view.as_ref(), stream)?;
+        st.launch_act_quant(&self.driver, d_x, d_xq, o_flat_len, m_tokens)?;
+
+        let cached_a = st.weights.get_or_upload(&self.driver, stream, wo_a)?;
+        let mut p_ptr = cached_a.primary;
+        let mut a_ptr = cached_a.aux;
+        let mut xq_ptr = d_xq;
+        let mut mid_ptr = d_mid;
+        let mut og_u32 = o_groups as u32;
+        let mut or_u32 = o_rank as u32;
+        let mut gi_u32 = group_in as u32;
+        let mut m_u32 = m_tokens as u32;
+        let grid_x = (mid_len as u32).div_ceil(4).max(1);
+        match wo_a {
+            CudaDs41LinearRef::Fp8Block32 { .. } => {
+                let mut params: [*mut c_void; 8] = [
+                    (&raw mut p_ptr).cast(),
+                    (&raw mut a_ptr).cast(),
+                    (&raw mut xq_ptr).cast(),
+                    (&raw mut mid_ptr).cast(),
+                    (&raw mut og_u32).cast(),
+                    (&raw mut or_u32).cast(),
+                    (&raw mut gi_u32).cast(),
+                    (&raw mut m_u32).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        st.funcs.wo_a_fp8,
+                        [grid_x, 1, 1],
+                        [128, 1, 1],
+                        0,
+                        stream,
+                        &mut params,
+                    )?;
+                }
+            }
+            CudaDs41LinearRef::Bf16 { .. } => {
+                let mut params: [*mut c_void; 7] = [
+                    (&raw mut p_ptr).cast(),
+                    (&raw mut xq_ptr).cast(),
+                    (&raw mut mid_ptr).cast(),
+                    (&raw mut og_u32).cast(),
+                    (&raw mut or_u32).cast(),
+                    (&raw mut gi_u32).cast(),
+                    (&raw mut m_u32).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        st.funcs.wo_a_bf16,
+                        [grid_x, 1, 1],
+                        [128, 1, 1],
+                        0,
+                        stream,
+                        &mut params,
+                    )?;
+                }
+            }
+            CudaDs41LinearRef::Ih4Swar {
+                group_size,
+                bits_per_4,
+                ..
+            } => {
+                let mut gs = group_size as u32;
+                let mut b4 = u32::from(bits_per_4);
+                let quads_per_row = group_in / 4;
+                let mut words_per_row =
+                    (quads_per_row * usize::from(bits_per_4)).div_ceil(32) as u32;
+                let mut groups_per_row = group_in.div_ceil(group_size) as u32;
+                let mut params: [*mut c_void; 12] = [
+                    (&raw mut p_ptr).cast(),
+                    (&raw mut a_ptr).cast(),
+                    (&raw mut xq_ptr).cast(),
+                    (&raw mut mid_ptr).cast(),
+                    (&raw mut og_u32).cast(),
+                    (&raw mut or_u32).cast(),
+                    (&raw mut gi_u32).cast(),
+                    (&raw mut gs).cast(),
+                    (&raw mut b4).cast(),
+                    (&raw mut words_per_row).cast(),
+                    (&raw mut groups_per_row).cast(),
+                    (&raw mut m_u32).cast(),
+                ];
+                unsafe {
+                    self.driver.launch_kernel_raw(
+                        st.funcs.wo_a_ih4,
+                        [grid_x, 1, 1],
+                        [128, 1, 1],
+                        0,
+                        stream,
+                        &mut params,
+                    )?;
+                }
+            }
+            CudaDs41LinearRef::Mxfp4 { .. } => unreachable!(),
+        }
+
+        let d_b_in = if wo_b.needs_fp8_act_quant() {
+            st.launch_act_quant(&self.driver, d_mid, d_mid_q, mid_len, m_tokens)?;
+            d_mid_q
+        } else {
+            d_mid
+        };
+        let full_mask = if m_tokens >= 8 {
+            0xFF_u32
+        } else {
+            (1_u32 << m_tokens) - 1
+        };
+        st.launch_linear(&self.driver, wo_b, d_b_in, d_y, m_tokens, full_mask, true)?;
+        let out = dtoh_f32_sync(&self.driver, d_y, m_tokens * dim, stream)?;
+        if wo_a.cache_id() == 0 {
+            if cached_a.primary != 0 {
+                let _ = self.driver.free_device_bytes(cached_a.primary);
+            }
+            if cached_a.aux != 0 {
+                let _ = self.driver.free_device_bytes(cached_a.aux);
+            }
+        }
         Ok(out)
     }
 
@@ -1702,6 +2145,9 @@ mod tests {
             "tv_cuda_ds41_batch_mxfp4_gemm",
             "tv_cuda_ds41_batch_bf16_gemm",
             "tv_cuda_ds41_batch_ih4_swar_gemm",
+            "tv_cuda_ds41_batch_wo_a_fp8",
+            "tv_cuda_ds41_batch_wo_a_bf16",
+            "tv_cuda_ds41_batch_wo_a_ih4",
             "tv_cuda_ds41_batch_swiglu_mul",
             "tv_cuda_ds41_zero_f32",
             "tv_cuda_ds41_batch_accum_add",
@@ -1863,6 +2309,199 @@ mod tests {
         assert_eq!(y_fp8.len(), m * rows);
         assert!(y_fp8.iter().all(|v| v.is_finite()));
         eprintln!("LIVE_CUDA_DS41_FP8_BLOCK32_PASS: finite_elems={}", y_fp8.len());
+
+        // 1d. Fused grouped block-diagonal `batch_wo_ab_on_gpu` parity (BF16, FP8 Block32, IH-4 SWAR)!
+        {
+            let og = 4_usize;
+            let orank = 64_usize;
+            let gin = 256_usize; // multiple of 128 -> exercises coalesced uint32_t FP8/BF16 paths!
+            let mid_len = og * orank;
+            let dim_wo = 128_usize;
+            let o_flat_len = og * gin;
+            // Choose exact power-of-2 inputs so act_quant_fp8_ue8m0 is an exact identity for parity!
+            let mut o_flat_wo = vec![0.0_f32; m * o_flat_len];
+            for (i, v) in o_flat_wo.iter_mut().enumerate() {
+                *v = if ((i * 13 + 7) & 1) == 0 { 0.25 } else { -0.25 };
+            }
+            // Shared BF16 wo_b (`[dim_wo, mid_len]`).
+            let mut wob_bytes = Vec::with_capacity(dim_wo * mid_len * 2);
+            let mut wob_f32 = vec![0.0_f32; dim_wo * mid_len];
+            for r in 0..dim_wo {
+                for c in 0..mid_len {
+                    let v = bf16_round_f32((((r * 7 + c * 3) % 17) as f32 - 8.0) * 0.015625);
+                    wob_f32[r * mid_len + c] = v;
+                    let bits = (v.to_bits() >> 16) as u16;
+                    wob_bytes.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let wob_ref = CudaDs41LinearRef::Bf16 {
+                id: 930_000,
+                data: &wob_bytes,
+                rows: dim_wo,
+                cols: mid_len,
+            };
+
+            // (i) BF16 wo_a -> BF16 wo_b
+            let mut woa_bf16_bytes = Vec::with_capacity(mid_len * gin * 2);
+            let mut woa_bf16_f32 = vec![0.0_f32; mid_len * gin];
+            for r in 0..mid_len {
+                for c in 0..gin {
+                    let v = bf16_round_f32((((r * 11 + c * 5) % 19) as f32 - 9.0) * 0.015625);
+                    woa_bf16_f32[r * gin + c] = v;
+                    let bits = (v.to_bits() >> 16) as u16;
+                    woa_bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+                }
+            }
+            let woa_bf16_ref = CudaDs41LinearRef::Bf16 {
+                id: 930_001,
+                data: &woa_bf16_bytes,
+                rows: mid_len,
+                cols: gin,
+            };
+            let y_wo_bf16 =
+                rt_all.batch_wo_ab_on_gpu(0, woa_bf16_ref, og, orank, gin, wob_ref, &o_flat_wo, m)?;
+            let mut max_wo_bf16 = 0.0_f32;
+            for t in 0..m {
+                let mut mid_cpu = vec![0.0_f32; mid_len];
+                for g in 0..og {
+                    for r in 0..orank {
+                        let row = g * orank + r;
+                        let mut acc = 0.0_f32;
+                        for c in 0..gin {
+                            acc += woa_bf16_f32[row * gin + c]
+                                * o_flat_wo[t * o_flat_len + g * gin + c];
+                        }
+                        mid_cpu[row] = bf16_round_f32(acc);
+                    }
+                }
+                for d in 0..dim_wo {
+                    let mut acc = 0.0_f32;
+                    for c in 0..mid_len {
+                        acc += wob_f32[d * mid_len + c] * mid_cpu[c];
+                    }
+                    let cpu = bf16_round_f32(acc);
+                    max_wo_bf16 = max_wo_bf16.max((y_wo_bf16[t * dim_wo + d] - cpu).abs());
+                }
+            }
+            assert!(
+                max_wo_bf16 < 1e-2,
+                "CUDA DS41 batch_wo_ab BF16 drift too high: {max_wo_bf16}"
+            );
+
+            // (ii) FP8 Block32 wo_a (`1.0 * 2^-4 = 0.0625`) -> BF16 wo_b
+            let woa_fp8_w = vec![0x38_u8; mid_len * gin];
+            let woa_fp8_s = vec![123_u8; mid_len.div_ceil(32) * gin.div_ceil(32)];
+            let woa_fp8_ref = CudaDs41LinearRef::Fp8Block32 {
+                id: 930_002,
+                weights: &woa_fp8_w,
+                scales: &woa_fp8_s,
+                rows: mid_len,
+                cols: gin,
+            };
+            let y_wo_fp8 =
+                rt_all.batch_wo_ab_on_gpu(0, woa_fp8_ref, og, orank, gin, wob_ref, &o_flat_wo, m)?;
+            let mut max_wo_fp8 = 0.0_f32;
+            for t in 0..m {
+                let mut mid_cpu = vec![0.0_f32; mid_len];
+                for g in 0..og {
+                    let mut group_sum = 0.0_f32;
+                    for c in 0..gin {
+                        group_sum += 0.0625_f32 * o_flat_wo[t * o_flat_len + g * gin + c];
+                    }
+                    let v = bf16_round_f32(group_sum);
+                    for r in 0..orank {
+                        mid_cpu[g * orank + r] = v;
+                    }
+                }
+                for d in 0..dim_wo {
+                    let mut acc = 0.0_f32;
+                    for c in 0..mid_len {
+                        acc += wob_f32[d * mid_len + c] * mid_cpu[c];
+                    }
+                    let cpu = bf16_round_f32(acc);
+                    max_wo_fp8 = max_wo_fp8.max((y_wo_fp8[t * dim_wo + d] - cpu).abs());
+                }
+            }
+            assert!(
+                max_wo_fp8 < 1e-2,
+                "CUDA DS41 batch_wo_ab FP8 Block32 drift too high: {max_wo_fp8}"
+            );
+
+            // (iii) IH-4 SWAR (`b4 = 4` -> 1.0 bpw) wo_a -> BF16 wo_b
+            let gs_wo = 128_usize;
+            let qpr_wo = gin / 4;
+            let wpr_wo = (qpr_wo * 4).div_ceil(32);
+            let gpr_wo = gin / gs_wo;
+            let mut woa_ih4_words = vec![0_u32; mid_len * wpr_wo];
+            for (i, w) in woa_ih4_words.iter_mut().enumerate() {
+                *w = ((i as u32).wrapping_mul(1_664_525)) ^ 0x3C6E_F35F;
+            }
+            let woa_ih4_scales = vec![0x2C00_u16; mid_len * gpr_wo]; // 0.0625
+            let woa_ih4_wbytes: Vec<u8> = woa_ih4_words
+                .iter()
+                .flat_map(|w| w.to_le_bytes())
+                .collect();
+            let woa_ih4_sbytes: Vec<u8> = woa_ih4_scales
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect();
+            let woa_ih4_ref = CudaDs41LinearRef::Ih4Swar {
+                id: 930_003,
+                swar_words_bytes: &woa_ih4_wbytes,
+                scales_bytes: &woa_ih4_sbytes,
+                rows: mid_len,
+                cols: gin,
+                group_size: gs_wo,
+                bits_per_4: 4,
+            };
+            let y_wo_ih4 =
+                rt_all.batch_wo_ab_on_gpu(0, woa_ih4_ref, og, orank, gin, wob_ref, &o_flat_wo, m)?;
+            let mut max_wo_ih4 = 0.0_f32;
+            for t in 0..m {
+                let mut mid_cpu = vec![0.0_f32; mid_len];
+                for g in 0..og {
+                    for r in 0..orank {
+                        let row = g * orank + r;
+                        let rw = &woa_ih4_words[row * wpr_wo..(row + 1) * wpr_wo];
+                        let mut acc = 0.0_f32;
+                        for q in 0..qpr_wo {
+                            let bp = q * 4;
+                            let code = (rw[bp >> 5] >> (bp & 31)) & 0xF;
+                            let c0 = (((code & 1) as i32) * 2 - 1) as f32;
+                            let c1 = ((((code >> 1) & 1) as i32) * 2 - 1) as f32;
+                            let c2 = ((((code >> 2) & 1) as i32) * 2 - 1) as f32;
+                            let c3 = ((((code >> 3) & 1) as i32) * 2 - 1) as f32;
+                            let t0 = c0 + c1;
+                            let t1 = c0 - c1;
+                            let t2 = c2 + c3;
+                            let t3 = c2 - c3;
+                            let hs = 0.5_f32 * 0.0625_f32;
+                            let xb = t * o_flat_len + g * gin + q * 4;
+                            acc += hs * (t0 + t2) * o_flat_wo[xb];
+                            acc += hs * (t1 + t3) * o_flat_wo[xb + 1];
+                            acc += hs * (t0 - t2) * o_flat_wo[xb + 2];
+                            acc += hs * (t1 - t3) * o_flat_wo[xb + 3];
+                        }
+                        mid_cpu[row] = bf16_round_f32(acc);
+                    }
+                }
+                for d in 0..dim_wo {
+                    let mut acc = 0.0_f32;
+                    for c in 0..mid_len {
+                        acc += wob_f32[d * mid_len + c] * mid_cpu[c];
+                    }
+                    let cpu = bf16_round_f32(acc);
+                    max_wo_ih4 = max_wo_ih4.max((y_wo_ih4[t * dim_wo + d] - cpu).abs());
+                }
+            }
+            assert!(
+                max_wo_ih4 < 1e-2,
+                "CUDA DS41 batch_wo_ab IH-4 drift too high: {max_wo_ih4}"
+            );
+            eprintln!(
+                "LIVE_CUDA_DS41_BATCH_WO_AB_PASS: bf16_diff={max_wo_bf16:.3e} fp8_diff={max_wo_fp8:.3e} ih4_diff={max_wo_ih4:.3e}"
+            );
+        }
 
         // 2. Multi-GPU EP MoE Parity (1 GPU vs N GPUs must match bit-exact / < 1e-2) + Throughput!
         let dim = 2048_usize;

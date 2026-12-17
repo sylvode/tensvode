@@ -25,8 +25,8 @@ use tensvode_quant_ops::{
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
 use crate::ds41_real_cuda::{
-    cuda_ds41_gpu_count, try_cuda_batch_gemm, try_cuda_batch_moe_dedup_ep, try_cuda_resident_gemv,
-    try_cuda_resident_moe_ep,
+    cuda_ds41_gpu_count, try_cuda_batch_gemm, try_cuda_batch_moe_dedup_ep, try_cuda_batch_wo_ab,
+    try_cuda_resident_gemv, try_cuda_resident_moe_ep,
 };
 use crate::ds41_real_metal::{
     DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe, Ds41WeightBuf, try_metal_batch_gemm,
@@ -3352,7 +3352,8 @@ impl Ds41RealEngine {
             .get(&layer_id)
             .map_or(&[][..], Ds41WeightBuf::as_f32_slice);
         let scale = (hd as f64).sqrt().recip();
-        let mut outputs = Vec::with_capacity(seqlen);
+        let o_flat_len = n_heads * hd;
+        let mut o_flats_all = vec![0.0_f32; seqlen * o_flat_len];
 
         for t in 0..seqlen {
             // Gather ONLY the `<= topk` selected compressed KV vectors for token `t` (O(1) at 1M!).
@@ -3409,7 +3410,7 @@ impl Ds41RealEngine {
                 }
             }
 
-            let mut o_flat = vec![0.0_f32; n_heads * hd];
+            let o_flat = &mut o_flats_all[t * o_flat_len..(t + 1) * o_flat_len];
             let q_t = qs[t].as_slice();
             let sink = lw.attn_sink.as_slice();
             let sc_t = rope_sincos[t].as_slice();
@@ -3468,20 +3469,45 @@ impl Ds41RealEngine {
                     }
                 });
             } else {
-                run_head_range(0, &mut o_flat);
+                run_head_range(0, o_flat);
             }
+        }
 
-            // `act_quant(o, 32, ue8m0) -> grouped wo_a -> wo_b` in 1 fused Metal command buffer!
-            let attn_out = if let Some(res) =
-                try_metal_resident_wo_ab(&lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, &o_flat)
-            {
-                res?
+        // Fused `act_quant(o, 32, ue8m0) -> grouped wo_a -> wo_b`:
+        // - NVIDIA CUDA: batched `M <= 8` chunks in 1 GPU stream submission (moves 1.34B/step off CPU!)
+        // - Apple Metal fallback (`seqlen > 8` prefill): 1 fused Metal command buffer per token
+        // - Pure CPU fallback: `act_quant + cpu_wo_a_grouped + linear_vec`
+        let dim = self.cfg.hidden_size;
+        let mut outputs = Vec::with_capacity(seqlen);
+        let mut t0 = 0_usize;
+        while t0 < seqlen {
+            let chunk_m = (seqlen - t0).min(DS41_VERIFY_MAX_BATCH);
+            let o_chunk = &o_flats_all[t0 * o_flat_len..(t0 + chunk_m) * o_flat_len];
+            if let Some(res) = try_cuda_batch_wo_ab(
+                &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, o_chunk, chunk_m,
+            ) {
+                let y_flat = res?;
+                for i in 0..chunk_m {
+                    outputs.push(y_flat[i * dim..(i + 1) * dim].to_vec());
+                }
             } else {
-                act_quant_fp8_ue8m0_inplace(&mut o_flat);
-                let proj_o = cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, &o_flat)?;
-                linear_vec(&proj_o, &lw.wo_b, true)?
-            };
-            outputs.push(attn_out);
+                for i in 0..chunk_m {
+                    let o_slice =
+                        &mut o_flats_all[(t0 + i) * o_flat_len..(t0 + i + 1) * o_flat_len];
+                    let attn_out = if let Some(res) = try_metal_resident_wo_ab(
+                        &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, o_slice,
+                    ) {
+                        res?
+                    } else {
+                        act_quant_fp8_ue8m0_inplace(o_slice);
+                        let proj_o =
+                            cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, o_slice)?;
+                        linear_vec(&proj_o, &lw.wo_b, true)?
+                    };
+                    outputs.push(attn_out);
+                }
+            }
+            t0 += chunk_m;
         }
 
         // Commit `win_kvs_new` into `window_kv` AFTER CPU causal attention for `start_pos > 0 && seqlen > 1`.

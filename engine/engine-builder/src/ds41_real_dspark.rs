@@ -21,6 +21,7 @@ use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_quant_ops::{DS41_INIT_PRE_MIX, ds_hc_compute_coeffs_validated, hc_post_comb, hc_pre};
 
+use crate::ds41_real_cuda::try_cuda_batch_wo_ab;
 use crate::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, act_quant_fp8_ue8m0_inplace, apply_rotary_emb_tail_sincos,
     bf16_round, cpu_wo_a_grouped, linear_batch_group_vecs, linear_batch_vecs, linear_vec,
@@ -367,9 +368,10 @@ impl Ds41RealEngine {
                     active_keys.push(kv.as_slice());
                 }
                 let sink = lw.attn_sink.as_slice();
-                let mut outs = Vec::with_capacity(block_size);
+                let o_flat_len = n_heads * hd;
+                let mut o_flats_all = vec![0.0_f32; block_size * o_flat_len];
                 for t in 0..block_size {
-                    let mut o_flat = vec![0.0_f32; n_heads * hd];
+                    let o_flat = &mut o_flats_all[t * o_flat_len..(t + 1) * o_flat_len];
                     let q_t = qs[t].as_slice();
                     let sc_t = draft_sincos[t].as_slice();
                     let run_heads = |h_start: usize, out_slice: &mut [f32]| {
@@ -422,19 +424,41 @@ impl Ds41RealEngine {
                             }
                         });
                     } else {
-                        run_heads(0, &mut o_flat);
+                        run_heads(0, o_flat);
                     }
+                }
 
-                    let attn_out = if let Some(res) = try_metal_resident_wo_ab(
-                        &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, &o_flat,
-                    ) {
-                        res?
-                    } else {
-                        act_quant_fp8_ue8m0_inplace(&mut o_flat);
-                        let proj_o = cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, &o_flat)?;
-                        linear_vec(&proj_o, &lw.wo_b, true)?
-                    };
-                    outs.push(attn_out);
+                // Fused batched `wo_a -> wo_b` across all `block_size` draft tokens on CUDA GPU,
+                // or per-token Metal / CPU fallback.
+                let mut outs = Vec::with_capacity(block_size);
+                if let Some(res) = try_cuda_batch_wo_ab(
+                    &lw.wo_a,
+                    o_groups,
+                    o_rank,
+                    group_in,
+                    &lw.wo_b,
+                    &o_flats_all,
+                    block_size,
+                ) {
+                    let y_flat = res?;
+                    for t in 0..block_size {
+                        outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+                    }
+                } else {
+                    for t in 0..block_size {
+                        let o_slice = &mut o_flats_all[t * o_flat_len..(t + 1) * o_flat_len];
+                        let attn_out = if let Some(res) = try_metal_resident_wo_ab(
+                            &lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, o_slice,
+                        ) {
+                            res?
+                        } else {
+                            act_quant_fp8_ue8m0_inplace(o_slice);
+                            let proj_o =
+                                cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, o_slice)?;
+                            linear_vec(&proj_o, &lw.wo_b, true)?
+                        };
+                        outs.push(attn_out);
+                    }
                 }
                 outs
             };
