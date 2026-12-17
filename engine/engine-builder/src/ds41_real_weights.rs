@@ -14,6 +14,7 @@ use std::fs::File;
 #[cfg(not(unix))]
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
@@ -22,10 +23,11 @@ use tensvode_quant_ops::{
     fp8_e4m3_to_f32, ue8m0_to_f32,
 };
 use tensvode_quant_pack::{
-    ENGRAM_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES, SegmentRecord, VerifiedPackageHandle,
+    ENGRAM_ROW_BYTES, EngramLockFreeVerifier, SegmentRecord, VerifiedPackageHandle,
 };
 
 use crate::artifact_tvqpack_binder::default_tvqpack_capabilities;
+use crate::ds41_engram_io::{DirectIoEngramFile, read_engram_rows_direct_16k};
 use crate::ds41_real_config::Ds41RealConfig;
 pub use crate::ds41_real_metal::Ds41WeightBuf;
 use crate::ds41_real_metal::recommended_expert_cache_bytes;
@@ -242,10 +244,16 @@ struct HfBackendState {
     tensors: HashMap<String, IndexedSafeTensor>,
     engram_tables: BTreeMap<u32, (PathBuf, u64, PathBuf, u64, u64)>,
     open_files: Mutex<HashMap<PathBuf, Arc<File>>>,
+    /// Dedicated 16 KiB Direct-I/O handles (`F_NOCACHE` on macOS, `O_DIRECT` on Linux) for the
+    /// 203 GB `00047`/`00048` Engram shards so random SSD reads never pollute GPU/UMA caches.
+    engram_direct_files: Mutex<HashMap<PathBuf, Arc<DirectIoEngramFile>>>,
 }
 
 struct TvqBackendState {
     handle: Mutex<VerifiedPackageHandle>,
+    /// Immutable lock-free Merkle verifiers cached per Engram layer (`L1`, `L14`) so Phase A
+    /// background SSD reads + BLAKE3 verification run completely outside `handle.lock()`.
+    engram_verifiers: BTreeMap<u32, EngramLockFreeVerifier>,
     catalog: HashMap<String, TvqTensorCatalogEntry>,
     records_by_key: HashMap<String, SegmentRecord>,
 }
@@ -320,8 +328,8 @@ pub struct Ds41WeightProvider {
     /// Optional automatic on-load IH-4 SWAR mixed-precision policy `(routed_w13, routed_w2, dense, group_size)`
     /// set by [`Self::requantize_cached_to_ih4_mixed`] so newly loaded experts/layers never regress to MXFP4/FP8!
     auto_ih4_policy: Mutex<Option<(Ih4Rate, Ih4Rate, Ih4Rate, usize)>>,
-    verified_bytes_read: Mutex<usize>,
-    engram_rows_read: Mutex<usize>,
+    verified_bytes_read: AtomicUsize,
+    engram_rows_read: AtomicUsize,
 }
 
 impl Ds41WeightProvider {
@@ -358,6 +366,7 @@ impl Ds41WeightProvider {
                 tensors,
                 engram_tables,
                 open_files: Mutex::new(HashMap::new()),
+                engram_direct_files: Mutex::new(HashMap::new()),
             })),
             cfg,
         ))
@@ -393,9 +402,22 @@ impl Ds41WeightProvider {
         for rec in records {
             records_by_key.insert(rec.param_key_id.clone(), rec);
         }
+        let mut engram_verifiers = BTreeMap::new();
+        let eng_layer_ids: Vec<u32> = handle
+            .manifest()
+            .engram_page_tables
+            .iter()
+            .map(|t| t.layer_id)
+            .collect();
+        for lid in eng_layer_ids {
+            if let Ok(v) = handle.engram_lockfree_verifier(lid) {
+                engram_verifiers.insert(lid, v);
+            }
+        }
         Ok(Some(Self::from_storage(
             WeightStorage::Tvq(Box::new(TvqBackendState {
                 handle: Mutex::new(handle),
+                engram_verifiers,
                 catalog,
                 records_by_key,
             })),
@@ -428,8 +450,8 @@ impl Ds41WeightProvider {
             lm_head: Mutex::new(None),
             embed_row_cache: Mutex::new(HashMap::new()),
             auto_ih4_policy: Mutex::new(None),
-            verified_bytes_read: Mutex::new(0),
-            engram_rows_read: Mutex::new(0),
+            verified_bytes_read: AtomicUsize::new(0),
+            engram_rows_read: AtomicUsize::new(0),
         }
     }
 
@@ -440,15 +462,14 @@ impl Ds41WeightProvider {
 
     #[must_use]
     pub fn stats(&self) -> (usize, usize) {
-        let wb = self.verified_bytes_read.lock().map(|g| *g).unwrap_or(0);
-        let er = self.engram_rows_read.lock().map(|g| *g).unwrap_or(0);
-        (wb, er)
+        (
+            self.verified_bytes_read.load(Ordering::Relaxed),
+            self.engram_rows_read.load(Ordering::Relaxed),
+        )
     }
 
     fn record_bytes(&self, n: usize) {
-        if let Ok(mut g) = self.verified_bytes_read.lock() {
-            *g = g.saturating_add(n);
-        }
+        self.verified_bytes_read.fetch_add(n, Ordering::Relaxed);
     }
 
     pub(crate) fn has_tensor(&self, name: &str) -> bool {
@@ -1122,8 +1143,10 @@ impl Ds41WeightProvider {
             .collect()
     }
 
-    /// Gathers and dequantizes Engram rows `[row_ids.len(), 256]` directly from SSD
-    /// (`R0`: O(1) `pread` of 256 B weight + 8 B scale; `R1`+: small-page Merkle-verified gather).
+    /// Gathers and dequantizes Engram rows `[row_ids.len(), 256]` directly from SSD:
+    /// - `R0`: 16 KiB aligned Direct-I/O (`F_NOCACHE` / `O_DIRECT`) page-coalesced reads on `00047`/`00048`.
+    /// - `R1`+: lock-free Phase A small-page BLAKE3 Merkle verification outside `tvq.handle.lock()`.
+    ///
     /// Returns BF16-rounded FP32 values matching `ParallelEngramEmbedding.forward`.
     pub fn gather_engram_rows(&self, layer_id: usize, row_ids: &[u64]) -> CoreResult<Vec<f32>> {
         let lid = layer_id as u32;
@@ -1135,51 +1158,47 @@ impl Ds41WeightProvider {
                 else {
                     return Ok(out);
                 };
-                let mut w_raw = [0_u8; ENGRAM_WEIGHT_ROW_BYTES as usize];
-                let mut s_raw = [0_u8; 8];
-                for (i, &rid) in row_ids.iter().enumerate() {
-                    let safe_rid = rid % (*row_count).max(1);
-                    hf_read_exact_at_into(
-                        &hf.open_files,
-                        w_path,
-                        w_off + safe_rid * ENGRAM_WEIGHT_ROW_BYTES,
-                        &mut w_raw,
-                    )?;
-                    hf_read_exact_at_into(
-                        &hf.open_files,
-                        s_path,
-                        s_off + safe_rid * 8,
-                        &mut s_raw,
-                    )?;
-                    self.record_bytes(w_raw.len() + s_raw.len());
-                    dequant_engram_row_256(
-                        &w_raw,
-                        &s_raw,
-                        &mut out[i * head_dim..(i + 1) * head_dim],
-                    );
-                }
-            }
-            WeightStorage::Tvq(tvq) => {
-                let gathered = {
-                    let h = tvq.handle.lock().map_err(|_| {
+                let (w_file, s_file) = {
+                    let mut map = hf.engram_direct_files.lock().map_err(|_| {
                         CoreError::quant(
                             QuantErrorCode::SnapshotLeaseConflict,
                             "Ds41WeightProvider::gather_engram_rows",
-                            "TVQPACK handle lock poisoned",
+                            "Direct-I/O file cache lock poisoned",
                         )
                     })?;
-                    let Some(tbl) = h
-                        .manifest()
-                        .engram_page_tables
-                        .iter()
-                        .find(|t| t.layer_id == lid)
-                    else {
-                        return Ok(out);
+                    let wf = if let Some(f) = map.get(w_path) {
+                        Arc::clone(f)
+                    } else {
+                        let f = Arc::new(DirectIoEngramFile::open(w_path)?);
+                        map.insert(w_path.clone(), Arc::clone(&f));
+                        f
                     };
-                    let safe_ids: Vec<u64> =
-                        row_ids.iter().map(|&r| r % tbl.row_count.max(1)).collect();
-                    h.gather_verified_engram_rows(lid, &safe_ids)?
+                    let sf = if let Some(f) = map.get(s_path) {
+                        Arc::clone(f)
+                    } else {
+                        let f = Arc::new(DirectIoEngramFile::open(s_path)?);
+                        map.insert(s_path.clone(), Arc::clone(&f));
+                        f
+                    };
+                    (wf, sf)
                 };
+                // 16 KiB Direct-I/O coalesced gather executes 100% outside any provider mutex.
+                let (gathered_f32, logical_bytes, _pages) = read_engram_rows_direct_16k(
+                    &w_file, *w_off, &s_file, *s_off, *row_count, row_ids, head_dim,
+                )?;
+                self.record_bytes(logical_bytes);
+                out = gathered_f32;
+            }
+            WeightStorage::Tvq(tvq) => {
+                let Some(verifier) = tvq.engram_verifiers.get(&lid) else {
+                    return Ok(out);
+                };
+                let safe_ids: Vec<u64> = row_ids
+                    .iter()
+                    .map(|&r| r % verifier.row_count().max(1))
+                    .collect();
+                // Lock-free Phase A SSD read + BLAKE3 Merkle verification (ZERO handle mutex held!).
+                let gathered = verifier.gather_verified_rows(&safe_ids)?;
                 self.record_bytes(gathered.rows.len());
                 let row_b = ENGRAM_ROW_BYTES as usize;
                 for (i, _) in row_ids.iter().enumerate() {
@@ -1192,9 +1211,8 @@ impl Ds41WeightProvider {
                 }
             }
         }
-        if let Ok(mut g) = self.engram_rows_read.lock() {
-            *g = g.saturating_add(row_ids.len());
-        }
+        self.engram_rows_read
+            .fetch_add(row_ids.len(), Ordering::Relaxed);
         Ok(out)
     }
 

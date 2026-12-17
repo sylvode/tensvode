@@ -27,6 +27,14 @@ fn build_synthetic_gemma4_gguf() -> Vec<u8> {
 }
 
 fn build_synthetic_gemma4_gguf_with(ffn_per_layer: Option<&[usize]>, n_kvh: usize) -> Vec<u8> {
+    build_synthetic_gemma4_gguf_custom(ffn_per_layer, n_kvh, None)
+}
+
+fn build_synthetic_gemma4_gguf_custom(
+    ffn_per_layer: Option<&[usize]>,
+    n_kvh: usize,
+    custom_vocab: Option<(Vec<String>, Vec<i32>)>,
+) -> Vec<u8> {
     let (vocab, hidden, ffn_default, layers, shared_kv) = (64, 32, 64, 4, 2);
     let (n_qh, hd_swa, hd_glob, window, ple_dim) = (4, 16, 32, 4, 16);
     let is_swa = [true, false, true, false];
@@ -35,33 +43,40 @@ fn build_synthetic_gemma4_gguf_with(ffn_per_layer: Option<&[usize]>, n_kvh: usiz
         .map(|s| s.to_vec())
         .unwrap_or_else(|| vec![ffn_default; layers]);
 
-    let mut tokens: Vec<String> = Vec::with_capacity(vocab);
-    let mut token_types: Vec<i32> = Vec::with_capacity(vocab);
-    tokens.push("<pad>".to_string());
-    token_types.push(3);
-    tokens.push("<eos>".to_string());
-    token_types.push(3);
-    tokens.push("<bos>".to_string());
-    token_types.push(3);
-    tokens.push("<unk>".to_string());
-    token_types.push(2);
-    tokens.push("<|turn>".to_string());
-    token_types.push(3);
-    tokens.push("<turn|>".to_string());
-    token_types.push(3);
-    tokens.push("\n".to_string());
-    token_types.push(1);
-    for b in b'a'..=b'z' {
-        tokens.push((b as char).to_string());
+    let (tokens, token_types) = if let Some((t, ty)) = custom_vocab {
+        assert_eq!(t.len(), vocab);
+        assert_eq!(ty.len(), vocab);
+        (t, ty)
+    } else {
+        let mut tokens: Vec<String> = Vec::with_capacity(vocab);
+        let mut token_types: Vec<i32> = Vec::with_capacity(vocab);
+        tokens.push("<pad>".to_string());
+        token_types.push(3);
+        tokens.push("<eos>".to_string());
+        token_types.push(3);
+        tokens.push("<bos>".to_string());
+        token_types.push(3);
+        tokens.push("<unk>".to_string());
+        token_types.push(2);
+        tokens.push("<|turn>".to_string());
+        token_types.push(3);
+        tokens.push("<turn|>".to_string());
+        token_types.push(3);
+        tokens.push("\n".to_string());
         token_types.push(1);
-    }
-    tokens.push("\u{2581}".to_string());
-    token_types.push(1);
-    while tokens.len() < vocab {
-        let idx = tokens.len();
-        tokens.push(format!("<0x{idx:02X}>"));
-        token_types.push(6);
-    }
+        for b in b'a'..=b'z' {
+            tokens.push((b as char).to_string());
+            token_types.push(1);
+        }
+        tokens.push("\u{2581}".to_string());
+        token_types.push(1);
+        while tokens.len() < vocab {
+            let idx = tokens.len();
+            tokens.push(format!("<0x{idx:02X}>"));
+            token_types.push(6);
+        }
+        (tokens, token_types)
+    };
 
     let mut w = GgufV3Writer::new();
     w.add_metadata("general.architecture", GgufValue::Str("gemma4".to_string()));
@@ -1000,4 +1015,141 @@ fn qwen3_cpu_and_metal_parity_with_non_square_q_proj_and_hunyuan_extra_template(
             .generated_tokens
     );
     let _ = std::fs::remove_file(&q3_path);
+}
+
+#[test]
+fn gemma4_json_schema_fsm_enforces_valid_json_and_fails_closed() {
+    let mut tokens: Vec<String> = Vec::with_capacity(64);
+    let mut token_types: Vec<i32> = Vec::with_capacity(64);
+    for (tok, ty) in [
+        ("<pad>", 3),
+        ("<eos>", 3),
+        ("<bos>", 3),
+        ("<unk>", 2),
+        ("<|turn>", 3),
+        ("<turn|>", 3),
+        ("hello", 1),
+        ("world", 1),
+        ("{", 1),
+        ("}", 1),
+        ("\"", 1),
+        (":", 1),
+        (",", 1),
+        ("ok", 1),
+        ("score", 1),
+        ("true", 1),
+        ("false", 1),
+        ("0", 1),
+        ("1", 1),
+        ("2", 1),
+        ("3", 1),
+        ("4", 1),
+        ("5", 1),
+        ("6", 1),
+        ("7", 1),
+        ("8", 1),
+        ("9", 1),
+        ("a", 1),
+        ("b", 1),
+        ("c", 1),
+        ("d", 1),
+        ("e", 1),
+    ] {
+        tokens.push(tok.to_string());
+        token_types.push(ty);
+    }
+    while tokens.len() < 64 {
+        let idx = tokens.len();
+        tokens.push(format!("tok{idx}"));
+        token_types.push(1);
+    }
+
+    let raw = build_synthetic_gemma4_gguf_custom(None, 2, Some((tokens, token_types)));
+    let path = std::env::temp_dir().join(format!(
+        "tv_gemma4_json_schema_fsm_{}.gguf",
+        std::process::id()
+    ));
+    std::fs::write(&path, &raw).unwrap();
+    let cpu = Gemma4GgufEngine::open_cpu_only(&path).unwrap();
+    let gpu = Gemma4GgufEngine::open(&path).unwrap();
+
+    let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer","enum":[1,2,3]}},"required":["ok","score"],"additionalProperties":false}"#;
+    let fsm = tensvode_decode_grammar::JsonSchemaFsm::from_schema_json(schema).unwrap();
+
+    // 1. Unconstrained greedy output on synthetic weights is not valid against the strict schema.
+    let unconstrained = cpu.generate_greedy("a", 12).unwrap();
+    assert!(
+        !fsm.is_complete_valid(&unconstrained.text),
+        "synthetic unconstrained output unexpectedly matched strict schema: {:?}",
+        unconstrained.text
+    );
+
+    // 2. Positive: json_schema FSM forces strictly schema-valid JSON on BOTH CPU and GPU/Metal.
+    let mut opts = Qwen4GenerateOptions::new(32, 0.0);
+    opts.json_schema = Some(schema.to_string());
+    let mut cpu_streamed = String::new();
+    let cpu_rep = cpu
+        .generate_with_callback("a", &opts, None, |d| {
+            cpu_streamed.push_str(d);
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(cpu_streamed, cpu_rep.text);
+    assert_eq!(
+        cpu_rep.finish_reason, "stop",
+        "expected FSM stop completion, got text={:?}",
+        cpu_rep.text
+    );
+    assert!(
+        fsm.is_complete_valid(&cpu_rep.text),
+        "CPU Gemma4 constrained output failed JsonSchemaFsm: {:?}",
+        cpu_rep.text
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&cpu_rep.text).unwrap();
+    assert!(parsed.get("ok").and_then(|v| v.as_bool()).is_some());
+    assert!(parsed.get("score").and_then(|v| v.as_i64()).is_some());
+
+    let gpu_rep = gpu.generate_with_options("a", &opts).unwrap();
+    assert_eq!(gpu_rep.finish_reason, "stop");
+    assert!(
+        fsm.is_complete_valid(&gpu_rep.text),
+        "GPU Gemma4 constrained output failed JsonSchemaFsm: {:?}",
+        gpu_rep.text
+    );
+    assert_eq!(
+        gpu_rep.text, cpu_rep.text,
+        "Gemma4 CPU vs GPU json_schema constrained decode must stay bit-aligned"
+    );
+
+    // 3. Positive: json_grammar = true (json_object mode without explicit schema) yields valid JSON object.
+    let mut obj_opts = Qwen4GenerateOptions::new(16, 0.0);
+    obj_opts.json_grammar = true;
+    let obj_rep = cpu.generate_with_options("a", &obj_opts).unwrap();
+    let obj_val: serde_json::Value = serde_json::from_str(&obj_rep.text).unwrap();
+    assert!(obj_val.is_object(), "expected JSON object, got {:?}", obj_rep.text);
+
+    // 4. Negative: malformed json_schema MUST fail-closed (never silently ignored).
+    let mut bad_opts = Qwen4GenerateOptions::new(8, 0.0);
+    bad_opts.json_schema = Some(r#"{"type":"invalid_schema_type"}"#.to_string());
+    assert!(matches!(
+        cpu.generate_with_options("a", &bad_opts),
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        gpu.generate_with_options("a", &bad_opts),
+        Err(CoreError::Config(_))
+    ));
+
+    // 5. Negative: unsatisfiable schema against vocabulary fails closed with GrammarDeadlock.
+    let mut dead_opts = Qwen4GenerateOptions::new(8, 0.0);
+    dead_opts.json_schema = Some(
+        r#"{"type":"object","properties":{"zzzz":{"type":"boolean"}},"required":["zzzz"],"additionalProperties":false}"#
+            .to_string(),
+    );
+    assert!(matches!(
+        cpu.generate_with_options("a", &dead_opts),
+        Err(CoreError::GrammarDeadlock(_))
+    ));
+
+    let _ = std::fs::remove_file(&path);
 }

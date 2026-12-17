@@ -30,6 +30,12 @@ mod imp {
         global_cuda_ds41_runtime().map_or(0, |rt| rt.gpu_count())
     }
 
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn cuda_ds41_graph_capture_ready() -> bool {
+        global_cuda_ds41_runtime().is_some_and(|rt| rt.supports_cuda_graph_capture())
+    }
+
     fn as_cuda_ref(w: &Ds41LinearWeight) -> Option<CudaDs41LinearRef<'_>> {
         match w {
             Ds41LinearWeight::Fp8Block32 {
@@ -252,6 +258,12 @@ mod imp {
         0
     }
 
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) const fn cuda_ds41_graph_capture_ready() -> bool {
+        false
+    }
+
     pub(crate) fn try_cuda_resident_gemv(
         _w: &Ds41LinearWeight,
         _x: &[f32],
@@ -316,6 +328,11 @@ mod imp {
 
 pub(crate) fn cuda_ds41_gpu_count() -> usize {
     imp::cuda_ds41_gpu_count()
+}
+
+#[allow(dead_code)]
+pub(crate) fn cuda_ds41_graph_capture_ready() -> bool {
+    imp::cuda_ds41_graph_capture_ready()
 }
 
 pub(crate) fn try_cuda_resident_gemv(

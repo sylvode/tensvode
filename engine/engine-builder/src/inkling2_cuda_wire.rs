@@ -388,6 +388,7 @@ impl CudaResidentInkling2Driver {
         &self,
         prompt_u32: &[u32],
         _anchor_positions: &[usize],
+        allow_cached_first: bool,
     ) -> CoreResult<(usize, Option<u32>)> {
         let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
             device: DeviceId(0),
@@ -395,7 +396,8 @@ impl CudaResidentInkling2Driver {
         })?;
         let prefill_end = prompt_u32.len().saturating_sub(1);
         let cached_len = guard.cached_tokens.len();
-        if cached_len > 0
+        if allow_cached_first
+            && cached_len > 0
             && cached_len == prompt_u32.len()
             && cached_len == guard.session.seq_pos()
             && guard.cached_tokens.as_slice() == prompt_u32

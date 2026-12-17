@@ -37,13 +37,28 @@ impl Inkling2GgufEngine {
         stop_sequences: &[String],
         on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
     ) -> CoreResult<Qwen4GenerateReport> {
+        let mut mm_opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
+        mm_opts.stop_sequences = stop_sequences.to_vec();
+        self.generate_with_images_options_fallible(
+            prompt,
+            image_urls_or_paths,
+            mmproj_override,
+            &mm_opts,
+            on_delta,
+        )
+    }
+
+    /// Runs multimodal generation with full sampling/JSON Schema options and a fallible streaming callback.
+    pub fn generate_with_images_options_fallible(
+        &self,
+        prompt: &str,
+        image_urls_or_paths: &[String],
+        mmproj_override: Option<&Path>,
+        opts: &Qwen4GenerateOptions,
+        on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
+    ) -> CoreResult<Qwen4GenerateReport> {
         if image_urls_or_paths.is_empty() {
-            return self.generate_with_fallible_callback(
-                prompt,
-                max_new_tokens,
-                stop_sequences,
-                on_delta,
-            );
+            return self.generate_with_options_fallible(prompt, opts, on_delta);
         }
         let t_total = Instant::now();
         let encoder = self.get_or_load_vision_encoder(mmproj_override)?;
@@ -128,12 +143,10 @@ impl Inkling2GgufEngine {
         } else {
             format_inkling2_turn_prompt(prompt, &effort, false)
         };
-        let mut mm_opts = Qwen4GenerateOptions::new(max_new_tokens, 0.0);
-        mm_opts.stop_sequences = stop_sequences.to_vec();
         let mut report = self.generate_in_session_locked(
             &mut session,
             &user_suffix,
-            &mm_opts,
+            opts,
             t_total,
             on_delta,
         )?;
@@ -219,12 +232,19 @@ impl Inkling2GgufEngine {
         t_total: Instant,
         on_delta: &mut dyn FnMut(&str) -> CoreResult<()>,
     ) -> CoreResult<Qwen4GenerateReport> {
+        let mut schema_decoder = crate::json_schema_decoder::JsonSchemaDecoder::from_options(
+            opts,
+            &self.json_vocab_pieces,
+            self.tokenizer.as_ref(),
+            &[TokenId(self.eos_token_id)],
+        )?;
         let max_new_tokens = opts.max_tokens;
         let stop_sequences = opts.stop_sequences.as_slice();
         let use_sampling = (opts.temperature.is_finite() && opts.temperature > 0.0)
             || opts.effective_repetition_penalty() > 1.0
             || opts.presence_penalty != 0.0
             || opts.frequency_penalty != 0.0;
+        let use_logits = use_sampling || schema_decoder.is_some();
         let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
             ^ (chunk_prompt.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (t_total.elapsed().as_nanos() as u64);
@@ -280,7 +300,7 @@ impl Inkling2GgufEngine {
                         }
                     }
                 }
-                gpu.prepare_prefill_with_prefix_cache(&prompt_u32, &anchors)?
+                gpu.prepare_prefill_with_prefix_cache(&prompt_u32, &anchors, !use_logits)?
             } else {
                 let prev = gpu.seq_pos()?;
                 if prompt_u32.len() > 1 {
@@ -294,13 +314,19 @@ impl Inkling2GgufEngine {
                 restored_prefix + prompt_len
             };
             let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
-            let mut next_tok = match cached_first {
-                Some(tok) => tok,
-                None if use_sampling => {
-                    let mut logits = gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?;
-                    sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
-                }
-                None => gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?,
+            let mut next_tok = if use_logits {
+                let mut logits = gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?;
+                sample_inkling2_logits(
+                    &mut logits,
+                    &generated,
+                    opts,
+                    schema_decoder.as_ref(),
+                    &mut rng_state,
+                )?
+            } else if let Some(tok) = cached_first {
+                tok
+            } else {
+                gpu.step_first_token(prompt_u32[prompt_u32.len() - 1])?
             };
             let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
 
@@ -335,6 +361,13 @@ impl Inkling2GgufEngine {
                 // Preserve resident GPU prefix cache when client disconnects before decode starts
                 // so immediate client retries hit 100% cached prompt tokens with ~0 ms TTFT.
                 emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)?;
+                if let Some(dec) = schema_decoder.as_mut() {
+                    let piece = self.tokenizer.token_bytes(TokenId(next_tok))?;
+                    dec.observe_bytes(piece);
+                    if dec.should_stop_after_commit() {
+                        finish_reason = "stop";
+                    }
+                }
             }
 
             let t_decode = Instant::now();
@@ -351,7 +384,7 @@ impl Inkling2GgufEngine {
                     finish_reason = "stop";
                     break;
                 }
-                if !use_sampling && gpu.has_dspark() {
+                if !use_logits && gpu.has_dspark() {
                     let rem = max_new_tokens.saturating_sub(generated.len());
                     let step = gpu.speculative_step(next_tok, rem, self.eos_token_id)?;
                     if !step.emitted.is_empty() {
@@ -373,9 +406,15 @@ impl Inkling2GgufEngine {
                     }
                     next_tok = step.next_anchor;
                 } else {
-                    next_tok = if use_sampling {
+                    next_tok = if use_logits {
                         let mut logits = gpu.step_logits(next_tok)?;
-                        sample_inkling2_logits(&mut logits, &generated, opts, &mut rng_state)
+                        sample_inkling2_logits(
+                            &mut logits,
+                            &generated,
+                            opts,
+                            schema_decoder.as_ref(),
+                            &mut rng_state,
+                        )?
                     } else {
                         gpu.step_argmax(next_tok)?
                     };
@@ -390,6 +429,14 @@ impl Inkling2GgufEngine {
                     {
                         let _ = gpu.reset_state();
                         return Err(e);
+                    }
+                    if let Some(dec) = schema_decoder.as_mut() {
+                        let piece = self.tokenizer.token_bytes(TokenId(next_tok))?;
+                        dec.observe_bytes(piece);
+                        if dec.should_stop_after_commit() {
+                            finish_reason = "stop";
+                            break;
+                        }
                     }
                 }
             }
@@ -467,7 +514,17 @@ impl Inkling2GgufEngine {
 
         let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
         let mut finish_reason = "length";
-        let mut next_tok = argmax_f32(&last_logits);
+        let mut next_tok = if use_logits {
+            sample_inkling2_logits(
+                &mut last_logits,
+                &generated,
+                opts,
+                schema_decoder.as_ref(),
+                &mut rng_state,
+            )?
+        } else {
+            argmax_f32(&last_logits)
+        };
         let ttft_ms = t_total.elapsed().as_secs_f64() * 1000.0;
         let mut emitted_text = String::new();
 
@@ -491,6 +548,13 @@ impl Inkling2GgufEngine {
         } else {
             generated.push(TokenId(next_tok));
             emit_delta(&generated, &mut emitted_text, on_delta)?;
+            if let Some(dec) = schema_decoder.as_mut() {
+                let piece = self.tokenizer.token_bytes(TokenId(next_tok))?;
+                dec.observe_bytes(piece);
+                if dec.should_stop_after_commit() {
+                    finish_reason = "stop";
+                }
+            }
         }
 
         let t_decode = Instant::now();
@@ -504,7 +568,7 @@ impl Inkling2GgufEngine {
                 finish_reason = "stop";
                 break;
             }
-            let logits = self.forward_token(
+            let mut logits = self.forward_token(
                 next_tok,
                 session.pos,
                 &mut session.slots,
@@ -512,7 +576,17 @@ impl Inkling2GgufEngine {
                 true,
             )?;
             session.pos += 1;
-            next_tok = argmax_f32(&logits);
+            next_tok = if use_logits {
+                sample_inkling2_logits(
+                    &mut logits,
+                    &generated,
+                    opts,
+                    schema_decoder.as_ref(),
+                    &mut rng_state,
+                )?
+            } else {
+                argmax_f32(&logits)
+            };
             decode_steps += 1;
             if next_tok == self.eos_token_id {
                 finish_reason = "eos";
@@ -520,6 +594,14 @@ impl Inkling2GgufEngine {
             }
             generated.push(TokenId(next_tok));
             emit_delta(&generated, &mut emitted_text, on_delta)?;
+            if let Some(dec) = schema_decoder.as_mut() {
+                let piece = self.tokenizer.token_bytes(TokenId(next_tok))?;
+                dec.observe_bytes(piece);
+                if dec.should_stop_after_commit() {
+                    finish_reason = "stop";
+                    break;
+                }
+            }
         }
 
         // Advance session by EOS/end-of-turn token if needed so next turn starts cleanly.

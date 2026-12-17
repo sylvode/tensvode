@@ -1081,6 +1081,7 @@ pub struct Gemma4GgufEngine {
     reader: ShardedGgufReader,
     meta: Gemma4Metadata,
     tokenizer: Arc<dyn Tokenizer>,
+    json_vocab_pieces: std::sync::OnceLock<Arc<Vec<String>>>,
     eos_token: TokenId,
     turn_end_token: Option<TokenId>,
     stop_tokens: Vec<TokenId>,
@@ -1190,6 +1191,7 @@ impl Gemma4GgufEngine {
             reader,
             meta,
             tokenizer,
+            json_vocab_pieces: std::sync::OnceLock::new(),
             eos_token,
             turn_end_token,
             stop_tokens,
@@ -1415,6 +1417,12 @@ impl Gemma4GgufEngine {
         if is_cancelled(opts, cancel) {
             return Err(CoreError::Cancelled("SSE client disconnected"));
         }
+        let mut schema_decoder = crate::json_schema_decoder::JsonSchemaDecoder::from_options(
+            opts,
+            &self.json_vocab_pieces,
+            self.tokenizer.as_ref(),
+            &self.stop_tokens,
+        )?;
         let prompt_ids = self.encode_prompt(prompt)?;
         if let Some(ref drv) = self.metal_driver {
             return drv.generate(
@@ -1426,6 +1434,7 @@ impl Gemma4GgufEngine {
                 self.ple_cache.as_ref(),
                 &self.reader,
                 self.load_ms,
+                schema_decoder.as_mut(),
                 on_delta,
             );
         }
@@ -1439,10 +1448,11 @@ impl Gemma4GgufEngine {
                 self.ple_cache.as_ref(),
                 &self.reader,
                 self.load_ms,
+                schema_decoder.as_mut(),
                 on_delta,
             );
         }
-        self.generate_cpu(&prompt_ids, opts, cancel, on_delta)
+        self.generate_cpu(&prompt_ids, opts, cancel, schema_decoder.as_mut(), on_delta)
     }
 
     fn generate_cpu(
@@ -1450,6 +1460,7 @@ impl Gemma4GgufEngine {
         prompt_ids: &[TokenId],
         opts: &Qwen4GenerateOptions,
         cancel: Option<&AtomicBool>,
+        mut schema_decoder: Option<&mut crate::json_schema_decoder::JsonSchemaDecoder>,
         mut on_delta: Option<DeltaCallback<'_>>,
     ) -> CoreResult<Qwen4GenerateReport> {
         let cpu = self
@@ -1513,6 +1524,9 @@ impl Gemma4GgufEngine {
                 opts.presence_penalty,
                 opts.frequency_penalty,
             );
+            if let Some(dec) = schema_decoder.as_deref() {
+                dec.mask_logits(&mut logits)?;
+            }
             let next_tok = sample_token_with_top_p_min_p(
                 &logits,
                 opts.temperature,
@@ -1536,6 +1550,13 @@ impl Gemma4GgufEngine {
             if emitter.push_bytes(piece, &mut on_delta)? {
                 finish_reason = "stop";
                 break;
+            }
+            if let Some(dec) = schema_decoder.as_deref_mut() {
+                dec.observe_bytes(piece);
+                if dec.should_stop_after_commit() {
+                    finish_reason = "stop";
+                    break;
+                }
             }
             cur_tok = next_tok.0;
             cur_pos += 1;

@@ -714,6 +714,7 @@ impl ResidentInkling2Driver {
         &self,
         prompt_u32: &[u32],
         anchor_positions: &[usize],
+        allow_cached_first: bool,
     ) -> CoreResult<(usize, Option<u32>)> {
         let prefill_end = prompt_u32.len().saturating_sub(1);
         let (restored, start_idx, exact_first_tok) = {
@@ -743,7 +744,7 @@ impl ResidentInkling2Driver {
                 .map(|(i, _)| i);
 
             if exact_retry {
-                if let Some(first_tok) = guard.last_first_token {
+                if let Some(first_tok) = guard.last_first_token.filter(|_| allow_cached_first) {
                     (cached_len, prefill_end, Some(first_tok))
                 } else if let Some(sidx) = best_slot {
                     let ResidentInkling2Inner {
@@ -1389,6 +1390,7 @@ impl ResidentInkling2Driver {
         &self,
         _prompt_u32: &[u32],
         _anchor_positions: &[usize],
+        _allow_cached_first: bool,
     ) -> CoreResult<(usize, Option<u32>)> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }

@@ -803,6 +803,16 @@ impl DynamicCudaDriver {
         Ok(())
     }
 
+    /// Returns `true` when all CUDA Graph capture/instantiate/destroy driver symbols resolved.
+    #[must_use]
+    pub const fn supports_graph_capture(&self) -> bool {
+        self.cu_stream_begin_capture_v2.is_some()
+            && self.cu_stream_end_capture.is_some()
+            && self.cu_graph_instantiate_with_flags.is_some()
+            && self.cu_graph_destroy.is_some()
+            && self.cu_graph_exec_destroy.is_some()
+    }
+
     /// Begins CUDA stream graph capture (`CU_STREAM_CAPTURE_MODE_THREAD_LOCAL = 1`).
     pub fn stream_begin_capture(&self, raw_stream: usize) -> CoreResult<()> {
         let begin_fn = self

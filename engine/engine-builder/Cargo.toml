@@ -40,6 +40,7 @@ tensvode-model-registry.workspace = true
 tensvode-runtime-core.workspace = true
 tensvode-runtime-lifecycle.workspace = true
 tensvode-decode-dflash.workspace = true
+tensvode-decode-grammar.workspace = true
 tensvode-engine-core.workspace = true
 tensvode-engine-plan.workspace = true
 tensvode-engine-registry.workspace = true

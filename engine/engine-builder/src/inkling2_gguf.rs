@@ -307,6 +307,7 @@ pub struct Inkling2GgufEngine {
     reader: ShardedGgufReader,
     meta: Inkling2LoopMetadata,
     tokenizer: Arc<dyn Tokenizer>,
+    json_vocab_pieces: std::sync::OnceLock<Arc<Vec<String>>>,
     eos_token_id: u32,
     token_embd_ggml_type: u32,
     token_embd_row_bytes: usize,
@@ -377,6 +378,7 @@ impl Inkling2GgufEngine {
                 reader,
                 meta,
                 tokenizer,
+                json_vocab_pieces: std::sync::OnceLock::new(),
                 eos_token_id,
                 token_embd_ggml_type,
                 token_embd_row_bytes,
@@ -565,6 +567,7 @@ impl Inkling2GgufEngine {
             layers,
             loop_layers,
             resident_gpu: None,
+            json_vocab_pieces: std::sync::OnceLock::new(),
             vision_encoder: Mutex::new(None),
         })
     }

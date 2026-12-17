@@ -322,7 +322,9 @@ impl ComputeBackend for IntelXpuBackendHandle {
                 if driver.has_xmx_matmul() {
                     driver.run_matmul_f32(device, use_shared, a, b, m, k, n)
                 } else {
-                    Ok(ref_matmul_f32(a, b, m, k, n))
+                    Err(CoreError::Unsupported(
+                        "Intel Level Zero driver lacks native XMX matmul symbol tv_ze_matmul_f32 (fail-closed)",
+                    ))
                 }
             }
             IntelXpuExecutionMode::CiSimulated => Ok(ref_matmul_f32(a, b, m, k, n)),
@@ -358,7 +360,9 @@ impl ComputeBackend for IntelXpuBackendHandle {
                 if driver.has_xmx_rmsnorm() {
                     driver.run_rmsnorm_f32(device, use_shared, x, weight, eps, hidden)
                 } else {
-                    Ok(ref_rmsnorm_f32(x, weight, eps, hidden))
+                    Err(CoreError::Unsupported(
+                        "Intel Level Zero driver lacks native XMX rmsnorm symbol tv_ze_rmsnorm_f32 (fail-closed)",
+                    ))
                 }
             }
             IntelXpuExecutionMode::CiSimulated => Ok(ref_rmsnorm_f32(x, weight, eps, hidden)),
@@ -642,6 +646,56 @@ mod tests {
         drv.destroy_command_list(cmd_list).unwrap();
         drv.destroy_context(ze_ctx).unwrap();
 
+        let _ = std::fs::remove_file(&lib_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dynamic_level_zero_missing_private_xmx_symbols_fails_closed_unsupported() {
+        let c_src =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("c_tests/mock_level_zero_driver.c");
+        let ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib_path = std::env::temp_dir().join(format!(
+            "libtv_mock_level_zero_no_xmx_{}.{ext}",
+            std::process::id()
+        ));
+
+        let mut cmd = Command::new("cc");
+        cmd.args([
+            "-shared",
+            "-fPIC",
+            "-std=c11",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-DMOCK_ZE_OMIT_PRIVATE_XMX",
+        ])
+        .arg(&c_src);
+        if !cfg!(target_os = "macos") {
+            cmd.arg("-lm");
+        }
+        let status = cmd.arg("-o").arg(&lib_path).status().unwrap();
+        assert!(status.success(), "failed to compile no-XMX mock Level Zero driver");
+
+        let drv = Arc::new(DynamicLevelZeroDriver::open_path(&lib_path).unwrap());
+        assert!(!drv.has_xmx_matmul());
+        assert!(!drv.has_xmx_rmsnorm());
+
+        let handle = IntelXpuBackendHandle::try_from_dynamic_driver(drv, 0).unwrap();
+        let mut ctx = ExecutionContext::eager();
+        assert!(matches!(
+            handle.matmul_f32(&[1.0, 2.0], &[3.0, 4.0], 1, 2, 1, &mut ctx),
+            Err(CoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            handle.rmsnorm_f32(&[3.0, 4.0], &[1.0, 1.0], 1e-6, 2, &mut ctx),
+            Err(CoreError::Unsupported(_))
+        ));
         let _ = std::fs::remove_file(&lib_path);
     }
 }

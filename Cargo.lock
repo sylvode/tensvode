@@ -2404,6 +2404,7 @@ dependencies = [
  "tensvode-cpu-core",
  "tensvode-cuda-core",
  "tensvode-decode-dflash",
+ "tensvode-decode-grammar",
  "tensvode-engine-core",
  "tensvode-engine-plan",
  "tensvode-engine-registry",

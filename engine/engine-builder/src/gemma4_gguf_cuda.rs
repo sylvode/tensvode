@@ -428,6 +428,7 @@ mod imp {
             ple_cache: Option<&PleTokenCache>,
             reader: &ShardedGgufReader,
             load_ms: f64,
+            mut schema_decoder: Option<&mut crate::json_schema_decoder::JsonSchemaDecoder>,
             mut on_delta: Option<DeltaCallback<'_>>,
         ) -> CoreResult<Qwen4GenerateReport> {
             if prompt_ids.is_empty() {
@@ -620,7 +621,8 @@ mod imp {
             let fast_gpu_argmax = (!opts.temperature.is_finite() || opts.temperature <= 0.0)
                 && (!rep_penalty.is_finite() || rep_penalty <= 1.0)
                 && opts.presence_penalty == 0.0
-                && opts.frequency_penalty == 0.0;
+                && opts.frequency_penalty == 0.0
+                && schema_decoder.is_none();
 
             let max_new = opts.max_tokens;
             let mut generated: Vec<TokenId> = Vec::with_capacity(max_new.min(1024));
@@ -667,6 +669,9 @@ mod imp {
                         opts.presence_penalty,
                         opts.frequency_penalty,
                     );
+                    if let Some(dec) = schema_decoder.as_deref() {
+                        dec.mask_logits(&mut logits)?;
+                    }
                     sample_token_with_top_p_min_p(
                         &logits,
                         opts.temperature,
@@ -691,6 +696,13 @@ mod imp {
                 if emitter.push_bytes(piece, &mut on_delta)? {
                     finish_reason = "stop";
                     break;
+                }
+                if let Some(dec) = schema_decoder.as_deref_mut() {
+                    dec.observe_bytes(piece);
+                    if dec.should_stop_after_commit() {
+                        finish_reason = "stop";
+                        break;
+                    }
                 }
                 cur_tok = next_tok.0;
                 if session.seq_pos() >= session.max_seq_len() {
@@ -861,6 +873,7 @@ mod imp {
             _ple_cache: Option<&PleTokenCache>,
             _reader: &ShardedGgufReader,
             _load_ms: f64,
+            _schema_decoder: Option<&mut crate::json_schema_decoder::JsonSchemaDecoder>,
             _on_delta: Option<DeltaCallback<'_>>,
         ) -> CoreResult<Qwen4GenerateReport> {
             Err(CoreError::Unsupported(

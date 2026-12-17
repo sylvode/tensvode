@@ -80,8 +80,12 @@ pub use cuda_device_receipt::{
     precision_supported_on_sm, verify_cuda_receipt_authentic,
 };
 pub use cuda_ds41::{
-    CUDA_DS41_BATCH_SOURCE, CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef, CudaDs41LinearRef,
+    CUDA_DS41_BATCH_SOURCE, CUDA_DS41_CONTEXT_BASELINE_1M, CUDA_DS41_DEFAULT_LAYERS,
+    CUDA_DS41_INITIAL_KV_CAPACITY, CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef,
+    CudaDs41GraphCache, CudaDs41GraphInvalidationReason, CudaDs41GraphKey, CudaDs41GraphOps,
+    CudaDs41GraphStats, CudaDs41LinearRef, CudaDs41LiveSingleStreamSession,
     CudaDs41MultiGpuRuntime, CudaDs41RuntimeInfo, CudaDs41SharedExpertRef,
+    CudaDs41SingleStreamConfig, CudaDs41SingleStreamPipe, LiveCudaDriverGraphOps,
     cuda_ds41_active_summary, global_cuda_ds41_runtime,
 };
 pub use cuda_ds_quant_src::{

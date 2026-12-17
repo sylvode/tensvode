@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_core::{CancelToken, Digest};
@@ -537,8 +538,59 @@ pub struct VerifiedPackageHandle {
     shards_by_id: BTreeMap<u64, ShardRecord>,
     shard_trees: BTreeMap<u64, MerkleTree4M>,
     engram_refs: BTreeMap<u32, EngramPageTableRef>,
-    engram_leaf_tables: BTreeMap<u32, EngramLeafTable>,
+    engram_leaf_tables: BTreeMap<u32, Arc<EngramLeafTable>>,
     leaf_cache_4m: VerifiedLeafCache4M,
+}
+
+/// Immutable, lock-free snapshot of an Engram small-page Merkle table anchored to the verified
+/// package root, enabling Phase A background SSD reads + BLAKE3 Merkle verification completely
+/// outside [`VerifiedPackageHandle`] mutex locks.
+#[derive(Clone)]
+pub struct EngramLockFreeVerifier {
+    package_dir: PathBuf,
+    relative_path: String,
+    shard_id: u64,
+    layer_id: u32,
+    row_count: u64,
+    page_bytes: u64,
+    leaf_table: Arc<EngramLeafTable>,
+}
+
+impl EngramLockFreeVerifier {
+    #[must_use]
+    pub const fn row_count(&self) -> u64 {
+        self.row_count
+    }
+
+    #[must_use]
+    pub const fn page_bytes(&self) -> u64 {
+        self.page_bytes
+    }
+
+    /// Gathers and cryptographically verifies `264 B` Engram rows using an isolated file handle
+    /// and zero shared handle lock contention.
+    pub fn gather_verified_rows(&self, row_ids: &[u64]) -> CoreResult<VerifiedEngramGather> {
+        let mut file = open_safe_file_under(&self.package_dir, &self.relative_path)?;
+        self.gather_verified_rows_from(&mut file, row_ids)
+    }
+
+    /// Gathers and cryptographically verifies `264 B` Engram rows from a caller-provided reader
+    /// (e.g. a 16 KiB Direct-I/O / `F_NOCACHE` file handle) with zero shared lock contention.
+    pub fn gather_verified_rows_from<R: Read + Seek>(
+        &self,
+        reader: &mut R,
+        row_ids: &[u64],
+    ) -> CoreResult<VerifiedEngramGather> {
+        verify_and_gather_engram_rows(
+            reader,
+            self.shard_id,
+            self.layer_id,
+            self.row_count,
+            self.page_bytes,
+            row_ids,
+            EngramPageAnchor::LeafTable(&self.leaf_table),
+        )
+    }
 }
 
 impl VerifiedPackageHandle {
@@ -675,7 +727,7 @@ impl VerifiedPackageHandle {
                 tbl.small_page_root,
             )?;
             engram_refs.insert(tbl.layer_id, tbl.clone());
-            engram_leaf_tables.insert(tbl.layer_id, leaf_table);
+            engram_leaf_tables.insert(tbl.layer_id, Arc::new(leaf_table));
         }
 
         let root_digest = manifest.root_digest();
@@ -1060,7 +1112,36 @@ impl VerifiedPackageHandle {
             tbl.row_count,
             tbl.page_bytes,
             row_ids,
-            EngramPageAnchor::LeafTable(leaf_table),
+            EngramPageAnchor::LeafTable(leaf_table.as_ref()),
         )
+    }
+
+    /// Exports an immutable, lock-free [`EngramLockFreeVerifier`] snapshot for `layer_id` so
+    /// background prefetch threads execute Phase A SSD I/O + BLAKE3 Merkle verification without
+    /// acquiring any lock on [`VerifiedPackageHandle`].
+    pub fn engram_lockfree_verifier(&self, layer_id: u32) -> CoreResult<EngramLockFreeVerifier> {
+        let tbl = self.engram_refs.get(&layer_id).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "engram.verify_pages.v1",
+                format!("no EngramPageTableRef for layer {layer_id}"),
+            )
+        })?;
+        let leaf_table = self.engram_leaf_tables.get(&layer_id).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "engram.verify_pages.v1",
+                format!("missing EngramLeafTable for layer {layer_id}"),
+            )
+        })?;
+        Ok(EngramLockFreeVerifier {
+            package_dir: self.package_dir.clone(),
+            relative_path: tbl.relative_path.clone(),
+            shard_id: tbl.shard_id,
+            layer_id: tbl.layer_id,
+            row_count: tbl.row_count,
+            page_bytes: tbl.page_bytes,
+            leaf_table: Arc::clone(leaf_table),
+        })
     }
 }

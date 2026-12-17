@@ -319,12 +319,11 @@ impl ServeBackend {
                                 &mut guarded_cb,
                             )?
                         } else {
-                            engine.generate_with_images_fallible(
+                            engine.generate_with_images_options_fallible(
                                 prompt,
                                 images,
                                 None,
-                                ink_opts.max_tokens,
-                                &ink_opts.stop_sequences,
+                                &ink_opts,
                                 &mut guarded_cb,
                             )?
                         }
@@ -342,11 +341,21 @@ impl ServeBackend {
                             };
                             engine.generate_with_options_fallible(prompt, &ink_opts, &mut noop)?
                         } else {
-                            engine.generate_greedy_with_images(
+                            let mut noop = |_: &str| {
+                                if cancel_flag
+                                    .as_ref()
+                                    .is_some_and(|f| f.load(Ordering::Acquire))
+                                {
+                                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                                }
+                                Ok(())
+                            };
+                            engine.generate_with_images_options_fallible(
                                 prompt,
                                 images,
                                 None,
-                                ink_opts.max_tokens,
+                                &ink_opts,
+                                &mut noop,
                             )?
                         }
                     }

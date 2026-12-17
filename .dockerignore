@@ -1,0 +1,9 @@
+.git/
+target/
+models/
+artifacts/
+*.gguf
+*.safetensors
+*.tvq
+*.log
+.DS_Store

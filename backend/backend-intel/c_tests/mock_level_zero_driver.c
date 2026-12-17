@@ -174,6 +174,7 @@ uint32_t zeCommandListHostSynchronize(void *hCommandList, uint64_t timeout) {
     return hCommandList ? MOCK_ZE_OK : MOCK_ZE_ERR_NULL;
 }
 
+#ifndef MOCK_ZE_OMIT_PRIVATE_XMX
 uint32_t tv_ze_matmul_f32(
     void *hCommandList, const float *a, const float *b, float *c,
     uint32_t m, uint32_t k, uint32_t n
@@ -206,3 +207,4 @@ uint32_t tv_ze_rmsnorm_f32(
     }
     return MOCK_ZE_OK;
 }
+#endif

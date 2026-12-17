@@ -1,6 +1,12 @@
 //! `tensvode-decode-core` — Three-length (`prompt_len, L, M`) Frontier Token Protocol types,
 //! sampling configuration, finish reasons, and deterministic SplitMix64 PRNG.
 
+pub mod quant_draft_commit;
+pub use quant_draft_commit::{
+    DraftCommitSpec, DraftVerifyCase, DraftVerifyOutcome, greedy_argmax_checked,
+    verify_and_commit_draft_prefix, verify_draft_proposal_slices,
+};
+
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::TokenId;
 

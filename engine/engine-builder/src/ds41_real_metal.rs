@@ -1059,7 +1059,7 @@ mod imp {
         n_ih: usize,
         ihd: usize,
     ) -> Option<CoreResult<Vec<f32>>> {
-        if avail_k < 1024 {
+        if avail_k < 256 {
             return None;
         }
         Some(gpu_ds41_indexer_score_fp4(

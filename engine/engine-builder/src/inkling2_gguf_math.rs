@@ -208,13 +208,15 @@ pub(crate) fn has_exact_repeat_loop(generated: &[tensvode_core_types::TokenId]) 
     false
 }
 
-/// Applies penalties + `temperature / top_p / min_p` sampling over Inkling2 FP32 logits.
+/// Applies penalties, optional JSON Schema FSM masking, and `temperature / top_p / min_p`
+/// sampling over Inkling2 FP32 logits.
 pub(crate) fn sample_inkling2_logits(
     logits: &mut [f32],
     generated: &[tensvode_core_types::TokenId],
     opts: &crate::qwen4_agent_cache::Qwen4GenerateOptions,
+    schema_decoder: Option<&crate::json_schema_decoder::JsonSchemaDecoder>,
     rng_state: &mut u64,
-) -> u32 {
+) -> CoreResult<u32> {
     let rep_pen = opts.effective_repetition_penalty();
     crate::qwen4_agent_cache::apply_repetition_penalty(logits, generated, rep_pen);
     crate::qwen4_agent_cache::apply_presence_frequency_penalties(
@@ -223,14 +225,17 @@ pub(crate) fn sample_inkling2_logits(
         opts.presence_penalty,
         opts.frequency_penalty,
     );
-    crate::qwen4_agent_cache::sample_token_with_top_p_min_p(
+    if let Some(dec) = schema_decoder {
+        dec.mask_logits(logits)?;
+    }
+    Ok(crate::qwen4_agent_cache::sample_token_with_top_p_min_p(
         logits,
         opts.temperature,
         opts.top_p,
         opts.min_p,
         rng_state,
     )
-    .0
+    .0)
 }
 
 #[cfg(test)]
@@ -376,6 +381,7 @@ mod tests {
             reader,
             meta,
             tokenizer,
+            json_vocab_pieces: std::sync::OnceLock::new(),
             eos_token_id: 1,
             token_embd_ggml_type: tensvode_loader_gguf::GGML_TYPE_F32,
             token_embd_row_bytes: 16,
@@ -397,6 +403,212 @@ mod tests {
             matches!(err, CoreError::Unsupported(_)),
             "empty host layers compose_step_token must return Unsupported without panicking, got {err:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inkling2_json_schema_fsm_enforces_valid_json_and_fails_closed() {
+        let dir = std::env::temp_dir().join(format!(
+            "tv_ink2_json_schema_fsm_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf_path = dir.join("tiny_ink2_json.gguf");
+
+        let vocab_tokens = [
+            "<eos>", "x", "{", "}", "\"", ":", ",", "ok", "score", "true", "false", "1", "2", "7",
+        ];
+        let vocab = vocab_tokens.len();
+        let embd = 4_usize;
+
+        let mut w = tensvode_loader_gguf::GgufV3Writer::new();
+        w.add_metadata(
+            "general.architecture",
+            tensvode_loader_gguf::GgufValue::Str("inkling2_loop".into()),
+        );
+        w.add_metadata(
+            "tokenizer.ggml.tokens",
+            tensvode_loader_gguf::GgufValue::Array(
+                vocab_tokens
+                    .iter()
+                    .map(|s| tensvode_loader_gguf::GgufValue::Str((*s).to_string()))
+                    .collect(),
+            ),
+        );
+        w.add_metadata(
+            "tokenizer.ggml.token_type",
+            tensvode_loader_gguf::GgufValue::Array(
+                (0..vocab)
+                    .map(|i| tensvode_loader_gguf::GgufValue::I32(if i == 0 { 3 } else { 1 }))
+                    .collect(),
+            ),
+        );
+        w.add_metadata(
+            "tokenizer.ggml.eos_token_id",
+            tensvode_loader_gguf::GgufValue::U32(0),
+        );
+
+        // Positive unit embeddings for every token so `rms_norm(emb) == [1, 1, 1, 1]`.
+        let emb_vals = vec![1.0_f32; embd * vocab];
+        w.add_f32_tensor("token_embd.weight", vec![embd, vocab], &emb_vals)
+            .unwrap();
+
+        // Craft `output.weight` so unconstrained argmax strongly prefers "hello" (+10.0 per dim),
+        // while JSON tokens have finite lower scores (`0.5..2.0`) that FSM masking selects cleanly.
+        let mut out_vals = Vec::with_capacity(embd * vocab);
+        for tok_idx in 0..vocab {
+            let weight = match tok_idx {
+                0 => -1.0_f32, // <eos>
+                1 => 10.0_f32, // "hello" (unconstrained winner!)
+                2 => 2.0_f32,  // "{"
+                3 => 1.9_f32,  // "}"
+                4 => 1.8_f32,  // "\""
+                5 => 1.7_f32,  // ":"
+                6 => 1.6_f32,  // ","
+                7 => 1.5_f32,  // "ok"
+                8 => 1.4_f32,  // "score"
+                9 => 1.3_f32,  // "true"
+                10 => 0.8_f32, // "false"
+                11 => 1.2_f32, // "1"
+                12 => 1.1_f32, // "2"
+                _ => 1.0_f32,  // "7"
+            };
+            for _ in 0..embd {
+                out_vals.push(weight);
+            }
+        }
+        w.add_f32_tensor("output.weight", vec![embd, vocab], &out_vals)
+            .unwrap();
+        std::fs::write(&gguf_path, w.serialize().unwrap()).unwrap();
+
+        let reader = tensvode_loader_gguf::ShardedGgufReader::open(&gguf_path).unwrap();
+        let tokenizer: std::sync::Arc<dyn tensvode_core_traits::Tokenizer> =
+            std::sync::Arc::new(reader.extract_embedded_tokenizer().unwrap());
+        let output_weight =
+            crate::qwen4_gguf::QuantizedGgmlMatrix::from_reader(&reader, "output.weight").unwrap();
+
+        let meta = tensvode_loader_gguf::Inkling2LoopMetadata {
+            block_count: 0,
+            context_length: 1_048_576,
+            embedding_length: embd,
+            feed_forward_length: embd,
+            expert_feed_forward_length: embd,
+            expert_count: 1,
+            expert_used_count: 1,
+            head_count: Vec::new(),
+            head_count_kv: Vec::new(),
+            key_length: embd,
+            value_length: embd,
+            rms_norm_eps: 1e-6,
+            sliding_window: 4,
+            sliding_window_pattern: Vec::new(),
+            relative_length: embd,
+            relative_extent: 4,
+            qk_clip: 10.0,
+            relative_clip: 10.0,
+            log_scale_floor: 1,
+            log_scale_alpha: 0.0,
+            shortconv_l_cache: 2,
+            loop_start: 0,
+            loop_end: 0,
+            loop_count: 1,
+            loop_gate_rank: 2,
+            loop_varying: false,
+            attn_res_block_size: 1,
+            final_logit_softcapping: 0.0,
+            expert_weights_scale: 1.0,
+            situ_beta: 0.0,
+            situ_linear_beta: 0.0,
+            vocab_size: vocab,
+            vocab_size_unpadded: vocab,
+        };
+
+        let engine = Inkling2GgufEngine {
+            engine_id: 999_002,
+            model_path: gguf_path.clone(),
+            reader,
+            meta,
+            tokenizer,
+            json_vocab_pieces: std::sync::OnceLock::new(),
+            eos_token_id: 0,
+            token_embd_ggml_type: tensvode_loader_gguf::GGML_TYPE_F32,
+            token_embd_row_bytes: embd * 4,
+            token_embd_norm: vec![1.0_f32; embd],
+            output_weight: Some(output_weight),
+            output_norm: vec![1.0_f32; embd],
+            output_res_query: vec![1.0_f32; embd],
+            layers: Vec::new(),
+            loop_layers: Vec::new(),
+            resident_gpu: None,
+            vision_encoder: std::sync::Mutex::new(None),
+        };
+
+        let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer"}},"required":["ok","score"],"additionalProperties":false}"#;
+        let fsm = tensvode_decode_grammar::JsonSchemaFsm::from_schema_json(schema).unwrap();
+
+        // 1. Unconstrained greedy emits "xxxx" (proves logits strongly prefer non-JSON).
+        let un_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(4, 0.0);
+        let mut noop = |_: &str| Ok(());
+        let un_rep = engine
+            .generate_with_options_fallible("x", &un_opts, &mut noop)
+            .unwrap();
+        assert_eq!(un_rep.text, "xxxx");
+        assert!(!fsm.is_complete_valid(&un_rep.text));
+
+        // 2. Positive: json_schema FSM forces strictly schema-valid JSON & streams identical deltas.
+        let mut opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(32, 0.0);
+        opts.json_schema = Some(schema.to_string());
+        let mut streamed = String::new();
+        let mut cb = |d: &str| {
+            streamed.push_str(d);
+            Ok(())
+        };
+        let rep = engine
+            .generate_with_options_fallible("x", &opts, &mut cb)
+            .unwrap();
+        assert_eq!(streamed, rep.text);
+        assert_eq!(rep.finish_reason, "stop");
+        assert!(
+            fsm.is_complete_valid(&rep.text),
+            "Inkling2 constrained output failed JsonSchemaFsm: {:?}",
+            rep.text
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&rep.text).unwrap();
+        assert_eq!(parsed.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(parsed.get("score").and_then(|v| v.as_i64()).is_some());
+
+        // 3. Positive: json_grammar = true emits valid JSON object `{}` (stops cleanly).
+        let mut obj_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(16, 0.0);
+        obj_opts.json_grammar = true;
+        let mut noop2 = |_: &str| Ok(());
+        let obj_rep = engine
+            .generate_with_options_fallible("x", &obj_opts, &mut noop2)
+            .unwrap();
+        let obj_val: serde_json::Value = serde_json::from_str(&obj_rep.text).unwrap();
+        assert!(obj_val.is_object(), "expected JSON object, got {:?}", obj_rep.text);
+
+        // 4. Negative: malformed json_schema fails closed with CoreError::Config.
+        let mut bad_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(8, 0.0);
+        bad_opts.json_schema = Some(r#"{"type":"not_a_json_type"}"#.to_string());
+        let mut noop3 = |_: &str| Ok(());
+        assert!(matches!(
+            engine.generate_with_options_fallible("x", &bad_opts, &mut noop3),
+            Err(CoreError::Config(_))
+        ));
+
+        // 5. Negative: unsatisfiable schema against vocab fails closed with GrammarDeadlock.
+        let mut dead_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(8, 0.0);
+        dead_opts.json_schema = Some(
+            r#"{"type":"object","properties":{"missing_key":{"type":"boolean"}},"required":["missing_key"],"additionalProperties":false}"#
+                .to_string(),
+        );
+        let mut noop4 = |_: &str| Ok(());
+        assert!(matches!(
+            engine.generate_with_options_fallible("x", &dead_opts, &mut noop4),
+            Err(CoreError::GrammarDeadlock(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
