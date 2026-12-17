@@ -7,6 +7,8 @@ mod metal_batch_decode_msl;
 pub mod metal_device_receipt;
 pub mod metal_ds41_gemv;
 mod metal_ds41_pipe_msl;
+pub mod metal_ds41_verify;
+mod metal_ds41_verify_msl;
 pub mod metal_ds_quant_gpu;
 pub mod metal_ds_quant_msl;
 #[allow(
@@ -112,6 +114,11 @@ pub use metal_ds41_gemv::{
     gpu_ds41_indexer_score_fp4, gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes,
     gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused,
     gpu_ds41_resident_qkv_fused, gpu_ds41_resident_sparse_attn_wo_ab, gpu_ds41_resident_wo_ab,
+};
+pub use metal_ds41_verify::{
+    DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch, Ds41DedupRoutingBatch, Ds41MetalVerifyPipe,
+    Ds41VerifyLayerAttnArgs, gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group,
+    gpu_ds41_batch_moe_dedup, gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_metal4_nax_active,
 };
 pub use metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,

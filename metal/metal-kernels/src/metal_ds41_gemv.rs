@@ -1373,7 +1373,7 @@ mod imp {
         }
 
         #[inline]
-        fn mtl_buf(&self) -> &ProtocolObject<dyn MTLBuffer> {
+        pub(crate) fn mtl_buf(&self) -> &ProtocolObject<dyn MTLBuffer> {
             &self.buf
         }
     }

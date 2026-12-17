@@ -27,6 +27,7 @@ pub mod ds41_editor;
 pub mod ds41_editor_schema;
 pub mod ds41_prompt;
 pub mod ds41_real_config;
+pub mod ds41_real_dspark;
 pub mod ds41_real_forward;
 pub(crate) mod ds41_real_metal;
 #[cfg(test)]

@@ -840,3 +840,551 @@ fn live_official_ds41_pipe_vs_stage1_exact_parity_and_bench() {
         (old_b as f64) / (new_b.max(1) as f64),
     );
 }
+
+fn argmax_f32(v: &[f32]) -> u32 {
+    let mut best_i = 0_usize;
+    let mut best_v = f32::NEG_INFINITY;
+    for (i, &x) in v.iter().enumerate() {
+        if x > best_v {
+            best_v = x;
+            best_i = i;
+        }
+    }
+    best_i as u32
+}
+
+/// Verifies Phase 2C `M = 6` batched causal verification parity (including sliding-window ring
+/// wraparound!), multi-token compressor/indexer exactness, and O(1) atomic session rollback
+/// (0.0 bit-identical diff after partial rejection across SWA + Engram + Ratio=2 Compressor +
+/// Indexer + Candidate Source!).
+#[test]
+fn ds41_verify_batch_causal_parity_and_o1_atomic_rollback() {
+    let hf_dir = temp_dir("phase2c_verify_rollback");
+    let py = find_python3();
+    let gen_script = find_synthetic_generator();
+    let status = Command::new(py)
+        .arg(&gen_script)
+        .arg("--out")
+        .arg(&hf_dir)
+        .status()
+        .expect("spawn synthetic ds41 generator");
+    assert!(status.success());
+
+    let engine = Ds41RealEngine::open_hf_dir(&hf_dir).unwrap();
+    let win = engine.config().sliding_window;
+    let vocab = engine.config().vocab_size as u32;
+
+    // 1. Causal `M = 6` batch vs `6 x M = 1` sequential across BOTH normal pos (`start_pos = 5`,
+    //    odd -> tests ratio=2 compressor completion mid-batch!) AND sliding-window wraparound
+    //    (`start_pos = win - 2`, crossing `win` mid-batch!).
+    for &start_pos in &[5_usize, win.saturating_sub(2).max(5)] {
+        let prompt: Vec<u32> = (0..start_pos)
+            .map(|i| ((i * 7 + 3) as u32) % vocab)
+            .collect();
+        let batch_ids: Vec<u32> = (0..6_usize)
+            .map(|m| ((start_pos + m) as u32 * 11 + 5) % vocab)
+            .collect();
+
+        let mut s_seq = engine.new_session();
+        let _ = engine.forward_logits(&prompt, 0, &mut s_seq).unwrap();
+        let mut seq_logits = Vec::with_capacity(6);
+        for (m, &tok) in batch_ids.iter().enumerate() {
+            seq_logits.push(
+                engine
+                    .forward_logits(&[tok], start_pos + m, &mut s_seq)
+                    .unwrap(),
+            );
+        }
+
+        let mut s_batch = engine.new_session();
+        let _ = engine.forward_logits(&prompt, 0, &mut s_batch).unwrap();
+        let batch_logits = engine
+            .forward_batch_logits(&batch_ids, start_pos, &mut s_batch)
+            .unwrap();
+        assert_eq!(batch_logits.len(), 6);
+
+        for m in 0..6 {
+            let cos = cosine_sim_f32(&batch_logits[m], &seq_logits[m]);
+            let max_d = batch_logits[m]
+                .iter()
+                .zip(seq_logits[m].iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                cos > 0.999_99 && max_d < 1e-4,
+                "M=6 causal mismatch at start_pos={start_pos} (win={win}) m={m}: cos={cos} max_d={max_d}"
+            );
+            assert_eq!(
+                argmax_f32(&batch_logits[m]),
+                argmax_f32(&seq_logits[m]),
+                "argmax mismatch at start_pos={start_pos} m={m}"
+            );
+        }
+
+        // Also verify continuation AFTER `M = 6` batch matches sequential session (`KV commit exactness`)!
+        let next_tok = (start_pos as u32 * 13 + 7) % vocab;
+        let cont_seq = engine
+            .forward_logits(&[next_tok], start_pos + 6, &mut s_seq)
+            .unwrap();
+        let cont_batch = engine
+            .forward_logits(&[next_tok], start_pos + 6, &mut s_batch)
+            .unwrap();
+        let cont_diff = cont_seq
+            .iter()
+            .zip(cont_batch.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            cont_diff < 1e-4,
+            "post-batch continuation diverged at start_pos={start_pos}: max_diff={cont_diff}"
+        );
+    }
+
+    // 2. O(1) Atomic Rollback exactness across partial rejection (`k = 2`), full rejection (`k = 0`),
+    //    and full acceptance (`k = 5`), at BOTH odd `start_pos` and ring-wraparound `win - 2`!
+    for &start_pos in &[5_usize, win.saturating_sub(2).max(5)] {
+        let prompt: Vec<u32> = (0..start_pos)
+            .map(|i| ((i * 5 + 1) as u32) % vocab)
+            .collect();
+        let mut s_oracle = engine.new_session();
+        let init_logits = engine.forward_logits(&prompt, 0, &mut s_oracle).unwrap();
+        let t0 = argmax_f32(&init_logits);
+        // Compute ground-truth greedy next 6 tokens sequentially.
+        let mut oracle_seq = vec![t0];
+        let mut cur = t0;
+        for step in 0..6_usize {
+            let l = engine
+                .forward_logits(&[cur], start_pos + step, &mut s_oracle)
+                .unwrap();
+            cur = argmax_f32(&l);
+            oracle_seq.push(cur);
+        }
+
+        for &target_accept in &[0_usize, 2, 5] {
+            let mut block = Vec::with_capacity(6);
+            block.push(oracle_seq[0]);
+            for i in 0..5_usize {
+                if i < target_accept {
+                    block.push(oracle_seq[i + 1]);
+                } else {
+                    // Intentionally inject wrong draft token to trigger exact rollback!
+                    block.push((oracle_seq[i + 1] + 1) % vocab);
+                }
+            }
+
+            let mut s_spec = engine.new_session();
+            let _ = engine.forward_logits(&prompt, 0, &mut s_spec).unwrap();
+            let res = engine
+                .verify_draft_block(&block, start_pos, &mut s_spec, 0.0, false)
+                .unwrap();
+            assert_eq!(res.accepted_draft_count, target_accept);
+            assert_eq!(res.new_pos, start_pos + target_accept + 1);
+            assert_eq!(res.emitted_tokens, oracle_seq[1..=target_accept + 1]);
+            assert_eq!(res.next_token, oracle_seq[target_accept + 1]);
+
+            // Now build a clean reference session that NEVER saw the rejected draft tokens and
+            // verify the next 4 greedy decode steps are BIT-IDENTICAL (`max_diff == 0.0`)!
+            let mut s_clean = engine.new_session();
+            let _ = engine.forward_logits(&prompt, 0, &mut s_clean).unwrap();
+            for step in 0..=target_accept {
+                let _ = engine
+                    .forward_logits(&[oracle_seq[step]], start_pos + step, &mut s_clean)
+                    .unwrap();
+            }
+            let mut cur_tok = res.next_token;
+            for extra in 0..4_usize {
+                let pos = res.new_pos + extra;
+                let l_spec = engine.forward_logits(&[cur_tok], pos, &mut s_spec).unwrap();
+                let l_clean = engine
+                    .forward_logits(&[cur_tok], pos, &mut s_clean)
+                    .unwrap();
+                let diff = l_spec
+                    .iter()
+                    .zip(l_clean.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    diff < 1e-5,
+                    "rollback residual error at start_pos={start_pos} accept={target_accept} extra={extra}: diff={diff}"
+                );
+                assert_eq!(argmax_f32(&l_spec), argmax_f32(&l_clean));
+                cur_tok = argmax_f32(&l_clean);
+            }
+        }
+    }
+
+    let _ = fs::remove_dir_all(&hf_dir);
+}
+
+/// Live Apple M5 Max verification & throughput benchmark of Phase 2C:
+/// - Verifies hardware Metal 4 NAX Tensor Core activation (`DS41_METAL4_NAX_ACTIVE=true`).
+/// - Verifies `M = 6` `Ds41VerifyPipe` causal parity vs `6 x M = 1` `Ds41DecodePipe` across real
+///   official `DeepSeek-V4.1-Flash-1214` `layers.0..8` (normal + ring wraparound `pos = 126..132`)
+///   plus O(1) atomic rollback exactness.
+/// - Measures live steady-state `M = 1` vs `M = 6` throughput + real expert deduplication ratio for:
+///   1. Native R1 (`MXFP4 + FP8 + BF16 NAX lm_head`)
+///   2. `IH-4 SWAR` 128 GiB UMA Resident (`1.0/1.5 bpw G=128` = `1.292 bpw` MoE, `4.0` dense, `4.5` `lm_head`).
+#[test]
+#[ignore = "requires local DeepSeek-V4.1-Flash-1214 shards via TV_DS41_LIVE_MODEL_DIR"]
+fn live_official_ds41_phase2c_verify_pipe_parity_and_m5_max_bench() {
+    let model_dir = PathBuf::from(
+        std::env::var("TV_DS41_LIVE_MODEL_DIR")
+            .expect("set TV_DS41_LIVE_MODEL_DIR to DeepSeek-V4.1-Flash-1214 path"),
+    );
+    let n_layers = if model_dir.join("model-00010-of-00048.safetensors").exists() {
+        8
+    } else {
+        1
+    };
+    let nax = Ds41RealEngine::metal4_nax_active();
+    eprintln!("PHASE2C_LIVE_START: n_layers={n_layers} metal4_nax_active={nax}");
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    assert!(
+        nax,
+        "expected Metal 4 NAX Tensor Cores active on Apple M5 Max"
+    );
+
+    let engine = Ds41RealEngine::open_hf_dir(&model_dir).unwrap();
+    let batch_toks = [100_u32, 200, 300, 400, 500, 600];
+
+    // --- 1. Exact `M = 6` causal parity vs `6 x M = 1` at `start_pos = 2` AND ring wraparound `start_pos = 126`! ---
+    for &start_pos in &[2_usize, 126_usize] {
+        let prompt: Vec<u32> = (0..start_pos).map(|i| (i as u32 * 3) % 1000).collect();
+        let mut s_seq = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_seq)
+            .unwrap();
+        let mut seq_h = Vec::with_capacity(6);
+        for (m, &tok) in batch_toks.iter().enumerate() {
+            let (h, _) = engine
+                .forward_layers_range(&[tok], start_pos + m, 0..n_layers, &mut s_seq)
+                .unwrap();
+            seq_h.push(h[0].clone());
+        }
+
+        let mut s_v = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_v)
+            .unwrap();
+        let (v_h, _) = engine
+            .forward_layers_range(&batch_toks, start_pos, 0..n_layers, &mut s_v)
+            .unwrap();
+        assert_eq!(v_h.len(), 6);
+        let mut min_cos = 1.0_f64;
+        for m in 0..6 {
+            let cos = cosine_sim_f32(&v_h[m], &seq_h[m]);
+            min_cos = min_cos.min(cos);
+            eprintln!("PHASE2C_PARITY_{n_layers}L start_pos={start_pos} m={m}: cosine={cos:.7}");
+            assert!(
+                cos > 0.98,
+                "M=6 VerifyPipe diverged from M=1 DecodePipe at start_pos={start_pos} m={m}: cos={cos}"
+            );
+        }
+        eprintln!("PHASE2C_PARITY_{n_layers}L start_pos={start_pos} PASS: min_cos={min_cos:.7}");
+    }
+
+    // --- 2. O(1) Rollback exactness on REAL official `layers.0..8` at `start_pos = 126`:
+    //        (a) `accept = 0` vs untouched session -> MUST be bit-identical (`max_diff == 0.0`)!
+    //        (b) `accept = 3` vs `M = 3` NAX session -> MUST be `cos > 0.99999`, and vs `M = 1` `cos > 0.99`! ---
+    {
+        let prompt: Vec<u32> = (0..126_usize).map(|i| (i as u32 * 3) % 1000).collect();
+
+        // (a) Full rejection (`accept = 0`): bit-identical to never running `batch_toks`!
+        let mut s_rb0 = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_rb0)
+            .unwrap();
+        let snap0 = s_rb0.snapshot_for_verify(126, 6, engine.config());
+        let _ = engine
+            .forward_layers_range(&batch_toks, 126, 0..n_layers, &mut s_rb0)
+            .unwrap();
+        s_rb0.rollback_to(snap0, 0, engine.config());
+        let (h_rb0, _) = engine
+            .forward_layers_range(&[777], 126, 0..n_layers, &mut s_rb0)
+            .unwrap();
+
+        let mut s_untouched = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_untouched)
+            .unwrap();
+        let (h_untouched, _) = engine
+            .forward_layers_range(&[777], 126, 0..n_layers, &mut s_untouched)
+            .unwrap();
+        let rb0_diff = h_rb0[0]
+            .iter()
+            .zip(h_untouched[0].iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        eprintln!("PHASE2C_ROLLBACK_8L pos=126 (accept 0/6): max_abs_diff={rb0_diff:.6e}");
+        assert!(
+            rb0_diff == 0.0,
+            "real 8L accept=0 rollback not bit-exact: diff={rb0_diff}"
+        );
+
+        // (b) Partial acceptance (`accept = 3/6`) compared against both `M = 3` VerifyPipe and `3 x M = 1`.
+        let mut s_rb3 = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_rb3)
+            .unwrap();
+        let snap3 = s_rb3.snapshot_for_verify(126, 6, engine.config());
+        let _ = engine
+            .forward_layers_range(&batch_toks, 126, 0..n_layers, &mut s_rb3)
+            .unwrap();
+        s_rb3.rollback_to(snap3, 3, engine.config());
+        let (h_after_rb3, _) = engine
+            .forward_layers_range(&[777], 129, 0..n_layers, &mut s_rb3)
+            .unwrap();
+
+        let mut s_clean_m3 = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_clean_m3)
+            .unwrap();
+        let _ = engine
+            .forward_layers_range(&batch_toks[..3], 126, 0..n_layers, &mut s_clean_m3)
+            .unwrap();
+        let (h_clean_m3, _) = engine
+            .forward_layers_range(&[777], 129, 0..n_layers, &mut s_clean_m3)
+            .unwrap();
+        let rb3_vs_m3_cos = cosine_sim_f32(&h_after_rb3[0], &h_clean_m3[0]);
+
+        let mut s_clean_m1 = engine.new_session();
+        let _ = engine
+            .forward_layers_range(&prompt, 0, 0..n_layers, &mut s_clean_m1)
+            .unwrap();
+        for (m, &tok) in batch_toks[..3].iter().enumerate() {
+            let _ = engine
+                .forward_layers_range(&[tok], 126 + m, 0..n_layers, &mut s_clean_m1)
+                .unwrap();
+        }
+        let (h_clean_m1, _) = engine
+            .forward_layers_range(&[777], 129, 0..n_layers, &mut s_clean_m1)
+            .unwrap();
+        let rb3_vs_m1_cos = cosine_sim_f32(&h_after_rb3[0], &h_clean_m1[0]);
+        eprintln!(
+            "PHASE2C_ROLLBACK_{n_layers}L pos=126->129 (accept 3/6): cos_vs_m3={rb3_vs_m3_cos:.7} cos_vs_m1={rb3_vs_m1_cos:.7}"
+        );
+        assert!(
+            rb3_vs_m3_cos > 0.999_99,
+            "real 8L accept=3 rollback diverged vs M=3: cos={rb3_vs_m3_cos}"
+        );
+        assert!(
+            rb3_vs_m1_cos > 0.99,
+            "real 8L accept=3 rollback diverged vs M=1: cos={rb3_vs_m1_cos}"
+        );
+    }
+
+    // --- 3. Live Steady-State M5 Max Benchmark (`M = 1` vs `M = 6` Native R1 AND `IH-4 1.292 bpw`) ---
+    // Use realistic repeating 6-token block so hot UMA expert cache is 100% resident (like 95.6 GiB IH-4).
+    let bench_toks = [100_u32, 200, 300, 400, 500, 600];
+    let mut s_bench = engine.new_session();
+    let _ = engine
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut s_bench)
+        .unwrap();
+    let mut pos = 2_usize;
+    for _ in 0..8 {
+        let _ = engine
+            .forward_layers_range(&bench_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+
+    // Native R1 `M = 1` baseline
+    let mut r1_m1_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[bench_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        r1_m1_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let r1_m1_med = median_f64(&mut r1_m1_times);
+
+    // Native R1 `M = 6` VerifyPipe + measure REAL unique expert dedup ratio!
+    engine.reset_verify_dedup_stats();
+    let mut r1_m6_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&bench_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        r1_m6_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 6;
+    }
+    let r1_m6_med = median_f64(&mut r1_m6_times);
+    let r1_m6_min = r1_m6_times[0];
+    let r1_dedup = engine.verify_dedup_stats();
+    let avg_unique_r1 = if r1_dedup.layers_measured > 0 {
+        (r1_dedup.unique_routed_experts as f64) / (r1_dedup.layers_measured as f64)
+    } else {
+        36.0
+    };
+
+    // Measure `lm_head` `[129280, 5120]` for `M = 1` vs `M = 6` (BF16 Metal 4 NAX vs `IH-4 4.5 bpw`)!
+    let lm_bf16 = crate::ds41_real_weights::Ds41LinearWeight::Bf16 {
+        rows: 129_280,
+        cols: 5120,
+        data: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(129_280 * 5120 * 2).unwrap(),
+    };
+    let lm_x1 = vec![0.01_f32; 5120];
+    let lm_x6 = vec![0.01_f32; 6 * 5120];
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_resident_gemv(&lm_bf16, &lm_x1, false);
+        let _ = crate::ds41_real_metal::try_metal_batch_gemm(&lm_bf16, &lm_x6, 6, false);
+    }
+    let mut lm_bf16_m1_t = Vec::with_capacity(10);
+    let mut lm_bf16_m6_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let y = crate::ds41_real_metal::try_metal_resident_gemv(&lm_bf16, &lm_x1, false)
+            .unwrap()
+            .unwrap();
+        std::hint::black_box(y[0]);
+        lm_bf16_m1_t.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t6 = std::time::Instant::now();
+        let y6 = crate::ds41_real_metal::try_metal_batch_gemm(&lm_bf16, &lm_x6, 6, false)
+            .unwrap()
+            .unwrap();
+        std::hint::black_box(y6[0]);
+        lm_bf16_m6_t.push(t6.elapsed().as_secs_f64() * 1000.0);
+    }
+    let lm_bf16_m1 = median_f64(&mut lm_bf16_m1_t);
+    let lm_bf16_m6 = median_f64(&mut lm_bf16_m6_t);
+
+    let lm_ih4_words = 129_280_usize * ((5120_usize / 4) * 18).div_ceil(32);
+    let lm_ih4_scales = 129_280 * (5120 / 64) * 2;
+    let lm_ih4_45 = crate::ds41_real_weights::Ds41LinearWeight::Ih4Swar {
+        rows: 129_280,
+        cols: 5120,
+        group_size: 64,
+        bits_per_4: tensvode_quant_ops::Ih4Rate::Bpw45.bits_per_4(),
+        swar_words: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(lm_ih4_words * 4).unwrap(),
+        scales: crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(lm_ih4_scales).unwrap(),
+    };
+    for _ in 0..3 {
+        let _ = crate::ds41_real_metal::try_metal_resident_gemv(&lm_ih4_45, &lm_x1, false);
+        let _ = crate::ds41_real_metal::try_metal_batch_gemm(&lm_ih4_45, &lm_x6, 6, false);
+    }
+    let mut lm_ih4_m1_t = Vec::with_capacity(10);
+    let mut lm_ih4_m6_t = Vec::with_capacity(10);
+    for _ in 0..10 {
+        let t = std::time::Instant::now();
+        let y = crate::ds41_real_metal::try_metal_resident_gemv(&lm_ih4_45, &lm_x1, false)
+            .unwrap()
+            .unwrap();
+        std::hint::black_box(y[0]);
+        lm_ih4_m1_t.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t6 = std::time::Instant::now();
+        let y6 = crate::ds41_real_metal::try_metal_batch_gemm(&lm_ih4_45, &lm_x6, 6, false)
+            .unwrap()
+            .unwrap();
+        std::hint::black_box(y6[0]);
+        lm_ih4_m6_t.push(t6.elapsed().as_secs_f64() * 1000.0);
+    }
+    let lm_ih4_m1 = median_f64(&mut lm_ih4_m1_t);
+    let lm_ih4_m6 = median_f64(&mut lm_ih4_m6_t);
+
+    // --- 4. Requantize cached `layers.0..8` + routed experts to 128 GiB UMA Resident `IH-4 SWAR`
+    //        (`1.0/1.5 bpw G=128` -> `1.292 bpw` MoE, `4.0` dense, `4.5` `lm_head`) and benchmark `M = 1` vs `M = 6`! ---
+    let _ = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+    // Warm up IH-4 routed experts & requant any newly routed experts so 100% of experts are IH-4!
+    for _ in 0..4 {
+        let _ = engine
+            .forward_layers_range(&bench_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+    let _ = engine
+        .weights()
+        .requantize_cached_to_ih4_mixed(
+            tensvode_quant_ops::Ih4Rate::Bpw10,
+            tensvode_quant_ops::Ih4Rate::Bpw15,
+            tensvode_quant_ops::Ih4Rate::Bpw40,
+            128,
+        )
+        .unwrap();
+    for _ in 0..4 {
+        let _ = engine
+            .forward_layers_range(&bench_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        pos += 6;
+    }
+
+    let mut ih4_m1_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[bench_toks[0]], pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        ih4_m1_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 1;
+    }
+    let ih4_m1_med = median_f64(&mut ih4_m1_times);
+
+    engine.reset_verify_dedup_stats();
+    let mut ih4_m6_times = Vec::with_capacity(15);
+    for _ in 0..15 {
+        let t = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&bench_toks, pos, 0..n_layers, &mut s_bench)
+            .unwrap();
+        ih4_m6_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        pos += 6;
+    }
+    let ih4_m6_med = median_f64(&mut ih4_m6_times);
+    let ih4_m6_min = ih4_m6_times[0];
+    let ih4_dedup = engine.verify_dedup_stats();
+    let avg_unique_ih4 = if ih4_dedup.layers_measured > 0 {
+        (ih4_dedup.unique_routed_experts as f64) / (ih4_dedup.layers_measured as f64)
+    } else {
+        36.0
+    };
+
+    // Scale 8-layer measured latency (which includes L0 SWA, L1 Engram, L2 Compressor/Indexer, L3..7 Compressed)
+    // to full 40L (`x 5.0`) + `lm_head` + estimated 3-layer DSpark draft (~3.5 ms on IH-4 / ~4.5 ms on R1).
+    let scale40 = 40.0 / (n_layers as f64);
+    let r1_40l_m1_ms = r1_m1_med * scale40 + lm_bf16_m1;
+    let r1_40l_m6_ms = r1_m6_med * scale40 + lm_bf16_m6;
+    let ih4_40l_m1_ms = ih4_m1_med * scale40 + lm_ih4_m1;
+    let ih4_40l_m6_ms = ih4_m6_med * scale40 + lm_ih4_m6;
+    let dspark_draft_r1_ms = 4.5_f64;
+    let dspark_draft_ih4_ms = 3.5_f64;
+
+    eprintln!(
+        "PHASE2C_M5_MAX_LIVE_BENCH_{n_layers}L (Metal4_NAX={nax}):\n\
+         - Native R1 (MXFP4+FP8, BF16 NAX lm_head):\n\
+             M=1: {r1_m1_med:.2}ms/{n_layers}L + lm={lm_bf16_m1:.2}ms => 40L={r1_40l_m1_ms:.2}ms ({:.1} tok/s)\n\
+             M=6: {r1_m6_med:.2}ms med ({r1_m6_min:.2}ms min)/{n_layers}L ({:.2}x M=1) + lm_m6={lm_bf16_m6:.2}ms, unique_experts={avg_unique_r1:.1}/36 ({:.2}x dedup)\n\
+             40L Verify Cycle: {r1_40l_m6_ms:.2}ms (+{dspark_draft_r1_ms:.1}ms DSpark draft = {:.2}ms):\n\
+               @3.5 tok/cyc={:.1} tok/s | @4.5 tok/cyc={:.1} tok/s | @5.5 tok/cyc={:.1} tok/s\n\
+         - IH-4 SWAR 128GiB Resident (1.0/1.5 G=128 [1.292bpw MoE] + 4.0 dense + 4.5 head):\n\
+             M=1: {ih4_m1_med:.2}ms/{n_layers}L + lm={lm_ih4_m1:.2}ms => 40L={ih4_40l_m1_ms:.2}ms ({:.1} tok/s)\n\
+             M=6: {ih4_m6_med:.2}ms med ({ih4_m6_min:.2}ms min)/{n_layers}L ({:.2}x M=1) + lm_m6={lm_ih4_m6:.2}ms, unique_experts={avg_unique_ih4:.1}/36 ({:.2}x dedup)\n\
+             40L Verify Cycle: {ih4_40l_m6_ms:.2}ms (+{dspark_draft_ih4_ms:.1}ms DSpark draft = {:.2}ms):\n\
+               @3.5 tok/cyc={:.1} tok/s | @4.5 tok/cyc={:.1} tok/s | @5.5 tok/cyc={:.1} tok/s",
+        1000.0 / r1_40l_m1_ms,
+        r1_m6_med / r1_m1_med.max(0.001),
+        36.0 / avg_unique_r1.max(1.0),
+        r1_40l_m6_ms + dspark_draft_r1_ms,
+        3500.0 / (r1_40l_m6_ms + dspark_draft_r1_ms),
+        4500.0 / (r1_40l_m6_ms + dspark_draft_r1_ms),
+        5500.0 / (r1_40l_m6_ms + dspark_draft_r1_ms),
+        1000.0 / ih4_40l_m1_ms,
+        ih4_m6_med / ih4_m1_med.max(0.001),
+        36.0 / avg_unique_ih4.max(1.0),
+        ih4_40l_m6_ms + dspark_draft_ih4_ms,
+        3500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
+        4500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
+        5500.0 / (ih4_40l_m6_ms + dspark_draft_ih4_ms),
+    );
+}

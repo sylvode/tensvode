@@ -47,9 +47,12 @@ pub use tensvode_metal_kernels::metal_weight_repack::{
     unpack_q4_k_simd_to_ggml,
 };
 pub use tensvode_metal_kernels::{
-    Ds41MetalDecodePipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
-    Ds41SharedBuffer, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv,
-    gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4, gpu_ds41_mxfp4_gemv,
+    DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch, Ds41DedupRoutingBatch, Ds41MetalDecodePipe,
+    Ds41MetalVerifyPipe, Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+    Ds41SharedBuffer, Ds41VerifyLayerAttnArgs, KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS,
+    gpu_ds41_batch_gemm, gpu_ds41_batch_gemm_group, gpu_ds41_batch_moe_dedup,
+    gpu_ds41_batch_sparse_attn_wo_ab, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv,
+    gpu_ds41_indexer_score_fp4, gpu_ds41_metal4_nax_active, gpu_ds41_mxfp4_gemv,
     gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair,
     gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused, gpu_ds41_resident_sparse_attn_wo_ab,
     gpu_ds41_resident_wo_ab, gpu_fused_residual_rmsnorm_swiglu, gpu_gated_deltanet_step_f32,

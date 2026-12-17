@@ -82,6 +82,22 @@ pub enum Ds41LinearWeight {
 }
 
 impl Ds41LinearWeight {
+    /// Reads one row `row` as FP32 values (for embedding tables such as `markov_head.embed`).
+    pub fn read_row_f32(&self, row: usize) -> CoreResult<Vec<f32>> {
+        let rows = self.rows();
+        let cols = self.cols();
+        if row >= rows {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41LinearWeight::read_row_f32",
+                format!("row {row} out of range 0..{rows}"),
+            ));
+        }
+        let mut out = vec![0.0_f32; cols];
+        dequant_linear_rows_f32(self, row, row + 1, &mut out)?;
+        Ok(out)
+    }
+
     #[must_use]
     pub fn rows(&self) -> usize {
         match self {
@@ -188,6 +204,24 @@ pub struct Ds41LayerFixedWeights {
     pub engram: Option<Ds41EngramResidentWeights>,
 }
 
+/// DSpark final-stage (`mtp.{last}`) output head weights matching `inference/model.py::DSparkBlock`.
+#[derive(Clone, Debug)]
+pub struct Ds41MtpHeadWeights {
+    pub norm: Vec<f32>,
+    pub markov_embed: Ds41LinearWeight,
+    pub markov_head: Ds41LinearWeight,
+    pub confidence_proj: Vec<f32>,
+}
+
+/// Complete fixed weights for one DSpark stage (`mtp.0`, `mtp.1`, `mtp.2`).
+#[derive(Clone, Debug)]
+pub struct Ds41MtpStageWeights {
+    pub block: Ds41LayerFixedWeights,
+    pub main_proj: Option<Ds41LinearWeight>,
+    pub main_norm: Option<Vec<f32>>,
+    pub head: Option<Ds41MtpHeadWeights>,
+}
+
 /// Routed expert SwiGLU projections (`w1` gate, `w3` up, `w2` down).
 #[derive(Clone, Debug)]
 pub struct Ds41ExpertWeights {
@@ -275,6 +309,7 @@ pub struct Ds41WeightProvider {
     layer_cache: Mutex<BTreeMap<usize, Arc<Ds41LayerFixedWeights>>>,
     layer_order: Mutex<VecDeque<usize>>,
     layer_cache_cap: usize,
+    mtp_cache: Mutex<BTreeMap<usize, Arc<Ds41MtpStageWeights>>>,
     expert_cache: Mutex<ExpertLruCache>,
     final_norm: Mutex<Option<Arc<Vec<f32>>>>,
     final_norm_buf: Mutex<Option<Arc<Ds41WeightBuf>>>,
@@ -380,6 +415,7 @@ impl Ds41WeightProvider {
             layer_cache: Mutex::new(BTreeMap::new()),
             layer_order: Mutex::new(VecDeque::new()),
             layer_cache_cap,
+            mtp_cache: Mutex::new(BTreeMap::new()),
             expert_cache: Mutex::new(ExpertLruCache::new(budget_bytes)),
             final_norm: Mutex::new(None),
             final_norm_buf: Mutex::new(None),
@@ -648,15 +684,15 @@ impl Ds41WeightProvider {
         }
     }
 
-    fn load_hc(&self, layer_id: usize, sub: &str) -> CoreResult<HcLayerParams> {
-        let fn_w = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_fn"))?;
-        let base_v = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_base"))?;
-        let scale_v = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_scale"))?;
+    fn load_hc_by_prefix(&self, prefix: &str, sub: &str) -> CoreResult<HcLayerParams> {
+        let fn_w = self.load_f32_vec(&format!("{prefix}.hc_{sub}_fn"))?;
+        let base_v = self.load_f32_vec(&format!("{prefix}.hc_{sub}_base"))?;
+        let scale_v = self.load_f32_vec(&format!("{prefix}.hc_{sub}_scale"))?;
         if base_v.len() != 24 || scale_v.len() != 3 {
             return Err(CoreError::quant(
                 QuantErrorCode::BlockGeometry,
-                "Ds41WeightProvider::load_hc",
-                format!("unexpected HC base/scale length on layer {layer_id}"),
+                "Ds41WeightProvider::load_hc_by_prefix",
+                format!("unexpected HC base/scale length on `{prefix}`"),
             ));
         }
         let mut base = [0.0_f32; 24];
@@ -673,19 +709,11 @@ impl Ds41WeightProvider {
         Ok(params)
     }
 
-    /// Loads (or returns cached) all fixed weights for `layer_id`.
-    pub fn load_layer_fixed(&self, layer_id: usize) -> CoreResult<Arc<Ds41LayerFixedWeights>> {
-        if let Ok(g) = self.layer_cache.lock()
-            && let Some(cached) = g.get(&layer_id)
-        {
-            return Ok(Arc::clone(cached));
-        }
-
-        let p = format!("layers.{layer_id}");
+    fn load_block_fixed_by_prefix(&self, p: &str) -> CoreResult<Ds41LayerFixedWeights> {
         let attn_norm = self.load_f32_vec(&format!("{p}.attn_norm.weight"))?;
         let ffn_norm = self.load_f32_vec(&format!("{p}.ffn_norm.weight"))?;
-        let hc_attn = self.load_hc(layer_id, "attn")?;
-        let hc_ffn = self.load_hc(layer_id, "ffn")?;
+        let hc_attn = self.load_hc_by_prefix(p, "attn")?;
+        let hc_ffn = self.load_hc_by_prefix(p, "ffn")?;
         let attn_sink = self.load_f32_vec(&format!("{p}.attn.attn_sink"))?;
         let wq_a = self.load_linear(&format!("{p}.attn.wq_a"))?;
         let q_norm = self.load_f32_vec(&format!("{p}.attn.q_norm.weight"))?;
@@ -712,7 +740,7 @@ impl Ds41WeightProvider {
             other => {
                 return Err(CoreError::quant(
                     QuantErrorCode::UnknownFormat,
-                    "Ds41WeightProvider::load_layer_fixed",
+                    "Ds41WeightProvider::load_block_fixed_by_prefix",
                     format!(
                         "unsupported wo_a weight variant ({}x{})",
                         other.rows(),
@@ -801,7 +829,7 @@ impl Ds41WeightProvider {
             None => None,
         };
 
-        let arc = Arc::new(Ds41LayerFixedWeights {
+        Ok(Ds41LayerFixedWeights {
             attn_norm,
             attn_norm_buf,
             ffn_norm,
@@ -833,7 +861,18 @@ impl Ds41WeightProvider {
             shared_w2,
             shared_w3,
             engram,
-        });
+        })
+    }
+
+    /// Loads (or returns cached) all fixed weights for backbone `layer_id`.
+    pub fn load_layer_fixed(&self, layer_id: usize) -> CoreResult<Arc<Ds41LayerFixedWeights>> {
+        if let Ok(g) = self.layer_cache.lock()
+            && let Some(cached) = g.get(&layer_id)
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let arc = Arc::new(self.load_block_fixed_by_prefix(&format!("layers.{layer_id}"))?);
 
         if let (Ok(mut cache), Ok(mut order)) = (self.layer_cache.lock(), self.layer_order.lock()) {
             while cache.len() >= self.layer_cache_cap
@@ -847,12 +886,73 @@ impl Ds41WeightProvider {
         Ok(arc)
     }
 
+    /// Returns `true` when official DSpark (`mtp.0..num_mtp_layers`) weights are present.
+    #[must_use]
+    pub fn has_mtp_weights(&self) -> bool {
+        let n = self.cfg.num_mtp_layers;
+        if n == 0 || self.cfg.dspark_block_size == 0 || self.cfg.dspark_target_layer_ids.is_empty()
+        {
+            return false;
+        }
+        let last = n - 1;
+        self.has_tensor("mtp.0.main_proj.weight")
+            && self.has_tensor("mtp.0.main_norm.weight")
+            && self.has_tensor(&format!("mtp.{last}.norm.weight"))
+            && self.has_tensor(&format!("mtp.{last}.markov_head.embed.weight"))
+            && self.has_tensor(&format!("mtp.{last}.markov_head.head.weight"))
+            && self.has_tensor(&format!("mtp.{last}.confidence_head.proj.weight"))
+    }
+
+    /// Loads (or returns cached) fixed weights for DSpark stage `mtp.{stage_id}`.
+    pub fn load_mtp_stage(&self, stage_id: usize) -> CoreResult<Arc<Ds41MtpStageWeights>> {
+        if let Ok(g) = self.mtp_cache.lock()
+            && let Some(cached) = g.get(&stage_id)
+        {
+            return Ok(Arc::clone(cached));
+        }
+        let p = format!("mtp.{stage_id}");
+        let block = self.load_block_fixed_by_prefix(&p)?;
+        let (main_proj, main_norm) = if stage_id == 0 {
+            (
+                Some(self.load_linear(&format!("{p}.main_proj"))?),
+                Some(self.load_f32_vec(&format!("{p}.main_norm.weight"))?),
+            )
+        } else {
+            (None, None)
+        };
+        let head = if stage_id + 1 == self.cfg.num_mtp_layers {
+            Some(Ds41MtpHeadWeights {
+                norm: self.load_f32_vec(&format!("{p}.norm.weight"))?,
+                markov_embed: self.load_linear(&format!("{p}.markov_head.embed"))?,
+                markov_head: self.load_linear(&format!("{p}.markov_head.head"))?,
+                confidence_proj: self.load_f32_vec(&format!("{p}.confidence_head.proj.weight"))?,
+            })
+        } else {
+            None
+        };
+        let arc = Arc::new(Ds41MtpStageWeights {
+            block,
+            main_proj,
+            main_norm,
+            head,
+        });
+        if let Ok(mut g) = self.mtp_cache.lock() {
+            g.insert(stage_id, Arc::clone(&arc));
+        }
+        Ok(arc)
+    }
+
     fn load_routed_expert_uncached(
         &self,
         layer_id: usize,
         expert_id: usize,
     ) -> CoreResult<Arc<Ds41ExpertWeights>> {
-        let base = format!("layers.{layer_id}.ffn.experts.{expert_id}");
+        let base = if layer_id < self.cfg.num_hidden_layers {
+            format!("layers.{layer_id}.ffn.experts.{expert_id}")
+        } else {
+            let stage = layer_id - self.cfg.num_hidden_layers;
+            format!("mtp.{stage}.ffn.experts.{expert_id}")
+        };
         let w1 = self.load_linear(&format!("{base}.w1"))?;
         let w2 = self.load_linear(&format!("{base}.w2"))?;
         let w3 = self.load_linear(&format!("{base}.w3"))?;

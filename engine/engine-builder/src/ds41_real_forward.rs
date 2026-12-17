@@ -12,6 +12,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
@@ -24,8 +25,10 @@ use tensvode_quant_ops::{
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
 use crate::ds41_real_metal::{
-    Ds41DecodePipe, Ds41WeightBuf, try_metal_indexer_score_fp4, try_metal_resident_gemv,
-    try_metal_resident_gemv_pair, try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
+    DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe, Ds41WeightBuf, try_metal_batch_gemm,
+    try_metal_batch_gemm_group, try_metal_batch_moe_dedup, try_metal_batch_sparse_attn_wo_ab,
+    try_metal_indexer_score_fp4, try_metal_resident_gemv, try_metal_resident_gemv_pair,
+    try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
     try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
 };
 use crate::ds41_real_weights::{
@@ -50,8 +53,34 @@ pub struct Ds41GenerateOutput {
     pub backend_label: &'static str,
 }
 
+/// Result of one `M = 2..=8` speculative verification cycle with atomic O(1) rollback.
+#[derive(Clone, Debug)]
+pub struct Ds41VerifyStepResult {
+    /// Emitted new tokens for this cycle (`accepted_draft_count` accepted drafts + 1 bonus/correction token).
+    pub emitted_tokens: Vec<u32>,
+    /// Number of candidate draft tokens accepted (`0..=draft_len`, excluding `block[0]`).
+    pub accepted_draft_count: usize,
+    /// New committed sequence position after rollback (`start_pos + accepted_draft_count + 1`).
+    pub new_pos: usize,
+    /// Final emitted token (becomes `block[0]` of the next speculative cycle).
+    pub next_token: u32,
+    /// Backbone logits at the final accepted position (`vocab_size`).
+    pub last_logits: Vec<f32>,
+    /// Captured `dspark_target_layer_ids` hidden states for the `accepted_draft_count + 1`
+    /// committed positions `[start_pos .. new_pos)` (`[keep][n_targets * dim]`).
+    pub accepted_main_hiddens: Vec<Vec<f32>>,
+}
+
+/// Multi-token expert deduplication telemetry captured during batched verification.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ds41VerifyDedupStats {
+    pub total_routed_slots: usize,
+    pub unique_routed_experts: usize,
+    pub layers_measured: usize,
+}
+
 #[inline]
-fn bf16_round(x: f32) -> f32 {
+pub(crate) fn bf16_round(x: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(x))
 }
 
@@ -112,7 +141,7 @@ const FP4_LUT_F32: [f32; 16] = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-fn rms_norm_bf16(x: &[f32], weight: &[f32], eps: f64) -> Vec<f32> {
+pub(crate) fn rms_norm_bf16(x: &[f32], weight: &[f32], eps: f64) -> Vec<f32> {
     let n = x.len();
     let mut sum_sq = 0.0_f64;
     for &v in x {
@@ -160,14 +189,14 @@ fn precompute_rope_inv_freqs(
 
 /// Precomputes `(sin, cos)` pairs once per `(pos, inv_freqs)` so 64 attention heads avoid 128x
 /// redundant `f64::sin_cos()` evaluations.
-fn precompute_rope_sincos(pos: usize, inv_freqs: &[f64]) -> Vec<(f64, f64)> {
+pub(crate) fn precompute_rope_sincos(pos: usize, inv_freqs: &[f64]) -> Vec<(f64, f64)> {
     let p = pos as f64;
     inv_freqs.iter().map(|&f| (p * f).sin_cos()).collect()
 }
 
 /// Applies adjacent-pair complex rotary embedding to the LAST `2 * sincos.len()` elements of `vec`.
 #[inline]
-fn apply_rotary_emb_tail_sincos(vec: &mut [f32], sincos: &[(f64, f64)], inverse: bool) {
+pub(crate) fn apply_rotary_emb_tail_sincos(vec: &mut [f32], sincos: &[(f64, f64)], inverse: bool) {
     let rd = sincos.len() * 2;
     let start = vec.len().saturating_sub(rd);
     let tail = &mut vec[start..];
@@ -193,7 +222,11 @@ fn apply_rotary_emb_tail(vec: &mut [f32], pos: usize, inv_freqs: &[f64], inverse
 /// Executes a single-token linear projection `y[N] = x[K] @ W[N, K]^T` matching `inference/model.py::linear`.
 /// Uses zero-copy resident Apple Metal GPU GEMV (with GPU-side dynamic FP8 act_quant) when
 /// available, falling back to multi-threaded CPU row-tiling.
-fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResult<Vec<f32>> {
+pub(crate) fn linear_vec(
+    x: &[f32],
+    w: &Ds41LinearWeight,
+    round_out_bf16: bool,
+) -> CoreResult<Vec<f32>> {
     if let Some(res) = try_metal_resident_gemv(w, x, round_out_bf16) {
         return res;
     }
@@ -286,9 +319,94 @@ fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResu
     }
 }
 
+/// Batched linear projection `Y[M, N] = X[M, K] @ W[N, K]^T` using Metal 4 NAX / IH-4 SWAR
+/// when `2 <= M <= DS41_VERIFY_MAX_BATCH`, falling back cleanly to `linear_vec`.
+pub(crate) fn linear_batch_vecs(
+    xs: &[Vec<f32>],
+    w: &Ds41LinearWeight,
+    round_out_bf16: bool,
+) -> CoreResult<Vec<Vec<f32>>> {
+    let m = xs.len();
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if m == 1 {
+        return Ok(vec![linear_vec(&xs[0], w, round_out_bf16)?]);
+    }
+    let rows = w.rows();
+    let cols = w.cols();
+    if m <= DS41_VERIFY_MAX_BATCH {
+        let mut x_flat = Vec::with_capacity(m * cols);
+        for x in xs {
+            x_flat.extend_from_slice(x);
+        }
+        if let Some(res) = try_metal_batch_gemm(w, &x_flat, m, round_out_bf16) {
+            let y_flat = res?;
+            let mut out = Vec::with_capacity(m);
+            for t in 0..m {
+                out.push(y_flat[t * rows..(t + 1) * rows].to_vec());
+            }
+            return Ok(out);
+        }
+    }
+    let mut out = Vec::with_capacity(m);
+    for x in xs {
+        out.push(linear_vec(x, w, round_out_bf16)?);
+    }
+    Ok(out)
+}
+
+/// Executes multiple batched linear projections sharing the SAME `xs[M, K]` concurrently in
+/// ONE Metal command buffer (`1` upload, `1` optional `act_quant`, `1` sync), falling back
+/// cleanly to `linear_batch_vecs` per weight.
+fn linear_batch_group_vecs(
+    xs: &[Vec<f32>],
+    ws: &[(&Ds41LinearWeight, bool)],
+) -> CoreResult<Vec<Vec<Vec<f32>>>> {
+    let m = xs.len();
+    if m == 0 || ws.is_empty() {
+        return Ok(vec![Vec::new(); ws.len()]);
+    }
+    if (2..=DS41_VERIFY_MAX_BATCH).contains(&m) {
+        let cols = ws[0].0.cols();
+        if ws.iter().all(|(w, _)| w.cols() == cols) {
+            let mut x_flat = Vec::with_capacity(m * cols);
+            for x in xs {
+                x_flat.extend_from_slice(x);
+            }
+            if let Some(res) = try_metal_batch_gemm_group(ws, &x_flat, m) {
+                let raw_outs = res?;
+                let mut outs = Vec::with_capacity(ws.len());
+                for (&(w, _), flat) in ws.iter().zip(raw_outs) {
+                    let rows = w.rows();
+                    let mut per_tok = Vec::with_capacity(m);
+                    for t in 0..m {
+                        per_tok.push(flat[t * rows..(t + 1) * rows].to_vec());
+                    }
+                    outs.push(per_tok);
+                }
+                return Ok(outs);
+            }
+        }
+    }
+    let mut outs = Vec::with_capacity(ws.len());
+    for &(w, round_bf16) in ws {
+        outs.push(linear_batch_vecs(xs, w, round_bf16)?);
+    }
+    Ok(outs)
+}
+
+#[derive(Default)]
+struct PrecomputedHostAttn {
+    comp_kvs: Option<Vec<Vec<f32>>>,
+    comp_scores: Option<Vec<Vec<f32>>>,
+    idx_w_proj: Option<Vec<Vec<f32>>>,
+    idx_q: Option<Vec<Vec<f32>>>,
+}
+
 /// Parallel CPU block-diagonal `wo_a` fallback supporting both native FP8 (with bit-exact
 /// `bf16(fp8 * scale)` weight rounding matching `convert.py`) and BF16 weights.
-fn cpu_wo_a_grouped(
+pub(crate) fn cpu_wo_a_grouped(
     wo_a: &Ds41LinearWeight,
     o_groups: usize,
     o_rank: usize,
@@ -750,6 +868,7 @@ fn select_candidate_blocks(
 }
 
 /// Per-layer compressor state holding partial groups across decode steps (`ratio > 1`).
+#[derive(Clone)]
 struct CompressorState {
     kv_state: Vec<f32>,
     score_state: Vec<f32>,
@@ -798,6 +917,12 @@ impl PackedCompressKvCache {
     #[must_use]
     pub(crate) fn byte_len(&self) -> usize {
         self.len * (self.packed_row + self.scale_row)
+    }
+
+    pub(crate) fn truncate_to(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
     }
 
     fn ensure_cap(&mut self, min_slots: usize) -> CoreResult<()> {
@@ -907,6 +1032,12 @@ impl PackedIndexKCache {
     #[must_use]
     pub(crate) fn byte_len(&self) -> usize {
         self.len * (self.packed_row + self.scale_row)
+    }
+
+    pub(crate) fn truncate_to(&mut self, new_len: usize) {
+        if new_len < self.len {
+            self.len = new_len;
+        }
     }
 
     fn ensure_cap(&mut self, min_slots: usize) -> CoreResult<()> {
@@ -1033,6 +1164,20 @@ impl PackedIndexKCache {
     }
 }
 
+/// O(1) rollback snapshot covering ONLY the `<= M` (`<= 8`) mutated sliding-window KV slots,
+/// partial compressor states, and rolling Engram hash state (`< 650 KB` even at 1M context!).
+pub struct Ds41SessionRollback {
+    start_pos: usize,
+    max_tokens: usize,
+    win_size: usize,
+    head_dim: usize,
+    saved_window_slots: BTreeMap<usize, Vec<(usize, Vec<f32>)>>,
+    initial_comp_states: BTreeMap<usize, CompressorState>,
+    initial_engram_state: NgramHashState,
+    initial_compress_lens: BTreeMap<usize, usize>,
+    initial_index_lens: BTreeMap<usize, usize>,
+}
+
 /// Dynamic session KV & Engram hash cache supporting arbitrary sequence lengths up to 1M tokens.
 /// All three caches (`window_kv`, `compress_kv` `288 B/slot`, `index_k` `68 B/slot`) live directly
 /// in UMA [`Ds41WeightBuf`] (`MTLBuffer`) for zero-copy GPU Sparse Attention & GPU Indexer!
@@ -1047,6 +1192,10 @@ pub struct Ds41SessionState {
     comp_states: BTreeMap<usize, CompressorState>,
     /// Engram rolling n-gram state.
     engram_state: NgramHashState,
+    /// Per-step compressor state snapshots recorded ONLY while a verify snapshot is armed.
+    step_comp_recorder: Option<BTreeMap<usize, Vec<CompressorState>>>,
+    /// Per-step Engram state snapshots recorded ONLY while a verify snapshot is armed.
+    step_engram_recorder: Option<Vec<NgramHashState>>,
 }
 
 impl Ds41SessionState {
@@ -1084,7 +1233,136 @@ impl Ds41SessionState {
             index_k,
             comp_states,
             engram_state: NgramHashState::new(comp_pad),
+            step_comp_recorder: None,
+            step_engram_recorder: None,
         }
+    }
+
+    /// Captures an O(1) rollback snapshot (`< 650 KB` even at 1M context) prior to verifying
+    /// `max_tokens` (`<= 8`) speculative draft tokens starting at `start_pos`.
+    pub fn snapshot_for_verify(
+        &mut self,
+        start_pos: usize,
+        max_tokens: usize,
+        cfg: &Ds41RealConfig,
+    ) -> Ds41SessionRollback {
+        let win = cfg.sliding_window.max(1);
+        let hd = cfg.head_dim;
+        let mut saved_window_slots = BTreeMap::new();
+        for (&lid, buf) in &self.window_kv {
+            let slice = buf.as_f32_slice();
+            let mut entries = Vec::with_capacity(max_tokens);
+            for t in 0..max_tokens {
+                let slot = (start_pos + t) % win;
+                let off = slot * hd;
+                if off + hd <= slice.len() {
+                    entries.push((slot, slice[off..off + hd].to_vec()));
+                } else {
+                    entries.push((slot, vec![0.0_f32; hd]));
+                }
+            }
+            saved_window_slots.insert(lid, entries);
+        }
+        let initial_compress_lens = self
+            .compress_kv
+            .iter()
+            .map(|(&lid, c)| (lid, c.len()))
+            .collect();
+        let initial_index_lens = self
+            .index_k
+            .iter()
+            .map(|(&lid, k)| (lid, k.len()))
+            .collect();
+        self.step_comp_recorder = Some(BTreeMap::new());
+        self.step_engram_recorder = Some(Vec::with_capacity(max_tokens));
+        Ds41SessionRollback {
+            start_pos,
+            max_tokens,
+            win_size: win,
+            head_dim: hd,
+            saved_window_slots,
+            initial_comp_states: self.comp_states.clone(),
+            initial_engram_state: self.engram_state,
+            initial_compress_lens,
+            initial_index_lens,
+        }
+    }
+
+    /// Atomically rolls back ONLY the rejected suffix `[accepted .. snap.max_tokens)` in O(1)
+    /// time (zero 1M KV copying; bit-identical to never having executed the rejected tokens).
+    pub fn rollback_to(
+        &mut self,
+        snap: Ds41SessionRollback,
+        accepted: usize,
+        cfg: &Ds41RealConfig,
+    ) {
+        let recorded_comp = self.step_comp_recorder.take().unwrap_or_default();
+        let recorded_eng = self.step_engram_recorder.take().unwrap_or_default();
+        let keep = accepted.min(snap.max_tokens);
+        let hd = snap.head_dim;
+
+        // 1. Restore ONLY the rejected sliding-window ring slots `(start_pos + t) % win` in reverse order.
+        if keep < snap.max_tokens {
+            for (lid, entries) in &snap.saved_window_slots {
+                if let Some(buf) = self.window_kv.get_mut(lid) {
+                    let dst = buf.as_f32_slice_mut();
+                    for t in (keep..snap.max_tokens).rev() {
+                        if let Some((slot, saved)) = entries.get(t) {
+                            let off = slot * hd;
+                            if off + hd <= dst.len() && saved.len() == hd {
+                                dst[off..off + hd].copy_from_slice(saved);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Truncate compressed KV and Indexer K caches in O(1) back to `(start_pos + keep) / ratio`.
+        let new_end = snap.start_pos + keep;
+        for (&lid, cache) in &mut self.compress_kv {
+            let ratio = cfg.compress_ratio_for(lid);
+            let target = if keep == 0 {
+                snap.initial_compress_lens.get(&lid).copied().unwrap_or(0)
+            } else {
+                new_end.checked_div(ratio).unwrap_or(0)
+            };
+            cache.truncate_to(target);
+        }
+        for (&lid, cache) in &mut self.index_k {
+            let ratio = cfg.compress_ratio_for(lid);
+            let target = if keep == 0 {
+                snap.initial_index_lens.get(&lid).copied().unwrap_or(0)
+            } else {
+                new_end.checked_div(ratio).unwrap_or(0)
+            };
+            cache.truncate_to(target);
+        }
+
+        // 3. Restore exact partial-group compressor state for `ratio > 1`.
+        if keep == 0 {
+            self.comp_states = snap.initial_comp_states;
+        } else {
+            for (lid, init_cs) in snap.initial_comp_states {
+                if let Some(hist) = recorded_comp.get(&lid)
+                    && let Some(exact) = hist.get(keep - 1)
+                {
+                    self.comp_states.insert(lid, exact.clone());
+                } else {
+                    self.comp_states.insert(lid, init_cs);
+                }
+            }
+        }
+
+        // 4. Restore exact Engram rolling n-gram state.
+        if keep == 0 {
+            self.engram_state = snap.initial_engram_state;
+        } else if let Some(exact_eng) = recorded_eng.get(keep - 1) {
+            self.engram_state = *exact_eng;
+        } else {
+            self.engram_state = snap.initial_engram_state;
+        }
+        let _ = snap.win_size;
     }
 
     fn ensure_window_kv(
@@ -1136,6 +1414,9 @@ pub struct Ds41RealEngine {
     engram_primes: [[u64; 24]; 2],
     engram_offsets: [[u64; 24]; 2],
     gpu_pipe_enabled: bool,
+    dedup_total_slots: AtomicUsize,
+    dedup_unique_experts: AtomicUsize,
+    dedup_layers_measured: AtomicUsize,
 }
 
 impl Ds41RealEngine {
@@ -1192,7 +1473,38 @@ impl Ds41RealEngine {
             engram_primes,
             engram_offsets,
             gpu_pipe_enabled: std::env::var_os("TV_DS41_DISABLE_PIPE").is_none(),
+            dedup_total_slots: AtomicUsize::new(0),
+            dedup_unique_experts: AtomicUsize::new(0),
+            dedup_layers_measured: AtomicUsize::new(0),
         }
+    }
+
+    /// Returns `true` when Apple M5 / Metal 4 NAX Tensor Core batched kernels are active.
+    #[must_use]
+    pub fn metal4_nax_active() -> bool {
+        crate::ds41_real_metal::metal4_nax_active()
+    }
+
+    /// Resets cumulative multi-token expert deduplication telemetry counters.
+    pub fn reset_verify_dedup_stats(&self) {
+        self.dedup_total_slots.store(0, Ordering::Relaxed);
+        self.dedup_unique_experts.store(0, Ordering::Relaxed);
+        self.dedup_layers_measured.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns cumulative multi-token expert deduplication stats recorded by `Ds41VerifyPipe` / batched MoE.
+    #[must_use]
+    pub fn verify_dedup_stats(&self) -> Ds41VerifyDedupStats {
+        Ds41VerifyDedupStats {
+            total_routed_slots: self.dedup_total_slots.load(Ordering::Relaxed),
+            unique_routed_experts: self.dedup_unique_experts.load(Ordering::Relaxed),
+            layers_measured: self.dedup_layers_measured.load(Ordering::Relaxed),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn swa_inv_freqs(&self) -> &[f64] {
+        &self.swa_inv_freqs
     }
 
     /// Enables or disables the 1-sync-per-layer pipelined Metal decode path (default: enabled).
@@ -1239,6 +1551,7 @@ impl Ds41RealEngine {
         &self,
         input_ids: &[u32],
         state: &mut NgramHashState,
+        recorder: Option<&mut Vec<NgramHashState>>,
     ) -> Vec<Vec<Vec<u64>>> {
         let n_eng_layers = self.cfg.engram_layer_ids.len();
         let n_cols = self.cfg.engram_n_hash_cols();
@@ -1248,6 +1561,7 @@ impl Ds41RealEngine {
         let mults = [DS41_ENGRAM_L1_MULTS, DS41_ENGRAM_L14_MULTS];
         let comp_map = self.tokenizer.engram_compressed_map();
         let mut out = Vec::with_capacity(input_ids.len());
+        let mut rec = recorder;
 
         for &raw_id in input_ids {
             let is_text = raw_id != self.cfg.image_token_id;
@@ -1257,6 +1571,9 @@ impl Ds41RealEngine {
                 0
             };
             let window = state.step(comp_id, is_text);
+            if let Some(ref mut hist) = rec {
+                hist.push(*state);
+            }
             let mut per_layer = Vec::with_capacity(n_eng_layers);
             for l_idx in 0..n_eng_layers {
                 let m = mults[l_idx % 2];
@@ -1322,15 +1639,18 @@ impl Ds41RealEngine {
 
         // Execute all layers through the pipelined zero-sync Metal decode path + 0-sync `lm_head`
         // when decoding single tokens (`seqlen == 1 && start_pos > 0`).
-        let (h_streams, pre_mixes, maybe_logits) = self.forward_layers_impl(
+        let (h_streams, pre_mixes, maybe_logits, _) = self.forward_layers_impl(
             input_ids,
             start_pos,
             0..self.cfg.num_hidden_layers,
             session,
             true,
+            false,
         )?;
-        if let Some(logits) = maybe_logits {
-            return Ok(logits);
+        if let Some(mut logits_all) = maybe_logits
+            && let Some(last) = logits_all.pop()
+        {
+            return Ok(last);
         }
 
         // Fallback / prefill: collapse final 4 streams with last layer's `ffn_pre`, apply final RMSNorm, project `lm_head`.
@@ -1340,6 +1660,154 @@ impl Ds41RealEngine {
         let final_normed = rms_norm_bf16(&final_h, &norm_w, self.cfg.rms_norm_eps);
         let lm_head = self.weights.load_lm_head()?;
         linear_vec(&final_normed, &lm_head, false)
+    }
+
+    /// Executes a batched forward step over `input_ids` (`M = 1..=8` speculative verification or
+    /// arbitrary prefill) starting at `start_pos`, returning FP32 vocabulary logits `[M][vocab_size]`
+    /// for EVERY position in `input_ids`.
+    ///
+    /// When `2 <= M <= DS41_VERIFY_MAX_BATCH && start_pos > 0`, engages [`Ds41VerifyPipe`] with
+    /// Metal 4 NAX Tensor Cores, multi-token GPU expert deduplication, and 0-extra-sync `lm_head`.
+    pub fn forward_batch_logits(
+        &self,
+        input_ids: &[u32],
+        start_pos: usize,
+        session: &mut Ds41SessionState,
+    ) -> CoreResult<Vec<Vec<f32>>> {
+        let (logits, _) =
+            self.forward_batch_logits_with_hiddens(input_ids, start_pos, session, false)?;
+        Ok(logits)
+    }
+
+    /// Same as [`Self::forward_batch_logits`], additionally returning `main_hiddens`
+    /// (`[M][n_targets * dim]`) captured from `cfg.dspark_target_layer_ids` (`[37, 38, 39]`)
+    /// matching `inference/model.py` lines 1268-1275 for the DSpark `mtp.0..2` drafter.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn forward_batch_logits_with_hiddens(
+        &self,
+        input_ids: &[u32],
+        start_pos: usize,
+        session: &mut Ds41SessionState,
+        capture_target_layers: bool,
+    ) -> CoreResult<(Vec<Vec<f32>>, Vec<Vec<f32>>)> {
+        if input_ids.is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::forward_batch_logits",
+                "input_ids must be non-empty",
+            ));
+        }
+        if start_pos + input_ids.len() > self.cfg.max_position_embeddings {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::forward_batch_logits",
+                format!(
+                    "sequence length {} exceeds 1M baseline {}",
+                    start_pos + input_ids.len(),
+                    self.cfg.max_position_embeddings
+                ),
+            ));
+        }
+        let (h_streams, pre_mixes, maybe_logits, main_hiddens) = self.forward_layers_impl(
+            input_ids,
+            start_pos,
+            0..self.cfg.num_hidden_layers,
+            session,
+            true,
+            capture_target_layers,
+        )?;
+        if let Some(logits_all) = maybe_logits {
+            return Ok((logits_all, main_hiddens));
+        }
+        let norm_w = self.weights.load_final_norm()?;
+        let lm_head = self.weights.load_lm_head()?;
+        let mut normed_all = Vec::with_capacity(input_ids.len());
+        for t in 0..input_ids.len() {
+            let fh = hc_pre(&h_streams[t], &pre_mixes[t], self.cfg.hidden_size)?;
+            normed_all.push(rms_norm_bf16(&fh, &norm_w, self.cfg.rms_norm_eps));
+        }
+        let logits_all = linear_batch_vecs(&normed_all, &lm_head, false)?;
+        Ok((logits_all, main_hiddens))
+    }
+
+    /// Executes one atomic speculative verification cycle over `block_ids = [cur_tok, d1, ..., dK]`
+    /// (`2 <= block_ids.len() <= DS41_VERIFY_MAX_BATCH`) at `start_pos > 0`:
+    /// 1. Takes an O(1) rollback snapshot (`< 650 KB` even at 1M context).
+    /// 2. Verifies all `M` tokens in ONE batched Metal 4 NAX + expert-deduplicated forward pass.
+    /// 3. Compares `d_i` (`block_ids[i + 1]`) against exact backbone prediction from `logits[i]`.
+    /// 4. Atomically rolls back ONLY rejected suffix slots `[accepted + 1 .. M)`.
+    /// 5. Always emits `accepted_draft_count + 1` verified tokens (accepted drafts + bonus/correction).
+    pub fn verify_draft_block(
+        &self,
+        block_ids: &[u32],
+        start_pos: usize,
+        session: &mut Ds41SessionState,
+        temperature: f32,
+        capture_target_layers: bool,
+    ) -> CoreResult<Ds41VerifyStepResult> {
+        let m = block_ids.len();
+        if !(2..=DS41_VERIFY_MAX_BATCH).contains(&m) {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::verify_draft_block",
+                format!("verify block length {m} must be in 2..={DS41_VERIFY_MAX_BATCH}"),
+            ));
+        }
+        if start_pos == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::verify_draft_block",
+                "verify_draft_block requires start_pos > 0 (prefill first)",
+            ));
+        }
+        let snap = session.snapshot_for_verify(start_pos, m, &self.cfg);
+        let (logits_all, mut main_hiddens) = self.forward_batch_logits_with_hiddens(
+            block_ids,
+            start_pos,
+            session,
+            capture_target_layers,
+        )?;
+        let draft_len = m - 1;
+        let mut emitted = Vec::with_capacity(m);
+        let mut accepted_drafts = 0_usize;
+        let mut last_idx = 0_usize;
+
+        for i in 0..draft_len {
+            let pos_next = start_pos + i + 1;
+            let target_tok =
+                sample_logits_deterministic(&logits_all[i], temperature, pos_next as u64);
+            if target_tok == block_ids[i + 1] {
+                emitted.push(target_tok);
+                accepted_drafts += 1;
+                last_idx = i + 1;
+            } else {
+                emitted.push(target_tok);
+                last_idx = i;
+                break;
+            }
+        }
+        if accepted_drafts == draft_len {
+            let pos_bonus = start_pos + m;
+            let bonus_tok =
+                sample_logits_deterministic(&logits_all[draft_len], temperature, pos_bonus as u64);
+            emitted.push(bonus_tok);
+            last_idx = draft_len;
+        }
+
+        let keep = accepted_drafts + 1;
+        session.rollback_to(snap, keep, &self.cfg);
+        if main_hiddens.len() > keep {
+            main_hiddens.truncate(keep);
+        }
+        let next_token = emitted.last().copied().unwrap_or(self.cfg.eos_token_id);
+        Ok(Ds41VerifyStepResult {
+            emitted_tokens: emitted,
+            accepted_draft_count: accepted_drafts,
+            new_pos: start_pos + keep,
+            next_token,
+            last_logits: logits_all[last_idx].clone(),
+            accepted_main_hiddens: main_hiddens,
+        })
     }
 
     /// Executes `embed -> layers[layer_range]` and returns the 4-stream hidden states + `pre_mix`
@@ -1352,8 +1820,8 @@ impl Ds41RealEngine {
         layer_range: std::ops::Range<usize>,
         session: &mut Ds41SessionState,
     ) -> CoreResult<(Vec<Vec<f32>>, Vec<[f32; 4]>)> {
-        let (h_streams, pre_mixes, _) =
-            self.forward_layers_impl(input_ids, start_pos, layer_range, session, false)?;
+        let (h_streams, pre_mixes, _, _) =
+            self.forward_layers_impl(input_ids, start_pos, layer_range, session, false, false)?;
         Ok((h_streams, pre_mixes))
     }
 
@@ -1365,11 +1833,21 @@ impl Ds41RealEngine {
         layer_range: std::ops::Range<usize>,
         session: &mut Ds41SessionState,
         finish_lm_head: bool,
-    ) -> CoreResult<(Vec<Vec<f32>>, Vec<[f32; 4]>, Option<Vec<f32>>)> {
+        capture_target_layers: bool,
+    ) -> CoreResult<(
+        Vec<Vec<f32>>,
+        Vec<[f32; 4]>,
+        Option<Vec<Vec<f32>>>,
+        Vec<Vec<f32>>,
+    )> {
         let seqlen = input_ids.len();
         let dim = self.cfg.hidden_size;
         let hc = self.cfg.hc_mult;
-        let engram_hashes = self.compute_engram_hashes(input_ids, &mut session.engram_state);
+        let engram_hashes = self.compute_engram_hashes(
+            input_ids,
+            &mut session.engram_state,
+            session.step_engram_recorder.as_mut(),
+        );
 
         let mut h_streams: Vec<Vec<f32>> = Vec::with_capacity(seqlen);
         for &tid in input_ids {
@@ -1382,22 +1860,34 @@ impl Ds41RealEngine {
         }
         let mut pre_mixes: Vec<[f32; 4]> = vec![DS41_INIT_PRE_MIX; seqlen];
         let mut shared = SharedAttnFrame::default();
+        let has_image = input_ids.contains(&self.cfg.image_token_id);
 
-        // Single-token decode pipelining parameters (1 GPU sync/layer instead of 4, 0-sync `lm_head`).
+        // Single-token (`M=1`) vs batched speculative (`M=2..8`) pipelined Metal paths.
         let use_gpu_pipe = seqlen == 1 && start_pos > 0 && self.gpu_pipe_enabled;
-        let swa_sincos: Vec<(f32, f32)> = if use_gpu_pipe {
-            precompute_rope_sincos(start_pos, &self.swa_inv_freqs)
-                .into_iter()
-                .map(|(s, c)| (s as f32, c as f32))
-                .collect()
+        let use_verify_pipe = (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
+            && start_pos > 0
+            && self.gpu_pipe_enabled
+            && !has_image;
+        let half_rd = self.swa_inv_freqs.len();
+        let swa_sincos: Vec<(f32, f32)> = if use_gpu_pipe || use_verify_pipe {
+            let mut flat = Vec::with_capacity(seqlen * half_rd);
+            for m in 0..seqlen {
+                for (s, c) in precompute_rope_sincos(start_pos + m, &self.swa_inv_freqs) {
+                    flat.push((s as f32, c as f32));
+                }
+            }
+            flat
         } else {
             Vec::new()
         };
-        let comp_sincos: Vec<(f32, f32)> = if use_gpu_pipe {
-            precompute_rope_sincos(start_pos, &self.compress_inv_freqs)
-                .into_iter()
-                .map(|(s, c)| (s as f32, c as f32))
-                .collect()
+        let comp_sincos: Vec<(f32, f32)> = if use_gpu_pipe || use_verify_pipe {
+            let mut flat = Vec::with_capacity(seqlen * half_rd);
+            for m in 0..seqlen {
+                for (s, c) in precompute_rope_sincos(start_pos + m, &self.compress_inv_freqs) {
+                    flat.push((s as f32, c as f32));
+                }
+            }
+            flat
         } else {
             Vec::new()
         };
@@ -1440,8 +1930,15 @@ impl Ds41RealEngine {
         }
 
         let mut pipe: Option<Ds41DecodePipe> = None;
+        let mut vpipe: Option<Ds41VerifyPipe> = None;
         let mut prev_experts: Vec<Arc<Ds41ExpertWeights>> = Vec::new();
         let mut prev_lw: Option<Arc<Ds41LayerFixedWeights>> = None;
+        let mut main_hiddens: Vec<Vec<f32>> =
+            if capture_target_layers && !self.cfg.dspark_target_layer_ids.is_empty() {
+                vec![Vec::with_capacity(self.cfg.dspark_target_layer_ids.len() * dim); seqlen]
+            } else {
+                Vec::new()
+            };
 
         std::thread::scope(|scope| -> CoreResult<()> {
             let mut engram_jobs: BTreeMap<
@@ -1485,6 +1982,13 @@ impl Ds41RealEngine {
                         prev_experts.clear();
                         prev_lw = None;
                     }
+                    if let Some(mut vp) = vpipe.take() {
+                        let (hs, pms) = vp.sync_read_state()?;
+                        h_streams = hs;
+                        pre_mixes = pms;
+                        prev_experts.clear();
+                        prev_lw = None;
+                    }
                     let prefetched: Option<Vec<Option<Vec<f32>>>> =
                         if let Some(job) = engram_jobs.remove(&layer_id) {
                             Some(job.join().unwrap_or_else(|_| {
@@ -1511,8 +2015,35 @@ impl Ds41RealEngine {
                     }
                 }
 
-                // Fast path: 1-sync-per-layer pipelined GPU decode (`HC -> QKV -> RoPE -> SparseAttn64H
-                // -> wo_ab -> HC_post -> HC_ffn -> Gate+TopK` + overlapped `MoE -> HC_post`).
+                // Capture DSpark target-layer attention inputs (`h.mean(dim=2)` AFTER Engram, BEFORE attention).
+                if capture_target_layers && self.cfg.dspark_target_layer_ids.contains(&layer_id) {
+                    if let Some(mut p) = pipe.take() {
+                        let (h4, pm) = p.sync_read_state()?;
+                        h_streams[0] = h4;
+                        pre_mixes[0] = pm;
+                        prev_experts.clear();
+                        prev_lw = None;
+                    }
+                    if let Some(mut vp) = vpipe.take() {
+                        let (hs, pms) = vp.sync_read_state()?;
+                        h_streams = hs;
+                        pre_mixes = pms;
+                        prev_experts.clear();
+                        prev_lw = None;
+                    }
+                    let inv_hc = 1.0_f32 / (hc as f32);
+                    for t in 0..seqlen {
+                        for d in 0..dim {
+                            let mut s = 0.0_f32;
+                            for c in 0..hc {
+                                s += h_streams[t][c * dim + d];
+                            }
+                            main_hiddens[t].push(bf16_round(s * inv_hc));
+                        }
+                    }
+                }
+
+                // Fast path A: `M = 1` 1-sync-per-layer pipelined GPU decode.
                 let pipe_eligible = use_gpu_pipe
                     && !self.cfg.is_kv_source(layer_id)
                     && !self.cfg.is_index_source(layer_id);
@@ -1586,7 +2117,6 @@ impl Ds41RealEngine {
                         ) {
                             let (expert_ids, route_weights) = route_res?;
                             let attn_gate_us = t_p0.elapsed().as_secs_f64() * 1e6;
-                            // Previous layer's overlapped MoE has now completed; release its arcs.
                             prev_experts.clear();
                             prev_lw = None;
 
@@ -1618,7 +2148,6 @@ impl Ds41RealEngine {
                                 continue;
                             }
 
-                            // Non-GPU expert fallback (e.g. legacy `TVRQ`): drop pipe cleanly to unlock scratch.
                             let normed_x = p.read_normed_x()?;
                             let (h4_post_attn, _) = p.sync_read_state()?;
                             pipe = None;
@@ -1661,6 +2190,171 @@ impl Ds41RealEngine {
                     }
                 }
 
+                // Fast path B: Batched `M = 2..=8` Metal 4 NAX + Multi-Token Expert-Deduplicated Verify Pipe!
+                let verify_eligible = use_verify_pipe
+                    && !self.cfg.is_kv_source(layer_id)
+                    && !self.cfg.is_index_source(layer_id);
+                if verify_eligible {
+                    if vpipe.is_none() {
+                        let mut h4_flat = Vec::with_capacity(seqlen * hc * dim);
+                        for hs in &h_streams {
+                            h4_flat.extend_from_slice(hs);
+                        }
+                        vpipe = Ds41VerifyPipe::try_begin(
+                            &h4_flat,
+                            &pre_mixes,
+                            seqlen,
+                            dim,
+                            max_q_out,
+                            max_mid,
+                            max_inter,
+                            max_experts,
+                            max_comp_idxs,
+                            max_vocab,
+                        )
+                        .transpose()?;
+                    }
+                    if let Some(ref mut vp) = vpipe {
+                        let t_v0 = Instant::now();
+                        let win = self.cfg.sliding_window;
+                        let win_bytes = win * self.cfg.head_dim * 4;
+                        let _ = session.ensure_window_kv(layer_id, win_bytes)?;
+                        let Some(window_kv_buf) = session.window_kv.get(&layer_id) else {
+                            return Err(CoreError::InvalidLayout("window_kv"));
+                        };
+                        let ratio = self.cfg.compress_ratio_for(layer_id);
+                        let sincos_flat = if ratio > 0 { &comp_sincos } else { &swa_sincos };
+                        let (
+                            comp_packed,
+                            comp_scales,
+                            comp_len,
+                            comp_stride,
+                            n_comp,
+                            comp_offset,
+                            comp_idxs_flat,
+                        ) = if ratio > 0 {
+                            let kv_src = shared.active_kv_source.unwrap_or(layer_id);
+                            let cc = session.compress_kv.get(&kv_src);
+                            let max_row = shared.topk_idxs.iter().map(Vec::len).max().unwrap_or(0);
+                            let stride = max_row.max(1);
+                            let mut flat = vec![-1_i32; seqlen * stride];
+                            for (m, row) in shared.topk_idxs.iter().enumerate().take(seqlen) {
+                                flat[m * stride..m * stride + row.len()].copy_from_slice(row);
+                            }
+                            (
+                                cc.map(|c| &c.packed),
+                                cc.map(|c| &c.scales),
+                                cc.map_or(0, PackedCompressKvCache::len),
+                                stride,
+                                max_row,
+                                self.cfg.sliding_window as i32,
+                                flat,
+                            )
+                        } else {
+                            (None, None, 0, 1, 0, 0, Vec::new())
+                        };
+                        if let Some(dedup_res) = vp.try_run_layer_attn_through_gate_dedup(
+                            &lw,
+                            window_kv_buf,
+                            win,
+                            start_pos,
+                            comp_packed,
+                            comp_scales,
+                            &comp_idxs_flat,
+                            comp_stride,
+                            n_comp,
+                            comp_offset,
+                            comp_len,
+                            sincos_flat,
+                            half_rd,
+                            self.cfg.num_attention_heads,
+                            self.cfg.head_dim,
+                            self.cfg.o_groups,
+                            self.cfg.o_lora_rank,
+                            self.cfg.n_routed_experts,
+                            self.cfg.num_experts_per_tok,
+                            gate_inv_temp,
+                            self.cfg.routed_scaling_factor,
+                            scoring_mode,
+                            self.cfg.norm_topk_prob,
+                            self.cfg.rms_norm_eps,
+                        ) {
+                            let dedup = dedup_res?;
+                            let attn_gate_us = t_v0.elapsed().as_secs_f64() * 1e6;
+                            prev_experts.clear();
+                            prev_lw = None;
+
+                            let n_unique = dedup.unique_expert_ids.len();
+                            self.dedup_total_slots.fetch_add(
+                                seqlen * self.cfg.num_experts_per_tok,
+                                Ordering::Relaxed,
+                            );
+                            self.dedup_unique_experts
+                                .fetch_add(n_unique, Ordering::Relaxed);
+                            self.dedup_layers_measured.fetch_add(1, Ordering::Relaxed);
+
+                            let t_e0 = Instant::now();
+                            let experts = self
+                                .weights
+                                .load_routed_experts_batch(layer_id, &dedup.unique_expert_ids)?;
+                            let routed_refs: Vec<(
+                                &Ds41ExpertWeights,
+                                u32,
+                                [f32; DS41_VERIFY_MAX_BATCH],
+                            )> = experts
+                                .iter()
+                                .zip(dedup.unique_masks.iter())
+                                .zip(dedup.unique_weights.iter())
+                                .map(|((arc, &mask), &w8)| (arc.as_ref(), mask, w8))
+                                .collect();
+                            if let Some(enc_res) = vp.try_encode_layer_moe_dedup_and_hc_post(
+                                &routed_refs,
+                                &lw.shared_w1,
+                                &lw.shared_w2,
+                                &lw.shared_w3,
+                                self.cfg.swiglu_limit,
+                            ) {
+                                enc_res?;
+                                prev_experts = experts;
+                                prev_lw = Some(lw);
+                                if prof_layer {
+                                    let moe_q_us = t_e0.elapsed().as_secs_f64() * 1e6;
+                                    eprintln!(
+                                        "PROFILE_L{layer_id}_VPIPE M={seqlen} pos={start_pos} unique={n_unique}/{}: attn_to_gate={attn_gate_us:.0}us load_and_queue_moe={moe_q_us:.0}us",
+                                        seqlen * self.cfg.num_experts_per_tok
+                                    );
+                                }
+                                continue;
+                            }
+
+                            // Non-GPU expert fallback: flush `vpipe` cleanly and run host MoE.
+                            let (h_after_attn, pms_after_attn) = vp.sync_read_state()?;
+                            h_streams = h_after_attn;
+                            pre_mixes = pms_after_attn;
+                            vpipe = None;
+                            for t in 0..seqlen {
+                                let ffn_coeffs =
+                                    ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_ffn)?;
+                                let collapsed = hc_pre(&h_streams[t], &pre_mixes[t], dim)?;
+                                let normed =
+                                    rms_norm_bf16(&collapsed, &lw.ffn_norm, self.cfg.rms_norm_eps);
+                                let moe_out =
+                                    self.forward_moe_token(layer_id, &normed, false, &lw)?;
+                                let updated = hc_post_comb(
+                                    &h_streams[t],
+                                    &moe_out,
+                                    &ffn_coeffs.post,
+                                    &ffn_coeffs.comb,
+                                    dim,
+                                )?;
+                                h_streams[t] = updated.into_iter().map(bf16_round).collect();
+                                pre_mixes[t] = ffn_coeffs.pre;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
                 // Flush & drop pipe before any host/Stage-1 Metal layer (compressor/indexer source,
                 // prefill, or CPU fallback) so `rt.scratch` mutex is completely unlocked.
                 if let Some(mut p) = pipe.take() {
@@ -1670,18 +2364,63 @@ impl Ds41RealEngine {
                     prev_experts.clear();
                     prev_lw = None;
                 }
-
-                // 1. Attention sublayer inside 4-stream Hyper-Connections (zero-clone HC params).
-                let t_hc0 = Instant::now();
-                let mut attn_inputs = Vec::with_capacity(seqlen);
-                let mut attn_coeffs = Vec::with_capacity(seqlen);
-                for t in 0..seqlen {
-                    let coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_attn)?;
-                    let collapsed = hc_pre(&h_streams[t], &pre_mixes[t], dim)?;
-                    let normed = rms_norm_bf16(&collapsed, &lw.attn_norm, self.cfg.rms_norm_eps);
-                    attn_coeffs.push(coeffs);
-                    attn_inputs.push(normed);
+                if let Some(mut vp) = vpipe.take() {
+                    let (hs, pms) = vp.sync_read_state()?;
+                    h_streams = hs;
+                    pre_mixes = pms;
+                    prev_experts.clear();
+                    prev_lw = None;
                 }
+
+                // 1. Attention sublayer inside 4-stream Hyper-Connections (parallel across tokens!).
+                let t_hc0 = Instant::now();
+                let (attn_coeffs, attn_inputs): (Vec<_>, Vec<_>) = if seqlen > 1 && dim >= 256 {
+                    let pairs: Vec<CoreResult<_>> = std::thread::scope(|s| {
+                        let hs = &h_streams;
+                        let pms = &pre_mixes;
+                        let hc_w = &lw.hc_attn;
+                        let anorm = &lw.attn_norm;
+                        let eps = self.cfg.rms_norm_eps;
+                        let handles: Vec<_> = (0..seqlen)
+                            .map(|t| {
+                                s.spawn(move || {
+                                    let coeffs = ds_hc_compute_coeffs_validated(&hs[t], hc_w)?;
+                                    let collapsed = hc_pre(&hs[t], &pms[t], dim)?;
+                                    let normed = rms_norm_bf16(&collapsed, anorm, eps);
+                                    Ok((coeffs, normed))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(CoreError::IoError("hc_attn worker panicked".to_string()))
+                                })
+                            })
+                            .collect()
+                    });
+                    let mut cs = Vec::with_capacity(seqlen);
+                    let mut ins = Vec::with_capacity(seqlen);
+                    for p in pairs {
+                        let (c, x) = p?;
+                        cs.push(c);
+                        ins.push(x);
+                    }
+                    (cs, ins)
+                } else {
+                    let mut cs = Vec::with_capacity(seqlen);
+                    let mut ins = Vec::with_capacity(seqlen);
+                    for t in 0..seqlen {
+                        let coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_attn)?;
+                        let collapsed = hc_pre(&h_streams[t], &pre_mixes[t], dim)?;
+                        let normed =
+                            rms_norm_bf16(&collapsed, &lw.attn_norm, self.cfg.rms_norm_eps);
+                        cs.push(coeffs);
+                        ins.push(normed);
+                    }
+                    (cs, ins)
+                };
                 let hc_attn_us = t_hc0.elapsed().as_secs_f64() * 1e6;
 
                 let t_attn = Instant::now();
@@ -1707,31 +2446,86 @@ impl Ds41RealEngine {
                     h_streams[t] = updated.into_iter().map(bf16_round).collect();
                 }
 
-                // 2. MoE FFN sublayer inside 4-stream Hyper-Connections (zero-clone HC params).
-                let mut moe_us = 0.0_f64;
+                // 2. MoE FFN sublayer inside 4-stream Hyper-Connections (parallel HC + dedup MoE!).
+                let (ffn_coeffs_all, ffn_normed_all): (Vec<_>, Vec<_>) = if seqlen > 1 && dim >= 256
+                {
+                    let pairs: Vec<CoreResult<_>> = std::thread::scope(|s| {
+                        let hs = &h_streams;
+                        let acs = &attn_coeffs;
+                        let hc_w = &lw.hc_ffn;
+                        let fnorm = &lw.ffn_norm;
+                        let eps = self.cfg.rms_norm_eps;
+                        let handles: Vec<_> = (0..seqlen)
+                            .map(|t| {
+                                s.spawn(move || {
+                                    let ffn_coeffs = ds_hc_compute_coeffs_validated(&hs[t], hc_w)?;
+                                    let collapsed = hc_pre(&hs[t], &acs[t].pre, dim)?;
+                                    let normed = rms_norm_bf16(&collapsed, fnorm, eps);
+                                    Ok((ffn_coeffs, normed))
+                                })
+                            })
+                            .collect();
+                        handles
+                            .into_iter()
+                            .map(|h| {
+                                h.join().unwrap_or_else(|_| {
+                                    Err(CoreError::IoError("hc_ffn worker panicked".to_string()))
+                                })
+                            })
+                            .collect()
+                    });
+                    let mut cs = Vec::with_capacity(seqlen);
+                    let mut ins = Vec::with_capacity(seqlen);
+                    for p in pairs {
+                        let (c, x) = p?;
+                        cs.push(c);
+                        ins.push(x);
+                    }
+                    (cs, ins)
+                } else {
+                    let mut cs = Vec::with_capacity(seqlen);
+                    let mut ins = Vec::with_capacity(seqlen);
+                    for t in 0..seqlen {
+                        let ffn_coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_ffn)?;
+                        let collapsed = hc_pre(&h_streams[t], &attn_coeffs[t].pre, dim)?;
+                        let normed = rms_norm_bf16(&collapsed, &lw.ffn_norm, self.cfg.rms_norm_eps);
+                        cs.push(ffn_coeffs);
+                        ins.push(normed);
+                    }
+                    (cs, ins)
+                };
+                let t_m = Instant::now();
+                let moe_outs = if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && !has_image {
+                    self.forward_moe_batch(layer_id, &ffn_normed_all, &lw)?
+                } else {
+                    let mut outs = Vec::with_capacity(seqlen);
+                    for t in 0..seqlen {
+                        let is_img = input_ids[t] == self.cfg.image_token_id;
+                        outs.push(self.forward_moe_token(
+                            layer_id,
+                            &ffn_normed_all[t],
+                            is_img,
+                            &lw,
+                        )?);
+                    }
+                    outs
+                };
+                let moe_us = t_m.elapsed().as_secs_f64() * 1e6;
                 for t in 0..seqlen {
-                    let ffn_coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_ffn)?;
-                    // FFN uses `attn_coeffs.pre` (produced by this layer's attention HC step!).
-                    let collapsed = hc_pre(&h_streams[t], &attn_coeffs[t].pre, dim)?;
-                    let normed = rms_norm_bf16(&collapsed, &lw.ffn_norm, self.cfg.rms_norm_eps);
-                    let is_img = input_ids[t] == self.cfg.image_token_id;
-                    let t_m = Instant::now();
-                    let moe_out = self.forward_moe_token(layer_id, &normed, is_img, &lw)?;
-                    moe_us += t_m.elapsed().as_secs_f64() * 1e6;
                     let updated = hc_post_comb(
                         &h_streams[t],
-                        &moe_out,
-                        &ffn_coeffs.post,
-                        &ffn_coeffs.comb,
+                        &moe_outs[t],
+                        &ffn_coeffs_all[t].post,
+                        &ffn_coeffs_all[t].comb,
                         dim,
                     )?;
                     h_streams[t] = updated.into_iter().map(bf16_round).collect();
-                    pre_mixes[t] = ffn_coeffs.pre;
+                    pre_mixes[t] = ffn_coeffs_all[t].pre;
                 }
                 if prof_layer {
                     let hc_rest_us = t_hc1.elapsed().as_secs_f64() * 1e6 - moe_us;
                     eprintln!(
-                        "PROFILE_L{layer_id}_HOST pos={start_pos}: hc_attn={:.0}us attn={:.0}us hc_ffn={:.0}us moe={:.0}us total={:.0}us",
+                        "PROFILE_L{layer_id}_HOST M={seqlen} pos={start_pos}: hc_attn={:.0}us attn={:.0}us hc_ffn={:.0}us moe={:.0}us total={:.0}us",
                         hc_attn_us,
                         attn_us,
                         hc_rest_us,
@@ -1753,7 +2547,7 @@ impl Ds41RealEngine {
                     let logits = res?;
                     drop(prev_experts);
                     drop(prev_lw);
-                    return Ok((h_streams, pre_mixes, Some(logits)));
+                    return Ok((h_streams, pre_mixes, Some(vec![logits]), main_hiddens));
                 }
                 Err(mut p_back) => {
                     let (h4, pm) = p_back.sync_read_state()?;
@@ -1761,14 +2555,34 @@ impl Ds41RealEngine {
                     pre_mixes[0] = pm;
                 }
             }
+        } else if finish_lm_head && let Some(vp) = vpipe.take() {
+            let final_norm_buf = self.weights.load_final_norm_buf()?;
+            let lm_head = self.weights.load_lm_head()?;
+            match vp.try_finish_with_lm_head(&final_norm_buf, self.cfg.rms_norm_eps, &lm_head) {
+                Ok(res) => {
+                    let logits_all = res?;
+                    drop(prev_experts);
+                    drop(prev_lw);
+                    return Ok((h_streams, pre_mixes, Some(logits_all), main_hiddens));
+                }
+                Err(mut vp_back) => {
+                    let (hs, pms) = vp_back.sync_read_state()?;
+                    h_streams = hs;
+                    pre_mixes = pms;
+                }
+            }
         } else if let Some(mut p) = pipe.take() {
             let (h4, pm) = p.sync_read_state()?;
             h_streams[0] = h4;
             pre_mixes[0] = pm;
+        } else if let Some(mut vp) = vpipe.take() {
+            let (hs, pms) = vp.sync_read_state()?;
+            h_streams = hs;
+            pre_mixes = pms;
         }
         drop(prev_experts);
         drop(prev_lw);
-        Ok((h_streams, pre_mixes, None))
+        Ok((h_streams, pre_mixes, None, main_hiddens))
     }
 
     fn apply_engram_token(
@@ -1842,26 +2656,155 @@ impl Ds41RealEngine {
             &self.swa_inv_freqs
         };
 
-        // 1. Fused `wq_a + wkv + q_norm + wq_b` (1 Metal submission!) + RoPE + FP8 KV quant.
+        // 1. Batched Zero-Spill (`M = 2..=8`) or fused `M = 1` QKV + compressor/indexer projections + RoPE.
         let mut qrs = Vec::with_capacity(seqlen);
         let mut qs = Vec::with_capacity(seqlen);
         let mut win_kvs_new = Vec::with_capacity(seqlen);
         let mut rope_sincos = Vec::with_capacity(seqlen);
-        for (t, x) in xs.iter().enumerate() {
-            let pos = start_pos + t;
-            let sc = precompute_rope_sincos(pos, inv_freqs);
-            let (qr, mut q_flat, kv_raw) = if let Some(res) = try_metal_resident_qkv_fused(
-                &lw.wq_a,
-                &lw.q_norm,
-                self.cfg.rms_norm_eps,
-                &lw.wq_b,
-                &lw.wkv,
-                x,
-            ) {
-                res?
+        let mut precomp = PrecomputedHostAttn::default();
+        if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.gpu_pipe_enabled {
+            let need_comp = ratio > 0 && self.cfg.is_kv_source(layer_id) && lw.compressor.is_some();
+            let need_idx = ratio > 0
+                && self.cfg.is_index_source(layer_id)
+                && lw.indexer.is_some()
+                && (start_pos + seqlen) / ratio > 0;
+
+            // Group 1: ALL projections sharing `xs` in ONE concurrent Metal command buffer!
+            let mut x_ws: Vec<(&Ds41LinearWeight, bool)> = Vec::with_capacity(5);
+            x_ws.push((&lw.wq_a, true));
+            x_ws.push((&lw.wkv, true));
+            let comp_kv_slot = if need_comp {
+                let cw = lw
+                    .compressor
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("compressor"))?;
+                let slot = x_ws.len();
+                x_ws.push((&cw.wkv, ratio == 1));
+                Some(slot)
             } else {
-                let (qr_raw, kv_raw) =
-                    if let Some(res) = try_metal_resident_gemv_pair(&lw.wq_a, &lw.wkv, x, true) {
+                None
+            };
+            let comp_gate_slot = if need_comp && ratio > 1 {
+                let cw = lw
+                    .compressor
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("compressor"))?;
+                cw.wgate.as_ref().map(|wg| {
+                    let slot = x_ws.len();
+                    x_ws.push((wg, false));
+                    slot
+                })
+            } else {
+                None
+            };
+            let idx_w_slot = if need_idx {
+                let iw = lw
+                    .indexer
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("indexer"))?;
+                let slot = x_ws.len();
+                x_ws.push((&iw.weights_proj, true));
+                Some(slot)
+            } else {
+                None
+            };
+            let mut x_outs = linear_batch_group_vecs(xs, &x_ws)?;
+            let qr_raw_all = std::mem::take(&mut x_outs[0]);
+            let kv_raw_all = std::mem::take(&mut x_outs[1]);
+            if let Some(s) = comp_kv_slot {
+                precomp.comp_kvs = Some(std::mem::take(&mut x_outs[s]));
+            }
+            if let Some(s) = comp_gate_slot {
+                let raw = std::mem::take(&mut x_outs[s]);
+                precomp.comp_scores = Some(
+                    raw.into_iter()
+                        .map(|s_raw| {
+                            if s_raw.len() == 1 {
+                                vec![s_raw[0]; hd]
+                            } else {
+                                s_raw
+                            }
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(s) = idx_w_slot {
+                precomp.idx_w_proj = Some(std::mem::take(&mut x_outs[s]));
+            }
+
+            for qr_raw in &qr_raw_all {
+                qrs.push(rms_norm_bf16(qr_raw, &lw.q_norm, self.cfg.rms_norm_eps));
+            }
+
+            // Group 2: ALL projections sharing `qrs` (`wq_b` + optional `indexer.wq_b`) in ONE concurrent CB!
+            let mut q_ws: Vec<(&Ds41LinearWeight, bool)> = Vec::with_capacity(2);
+            q_ws.push((&lw.wq_b, true));
+            let idx_q_slot = if need_idx {
+                let iw = lw
+                    .indexer
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout("indexer"))?;
+                let slot = q_ws.len();
+                q_ws.push((&iw.wq_b, true));
+                Some(slot)
+            } else {
+                None
+            };
+            let mut q_outs = linear_batch_group_vecs(&qrs, &q_ws)?;
+            let mut q_all = std::mem::take(&mut q_outs[0]);
+            if let Some(s) = idx_q_slot {
+                precomp.idx_q = Some(std::mem::take(&mut q_outs[s]));
+            }
+
+            // Parallelize per-token RoPE (64 heads) + `kv_norm` + FP8 `act_quant` across CPU cores!
+            type KvStepOut = (Vec<f32>, Vec<(f64, f64)>);
+            let mut kv_results: Vec<KvStepOut> = vec![(Vec::new(), Vec::new()); seqlen];
+            let rms_eps = self.cfg.rms_norm_eps;
+            let kv_norm = &lw.kv_norm;
+            std::thread::scope(|s| {
+                for (t, (q_flat, kv_slot)) in
+                    q_all.iter_mut().zip(kv_results.iter_mut()).enumerate()
+                {
+                    let kv_raw = &kv_raw_all[t];
+                    s.spawn(move || {
+                        let pos = start_pos + t;
+                        let sc = precompute_rope_sincos(pos, inv_freqs);
+                        for h in 0..n_heads {
+                            apply_rotary_emb_tail_sincos(
+                                &mut q_flat[h * hd..(h + 1) * hd],
+                                &sc,
+                                false,
+                            );
+                        }
+                        let mut kv = rms_norm_bf16(kv_raw, kv_norm, rms_eps);
+                        apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
+                        act_quant_fp8_ue8m0_inplace(&mut kv);
+                        *kv_slot = (kv, sc);
+                    });
+                }
+            });
+            for (kv, sc) in kv_results {
+                win_kvs_new.push(kv);
+                rope_sincos.push(sc);
+            }
+            qs = q_all;
+        } else {
+            for (t, x) in xs.iter().enumerate() {
+                let pos = start_pos + t;
+                let sc = precompute_rope_sincos(pos, inv_freqs);
+                let (qr, mut q_flat, kv_raw) = if let Some(res) = try_metal_resident_qkv_fused(
+                    &lw.wq_a,
+                    &lw.q_norm,
+                    self.cfg.rms_norm_eps,
+                    &lw.wq_b,
+                    &lw.wkv,
+                    x,
+                ) {
+                    res?
+                } else {
+                    let (qr_raw, kv_raw) = if let Some(res) =
+                        try_metal_resident_gemv_pair(&lw.wq_a, &lw.wkv, x, true)
+                    {
                         res?
                     } else {
                         (
@@ -1869,26 +2812,29 @@ impl Ds41RealEngine {
                             linear_vec(x, &lw.wkv, true)?,
                         )
                     };
-                let qr = rms_norm_bf16(&qr_raw, &lw.q_norm, self.cfg.rms_norm_eps);
-                let q_flat = linear_vec(&qr, &lw.wq_b, true)?;
-                (qr, q_flat, kv_raw)
-            };
-            for h in 0..n_heads {
-                apply_rotary_emb_tail_sincos(&mut q_flat[h * hd..(h + 1) * hd], &sc, false);
+                    let qr = rms_norm_bf16(&qr_raw, &lw.q_norm, self.cfg.rms_norm_eps);
+                    let q_flat = linear_vec(&qr, &lw.wq_b, true)?;
+                    (qr, q_flat, kv_raw)
+                };
+                for h in 0..n_heads {
+                    apply_rotary_emb_tail_sincos(&mut q_flat[h * hd..(h + 1) * hd], &sc, false);
+                }
+                let mut kv = rms_norm_bf16(&kv_raw, &lw.kv_norm, self.cfg.rms_norm_eps);
+                apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
+                act_quant_fp8_ue8m0_inplace(&mut kv);
+                qrs.push(qr);
+                qs.push(q_flat);
+                win_kvs_new.push(kv);
+                rope_sincos.push(sc);
             }
-            let mut kv = rms_norm_bf16(&kv_raw, &lw.kv_norm, self.cfg.rms_norm_eps);
-            apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
-            act_quant_fp8_ue8m0_inplace(&mut kv);
-            qrs.push(qr);
-            qs.push(q_flat);
-            win_kvs_new.push(kv);
-            rope_sincos.push(sc);
         }
 
-        // Update sliding-window ring buffer in place inside zero-copy UMA `MTLBuffer`!
+        // Prepare sliding-window ring buffer. For `start_pos > 0 && seqlen > 1`, defer committing
+        // `win_kvs_new` until AFTER causal attention so ring wraparound never clobbers old slots
+        // still needed by earlier tokens in the batch!
         let win_bytes = win * hd * 4;
         let _ = session.ensure_window_kv(layer_id, win_bytes)?;
-        let (window_pool_len, window_idxs): (usize, Vec<Vec<i32>>) = if start_pos == 0 {
+        let (window_pool_len, prefill_window_idxs): (usize, Vec<Vec<i32>>) = if start_pos == 0 {
             let wkv_mut = session
                 .ensure_window_kv(layer_id, win_bytes)?
                 .as_f32_slice_mut();
@@ -1920,23 +2866,14 @@ impl Ds41RealEngine {
             }
             (win_kvs_new.len(), idxs)
         } else {
-            // Decode step (seqlen == 1, or multi-token continuation).
-            let wkv_mut = session
-                .ensure_window_kv(layer_id, win_bytes)?
-                .as_f32_slice_mut();
-            let mut idxs = Vec::with_capacity(seqlen);
-            for (t, kv) in win_kvs_new.iter().enumerate() {
-                let abs_pos = start_pos + t;
-                let s = abs_pos % win;
-                wkv_mut[s * hd..(s + 1) * hd].copy_from_slice(kv);
-                let oldest = s + 1;
-                let mut row = Vec::with_capacity(win);
-                for slot in (oldest..win).chain(0..oldest) {
-                    row.push(if slot <= abs_pos { slot as i32 } else { -1 });
-                }
-                idxs.push(row);
+            if seqlen == 1 {
+                let wkv_mut = session
+                    .ensure_window_kv(layer_id, win_bytes)?
+                    .as_f32_slice_mut();
+                let s = start_pos % win;
+                wkv_mut[s * hd..(s + 1) * hd].copy_from_slice(&win_kvs_new[0]);
             }
-            (win, idxs)
+            (win, Vec::new())
         };
 
         // 2. Optional compressed KV + sparse Indexer path (`compress_ratio > 0`), ZERO full-cache clone!
@@ -1944,6 +2881,7 @@ impl Ds41RealEngine {
         let (comp_kv_src, comp_idxs_all): (Option<usize>, Vec<Vec<i32>>) = if ratio > 0 {
             let (kv_src, comp_idxs) = self.forward_compress_kv(
                 layer_id, xs, &qrs, start_pos, offset, ratio, inv_freqs, lw, session, shared,
+                precomp,
             )?;
             (Some(kv_src), comp_idxs)
         } else {
@@ -1951,7 +2889,7 @@ impl Ds41RealEngine {
         };
 
         // 3. Zero-copy GPU sparse multi-head attention + fused `wo_a -> wo_b` in 1 Metal command
-        //    buffer for decode steps (`L2, L8, L14, L20, ...` index-source layers at 1M context!).
+        //    buffer for BOTH `M = 1` decode AND `M = 2..=8` speculative verification (`L2, L8, ...`)!
         let comp_cache = comp_kv_src.and_then(|src| session.compress_kv.get(&src));
         let o_groups = self.cfg.o_groups;
         let o_rank = self.cfg.o_lora_rank;
@@ -1986,6 +2924,63 @@ impl Ds41RealEngine {
             {
                 return Ok(vec![res?]);
             }
+        } else if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
+            && start_pos > 0
+            && self.gpu_pipe_enabled
+        {
+            let half_rd = inv_freqs.len();
+            let mut q_flat_all = Vec::with_capacity(seqlen * n_heads * hd);
+            let mut new_kv_flat = Vec::with_capacity(seqlen * hd);
+            let mut sc_flat = Vec::with_capacity(seqlen * half_rd);
+            for t in 0..seqlen {
+                q_flat_all.extend_from_slice(&qs[t]);
+                new_kv_flat.extend_from_slice(&win_kvs_new[t]);
+                for &(s, c) in &rope_sincos[t] {
+                    sc_flat.push((s as f32, c as f32));
+                }
+            }
+            let max_row = comp_idxs_all.iter().map(Vec::len).max().unwrap_or(0);
+            let comp_stride = max_row.max(1);
+            let mut comp_flat = vec![-1_i32; seqlen * comp_stride];
+            for (t, row) in comp_idxs_all.iter().enumerate() {
+                comp_flat[t * comp_stride..t * comp_stride + row.len()].copy_from_slice(row);
+            }
+            if let Some(window_kv_buf) = session.window_kv.get(&layer_id)
+                && let Some(res) = try_metal_batch_sparse_attn_wo_ab(
+                    &q_flat_all,
+                    &new_kv_flat,
+                    window_kv_buf,
+                    win,
+                    start_pos,
+                    seqlen,
+                    true,
+                    comp_cache.map(|c| &c.packed),
+                    comp_cache.map(|c| &c.scales),
+                    &comp_flat,
+                    comp_stride,
+                    max_row,
+                    offset,
+                    comp_cache.map_or(0, PackedCompressKvCache::len),
+                    &lw.attn_sink_buf,
+                    &sc_flat,
+                    half_rd,
+                    n_heads,
+                    hd,
+                    &lw.wo_a,
+                    o_groups,
+                    o_rank,
+                    group_in,
+                    &lw.wo_b,
+                )
+            {
+                let y_flat = res?;
+                let dim = self.cfg.hidden_size;
+                let mut outs = Vec::with_capacity(seqlen);
+                for t in 0..seqlen {
+                    outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+                }
+                return Ok(outs);
+            }
         }
 
         // CPU fallback / prefill path: O(topk) dequant, parallel across 64 heads + fused `wo_ab`.
@@ -2011,31 +3006,43 @@ impl Ds41RealEngine {
                 }
             }
 
-            // Build flat pointer table `[win_idxs | comp_idxs]` for O(1) read across all 64 heads.
-            let win_row = &window_idxs[t];
-            let mut key_ptrs: Vec<Option<&[f32]>> =
-                Vec::with_capacity(win_row.len() + comp_row.len());
-            for &idx in win_row {
-                if idx >= 0 {
-                    let u = idx as usize;
-                    if start_pos == 0 {
-                        key_ptrs.push(win_kvs_new.get(u).map(Vec::as_slice));
-                    } else if (u + 1) * hd <= wkv_flat.len() {
-                        key_ptrs.push(Some(&wkv_flat[u * hd..(u + 1) * hd]));
-                    } else {
-                        key_ptrs.push(None);
+            // Build exact causal active key list (`[window_keys | comp_keys]`).
+            let mut active_keys: Vec<&[f32]> = Vec::with_capacity(win + comp_row.len());
+            if start_pos == 0 {
+                for &idx in &prefill_window_idxs[t] {
+                    if idx >= 0
+                        && let Some(kv) = win_kvs_new.get(idx as usize)
+                    {
+                        active_keys.push(kv.as_slice());
                     }
-                } else {
-                    key_ptrs.push(None);
+                }
+            } else if seqlen == 1 {
+                let win_valid = (start_pos + 1).min(win);
+                for slot in 0..win_valid {
+                    if (slot + 1) * hd <= wkv_flat.len() {
+                        active_keys.push(&wkv_flat[slot * hd..(slot + 1) * hd]);
+                    }
+                }
+            } else {
+                // Exact causal ring-wraparound attention for `start_pos > 0 && seqlen > 1`:
+                // committed `[lo_pos .. start_pos)` from uncommitted `wkv_flat` + causal `[0 ..= t]` from `win_kvs_new`.
+                let pos_t = start_pos + t;
+                let lo_pos = (pos_t + 1).saturating_sub(win);
+                for pos in lo_pos..start_pos {
+                    let slot = pos % win;
+                    if (slot + 1) * hd <= wkv_flat.len() {
+                        active_keys.push(&wkv_flat[slot * hd..(slot + 1) * hd]);
+                    }
+                }
+                for kv in win_kvs_new.iter().take(t + 1) {
+                    active_keys.push(kv.as_slice());
                 }
             }
             for (ci, &idx) in comp_row.iter().enumerate() {
                 if idx >= offset
                     && comp_cache.is_some_and(|cc| ((idx - offset) as usize) < cc.len())
                 {
-                    key_ptrs.push(Some(&comp_gathered[ci * hd..(ci + 1) * hd]));
-                } else {
-                    key_ptrs.push(None);
+                    active_keys.push(&comp_gathered[ci * hd..(ci + 1) * hd]);
                 }
             }
 
@@ -2043,7 +3050,6 @@ impl Ds41RealEngine {
             let q_t = qs[t].as_slice();
             let sink = lw.attn_sink.as_slice();
             let sc_t = rope_sincos[t].as_slice();
-            let active_keys: Vec<&[f32]> = key_ptrs.iter().filter_map(|&opt| opt).collect();
             let run_head_range = |h_start: usize, out_slice: &mut [f32]| {
                 let mut scores = vec![f64::NEG_INFINITY; active_keys.len()];
                 let mut acc = vec![0.0_f64; hd];
@@ -2114,6 +3120,17 @@ impl Ds41RealEngine {
             };
             outputs.push(attn_out);
         }
+
+        // Commit `win_kvs_new` into `window_kv` AFTER CPU causal attention for `start_pos > 0 && seqlen > 1`.
+        if start_pos > 0 && seqlen > 1 {
+            let wkv_mut = session
+                .ensure_window_kv(layer_id, win_bytes)?
+                .as_f32_slice_mut();
+            for (t, kv) in win_kvs_new.iter().enumerate() {
+                let s = (start_pos + t) % win;
+                wkv_mut[s * hd..(s + 1) * hd].copy_from_slice(kv);
+            }
+        }
         Ok(outputs)
     }
 
@@ -2130,17 +3147,26 @@ impl Ds41RealEngine {
         lw: &Ds41LayerFixedWeights,
         session: &mut Ds41SessionState,
         shared: &mut SharedAttnFrame,
+        mut precomp: PrecomputedHostAttn,
     ) -> CoreResult<(usize, Vec<Vec<i32>>)> {
         let seqlen = xs.len();
         let end_pos = start_pos + seqlen;
         let compress_len = end_pos / ratio;
         let is_kv_source = self.cfg.is_kv_source(layer_id);
-        let mut new_latents: Vec<Vec<f32>> = Vec::new();
+        let mut new_latents: Vec<(usize, Vec<f32>)> = Vec::new();
 
         if is_kv_source {
             if let Some(ref comp_w) = lw.compressor {
-                new_latents =
-                    self.run_compressor(layer_id, xs, start_pos, ratio, comp_w, session)?;
+                new_latents = self.run_compressor(
+                    layer_id,
+                    xs,
+                    start_pos,
+                    ratio,
+                    comp_w,
+                    session,
+                    precomp.comp_kvs.take(),
+                    precomp.comp_scores.take(),
+                )?;
             }
             shared.active_kv_source = Some(layer_id);
         }
@@ -2164,6 +3190,8 @@ impl Ds41RealEngine {
                     idx_w,
                     session,
                     shared,
+                    precomp.idx_q.take(),
+                    precomp.idx_w_proj.take(),
                 )?
             } else {
                 vec![Vec::new(); seqlen]
@@ -2176,20 +3204,14 @@ impl Ds41RealEngine {
 
         // Now rotate and pack native FP4+E4M3(G=16) newly produced latents (`288 B/slot`).
         if is_kv_source && !new_latents.is_empty() {
-            let base_group = start_pos / ratio;
             if let std::collections::btree_map::Entry::Vacant(e) =
                 session.compress_kv.entry(layer_id)
             {
                 e.insert(PackedCompressKvCache::new(self.cfg.head_dim)?);
             }
             if let Some(cache) = session.compress_kv.get_mut(&layer_id) {
-                for (g_off, mut lat) in new_latents.into_iter().enumerate() {
-                    let g_idx = base_group + g_off;
-                    let rope_pos = if start_pos == 0 {
-                        g_idx * ratio
-                    } else {
-                        (start_pos + 1).saturating_sub(ratio)
-                    };
+                for (g_idx, mut lat) in new_latents {
+                    let rope_pos = g_idx * ratio;
                     apply_rotary_emb_tail(&mut lat, rope_pos, inv_freqs, false);
                     cache.set_from_f32(g_idx, &lat)?;
                 }
@@ -2199,6 +3221,7 @@ impl Ds41RealEngine {
         Ok((kv_src, idxs))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_compressor(
         &self,
         layer_id: usize,
@@ -2207,49 +3230,97 @@ impl Ds41RealEngine {
         ratio: usize,
         cw: &Ds41CompressorWeights,
         session: &mut Ds41SessionState,
-    ) -> CoreResult<Vec<Vec<f32>>> {
+        pre_kvs: Option<Vec<Vec<f32>>>,
+        pre_scores: Option<Vec<Vec<f32>>>,
+    ) -> CoreResult<Vec<(usize, Vec<f32>)>> {
         let hd = self.cfg.head_dim;
+        let seqlen = xs.len();
         if ratio == 1 {
-            let mut out = Vec::with_capacity(xs.len());
-            for x in xs {
-                let kv = linear_vec(x, &cw.wkv, true)?;
-                out.push(rms_norm_bf16(&kv, &cw.norm, self.cfg.rms_norm_eps));
+            let kvs = match pre_kvs {
+                Some(v) => v,
+                None => linear_batch_vecs(xs, &cw.wkv, true)?,
+            };
+            let mut out = Vec::with_capacity(seqlen);
+            for (t, kv) in kvs.into_iter().enumerate() {
+                let g_idx = start_pos + t;
+                out.push((g_idx, rms_norm_bf16(&kv, &cw.norm, self.cfg.rms_norm_eps)));
             }
             return Ok(out);
         }
 
+        let (kvs_all, scores_all): (Vec<Vec<f32>>, Vec<Vec<f32>>) = if let Some(kvs) = pre_kvs {
+            let scores = match pre_scores {
+                Some(s) => s,
+                None => vec![vec![0.0_f32; hd]; seqlen],
+            };
+            (kvs, scores)
+        } else if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.gpu_pipe_enabled {
+            let kvs = linear_batch_vecs(xs, &cw.wkv, false)?;
+            let scores = if let Some(ref wg) = cw.wgate {
+                linear_batch_vecs(xs, wg, false)?
+                    .into_iter()
+                    .map(|s_raw| {
+                        if s_raw.len() == 1 {
+                            vec![s_raw[0]; hd]
+                        } else {
+                            s_raw
+                        }
+                    })
+                    .collect()
+            } else {
+                vec![vec![0.0_f32; hd]; seqlen]
+            };
+            (kvs, scores)
+        } else {
+            let mut kvs = Vec::with_capacity(seqlen);
+            let mut scores = Vec::with_capacity(seqlen);
+            for x in xs {
+                let (kv, score) = if let Some(ref wg) = cw.wgate {
+                    if let Some(res) = try_metal_resident_gemv_pair(&cw.wkv, wg, x, false) {
+                        let (kv_v, s_raw) = res?;
+                        let sc = if s_raw.len() == 1 {
+                            vec![s_raw[0]; hd]
+                        } else {
+                            s_raw
+                        };
+                        (kv_v, sc)
+                    } else {
+                        let kv_v = linear_vec(x, &cw.wkv, false)?;
+                        let s_raw = linear_vec(x, wg, false)?;
+                        let sc = if s_raw.len() == 1 {
+                            vec![s_raw[0]; hd]
+                        } else {
+                            s_raw
+                        };
+                        (kv_v, sc)
+                    }
+                } else {
+                    (linear_vec(x, &cw.wkv, false)?, vec![0.0_f32; hd])
+                };
+                kvs.push(kv);
+                scores.push(score);
+            }
+            (kvs, scores)
+        };
+
+        let mut rec_steps = if session.step_comp_recorder.is_some() {
+            Some(Vec::with_capacity(seqlen))
+        } else {
+            None
+        };
         let state = session
             .comp_states
             .entry(layer_id)
             .or_insert_with(|| CompressorState::new(ratio, hd));
         let mut out = Vec::new();
-        for (t, x) in xs.iter().enumerate() {
+        for t in 0..seqlen {
             let pos = start_pos + t;
             let slot = pos % ratio;
-            let (kv, score) = if let Some(ref wg) = cw.wgate {
-                if let Some(res) = try_metal_resident_gemv_pair(&cw.wkv, wg, x, false) {
-                    let (kv_v, s_raw) = res?;
-                    let sc = if s_raw.len() == 1 {
-                        vec![s_raw[0]; hd]
-                    } else {
-                        s_raw
-                    };
-                    (kv_v, sc)
-                } else {
-                    let kv_v = linear_vec(x, &cw.wkv, false)?;
-                    let s_raw = linear_vec(x, wg, false)?;
-                    let sc = if s_raw.len() == 1 {
-                        vec![s_raw[0]; hd]
-                    } else {
-                        s_raw
-                    };
-                    (kv_v, sc)
-                }
-            } else {
-                (linear_vec(x, &cw.wkv, false)?, vec![0.0_f32; hd])
-            };
-            state.kv_state[slot * hd..(slot + 1) * hd].copy_from_slice(&kv);
-            state.score_state[slot * hd..(slot + 1) * hd].copy_from_slice(&score);
+            state.kv_state[slot * hd..(slot + 1) * hd].copy_from_slice(&kvs_all[t]);
+            state.score_state[slot * hd..(slot + 1) * hd].copy_from_slice(&scores_all[t]);
+            if let Some(ref mut hist) = rec_steps {
+                hist.push(state.clone());
+            }
 
             if (pos + 1).is_multiple_of(ratio) {
                 let mut pooled = vec![0.0_f32; hd];
@@ -2267,8 +3338,14 @@ impl Ds41RealEngine {
                     }
                     pooled[d] = bf16_round((acc / sum_e) as f32);
                 }
-                out.push(rms_norm_bf16(&pooled, &cw.norm, self.cfg.rms_norm_eps));
+                out.push((
+                    pos / ratio,
+                    rms_norm_bf16(&pooled, &cw.norm, self.cfg.rms_norm_eps),
+                ));
             }
+        }
+        if let (Some(rec_map), Some(steps)) = (session.step_comp_recorder.as_mut(), rec_steps) {
+            rec_map.insert(layer_id, steps);
         }
         Ok(out)
     }
@@ -2280,7 +3357,7 @@ impl Ds41RealEngine {
         kv_src: usize,
         xs: &[Vec<f32>],
         qrs: &[Vec<f32>],
-        new_latents: &[Vec<f32>],
+        new_latents: &[(usize, Vec<f32>)],
         start_pos: usize,
         offset: i32,
         ratio: usize,
@@ -2288,6 +3365,8 @@ impl Ds41RealEngine {
         iw: &Ds41IndexerWeights,
         session: &mut Ds41SessionState,
         shared: &mut SharedAttnFrame,
+        pre_q: Option<Vec<Vec<f32>>>,
+        pre_w_proj: Option<Vec<Vec<f32>>>,
     ) -> CoreResult<Vec<Vec<i32>>> {
         let seqlen = xs.len();
         let end_pos = start_pos + seqlen;
@@ -2300,22 +3379,17 @@ impl Ds41RealEngine {
             && !new_latents.is_empty()
             && let (Some(wk), Some(k_norm)) = (&iw.wk, &iw.k_norm)
         {
-            let base_group = start_pos / ratio;
             if let std::collections::btree_map::Entry::Vacant(e) = session.index_k.entry(layer_id) {
                 e.insert(PackedIndexKCache::new(ihd)?);
             }
             if let Some(k_cache) = session.index_k.get_mut(&layer_id) {
-                for (g_off, lat) in new_latents.iter().enumerate() {
-                    let g_idx = base_group + g_off;
-                    let rope_pos = if start_pos == 0 {
-                        g_idx * ratio
-                    } else {
-                        (start_pos + 1).saturating_sub(ratio)
-                    };
-                    let mut k =
-                        rms_norm_bf16(&linear_vec(lat, wk, true)?, k_norm, self.cfg.rms_norm_eps);
+                let lat_vecs: Vec<Vec<f32>> = new_latents.iter().map(|(_, v)| v.clone()).collect();
+                let k_raw_all = linear_batch_vecs(&lat_vecs, wk, true)?;
+                for ((g_idx, _), k_raw) in new_latents.iter().zip(k_raw_all) {
+                    let rope_pos = g_idx * ratio;
+                    let mut k = rms_norm_bf16(&k_raw, k_norm, self.cfg.rms_norm_eps);
                     apply_rotary_emb_tail(&mut k, rope_pos, inv_freqs, false);
-                    k_cache.set_from_f32(g_idx, &k)?;
+                    k_cache.set_from_f32(*g_idx, &k)?;
                 }
             }
         }
@@ -2343,76 +3417,311 @@ impl Ds41RealEngine {
             Vec::new()
         };
 
-        for t in 0..seqlen {
-            let pos = start_pos + t;
-            let mut q = linear_vec(&qrs[t], &iw.wq_b, true)?;
-            for h in 0..n_ih {
-                apply_rotary_emb_tail(&mut q[h * ihd..(h + 1) * ihd], pos, inv_freqs, false);
-            }
-            fp4_act_quant_ue8m0_inplace(&mut q);
-            let mut w_proj = linear_vec(&xs[t], &iw.weights_proj, true)?;
-            for w in &mut w_proj {
-                *w *= w_scale;
-            }
+        let mut q_all = match pre_q {
+            Some(v) => v,
+            None => linear_batch_vecs(qrs, &iw.wq_b, true)?,
+        };
+        let mut w_proj_all = match pre_w_proj {
+            Some(v) => v,
+            None => linear_batch_vecs(xs, &iw.weights_proj, true)?,
+        };
 
-            let q_comp_len = (pos + 1) / ratio;
-            let mut scores = if let Some(res) = try_metal_indexer_score_fp4(
-                &k_cache.packed,
-                &k_cache.scales,
-                &q,
-                &w_proj,
-                avail_k,
-                q_comp_len,
-                n_ih,
-                ihd,
-            ) {
-                res?
-            } else {
-                k_cache.score_cpu(&q, &w_proj, avail_k, q_comp_len, n_ih)
-            };
-
+        if seqlen > 1 && avail_k < 1024 {
+            // Parallelize all `M` tokens' RoPE + FP4 act_quant + `score_cpu` + top-k across CPU cores!
+            let mut par_idxs: Vec<Vec<i32>> = vec![Vec::new(); seqlen];
+            let mut par_cands: Vec<Vec<bool>> = vec![Vec::new(); seqlen];
+            let cand_topk_blocks = self.cfg.candidate_topk_blocks;
+            let cand_block_size = self.cfg.candidate_block_size;
+            let shared_cands = &shared.candidates;
+            std::thread::scope(|s| {
+                for (t, (((q_slice, w_slice), idx_dst), cand_slot)) in q_all
+                    .iter_mut()
+                    .zip(w_proj_all.iter_mut())
+                    .zip(par_idxs.iter_mut())
+                    .zip(par_cands.iter_mut())
+                    .enumerate()
+                {
+                    let mask_opt = if uses_cands {
+                        shared_cands.get(t).map(Vec::as_slice)
+                    } else {
+                        None
+                    };
+                    s.spawn(move || {
+                        let pos = start_pos + t;
+                        for h in 0..n_ih {
+                            apply_rotary_emb_tail(
+                                &mut q_slice[h * ihd..(h + 1) * ihd],
+                                pos,
+                                inv_freqs,
+                                false,
+                            );
+                        }
+                        fp4_act_quant_ue8m0_inplace(q_slice);
+                        for w in w_slice.iter_mut() {
+                            *w *= w_scale;
+                        }
+                        let q_comp_len = (pos + 1) / ratio;
+                        let mut scores =
+                            k_cache.score_cpu(q_slice, w_slice, avail_k, q_comp_len, n_ih);
+                        if is_cand_src {
+                            *cand_slot = select_candidate_blocks(
+                                &scores,
+                                q_comp_len,
+                                cand_topk_blocks,
+                                cand_block_size,
+                            );
+                        } else if let Some(mask) = mask_opt {
+                            for (j, sc) in scores.iter_mut().enumerate() {
+                                if !mask.get(j).copied().unwrap_or(false) {
+                                    *sc = f32::NEG_INFINITY;
+                                }
+                            }
+                        }
+                        let mut order: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+                        if topk > 0 && topk < order.len() {
+                            order.select_nth_unstable_by(topk - 1, |a, b| {
+                                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                            });
+                        }
+                        let mut picked: Vec<usize> =
+                            order.iter().take(topk).map(|&(idx, _)| idx).collect();
+                        picked.sort_unstable();
+                        *idx_dst = picked
+                            .into_iter()
+                            .map(|idx| {
+                                if idx < q_comp_len {
+                                    (idx as i32) + offset
+                                } else {
+                                    -1
+                                }
+                            })
+                            .collect();
+                    });
+                }
+            });
+            all_idxs = par_idxs;
             if is_cand_src {
-                let mask = select_candidate_blocks(
-                    &scores,
+                new_cands = par_cands;
+            }
+        } else {
+            for t in 0..seqlen {
+                let pos = start_pos + t;
+                let q = &mut q_all[t];
+                for h in 0..n_ih {
+                    apply_rotary_emb_tail(&mut q[h * ihd..(h + 1) * ihd], pos, inv_freqs, false);
+                }
+                fp4_act_quant_ue8m0_inplace(q);
+                let w_proj = &mut w_proj_all[t];
+                for w in w_proj.iter_mut() {
+                    *w *= w_scale;
+                }
+
+                let q_comp_len = (pos + 1) / ratio;
+                let mut scores = if let Some(res) = try_metal_indexer_score_fp4(
+                    &k_cache.packed,
+                    &k_cache.scales,
+                    q,
+                    w_proj,
+                    avail_k,
                     q_comp_len,
-                    self.cfg.candidate_topk_blocks,
-                    self.cfg.candidate_block_size,
-                );
-                new_cands.push(mask);
-            } else if uses_cands && let Some(mask) = shared.candidates.get(t) {
-                for (j, s) in scores.iter_mut().enumerate() {
-                    if !mask.get(j).copied().unwrap_or(false) {
-                        *s = f32::NEG_INFINITY;
+                    n_ih,
+                    ihd,
+                ) {
+                    res?
+                } else {
+                    k_cache.score_cpu(q, w_proj, avail_k, q_comp_len, n_ih)
+                };
+
+                if is_cand_src {
+                    let mask = select_candidate_blocks(
+                        &scores,
+                        q_comp_len,
+                        self.cfg.candidate_topk_blocks,
+                        self.cfg.candidate_block_size,
+                    );
+                    new_cands.push(mask);
+                } else if uses_cands && let Some(mask) = shared.candidates.get(t) {
+                    for (j, s) in scores.iter_mut().enumerate() {
+                        if !mask.get(j).copied().unwrap_or(false) {
+                            *s = f32::NEG_INFINITY;
+                        }
                     }
                 }
-            }
 
-            // O(N) deterministic top-k selection (critical for 1M context where `avail_k = 1M`).
-            let mut order: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
-            if topk > 0 && topk < order.len() {
-                order.select_nth_unstable_by(topk - 1, |a, b| {
-                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
-                });
+                // O(N) deterministic top-k selection (critical for 1M context where `avail_k = 1M`).
+                let mut order: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
+                if topk > 0 && topk < order.len() {
+                    order.select_nth_unstable_by(topk - 1, |a, b| {
+                        b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+                let mut picked: Vec<usize> = order.iter().take(topk).map(|&(idx, _)| idx).collect();
+                picked.sort_unstable();
+                let mapped: Vec<i32> = picked
+                    .into_iter()
+                    .map(|idx| {
+                        if idx < q_comp_len {
+                            (idx as i32) + offset
+                        } else {
+                            -1
+                        }
+                    })
+                    .collect();
+                all_idxs.push(mapped);
             }
-            let mut picked: Vec<usize> = order.iter().take(topk).map(|&(idx, _)| idx).collect();
-            picked.sort_unstable();
-            let mapped: Vec<i32> = picked
-                .into_iter()
-                .map(|idx| {
-                    if idx < q_comp_len {
-                        (idx as i32) + offset
-                    } else {
-                        -1
-                    }
-                })
-                .collect();
-            all_idxs.push(mapped);
         }
 
         if is_cand_src {
             shared.candidates = new_cands;
         }
         Ok(all_idxs)
+    }
+
+    /// Batched `M = 2..=8` multi-token expert-deduplicated MoE for non-pipe layers (`L2/L8/...`).
+    /// Reads router gate ONCE, deduplicates active experts across all `M` tokens, loads each unique
+    /// expert ONCE, and executes `try_metal_batch_moe_dedup` in 1 GPU command buffer!
+    fn forward_moe_batch(
+        &self,
+        layer_id: usize,
+        xs: &[Vec<f32>],
+        lw: &Ds41LayerFixedWeights,
+    ) -> CoreResult<Vec<Vec<f32>>> {
+        let m = xs.len();
+        let dim = self.cfg.hidden_size;
+        let raw_scores_all = linear_batch_vecs(xs, &lw.gate_weight, false)?;
+        let inv_temp = 1.0 / self.cfg.gate_temp.max(1e-6);
+
+        let mut unique_ids: Vec<usize> = Vec::new();
+        let mut unique_masks: Vec<u32> = Vec::new();
+        let mut unique_weights: Vec<[f32; DS41_VERIFY_MAX_BATCH]> = Vec::new();
+        let mut eid_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
+
+        for (t, raw_scores) in raw_scores_all.iter().enumerate() {
+            let mut scores = Vec::with_capacity(raw_scores.len());
+            for &r in raw_scores {
+                let v = f64::from(r * inv_temp);
+                let s = match self.cfg.scoring_func.as_str() {
+                    "sigmoid" => 1.0 / (1.0 + (-v).exp()),
+                    _ => {
+                        let sp = if v > 20.0 {
+                            v
+                        } else if v < -20.0 {
+                            v.exp()
+                        } else {
+                            (1.0 + v.exp()).ln()
+                        };
+                        sp.sqrt()
+                    }
+                };
+                scores.push(s as f32);
+            }
+            if self.cfg.scoring_func == "softmax" {
+                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let mut sum = 0.0_f64;
+                for s in &mut scores {
+                    let e = (f64::from(*s - mx)).exp();
+                    sum += e;
+                    *s = e as f32;
+                }
+                for s in &mut scores {
+                    *s = (f64::from(*s) / sum) as f32;
+                }
+            }
+            let mut biased: Vec<(usize, f32)> = scores
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| (i, s + lw.gate_bias.get(i).copied().unwrap_or(0.0)))
+                .collect();
+            biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            let k = self.cfg.num_experts_per_tok.min(biased.len());
+            let mut w_sum = 0.0_f64;
+            for &(eid, _) in biased.iter().take(k) {
+                w_sum += f64::from(scores[eid]);
+            }
+            let denom = if self.cfg.norm_topk_prob && k > 1 {
+                w_sum + 1e-20
+            } else {
+                1.0
+            };
+            for &(eid, _) in biased.iter().take(k) {
+                let rw = ((f64::from(scores[eid]) / denom) as f32) * self.cfg.routed_scaling_factor;
+                if let Some(&slot) = eid_to_slot.get(&eid) {
+                    unique_masks[slot] |= 1_u32 << t;
+                    unique_weights[slot][t] = rw;
+                } else {
+                    let slot = unique_ids.len();
+                    eid_to_slot.insert(eid, slot);
+                    unique_ids.push(eid);
+                    unique_masks.push(1_u32 << t);
+                    let mut w8 = [0.0_f32; DS41_VERIFY_MAX_BATCH];
+                    w8[t] = rw;
+                    unique_weights.push(w8);
+                }
+            }
+        }
+
+        self.dedup_total_slots
+            .fetch_add(m * self.cfg.num_experts_per_tok, Ordering::Relaxed);
+        self.dedup_unique_experts
+            .fetch_add(unique_ids.len(), Ordering::Relaxed);
+        self.dedup_layers_measured.fetch_add(1, Ordering::Relaxed);
+
+        let experts = self
+            .weights
+            .load_routed_experts_batch(layer_id, &unique_ids)?;
+        let mut x_flat = Vec::with_capacity(m * dim);
+        for x in xs {
+            x_flat.extend_from_slice(x);
+        }
+        let routed_refs: Vec<(&Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])> = experts
+            .iter()
+            .zip(unique_masks.iter())
+            .zip(unique_weights.iter())
+            .map(|((arc, &mask), &w8)| (arc.as_ref(), mask, w8))
+            .collect();
+        if let Some(res) = try_metal_batch_moe_dedup(
+            &x_flat,
+            m,
+            &routed_refs,
+            &lw.shared_w1,
+            &lw.shared_w2,
+            &lw.shared_w3,
+            self.cfg.swiglu_limit,
+        ) {
+            let y_flat = res?;
+            let mut outs = Vec::with_capacity(m);
+            for t in 0..m {
+                outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+            }
+            return Ok(outs);
+        }
+
+        // CPU fallback reusing deduplicated loaded experts.
+        let mut outs = vec![vec![0.0_f32; dim]; m];
+        for ((exp, &mask), &w8) in experts
+            .iter()
+            .zip(unique_masks.iter())
+            .zip(unique_weights.iter())
+        {
+            for t in 0..m {
+                if (mask & (1_u32 << t)) != 0 {
+                    let y =
+                        self.run_expert_swiglu(&xs[t], &exp.w1, &exp.w2, &exp.w3, Some(w8[t]))?;
+                    for d in 0..dim {
+                        outs[t][d] += y[d];
+                    }
+                }
+            }
+        }
+        for t in 0..m {
+            let sh =
+                self.run_expert_swiglu(&xs[t], &lw.shared_w1, &lw.shared_w2, &lw.shared_w3, None)?;
+            for d in 0..dim {
+                outs[t][d] = bf16_round(outs[t][d] + sh[d]);
+            }
+        }
+        Ok(outs)
     }
 
     fn forward_moe_token(
@@ -2622,7 +3931,7 @@ impl Ds41RealEngine {
     }
 }
 
-fn sample_logits_deterministic(logits: &[f32], temperature: f32, seed: u64) -> u32 {
+pub(crate) fn sample_logits_deterministic(logits: &[f32], temperature: f32, seed: u64) -> u32 {
     if temperature <= 0.0 || logits.is_empty() {
         let mut best_idx = 0_usize;
         let mut best_val = f32::NEG_INFINITY;

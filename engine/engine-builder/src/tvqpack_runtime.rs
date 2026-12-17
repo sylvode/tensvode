@@ -298,7 +298,14 @@ impl TvqPackRuntimeEngine {
         temperature: f32,
     ) -> CoreResult<TvqPackGenerateReport> {
         if let Some(ref real) = self.real_ds41 {
-            let out = real.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            let out = if std::env::var_os("TV_DS41_DISABLE_DSPARK").is_none()
+                && real.weights().has_mtp_weights()
+            {
+                real.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?
+                    .base
+            } else {
+                real.generate_tokens(prompt, max_tokens.max(1), temperature)?
+            };
             return Ok(TvqPackGenerateReport {
                 text: out.text,
                 prompt_tokens: out.prompt_tokens.len().max(1),

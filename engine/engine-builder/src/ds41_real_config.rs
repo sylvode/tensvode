@@ -33,6 +33,12 @@ pub struct Ds41RealConfig {
     pub moe_intermediate_size: usize,
     pub num_hidden_layers: usize,
     pub num_mtp_layers: usize,
+    pub dspark_block_size: usize,
+    pub dspark_noise_token_id: u32,
+    pub dspark_target_layer_ids: Vec<usize>,
+    pub dspark_markov_rank: usize,
+    pub dspark_n_routed_experts: usize,
+    pub dspark_num_experts_per_tok: usize,
     pub num_attention_heads: usize,
     pub head_dim: usize,
     pub rope_head_dim: usize,
@@ -326,6 +332,17 @@ impl Ds41RealConfig {
         let image_token_id = get_u64(&["image_token_id"], 129_264) as u32;
 
         let num_mtp_layers = get_usize(&["num_nextn_predict_layers", "n_mtp_layers"], 0);
+        let dspark_block_size = get_usize(
+            &["dspark_block_size"],
+            if num_mtp_layers > 0 { 5 } else { 0 },
+        );
+        let dspark_noise_token_id = get_u64(&["dspark_noise_token_id"], 128_799) as u32;
+        let dspark_target_layer_ids = get_usize_vec(&["dspark_target_layer_ids"]);
+        let dspark_markov_rank = get_usize(&["dspark_markov_rank"], 256);
+        let dspark_n_routed_experts =
+            get_usize(&["dspark_n_routed_experts"], n_routed_experts.min(128));
+        let dspark_num_experts_per_tok =
+            get_usize(&["dspark_num_experts_per_tok"], num_experts_per_tok.min(3));
 
         if num_hidden_layers == 0 || hidden_size == 0 || vocab_size == 0 || num_attention_heads == 0
         {
@@ -342,6 +359,12 @@ impl Ds41RealConfig {
             moe_intermediate_size,
             num_hidden_layers,
             num_mtp_layers,
+            dspark_block_size,
+            dspark_noise_token_id,
+            dspark_target_layer_ids,
+            dspark_markov_rank,
+            dspark_n_routed_experts,
+            dspark_num_experts_per_tok,
             num_attention_heads,
             head_dim,
             rope_head_dim,
