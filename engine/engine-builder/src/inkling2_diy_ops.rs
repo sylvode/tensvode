@@ -102,6 +102,12 @@ impl Inkling2GgufEngine {
                 engine.apply_expert_keep_mask(&map)?;
             }
         }
+        if let Ok(lora_path) = std::env::var("TV_INKLING2_LORA") {
+            let trimmed = lora_path.trim();
+            if !trimmed.is_empty() {
+                engine.lm_head_lora = Some(Inkling2LmHeadLora::load_file(Path::new(trimmed))?);
+            }
+        }
         Ok(engine)
     }
 

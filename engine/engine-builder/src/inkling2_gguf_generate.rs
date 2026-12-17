@@ -244,7 +244,7 @@ impl Inkling2GgufEngine {
             || opts.effective_repetition_penalty() > 1.0
             || opts.presence_penalty != 0.0
             || opts.frequency_penalty != 0.0;
-        let use_logits = use_sampling || schema_decoder.is_some();
+        let use_logits = use_sampling || schema_decoder.is_some() || self.lm_head_lora.is_some();
         let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
             ^ (chunk_prompt.len() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (t_total.elapsed().as_nanos() as u64);
@@ -315,7 +315,14 @@ impl Inkling2GgufEngine {
             };
             let mut generated: Vec<TokenId> = Vec::with_capacity(max_new_tokens);
             let mut next_tok = if use_logits {
-                let mut logits = gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?;
+                let mut logits = if let Some(ref lora) = self.lm_head_lora {
+                    let (mut l, hidden) =
+                        gpu.step_logits_and_hidden(prompt_u32[prompt_u32.len() - 1])?;
+                    lora.apply_to_logits(&hidden, &mut l)?;
+                    l
+                } else {
+                    gpu.step_logits(prompt_u32[prompt_u32.len() - 1])?
+                };
                 sample_inkling2_logits(
                     &mut logits,
                     &generated,
@@ -407,7 +414,13 @@ impl Inkling2GgufEngine {
                     next_tok = step.next_anchor;
                 } else {
                     next_tok = if use_logits {
-                        let mut logits = gpu.step_logits(next_tok)?;
+                        let mut logits = if let Some(ref lora) = self.lm_head_lora {
+                            let (mut l, hidden) = gpu.step_logits_and_hidden(next_tok)?;
+                            lora.apply_to_logits(&hidden, &mut l)?;
+                            l
+                        } else {
+                            gpu.step_logits(next_tok)?
+                        };
                         sample_inkling2_logits(
                             &mut logits,
                             &generated,
@@ -495,6 +508,12 @@ impl Inkling2GgufEngine {
                 decode_tok_s,
                 total_ms,
             });
+        }
+
+        if self.lm_head_lora.is_some() {
+            return Err(CoreError::Unsupported(
+                "TV_INKLING2_LORA requires resident Metal Inkling2 session",
+            ));
         }
 
         let restored_prefix = session.pos;

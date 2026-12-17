@@ -393,6 +393,7 @@ mod tests {
             loop_layers: Vec::new(),
             resident_gpu: None,
             vision_encoder: std::sync::Mutex::new(None),
+            lm_head_lora: None,
         };
 
         let mut sess = engine.start_chat_session();
@@ -542,6 +543,7 @@ mod tests {
             loop_layers: Vec::new(),
             resident_gpu: None,
             vision_encoder: std::sync::Mutex::new(None),
+            lm_head_lora: None,
         };
 
         let schema = r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer"}},"required":["ok","score"],"additionalProperties":false}"#;

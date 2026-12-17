@@ -319,6 +319,7 @@ pub struct Inkling2GgufEngine {
     loop_layers: Vec<LoopLayerWeights>,
     resident_gpu: Option<ResidentInkling2Driver>,
     vision_encoder: Mutex<Option<(PathBuf, Arc<MmprojGgufVisionEncoder>)>>,
+    lm_head_lora: Option<Inkling2LmHeadLora>,
 }
 
 impl Inkling2GgufEngine {
@@ -407,6 +408,7 @@ impl Inkling2GgufEngine {
                 loop_layers: Vec::new(),
                 resident_gpu: Some(gpu),
                 vision_encoder: Mutex::new(None),
+                lm_head_lora: None,
             });
         }
 
@@ -586,6 +588,7 @@ impl Inkling2GgufEngine {
             resident_gpu: None,
             json_vocab_pieces: std::sync::OnceLock::new(),
             vision_encoder: Mutex::new(None),
+            lm_head_lora: None,
         })
     }
 
