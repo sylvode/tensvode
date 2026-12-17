@@ -897,6 +897,102 @@ impl CudaDs41LinearRef<'_> {
     pub const fn needs_fp8_act_quant(&self) -> bool {
         matches!(self, Self::Fp8Block32 { .. } | Self::Mxfp4 { .. })
     }
+
+    /// Slices rows `[r0..r1)` for Row-Sharded Multi-GPU Tensor-Parallel (`TP`) execution.
+    /// Requires `r0 % 32 == 0` so FP8 Block32 `row / 32` scale offsets remain byte-exact.
+    #[must_use]
+    pub fn slice_rows(&self, r0: usize, r1: usize, gpu_rank: usize) -> Option<Self> {
+        let total = self.rows();
+        if r0 >= r1 || r1 > total || !r0.is_multiple_of(32) {
+            return None;
+        }
+        let local_rows = r1 - r0;
+        let shard_id = |base: u64| -> u64 {
+            if base == 0 {
+                0
+            } else {
+                (base
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                    ^ ((gpu_rank as u64 + 1) << 48)
+                    ^ (r0 as u64))
+                    .max(1)
+            }
+        };
+        match *self {
+            Self::Fp8Block32 {
+                id,
+                weights,
+                scales,
+                cols,
+                ..
+            } => {
+                let s_cols = cols.div_ceil(32);
+                let w_start = r0.checked_mul(cols)?;
+                let w_end = r1.checked_mul(cols)?;
+                let s_start = (r0 / 32).checked_mul(s_cols)?;
+                let s_end = (r0 / 32 + local_rows.div_ceil(32)).checked_mul(s_cols)?;
+                Some(Self::Fp8Block32 {
+                    id: shard_id(id),
+                    weights: weights.get(w_start..w_end)?,
+                    scales: scales.get(s_start..s_end)?,
+                    rows: local_rows,
+                    cols,
+                })
+            }
+            Self::Mxfp4 {
+                id,
+                packed,
+                scales,
+                cols,
+                ..
+            } => {
+                let row_p = cols.div_ceil(2);
+                let row_s = cols.div_ceil(32);
+                Some(Self::Mxfp4 {
+                    id: shard_id(id),
+                    packed: packed.get(r0.checked_mul(row_p)?..r1.checked_mul(row_p)?)?,
+                    scales: scales.get(r0.checked_mul(row_s)?..r1.checked_mul(row_s)?)?,
+                    rows: local_rows,
+                    cols,
+                })
+            }
+            Self::Bf16 { id, data, cols, .. } => {
+                let row_b = cols.checked_mul(2)?;
+                Some(Self::Bf16 {
+                    id: shard_id(id),
+                    data: data.get(r0.checked_mul(row_b)?..r1.checked_mul(row_b)?)?,
+                    rows: local_rows,
+                    cols,
+                })
+            }
+            Self::Ih4Swar {
+                id,
+                swar_words_bytes,
+                scales_bytes,
+                cols,
+                group_size,
+                bits_per_4,
+                ..
+            } => {
+                let quads_per_row = cols / 4;
+                let words_per_row = (quads_per_row * usize::from(bits_per_4)).div_ceil(32);
+                let groups_per_row = cols.div_ceil(group_size);
+                let w_row_b = words_per_row.checked_mul(4)?;
+                let s_row_b = groups_per_row.checked_mul(2)?;
+                Some(Self::Ih4Swar {
+                    id: shard_id(id),
+                    swar_words_bytes: swar_words_bytes
+                        .get(r0.checked_mul(w_row_b)?..r1.checked_mul(w_row_b)?)?,
+                    scales_bytes: scales_bytes
+                        .get(r0.checked_mul(s_row_b)?..r1.checked_mul(s_row_b)?)?,
+                    rows: local_rows,
+                    cols,
+                    group_size,
+                    bits_per_4,
+                })
+            }
+        }
+    }
 }
 
 /// One deduplicated routed expert dispatch for multi-GPU Expert-Parallel (`EP`) CUDA MoE.
@@ -1630,6 +1726,208 @@ impl CudaDs41MultiGpuRuntime {
         Ok(out)
     }
 
+    /// Executes multiple batched `M = 1..=8` linear projections sharing the SAME `x_flat[M, cols]`
+    /// in ONE GPU stream submission (`1` H2D upload, at most `1` `act_quant`, back-to-back kernel
+    /// launches into packed `d_y`, `1` D2H sync).
+    pub fn batch_gemm_group_on_gpu(
+        &self,
+        gpu_rank: usize,
+        ws: &[(CudaDs41LinearRef<'_>, bool)],
+        x_flat: &[f32],
+        m_tokens: usize,
+    ) -> CoreResult<Vec<Vec<f32>>> {
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_gemm_group_on_gpu",
+                "m_tokens must be in 1..=8",
+            ));
+        }
+        if ws.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cols = ws[0].0.cols();
+        if x_flat.len() != m_tokens * cols || ws.iter().any(|(w, _)| w.cols() != cols) {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_gemm_group_on_gpu",
+                "shared input cols mismatch",
+            ));
+        }
+        let g = gpu_rank % self.workers.len();
+        let mut st = self.workers[g].lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "CudaDs41MultiGpuRuntime::batch_gemm_group_on_gpu",
+                "CUDA worker mutex poisoned",
+            )
+        })?;
+        self.driver.set_current_context(st.ctx)?;
+        let stream = st.stream;
+        let x_bytes = x_flat.len() * 4;
+        let mut total_out_elems = 0_usize;
+        for &(w, _) in ws {
+            total_out_elems = total_out_elems.saturating_add(m_tokens.saturating_mul(w.rows()));
+        }
+        let y_bytes = total_out_elems * 4;
+        let d_x = st.d_x.ensure(&self.driver, stream, x_bytes)?;
+        let d_xq = st.d_xq.ensure(&self.driver, stream, x_bytes)?;
+        let d_y = st.d_y.ensure(&self.driver, stream, y_bytes)?;
+
+        let x_view = f32_as_le_bytes_view(x_flat);
+        self.driver
+            .memcpy_htod_async(d_x, x_view.as_ref(), stream)?;
+        let need_aq = ws.iter().any(|(w, _)| w.needs_fp8_act_quant());
+        if need_aq {
+            st.launch_act_quant(&self.driver, d_x, d_xq, cols, m_tokens)?;
+        }
+        let full_mask = if m_tokens >= 8 {
+            0xFF_u32
+        } else {
+            (1_u32 << m_tokens) - 1
+        };
+        let mut elem_off = 0_usize;
+        for &(w, round_bf16) in ws {
+            let d_in = if w.needs_fp8_act_quant() { d_xq } else { d_x };
+            let d_out = d_y.saturating_add((elem_off * 4) as u64);
+            st.launch_linear(&self.driver, w, d_in, d_out, m_tokens, full_mask, round_bf16)?;
+            elem_off = elem_off.saturating_add(m_tokens * w.rows());
+        }
+        let packed = dtoh_f32_sync(&self.driver, d_y, total_out_elems, stream)?;
+        let mut outs = Vec::with_capacity(ws.len());
+        let mut off = 0_usize;
+        for &(w, _) in ws {
+            let len = m_tokens * w.rows();
+            outs.push(packed[off..off + len].to_vec());
+            off += len;
+        }
+        Ok(outs)
+    }
+
+    /// Executes a Row-Sharded Multi-GPU Tensor-Parallel (`TP`) batched linear projection
+    /// (`lm_head` `[129,280, 5,120]` / `wq_b` `[32,768, 1,536]`) across ALL active NVIDIA GPUs
+    /// concurrently, caching only each GPU's own 32-row-aligned slice in VRAM (`0.000e0` diff vs 1-GPU).
+    pub fn batch_gemm_tp(
+        &self,
+        w: CudaDs41LinearRef<'_>,
+        x_flat: &[f32],
+        m_tokens: usize,
+        round_bf16: bool,
+    ) -> CoreResult<Vec<f32>> {
+        let n_gpus = self.workers.len();
+        let rows = w.rows();
+        if n_gpus <= 1 || rows < 128 {
+            return self.batch_gemm_on_gpu(0, w, x_flat, m_tokens, round_bf16);
+        }
+        if m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_gemm_tp",
+                "m_tokens must be in 1..=8",
+            ));
+        }
+        let cols = w.cols();
+        if x_flat.len() != m_tokens * cols {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "CudaDs41MultiGpuRuntime::batch_gemm_tp",
+                "x_flat length mismatch",
+            ));
+        }
+        let chunk_rows = rows.div_ceil(n_gpus).next_multiple_of(32);
+        let mut slices: Vec<(usize, usize, usize, CudaDs41LinearRef<'_>)> =
+            Vec::with_capacity(n_gpus);
+        let mut r0 = 0_usize;
+        for g in 0..n_gpus {
+            if r0 >= rows {
+                break;
+            }
+            let r1 = if g + 1 == n_gpus {
+                rows
+            } else {
+                (r0 + chunk_rows).min(rows)
+            };
+            let Some(sh) = w.slice_rows(r0, r1, g) else {
+                return self.batch_gemm_on_gpu(0, w, x_flat, m_tokens, round_bf16);
+            };
+            slices.push((g, r0, r1, sh));
+            r0 = r1;
+        }
+        if slices.len() <= 1 {
+            return self.batch_gemm_on_gpu(0, w, x_flat, m_tokens, round_bf16);
+        }
+
+        let x_view = f32_as_le_bytes_view(x_flat);
+        let x_raw = x_view.as_ref();
+        let full_mask = if m_tokens >= 8 {
+            0xFF_u32
+        } else {
+            (1_u32 << m_tokens) - 1
+        };
+
+        let parts: Vec<CoreResult<(usize, usize, Vec<f32>)>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(slices.len());
+            for (g, sr0, sr1, shard_ref) in slices {
+                let driver = &self.driver;
+                let worker_mtx = &self.workers[g];
+                let x_bytes_ref = x_raw;
+                handles.push(scope.spawn(move || -> CoreResult<(usize, usize, Vec<f32>)> {
+                    let mut st = worker_mtx.lock().map_err(|_| {
+                        CoreError::quant(
+                            QuantErrorCode::SnapshotLeaseConflict,
+                            "CudaDs41MultiGpuRuntime::batch_gemm_tp",
+                            "CUDA worker mutex poisoned",
+                        )
+                    })?;
+                    driver.set_current_context(st.ctx)?;
+                    let stream = st.stream;
+                    let local_rows = sr1 - sr0;
+                    let d_x = st.d_x.ensure(driver, stream, x_bytes_ref.len())?;
+                    let d_xq = st.d_xq.ensure(driver, stream, x_bytes_ref.len())?;
+                    let d_y = st.d_y.ensure(driver, stream, m_tokens * local_rows * 4)?;
+                    driver.memcpy_htod_async(d_x, x_bytes_ref, stream)?;
+                    let d_in = if shard_ref.needs_fp8_act_quant() {
+                        st.launch_act_quant(driver, d_x, d_xq, cols, m_tokens)?;
+                        d_xq
+                    } else {
+                        d_x
+                    };
+                    st.launch_linear(
+                        driver,
+                        shard_ref,
+                        d_in,
+                        d_y,
+                        m_tokens,
+                        full_mask,
+                        round_bf16,
+                    )?;
+                    let part = dtoh_f32_sync(driver, d_y, m_tokens * local_rows, stream)?;
+                    Ok((sr0, local_rows, part))
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CoreError::IoError("CUDA DS41 TP worker thread panicked".into()))
+                    })
+                })
+                .collect()
+        });
+
+        let mut out = vec![0.0_f32; m_tokens * rows];
+        for p in parts {
+            let (sr0, local_rows, part) = p?;
+            for t in 0..m_tokens {
+                let dst_off = t * rows + sr0;
+                let src_off = t * local_rows;
+                out[dst_off..dst_off + local_rows]
+                    .copy_from_slice(&part[src_off..src_off + local_rows]);
+            }
+        }
+        Ok(out)
+    }
+
     /// Executes fused `act_quant(o_flat) -> grouped block-diagonal wo_a -> [act_quant] -> wo_b`
     /// for `M = 1..=8` tokens in ONE GPU stream submission (zero intermediate host roundtrip!).
     #[allow(clippy::too_many_arguments)]
@@ -2156,6 +2454,65 @@ mod tests {
                 CUDA_DS41_BATCH_SOURCE.contains(sym),
                 "missing kernel symbol {sym}"
             );
+        }
+    }
+
+    #[test]
+    fn cuda_ds41_linear_ref_slice_rows_preserves_exact_geometry_and_rejects_unaligned() {
+        let cols = 128_usize;
+        let rows = 96_usize;
+        let bf16 = vec![0_u8; rows * cols * 2];
+        let fp8_w = vec![0_u8; rows * cols];
+        let fp8_s = vec![0_u8; rows.div_ceil(32) * cols.div_ceil(32)];
+        let mx_p = vec![0_u8; rows * (cols / 2)];
+        let mx_s = vec![0_u8; rows * (cols / 32)];
+        let ih4_w = vec![0_u8; rows * ((cols / 4) * 4).div_ceil(32) * 4];
+        let ih4_s = vec![0_u8; rows * (cols / 128) * 2];
+
+        let refs = [
+            CudaDs41LinearRef::Bf16 {
+                id: 11,
+                data: &bf16,
+                rows,
+                cols,
+            },
+            CudaDs41LinearRef::Fp8Block32 {
+                id: 12,
+                weights: &fp8_w,
+                scales: &fp8_s,
+                rows,
+                cols,
+            },
+            CudaDs41LinearRef::Mxfp4 {
+                id: 13,
+                packed: &mx_p,
+                scales: &mx_s,
+                rows,
+                cols,
+            },
+            CudaDs41LinearRef::Ih4Swar {
+                id: 14,
+                swar_words_bytes: &ih4_w,
+                scales_bytes: &ih4_s,
+                rows,
+                cols,
+                group_size: 128,
+                bits_per_4: 4,
+            },
+        ];
+        for r in refs {
+            assert!(r.slice_rows(1, 32, 0).is_none(), "unaligned r0 must fail");
+            assert!(r.slice_rows(64, 64, 0).is_none(), "empty range must fail");
+            assert!(r.slice_rows(64, 128, 0).is_none(), "oob r1 must fail");
+            let s0 = r.slice_rows(0, 64, 0);
+            let s1 = r.slice_rows(64, 96, 1);
+            assert!(s0.is_some() && s1.is_some());
+            if let (Some(a), Some(b)) = (s0, s1) {
+                assert_eq!(a.rows(), 64);
+                assert_eq!(b.rows(), 32);
+                assert_ne!(a.cache_id(), b.cache_id());
+                assert_ne!(a.cache_id(), r.cache_id());
+            }
         }
     }
 
@@ -2847,6 +3204,77 @@ mod tests {
             mx_1gpu_ms / mx_ngpu_ms.max(1e-4),
             rt_all.gpu_count(),
             ih_1gpu_ms / ih_ngpu_ms.max(1e-4),
+        );
+
+        // 4. Fused Multi-Output `batch_gemm_group_on_gpu` bit-exact parity check!
+        let grp_outs = rt_all.batch_gemm_group_on_gpu(
+            0,
+            &[(w_ref, true), (fp8_ref, true)],
+            &x_flat,
+            m,
+        )?;
+        assert_eq!(grp_outs.len(), 2);
+        let mut grp_diff = 0.0_f32;
+        for (&a, &b) in grp_outs[0].iter().zip(y_gpu.iter()) {
+            grp_diff = grp_diff.max((a - b).abs());
+        }
+        for (&a, &b) in grp_outs[1].iter().zip(y_fp8.iter()) {
+            grp_diff = grp_diff.max((a - b).abs());
+        }
+        assert!(
+            grp_diff == 0.0,
+            "CUDA DS41 batch_gemm_group_on_gpu drift: {grp_diff}"
+        );
+
+        // 5. Real DS41 `lm_head` (`[129,280, 5,120]` BF16 = 1.32 GB) Row-Sharded Multi-GPU TP
+        //    bit-exact parity & scaling benchmark (`M = 6`)!
+        let vocab_rows = 129_280_usize;
+        let lm_cols = 5120_usize;
+        let mut lm_bf16 = vec![0_u8; vocab_rows * lm_cols * 2];
+        // Fill with deterministic BF16 pattern (`0x3B80 = 0.00390625`, `0xBB80 = -0.00390625`) fast.
+        for (i, chunk) in lm_bf16.chunks_exact_mut(2).enumerate() {
+            let bits: u16 = if ((i * 7 + (i >> 9)) & 3) == 0 {
+                0x3B80
+            } else if ((i * 5) & 3) == 1 {
+                0xBB80
+            } else {
+                0x3A80
+            };
+            let le = bits.to_le_bytes();
+            chunk[0] = le[0];
+            chunk[1] = le[1];
+        }
+        let lm_ref = CudaDs41LinearRef::Bf16 {
+            id: 88_000_001,
+            data: &lm_bf16,
+            rows: vocab_rows,
+            cols: lm_cols,
+        };
+        let y_lm_1gpu = rt_1.batch_gemm_on_gpu(0, lm_ref, &x5, m, false)?;
+        let y_lm_tp = rt_all.batch_gemm_tp(lm_ref, &x5, m, false)?;
+        let mut lm_tp_diff = 0.0_f32;
+        for (&a, &b) in y_lm_1gpu.iter().zip(y_lm_tp.iter()) {
+            lm_tp_diff = lm_tp_diff.max((a - b).abs());
+        }
+        assert!(
+            lm_tp_diff == 0.0,
+            "CUDA DS41 lm_head TP parity drift: {lm_tp_diff}"
+        );
+        let t_lm1 = std::time::Instant::now();
+        for _ in 0..5 {
+            let _ = rt_1.batch_gemm_on_gpu(0, lm_ref, &x5, m, false)?;
+        }
+        let lm_1gpu_ms = t_lm1.elapsed().as_secs_f64() * 200.0;
+        let t_lmn = std::time::Instant::now();
+        for _ in 0..5 {
+            let _ = rt_all.batch_gemm_tp(lm_ref, &x5, m, false)?;
+        }
+        let lm_ngpu_ms = t_lmn.elapsed().as_secs_f64() * 200.0;
+        eprintln!(
+            "LIVE_CUDA_DS41_LM_HEAD_TP_BENCH (129280x5120 BF16, M=6, gpus={}): group_diff={grp_diff:.3e} tp_diff={lm_tp_diff:.3e} 1gpu={lm_1gpu_ms:.2}ms {}gpu_tp={lm_ngpu_ms:.2}ms ({:.2}x)",
+            rt_all.gpu_count(),
+            rt_all.gpu_count(),
+            lm_1gpu_ms / lm_ngpu_ms.max(1e-4),
         );
         Ok(())
     }

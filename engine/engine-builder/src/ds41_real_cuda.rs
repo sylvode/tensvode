@@ -21,6 +21,9 @@ mod imp {
     use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LinearWeight};
 
     const MIN_CUDA_ELEMS: usize = 4_096;
+    /// Minimum output row count to trigger Row-Sharded Multi-GPU Tensor-Parallel (`TP`) GEMM
+    /// (accelerates `wq_b` `[32,768, 1,536]` and `lm_head` `[129,280, 5,120]` across all GPUs!).
+    const MIN_CUDA_TP_ROWS: usize = 16_384;
 
     #[must_use]
     pub(crate) fn cuda_ds41_gpu_count() -> usize {
@@ -89,7 +92,11 @@ mod imp {
         if r.rows().saturating_mul(r.cols()) < MIN_CUDA_ELEMS {
             return None;
         }
-        Some(rt.batch_gemm_on_gpu(0, r, x, 1, round_bf16))
+        if rt.gpu_count() >= 2 && r.rows() >= MIN_CUDA_TP_ROWS {
+            Some(rt.batch_gemm_tp(r, x, 1, round_bf16))
+        } else {
+            Some(rt.batch_gemm_on_gpu(0, r, x, 1, round_bf16))
+        }
     }
 
     pub(crate) fn try_cuda_batch_gemm(
@@ -106,7 +113,35 @@ mod imp {
         if r.rows().saturating_mul(r.cols()) < MIN_CUDA_ELEMS {
             return None;
         }
-        Some(rt.batch_gemm_on_gpu(0, r, x_flat, m_tokens, round_bf16))
+        if rt.gpu_count() >= 2 && r.rows() >= MIN_CUDA_TP_ROWS {
+            Some(rt.batch_gemm_tp(r, x_flat, m_tokens, round_bf16))
+        } else {
+            Some(rt.batch_gemm_on_gpu(0, r, x_flat, m_tokens, round_bf16))
+        }
+    }
+
+    pub(crate) fn try_cuda_batch_gemm_group(
+        ws: &[(&Ds41LinearWeight, bool)],
+        x_flat: &[f32],
+        m_tokens: usize,
+    ) -> Option<CoreResult<Vec<Vec<f32>>>> {
+        if ws.is_empty() || m_tokens == 0 || m_tokens > CUDA_DS41_MAX_BATCH {
+            return None;
+        }
+        let rt = global_cuda_ds41_runtime()?;
+        let mut refs = Vec::with_capacity(ws.len());
+        for &(w, round_bf16) in ws {
+            let r = as_cuda_ref(w)?;
+            if r.rows().saturating_mul(r.cols()) < MIN_CUDA_ELEMS {
+                return None;
+            }
+            // Large projections (`wq_b` / `lm_head`) benefit more from multi-GPU TP than single-GPU group.
+            if rt.gpu_count() >= 2 && r.rows() >= MIN_CUDA_TP_ROWS {
+                return None;
+            }
+            refs.push((r, round_bf16));
+        }
+        Some(rt.batch_gemm_group_on_gpu(0, &refs, x_flat, m_tokens))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -234,6 +269,14 @@ mod imp {
         None
     }
 
+    pub(crate) fn try_cuda_batch_gemm_group(
+        _ws: &[(&Ds41LinearWeight, bool)],
+        _x_flat: &[f32],
+        _m_tokens: usize,
+    ) -> Option<CoreResult<Vec<Vec<f32>>>> {
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_cuda_batch_wo_ab(
         _wo_a: &Ds41LinearWeight,
@@ -290,6 +333,14 @@ pub(crate) fn try_cuda_batch_gemm(
     round_bf16: bool,
 ) -> Option<CoreResult<Vec<f32>>> {
     imp::try_cuda_batch_gemm(w, x_flat, m_tokens, round_bf16)
+}
+
+pub(crate) fn try_cuda_batch_gemm_group(
+    ws: &[(&Ds41LinearWeight, bool)],
+    x_flat: &[f32],
+    m_tokens: usize,
+) -> Option<CoreResult<Vec<Vec<f32>>>> {
+    imp::try_cuda_batch_gemm_group(ws, x_flat, m_tokens)
 }
 
 #[allow(clippy::too_many_arguments)]

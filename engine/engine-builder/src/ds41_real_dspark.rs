@@ -21,7 +21,7 @@ use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_quant_ops::{DS41_INIT_PRE_MIX, ds_hc_compute_coeffs_validated, hc_post_comb, hc_pre};
 
-use crate::ds41_real_cuda::try_cuda_batch_wo_ab;
+use crate::ds41_real_cuda::{try_cuda_batch_moe_dedup_ep, try_cuda_batch_wo_ab};
 use crate::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, act_quant_fp8_ue8m0_inplace, apply_rotary_emb_tail_sincos,
     bf16_round, cpu_wo_a_grouped, linear_batch_group_vecs, linear_batch_vecs, linear_vec,
@@ -658,6 +658,31 @@ impl Ds41RealEngine {
             &x_flat,
             m,
             &routed_refs,
+            &lw.shared_w1,
+            &lw.shared_w2,
+            &lw.shared_w3,
+            cfg.swiglu_limit,
+        ) {
+            let y_flat = res?;
+            let mut outs = Vec::with_capacity(m);
+            for t in 0..m {
+                outs.push(y_flat[t * dim..(t + 1) * dim].to_vec());
+            }
+            return Ok(outs);
+        }
+
+        let cuda_routed_refs: Vec<(usize, &Ds41ExpertWeights, u32, [f32; DS41_VERIFY_MAX_BATCH])> =
+            unique_ids
+                .iter()
+                .zip(experts.iter())
+                .zip(unique_masks.iter())
+                .zip(unique_weights.iter())
+                .map(|(((&eid, arc), &mask), &w8)| (eid, arc.as_ref(), mask, w8))
+                .collect();
+        if let Some(res) = try_cuda_batch_moe_dedup_ep(
+            &x_flat,
+            m,
+            &cuda_routed_refs,
             &lw.shared_w1,
             &lw.shared_w2,
             &lw.shared_w3,

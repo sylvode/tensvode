@@ -25,8 +25,9 @@ use tensvode_quant_ops::{
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
 use crate::ds41_real_cuda::{
-    cuda_ds41_gpu_count, try_cuda_batch_gemm, try_cuda_batch_moe_dedup_ep, try_cuda_batch_wo_ab,
-    try_cuda_resident_gemv, try_cuda_resident_moe_ep,
+    cuda_ds41_gpu_count, try_cuda_batch_gemm, try_cuda_batch_gemm_group,
+    try_cuda_batch_moe_dedup_ep, try_cuda_batch_wo_ab, try_cuda_resident_gemv,
+    try_cuda_resident_moe_ep,
 };
 use crate::ds41_real_metal::{
     DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe, Ds41WeightBuf, try_metal_batch_gemm,
@@ -391,7 +392,9 @@ pub(crate) fn linear_batch_group_vecs(
             for x in xs {
                 x_flat.extend_from_slice(x);
             }
-            if let Some(res) = try_metal_batch_gemm_group(ws, &x_flat, m) {
+            if let Some(res) = try_metal_batch_gemm_group(ws, &x_flat, m)
+                .or_else(|| try_cuda_batch_gemm_group(ws, &x_flat, m))
+            {
                 let raw_outs = res?;
                 let mut outs = Vec::with_capacity(ws.len());
                 for (&(w, _), flat) in ws.iter().zip(raw_outs) {
