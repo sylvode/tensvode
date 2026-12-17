@@ -7,7 +7,10 @@ pub mod rfc6455;
 pub mod sha1;
 
 pub use binary_tcp::{BinaryTcpClient, is_raw_binary_tcp_stream, read_wire_frame, write_wire_frame};
-pub use handler::{RealtimeTurnExecutor, serve_binary_tcp_connection, serve_ws_connection};
+pub use handler::{
+    RealtimeTurnExecutor, serve_binary_tcp_connection, serve_ws_connection,
+    serve_ws_connection_with_prefetched,
+};
 pub use rfc6455::{
     MAX_WS_MESSAGE_BYTES, RFC6455_GUID, WsClientStream, WsMessage, WsOpcode,
     build_ws_upgrade_response, compute_ws_accept_key, read_ws_message, write_ws_close,
@@ -252,5 +255,91 @@ mod tests {
         raw_cli.send_frame(&close_f).unwrap();
 
         srv.join().unwrap();
+    }
+
+    #[test]
+    fn rt03_pipelined_ws_upgrade_preserves_prefetched_client_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let registry = Arc::new(SessionRegistry::default_with_binding("test-pipe").unwrap());
+        let executor: Arc<dyn RealtimeTurnExecutor> = Arc::new(SlowEchoExecutor {
+            truncated_to: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let srv = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            let _ = reader.read_line(&mut req_line);
+            let mut hdrs = HashMap::new();
+            loop {
+                let mut l = String::new();
+                let n = reader.read_line(&mut l).unwrap_or(0);
+                if n == 0 || l == "\r\n" || l == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = l.split_once(':') {
+                    hdrs.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                }
+            }
+            let leftover = reader.buffer().to_vec();
+            drop(reader);
+            let (resp, proto) =
+                build_ws_upgrade_response(&hdrs, &[WS_SUBPROTOCOL_REALTIME_V1]).unwrap();
+            stream.write_all(resp.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let _ = serve_ws_connection_with_prefetched(
+                stream,
+                &leftover,
+                IsolationDomainId::authorized_public(),
+                registry,
+                executor,
+                proto.is_some(),
+            );
+        });
+
+        // Pipeline HTTP 101 Upgrade + masked Ping frame inside ONE single TCP write_all!
+        let mut cli = std::net::TcpStream::connect(addr).unwrap();
+        let _ = cli.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut coalesced = Vec::from(
+            format!(
+                "GET /v1/realtime HTTP/1.1\r\n\
+                 Host: {addr}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        write_ws_frame(
+            &mut coalesced,
+            WsOpcode::Ping,
+            b"coalesced-ok",
+            true,
+            Some([0x12, 0x34, 0x56, 0x78]),
+        )
+        .unwrap();
+        cli.write_all(&coalesced).unwrap();
+        cli.flush().unwrap();
+
+        let mut cli_reader = BufReader::new(cli);
+        let mut status = String::new();
+        cli_reader.read_line(&mut status).unwrap();
+        assert!(status.contains(" 101 "), "expected 101, got {status}");
+        loop {
+            let mut l = String::new();
+            let n = cli_reader.read_line(&mut l).unwrap();
+            if n == 0 || l == "\r\n" || l == "\n" {
+                break;
+            }
+        }
+        // Server sends session.created first, then MUST reply with Pong("coalesced-ok")!
+        let m1 = read_ws_message(&mut cli_reader, false, MAX_WS_MESSAGE_BYTES).unwrap();
+        assert!(matches!(m1, WsMessage::Text(ref s) if s.contains("session.created")));
+        let m2 = read_ws_message(&mut cli_reader, false, MAX_WS_MESSAGE_BYTES).unwrap();
+        assert_eq!(m2, WsMessage::Pong(b"coalesced-ok".to_vec()));
+        write_ws_close(cli_reader.get_mut(), 1000, "done", Some([1, 2, 3, 4])).unwrap();
+        let _ = srv.join();
     }
 }

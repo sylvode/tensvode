@@ -172,7 +172,7 @@ extern "C" __global__ void tv_cuda_ds41_act_quant_fp8_ue8m0(
     }
 }
 
-// Batched M=1..8 masked FP8 Block32 + UE8M0 GEMM (1 warp per output row, multi-token weight reuse).
+// Batched M=1..8 masked FP8 Block32 + UE8M0 GEMM (1 warp per output row, 128B coalesced u32 loads).
 extern "C" __global__ void tv_cuda_ds41_batch_fp8_block32_gemm(
     const uint8_t* __restrict__ Weights,
     const uint8_t* __restrict__ Scales,
@@ -194,15 +194,39 @@ extern "C" __global__ void tv_cuda_ds41_batch_fp8_block32_gemm(
     const uint8_t* s_row = Scales + (uint64_t)(row >> 5u) * (uint64_t)s_cols;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (uint32_t blk = 0u; blk < s_cols; ++blk) {
-        uint32_t c = (blk << 5u) + lane;
-        if (c < cols) {
-            float sc = tv_ds41_ue8m0_to_f32(s_row[blk]);
-            float w = tv_ds41_fp8_e4m3_to_f32(w_row[c]) * sc;
+    if ((cols & 127u) == 0u) {
+        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_row);
+        uint32_t q_cols = cols >> 2u;
+        for (uint32_t q = lane; q < q_cols; q += 32u) {
+            uint32_t c0 = q << 2u;
+            uint32_t pack = w_u32[q];
+            float sc = tv_ds41_ue8m0_to_f32(s_row[c0 >> 5u]);
+            float w0 = tv_ds41_fp8_e4m3_to_f32((uint8_t)(pack & 0xFFu)) * sc;
+            float w1 = tv_ds41_fp8_e4m3_to_f32((uint8_t)((pack >> 8u) & 0xFFu)) * sc;
+            float w2 = tv_ds41_fp8_e4m3_to_f32((uint8_t)((pack >> 16u) & 0xFFu)) * sc;
+            float w3 = tv_ds41_fp8_e4m3_to_f32((uint8_t)((pack >> 24u) & 0xFFu)) * sc;
             #pragma unroll
             for (uint32_t m = 0u; m < 8u; ++m) {
                 if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
-                    acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)cols + (uint64_t)c], acc[m]);
+                    uint64_t xb = (uint64_t)m * (uint64_t)cols + (uint64_t)c0;
+                    acc[m] = fmaf(w0, X[xb + 0ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                    acc[m] = fmaf(w2, X[xb + 2ULL], acc[m]);
+                    acc[m] = fmaf(w3, X[xb + 3ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t blk = 0u; blk < s_cols; ++blk) {
+            uint32_t c = (blk << 5u) + lane;
+            if (c < cols) {
+                float sc = tv_ds41_ue8m0_to_f32(s_row[blk]);
+                float w = tv_ds41_fp8_e4m3_to_f32(w_row[c]) * sc;
+                #pragma unroll
+                for (uint32_t m = 0u; m < 8u; ++m) {
+                    if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
+                        acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)cols + (uint64_t)c], acc[m]);
+                    }
                 }
             }
         }
@@ -220,7 +244,7 @@ extern "C" __global__ void tv_cuda_ds41_batch_fp8_block32_gemm(
     }
 }
 
-// Batched M=1..8 masked MXFP4 (packed I8 E2M1) + UE8M0 GEMM (multi-token weight reuse).
+// Batched M=1..8 masked MXFP4 (packed I8 E2M1) + UE8M0 GEMM (128B coalesced u32 loads = 8 nibbles/lane).
 extern "C" __global__ void tv_cuda_ds41_batch_mxfp4_gemm(
     const uint8_t* __restrict__ Packed,
     const uint8_t* __restrict__ Scales,
@@ -243,18 +267,51 @@ extern "C" __global__ void tv_cuda_ds41_batch_mxfp4_gemm(
     const uint8_t* s_row = Scales + (uint64_t)row * (uint64_t)s_cols;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (uint32_t j = lane; j < p_cols; j += 32u) {
-        uint32_t c0 = j << 1u;
-        uint8_t byte = p_row[j];
-        float sc = tv_ds41_ue8m0_to_f32(s_row[c0 >> 5u]);
-        float w0 = tv_ds41_fp4_to_f32(byte & 0x0Fu) * sc;
-        float w1 = tv_ds41_fp4_to_f32((byte >> 4u) & 0x0Fu) * sc;
-        #pragma unroll
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
-                uint64_t x_base = (uint64_t)m * (uint64_t)cols + (uint64_t)c0;
-                acc[m] = fmaf(w0, X[x_base], acc[m]);
-                acc[m] = fmaf(w1, X[x_base + 1ULL], acc[m]);
+    if ((cols & 255u) == 0u) {
+        // 4 bytes = 8 FP4 weights inside a single 32-element UE8M0 scale block -> full 128B warp coalescing!
+        const uint32_t* p_u32 = reinterpret_cast<const uint32_t*>(p_row);
+        uint32_t q_cols = p_cols >> 2u;
+        for (uint32_t q = lane; q < q_cols; q += 32u) {
+            uint32_t c0 = q << 3u;
+            uint32_t pack = p_u32[q];
+            float sc = tv_ds41_ue8m0_to_f32(s_row[c0 >> 5u]);
+            float w0 = tv_ds41_fp4_to_f32((pack >> 0u) & 0x0Fu) * sc;
+            float w1 = tv_ds41_fp4_to_f32((pack >> 4u) & 0x0Fu) * sc;
+            float w2 = tv_ds41_fp4_to_f32((pack >> 8u) & 0x0Fu) * sc;
+            float w3 = tv_ds41_fp4_to_f32((pack >> 12u) & 0x0Fu) * sc;
+            float w4 = tv_ds41_fp4_to_f32((pack >> 16u) & 0x0Fu) * sc;
+            float w5 = tv_ds41_fp4_to_f32((pack >> 20u) & 0x0Fu) * sc;
+            float w6 = tv_ds41_fp4_to_f32((pack >> 24u) & 0x0Fu) * sc;
+            float w7 = tv_ds41_fp4_to_f32((pack >> 28u) & 0x0Fu) * sc;
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)cols + (uint64_t)c0;
+                    acc[m] = fmaf(w0, X[xb + 0ULL], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                    acc[m] = fmaf(w2, X[xb + 2ULL], acc[m]);
+                    acc[m] = fmaf(w3, X[xb + 3ULL], acc[m]);
+                    acc[m] = fmaf(w4, X[xb + 4ULL], acc[m]);
+                    acc[m] = fmaf(w5, X[xb + 5ULL], acc[m]);
+                    acc[m] = fmaf(w6, X[xb + 6ULL], acc[m]);
+                    acc[m] = fmaf(w7, X[xb + 7ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t j = lane; j < p_cols; j += 32u) {
+            uint32_t c0 = j << 1u;
+            uint8_t byte = p_row[j];
+            float sc = tv_ds41_ue8m0_to_f32(s_row[c0 >> 5u]);
+            float w0 = tv_ds41_fp4_to_f32(byte & 0x0Fu) * sc;
+            float w1 = tv_ds41_fp4_to_f32((byte >> 4u) & 0x0Fu) * sc;
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
+                    uint64_t x_base = (uint64_t)m * (uint64_t)cols + (uint64_t)c0;
+                    acc[m] = fmaf(w0, X[x_base], acc[m]);
+                    acc[m] = fmaf(w1, X[x_base + 1ULL], acc[m]);
+                }
             }
         }
     }
@@ -271,7 +328,7 @@ extern "C" __global__ void tv_cuda_ds41_batch_mxfp4_gemm(
     }
 }
 
-// Batched M=1..8 masked BF16 GEMM (multi-token weight reuse).
+// Batched M=1..8 masked BF16 GEMM (128B coalesced u32 pair loads + multi-token weight reuse).
 extern "C" __global__ void tv_cuda_ds41_batch_bf16_gemm(
     const uint16_t* __restrict__ WeightsBf16,
     const float* __restrict__ X,
@@ -290,12 +347,31 @@ extern "C" __global__ void tv_cuda_ds41_batch_bf16_gemm(
     const uint16_t* w_row = WeightsBf16 + (uint64_t)row * (uint64_t)cols;
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    for (uint32_t c = lane; c < cols; c += 32u) {
-        float w = tv_ds41_bf16_to_f32(w_row[c]);
-        #pragma unroll
-        for (uint32_t m = 0u; m < 8u; ++m) {
-            if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
-                acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)cols + (uint64_t)c], acc[m]);
+    if ((cols & 63u) == 0u) {
+        const uint32_t* w_u32 = reinterpret_cast<const uint32_t*>(w_row);
+        uint32_t p_cols = cols >> 1u;
+        for (uint32_t p = lane; p < p_cols; p += 32u) {
+            uint32_t pair = w_u32[p];
+            float w0 = tv_ds41_bf16_to_f32((uint16_t)(pair & 0xFFFFu));
+            float w1 = tv_ds41_bf16_to_f32((uint16_t)(pair >> 16u));
+            uint32_t c0 = p << 1u;
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
+                    uint64_t xb = (uint64_t)m * (uint64_t)cols + (uint64_t)c0;
+                    acc[m] = fmaf(w0, X[xb], acc[m]);
+                    acc[m] = fmaf(w1, X[xb + 1ULL], acc[m]);
+                }
+            }
+        }
+    } else {
+        for (uint32_t c = lane; c < cols; c += 32u) {
+            float w = tv_ds41_bf16_to_f32(w_row[c]);
+            #pragma unroll
+            for (uint32_t m = 0u; m < 8u; ++m) {
+                if (m < m_tokens && ((token_mask >> m) & 1u) != 0u) {
+                    acc[m] = fmaf(w, X[(uint64_t)m * (uint64_t)cols + (uint64_t)c], acc[m]);
+                }
             }
         }
     }
@@ -335,6 +411,8 @@ extern "C" __global__ void tv_cuda_ds41_batch_ih4_swar_gemm(
 
     uint32_t quads_per_row = cols >> 2u;
     uint32_t quads_per_group = group_size >> 2u;
+    bool pow2_grp = (quads_per_group != 0u) && ((quads_per_group & (quads_per_group - 1u)) == 0u);
+    uint32_t grp_shift = pow2_grp ? (uint32_t)(__ffs((int32_t)quads_per_group) - 1) : 0u;
     uint32_t code_mask = (1u << bits_per_4) - 1u;
 
     const uint32_t* row_words = SwarWords + (uint64_t)row * (uint64_t)words_per_row;
@@ -345,7 +423,8 @@ extern "C" __global__ void tv_cuda_ds41_batch_ih4_swar_gemm(
         for (uint32_t q_idx = lane; q_idx < quads_per_row; q_idx += 32u) {
             uint32_t bit_pos = q_idx << 1u;
             uint32_t code = (row_words[bit_pos >> 5u] >> (bit_pos & 31u)) & 0x3u;
-            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[q_idx / quads_per_group]);
+            uint32_t g_idx = pow2_grp ? (q_idx >> grp_shift) : (q_idx / quads_per_group);
+            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[g_idx]);
             float c0 = (float)(((int32_t)(code & 1u) * 2) - 1);
             float c1 = (float)(((int32_t)((code >> 1u) & 1u) * 2) - 1);
             float w0 = half_s * (c0 + c1);
@@ -396,7 +475,8 @@ extern "C" __global__ void tv_cuda_ds41_batch_ih4_swar_gemm(
             float t1 = c0 - c1;
             float t2 = c2 + c3;
             float t3 = c2 - c3;
-            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[q_idx / quads_per_group]);
+            uint32_t g_idx = pow2_grp ? (q_idx >> grp_shift) : (q_idx / quads_per_group);
+            float half_s = 0.5f * tv_ds41_f16_to_f32(row_scales[g_idx]);
 
             float w0 = half_s * (t0 + t2);
             float w1 = half_s * (t1 + t3);
@@ -1270,8 +1350,8 @@ impl CudaDs41MultiGpuRuntime {
         let y_bytes = m_tokens * rows * 4;
         let d_x = st.d_x.ensure(&self.driver, stream, x_bytes)?;
         let d_y = st.d_y.ensure(&self.driver, stream, y_bytes)?;
-        let x_raw = f32_as_le_bytes(x_flat);
-        self.driver.memcpy_htod_async(d_x, &x_raw, stream)?;
+        let x_view = f32_as_le_bytes_view(x_flat);
+        self.driver.memcpy_htod_async(d_x, x_view.as_ref(), stream)?;
 
         let d_in = if w.needs_fp8_act_quant() {
             let d_xq = st.d_xq.ensure(&self.driver, stream, x_bytes)?;
@@ -1287,11 +1367,8 @@ impl CudaDs41MultiGpuRuntime {
         };
         st.launch_linear(&self.driver, w, d_in, d_y, m_tokens, full_mask, round_bf16)?;
 
-        let mut out_bytes = vec![0_u8; y_bytes];
-        self.driver
-            .memcpy_dtoh_async(&mut out_bytes, d_y, st.stream)?;
-        self.driver.synchronize_stream(st.stream)?;
-        Ok(le_bytes_to_f32(&out_bytes))
+        let out = dtoh_f32_sync(&self.driver, d_y, m_tokens * rows, stream)?;
+        Ok(out)
     }
 
     /// Executes Multi-GPU Expert-Parallel (`EP`) deduplicated MoE across ALL active NVIDIA GPUs
@@ -1330,7 +1407,8 @@ impl CudaDs41MultiGpuRuntime {
         for &exp in unique_routed {
             buckets[exp.expert_id % n_gpus].push(exp);
         }
-        let x_raw = f32_as_le_bytes(x_flat);
+        let x_view = f32_as_le_bytes_view(x_flat);
+        let x_raw = x_view.as_ref();
         let full_mask = if m_tokens >= 8 {
             0xFF_u32
         } else {
@@ -1347,7 +1425,7 @@ impl CudaDs41MultiGpuRuntime {
                 }
                 let driver = &self.driver;
                 let worker_mtx = &self.workers[g];
-                let x_bytes_ref = &x_raw;
+                let x_bytes_ref = x_raw;
                 handles.push(scope.spawn(move || -> CoreResult<Option<Vec<f32>>> {
                     let mut st = worker_mtx.lock().map_err(|_| {
                         CoreError::quant(
@@ -1466,10 +1544,8 @@ impl CudaDs41MultiGpuRuntime {
                         st.launch_accum_add(driver, d_accum, d_exp_out, dim, m_tokens, full_mask)?;
                     }
 
-                    let mut partial_bytes = vec![0_u8; out_bytes];
-                    driver.memcpy_dtoh_async(&mut partial_bytes, d_accum, st.stream)?;
-                    driver.synchronize_stream(st.stream)?;
-                    Ok(Some(le_bytes_to_f32(&partial_bytes)))
+                    let partial = dtoh_f32_sync(driver, d_accum, out_elems, stream)?;
+                    Ok(Some(partial))
                 }));
             }
             handles
@@ -1539,19 +1615,75 @@ fn bf16_round_f32(x: f32) -> f32 {
     f32::from_bits(rounded)
 }
 
-fn f32_as_le_bytes(src: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len() * 4);
-    for &v in src {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
+enum F32BytesView<'a> {
+    Borrowed(&'a [u8]),
+    #[cfg(not(target_endian = "little"))]
+    Owned(Vec<u8>),
 }
 
-fn le_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+impl AsRef<[u8]> for F32BytesView<'_> {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(s) => s,
+            #[cfg(not(target_endian = "little"))]
+            Self::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+#[inline]
+fn f32_as_le_bytes_view(src: &[f32]) -> F32BytesView<'_> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: Little-endian IEEE-754 `f32` slice has identical layout to packed LE bytes.
+        let bytes = unsafe {
+            core::slice::from_raw_parts(src.as_ptr().cast::<u8>(), src.len().saturating_mul(4))
+        };
+        F32BytesView::Borrowed(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(src.len() * 4);
+        for &v in src {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        F32BytesView::Owned(out)
+    }
+}
+
+#[inline]
+fn dtoh_f32_sync(
+    driver: &DynamicCudaDriver,
+    d_ptr: u64,
+    elems: usize,
+    stream: usize,
+) -> CoreResult<Vec<f32>> {
+    #[cfg(target_endian = "little")]
+    {
+        let mut out = vec![0.0_f32; elems];
+        let byte_len = elems.saturating_mul(4);
+        if byte_len > 0 {
+            // SAFETY: `out` is uniquely owned and `byte_len == out.len() * 4` on LE hosts.
+            let dst_bytes = unsafe {
+                core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len)
+            };
+            driver.memcpy_dtoh_async(dst_bytes, d_ptr, stream)?;
+        }
+        driver.synchronize_stream(stream)?;
+        Ok(out)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out_bytes = vec![0_u8; elems.saturating_mul(4)];
+        if !out_bytes.is_empty() {
+            driver.memcpy_dtoh_async(&mut out_bytes, d_ptr, stream)?;
+        }
+        driver.synchronize_stream(stream)?;
+        Ok(out_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -1865,6 +1997,217 @@ mod tests {
             rt_all.gpu_count(),
             rt_all.gpu_count(),
             ms_1gpu / ms_ngpu.max(1e-4)
+        );
+
+        // 3. Real DS41 5120D x 2048D Production-Scale MoE (`M=6, 20 unique experts + 1 shared`):
+        //    both MXFP4 AND IH-4 1.292 bpw (w1/w3=1.0bpw b4=4, w2=1.5bpw b4=6, g=128)!
+        let d5 = 5120_usize;
+        let i5 = 2048_usize;
+        let x5 = vec![0.01_f32; m * d5];
+        let p5_13 = i5 * (d5 / 2);
+        let s5_13 = i5 * (d5 / 32);
+        let p5_2 = d5 * (i5 / 2);
+        let s5_2 = d5 * (i5 / 32);
+        let mx_routed: Vec<OwnedExp> = (0..20)
+            .map(|eid| OwnedExp {
+                id: eid,
+                w1p: vec![0x21_u8; p5_13],
+                w1s: vec![121_u8; s5_13],
+                w2p: vec![0x31_u8; p5_2],
+                w2s: vec![121_u8; s5_2],
+                w3p: vec![0x12_u8; p5_13],
+                w3s: vec![121_u8; s5_13],
+            })
+            .collect();
+        let mx_shared = OwnedExp {
+            id: 999,
+            w1p: vec![0x21_u8; p5_13],
+            w1s: vec![121_u8; s5_13],
+            w2p: vec![0x31_u8; p5_2],
+            w2s: vec![121_u8; s5_2],
+            w3p: vec![0x12_u8; p5_13],
+            w3s: vec![121_u8; s5_13],
+        };
+        let mx_refs: Vec<CudaDs41DedupExpertRef<'_>> = mx_routed
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| {
+                let bid = 50_000_000_u64 + (e.id as u64) * 16;
+                let mask = ((1_u32 << (idx % 3)) | (1_u32 << ((idx + 2) % m))) & ((1_u32 << m) - 1);
+                let mut rw = [0.0_f32; CUDA_DS41_MAX_BATCH];
+                for (t, dst) in rw.iter_mut().enumerate().take(m) {
+                    if (mask & (1_u32 << t)) != 0 {
+                        *dst = 0.25;
+                    }
+                }
+                CudaDs41DedupExpertRef {
+                    expert_id: e.id,
+                    w1: CudaDs41LinearRef::Mxfp4 {
+                        id: bid + 1,
+                        packed: &e.w1p,
+                        scales: &e.w1s,
+                        rows: i5,
+                        cols: d5,
+                    },
+                    w2: CudaDs41LinearRef::Mxfp4 {
+                        id: bid + 2,
+                        packed: &e.w2p,
+                        scales: &e.w2s,
+                        rows: d5,
+                        cols: i5,
+                    },
+                    w3: CudaDs41LinearRef::Mxfp4 {
+                        id: bid + 3,
+                        packed: &e.w3p,
+                        scales: &e.w3s,
+                        rows: i5,
+                        cols: d5,
+                    },
+                    token_mask: mask,
+                    route_weights: rw,
+                }
+            })
+            .collect();
+        let mx_sh = CudaDs41SharedExpertRef {
+            w1: CudaDs41LinearRef::Mxfp4 {
+                id: 59_000_001,
+                packed: &mx_shared.w1p,
+                scales: &mx_shared.w1s,
+                rows: i5,
+                cols: d5,
+            },
+            w2: CudaDs41LinearRef::Mxfp4 {
+                id: 59_000_002,
+                packed: &mx_shared.w2p,
+                scales: &mx_shared.w2s,
+                rows: d5,
+                cols: i5,
+            },
+            w3: CudaDs41LinearRef::Mxfp4 {
+                id: 59_000_003,
+                packed: &mx_shared.w3p,
+                scales: &mx_shared.w3s,
+                rows: i5,
+                cols: d5,
+            },
+        };
+        let _ = rt_1.batch_moe_dedup_ep(&x5, m, &mx_refs, mx_sh, 10.0)?;
+        let t_mx1 = std::time::Instant::now();
+        for _ in 0..8 {
+            let _ = rt_1.batch_moe_dedup_ep(&x5, m, &mx_refs, mx_sh, 10.0)?;
+        }
+        let mx_1gpu_ms = t_mx1.elapsed().as_secs_f64() * 125.0;
+
+        let _ = rt_all.batch_moe_dedup_ep(&x5, m, &mx_refs, mx_sh, 10.0)?;
+        let t_mxn = std::time::Instant::now();
+        for _ in 0..8 {
+            let _ = rt_all.batch_moe_dedup_ep(&x5, m, &mx_refs, mx_sh, 10.0)?;
+        }
+        let mx_ngpu_ms = t_mxn.elapsed().as_secs_f64() * 125.0;
+
+        // IH-4 1.292 bpw (w1/w3 b4=4, w2 b4=6, g=128) at real 5120D x 2048D!
+        let w13_words_b = i5 * ((d5 / 4) * 4).div_ceil(32) * 4;
+        let w13_scales_b = i5 * (d5 / 128) * 2;
+        let w2_words_b = d5 * ((i5 / 4) * 6).div_ceil(32) * 4;
+        let w2_scales_b = d5 * (i5 / 128) * 2;
+        let ih4_w13 = vec![0x55_u8; w13_words_b];
+        let ih4_s13 = vec![0x00_u8; w13_scales_b];
+        let ih4_w2 = vec![0x55_u8; w2_words_b];
+        let ih4_s2 = vec![0x00_u8; w2_scales_b];
+        let ih4_refs: Vec<CudaDs41DedupExpertRef<'_>> = (0..20)
+            .map(|eid| {
+                let bid = 70_000_000_u64 + (eid as u64) * 16;
+                let mask = ((1_u32 << (eid % 3)) | (1_u32 << ((eid + 2) % m))) & ((1_u32 << m) - 1);
+                let mut rw = [0.0_f32; CUDA_DS41_MAX_BATCH];
+                for (t, dst) in rw.iter_mut().enumerate().take(m) {
+                    if (mask & (1_u32 << t)) != 0 {
+                        *dst = 0.25;
+                    }
+                }
+                CudaDs41DedupExpertRef {
+                    expert_id: eid,
+                    w1: CudaDs41LinearRef::Ih4Swar {
+                        id: bid + 1,
+                        swar_words_bytes: &ih4_w13,
+                        scales_bytes: &ih4_s13,
+                        rows: i5,
+                        cols: d5,
+                        group_size: 128,
+                        bits_per_4: 4,
+                    },
+                    w2: CudaDs41LinearRef::Ih4Swar {
+                        id: bid + 2,
+                        swar_words_bytes: &ih4_w2,
+                        scales_bytes: &ih4_s2,
+                        rows: d5,
+                        cols: i5,
+                        group_size: 128,
+                        bits_per_4: 6,
+                    },
+                    w3: CudaDs41LinearRef::Ih4Swar {
+                        id: bid + 3,
+                        swar_words_bytes: &ih4_w13,
+                        scales_bytes: &ih4_s13,
+                        rows: i5,
+                        cols: d5,
+                        group_size: 128,
+                        bits_per_4: 4,
+                    },
+                    token_mask: mask,
+                    route_weights: rw,
+                }
+            })
+            .collect();
+        let ih4_sh = CudaDs41SharedExpertRef {
+            w1: CudaDs41LinearRef::Ih4Swar {
+                id: 79_000_001,
+                swar_words_bytes: &ih4_w13,
+                scales_bytes: &ih4_s13,
+                rows: i5,
+                cols: d5,
+                group_size: 128,
+                bits_per_4: 4,
+            },
+            w2: CudaDs41LinearRef::Ih4Swar {
+                id: 79_000_002,
+                swar_words_bytes: &ih4_w2,
+                scales_bytes: &ih4_s2,
+                rows: d5,
+                cols: i5,
+                group_size: 128,
+                bits_per_4: 6,
+            },
+            w3: CudaDs41LinearRef::Ih4Swar {
+                id: 79_000_003,
+                swar_words_bytes: &ih4_w13,
+                scales_bytes: &ih4_s13,
+                rows: i5,
+                cols: d5,
+                group_size: 128,
+                bits_per_4: 4,
+            },
+        };
+        let _ = rt_1.batch_moe_dedup_ep(&x5, m, &ih4_refs, ih4_sh, 10.0)?;
+        let t_ih1 = std::time::Instant::now();
+        for _ in 0..8 {
+            let _ = rt_1.batch_moe_dedup_ep(&x5, m, &ih4_refs, ih4_sh, 10.0)?;
+        }
+        let ih_1gpu_ms = t_ih1.elapsed().as_secs_f64() * 125.0;
+
+        let _ = rt_all.batch_moe_dedup_ep(&x5, m, &ih4_refs, ih4_sh, 10.0)?;
+        let t_ihn = std::time::Instant::now();
+        for _ in 0..8 {
+            let _ = rt_all.batch_moe_dedup_ep(&x5, m, &ih4_refs, ih4_sh, 10.0)?;
+        }
+        let ih_ngpu_ms = t_ihn.elapsed().as_secs_f64() * 125.0;
+
+        eprintln!(
+            "LIVE_CUDA_DS41_5120D_MOE_BENCH (M=6, 20u+1s, gpus={}): MXFP4 1gpu={mx_1gpu_ms:.2}ms {}gpu_ep={mx_ngpu_ms:.2}ms ({:.2}x) | IH4-1.292bpw 1gpu={ih_1gpu_ms:.2}ms {}gpu_ep={ih_ngpu_ms:.2}ms ({:.2}x)",
+            rt_all.gpu_count(),
+            rt_all.gpu_count(),
+            mx_1gpu_ms / mx_ngpu_ms.max(1e-4),
+            rt_all.gpu_count(),
+            ih_1gpu_ms / ih_ngpu_ms.max(1e-4),
         );
         Ok(())
     }

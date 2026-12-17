@@ -730,6 +730,9 @@ struct HttpRequest {
     headers: HashMap<String, String>,
     duplicate_host: bool,
     body: Vec<u8>,
+    /// Unread bytes already buffered inside the HTTP header `BufReader` (forwarded to WebSocket
+    /// upgrade handlers so pipelined/coalesced client frames are never lost).
+    leftover: Vec<u8>,
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
@@ -793,6 +796,11 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
     } else {
         Vec::new()
     };
+    let leftover = if !is_chunked && !headers.contains_key("content-length") {
+        reader.buffer().to_vec()
+    } else {
+        Vec::new()
+    };
     Ok(HttpRequest {
         method,
         path,
@@ -801,6 +809,7 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'stat
         headers,
         duplicate_host,
         body,
+        leftover,
     })
 }
 
@@ -929,6 +938,7 @@ fn handle_connection(
         req.method.as_str(),
         req.path.as_str(),
         &req.headers,
+        &req.leftover,
         stream,
         Arc::clone(&state),
     ) else {

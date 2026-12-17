@@ -4,6 +4,7 @@
 //! incoming `ControlInterrupt` / `conversation.item.truncate` / `Ping` frames immediately cancel
 //! active streaming decode without waiting for the current response to finish!
 
+use std::io::{Cursor, Read};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -109,7 +110,28 @@ impl SharedWriter {
 
 /// Serves an already-upgraded RFC 6455 WebSocket connection on `/v1/realtime`.
 pub fn serve_ws_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
+    isolation_domain: IsolationDomainId,
+    registry: Arc<SessionRegistry>,
+    executor: Arc<dyn RealtimeTurnExecutor>,
+    prefer_binary: bool,
+) -> CoreResult<()> {
+    serve_ws_connection_with_prefetched(
+        stream,
+        &[],
+        isolation_domain,
+        registry,
+        executor,
+        prefer_binary,
+    )
+}
+
+/// Serves an already-upgraded RFC 6455 WebSocket connection on `/v1/realtime`, prepending any
+/// `prefetched` client bytes that were already read into an HTTP upgrade `BufReader` (preventing
+/// coalesced/pipelined client frames from ever being lost across the HTTP 101 boundary).
+pub fn serve_ws_connection_with_prefetched(
+    stream: TcpStream,
+    prefetched: &[u8],
     isolation_domain: IsolationDomainId,
     registry: Arc<SessionRegistry>,
     executor: Arc<dyn RealtimeTurnExecutor>,
@@ -118,6 +140,7 @@ pub fn serve_ws_connection(
     let write_clone = stream
         .try_clone()
         .map_err(|e| CoreError::IoError(format!("TcpStream clone failed: {e}")))?;
+    let mut reader = Cursor::new(prefetched.to_vec()).chain(stream);
     let initial_mode = if prefer_binary {
         ConnectionWireMode::WebSocketBinary
     } else {
@@ -149,16 +172,17 @@ pub fn serve_ws_connection(
     let mut decode_worker: Option<thread::JoinHandle<()>> = None;
 
     loop {
-        let msg = match read_ws_message(&mut stream, true, MAX_WS_MESSAGE_BYTES) {
+        let msg = match read_ws_message(&mut reader, true, MAX_WS_MESSAGE_BYTES) {
             Ok(m) => m,
             Err(err) => {
                 if err.realtime_code().is_some() {
                     let _ = send_error_frame(&writer, &err, in_seq);
                     writer.send_ws_close(1002, "protocol error");
                     // Drain any remaining bytes from peer so TCP FIN (not RST) delivers ErrorFrame.
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+                    let (_, raw_stream) = reader.get_mut();
+                    let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
                     let mut sink = [0_u8; 512];
-                    let _ = std::io::Read::read(&mut stream, &mut sink);
+                    let _ = Read::read(raw_stream, &mut sink);
                 }
                 break;
             }

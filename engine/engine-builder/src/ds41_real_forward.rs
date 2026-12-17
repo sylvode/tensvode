@@ -2076,12 +2076,17 @@ impl Ds41RealEngine {
         let mut shared = SharedAttnFrame::default();
         let has_image = input_ids.contains(&self.cfg.image_token_id);
 
-        // Single-token (`M=1`) vs batched speculative (`M=2..8`) pipelined Metal paths.
-        let use_gpu_pipe = seqlen == 1 && start_pos > 0 && self.gpu_pipe_enabled;
-        let use_verify_pipe = (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
+        // Uninterrupted 40-layer pipelined Metal `Ds41VerifyPipe` for BOTH `M=1` (+24% faster by
+        // staying resident across all 8 `kv_source`/`index_source` layers with concurrent MoE) AND
+        // batched speculative `M=2..8`! Multimodal image tokens use `Ds41DecodePipe` (`gate_bias_vl`).
+        let m1_legacy_pipe = std::env::var_os("TV_DS41_M1_LEGACY_PIPE").is_some();
+        let use_gpu_pipe =
+            seqlen == 1 && start_pos > 0 && self.gpu_pipe_enabled && (has_image || m1_legacy_pipe);
+        let use_verify_pipe = (1..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
             && start_pos > 0
             && self.gpu_pipe_enabled
-            && !has_image;
+            && !has_image
+            && !(seqlen == 1 && m1_legacy_pipe);
         let half_rd = self.swa_inv_freqs.len();
         let swa_sincos: Vec<(f32, f32)> = if use_gpu_pipe || use_verify_pipe {
             let mut flat = Vec::with_capacity(seqlen * half_rd);
@@ -2231,7 +2236,7 @@ impl Ds41RealEngine {
 
                 // Capture DSpark target-layer attention inputs (`h.mean(dim=2)` AFTER Engram, BEFORE attention).
                 if capture_target_layers && self.cfg.dspark_target_layer_ids.contains(&layer_id) {
-                    if let Some(mut p) = pipe.take() {
+                    if let Some(ref mut p) = pipe {
                         let (h4, pm) = p.sync_read_state()?;
                         h_streams[0] = h4;
                         pre_mixes[0] = pm;

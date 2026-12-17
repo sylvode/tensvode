@@ -22,7 +22,7 @@ use tensvode_server_core::{
 use tensvode_server_stream::{RealtimeTrajectoryTap, SessionRegistry};
 use tensvode_server_ws::{
     RealtimeTurnExecutor, WS_SUBPROTOCOL_REALTIME_V1, build_ws_upgrade_response,
-    serve_binary_tcp_connection, serve_ws_connection,
+    serve_binary_tcp_connection, serve_ws_connection_with_prefetched,
 };
 
 use super::serve_security::{ServeSecurityConfig, constant_time_eq};
@@ -397,6 +397,7 @@ pub(crate) fn try_handle_ws_upgrade(
     method: &str,
     path: &str,
     headers: &HashMap<String, String>,
+    prefetched: &[u8],
     mut stream: TcpStream,
     state: Arc<ServerState>,
 ) -> Option<TcpStream> {
@@ -441,8 +442,9 @@ pub(crate) fn try_handle_ws_upgrade(
     let _ = stream.set_read_timeout(None);
     let _ = stream.set_write_timeout(None);
     let executor = Arc::new(ServerStateTurnExecutor::new(Arc::clone(&state)));
-    let _ = serve_ws_connection(
+    let _ = serve_ws_connection_with_prefetched(
         stream,
+        prefetched,
         IsolationDomainId::authorized_public(),
         Arc::clone(&state.realtime.registry),
         executor,
