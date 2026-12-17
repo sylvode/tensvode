@@ -377,8 +377,12 @@ pub fn write_ws_close(
 }
 
 /// Pure `std::net::TcpStream` synchronous RFC 6455 WebSocket client (for tests & `tv bench realtime`).
+///
+/// Retains the [`BufReader`] used during the HTTP 101 upgrade handshake so any immediately-coalesced
+/// server WebSocket frames (such as `SessionReady` arriving in the same TCP segment as `101`) are
+/// never lost.
 pub struct WsClientStream {
-    stream: TcpStream,
+    reader: BufReader<TcpStream>,
     mask_seq: u32,
 }
 
@@ -425,7 +429,7 @@ impl WsClientStream {
             .flush()
             .map_err(|e| CoreError::IoError(format!("WS upgrade flush failed: {e}")))?;
 
-        let mut reader = BufReader::new(&mut stream);
+        let mut reader = BufReader::new(stream);
         let mut status_line = String::new();
         let n = reader
             .read_line(&mut status_line)
@@ -466,7 +470,7 @@ impl WsClientStream {
         }
 
         Ok(Self {
-            stream,
+            reader,
             mask_seq: 0x1357_9BDF,
         })
     }
@@ -478,41 +482,54 @@ impl WsClientStream {
 
     pub fn send_text(&mut self, text: &str) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_frame(&mut self.stream, WsOpcode::Text, text.as_bytes(), true, Some(mask))
+        write_ws_frame(
+            self.reader.get_mut(),
+            WsOpcode::Text,
+            text.as_bytes(),
+            true,
+            Some(mask),
+        )
     }
 
     pub fn send_binary(&mut self, data: &[u8]) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_frame(&mut self.stream, WsOpcode::Binary, data, true, Some(mask))
+        write_ws_frame(self.reader.get_mut(), WsOpcode::Binary, data, true, Some(mask))
     }
 
     pub fn send_fragmented_binary(&mut self, part1: &[u8], part2: &[u8]) -> CoreResult<()> {
         let m1 = self.next_mask();
         let m2 = self.next_mask();
-        write_ws_frame(&mut self.stream, WsOpcode::Binary, part1, false, Some(m1))?;
-        write_ws_frame(&mut self.stream, WsOpcode::Continuation, part2, true, Some(m2))
+        write_ws_frame(self.reader.get_mut(), WsOpcode::Binary, part1, false, Some(m1))?;
+        write_ws_frame(
+            self.reader.get_mut(),
+            WsOpcode::Continuation,
+            part2,
+            true,
+            Some(m2),
+        )
     }
 
     pub fn send_ping(&mut self, payload: &[u8]) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_frame(&mut self.stream, WsOpcode::Ping, payload, true, Some(mask))
+        write_ws_frame(self.reader.get_mut(), WsOpcode::Ping, payload, true, Some(mask))
     }
 
     pub fn send_raw_unmasked(&mut self, opcode: WsOpcode, payload: &[u8]) -> CoreResult<()> {
-        write_ws_frame(&mut self.stream, opcode, payload, true, None)
+        write_ws_frame(self.reader.get_mut(), opcode, payload, true, None)
     }
 
     pub fn recv_message(&mut self) -> CoreResult<WsMessage> {
-        read_ws_message(&mut self.stream, false, MAX_WS_MESSAGE_BYTES)
+        read_ws_message(&mut self.reader, false, MAX_WS_MESSAGE_BYTES)
     }
 
     pub fn close(&mut self) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_close(&mut self.stream, 1000, "normal", Some(mask))
+        write_ws_close(self.reader.get_mut(), 1000, "normal", Some(mask))
     }
 
     pub fn set_read_timeout(&self, dur: Option<Duration>) -> CoreResult<()> {
-        self.stream
+        self.reader
+            .get_ref()
             .set_read_timeout(dur)
             .map_err(|e| CoreError::IoError(e.to_string()))
     }
