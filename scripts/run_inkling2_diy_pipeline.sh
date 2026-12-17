@@ -13,8 +13,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TV_REPO="${TV_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
-MODELS_ROOT="${MODELS_ROOT:-/Users/nn/worker/tvdev/models}"
-DIY_OUT="${DIY_OUT:-/Users/nn/worker/tvdev/diy-out/inkling2-mini}"
+MODELS_ROOT="${MODELS_ROOT:-./models}"
+DIY_OUT="${DIY_OUT:-./diy-out/inkling2-mini}"
 WAVE="all"
 
 while [[ $# -gt 0 ]]; do

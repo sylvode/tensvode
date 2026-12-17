@@ -210,6 +210,7 @@ All numbers below were measured on real hardware. Full tables, hardware testbeds
 ## Documentation
 
 - [Quickstart Guide](docs/QUICKSTART.md) — Installation, pulling models, running `tv serve`, multi-GPU Tensor Parallelism, and GPU LoRA/QLoRA fine-tuning.
+- [Model DIY Guide](docs/MODEL_DIY_GUIDE.md) — End-to-end MoE expert pruning and lossless reconstruction, variable loop depth, live `tv-compose/v1` overlays, frozen-base recovery with blind evaluation, and full-duplex QUIC/WebSocket serving.
 - [CLI & Server Reference](docs/CLI_AND_SERVER.md) — Full `tv` and `tv-train` commands, OpenAI HTTP API endpoints, Structured Outputs, live adapter hot-swap, and environment variables.
 - [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) — Accelerator verification matrix, supported model families and quantizations, and workspace design.
 - [Benchmarks](docs/BENCHMARKS.md) — Complete Apple Silicon and NVIDIA single-GPU / multi-GPU benchmark ledger.
