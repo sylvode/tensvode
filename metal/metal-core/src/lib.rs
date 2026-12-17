@@ -47,19 +47,22 @@ pub use tensvode_metal_kernels::metal_weight_repack::{
     unpack_q4_k_simd_to_ggml,
 };
 pub use tensvode_metal_kernels::{
-    GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4BatchDecodeInput, Gemma4BatchDecodeOutput,
-    Gemma4BatchPrefillItem, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4PrefixSnapshot,
-    Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig, Gemma4SlotFactory,
-    MetalResidentGemma4Session, compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
-};
-pub use tensvode_metal_kernels::{
-    KV_INT4_GROUP_BYTES, KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv,
-    gpu_ds41_mxfp4_gemv, gpu_fused_residual_rmsnorm_swiglu, gpu_gated_deltanet_step_f32,
+    Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, KV_INT4_GROUP_BYTES,
+    KV_INT4_GROUP_ELEMS, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4,
+    gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
+    gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
+    gpu_ds41_resident_wo_ab, gpu_fused_residual_rmsnorm_swiglu, gpu_gated_deltanet_step_f32,
     gpu_gemv_q4_k, gpu_gemv_q5_k, gpu_gemv_q6_k, gpu_gemv_q8_0,
     gpu_kv_quant_pack_and_attn_fp8_e4m3, gpu_kv_quant_pack_and_attn_int4,
     gpu_moe_top_k_gemv_iq4_xs, gpu_moe_top_k_gemv_q2_k, gpu_moe_top_k_gemv_q3_k,
     gpu_moe_top_k_gemv_q4_k, gpu_moe_top_k_gemv_q5_k, gpu_moe_top_k_gemv_q6_k,
     gpu_partial_rope_f32, gpu_q4_0_moe_top_k_gemv, iq4_nl_lookup_row_f32,
+};
+pub use tensvode_metal_kernels::{
+    GEMMA4_MAX_PREFILL_BATCH, Gemma4ArchParams, Gemma4BatchDecodeInput, Gemma4BatchDecodeOutput,
+    Gemma4BatchPrefillItem, Gemma4LayerUpload, Gemma4ModelUpload, Gemma4PrefixSnapshot,
+    Gemma4QuantKind, Gemma4QuantMatrixUpload, Gemma4ResidentConfig, Gemma4SlotFactory,
+    MetalResidentGemma4Session, compute_gemma4_inv_freqs_f32, validate_gemma4_upload,
 };
 use tensvode_metal_kernels::{
     MetalPsoCache, MetalResidentDecodeSession, ResidentKvFormat, ResidentLayerWeightsRef,

@@ -110,29 +110,75 @@ pub fn ds_hc_compute_coeffs(
     params: &HcLayerParams,
 ) -> CoreResult<HcMixCoeffs> {
     params.validate()?;
+    ds_hc_compute_coeffs_validated(h_4_streams, params)
+}
+
+/// Fast path for [`ds_hc_compute_coeffs`] when `params` has already been validated once at load
+/// time (avoids scanning `491,520` `fn_w` floats twice per layer while using 4-way unrolled FP64
+/// dot products for NEON auto-vectorization and exact FP64 numerical fidelity).
+pub fn ds_hc_compute_coeffs_validated(
+    h_4_streams: &[f32],
+    params: &HcLayerParams,
+) -> CoreResult<HcMixCoeffs> {
     let flat_len = DS41_HC_STREAMS * params.hidden_dim;
-    if h_4_streams.len() != flat_len {
+    if h_4_streams.len() != flat_len || params.fn_w.len() != 24 * flat_len {
         return Err(CoreError::quant(
             QuantErrorCode::BlockGeometry,
             "ds.hc_mix.v1",
             format!("h_4_streams len {} != 4*D ({flat_len})", h_4_streams.len()),
         ));
     }
-    check_finite_slice(h_4_streams, "ds.hc_mix.v1")?;
 
-    let mut sum_sq = 0.0_f64;
-    for &x in h_4_streams {
+    let mut sum_sq0 = 0.0_f64;
+    let mut sum_sq1 = 0.0_f64;
+    let mut sum_sq2 = 0.0_f64;
+    let mut sum_sq3 = 0.0_f64;
+    let h_chunks = h_4_streams.chunks_exact(4);
+    let h_rem = h_chunks.remainder();
+    for c in h_chunks {
+        let x0 = f64::from(c[0]);
+        let x1 = f64::from(c[1]);
+        let x2 = f64::from(c[2]);
+        let x3 = f64::from(c[3]);
+        sum_sq0 += x0 * x0;
+        sum_sq1 += x1 * x1;
+        sum_sq2 += x2 * x2;
+        sum_sq3 += x3 * x3;
+    }
+    let mut sum_sq = (sum_sq0 + sum_sq1) + (sum_sq2 + sum_sq3);
+    for &x in h_rem {
         let xf = f64::from(x);
         sum_sq += xf * xf;
+    }
+    if !sum_sq.is_finite() {
+        return Err(CoreError::quant(
+            QuantErrorCode::ScaleUnderflowOrNan,
+            "ds.hc_mix.v1",
+            "non-finite float rejected",
+        ));
     }
     let inv_rms = (sum_sq / (flat_len as f64) + DS41_RMS_EPS).sqrt().recip();
 
     let mut m = [0.0_f64; 24];
     for (k, m_slot) in m.iter_mut().enumerate() {
         let w_row = &params.fn_w[k * flat_len..(k + 1) * flat_len];
-        let mut dot = 0.0_f64;
-        for i in 0..flat_len {
-            dot += f64::from(h_4_streams[i]) * f64::from(w_row[i]);
+        let mut d0 = 0.0_f64;
+        let mut d1 = 0.0_f64;
+        let mut d2 = 0.0_f64;
+        let mut d3 = 0.0_f64;
+        let hc = h_4_streams.chunks_exact(4);
+        let wc = w_row.chunks_exact(4);
+        let hr = hc.remainder();
+        let wr = wc.remainder();
+        for (hv, wv) in hc.zip(wc) {
+            d0 += f64::from(hv[0]) * f64::from(wv[0]);
+            d1 += f64::from(hv[1]) * f64::from(wv[1]);
+            d2 += f64::from(hv[2]) * f64::from(wv[2]);
+            d3 += f64::from(hv[3]) * f64::from(wv[3]);
+        }
+        let mut dot = (d0 + d1) + (d2 + d3);
+        for (&hv, &wv) in hr.iter().zip(wr.iter()) {
+            dot += f64::from(hv) * f64::from(wv);
         }
         *m_slot = dot * inv_rms;
     }

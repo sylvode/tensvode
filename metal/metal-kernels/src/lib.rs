@@ -106,7 +106,10 @@ pub use metal_ds_quant_msl::{
     verify_pair_msl_u16_index,
 };
 pub use metal_ds41_gemv::{
-    MSL_DS41_REAL_GEMV_SOURCE, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_mxfp4_gemv,
+    Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, MSL_DS41_REAL_GEMV_SOURCE,
+    gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4, gpu_ds41_mxfp4_gemv,
+    gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv, gpu_ds41_resident_gemv_pair,
+    gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused, gpu_ds41_resident_wo_ab,
 };
 pub use metal_expert_map::{
     DeviceExpertKey, DeviceExpertMap, DeviceExpertMapStats, FrozenDeviceSubmission,

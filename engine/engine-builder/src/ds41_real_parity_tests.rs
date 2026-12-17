@@ -470,11 +470,17 @@ fn live_official_ds41_real_shards_layer0_layer1_forward() {
 
     let mut session = engine.new_session();
     let t1 = std::time::Instant::now();
-    // Run REAL official Layer 0 (5120D, 64H, 384 MXFP4 experts + shared FP8 expert + 4-stream HC)!
+    // Run REAL official downloaded layers `0..8` (5120D, 64H, 384 MXFP4 experts + shared FP8 +
+    // 4-stream HC + Layer 2 ratio=2 compressor & primary indexer; falls back to `0..1` if fewer).
+    let n_layers = if model_dir.join("model-00010-of-00048.safetensors").exists() {
+        8
+    } else {
+        1
+    };
     let (h, pre_mix) = engine
-        .forward_layers_range(&[0, 100], 0, 0..1, &mut session)
+        .forward_layers_range(&[0, 100], 0, 0..n_layers, &mut session)
         .unwrap();
-    let l0_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let cold_2tok_ms = t1.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(h.len(), 2);
     assert_eq!(h[1].len(), 4 * 5120);
     assert!(h[1].iter().all(|v| v.is_finite()));
@@ -484,13 +490,70 @@ fn live_official_ds41_real_shards_layer0_layer1_forward() {
         .sum::<f64>()
         .sqrt();
     assert!(l2 > 0.0 && l2.is_finite());
+
+    let mut warm_ms = Vec::new();
+    for i in 0..5_usize {
+        let ts = std::time::Instant::now();
+        let _ = engine
+            .forward_layers_range(&[100], 2 + i, 0..n_layers, &mut session)
+            .unwrap();
+        warm_ms.push((ts.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+    }
+
+    // Measure resident `[129280, 5120]` BF16 lm_head cost (1.32 GB) with zero per-call weight copy.
+    let lm_w_buf = crate::ds41_real_metal::Ds41WeightBuf::alloc_zeroed(129_280 * 5120 * 2).unwrap();
+    let lm_w = crate::ds41_real_weights::Ds41LinearWeight::Bf16 {
+        rows: 129_280,
+        cols: 5120,
+        data: lm_w_buf,
+    };
+    let lm_x = vec![0.01_f32; 5120];
+    let lm_ms = {
+        let _ = crate::ds41_real_metal::try_metal_resident_gemv(&lm_w, &lm_x, false);
+        let tl = std::time::Instant::now();
+        if let Some(r) = crate::ds41_real_metal::try_metal_resident_gemv(&lm_w, &lm_x, false) {
+            let y = r.unwrap();
+            std::hint::black_box(y[0]);
+        } else if let crate::ds41_real_weights::Ds41LinearWeight::Bf16 { data, .. } = &lm_w {
+            let w_u16 = data.as_u16_slice();
+            let rows = 129_280_usize;
+            let cols = 5120_usize;
+            let n_threads = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(16);
+            let mut y = vec![0.0_f32; rows];
+            let chunk = rows.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (t, out_chunk) in y.chunks_mut(chunk).enumerate() {
+                    let start = t * chunk;
+                    let x_ref = &lm_x;
+                    s.spawn(move || {
+                        for (local_r, out) in out_chunk.iter_mut().enumerate() {
+                            let base = (start + local_r) * cols;
+                            let mut acc = 0.0_f32;
+                            for c in 0..cols {
+                                acc += f32::from_bits(u32::from(w_u16[base + c]) << 16) * x_ref[c];
+                            }
+                            *out = acc;
+                        }
+                    });
+                }
+            });
+            std::hint::black_box(y[0]);
+        }
+        tl.elapsed().as_secs_f64() * 1000.0
+    };
+
     eprintln!(
-        "LIVE_OFFICIAL_DS41_L0: backend={} open_ms={:.1} layer0_2tok_ms={:.1} h_l2={:.4} pre_mix={:?} head4={:?}",
+        "LIVE_OFFICIAL_DS41_{n_layers}L: backend={} open_ms={:.1} cold_2tok_ms={:.1} warm_1tok_ms={:?} lm_head_ms={:.2} kv_bytes={} h_l2={:.4} pre_mix={:?}",
         engine.backend_label(),
         open_ms,
-        l0_ms,
+        cold_2tok_ms,
+        warm_ms,
+        lm_ms,
+        session.kv_and_indexer_bytes(),
         l2,
-        pre_mix[1],
-        &h[1][..4]
+        pre_mix[1]
     );
 }

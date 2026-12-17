@@ -1,11 +1,13 @@
 //! Unified lazy/streaming weight provider for DeepSeek-V4.1-Flash-1214 supporting both:
-//! - `R0`: Direct multi-shard HuggingFace SafeTensors (`pread` / offset reads, zero whole-shard RAM)
+//! - `R0`: Direct multi-shard HuggingFace SafeTensors (direct `pread` into zero-copy UMA
+//!   [`Ds41WeightBuf`] / `MTLBuffer`, zero whole-shard RAM and zero intermediate copies)
 //! - `R1`/`R3`+: Sealed `TVQPACK` v1.0 packages (4 MiB shard Merkle proofs + `tv.engram.pages.v1`
 //!   4 KiB / 16 KiB small-page Merkle-verified SSD Engram gathers + `TVRQ` requantized experts)
 //!
-//! Designed for 128 GB Apple Silicon UMA: fixed layer weights (~19 GB on 40L) load on demand,
-//! routed experts (287 GB across 384 experts x 40 layers) stream through a byte-budgeted LRU
-//! cache, and the 205 GB L1/L14 Engram tables stay strictly on SSD with O(1) per-row gather.
+//! Designed for 128 GB Apple Silicon UMA: fixed layer weights (~11.5 GB on 40L with native FP8
+//! `wo_a`) stay resident in zero-copy UMA `MTLBuffer`s, routed experts (288.8 GB across 384
+//! experts x 40 layers) stream through an auto-sized byte-budgeted LRU cache with parallel NVMe
+//! batch loading on misses, and the 205 GB L1/L14 Engram tables stay strictly on SSD.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
@@ -16,7 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
-    QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, ue8m0_to_f32,
+    HcLayerParams, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp8_e4m3_to_f32, ue8m0_to_f32,
 };
 use tensvode_quant_pack::{
     ENGRAM_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES, SegmentRecord, VerifiedPackageHandle,
@@ -24,38 +26,40 @@ use tensvode_quant_pack::{
 
 use crate::artifact_tvqpack_binder::default_tvqpack_capabilities;
 use crate::ds41_real_config::Ds41RealConfig;
+pub use crate::ds41_real_metal::Ds41WeightBuf;
+use crate::ds41_real_metal::recommended_expert_cache_bytes;
 use crate::quant_pipeline_bridge::{
     IndexedSafeTensor, TVQPACK_TENSOR_CATALOG_KEY, TvqTensorCatalog, TvqTensorCatalogEntry,
     decode_tvrq_blob, scan_safetensors_dir_streaming,
 };
 
-/// Default routed-expert LRU cache budget (`32 GiB`, safely leaving headroom on 128 GB UMA).
+/// Fallback routed-expert LRU cache budget (`32 GiB`; auto-scaled up to `68–80 GiB` on 128 GB UMA).
 const DEFAULT_EXPERT_CACHE_BYTES: usize = 32 * 1024 * 1024 * 1024;
-/// Default fixed-layer cache count (40 layers = ~19 GB on full DS4.1; configurable via env).
+/// Default fixed-layer cache count (40 layers = ~11.5 GB on full DS4.1; configurable via env).
 const DEFAULT_FIXED_LAYER_CACHE_COUNT: usize = 48;
 
-/// Uniform linear projection weight representation decoded lazily from SafeTensors or `TVQPACK`.
+/// Uniform linear projection weight representation decoded lazily into zero-copy UMA buffers.
 #[derive(Clone, Debug)]
 pub enum Ds41LinearWeight {
     /// DeepSeek-V4.1 native 2D `32x32` `FP8 E4M3FN` weights + `UE8M0` direct scales.
     Fp8Block32 {
         rows: usize,
         cols: usize,
-        weights: Vec<u8>,
-        scales: Vec<u8>,
+        weights: Ds41WeightBuf,
+        scales: Ds41WeightBuf,
     },
     /// DeepSeek-V4.1 native `MXFP4` (`I8 [rows, cols/2]` + `UE8M0 [rows, cols/32]`).
     Mxfp4 {
         rows: usize,
         cols: usize,
-        i8_packed: Vec<u8>,
-        scales: Vec<u8>,
+        i8_packed: Ds41WeightBuf,
+        scales: Ds41WeightBuf,
     },
-    /// Unquantized `BF16` row-major `[rows, cols]` stored as raw IEEE-754 BF16 `u16`s.
+    /// Unquantized `BF16` row-major `[rows, cols]` stored as raw IEEE-754 LE BF16 bytes.
     Bf16 {
         rows: usize,
         cols: usize,
-        data: Vec<u16>,
+        data: Ds41WeightBuf,
     },
     /// Unquantized `F32` row-major `[rows, cols]`.
     F32 {
@@ -99,7 +103,7 @@ impl Ds41LinearWeight {
             Self::Mxfp4 {
                 i8_packed, scales, ..
             } => i8_packed.len() + scales.len(),
-            Self::Bf16 { data, .. } => data.len() * 2,
+            Self::Bf16 { data, .. } => data.len(),
             Self::F32 { data, .. } => data.len() * 4,
             Self::QuantMatrix(m) => m.encoded_payload_bytes() as usize,
         }
@@ -131,29 +135,22 @@ pub struct Ds41EngramResidentWeights {
     pub wkv: Ds41LinearWeight,
 }
 
-/// Hyper-Connection weights for one sublayer (`attn` or `ffn`).
-#[derive(Clone, Debug)]
-pub struct Ds41HcWeights {
-    pub fn_w: Vec<f32>,
-    pub base: [f32; 24],
-    pub scale: [f32; 3],
-}
-
 /// All fixed (non-routed-expert) weights for one DeepSeek-V4.1 backbone layer.
 #[derive(Clone, Debug)]
 pub struct Ds41LayerFixedWeights {
     pub attn_norm: Vec<f32>,
     pub ffn_norm: Vec<f32>,
-    pub hc_attn: Ds41HcWeights,
-    pub hc_ffn: Ds41HcWeights,
+    pub hc_attn: HcLayerParams,
+    pub hc_ffn: HcLayerParams,
     pub attn_sink: Vec<f32>,
     pub wq_a: Ds41LinearWeight,
     pub q_norm: Vec<f32>,
     pub wq_b: Ds41LinearWeight,
     pub wkv: Ds41LinearWeight,
     pub kv_norm: Vec<f32>,
-    /// Block-diagonal `wo_a` dequantized to BF16 (`[o_groups, o_lora_rank, group_in]`) matching `convert.py`.
-    pub wo_a_bf16: Vec<u16>,
+    /// Block-diagonal `wo_a` (`[o_groups * o_lora_rank, group_in]`), kept in native FP8 when
+    /// available (with bit-exact `bf16(fp8 * scale)` on compute) or BF16 otherwise.
+    pub wo_a: Ds41LinearWeight,
     pub wo_a_group_in: usize,
     pub wo_b: Ds41LinearWeight,
     pub compressor: Option<Ds41CompressorWeights>,
@@ -345,6 +342,7 @@ impl Ds41WeightProvider {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .map(|mib| mib.saturating_mul(1024 * 1024))
+            .or_else(recommended_expert_cache_bytes)
             .unwrap_or(DEFAULT_EXPERT_CACHE_BYTES);
         let layer_cache_cap = std::env::var("TV_DS41_LAYER_CACHE_COUNT")
             .ok()
@@ -401,8 +399,8 @@ impl Ds41WeightProvider {
                     )
                 })?;
                 let shard_path = hf.root_dir.join(&meta.shard_rel_path);
-                let bytes =
-                    hf_read_exact_at(&hf.open_files, &shard_path, meta.file_offset, meta.byte_len)?;
+                let mut bytes = vec![0_u8; meta.byte_len as usize];
+                hf_read_exact_at_into(&hf.open_files, &shard_path, meta.file_offset, &mut bytes)?;
                 self.record_bytes(bytes.len());
                 Ok((meta.wire_dtype.clone(), meta.shape.clone(), bytes))
             }
@@ -437,6 +435,36 @@ impl Ds41WeightProvider {
         }
     }
 
+    /// Reads tensor bytes directly into a zero-copy UMA [`Ds41WeightBuf`] (`MTLBuffer` on Metal).
+    fn read_raw_tensor_shared(&self, name: &str) -> CoreResult<(String, Vec<u64>, Ds41WeightBuf)> {
+        match &self.storage {
+            WeightStorage::Hf(hf) => {
+                let meta = hf.tensors.get(name).ok_or_else(|| {
+                    CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "Ds41WeightProvider::read_raw_tensor_shared",
+                        format!("missing HF tensor `{name}`"),
+                    )
+                })?;
+                let shard_path = hf.root_dir.join(&meta.shard_rel_path);
+                let mut buf = Ds41WeightBuf::alloc_zeroed(meta.byte_len as usize)?;
+                hf_read_exact_at_into(
+                    &hf.open_files,
+                    &shard_path,
+                    meta.file_offset,
+                    buf.as_bytes_mut(),
+                )?;
+                self.record_bytes(buf.len());
+                Ok((meta.wire_dtype.clone(), meta.shape.clone(), buf))
+            }
+            WeightStorage::Tvq(_) => {
+                let (dtype, shape, bytes) = self.read_raw_tensor(name)?;
+                let buf = Ds41WeightBuf::from_bytes(&bytes)?;
+                Ok((dtype, shape, buf))
+            }
+        }
+    }
+
     /// Reads one embedding row (`[hidden_size]` BF16 -> FP32) without loading the full table.
     pub fn read_embed_row(&self, token_id: u32) -> CoreResult<Vec<f32>> {
         let tid = (token_id as usize).min(self.cfg.vocab_size.saturating_sub(1));
@@ -457,12 +485,14 @@ impl Ds41WeightProvider {
                         )
                     })?;
                 let shard_path = hf.root_dir.join(&meta.shard_rel_path);
-                hf_read_exact_at(
+                let mut bytes = vec![0_u8; row_bytes as usize];
+                hf_read_exact_at_into(
                     &hf.open_files,
                     &shard_path,
                     meta.file_offset + row_off,
-                    row_bytes,
-                )?
+                    &mut bytes,
+                )?;
+                bytes
             }
             WeightStorage::Tvq(tvq) => {
                 let key = if tvq.records_by_key.contains_key("embed.weight") {
@@ -507,10 +537,10 @@ impl Ds41WeightProvider {
     fn load_linear(&self, prefix: &str) -> CoreResult<Ds41LinearWeight> {
         let w_name = format!("{prefix}.weight");
         let s_name = format!("{prefix}.scale");
-        let (dtype, shape, w_bytes) = self.read_raw_tensor(&w_name)?;
+        let (dtype, shape, w_buf) = self.read_raw_tensor_shared(&w_name)?;
         match dtype.as_str() {
             "TVRQ" => {
-                let mat = decode_tvrq_blob(&w_bytes)?;
+                let mat = decode_tvrq_blob(w_buf.as_bytes())?;
                 Ok(Ds41LinearWeight::QuantMatrix(mat))
             }
             "F8_E4M3" => {
@@ -518,12 +548,12 @@ impl Ds41WeightProvider {
                     return Err(CoreError::InvalidLayout("FP8 weight must be 2D"));
                 }
                 let (rows, cols) = (shape[0] as usize, shape[1] as usize);
-                let (_sd, _ss, s_bytes) = self.read_raw_tensor(&s_name)?;
+                let (_sd, _ss, s_buf) = self.read_raw_tensor_shared(&s_name)?;
                 Ok(Ds41LinearWeight::Fp8Block32 {
                     rows,
                     cols,
-                    weights: w_bytes,
-                    scales: s_bytes,
+                    weights: w_buf,
+                    scales: s_buf,
                 })
             }
             "I8" => {
@@ -531,12 +561,12 @@ impl Ds41WeightProvider {
                     return Err(CoreError::InvalidLayout("MXFP4 I8 weight must be 2D"));
                 }
                 let (rows, cols) = (shape[0] as usize, (shape[1] as usize) * 2);
-                let (_sd, _ss, s_bytes) = self.read_raw_tensor(&s_name)?;
+                let (_sd, _ss, s_buf) = self.read_raw_tensor_shared(&s_name)?;
                 Ok(Ds41LinearWeight::Mxfp4 {
                     rows,
                     cols,
-                    i8_packed: w_bytes,
-                    scales: s_bytes,
+                    i8_packed: w_buf,
+                    scales: s_buf,
                 })
             }
             "BF16" => {
@@ -547,7 +577,7 @@ impl Ds41WeightProvider {
                 Ok(Ds41LinearWeight::Bf16 {
                     rows,
                     cols,
-                    data: decode_u16_bytes(&w_bytes),
+                    data: w_buf,
                 })
             }
             "F32" => {
@@ -558,7 +588,7 @@ impl Ds41WeightProvider {
                 Ok(Ds41LinearWeight::F32 {
                     rows,
                     cols,
-                    data: decode_f32_bytes(&w_bytes),
+                    data: decode_f32_bytes(w_buf.as_bytes()),
                 })
             }
             other => Err(CoreError::quant(
@@ -569,7 +599,7 @@ impl Ds41WeightProvider {
         }
     }
 
-    fn load_hc(&self, layer_id: usize, sub: &str) -> CoreResult<Ds41HcWeights> {
+    fn load_hc(&self, layer_id: usize, sub: &str) -> CoreResult<HcLayerParams> {
         let fn_w = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_fn"))?;
         let base_v = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_base"))?;
         let scale_v = self.load_f32_vec(&format!("layers.{layer_id}.hc_{sub}_scale"))?;
@@ -584,7 +614,14 @@ impl Ds41WeightProvider {
         base.copy_from_slice(&base_v);
         let mut scale = [0.0_f32; 3];
         scale.copy_from_slice(&scale_v);
-        Ok(Ds41HcWeights { fn_w, base, scale })
+        let params = HcLayerParams {
+            fn_w,
+            hidden_dim: self.cfg.hidden_size,
+            base,
+            scale,
+        };
+        params.validate()?;
+        Ok(params)
     }
 
     /// Loads (or returns cached) all fixed weights for `layer_id`.
@@ -607,10 +644,32 @@ impl Ds41WeightProvider {
         let wkv = self.load_linear(&format!("{p}.attn.wkv"))?;
         let kv_norm = self.load_f32_vec(&format!("{p}.attn.kv_norm.weight"))?;
 
-        // Convert `wo_a` to BF16 exactly as `inference/convert.py` does (lines 157-173).
+        // Keep `wo_a` in native FP8 when stored as FP8 (halves RAM & bandwidth; GPU & CPU apply
+        // bit-exact `bf16(fp8 * scale)` on compute), or normalize F32 to BF16 to match `convert.py`.
         let wo_a_raw = self.load_linear(&format!("{p}.attn.wo_a"))?;
         let wo_a_group_in = wo_a_raw.cols();
-        let wo_a_bf16 = dequant_linear_to_bf16(&wo_a_raw)?;
+        let wo_a = match wo_a_raw {
+            Ds41LinearWeight::Fp8Block32 { .. } | Ds41LinearWeight::Bf16 { .. } => wo_a_raw,
+            Ds41LinearWeight::F32 { rows, cols, data } => {
+                let bf: Vec<u16> = data.iter().map(|&v| f32_to_bf16(v)).collect();
+                Ds41LinearWeight::Bf16 {
+                    rows,
+                    cols,
+                    data: Ds41WeightBuf::from_u16_slice(&bf)?,
+                }
+            }
+            other => {
+                return Err(CoreError::quant(
+                    QuantErrorCode::UnknownFormat,
+                    "Ds41WeightProvider::load_layer_fixed",
+                    format!(
+                        "unsupported wo_a weight variant ({}x{})",
+                        other.rows(),
+                        other.cols()
+                    ),
+                ));
+            }
+        };
         let wo_b = self.load_linear(&format!("{p}.attn.wo_b"))?;
 
         let compressor = if self.has_tensor(&format!("{p}.attn.compressor.wkv.weight")) {
@@ -689,7 +748,7 @@ impl Ds41WeightProvider {
             wq_b,
             wkv,
             kv_norm,
-            wo_a_bf16,
+            wo_a,
             wo_a_group_in,
             wo_b,
             compressor,
@@ -715,6 +774,18 @@ impl Ds41WeightProvider {
         Ok(arc)
     }
 
+    fn load_routed_expert_uncached(
+        &self,
+        layer_id: usize,
+        expert_id: usize,
+    ) -> CoreResult<Arc<Ds41ExpertWeights>> {
+        let base = format!("layers.{layer_id}.ffn.experts.{expert_id}");
+        let w1 = self.load_linear(&format!("{base}.w1"))?;
+        let w2 = self.load_linear(&format!("{base}.w2"))?;
+        let w3 = self.load_linear(&format!("{base}.w3"))?;
+        Ok(Arc::new(Ds41ExpertWeights { w1, w2, w3 }))
+    }
+
     /// Loads (or returns LRU-cached) routed expert `(layer_id, expert_id)`.
     pub fn load_routed_expert(
         &self,
@@ -726,15 +797,103 @@ impl Ds41WeightProvider {
         {
             return Ok(hit);
         }
-        let base = format!("layers.{layer_id}.ffn.experts.{expert_id}");
-        let w1 = self.load_linear(&format!("{base}.w1"))?;
-        let w2 = self.load_linear(&format!("{base}.w2"))?;
-        let w3 = self.load_linear(&format!("{base}.w3"))?;
-        let arc = Arc::new(Ds41ExpertWeights { w1, w2, w3 });
+        let arc = self.load_routed_expert_uncached(layer_id, expert_id)?;
         if let Ok(mut lru) = self.expert_cache.lock() {
             lru.insert((layer_id, expert_id), Arc::clone(&arc));
         }
         Ok(arc)
+    }
+
+    /// Loads a batch of routed experts for `layer_id`, issuing parallel NVMe `pread`s into
+    /// zero-copy UMA buffers for all cache misses to saturate Apple Fabric SSD queue depth.
+    pub fn load_routed_experts_batch(
+        &self,
+        layer_id: usize,
+        expert_ids: &[usize],
+    ) -> CoreResult<Vec<Arc<Ds41ExpertWeights>>> {
+        let mut resolved: Vec<Option<Arc<Ds41ExpertWeights>>> = vec![None; expert_ids.len()];
+        let mut misses: Vec<usize> = Vec::new();
+        {
+            if let Ok(mut lru) = self.expert_cache.lock() {
+                for (i, &eid) in expert_ids.iter().enumerate() {
+                    if let Some(hit) = lru.get((layer_id, eid)) {
+                        resolved[i] = Some(hit);
+                    } else if !misses.contains(&eid) {
+                        misses.push(eid);
+                    }
+                }
+            } else {
+                for &eid in expert_ids {
+                    if !misses.contains(&eid) {
+                        misses.push(eid);
+                    }
+                }
+            }
+        }
+
+        if !misses.is_empty() {
+            let loaded: Vec<(usize, CoreResult<Arc<Ds41ExpertWeights>>)> = if misses.len() >= 2
+                && matches!(self.storage, WeightStorage::Hf(_))
+            {
+                std::thread::scope(|s| {
+                    let handles: Vec<_> = misses
+                        .iter()
+                        .map(|&eid| {
+                            s.spawn(move || (eid, self.load_routed_expert_uncached(layer_id, eid)))
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().unwrap_or_else(|_| {
+                                (
+                                    0,
+                                    Err(CoreError::IoError(
+                                        "expert loader worker panicked".to_string(),
+                                    )),
+                                )
+                            })
+                        })
+                        .collect()
+                })
+            } else {
+                misses
+                    .iter()
+                    .map(|&eid| (eid, self.load_routed_expert_uncached(layer_id, eid)))
+                    .collect()
+            };
+
+            let mut loaded_map: HashMap<usize, Arc<Ds41ExpertWeights>> =
+                HashMap::with_capacity(loaded.len());
+            for (eid, res) in loaded {
+                loaded_map.insert(eid, res?);
+            }
+            if let Ok(mut lru) = self.expert_cache.lock() {
+                for (&eid, arc) in &loaded_map {
+                    lru.insert((layer_id, eid), Arc::clone(arc));
+                }
+            }
+            for (i, &eid) in expert_ids.iter().enumerate() {
+                if resolved[i].is_none()
+                    && let Some(arc) = loaded_map.get(&eid)
+                {
+                    resolved[i] = Some(Arc::clone(arc));
+                }
+            }
+        }
+
+        resolved
+            .into_iter()
+            .map(|opt| {
+                opt.ok_or_else(|| {
+                    CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "Ds41WeightProvider::load_routed_experts_batch",
+                        "failed resolving routed expert batch",
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Gathers and dequantizes Engram rows `[row_ids.len(), 256]` directly from SSD
@@ -750,15 +909,22 @@ impl Ds41WeightProvider {
                 else {
                     return Ok(out);
                 };
+                let mut w_raw = [0_u8; ENGRAM_WEIGHT_ROW_BYTES as usize];
+                let mut s_raw = [0_u8; 8];
                 for (i, &rid) in row_ids.iter().enumerate() {
                     let safe_rid = rid % (*row_count).max(1);
-                    let w_raw = hf_read_exact_at(
+                    hf_read_exact_at_into(
                         &hf.open_files,
                         w_path,
                         w_off + safe_rid * ENGRAM_WEIGHT_ROW_BYTES,
-                        ENGRAM_WEIGHT_ROW_BYTES,
+                        &mut w_raw,
                     )?;
-                    let s_raw = hf_read_exact_at(&hf.open_files, s_path, s_off + safe_rid * 8, 8)?;
+                    hf_read_exact_at_into(
+                        &hf.open_files,
+                        s_path,
+                        s_off + safe_rid * 8,
+                        &mut s_raw,
+                    )?;
                     self.record_bytes(w_raw.len() + s_raw.len());
                     dequant_engram_row_256(
                         &w_raw,
@@ -849,48 +1015,6 @@ fn dequant_engram_row_256(w_fp8: &[u8], s_ue8m0: &[u8], dst: &mut [f32]) {
     }
 }
 
-fn dequant_linear_to_bf16(w: &Ds41LinearWeight) -> CoreResult<Vec<u16>> {
-    match w {
-        Ds41LinearWeight::Bf16 { data, .. } => Ok(data.clone()),
-        Ds41LinearWeight::F32 { data, .. } => Ok(data.iter().map(|&v| f32_to_bf16(v)).collect()),
-        Ds41LinearWeight::Fp8Block32 {
-            rows,
-            cols,
-            weights,
-            scales,
-        } => {
-            let s_cols = cols.div_ceil(32);
-            let mut out = vec![0_u16; rows * cols];
-            for r in 0..*rows {
-                let sr = r / 32;
-                for c in 0..*cols {
-                    let s = ue8m0_to_f32(scales[sr * s_cols + (c / 32)]);
-                    let v = fp8_e4m3_to_f32(weights[r * cols + c]) * s;
-                    out[r * cols + c] = f32_to_bf16(v);
-                }
-            }
-            Ok(out)
-        }
-        other => Err(CoreError::quant(
-            QuantErrorCode::UnknownFormat,
-            "dequant_linear_to_bf16",
-            format!(
-                "unsupported wo_a weight variant ({}x{})",
-                other.rows(),
-                other.cols()
-            ),
-        )),
-    }
-}
-
-fn decode_u16_bytes(bytes: &[u8]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(bytes.len() / 2);
-    for c in bytes.as_chunks::<2>().0 {
-        out.push(u16::from_le_bytes(*c));
-    }
-    out
-}
-
 fn decode_bf16_bytes_to_f32(bytes: &[u8]) -> Vec<f32> {
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for c in bytes.as_chunks::<2>().0 {
@@ -907,17 +1031,20 @@ fn decode_f32_bytes(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-fn hf_read_exact_at(
+fn hf_read_exact_at_into(
     cache: &Mutex<HashMap<PathBuf, Arc<File>>>,
     path: &Path,
     offset: u64,
-    byte_len: u64,
-) -> CoreResult<Vec<u8>> {
+    out: &mut [u8],
+) -> CoreResult<()> {
+    if out.is_empty() {
+        return Ok(());
+    }
     let file = {
         let mut map = cache.lock().map_err(|_| {
             CoreError::quant(
                 QuantErrorCode::SnapshotLeaseConflict,
-                "hf_read_exact_at",
+                "hf_read_exact_at_into",
                 "file cache lock poisoned",
             )
         })?;
@@ -936,17 +1063,17 @@ fn hf_read_exact_at(
         }
     };
 
-    let mut out = vec![0_u8; byte_len as usize];
     #[cfg(unix)]
     {
         use std::os::unix::fs::FileExt;
-        file.read_exact_at(&mut out, offset).map_err(|err| {
+        file.read_exact_at(out, offset).map_err(|err| {
             CoreError::quant(
                 QuantErrorCode::IoAlignmentOrShortRead,
-                "hf_read_exact_at",
+                "hf_read_exact_at_into",
                 format!(
-                    "pread `{}` @ {offset} len {byte_len}: {err}",
-                    path.display()
+                    "pread `{}` @ {offset} len {}: {err}",
+                    path.display(),
+                    out.len()
                 ),
             )
         })?;
@@ -957,13 +1084,13 @@ fn hf_read_exact_at(
             .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", path.display())))?;
         f.seek(SeekFrom::Start(offset))
             .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", path.display())))?;
-        f.read_exact(&mut out).map_err(|err| {
+        f.read_exact(out).map_err(|err| {
             CoreError::quant(
                 QuantErrorCode::IoAlignmentOrShortRead,
-                "hf_read_exact_at",
+                "hf_read_exact_at_into",
                 format!("read `{}` @ {offset}: {err}", path.display()),
             )
         })?;
     }
-    Ok(out)
+    Ok(())
 }

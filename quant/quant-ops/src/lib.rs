@@ -48,9 +48,9 @@ pub use ds_hc_engram::{
     DS41_ENGRAM_L14_MULTS, DS41_ENGRAM_L14_ROWS, DS41_ENGRAM_PRIME_BASE, DS41_HC_STREAMS,
     DS41_INIT_PRE_MIX, DS41_RMS_EPS, DS41_SINKHORN_EPS, DS41_SINKHORN_EXTRA_ROUNDS, DsHcMixOutput,
     EngramInjectOutput, EngramLookupOutput, HcLayerParams, HcMixCoeffs, NgramHashState,
-    build_engram_vocab_map, ds_hc_compute_coeffs, ds_hc_mix, ds41_engram_offsets,
-    ds41_engram_primes, engram_inject, engram_lookup_ids, fold_engram_token_text, hc_dspark_mean,
-    hc_post_comb, hc_pre,
+    build_engram_vocab_map, ds_hc_compute_coeffs, ds_hc_compute_coeffs_validated, ds_hc_mix,
+    ds41_engram_offsets, ds41_engram_primes, engram_inject, engram_lookup_ids,
+    fold_engram_token_text, hc_dspark_mean, hc_post_comb, hc_pre,
 };
 pub use kv::{
     InvalidateReason, KvRebindRequest, KvRole, KvSlotLease, KvStateProtocol, SealedKvPage,

@@ -1,21 +1,36 @@
-//! Cached-PSO Apple Silicon Metal GPU GEMV kernels for real DeepSeek-V4.1-Flash-1214 inference:
-//! - `tv_ds41_fp8_32x32_gemv`: 2D `32x32` `FP8 E4M3FN` + `UE8M0` direct-multiply GEMV
-//! - `tv_ds41_mxfp4_gemv`: `MXFP4` (`I8` packed LSB=even, MSB=odd) + `1x32 UE8M0` GEMV
-//! - `tv_ds41_bf16_gemv`: `BF16` GEMV (for `lm_head` `[129280, 5120]`, router gate, and `wo_a`)
-//!
-//! Compiles the MSL library once per thread into cached `MTLComputePipelineState` handles so
-//! 40-layer forward passes incur zero shader recompilation overhead.
+//! Zero-copy resident Apple Silicon Metal GPU kernels & batched command-buffer pipelines for
+//! real DeepSeek-V4.1-Flash-1214 inference:
+//! - [`Ds41SharedBuffer`]: single-allocation UMA `MTLBuffer` (`MTLResourceStorageModeShared`) on
+//!   macOS/iOS `--features metal` (zero extra RAM, zero per-token copies), or 4-byte-aligned host
+//!   backing on non-Metal builds.
+//! - Vectorized 128-byte cache-line coalesced MSL GEMV kernels:
+//!   - `tv_ds41_fp8_32x32_gemv`: 2D `32x32` `FP8 E4M3FN` + `UE8M0`
+//!   - `tv_ds41_mxfp4_gemv`: `MXFP4` (`I8` packed) + `1x32 UE8M0`
+//!   - `tv_ds41_bf16_gemv`: `BF16` (`lm_head`, router gate, BF16 projections)
+//!   - `tv_ds41_wo_a_grouped_fp8_gemv` / `tv_ds41_wo_a_grouped_bf16_gemv`: block-diagonal `wo_a`
+//!   - `tv_ds41_act_quant_fp8_ue8m0`: 32-lane SIMD dynamic FP8 activation quantization
+//!   - `tv_ds41_swiglu_actquant_fused`: fused `clamp(limit) + SiLU + route_weight + BF16 + FP8`
+//!   - `tv_ds41_moe_accum_bf16`: multi-expert FP32 accumulate + shared add + BF16 round
+//!   - `tv_ds41_indexer_score_fp4`: 1M-context packed FP4+UE8M0 Indexer K-cache scorer
+//! - Single-command-buffer batched pipelines (`gpu_ds41_resident_gemv_pair`,
+//!   `gpu_ds41_resident_wo_ab`, `gpu_ds41_resident_moe_fused`) collapsing ~28 GPU round-trips per
+//!   layer down to ~4–5.
 
-/// Combined Metal Shading Language source for cached DeepSeek-V4.1 inference GEMV kernels.
+/// Combined Metal Shading Language source for resident DeepSeek-V4.1 inference kernels.
 pub const MSL_DS41_REAL_GEMV_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
+
+constant float DS41_FP4_LUT[16] = {
+    0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+   -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
 
 struct Ds41Fp8Params {
     uint rows;
     uint cols;
     uint scale_cols;
-    uint _pad;
+    uint round_bf16;
 };
 
 struct Ds41Mxfp4Params {
@@ -23,50 +38,165 @@ struct Ds41Mxfp4Params {
     uint cols;
     uint packed_cols;
     uint scale_cols;
+    uint round_bf16;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct Ds41Bf16Params {
     uint rows;
     uint cols;
+    uint round_bf16;
+    uint _pad;
 };
 
+struct Ds41WoAFp8Params {
+    uint o_groups;
+    uint o_rank;
+    uint group_in;
+    uint scale_cols;
+};
+
+struct Ds41WoABf16Params {
+    uint o_groups;
+    uint o_rank;
+    uint group_in;
+    uint _pad;
+};
+
+struct Ds41ActQuantParams {
+    uint len;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct Ds41SwiGluParams {
+    uint len;
+    float limit;
+    float route_weight;
+    uint do_act_quant;
+};
+
+struct Ds41MoeAccumParams {
+    uint dim;
+    uint n_routed;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Ds41RmsNormParams {
+    uint len;
+    float eps;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct Ds41IndexerParams {
+    uint avail_k;
+    uint q_comp_len;
+    uint n_ih;
+    uint ihd;
+};
+
+inline float ds41_bf16_round(float x) {
+    uint bits = as_type<uint>(x);
+    if ((bits & 0x7F800000u) == 0x7F800000u) {
+        return x;
+    }
+    uint lsb = (bits >> 16u) & 1u;
+    uint rounded = bits + (0x7FFFu + lsb);
+    return as_type<float>(rounded & 0xFFFF0000u);
+}
+
 inline float ds41_ue8m0_to_f32(uchar u) {
-    if (u == 255u) {
-        return as_type<float>(0x7FC00000u);
-    }
-    if (u == 0u) {
-        return as_type<float>(0x00400000u);
-    }
-    return as_type<float>(uint(u) << 23u);
+    float norm = as_type<float>(uint(u) << 23u);
+    float z = as_type<float>(0x00400000u);
+    float nanv = as_type<float>(0x7FC00000u);
+    return (u == 0u) ? z : ((u == 255u) ? nanv : norm);
 }
 
 inline float ds41_fp8_e4m3_to_f32(uchar bits) {
-    uint sign = uint(bits >> 7u) << 31u;
-    uint exp = uint((bits >> 3u) & 0x0Fu);
-    uint mant = uint(bits & 0x07u);
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return as_type<float>(sign);
-        }
-        float v = float(mant) * (1.0f / 512.0f);
-        return (sign != 0u) ? -v : v;
-    }
-    if (exp == 15u && mant == 7u) {
-        return as_type<float>(0x7FC00000u);
-    }
-    uint f32_exp = (exp + 120u) << 23u;
-    uint f32_mant = mant << 20u;
-    return as_type<float>(sign | f32_exp | f32_mant);
+    uint sign = uint(bits & 0x80u) << 24u;
+    uint exp = (uint(bits) >> 3u) & 0x0Fu;
+    uint mant = uint(bits) & 0x07u;
+    float norm = as_type<float>(sign | ((exp + 120u) << 23u) | (mant << 20u));
+    float sub = as_type<float>(sign | as_type<uint>(float(mant) * (1.0f / 512.0f)));
+    float res = (exp == 0u) ? sub : norm;
+    return (exp == 15u && mant == 7u) ? as_type<float>(0x7FC00000u) : res;
 }
 
-inline float ds41_fp4_e2m1_to_f32(uint nib) {
-    uint mag = nib & 0x07u;
-    float v = (mag <= 4u) ? (float(mag) * 0.5f)
-            : ((mag == 5u) ? 3.0f : ((mag == 6u) ? 4.0f : 6.0f));
-    return ((nib & 0x08u) != 0u) ? -v : v;
+inline uchar ds41_f32_to_fp8_e4m3_rne(float val) {
+    uint bits = as_type<uint>(val);
+    uchar sign = uchar((bits >> 31u) << 7u);
+    int exp32 = int((bits >> 23u) & 0xFFu);
+    uint mant32 = bits & 0x007FFFFFu;
+    if (exp32 == 255) {
+        return (mant32 != 0u) ? (sign | 0x7Fu) : (sign | 0x7Eu);
+    }
+    if (exp32 == 0) {
+        return sign;
+    }
+    int unbiased = exp32 - 127;
+    if (unbiased < -10) {
+        return sign;
+    }
+    if (unbiased < -6) {
+        uint sig = 0x00800000u | mant32;
+        uint shift = uint(14 - unbiased);
+        uint q = sig >> shift;
+        uint guard_bit = 1u << (shift - 1u);
+        bool guard = (sig & guard_bit) != 0u;
+        bool sticky = (sig & (guard_bit - 1u)) != 0u;
+        bool round_up = guard && (sticky || ((q & 1u) != 0u));
+        uint q_rounded = q + uint(round_up);
+        if (q_rounded >= 8u) {
+            return sign | uchar(1u << 3u);
+        }
+        return sign | uchar(q_rounded);
+    }
+    int exp_out = unbiased + 7;
+    bool guard = (mant32 & (1u << 19u)) != 0u;
+    bool sticky = (mant32 & ((1u << 19u) - 1u)) != 0u;
+    bool lsb = ((mant32 >> 20u) & 1u) != 0u;
+    bool round_up = guard && (sticky || lsb);
+    uint mant_out = (mant32 >> 20u) + uint(round_up);
+    if (mant_out >= 8u) {
+        mant_out = 0u;
+        exp_out += 1;
+    }
+    if (exp_out > 15 || (exp_out == 15 && mant_out >= 7u)) {
+        return sign | 0x7Eu;
+    }
+    return sign | uchar(uint(exp_out) << 3u) | uchar(mant_out);
+}
+
+inline int ds41_fast_log2_ceil(float x) {
+    uint bits = as_type<uint>(x);
+    int exp = int((bits >> 23u) & 0xFFu);
+    uint man = bits & 0x007FFFFFu;
+    return exp - 127 + int(man != 0u);
+}
+
+inline float ds41_fast_pow2(int exp) {
+    int biased = clamp(exp + 127, 0, 254);
+    return as_type<float>(uint(biased) << 23u);
+}
+
+inline float ds41_simd32_act_quant_fp8_ue8m0(float val, bool valid) {
+    float a = valid ? fabs(val) : 0.0f;
+    float amax = max(simd_max(a), 1e-4f);
+    float scale = ds41_fast_pow2(ds41_fast_log2_ceil(amax * (1.0f / 448.0f)));
+    float inv_s = 1.0f / scale;
+    float clamped = clamp(val * inv_s, -448.0f, 448.0f);
+    uchar q = ds41_f32_to_fp8_e4m3_rne(clamped);
+    return ds41_bf16_round(ds41_fp8_e4m3_to_f32(q) * scale);
 }
 
 // 4 rows per threadgroup, 32-lane SIMD reduction over K.
+// Fast path (`cols % 32 == 0`): 8 lanes x uchar4 = 1 contiguous 32-byte scale block;
+// 32 lanes read 1 exact 128-byte cache line per step with 1 scale decode per 4 weights.
 kernel void tv_ds41_fp8_32x32_gemv(
     device const uchar* W [[buffer(0)]],
     device const uchar* S [[buffer(1)]],
@@ -84,17 +214,38 @@ kernel void tv_ds41_fp8_32x32_gemv(
     device const uchar* w_row = W + ulong(row) * ulong(p.cols);
     device const uchar* s_row = S + ulong(row >> 5u) * ulong(p.scale_cols);
     float acc = 0.0f;
-    for (uint col = lane; col < p.cols; col += 32u) {
-        float sc = ds41_ue8m0_to_f32(s_row[col >> 5u]);
-        float wv = ds41_fp8_e4m3_to_f32(w_row[col]) * sc;
-        acc = fma(wv, X[col], acc);
+    if ((p.cols & 31u) == 0u) {
+        uint num_blocks = p.cols >> 5u;
+        uint grp = lane >> 3u;
+        uint sub = lane & 7u;
+        for (uint b = grp; b < num_blocks; b += 4u) {
+            float sc = ds41_ue8m0_to_f32(s_row[b]);
+            uint col = (b << 5u) + (sub << 2u);
+            uchar4 wb = *reinterpret_cast<device const uchar4*>(w_row + col);
+            float4 xf = *reinterpret_cast<device const float4*>(X + col);
+            float4 wf = float4(
+                ds41_fp8_e4m3_to_f32(wb.x),
+                ds41_fp8_e4m3_to_f32(wb.y),
+                ds41_fp8_e4m3_to_f32(wb.z),
+                ds41_fp8_e4m3_to_f32(wb.w));
+            acc = fma(dot(wf, xf), sc, acc);
+        }
+    } else {
+        for (uint col = lane; col < p.cols; col += 32u) {
+            float sc = ds41_ue8m0_to_f32(s_row[col >> 5u]);
+            float wv = ds41_fp8_e4m3_to_f32(w_row[col]) * sc;
+            acc = fma(wv, X[col], acc);
+        }
     }
     float sum = simd_sum(acc);
     if (lane == 0u) {
-        Y[row] = sum;
+        Y[row] = (p.round_bf16 != 0u) ? ds41_bf16_round(sum) : sum;
     }
 }
 
+// 4 rows per threadgroup, 32-lane SIMD reduction over K.
+// Fast path (`cols % 32 == 0`): 4 lanes x uint (16 packed bytes = 32 FP4 weights = 1 scale block);
+// 32 lanes read 1 exact 128-byte cache line (256 weights) per iteration!
 kernel void tv_ds41_mxfp4_gemv(
     device const uchar* WPacked [[buffer(0)]],
     device const uchar* WScales [[buffer(1)]],
@@ -112,21 +263,47 @@ kernel void tv_ds41_mxfp4_gemv(
     device const uchar* w_row = WPacked + ulong(row) * ulong(p.packed_cols);
     device const uchar* s_row = WScales + ulong(row) * ulong(p.scale_cols);
     float acc = 0.0f;
-    for (uint j = lane; j < p.packed_cols; j += 32u) {
-        uint col_even = j << 1u;
-        float sc = ds41_ue8m0_to_f32(s_row[col_even >> 5u]);
-        uchar packed = w_row[j];
-        float w0 = ds41_fp4_e2m1_to_f32(uint(packed & 0x0Fu)) * sc;
-        float w1 = ds41_fp4_e2m1_to_f32(uint((packed >> 4u) & 0x0Fu)) * sc;
-        acc = fma(w0, X[col_even], acc);
-        acc = fma(w1, X[col_even + 1u], acc);
+    if ((p.cols & 31u) == 0u) {
+        uint num_blocks = p.cols >> 5u;
+        uint grp = lane >> 2u;
+        uint sub = lane & 3u;
+        for (uint b = grp; b < num_blocks; b += 8u) {
+            float sc = ds41_ue8m0_to_f32(s_row[b]);
+            uint byte_off = (b << 4u) + (sub << 2u);
+            uint packed4 = *reinterpret_cast<device const uint*>(w_row + byte_off);
+            uint col = (b << 5u) + (sub << 3u);
+            float4 x0 = *reinterpret_cast<device const float4*>(X + col);
+            float4 x1 = *reinterpret_cast<device const float4*>(X + col + 4u);
+            float4 w0 = float4(
+                DS41_FP4_LUT[packed4 & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 4u) & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 8u) & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 12u) & 0x0Fu]);
+            float4 w1 = float4(
+                DS41_FP4_LUT[(packed4 >> 16u) & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 20u) & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 24u) & 0x0Fu],
+                DS41_FP4_LUT[(packed4 >> 28u) & 0x0Fu]);
+            acc = fma(dot(w0, x0) + dot(w1, x1), sc, acc);
+        }
+    } else {
+        for (uint j = lane; j < p.packed_cols; j += 32u) {
+            uint col_even = j << 1u;
+            float sc = ds41_ue8m0_to_f32(s_row[col_even >> 5u]);
+            uchar packed = w_row[j];
+            float w0 = DS41_FP4_LUT[packed & 0x0Fu] * sc;
+            float w1 = DS41_FP4_LUT[(packed >> 4u) & 0x0Fu] * sc;
+            acc = fma(w0, X[col_even], acc);
+            acc = fma(w1, X[col_even + 1u], acc);
+        }
     }
     float sum = simd_sum(acc);
     if (lane == 0u) {
-        Y[row] = sum;
+        Y[row] = (p.round_bf16 != 0u) ? ds41_bf16_round(sum) : sum;
     }
 }
 
+// 4 rows per threadgroup, 32-lane vectorized ushort4 BF16 GEMV (256 bytes/step coalesced).
 kernel void tv_ds41_bf16_gemv(
     device const ushort* W [[buffer(0)]],
     device const float* X [[buffer(1)]],
@@ -142,32 +319,373 @@ kernel void tv_ds41_bf16_gemv(
     }
     device const ushort* w_row = W + ulong(row) * ulong(p.cols);
     float acc = 0.0f;
-    for (uint col = lane; col < p.cols; col += 32u) {
-        float wv = as_type<float>(uint(w_row[col]) << 16u);
-        acc = fma(wv, X[col], acc);
+    if ((p.cols & 3u) == 0u) {
+        uint col4 = p.cols >> 2u;
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(w_row);
+        device const float4* x4 = reinterpret_cast<device const float4*>(X);
+        float4 acc4 = float4(0.0f);
+        for (uint i = lane; i < col4; i += 32u) {
+            float4 wf = as_type<float4>(uint4(w4[i]) << 16u);
+            acc4 = fma(wf, x4[i], acc4);
+        }
+        acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    } else {
+        for (uint col = lane; col < p.cols; col += 32u) {
+            float wv = as_type<float>(uint(w_row[col]) << 16u);
+            acc = fma(wv, X[col], acc);
+        }
     }
     float sum = simd_sum(acc);
     if (lane == 0u) {
-        Y[row] = sum;
+        Y[row] = (p.round_bf16 != 0u) ? ds41_bf16_round(sum) : sum;
+    }
+}
+
+// Block-diagonal `wo_a` directly from native FP8 32x32 + UE8M0 with bit-exact BF16 weight rounding
+// matching `convert.py` (`bf16(fp8 * scale)`), halving RAM/bandwidth vs pre-dequantized BF16!
+kernel void tv_ds41_wo_a_grouped_fp8_gemv(
+    device const uchar* W [[buffer(0)]],
+    device const uchar* S [[buffer(1)]],
+    device const float* X [[buffer(2)]],
+    device float* Y [[buffer(3)]],
+    constant Ds41WoAFp8Params& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint row = tgid.x * 4u + tptg.y;
+    uint total_rows = p.o_groups * p.o_rank;
+    if (row >= total_rows) {
+        return;
+    }
+    uint g = row / p.o_rank;
+    device const float* x_g = X + ulong(g) * ulong(p.group_in);
+    device const uchar* w_row = W + ulong(row) * ulong(p.group_in);
+    device const uchar* s_row = S + ulong(row >> 5u) * ulong(p.scale_cols);
+    float acc = 0.0f;
+    if ((p.group_in & 31u) == 0u) {
+        uint num_blocks = p.group_in >> 5u;
+        uint grp = lane >> 3u;
+        uint sub = lane & 7u;
+        for (uint b = grp; b < num_blocks; b += 4u) {
+            float sc = ds41_ue8m0_to_f32(s_row[b]);
+            uint col = (b << 5u) + (sub << 2u);
+            uchar4 wb = *reinterpret_cast<device const uchar4*>(w_row + col);
+            float4 xf = *reinterpret_cast<device const float4*>(x_g + col);
+            float4 wf = float4(
+                ds41_bf16_round(ds41_fp8_e4m3_to_f32(wb.x) * sc),
+                ds41_bf16_round(ds41_fp8_e4m3_to_f32(wb.y) * sc),
+                ds41_bf16_round(ds41_fp8_e4m3_to_f32(wb.z) * sc),
+                ds41_bf16_round(ds41_fp8_e4m3_to_f32(wb.w) * sc));
+            acc += dot(wf, xf);
+        }
+    } else {
+        for (uint col = lane; col < p.group_in; col += 32u) {
+            float sc = ds41_ue8m0_to_f32(s_row[col >> 5u]);
+            float wv = ds41_bf16_round(ds41_fp8_e4m3_to_f32(w_row[col]) * sc);
+            acc = fma(wv, x_g[col], acc);
+        }
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        Y[row] = ds41_bf16_round(sum);
+    }
+}
+
+// Block-diagonal `wo_a` for BF16 weights (synthetic/micro test fallback).
+kernel void tv_ds41_wo_a_grouped_bf16_gemv(
+    device const ushort* W [[buffer(0)]],
+    device const float* X [[buffer(1)]],
+    device float* Y [[buffer(2)]],
+    constant Ds41WoABf16Params& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint row = tgid.x * 4u + tptg.y;
+    uint total_rows = p.o_groups * p.o_rank;
+    if (row >= total_rows) {
+        return;
+    }
+    uint g = row / p.o_rank;
+    device const float* x_g = X + ulong(g) * ulong(p.group_in);
+    device const ushort* w_row = W + ulong(row) * ulong(p.group_in);
+    float acc = 0.0f;
+    if ((p.group_in & 3u) == 0u) {
+        uint col4 = p.group_in >> 2u;
+        device const ushort4* w4 = reinterpret_cast<device const ushort4*>(w_row);
+        device const float4* x4 = reinterpret_cast<device const float4*>(x_g);
+        float4 acc4 = float4(0.0f);
+        for (uint i = lane; i < col4; i += 32u) {
+            float4 wf = as_type<float4>(uint4(w4[i]) << 16u);
+            acc4 = fma(wf, x4[i], acc4);
+        }
+        acc = (acc4.x + acc4.y) + (acc4.z + acc4.w);
+    } else {
+        for (uint col = lane; col < p.group_in; col += 32u) {
+            float wv = as_type<float>(uint(w_row[col]) << 16u);
+            acc = fma(wv, x_g[col], acc);
+        }
+    }
+    float sum = simd_sum(acc);
+    if (lane == 0u) {
+        Y[row] = ds41_bf16_round(sum);
+    }
+}
+
+// 32-lane SIMD dynamic block-32 FP8 UE8M0 activation quantization (exact match to `kernel.py`).
+kernel void tv_ds41_act_quant_fp8_ue8m0(
+    device const float* In [[buffer(0)]],
+    device float* Out [[buffer(1)]],
+    constant Ds41ActQuantParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]])
+{
+    uint idx = tgid * 32u + lane;
+    bool valid = idx < p.len;
+    float val = valid ? In[idx] : 0.0f;
+    float q = ds41_simd32_act_quant_fp8_ue8m0(val, valid);
+    if (valid) {
+        Out[idx] = q;
+    }
+}
+
+// Fused SwiGLU (`limit` clamp + SiLU + route_weight + BF16 round) + optional FP8 UE8M0 act_quant.
+kernel void tv_ds41_swiglu_actquant_fused(
+    device const float* Gate [[buffer(0)]],
+    device const float* Up [[buffer(1)]],
+    device float* ActOut [[buffer(2)]],
+    constant Ds41SwiGluParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_position_in_threadgroup]])
+{
+    uint idx = tgid * 32u + lane;
+    bool valid = idx < p.len;
+    float val = 0.0f;
+    if (valid) {
+        float g = Gate[idx];
+        float u = Up[idx];
+        if (p.limit > 0.0f) {
+            u = clamp(u, -p.limit, p.limit);
+            g = min(g, p.limit);
+        }
+        float silu = g / (1.0f + exp(-g));
+        val = ds41_bf16_round(silu * u * p.route_weight);
+    }
+    if (p.do_act_quant != 0u) {
+        float q = ds41_simd32_act_quant_fp8_ue8m0(val, valid);
+        if (valid) {
+            ActOut[idx] = q;
+        }
+    } else if (valid) {
+        ActOut[idx] = val;
+    }
+}
+
+// Sums `n_routed` expert outputs (rows 0..n_routed) in FP32, adds shared output (row n_routed),
+// and writes BF16-rounded result matching `forward_moe_token`.
+kernel void tv_ds41_moe_accum_bf16(
+    device const float* ExpertOuts [[buffer(0)]],
+    device float* Y [[buffer(1)]],
+    constant Ds41MoeAccumParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid >= p.dim) {
+        return;
+    }
+    float acc = 0.0f;
+    for (uint e = 0u; e < p.n_routed; ++e) {
+        acc += ExpertOuts[ulong(e) * ulong(p.dim) + ulong(gid)];
+    }
+    float shared_v = ExpertOuts[ulong(p.n_routed) * ulong(p.dim) + ulong(gid)];
+    Y[gid] = ds41_bf16_round(acc + shared_v);
+}
+
+// Single-threadgroup (256 threads) RMSNorm + BF16 rounding (for fused `wq_a -> q_norm -> wq_b`).
+kernel void tv_ds41_rmsnorm_bf16(
+    device const float* In [[buffer(0)]],
+    device const float* Weight [[buffer(1)]],
+    device float* Out [[buffer(2)]],
+    constant Ds41RmsNormParams& p [[buffer(3)]],
+    uint tid [[thread_position_in_threadgroup]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_gid [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup float smem[8];
+    float local_sq = 0.0f;
+    for (uint i = tid; i < p.len; i += 256u) {
+        float v = In[i];
+        local_sq = fma(v, v, local_sq);
+    }
+    float sg_sq = simd_sum(local_sq);
+    if (simd_lane == 0u) {
+        smem[simd_gid] = sg_sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float total_sq = 0.0f;
+    if (simd_gid == 0u) {
+        float lane_v = (simd_lane < 8u) ? smem[simd_lane] : 0.0f;
+        total_sq = simd_sum(lane_v);
+        if (simd_lane == 0u) {
+            smem[0] = rsqrt(total_sq / float(p.len) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = smem[0];
+    for (uint i = tid; i < p.len; i += 256u) {
+        Out[i] = ds41_bf16_round(In[i] * inv * Weight[i]);
+    }
+}
+
+// 1M-context packed FP4+UE8M0 Indexer K-cache scorer.
+// 1 SIMD group (32 lanes) per key slot `j`: reads `k_packed[j]` (64 B) + `k_scales[j]` (4 B) ONCE
+// into 4 float registers per lane (when `ihd == 128`), then scores all `n_ih` query heads in L1!
+kernel void tv_ds41_indexer_score_fp4(
+    device const uchar* KPacked [[buffer(0)]],
+    device const uchar* KScales [[buffer(1)]],
+    device const float* Q [[buffer(2)]],
+    device const float* WProj [[buffer(3)]],
+    device float* Scores [[buffer(4)]],
+    constant Ds41IndexerParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 tptg [[thread_position_in_threadgroup]])
+{
+    uint lane = tptg.x;
+    uint j = tgid.x * 4u + tptg.y;
+    if (j >= p.avail_k) {
+        return;
+    }
+    if (j >= p.q_comp_len) {
+        if (lane == 0u) {
+            Scores[j] = -INFINITY;
+        }
+        return;
+    }
+    uint packed_row = p.ihd >> 1u;
+    uint scale_row = (p.ihd + 31u) >> 5u;
+    device const uchar* kp = KPacked + ulong(j) * ulong(packed_row);
+    device const uchar* ks = KScales + ulong(j) * ulong(scale_row);
+
+    if (p.ihd == 128u) {
+        // 32 lanes x 4 elements = 128 elements; 8 lanes per 32-element UE8M0 scale block!
+        uint blk = lane >> 3u;
+        float sc = ds41_ue8m0_to_f32(ks[blk]);
+        uint byte_off = lane << 1u;
+        uchar b0 = kp[byte_off];
+        uchar b1 = kp[byte_off + 1u];
+        float4 k4 = float4(
+            ds41_bf16_round(DS41_FP4_LUT[b0 & 0x0Fu] * sc),
+            ds41_bf16_round(DS41_FP4_LUT[(b0 >> 4u) & 0x0Fu] * sc),
+            ds41_bf16_round(DS41_FP4_LUT[b1 & 0x0Fu] * sc),
+            ds41_bf16_round(DS41_FP4_LUT[(b1 >> 4u) & 0x0Fu] * sc));
+        uint col = lane << 2u;
+        float total = 0.0f;
+        for (uint h = 0u; h < p.n_ih; ++h) {
+            float4 q4 = *reinterpret_cast<device const float4*>(Q + ulong(h) * 128ul + ulong(col));
+            float d = simd_sum(dot(q4, k4));
+            if (lane == 0u && d > 0.0f) {
+                total += d * WProj[h];
+            }
+        }
+        if (lane == 0u) {
+            Scores[j] = total;
+        }
+    } else {
+        float total = 0.0f;
+        for (uint h = 0u; h < p.n_ih; ++h) {
+            device const float* q_h = Q + ulong(h) * ulong(p.ihd);
+            float partial = 0.0f;
+            for (uint d = lane; d < p.ihd; d += 32u) {
+                float sc = ds41_ue8m0_to_f32(ks[d >> 5u]);
+                uchar pb = kp[d >> 1u];
+                uint nib = ((d & 1u) == 0u) ? (pb & 0x0Fu) : ((pb >> 4u) & 0x0Fu);
+                float kv = ds41_bf16_round(DS41_FP4_LUT[nib] * sc);
+                partial = fma(q_h[d], kv, partial);
+            }
+            float dot_h = simd_sum(partial);
+            if (lane == 0u && dot_h > 0.0f) {
+                total += dot_h * WProj[h];
+            }
+        }
+        if (lane == 0u) {
+            Scores[j] = total;
+        }
     }
 }
 "#;
+
+/// Borrowed reference to a resident linear weight matrix stored in [`Ds41SharedBuffer`].
+#[derive(Clone, Copy)]
+pub enum Ds41ResidentLinearRef<'a> {
+    Fp8Block32 {
+        weights: &'a Ds41SharedBuffer,
+        scales: &'a Ds41SharedBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Mxfp4 {
+        packed: &'a Ds41SharedBuffer,
+        scales: &'a Ds41SharedBuffer,
+        rows: usize,
+        cols: usize,
+    },
+    Bf16 {
+        data: &'a Ds41SharedBuffer,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl Ds41ResidentLinearRef<'_> {
+    #[must_use]
+    pub const fn rows(&self) -> usize {
+        match self {
+            Self::Fp8Block32 { rows, .. } | Self::Mxfp4 { rows, .. } | Self::Bf16 { rows, .. } => {
+                *rows
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn cols(&self) -> usize {
+        match self {
+            Self::Fp8Block32 { cols, .. } | Self::Mxfp4 { cols, .. } | Self::Bf16 { cols, .. } => {
+                *cols
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn needs_fp8_act_quant(&self) -> bool {
+        matches!(self, Self::Fp8Block32 { .. } | Self::Mxfp4 { .. })
+    }
+}
+
+/// Borrowed reference to one MoE expert (`w1`, `w2`, `w3`) + routing weight for fused GPU batching.
+#[derive(Clone, Copy)]
+pub struct Ds41ResidentExpertRef<'a> {
+    pub w1: Ds41ResidentLinearRef<'a>,
+    pub w2: Ds41ResidentLinearRef<'a>,
+    pub w3: Ds41ResidentLinearRef<'a>,
+    pub route_weight: f32,
+}
 
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[allow(unsafe_code)]
 mod imp {
     use core::ffi::c_void;
+    use std::sync::{Mutex, OnceLock};
 
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2_metal::{
         MTLBuffer, MTLCommandBuffer, MTLCommandQueue, MTLComputePipelineState,
-        MTLCreateSystemDefaultDevice, MTLDevice,
+        MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
     };
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    use super::MSL_DS41_REAL_GEMV_SOURCE;
+    use super::{Ds41ResidentExpertRef, Ds41ResidentLinearRef, MSL_DS41_REAL_GEMV_SOURCE};
     use crate::metal_gpu_exec::imp::{
         MtlSize, alloc_shared_buffer, check_command_buffer_status, compile_library,
         create_shared_f32_buffer, create_shared_u8_buffer, create_shared_u16_buffer,
@@ -180,7 +698,7 @@ mod imp {
         rows: u32,
         cols: u32,
         scale_cols: u32,
-        _pad: u32,
+        round_bf16: u32,
     }
 
     #[repr(C)]
@@ -190,6 +708,10 @@ mod imp {
         cols: u32,
         packed_cols: u32,
         scale_cols: u32,
+        round_bf16: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
     }
 
     #[repr(C)]
@@ -197,61 +719,1338 @@ mod imp {
     struct Ds41Bf16Params {
         rows: u32,
         cols: u32,
+        round_bf16: u32,
+        _pad: u32,
     }
 
-    struct CachedDs41MetalState {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41WoAFp8Params {
+        o_groups: u32,
+        o_rank: u32,
+        group_in: u32,
+        scale_cols: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41WoABf16Params {
+        o_groups: u32,
+        o_rank: u32,
+        group_in: u32,
+        _pad: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41ActQuantParams {
+        len: u32,
+        _pad0: u32,
+        _pad1: u32,
+        _pad2: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41SwiGluParams {
+        len: u32,
+        limit: f32,
+        route_weight: f32,
+        do_act_quant: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41MoeAccumParams {
+        dim: u32,
+        n_routed: u32,
+        _pad0: u32,
+        _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41RmsNormParams {
+        len: u32,
+        eps: f32,
+        _pad0: u32,
+        _pad1: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Ds41IndexerParams {
+        avail_k: u32,
+        q_comp_len: u32,
+        n_ih: u32,
+        ihd: u32,
+    }
+
+    struct ScratchSlot {
+        buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+        cap_bytes: usize,
+    }
+
+    impl ScratchSlot {
+        fn ensure(
+            slot: &mut Option<Self>,
+            device: &ProtocolObject<dyn MTLDevice>,
+            needed_bytes: usize,
+        ) -> CoreResult<()> {
+            let need = needed_bytes.max(16);
+            let realloc = slot.as_ref().is_none_or(|s| s.cap_bytes < need);
+            if realloc {
+                let cap = need.next_power_of_two().max(4096);
+                let buf = alloc_shared_buffer(device, cap)?;
+                *slot = Some(Self {
+                    buf,
+                    cap_bytes: cap,
+                });
+            }
+            Ok(())
+        }
+    }
+
+    struct Ds41MetalScratch {
+        x: Option<ScratchSlot>,
+        x_q: Option<ScratchSlot>,
+        y: Option<ScratchSlot>,
+        y2: Option<ScratchSlot>,
+        mid: Option<ScratchSlot>,
+        mid_q: Option<ScratchSlot>,
+        q_norm_w: Option<ScratchSlot>,
+        q_out: Option<ScratchSlot>,
+        moe_gate: Option<ScratchSlot>,
+        moe_up: Option<ScratchSlot>,
+        moe_act: Option<ScratchSlot>,
+        moe_outs: Option<ScratchSlot>,
+        idx_q: Option<ScratchSlot>,
+        idx_w: Option<ScratchSlot>,
+        idx_scores: Option<ScratchSlot>,
+    }
+
+    impl Ds41MetalScratch {
+        const fn new() -> Self {
+            Self {
+                x: None,
+                x_q: None,
+                y: None,
+                y2: None,
+                mid: None,
+                mid_q: None,
+                q_norm_w: None,
+                q_out: None,
+                moe_gate: None,
+                moe_up: None,
+                moe_act: None,
+                moe_outs: None,
+                idx_q: None,
+                idx_w: None,
+                idx_scores: None,
+            }
+        }
+    }
+
+    struct Ds41MetalRuntime {
         device: Retained<ProtocolObject<dyn MTLDevice>>,
         queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
         pso_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_mxfp4: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
         pso_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_wo_a_fp8: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_wo_a_bf16: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_act_quant: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_swiglu_aq: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_moe_accum: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_rmsnorm: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        pso_indexer: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+        scratch: Mutex<Ds41MetalScratch>,
     }
 
-    thread_local! {
-        static DS41_METAL_STATE: std::cell::RefCell<Option<CachedDs41MetalState>> =
-            const { std::cell::RefCell::new(None) };
-    }
+    // SAFETY: Apple Metal `MTLDevice`, `MTLCommandQueue`, and immutable `MTLComputePipelineState`
+    // objects are thread-safe by Apple Metal specification; mutable scratch buffers are guarded
+    // by `Mutex<Ds41MetalScratch>`.
+    unsafe impl Send for Ds41MetalRuntime {}
+    unsafe impl Sync for Ds41MetalRuntime {}
 
-    fn with_ds41_state<T>(f: impl FnOnce(&CachedDs41MetalState) -> CoreResult<T>) -> CoreResult<T> {
-        DS41_METAL_STATE.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_none() {
-                let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
-                    CoreError::quant(
-                        QuantErrorCode::KernelUnsupported,
-                        "gpu_ds41_metal",
-                        "no Apple Metal GPU device available",
-                    )
-                })?;
-                let queue = device.newCommandQueue().ok_or_else(|| {
-                    CoreError::quant(
-                        QuantErrorCode::KernelUnsupported,
-                        "gpu_ds41_metal",
-                        "failed creating MTLCommandQueue",
-                    )
-                })?;
-                let lib = compile_library(&device, MSL_DS41_REAL_GEMV_SOURCE)?;
-                let pso_fp8 = pipeline_from_library(&device, &lib, "tv_ds41_fp8_32x32_gemv")?;
-                let pso_mxfp4 = pipeline_from_library(&device, &lib, "tv_ds41_mxfp4_gemv")?;
-                let pso_bf16 = pipeline_from_library(&device, &lib, "tv_ds41_bf16_gemv")?;
-                *slot = Some(CachedDs41MetalState {
-                    device,
-                    queue,
-                    pso_fp8,
-                    pso_mxfp4,
-                    pso_bf16,
-                });
-            }
-            let st = slot.as_ref().ok_or_else(|| {
-                CoreError::quant(
-                    QuantErrorCode::KernelUnsupported,
-                    "gpu_ds41_metal",
-                    "uninitialized DS4.1 Metal state",
-                )
-            })?;
-            f(st)
+    static DS41_METAL_RUNTIME: OnceLock<Result<Ds41MetalRuntime, String>> = OnceLock::new();
+
+    fn ds41_runtime() -> CoreResult<&'static Ds41MetalRuntime> {
+        let res = DS41_METAL_RUNTIME.get_or_init(|| {
+            let device = MTLCreateSystemDefaultDevice()
+                .ok_or_else(|| "no Apple Metal GPU device available".to_string())?;
+            let queue = device
+                .newCommandQueue()
+                .ok_or_else(|| "failed creating MTLCommandQueue".to_string())?;
+            let lib =
+                compile_library(&device, MSL_DS41_REAL_GEMV_SOURCE).map_err(|e| e.to_string())?;
+            let pso_fp8 = pipeline_from_library(&device, &lib, "tv_ds41_fp8_32x32_gemv")
+                .map_err(|e| e.to_string())?;
+            let pso_mxfp4 = pipeline_from_library(&device, &lib, "tv_ds41_mxfp4_gemv")
+                .map_err(|e| e.to_string())?;
+            let pso_bf16 = pipeline_from_library(&device, &lib, "tv_ds41_bf16_gemv")
+                .map_err(|e| e.to_string())?;
+            let pso_wo_a_fp8 =
+                pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_fp8_gemv")
+                    .map_err(|e| e.to_string())?;
+            let pso_wo_a_bf16 =
+                pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_bf16_gemv")
+                    .map_err(|e| e.to_string())?;
+            let pso_act_quant = pipeline_from_library(&device, &lib, "tv_ds41_act_quant_fp8_ue8m0")
+                .map_err(|e| e.to_string())?;
+            let pso_swiglu_aq =
+                pipeline_from_library(&device, &lib, "tv_ds41_swiglu_actquant_fused")
+                    .map_err(|e| e.to_string())?;
+            let pso_moe_accum = pipeline_from_library(&device, &lib, "tv_ds41_moe_accum_bf16")
+                .map_err(|e| e.to_string())?;
+            let pso_rmsnorm = pipeline_from_library(&device, &lib, "tv_ds41_rmsnorm_bf16")
+                .map_err(|e| e.to_string())?;
+            let pso_indexer = pipeline_from_library(&device, &lib, "tv_ds41_indexer_score_fp4")
+                .map_err(|e| e.to_string())?;
+            Ok(Ds41MetalRuntime {
+                device,
+                queue,
+                pso_fp8,
+                pso_mxfp4,
+                pso_bf16,
+                pso_wo_a_fp8,
+                pso_wo_a_bf16,
+                pso_act_quant,
+                pso_swiglu_aq,
+                pso_moe_accum,
+                pso_rmsnorm,
+                pso_indexer,
+                scratch: Mutex::new(Ds41MetalScratch::new()),
+            })
+        });
+        res.as_ref().map_err(|msg| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "ds41_metal_runtime",
+                msg.clone(),
+            )
         })
     }
+
+    /// Zero-copy UMA shared weight buffer backed by a single `MTLBuffer` on Apple Metal.
+    pub struct Ds41SharedBuffer {
+        buf: Retained<ProtocolObject<dyn MTLBuffer>>,
+        byte_len: usize,
+    }
+
+    // SAFETY: `MTLBuffer` (`StorageModeShared`) is reference-counted and safe to share read-only
+    // across CPU threads and GPU command queues; mutation requires `&mut self`.
+    unsafe impl Send for Ds41SharedBuffer {}
+    unsafe impl Sync for Ds41SharedBuffer {}
+
+    impl core::fmt::Debug for Ds41SharedBuffer {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Ds41SharedBuffer")
+                .field("byte_len", &self.byte_len)
+                .field("metal", &true)
+                .finish()
+        }
+    }
+
+    impl Clone for Ds41SharedBuffer {
+        fn clone(&self) -> Self {
+            Self::from_bytes(self.as_bytes()).unwrap_or_else(|_| {
+                let rt = ds41_runtime().ok();
+                if let Some(rt) = rt
+                    && let Ok(buf) = alloc_shared_buffer(&rt.device, self.byte_len.max(16))
+                {
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            self.as_bytes().as_ptr(),
+                            buf.contents().as_ptr().cast::<u8>(),
+                            self.byte_len,
+                        );
+                    }
+                    return Self {
+                        buf,
+                        byte_len: self.byte_len,
+                    };
+                }
+                Self {
+                    buf: self.buf.clone(),
+                    byte_len: self.byte_len,
+                }
+            })
+        }
+    }
+
+    impl Ds41SharedBuffer {
+        /// Allocates a single zeroed page-aligned UMA `MTLBuffer` of `byte_len` bytes.
+        pub fn alloc_zeroed(byte_len: usize) -> CoreResult<Self> {
+            let rt = ds41_runtime()?;
+            let alloc_len = byte_len.max(16);
+            let buf = rt
+                .device
+                .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
+                .ok_or_else(|| {
+                    CoreError::quant(
+                        QuantErrorCode::KernelUnsupported,
+                        "Ds41SharedBuffer::alloc_zeroed",
+                        format!("failed allocating shared MTLBuffer of {alloc_len} bytes"),
+                    )
+                })?;
+            Ok(Self { buf, byte_len })
+        }
+
+        /// Allocates a UMA `MTLBuffer` and copies `bytes` into it once.
+        pub fn from_bytes(bytes: &[u8]) -> CoreResult<Self> {
+            let mut sb = Self::alloc_zeroed(bytes.len())?;
+            if !bytes.is_empty() {
+                sb.as_bytes_mut().copy_from_slice(bytes);
+            }
+            Ok(sb)
+        }
+
+        /// Allocates a UMA `MTLBuffer` from a `u16` slice (native little-endian BF16).
+        pub fn from_u16_slice(data: &[u16]) -> CoreResult<Self> {
+            let byte_len = data.len().saturating_mul(2);
+            let mut sb = Self::alloc_zeroed(byte_len)?;
+            if !data.is_empty() {
+                let dst = sb.as_bytes_mut();
+                for (i, &w) in data.iter().enumerate() {
+                    let le = w.to_le_bytes();
+                    dst[i * 2] = le[0];
+                    dst[i * 2 + 1] = le[1];
+                }
+            }
+            Ok(sb)
+        }
+
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.byte_len
+        }
+
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.byte_len == 0
+        }
+
+        #[must_use]
+        pub const fn is_metal_backed(&self) -> bool {
+            true
+        }
+
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            if self.byte_len == 0 {
+                return &[];
+            }
+            // SAFETY: `self.buf` was allocated with `>= self.byte_len` bytes in StorageModeShared.
+            unsafe {
+                core::slice::from_raw_parts(
+                    self.buf.contents().as_ptr().cast::<u8>(),
+                    self.byte_len,
+                )
+            }
+        }
+
+        #[must_use]
+        pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+            if self.byte_len == 0 {
+                return &mut [];
+            }
+            // SAFETY: Exclusive `&mut self` guarantees no concurrent CPU or GPU reader.
+            unsafe {
+                core::slice::from_raw_parts_mut(
+                    self.buf.contents().as_ptr().cast::<u8>(),
+                    self.byte_len,
+                )
+            }
+        }
+
+        #[must_use]
+        pub fn as_u16_slice(&self) -> &[u16] {
+            let n = self.byte_len / 2;
+            if n == 0 {
+                return &[];
+            }
+            // SAFETY: `MTLBuffer::contents()` is page-aligned (>= 4096 B, hence 2-byte aligned)
+            // and Apple Silicon is little-endian.
+            unsafe { core::slice::from_raw_parts(self.buf.contents().as_ptr().cast::<u16>(), n) }
+        }
+
+        #[inline]
+        fn mtl_buf(&self) -> &ProtocolObject<dyn MTLBuffer> {
+            &self.buf
+        }
+    }
+
+    #[inline]
+    unsafe fn write_f32_to_buf(buf: &ProtocolObject<dyn MTLBuffer>, src: &[f32]) {
+        if !src.is_empty() {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    buf.contents().as_ptr().cast::<f32>(),
+                    src.len(),
+                );
+            }
+        }
+    }
+
+    #[inline]
+    unsafe fn read_f32_from_buf(buf: &ProtocolObject<dyn MTLBuffer>, len: usize) -> Vec<f32> {
+        let mut out = vec![0.0_f32; len];
+        if len > 0 {
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    buf.contents().as_ptr().cast::<f32>(),
+                    out.as_mut_ptr(),
+                    len,
+                );
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_linear_dispatch(
+        enc: &AnyObject,
+        rt: &Ds41MetalRuntime,
+        w: Ds41ResidentLinearRef<'_>,
+        x_buf: &ProtocolObject<dyn MTLBuffer>,
+        x_off: usize,
+        y_buf: &ProtocolObject<dyn MTLBuffer>,
+        y_off: usize,
+        round_bf16: bool,
+    ) {
+        let rb = u32::from(round_bf16);
+        let x_obj: &AnyObject = unsafe { &*(core::ptr::from_ref(x_buf).cast::<AnyObject>()) };
+        let y_obj: &AnyObject = unsafe { &*(core::ptr::from_ref(y_buf).cast::<AnyObject>()) };
+        match w {
+            Ds41ResidentLinearRef::Fp8Block32 {
+                weights,
+                scales,
+                rows,
+                cols,
+            } => {
+                let pso_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(&*rt.pso_fp8).cast::<AnyObject>()) };
+                let w_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(weights.mtl_buf()).cast::<AnyObject>()) };
+                let s_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>()) };
+                let params = Ds41Fp8Params {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    scale_cols: cols.div_ceil(32) as u32,
+                    round_bf16: rb,
+                };
+                let grid = MtlSize {
+                    width: rows.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg = MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                };
+                unsafe {
+                    let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![
+                        enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41Fp8Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                }
+            }
+            Ds41ResidentLinearRef::Mxfp4 {
+                packed,
+                scales,
+                rows,
+                cols,
+            } => {
+                let pso_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(&*rt.pso_mxfp4).cast::<AnyObject>()) };
+                let w_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(packed.mtl_buf()).cast::<AnyObject>()) };
+                let s_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>()) };
+                let params = Ds41Mxfp4Params {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    packed_cols: (cols / 2) as u32,
+                    scale_cols: cols.div_ceil(32) as u32,
+                    round_bf16: rb,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let grid = MtlSize {
+                    width: rows.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg = MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                };
+                unsafe {
+                    let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![
+                        enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41Mxfp4Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                }
+            }
+            Ds41ResidentLinearRef::Bf16 { data, rows, cols } => {
+                let pso_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(&*rt.pso_bf16).cast::<AnyObject>()) };
+                let w_obj: &AnyObject =
+                    unsafe { &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>()) };
+                let params = Ds41Bf16Params {
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    round_bf16: rb,
+                    _pad: 0,
+                };
+                let grid = MtlSize {
+                    width: rows.div_ceil(4),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg = MtlSize {
+                    width: 32,
+                    height: 4,
+                    depth: 1,
+                };
+                unsafe {
+                    let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 2usize];
+                    let _: () = msg_send![
+                        enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41Bf16Params>(),
+                        atIndex: 3usize
+                    ];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                }
+            }
+        }
+    }
+
+    unsafe fn encode_act_quant_dispatch(
+        enc: &AnyObject,
+        rt: &Ds41MetalRuntime,
+        in_buf: &ProtocolObject<dyn MTLBuffer>,
+        in_off: usize,
+        out_buf: &ProtocolObject<dyn MTLBuffer>,
+        out_off: usize,
+        len: usize,
+    ) {
+        let pso_obj: &AnyObject =
+            unsafe { &*(core::ptr::from_ref(&*rt.pso_act_quant).cast::<AnyObject>()) };
+        let in_obj: &AnyObject = unsafe { &*(core::ptr::from_ref(in_buf).cast::<AnyObject>()) };
+        let out_obj: &AnyObject = unsafe { &*(core::ptr::from_ref(out_buf).cast::<AnyObject>()) };
+        let params = Ds41ActQuantParams {
+            len: len as u32,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        let grid = MtlSize {
+            width: len.div_ceil(32),
+            height: 1,
+            depth: 1,
+        };
+        let tg = MtlSize {
+            width: 32,
+            height: 1,
+            depth: 1,
+        };
+        unsafe {
+            let _: () = msg_send![enc, setComputePipelineState: pso_obj];
+            let _: () = msg_send![enc, setBuffer: in_obj, offset: in_off, atIndex: 0usize];
+            let _: () = msg_send![enc, setBuffer: out_obj, offset: out_off, atIndex: 1usize];
+            let _: () = msg_send![
+                enc,
+                setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                length: core::mem::size_of::<Ds41ActQuantParams>(),
+                atIndex: 2usize
+            ];
+            let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+        }
+    }
+
+    /// Returns Apple Metal `recommendedMaxWorkingSetSize` in bytes if a Metal device is present.
+    #[must_use]
+    pub fn gpu_ds41_recommended_working_set_bytes() -> Option<usize> {
+        let rt = ds41_runtime().ok()?;
+        let bytes = rt.device.recommendedMaxWorkingSetSize();
+        usize::try_from(bytes).ok()
+    }
+
+    /// Executes a single resident zero-copy GEMV on Apple Metal GPU using reusable scratch buffers.
+    pub fn gpu_ds41_resident_gemv(
+        w: Ds41ResidentLinearRef<'_>,
+        x: &[f32],
+        round_bf16: bool,
+    ) -> CoreResult<Vec<f32>> {
+        let rows = w.rows();
+        let cols = w.cols();
+        if rows == 0 || cols == 0 || x.len() != cols {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_gemv",
+                "resident GEMV shape mismatch",
+            ));
+        }
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_gemv",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        let x_bytes = cols * 4;
+        let y_bytes = rows * 4;
+        ScratchSlot::ensure(&mut sc.x, &rt.device, x_bytes)?;
+        ScratchSlot::ensure(&mut sc.x_q, &rt.device, x_bytes)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, y_bytes)?;
+        let x_buf = &*sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+        let x_q_buf = &*sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let y_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+
+        unsafe { write_f32_to_buf(x_buf, x) };
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_gemv",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+            let active_x = if w.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, x_buf, 0, x_q_buf, 0, cols);
+                x_q_buf
+            } else {
+                x_buf
+            };
+            encode_linear_dispatch(&enc, rt, w, active_x, 0, y_buf, 0, round_bf16);
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { read_f32_from_buf(y_buf, rows) })
+    }
+
+    /// Executes two independent resident projections sharing the same input `x` (e.g. `wq_a` + `wkv`)
+    /// inside ONE single `MTLCommandBuffer`, quantizing `x` once on GPU.
+    pub fn gpu_ds41_resident_gemv_pair(
+        w1: Ds41ResidentLinearRef<'_>,
+        w2: Ds41ResidentLinearRef<'_>,
+        x: &[f32],
+        round_bf16: bool,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        let cols = x.len();
+        if w1.cols() != cols || w2.cols() != cols || cols == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_gemv_pair",
+                "resident GEMV pair shape mismatch",
+            ));
+        }
+        let r1 = w1.rows();
+        let r2 = w2.rows();
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_gemv_pair",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        ScratchSlot::ensure(&mut sc.x, &rt.device, cols * 4)?;
+        ScratchSlot::ensure(&mut sc.x_q, &rt.device, cols * 4)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, r1 * 4)?;
+        ScratchSlot::ensure(&mut sc.y2, &rt.device, r2 * 4)?;
+        let x_buf = &*sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+        let x_q_buf = &*sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let y1_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+        let y2_buf = &*sc.y2.as_ref().ok_or(CoreError::InvalidLayout("y2"))?.buf;
+
+        unsafe { write_f32_to_buf(x_buf, x) };
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_gemv_pair",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+            if w1.needs_fp8_act_quant() || w2.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, x_buf, 0, x_q_buf, 0, cols);
+            }
+            let x1 = if w1.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            let x2 = if w2.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            encode_linear_dispatch(&enc, rt, w1, x1, 0, y1_buf, 0, round_bf16);
+            encode_linear_dispatch(&enc, rt, w2, x2, 0, y2_buf, 0, round_bf16);
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { (read_f32_from_buf(y1_buf, r1), read_f32_from_buf(y2_buf, r2)) })
+    }
+
+    /// Executes `act_quant(x) -> (wq_a, wkv) -> rmsnorm(q_norm) -> [act_quant] -> wq_b` in
+    /// **ONE SINGLE `MTLCommandBuffer`**, returning `(qr, q_flat, kv_raw)`!
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn gpu_ds41_resident_qkv_fused(
+        wq_a: Ds41ResidentLinearRef<'_>,
+        q_norm: &[f32],
+        rms_eps: f64,
+        wq_b: Ds41ResidentLinearRef<'_>,
+        wkv: Ds41ResidentLinearRef<'_>,
+        x: &[f32],
+    ) -> CoreResult<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        let cols = x.len();
+        let q_rank = wq_a.rows();
+        let q_out_len = wq_b.rows();
+        let kv_len = wkv.rows();
+        if cols == 0
+            || wq_a.cols() != cols
+            || wkv.cols() != cols
+            || q_norm.len() != q_rank
+            || wq_b.cols() != q_rank
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_qkv_fused",
+                "QKV fused shape mismatch",
+            ));
+        }
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_qkv_fused",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        ScratchSlot::ensure(&mut sc.x, &rt.device, cols * 4)?;
+        ScratchSlot::ensure(&mut sc.x_q, &rt.device, cols * 4)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, q_rank * 4)?;
+        ScratchSlot::ensure(&mut sc.y2, &rt.device, kv_len * 4)?;
+        ScratchSlot::ensure(&mut sc.q_norm_w, &rt.device, q_rank * 4)?;
+        ScratchSlot::ensure(&mut sc.mid, &rt.device, q_rank * 4)?;
+        ScratchSlot::ensure(&mut sc.mid_q, &rt.device, q_rank * 4)?;
+        ScratchSlot::ensure(&mut sc.q_out, &rt.device, q_out_len * 4)?;
+
+        let x_buf = &*sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+        let x_q_buf = &*sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let qr_raw_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+        let kv_raw_buf = &*sc.y2.as_ref().ok_or(CoreError::InvalidLayout("y2"))?.buf;
+        let qn_buf = &*sc
+            .q_norm_w
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("q_norm_w"))?
+            .buf;
+        let qr_buf = &*sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
+        let qr_q_buf = &*sc
+            .mid_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid_q"))?
+            .buf;
+        let q_out_buf = &*sc
+            .q_out
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("q_out"))?
+            .buf;
+
+        unsafe {
+            write_f32_to_buf(x_buf, x);
+            write_f32_to_buf(qn_buf, q_norm);
+        }
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_qkv_fused",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+
+            if wq_a.needs_fp8_act_quant() || wkv.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, x_buf, 0, x_q_buf, 0, cols);
+            }
+            let x_a = if wq_a.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            let x_kv = if wkv.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            encode_linear_dispatch(&enc, rt, wq_a, x_a, 0, qr_raw_buf, 0, true);
+            encode_linear_dispatch(&enc, rt, wkv, x_kv, 0, kv_raw_buf, 0, true);
+
+            let pso_rms: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
+            let in_obj: &AnyObject = &*(core::ptr::from_ref(qr_raw_buf).cast::<AnyObject>());
+            let w_obj: &AnyObject = &*(core::ptr::from_ref(qn_buf).cast::<AnyObject>());
+            let out_obj: &AnyObject = &*(core::ptr::from_ref(qr_buf).cast::<AnyObject>());
+            let rms_params = Ds41RmsNormParams {
+                len: q_rank as u32,
+                eps: rms_eps as f32,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let grid_rms = MtlSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+            let tg_rms = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let _: () = msg_send![&*enc, setComputePipelineState: pso_rms];
+            let _: () = msg_send![&*enc, setBuffer: in_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 1usize];
+            let _: () = msg_send![&*enc, setBuffer: out_obj, offset: 0usize, atIndex: 2usize];
+            let _: () = msg_send![
+                &*enc,
+                setBytes: core::ptr::from_ref(&rms_params).cast::<c_void>(),
+                length: core::mem::size_of::<Ds41RmsNormParams>(),
+                atIndex: 3usize
+            ];
+            let _: () =
+                msg_send![&*enc, dispatchThreadgroups: grid_rms, threadsPerThreadgroup: tg_rms];
+
+            let x_b = if wq_b.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, qr_buf, 0, qr_q_buf, 0, q_rank);
+                qr_q_buf
+            } else {
+                qr_buf
+            };
+            encode_linear_dispatch(&enc, rt, wq_b, x_b, 0, q_out_buf, 0, true);
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe {
+            (
+                read_f32_from_buf(qr_buf, q_rank),
+                read_f32_from_buf(q_out_buf, q_out_len),
+                read_f32_from_buf(kv_raw_buf, kv_len),
+            )
+        })
+    }
+
+    /// Executes `act_quant(o_flat) -> grouped wo_a -> [act_quant] -> wo_b` in ONE single
+    /// `MTLCommandBuffer` directly from resident UMA buffers.
+    pub fn gpu_ds41_resident_wo_ab(
+        wo_a: Ds41ResidentLinearRef<'_>,
+        o_groups: usize,
+        o_rank: usize,
+        group_in: usize,
+        wo_b: Ds41ResidentLinearRef<'_>,
+        o_flat_raw: &[f32],
+    ) -> CoreResult<Vec<f32>> {
+        let mid_len = o_groups.saturating_mul(o_rank);
+        let in_len = o_groups.saturating_mul(group_in);
+        let out_len = wo_b.rows();
+        if o_flat_raw.len() != in_len || wo_b.cols() != mid_len || mid_len == 0 || out_len == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_wo_ab",
+                "wo_a/wo_b shape mismatch",
+            ));
+        }
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_wo_ab",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        ScratchSlot::ensure(&mut sc.x, &rt.device, in_len * 4)?;
+        ScratchSlot::ensure(&mut sc.x_q, &rt.device, in_len * 4)?;
+        ScratchSlot::ensure(&mut sc.mid, &rt.device, mid_len * 4)?;
+        ScratchSlot::ensure(&mut sc.mid_q, &rt.device, mid_len * 4)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, out_len * 4)?;
+
+        let x_buf = &*sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+        let x_q_buf = &*sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let mid_buf = &*sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
+        let mid_q_buf = &*sc
+            .mid_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid_q"))?
+            .buf;
+        let y_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+
+        unsafe { write_f32_to_buf(x_buf, o_flat_raw) };
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_wo_ab",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+
+            // 1. Dynamic FP8 UE8M0 act_quant on `o_flat` (matches `model.py` L783).
+            encode_act_quant_dispatch(&enc, rt, x_buf, 0, x_q_buf, 0, in_len);
+
+            // 2. Block-diagonal `wo_a` (`[o_groups * o_rank, group_in]`, BF16-rounded output).
+            let x_q_obj: &AnyObject = &*(core::ptr::from_ref(x_q_buf).cast::<AnyObject>());
+            let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
+            let grid_a = MtlSize {
+                width: mid_len.div_ceil(4),
+                height: 1,
+                depth: 1,
+            };
+            let tg_a = MtlSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            };
+            match wo_a {
+                Ds41ResidentLinearRef::Fp8Block32 {
+                    weights, scales, ..
+                } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_fp8).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(weights.mtl_buf()).cast::<AnyObject>());
+                    let s_obj: &AnyObject =
+                        &*(core::ptr::from_ref(scales.mtl_buf()).cast::<AnyObject>());
+                    let params = Ds41WoAFp8Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        scale_cols: group_in.div_ceil(32) as u32,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoAFp8Params>(),
+                        atIndex: 4usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
+                Ds41ResidentLinearRef::Bf16 { data, .. } => {
+                    let pso_obj: &AnyObject =
+                        &*(core::ptr::from_ref(&*rt.pso_wo_a_bf16).cast::<AnyObject>());
+                    let w_obj: &AnyObject =
+                        &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
+                    let params = Ds41WoABf16Params {
+                        o_groups: o_groups as u32,
+                        o_rank: o_rank as u32,
+                        group_in: group_in as u32,
+                        _pad: 0,
+                    };
+                    let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+                    let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () =
+                        msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () = msg_send![
+                        &*enc,
+                        setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                        length: core::mem::size_of::<Ds41WoABf16Params>(),
+                        atIndex: 3usize
+                    ];
+                    let _: () =
+                        msg_send![&*enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                }
+                Ds41ResidentLinearRef::Mxfp4 { .. } => {
+                    let _: () = msg_send![&*enc, endEncoding];
+                    return Err(CoreError::quant(
+                        QuantErrorCode::UnknownFormat,
+                        "gpu_ds41_resident_wo_ab",
+                        "MXFP4 wo_a not supported",
+                    ));
+                }
+            }
+
+            // 3. Optional act_quant + `wo_b` projection (BF16-rounded output).
+            let active_mid = if wo_b.needs_fp8_act_quant() {
+                encode_act_quant_dispatch(&enc, rt, mid_buf, 0, mid_q_buf, 0, mid_len);
+                mid_q_buf
+            } else {
+                mid_buf
+            };
+            encode_linear_dispatch(&enc, rt, wo_b, active_mid, 0, y_buf, 0, true);
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { read_f32_from_buf(y_buf, out_len) })
+    }
+
+    /// Executes ALL top-k routed experts AND the shared expert (`21` GEMVs + `7` fused
+    /// SwiGLU/act_quant kernels + final BF16 accumulate) in **ONE SINGLE `MTLCommandBuffer`**!
+    pub fn gpu_ds41_resident_moe_fused(
+        x_raw: &[f32],
+        routed: &[Ds41ResidentExpertRef<'_>],
+        shared: Ds41ResidentExpertRef<'_>,
+        swiglu_limit: f32,
+    ) -> CoreResult<Vec<f32>> {
+        let dim = x_raw.len();
+        if dim == 0 || shared.w2.rows() != dim {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_moe_fused",
+                "MoE fused shape mismatch",
+            ));
+        }
+        let n_routed = routed.len();
+        let total_experts = n_routed + 1;
+        let max_inter = routed
+            .iter()
+            .map(|e| e.w1.rows())
+            .chain(core::iter::once(shared.w1.rows()))
+            .max()
+            .unwrap_or(0);
+        if max_inter == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_resident_moe_fused",
+                "empty MoE expert intermediate dimension",
+            ));
+        }
+
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_resident_moe_fused",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        let inter_stride = max_inter.next_multiple_of(64) * 4;
+        let out_stride = dim * 4;
+        ScratchSlot::ensure(&mut sc.x, &rt.device, dim * 4)?;
+        ScratchSlot::ensure(&mut sc.x_q, &rt.device, dim * 4)?;
+        ScratchSlot::ensure(&mut sc.moe_gate, &rt.device, total_experts * inter_stride)?;
+        ScratchSlot::ensure(&mut sc.moe_up, &rt.device, total_experts * inter_stride)?;
+        ScratchSlot::ensure(&mut sc.moe_act, &rt.device, total_experts * inter_stride)?;
+        ScratchSlot::ensure(&mut sc.moe_outs, &rt.device, total_experts * out_stride)?;
+        ScratchSlot::ensure(&mut sc.y, &rt.device, out_stride)?;
+
+        let x_buf = &*sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
+        let x_q_buf = &*sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let gate_buf = &*sc
+            .moe_gate
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("moe_gate"))?
+            .buf;
+        let up_buf = &*sc
+            .moe_up
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("moe_up"))?
+            .buf;
+        let act_buf = &*sc
+            .moe_act
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("moe_act"))?
+            .buf;
+        let outs_buf = &*sc
+            .moe_outs
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("moe_outs"))?
+            .buf;
+        let y_buf = &*sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
+
+        unsafe { write_f32_to_buf(x_buf, x_raw) };
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_resident_moe_fused",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+
+            // 1. Quantize `x` ONCE for all FP8/MXFP4 experts!
+            let any_needs_aq = routed
+                .iter()
+                .chain(core::iter::once(&shared))
+                .any(|e| e.w1.needs_fp8_act_quant() || e.w3.needs_fp8_act_quant());
+            if any_needs_aq {
+                encode_act_quant_dispatch(&enc, rt, x_buf, 0, x_q_buf, 0, dim);
+            }
+
+            let gate_obj: &AnyObject = &*(core::ptr::from_ref(gate_buf).cast::<AnyObject>());
+            let up_obj: &AnyObject = &*(core::ptr::from_ref(up_buf).cast::<AnyObject>());
+            let act_obj: &AnyObject = &*(core::ptr::from_ref(act_buf).cast::<AnyObject>());
+            let pso_swiglu: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_swiglu_aq).cast::<AnyObject>());
+
+            // 2. Phase 1: ALL `w1` + ALL `w3` GEMVs across routed + shared (zero intra-phase hazards!).
+            for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                let inter_off = slot_idx * inter_stride;
+                let x_for_w1 = if exp.w1.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                let x_for_w3 = if exp.w3.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_linear_dispatch(&enc, rt, exp.w1, x_for_w1, 0, gate_buf, inter_off, true);
+                encode_linear_dispatch(&enc, rt, exp.w3, x_for_w3, 0, up_buf, inter_off, true);
+            }
+
+            // 3. Phase 2: ALL fused `SwiGLU + act_quant` dispatches.
+            let _: () = msg_send![&*enc, setComputePipelineState: pso_swiglu];
+            for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                let inter_off = slot_idx * inter_stride;
+                let inter_len = exp.w1.rows();
+                let sg_params = Ds41SwiGluParams {
+                    len: inter_len as u32,
+                    limit: swiglu_limit,
+                    route_weight: exp.route_weight,
+                    do_act_quant: u32::from(exp.w2.needs_fp8_act_quant()),
+                };
+                let grid_sg = MtlSize {
+                    width: inter_len.div_ceil(32),
+                    height: 1,
+                    depth: 1,
+                };
+                let tg_sg = MtlSize {
+                    width: 32,
+                    height: 1,
+                    depth: 1,
+                };
+                let _: () =
+                    msg_send![&*enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
+                let _: () = msg_send![&*enc, setBuffer: up_obj, offset: inter_off, atIndex: 1usize];
+                let _: () =
+                    msg_send![&*enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
+                let _: () = msg_send![
+                    &*enc,
+                    setBytes: core::ptr::from_ref(&sg_params).cast::<c_void>(),
+                    length: core::mem::size_of::<Ds41SwiGluParams>(),
+                    atIndex: 3usize
+                ];
+                let _: () =
+                    msg_send![&*enc, dispatchThreadgroups: grid_sg, threadsPerThreadgroup: tg_sg];
+            }
+
+            // 4. Phase 3: ALL `w2` GEMVs across routed + shared (zero intra-phase hazards!).
+            for (slot_idx, exp) in routed.iter().chain(core::iter::once(&shared)).enumerate() {
+                let inter_off = slot_idx * inter_stride;
+                let out_off = slot_idx * out_stride;
+                encode_linear_dispatch(
+                    &enc, rt, exp.w2, act_buf, inter_off, outs_buf, out_off, true,
+                );
+            }
+
+            // 3. Final accumulate (`sum(routed) + shared`, rounded to BF16).
+            let pso_acc: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_moe_accum).cast::<AnyObject>());
+            let outs_obj: &AnyObject = &*(core::ptr::from_ref(outs_buf).cast::<AnyObject>());
+            let y_obj: &AnyObject = &*(core::ptr::from_ref(y_buf).cast::<AnyObject>());
+            let acc_params = Ds41MoeAccumParams {
+                dim: dim as u32,
+                n_routed: n_routed as u32,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let grid_acc = MtlSize {
+                width: dim.div_ceil(256),
+                height: 1,
+                depth: 1,
+            };
+            let tg_acc = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            let _: () = msg_send![&*enc, setComputePipelineState: pso_acc];
+            let _: () = msg_send![&*enc, setBuffer: outs_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![&*enc, setBuffer: y_obj, offset: 0usize, atIndex: 1usize];
+            let _: () = msg_send![
+                &*enc,
+                setBytes: core::ptr::from_ref(&acc_params).cast::<c_void>(),
+                length: core::mem::size_of::<Ds41MoeAccumParams>(),
+                atIndex: 2usize
+            ];
+            let _: () =
+                msg_send![&*enc, dispatchThreadgroups: grid_acc, threadsPerThreadgroup: tg_acc];
+
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { read_f32_from_buf(y_buf, dim) })
+    }
+
+    /// 1M-context Metal GPU Indexer scorer reading packed FP4+UE8M0 `K` buffers directly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_indexer_score_fp4(
+        k_packed: &Ds41SharedBuffer,
+        k_scales: &Ds41SharedBuffer,
+        q: &[f32],
+        w_proj: &[f32],
+        avail_k: usize,
+        q_comp_len: usize,
+        n_ih: usize,
+        ihd: usize,
+    ) -> CoreResult<Vec<f32>> {
+        if avail_k == 0 || n_ih == 0 || ihd == 0 || q.len() != n_ih * ihd || w_proj.len() != n_ih {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "gpu_ds41_indexer_score_fp4",
+                "indexer score shape mismatch",
+            ));
+        }
+        let rt = ds41_runtime()?;
+        let mut sc = rt.scratch.lock().map_err(|_| {
+            CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "gpu_ds41_indexer_score_fp4",
+                "Metal scratch mutex poisoned",
+            )
+        })?;
+        ScratchSlot::ensure(&mut sc.idx_q, &rt.device, q.len() * 4)?;
+        ScratchSlot::ensure(&mut sc.idx_w, &rt.device, w_proj.len() * 4)?;
+        ScratchSlot::ensure(&mut sc.idx_scores, &rt.device, avail_k * 4)?;
+
+        let q_buf = &*sc
+            .idx_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("idx_q"))?
+            .buf;
+        let w_buf = &*sc
+            .idx_w
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("idx_w"))?
+            .buf;
+        let s_buf = &*sc
+            .idx_scores
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("idx_scores"))?
+            .buf;
+
+        unsafe {
+            write_f32_to_buf(q_buf, q);
+            write_f32_to_buf(w_buf, w_proj);
+        }
+        let cmd_buf = rt.queue.commandBuffer().ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::KernelUnsupported,
+                "gpu_ds41_indexer_score_fp4",
+                "failed allocating MTLCommandBuffer",
+            )
+        })?;
+        let params = Ds41IndexerParams {
+            avail_k: avail_k as u32,
+            q_comp_len: q_comp_len as u32,
+            n_ih: n_ih as u32,
+            ihd: ihd as u32,
+        };
+        unsafe {
+            let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
+            let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
+            let pso_obj: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_indexer).cast::<AnyObject>());
+            let kp_obj: &AnyObject =
+                &*(core::ptr::from_ref(k_packed.mtl_buf()).cast::<AnyObject>());
+            let ks_obj: &AnyObject =
+                &*(core::ptr::from_ref(k_scales.mtl_buf()).cast::<AnyObject>());
+            let q_obj: &AnyObject = &*(core::ptr::from_ref(q_buf).cast::<AnyObject>());
+            let w_obj: &AnyObject = &*(core::ptr::from_ref(w_buf).cast::<AnyObject>());
+            let sc_obj: &AnyObject = &*(core::ptr::from_ref(s_buf).cast::<AnyObject>());
+            let grid = MtlSize {
+                width: avail_k.div_ceil(4),
+                height: 1,
+                depth: 1,
+            };
+            let tg = MtlSize {
+                width: 32,
+                height: 4,
+                depth: 1,
+            };
+            let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
+            let _: () = msg_send![&*enc, setBuffer: kp_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![&*enc, setBuffer: ks_obj, offset: 0usize, atIndex: 1usize];
+            let _: () = msg_send![&*enc, setBuffer: q_obj, offset: 0usize, atIndex: 2usize];
+            let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 3usize];
+            let _: () = msg_send![&*enc, setBuffer: sc_obj, offset: 0usize, atIndex: 4usize];
+            let _: () = msg_send![
+                &*enc,
+                setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
+                length: core::mem::size_of::<Ds41IndexerParams>(),
+                atIndex: 5usize
+            ];
+            let _: () = msg_send![&*enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+            let _: () = msg_send![&*enc, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf)?;
+        Ok(unsafe { read_f32_from_buf(s_buf, avail_k) })
+    }
+
+    // --- Legacy slice-based wrappers retained for backward compatibility & unit tests ---
 
     #[allow(clippy::too_many_arguments)]
     fn run_compute(
@@ -271,7 +2070,6 @@ mod imp {
                 "failed allocating MTLCommandBuffer",
             )
         })?;
-        // SAFETY: Valid Objective-C compute command encoder dispatch against shared MTLBuffers.
         unsafe {
             let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
             let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
@@ -323,28 +2121,27 @@ mod imp {
                 "FP8 32x32 GEMV shape mismatch",
             ));
         }
-        with_ds41_state(|st| {
-            let bw = create_shared_u8_buffer(&st.device, weights)?;
-            let bs = create_shared_u8_buffer(&st.device, scales)?;
-            let bx = create_shared_f32_buffer(&st.device, x)?;
-            let by = alloc_shared_buffer(&st.device, rows * core::mem::size_of::<f32>())?;
-            let params = Ds41Fp8Params {
-                rows: rows as u32,
-                cols: cols as u32,
-                scale_cols: scale_cols as u32,
-                _pad: 0,
-            };
-            run_compute(
-                &st.queue,
-                &st.pso_fp8,
-                &[&*bw, &*bs, &*bx, &*by],
-                core::ptr::from_ref(&params).cast::<c_void>(),
-                core::mem::size_of::<Ds41Fp8Params>(),
-                4,
-                rows,
-                &by,
-            )
-        })
+        let rt = ds41_runtime()?;
+        let bw = create_shared_u8_buffer(&rt.device, weights)?;
+        let bs = create_shared_u8_buffer(&rt.device, scales)?;
+        let bx = create_shared_f32_buffer(&rt.device, x)?;
+        let by = alloc_shared_buffer(&rt.device, rows * core::mem::size_of::<f32>())?;
+        let params = Ds41Fp8Params {
+            rows: rows as u32,
+            cols: cols as u32,
+            scale_cols: scale_cols as u32,
+            round_bf16: 0,
+        };
+        run_compute(
+            &rt.queue,
+            &rt.pso_fp8,
+            &[&*bw, &*bs, &*bx, &*by],
+            core::ptr::from_ref(&params).cast::<c_void>(),
+            core::mem::size_of::<Ds41Fp8Params>(),
+            4,
+            rows,
+            &by,
+        )
     }
 
     pub fn gpu_ds41_mxfp4_gemv(
@@ -369,28 +2166,31 @@ mod imp {
                 "MXFP4 GEMV shape mismatch",
             ));
         }
-        with_ds41_state(|st| {
-            let bw = create_shared_u8_buffer(&st.device, w_packed)?;
-            let bs = create_shared_u8_buffer(&st.device, w_scales)?;
-            let bx = create_shared_f32_buffer(&st.device, x)?;
-            let by = alloc_shared_buffer(&st.device, rows * core::mem::size_of::<f32>())?;
-            let params = Ds41Mxfp4Params {
-                rows: rows as u32,
-                cols: cols as u32,
-                packed_cols: packed_cols as u32,
-                scale_cols: scale_cols as u32,
-            };
-            run_compute(
-                &st.queue,
-                &st.pso_mxfp4,
-                &[&*bw, &*bs, &*bx, &*by],
-                core::ptr::from_ref(&params).cast::<c_void>(),
-                core::mem::size_of::<Ds41Mxfp4Params>(),
-                4,
-                rows,
-                &by,
-            )
-        })
+        let rt = ds41_runtime()?;
+        let bw = create_shared_u8_buffer(&rt.device, w_packed)?;
+        let bs = create_shared_u8_buffer(&rt.device, w_scales)?;
+        let bx = create_shared_f32_buffer(&rt.device, x)?;
+        let by = alloc_shared_buffer(&rt.device, rows * core::mem::size_of::<f32>())?;
+        let params = Ds41Mxfp4Params {
+            rows: rows as u32,
+            cols: cols as u32,
+            packed_cols: packed_cols as u32,
+            scale_cols: scale_cols as u32,
+            round_bf16: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        run_compute(
+            &rt.queue,
+            &rt.pso_mxfp4,
+            &[&*bw, &*bs, &*bx, &*by],
+            core::ptr::from_ref(&params).cast::<c_void>(),
+            core::mem::size_of::<Ds41Mxfp4Params>(),
+            4,
+            rows,
+            &by,
+        )
     }
 
     pub fn gpu_ds41_bf16_gemv(
@@ -406,31 +2206,126 @@ mod imp {
                 "BF16 GEMV shape mismatch",
             ));
         }
-        with_ds41_state(|st| {
-            let bw = create_shared_u16_buffer(&st.device, w_bf16)?;
-            let bx = create_shared_f32_buffer(&st.device, x)?;
-            let by = alloc_shared_buffer(&st.device, rows * core::mem::size_of::<f32>())?;
-            let params = Ds41Bf16Params {
-                rows: rows as u32,
-                cols: cols as u32,
-            };
-            run_compute(
-                &st.queue,
-                &st.pso_bf16,
-                &[&*bw, &*bx, &*by],
-                core::ptr::from_ref(&params).cast::<c_void>(),
-                core::mem::size_of::<Ds41Bf16Params>(),
-                3,
-                rows,
-                &by,
-            )
-        })
+        let rt = ds41_runtime()?;
+        let bw = create_shared_u16_buffer(&rt.device, w_bf16)?;
+        let bx = create_shared_f32_buffer(&rt.device, x)?;
+        let by = alloc_shared_buffer(&rt.device, rows * core::mem::size_of::<f32>())?;
+        let params = Ds41Bf16Params {
+            rows: rows as u32,
+            cols: cols as u32,
+            round_bf16: 0,
+            _pad: 0,
+        };
+        run_compute(
+            &rt.queue,
+            &rt.pso_bf16,
+            &[&*bw, &*bx, &*by],
+            core::ptr::from_ref(&params).cast::<c_void>(),
+            core::mem::size_of::<Ds41Bf16Params>(),
+            3,
+            rows,
+            &by,
+        )
     }
 }
 
 #[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")))]
+#[allow(unsafe_code)]
 mod imp {
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+
+    use super::{Ds41ResidentExpertRef, Ds41ResidentLinearRef};
+
+    /// 4-byte-aligned host weight buffer (non-Metal fallback for [`Ds41SharedBuffer`]).
+    #[derive(Clone)]
+    pub struct Ds41SharedBuffer {
+        words: Vec<u32>,
+        byte_len: usize,
+    }
+
+    impl core::fmt::Debug for Ds41SharedBuffer {
+        fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+            f.debug_struct("Ds41SharedBuffer")
+                .field("byte_len", &self.byte_len)
+                .field("metal", &false)
+                .finish()
+        }
+    }
+
+    impl Ds41SharedBuffer {
+        pub fn alloc_zeroed(byte_len: usize) -> CoreResult<Self> {
+            Ok(Self {
+                words: vec![0_u32; byte_len.div_ceil(4)],
+                byte_len,
+            })
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> CoreResult<Self> {
+            let mut sb = Self::alloc_zeroed(bytes.len())?;
+            if !bytes.is_empty() {
+                sb.as_bytes_mut().copy_from_slice(bytes);
+            }
+            Ok(sb)
+        }
+
+        pub fn from_u16_slice(data: &[u16]) -> CoreResult<Self> {
+            let mut sb = Self::alloc_zeroed(data.len().saturating_mul(2))?;
+            if !data.is_empty() {
+                let dst = sb.as_bytes_mut();
+                for (i, &w) in data.iter().enumerate() {
+                    let le = w.to_le_bytes();
+                    dst[i * 2] = le[0];
+                    dst[i * 2 + 1] = le[1];
+                }
+            }
+            Ok(sb)
+        }
+
+        #[must_use]
+        pub const fn len(&self) -> usize {
+            self.byte_len
+        }
+
+        #[must_use]
+        pub const fn is_empty(&self) -> bool {
+            self.byte_len == 0
+        }
+
+        #[must_use]
+        pub const fn is_metal_backed(&self) -> bool {
+            false
+        }
+
+        #[must_use]
+        pub fn as_bytes(&self) -> &[u8] {
+            if self.byte_len == 0 {
+                return &[];
+            }
+            // SAFETY: `words.len() * 4 >= self.byte_len`, `u8` has alignment 1.
+            unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u8>(), self.byte_len) }
+        }
+
+        #[must_use]
+        pub fn as_bytes_mut(&mut self) -> &mut [u8] {
+            if self.byte_len == 0 {
+                return &mut [];
+            }
+            // SAFETY: `words.len() * 4 >= self.byte_len`, exclusive `&mut self`.
+            unsafe {
+                core::slice::from_raw_parts_mut(self.words.as_mut_ptr().cast::<u8>(), self.byte_len)
+            }
+        }
+
+        #[must_use]
+        pub fn as_u16_slice(&self) -> &[u16] {
+            let n = self.byte_len / 2;
+            if n == 0 {
+                return &[];
+            }
+            // SAFETY: `Vec<u32>` is 4-byte aligned (>= 2) and `words.len() * 2 >= n`.
+            unsafe { core::slice::from_raw_parts(self.words.as_ptr().cast::<u16>(), n) }
+        }
+    }
 
     fn unsupported(ctx: &'static str) -> CoreError {
         CoreError::quant(
@@ -438,6 +2333,11 @@ mod imp {
             ctx,
             "live DS4.1 Metal GPU GEMV requires macOS/iOS with feature = \"metal\"",
         )
+    }
+
+    #[must_use]
+    pub const fn gpu_ds41_recommended_working_set_bytes() -> Option<usize> {
+        None
     }
 
     pub fn gpu_ds41_fp8_32x32_gemv(
@@ -468,9 +2368,77 @@ mod imp {
     ) -> CoreResult<Vec<f32>> {
         Err(unsupported("gpu_ds41_bf16_gemv"))
     }
+
+    pub fn gpu_ds41_resident_gemv(
+        _w: Ds41ResidentLinearRef<'_>,
+        _x: &[f32],
+        _round_bf16: bool,
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_resident_gemv"))
+    }
+
+    pub fn gpu_ds41_resident_gemv_pair(
+        _w1: Ds41ResidentLinearRef<'_>,
+        _w2: Ds41ResidentLinearRef<'_>,
+        _x: &[f32],
+        _round_bf16: bool,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        Err(unsupported("gpu_ds41_resident_gemv_pair"))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn gpu_ds41_resident_qkv_fused(
+        _wq_a: Ds41ResidentLinearRef<'_>,
+        _q_norm: &[f32],
+        _rms_eps: f64,
+        _wq_b: Ds41ResidentLinearRef<'_>,
+        _wkv: Ds41ResidentLinearRef<'_>,
+        _x: &[f32],
+    ) -> CoreResult<(Vec<f32>, Vec<f32>, Vec<f32>)> {
+        Err(unsupported("gpu_ds41_resident_qkv_fused"))
+    }
+
+    pub fn gpu_ds41_resident_wo_ab(
+        _wo_a: Ds41ResidentLinearRef<'_>,
+        _o_groups: usize,
+        _o_rank: usize,
+        _group_in: usize,
+        _wo_b: Ds41ResidentLinearRef<'_>,
+        _o_flat_raw: &[f32],
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_resident_wo_ab"))
+    }
+
+    pub fn gpu_ds41_resident_moe_fused(
+        _x_raw: &[f32],
+        _routed: &[Ds41ResidentExpertRef<'_>],
+        _shared: Ds41ResidentExpertRef<'_>,
+        _swiglu_limit: f32,
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_resident_moe_fused"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gpu_ds41_indexer_score_fp4(
+        _k_packed: &Ds41SharedBuffer,
+        _k_scales: &Ds41SharedBuffer,
+        _q: &[f32],
+        _w_proj: &[f32],
+        _avail_k: usize,
+        _q_comp_len: usize,
+        _n_ih: usize,
+        _ihd: usize,
+    ) -> CoreResult<Vec<f32>> {
+        Err(unsupported("gpu_ds41_indexer_score_fp4"))
+    }
 }
 
-pub use imp::{gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_mxfp4_gemv};
+pub use imp::{
+    Ds41SharedBuffer, gpu_ds41_bf16_gemv, gpu_ds41_fp8_32x32_gemv, gpu_ds41_indexer_score_fp4,
+    gpu_ds41_mxfp4_gemv, gpu_ds41_recommended_working_set_bytes, gpu_ds41_resident_gemv,
+    gpu_ds41_resident_gemv_pair, gpu_ds41_resident_moe_fused, gpu_ds41_resident_qkv_fused,
+    gpu_ds41_resident_wo_ab,
+};
 
 #[cfg(all(test, any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 mod tests {
@@ -541,11 +2509,22 @@ mod tests {
         }
         assert!(max_err_fp4 < 1e-3, "MXFP4 Metal vs CPU err {max_err_fp4}");
 
-        // 3. BF16
+        // 3. BF16 (resident shared buffer!)
         let w_bf16: Vec<u16> = (0..rows * cols)
             .map(|i| f32_to_bf16((((i * 13 + 5) % 23) as f32 - 11.0) * 0.04))
             .collect();
-        let y_bf16 = gpu_ds41_bf16_gemv(&w_bf16, &x, rows, cols).unwrap();
+        let sb_bf16 = Ds41SharedBuffer::from_u16_slice(&w_bf16).unwrap();
+        assert!(sb_bf16.is_metal_backed());
+        let y_bf16 = gpu_ds41_resident_gemv(
+            Ds41ResidentLinearRef::Bf16 {
+                data: &sb_bf16,
+                rows,
+                cols,
+            },
+            &x,
+            false,
+        )
+        .unwrap();
         let mut max_err_bf16 = 0.0_f32;
         for r in 0..rows {
             let mut acc = 0.0_f64;
@@ -554,6 +2533,89 @@ mod tests {
             }
             max_err_bf16 = max_err_bf16.max((y_bf16[r] - acc as f32).abs());
         }
-        assert!(max_err_bf16 < 1e-3, "BF16 Metal vs CPU err {max_err_bf16}");
+        assert!(
+            max_err_bf16 < 1e-3,
+            "BF16 resident Metal vs CPU err {max_err_bf16}"
+        );
+    }
+
+    #[test]
+    fn metal_ds41_indexer_fp4_matches_cpu_reference() {
+        let avail_k = 1024_usize;
+        let q_comp_len = 900_usize;
+        let n_ih = 32_usize;
+        let ihd = 128_usize;
+        let mut kp_vec = vec![0_u8; avail_k * (ihd / 2)];
+        let mut ks_vec = vec![125_u8; avail_k * (ihd / 32)];
+        for (i, b) in kp_vec.iter_mut().enumerate() {
+            *b = ((i * 53 + 7) & 0xFF) as u8;
+        }
+        for (i, s) in ks_vec.iter_mut().enumerate() {
+            *s = 124 + (i % 5) as u8;
+        }
+        let kp = Ds41SharedBuffer::from_bytes(&kp_vec).unwrap();
+        let ks = Ds41SharedBuffer::from_bytes(&ks_vec).unwrap();
+        let q: Vec<f32> = (0..n_ih * ihd)
+            .map(|i| (((i * 19 + 1) % 23) as f32 - 11.0) * 0.03)
+            .collect();
+        let w_proj: Vec<f32> = (0..n_ih).map(|h| 0.02 * (h as f32 + 1.0)).collect();
+
+        let gpu = gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, q_comp_len, n_ih, ihd)
+            .unwrap();
+        let mut max_err = 0.0_f32;
+        for j in 0..avail_k {
+            if j >= q_comp_len {
+                assert!(gpu[j].is_infinite() && gpu[j].is_sign_negative());
+                continue;
+            }
+            let mut sum = 0.0_f32;
+            for h in 0..n_ih {
+                let mut dot = 0.0_f32;
+                for d in 0..ihd {
+                    let sc = ue8m0_to_f32(ks_vec[j * (ihd / 32) + d / 32]);
+                    let pb = kp_vec[j * (ihd / 2) + d / 2];
+                    let nib = if d % 2 == 0 {
+                        pb & 0x0F
+                    } else {
+                        (pb >> 4) & 0x0F
+                    };
+                    let kv = bf16_to_f32(f32_to_bf16(fp4_e2m1_to_f32(nib) * sc));
+                    dot += q[h * ihd + d] * kv;
+                }
+                sum += dot.max(0.0) * w_proj[h];
+            }
+            max_err = max_err.max((gpu[j] - sum).abs());
+        }
+        assert!(max_err < 1e-3, "Indexer FP4 GPU vs CPU err {max_err}");
+    }
+
+    #[test]
+    fn metal_ds41_1m_context_indexer_524k_slots_live_gpu_speed() {
+        // 524,288 compressed slots = full 1,048,576 (1M) token context at ratio=2 (35.6 MB packed!).
+        let avail_k = 524_288_usize;
+        let n_ih = 32_usize;
+        let ihd = 128_usize;
+        let kp = Ds41SharedBuffer::alloc_zeroed(avail_k * (ihd / 2)).unwrap();
+        let ks = Ds41SharedBuffer::from_bytes(&vec![127_u8; avail_k * (ihd / 32)]).unwrap();
+        let q = vec![0.125_f32; n_ih * ihd];
+        let w_proj = vec![0.05_f32; n_ih];
+        // Warmup
+        let _ =
+            gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, avail_k, n_ih, ihd).unwrap();
+        let t0 = std::time::Instant::now();
+        let scores =
+            gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, avail_k, n_ih, ihd).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(scores.len(), avail_k);
+        assert!(scores[0].is_finite());
+        assert!(
+            ms < 50.0,
+            "1M-context GPU indexer scan took {ms:.2} ms (expected < 50 ms on Apple Silicon)"
+        );
+        eprintln!(
+            "METAL_1M_INDEXER_524K: packed_bytes={} score_ms={:.2}",
+            kp.len() + ks.len(),
+            ms
+        );
     }
 }

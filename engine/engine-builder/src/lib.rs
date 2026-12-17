@@ -28,7 +28,6 @@ pub mod ds41_editor_schema;
 pub mod ds41_prompt;
 pub mod ds41_real_config;
 pub mod ds41_real_forward;
-#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 pub(crate) mod ds41_real_metal;
 #[cfg(test)]
 mod ds41_real_parity_tests;

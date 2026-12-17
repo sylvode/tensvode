@@ -16,15 +16,20 @@ use std::time::Instant;
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
     CancelToken, DS41_ENGRAM_DEAD, DS41_ENGRAM_L1_MULTS, DS41_ENGRAM_L14_MULTS, DS41_INIT_PRE_MIX,
-    HcLayerParams, NgramHashState, bf16_to_f32, ds_hc_compute_coeffs, ds41_engram_offsets,
+    NgramHashState, bf16_to_f32, ds_hc_compute_coeffs_validated, ds41_engram_offsets,
     ds41_engram_primes, f32_to_bf16, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne, fp4_e2m1_to_f32,
     fp8_e4m3_to_f32, hc_post_comb, hc_pre, linear_gemv, ue8m0_to_f32,
 };
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
+use crate::ds41_real_metal::{
+    Ds41WeightBuf, try_metal_indexer_score_fp4, try_metal_resident_gemv,
+    try_metal_resident_gemv_pair, try_metal_resident_moe_fused, try_metal_resident_qkv_fused,
+    try_metal_resident_wo_ab,
+};
 use crate::ds41_real_weights::{
-    Ds41CompressorWeights, Ds41EngramResidentWeights, Ds41IndexerWeights, Ds41LayerFixedWeights,
-    Ds41LinearWeight, Ds41WeightProvider,
+    Ds41CompressorWeights, Ds41EngramResidentWeights, Ds41ExpertWeights, Ds41IndexerWeights,
+    Ds41LayerFixedWeights, Ds41LinearWeight, Ds41WeightProvider,
 };
 
 /// Result of a real DeepSeek-V4.1 forward/generation run.
@@ -102,25 +107,9 @@ fn fp4_act_quant_ue8m0_inplace(x: &mut [f32]) {
     }
 }
 
-/// Exact `inference/kernel.py::fp4_quant_kernel(..., block_size=16, scale_dtype=FP8, inplace=True)`.
-fn fp4_act_quant_e4m3_inplace(x: &mut [f32]) {
-    const FP4_MAX: f32 = 6.0;
-    const FLOOR: f32 = 6.0 * (1.0 / 512.0); // 6 * 2^-9
-    for chunk in x.chunks_mut(16) {
-        let amax = chunk
-            .iter()
-            .fold(0.0_f32, |acc, &v| acc.max(v.abs()))
-            .max(FLOOR);
-        let s_fp8 = f32_to_fp8_e4m3_rne(amax / FP4_MAX, true);
-        let scale = fp8_e4m3_to_f32(s_fp8);
-        let inv_s = 1.0 / scale;
-        for v in chunk.iter_mut() {
-            let clamped = (*v * inv_s).clamp(-FP4_MAX, FP4_MAX);
-            let nib = f32_to_fp4_e2m1_rne(clamped).unwrap_or(0);
-            *v = bf16_round(fp4_e2m1_to_f32(nib) * scale);
-        }
-    }
-}
+const FP4_LUT_F32: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
 
 fn rms_norm_bf16(x: &[f32], weight: &[f32], eps: f64) -> Vec<f32> {
     let n = x.len();
@@ -168,15 +157,20 @@ fn precompute_rope_inv_freqs(
     freqs
 }
 
-/// Applies adjacent-pair complex rotary embedding to the LAST `rope_dim` elements of `vec`.
-fn apply_rotary_emb_tail(vec: &mut [f32], pos: usize, inv_freqs: &[f64], inverse: bool) {
-    let rd = inv_freqs.len() * 2;
+/// Precomputes `(sin, cos)` pairs once per `(pos, inv_freqs)` so 64 attention heads avoid 128x
+/// redundant `f64::sin_cos()` evaluations.
+fn precompute_rope_sincos(pos: usize, inv_freqs: &[f64]) -> Vec<(f64, f64)> {
+    let p = pos as f64;
+    inv_freqs.iter().map(|&f| (p * f).sin_cos()).collect()
+}
+
+/// Applies adjacent-pair complex rotary embedding to the LAST `2 * sincos.len()` elements of `vec`.
+#[inline]
+fn apply_rotary_emb_tail_sincos(vec: &mut [f32], sincos: &[(f64, f64)], inverse: bool) {
+    let rd = sincos.len() * 2;
     let start = vec.len().saturating_sub(rd);
     let tail = &mut vec[start..];
-    let p = pos as f64;
-    for (i, &freq) in inv_freqs.iter().enumerate() {
-        let angle = p * freq;
-        let (sin_a, cos_a) = angle.sin_cos();
+    for (i, &(sin_a, cos_a)) in sincos.iter().enumerate() {
         let x0 = f64::from(tail[2 * i]);
         let x1 = f64::from(tail[2 * i + 1]);
         let (y0, y1) = if inverse {
@@ -189,10 +183,19 @@ fn apply_rotary_emb_tail(vec: &mut [f32], pos: usize, inv_freqs: &[f64], inverse
     }
 }
 
+/// Applies adjacent-pair complex rotary embedding to the LAST `rope_dim` elements of `vec`.
+fn apply_rotary_emb_tail(vec: &mut [f32], pos: usize, inv_freqs: &[f64], inverse: bool) {
+    let sincos = precompute_rope_sincos(pos, inv_freqs);
+    apply_rotary_emb_tail_sincos(vec, &sincos, inverse);
+}
+
 /// Executes a single-token linear projection `y[N] = x[K] @ W[N, K]^T` matching `inference/model.py::linear`.
-/// Uses dynamic FP8 activation quantization for FP8 & MXFP4 weights, optional Apple Metal GPU
-/// acceleration, and multi-threaded CPU row-tiling for large matrices.
+/// Uses zero-copy resident Apple Metal GPU GEMV (with GPU-side dynamic FP8 act_quant) when
+/// available, falling back to multi-threaded CPU row-tiling.
 fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResult<Vec<f32>> {
+    if let Some(res) = try_metal_resident_gemv(w, x, round_out_bf16) {
+        return res;
+    }
     match w {
         Ds41LinearWeight::Fp8Block32 {
             rows,
@@ -202,20 +205,8 @@ fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResu
         } => {
             let mut x_q = x.to_vec();
             act_quant_fp8_ue8m0_inplace(&mut x_q);
-            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-            if *rows >= 256
-                && let Ok(mut y) = crate::ds41_real_metal::try_metal_fp8_block32_gemv(
-                    weights, scales, &x_q, *rows, *cols,
-                )
-            {
-                if round_out_bf16 {
-                    for v in &mut y {
-                        *v = bf16_round(*v);
-                    }
-                }
-                return Ok(y);
-            }
-            let mut y = cpu_fp8_block32_gemv(weights, scales, &x_q, *rows, *cols);
+            let mut y =
+                cpu_fp8_block32_gemv(weights.as_bytes(), scales.as_bytes(), &x_q, *rows, *cols);
             if round_out_bf16 {
                 for v in &mut y {
                     *v = bf16_round(*v);
@@ -231,20 +222,7 @@ fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResu
         } => {
             let mut x_q = x.to_vec();
             act_quant_fp8_ue8m0_inplace(&mut x_q);
-            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-            if *rows >= 256
-                && let Ok(mut y) = crate::ds41_real_metal::try_metal_mxfp4_gemv(
-                    i8_packed, scales, &x_q, *rows, *cols,
-                )
-            {
-                if round_out_bf16 {
-                    for v in &mut y {
-                        *v = bf16_round(*v);
-                    }
-                }
-                return Ok(y);
-            }
-            let mut y = cpu_mxfp4_gemv(i8_packed, scales, &x_q, *rows, *cols);
+            let mut y = cpu_mxfp4_gemv(i8_packed.as_bytes(), scales.as_bytes(), &x_q, *rows, *cols);
             if round_out_bf16 {
                 for v in &mut y {
                     *v = bf16_round(*v);
@@ -253,19 +231,7 @@ fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResu
             Ok(y)
         }
         Ds41LinearWeight::Bf16 { rows, cols, data } => {
-            #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
-            if *rows >= 1024
-                && let Ok(mut y) =
-                    crate::ds41_real_metal::try_metal_bf16_gemv(data, x, *rows, *cols)
-            {
-                if round_out_bf16 {
-                    for v in &mut y {
-                        *v = bf16_round(*v);
-                    }
-                }
-                return Ok(y);
-            }
-            let mut y = cpu_bf16_gemv(data, x, *rows, *cols);
+            let mut y = cpu_bf16_gemv(data.as_u16_slice(), x, *rows, *cols);
             if round_out_bf16 {
                 for v in &mut y {
                     *v = bf16_round(*v);
@@ -292,6 +258,81 @@ fn linear_vec(x: &[f32], w: &Ds41LinearWeight, round_out_bf16: bool) -> CoreResu
             }
             Ok(y)
         }
+    }
+}
+
+/// Parallel CPU block-diagonal `wo_a` fallback supporting both native FP8 (with bit-exact
+/// `bf16(fp8 * scale)` weight rounding matching `convert.py`) and BF16 weights.
+fn cpu_wo_a_grouped(
+    wo_a: &Ds41LinearWeight,
+    o_groups: usize,
+    o_rank: usize,
+    group_in: usize,
+    o_flat_q: &[f32],
+) -> CoreResult<Vec<f32>> {
+    let mut proj_o = vec![0.0_f32; o_groups * o_rank];
+    match wo_a {
+        Ds41LinearWeight::Fp8Block32 {
+            weights, scales, ..
+        } => {
+            let w_bytes = weights.as_bytes();
+            let s_bytes = scales.as_bytes();
+            let s_cols = group_in.div_ceil(32);
+            std::thread::scope(|s| {
+                for (g, out_chunk) in proj_o.chunks_mut(o_rank).enumerate() {
+                    let x_g = &o_flat_q[g * group_in..(g + 1) * group_in];
+                    s.spawn(move || {
+                        for (r, dst) in out_chunk.iter_mut().enumerate() {
+                            let row = g * o_rank + r;
+                            let sr = row / 32;
+                            let w_row = &w_bytes[row * group_in..(row + 1) * group_in];
+                            let s_row = &s_bytes[sr * s_cols..(sr + 1) * s_cols];
+                            let mut acc = 0.0_f32;
+                            for (bk, &s_byte) in s_row.iter().enumerate() {
+                                let sc = ue8m0_to_f32(s_byte);
+                                let k0 = bk * 32;
+                                let k1 = (k0 + 32).min(group_in);
+                                for k in k0..k1 {
+                                    let wv = bf16_round(fp8_e4m3_to_f32(w_row[k]) * sc);
+                                    acc += x_g[k] * wv;
+                                }
+                            }
+                            *dst = bf16_round(acc);
+                        }
+                    });
+                }
+            });
+            Ok(proj_o)
+        }
+        Ds41LinearWeight::Bf16 { data, .. } => {
+            let w_u16 = data.as_u16_slice();
+            std::thread::scope(|s| {
+                for (g, out_chunk) in proj_o.chunks_mut(o_rank).enumerate() {
+                    let x_g = &o_flat_q[g * group_in..(g + 1) * group_in];
+                    s.spawn(move || {
+                        for (r, dst) in out_chunk.iter_mut().enumerate() {
+                            let w_base = (g * o_rank + r) * group_in;
+                            let w_row = &w_u16[w_base..w_base + group_in];
+                            let mut acc = 0.0_f32;
+                            for d in 0..group_in {
+                                acc += x_g[d] * bf16_to_f32(w_row[d]);
+                            }
+                            *dst = bf16_round(acc);
+                        }
+                    });
+                }
+            });
+            Ok(proj_o)
+        }
+        other => Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "cpu_wo_a_grouped",
+            format!(
+                "unsupported wo_a variant ({}x{})",
+                other.rows(),
+                other.cols()
+            ),
+        )),
     }
 }
 
@@ -531,14 +572,259 @@ impl CompressorState {
     }
 }
 
+/// Native packed `FP4 E2M1 + E4M3(G=16)` compressed shared KV cache (`288 B/slot` for `hd=512`,
+/// **`755 MB` total across all 4 KV source layers at full 1M context**; bit-identical to
+/// `fp4_act_quant_e4m3_inplace`).
+pub(crate) struct PackedCompressKvCache {
+    head_dim: usize,
+    packed_row: usize,
+    scale_row: usize,
+    len: usize,
+    packed: Vec<u8>,
+    scales: Vec<u8>,
+}
+
+impl PackedCompressKvCache {
+    fn new(head_dim: usize) -> Self {
+        Self {
+            head_dim,
+            packed_row: head_dim / 2,
+            scale_row: head_dim.div_ceil(16),
+            len: 0,
+            packed: Vec::new(),
+            scales: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.packed.len() + self.scales.len()
+    }
+
+    fn set_from_f32(&mut self, slot_idx: usize, x: &[f32]) {
+        const FP4_MAX: f32 = 6.0;
+        const FLOOR: f32 = 6.0 * (1.0 / 512.0);
+        if slot_idx >= self.len {
+            let new_len = slot_idx + 1;
+            self.packed.resize(new_len * self.packed_row, 0);
+            self.scales.resize(new_len * self.scale_row, 0);
+            self.len = new_len;
+        }
+        let p_dst = &mut self.packed[slot_idx * self.packed_row..(slot_idx + 1) * self.packed_row];
+        let s_dst = &mut self.scales[slot_idx * self.scale_row..(slot_idx + 1) * self.scale_row];
+        for (blk, chunk) in x.chunks(16).enumerate() {
+            let amax = chunk
+                .iter()
+                .fold(0.0_f32, |acc, &v| acc.max(v.abs()))
+                .max(FLOOR);
+            let s_fp8 = f32_to_fp8_e4m3_rne(amax / FP4_MAX, true);
+            s_dst[blk] = s_fp8;
+            let scale = fp8_e4m3_to_f32(s_fp8);
+            let inv_s = 1.0 / scale;
+            let p_base = blk * 8;
+            for j in 0..(chunk.len() / 2) {
+                let c0 = (chunk[2 * j] * inv_s).clamp(-FP4_MAX, FP4_MAX);
+                let c1 = (chunk[2 * j + 1] * inv_s).clamp(-FP4_MAX, FP4_MAX);
+                let n0 = f32_to_fp4_e2m1_rne(c0).unwrap_or(0) & 0x0F;
+                let n1 = f32_to_fp4_e2m1_rne(c1).unwrap_or(0) & 0x0F;
+                p_dst[p_base + j] = n0 | (n1 << 4);
+            }
+        }
+    }
+
+    fn dequant_slot_into(&self, slot_idx: usize, dst: &mut [f32]) {
+        let p_src = &self.packed[slot_idx * self.packed_row..(slot_idx + 1) * self.packed_row];
+        let s_src = &self.scales[slot_idx * self.scale_row..(slot_idx + 1) * self.scale_row];
+        for (blk, &s_fp8) in s_src.iter().enumerate() {
+            let scale = fp8_e4m3_to_f32(s_fp8);
+            let p_base = blk * 8;
+            let d_base = blk * 16;
+            let pairs = ((self.head_dim - d_base).min(16)) / 2;
+            for j in 0..pairs {
+                let byte = p_src[p_base + j];
+                dst[d_base + 2 * j] = bf16_round(FP4_LUT_F32[(byte & 0x0F) as usize] * scale);
+                dst[d_base + 2 * j + 1] =
+                    bf16_round(FP4_LUT_F32[((byte >> 4) & 0x0F) as usize] * scale);
+            }
+        }
+    }
+}
+
+/// Native packed `FP4 E2M1 + UE8M0(G=32)` Indexer K cache stored directly in UMA [`Ds41WeightBuf`]
+/// (`68 B/slot` for `ihd=128`, **`178 MB` total across all 4 KV source layers at full 1M context**)
+/// for zero-copy Metal GPU Indexer scoring (`tv_ds41_indexer_score_fp4`).
+pub(crate) struct PackedIndexKCache {
+    ihd: usize,
+    packed_row: usize,
+    scale_row: usize,
+    len: usize,
+    cap: usize,
+    packed: Ds41WeightBuf,
+    scales: Ds41WeightBuf,
+}
+
+impl PackedIndexKCache {
+    fn new(ihd: usize) -> CoreResult<Self> {
+        Ok(Self {
+            ihd,
+            packed_row: ihd / 2,
+            scale_row: ihd.div_ceil(32),
+            len: 0,
+            cap: 0,
+            packed: Ds41WeightBuf::alloc_zeroed(0)?,
+            scales: Ds41WeightBuf::alloc_zeroed(0)?,
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[must_use]
+    pub(crate) fn byte_len(&self) -> usize {
+        self.len * (self.packed_row + self.scale_row)
+    }
+
+    fn ensure_cap(&mut self, min_slots: usize) -> CoreResult<()> {
+        if min_slots <= self.cap {
+            return Ok(());
+        }
+        let new_cap = min_slots.next_power_of_two().max(256);
+        let mut new_packed = Ds41WeightBuf::alloc_zeroed(new_cap * self.packed_row)?;
+        let mut new_scales = Ds41WeightBuf::alloc_zeroed(new_cap * self.scale_row)?;
+        if self.len > 0 {
+            let p_bytes = self.len * self.packed_row;
+            let s_bytes = self.len * self.scale_row;
+            new_packed.as_bytes_mut()[..p_bytes]
+                .copy_from_slice(&self.packed.as_bytes()[..p_bytes]);
+            new_scales.as_bytes_mut()[..s_bytes]
+                .copy_from_slice(&self.scales.as_bytes()[..s_bytes]);
+        }
+        self.packed = new_packed;
+        self.scales = new_scales;
+        self.cap = new_cap;
+        Ok(())
+    }
+
+    fn set_from_f32(&mut self, slot_idx: usize, x: &[f32]) -> CoreResult<()> {
+        const FP4_MAX: f32 = 6.0;
+        const FP4_MAX_INV: f32 = 1.0 / 6.0;
+        let floor = 6.0_f32 * f32::from_bits(1_u32 << 23);
+        self.ensure_cap(slot_idx + 1)?;
+        if slot_idx >= self.len {
+            self.len = slot_idx + 1;
+        }
+        let p_dst = &mut self.packed.as_bytes_mut()
+            [slot_idx * self.packed_row..(slot_idx + 1) * self.packed_row];
+        let s_dst = &mut self.scales.as_bytes_mut()
+            [slot_idx * self.scale_row..(slot_idx + 1) * self.scale_row];
+        for (blk, chunk) in x.chunks(32).enumerate() {
+            let amax = chunk
+                .iter()
+                .fold(0.0_f32, |acc, &v| acc.max(v.abs()))
+                .max(floor);
+            let exp = fast_log2_ceil(amax * FP4_MAX_INV);
+            let s_u8 = (exp + 127).clamp(0, 254) as u8;
+            s_dst[blk] = s_u8;
+            let scale = ue8m0_to_f32(s_u8);
+            let inv_s = 1.0 / scale;
+            let p_base = blk * 16;
+            for j in 0..(chunk.len() / 2) {
+                let c0 = (chunk[2 * j] * inv_s).clamp(-FP4_MAX, FP4_MAX);
+                let c1 = (chunk[2 * j + 1] * inv_s).clamp(-FP4_MAX, FP4_MAX);
+                let n0 = f32_to_fp4_e2m1_rne(c0).unwrap_or(0) & 0x0F;
+                let n1 = f32_to_fp4_e2m1_rne(c1).unwrap_or(0) & 0x0F;
+                p_dst[p_base + j] = n0 | (n1 << 4);
+            }
+        }
+        Ok(())
+    }
+
+    fn score_cpu(
+        &self,
+        q: &[f32],
+        w_proj: &[f32],
+        avail_k: usize,
+        q_comp_len: usize,
+        n_ih: usize,
+    ) -> Vec<f32> {
+        let mut scores = vec![f32::NEG_INFINITY; avail_k];
+        let active = avail_k.min(q_comp_len);
+        if active == 0 {
+            return scores;
+        }
+        let p_all = self.packed.as_bytes();
+        let s_all = self.scales.as_bytes();
+        let packed_row = self.packed_row;
+        let scale_row = self.scale_row;
+        let ihd = self.ihd;
+
+        let score_range = |start: usize, out_slice: &mut [f32]| {
+            let mut k_tmp = vec![0.0_f32; ihd];
+            for (rel, dst) in out_slice.iter_mut().enumerate() {
+                let j = start + rel;
+                let kp = &p_all[j * packed_row..(j + 1) * packed_row];
+                let ks = &s_all[j * scale_row..(j + 1) * scale_row];
+                for (blk, &s_u8) in ks.iter().enumerate() {
+                    let sc = ue8m0_to_f32(s_u8);
+                    let p0 = blk * 16;
+                    let d0 = blk * 32;
+                    let pairs = ((ihd - d0).min(32)) / 2;
+                    for p in 0..pairs {
+                        let b = kp[p0 + p];
+                        k_tmp[d0 + 2 * p] = bf16_round(FP4_LUT_F32[(b & 0x0F) as usize] * sc);
+                        k_tmp[d0 + 2 * p + 1] =
+                            bf16_round(FP4_LUT_F32[((b >> 4) & 0x0F) as usize] * sc);
+                    }
+                }
+                let mut sum = 0.0_f32;
+                for h in 0..n_ih {
+                    let q_h = &q[h * ihd..(h + 1) * ihd];
+                    let mut dot = 0.0_f32;
+                    for d in 0..ihd {
+                        dot += q_h[d] * k_tmp[d];
+                    }
+                    sum += dot.max(0.0) * w_proj[h];
+                }
+                *dst = sum;
+            }
+        };
+
+        if active >= 512 {
+            let n_threads = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(16);
+            let chunk = active.div_ceil(n_threads);
+            std::thread::scope(|s| {
+                for (t, sc_chunk) in scores[..active].chunks_mut(chunk).enumerate() {
+                    let start = t * chunk;
+                    s.spawn(move || score_range(start, sc_chunk));
+                }
+            });
+        } else {
+            score_range(0, &mut scores[..active]);
+        }
+        scores
+    }
+}
+
 /// Dynamic session KV & Engram hash cache supporting arbitrary sequence lengths up to 1M tokens.
+/// Compressed shared KV (`FP4+E4M3`, `288 B/slot`) and Indexer K (`FP4+UE8M0`, `68 B/slot` in
+/// UMA `MTLBuffer`) total only **`0.93 GB`** at full `1,048,576`-token 1M context!
 pub struct Ds41SessionState {
     /// Per-layer ring buffer `[window_size][head_dim]`.
     window_kv: Vec<Vec<Vec<f32>>>,
-    /// Per `kv_source_layer` compressed KV sequence `[n_compressed][head_dim]`.
-    compress_kv: BTreeMap<usize, Vec<Vec<f32>>>,
-    /// Per `kv_source_layer` index key sequence `[n_compressed][index_head_dim]`.
-    index_k: BTreeMap<usize, Vec<Vec<f32>>>,
+    /// Per `kv_source_layer` native packed FP4+E4M3 compressed KV (`288 B/slot` for `hd=512`).
+    compress_kv: BTreeMap<usize, PackedCompressKvCache>,
+    /// Per `kv_source_layer` native packed FP4+UE8M0 Indexer K in UMA buffer (`68 B/slot`).
+    index_k: BTreeMap<usize, PackedIndexKCache>,
     /// Per `kv_source_layer` partial-group compressor buffer (`ratio > 1`).
     comp_states: BTreeMap<usize, CompressorState>,
     /// Engram rolling n-gram state.
@@ -555,8 +841,10 @@ impl Ds41SessionState {
         let mut index_k = BTreeMap::new();
         let mut comp_states = BTreeMap::new();
         for &lid in &cfg.kv_source_layers {
-            compress_kv.insert(lid, Vec::new());
-            index_k.insert(lid, Vec::new());
+            compress_kv.insert(lid, PackedCompressKvCache::new(cfg.head_dim));
+            if let Ok(ik) = PackedIndexKCache::new(cfg.index_head_dim) {
+                index_k.insert(lid, ik);
+            }
             let r = cfg.compress_ratio_for(lid);
             if r > 1 {
                 comp_states.insert(lid, CompressorState::new(r, cfg.head_dim));
@@ -574,6 +862,19 @@ impl Ds41SessionState {
             comp_states,
             engram_state: NgramHashState::new(comp_pad),
         }
+    }
+
+    /// Returns total live byte footprint of SWA KV + packed FP4 compressed KV + packed FP4 Indexer K.
+    #[must_use]
+    pub fn kv_and_indexer_bytes(&self) -> usize {
+        let win_b: usize = self
+            .window_kv
+            .iter()
+            .map(|l| l.iter().map(|v| v.len() * 4).sum::<usize>())
+            .sum();
+        let comp_b: usize = self.compress_kv.values().map(|c| c.byte_len()).sum();
+        let idx_b: usize = self.index_k.values().map(|c| c.byte_len()).sum();
+        win_b + comp_b + idx_b
     }
 }
 
@@ -830,23 +1131,23 @@ impl Ds41RealEngine {
                 }
             }
 
-            // 1. Attention sublayer inside 4-stream Hyper-Connections.
+            // 1. Attention sublayer inside 4-stream Hyper-Connections (zero-clone HC params).
+            let prof_layer = std::env::var_os("TV_DS41_PROFILE_LAYER").is_some()
+                && layer_id == 0
+                && start_pos > 0;
+            let t_hc0 = Instant::now();
             let mut attn_inputs = Vec::with_capacity(seqlen);
             let mut attn_coeffs = Vec::with_capacity(seqlen);
-            let hc_attn_params = HcLayerParams {
-                fn_w: lw.hc_attn.fn_w.clone(),
-                hidden_dim: dim,
-                base: lw.hc_attn.base,
-                scale: lw.hc_attn.scale,
-            };
             for t in 0..seqlen {
-                let coeffs = ds_hc_compute_coeffs(&h_streams[t], &hc_attn_params)?;
+                let coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_attn)?;
                 let collapsed = hc_pre(&h_streams[t], &pre_mixes[t], dim)?;
                 let normed = rms_norm_bf16(&collapsed, &lw.attn_norm, self.cfg.rms_norm_eps);
                 attn_coeffs.push(coeffs);
                 attn_inputs.push(normed);
             }
+            let hc_attn_us = t_hc0.elapsed().as_secs_f64() * 1e6;
 
+            let t_attn = Instant::now();
             let attn_outs = self.forward_attention(
                 layer_id,
                 &attn_inputs,
@@ -855,7 +1156,9 @@ impl Ds41RealEngine {
                 session,
                 &mut shared,
             )?;
+            let attn_us = t_attn.elapsed().as_secs_f64() * 1e6;
 
+            let t_hc1 = Instant::now();
             for t in 0..seqlen {
                 let updated = hc_post_comb(
                     &h_streams[t],
@@ -867,20 +1170,17 @@ impl Ds41RealEngine {
                 h_streams[t] = updated.into_iter().map(bf16_round).collect();
             }
 
-            // 2. MoE FFN sublayer inside 4-stream Hyper-Connections.
-            let hc_ffn_params = HcLayerParams {
-                fn_w: lw.hc_ffn.fn_w.clone(),
-                hidden_dim: dim,
-                base: lw.hc_ffn.base,
-                scale: lw.hc_ffn.scale,
-            };
+            // 2. MoE FFN sublayer inside 4-stream Hyper-Connections (zero-clone HC params).
+            let mut moe_us = 0.0_f64;
             for t in 0..seqlen {
-                let ffn_coeffs = ds_hc_compute_coeffs(&h_streams[t], &hc_ffn_params)?;
+                let ffn_coeffs = ds_hc_compute_coeffs_validated(&h_streams[t], &lw.hc_ffn)?;
                 // FFN uses `attn_coeffs.pre` (produced by this layer's attention HC step!).
                 let collapsed = hc_pre(&h_streams[t], &attn_coeffs[t].pre, dim)?;
                 let normed = rms_norm_bf16(&collapsed, &lw.ffn_norm, self.cfg.rms_norm_eps);
                 let is_img = input_ids[t] == self.cfg.image_token_id;
+                let t_m = Instant::now();
                 let moe_out = self.forward_moe_token(layer_id, &normed, is_img, &lw)?;
+                moe_us += t_m.elapsed().as_secs_f64() * 1e6;
                 let updated = hc_post_comb(
                     &h_streams[t],
                     &moe_out,
@@ -890,6 +1190,17 @@ impl Ds41RealEngine {
                 )?;
                 h_streams[t] = updated.into_iter().map(bf16_round).collect();
                 pre_mixes[t] = ffn_coeffs.pre;
+            }
+            if prof_layer {
+                let hc_rest_us = t_hc1.elapsed().as_secs_f64() * 1e6 - moe_us;
+                eprintln!(
+                    "PROFILE_L0 pos={start_pos}: hc_attn={:.0}us attn={:.0}us hc_ffn={:.0}us moe={:.0}us total={:.0}us",
+                    hc_attn_us,
+                    attn_us,
+                    hc_rest_us,
+                    moe_us,
+                    hc_attn_us + attn_us + hc_rest_us + moe_us
+                );
             }
         }
         Ok((h_streams, pre_mixes))
@@ -957,35 +1268,51 @@ impl Ds41RealEngine {
             &self.swa_inv_freqs
         };
 
-        // 1. Q projections + RoPE, and sliding-window KV projections + RoPE + FP8 act quant.
+        // 1. Fused `wq_a + wkv + q_norm + wq_b` (1 Metal submission!) + RoPE + FP8 KV quant.
         let mut qrs = Vec::with_capacity(seqlen);
         let mut qs = Vec::with_capacity(seqlen);
         let mut win_kvs_new = Vec::with_capacity(seqlen);
+        let mut rope_sincos = Vec::with_capacity(seqlen);
         for (t, x) in xs.iter().enumerate() {
             let pos = start_pos + t;
-            let qr = rms_norm_bf16(
-                &linear_vec(x, &lw.wq_a, true)?,
+            let sc = precompute_rope_sincos(pos, inv_freqs);
+            let (qr, mut q_flat, kv_raw) = if let Some(res) = try_metal_resident_qkv_fused(
+                &lw.wq_a,
                 &lw.q_norm,
                 self.cfg.rms_norm_eps,
-            );
-            let mut q_flat = linear_vec(&qr, &lw.wq_b, true)?;
+                &lw.wq_b,
+                &lw.wkv,
+                x,
+            ) {
+                res?
+            } else {
+                let (qr_raw, kv_raw) =
+                    if let Some(res) = try_metal_resident_gemv_pair(&lw.wq_a, &lw.wkv, x, true) {
+                        res?
+                    } else {
+                        (
+                            linear_vec(x, &lw.wq_a, true)?,
+                            linear_vec(x, &lw.wkv, true)?,
+                        )
+                    };
+                let qr = rms_norm_bf16(&qr_raw, &lw.q_norm, self.cfg.rms_norm_eps);
+                let q_flat = linear_vec(&qr, &lw.wq_b, true)?;
+                (qr, q_flat, kv_raw)
+            };
             for h in 0..n_heads {
-                apply_rotary_emb_tail(&mut q_flat[h * hd..(h + 1) * hd], pos, inv_freqs, false);
+                apply_rotary_emb_tail_sincos(&mut q_flat[h * hd..(h + 1) * hd], &sc, false);
             }
-            let mut kv = rms_norm_bf16(
-                &linear_vec(x, &lw.wkv, true)?,
-                &lw.kv_norm,
-                self.cfg.rms_norm_eps,
-            );
-            apply_rotary_emb_tail(&mut kv, pos, inv_freqs, false);
+            let mut kv = rms_norm_bf16(&kv_raw, &lw.kv_norm, self.cfg.rms_norm_eps);
+            apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
             act_quant_fp8_ue8m0_inplace(&mut kv);
             qrs.push(qr);
             qs.push(q_flat);
             win_kvs_new.push(kv);
+            rope_sincos.push(sc);
         }
 
-        // Update sliding-window ring buffer and build window KV slice + per-query window indices.
-        let (window_kv_pool, window_idxs): (Vec<Vec<f32>>, Vec<Vec<i32>>) = if start_pos == 0 {
+        // Update sliding-window ring buffer in place (ZERO clone of `window_kv`!).
+        let (window_pool_len, window_idxs): (usize, Vec<Vec<i32>>) = if start_pos == 0 {
             if seqlen <= win {
                 for (i, kv) in win_kvs_new.iter().enumerate() {
                     session.window_kv[layer_id][i].copy_from_slice(kv);
@@ -1011,7 +1338,7 @@ impl Ds41RealEngine {
                 }
                 idxs.push(row);
             }
-            (win_kvs_new, idxs)
+            (win_kvs_new.len(), idxs)
         } else {
             // Decode step (seqlen == 1, or multi-token continuation).
             let mut idxs = Vec::with_capacity(seqlen);
@@ -1025,24 +1352,28 @@ impl Ds41RealEngine {
                 }
                 idxs.push(row);
             }
-            (session.window_kv[layer_id].clone(), idxs)
+            (session.window_kv[layer_id].len(), idxs)
         };
 
-        // 2. Optional compressed KV + sparse Indexer path (`compress_ratio > 0`).
-        let mut combined_kv = window_kv_pool;
-        let mut combined_idxs = window_idxs;
-        if ratio > 0 {
-            let offset = combined_kv.len() as i32;
-            let (comp_kv_slice, comp_idxs) = self.forward_compress_kv(
+        // 2. Optional compressed KV + sparse Indexer path (`compress_ratio > 0`), ZERO full-cache clone!
+        let offset = window_pool_len as i32;
+        let (comp_kv_src, comp_idxs_all): (Option<usize>, Vec<Vec<i32>>) = if ratio > 0 {
+            let (kv_src, comp_idxs) = self.forward_compress_kv(
                 layer_id, xs, &qrs, start_pos, offset, ratio, inv_freqs, lw, session, shared,
             )?;
-            combined_kv.extend(comp_kv_slice);
-            for (w_row, c_row) in combined_idxs.iter_mut().zip(comp_idxs) {
-                w_row.extend(c_row);
-            }
-        }
+            (Some(kv_src), comp_idxs)
+        } else {
+            (None, Vec::new())
+        };
 
-        // 3. Sparse multi-head attention with learnable `attn_sink` + inverse RoPE + grouped `wo_a -> wo_b`.
+        // 3. Zero-copy sparse multi-head attention (O(topk) dequant, parallel across 64 heads) +
+        //    1-command-buffer `wo_a -> wo_b` on Metal!
+        let win_pool: &[Vec<f32>] = if start_pos == 0 {
+            &win_kvs_new
+        } else {
+            &session.window_kv[layer_id]
+        };
+        let comp_cache = comp_kv_src.and_then(|src| session.compress_kv.get(&src));
         let scale = (hd as f64).sqrt().recip();
         let o_groups = self.cfg.o_groups;
         let o_rank = self.cfg.o_lora_rank;
@@ -1050,66 +1381,115 @@ impl Ds41RealEngine {
         let mut outputs = Vec::with_capacity(seqlen);
 
         for t in 0..seqlen {
-            let pos = start_pos + t;
-            let mut o_flat = vec![0.0_f32; n_heads * hd];
-            for h in 0..n_heads {
-                let q_h = &qs[t][h * hd..(h + 1) * hd];
-                let mut max_s = -1e30_f64;
-                let mut scores = Vec::with_capacity(combined_idxs[t].len());
-                for &idx in &combined_idxs[t] {
-                    if idx < 0 {
-                        scores.push(f64::NEG_INFINITY);
-                        continue;
-                    }
-                    let kv_v = &combined_kv[idx as usize];
-                    let mut dot = 0.0_f64;
-                    for d in 0..hd {
-                        dot += f64::from(q_h[d]) * f64::from(kv_v[d]);
-                    }
-                    let s = dot * scale;
-                    if s > max_s {
-                        max_s = s;
-                    }
-                    scores.push(s);
-                }
-                let mut sum_exp = 0.0_f64;
-                let mut acc = vec![0.0_f64; hd];
-                for (&idx, &s) in combined_idxs[t].iter().zip(scores.iter()) {
-                    if idx < 0 || !s.is_finite() {
-                        continue;
-                    }
-                    let w = (s - max_s).exp();
-                    sum_exp += w;
-                    let kv_v = &combined_kv[idx as usize];
-                    for d in 0..hd {
-                        acc[d] += w * f64::from(kv_v[d]);
+            // Gather ONLY the `<= topk` selected compressed KV vectors for token `t` (O(1) at 1M!).
+            let comp_row: &[i32] = comp_idxs_all.get(t).map_or(&[], Vec::as_slice);
+            let mut comp_gathered = vec![0.0_f32; comp_row.len() * hd];
+            if let Some(cc) = comp_cache {
+                for (ci, &idx) in comp_row.iter().enumerate() {
+                    if idx >= offset {
+                        let slot = (idx - offset) as usize;
+                        if slot < cc.len() {
+                            cc.dequant_slot_into(slot, &mut comp_gathered[ci * hd..(ci + 1) * hd]);
+                        }
                     }
                 }
-                sum_exp += (f64::from(lw.attn_sink[h]) - max_s).exp();
-                let inv_sum = if sum_exp > 0.0 { sum_exp.recip() } else { 0.0 };
-                let o_h = &mut o_flat[h * hd..(h + 1) * hd];
-                for d in 0..hd {
-                    o_h[d] = bf16_round((acc[d] * inv_sum) as f32);
-                }
-                // Remove query's RoPE so shared compressed KV stays in one rotated form (`model.py` L782).
-                apply_rotary_emb_tail(o_h, pos, inv_freqs, true);
             }
 
-            // `act_quant(o, 32, ue8m0, inplace=True)` then block-diagonal `wo_a` -> `wo_b`.
-            act_quant_fp8_ue8m0_inplace(&mut o_flat);
-            let mut proj_o = vec![0.0_f32; o_groups * o_rank];
-            for g in 0..o_groups {
-                let x_g = &o_flat[g * group_in..(g + 1) * group_in];
-                for r in 0..o_rank {
-                    let w_base = (g * o_rank + r) * group_in;
-                    let mut acc = 0.0_f32;
-                    for d in 0..group_in {
-                        acc += x_g[d] * bf16_to_f32(lw.wo_a_bf16[w_base + d]);
-                    }
-                    proj_o[g * o_rank + r] = bf16_round(acc);
+            // Build flat pointer table `[win_idxs | comp_idxs]` for O(1) read across all 64 heads.
+            let win_row = &window_idxs[t];
+            let mut key_ptrs: Vec<Option<&[f32]>> =
+                Vec::with_capacity(win_row.len() + comp_row.len());
+            for &idx in win_row {
+                if idx >= 0 && (idx as usize) < win_pool.len() {
+                    key_ptrs.push(Some(win_pool[idx as usize].as_slice()));
+                } else {
+                    key_ptrs.push(None);
                 }
             }
-            outputs.push(linear_vec(&proj_o, &lw.wo_b, true)?);
+            for (ci, &idx) in comp_row.iter().enumerate() {
+                if idx >= offset
+                    && comp_cache.is_some_and(|cc| ((idx - offset) as usize) < cc.len())
+                {
+                    key_ptrs.push(Some(&comp_gathered[ci * hd..(ci + 1) * hd]));
+                } else {
+                    key_ptrs.push(None);
+                }
+            }
+
+            let mut o_flat = vec![0.0_f32; n_heads * hd];
+            let q_t = qs[t].as_slice();
+            let sink = lw.attn_sink.as_slice();
+            let sc_t = rope_sincos[t].as_slice();
+            let active_keys: Vec<&[f32]> = key_ptrs.iter().filter_map(|&opt| opt).collect();
+            let run_head_range = |h_start: usize, out_slice: &mut [f32]| {
+                let mut scores = vec![f64::NEG_INFINITY; active_keys.len()];
+                let mut acc = vec![0.0_f64; hd];
+                let n_local = out_slice.len() / hd;
+                for local_h in 0..n_local {
+                    let h = h_start + local_h;
+                    let q_h = &q_t[h * hd..(h + 1) * hd];
+                    let mut max_s = -1e30_f64;
+                    for (k_i, &kv_v) in active_keys.iter().enumerate() {
+                        let mut dot = 0.0_f64;
+                        for d in 0..hd {
+                            dot += f64::from(q_h[d]) * f64::from(kv_v[d]);
+                        }
+                        let s = dot * scale;
+                        if s > max_s {
+                            max_s = s;
+                        }
+                        scores[k_i] = s;
+                    }
+                    let mut sum_exp = 0.0_f64;
+                    acc.fill(0.0);
+                    for (&kv_v, &s) in active_keys.iter().zip(scores.iter()) {
+                        if !s.is_finite() {
+                            continue;
+                        }
+                        let w = (s - max_s).exp();
+                        sum_exp += w;
+                        for d in 0..hd {
+                            acc[d] += w * f64::from(kv_v[d]);
+                        }
+                    }
+                    sum_exp += (f64::from(sink[h]) - max_s).exp();
+                    let inv_sum = if sum_exp > 0.0 { sum_exp.recip() } else { 0.0 };
+                    let o_h = &mut out_slice[local_h * hd..(local_h + 1) * hd];
+                    for d in 0..hd {
+                        o_h[d] = bf16_round((acc[d] * inv_sum) as f32);
+                    }
+                    // Remove query's RoPE so shared compressed KV stays in one rotated form (`model.py` L782).
+                    apply_rotary_emb_tail_sincos(o_h, sc_t, true);
+                }
+            };
+
+            if n_heads >= 16 && active_keys.len() >= 128 {
+                let n_threads = std::thread::available_parallelism()
+                    .map(std::num::NonZeroUsize::get)
+                    .unwrap_or(1)
+                    .min(8);
+                let heads_per_chunk = n_heads.div_ceil(n_threads);
+                std::thread::scope(|s| {
+                    for (c_idx, out_chunk) in o_flat.chunks_mut(heads_per_chunk * hd).enumerate() {
+                        let h_start = c_idx * heads_per_chunk;
+                        s.spawn(move || run_head_range(h_start, out_chunk));
+                    }
+                });
+            } else {
+                run_head_range(0, &mut o_flat);
+            }
+
+            // `act_quant(o, 32, ue8m0) -> grouped wo_a -> wo_b` in 1 fused Metal command buffer!
+            let attn_out = if let Some(res) =
+                try_metal_resident_wo_ab(&lw.wo_a, o_groups, o_rank, group_in, &lw.wo_b, &o_flat)
+            {
+                res?
+            } else {
+                act_quant_fp8_ue8m0_inplace(&mut o_flat);
+                let proj_o = cpu_wo_a_grouped(&lw.wo_a, o_groups, o_rank, group_in, &o_flat)?;
+                linear_vec(&proj_o, &lw.wo_b, true)?
+            };
+            outputs.push(attn_out);
         }
         Ok(outputs)
     }
@@ -1127,7 +1507,7 @@ impl Ds41RealEngine {
         lw: &Ds41LayerFixedWeights,
         session: &mut Ds41SessionState,
         shared: &mut SharedAttnFrame,
-    ) -> CoreResult<(Vec<Vec<f32>>, Vec<Vec<i32>>)> {
+    ) -> CoreResult<(usize, Vec<Vec<i32>>)> {
         let seqlen = xs.len();
         let end_pos = start_pos + seqlen;
         let compress_len = end_pos / ratio;
@@ -1171,10 +1551,13 @@ impl Ds41RealEngine {
             shared.topk_idxs.clone()
         };
 
-        // Now rotate and E4M3-FP4(G=16) quantize newly produced latents into `compress_kv_cache`.
+        // Now rotate and pack native FP4+E4M3(G=16) newly produced latents (`288 B/slot`).
         if is_kv_source && !new_latents.is_empty() {
             let base_group = start_pos / ratio;
-            let cache = session.compress_kv.entry(layer_id).or_default();
+            let cache = session
+                .compress_kv
+                .entry(layer_id)
+                .or_insert_with(|| PackedCompressKvCache::new(self.cfg.head_dim));
             for (g_off, mut lat) in new_latents.into_iter().enumerate() {
                 let g_idx = base_group + g_off;
                 let rope_pos = if start_pos == 0 {
@@ -1183,21 +1566,11 @@ impl Ds41RealEngine {
                     (start_pos + 1).saturating_sub(ratio)
                 };
                 apply_rotary_emb_tail(&mut lat, rope_pos, inv_freqs, false);
-                fp4_act_quant_e4m3_inplace(&mut lat);
-                if g_idx < cache.len() {
-                    cache[g_idx] = lat;
-                } else {
-                    cache.push(lat);
-                }
+                cache.set_from_f32(g_idx, &lat);
             }
         }
 
-        let kv_slice = session
-            .compress_kv
-            .get(&kv_src)
-            .map(|v| v[..compress_len.min(v.len())].to_vec())
-            .unwrap_or_default();
-        Ok((kv_slice, idxs))
+        Ok((kv_src, idxs))
     }
 
     fn run_compressor(
@@ -1285,38 +1658,35 @@ impl Ds41RealEngine {
         let n_ih = self.cfg.index_n_heads;
         let ihd = self.cfg.index_head_dim;
 
-        // If this layer owns K (is a kv_source_layer), append new index keys.
+        // If this layer owns K (is a kv_source_layer), append new native packed FP4+UE8M0 index keys.
         if self.cfg.is_kv_source(layer_id)
             && !new_latents.is_empty()
             && let (Some(wk), Some(k_norm)) = (&iw.wk, &iw.k_norm)
         {
             let base_group = start_pos / ratio;
-            let k_cache = session.index_k.entry(layer_id).or_default();
-            for (g_off, lat) in new_latents.iter().enumerate() {
-                let g_idx = base_group + g_off;
-                let rope_pos = if start_pos == 0 {
-                    g_idx * ratio
-                } else {
-                    (start_pos + 1).saturating_sub(ratio)
-                };
-                let mut k =
-                    rms_norm_bf16(&linear_vec(lat, wk, true)?, k_norm, self.cfg.rms_norm_eps);
-                apply_rotary_emb_tail(&mut k, rope_pos, inv_freqs, false);
-                fp4_act_quant_ue8m0_inplace(&mut k);
-                if g_idx < k_cache.len() {
-                    k_cache[g_idx] = k;
-                } else {
-                    k_cache.push(k);
+            if let std::collections::btree_map::Entry::Vacant(e) = session.index_k.entry(layer_id) {
+                e.insert(PackedIndexKCache::new(ihd)?);
+            }
+            if let Some(k_cache) = session.index_k.get_mut(&layer_id) {
+                for (g_off, lat) in new_latents.iter().enumerate() {
+                    let g_idx = base_group + g_off;
+                    let rope_pos = if start_pos == 0 {
+                        g_idx * ratio
+                    } else {
+                        (start_pos + 1).saturating_sub(ratio)
+                    };
+                    let mut k =
+                        rms_norm_bf16(&linear_vec(lat, wk, true)?, k_norm, self.cfg.rms_norm_eps);
+                    apply_rotary_emb_tail(&mut k, rope_pos, inv_freqs, false);
+                    k_cache.set_from_f32(g_idx, &k)?;
                 }
             }
         }
 
-        let k_slice = session
-            .index_k
-            .get(&kv_src)
-            .map(|v| &v[..compress_len.min(v.len())])
-            .unwrap_or(&[]);
-        let avail_k = k_slice.len();
+        let Some(k_cache) = session.index_k.get(&kv_src) else {
+            return Ok(vec![Vec::new(); seqlen]);
+        };
+        let avail_k = compress_len.min(k_cache.len());
         if avail_k == 0 {
             return Ok(vec![Vec::new(); seqlen]);
         }
@@ -1349,22 +1719,20 @@ impl Ds41RealEngine {
             }
 
             let q_comp_len = (pos + 1) / ratio;
-            let mut scores = vec![f32::NEG_INFINITY; avail_k];
-            for (j, k_vec) in k_slice.iter().enumerate() {
-                if j >= q_comp_len {
-                    break;
-                }
-                let mut sum = 0.0_f32;
-                for h in 0..n_ih {
-                    let q_h = &q[h * ihd..(h + 1) * ihd];
-                    let mut dot = 0.0_f32;
-                    for d in 0..ihd {
-                        dot += q_h[d] * k_vec[d];
-                    }
-                    sum += dot.max(0.0) * w_proj[h];
-                }
-                scores[j] = sum;
-            }
+            let mut scores = if let Some(res) = try_metal_indexer_score_fp4(
+                &k_cache.packed,
+                &k_cache.scales,
+                &q,
+                &w_proj,
+                avail_k,
+                q_comp_len,
+                n_ih,
+                ihd,
+            ) {
+                res?
+            } else {
+                k_cache.score_cpu(&q, &w_proj, avail_k, q_comp_len, n_ih)
+            };
 
             if is_cand_src {
                 let mask = select_candidate_blocks(
@@ -1382,8 +1750,13 @@ impl Ds41RealEngine {
                 }
             }
 
+            // O(N) deterministic top-k selection (critical for 1M context where `avail_k = 1M`).
             let mut order: Vec<(usize, f32)> = scores.into_iter().enumerate().collect();
-            order.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            if topk > 0 && topk < order.len() {
+                order.select_nth_unstable_by(topk - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+            }
             let mut picked: Vec<usize> = order.iter().take(topk).map(|&(idx, _)| idx).collect();
             picked.sort_unstable();
             let mapped: Vec<i32> = picked
@@ -1480,17 +1853,34 @@ impl Ds41RealEngine {
             *w *= self.cfg.routed_scaling_factor;
         }
 
-        // 2. Execute top-k routed experts with `BeforeDownCast` route weighting + `swiglu_limit`.
+        // 2. Batch-load top-k routed experts (parallel NVMe `pread` into UMA buffers on misses).
+        let experts = self.weights.load_routed_experts_batch(layer_id, &indices)?;
+
+        // 3. Fused 1-command-buffer Metal GPU path for ALL 6 routed + 1 shared expert (21 GEMVs)!
+        let routed_refs: Vec<(&Ds41ExpertWeights, f32)> = experts
+            .iter()
+            .zip(weights.iter())
+            .map(|(arc, &rw)| (arc.as_ref(), rw))
+            .collect();
+        if let Some(res) = try_metal_resident_moe_fused(
+            x,
+            &routed_refs,
+            &lw.shared_w1,
+            &lw.shared_w2,
+            &lw.shared_w3,
+            self.cfg.swiglu_limit,
+        ) {
+            return res;
+        }
+
+        // Fallback (CPU-only or `TVRQ` experts): per-expert SwiGLU + shared expert.
         let mut y = vec![0.0_f32; dim];
-        for (&eid, &rw) in indices.iter().zip(weights.iter()) {
-            let exp = self.weights.load_routed_expert(layer_id, eid)?;
+        for (exp, &rw) in experts.iter().zip(weights.iter()) {
             let out = self.run_expert_swiglu(x, &exp.w1, &exp.w2, &exp.w3, Some(rw))?;
             for d in 0..dim {
                 y[d] += out[d];
             }
         }
-
-        // 3. Shared expert (`FP8 32x32`, no route weight).
         let shared_out =
             self.run_expert_swiglu(x, &lw.shared_w1, &lw.shared_w2, &lw.shared_w3, None)?;
         for d in 0..dim {
