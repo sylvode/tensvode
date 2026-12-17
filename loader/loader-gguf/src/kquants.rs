@@ -49,9 +49,15 @@ pub const KVALUES_FP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -
 
 /// Converts an unsigned E4M3 (UE4M3) sub-block scale byte used in GGML `block_nvfp4`
 /// to `f32`, including the `0.5` factor compensating for doubled `KVALUES_FP4` entries.
+///
+/// Rejects reserved sign bit (`x & 0x80 != 0`) by returning `f32::NAN` so callers never silently
+/// mask bit 7 (`A1-M3`); use [`ue4m3_to_f32_checked`] for strict fail-closed decoding.
 #[inline]
 #[must_use]
 pub fn ue4m3_to_f32(x: u8) -> f32 {
+    if (x & 0x80) != 0 {
+        return f32::NAN;
+    }
     if x == 0 || x == 0x7F {
         return 0.0;
     }
@@ -63,6 +69,20 @@ pub fn ue4m3_to_f32(x: u8) -> f32 {
         (1.0 + man / 8.0) * 2.0_f32.powi(exp - 7)
     };
     raw * 0.5
+}
+
+/// Strictly decodes a GGML `block_nvfp4` unsigned UE4M3 scale byte (`* 0.5`), failing closed
+/// with [`QuantErrorCode::DomainMismatch`] if bit 7 (`0x80`) is set (`A1-M3`).
+#[inline]
+pub fn ue4m3_to_f32_checked(x: u8) -> CoreResult<f32> {
+    if (x & 0x80) != 0 {
+        return Err(CoreError::quant(
+            QuantErrorCode::DomainMismatch,
+            "loader-gguf::ue4m3_to_f32_checked",
+            format!("invalid GGML NVFP4 UE4M3 scale byte 0x{x:02x}: bit 7 must be 0"),
+        ));
+    }
+    Ok(ue4m3_to_f32(x))
 }
 
 /// Returns `(block_elements, block_bytes)` for supported GGML tensor type IDs.
@@ -608,7 +628,7 @@ pub fn dequantize_nvfp4_row(raw: &[u8], out: &mut [f32]) -> CoreResult<()> {
         let qs = &blk[4..36];
         let base = b * QK_NVFP4;
         for s in 0..4 {
-            let scale = ue4m3_to_f32(d[s]);
+            let scale = ue4m3_to_f32_checked(d[s])?;
             let sub_base = base + s * QK_NVFP4_SUB;
             for j in 0..8 {
                 let byte = qs[s * 8 + j];
@@ -653,7 +673,7 @@ pub fn dot_nvfp4_f32(raw_row: &[u8], x: &[f32]) -> CoreResult<f32> {
         let d = &blk[0..4];
         let qs = &blk[4..36];
         for s in 0..4 {
-            let scale = ue4m3_to_f32(d[s]);
+            let scale = ue4m3_to_f32_checked(d[s])?;
             let x_sub = &x_blk[s * QK_NVFP4_SUB..(s + 1) * QK_NVFP4_SUB];
             let mut sub_sum = 0.0_f32;
             for j in 0..8 {

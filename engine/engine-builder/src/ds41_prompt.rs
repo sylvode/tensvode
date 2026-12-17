@@ -139,7 +139,7 @@ impl Default for Ds41SpecialTokenIds {
             assistant: 128_802,
             think_open: 128_798,
             think_close: 128_797,
-            deepseek_image: 128_803,
+            deepseek_image: 129_264,
         }
     }
 }
@@ -452,11 +452,15 @@ pub fn encode_ds41_prompt(
         &mut rendered_preview,
     );
 
-    // Collect system content and inject `Reasoning Effort: {n}` in Thinking mode.
+    // Collect ONLY leading system messages before the first non-system turn (do NOT hoist mid-conversation System turns, A3-M1).
+    let mut leading_system_count = 0_usize;
     let mut system_parts: Vec<&str> = Vec::new();
     for msg in messages {
         if let Ds41Message::System(s) = msg {
             system_parts.push(s.as_str());
+            leading_system_count += 1;
+        } else {
+            break;
         }
     }
     let effort_directive = match mode {
@@ -522,10 +526,28 @@ pub fn encode_ds41_prompt(
         }
     }
 
-    // Encode conversational turns strictly isolating user and tool_result literal spans.
-    for msg in messages {
+    // Encode remaining conversational turns strictly in chronological order (including any mid-conversation System turns).
+    for msg in &messages[leading_system_count..] {
         match msg {
-            Ds41Message::System(_) => {}
+            Ds41Message::System(s) => {
+                push_control(
+                    Ds41ControlToken::System,
+                    &mut token_ids,
+                    &mut image_mask,
+                    &mut engram_mask,
+                    &mut spans,
+                    &mut rendered_preview,
+                );
+                push_literal(
+                    s,
+                    EncodedSpanKind::TemplateText,
+                    &mut token_ids,
+                    &mut image_mask,
+                    &mut engram_mask,
+                    &mut spans,
+                    &mut rendered_preview,
+                )?;
+            }
             Ds41Message::User(parts) => {
                 push_control(
                     Ds41ControlToken::User,

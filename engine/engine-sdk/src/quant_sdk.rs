@@ -956,16 +956,17 @@ fn copy_tvqpack_standalone_atomic(
         })?;
     }
 
-    let parent = out_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            CoreError::quant(
+    let parent = match out_dir.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
                 "copy_tvqpack_standalone_atomic",
                 "out_dir must have a valid parent directory",
-            )
-        })?;
+            ));
+        }
+    };
     fs::create_dir_all(parent)
         .map_err(|err| CoreError::IoError(format!("failed creating import parent dir: {err}")))?;
 

@@ -206,9 +206,12 @@ pub fn run_ultra_low_bit_stress_q45(
 
         let groups_per_row = padded_cols.div_ceil(cfg.group_size) as u64;
         total_groups += (layer.rows as u64) * groups_per_row;
-        let scalars = (layer.rows as u64) * (padded_cols as u64);
-        total_scalars += scalars;
-        total_compute_elems += scalars;
+        // A2-M3: Use logical unpadded `layer.cols` as the bpw denominator (never diluting bpw with
+        // Hadamard zero-padding!), while counting padded elements in compute volume.
+        let logical_scalars = (layer.rows as u64) * (layer.cols as u64);
+        let compute_scalars = (layer.rows as u64) * (padded_cols as u64);
+        total_scalars += logical_scalars;
+        total_compute_elems += compute_scalars;
 
         layer_reports.push(LayerStressDistortion {
             layer_name: layer.layer_name.clone(),

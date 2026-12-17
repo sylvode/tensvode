@@ -83,6 +83,7 @@ fn make_valid_receipt(
             top5_acc: Some(0.999),
             delta_nll: Some(0.012),
             delta_nll_ci95_ub: Some(0.019),
+            acc_drop_ci95_ub_pp: Some(0.4),
             ppl_total: Some(2.85),
             code_exec_pass_rate: Some(0.98),
             code_exec_drop_pp: Some(0.5),
@@ -171,20 +172,32 @@ fn make_f12_fixture(
     Vec<F12IndexEntry>,
     Vec<RollbackAnchor>,
 ) {
-    let r1_rec = make_valid_receipt(
+    let r1_pkg = Digest::hash_domain("pkg_root", b"ds41_r1");
+    let r3_pkg = Digest::hash_domain("pkg_root", b"ds41_r3");
+    let r4_pkg = Digest::hash_domain("pkg_root", b"ds41_r4");
+
+    let mut r1_rec = make_valid_receipt(
         "rcpt_v08_r1",
         cand_sha,
         VerifyNode::V08,
         Some("R1"),
         Some(ReleaseScope::Production),
     );
-    let r3_rec = make_valid_receipt(
+    r1_rec.package_root_digest = Some(r1_pkg);
+    if let Some(ref mut qm) = r1_rec.quality_metrics {
+        qm.delta_nll = Some(0.0);
+        qm.delta_nll_ci95_ub = Some(0.0);
+        qm.acc_drop_ci95_ub_pp = Some(0.0);
+        qm.code_exec_drop_pp = Some(0.0);
+    }
+    let mut r3_rec = make_valid_receipt(
         "rcpt_v08_r3",
         cand_sha,
         VerifyNode::V08,
         Some("R3"),
         Some(ReleaseScope::Production),
     );
+    r3_rec.package_root_digest = Some(r3_pkg);
     let mut r4_rec = make_valid_receipt(
         "rcpt_v06_r4",
         cand_sha,
@@ -192,16 +205,14 @@ fn make_f12_fixture(
         Some("R4"),
         Some(ReleaseScope::Research),
     );
+    r4_rec.package_root_digest = Some(r4_pkg);
     if let Some(ref mut qm) = r4_rec.quality_metrics {
         qm.delta_nll = Some(0.178);
         qm.delta_nll_ci95_ub = Some(0.190);
+        qm.acc_drop_ci95_ub_pp = Some(6.5);
         qm.code_exec_pass_rate = Some(0.0);
         qm.code_exec_drop_pp = Some(100.0);
     }
-
-    let r1_pkg = Digest::hash_domain("pkg_root", b"ds41_r1");
-    let r3_pkg = Digest::hash_domain("pkg_root", b"ds41_r3");
-    let r4_pkg = Digest::hash_domain("pkg_root", b"ds41_r4");
 
     let anchors = vec![RollbackAnchor {
         anchor_id: "ds41_r1_unedited_anchor".to_string(),
@@ -537,10 +548,84 @@ pub(crate) fn run_q80_neg() {
     assert_eq!(err_sha.cli_exit_code(), 62);
 
     // 4. Production entry missing verified rollback anchor -> ClosureIncomplete (exit 58).
-    let mut no_rollback = entries;
+    let mut no_rollback = entries.clone();
     no_rollback[1].rollback_target_digest = None;
     let err_rb =
-        F12ReleaseIndex::build_and_verify(cand_sha, &no_rollback, &receipts, anchors).unwrap_err();
+        F12ReleaseIndex::build_and_verify(cand_sha, &no_rollback, &receipts, anchors.clone())
+            .unwrap_err();
     assert_eq!(err_rb.quant_code(), Some(QuantErrorCode::ClosureIncomplete));
     assert_eq!(err_rb.cli_exit_code(), 58);
+
+    // 5. Wave-1 audit hardening: NaN metrics, missing quality_metrics, failed child case,
+    // mismatched F12 entry metrics, static_only receipt backing, and tampered index_digest.
+    let mut nan_rec = make_valid_receipt(
+        "r_nan",
+        cand_sha,
+        VerifyNode::V08,
+        Some("R3"),
+        Some(ReleaseScope::Production),
+    );
+    nan_rec.quality_metrics.as_mut().unwrap().delta_nll_ci95_ub = Some(f64::NAN);
+    assert_eq!(
+        nan_rec.validate().unwrap_err().quant_code(),
+        Some(QuantErrorCode::ScaleUnderflowOrNan)
+    );
+
+    let mut none_qm_rec = make_valid_receipt(
+        "r_none_qm",
+        cand_sha,
+        VerifyNode::V08,
+        Some("R3"),
+        Some(ReleaseScope::Production),
+    );
+    none_qm_rec.quality_metrics = None;
+    assert_eq!(
+        none_qm_rec.validate().unwrap_err().quant_code(),
+        Some(QuantErrorCode::ClosureIncomplete)
+    );
+
+    let mut failed_case_rec = make_valid_receipt(
+        "r_bad_case",
+        cand_sha,
+        VerifyNode::V08,
+        Some("R3"),
+        Some(ReleaseScope::Production),
+    );
+    failed_case_rec.cases[0].status = ReceiptStatus::Blocked;
+    assert_eq!(
+        failed_case_rec.validate().unwrap_err().quant_code(),
+        Some(QuantErrorCode::ClosureIncomplete)
+    );
+
+    let mut bad_metric_entries = entries.clone();
+    bad_metric_entries[1].delta_nll_ci95_ub = 0.001; // disagrees with rcpt_v08_r3 (0.019)
+    assert_eq!(
+        F12ReleaseIndex::build_and_verify(
+            cand_sha,
+            &bad_metric_entries,
+            &receipts,
+            anchors.clone()
+        )
+        .unwrap_err()
+        .quant_code(),
+        Some(QuantErrorCode::DomainMismatch)
+    );
+
+    let mut tampered_idx =
+        F12ReleaseIndex::build_and_verify(cand_sha, &entries, &receipts, anchors).unwrap();
+    tampered_idx.index_digest = Digest::hash_domain("tampered", b"fake");
+    assert_eq!(
+        EvidenceAuditBundle::audit_and_seal(
+            cand_sha,
+            "release/5f9b1a7",
+            receipts,
+            full_e01_e07_archives(),
+            sample_licenses(),
+            Some(tampered_idx),
+            true,
+        )
+        .unwrap_err()
+        .quant_code(),
+        Some(QuantErrorCode::MerkleVerifyFailed)
+    );
 }

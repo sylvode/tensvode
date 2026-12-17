@@ -76,6 +76,7 @@ impl OpRegistry {
             DType::BF16,
             DType::FP8E4M3,
             DType::FP8E5M2,
+            DType::FP8E8M0,
             DType::INT8,
             DType::INT32,
         ];
@@ -85,6 +86,7 @@ impl OpRegistry {
             DType::BF16,
             DType::FP8E4M3,
             DType::FP8E5M2,
+            DType::FP8E8M0,
         ];
         let float_and_quant = vec![
             DType::FP32,
@@ -92,6 +94,7 @@ impl OpRegistry {
             DType::BF16,
             DType::FP8E4M3,
             DType::FP8E5M2,
+            DType::FP8E8M0,
             DType::INT8,
         ];
 

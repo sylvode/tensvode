@@ -6,15 +6,16 @@ use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_cuda_device::{CudaDeviceProfile, SmVersion};
 
 pub use tensvode_cuda_kernels::{
-    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_IQ2_S_GEMV_SOURCE,
-    CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE, CudaEventLeaseHandle,
-    CudaEventLeaseTracker, CudaPairExecutionTier, CudaQuantDispatchDecision,
-    CudaQuantDispatchRequest, DsQuantCudaKernelSpec, FORMAT_GGML_NVFP4_G64,
-    FORMAT_TV_NVFP4_G16_BLACKWELL, HOPPER_TMA_MIN_ALIGN_BYTES, HOPPER_TMA_SWIZZLE_128B,
-    Nvfp4ExecutionTarget, Nvfp4WireFormat, classify_cuda_pair_tier, ds_quant_cuda_catalog,
-    find_ds_quant_cuda_kernel, select_cuda_quant_dispatch, validate_hopper_tma_alignment,
-    validate_nvfp4_dispatch_format, verify_cuda_ih4_zero_shared_lut, verify_cuda_nvrtc_header_free,
-    verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
+    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_GGML_NVFP4_G64_GEMV_SOURCE,
+    CUDA_IQ2_S_GEMV_SOURCE, CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE,
+    CUDA_SM80_BF16_TC_SOURCE, CudaEventLeaseHandle, CudaEventLeaseTracker, CudaPairExecutionTier,
+    CudaQuantDispatchDecision, CudaQuantDispatchRequest, DsQuantCudaKernelSpec,
+    FORMAT_GGML_NVFP4_G64, FORMAT_TV_NVFP4_G16_BLACKWELL, HOPPER_TMA_MIN_ALIGN_BYTES,
+    HOPPER_TMA_SWIZZLE_128B, Nvfp4ExecutionTarget, Nvfp4WireFormat, classify_cuda_pair_tier,
+    compile_ds_quant_cuda_kernel_nvrtc, ds_quant_cuda_catalog, find_ds_quant_cuda_kernel,
+    select_cuda_quant_dispatch, validate_hopper_tma_alignment, validate_nvfp4_dispatch_format,
+    verify_cuda_ih4_zero_shared_lut, verify_cuda_nvrtc_header_free, verify_cuda_pair_u16_index,
+    verify_cuda_sm70_source_purity,
 };
 
 #[must_use]
@@ -71,7 +72,45 @@ pub fn select_cuda_quant_kernel(
     }
 }
 
-/// Executes per-tensor-scaled `FP8 E4M3` fused GEMV `y[rows] = (scale_w * W_fp8[rows, cols]) * x[cols]` on SM89+ profiles.
+/// CPU host-reference model for per-tensor-scaled `FP8 E4M3` GEMV `y = (scale_w * W_fp8) * x`
+/// (explicitly marked as a host verification reference — NOT a GPU launch, `A4-C3`).
+pub fn cuda_fp8_e4m3_scaled_gemv_f32_host_reference(
+    profile: &CudaDeviceProfile,
+    w_fp8: &[u8],
+    scale_w: f32,
+    x: &[f32],
+    rows: usize,
+    cols: usize,
+) -> CoreResult<Vec<f32>> {
+    let _ = select_cuda_quant_kernel(profile, None, true)?;
+    if w_fp8.len() != rows.saturating_mul(cols) || x.len() != cols || !scale_w.is_finite() {
+        return Err(CoreError::InvalidLayout(
+            "cuda_fp8_e4m3_scaled_gemv_f32_host_reference shape or scale mismatch",
+        ));
+    }
+    let mut out = vec![0.0_f32; rows];
+    for (r, slot) in out.iter_mut().enumerate() {
+        let mut acc = 0.0_f64;
+        let base = r * cols;
+        for c in 0..cols {
+            let w_val = fp8_e4m3_to_f32(w_fp8[base + c]) * scale_w;
+            if !w_val.is_finite() || !x[c].is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "cuda_fp8_e4m3_scaled_gemv_f32_host_reference",
+                    "non-finite FP8 weight or activation rejected",
+                ));
+            }
+            acc += f64::from(w_val) * f64::from(x[c]);
+        }
+        *slot = acc as f32;
+    }
+    Ok(out)
+}
+
+/// Device-execution entry point for SM89+ `FP8 E4M3` scaled GEMV (`A4-C3`): validates SM89+
+/// capability & shapes and fails closed with [`QuantErrorCode::KernelUnsupported`] when no live
+/// CUDA GPU context is bound (never silently executes a CPU loop masquerading as a CUDA kernel!).
 pub fn cuda_fp8_e4m3_scaled_gemv_f32(
     profile: &CudaDeviceProfile,
     w_fp8: &[u8],
@@ -86,17 +125,11 @@ pub fn cuda_fp8_e4m3_scaled_gemv_f32(
             "cuda_fp8_e4m3_scaled_gemv_f32 shape or scale mismatch",
         ));
     }
-    let mut out = vec![0.0_f32; rows];
-    for (r, slot) in out.iter_mut().enumerate() {
-        let mut acc = 0.0_f64;
-        let base = r * cols;
-        for c in 0..cols {
-            let w_val = fp8_e4m3_to_f32(w_fp8[base + c]) * scale_w;
-            acc += f64::from(w_val) * f64::from(x[c]);
-        }
-        *slot = acc as f32;
-    }
-    Ok(out)
+    Err(CoreError::quant(
+        QuantErrorCode::KernelUnsupported,
+        "cuda_fp8_e4m3_scaled_gemv_f32",
+        "no live CUDA GPU stream/driver bound; use cuda_fp8_e4m3_scaled_gemv_f32_host_reference for explicit CPU reference verification",
+    ))
 }
 
 /// Validates and routes an NVFP4 wire format string (`ggml.nvfp4.g64_ue4m3_v1` vs
@@ -185,7 +218,14 @@ mod tests {
 
         let w_fp8 = vec![f32_to_fp8_e4m3(1.5); 8];
         let x = vec![2.0_f32; 4];
-        let y = cuda_fp8_e4m3_scaled_gemv_f32(&h100, &w_fp8, 0.5, &x, 2, 4).unwrap();
+        // Live CUDA dispatch fails closed when no GPU context is bound (A4-C3).
+        assert_eq!(
+            cuda_fp8_e4m3_scaled_gemv_f32(&h100, &w_fp8, 0.5, &x, 2, 4)
+                .unwrap_err()
+                .quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        let y = cuda_fp8_e4m3_scaled_gemv_f32_host_reference(&h100, &w_fp8, 0.5, &x, 2, 4).unwrap();
         assert_eq!(y, vec![6.0, 6.0]);
     }
 
@@ -251,7 +291,7 @@ mod tests {
             assert_eq!(tc.kernel_symbol, "tv_cuda_sm100_gemm_nvfp4_tc");
             let ggml = select_cuda_nvfp4_kernel_by_format_id(gpu, FORMAT_GGML_NVFP4_G64, 64, false)
                 .unwrap();
-            assert_eq!(ggml.kernel_symbol, "tv_cuda_sm100_gemm_nvfp4_fallback");
+            assert_eq!(ggml.kernel_symbol, "tv_cuda_ggml_nvfp4_g64_gemv");
         }
     }
 

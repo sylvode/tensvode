@@ -107,6 +107,16 @@ impl ArmEvalReceipt {
                     ),
                 ));
             }
+            Some(pid) if pid == std::process::id() => {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "recovery.compare.v1",
+                    format!(
+                        "arm {:?} reported in-process self PID {pid}; delivery evaluation requires an isolated subprocess",
+                        self.arm
+                    ),
+                ));
+            }
             Some(_) => {}
         }
         if self.package_root_digest == Digest::zero() {

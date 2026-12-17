@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_core::{Digest, checked_span_end};
 use tensvode_quant_ir::{validate_no_host_path, validate_non_empty_id};
@@ -322,7 +322,7 @@ impl QidxTree {
             ));
         }
 
-        let mut visited = BTreeSet::new();
+        let mut visited: BTreeMap<u64, u32> = BTreeMap::new();
         let mut records = Vec::new();
         let mut prev_key: Option<SegmentKey> = None;
         let _bounds = verify_page_recursive(
@@ -342,6 +342,36 @@ impl QidxTree {
                 QuantErrorCode::BlockGeometry,
                 "QidxTree::from_bytes_verified",
                 "verified page_count or record_count disagrees with .qidx header",
+            ));
+        }
+        // A2-L2: Reject overlapping .qidx pages and trailing unverified bytes outside [QIDX_HEADER_BYTES..raw.len()].
+        let mut cursor_end = QIDX_HEADER_BYTES as u64;
+        for (&off, &len) in &visited {
+            if off != cursor_end {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QidxTree::from_bytes_verified",
+                    format!(
+                        ".qidx page span gap or overlap at offset {off} (expected contiguous {cursor_end})"
+                    ),
+                ));
+            }
+            cursor_end = off.checked_add(u64::from(len)).ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QidxTree::from_bytes_verified",
+                    ".qidx page span overflow",
+                )
+            })?;
+        }
+        if cursor_end != raw.len() as u64 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "QidxTree::from_bytes_verified",
+                format!(
+                    ".qidx trailing unverified bytes: covered {cursor_end} != file len {}",
+                    raw.len()
+                ),
             ));
         }
         validate_shard_spans(&records)?;
@@ -471,11 +501,11 @@ fn verify_page_recursive(
     expected_level: u8,
     expected_sha256: Digest,
     shard_limits: Option<&BTreeMap<u64, u64>>,
-    visited_offsets: &mut BTreeSet<u64>,
+    visited_offsets: &mut BTreeMap<u64, u32>,
     prev_global_key: &mut Option<SegmentKey>,
     out_records: &mut Vec<SegmentRecord>,
 ) -> CoreResult<Option<(SegmentKey, SegmentKey)>> {
-    if !visited_offsets.insert(page_offset) {
+    if visited_offsets.insert(page_offset, page_len).is_some() {
         return Err(CoreError::quant(
             QuantErrorCode::BlockGeometry,
             "QidxTree::from_bytes_verified",

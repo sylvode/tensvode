@@ -37,21 +37,21 @@ pub fn validate_bytes_no_copy_alignment(
             ),
         ));
     }
-    if !base_addr.is_multiple_of(METAL_BYTES_NO_COPY_PAGE_ALIGN) {
+    if base_addr == 0 || !base_addr.is_multiple_of(alignment_bytes) {
         return Err(CoreError::quant(
             QuantErrorCode::IoAlignmentOrShortRead,
             "validate_bytes_no_copy_alignment",
             format!(
-                "Metal bytesNoCopy base_addr 0x{base_addr:x} not aligned to {METAL_BYTES_NO_COPY_PAGE_ALIGN} B"
+                "Metal bytesNoCopy base_addr 0x{base_addr:x} must be non-null and aligned to {alignment_bytes} B"
             ),
         ));
     }
-    if byte_len == 0 || !byte_len.is_multiple_of(METAL_BYTES_NO_COPY_PAGE_ALIGN) {
+    if byte_len == 0 || !byte_len.is_multiple_of(alignment_bytes) {
         return Err(CoreError::quant(
             QuantErrorCode::IoAlignmentOrShortRead,
             "validate_bytes_no_copy_alignment",
             format!(
-                "Metal bytesNoCopy byte_len {byte_len} must be a positive multiple of {METAL_BYTES_NO_COPY_PAGE_ALIGN} B"
+                "Metal bytesNoCopy byte_len {byte_len} must be a positive multiple of {alignment_bytes} B"
             ),
         ));
     }
@@ -766,7 +766,8 @@ mod tests {
                 iq2_rcpt.output[0]
             );
 
-            // Verify A8 Hadamard W4 live GPU dispatch (both FP8+UE8M0 and INT8 modes).
+            // Verify A8 Hadamard W4 live GPU dispatch (both FP8+UE8M0 and INT8 modes) with exact
+            // CPU reference numerical parity (`A4-M3`).
             let mut w4 = vec![0_u8; 2 * 2 * 18];
             for row in 0..2 {
                 for b in 0..2 {
@@ -777,16 +778,97 @@ mod tests {
             }
             let x_a8: Vec<f32> = (0..64).map(|i| ((i as f32) * 0.17).sin() * 2.5).collect();
             let signs = [0xAA_u8; 8];
+            let cpu_ref_a8 = |act_mode: u32, use_signs: bool| -> Vec<f32> {
+                let mut ref_out = vec![0.0_f32; 2];
+                for (row, slot) in ref_out.iter_mut().enumerate() {
+                    let mut acc = 0.0_f32;
+                    for b in 0..2 {
+                        let mut x_rot = [0.0_f32; 32];
+                        for lane in 0..32 {
+                            let col = b * 32 + lane;
+                            let mut xv = x_a8[col];
+                            if use_signs && ((signs[col >> 3] >> (col & 7)) & 1) != 0 {
+                                xv = -xv;
+                            }
+                            x_rot[lane] = xv;
+                        }
+                        let mut step = 1_usize;
+                        while step < 32 {
+                            for i in 0..32 {
+                                if (i & step) == 0 {
+                                    let a = x_rot[i];
+                                    let bv = x_rot[i | step];
+                                    x_rot[i] = a + bv;
+                                    x_rot[i | step] = a - bv;
+                                }
+                            }
+                            step <<= 1;
+                        }
+                        for v in &mut x_rot {
+                            *v *= 0.176_776_7_f32;
+                        }
+                        let amax = x_rot.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
+                        let off = (row * 2 + b) * 18;
+                        let d_w = tensvode_core_dtype::f16_to_f32(u16::from_le_bytes([
+                            w4[off],
+                            w4[off + 1],
+                        ]));
+                        for lane in 0..32 {
+                            let x_q = if act_mode == 0 {
+                                let a = amax.max(1e-4);
+                                let s_u8 =
+                                    tensvode_core_dtype::f32_to_ue8m0_ceil_pow2(a / 448.0).unwrap();
+                                let s_act = tensvode_core_dtype::ue8m0_to_f32(s_u8);
+                                let q8 = tensvode_core_dtype::f32_to_fp8_e4m3(
+                                    (x_rot[lane] / s_act).clamp(-448.0, 448.0),
+                                );
+                                tensvode_core_dtype::fp8_e4m3_to_f32(q8) * s_act
+                            } else {
+                                let s_act = amax / 127.0;
+                                let q_i = if s_act > 0.0 {
+                                    (x_rot[lane] / s_act).round_ties_even().clamp(-127.0, 127.0)
+                                } else {
+                                    0.0
+                                };
+                                q_i * s_act
+                            };
+                            let packed = w4[off + 2 + (lane & 15)];
+                            let nib = if lane < 16 {
+                                packed & 0x0F
+                            } else {
+                                (packed >> 4) & 0x0F
+                            };
+                            let w = d_w * ((i32::from(nib) - 8) as f32);
+                            acc += w * x_q;
+                        }
+                    }
+                    *slot = acc;
+                }
+                ref_out
+            };
+
             let fp8_rcpt =
                 dispatch_metal_a8_hadamard_w4_gemv_live(&w4, &x_a8, &signs, 2, 64, 0, true)
                     .unwrap();
             assert!(fp8_rcpt.completed_event_value > 0);
-            assert!(fp8_rcpt.output.iter().all(|v| v.is_finite()));
+            let ref_fp8 = cpu_ref_a8(0, true);
+            for (r, (&got, &exp)) in fp8_rcpt.output.iter().zip(ref_fp8.iter()).enumerate() {
+                assert!(
+                    got.is_finite() && (got - exp).abs() <= 1e-2,
+                    "A8 Hadamard FP8 row {r} mismatch: got={got} ref={exp}"
+                );
+            }
             let i8_rcpt =
                 dispatch_metal_a8_hadamard_w4_gemv_live(&w4, &x_a8, &signs, 2, 64, 1, false)
                     .unwrap();
             assert!(i8_rcpt.completed_event_value > 0);
-            assert!(i8_rcpt.output.iter().all(|v| v.is_finite()));
+            let ref_i8 = cpu_ref_a8(1, false);
+            for (r, (&got, &exp)) in i8_rcpt.output.iter().zip(ref_i8.iter()).enumerate() {
+                assert!(
+                    got.is_finite() && (got - exp).abs() <= 1e-2,
+                    "A8 Hadamard INT8 row {r} mismatch: got={got} ref={exp}"
+                );
+            }
         }
     }
 

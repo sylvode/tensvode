@@ -10,9 +10,10 @@ use tensvode_cuda_device::{CUDA_ERROR_NOT_READY, CUDA_SUCCESS, CudaDeviceProfile
 use tensvode_quant_codec::Ih4Rate;
 
 use crate::cuda_ds_quant_src::{
-    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_IQ2_S_GEMV_SOURCE,
-    CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE, verify_cuda_ih4_zero_shared_lut,
-    verify_cuda_nvrtc_header_free, verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
+    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_GGML_NVFP4_G64_GEMV_SOURCE,
+    CUDA_IQ2_S_GEMV_SOURCE, CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE,
+    CUDA_SM80_BF16_TC_SOURCE, verify_cuda_ih4_zero_shared_lut, verify_cuda_nvrtc_header_free,
+    verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
 };
 
 /// Canonical format identifier for GGML type-40 NVFP4 (`G=64`, `36 B`, `UE4M3 * 0.5`).
@@ -135,7 +136,17 @@ pub fn validate_nvfp4_dispatch_format(
                     ),
                 ));
             }
-            Ok("tv_cuda_sm100_gemm_nvfp4_fallback")
+            match wire_format {
+                // Dedicated G=64 GGML type-40 kernel (36B = 4 UE4M3*0.5 + 32B split-half nibbles),
+                // NEVER routed into the Blackwell G=16 fallback kernel (A4-C2).
+                Nvfp4WireFormat::GgmlG64Ue4m3V1 => {
+                    verify_cuda_nvrtc_header_free(CUDA_GGML_NVFP4_G64_GEMV_SOURCE)?;
+                    Ok("tv_cuda_ggml_nvfp4_g64_gemv")
+                }
+                Nvfp4WireFormat::TvBlackwellG16E4m3GlobalV1 => {
+                    Ok("tv_cuda_sm100_gemm_nvfp4_fallback")
+                }
+            }
         }
     }
 }
@@ -257,6 +268,16 @@ pub struct CudaQuantDispatchDecision {
     pub pair_tier: Option<CudaPairExecutionTier>,
 }
 
+impl CudaQuantDispatchDecision {
+    /// Honestly reports whether `kernel_symbol` emits hardware `cp.async.bulk.tensor` TMA
+    /// instructions (`false`: current SM90 WGMMA FP8 kernel stages tiles via 128B-aligned shared
+    /// memory without `CUtensorMap` bulk-tensor TMA descriptors, `A4-H5`).
+    #[must_use]
+    pub const fn uses_hardware_tma_bulk_tensor(self) -> bool {
+        false
+    }
+}
+
 /// Strict SM capability guard routing quantized workloads across SM70, SM80, SM89, SM90, and SM100/SM120.
 ///
 /// - **SM70 Volta**: allows `Fp16Unpack`, `VoltaDp4aW4`, `Ih4Swar`, `OutPair`, `Iq2S`,
@@ -370,6 +391,7 @@ pub fn select_cuda_quant_dispatch(
                     ),
                 ));
             }
+            verify_cuda_nvrtc_header_free(CUDA_SM80_BF16_TC_SOURCE)?;
             Ok(CudaQuantDispatchDecision {
                 sm: profile.sm,
                 kernel_symbol: "tv_cuda_gemm_bf16_tc",
@@ -799,7 +821,8 @@ mod tests {
             assert!(!dec.uses_software_fp16_unpack);
         }
 
-        // 2) GGML ggml.nvfp4.g64_ue4m3_v1 (G=64) runs cleanly via SoftwareUnpackFp16 on SM70 & SM120.
+        // 2) GGML ggml.nvfp4.g64_ue4m3_v1 (G=64) routes to dedicated G=64 kernel on SM70 & SM120
+        //    (NEVER into the Blackwell G=16 fallback kernel, A4-C2).
         for p in [&sm70, &sm120] {
             let dec = select_cuda_quant_dispatch(
                 p,
@@ -810,7 +833,7 @@ mod tests {
                 },
             )
             .unwrap();
-            assert_eq!(dec.kernel_symbol, "tv_cuda_sm100_gemm_nvfp4_fallback");
+            assert_eq!(dec.kernel_symbol, "tv_cuda_ggml_nvfp4_g64_gemv");
             assert!(dec.uses_software_fp16_unpack);
         }
 

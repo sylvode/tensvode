@@ -19,7 +19,7 @@ pub fn quantize_fp32_to_q8_0_block32(block: &[f32; 32]) -> (f32, [i8; 32]) {
     let scale = max_abs / 127.0;
     let mut q = [0_i8; 32];
     for (dst, &v) in q.iter_mut().zip(block.iter()) {
-        *dst = (v / scale).round().clamp(-127.0, 127.0) as i8;
+        *dst = (v / scale).round_ties_even().clamp(-127.0, 127.0) as i8;
     }
     (scale, q)
 }
@@ -33,7 +33,7 @@ pub fn quantize_fp32_to_q4_0_block32(block: &[f32; 32]) -> (f32, [i8; 32]) {
     let scale = max_abs / 7.0;
     let mut q = [0_i8; 32];
     for (dst, &v) in q.iter_mut().zip(block.iter()) {
-        *dst = (v / scale).round().clamp(-8.0, 7.0) as i8;
+        *dst = (v / scale).round_ties_even().clamp(-7.0, 7.0) as i8;
     }
     (scale, q)
 }
@@ -107,7 +107,7 @@ pub fn calibrate_awq_q4_channel_scales(
                 for row in blk_start..blk_end {
                     let sv = weight[row * out_features + col] * scales[row];
                     let dq = if q_scale > 0.0 {
-                        (sv / q_scale).round().clamp(-8.0, 7.0) * q_scale
+                        (sv / q_scale).round_ties_even().clamp(-7.0, 7.0) * q_scale
                     } else {
                         0.0
                     };

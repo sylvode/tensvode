@@ -6,7 +6,7 @@ use tensvode_core_dtype::{
     f32_to_fp8_e5m2 as core_f32_to_fp8_e5m2, fp4_e2m1_to_f32 as core_fp4_e2m1_to_f32,
     fp8_e4m3_to_f32 as core_fp8_e4m3_to_f32,
 };
-use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_cuda_device::SmVersion;
 
 use crate::cuda_sm90_sm100_tc::{
@@ -35,10 +35,22 @@ pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
     core_fp8_e4m3_to_f32(b)
 }
 
+/// Strictly quantizes a finite `f32` value into a 4-bit OCP `E2M1` nibble via IEEE-754 RNE,
+/// failing closed with [`QuantErrorCode::ScaleUnderflowOrNan`] on `NaN` or `±Inf` (`A1-M5`).
+pub fn try_f32_to_fp4_e2m1(val: f32) -> CoreResult<u8> {
+    f32_to_fp4_e2m1_rne(val).ok_or_else(|| {
+        CoreError::quant(
+            QuantErrorCode::ScaleUnderflowOrNan,
+            "cuda-kernels::try_f32_to_fp4_e2m1",
+            "non-finite value cannot be encoded to FP4 E2M1",
+        )
+    })
+}
+
 /// Quantizes a single `f32` value (pre-scaled into `[-6.0, 6.0]`) to a 4-bit OCP `E2M1` nibble
 /// using exact IEEE-754 RNE (ties to even LSB, D04). Non-finite infinities saturate to `±6.0`
-/// and `NaN` maps to `0` for non-fallible CUDA packing call sites; use
-/// `tensvode_core_dtype::f32_to_fp4_e2m1_rne` directly when strict `NaN`/`Inf` rejection is required.
+/// and `NaN` maps to `0` for non-fallible CUDA packing call sites; use [`try_f32_to_fp4_e2m1`]
+/// when strict `NaN`/`Inf` rejection is required.
 #[must_use]
 pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
     if let Some(nib) = f32_to_fp4_e2m1_rne(val) {

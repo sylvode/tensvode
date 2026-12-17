@@ -596,3 +596,163 @@ pub(super) fn run_q74_neg() {
     assert_eq!(cl_err.quant_code(), Some(QuantErrorCode::ClosureIncomplete));
     assert_eq!(cl_err.cli_exit_code(), 58);
 }
+
+#[test]
+fn t_wave3b_delta_tombstones_multihop_and_engram_streaming() {
+    let tmp = TempTestDir::new("wave3b");
+    let base_dir = tmp.path().join("base");
+    let d1_dir = tmp.path().join("delta1");
+    let d2_dir = tmp.path().join("delta2");
+    let mat_dir = tmp.path().join("mat_chain");
+    let bad_eng_dir = tmp.path().join("bad_eng");
+
+    let g = Digest::hash_raw(b"g-3b");
+    let b0 = Digest::hash_raw(b"b-3b-0");
+    let b1 = Digest::hash_raw(b"b-3b-1");
+    let b2 = Digest::hash_raw(b"b-3b-2");
+    let k_keep = SegmentKey::new(
+        "blk.0.keep",
+        Digest::hash_raw(b"vk"),
+        SegmentRole::Codes,
+        0,
+        0,
+    );
+    let k_prune = SegmentKey::new(
+        "blk.0.prune",
+        Digest::hash_raw(b"vp"),
+        SegmentRole::Codes,
+        0,
+        0,
+    );
+    let k_new = SegmentKey::new(
+        "blk.0.new",
+        Digest::hash_raw(b"vn"),
+        SegmentRole::Codes,
+        0,
+        0,
+    );
+
+    // Oversized Engram input must fail closed with BlockGeometry (A2-C4).
+    let (w_eng, s_eng) = make_engram_inputs(0x33, 18);
+    let mut bad_w = w_eng.clone();
+    bad_w.push(0xAA);
+    let mut bad_b = PackageBuilder::new("ds41", "rev-1", g, b0);
+    bad_b.add_engram_table(EngramShardInput {
+        layer_id: 1,
+        row_count: 18,
+        page_bytes: ENGRAM_PAGE_4K,
+        weight_bytes: bad_w,
+        scale_bytes: s_eng.clone(),
+    });
+    assert_eq!(
+        bad_b.seal(&bad_eng_dir, None).unwrap_err().quant_code(),
+        Some(QuantErrorCode::BlockGeometry)
+    );
+
+    // Seal Standalone base with 2 segments + Engram L1.
+    let mut bb = PackageBuilder::new("ds41", "rev-1", g, b0);
+    bb.add_segment(k_keep.clone(), AlignmentTier::Regular64, vec![1_u8; 64])
+        .add_segment(k_prune.clone(), AlignmentTier::Regular64, vec![2_u8; 64])
+        .add_engram_table(EngramShardInput {
+            layer_id: 1,
+            row_count: 18,
+            page_bytes: ENGRAM_PAGE_4K,
+            weight_bytes: w_eng,
+            scale_bytes: s_eng,
+        });
+    bb.seal(&base_dir, None).unwrap();
+
+    // Delta 1 prunes `k_prune` and updates `k_keep` (A2-C5 tombstone).
+    let d1_segs = vec![SegmentInput {
+        key: k_keep.clone(),
+        alignment: AlignmentTier::Regular64,
+        payload: vec![3_u8; 64],
+    }];
+    seal_delta_from_parent(
+        &base_dir,
+        &d1_dir,
+        "ds41",
+        "rev-1",
+        g,
+        b1,
+        d1_segs,
+        &default_caps(),
+        &BTreeMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Delta 2 stacks on Delta 1 and adds `k_new` (while keeping `k_keep`).
+    let d2_segs = vec![
+        SegmentInput {
+            key: k_keep.clone(),
+            alignment: AlignmentTier::Regular64,
+            payload: vec![3_u8; 64],
+        },
+        SegmentInput {
+            key: k_new.clone(),
+            alignment: AlignmentTier::Regular64,
+            payload: vec![4_u8; 64],
+        },
+    ];
+    seal_delta_from_parent(
+        &d1_dir,
+        &d2_dir,
+        "ds41",
+        "rev-1",
+        g,
+        b2,
+        d2_segs,
+        &default_caps(),
+        &BTreeMap::new(),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // 2-arg materialize_standalone rejects unmaterialized Delta parent (prevents grandparent loss).
+    let err = materialize_standalone(
+        &d2_dir,
+        &d1_dir,
+        &tmp.path().join("bad_2arg"),
+        &default_caps(),
+        &BTreeMap::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(err.cli_exit_code(), 31);
+
+    // Multi-hop materialize_standalone_chain succeeds, strips tombstones, does NOT resurrect k_prune,
+    // and streams Engram L1 page-by-page.
+    let mat = materialize_standalone_chain(
+        &[base_dir.as_path(), d1_dir.as_path(), d2_dir.as_path()],
+        &mat_dir,
+        &default_caps(),
+        &BTreeMap::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    assert!(mat.manifest.parent_dependency.is_none());
+    assert_eq!(mat.segment_count, 2);
+
+    let mut handle =
+        VerifiedPackageHandle::open_and_verify(&mat_dir, &default_caps(), &BTreeMap::new(), false)
+            .unwrap();
+    handle.verify_all_shards_full(None).unwrap();
+    assert_eq!(
+        handle.read_verified_segment(&k_keep, None).unwrap(),
+        vec![3_u8; 64]
+    );
+    assert_eq!(
+        handle.read_verified_segment(&k_new, None).unwrap(),
+        vec![4_u8; 64]
+    );
+    assert!(handle.qidx().lookup(&k_prune).unwrap().is_none());
+    let gathered = handle.gather_verified_engram_rows(1, &[0, 17]).unwrap();
+    assert_eq!(gathered.rows.len(), 2 * ENGRAM_ROW_BYTES as usize);
+}

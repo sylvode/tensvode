@@ -420,8 +420,33 @@ pub(crate) fn compute_merkle_root<F>(leaves: &[Digest], hash_pair: F) -> Digest
 where
     F: Fn(&Digest, &Digest) -> Digest,
 {
-    let levels = build_merkle_levels(leaves.to_vec(), hash_pair);
-    levels[levels.len() - 1][0]
+    if leaves.len() == 1 {
+        return leaves[0];
+    }
+    let mut cur: Vec<Digest> = Vec::with_capacity(leaves.len().div_ceil(2));
+    let mut i = 0;
+    while i < leaves.len() {
+        let left = &leaves[i];
+        let right = if i + 1 < leaves.len() {
+            &leaves[i + 1]
+        } else {
+            left
+        };
+        cur.push(hash_pair(left, right));
+        i += 2;
+    }
+    while cur.len() > 1 {
+        let mut next = Vec::with_capacity(cur.len().div_ceil(2));
+        let mut j = 0;
+        while j < cur.len() {
+            let left = &cur[j];
+            let right = if j + 1 < cur.len() { &cur[j + 1] } else { left };
+            next.push(hash_pair(left, right));
+            j += 2;
+        }
+        cur = next;
+    }
+    cur[0]
 }
 
 pub(crate) fn extract_proof(

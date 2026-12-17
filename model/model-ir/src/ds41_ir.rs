@@ -91,15 +91,20 @@ impl Ds41AttentionClass {
         }
     }
 
-    /// KV compression ratio (`0`, `1`, or `2`).
+    /// Effective KV compression ratio (`0` for SWA `L0..1`, `2` for `L2..19`, `1` for `L20..39`).
     #[must_use]
     pub const fn compress_ratio(self) -> u8 {
         match self {
+            Self::SwaOnlyL0L1 => 0,
             Self::CompressedRatio2WithWgate => 2,
-            Self::CompressedRatio1CandGenL20 => 1,
-            Self::SwaOnlyL0L1 | Self::SharedKeySecondaryIndex | Self::ConsumerReuseLayer { .. } => {
-                0
-            }
+            Self::CompressedRatio1CandGenL20 | Self::SharedKeySecondaryIndex => 1,
+            Self::ConsumerReuseLayer {
+                kv_source_layer, ..
+            } => match kv_source_layer {
+                2 | 8 | 14 => 2,
+                20 => 1,
+                _ => 0,
+            },
         }
     }
 
@@ -521,6 +526,13 @@ pub fn validate_ds41_topology(spec: &Ds41TopologySpec) -> CoreResult<()> {
                 ),
             ));
         }
+        if layer_spec.has_engram != DS41_ENGRAM_LAYERS.contains(&idx) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "validate_ds41_topology",
+                format!("L{idx} Engram layer flag mismatch"),
+            ));
+        }
         if layer_spec.has_dspark_tap != DS41_DSPARK_TAP_LAYERS.contains(&idx) {
             return Err(CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
@@ -531,6 +543,16 @@ pub fn validate_ds41_topology(spec: &Ds41TopologySpec) -> CoreResult<()> {
     }
 
     // 2. Validate exact compressed KV edges: L2->3..=7, L8->9..=13, L14->15..=19, L20->21..=39.
+    if spec.compressed_kv_edges.len() != 4 {
+        return Err(CoreError::quant(
+            QuantErrorCode::ClosureIncomplete,
+            "validate_ds41_topology",
+            format!(
+                "expected exactly 4 CompressedKvEdges (L2, L8, L14, L20), got {}",
+                spec.compressed_kv_edges.len()
+            ),
+        ));
+    }
     let expected_kv: [(usize, Vec<usize>, u8, DType, bool); 4] = [
         (2, (3..=7).collect(), 2, DType::FP32, true),
         (8, (9..=13).collect(), 2, DType::FP32, true),
@@ -585,6 +607,16 @@ pub fn validate_ds41_topology(spec: &Ds41TopologySpec) -> CoreResult<()> {
     }
 
     // 3. Validate exact IndexerKeyEdge: L20 -> [24, 28, 32, 36] with index_k reuse and no wk/k_norm.
+    if spec.indexer_key_edges.len() != 1 {
+        return Err(CoreError::quant(
+            QuantErrorCode::ClosureIncomplete,
+            "validate_ds41_topology",
+            format!(
+                "expected exactly 1 IndexerKeyEdge (L20), got {}",
+                spec.indexer_key_edges.len()
+            ),
+        ));
+    }
     for edge in &spec.indexer_key_edges {
         verify_strictly_forward_edges(
             "indexer_key",
@@ -622,6 +654,16 @@ pub fn validate_ds41_topology(spec: &Ds41TopologySpec) -> CoreResult<()> {
     }
 
     // 4. Validate CandidateMaskEdges across all 8 source layers.
+    if spec.candidate_mask_edges.len() != 8 {
+        return Err(CoreError::quant(
+            QuantErrorCode::ClosureIncomplete,
+            "validate_ds41_topology",
+            format!(
+                "expected exactly 8 CandidateMaskEdges, got {}",
+                spec.candidate_mask_edges.len()
+            ),
+        ));
+    }
     for edge in &spec.candidate_mask_edges {
         verify_strictly_forward_edges(
             "candidate_mask",
@@ -795,6 +837,7 @@ pub fn check_splice_layer_impact(
 
     let dependents = spec.dependent_layers(layer);
     let is_source = spec.layers[layer].attention_class.is_source_layer() || !dependents.is_empty();
+    let is_engram = spec.layers[layer].has_engram;
     let is_dspark_tap = spec.hc_stream_port.dspark_tap_layers.contains(&layer);
     let is_hc_collapse = layer == DS41_NUM_LAYERS - 1;
 
@@ -806,6 +849,15 @@ pub fn check_splice_layer_impact(
                     "check_splice_layer_impact",
                     format!(
                         "cannot remove DS4.1 source layer L{layer}: orphans cross-layer dependents {dependents:?}"
+                    ),
+                ));
+            }
+            if is_engram {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "check_splice_layer_impact",
+                    format!(
+                        "cannot remove DS4.1 Engram host layer L{layer}: breaks Engram conditional memory closure"
                     ),
                 ));
             }
@@ -900,7 +952,7 @@ mod tests {
         for l in [24, 28, 32, 36] {
             let cls = topo.layers[l].attention_class;
             assert_eq!(cls, Ds41AttentionClass::SharedKeySecondaryIndex);
-            assert_eq!(cls.compress_ratio(), 0);
+            assert_eq!(cls.compress_ratio(), 1);
             assert_eq!(cls.compressor_dtype(), None);
             assert!(!cls.has_wk_knorm());
             assert!(cls.is_source_layer());

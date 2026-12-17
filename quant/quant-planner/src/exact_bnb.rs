@@ -350,15 +350,21 @@ fn run_branch_and_bound(
 
     let iters = u32::try_from(state.nodes_visited.min(u64::from(max_iterations.max(1))))
         .unwrap_or(max_iterations);
-    if let Some(inc) = state.best {
+    if state.exhausted {
+        // Never claim `ExactDpOrBranchAndBound` optimality when `node_limit` truncated the search
+        // tree before proving optimality, even if a non-optimal feasible incumbent was found (A2-H6).
+        Ok(ExactOutcome::SearchExhausted {
+            best_violation_bytes: if state.best.is_some() {
+                0
+            } else {
+                state.best_violation_bytes
+            },
+            iterations_run: iters,
+        })
+    } else if let Some(inc) = state.best {
         Ok(ExactOutcome::Feasible {
             chosen_opt_indices: inc.chosen_canonical,
             iterations_run: iters.max(1),
-        })
-    } else if state.exhausted {
-        Ok(ExactOutcome::SearchExhausted {
-            best_violation_bytes: state.best_violation_bytes,
-            iterations_run: iters,
         })
     } else {
         Ok(ExactOutcome::ProvenInfeasible {

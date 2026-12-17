@@ -227,17 +227,24 @@ pub fn encode_tv_q4_0_adjacent(values: &[f32]) -> CoreResult<Vec<u8>> {
         }
         let scale_f16 = f32_to_f16(if max_abs == 0.0 { 0.0 } else { max_abs / 7.0 });
         let eff = f16_to_f32(scale_f16);
+        if max_abs > 0.0 && (!eff.is_finite() || eff == 0.0) {
+            return Err(CoreError::quant(
+                tensvode_core_error::QuantErrorCode::ScaleUnderflowOrNan,
+                "encode_tv_q4_0_adjacent",
+                "FP16 scale underflow/overflow on non-zero Q4_0 block (D03)",
+            ));
+        }
         out.extend_from_slice(&scale_f16.to_le_bytes());
         for j in 0..16 {
             let q0 = if eff == 0.0 {
                 8_u8
             } else {
-                ((blk[2 * j] / eff).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+                ((blk[2 * j] / eff).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             let q1 = if eff == 0.0 {
                 8_u8
             } else {
-                ((blk[2 * j + 1] / eff).round().clamp(-8.0, 7.0) as i32 + 8) as u8
+                ((blk[2 * j + 1] / eff).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             out.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
         }

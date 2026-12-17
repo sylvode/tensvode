@@ -38,12 +38,12 @@ pub(crate) fn physical_bytes_for_mode(
 
 pub(crate) fn replay_causal_lru(
     steps: &[SanitizedRouteStep],
-    known_bytes: &BTreeMap<ExpertKey, u64>,
     mode: TraceReplayMode,
     policy: TraceReplayPolicy,
     cancel: &CancelToken,
 ) -> CoreResult<(u64, u64, u64, u64, u64, u64, u64)> {
     let mut slots: BTreeMap<ExpertKey, SlotEntry> = BTreeMap::new();
+    let mut seen_bytes: BTreeMap<ExpertKey, u64> = BTreeMap::new();
     let mut tick = 0_u64;
     let mut hits = 0_u64;
     let mut misses = 0_u64;
@@ -62,6 +62,7 @@ pub(crate) fn replay_causal_lru(
         for (&origin, &bytes) in step.origin_ids.iter().zip(step.bytes_per_expert.iter()) {
             tick += 1;
             let key = (step.layer_idx, origin);
+            seen_bytes.insert(key, bytes);
             step_pinned.insert(key);
             if let Some(entry) = slots.get_mut(&key) {
                 hits += 1;
@@ -106,7 +107,8 @@ pub(crate) fn replay_causal_lru(
                 if slots.contains_key(&cand) {
                     continue;
                 }
-                let Some(&cand_bytes) = known_bytes.get(&cand) else {
+                // Strictly causal (A2-M4): only use sizes observed from past steps (never peeking at future trace steps!).
+                let Some(&cand_bytes) = seen_bytes.get(&cand) else {
                     continue;
                 };
                 let unconsumed_now = slots.values().filter(|e| e.is_unconsumed_prefetch).count();

@@ -2,17 +2,23 @@
 //! and ambiguous mixed-directory refusal (`Q19`, §7.1, §7.2).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::Path;
 
 use tensvode_backend_core::DType;
+use tensvode_core_config::parse_json_doc;
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_model_config::loop_models::GenericModelFamily;
 use tensvode_model_ir::{ArtifactTensorInfo, ComposeFamilyId, ct_eq};
-use tensvode_quant_pack::{ENGRAM_PAGES_CAPABILITY, MANIFEST_REL_PATH, VerifiedPackageHandle};
+use tensvode_quant_pack::{
+    ENGRAM_PAGES_CAPABILITY, MANIFEST_REL_PATH, SegmentRole, VerifiedPackageHandle,
+    open_safe_file_under,
+};
 
 use crate::artifact_binder::{
     ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, BoundShardInfo, BoundTensorRecord,
-    StrictArtifactBinder,
+    StrictArtifactBinder, extract_hf_chat_template_digest, extract_hf_real_tokenizer_digest,
+    parse_hf_config_fields,
 };
 
 /// Default `TVQPACK` v1.0 capabilities supported by `tensvode-engine-builder`.
@@ -81,16 +87,23 @@ pub(crate) fn check_ambiguous_artifact_dir(
 
 fn classify_tvqpack_family(model_family: &str) -> (ComposeFamilyId, bool) {
     let lower = model_family.trim().to_ascii_lowercase();
-    if lower.contains("deepseek-v4.1")
-        || lower.contains("deepseek_v41")
-        || lower.contains("deepseekv41")
+    let is_ds41_token = |needle: &str| {
+        lower.match_indices(needle).any(|(idx, _)| {
+            let after = lower.as_bytes().get(idx + needle.len()).copied();
+            !matches!(after, Some(b'0'..=b'9'))
+        })
+    };
+    if is_ds41_token("deepseek-v4.1")
+        || is_ds41_token("deepseek-v41")
+        || is_ds41_token("deepseek_v41")
+        || is_ds41_token("deepseekv41")
     {
-        return (
-            ComposeFamilyId::ExternalOpaque("deepseek_v41_flash".to_string()),
-            true,
-        );
+        return (ComposeFamilyId::DeepSeekV41Flash, true);
     }
-    if lower.contains("deepseek_v4") || lower.contains("deepseek-v4") {
+    if lower.contains("deepseek_v4")
+        || lower.contains("deepseek-v4")
+        || lower.contains("deepseek v4")
+    {
         return (ComposeFamilyId::ExternalOpaque(lower), false);
     }
     if lower.contains("qwen4") {
@@ -112,6 +125,69 @@ fn classify_tvqpack_family(model_family: &str) -> (ComposeFamilyId, bool) {
         return (ComposeFamilyId::DenseHf, true);
     }
     (ComposeFamilyId::ExternalOpaque(lower), false)
+}
+
+#[derive(Default)]
+struct TvqPackAssetMeta {
+    hidden_dim: Option<usize>,
+    num_layers: Option<usize>,
+    vocab_size: Option<usize>,
+    declared_context_len: Option<usize>,
+    tokenizer_sha256: Option<String>,
+    tokenizer_vocab_size: usize,
+    chat_template_sha256: Option<String>,
+}
+
+fn load_tvqpack_assets(dir: &Path, handle: &VerifiedPackageHandle) -> CoreResult<TvqPackAssetMeta> {
+    let mut meta = TvqPackAssetMeta::default();
+    let assets_dir = dir.join("assets");
+    if assets_dir.is_dir() {
+        if let Ok(mut cfg_file) = open_safe_file_under(dir, "assets/config.json") {
+            let mut raw = String::new();
+            if cfg_file.read_to_string(&mut raw).is_ok()
+                && let Ok(doc) = parse_json_doc(&raw)
+            {
+                let parsed = parse_hf_config_fields(&doc);
+                meta.hidden_dim = parsed.hidden_dim;
+                meta.num_layers = parsed.num_layers;
+                meta.vocab_size = parsed.vocab_size;
+                meta.declared_context_len = parsed.declared_context_len;
+            }
+        }
+        if let Ok((tok_sha, tok_vocab)) = extract_hf_real_tokenizer_digest(&assets_dir) {
+            meta.tokenizer_sha256 = tok_sha;
+            meta.tokenizer_vocab_size = tok_vocab.unwrap_or(0);
+        }
+        if let Ok(tmpl_sha) = extract_hf_chat_template_digest(&assets_dir) {
+            meta.chat_template_sha256 = tmpl_sha;
+        }
+    }
+    // Fallback to an authentic bundled TokenMap segment digest (never spoof manifest.binding_id!).
+    if meta.tokenizer_sha256.is_none() {
+        if let Some(rec) = handle
+            .qidx()
+            .records()
+            .iter()
+            .find(|r| r.role == SegmentRole::TokenMap)
+        {
+            meta.tokenizer_sha256 = Some(rec.content_sha256.to_hex());
+        }
+    }
+    if meta.num_layers.is_none() {
+        let mut max_layer: Option<usize> = None;
+        for rec in handle.qidx().records() {
+            for prefix in ["layers.", "model.layers.", "blk."] {
+                if let Some(rest) = rec.param_key_id.strip_prefix(prefix)
+                    && let Some((num_str, _)) = rest.split_once('.')
+                    && let Ok(l) = num_str.parse::<usize>()
+                {
+                    max_layer = Some(max_layer.map_or(l, |cur| cur.max(l)));
+                }
+            }
+        }
+        meta.num_layers = max_layer.map(|m| m + 1);
+    }
+    Ok(meta)
 }
 
 /// Inspects a `TVQPACK` v1.0 directory using strict manifest, capability, `.qidx`, and Merkle header
@@ -192,22 +268,23 @@ pub(crate) fn inspect_tvqpack_strict(
         manifest.required_capabilities.join(","),
     );
 
+    let asset_meta = load_tvqpack_assets(dir, &handle)?;
     Ok(ArtifactInspectionReport {
         root_path: dir.to_path_buf(),
         format: "tvqpack".to_string(),
         family,
         model_name: manifest.model_family.clone(),
         readiness,
-        hidden_dim: None,
-        num_layers: None,
-        vocab_size: None,
-        declared_context_len: None,
+        hidden_dim: asset_meta.hidden_dim,
+        num_layers: asset_meta.num_layers,
+        vocab_size: asset_meta.vocab_size,
+        declared_context_len: asset_meta.declared_context_len,
         runtime_context_budget: binder.runtime_context_budget,
         shard_count: shards.len(),
         shards,
         aggregate_content_sha256: handle.root_digest().to_hex(),
-        tokenizer_sha256: Some(manifest.binding_id.to_hex()),
-        chat_template_sha256: None,
+        tokenizer_sha256: asset_meta.tokenizer_sha256,
+        chat_template_sha256: asset_meta.chat_template_sha256,
         declared_tensor_count: tensors.len(),
         tensors,
         metadata,
@@ -246,14 +323,15 @@ pub(crate) fn bind_tvqpack_strict(
         ));
     }
 
-    let tokenizer_sha256 = manifest.binding_id.to_hex();
+    let asset_meta = load_tvqpack_assets(dir, &handle)?;
+    let tokenizer_sha256 = asset_meta.tokenizer_sha256.clone().unwrap_or_default();
     if let Some(ref expected) = binder.expected_tokenizer_sha256
-        && !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes())
+        && (tokenizer_sha256.is_empty() || !ct_eq(tokenizer_sha256.as_bytes(), expected.as_bytes()))
     {
         return Err(CoreError::quant(
             QuantErrorCode::MerkleVerifyFailed,
             "StrictArtifactBinder::bind_tvqpack_strict",
-            "TVQPACK expected_tokenizer_sha256 mismatch",
+            "TVQPACK expected_tokenizer_sha256 missing or mismatch",
         ));
     }
 
@@ -331,16 +409,16 @@ pub(crate) fn bind_tvqpack_strict(
         family,
         model_name: manifest.model_family.clone(),
         readiness,
-        hidden_dim: 0,
-        num_layers: 0,
-        vocab_size: 0,
-        declared_context_len: None,
+        hidden_dim: asset_meta.hidden_dim.unwrap_or(0),
+        num_layers: asset_meta.num_layers.unwrap_or(0),
+        vocab_size: asset_meta.vocab_size.unwrap_or(0),
+        declared_context_len: asset_meta.declared_context_len,
         runtime_context_budget: binder.runtime_context_budget,
         shards,
         aggregate_content_sha256: handle.root_digest().to_hex(),
         tokenizer_sha256,
-        tokenizer_vocab_size: 0,
-        chat_template_sha256: None,
+        tokenizer_vocab_size: asset_meta.tokenizer_vocab_size,
+        chat_template_sha256: asset_meta.chat_template_sha256,
         tensors,
         weight_bindings,
         metadata,

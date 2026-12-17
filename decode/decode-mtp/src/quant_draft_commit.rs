@@ -345,10 +345,28 @@ pub fn verify_mtp_proposal<L: AsRef<[f32]>>(
     cancelled: bool,
     target_logits_per_slot: &[L],
 ) -> CoreResult<DraftVerifyOutcome> {
-    let draft_vocab_size = proposal
-        .draft_raw_logits
-        .first()
-        .map_or(target_vocab_size, Vec::len);
+    let draft_vocab_size = if proposal.draft_tokens.is_empty() {
+        target_vocab_size
+    } else {
+        let Some(first) = proposal.draft_raw_logits.first() else {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "verify_mtp_proposal",
+                "non-empty draft proposal must include draft_raw_logits for vocab parity verification",
+            ));
+        };
+        let w = first.len();
+        if proposal.draft_raw_logits.len() != proposal.draft_tokens.len()
+            || proposal.draft_raw_logits.iter().any(|row| row.len() != w)
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "verify_mtp_proposal",
+                "draft_raw_logits slot count or vocab width is inconsistent",
+            ));
+        }
+        w
+    };
     let spec = DraftCommitSpec {
         vocab_size: target_vocab_size,
         draft_vocab_size,
@@ -379,10 +397,28 @@ pub fn verify_fused_mtp_proposal<L: AsRef<[f32]>>(
     cancelled: bool,
     target_logits_per_slot: &[L],
 ) -> CoreResult<DraftVerifyOutcome> {
-    let draft_vocab_size = proposal
-        .draft_raw_logits
-        .first()
-        .map_or(target_vocab_size, Vec::len);
+    let draft_vocab_size = if proposal.draft_tokens.is_empty() {
+        target_vocab_size
+    } else {
+        let Some(first) = proposal.draft_raw_logits.first() else {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "verify_mtp_proposal",
+                "non-empty draft proposal must include draft_raw_logits for vocab parity verification",
+            ));
+        };
+        let w = first.len();
+        if proposal.draft_raw_logits.len() != proposal.draft_tokens.len()
+            || proposal.draft_raw_logits.iter().any(|row| row.len() != w)
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "verify_mtp_proposal",
+                "draft_raw_logits slot count or vocab width is inconsistent",
+            ));
+        }
+        w
+    };
     let spec = DraftCommitSpec {
         vocab_size: target_vocab_size,
         draft_vocab_size,

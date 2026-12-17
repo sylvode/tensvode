@@ -216,7 +216,10 @@ fn allocate_by_marginal_slope(
             let cur_loss = metric(cur);
             for (next_idx, cand) in cands.iter().enumerate().skip(cur_idx + 1) {
                 let delta_bytes = cand.payload_bytes.saturating_sub(cur.payload_bytes);
-                if used_bytes.saturating_add(delta_bytes) > total_byte_budget {
+                let Some(next_total) = used_bytes.checked_add(delta_bytes) else {
+                    continue;
+                };
+                if next_total > total_byte_budget {
                     continue;
                 }
                 let delta_loss = cur_loss - metric(cand);

@@ -1116,8 +1116,7 @@ pub fn bind_artifact_strict(path: &Path) -> CoreResult<BoundArtifact> {
 mod artifact_shard_verify;
 use artifact_shard_verify::{
     aggregate_hashes_from_paths, classify_gguf_family, discover_gguf_files_in_dir,
-    discover_safetensors_in_dir, extract_gguf_real_tokenizer_digest,
-    extract_hf_chat_template_digest, extract_hf_real_tokenizer_digest, ggml_type_to_dtype,
+    discover_safetensors_in_dir, extract_gguf_real_tokenizer_digest, ggml_type_to_dtype,
     gguf_meta_str, gguf_meta_usize, gguf_vocab_size, has_extension_ci, hash_file_range_sha256,
     inspect_safetensors_shard_headers, is_family_executable, path_model_name,
     tokenizer_vocab_compatible, validate_safetensors_shard_strict, verify_gguf_required_weights,
@@ -1125,7 +1124,8 @@ use artifact_shard_verify::{
 };
 pub(crate) use artifact_shard_verify::{
     discover_all_gguf_shards, extract_gguf_embedded_tokenizer_full_sha256,
-    hash_all_shards_streaming, parse_hf_config_fields,
+    extract_hf_chat_template_digest, extract_hf_real_tokenizer_digest, hash_all_shards_streaming,
+    parse_hf_config_fields,
 };
 
 #[cfg(test)]

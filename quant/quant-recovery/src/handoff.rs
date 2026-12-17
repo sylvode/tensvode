@@ -14,7 +14,8 @@ use tensvode_quant_core::{
 };
 use tensvode_quant_ir::{validate_no_host_path, validate_non_empty_id};
 use tensvode_quant_pack::{
-    AlignmentTier, PackageBuilder, SealedPackageSummary, VerifiedPackageHandle,
+    AlignmentTier, ENGRAM_PAGES_CAPABILITY, EngramShardSource, PackageBuilder,
+    SealedPackageSummary, VerifiedPackageHandle,
 };
 
 /// Required schema string for [`AHandoffManifest`] (`Q41`).
@@ -99,6 +100,9 @@ pub struct AHandoffManifest {
     pub allowed_subnet_combinations: Vec<Vec<String>>,
     pub unseen_combination_ids: BTreeSet<String>,
     pub data_roles: BTreeMap<String, String>,
+    /// Optional per-layer bidirectional `SurgeryMap` expert `new_to_old` mappings (`A2-H8`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub surgery_map: BTreeMap<String, Vec<u32>>,
 }
 
 impl AHandoffManifest {
@@ -139,6 +143,16 @@ impl AHandoffManifest {
         for (k, v) in &self.data_roles {
             enc.write_str(k);
             enc.write_str(v);
+        }
+        if !self.surgery_map.is_empty() {
+            enc.write_u64(self.surgery_map.len() as u64);
+            for (layer_key, new_to_old) in &self.surgery_map {
+                enc.write_str(layer_key);
+                enc.write_u64(new_to_old.len() as u64);
+                for &orig in new_to_old {
+                    enc.write_u32(orig);
+                }
+            }
         }
         enc.finish_domain(HANDOFF_MANIFEST_DOMAIN)
     }
@@ -232,6 +246,29 @@ impl AHandoffManifest {
                         "allowed subnet combination `{norm_id}` collides with unseen_combination_ids"
                     ),
                 ));
+            }
+        }
+        for (layer_key, new_to_old) in &self.surgery_map {
+            validate_non_empty_id("AHandoffManifest.surgery_map", layer_key)?;
+            validate_no_host_path("AHandoffManifest.surgery_map", layer_key)?;
+            if new_to_old.is_empty() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "AHandoffManifest::validate",
+                    format!("surgery_map entry `{layer_key}` must be non-empty"),
+                ));
+            }
+            let mut seen_orig = BTreeSet::new();
+            for &orig in new_to_old {
+                if !seen_orig.insert(orig) {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::BlockGeometry,
+                        "AHandoffManifest::validate",
+                        format!(
+                            "surgery_map entry `{layer_key}` has non-bijective duplicate expert id {orig}"
+                        ),
+                    ));
+                }
             }
         }
         Ok(())
@@ -440,17 +477,42 @@ pub fn extract_standalone_subnet_package(
         ));
     }
 
+    let required_params: BTreeSet<&str> = manifest
+        .approved_variants
+        .iter()
+        .map(|e| e.param_key_id.as_str())
+        .collect();
     let mut target_set: BTreeSet<(String, Digest)> = BTreeSet::new();
+    let mut selected_params: BTreeSet<&str> = BTreeSet::new();
     for (param_key_id, variant_id) in selected_variants {
         let _ = manifest.validate_variant_approved(param_key_id, *variant_id)?;
+        if !selected_params.insert(param_key_id.as_str()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "extract_standalone_subnet_package",
+                format!("duplicate variant selection for param_key_id `{param_key_id}`"),
+            ));
+        }
         target_set.insert((param_key_id.clone(), *variant_id));
     }
+    if selected_params != required_params {
+        return Err(CoreError::quant(
+            QuantErrorCode::ClosureIncomplete,
+            "extract_standalone_subnet_package",
+            format!(
+                "subnet binding closure incomplete: selected {} of {} required parameters",
+                selected_params.len(),
+                required_params.len()
+            ),
+        ));
+    }
 
+    let require_sig = !trusted_pubkeys.is_empty();
     let mut supernet = VerifiedPackageHandle::open_and_verify(
         supernet_package_dir,
         supported_caps,
         trusted_pubkeys,
-        false,
+        require_sig,
     )?;
     if supernet.root_digest() != manifest.base_package_digest {
         return Err(CoreError::quant(
@@ -490,6 +552,7 @@ pub fn extract_standalone_subnet_package(
     let subnet_binding_id = enc.finish_domain(SUBNET_BINDING_DOMAIN);
 
     let sm = supernet.manifest().clone();
+    let has_engram = !sm.engram_page_tables.is_empty();
     let mut builder = PackageBuilder::new(
         sm.model_family,
         sm.source_model_rev,
@@ -497,10 +560,25 @@ pub fn extract_standalone_subnet_package(
         subnet_binding_id,
     );
     for cap in sm.required_capabilities {
+        if cap == ENGRAM_PAGES_CAPABILITY && !has_engram {
+            continue;
+        }
         builder.with_capability(cap);
     }
     for branch in sm.excluded_branches {
         builder.with_excluded_branch(branch);
+    }
+    // Stream-preserve Engram tables from supernet without materializing tables in RAM (A2-H8, A2-C4).
+    for tbl in &sm.engram_page_tables {
+        builder.add_engram_source(EngramShardSource::PagedTvpFile {
+            layer_id: tbl.layer_id,
+            row_count: tbl.row_count,
+            page_bytes: tbl.page_bytes,
+            source_package_dir: supernet.package_dir().to_path_buf(),
+            source_rel_path: tbl.relative_path.clone(),
+            source_shard_id: tbl.shard_id,
+            expected_small_page_root: tbl.small_page_root,
+        });
     }
 
     for rec in matching_records {
@@ -541,8 +619,13 @@ pub fn verify_standalone_subnet_without_parent(
             "expected_variants must be non-empty",
         ));
     }
-    let mut handle =
-        VerifiedPackageHandle::open_and_verify(subnet_dir, supported_caps, trusted_pubkeys, false)?;
+    let require_sig = !trusted_pubkeys.is_empty();
+    let mut handle = VerifiedPackageHandle::open_and_verify(
+        subnet_dir,
+        supported_caps,
+        trusted_pubkeys,
+        require_sig,
+    )?;
     if handle.manifest().parent_dependency.is_some() {
         return Err(CoreError::quant(
             QuantErrorCode::ClosureIncomplete,

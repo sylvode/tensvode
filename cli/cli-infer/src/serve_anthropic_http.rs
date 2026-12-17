@@ -599,11 +599,23 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
         }
     };
 
-    // Q43/Q78: pin the active quant generation ONCE at request start so concurrent CAS hot-swaps
-    // or rollbacks switch ONLY new arrivals while this Anthropic request completes on its pinned generation.
-    let quant_lease = state
+    // Q43/Q78: pin the active quant generation ONCE at request start; fail closed on lease fault.
+    let quant_lease = match state
         .quant_control
-        .acquire_request_lease_opt(&compose_prov.isolation_domain_label);
+        .acquire_request_lease_checked(&compose_prov.isolation_domain_label)
+    {
+        Ok(lease) => lease,
+        Err(err) => {
+            write_anthropic_error(
+                stream,
+                503,
+                "Service Unavailable",
+                "quant_lease_unavailable",
+                &err.to_string(),
+            );
+            return;
+        }
+    };
 
     let (prompt, use_gemma4) = render_prompt_for_backend(&snap.backend, &state.model_id, &req);
     let rendered_shared_prefix = extract_shared_prefix(

@@ -36,6 +36,7 @@ pub struct IosLifecycleDirective {
 pub struct IosEngineBridge {
     engine: TensvodeEngine,
     bound_handle: Option<TvHandle>,
+    quant_pressure: Option<IosQuantPressureAdapter>,
     default_batch_limit: usize,
     last_pressure: IosMemoryPressure,
     last_directive: IosLifecycleDirective,
@@ -47,6 +48,7 @@ impl IosEngineBridge {
         Self {
             engine,
             bound_handle: None,
+            quant_pressure: None,
             default_batch_limit: 8,
             last_pressure: IosMemoryPressure::Normal,
             last_directive: IosLifecycleDirective {
@@ -63,6 +65,21 @@ impl IosEngineBridge {
     /// Binds a live `TvHandle` so iOS memory warnings invoke real `ExpertPool` reclamation.
     pub fn bind_session_handle(&mut self, handle: TvHandle) {
         self.bound_handle = Some(handle);
+    }
+
+    /// Attaches a quantized page-pressure controller so Jetsam warnings also evict zero-lease
+    /// quantized KV/expert pages without mutating active session precision (`A4-H4`).
+    pub fn bind_quant_pressure_adapter(&mut self, adapter: IosQuantPressureAdapter) {
+        self.quant_pressure = Some(adapter);
+    }
+
+    #[must_use]
+    pub fn quant_pressure_adapter(&self) -> Option<&IosQuantPressureAdapter> {
+        self.quant_pressure.as_ref()
+    }
+
+    pub fn quant_pressure_adapter_mut(&mut self) -> Option<&mut IosQuantPressureAdapter> {
+        self.quant_pressure.as_mut()
     }
 
     pub fn handle_memory_pressure(
@@ -83,6 +100,10 @@ impl IosEngineBridge {
             let _ = unsafe {
                 tv_session_notify_memory_pressure(h, pressure_code, &mut reclaimed_expert_bytes)
             };
+        }
+        if let Some(ref mut qp) = self.quant_pressure {
+            let report = qp.on_jetsam_pressure(level)?;
+            reclaimed_expert_bytes = reclaimed_expert_bytes.saturating_add(report.reclaimed_bytes);
         }
         let directive = match level {
             IosMemoryPressure::Normal => IosLifecycleDirective {

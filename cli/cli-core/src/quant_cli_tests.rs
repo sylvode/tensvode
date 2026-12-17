@@ -243,6 +243,7 @@ fn make_valid_v08_receipt(receipt_id: &str, candidate_sha: Digest) -> QuantVerif
             top5_acc: Some(0.999),
             delta_nll: Some(0.011),
             delta_nll_ci95_ub: Some(0.018),
+            acc_drop_ci95_ub_pp: Some(0.3),
             ppl_total: Some(2.44),
             code_exec_pass_rate: Some(0.985),
             code_exec_drop_pp: Some(0.4),

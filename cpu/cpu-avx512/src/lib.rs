@@ -124,13 +124,14 @@ pub fn dot_i8(lhs: &[i8], rhs: &[i8]) -> CoreResult<i32> {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_zmm_dot_f32_impl(lhs: &[f32], rhs: &[f32]) -> f32 {
     let chunks16 = lhs.len() / 16;
     let mut lane_out = [0.0_f32; 16];
     if chunks16 > 0 {
-        // SAFETY: `chunks16 * 16 <= lhs.len() == rhs.len()`. Uses volatile-free pure register ZMM0..ZMM2
-        // (`xmm0..xmm2` clobbers in System V ABI cover the full caller-saved `zmm0..zmm2` vector registers)
-        // and issues `vzeroupper` before returning to non-AVX512 code.
+        // SAFETY: `chunks16 * 16 <= lhs.len() == rhs.len()`. Declares clobbers across all
+        // `zmm0..zmm15` (covering `zmm0..zmm2` computations and `vzeroupper` upper-lane zeroing
+        // across `ymm3..ymm15`/`zmm3..zmm15`, A4-H3).
         unsafe {
             core::arch::asm!(
                 "vxorps zmm0, zmm0, zmm0",
@@ -148,9 +149,10 @@ unsafe fn avx512_zmm_dot_f32_impl(lhs: &[f32], rhs: &[f32]) -> f32 {
                 pb = inout(reg) rhs.as_ptr() => _,
                 cnt = inout(reg) chunks16 => _,
                 dst = in(reg) lane_out.as_mut_ptr(),
-                out("xmm0") _,
-                out("xmm1") _,
-                out("xmm2") _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
                 options(nostack),
             );
         }
@@ -166,10 +168,12 @@ unsafe fn avx512_zmm_dot_f32_impl(lhs: &[f32], rhs: &[f32]) -> f32 {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_zmm_axpy_f32_impl(alpha: f32, x: &[f32], y: &mut [f32]) {
     let chunks16 = x.len() / 16;
     if chunks16 > 0 {
-        // SAFETY: `chunks16 * 16 <= x.len() == y.len()`, `x` and `y` do not alias, and `vzeroupper` cleans upper bits.
+        // SAFETY: `chunks16 * 16 <= x.len() == y.len()`, `x` and `y` do not alias, and all
+        // `zmm0..zmm15` clobbers account for `vzeroupper` upper-lane zeroing (A4-H3).
         unsafe {
             core::arch::asm!(
                 "vbroadcastss zmm0, dword ptr [{palpha}]",
@@ -187,9 +191,10 @@ unsafe fn avx512_zmm_axpy_f32_impl(alpha: f32, x: &[f32], y: &mut [f32]) {
                 px = inout(reg) x.as_ptr() => _,
                 py = inout(reg) y.as_mut_ptr() => _,
                 cnt = inout(reg) chunks16 => _,
-                out("xmm0") _,
-                out("xmm1") _,
-                out("xmm2") _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
                 options(nostack),
             );
         }
@@ -200,6 +205,7 @@ unsafe fn avx512_zmm_axpy_f32_impl(alpha: f32, x: &[f32], y: &mut [f32]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_zmm_scale_weight_f32_impl(
     row: &[f32],
     weight: &[f32],
@@ -208,7 +214,8 @@ unsafe fn avx512_zmm_scale_weight_f32_impl(
 ) {
     let chunks16 = row.len() / 16;
     if chunks16 > 0 {
-        // SAFETY: `row`, `weight`, and `dst` all have length `row.len() >= chunks16 * 16`.
+        // SAFETY: `row`, `weight`, and `dst` all have length `row.len() >= chunks16 * 16`;
+        // `zmm0..zmm15` clobbers cover `vzeroupper` upper-lane zeroing (A4-H3).
         unsafe {
             core::arch::asm!(
                 "vbroadcastss zmm0, dword ptr [{pscale}]",
@@ -229,9 +236,10 @@ unsafe fn avx512_zmm_scale_weight_f32_impl(
                 pw = inout(reg) weight.as_ptr() => _,
                 pd = inout(reg) dst.as_mut_ptr() => _,
                 cnt = inout(reg) chunks16 => _,
-                out("xmm0") _,
-                out("xmm1") _,
-                out("xmm2") _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
                 options(nostack),
             );
         }
@@ -242,12 +250,14 @@ unsafe fn avx512_zmm_scale_weight_f32_impl(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
 unsafe fn avx512_zmm_dot_i8_impl(lhs: &[i8], rhs: &[i8]) -> i32 {
     let chunks16 = lhs.len() / 16;
     let mut lane_out = [0_i32; 16];
     if chunks16 > 0 {
         // SAFETY: `chunks16 * 16 <= lhs.len() == rhs.len()`. `vpmovsxbd zmm, xmmword ptr [reg]` sign-extends
-        // 16 signed bytes into 16 `i32` lanes in a 512-bit ZMM register (`AVX-512F` baseline instruction).
+        // 16 signed bytes into 16 `i32` lanes in a 512-bit ZMM register (`AVX-512F` baseline instruction),
+        // and `zmm0..zmm15` clobbers cover `vzeroupper` upper-lane zeroing (A4-H3).
         unsafe {
             core::arch::asm!(
                 "vpxord zmm0, zmm0, zmm0",
@@ -266,9 +276,10 @@ unsafe fn avx512_zmm_dot_i8_impl(lhs: &[i8], rhs: &[i8]) -> i32 {
                 pb = inout(reg) rhs.as_ptr() => _,
                 cnt = inout(reg) chunks16 => _,
                 dst = in(reg) lane_out.as_mut_ptr(),
-                out("xmm0") _,
-                out("xmm1") _,
-                out("xmm2") _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
                 options(nostack),
             );
         }

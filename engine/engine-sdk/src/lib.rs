@@ -31,6 +31,10 @@ pub use quant_sdk::{
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
+pub use tensvode_engine_builder::tvqpack_runtime::{
+    TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport, TvqPackRuntimeEngine, is_tvqpack_dir,
+    verify_qidx_full_tree,
+};
 pub use tensvode_engine_builder::{
     ArtifactInspectionReport, ArtifactReadiness, BoundArtifact, ExpertLayerMask,
     Inkling2StrictSession, NemotronHLatentMoeLayer, StreamingDomainProfiler, StrictArtifactBinder,

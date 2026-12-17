@@ -100,6 +100,12 @@ impl QatForwardSaved {
         enc.finish_domain(QAT_DISCRETE_CODES_DOMAIN)
     }
 
+    /// Dequantizes the saved discrete codes and stored FP16 scales into dense FP32 weights.
+    pub fn dequantize_f32(&self) -> CoreResult<Vec<f32>> {
+        let sym = self.to_sym_int_tensor()?;
+        tensvode_quant_codec::dequantize_sym_int(&sym)
+    }
+
     /// Packs `(saved_f16_scales, quantized_codes)` directly into a canonical [`SymIntBlockTensor`]
     /// whose `dequantize_sym_int` output equals the forward fake-quant output with `0.0` drift.
     pub fn to_sym_int_tensor(&self) -> CoreResult<SymIntBlockTensor> {
@@ -570,7 +576,7 @@ pub fn qat_ste_backward_cancellable(
 
         let ds_raw_f32 = ds_raw as f32;
         let ds_scaled_f32 = ds_scaled as f32;
-        let s_new_f32 = s_new_f64 as f32;
+        let mut s_new_f32 = s_new_f64 as f32;
         if !ds_raw_f32.is_finite() || !ds_scaled_f32.is_finite() || !s_new_f32.is_finite() {
             return Err(CoreError::quant(
                 QuantErrorCode::ScaleUnderflowOrNan,
@@ -583,6 +589,7 @@ pub fn qat_ste_backward_cancellable(
         let decoded_new = validate_non_negative_f16_scale(s_new_f16, "qat.ste.v1")?;
         if decoded_new == 0.0 {
             s_new_f16 = MIN_POSITIVE_F16_BITS;
+            s_new_f32 = f16_to_f32(s_new_f16);
         }
 
         grad_scales_raw.push(ds_raw_f32);

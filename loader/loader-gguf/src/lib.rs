@@ -552,12 +552,12 @@ pub fn encode_q4_0_blocks(values: &[f32]) -> CoreResult<Vec<u8>> {
             let q0 = if eff_scale == 0.0 {
                 8_u8
             } else {
-                ((blk[j] / eff_scale).round().clamp(-7.0, 7.0) as i32 + 8) as u8
+                ((blk[j] / eff_scale).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             let q1 = if eff_scale == 0.0 {
                 8_u8
             } else {
-                ((blk[j + 16] / eff_scale).round().clamp(-7.0, 7.0) as i32 + 8) as u8
+                ((blk[j + 16] / eff_scale).round_ties_even().clamp(-7.0, 7.0) as i32 + 8) as u8
             };
             out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
         }
@@ -598,7 +598,7 @@ pub fn encode_q8_0_blocks(values: &[f32]) -> CoreResult<Vec<u8>> {
             let q = if eff_scale == 0.0 {
                 0_i8
             } else {
-                (v / eff_scale).round().clamp(-127.0, 127.0) as i8
+                (v / eff_scale).round_ties_even().clamp(-127.0, 127.0) as i8
             };
             out.push(q as u8);
         }

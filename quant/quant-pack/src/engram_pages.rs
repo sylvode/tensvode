@@ -349,6 +349,74 @@ impl EngramLeafTable {
         })
     }
 
+    /// Deserializes `integrity/engram_l<layer>.pmrk` directly into a flat root-verified
+    /// [`EngramLeafTable`] without retaining redundant internal Merkle levels (halves RAM and
+    /// gives O(1) cold-read verification, `A2-M11`).
+    pub fn from_pmrk_bytes_verified(
+        raw: &[u8],
+        expected_shard_id: u64,
+        expected_layer_id: u32,
+        expected_row_count: u64,
+        expected_page_bytes: u64,
+        expected_root: Digest,
+    ) -> CoreResult<Self> {
+        if raw.len() < 48 || &raw[0..8] != PMRK_MAGIC {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "EngramLeafTable::from_pmrk_bytes_verified",
+                "invalid or truncated .pmrk header",
+            ));
+        }
+        let shard_id = read_le_u64(&raw[8..16]);
+        let layer_id = u32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
+        let rsv = u32::from_le_bytes([raw[20], raw[21], raw[22], raw[23]]);
+        let row_count = read_le_u64(&raw[24..32]);
+        let page_bytes = read_le_u64(&raw[32..40]);
+        let page_count = read_le_u64(&raw[40..48]);
+        if rsv != 0
+            || shard_id != expected_shard_id
+            || layer_id != expected_layer_id
+            || row_count != expected_row_count
+            || page_bytes != expected_page_bytes
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "EngramLeafTable::from_pmrk_bytes_verified",
+                ".pmrk metadata mismatch against manifest EngramPageTableRef",
+            ));
+        }
+        let geometry = EngramPageGeometry::compute(row_count, page_bytes)?;
+        if page_count != geometry.page_count {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "EngramLeafTable::from_pmrk_bytes_verified",
+                ".pmrk page_count mismatch",
+            ));
+        }
+        let expected_len = page_count
+            .checked_mul(32)
+            .and_then(|n| n.checked_add(48))
+            .ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "EngramLeafTable::from_pmrk_bytes_verified",
+                    ".pmrk byte length overflow",
+                )
+            })?;
+        if raw.len() as u64 != expected_len {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "EngramLeafTable::from_pmrk_bytes_verified",
+                ".pmrk payload length mismatch",
+            ));
+        }
+        let mut leaves = Vec::with_capacity(page_count as usize);
+        for chunk in raw[48..].as_chunks::<32>().0 {
+            leaves.push(Digest(*chunk));
+        }
+        Self::new(leaves, expected_root)
+    }
+
     #[must_use]
     pub const fn root(&self) -> Digest {
         self.small_page_root
@@ -489,6 +557,131 @@ pub fn build_engram_paged_shard_interleaved<R1: Read, R2: Read, W: Write>(
     let shard_tree_4m = MerkleTree4M::from_leaves(shard_id, geometry.total_shard_bytes, leaves_4m)?;
     Ok(EngramPagedBuildOutput {
         shard_id,
+        layer_id,
+        geometry,
+        small_page_tree,
+        shard_tree_4m,
+    })
+}
+
+/// Streams an existing paged `.tvp` Engram shard page-by-page in O(`page_bytes`) RAM (`A2-C4`),
+/// verifying every page's zero tail padding and authenticating the source shard's complete
+/// `small_page_root` against `expected_src_small_page_root`, while writing the destination `.tvp`
+/// and building both the destination `0x20`/`0x21` small-page tree and `0x00`/`0x01` 4 MiB tree.
+#[allow(clippy::too_many_arguments)]
+pub fn stream_copy_and_verify_engram_tvp<R: Read, W: Write>(
+    src_reader: &mut R,
+    src_shard_id: u64,
+    expected_src_small_page_root: Digest,
+    dst_shard_id: u64,
+    layer_id: u32,
+    row_count: u64,
+    page_bytes: u64,
+    out_writer: &mut W,
+) -> CoreResult<EngramPagedBuildOutput> {
+    let geometry = EngramPageGeometry::compute(row_count, page_bytes)?;
+    let page_len = geometry.page_bytes as usize;
+    let row_len = geometry.row_bytes as usize;
+    let mut page_buf = vec![0_u8; page_len];
+
+    let mut src_small_leaves = Vec::with_capacity(geometry.page_count as usize);
+    let mut dst_small_leaves = Vec::with_capacity(geometry.page_count as usize);
+    let total_4m_leaves = geometry
+        .total_shard_bytes
+        .div_ceil(MERKLE_LEAF_4M_BYTES as u64);
+    let mut leaves_4m = Vec::with_capacity(total_4m_leaves as usize);
+
+    let mut cur_4m_idx: u64 = 0;
+    let mut cur_4m_written: u64 = 0;
+    let mut cur_4m_expected = geometry.total_shard_bytes.min(MERKLE_LEAF_4M_BYTES as u64);
+    let mut hasher_4m = start_4m_leaf_hasher(dst_shard_id, cur_4m_idx, cur_4m_expected);
+
+    for page_idx in 0..geometry.page_count {
+        read_exact_with_retries(
+            src_reader,
+            &mut page_buf,
+            "stream_copy_and_verify_engram_tvp",
+        )?;
+        let valid_rows = geometry.valid_rows_in_page(page_idx)?;
+        if page_buf[(valid_rows as usize) * row_len..]
+            .iter()
+            .any(|&b| b != 0)
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "stream_copy_and_verify_engram_tvp",
+                format!("non-zero tail padding on source Engram page {page_idx}"),
+            ));
+        }
+
+        let src_leaf = engram_small_page_leaf_hash(
+            src_shard_id,
+            u64::from(layer_id),
+            page_idx,
+            valid_rows,
+            &page_buf,
+        );
+        src_small_leaves.push(src_leaf);
+
+        let dst_leaf = if dst_shard_id == src_shard_id {
+            src_leaf
+        } else {
+            engram_small_page_leaf_hash(
+                dst_shard_id,
+                u64::from(layer_id),
+                page_idx,
+                valid_rows,
+                &page_buf,
+            )
+        };
+        dst_small_leaves.push(dst_leaf);
+
+        out_writer.write_all(&page_buf).map_err(|err| {
+            CoreError::IoError(format!(
+                "failed streaming Engram page {page_idx} for shard {dst_shard_id}: {err}"
+            ))
+        })?;
+
+        let mut fed: usize = 0;
+        while fed < page_len {
+            let rem = (cur_4m_expected - cur_4m_written) as usize;
+            let take = (page_len - fed).min(rem);
+            hasher_4m.update(&page_buf[fed..fed + take]);
+            fed += take;
+            cur_4m_written += take as u64;
+            if cur_4m_written == cur_4m_expected {
+                leaves_4m.push(finalize_digest(hasher_4m));
+                cur_4m_idx += 1;
+                cur_4m_written = 0;
+                let bytes_done = cur_4m_idx * MERKLE_LEAF_4M_BYTES as u64;
+                if bytes_done < geometry.total_shard_bytes {
+                    cur_4m_expected =
+                        (geometry.total_shard_bytes - bytes_done).min(MERKLE_LEAF_4M_BYTES as u64);
+                    hasher_4m = start_4m_leaf_hasher(dst_shard_id, cur_4m_idx, cur_4m_expected);
+                } else {
+                    hasher_4m = Sha256::new();
+                }
+            }
+        }
+    }
+
+    let computed_src_root = compute_merkle_root(&src_small_leaves, engram_small_page_internal_hash);
+    if computed_src_root != expected_src_small_page_root {
+        return Err(CoreError::quant(
+            QuantErrorCode::MerkleVerifyFailed,
+            "stream_copy_and_verify_engram_tvp",
+            format!(
+                "source Engram small_page_root {computed_src_root} != expected {expected_src_small_page_root}"
+            ),
+        ));
+    }
+
+    let small_page_tree =
+        EngramSmallPageTree::from_leaves(dst_shard_id, layer_id, geometry, dst_small_leaves)?;
+    let shard_tree_4m =
+        MerkleTree4M::from_leaves(dst_shard_id, geometry.total_shard_bytes, leaves_4m)?;
+    Ok(EngramPagedBuildOutput {
+        shard_id: dst_shard_id,
         layer_id,
         geometry,
         small_page_tree,

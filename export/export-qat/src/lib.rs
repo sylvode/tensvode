@@ -47,7 +47,7 @@ pub fn lsq_fake_quantize_forward_backward(
         ));
     }
     let (q_min, q_max) = if bits == 4 {
-        (-8.0_f64, 7.0_f64)
+        (-7.0_f64, 7.0_f64)
     } else {
         (-127.0_f64, 127.0_f64)
     };
@@ -71,7 +71,7 @@ pub fn lsq_fake_quantize_forward_backward(
             dw.push(0.0);
             ds_acc += dy * q_max;
         } else {
-            let rounded = scaled.round();
+            let rounded = scaled.round_ties_even();
             fq.push((rounded * s) as f32);
             dw.push(dy_f32);
             // Inside linear range: d(round(w/s)*s)/ds ≈ round(w/s) - w/s

@@ -64,6 +64,7 @@ pub struct AndroidTrimAction {
 pub struct AndroidEngineBridge {
     engine: TensvodeEngine,
     bound_handle: Option<TvHandle>,
+    quant_pressure: Option<AndroidQuantPressureAdapter>,
     last_trim: Option<AndroidTrimLevel>,
     last_action: Option<AndroidTrimAction>,
 }
@@ -74,6 +75,7 @@ impl AndroidEngineBridge {
         Self {
             engine,
             bound_handle: None,
+            quant_pressure: None,
             last_trim: None,
             last_action: None,
         }
@@ -82,6 +84,21 @@ impl AndroidEngineBridge {
     /// Binds a live `TvHandle` so `on_trim_memory` triggers real `ExpertPool` reclamation.
     pub fn bind_session_handle(&mut self, handle: TvHandle) {
         self.bound_handle = Some(handle);
+    }
+
+    /// Attaches a quantized page-pressure controller so `on_trim_memory` also evicts zero-lease
+    /// quantized KV/expert pages deterministically (`A4-H4`).
+    pub fn bind_quant_pressure_adapter(&mut self, adapter: AndroidQuantPressureAdapter) {
+        self.quant_pressure = Some(adapter);
+    }
+
+    #[must_use]
+    pub fn quant_pressure_adapter(&self) -> Option<&AndroidQuantPressureAdapter> {
+        self.quant_pressure.as_ref()
+    }
+
+    pub fn quant_pressure_adapter_mut(&mut self) -> Option<&mut AndroidQuantPressureAdapter> {
+        self.quant_pressure.as_mut()
     }
 
     pub fn on_trim_memory(&mut self, level: AndroidTrimLevel) -> CoreResult<AndroidTrimAction> {
@@ -94,6 +111,10 @@ impl AndroidEngineBridge {
             let _ = unsafe {
                 tv_session_notify_memory_pressure(h, pressure_code, &mut reclaimed_expert_bytes)
             };
+        }
+        if let Some(ref mut qp) = self.quant_pressure {
+            let report = qp.on_trim_memory(level)?;
+            reclaimed_expert_bytes = reclaimed_expert_bytes.saturating_add(report.reclaimed_bytes);
         }
         let action = match level {
             AndroidTrimLevel::RunningModerate => AndroidTrimAction {

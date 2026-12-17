@@ -18,16 +18,45 @@ use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use crate::{ACL_SUCCESS, AscendSocProfile, probe_host_cann_runtime};
 
 /// Hardware stream completion receipt backed by `aclrtSynchronizeStream` (`Q32`).
+///
+/// Fields are private so callers cannot forge hardware completion receipts via struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AclStreamSyncReceipt {
-    pub stream_handle: u64,
-    pub synchronize_stream_called: bool,
-    pub acl_status: i32,
-    pub soc_profile: AscendSocProfile,
-    pub adapter_name: String,
+    stream_handle: u64,
+    synchronize_stream_called: bool,
+    acl_status: i32,
+    soc_profile: AscendSocProfile,
+    adapter_name: String,
 }
 
 impl AclStreamSyncReceipt {
+    #[cfg(test)]
+    pub(crate) fn from_verified_stream_sync_for_test(
+        stream_handle: u64,
+        synchronize_stream_called: bool,
+        acl_status: i32,
+        soc_profile: AscendSocProfile,
+        adapter_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            stream_handle,
+            synchronize_stream_called,
+            acl_status,
+            soc_profile,
+            adapter_name: adapter_name.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn stream_handle(&self) -> u64 {
+        self.stream_handle
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     /// Returns `true` ONLY when a live non-software Ascend NPU synchronized its ACL stream cleanly.
     #[must_use]
     pub fn is_verified_hardware_completion(&self) -> bool {
@@ -73,15 +102,16 @@ pub struct CannQuantSubsetDispatcher {
 impl CannQuantSubsetDispatcher {
     /// Probes the current host for a live `libascendcl.so` runtime and Ascend NPU devices.
     ///
-    /// Honestly reports [`HardwareGateStatus::Blocked`] when physical Ascend NPU hardware is absent.
+    /// Never fabricates a specific Ascend SoC without live ACL SoC name enumeration; honestly
+    /// reports [`HardwareGateStatus::Blocked`] until a live Ascend NPU is enumerated and bound.
     #[must_use]
     pub fn probe_host() -> Self {
         let probe = probe_host_cann_runtime();
         if probe.is_runtime_ready() {
             Self::from_adapter(
-                "Huawei Ascend 910B2 NPU",
+                "cann-unenumerated-ascend-runtime",
                 AscendSocProfile::Ascend910B2,
-                true,
+                false,
             )
         } else {
             Self::from_adapter("cann-unprobed-host", AscendSocProfile::Ascend910B2, false)
@@ -212,22 +242,29 @@ impl CannQuantSubsetDispatcher {
         Ok(self.gate_report())
     }
 
-    /// Executes native Ascend NPU symmetric INT4 `G=32` W4A16 GEMV only with verified ACL stream sync.
+    /// Executes native Ascend NPU symmetric INT4 `G=32` W4A16 GEMV on live CANN hardware.
+    ///
+    /// Strictly refuses host CPU fallback masquerading as `HardwareGateStatus::Pass`: after
+    /// checking hardware gate and ACL stream sync receipt, fails closed with
+    /// [`QuantErrorCode::KernelUnsupported`] (exit 60) until a compiled Ascend C / Cube kernel
+    /// is dispatched on a live `aclrtStream`.
     pub fn execute_native_gemv(
         &self,
-        weights: &SymInt4G32SubsetMatrix,
-        x_f16: &[u16],
-        bias: Option<&[f32]>,
+        _weights: &SymInt4G32SubsetMatrix,
+        _x_f16: &[u16],
+        _bias: Option<&[f32]>,
         receipt: AclStreamSyncReceipt,
     ) -> CoreResult<CannQuantSubsetOutcome> {
         let _ = self.verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)?;
-        let values = weights.gemv_w4a16_reference(x_f16, bias)?;
-        Ok(CannQuantSubsetOutcome {
-            status: HardwareGateStatus::Pass,
-            op: QuantSubsetOp::SymInt4G32Gemv,
-            values,
-            sync_receipt: Some(receipt),
-        })
+        Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "cann-core::execute_native_gemv",
+            format!(
+                "native Ascend CANN Cube kernel for {} ({}) is not compiled/bound on this host; refusing host CPU reference fallback as HardwareGateStatus::Pass",
+                COMMON_SUBSET_FORMAT_ID,
+                self.soc_profile.arch_tag()
+            ),
+        ))
     }
 
     /// Explicitly labeled `SIMULATED` functional verification for GEMV, GEMM, and `table.gather`.
@@ -303,15 +340,29 @@ mod tests {
         assert_eq!(live.gate_report().status, HardwareGateStatus::Pass);
         assert_eq!(live.kernel_registrations().len(), 3);
 
-        let sync = AclStreamSyncReceipt {
-            stream_handle: 0x910B,
-            synchronize_stream_called: true,
-            acl_status: ACL_SUCCESS,
-            soc_profile: AscendSocProfile::Ascend910B2,
-            adapter_name: "Huawei Ascend 910B2".to_string(),
-        };
-        let gemv = live.execute_native_gemv(&mat, &x_f16, None, sync).unwrap();
-        assert_eq!(gemv.status, HardwareGateStatus::Pass);
+        let sync = AclStreamSyncReceipt::from_verified_stream_sync_for_test(
+            0x910B,
+            true,
+            ACL_SUCCESS,
+            AscendSocProfile::Ascend910B2,
+            "Huawei Ascend 910B2",
+        );
+        let gate_ok = live
+            .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &sync)
+            .unwrap();
+        assert_eq!(gate_ok.status, HardwareGateStatus::Pass);
+
+        let native_err = live
+            .execute_native_gemv(&mat, &x_f16, None, sync)
+            .unwrap_err();
+        assert_eq!(
+            native_err.quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        assert_eq!(native_err.cli_exit_code(), 60);
+
+        let gemv = live.execute_simulated_gemv(&mat, &x_f16, None).unwrap();
+        assert_eq!(gemv.status, HardwareGateStatus::Simulated);
         assert_eq!(gemv.values.len(), out_rows);
 
         let mut x2 = x_f16.clone();
@@ -330,13 +381,13 @@ mod tests {
             let disp =
                 CannQuantSubsetDispatcher::from_adapter(sw, AscendSocProfile::Ascend910B2, true);
             assert_eq!(disp.gate_report().status, HardwareGateStatus::Simulated);
-            let sync = AclStreamSyncReceipt {
-                stream_handle: 1,
-                synchronize_stream_called: true,
-                acl_status: ACL_SUCCESS,
-                soc_profile: AscendSocProfile::Ascend910B2,
-                adapter_name: sw.to_string(),
-            };
+            let sync = AclStreamSyncReceipt::from_verified_stream_sync_for_test(
+                1,
+                true,
+                ACL_SUCCESS,
+                AscendSocProfile::Ascend910B2,
+                sw,
+            );
             let err = disp
                 .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &sync)
                 .unwrap_err();
@@ -352,13 +403,13 @@ mod tests {
             AscendSocProfile::Ascend910B2,
             true,
         );
-        let unsynced = AclStreamSyncReceipt {
-            stream_handle: 0x910B,
-            synchronize_stream_called: false,
-            acl_status: ACL_SUCCESS,
-            soc_profile: AscendSocProfile::Ascend910B2,
-            adapter_name: "Huawei Ascend 910B2".to_string(),
-        };
+        let unsynced = AclStreamSyncReceipt::from_verified_stream_sync_for_test(
+            0x910B,
+            false,
+            ACL_SUCCESS,
+            AscendSocProfile::Ascend910B2,
+            "Huawei Ascend 910B2",
+        );
         let err = live
             .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &unsynced)
             .unwrap_err();

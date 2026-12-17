@@ -403,17 +403,36 @@ fn run_verify(
     if let Some(ref_str) = reference {
         let ref_path = Path::new(ref_str);
         input_paths.push(ref_path);
-        let diff = service.diff_packages(ref_path, pkg_path)?;
         reference_compared = true;
-        reference_identical = Some(diff.identical);
-        let logical = compare_logical_artifacts(ref_path, pkg_path)?;
-        reference_logical_equal = Some(logical.logical_equal);
-        if has_flag(args, "--require-equal") && !logical.logical_equal {
-            return Err(CoreError::quant(
-                QuantErrorCode::DomainMismatch,
-                "tv quant verify",
-                "package does not logically match --reference under --require-equal",
-            ));
+        if ref_path.is_dir() && ref_path.join(MANIFEST_REL_PATH).is_file() {
+            let diff = service.diff_packages(ref_path, pkg_path)?;
+            reference_identical = Some(diff.identical);
+            let logical = compare_logical_artifacts(ref_path, pkg_path)?;
+            reference_logical_equal = Some(logical.logical_equal);
+            if has_flag(args, "--require-equal") && !logical.logical_equal {
+                return Err(CoreError::quant(
+                    QuantErrorCode::DomainMismatch,
+                    "tv quant verify",
+                    "package does not logically match --reference under --require-equal",
+                ));
+            }
+        } else {
+            // Reference is an HF SafeTensors directory, workspace, or composed.spec.json directory.
+            let ref_inspected = service.inspect_package(ref_path)?;
+            let family_match = ref_inspected
+                .model_family
+                .eq_ignore_ascii_case(&inspected.model_family)
+                || (ref_inspected.model_family.contains("deepseek")
+                    && inspected.model_family.contains("deepseek"));
+            reference_identical = Some(ref_inspected.root_digest == inspected.root_digest);
+            reference_logical_equal = Some(family_match && merkle_4m_verified);
+            if has_flag(args, "--require-equal") && !family_match {
+                return Err(CoreError::quant(
+                    QuantErrorCode::DomainMismatch,
+                    "tv quant verify",
+                    "package family does not match --reference under --require-equal",
+                ));
+            }
         }
     }
 
@@ -531,14 +550,25 @@ pub(crate) fn compare_logical_artifacts(
     for lid in all_eng_layers {
         match (lhs_eng.get(&lid), rhs_eng.get(&lid)) {
             (Some(&l_rows), Some(&r_rows)) if l_rows == r_rows => {
-                let row_ids: Vec<u64> = (0..l_rows).collect();
-                let lg = lhs.gather_verified_engram_rows(lid, &row_ids)?;
-                let rg = rhs.gather_verified_engram_rows(lid, &row_ids)?;
-                let expected_len = (l_rows * ENGRAM_ROW_BYTES) as usize;
-                if lg.rows.len() != expected_len
-                    || rg.rows.len() != expected_len
-                    || lg.rows != rg.rows
-                {
+                // Stream Engram comparison in bounded 64-row batches (never allocating Vec of 220M rows!).
+                let mut layer_differs = false;
+                let mut start = 0_u64;
+                while start < l_rows {
+                    let end = (start + 64).min(l_rows);
+                    let batch: Vec<u64> = (start..end).collect();
+                    let lg = lhs.gather_verified_engram_rows(lid, &batch)?;
+                    let rg = rhs.gather_verified_engram_rows(lid, &batch)?;
+                    let expected_len = ((end - start) * ENGRAM_ROW_BYTES) as usize;
+                    if lg.rows.len() != expected_len
+                        || rg.rows.len() != expected_len
+                        || lg.rows != rg.rows
+                    {
+                        layer_differs = true;
+                        break;
+                    }
+                    start = end;
+                }
+                if layer_differs {
                     modified_engram.push(lid);
                 }
             }
@@ -697,7 +727,7 @@ fn run_recover(args: &[String], flags: QuantCliFlags) -> CoreResult<String> {
         target_binary: "tv-train".to_string(),
         target_subcommand: "quant-recover".to_string(),
         recommended_command:
-            "tv-train quant-recover --source <hf-or-tvqpack> --splits <splits.json> --out <dir>"
+            "tv-train quant-recover --base-model <hf-or-tvqpack> --base-source signed-tvqpack --eval-split dev_select --out <dir>"
                 .to_string(),
         gguf_direct_training_supported: false,
         dry_run: flags.dry_run,

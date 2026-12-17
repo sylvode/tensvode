@@ -96,8 +96,9 @@ kernel void tv_ds_ih4_swar_gemv_f16_f32(
 
             float c0 = float((q0 * 2 + 1) - bias_hi);
             float c1 = float((q1 * 2 + 1) - bias_hi);
-            float c2 = float(((q2 * 2 + 1) - bias_lo) << int(shift_lo));
-            float c3 = float(((q3 * 2 + 1) - bias_lo) << int(shift_lo));
+            int lo_scale = 1 << int(shift_lo);
+            float c2 = float(((q2 * 2 + 1) - bias_lo) * lo_scale);
+            float c3 = float(((q3 * 2 + 1) - bias_lo) * lo_scale);
 
             // Exact 8-op unnormalized 4-point Hadamard butterfly (H_4 * c).
             float t0 = c0 + c1;
@@ -216,6 +217,9 @@ struct DsA8HadamardW4Params {
 };
 
 inline float tv_a8_ue8m0_to_f32(uchar u) {
+    if (u == 255u) {
+        return as_type<float>(0x7FC00000u);
+    }
     if (u == 0u) {
         return as_type<float>(0x00400000u);
     }
@@ -226,9 +230,12 @@ inline uchar tv_a8_f32_to_ue8m0_ceil_pow2(float v) {
     uint bits = as_type<uint>(v);
     uint exp_bits = (bits >> 23u) & 0xFFu;
     uint mant_bits = bits & 0x007FFFFFu;
+    if ((bits & 0x80000000u) != 0u || exp_bits == 0xFFu || (exp_bits == 0u && mant_bits == 0u)) {
+        return 255u;
+    }
     uint biased = (exp_bits == 0u) ? ((bits > 0x00400000u) ? 1u : 0u)
                                    : (exp_bits + ((mant_bits != 0u) ? 1u : 0u));
-    return uchar(min(biased, 254u));
+    return (biased > 254u) ? 255u : uchar(biased);
 }
 
 inline uchar tv_a8_f32_to_fp8_e4m3_sat(float val) {
@@ -281,7 +288,7 @@ inline float tv_a8_fp8_e4m3_to_f32(uchar b) {
         return (sign != 0u) ? -v : v;
     }
     if (exp == 15u && mant == 7u) {
-        return 0.0f;
+        return as_type<float>(0x7FC00000u);
     }
     return as_type<float>(sign | ((exp + 120u) << 23u) | (mant << 20u));
 }
@@ -380,6 +387,9 @@ inline float tv_mxfp4_e2m1_to_f32(uint nib) {
 }
 
 inline float tv_mxfp4_ue8m0_to_f32(uchar u) {
+    if (u == 255u) {
+        return as_type<float>(0x7FC00000u);
+    }
     if (u == 0u) {
         return as_type<float>(0x00400000u);
     }

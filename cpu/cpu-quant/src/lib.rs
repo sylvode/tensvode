@@ -77,7 +77,7 @@ pub fn quantize_q8_0(src: &[f32]) -> CoreResult<Vec<u8>> {
             let q = if d_eff == 0.0 {
                 0_i8
             } else {
-                (v / d_eff).round().clamp(-127.0, 127.0) as i8
+                (v / d_eff).round_ties_even().clamp(-127.0, 127.0) as i8
             };
             out.push(q as u8);
         }
@@ -151,12 +151,12 @@ pub fn quantize_q4_0(src: &[f32]) -> CoreResult<Vec<u8>> {
             let q0 = if d_eff == 0.0 {
                 8_u8
             } else {
-                ((chunk[i] / d_eff).round().clamp(-7.0, 7.0) as i8 + 8) as u8
+                ((chunk[i] / d_eff).round_ties_even().clamp(-7.0, 7.0) as i8 + 8) as u8
             };
             let q1 = if d_eff == 0.0 {
                 8_u8
             } else {
-                ((chunk[i + 16] / d_eff).round().clamp(-7.0, 7.0) as i8 + 8) as u8
+                ((chunk[i + 16] / d_eff).round_ties_even().clamp(-7.0, 7.0) as i8 + 8) as u8
             };
             out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
         }
@@ -203,6 +203,13 @@ pub fn quantize_nf4(src: &[f32]) -> CoreResult<Vec<u8>> {
     }
     let mut out = Vec::with_capacity((src.len() / blk) * QuantFormat::Nf4.bytes_per_block());
     for chunk in src.chunks_exact(blk) {
+        if chunk.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "quantize_nf4",
+                "non-finite input rejected in NF4 quantization (D03)",
+            ));
+        }
         let absmax = chunk.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
         out.extend_from_slice(&absmax.to_le_bytes());
         for pair in chunk.as_chunks::<2>().0 {
@@ -224,6 +231,13 @@ pub fn dequantize_nf4(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> {
     for b in 0..(num_elements / blk) {
         let off = b * blk_bytes;
         let absmax = f32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if !absmax.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "dequantize_nf4",
+                "non-finite absmax in NF4 block (D03)",
+            ));
+        }
         for i in 0..32 {
             let byte = raw[off + 4 + i];
             out.push(NF4_CODEBOOK[(byte & 0x0f) as usize] * absmax);
@@ -257,6 +271,13 @@ pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
     }
     let mut out = Vec::with_capacity((src.len() / blk) * QuantFormat::Q4K.bytes_per_block());
     for super_chunk in src.chunks_exact(blk) {
+        if super_chunk.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "quantize_q4_k",
+                "non-finite input rejected in Q4_K quantization (D03)",
+            ));
+        }
         let mut sub_scales = [0.0_f32; 8];
         let mut sub_mins = [0.0_f32; 8];
         for (sb, sub) in super_chunk.as_chunks::<32>().0.iter().enumerate() {
@@ -278,6 +299,15 @@ pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
         let dmin_f16 = f32_to_f16(dmin);
         let d_eff = f16_to_f32(d_f16);
         let dmin_eff = f16_to_f32(dmin_f16);
+        if (max_scale > 0.0 && (!d_eff.is_finite() || d_eff == 0.0))
+            || (max_min > 0.0 && (!dmin_eff.is_finite() || dmin_eff == 0.0))
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "quantize_q4_k",
+                "FP16 super-scale underflow/overflow on non-zero Q4_K block (D03)",
+            ));
+        }
 
         let mut sc_q = [0_u8; 8];
         let mut mn_q = [0_u8; 8];
@@ -285,12 +315,12 @@ pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
             sc_q[sb] = if d_eff == 0.0 {
                 0
             } else {
-                (sub_scales[sb] / d_eff).round().clamp(0.0, 63.0) as u8
+                (sub_scales[sb] / d_eff).round_ties_even().clamp(0.0, 63.0) as u8
             };
             mn_q[sb] = if dmin_eff == 0.0 {
                 0
             } else {
-                (sub_mins[sb] / dmin_eff).round().clamp(0.0, 63.0) as u8
+                (sub_mins[sb] / dmin_eff).round_ties_even().clamp(0.0, 63.0) as u8
             };
         }
 
@@ -311,12 +341,12 @@ pub fn quantize_q4_k(src: &[f32]) -> CoreResult<Vec<u8>> {
                 let q0 = if s0 == 0.0 {
                     0_u8
                 } else {
-                    ((sub0[i] + m0) / s0).round().clamp(0.0, 15.0) as u8
+                    ((sub0[i] + m0) / s0).round_ties_even().clamp(0.0, 15.0) as u8
                 };
                 let q1 = if s1 == 0.0 {
                     0_u8
                 } else {
-                    ((sub1[i] + m1) / s1).round().clamp(0.0, 15.0) as u8
+                    ((sub1[i] + m1) / s1).round_ties_even().clamp(0.0, 15.0) as u8
                 };
                 out.push((q0 & 0x0f) | ((q1 & 0x0f) << 4));
             }
@@ -336,6 +366,13 @@ pub fn dequantize_q4_k(raw: &[u8], num_elements: usize) -> CoreResult<Vec<f32>> 
         let off = b * blk_bytes;
         let d = f16_to_f32(u16::from_le_bytes([raw[off], raw[off + 1]]));
         let dmin = f16_to_f32(u16::from_le_bytes([raw[off + 2], raw[off + 3]]));
+        if !d.is_finite() || !dmin.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "dequantize_q4_k",
+                "non-finite FP16 super-scale in Q4_K block (D03)",
+            ));
+        }
         let (sc_q, mn_q) = unpack_q4k_scales_mins(&raw[off + 4..off + 16]);
         let qs = &raw[off + 16..off + 144];
         let dst = &mut out[b * blk..(b + 1) * blk];
@@ -424,7 +461,9 @@ pub fn quantize_q6_k(src: &[f32]) -> CoreResult<Vec<u8>> {
             sc_i8[sb] = if d_eff == 0.0 {
                 0
             } else {
-                (sub_scales[sb] / d_eff).round().clamp(-127.0, 127.0) as i8
+                (sub_scales[sb] / d_eff)
+                    .round_ties_even()
+                    .clamp(-127.0, 127.0) as i8
             };
         }
 
@@ -436,7 +475,10 @@ pub fn quantize_q6_k(src: &[f32]) -> CoreResult<Vec<u8>> {
                 let q = if eff == 0.0 {
                     32_u8
                 } else {
-                    ((super_chunk[idx] / eff).round().clamp(-31.0, 31.0) as i8 + 32) as u8
+                    ((super_chunk[idx] / eff)
+                        .round_ties_even()
+                        .clamp(-31.0, 31.0) as i8
+                        + 32) as u8
                 };
                 q6[idx] = q & 0x3f;
             }

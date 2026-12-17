@@ -4,6 +4,7 @@
 
 pub mod barrier;
 pub mod capability;
+pub mod closed_loop;
 mod lower;
 mod moe_pair;
 pub mod plan;
@@ -26,19 +27,24 @@ pub use capability::{
     AneAttributionKind, ExecutionTier, FallbackPolicy, KERNEL_KEY_DOMAIN, KernelKey, KernelPhase,
     ProviderKind, QuantCapabilitySnapshot, is_simulated_adapter_string, select_best_kernel,
 };
+pub use closed_loop::{CandidateLoweringInput, ClosedLoopPlanOutcome, plan_and_lower_with_retry};
 pub use plan::{
     BARRIER_PROTOCOL_V1, BridgeStep, LoweredQuantRegion, PLAN_LOWER_OP, ParallelBranchBarrier,
     QUANT_EXEC_PLAN_DOMAIN, QuantExecutionPlan, REPACK_CACHE_KEY_DOMAIN, RegionOpNode,
-    lower_heterogeneous_moe_pair, lower_quant_plan, lower_quant_plan_with_ledger,
-    resolve_memory_domain,
+    lower_heterogeneous_moe_pair, lower_heterogeneous_moe_pair_with_ledger, lower_quant_plan,
+    lower_quant_plan_with_ledger, resolve_memory_domain,
 };
 pub use tensvode_backend_device::{BackendKind, DeviceDescriptor};
 pub use tensvode_quant_core::{
     CancelToken, CoreError, CoreResult, DType, Digest, OpId, QuantDomain, QuantErrorCode,
 };
 pub use tensvode_quant_ir::{
-    ActivationQuantProtocol, Conversion, QuantBindingTable, QuantPortSpec, classify_port_transition,
+    ActivationQuantProtocol, Binding, Conversion, ExpertOrigin, ParamKey, ParamRole,
+    QuantBindingTable, QuantPortSpec, QuantSpec, ResidencyKind, SliceRange,
+    classify_port_transition,
 };
 pub use tensvode_quant_planner::{
-    ExecutionPhase, MemoryAllocation, MemoryDomainCeiling, MemoryDomainId, MemoryTimelineLedger,
+    BitCeilingConstraint, CandidateOption, DecisionItem, ExecutionPhase, LayerBitrateSummary,
+    MemoryAllocation, MemoryDomainCeiling, MemoryDomainId, MemoryTimelineLedger, PlanConstraints,
+    SelectedChoice, SelectedPlan, SolverAlgorithm, SolverOutcome, select_mixed_precision,
 };

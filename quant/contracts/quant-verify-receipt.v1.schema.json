@@ -99,10 +99,11 @@
       "type": "string",
       "enum": [
         "hardware_measured",
+        "unit_verified",
         "SIMULATED",
         "static_only"
       ],
-      "description": "Distinguishes real hardware queue measurements (hardware_measured) from software rasterizers or host mocks (SIMULATED) and V01 static gates (static_only)."
+      "description": "Distinguishes real hardware queue measurements (hardware_measured) from CPU unit-test verification (unit_verified), software rasterizers or host mocks (SIMULATED), and V01 static gates (static_only)."
     },
     "model_family": {
       "type": "string",
@@ -282,6 +283,9 @@
           "type": "number"
         },
         "delta_nll_ci95_ub": {
+          "type": "number"
+        },
+        "acc_drop_ci95_ub_pp": {
           "type": "number"
         },
         "ppl_total": {

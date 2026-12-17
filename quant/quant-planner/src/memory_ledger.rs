@@ -279,16 +279,13 @@ impl MemoryTimelineLedger {
             let mut peak_phase = ExecutionPhase::ColdLoad;
             let mut peak_live_bytes = 0_u64;
             let mut peak_required_bytes = ceiling.reserve_bytes;
+            let mut domain_max_dedup_bytes = 0_u64;
             let mut domain_max_deficit = 0_u64;
             let mut domain_feasible = true;
 
             for phase in ExecutionPhase::ALL {
                 let usage = evaluate_domain_phase(domain, phase, ceiling, &merged)?;
-                total_deduplicated_bytes = checked_add_u64(
-                    total_deduplicated_bytes,
-                    usage.deduplicated_bytes,
-                    "total_deduplicated_bytes overflow",
-                )?;
+                domain_max_dedup_bytes = domain_max_dedup_bytes.max(usage.deduplicated_bytes);
                 if usage.required_bytes > peak_required_bytes
                     || (usage.required_bytes == peak_required_bytes
                         && usage.live_bytes > peak_live_bytes)
@@ -310,6 +307,11 @@ impl MemoryTimelineLedger {
                 phase_matrix.insert((domain.clone(), phase), usage);
             }
 
+            total_deduplicated_bytes = checked_add_u64(
+                total_deduplicated_bytes,
+                domain_max_dedup_bytes,
+                "total_deduplicated_bytes overflow",
+            )?;
             domain_peaks.insert(
                 domain.clone(),
                 DomainPeakSummary {

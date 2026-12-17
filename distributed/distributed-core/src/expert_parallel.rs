@@ -121,6 +121,52 @@ impl TensorParallelSlicePlan {
         })
     }
 
+    /// Builds a quantized group-aligned TP slicing plan directly from a validated
+    /// [`crate::QuantShardingPlan`] (guaranteeing `lcm(group_size, block_elems)` alignment, `A4-H4`).
+    pub fn from_quant_sharding_plan(
+        qplan: &crate::QuantShardingPlan,
+        in_dim: usize,
+        out_dim: usize,
+    ) -> CoreResult<Self> {
+        if qplan.slices.is_empty() || in_dim == 0 || out_dim == 0 {
+            return Err(CoreError::Config(
+                "QuantShardingPlan must contain at least one slice and non-zero dims",
+            ));
+        }
+        let mut mid_dim = 0_usize;
+        let mut shard_ranges = Vec::with_capacity(qplan.slices.len());
+        for s in &qplan.slices {
+            let start = usize::try_from(s.offset)
+                .map_err(|_| CoreError::InvalidLayout("shard offset exceeds usize"))?;
+            let len = usize::try_from(s.len)
+                .map_err(|_| CoreError::InvalidLayout("shard len exceeds usize"))?;
+            shard_ranges.push((start, len));
+            mid_dim = mid_dim.saturating_add(len);
+        }
+        Ok(Self {
+            tp_size: qplan.slices.len(),
+            in_dim,
+            mid_dim,
+            out_dim,
+            shard_ranges,
+        })
+    }
+
+    /// Reduces descaled rank-local Split-K quantized partials with single-application bias via
+    /// [`crate::split_k_descaled_reduce`] (`A4-H4`).
+    pub fn reduce_quant_split_k_partials(
+        &self,
+        partials_per_rank: &[Vec<f32>],
+        bias: Option<&[f32]>,
+    ) -> CoreResult<crate::SplitKReductionOutcome> {
+        if partials_per_rank.len() != self.tp_size {
+            return Err(CoreError::Config(
+                "Split-K partial rank count must match tp_size",
+            ));
+        }
+        crate::split_k_descaled_reduce(partials_per_rank, bias, self.out_dim)
+    }
+
     /// Extracts column-parallel slice `[in_dim, local_mid]` from row-major `[in_dim, mid_dim]`.
     pub fn slice_col_weight(&self, w_in_mid: &[f32], rank: usize) -> CoreResult<Vec<f32>> {
         if w_in_mid.len() != self.in_dim * self.mid_dim {

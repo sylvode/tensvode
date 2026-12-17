@@ -409,9 +409,9 @@ impl CompressedKvCache {
         self.entries.len()
     }
 
-    /// Feeds one token `(k, v)` into either the `ratio = 2` FP32 `wgate` compressor (`L2/8/14`)
-    /// or the `ratio = 1` BF16 gate-free compressor (`L20`), emitting an `FP4 G=16 E4M3` entry
-    /// whenever a compression step completes.
+    /// Feeds one **unrotated** token `(k, v)` into either the `ratio = 2` FP32 `wgate` compressor
+    /// (`L2/8/14`) or the `ratio = 1` BF16 gate-free compressor (`L20`), returning `Ok(true)` when a
+    /// compressed entry is emitted.
     pub fn push_token(
         &mut self,
         pos: usize,
@@ -420,6 +420,27 @@ impl CompressedKvCache {
         wgate: Option<&[f32]>,
         cancel: &CancelToken,
     ) -> CoreResult<bool> {
+        Ok(self
+            .push_token_with_rope(pos, k, v, wgate, None, cancel)?
+            .is_some())
+    }
+
+    /// Feeds one **unrotated** token `(k, v)` into the compressor (`A3-C2`):
+    /// - `ratio = 1` (`L20`, BF16, no `wgate`): BF16-rounds `(k, v)`, optionally applies forward RoPE
+    ///   to `k` at `pos`, quantizes to `FP4 G=16 E4M3`, and returns `Ok(Some(pos))`.
+    /// - `ratio = 2` (`L2/8/14`, FP32 with `wgate`): pools UNROTATED `(k_prev, k_cur)` and
+    ///   `(v_prev, v_cur)` BEFORE RoPE, applies post-pool unit `RMSNorm`, applies forward RoPE to
+    ///   pooled `k` at **group-start position `2j`** (`pending_pos`, NOT `2j+1`), quantizes to
+    ///   `FP4 G=16 E4M3`, and returns `Ok(Some(group_start_pos))`.
+    pub fn push_token_with_rope(
+        &mut self,
+        pos: usize,
+        k: &[f32],
+        v: &[f32],
+        wgate: Option<&[f32]>,
+        rope: Option<(usize, Ds41RopeConfig)>,
+        cancel: &CancelToken,
+    ) -> CoreResult<Option<usize>> {
         if k.len() != self.kv_dim || v.len() != self.kv_dim {
             return Err(CoreError::quant(
                 QuantErrorCode::BlockGeometry,
@@ -436,8 +457,11 @@ impl CompressedKvCache {
                     "ratio=1 L20 compressor must NOT supply wgate",
                 ));
             }
-            let k_bf16: Vec<f32> = k.iter().map(|&x| round_bf16_f32(x)).collect();
+            let mut k_bf16: Vec<f32> = k.iter().map(|&x| round_bf16_f32(x)).collect();
             let v_bf16: Vec<f32> = v.iter().map(|&x| round_bf16_f32(x)).collect();
+            if let Some((rdim, rcfg)) = rope {
+                apply_rope_tail(&mut k_bf16, pos, rdim, rcfg, false)?;
+            }
             let k_fp4 = activation_quantize(
                 &k_bf16,
                 1,
@@ -459,10 +483,10 @@ impl CompressedKvCache {
                 k_fp4,
                 v_fp4,
             });
-            return Ok(true);
+            return Ok(Some(pos));
         }
 
-        // L2/8/14: ratio=2 FP32 compressor WITH wgate.
+        // L2/8/14: ratio=2 FP32 compressor WITH wgate (pool unrotated KV BEFORE RoPE + post-pool RMSNorm).
         let wg = wgate.ok_or_else(|| {
             CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
@@ -495,11 +519,11 @@ impl CompressedKvCache {
                 self.partial.kv_state = Some((k.to_vec(), v.to_vec()));
                 self.partial.score_state = Some(score_cur);
                 self.partial.pending_pos = Some(pos);
-                Ok(false)
+                Ok(None)
             }
             Some((k_prev, v_prev)) => {
                 let s_prev = self.partial.score_state.take().unwrap_or(0.0);
-                self.partial.pending_pos = None;
+                let group_start_pos = self.partial.pending_pos.take().unwrap_or(pos);
                 let m = f64::from(s_prev).max(f64::from(score_cur));
                 let e0 = (f64::from(s_prev) - m).exp();
                 let e1 = (f64::from(score_cur) - m).exp();
@@ -512,6 +536,12 @@ impl CompressedKvCache {
                 for d in 0..self.kv_dim {
                     k_comp[d] = (w0 * f64::from(k_prev[d]) + w1 * f64::from(k[d])) as f32;
                     v_comp[d] = (w0 * f64::from(v_prev[d]) + w1 * f64::from(v[d])) as f32;
+                }
+                // Post-pool RMSNorm on compressed K/V before RoPE (DS.3 #3, A3-C2).
+                rms_norm_inplace(&mut k_comp);
+                rms_norm_inplace(&mut v_comp);
+                if let Some((rdim, rcfg)) = rope {
+                    apply_rope_tail(&mut k_comp, group_start_pos, rdim, rcfg, false)?;
                 }
                 let k_fp4 = activation_quantize(
                     &k_comp,
@@ -534,9 +564,20 @@ impl CompressedKvCache {
                     k_fp4,
                     v_fp4,
                 });
-                Ok(true)
+                Ok(Some(group_start_pos))
             }
         }
+    }
+}
+
+fn rms_norm_inplace(v: &mut [f32]) {
+    if v.is_empty() {
+        return;
+    }
+    let mean_sq = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>() / (v.len() as f64);
+    let inv = (mean_sq + 1e-6_f64).sqrt().recip();
+    for x in v.iter_mut() {
+        *x = (f64::from(*x) * inv) as f32;
     }
 }
 
@@ -670,6 +711,152 @@ impl IndexKCache {
         let mut ranked: Vec<(usize, f64)> = block_scores.into_iter().enumerate().collect();
         ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let take = top_k_blocks.min(ranked.len());
+        let mut chosen: Vec<usize> = ranked[..take].iter().map(|&(idx, _)| idx).collect();
+        chosen.sort_unstable();
+        Ok(chosen)
+    }
+
+    /// Direct per-entry scoring (`L2/8/14`, `DS.3` #3, `A3-C1`): scores every visible compressed
+    /// entry `0..compress_lens` directly without block-8 pooling and without forcing newest block to
+    /// `+inf`, selecting up to `top_k_entries` sorted entry indices.
+    pub fn select_topk_entries_direct(
+        &self,
+        index_q: &[f32],
+        head_u_weights: &[f32],
+        compress_lens: usize,
+        top_k_entries: usize,
+        cancel: &CancelToken,
+    ) -> CoreResult<Vec<usize>> {
+        if compress_lens == 0 || self.keys_fp4.is_empty() || top_k_entries == 0 {
+            return Ok(Vec::new());
+        }
+        let visible_len = compress_lens.min(self.keys_fp4.len());
+        let all_candidates: Vec<usize> = (0..visible_len).collect();
+        self.score_candidate_entry_indices(
+            index_q,
+            head_u_weights,
+            &all_candidates,
+            top_k_entries,
+            cancel,
+        )
+    }
+
+    /// Secondary indexer refinement (`L24/28/32/36`, `DS.3` #3, `A3-C1`): re-scores `L20`'s cached
+    /// `index_k` entries belonging to `L20`'s `candidate_blocks` using this layer's own `index_q`
+    /// and `head_u_weights` (`ReLU(q*k) * u`) to select refined `top_k_entries` entry indices.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescore_candidate_blocks(
+        &self,
+        index_q: &[f32],
+        head_u_weights: &[f32],
+        compress_lens: usize,
+        candidate_blocks: &[usize],
+        block_size: usize,
+        top_k_entries: usize,
+        cancel: &CancelToken,
+    ) -> CoreResult<Vec<usize>> {
+        if compress_lens == 0
+            || self.keys_fp4.is_empty()
+            || candidate_blocks.is_empty()
+            || top_k_entries == 0
+        {
+            return Ok(Vec::new());
+        }
+        if block_size == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "IndexKCache::rescore_candidate_blocks",
+                "block_size must be >= 1",
+            ));
+        }
+        let visible_len = compress_lens.min(self.keys_fp4.len());
+        let mut cand_entries = Vec::new();
+        for &blk in candidate_blocks {
+            let start = blk.saturating_mul(block_size);
+            if start >= visible_len {
+                continue;
+            }
+            let end = start.saturating_add(block_size).min(visible_len);
+            cand_entries.extend(start..end);
+        }
+        cand_entries.sort_unstable();
+        cand_entries.dedup();
+        self.score_candidate_entry_indices(
+            index_q,
+            head_u_weights,
+            &cand_entries,
+            top_k_entries,
+            cancel,
+        )
+    }
+
+    fn score_candidate_entry_indices(
+        &self,
+        index_q: &[f32],
+        head_u_weights: &[f32],
+        candidate_entries: &[usize],
+        top_k_entries: usize,
+        cancel: &CancelToken,
+    ) -> CoreResult<Vec<usize>> {
+        if candidate_entries.is_empty() || top_k_entries == 0 {
+            return Ok(Vec::new());
+        }
+        if head_u_weights.is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "IndexKCache::score_candidate_entry_indices",
+                "head_u_weights must be non-empty",
+            ));
+        }
+        let n_heads = head_u_weights.len();
+        if index_q.len() != n_heads * self.index_dim {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "IndexKCache::score_candidate_entry_indices",
+                format!(
+                    "index_q len {} != n_heads({n_heads}) * index_dim({})",
+                    index_q.len(),
+                    self.index_dim
+                ),
+            ));
+        }
+        let mut q_deq = vec![0.0_f32; index_q.len()];
+        for h in 0..n_heads {
+            let slice = &index_q[h * self.index_dim..(h + 1) * self.index_dim];
+            let q_fp4 = activation_quantize(
+                slice,
+                1,
+                self.index_dim,
+                ActQuantMode::Fp4E2M1G32Ue8m0,
+                cancel,
+            )?;
+            dequantize_activation_row(
+                &q_fp4,
+                0,
+                &mut q_deq[h * self.index_dim..(h + 1) * self.index_dim],
+            )?;
+        }
+
+        let mut ranked = Vec::with_capacity(candidate_entries.len());
+        let mut k_buf = vec![0.0_f32; self.index_dim];
+        for &t in candidate_entries {
+            if t >= self.keys_fp4.len() {
+                continue;
+            }
+            dequantize_activation_row(&self.keys_fp4[t], 0, &mut k_buf)?;
+            let mut token_score = 0.0_f64;
+            for (h, &u_h) in head_u_weights.iter().enumerate() {
+                let q_h = &q_deq[h * self.index_dim..(h + 1) * self.index_dim];
+                let mut dot = 0.0_f64;
+                for d in 0..self.index_dim {
+                    dot += f64::from(q_h[d]) * f64::from(k_buf[d]);
+                }
+                token_score += dot.max(0.0) * f64::from(u_h);
+            }
+            ranked.push((t, token_score));
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let take = top_k_entries.min(ranked.len());
         let mut chosen: Vec<usize> = ranked[..take].iter().map(|&(idx, _)| idx).collect();
         chosen.sort_unstable();
         Ok(chosen)
@@ -834,13 +1021,18 @@ pub fn ds41_attend_output_project(
         }
     }
 
+    // 3b. Dynamic `act_quant(FP8, G=32, UE8M0)` before `wo_b` (DS.3 #4, A3-M2).
+    let mid_fp8 = activation_quantize(&mid, 1, total_mid, ActQuantMode::Fp8E4M3G32Ue8m0, cancel)?;
+    let mut mid_deq = vec![0.0_f32; total_mid];
+    dequantize_activation_row(&mid_fp8, 0, &mut mid_deq)?;
+
     // 4. Final `wo_b` projection `[hidden_dim, 8 * group_mid_dim]`.
     let mut out = vec![0.0_f32; hidden_dim];
     for r in 0..hidden_dim {
         let row = &wo_b[r * total_mid..(r + 1) * total_mid];
         let mut acc = 0.0_f64;
         for c in 0..total_mid {
-            acc += f64::from(row[c]) * f64::from(mid[c]);
+            acc += f64::from(row[c]) * f64::from(mid_deq[c]);
         }
         out[r] = acc as f32;
     }
@@ -859,10 +1051,12 @@ pub struct DsSessionState {
     pub window_kv: Vec<WindowKvRingCache>,
     pub compress_kv: BTreeMap<usize, CompressedKvCache>,
     pub index_k: BTreeMap<usize, IndexKCache>,
-    /// Per-(producer_layer, token_pos) top-K candidate blocks so layer-major multi-token prefill
-    /// and token-by-token decode produce bit-identical causal candidate selection.
+    /// Per-(producer_layer, token_pos) top-K candidate blocks (`L20` top-2048 blocks).
     pub topk_blocks_by_pos: BTreeMap<(usize, usize), Vec<usize>>,
     pub last_topk_blocks: BTreeMap<usize, Vec<usize>>,
+    /// Per-(producer_layer, token_pos) direct/refined top-K compressed entry indices (`L2/8/14` & `L24/28/32/36`, `A3-C1`).
+    pub topk_entries_by_pos: BTreeMap<(usize, usize), Vec<usize>>,
+    pub last_topk_entries: BTreeMap<usize, Vec<usize>>,
     pub ngram_state: NgramHashState,
     pub mtp_window_kv: Vec<WindowKvRingCache>,
 }
@@ -931,6 +1125,8 @@ impl DsSessionState {
             index_k,
             topk_blocks_by_pos: BTreeMap::new(),
             last_topk_blocks: BTreeMap::new(),
+            topk_entries_by_pos: BTreeMap::new(),
+            last_topk_entries: BTreeMap::new(),
             ngram_state: NgramHashState::new(compressed_pad_id),
             mtp_window_kv,
         }
@@ -1118,12 +1314,25 @@ pub fn ds41_attend_step_chunk(
         // 1. Always push into this layer's 128-slot FP8 G=32 UE8M0 window ring.
         session.window_kv[layer].push(pos, &k_rot, &tok.v, cancel)?;
 
-        // 2. Class-specific compressor & indexer updates.
-        let (kv_src_opt, selected_blocks) = match weights.class {
-            Ds41AttentionClass::SwaOnly => (None, Vec::new()),
-            Ds41AttentionClass::CompressorRatio2Producer
-            | Ds41AttentionClass::CompressorRatio1Producer => {
-                let emitted = {
+        // 2. Class-specific compressor & indexer updates (`A3-C1`, `A3-C2`).
+        enum SelectedKvSpan {
+            None,
+            Blocks {
+                src_layer: usize,
+                blocks: Vec<usize>,
+            },
+            Entries {
+                src_layer: usize,
+                entries: Vec<usize>,
+            },
+        }
+        let selected_kv = match weights.class {
+            Ds41AttentionClass::SwaOnly => SelectedKvSpan::None,
+            Ds41AttentionClass::CompressorRatio2Producer => {
+                // L2/8/14: pool UNROTATED KV before RoPE + post-pool RMSNorm + rotate compressed K
+                // and index_k at group-start position `2j` (NOT `2j+1`!), then direct top-K entries
+                // without block-8 pooling or newest-block +inf (`A3-C1`, `A3-C2`).
+                let emitted_start_pos = {
                     let comp = session.compress_kv.get_mut(&layer).ok_or_else(|| {
                         CoreError::quant(
                             QuantErrorCode::ClosureIncomplete,
@@ -1131,9 +1340,16 @@ pub fn ds41_attend_step_chunk(
                             format!("missing CompressedKvCache for producer layer {layer}"),
                         )
                     })?;
-                    comp.push_token(pos, &k_rot, &tok.v, weights.wgate.as_deref(), cancel)?
+                    comp.push_token_with_rope(
+                        pos,
+                        &tok.k,
+                        &tok.v,
+                        weights.wgate.as_deref(),
+                        Some((weights.rope_dim, rope_cfg)),
+                        cancel,
+                    )?
                 };
-                if emitted {
+                if let Some(group_start_pos) = emitted_start_pos {
                     let idx_k = tok.index_k.as_deref().ok_or_else(|| {
                         CoreError::quant(
                             QuantErrorCode::ClosureIncomplete,
@@ -1143,7 +1359,7 @@ pub fn ds41_attend_step_chunk(
                     })?;
                     let mut idx_k_rot = idx_k.to_vec();
                     let rdim = weights.rope_dim.min(weights.index_dim);
-                    apply_rope_tail(&mut idx_k_rot, pos, rdim, rope_cfg, false)?;
+                    apply_rope_tail(&mut idx_k_rot, group_start_pos, rdim, rope_cfg, false)?;
                     let cache = session.index_k.get_mut(&layer).ok_or_else(|| {
                         CoreError::quant(
                             QuantErrorCode::ClosureIncomplete,
@@ -1157,7 +1373,108 @@ pub fn ds41_attend_step_chunk(
                     .compress_kv
                     .get(&layer)
                     .map_or(0, CompressedKvCache::compress_len);
-                let topk = if compress_lens > 0 {
+                let topk_entries = if compress_lens > 0 {
+                    let iq = tok.index_q.as_deref().ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            format!("producer layer {layer} requires index_q"),
+                        )
+                    })?;
+                    let u = weights.indexer_u.as_deref().ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            format!("producer layer {layer} requires indexer_u"),
+                        )
+                    })?;
+                    let mut iq_rot = iq.to_vec();
+                    let rdim = weights.rope_dim.min(weights.index_dim);
+                    for h in 0..weights.index_heads {
+                        apply_rope_tail(
+                            &mut iq_rot[h * weights.index_dim..(h + 1) * weights.index_dim],
+                            pos,
+                            rdim,
+                            rope_cfg,
+                            false,
+                        )?;
+                    }
+                    let idx_cache = session.index_k.get(&layer).ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            "missing IndexKCache",
+                        )
+                    })?;
+                    let max_entries = weights
+                        .top_k_blocks
+                        .saturating_mul(weights.block_size.max(1));
+                    idx_cache.select_topk_entries_direct(
+                        &iq_rot,
+                        u,
+                        compress_lens,
+                        max_entries,
+                        cancel,
+                    )?
+                } else {
+                    Vec::new()
+                };
+                session
+                    .topk_entries_by_pos
+                    .insert((layer, pos), topk_entries.clone());
+                session
+                    .last_topk_entries
+                    .insert(layer, topk_entries.clone());
+                SelectedKvSpan::Entries {
+                    src_layer: layer,
+                    entries: topk_entries,
+                }
+            }
+            Ds41AttentionClass::CompressorRatio1Producer => {
+                // L20: ratio=1 BF16 compressor without wgate + block-8 candidate generation with
+                // newest visible block forced to +inf (`DS.3` #3).
+                let emitted_start_pos = {
+                    let comp = session.compress_kv.get_mut(&layer).ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            format!("missing CompressedKvCache for producer layer {layer}"),
+                        )
+                    })?;
+                    comp.push_token_with_rope(
+                        pos,
+                        &tok.k,
+                        &tok.v,
+                        weights.wgate.as_deref(),
+                        Some((weights.rope_dim, rope_cfg)),
+                        cancel,
+                    )?
+                };
+                if let Some(rot_pos) = emitted_start_pos {
+                    let idx_k = tok.index_k.as_deref().ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            format!("producer layer {layer} requires index_k on compressed step"),
+                        )
+                    })?;
+                    let mut idx_k_rot = idx_k.to_vec();
+                    let rdim = weights.rope_dim.min(weights.index_dim);
+                    apply_rope_tail(&mut idx_k_rot, rot_pos, rdim, rope_cfg, false)?;
+                    let cache = session.index_k.get_mut(&layer).ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            format!("missing IndexKCache for producer layer {layer}"),
+                        )
+                    })?;
+                    cache.push(&idx_k_rot, cancel)?;
+                }
+                let compress_lens = session
+                    .compress_kv
+                    .get(&layer)
+                    .map_or(0, CompressedKvCache::compress_len);
+                let topk_blocks = if compress_lens > 0 {
                     let iq = tok.index_q.as_deref().ok_or_else(|| {
                         CoreError::quant(
                             QuantErrorCode::ClosureIncomplete,
@@ -1203,12 +1520,17 @@ pub fn ds41_attend_step_chunk(
                 };
                 session
                     .topk_blocks_by_pos
-                    .insert((layer, pos), topk.clone());
-                session.last_topk_blocks.insert(layer, topk.clone());
-                (Some(layer), topk)
+                    .insert((layer, pos), topk_blocks.clone());
+                session.last_topk_blocks.insert(layer, topk_blocks.clone());
+                SelectedKvSpan::Blocks {
+                    src_layer: layer,
+                    blocks: topk_blocks,
+                }
             }
             Ds41AttentionClass::ReuseL20IndexProducer => {
-                // L24/28/32/36: NO compressor, NO wk/k_norm -> reuse L20 compress_kv, index_k & candidates.
+                // L24/28/32/36: NO compressor, NO wk/k_norm -> re-score L20's `index_k` within L20's
+                // candidate blocks using this layer's own `index_q` + `indexer_u` to select refined
+                // top-K entries (`DS.3` #3, `A3-C1`).
                 if tok.index_k.is_some() {
                     return Err(CoreError::quant(
                         QuantErrorCode::DomainMismatch,
@@ -1217,33 +1539,102 @@ pub fn ds41_attend_step_chunk(
                     ));
                 }
                 let src = 20_usize;
-                let topk = session
+                let cand_blocks = session
                     .topk_blocks_by_pos
                     .get(&(src, pos))
                     .or_else(|| session.last_topk_blocks.get(&src))
                     .cloned()
                     .unwrap_or_default();
+                let compress_lens = session.compress_kv.get(&src).map_or(0, |c| {
+                    c.entries.iter().take_while(|e| e.end_pos <= pos).count()
+                });
+                let refined_entries = if compress_lens > 0
+                    && !cand_blocks.is_empty()
+                    && let (Some(iq), Some(u)) =
+                        (tok.index_q.as_deref(), weights.indexer_u.as_deref())
+                {
+                    let mut iq_rot = iq.to_vec();
+                    let rdim = weights.rope_dim.min(weights.index_dim);
+                    for h in 0..weights.index_heads {
+                        apply_rope_tail(
+                            &mut iq_rot[h * weights.index_dim..(h + 1) * weights.index_dim],
+                            pos,
+                            rdim,
+                            rope_cfg,
+                            false,
+                        )?;
+                    }
+                    let idx_cache = session.index_k.get(&src).ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "ds.attend.v1",
+                            "missing L20 IndexKCache for secondary re-scoring",
+                        )
+                    })?;
+                    let max_entries = weights
+                        .top_k_blocks
+                        .saturating_mul(weights.block_size.max(1));
+                    idx_cache.rescore_candidate_blocks(
+                        &iq_rot,
+                        u,
+                        compress_lens,
+                        &cand_blocks,
+                        weights.block_size,
+                        max_entries,
+                        cancel,
+                    )?
+                } else {
+                    // Explicit fallback if caller omits secondary index_q/indexer_u: expand candidate blocks deterministically.
+                    let mut expanded = Vec::new();
+                    for &blk in &cand_blocks {
+                        let start = blk.saturating_mul(weights.block_size);
+                        let end = start.saturating_add(weights.block_size).min(compress_lens);
+                        expanded.extend(start..end);
+                    }
+                    expanded
+                };
+                session.topk_blocks_by_pos.insert((layer, pos), cand_blocks);
                 session
-                    .topk_blocks_by_pos
-                    .insert((layer, pos), topk.clone());
-                session.last_topk_blocks.insert(layer, topk.clone());
-                (Some(src), topk)
+                    .topk_entries_by_pos
+                    .insert((layer, pos), refined_entries.clone());
+                session
+                    .last_topk_entries
+                    .insert(layer, refined_entries.clone());
+                SelectedKvSpan::Entries {
+                    src_layer: src,
+                    entries: refined_entries,
+                }
             }
             Ds41AttentionClass::Consumer {
                 kv_source_layer,
                 candidate_source_layer,
             } => {
-                let topk = session
-                    .topk_blocks_by_pos
+                if let Some(entries) = session
+                    .topk_entries_by_pos
                     .get(&(candidate_source_layer, pos))
-                    .or_else(|| session.last_topk_blocks.get(&candidate_source_layer))
+                    .or_else(|| session.last_topk_entries.get(&candidate_source_layer))
                     .cloned()
-                    .unwrap_or_default();
-                (Some(kv_source_layer), topk)
+                {
+                    SelectedKvSpan::Entries {
+                        src_layer: kv_source_layer,
+                        entries,
+                    }
+                } else {
+                    let blocks = session
+                        .topk_blocks_by_pos
+                        .get(&(candidate_source_layer, pos))
+                        .or_else(|| session.last_topk_blocks.get(&candidate_source_layer))
+                        .cloned()
+                        .unwrap_or_default();
+                    SelectedKvSpan::Blocks {
+                        src_layer: kv_source_layer,
+                        blocks,
+                    }
+                }
             }
         };
 
-        // 3. Gather dequantized (K, V) pairs from window ring + causally visible selected compressed blocks.
+        // 3. Gather dequantized (K, V) pairs from window ring + causally visible selected compressed entries.
         let mut kv_storage: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
         for entry in session.window_kv[layer].visible_entries(pos) {
             let mut k_d = vec![0.0_f32; weights.head_dim];
@@ -1252,21 +1643,39 @@ pub fn ds41_attend_step_chunk(
             dequantize_activation_row(&entry.v_fp8, 0, &mut v_d)?;
             kv_storage.push((k_d, v_d));
         }
-        if let Some(src_layer) = kv_src_opt
-            && let Some(comp) = session.compress_kv.get(&src_layer)
-        {
-            for &blk in &selected_blocks {
-                let start_e = blk * weights.block_size;
-                let end_e = (start_e + weights.block_size).min(comp.entries.len());
-                for e in &comp.entries[start_e..end_e] {
-                    if e.end_pos > pos {
-                        continue;
+        match selected_kv {
+            SelectedKvSpan::None => {}
+            SelectedKvSpan::Blocks { src_layer, blocks } => {
+                if let Some(comp) = session.compress_kv.get(&src_layer) {
+                    for blk in blocks {
+                        let start_e = blk * weights.block_size;
+                        let end_e = (start_e + weights.block_size).min(comp.entries.len());
+                        for e in &comp.entries[start_e..end_e] {
+                            if e.end_pos > pos {
+                                continue;
+                            }
+                            let mut k_d = vec![0.0_f32; weights.head_dim];
+                            let mut v_d = vec![0.0_f32; weights.head_dim];
+                            dequantize_activation_row(&e.k_fp4, 0, &mut k_d)?;
+                            dequantize_activation_row(&e.v_fp4, 0, &mut v_d)?;
+                            kv_storage.push((k_d, v_d));
+                        }
                     }
-                    let mut k_d = vec![0.0_f32; weights.head_dim];
-                    let mut v_d = vec![0.0_f32; weights.head_dim];
-                    dequantize_activation_row(&e.k_fp4, 0, &mut k_d)?;
-                    dequantize_activation_row(&e.v_fp4, 0, &mut v_d)?;
-                    kv_storage.push((k_d, v_d));
+                }
+            }
+            SelectedKvSpan::Entries { src_layer, entries } => {
+                if let Some(comp) = session.compress_kv.get(&src_layer) {
+                    for idx in entries {
+                        if let Some(e) = comp.entries.get(idx)
+                            && e.end_pos <= pos
+                        {
+                            let mut k_d = vec![0.0_f32; weights.head_dim];
+                            let mut v_d = vec![0.0_f32; weights.head_dim];
+                            dequantize_activation_row(&e.k_fp4, 0, &mut k_d)?;
+                            dequantize_activation_row(&e.v_fp4, 0, &mut v_d)?;
+                            kv_storage.push((k_d, v_d));
+                        }
+                    }
                 }
             }
         }
@@ -1300,5 +1709,7 @@ pub fn ds41_attend_step_chunk(
         outputs.push(proj_out);
     }
 
+    // Advance session position cursor to reflect processed causal positions (A3-M2).
+    session.position = session.position.max(start_pos + tokens.len());
     Ok(outputs)
 }

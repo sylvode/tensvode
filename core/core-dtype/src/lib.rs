@@ -336,8 +336,15 @@ pub fn f32_to_ue8m0_ceil_pow2(val: f32) -> Option<u8> {
     let mant_bits = bits & 0x007f_ffff;
     let biased = if exp_bits == 0 {
         // Positive subnormal: val <= 2^-126 -> ceil(log2(val)) <= -126.
-        // Only values in (2^-128, 2^-127] map to u=0, and (2^-127, 2^-126) map to u=1.
-        if bits > 0x0040_0000 { 1 } else { 0 }
+        // Only values in (2^-128, 2^-127] (`0x0020_0001..=0x0040_0000`) map to u=0, and
+        // (2^-127, 2^-126) (`> 0x0040_0000`) map to u=1; values <= 2^-128 are out of range (A1-M1).
+        if bits > 0x0040_0000 {
+            1
+        } else if bits > 0x0020_0000 {
+            0
+        } else {
+            return None;
+        }
     } else {
         exp_bits + i32::from(mant_bits != 0)
     };

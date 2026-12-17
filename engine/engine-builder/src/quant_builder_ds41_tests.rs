@@ -64,9 +64,17 @@ fn make_attend_weights(layer_idx: usize) -> Ds41AttendLayerWeights {
     });
     let indexer_u = matches!(
         class,
-        Ds41AttentionClass::CompressorRatio2Producer | Ds41AttentionClass::CompressorRatio1Producer
+        Ds41AttentionClass::CompressorRatio2Producer
+            | Ds41AttentionClass::CompressorRatio1Producer
+            | Ds41AttentionClass::ReuseL20IndexProducer
     )
-    .then(|| vec![0.8, 1.2]);
+    .then(|| {
+        if class == Ds41AttentionClass::ReuseL20IndexProducer {
+            vec![1.1, 0.7]
+        } else {
+            vec![0.8, 1.2]
+        }
+    });
 
     Ds41AttendLayerWeights {
         layer_idx,
@@ -205,6 +213,20 @@ fn t_q65_pos_ds41_family_detection_and_span_isolated_prompt_encoder() {
         }
     }
 
+    // Verify canonical DS.3 image token ID (129_264) and mid-conversation System turn ordering.
+    assert_eq!(specials.id_for(Ds41ControlToken::DeepSeekImage), 129_264);
+    let mid_sys_msgs = vec![
+        Ds41Message::System("Lead system.".to_string()),
+        Ds41Message::User(vec![Ds41UserPart::Text("first user".to_string())]),
+        Ds41Message::System("Mid system note.".to_string()),
+        Ds41Message::User(vec![Ds41UserPart::Text("second user".to_string())]),
+    ];
+    let enc_mid = encode_ds41_prompt(&mid_sys_msgs, Ds41PromptMode::Chat, &tok).unwrap();
+    let idx_first = enc_mid.rendered_preview.find("first user").unwrap();
+    let idx_mid = enc_mid.rendered_preview.find("Mid system note.").unwrap();
+    let idx_second = enc_mid.rendered_preview.find("second user").unwrap();
+    assert!(idx_first < idx_mid && idx_mid < idx_second);
+
     // Chat mode appends `<｜Assistant｜></think>`.
     let enc_chat = encode_ds41_prompt(&msgs, Ds41PromptMode::Chat, &tok).unwrap();
     let n = enc_chat.token_ids.len();
@@ -223,7 +245,10 @@ fn t_q65_neg_unknown_deepseek_v4_never_falls_back_to_v3_and_invalid_effort_rejec
     // Unknown `deepseek_v4*` MUST classify as `Unknown` (MetadataOnly), NEVER `DeepSeekV3`!
     for (arch, mt) in [
         ("DeepseekV4ForCausalLM", "deepseek_v4"),
+        ("DeepseekV4ForCausalLM", "deepseek v4"),
+        ("DeepseekV4ForCausalLM", "deepseek.v4"),
         ("DeepseekV42ForCausalLM", "deepseek_v42"),
+        ("DeepseekV410ForCausalLM", "deepseek_v410"),
         ("DeepseekV4NextForCausalLM", "deepseek-v4-next"),
     ] {
         assert_eq!(
@@ -335,8 +360,13 @@ fn t_q69_attend_pos_four_classes_inverse_rope_and_full_chunk_decode_fork_parity(
                     lw.class,
                     Ds41AttentionClass::CompressorRatio2Producer
                         | Ds41AttentionClass::CompressorRatio1Producer
+                        | Ds41AttentionClass::ReuseL20IndexProducer
                 );
-                let with_ik = with_iq;
+                let with_ik = matches!(
+                    lw.class,
+                    Ds41AttentionClass::CompressorRatio2Producer
+                        | Ds41AttentionClass::CompressorRatio1Producer
+                );
                 let inputs: Vec<Ds41AttendTokenInputs> = (cursor..cursor + clen)
                     .map(|p| make_token_inputs(p, with_iq, with_ik))
                     .collect();
@@ -354,12 +384,15 @@ fn t_q69_attend_pos_four_classes_inverse_rope_and_full_chunk_decode_fork_parity(
     let ones = vec![1_usize; total_tokens];
     let (decode_out, decode_st) = run_schedule(&ones);
 
-    // Check L2 (`ratio = 2` -> 19 tokens emits 9 compressed entries + 1 pending partial state)
-    // and L20 (`ratio = 1` -> 19 tokens emits 19 compressed entries, newest block = (19-1)/8 = 2 forced +inf!).
+    // Check L2 (`ratio = 2` -> 19 tokens emits 9 compressed entries + 1 pending partial state,
+    // direct top-k entries WITHOUT block-8) and L20 (`ratio = 1` -> 19 compressed entries, newest
+    // block = (19-1)/8 = 2 forced +inf!) and L24 (`ReuseL20IndexProducer` secondary re-scoring!).
     assert_eq!(full_st.compress_kv[&2].compress_len(), 9);
     assert!(full_st.compress_kv[&2].partial.kv_state.is_some());
+    assert!(!full_st.last_topk_entries[&2].is_empty());
     assert_eq!(full_st.compress_kv[&20].compress_len(), 19);
     assert!(full_st.last_topk_blocks[&20].contains(&2)); // newest visible block (19-1)/8 = 2!
+    assert!(!full_st.last_topk_entries[&24].is_empty()); // L24 re-scored L20 candidate blocks!
 
     assert_eq!(
         full_out, chunk_out,
@@ -381,9 +414,15 @@ fn t_q69_attend_pos_four_classes_inverse_rope_and_full_chunk_decode_fork_parity(
             lw.class,
             Ds41AttentionClass::CompressorRatio2Producer
                 | Ds41AttentionClass::CompressorRatio1Producer
+                | Ds41AttentionClass::ReuseL20IndexProducer
+        );
+        let with_ik = matches!(
+            lw.class,
+            Ds41AttentionClass::CompressorRatio2Producer
+                | Ds41AttentionClass::CompressorRatio1Producer
         );
         let inputs: Vec<Ds41AttendTokenInputs> = (9..total_tokens)
-            .map(|p| make_token_inputs(p, with_iq, with_iq))
+            .map(|p| make_token_inputs(p, with_iq, with_ik))
             .collect();
         let out = ds41_attend_step_chunk(lw, &mut fork_st, &inputs, 9, &cancel).unwrap();
         assert_eq!(out, full_out[li][9..total_tokens]);
@@ -758,21 +797,21 @@ fn t_q67_pos_inventory_96085_and_all_15_ds4_primitives() {
             },
             Ds41EditOp::SpliceLayer {
                 action: SpliceAction::Remove,
-                layer: 14,
+                layer: 8,
                 target_layer: None,
                 donor_layer: None,
-                rebind_consumers: (15..=19)
+                rebind_consumers: (9..=13)
                     .flat_map(|cl| {
                         [
                             RebindConsumerSpec {
                                 edge_kind: EditEdgeKind::CompressedKv,
                                 consumer_layer: cl,
-                                new_source_layer: 8,
+                                new_source_layer: 2,
                             },
                             RebindConsumerSpec {
                                 edge_kind: EditEdgeKind::CandidateMask,
                                 consumer_layer: cl,
-                                new_source_layer: 8,
+                                new_source_layer: 2,
                             },
                         ]
                     })
@@ -795,7 +834,7 @@ fn t_q67_pos_inventory_96085_and_all_15_ds4_primitives() {
             Ds41EditOp::SetVariant {
                 layer: Some(2),
                 origin_id: Some(0),
-                projections: None,
+                projections: Some(vec![EditProjectionRole::Gate]),
                 format_key: "tv.ds_ih4_swar_v1".to_string(),
                 variant_id: None,
                 allow_requantize: Some(true),
@@ -835,6 +874,28 @@ fn t_q67_pos_inventory_96085_and_all_15_ds4_primitives() {
     );
     assert_eq!(ws.business_lora_ledger().len(), 1);
     assert!(ws.extracted_export("donors/l14_e3.tvd").is_some());
+    // Verify `CopyDonorRowAndBias` copied `router_bias_vl`, `Prune` dropped payload bytes, and
+    // `SetVariant` with `projections: Some([Gate])` only updated `Gate`.
+    assert_eq!(
+        ws.expert(14, 1).unwrap().router_bias_vl,
+        ws.expert(14, 3).unwrap().router_bias_vl
+    );
+    let pruned_9 = ws.expert(14, 9).unwrap();
+    assert!(
+        pruned_9.pruned
+            && pruned_9.gate.is_empty()
+            && pruned_9.up.is_empty()
+            && pruned_9.down.is_empty()
+    );
+    let l2_e0 = ws.expert(2, 0).unwrap();
+    assert_eq!(
+        l2_e0.format_key_for(EditProjectionRole::Gate),
+        "tv.ds_ih4_swar_v1"
+    );
+    assert_eq!(
+        l2_e0.format_key_for(EditProjectionRole::Down),
+        "tv.ds_mxfp4_v1"
+    );
 
     // Undo restores 100% SHA-256!
     let restored = ws.undo(1).unwrap();
@@ -975,6 +1036,116 @@ fn t_q67_neg_desync_55_dangling_edge_58_prune_min_and_cas_64_rejected() {
     );
     assert_eq!(cas_err.cli_exit_code(), 64);
     assert_eq!(ws.revision(), 0);
+
+    // 5. Wave 3C editor invariants (`A3-H5`): Engram L1/L14 & DSpark L37 removal blocked,
+    //    reverse-causal rebind blocked, Move overwrite blocked, Insert creates new layer / rejects collision!
+    let base_req2 = EditRequirements {
+        top_k: 6,
+        shared: 1,
+        allow_dangling_edges: false,
+        mtp_top_k: Some(3),
+        preserve_shared_experts: Some(true),
+    };
+    for protected_layer in [1_usize, 14, 37] {
+        let p_prot = Ds41EditPatch {
+            schema: "tv-ds-edit/v1".to_string(),
+            base_lock: "locks/base.lock.json".to_string(),
+            expected_revision: 0,
+            description: None,
+            allow_requantize: false,
+            operations: vec![Ds41EditOp::SpliceLayer {
+                action: SpliceAction::Remove,
+                layer: protected_layer,
+                target_layer: None,
+                donor_layer: None,
+                rebind_consumers: vec![],
+            }],
+            require: base_req2.clone(),
+        };
+        assert_eq!(
+            ws.check_draft(&ws.stage_draft(p_prot).unwrap())
+                .unwrap_err()
+                .quant_code(),
+            Some(QuantErrorCode::ClosureIncomplete)
+        );
+    }
+    let p_rev_causal = Ds41EditPatch {
+        schema: "tv-ds-edit/v1".to_string(),
+        base_lock: "locks/base.lock.json".to_string(),
+        expected_revision: 0,
+        description: None,
+        allow_requantize: false,
+        operations: vec![Ds41EditOp::SpliceLayer {
+            action: SpliceAction::Remove,
+            layer: 8,
+            target_layer: None,
+            donor_layer: None,
+            rebind_consumers: (9..=13)
+                .flat_map(|cl| {
+                    [
+                        RebindConsumerSpec {
+                            edge_kind: EditEdgeKind::CompressedKv,
+                            consumer_layer: cl,
+                            new_source_layer: 20, // reverse-causal: 20 > cl!
+                        },
+                        RebindConsumerSpec {
+                            edge_kind: EditEdgeKind::CandidateMask,
+                            consumer_layer: cl,
+                            new_source_layer: 20,
+                        },
+                    ]
+                })
+                .collect(),
+        }],
+        require: base_req2.clone(),
+    };
+    assert_eq!(
+        ws.check_draft(&ws.stage_draft(p_rev_causal).unwrap())
+            .unwrap_err()
+            .quant_code(),
+        Some(QuantErrorCode::ClosureIncomplete)
+    );
+    let p_move_collide = Ds41EditPatch {
+        schema: "tv-ds-edit/v1".to_string(),
+        base_lock: "locks/base.lock.json".to_string(),
+        expected_revision: 0,
+        description: None,
+        allow_requantize: false,
+        operations: vec![Ds41EditOp::SpliceLayer {
+            action: SpliceAction::Move,
+            layer: 3,
+            target_layer: Some(4),
+            donor_layer: None,
+            rebind_consumers: vec![],
+        }],
+        require: base_req2.clone(),
+    };
+    assert_eq!(
+        ws.check_draft(&ws.stage_draft(p_move_collide).unwrap())
+            .unwrap_err()
+            .quant_code(),
+        Some(QuantErrorCode::SnapshotLeaseConflict)
+    );
+    let p_insert_ok = Ds41EditPatch {
+        schema: "tv-ds-edit/v1".to_string(),
+        base_lock: "locks/base.lock.json".to_string(),
+        expected_revision: 0,
+        description: None,
+        allow_requantize: false,
+        operations: vec![Ds41EditOp::SpliceLayer {
+            action: SpliceAction::Insert,
+            layer: 2,
+            target_layer: Some(40),
+            donor_layer: Some("donors/extra_l40.tvq".to_string()),
+            rebind_consumers: vec![],
+        }],
+        require: base_req2,
+    };
+    let checked_ins = ws
+        .check_draft(&ws.stage_draft(p_insert_ok).unwrap())
+        .unwrap();
+    ws.commit_checked(checked_ins, 0).unwrap();
+    assert!(ws.layer(40).is_some());
 }
 
 #[test]

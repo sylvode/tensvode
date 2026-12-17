@@ -3,7 +3,8 @@
 //! inside [`ThreePoolMemoryManager`] (`Q35`, `Q72`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_pack::{
@@ -29,11 +30,26 @@ struct EngramPageSlot {
     last_touch: u64,
 }
 
+struct EngramInFlight {
+    done: bool,
+    result: Option<CoreResult<()>>,
+    waiter_cancels: Vec<CancelToken>,
+}
+
+impl EngramInFlight {
+    fn has_active_waiter(&self) -> bool {
+        self.waiter_cancels.iter().any(|tok| !tok.is_cancelled())
+    }
+}
+
 struct EngramPoolInner {
     budget_bytes: usize,
     used_bytes: usize,
     clock: u64,
     pages: BTreeMap<EngramPageKey, EngramPageSlot>,
+    in_flight: BTreeMap<EngramPageKey, Arc<(Mutex<EngramInFlight>, Condvar)>>,
+    trusted_page_digests: BTreeMap<EngramPageKey, Digest>,
+    coalesced_joins: u64,
 }
 
 /// RAII lease pinning a verified Engram small page (`4 KiB` / `16 KiB`) inside [`EngramPagePool`].
@@ -85,8 +101,28 @@ impl EngramPagePool {
                 used_bytes: 0,
                 clock: 1,
                 pages: BTreeMap::new(),
+                in_flight: BTreeMap::new(),
+                trusted_page_digests: BTreeMap::new(),
+                coalesced_joins: 0,
             }),
         }))
+    }
+
+    /// Registers a manifest-authenticated expected `0x20` small-page Merkle leaf digest (`A3-C5`).
+    pub fn register_trusted_page_digest(&self, key: EngramPageKey, expected_digest: Digest) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.trusted_page_digests.insert(key, expected_digest);
+    }
+
+    #[must_use]
+    pub fn coalesced_joins(&self) -> u64 {
+        match self.inner.lock() {
+            Ok(g) => g.coalesced_joins,
+            Err(p) => p.into_inner().coalesced_joins,
+        }
     }
 
     #[must_use]
@@ -146,8 +182,9 @@ impl EngramPagePool {
         Ok(leases)
     }
 
-    /// Acquires a verified RAII lease on a single Engram small page (tamper -> exit 62,
-    /// exhausted short read -> exit 63).
+    /// Acquires a verified RAII lease on a single Engram small page with in-flight single-flight
+    /// read coalescing, leader-cancel-safe waiter isolation, and optional manifest-trusted digest
+    /// anchoring (tamper -> exit 62, exhausted short read -> exit 63).
     pub fn acquire_page(
         self: &Arc<Self>,
         key: EngramPageKey,
@@ -155,137 +192,247 @@ impl EngramPagePool {
         cancel: &CancelToken,
     ) -> CoreResult<EngramPageLease> {
         cancel.check("EngramPagePool::acquire_page")?;
-        {
+        loop {
+            let (join_target, leader_sig, trusted_digest) = {
+                let mut g = match self.inner.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                let next_clock = g.clock + 1;
+                if let Some(slot) = g.pages.get_mut(&key) {
+                    slot.leases += 1;
+                    slot.last_touch = next_clock;
+                    let bytes = Arc::clone(&slot.bytes);
+                    g.clock = next_clock;
+                    return Ok(EngramPageLease {
+                        pool: Arc::clone(self),
+                        key,
+                        bytes,
+                        released: false,
+                    });
+                }
+                if let Some(sig) = g.in_flight.get(&key).cloned() {
+                    g.coalesced_joins = g.coalesced_joins.saturating_add(1);
+                    if let Ok(mut sg) = sig.0.lock() {
+                        sg.waiter_cancels.push(cancel.clone());
+                    }
+                    (Some(sig), None, None)
+                } else {
+                    let sig = Arc::new((
+                        Mutex::new(EngramInFlight {
+                            done: false,
+                            result: None,
+                            waiter_cancels: Vec::new(),
+                        }),
+                        Condvar::new(),
+                    ));
+                    g.in_flight.insert(key, Arc::clone(&sig));
+                    let td = g.trusted_page_digests.get(&key).copied();
+                    (None, Some(sig), td)
+                }
+            };
+
+            if let Some(sig) = join_target {
+                let mut sg = match sig.0.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                loop {
+                    if cancel.is_cancelled() {
+                        return Err(CoreError::Cancelled("EngramPagePool::acquire_page"));
+                    }
+                    if sg.done {
+                        let res = sg.result.clone().unwrap_or(Ok(()));
+                        res?;
+                        break;
+                    }
+                    let (next_sg, _) = match sig.1.wait_timeout(sg, Duration::from_millis(2)) {
+                        Ok(r) => r,
+                        Err(p) => p.into_inner(),
+                    };
+                    sg = next_sg;
+                }
+                continue;
+            }
+
+            let sig = match leader_sig {
+                Some(s) => s,
+                None => continue,
+            };
+
+            let load_res: CoreResult<Vec<u8>> = (|| {
+                for attempt in 0..MAX_POOL_SHORT_READ_RETRIES {
+                    if cancel.is_cancelled() {
+                        let has_waiter = match sig.0.lock() {
+                            Ok(sg) => sg.has_active_waiter(),
+                            Err(p) => p.into_inner().has_active_waiter(),
+                        };
+                        if !has_waiter {
+                            return Err(CoreError::Cancelled("EngramPagePool::acquire_page"));
+                        }
+                    }
+                    let read = store.read_engram_page(
+                        key.isolation_domain,
+                        key.snapshot_id,
+                        key.layer_id,
+                        key.page_idx,
+                        attempt,
+                    )?;
+                    if read.bytes.len() as u64 == read.page_bytes {
+                        let valid_end = (read.valid_rows as usize) * (ENGRAM_ROW_BYTES as usize);
+                        if valid_end > read.bytes.len()
+                            || read.bytes[valid_end..].iter().any(|&b| b != 0)
+                        {
+                            return Err(CoreError::quant(
+                                QuantErrorCode::MerkleVerifyFailed,
+                                "EngramPagePool::acquire_page",
+                                "non-zero tail padding detected in Engram small page",
+                            ));
+                        }
+                        let expected = trusted_digest.unwrap_or(read.expected_leaf_digest);
+                        if let Some(td) = trusted_digest
+                            && read.expected_leaf_digest != td
+                        {
+                            return Err(CoreError::quant(
+                                QuantErrorCode::MerkleVerifyFailed,
+                                "EngramPagePool::acquire_page",
+                                format!(
+                                    "backing store spoofed Engram leaf digest for layer={} page={}",
+                                    read.layer_id, read.page_idx
+                                ),
+                            ));
+                        }
+                        let actual = engram_small_page_leaf_hash(
+                            read.shard_id,
+                            u64::from(read.layer_id),
+                            read.page_idx,
+                            read.valid_rows,
+                            &read.bytes,
+                        );
+                        if actual != expected {
+                            return Err(CoreError::quant(
+                                QuantErrorCode::MerkleVerifyFailed,
+                                "EngramPagePool::acquire_page",
+                                format!(
+                                    "Engram small-page Merkle verification failed for layer={} page={}",
+                                    read.layer_id, read.page_idx
+                                ),
+                            ));
+                        }
+                        return Ok(read.bytes);
+                    }
+                }
+                Err(CoreError::quant(
+                    QuantErrorCode::IoAlignmentOrShortRead,
+                    "EngramPagePool::acquire_page",
+                    format!(
+                        "exhausted {MAX_POOL_SHORT_READ_RETRIES} short-read retries for Engram page {}",
+                        key.page_idx
+                    ),
+                ))
+            })();
+
+            let notify_and_remove = |pool_g: &mut EngramPoolInner, res: CoreResult<()>| {
+                pool_g.in_flight.remove(&key);
+                let mut sg = match sig.0.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                sg.done = true;
+                sg.result = Some(res);
+                sig.1.notify_all();
+            };
+
+            let bytes = match load_res {
+                Ok(b) => b,
+                Err(err) => {
+                    let mut g = match self.inner.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    notify_and_remove(&mut g, Err(err.clone()));
+                    return Err(err);
+                }
+            };
+
+            let arc_bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
+            let len = arc_bytes.len();
+            let leader_cancelled = cancel.is_cancelled();
             let mut g = match self.inner.lock() {
                 Ok(g) => g,
                 Err(p) => p.into_inner(),
             };
             let next_clock = g.clock + 1;
-            if let Some(slot) = g.pages.get_mut(&key) {
-                slot.leases += 1;
-                slot.last_touch = next_clock;
-                let bytes = Arc::clone(&slot.bytes);
+            if let Some(existing) = g.pages.get_mut(&key) {
+                existing.last_touch = next_clock;
+                let maybe_bytes = if leader_cancelled {
+                    None
+                } else {
+                    existing.leases += 1;
+                    Some(Arc::clone(&existing.bytes))
+                };
                 g.clock = next_clock;
-                return Ok(EngramPageLease {
-                    pool: Arc::clone(self),
-                    key,
-                    bytes,
-                    released: false,
-                });
+                notify_and_remove(&mut g, Ok(()));
+                return match maybe_bytes {
+                    Some(bytes) => Ok(EngramPageLease {
+                        pool: Arc::clone(self),
+                        key,
+                        bytes,
+                        released: false,
+                    }),
+                    None => Err(CoreError::Cancelled("EngramPagePool::acquire_page")),
+                };
             }
-        }
-
-        let mut verified_bytes: Option<Vec<u8>> = None;
-        for attempt in 0..MAX_POOL_SHORT_READ_RETRIES {
-            cancel.check("EngramPagePool::acquire_page")?;
-            let read = store.read_engram_page(
-                key.isolation_domain,
-                key.snapshot_id,
-                key.layer_id,
-                key.page_idx,
-                attempt,
-            )?;
-            if read.bytes.len() as u64 == read.page_bytes {
-                let valid_end = (read.valid_rows as usize) * (ENGRAM_ROW_BYTES as usize);
-                if valid_end > read.bytes.len() || read.bytes[valid_end..].iter().any(|&b| b != 0) {
-                    return Err(CoreError::quant(
-                        QuantErrorCode::MerkleVerifyFailed,
-                        "EngramPagePool::acquire_page",
-                        "non-zero tail padding detected in Engram small page",
-                    ));
-                }
-                let actual = engram_small_page_leaf_hash(
-                    read.shard_id,
-                    u64::from(read.layer_id),
-                    read.page_idx,
-                    read.valid_rows,
-                    &read.bytes,
+            if len > g.budget_bytes {
+                let err = CoreError::quant(
+                    QuantErrorCode::BudgetInfeasible,
+                    "EngramPagePool::acquire_page",
+                    "single Engram page exceeds EngramPagePool budget",
                 );
-                if actual != read.expected_leaf_digest {
-                    return Err(CoreError::quant(
-                        QuantErrorCode::MerkleVerifyFailed,
-                        "EngramPagePool::acquire_page",
-                        format!(
-                            "Engram small-page Merkle verification failed for layer={} page={}",
-                            read.layer_id, read.page_idx
-                        ),
-                    ));
-                }
-                verified_bytes = Some(read.bytes);
-                break;
+                notify_and_remove(&mut g, Err(err.clone()));
+                return Err(err);
             }
-        }
-        let bytes = verified_bytes.ok_or_else(|| {
-            CoreError::quant(
-                QuantErrorCode::IoAlignmentOrShortRead,
-                "EngramPagePool::acquire_page",
-                format!(
-                    "exhausted {MAX_POOL_SHORT_READ_RETRIES} short-read retries for Engram page {}",
-                    key.page_idx
-                ),
-            )
-        })?;
-
-        let arc_bytes: Arc<[u8]> = Arc::from(bytes.into_boxed_slice());
-        let len = arc_bytes.len();
-        let mut g = match self.inner.lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        let next_clock = g.clock + 1;
-        if let Some(existing) = g.pages.get_mut(&key) {
-            existing.leases += 1;
-            existing.last_touch = next_clock;
-            let bytes = Arc::clone(&existing.bytes);
+            while g.used_bytes + len > g.budget_bytes {
+                let victim = g
+                    .pages
+                    .iter()
+                    .filter(|(_, p)| p.leases == 0)
+                    .min_by_key(|(_, p)| p.last_touch)
+                    .map(|(k, _)| *k);
+                let Some(vk) = victim else {
+                    let err = CoreError::quant(
+                        QuantErrorCode::BudgetInfeasible,
+                        "EngramPagePool::acquire_page",
+                        "EngramPagePool exhausted with all pages actively leased",
+                    );
+                    notify_and_remove(&mut g, Err(err.clone()));
+                    return Err(err);
+                };
+                if let Some(rem) = g.pages.remove(&vk) {
+                    g.used_bytes = g.used_bytes.saturating_sub(rem.bytes.len());
+                }
+            }
             g.clock = next_clock;
+            g.used_bytes += len;
+            g.pages.insert(
+                key,
+                EngramPageSlot {
+                    bytes: Arc::clone(&arc_bytes),
+                    leases: usize::from(!leader_cancelled),
+                    last_touch: next_clock,
+                },
+            );
+            notify_and_remove(&mut g, Ok(()));
+            if leader_cancelled {
+                return Err(CoreError::Cancelled("EngramPagePool::acquire_page"));
+            }
             return Ok(EngramPageLease {
                 pool: Arc::clone(self),
                 key,
-                bytes,
+                bytes: arc_bytes,
                 released: false,
             });
         }
-        if len > g.budget_bytes {
-            return Err(CoreError::quant(
-                QuantErrorCode::BudgetInfeasible,
-                "EngramPagePool::acquire_page",
-                "single Engram page exceeds EngramPagePool budget",
-            ));
-        }
-        while g.used_bytes + len > g.budget_bytes {
-            let victim = g
-                .pages
-                .iter()
-                .filter(|(_, p)| p.leases == 0)
-                .min_by_key(|(_, p)| p.last_touch)
-                .map(|(k, _)| *k);
-            let Some(vk) = victim else {
-                return Err(CoreError::quant(
-                    QuantErrorCode::BudgetInfeasible,
-                    "EngramPagePool::acquire_page",
-                    "EngramPagePool exhausted with all pages actively leased",
-                ));
-            };
-            if let Some(rem) = g.pages.remove(&vk) {
-                g.used_bytes = g.used_bytes.saturating_sub(rem.bytes.len());
-            }
-        }
-        g.clock = next_clock;
-        g.used_bytes += len;
-        g.pages.insert(
-            key,
-            EngramPageSlot {
-                bytes: Arc::clone(&arc_bytes),
-                leases: 1,
-                last_touch: next_clock,
-            },
-        );
-        Ok(EngramPageLease {
-            pool: Arc::clone(self),
-            key,
-            bytes: arc_bytes,
-            released: false,
-        })
     }
 
     fn release_page(&self, key: &EngramPageKey) {

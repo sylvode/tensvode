@@ -61,8 +61,7 @@ impl StreamingChannelMoments {
         }
     }
 
-    /// Observes a single finite activation value, rejecting `NaN`/`±Inf`.
-    pub fn observe(&mut self, value: f32) -> CoreResult<()> {
+    fn observe_no_refresh(&mut self, value: f32) -> CoreResult<()> {
         if !value.is_finite() {
             return Err(CoreError::quant(
                 QuantErrorCode::ScaleUnderflowOrNan,
@@ -82,6 +81,12 @@ impl StreamingChannelMoments {
         let abs_v = value.abs();
         self.abs_max = self.abs_max.max(f64::from(abs_v));
         self.abs_hist.observe_abs(abs_v);
+        Ok(())
+    }
+
+    /// Observes a single finite activation value, rejecting `NaN`/`±Inf`.
+    pub fn observe(&mut self, value: f32) -> CoreResult<()> {
+        self.observe_no_refresh(value)?;
         self.refresh_derived();
         Ok(())
     }
@@ -295,8 +300,11 @@ pub fn stats_observe_activations(
         }
         let row = &activations[tok * num_channels..(tok + 1) * num_channels];
         for (c, &val) in row.iter().enumerate() {
-            channels[c].observe(val)?;
+            channels[c].observe_no_refresh(val)?;
         }
+    }
+    for ch in &mut channels {
+        ch.refresh_derived();
     }
     let digest = compute_observe_digest(split_name, split_role, &channels);
     Ok(ChannelObserveStats {

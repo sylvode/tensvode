@@ -64,6 +64,7 @@ pub use stress_q45::{
     UltraLowBitStressConfig, UltraLowBitStressReport, audit_bpw_claim_against_overhead,
     run_ultra_low_bit_stress_q45,
 };
+pub use tensvode_quant_calibration::{SplitRole, stats_observe_activations};
 pub use tensvode_quant_core::{CancelToken, CoreError, CoreResult, Digest, OpId, QuantErrorCode};
 pub use trace_replay::{
     DEFAULT_SSD_PAGE_ALIGN_BYTES, ROUTE_TRACE_DOMAIN, SanitizedRouteStep, SanitizedRouteTrace,

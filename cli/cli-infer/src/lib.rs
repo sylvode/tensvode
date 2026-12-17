@@ -135,6 +135,27 @@ pub fn run_cli_infer_with_images(
     };
 
     if let Some(p) = model_dir {
+        if tensvode_engine_sdk::is_tvqpack_dir(p) {
+            let t_load = Instant::now();
+            let engine = tensvode_engine_sdk::TvqPackRuntimeEngine::open(p)?;
+            let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+            let report = engine.generate_tokens(prompt, max_tokens.max(1), temperature)?;
+            return Ok(format!(
+                "generated_tokens={} finish_reason={} restored_prefix={} load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} tvqpack_root={} engram_rows={} output={:?}{}",
+                report.generated_token_count,
+                report.finish_reason,
+                report.restored_prefix,
+                load_ms,
+                report.ttft_ms,
+                report.itl_ms,
+                report.decode_tok_s,
+                report.total_ms,
+                engine.root_digest_hex(),
+                report.verified_engram_rows_read,
+                report.text,
+                dflash_suffix
+            ));
+        }
         if tensvode_engine_sdk::detect_dense_gguf_arch(p).is_some() {
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Gemma4GgufEngine::open(p)?;

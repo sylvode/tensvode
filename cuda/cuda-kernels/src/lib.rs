@@ -78,8 +78,9 @@ pub use cuda_device_receipt::{
     precision_supported_on_sm, verify_cuda_receipt_authentic,
 };
 pub use cuda_ds_quant_src::{
-    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_IQ2_S_GEMV_SOURCE,
-    CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE, DsQuantCudaKernelSpec,
+    CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_GGML_NVFP4_G64_GEMV_SOURCE,
+    CUDA_IQ2_S_GEMV_SOURCE, CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE,
+    CUDA_SM80_BF16_TC_SOURCE, DsQuantCudaKernelSpec, compile_ds_quant_cuda_kernel_nvrtc,
     ds_quant_cuda_catalog, find_ds_quant_cuda_kernel, verify_cuda_ih4_zero_shared_lut,
     verify_cuda_nvrtc_header_free, verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
 };
@@ -418,6 +419,8 @@ L_EXIT:
 }
 \0";
 
+/// Packed 4-bit unsigned nibble (`(nib - 8) * param_scale`) dequantizing GEMV PTX kernel
+/// (`param_qweight` holds packed 4-bit pairs, 2 K-elements per byte, `A4-C3`).
 pub const PTX_TV_MARLIN_Q4K_NUL: &[u8] = b"\
 .version 8.0
 .target sm_80
@@ -432,9 +435,10 @@ pub const PTX_TV_MARLIN_Q4K_NUL: &[u8] = b"\
     .param .f32 param_scale
 ) {
     .reg .pred %p<2>;
-    .reg .u32 %r<13>;
+    .reg .u32 %r<19>;
+    .reg .s32 %s<2>;
     .reg .u64 %rd<9>;
-    .reg .f32 %f<4>;
+    .reg .f32 %f<5>;
 
     ld.param.u64 %rd0, [param_x];
     ld.param.u64 %rd1, [param_qweight];
@@ -459,6 +463,7 @@ pub const PTX_TV_MARLIN_Q4K_NUL: &[u8] = b"\
     rem.u32 %r9, %r6, %r5;
     mov.f32 %f0, 0f00000000;
     mov.u32 %r10, 0;
+    shr.u32 %r13, %r4, 1;
 
 L_K_LOOP:
     setp.ge.u32 %p1, %r10, %r4;
@@ -469,10 +474,17 @@ L_K_LOOP:
     add.u64 %rd4, %rd0, %rd3;
     ld.global.f32 %f1, [%rd4];
 
-    mad.lo.u32 %r12, %r10, %r5, %r9;
-    mul.wide.u32 %rd5, %r12, 4;
+    shr.u32 %r14, %r10, 1;
+    mad.lo.u32 %r12, %r9, %r13, %r14;
+    cvt.u64.u32 %rd5, %r12;
     add.u64 %rd6, %rd1, %rd5;
-    ld.global.f32 %f2, [%rd6];
+    ld.global.u8 %r15, [%rd6];
+    and.b32 %r16, %r10, 1;
+    shl.b32 %r16, %r16, 2;
+    shr.u32 %r17, %r15, %r16;
+    and.b32 %r17, %r17, 15;
+    sub.s32 %s0, %r17, 8;
+    cvt.rn.f32.s32 %f2, %s0;
 
     fma.rn.f32 %f0, %f1, %f2, %f0;
     add.u32 %r10, %r10, 1;

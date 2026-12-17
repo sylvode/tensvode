@@ -472,6 +472,13 @@ fn decode_ih4_row(
             "QuantWeightMatrix::Ih4Swar",
         )?);
     }
+    if group_size < 4 || !group_size.is_multiple_of(4) {
+        return Err(CoreError::quant(
+            QuantErrorCode::BlockGeometry,
+            "QuantWeightMatrix::Ih4Swar",
+            format!("IH-4 group_size {group_size} must be a positive multiple of 4"),
+        ));
+    }
     let b4 = u32::from(rate.bits_per_4());
     let mask = (1_u64 << b4) - 1;
     let qpg = group_size / 4;

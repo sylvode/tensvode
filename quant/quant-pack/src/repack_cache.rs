@@ -325,7 +325,9 @@ impl DeviceRepackCache {
 }
 
 fn atomic_write_file(dest: &Path, data: &[u8]) -> CoreResult<()> {
-    let tmp = dest.with_extension(format!("tmp.{}", std::process::id()));
+    static CACHE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CACHE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     {
         let mut f = File::create(&tmp)
             .map_err(|err| CoreError::IoError(format!("failed creating cache temp file: {err}")))?;
@@ -336,5 +338,10 @@ fn atomic_write_file(dest: &Path, data: &[u8]) -> CoreResult<()> {
     }
     fs::rename(&tmp, dest)
         .map_err(|err| CoreError::IoError(format!("failed publishing cache file: {err}")))?;
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        crate::fs_publish::sync_directory(parent)?;
+    }
     Ok(())
 }

@@ -81,85 +81,24 @@ pub fn ds41_engram_offsets(primes: &[[u64; DS41_ENGRAM_COLS]; 2]) -> [[u64; DS41
     offsets
 }
 
-fn is_combining_mark(ch: char) -> bool {
-    let cp = ch as u32;
-    matches!(
-        cp,
-        0x0300..=0x036F
-            | 0x1AB0..=0x1AFF
-            | 0x1DC0..=0x1DFF
-            | 0x20D0..=0x20FF
-            | 0xFE20..=0xFE2F
-    )
-}
-
-fn fold_compat_and_strip_accents(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        match ch {
-            '\u{00A0}' | '\u{3000}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' => {
-                out.push(' ');
-            }
-            '\u{FF01}'..='\u{FF5E}' => {
-                if let Some(ascii) = char::from_u32((ch as u32) - 0xFEE0) {
-                    out.push(ascii);
-                }
-            }
-            '\u{FB00}' => out.push_str("ff"),
-            '\u{FB01}' => out.push_str("fi"),
-            '\u{FB02}' => out.push_str("fl"),
-            '\u{FB03}' => out.push_str("ffi"),
-            '\u{FB04}' => out.push_str("ffl"),
-            '\u{00B2}' => out.push('2'),
-            '\u{00B3}' => out.push('3'),
-            '\u{00B9}' => out.push('1'),
-            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('A'),
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
-            'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => out.push('C'),
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => out.push('c'),
-            'È' | 'É' | 'Ê' | 'Ë' => out.push('E'),
-            'è' | 'é' | 'ê' | 'ë' => out.push('e'),
-            'Ì' | 'Í' | 'Î' | 'Ï' => out.push('I'),
-            'ì' | 'í' | 'î' | 'ï' => out.push('i'),
-            'Ñ' | 'Ń' | 'Ņ' | 'Ň' => out.push('N'),
-            'ñ' | 'ń' | 'ņ' | 'ň' => out.push('n'),
-            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => out.push('O'),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
-            'Ś' | 'Ŝ' | 'Ş' | 'Š' => out.push('S'),
-            'ś' | 'ŝ' | 'ş' | 'š' => out.push('s'),
-            'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('U'),
-            'ù' | 'ú' | 'û' | 'ü' => out.push('u'),
-            'Ý' => out.push('Y'),
-            'ý' | 'ÿ' => out.push('y'),
-            'Ź' | 'Ż' | 'Ž' => out.push('Z'),
-            'ź' | 'ż' | 'ž' => out.push('z'),
-            other => out.push(other),
-        }
-    }
-    out
-}
-
 /// Exact DeepSeek-V4.1 Engram vocabulary folding normalizer (`DS.5`, `Q70`):
 ///
 /// - If `decoded` contains `U+FFFD` (partial UTF-8 byte token), returns `raw_token`.
-/// - Otherwise applies compatibility folding + accent stripping + lowercase + whitespace
-///   collapse `[ \t\r\n]+ -> " "` + single-space `^ $` sentinel `U+E000` preservation + trim +
-///   restore `U+E000 -> " "`, falling back to `decoded` if empty.
+/// - Otherwise applies exact Unicode 16 `NFKC -> NFD -> StripAccents(Mn)` (`nfkd_strip_mn`) +
+///   lowercase + whitespace collapse `[ \t\r\n]+ -> " "` + single-space `^ $` sentinel `U+E000`
+///   preservation + trim + restore `U+E000 -> " "`, falling back to `decoded` if empty.
 #[must_use]
 pub fn fold_engram_token_text(decoded: &str, raw_token: &str) -> String {
     if decoded.contains('\u{FFFD}') {
         return raw_token.to_string();
     }
-    let stripped = fold_compat_and_strip_accents(decoded);
+    let stripped = crate::engram_unicode::nfkd_strip_mn(decoded);
     let lowered = stripped.to_lowercase();
 
     let mut collapsed = String::with_capacity(lowered.len());
     let mut in_ws = false;
     for ch in lowered.chars() {
-        if matches!(ch, ' ' | '\t' | '\r' | '\n') || ch.is_whitespace() {
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             if !in_ws {
                 collapsed.push(' ');
                 in_ws = true;
@@ -393,12 +332,22 @@ pub fn engram_inject(
     check_finite_slice(k_weight, "engram.inject.v1")?;
     check_finite_slice(h_streams, "engram.inject.v1")?;
 
-    let mut table_bf16_f32 = vec![0.0_f32; num_tokens * table_cols];
-    for tok in 0..num_tokens {
+    // Only dequantize and project active (unmasked) tokens so masked-out image tokens carrying
+    // sentinel/dummy bytes never trigger spurious UE8M0 errors or wasted WKV projections (A1-L1).
+    let active_indices: Vec<usize> = (0..num_tokens).filter(|&tok| engram_mask[tok]).collect();
+    if active_indices.is_empty() {
+        return Ok(EngramInjectOutput {
+            gates: vec![[0.0_f32; DS41_HC_STREAMS]; num_tokens],
+        });
+    }
+
+    let active_count = active_indices.len();
+    let mut table_bf16_f32 = vec![0.0_f32; active_count * table_cols];
+    for (a_idx, &tok) in active_indices.iter().enumerate() {
         cancel.check("engram.inject.v1")?;
         let fp8_tok = &gathered_fp8[tok * table_cols..(tok + 1) * table_cols];
         let sc_tok = &gathered_scales[tok * scales_per_tok..(tok + 1) * scales_per_tok];
-        let dst_tok = &mut table_bf16_f32[tok * table_cols..(tok + 1) * table_cols];
+        let dst_tok = &mut table_bf16_f32[a_idx * table_cols..(a_idx + 1) * table_cols];
         for (blk, &sb) in sc_tok.iter().enumerate() {
             let start = blk * 32;
             let vals = ds_act_dequant_ue8m0(sb, &fp8_tok[start..start + 32])?;
@@ -410,7 +359,7 @@ pub fn engram_inject(
 
     let act_q = activation_quantize(
         &table_bf16_f32,
-        num_tokens,
+        active_count,
         table_cols,
         ActQuantMode::Fp8E4M3G32Ue8m0,
         cancel,
@@ -418,16 +367,12 @@ pub fn engram_inject(
     let kv_proj = linear_gemm_quant_act(&act_q, wkv_weight, cancel)?;
 
     let inv_sqrt_d = (hidden_dim as f64).sqrt().recip();
-    let mut gates = Vec::with_capacity(num_tokens);
+    let mut gates = vec![[0.0_f32; DS41_HC_STREAMS]; num_tokens];
     let proj_stride = 5 * hidden_dim;
     let h_tok_stride = DS41_HC_STREAMS * hidden_dim;
 
-    for tok in 0..num_tokens {
-        if !engram_mask[tok] {
-            gates.push([0.0_f32; DS41_HC_STREAMS]);
-            continue;
-        }
-        let proj_tok = &kv_proj[tok * proj_stride..(tok + 1) * proj_stride];
+    for (a_idx, &tok) in active_indices.iter().enumerate() {
+        let proj_tok = &kv_proj[a_idx * proj_stride..(a_idx + 1) * proj_stride];
         let keys_tok = &proj_tok[0..4 * hidden_dim];
         let val_tok = &proj_tok[4 * hidden_dim..5 * hidden_dim];
         let h_tok = &mut h_streams[tok * h_tok_stride..(tok + 1) * h_tok_stride];
@@ -459,7 +404,7 @@ pub fn engram_inject(
                 h_c[d] += g_c * val_tok[d];
             }
         }
-        gates.push(g_tok);
+        gates[tok] = g_tok;
     }
 
     Ok(EngramInjectOutput { gates })

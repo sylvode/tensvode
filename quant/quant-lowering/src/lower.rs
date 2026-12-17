@@ -247,17 +247,43 @@ pub fn lower_quant_plan_with_ledger(
             .collect();
 
         let first_node = &nodes[part.node_indices[0]];
-        let region_domain =
-            resolve_memory_domain(&first_node.output_port.device, part.provider, ceilings)?;
+        let prefill_domain = resolve_memory_domain(
+            &first_node.output_port.device,
+            part.prefill.provider,
+            ceilings,
+        )?;
+        let decode_domain = resolve_memory_domain(
+            &first_node.output_port.device,
+            part.decode.provider,
+            ceilings,
+        )?;
         for &idx in &part.node_indices {
-            let _ = resolve_memory_domain(&nodes[idx].input_port.device, part.provider, ceilings)?;
-            let _ = resolve_memory_domain(&nodes[idx].output_port.device, part.provider, ceilings)?;
+            let _ = resolve_memory_domain(
+                &nodes[idx].input_port.device,
+                part.prefill.provider,
+                ceilings,
+            )?;
+            let _ = resolve_memory_domain(
+                &nodes[idx].output_port.device,
+                part.prefill.provider,
+                ceilings,
+            )?;
+            let _ = resolve_memory_domain(
+                &nodes[idx].input_port.device,
+                part.decode.provider,
+                ceilings,
+            )?;
+            let _ = resolve_memory_domain(
+                &nodes[idx].output_port.device,
+                part.decode.provider,
+                ceilings,
+            )?;
         }
 
         if part.prefill.tile_workspace_bytes > 0 {
             ledger.add_allocation(MemoryAllocation {
                 allocation_id: format!("tile:{region_id}:prefill"),
-                domain: region_domain.clone(),
+                domain: prefill_domain.clone(),
                 bytes: part.prefill.tile_workspace_bytes,
                 phases: vec![ExecutionPhase::PrefillPeak],
                 shared_uma_physical_id: None,
@@ -267,7 +293,7 @@ pub fn lower_quant_plan_with_ledger(
         if part.decode.tile_workspace_bytes > 0 {
             ledger.add_allocation(MemoryAllocation {
                 allocation_id: format!("tile:{region_id}:decode"),
-                domain: region_domain.clone(),
+                domain: decode_domain.clone(),
                 bytes: part.decode.tile_workspace_bytes,
                 phases: vec![ExecutionPhase::MultiSlotDecodePeak],
                 shared_uma_physical_id: None,
@@ -286,14 +312,19 @@ pub fn lower_quant_plan_with_ledger(
             if bridge.workspace_bytes > 0 {
                 ledger.add_allocation(MemoryAllocation {
                     allocation_id: format!("bridge_ws:{}", bridge.bridge_id),
-                    domain: region_domain.clone(),
+                    domain: prefill_domain.clone(),
                     bytes: bridge.workspace_bytes,
-                    phases: vec![
-                        ExecutionPhase::PrefillPeak,
-                        ExecutionPhase::MultiSlotDecodePeak,
-                    ],
+                    phases: vec![ExecutionPhase::PrefillPeak],
                     shared_uma_physical_id: None,
-                    role: format!("bridge:{}", bridge.op.as_str()),
+                    role: format!("bridge:{}:prefill", bridge.op.as_str()),
+                })?;
+                ledger.add_allocation(MemoryAllocation {
+                    allocation_id: format!("bridge_ws:{}:decode", bridge.bridge_id),
+                    domain: decode_domain.clone(),
+                    bytes: bridge.workspace_bytes,
+                    phases: vec![ExecutionPhase::MultiSlotDecodePeak],
+                    shared_uma_physical_id: None,
+                    role: format!("bridge:{}:decode", bridge.op.as_str()),
                 })?;
             }
         }

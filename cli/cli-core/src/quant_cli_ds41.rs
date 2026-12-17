@@ -6,12 +6,17 @@
 //! zero-side-effect `--dry-run`, logical `origin_id` addressing, and bit-exact `--undo`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_engine_builder::quant_pipeline_bridge::{
+    DiscoveredEngramTensorPair, ObservedTensorBuckets, hash_file_streaming,
+    hash_source_path_streaming, scan_safetensors_dir_streaming,
+};
 use tensvode_engine_builder::{
     DonorExpertPayload, Ds41EditOp, Ds41EditPatch, Ds41EditWorkspace, Ds41Inventory,
     EditTransactionPhase, SupportedModelFamily, auto_adapt_model_path,
@@ -94,6 +99,10 @@ pub(crate) struct PersistedDs41Workspace {
     pub(crate) base_digest: Digest,
     pub(crate) current_digest: Digest,
     pub(crate) engram_tables: Vec<PersistedEngramSpec>,
+    #[serde(default)]
+    pub(crate) observed_buckets: ObservedTensorBuckets,
+    #[serde(default)]
+    pub(crate) asset_files: Vec<String>,
     pub(crate) committed_patches: Vec<Ds41EditPatch>,
     pub(crate) registered_donors: BTreeMap<String, PersistedDonorRecord>,
 }
@@ -132,6 +141,8 @@ pub(crate) struct ComposedQuantSpec {
     pub(crate) binding_id: Digest,
     pub(crate) layers: Vec<ComposedLayerEntry>,
     pub(crate) engram_tables: Vec<PersistedEngramSpec>,
+    #[serde(default)]
+    pub(crate) asset_files: Vec<String>,
     pub(crate) context_baseline_tokens: u64,
     pub(crate) canonical_digest: Digest,
 }
@@ -306,10 +317,39 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
     );
     let base_digest = live.workspace_sha256();
 
-    // Generate deterministic Engram tables for L1 & L14 (16 rows each for compact offline snapshots).
-    let engram_specs = build_engram_specs(detected.source_digest, detected.engram_page_bytes);
+    // Use real streaming-discovered Engram dual-tensor pairs when present in SafeTensors shards;
+    // otherwise generate deterministic compact offline Engram tables for L1 & L14.
+    let synthetic_engram = if detected.discovered_engram_pairs.is_empty() {
+        build_engram_specs(detected.source_digest, detected.engram_page_bytes)
+    } else {
+        Vec::new()
+    };
 
-    let persisted = PersistedDs41Workspace {
+    let mut engram_table_specs: Vec<PersistedEngramSpec> = if !detected
+        .discovered_engram_pairs
+        .is_empty()
+    {
+        detected
+            .discovered_engram_pairs
+            .iter()
+            .map(|p| PersistedEngramSpec {
+                layer_id: p.layer_id,
+                row_count: p.row_count,
+                page_bytes: detected.engram_page_bytes,
+                weight_rel_path: format!("engram/layer_{}_weights.bin", p.layer_id),
+                scale_rel_path: format!("engram/layer_{}_scales.bin", p.layer_id),
+                weight_sha256: Digest::hash_domain(
+                    "engram_w_pending",
+                    &p.weight_bytes.to_le_bytes(),
+                ),
+                scale_sha256: Digest::hash_domain("engram_s_pending", &p.scale_bytes.to_le_bytes()),
+            })
+            .collect()
+    } else {
+        synthetic_engram.iter().map(|(s, _, _)| s.clone()).collect()
+    };
+
+    let mut persisted = PersistedDs41Workspace {
         schema: WORKSPACE_SCHEMA_V1.to_string(),
         family: detected.family.clone(),
         source_model_rev: detected.source_model_rev.clone(),
@@ -322,7 +362,9 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
         revision: 0,
         base_digest,
         current_digest: base_digest,
-        engram_tables: engram_specs.iter().map(|(s, _, _)| s.clone()).collect(),
+        engram_tables: engram_table_specs.clone(),
+        observed_buckets: detected.observed_buckets.clone(),
+        asset_files: detected.asset_files.clone(),
         committed_patches: Vec::new(),
         registered_donors: BTreeMap::new(),
     };
@@ -334,10 +376,64 @@ pub(crate) fn run_decompose(args: &[String], flags: QuantCliFlags) -> CoreResult
         fs::create_dir_all(out_path.join("donors"))
             .map_err(|err| CoreError::IoError(format!("mkdir donors: {err}")))?;
 
-        for (spec, weights, scales) in &engram_specs {
-            write_bytes_synced(&out_path.join(&spec.weight_rel_path), weights)?;
-            write_bytes_synced(&out_path.join(&spec.scale_rel_path), scales)?;
+        if !detected.discovered_engram_pairs.is_empty() {
+            engram_table_specs.clear();
+            for pair in &detected.discovered_engram_pairs {
+                let w_rel = format!("engram/layer_{}_weights.bin", pair.layer_id);
+                let s_rel = format!("engram/layer_{}_scales.bin", pair.layer_id);
+                let w_sha = copy_file_slice_streaming(
+                    &pair.weight_file,
+                    pair.weight_offset,
+                    pair.weight_bytes,
+                    &out_path.join(&w_rel),
+                )?;
+                let s_sha = copy_file_slice_streaming(
+                    &pair.scale_file,
+                    pair.scale_offset,
+                    pair.scale_bytes,
+                    &out_path.join(&s_rel),
+                )?;
+                engram_table_specs.push(PersistedEngramSpec {
+                    layer_id: pair.layer_id,
+                    row_count: pair.row_count,
+                    page_bytes: detected.engram_page_bytes,
+                    weight_rel_path: w_rel,
+                    scale_rel_path: s_rel,
+                    weight_sha256: w_sha,
+                    scale_sha256: s_sha,
+                });
+            }
+            persisted.engram_tables = engram_table_specs;
+        } else {
+            for (spec, weights, scales) in &synthetic_engram {
+                write_bytes_synced(&out_path.join(&spec.weight_rel_path), weights)?;
+                write_bytes_synced(&out_path.join(&spec.scale_rel_path), scales)?;
+            }
         }
+
+        if !detected.asset_files.is_empty() && src_path.is_dir() {
+            fs::create_dir_all(out_path.join("assets"))
+                .map_err(|err| CoreError::IoError(format!("mkdir assets: {err}")))?;
+            for name in &detected.asset_files {
+                let src_f = src_path.join(name);
+                if src_f.is_file() {
+                    let bytes = fs::read(&src_f)
+                        .map_err(|err| CoreError::IoError(format!("read asset `{name}`: {err}")))?;
+                    write_bytes_synced(&out_path.join("assets").join(name), &bytes)?;
+                }
+            }
+        }
+
+        let graph_doc = serde_json::json!({
+            "schema": "tv-ds-graph/v1",
+            "family": persisted.family,
+            "num_backbone_layers": persisted.num_backbone_layers,
+            "origin_ids_per_layer": persisted.origin_ids_per_layer,
+            "observed_buckets": persisted.observed_buckets,
+            "engram_layers": persisted.engram_tables.iter().map(|e| e.layer_id).collect::<Vec<_>>(),
+        });
+        let graph_json = canonical_json_string(&graph_doc)?;
+        write_bytes_synced(&out_path.join("graph.json"), graph_json.as_bytes())?;
 
         let lock_doc = serde_json::json!({
             "schema": "tv-source-lock/v1",
@@ -391,6 +487,53 @@ struct SnapshotGeometry {
     hidden_dim: usize,
     group_size: usize,
     engram_page_bytes: u64,
+    observed_buckets: ObservedTensorBuckets,
+    discovered_engram_pairs: Vec<DiscoveredEngramTensorPair>,
+    asset_files: Vec<String>,
+}
+
+fn copy_file_slice_streaming(
+    src_path: &Path,
+    offset: u64,
+    byte_len: u64,
+    dst_path: &Path,
+) -> CoreResult<Digest> {
+    let mut src = File::open(src_path)
+        .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", src_path.display())))?;
+    src.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", src_path.display())))?;
+    let mut dst = File::create(dst_path)
+        .map_err(|err| CoreError::IoError(format!("create `{}`: {err}", dst_path.display())))?;
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut remaining = byte_len;
+    let mut rolling = Digest::hash_domain("engram_copy_init", &byte_len.to_le_bytes());
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = src
+            .read(&mut buf[..want])
+            .map_err(|err| CoreError::IoError(format!("read `{}`: {err}", src_path.display())))?;
+        if n == 0 {
+            return Err(CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "copy_file_slice_streaming",
+                format!(
+                    "short read copying Engram slice from `{}`",
+                    src_path.display()
+                ),
+            ));
+        }
+        dst.write_all(&buf[..n])
+            .map_err(|err| CoreError::IoError(format!("write `{}`: {err}", dst_path.display())))?;
+        let chunk_dig = Digest::hash_raw(&buf[..n]);
+        let mut pair = [0_u8; 64];
+        pair[..32].copy_from_slice(rolling.as_bytes());
+        pair[32..].copy_from_slice(chunk_dig.as_bytes());
+        rolling = Digest::hash_domain("engram_copy_chunk", &pair);
+        remaining -= n as u64;
+    }
+    dst.sync_all()
+        .map_err(|err| CoreError::IoError(format!("fsync `{}`: {err}", dst_path.display())))?;
+    Ok(rolling)
 }
 
 fn detect_snapshot_family_and_geometry(
@@ -405,6 +548,9 @@ fn detect_snapshot_family_and_geometry(
     let mut source_model_rev = "ds41-flash-1214".to_string();
     let mut detected_family = SupportedModelFamily::DeepSeekV41Flash;
     let mut digest_material = Vec::new();
+    let mut observed_buckets = ObservedTensorBuckets::default();
+    let mut discovered_engram_pairs = Vec::new();
+    let mut asset_files = Vec::new();
 
     if src_path.is_dir() && src_path.join("config.json").is_file() {
         let cfg_raw = fs::read_to_string(src_path.join("config.json"))
@@ -430,6 +576,7 @@ fn detect_snapshot_family_and_geometry(
         if let Some(g) = doc.get("quant_group_size").and_then(DocValue::as_usize) {
             group_size = g.max(1);
         }
+        let mut explicit_origin_ids = false;
         if let Some(arr) = doc.get("ds41_origin_ids").and_then(DocValue::as_array) {
             let parsed: Vec<u32> = arr
                 .iter()
@@ -438,43 +585,34 @@ fn detect_snapshot_family_and_geometry(
                 .collect();
             if parsed.len() >= 6 {
                 origin_ids = parsed;
+                explicit_origin_ids = true;
             }
+        }
+        // Stream-parse SafeTensors headers without calling fs::read() on multi-GB shards!
+        let scan = scan_safetensors_dir_streaming(src_path)?;
+        digest_material.extend_from_slice(scan.source_digest.as_bytes());
+        observed_buckets = scan.buckets;
+        discovered_engram_pairs = scan.discovered_engram_pairs;
+        asset_files = scan.asset_files;
+        if !explicit_origin_ids && scan.observed_origin_ids.len() >= 6 {
+            origin_ids = scan.observed_origin_ids;
         }
         if let Ok(adapt) = auto_adapt_model_path(src_path)
             && adapt.family != SupportedModelFamily::Unknown
         {
             detected_family = adapt.family;
         }
-        // Hash sorted shard bytes inside source directory for deterministic source_digest.
-        if let Ok(entries) = fs::read_dir(src_path) {
-            let mut names: Vec<String> = entries
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    p.is_file()
-                        .then(|| e.file_name().to_string_lossy().into_owned())
-                })
-                .collect();
-            names.sort();
-            for name in names {
-                if name == "config.json" {
-                    continue;
-                }
-                if let Ok(b) = fs::read(src_path.join(&name)) {
-                    digest_material.extend_from_slice(name.as_bytes());
-                    digest_material.extend_from_slice(Digest::hash_raw(&b).as_bytes());
-                }
-            }
-        }
     } else if let Ok(adapt) = auto_adapt_model_path(src_path) {
         if adapt.family != SupportedModelFamily::Unknown {
             detected_family = adapt.family;
         }
         digest_material.extend_from_slice(adapt.to_canonical_json().as_bytes());
+        if let Ok(sd) = hash_source_path_streaming(src_path) {
+            digest_material.extend_from_slice(sd.as_bytes());
+        }
     } else if src_path.is_file() {
-        let bytes = fs::read(src_path)
-            .map_err(|err| CoreError::IoError(format!("read source file: {err}")))?;
-        digest_material.extend_from_slice(Digest::hash_raw(&bytes).as_bytes());
+        let dig = hash_file_streaming(src_path)?;
+        digest_material.extend_from_slice(dig.as_bytes());
     }
 
     let family_str = match requested_family {
@@ -512,6 +650,9 @@ fn detect_snapshot_family_and_geometry(
         hidden_dim,
         group_size,
         engram_page_bytes: 16_384,
+        observed_buckets,
+        discovered_engram_pairs,
+        asset_files,
     })
 }
 
@@ -589,32 +730,53 @@ pub(crate) fn run_inventory(args: &[String], flags: QuantCliFlags) -> CoreResult
     let src_path = Path::new(source);
 
     let inv = Ds41Inventory::canonical_1214();
-    let (family, revision, workspace_sha256, observed_layers, observed_experts_per_layer) =
-        if src_path.is_dir() && src_path.join(WORKSPACE_FILE_NAME).is_file() {
-            let p = load_persisted_workspace(src_path)?;
-            let live = replay_workspace_at_revision(src_path, &p, None)?;
-            (
-                p.family,
-                live.revision(),
-                live.workspace_sha256(),
-                p.num_backbone_layers,
-                p.origin_ids_per_layer.len(),
-            )
-        } else {
-            let geom = detect_snapshot_family_and_geometry(src_path, None)?;
-            (
-                geom.family,
-                0,
-                geom.source_digest,
-                geom.num_backbone_layers,
-                geom.origin_ids.len(),
-            )
-        };
+    let (
+        family,
+        revision,
+        workspace_sha256,
+        observed_layers,
+        observed_experts_per_layer,
+        observed_buckets,
+        observed_engram_rows,
+    ) = if src_path.is_dir() && src_path.join(WORKSPACE_FILE_NAME).is_file() {
+        let p = load_persisted_workspace(src_path)?;
+        let live = replay_workspace_at_revision(src_path, &p, None)?;
+        let eng_rows: u64 = p.engram_tables.iter().map(|e| e.row_count).sum();
+        (
+            p.family,
+            live.revision(),
+            live.workspace_sha256(),
+            p.num_backbone_layers,
+            p.origin_ids_per_layer.len(),
+            p.observed_buckets,
+            eng_rows,
+        )
+    } else {
+        let geom = detect_snapshot_family_and_geometry(src_path, None)?;
+        let eng_rows: u64 = geom
+            .discovered_engram_pairs
+            .iter()
+            .map(|e| e.row_count)
+            .sum();
+        (
+            geom.family,
+            0,
+            geom.source_digest,
+            geom.num_backbone_layers,
+            geom.origin_ids.len(),
+            geom.observed_buckets,
+            eng_rows,
+        )
+    };
 
     let canonical_digest = canonical_cli_parity_digest(
         "quant_inventory",
         &[
             ("family", &family),
+            (
+                "observed_tensors",
+                &observed_buckets.total_tensors.to_string(),
+            ),
             ("revision", &revision.to_string()),
             ("total_schema_keys", &inv.total_schema_keys().to_string()),
             ("workspace_sha256", &workspace_sha256.to_hex()),
@@ -628,6 +790,23 @@ pub(crate) fn run_inventory(args: &[String], flags: QuantCliFlags) -> CoreResult
         "workspace_sha256": workspace_sha256,
         "observed_layers": observed_layers,
         "observed_experts_per_layer": observed_experts_per_layer,
+        "observed_inventory": {
+            "total_tensors": observed_buckets.total_tensors,
+            "total_weight_bytes": observed_buckets.total_weight_bytes,
+            "shard_count": observed_buckets.shard_count,
+            "routed_weight_and_scale_keys": observed_buckets.routed_weight_and_scale_keys,
+            "shared_expert_keys": observed_buckets.shared_expert_keys,
+            "router_keys": observed_buckets.router_keys,
+            "hc_keys": observed_buckets.hc_keys,
+            "attention_keys": observed_buckets.attention_keys,
+            "engram_resident_keys": observed_buckets.engram_resident_keys,
+            "engram_ssd_table_keys": observed_buckets.engram_ssd_table_keys,
+            "observed_engram_rows": observed_engram_rows,
+            "mtp_keys": observed_buckets.mtp_keys,
+            "vision_and_aligner_keys": observed_buckets.vision_and_aligner_keys,
+            "global_backbone_keys": observed_buckets.global_backbone_keys,
+            "dtypes": observed_buckets.dtypes,
+        },
         "canonical_ds41_1214": {
             "total_schema_keys": inv.total_schema_keys(),
             "backbone_layers": inv.backbone_layers,
@@ -735,8 +914,20 @@ pub(crate) fn run_edit(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
     let mut live = replay_workspace_at_revision(ws_dir, &persisted, None)?;
     let out = flag_val(args, "--out");
 
-    // Mode 1: `--undo <steps>`
+    // Mode 1: `--undo <steps>` (honors optional `--expect-revision` CAS guard)
     if let Some(undo_steps) = parse_usize_flag(args, "--undo")? {
+        if let Some(exp) = parse_u64_flag(args, "--expect-revision")?
+            && exp != live.revision()
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::SnapshotLeaseConflict,
+                "tv quant edit --undo",
+                format!(
+                    "CAS revision conflict on --undo: --expect-revision {exp} != current workspace revision {}",
+                    live.revision()
+                ),
+            ));
+        }
         let pre_rev = live.revision();
         let pre_sha = live.workspace_sha256();
         let restored_sha = live.undo(undo_steps)?;
@@ -904,71 +1095,7 @@ pub(crate) fn run_compose(args: &[String], flags: QuantCliFlags) -> CoreResult<S
     let ws_dir = Path::new(ws);
     let out_path = Path::new(out);
     let persisted = load_persisted_workspace(ws_dir)?;
-    let live = replay_workspace_at_revision(ws_dir, &persisted, rev)?;
-    let composed_rev = live.revision();
-    let workspace_sha256 = live.workspace_sha256();
-
-    let mut layers = Vec::with_capacity(persisted.num_backbone_layers);
-    for lid in 0..persisted.num_backbone_layers {
-        let Some(layer) = live.layer(lid) else {
-            continue;
-        };
-        let mut experts = Vec::with_capacity(layer.experts.len());
-        for exp in layer.experts.values() {
-            experts.push(ComposedExpertEntry {
-                origin_id: exp.origin_id,
-                alive: exp.alive,
-                pruned: exp.pruned,
-                format_key: exp.format_key.clone(),
-                alignment_bytes: exp.alignment_bytes,
-                gate_hex: encode_hex_bytes(&exp.gate),
-                up_hex: encode_hex_bytes(&exp.up),
-                down_hex: encode_hex_bytes(&exp.down),
-                router_row: exp.router_row.clone(),
-                router_bias: exp.router_bias,
-                logical_content_digest: exp.logical_content_digest(),
-            });
-        }
-        layers.push(ComposedLayerEntry {
-            layer_id: layer.layer_id,
-            shared_expert_present: layer.shared_expert_present,
-            physical_order: layer.physical_order.clone(),
-            experts,
-        });
-    }
-
-    let graph_ref = Digest::hash_domain(
-        "ds41_composed_graph",
-        format!("{}:{}", persisted.family, persisted.source_digest.to_hex()).as_bytes(),
-    );
-    let binding_id = Digest::hash_domain(
-        "ds41_composed_binding",
-        format!("{}:rev={composed_rev}", workspace_sha256.to_hex()).as_bytes(),
-    );
-    let canonical_digest = canonical_cli_parity_digest(
-        "quant_compose",
-        &[
-            ("binding_id", &binding_id.to_hex()),
-            ("family", &persisted.family),
-            ("graph_ref", &graph_ref.to_hex()),
-            ("revision", &composed_rev.to_string()),
-            ("workspace_sha256", &workspace_sha256.to_hex()),
-        ],
-    );
-
-    let spec = ComposedQuantSpec {
-        schema: COMPOSED_SPEC_SCHEMA_V1.to_string(),
-        model_family: persisted.family.clone(),
-        source_model_rev: persisted.source_model_rev.clone(),
-        revision: composed_rev,
-        workspace_sha256,
-        graph_ref,
-        binding_id,
-        layers,
-        engram_tables: persisted.engram_tables.clone(),
-        context_baseline_tokens: TV_QUANT_BASELINE_CONTEXT_1M,
-        canonical_digest,
-    };
+    let spec = assemble_composed_spec(ws_dir, &persisted, rev)?;
 
     let spec_json = canonical_json_string(&spec)?;
     if !flags.dry_run {
@@ -976,12 +1103,30 @@ pub(crate) fn run_compose(args: &[String], flags: QuantCliFlags) -> CoreResult<S
         fs::create_dir_all(out_path.join("engram"))
             .map_err(|err| CoreError::IoError(format!("mkdir composed engram: {err}")))?;
         for tbl in &persisted.engram_tables {
-            let w_bytes = fs::read(ws_dir.join(&tbl.weight_rel_path))
-                .map_err(|err| CoreError::IoError(format!("read engram weights: {err}")))?;
-            let s_bytes = fs::read(ws_dir.join(&tbl.scale_rel_path))
-                .map_err(|err| CoreError::IoError(format!("read engram scales: {err}")))?;
-            write_bytes_synced(&out_path.join(&tbl.weight_rel_path), &w_bytes)?;
-            write_bytes_synced(&out_path.join(&tbl.scale_rel_path), &s_bytes)?;
+            let w_src = ws_dir.join(&tbl.weight_rel_path);
+            let s_src = ws_dir.join(&tbl.scale_rel_path);
+            let w_len = fs::metadata(&w_src)
+                .map_err(|err| CoreError::IoError(format!("stat engram weights: {err}")))?
+                .len();
+            let s_len = fs::metadata(&s_src)
+                .map_err(|err| CoreError::IoError(format!("stat engram scales: {err}")))?
+                .len();
+            let _ =
+                copy_file_slice_streaming(&w_src, 0, w_len, &out_path.join(&tbl.weight_rel_path))?;
+            let _ =
+                copy_file_slice_streaming(&s_src, 0, s_len, &out_path.join(&tbl.scale_rel_path))?;
+        }
+        if !persisted.asset_files.is_empty() && ws_dir.join("assets").is_dir() {
+            fs::create_dir_all(out_path.join("assets"))
+                .map_err(|err| CoreError::IoError(format!("mkdir composed assets: {err}")))?;
+            for name in &persisted.asset_files {
+                let src_a = ws_dir.join("assets").join(name);
+                if src_a.is_file() {
+                    let bytes = fs::read(&src_a)
+                        .map_err(|err| CoreError::IoError(format!("read asset `{name}`: {err}")))?;
+                    write_bytes_synced(&out_path.join("assets").join(name), &bytes)?;
+                }
+            }
         }
         write_bytes_synced(
             &out_path.join(COMPOSED_SPEC_FILE_NAME),
@@ -1102,6 +1247,26 @@ pub(crate) fn guard_non_overlapping_dir(out_dir: &Path, inputs: &[&Path]) -> Cor
     for inp in inputs {
         if inp.exists() {
             guard.add_input_path(inp)?;
+            if let Ok(inp_canon) = fs::canonicalize(inp) {
+                let out_check = if out_dir.exists() {
+                    fs::canonicalize(out_dir).ok()
+                } else {
+                    out_dir
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .and_then(|p| fs::canonicalize(p).ok())
+                        .map(|cp| cp.join(out_dir.file_name().unwrap_or_default()))
+                };
+                if let Some(oc) = out_check
+                    && (oc == inp_canon || oc.starts_with(&inp_canon) || inp_canon.starts_with(&oc))
+                {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::SnapshotLeaseConflict,
+                        "quant_cli_ds41::guard_non_overlapping_dir",
+                        "output path overlaps or nests inside a read-only source path; refusing destructive write",
+                    ));
+                }
+            }
         }
     }
     guard.guard_output_dir(out_dir, &[])?;
@@ -1124,11 +1289,12 @@ pub(crate) fn guard_non_overlapping_dir(out_dir: &Path, inputs: &[&Path]) -> Cor
     Ok(())
 }
 
-pub(crate) fn build_composed_spec_from_workspace(
+fn assemble_composed_spec(
     ws_dir: &Path,
-) -> CoreResult<(ComposedQuantSpec, PathBuf)> {
-    let persisted = load_persisted_workspace(ws_dir)?;
-    let live = replay_workspace_at_revision(ws_dir, &persisted, None)?;
+    persisted: &PersistedDs41Workspace,
+    rev: Option<u64>,
+) -> CoreResult<ComposedQuantSpec> {
+    let live = replay_workspace_at_revision(ws_dir, persisted, rev)?;
     let composed_rev = live.revision();
     let workspace_sha256 = live.workspace_sha256();
     let mut layers = Vec::with_capacity(persisted.num_backbone_layers);
@@ -1177,20 +1343,26 @@ pub(crate) fn build_composed_spec_from_workspace(
             ("workspace_sha256", &workspace_sha256.to_hex()),
         ],
     );
-    Ok((
-        ComposedQuantSpec {
-            schema: COMPOSED_SPEC_SCHEMA_V1.to_string(),
-            model_family: persisted.family,
-            source_model_rev: persisted.source_model_rev,
-            revision: composed_rev,
-            workspace_sha256,
-            graph_ref,
-            binding_id,
-            layers,
-            engram_tables: persisted.engram_tables,
-            context_baseline_tokens: TV_QUANT_BASELINE_CONTEXT_1M,
-            canonical_digest,
-        },
-        ws_dir.to_path_buf(),
-    ))
+    Ok(ComposedQuantSpec {
+        schema: COMPOSED_SPEC_SCHEMA_V1.to_string(),
+        model_family: persisted.family.clone(),
+        source_model_rev: persisted.source_model_rev.clone(),
+        revision: composed_rev,
+        workspace_sha256,
+        graph_ref,
+        binding_id,
+        layers,
+        engram_tables: persisted.engram_tables.clone(),
+        asset_files: persisted.asset_files.clone(),
+        context_baseline_tokens: TV_QUANT_BASELINE_CONTEXT_1M,
+        canonical_digest,
+    })
+}
+
+pub(crate) fn build_composed_spec_from_workspace(
+    ws_dir: &Path,
+) -> CoreResult<(ComposedQuantSpec, PathBuf)> {
+    let persisted = load_persisted_workspace(ws_dir)?;
+    let spec = assemble_composed_spec(ws_dir, &persisted, None)?;
+    Ok((spec, ws_dir.to_path_buf()))
 }

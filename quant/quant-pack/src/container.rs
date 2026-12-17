@@ -3,13 +3,15 @@
 //! and re-exports of Delta/Standalone materialization & path guards (§7.1, §7.2, Q18, Q71, Q74).
 
 pub use crate::delta::{
-    DELTA_PARENT_VERIFY_EXIT_CODE, materialize_standalone, seal_delta_from_parent,
+    DELTA_PARENT_VERIFY_EXIT_CODE, materialize_standalone, materialize_standalone_chain,
+    seal_delta_from_parent,
 };
-pub use crate::fs_publish::open_safe_path_under;
+pub use crate::fs_publish::{open_safe_file_under, open_safe_path_under};
 
 use ed25519_dalek::SigningKey;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
@@ -17,17 +19,22 @@ use tensvode_quant_core::{CancelToken, Digest};
 use tensvode_quant_ir::QuantBindingTable;
 
 use crate::fs_publish::{
-    StagingDirGuard, check_cancel, publish_directory_exclusive, read_bounded_file,
-    reopen_and_verify_engram_small_pages, reopen_and_verify_shard_4m, sync_directory,
-    write_aligned_shard, write_and_verify_engram_shard, write_file_fsync,
+    StagingDirGuard, check_cancel, publish_directory_exclusive, read_safe_file_bounded,
+    reopen_and_verify_engram_small_pages_file, reopen_and_verify_shard_4m,
+    reopen_and_verify_shard_4m_file, sync_directory, write_aligned_shard,
+    write_and_verify_engram_shard, write_file_fsync,
 };
+
+const MAX_MRKL_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_QIDX_FILE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_PMRK_FILE_BYTES: usize = 512 * 1024 * 1024;
 use crate::manifest::{
     AlignmentTier, ENGRAM_PAGES_CAPABILITY, EngramPageTableRef, MAX_ROOT_MANIFEST_BYTES,
     ParentDependency, QuantManifest, ShardRecord, TVQPACK_MAGIC, TVQPACK_MAJOR_VERSION,
     TVQPACK_MINOR_VERSION, validate_manifest,
 };
 use crate::merkle::{
-    EngramPageAnchor, EngramPageGeometry, EngramSmallPageTree, MerkleTree4M, VerifiedEngramGather,
+    EngramLeafTable, EngramPageAnchor, EngramPageGeometry, MerkleTree4M, VerifiedEngramGather,
     VerifiedLeafCache4M, stream_verify_slice_4m, verify_and_gather_engram_rows,
 };
 use crate::qidx::{QidxTree, SegmentKey, SegmentRecord};
@@ -58,6 +65,53 @@ pub struct EngramShardInput {
     pub scale_bytes: Vec<u8>,
 }
 
+/// Streaming or in-memory Engram table source accepted by [`PackageBuilder`] (`A2-C4`).
+#[derive(Clone, Debug)]
+pub enum EngramShardSource {
+    /// In-memory dual buffers (`weight_bytes.len() == row_count * 256`, `scale_bytes.len() == row_count * 8`).
+    InMemory(EngramShardInput),
+    /// Dual-cursor file-backed raw weights + scales streamed in O(`page_bytes`) RAM.
+    DualFile {
+        layer_id: u32,
+        row_count: u64,
+        page_bytes: u64,
+        weight_path: PathBuf,
+        weight_offset: u64,
+        scale_path: PathBuf,
+        scale_offset: u64,
+    },
+    /// Existing verified paged `.tvp` Engram shard copied & re-verified page-by-page in O(`page_bytes`) RAM.
+    PagedTvpFile {
+        layer_id: u32,
+        row_count: u64,
+        page_bytes: u64,
+        source_package_dir: PathBuf,
+        source_rel_path: String,
+        source_shard_id: u64,
+        expected_small_page_root: Digest,
+    },
+}
+
+impl EngramShardSource {
+    #[must_use]
+    pub const fn layer_id(&self) -> u32 {
+        match self {
+            Self::InMemory(inp) => inp.layer_id,
+            Self::DualFile { layer_id, .. } | Self::PagedTvpFile { layer_id, .. } => *layer_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn page_bytes(&self) -> u64 {
+        match self {
+            Self::InMemory(inp) => inp.page_bytes,
+            Self::DualFile { page_bytes, .. } | Self::PagedTvpFile { page_bytes, .. } => {
+                *page_bytes
+            }
+        }
+    }
+}
+
 /// Summary returned upon atomic publication of a sealed `TVQPACK` directory (`package.seal.v1`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SealedPackageSummary {
@@ -80,7 +134,7 @@ pub struct PackageBuilder {
     deduplicate_segments: bool,
     binding_table: Option<QuantBindingTable>,
     segments: Vec<SegmentInput>,
-    engram_tables: Vec<EngramShardInput>,
+    engram_tables: Vec<EngramShardSource>,
 }
 
 impl PackageBuilder {
@@ -153,7 +207,13 @@ impl PackageBuilder {
     }
 
     pub fn add_engram_table(&mut self, input: EngramShardInput) -> &mut Self {
-        self.engram_tables.push(input);
+        self.engram_tables.push(EngramShardSource::InMemory(input));
+        self
+    }
+
+    /// Queues a streaming file-backed or in-memory Engram table source (`A2-C4`).
+    pub fn add_engram_source(&mut self, source: EngramShardSource) -> &mut Self {
+        self.engram_tables.push(source);
         self
     }
 
@@ -283,16 +343,17 @@ impl PackageBuilder {
             qidx_records.extend(recs);
         }
 
-        self.engram_tables.sort_by_key(|e| e.layer_id);
+        self.engram_tables.sort_by_key(EngramShardSource::layer_id);
         let mut engram_refs: Vec<EngramPageTableRef> = Vec::new();
         let mut seen_layers = BTreeSet::new();
         for tbl in self.engram_tables {
             check_cancel(cancel, "package.seal.v1")?;
-            if !seen_layers.insert(tbl.layer_id) {
+            let layer_id = tbl.layer_id();
+            if !seen_layers.insert(layer_id) {
                 return Err(CoreError::quant(
                     QuantErrorCode::BlockGeometry,
                     "package.seal.v1",
-                    format!("duplicate Engram layer_id {}", tbl.layer_id),
+                    format!("duplicate Engram layer_id {layer_id}"),
                 ));
             }
             self.required_capabilities
@@ -354,13 +415,16 @@ impl PackageBuilder {
         let self_caps: BTreeSet<String> = manifest.required_capabilities.iter().cloned().collect();
         let _ = validate_manifest(&manifest_bytes, &self_caps, &self_pubkeys)?;
         write_file_fsync(&stage_root.join(MANIFEST_REL_PATH), &manifest_bytes)?;
-        sync_directory(&stage_root);
+        for sub in ["weights", "tables", "index", "integrity"] {
+            sync_directory(&stage_root.join(sub))?;
+        }
+        sync_directory(&stage_root)?;
 
         check_cancel(cancel, "package.seal.v1")?;
 
         publish_directory_exclusive(&stage_root, out_dir, parent_dir, dest_name)?;
         stage_guard.disarm();
-        sync_directory(parent_dir);
+        sync_directory(parent_dir)?;
 
         let root_digest = manifest.root_digest();
         Ok(SealedPackageSummary {
@@ -382,7 +446,7 @@ pub struct VerifiedPackageHandle {
     shards_by_id: BTreeMap<u64, ShardRecord>,
     shard_trees: BTreeMap<u64, MerkleTree4M>,
     engram_refs: BTreeMap<u32, EngramPageTableRef>,
-    engram_trees: BTreeMap<u32, EngramSmallPageTree>,
+    engram_leaf_tables: BTreeMap<u32, EngramLeafTable>,
     leaf_cache_4m: VerifiedLeafCache4M,
 }
 
@@ -395,8 +459,8 @@ impl VerifiedPackageHandle {
         trusted_pubkeys: &BTreeMap<String, [u8; 32]>,
         require_signature: bool,
     ) -> CoreResult<Self> {
-        let manifest_path = open_safe_path_under(package_dir, MANIFEST_REL_PATH)?;
-        let manifest_bytes = read_bounded_file(&manifest_path, MAX_ROOT_MANIFEST_BYTES + 1)?;
+        let manifest_bytes =
+            read_safe_file_bounded(package_dir, MANIFEST_REL_PATH, MAX_ROOT_MANIFEST_BYTES + 1)?;
         let manifest = validate_manifest(&manifest_bytes, supported_caps, trusted_pubkeys)?;
         if require_signature && manifest.signature_key_id.is_none() {
             return Err(CoreError::quant(
@@ -410,8 +474,8 @@ impl VerifiedPackageHandle {
         let mut shards_by_id = BTreeMap::new();
         let mut shard_trees = BTreeMap::new();
         for shard in &manifest.shards {
-            let shard_path = open_safe_path_under(package_dir, &shard.relative_path)?;
-            let meta = fs::metadata(&shard_path).map_err(|err| {
+            let shard_file = open_safe_file_under(package_dir, &shard.relative_path)?;
+            let meta = shard_file.metadata().map_err(|err| {
                 CoreError::quant(
                     QuantErrorCode::ClosureIncomplete,
                     "package.verify.v1",
@@ -434,20 +498,23 @@ impl VerifiedPackageHandle {
                 ));
             }
             let mrkl_rel = format!("integrity/shard_{:04}.mrkl", shard.shard_id);
-            let mrkl_path = open_safe_path_under(package_dir, &mrkl_rel).map_err(|_| {
-                CoreError::quant(
-                    QuantErrorCode::MerkleVerifyFailed,
+            let mrkl_bytes =
+                read_safe_file_bounded(package_dir, &mrkl_rel, MAX_MRKL_FILE_BYTES + 1).map_err(
+                    |err| {
+                        CoreError::quant(
+                            QuantErrorCode::MerkleVerifyFailed,
+                            "package.verify.v1",
+                            format!("missing or unreadable shard Merkle tree `{mrkl_rel}`: {err}"),
+                        )
+                    },
+                )?;
+            if mrkl_bytes.len() > MAX_MRKL_FILE_BYTES {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
                     "package.verify.v1",
-                    format!("missing shard Merkle tree `{mrkl_rel}`"),
-                )
-            })?;
-            let mrkl_bytes = fs::read(&mrkl_path).map_err(|err| {
-                CoreError::quant(
-                    QuantErrorCode::MerkleVerifyFailed,
-                    "package.verify.v1",
-                    format!("failed reading `{mrkl_rel}`: {err}"),
-                )
-            })?;
+                    format!("shard Merkle file `{mrkl_rel}` exceeds bounded size cap"),
+                ));
+            }
             let tree = MerkleTree4M::from_mrkl_bytes_verified(
                 &mrkl_bytes,
                 shard.shard_id,
@@ -459,14 +526,23 @@ impl VerifiedPackageHandle {
             shard_trees.insert(shard.shard_id, tree);
         }
 
-        let qidx_path = open_safe_path_under(package_dir, QIDX_REL_PATH)?;
-        let qidx_bytes = fs::read(&qidx_path).map_err(|err| {
-            CoreError::quant(
-                QuantErrorCode::ClosureIncomplete,
+        let qidx_bytes =
+            read_safe_file_bounded(package_dir, QIDX_REL_PATH, MAX_QIDX_FILE_BYTES + 1).map_err(
+                |err| {
+                    CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "package.verify.v1",
+                        format!("failed reading `{QIDX_REL_PATH}`: {err}"),
+                    )
+                },
+            )?;
+        if qidx_bytes.len() > MAX_QIDX_FILE_BYTES {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
                 "package.verify.v1",
-                format!("failed reading `{QIDX_REL_PATH}`: {err}"),
-            )
-        })?;
+                format!("`{QIDX_REL_PATH}` exceeds bounded size cap"),
+            ));
+        }
         let qidx = QidxTree::from_bytes_verified(
             &qidx_bytes,
             manifest.index_root_sha256,
@@ -474,25 +550,32 @@ impl VerifiedPackageHandle {
         )?;
 
         let mut engram_refs = BTreeMap::new();
-        let mut engram_trees = BTreeMap::new();
+        let mut engram_leaf_tables = BTreeMap::new();
         for tbl in &manifest.engram_page_tables {
-            let _ = open_safe_path_under(package_dir, &tbl.relative_path)?;
+            let _ = open_safe_file_under(package_dir, &tbl.relative_path)?;
             let pmrk_rel = format!("integrity/engram_l{}.pmrk", tbl.layer_id);
-            let pmrk_path = open_safe_path_under(package_dir, &pmrk_rel).map_err(|_| {
+            let pmrk_bytes = read_safe_file_bounded(
+                package_dir,
+                &pmrk_rel,
+                MAX_PMRK_FILE_BYTES + 1,
+            )
+            .map_err(|err| {
                 CoreError::quant(
                     QuantErrorCode::MerkleVerifyFailed,
                     "package.verify.v1",
-                    format!("missing Engram small-page Merkle file `{pmrk_rel}`"),
+                    format!(
+                        "missing or unreadable Engram small-page Merkle file `{pmrk_rel}`: {err}"
+                    ),
                 )
             })?;
-            let pmrk_bytes = fs::read(&pmrk_path).map_err(|err| {
-                CoreError::quant(
-                    QuantErrorCode::MerkleVerifyFailed,
+            if pmrk_bytes.len() > MAX_PMRK_FILE_BYTES {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
                     "package.verify.v1",
-                    format!("failed reading `{pmrk_rel}`: {err}"),
-                )
-            })?;
-            let tree = EngramSmallPageTree::from_pmrk_bytes_verified(
+                    format!("Engram Merkle file `{pmrk_rel}` exceeds bounded size cap"),
+                ));
+            }
+            let leaf_table = EngramLeafTable::from_pmrk_bytes_verified(
                 &pmrk_bytes,
                 tbl.shard_id,
                 tbl.layer_id,
@@ -501,7 +584,7 @@ impl VerifiedPackageHandle {
                 tbl.small_page_root,
             )?;
             engram_refs.insert(tbl.layer_id, tbl.clone());
-            engram_trees.insert(tbl.layer_id, tree);
+            engram_leaf_tables.insert(tbl.layer_id, leaf_table);
         }
 
         let root_digest = manifest.root_digest();
@@ -513,7 +596,7 @@ impl VerifiedPackageHandle {
             shards_by_id,
             shard_trees,
             engram_refs,
-            engram_trees,
+            engram_leaf_tables,
             leaf_cache_4m: VerifiedLeafCache4M::new(),
         })
     }
@@ -572,6 +655,16 @@ impl VerifiedPackageHandle {
         rec: &SegmentRecord,
         cancel: Option<&CancelToken>,
     ) -> CoreResult<Vec<u8>> {
+        if rec.payload_bytes > rec.aligned_bytes {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                format!(
+                    "untrusted segment `{}` has payload_bytes {} > aligned_bytes {}",
+                    rec.param_key_id, rec.payload_bytes, rec.aligned_bytes
+                ),
+            ));
+        }
         let shard = self.shards_by_id.get(&rec.shard_id).ok_or_else(|| {
             CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
@@ -579,6 +672,26 @@ impl VerifiedPackageHandle {
                 format!("missing shard {}", rec.shard_id),
             )
         })?;
+        let end_off = rec
+            .offset_bytes
+            .checked_add(rec.aligned_bytes)
+            .ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "package.stream_verify.v1",
+                    "segment offset + aligned_bytes overflow",
+                )
+            })?;
+        if end_off > shard.byte_len {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                format!(
+                    "segment `{}` range {}..{} exceeds shard {} length {}",
+                    rec.param_key_id, rec.offset_bytes, end_off, shard.shard_id, shard.byte_len
+                ),
+            ));
+        }
         let tree = self.shard_trees.get(&rec.shard_id).ok_or_else(|| {
             CoreError::quant(
                 QuantErrorCode::MerkleVerifyFailed,
@@ -586,14 +699,7 @@ impl VerifiedPackageHandle {
                 format!("missing Merkle tree for shard {}", rec.shard_id),
             )
         })?;
-        let shard_path = open_safe_path_under(&self.package_dir, &shard.relative_path)?;
-        let mut file = File::open(&shard_path).map_err(|err| {
-            CoreError::quant(
-                QuantErrorCode::IoAlignmentOrShortRead,
-                "package.stream_verify.v1",
-                format!("failed opening shard `{}`: {err}", shard.relative_path),
-            )
-        })?;
+        let mut file = open_safe_file_under(&self.package_dir, &shard.relative_path)?;
         let aligned_buf = stream_verify_slice_4m(
             &mut file,
             shard.shard_id,
@@ -612,6 +718,13 @@ impl VerifiedPackageHandle {
                 "payload_bytes exceeds usize",
             )
         })?;
+        if payload_len > aligned_buf.len() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "package.stream_verify.v1",
+                "payload_bytes exceeds verified aligned buffer length",
+            ));
+        }
         if aligned_buf[payload_len..].iter().any(|&b| b != 0) {
             return Err(CoreError::quant(
                 QuantErrorCode::MerkleVerifyFailed,
@@ -630,12 +743,13 @@ impl VerifiedPackageHandle {
         Ok(payload)
     }
 
-    /// Performs full offline verification of every 4 MiB shard tree and every Engram small-page tree.
+    /// Performs full offline verification of every 4 MiB shard tree, every Engram small-page tree,
+    /// AND every `.qidx` regular segment's `content_sha256` and zero alignment padding (`A2-M1`).
     pub fn verify_all_shards_full(&self, cancel: Option<&CancelToken>) -> CoreResult<()> {
         for shard in &self.manifest.shards {
-            let shard_path = open_safe_path_under(&self.package_dir, &shard.relative_path)?;
+            let mut file = open_safe_file_under(&self.package_dir, &shard.relative_path)?;
             let tree =
-                reopen_and_verify_shard_4m(&shard_path, shard.shard_id, shard.byte_len, cancel)?;
+                reopen_and_verify_shard_4m_file(&mut file, shard.shard_id, shard.byte_len, cancel)?;
             if tree.root() != shard.merkle_root_4m {
                 return Err(CoreError::quant(
                     QuantErrorCode::MerkleVerifyFailed,
@@ -644,11 +758,117 @@ impl VerifiedPackageHandle {
                 ));
             }
         }
+        // Group `.qidx` records by shard_id and stream-verify each segment's content_sha256 and
+        // zero alignment padding (A2-M1).
+        let mut by_shard: BTreeMap<u64, Vec<&SegmentRecord>> = BTreeMap::new();
+        for rec in self.qidx.records() {
+            by_shard.entry(rec.shard_id).or_default().push(rec);
+        }
+        let mut scratch = vec![0_u8; 64 * 1024];
+        for (shard_id, recs) in by_shard {
+            let shard = self.shards_by_id.get(&shard_id).ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "VerifiedPackageHandle::verify_all_shards_full",
+                    format!("segment references missing shard {shard_id}"),
+                )
+            })?;
+            let mut file = open_safe_file_under(&self.package_dir, &shard.relative_path)?;
+            for rec in recs {
+                check_cancel(cancel, "VerifiedPackageHandle::verify_all_shards_full")?;
+                if rec.payload_bytes > rec.aligned_bytes {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::BlockGeometry,
+                        "VerifiedPackageHandle::verify_all_shards_full",
+                        format!(
+                            "segment `{}` payload_bytes {} > aligned_bytes {}",
+                            rec.param_key_id, rec.payload_bytes, rec.aligned_bytes
+                        ),
+                    ));
+                }
+                let end_off = rec
+                    .offset_bytes
+                    .checked_add(rec.aligned_bytes)
+                    .ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::BlockGeometry,
+                            "VerifiedPackageHandle::verify_all_shards_full",
+                            "segment span overflow",
+                        )
+                    })?;
+                if end_off > shard.byte_len {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::BlockGeometry,
+                        "VerifiedPackageHandle::verify_all_shards_full",
+                        format!(
+                            "segment `{}` span exceeds shard {} len",
+                            rec.param_key_id, shard_id
+                        ),
+                    ));
+                }
+                file.seek(SeekFrom::Start(rec.offset_bytes))
+                    .map_err(|err| {
+                        CoreError::quant(
+                            QuantErrorCode::IoAlignmentOrShortRead,
+                            "VerifiedPackageHandle::verify_all_shards_full",
+                            format!("seek failed for segment `{}`: {err}", rec.param_key_id),
+                        )
+                    })?;
+                let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+                let mut rem = rec.payload_bytes;
+                while rem > 0 {
+                    let take = (rem as usize).min(scratch.len());
+                    file.read_exact(&mut scratch[..take]).map_err(|err| {
+                        CoreError::quant(
+                            QuantErrorCode::IoAlignmentOrShortRead,
+                            "VerifiedPackageHandle::verify_all_shards_full",
+                            format!("short read in segment `{}`: {err}", rec.param_key_id),
+                        )
+                    })?;
+                    sha2::Digest::update(&mut hasher, &scratch[..take]);
+                    rem -= take as u64;
+                }
+                let mut digest_bytes = [0_u8; 32];
+                digest_bytes.copy_from_slice(&sha2::Digest::finalize(hasher));
+                if Digest(digest_bytes) != rec.content_sha256 {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::MerkleVerifyFailed,
+                        "VerifiedPackageHandle::verify_all_shards_full",
+                        format!("segment `{}` content_sha256 mismatch", rec.param_key_id),
+                    ));
+                }
+                let mut pad_rem = rec.aligned_bytes - rec.payload_bytes;
+                while pad_rem > 0 {
+                    let take = (pad_rem as usize).min(scratch.len());
+                    file.read_exact(&mut scratch[..take]).map_err(|err| {
+                        CoreError::quant(
+                            QuantErrorCode::IoAlignmentOrShortRead,
+                            "VerifiedPackageHandle::verify_all_shards_full",
+                            format!(
+                                "short read in segment `{}` padding: {err}",
+                                rec.param_key_id
+                            ),
+                        )
+                    })?;
+                    if scratch[..take].iter().any(|&b| b != 0) {
+                        return Err(CoreError::quant(
+                            QuantErrorCode::MerkleVerifyFailed,
+                            "VerifiedPackageHandle::verify_all_shards_full",
+                            format!(
+                                "non-zero alignment padding in segment `{}`",
+                                rec.param_key_id
+                            ),
+                        ));
+                    }
+                    pad_rem -= take as u64;
+                }
+            }
+        }
         for tbl in &self.manifest.engram_page_tables {
-            let shard_path = open_safe_path_under(&self.package_dir, &tbl.relative_path)?;
+            let mut file = open_safe_file_under(&self.package_dir, &tbl.relative_path)?;
             let geom = EngramPageGeometry::compute(tbl.row_count, tbl.page_bytes)?;
-            reopen_and_verify_engram_small_pages(
-                &shard_path,
+            reopen_and_verify_engram_small_pages_file(
+                &mut file,
                 tbl.shard_id,
                 tbl.layer_id,
                 geom,
@@ -658,7 +878,8 @@ impl VerifiedPackageHandle {
         Ok(())
     }
 
-    /// Gathers and cryptographically verifies Engram `264 B` rows for `layer_id` (`engram.verify_pages.v1`).
+    /// Gathers and cryptographically verifies Engram `264 B` rows for `layer_id` (`engram.verify_pages.v1`)
+    /// using the O(1) root-anchored resident [`EngramLeafTable`].
     pub fn gather_verified_engram_rows(
         &self,
         layer_id: u32,
@@ -671,21 +892,14 @@ impl VerifiedPackageHandle {
                 format!("no EngramPageTableRef for layer {layer_id}"),
             )
         })?;
-        let tree = self.engram_trees.get(&layer_id).ok_or_else(|| {
+        let leaf_table = self.engram_leaf_tables.get(&layer_id).ok_or_else(|| {
             CoreError::quant(
                 QuantErrorCode::MerkleVerifyFailed,
                 "engram.verify_pages.v1",
-                format!("missing EngramSmallPageTree for layer {layer_id}"),
+                format!("missing EngramLeafTable for layer {layer_id}"),
             )
         })?;
-        let shard_path = open_safe_path_under(&self.package_dir, &tbl.relative_path)?;
-        let mut file = File::open(&shard_path).map_err(|err| {
-            CoreError::quant(
-                QuantErrorCode::IoAlignmentOrShortRead,
-                "engram.verify_pages.v1",
-                format!("failed opening Engram shard `{}`: {err}", tbl.relative_path),
-            )
-        })?;
+        let mut file = open_safe_file_under(&self.package_dir, &tbl.relative_path)?;
         verify_and_gather_engram_rows(
             &mut file,
             tbl.shard_id,
@@ -693,7 +907,7 @@ impl VerifiedPackageHandle {
             tbl.row_count,
             tbl.page_bytes,
             row_ids,
-            EngramPageAnchor::Tree(tree),
+            EngramPageAnchor::LeafTable(leaf_table),
         )
     }
 }

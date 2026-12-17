@@ -7,7 +7,10 @@ pub use crate::release_index::{
     RollbackAnchor,
 };
 
-use crate::bootstrap::{PROD_GATE_MAX_CODE_EXEC_DROP_PP, PROD_GATE_MAX_DELTA_NLL_CI95_UB};
+use crate::bootstrap::{
+    PROD_GATE_MAX_ACC_DROP_CI95_UB_PP, PROD_GATE_MAX_CODE_EXEC_DROP_PP,
+    PROD_GATE_MAX_DELTA_NLL_CI95_UB, check_memory_prediction_gate,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use tensvode_quant_core::{CanonicalEncoder, CoreError, CoreResult, Digest, QuantErrorCode};
@@ -111,6 +114,8 @@ impl ReceiptStatus {
 pub enum EvidenceLevel {
     #[serde(rename = "hardware_measured")]
     HardwareMeasured,
+    #[serde(rename = "unit_verified")]
+    UnitVerified,
     #[serde(rename = "SIMULATED")]
     Simulated,
     #[serde(rename = "static_only")]
@@ -124,6 +129,7 @@ impl EvidenceLevel {
             Self::HardwareMeasured => 0,
             Self::Simulated => 1,
             Self::StaticOnly => 2,
+            Self::UnitVerified => 3,
         }
     }
 }
@@ -207,6 +213,8 @@ pub struct ReceiptQualityMetrics {
     pub top5_acc: Option<f64>,
     pub delta_nll: Option<f64>,
     pub delta_nll_ci95_ub: Option<f64>,
+    #[serde(default)]
+    pub acc_drop_ci95_ub_pp: Option<f64>,
     pub ppl_total: Option<f64>,
     pub code_exec_pass_rate: Option<f64>,
     pub code_exec_drop_pp: Option<f64>,
@@ -331,6 +339,29 @@ impl QuantVerifyReceipt {
             if let Some(ref reason) = c.failure_reason {
                 validate_no_host_path("case.failure_reason", reason)?;
             }
+            if c.status == ReceiptStatus::Pass
+                && let (Some(exp), Some(obs)) = (c.expected_exit_code, c.observed_exit_code)
+                && exp != obs
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "receipt `{}` case `{}` marked PASS with mismatched exit codes expected={exp}, observed={obs}",
+                        self.receipt_id, c.case_id
+                    ),
+                ));
+            }
+            if self.status == ReceiptStatus::Pass && c.status != ReceiptStatus::Pass {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "receipt `{}` cannot be marked PASS while case `{}` has status {:?}",
+                        self.receipt_id, c.case_id, c.status
+                    ),
+                ));
+            }
         }
 
         // Anti-simulation rules (Q46, Q64 -> KernelUnsupported exit 60).
@@ -441,20 +472,136 @@ impl QuantVerifyReceipt {
             }
         }
 
+        if let Some(ref ml) = self.memory_ledger {
+            if ml.ceiling_bytes == 0 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "receipt `{}` has zero ceiling_bytes in memory_ledger",
+                        self.receipt_id
+                    ),
+                ));
+            }
+            let gate_ok = check_memory_prediction_gate(
+                ml.predicted_peak_bytes,
+                ml.measured_peak_bytes,
+                ml.reserve_bytes,
+                ml.ceiling_bytes,
+            )?;
+            if ml.within_tolerance != gate_ok {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "receipt `{}` memory_ledger.within_tolerance={} disagrees with prediction gate ({gate_ok})",
+                        self.receipt_id, ml.within_tolerance
+                    ),
+                ));
+            }
+            if self.status == ReceiptStatus::Pass && !ml.within_tolerance {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BudgetInfeasible,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "receipt `{}` cannot be marked PASS when memory_ledger fails prediction/ceiling tolerance",
+                        self.receipt_id
+                    ),
+                ));
+            }
+        }
+
+        if let Some(ref qm) = self.quality_metrics {
+            let opt_fields = [
+                ("kl_fp64", qm.kl_fp64),
+                ("rev_kl_fp64", qm.rev_kl_fp64),
+                ("top1_acc", qm.top1_acc),
+                ("top5_acc", qm.top5_acc),
+                ("delta_nll", qm.delta_nll),
+                ("delta_nll_ci95_ub", qm.delta_nll_ci95_ub),
+                ("acc_drop_ci95_ub_pp", qm.acc_drop_ci95_ub_pp),
+                ("ppl_total", qm.ppl_total),
+                ("code_exec_pass_rate", qm.code_exec_pass_rate),
+                ("code_exec_drop_pp", qm.code_exec_drop_pp),
+            ];
+            for (name, val) in opt_fields {
+                if let Some(v) = val
+                    && !v.is_finite()
+                {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ScaleUnderflowOrNan,
+                        "QuantVerifyReceipt::validate",
+                        format!(
+                            "receipt `{}` quality_metrics.{name} is non-finite ({v})",
+                            self.receipt_id
+                        ),
+                    ));
+                }
+            }
+            for (dom, m) in &qm.domain_breakdown {
+                validate_non_empty_id("domain_breakdown.key", dom)?;
+                validate_no_host_path("domain_breakdown.key", dom)?;
+                if !m.kl_fp64.is_finite() || !m.top1_acc.is_finite() || !m.ppl.is_finite() {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ScaleUnderflowOrNan,
+                        "QuantVerifyReceipt::validate",
+                        format!(
+                            "receipt `{}` domain_breakdown `{dom}` contains non-finite metrics",
+                            self.receipt_id
+                        ),
+                    ));
+                }
+            }
+        }
+
         if self.release_scope == Some(ReleaseScope::Production)
             && self.status == ReceiptStatus::Pass
-            && let Some(ref qm) = self.quality_metrics
         {
-            let nll_bad = qm
-                .delta_nll_ci95_ub
-                .is_some_and(|v| v > PROD_GATE_MAX_DELTA_NLL_CI95_UB)
+            if self.evidence_level != EvidenceLevel::HardwareMeasured
+                || self.hardware.is_software_rasterizer
+                || self.hardware.queue_completions == 0
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::KernelUnsupported,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "production PASS receipt `{}` requires evidence_level=hardware_measured and queue_completions >= 1",
+                        self.receipt_id
+                    ),
+                ));
+            }
+            let Some(ref qm) = self.quality_metrics else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "production PASS receipt `{}` is missing mandatory quality_metrics",
+                        self.receipt_id
+                    ),
+                ));
+            };
+            let Some(nll_ub) = qm.delta_nll_ci95_ub else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "QuantVerifyReceipt::validate",
+                    format!(
+                        "production PASS receipt `{}` is missing mandatory delta_nll_ci95_ub",
+                        self.receipt_id
+                    ),
+                ));
+            };
+            let nll_bad = !nll_ub.is_finite()
+                || nll_ub > PROD_GATE_MAX_DELTA_NLL_CI95_UB
                 || qm
                     .delta_nll
-                    .is_some_and(|v| v > PROD_GATE_MAX_DELTA_NLL_CI95_UB);
+                    .is_some_and(|v| !v.is_finite() || v > PROD_GATE_MAX_DELTA_NLL_CI95_UB);
+            let acc_bad = qm
+                .acc_drop_ci95_ub_pp
+                .is_some_and(|v| !v.is_finite() || v > PROD_GATE_MAX_ACC_DROP_CI95_UB_PP);
             let code_bad = qm
                 .code_exec_drop_pp
-                .is_some_and(|v| v > PROD_GATE_MAX_CODE_EXEC_DROP_PP);
-            if nll_bad || code_bad {
+                .is_some_and(|v| !v.is_finite() || v > PROD_GATE_MAX_CODE_EXEC_DROP_PP);
+            if nll_bad || acc_bad || code_bad {
                 return Err(CoreError::quant(
                     QuantErrorCode::LossyNotAuthorized,
                     "QuantVerifyReceipt::validate",
@@ -469,16 +616,114 @@ impl QuantVerifyReceipt {
         Ok(())
     }
 
-    pub(crate) fn canonical_encode(&self, enc: &mut CanonicalEncoder) {
+    pub(crate) fn canonical_encode(&self, enc: &mut CanonicalEncoder) -> CoreResult<()> {
         enc.write_str(&self.schema);
         enc.write_str(&self.receipt_id);
         enc.write_digest(&self.candidate_sha256);
+        enc.write_str(self.candidate_git_sha.as_deref().unwrap_or(""));
         enc.write_u8(self.node.tag());
         enc.write_u8(self.status.tag());
         enc.write_u8(self.evidence_level.tag());
         enc.write_str(&self.model_family);
+        enc.write_str(self.profile.as_deref().unwrap_or(""));
+        enc.write_u8(self.release_scope.map_or(0xFF, ReleaseScope::tag));
+        match &self.package_root_digest {
+            Some(d) => {
+                enc.write_u8(1);
+                enc.write_digest(d);
+            }
+            None => enc.write_u8(0),
+        }
+        match &self.binding_id {
+            Some(d) => {
+                enc.write_u8(1);
+                enc.write_digest(d);
+            }
+            None => enc.write_u8(0),
+        }
+        match &self.plan_id {
+            Some(d) => {
+                enc.write_u8(1);
+                enc.write_digest(d);
+            }
+            None => enc.write_u8(0),
+        }
         enc.write_str(&self.hardware.target_id);
+        enc.write_str(&self.hardware.backend);
+        enc.write_str(&self.hardware.arch_tag);
+        enc.write_str(&self.hardware.device_name);
         enc.write_u64(self.hardware.queue_completions);
+        enc.write_bool(self.hardware.is_software_rasterizer);
+        enc.write_u64(self.hardware.memory_ceiling_bytes);
         enc.write_u64(self.cases.len() as u64);
+        for c in &self.cases {
+            enc.write_str(&c.case_id);
+            enc.write_str(&c.work_order);
+            enc.write_u8(c.status.tag());
+            enc.write_u8(c.expected_exit_code.unwrap_or(0xFF));
+            enc.write_u8(c.observed_exit_code.unwrap_or(0xFF));
+        }
+        match &self.quality_metrics {
+            Some(qm) => {
+                enc.write_u8(1);
+                for opt in [
+                    qm.kl_fp64,
+                    qm.rev_kl_fp64,
+                    qm.top1_acc,
+                    qm.top5_acc,
+                    qm.delta_nll,
+                    qm.delta_nll_ci95_ub,
+                    qm.acc_drop_ci95_ub_pp,
+                    qm.ppl_total,
+                    qm.code_exec_pass_rate,
+                    qm.code_exec_drop_pp,
+                ] {
+                    match opt {
+                        Some(v) => {
+                            enc.write_u8(1);
+                            enc.write_finite_f64(v)?;
+                        }
+                        None => enc.write_u8(0),
+                    }
+                }
+                enc.write_u64(qm.bootstrap_resamples.unwrap_or(0));
+                enc.write_u64(qm.domain_breakdown.len() as u64);
+                for (dom, m) in &qm.domain_breakdown {
+                    enc.write_str(dom);
+                    enc.write_finite_f64(m.kl_fp64)?;
+                    enc.write_finite_f64(m.top1_acc)?;
+                    enc.write_finite_f64(m.ppl)?;
+                }
+            }
+            None => enc.write_u8(0),
+        }
+        match &self.memory_ledger {
+            Some(ml) => {
+                enc.write_u8(1);
+                enc.write_u64(ml.predicted_peak_bytes);
+                enc.write_u64(ml.measured_peak_bytes);
+                enc.write_u64(ml.reserve_bytes);
+                enc.write_u64(ml.ceiling_bytes);
+                enc.write_bool(ml.within_tolerance);
+            }
+            None => enc.write_u8(0),
+        }
+        match &self.io_ledger {
+            Some(io) => {
+                enc.write_u8(1);
+                enc.write_u8(io.residency_mode.tag());
+                enc.write_u64(io.engram_page_bytes);
+                enc.write_u64(io.prefetched);
+                enc.write_u64(io.consumed);
+                enc.write_u64(io.wasted);
+                enc.write_u64(io.outstanding);
+                enc.write_u64(io.bad_pages_blocked);
+                enc.write_u64(io.bad_data_entered_kernel);
+            }
+            None => enc.write_u8(0),
+        }
+        enc.write_str(self.blocked_reason.as_deref().unwrap_or(""));
+        enc.write_u64(self.generated_at_unix);
+        Ok(())
     }
 }

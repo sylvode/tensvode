@@ -525,7 +525,9 @@ impl QuantHotSwapManager {
     }
 
     /// Acquires an [`ActiveSnapshotLease`] pinning the current active generation for a request in
-    /// `isolation_domain`, refusing cross-domain requests with `DomainMismatch` (exit 54).
+    /// `isolation_domain`, refusing cross-domain requests with `DomainMismatch` (exit 54) and
+    /// refusing quarantined active bindings (e.g. gen-0 circuit breaker with no fallback) with
+    /// `MerkleVerifyFailed` (exit 62).
     pub fn acquire_request_lease(&self, isolation_domain: &str) -> CoreResult<ActiveSnapshotLease> {
         let guard = self.read_lock()?;
         if guard.isolation_domain != isolation_domain {
@@ -535,6 +537,19 @@ impl QuantHotSwapManager {
                 format!(
                     "cross-tenant lease denied: requested `{isolation_domain}`, active domain `{}`",
                     guard.isolation_domain
+                ),
+            ));
+        }
+        if guard
+            .quarantined_bindings
+            .contains(&guard.active.snapshot.binding_id)
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::MerkleVerifyFailed,
+                "QuantHotSwapManager::acquire_request_lease",
+                format!(
+                    "active generation {} binding {} is quarantined by bad-page circuit breaker; refusing new leases",
+                    guard.active.snapshot.generation, guard.active.snapshot.binding_id
                 ),
             ));
         }

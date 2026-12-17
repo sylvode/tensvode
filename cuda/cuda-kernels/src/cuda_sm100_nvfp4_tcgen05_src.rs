@@ -23,7 +23,7 @@ typedef unsigned long long uint64_t;
 __device__ __forceinline__ float tv_sm100_fp8_e4m3_to_f32(uint8_t b) {
     uint32_t s = ((uint32_t)(b & 0x80u)) << 24u, e = (uint32_t)((b >> 3u) & 0x0Fu), m = (uint32_t)(b & 0x07u);
     if (e == 0u) { float v = (float)m * 0.001953125f; return (s != 0u) ? -v : v; }
-    if (e == 15u && m == 7u) return 0.0f;
+    if (e == 15u && m == 7u) return __uint_as_float(0x7FC00000u);
     return __uint_as_float(s | ((e + 120u) << 23u) | (m << 20u));
 }
 

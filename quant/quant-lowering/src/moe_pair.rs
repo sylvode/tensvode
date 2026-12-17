@@ -42,6 +42,35 @@ pub fn lower_heterogeneous_moe_pair(
     fallback: FallbackPolicy,
     cancel: &CancelToken,
 ) -> CoreResult<ParallelBranchBarrier> {
+    lower_heterogeneous_moe_pair_with_ledger(
+        region_id,
+        binding_table,
+        shared_node,
+        routed_nodes,
+        shared_caps,
+        routed_caps,
+        ceilings,
+        None,
+        fallback,
+        cancel,
+    )
+}
+
+/// Same as [`lower_heterogeneous_moe_pair`] while accumulating branch workspaces on top of an
+/// existing [`MemoryTimelineLedger`] (`A2-M7`).
+#[allow(clippy::too_many_arguments)]
+pub fn lower_heterogeneous_moe_pair_with_ledger(
+    region_id: impl Into<String>,
+    binding_table: &QuantBindingTable,
+    shared_node: &RegionOpNode,
+    routed_nodes: &[RegionOpNode],
+    shared_caps: &QuantCapabilitySnapshot,
+    routed_caps: &QuantCapabilitySnapshot,
+    ceilings: &[MemoryDomainCeiling],
+    base_ledger: Option<&MemoryTimelineLedger>,
+    fallback: FallbackPolicy,
+    cancel: &CancelToken,
+) -> CoreResult<ParallelBranchBarrier> {
     let ctx = "lower_heterogeneous_moe_pair";
     cancel.check(ctx)?;
     let region_id = region_id.into();
@@ -97,6 +126,14 @@ pub fn lower_heterogeneous_moe_pair(
         shared_prefill,
         shared_decode,
     )?;
+    if shared_decode.provider != shared_prefill.provider {
+        enforce_branch_device_event_support(
+            "shared_branch_decode",
+            shared_decode.provider,
+            shared_prefill,
+            shared_decode,
+        )?;
+    }
 
     let mut routed_variants = Vec::with_capacity(routed_nodes.len());
     let mut routed_node_ids = Vec::with_capacity(routed_nodes.len());
@@ -191,23 +228,59 @@ pub fn lower_heterogeneous_moe_pair(
         routed_prefill,
         routed_decode,
     )?;
+    if routed_decode.provider != routed_prefill.provider {
+        enforce_branch_device_event_support(
+            "routed_branch_decode",
+            routed_decode.provider,
+            routed_prefill,
+            routed_decode,
+        )?;
+    }
 
-    let shared_domain = resolve_memory_domain(
+    let shared_prefill_domain = resolve_memory_domain(
         &shared_node.output_port.device,
         shared_prefill.provider,
         ceilings,
     )?;
-    let routed_domain = resolve_memory_domain(
+    let shared_decode_domain = resolve_memory_domain(
+        &shared_node.output_port.device,
+        shared_decode.provider,
+        ceilings,
+    )?;
+    let routed_prefill_domain = resolve_memory_domain(
         &routed_nodes[0].output_port.device,
         routed_prefill.provider,
         ceilings,
     )?;
+    let routed_decode_domain = resolve_memory_domain(
+        &routed_nodes[0].output_port.device,
+        routed_decode.provider,
+        ceilings,
+    )?;
+    // Validate ALL routed_nodes (not only routed_nodes[0]) share consistent output device & domains (A2-M7).
+    for rnode in routed_nodes.iter().skip(1) {
+        if rnode.output_port.device != routed_nodes[0].output_port.device {
+            return Err(CoreError::quant(
+                QuantErrorCode::DomainMismatch,
+                ctx,
+                format!(
+                    "routed node `{}` output device `{}` differs from routed_nodes[0] `{}`",
+                    rnode.node_id, rnode.output_port.device, routed_nodes[0].output_port.device
+                ),
+            ));
+        }
+        let _ = resolve_memory_domain(&rnode.input_port.device, routed_prefill.provider, ceilings)?;
+        let _ =
+            resolve_memory_domain(&rnode.output_port.device, routed_prefill.provider, ceilings)?;
+        let _ = resolve_memory_domain(&rnode.input_port.device, routed_decode.provider, ceilings)?;
+        let _ = resolve_memory_domain(&rnode.output_port.device, routed_decode.provider, ceilings)?;
+    }
 
-    let mut ledger = MemoryTimelineLedger::new();
+    let mut ledger = base_ledger.cloned().unwrap_or_default();
     if shared_prefill.tile_workspace_bytes > 0 {
         ledger.add_allocation(MemoryAllocation {
             allocation_id: format!("moe_shared:{region_id}:prefill"),
-            domain: shared_domain.clone(),
+            domain: shared_prefill_domain.clone(),
             bytes: shared_prefill.tile_workspace_bytes,
             phases: vec![ExecutionPhase::PrefillPeak],
             shared_uma_physical_id: None,
@@ -217,7 +290,7 @@ pub fn lower_heterogeneous_moe_pair(
     if shared_decode.tile_workspace_bytes > 0 {
         ledger.add_allocation(MemoryAllocation {
             allocation_id: format!("moe_shared:{region_id}:decode"),
-            domain: shared_domain.clone(),
+            domain: shared_decode_domain.clone(),
             bytes: shared_decode.tile_workspace_bytes,
             phases: vec![ExecutionPhase::MultiSlotDecodePeak],
             shared_uma_physical_id: None,
@@ -227,7 +300,7 @@ pub fn lower_heterogeneous_moe_pair(
     if routed_prefill.tile_workspace_bytes > 0 {
         ledger.add_allocation(MemoryAllocation {
             allocation_id: format!("moe_routed:{region_id}:prefill"),
-            domain: routed_domain.clone(),
+            domain: routed_prefill_domain.clone(),
             bytes: routed_prefill.tile_workspace_bytes,
             phases: vec![ExecutionPhase::PrefillPeak],
             shared_uma_physical_id: None,
@@ -237,7 +310,7 @@ pub fn lower_heterogeneous_moe_pair(
     if routed_decode.tile_workspace_bytes > 0 {
         ledger.add_allocation(MemoryAllocation {
             allocation_id: format!("moe_routed:{region_id}:decode"),
-            domain: routed_domain.clone(),
+            domain: routed_decode_domain.clone(),
             bytes: routed_decode.tile_workspace_bytes,
             phases: vec![ExecutionPhase::MultiSlotDecodePeak],
             shared_uma_physical_id: None,
@@ -248,7 +321,9 @@ pub fn lower_heterogeneous_moe_pair(
     // Charge explicit transfer staging buffer if the two branches do not share a memory domain.
     let mut routed_bridges = Vec::new();
     let mut transfer_staging_bytes = 0_u64;
-    if shared_domain != routed_domain {
+    if shared_prefill_domain != routed_prefill_domain
+        || shared_decode_domain != routed_decode_domain
+    {
         let numel = checked_numel_u64(&shared_node.output_port.shape)?;
         let elem_bytes = shared_node.output_port.dtype.element_bytes() as u64;
         transfer_staging_bytes = numel.checked_mul(elem_bytes).ok_or_else(|| {
@@ -259,17 +334,26 @@ pub fn lower_heterogeneous_moe_pair(
             )
         })?;
         if transfer_staging_bytes > 0 {
-            ledger.add_allocation(MemoryAllocation {
-                allocation_id: format!("moe_transfer_staging:{region_id}"),
-                domain: routed_domain,
-                bytes: transfer_staging_bytes,
-                phases: vec![
-                    ExecutionPhase::PrefillPeak,
-                    ExecutionPhase::MultiSlotDecodePeak,
-                ],
-                shared_uma_physical_id: None,
-                role: "moe_cross_domain_reduce_staging".to_string(),
-            })?;
+            if shared_prefill_domain != routed_prefill_domain {
+                ledger.add_allocation(MemoryAllocation {
+                    allocation_id: format!("moe_transfer_staging:{region_id}:prefill"),
+                    domain: routed_prefill_domain,
+                    bytes: transfer_staging_bytes,
+                    phases: vec![ExecutionPhase::PrefillPeak],
+                    shared_uma_physical_id: None,
+                    role: "moe_cross_domain_reduce_staging".to_string(),
+                })?;
+            }
+            if shared_decode_domain != routed_decode_domain {
+                ledger.add_allocation(MemoryAllocation {
+                    allocation_id: format!("moe_transfer_staging:{region_id}:decode"),
+                    domain: routed_decode_domain,
+                    bytes: transfer_staging_bytes,
+                    phases: vec![ExecutionPhase::MultiSlotDecodePeak],
+                    shared_uma_physical_id: None,
+                    role: "moe_cross_domain_reduce_staging".to_string(),
+                })?;
+            }
             routed_bridges.push(BridgeStep {
                 bridge_id: format!("bridge:{region_id}:shared_to_routed_reduce"),
                 after_node: shared_node.node_id.clone(),

@@ -86,6 +86,7 @@ fn build_supernet_cli_fixture(supernet_dir: &Path) -> (AHandoffManifest, Vec<(St
         allowed_subnet_combinations: vec![combo_hi, combo_lo],
         unseen_combination_ids,
         data_roles,
+        surgery_map: BTreeMap::new(),
     };
     let ids = vec![
         ("blk.0.w".to_owned(), v0_hi),

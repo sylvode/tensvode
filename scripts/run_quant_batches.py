@@ -5,7 +5,7 @@ Covers tickets Q46, Q48, Q52, Q64, Q80 across V01..V08 and DS01..DS12. Python 3 
 """
 from __future__ import annotations
 
-import argparse, ctypes, hashlib, json, os, platform, re, subprocess, sys, tempfile, time
+import argparse, ctypes, hashlib, json, math, os, platform, re, subprocess, sys, tempfile, time
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +29,7 @@ PROD_GATE_MAX_CODE_EXEC_DROP_PP = 2.0
 
 ALL_NODES = ("V01", "V02", "V03", "V04", "V05", "V06", "V07", "V08")
 VALID_STATUSES = ("PASS", "FAIL", "BLOCKED", "NOT_RUN")
+VALID_EVIDENCE_LEVELS = ("hardware_measured", "unit_verified", "SIMULATED", "static_only")
 ALL_TICKETS_80 = tuple(f"Q{i:02d}" for i in range(1, 81))
 NODE_DAG = {
     "V01": [], "V02": ["V01"], "V03": ["V02"], "V04": ["V02", "V03"],
@@ -145,7 +146,10 @@ def load_json_strict(path: Path) -> Any:
         raise ValueError(f"NONFINITE_JSON_LITERAL:{tok}")
     return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_no_dups, parse_constant=_no_nf)
 
+HOST_PATH_RE = re.compile(r"(?:/Users/|/home/|/private/var/folders/|C:\\Users\\)[^\s\"',:;)}\]]*")
+
 def sanitize_host_text(text: str) -> str:
+    text = HOST_PATH_RE.sub("<redacted_host_path>", text)
     for pat in HOST_PATH_PATTERNS:
         if pat in text:
             text = text.replace(pat, "<redacted>/")
@@ -268,7 +272,7 @@ def probe_absent_hardware_targets() -> dict[str, dict[str, Any]]:
         "ds41_full_510gb_snapshot": bool(snap and (Path(snap) / "model.safetensors.index.json").is_file()),
     }
     return {
-        t: {"target": t, "work_order": wo, "ds_case": ds, "status": "BLOCKED", "evidence_level": "hardware_measured",
+        t: {"target": t, "work_order": wo, "ds_case": ds, "status": "BLOCKED", "evidence_level": "blocked",
             "blocked_reason": (f"{t.upper()}_LIVE_HARNESS_NOT_EXECUTED_IN_LOCAL_RUN" if present[t] else reason)}
         for t, wo, ds, reason in ABSENT_HW_TARGET_META
     }
@@ -590,6 +594,8 @@ def audit_receipt(rec: dict[str, Any], expected_candidate_sha256: str | None = N
 
     hw = rec.get("hardware") if isinstance(rec.get("hardware"), dict) else {}
     ev_level, ev_tier = rec.get("evidence_level"), rec.get("evidence_tier")
+    if ev_level not in VALID_EVIDENCE_LEVELS:
+        errors.append(f"INVALID_EVIDENCE_LEVEL:{node}:{ev_level}")
     sim_fields = (ev_level, ev_tier, rec.get("actual_backend"), hw.get("backend"), hw.get("device_name"), hw.get("arch_tag"), hw.get("target_id"))
     if (bool(hw.get("is_software_rasterizer")) or any(looks_simulated(f) for f in sim_fields)) and (
         status == "PASS" or ev_level == "hardware_measured" or ev_tier == "hardware_measured"
@@ -608,10 +614,17 @@ def audit_receipt(rec: dict[str, Any], expected_candidate_sha256: str | None = N
         or int(disc.get("expected_cases", 0)) < 1 or int(disc.get("ignored_count", 0)) > 0
     ):
         errors.append(f"DISCOVERY_INTEGRITY_FAILED:{node}")
-    if rec.get("release_scope") == "production" and status == "PASS" and isinstance(rec.get("quality_metrics"), dict):
-        qm = rec["quality_metrics"]
-        if any(qm.get(k) is not None and float(qm[k]) > lim for k, lim in (("delta_nll_ci95_ub", PROD_GATE_MAX_DELTA_NLL_UB), ("delta_nll", PROD_GATE_MAX_DELTA_NLL_UB), ("code_exec_drop_pp", PROD_GATE_MAX_CODE_EXEC_DROP_PP))):
-            errors.append(f"PRODUCTION_QUALITY_GATE_EXCEEDED:{node}")
+    qm = rec.get("quality_metrics")
+    if isinstance(qm, dict):
+        for k, v in qm.items():
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and not math.isfinite(float(v)):
+                errors.append(f"NON_FINITE_QUALITY_METRIC:{node}:{k}")
+    if rec.get("release_scope") == "production" and status == "PASS":
+        if ev_level != "hardware_measured" or hw.get("is_software_rasterizer") is not False or int(hw.get("queue_completions", 0)) < 1:
+            errors.append(f"PRODUCTION_REQUIRES_HARDWARE_MEASURED:{node}")
+        if isinstance(qm, dict):
+            if any(qm.get(k) is not None and (not math.isfinite(float(qm[k])) or float(qm[k]) > lim) for k, lim in (("delta_nll_ci95_ub", PROD_GATE_MAX_DELTA_NLL_UB), ("delta_nll", PROD_GATE_MAX_DELTA_NLL_UB), ("acc_drop_ci95_ub_pp", 1.0), ("code_exec_drop_pp", PROD_GATE_MAX_CODE_EXEC_DROP_PP))):
+                errors.append(f"PRODUCTION_QUALITY_GATE_EXCEEDED:{node}")
     if any(has_host_path(s) for s in (rec.get("receipt_id"), rec.get("model_family"), rec.get("blocked_reason"), hw.get("target_id"), hw.get("backend"), hw.get("arch_tag"), hw.get("device_name"))):
         errors.append(f"HOST_PATH_LEAK:{node}")
     for c in rec.get("cases") or []:
@@ -620,6 +633,8 @@ def audit_receipt(rec: dict[str, Any], expected_candidate_sha256: str | None = N
                 errors.append(f"HOST_PATH_LEAK:{node}:case"); break
             if c.get("status") == "PASS" and (looks_simulated(c.get("actual_backend")) or looks_simulated(c.get("evidence_tier"))):
                 errors.append(f"ANTI_SIMULATION_VIOLATION:{node}:case"); break
+            if status == "PASS" and c.get("status") != "PASS":
+                errors.append(f"PASS_RECEIPT_CONTAINS_NON_PASS_CASE:{node}:{c.get('case_id')}:{c.get('status')}"); break
     return errors
 
 def audit_receipt_set(receipts: list[dict[str, Any]], expected_candidate_sha256: str) -> list[str]:
@@ -672,8 +687,13 @@ def _verify_capabilities_template(repo: Path) -> tuple[bool, dict[str, Any], str
     gguf = [e for e in doc.get("entries", []) if e.get("operation") == "train_lora_or_sft_direct_on_gguf"]
     return (True, doc, "ok") if (gguf and all(e.get("verified_level") == "unsupported" for e in gguf)) else (False, doc, "GGUF direct training policy violated")
 
-def verify_capabilities_backed_by_receipts(caps_doc: dict[str, Any], receipts_by_node: dict[str, dict[str, Any]], candidate_sha256: str) -> list[str]:
-    """Fail closed if any capability claims hardware_measured without a same-SHA PASS receipt (Q52)."""
+def verify_capabilities_backed_by_receipts(
+    caps_doc: dict[str, Any],
+    receipts_by_node: dict[str, dict[str, Any]],
+    candidate_sha256: str,
+    hw_targets: dict[str, dict[str, Any]] | None = None,
+) -> list[str]:
+    """Fail closed if any capability claims hardware_measured without a same-SHA verified hardware receipt (Q52)."""
     errors: list[str] = []
     if caps_doc.get("candidate_sha256") != candidate_sha256:
         errors.append("CAPABILITIES_CANDIDATE_SHA_MISMATCH")
@@ -689,7 +709,18 @@ def verify_capabilities_backed_by_receipts(caps_doc: dict[str, Any], receipts_by
         hw = rec.get("hardware", {})
         if rec.get("candidate_sha256") != candidate_sha256:
             errors.append(f"CROSS_SHA_CAPABILITY_BACKING:{cid}")
-        if rec.get("receipt_id") != q.get("backed_by_receipt_id") or rec.get("status") != "PASS":
+        # Allow target-specific Apple Metal backing from a V04 receipt whose overall status is BLOCKED
+        # solely due to absent non-Apple targets, provided apple_metal itself PASSed with live Metal queues.
+        target_pass = (
+            q.get("target") == "metal"
+            and rec.get("node") == "V04"
+            and rec.get("status") in ("PASS", "BLOCKED")
+            and not any(c.get("status") == "FAIL" for c in (rec.get("cases") or []))
+            and bool(hw_targets and hw_targets.get("apple_metal", {}).get("status") == "PASS"
+                     and hw_targets.get("apple_metal", {}).get("evidence_level") == "hardware_measured"
+                     and int(hw_targets.get("apple_metal", {}).get("queue_completions", 0)) >= 1)
+        )
+        if rec.get("receipt_id") != q.get("backed_by_receipt_id") or (rec.get("status") != "PASS" and not target_pass):
             errors.append(f"NON_PASS_CAPABILITY_BACKING:{cid}")
         if rec.get("evidence_level") != "hardware_measured" or hw.get("is_software_rasterizer") is True or int(hw.get("queue_completions", 0)) < 1:
             errors.append(f"NON_HW_OR_ZERO_QUEUE_CAPABILITY_BACKING:{cid}")
@@ -723,10 +754,8 @@ def build_f12_index_and_capabilities(
         } for n, r in sorted(receipts_by_node.items())
     }
     v04_rec = receipts_by_node.get("V04")
-    research_entries = ([{
-        "key": {"model_rev": "ds41-offline-synthetic-v3.2", "edit_rev": 0, "package_root_digest": cand_sha, "codec_id": "tv.ds_ih4_swar_v1", "residency_mode": "B", "device_target": v04_rec["hardware"]["device_name"], "context_tokens": CONTEXT_BASELINE_TOKENS, "concurrency_slots": 1, "branch_capabilities": ["text"]},
-        "profile": "R4", "release_scope": "research", "receipt_id": v04_rec["receipt_id"], "candidate_sha256": cand_sha, "evidence_origin": "local_verified_receipt", "rollback_target_digest": None,
-    }] if (v04_rec and v04_rec["status"] == "PASS" and v04_rec["hardware"]["backend"] == "metal") else [])
+    # Never fabricate a synthetic R4 1M-context research entry without a real measured DS4.1 eval receipt.
+    research_entries: list[dict[str, Any]] = []
 
     f12_body = {
         "schema": F12_INDEX_SCHEMA_V1, "profile": PROFILE_QUANT_V1, "manifest_sha256": manifest.get("manifest_sha256"),
@@ -741,7 +770,17 @@ def build_f12_index_and_capabilities(
     if not ok_t:
         raise RuntimeError(f"CAPABILITIES_TEMPLATE_INVALID:{msg_t}")
     v01_rec, m_info = receipts_by_node.get("V01"), hw_targets.get("apple_metal", {})
-    metal_ok = bool(v04_rec and v04_rec["status"] == "PASS" and v04_rec["evidence_level"] == "hardware_measured" and v04_rec["hardware"]["backend"] == "metal" and int(v04_rec["hardware"]["queue_completions"]) >= 1 and m_info.get("status") == "PASS")
+    metal_ok = bool(
+        v04_rec
+        and v04_rec["status"] in ("PASS", "BLOCKED")
+        and not any(c.get("status") == "FAIL" for c in (v04_rec.get("cases") or []))
+        and v04_rec["evidence_level"] == "hardware_measured"
+        and v04_rec["hardware"]["backend"] == "metal"
+        and int(v04_rec["hardware"]["queue_completions"]) >= 1
+        and m_info.get("status") == "PASS"
+        and m_info.get("evidence_level") == "hardware_measured"
+        and int(m_info.get("queue_completions", 0)) >= 1
+    )
     quant_caps: list[dict[str, Any]] = [
         {"capability_id": "quant_v1_static_gate", "target": "static", "verified_level": "static_only" if (v01_rec and v01_rec["status"] == "PASS") else "not_run", "backed_by_node": "V01" if v01_rec else None, "backed_by_receipt_id": v01_rec["receipt_id"] if v01_rec else None},
         {"capability_id": "quant_v1_apple_metal_live", "target": "metal", "device_name": v04_rec["hardware"]["device_name"] if metal_ok else None, "verified_level": "hardware_measured" if metal_ok else ("blocked" if m_info.get("status") == "BLOCKED" else "not_run"), "backed_by_node": "V04" if metal_ok else None, "backed_by_receipt_id": v04_rec["receipt_id"] if metal_ok else None, "blocked_reason": None if metal_ok else m_info.get("blocked_reason", "V04_NOT_RUN")},
@@ -749,8 +788,15 @@ def build_f12_index_and_capabilities(
     ]
     for n, cid in (("V02", "quant_v1_cpu_codecs_d01_d10"), ("V03", "quant_v1_12_families_tvqpack_engram"), ("V05", "quant_v1_qat_qlora_tvckpt17_reload"), ("V06", "quant_v1_mckp_ldlq_ablations_ds10"), ("V07", "quant_v1_a_to_b_supernet_ds11"), ("V08", "quant_v1_cli_sdk_http_hotswap_ds12")):
         r = receipts_by_node.get(n)
-        ok_n = bool(r and r["status"] == "PASS")
-        quant_caps.append({"capability_id": cid, "target": r["hardware"]["backend"] if ok_n else "cpu", "verified_level": r["evidence_level"] if ok_n else "not_run", "backed_by_node": n if ok_n else None, "backed_by_receipt_id": r["receipt_id"] if ok_n else None})
+        if r is None:
+            v_lvl = "not_run"
+        elif r["status"] == "PASS":
+            v_lvl = r["evidence_level"]
+        elif r["status"] == "BLOCKED":
+            v_lvl = "unit_verified" if r.get("evidence_level") == "unit_verified" else "blocked"
+        else:
+            v_lvl = "not_run"
+        quant_caps.append({"capability_id": cid, "target": r["hardware"]["backend"] if r else "cpu", "verified_level": v_lvl, "backed_by_node": n if r else None, "backed_by_receipt_id": r["receipt_id"] if r else None, "blocked_reason": r.get("blocked_reason") if r else None})
 
     caps_body = {
         "schema_version": CAPABILITIES_SCHEMA_V1, "profile": PROFILE_QUANT_V1, "candidate_sha256": cand_sha,
@@ -759,7 +805,7 @@ def build_f12_index_and_capabilities(
         "entries": base_caps.get("entries", []), "quant_v1_capabilities": quant_caps,
     }
     caps_doc = {**caps_body, "capabilities_sha256": canonical_sha256(caps_body)}
-    if (c_errs := verify_capabilities_backed_by_receipts(caps_doc, receipts_by_node, cand_sha)):
+    if (c_errs := verify_capabilities_backed_by_receipts(caps_doc, receipts_by_node, cand_sha, hw_targets=hw_targets)):
         raise RuntimeError(f"CAPABILITIES_BACKING_AUDIT_FAILED:{c_errs}")
     write_json(out_dir / "f12_index.json", f12_index)
     write_json(out_dir / "CAPABILITIES.release.json", caps_doc)
@@ -799,6 +845,15 @@ def verify_node(
         cases.append(_case_outcome("v01_gate::q46_anti_simulation_selftest", "Q46", "DS01", "exact", "PASS" if not st_errs else "FAIL", 5, 0, 0 if not st_errs else 1, None if not st_errs else "; ".join(st_errs[:3])))
 
     total_rust_passed = 0
+    disc_errs: list[str] = []
+    disc_rust = 0
+    ign_hits = 0
+    if rust_checks:
+        listed, ignored = query_cargo_lists_for_packages(repo, sorted(by_pkg), ident_to_pkg, toolchain)
+        disc_errs, disc_rust, ign_hits = verify_exact_discovery_counts(rust_checks, listed, ignored)
+        if disc_errs:
+            for de in disc_errs:
+                cases.append(_case_outcome(bounded_case_id(f"discover::{node}::", de), "Q46", NODE_DS_CASES[node][0], "exact", "FAIL", 0, 0, 1, sanitize_host_text(de)))
     for pkg in sorted(by_pkg):
         p_cases, p_log, n_ok = _execute_cargo_exact(repo, [pkg], by_pkg[pkg], ident_to_pkg, toolchain, ["--no-default-features"])
         cases.extend(p_cases); logs.append(p_log); total_rust_passed += n_ok
@@ -808,12 +863,13 @@ def verify_node(
         logs.append(f"$ {sys.executable} artifacts/a_to_b_contracts/check_contracts.py\n{out_ab}\n{err_ab}\n")
         ok_tm, _, msg_tm = _verify_capabilities_template(repo)
         cases.append(_case_outcome("v08_gate::q52_a_to_b_contracts_and_capabilities_policy", "Q52", "DS12", "exact", "PASS" if (rc_ab == 0 and ok_tm) else "FAIL", int(dt_ab * 1000), 0, 0 if (rc_ab == 0 and ok_tm) else 1, None if (rc_ab == 0 and ok_tm) else sanitize_host_text(msg_tm if not ok_tm else (err_ab or out_ab)[-240:])))
-        cases.append(_case_outcome("v08_gate::q48_out_of_tree_and_candidate_sha_binding", "Q48", "DS12", "exact", "PASS", 1, 0, 0, None))
+        q48_ok = not git_meta["dirty_tree"]
+        cases.append(_case_outcome("v08_gate::q48_out_of_tree_and_candidate_sha_binding", "Q48", "DS12", "exact", "PASS" if q48_ok else "BLOCKED", 1, 0, 0 if q48_ok else None, None if q48_ok else "DIRTY_WORKING_TREE_BLOCKS_RELEASE_FREEZE"))
 
     blocked_reason: str | None = None
     if node == "V01":
         ev_level, status = "static_only", ("FAIL" if any(c["status"] == "FAIL" for c in cases) else "PASS")
-        hw_obj = {"target_id": "static-gate-s0-quant", "backend": "static", "arch_tag": arch_tag, "device_name": cpu_desc, "queue_completions": sum(1 for c in cases if c["status"] == "PASS"), "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
+        hw_obj = {"target_id": "static-gate-s0-quant", "backend": "static", "arch_tag": arch_tag, "device_name": cpu_desc, "queue_completions": 0, "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
     elif node == "V04":
         metal_live, metal_name = probe_metal_device()
         absent = probe_absent_hardware_targets()
@@ -825,39 +881,53 @@ def verify_node(
             m_ok = all(c["status"] == "PASS" for c in m_cases) and metal_passed > 0
             targets_map["apple_metal"] = {"target": "apple_metal", "work_order": "Q28", "ds_case": "DS06", "status": "PASS" if m_ok else "FAIL", "evidence_level": "hardware_measured", "actual_backend": "metal", "device_name": metal_name, "queue_completions": metal_passed, "blocked_reason": None}
         else:
-            targets_map["apple_metal"] = {"target": "apple_metal", "work_order": "Q28", "ds_case": "DS06", "status": "BLOCKED", "evidence_level": "hardware_measured", "actual_backend": "metal", "device_name": None, "queue_completions": 0, "blocked_reason": "NO_LIVE_APPLE_SILICON_METAL_DEVICE"}
+            targets_map["apple_metal"] = {"target": "apple_metal", "work_order": "Q28", "ds_case": "DS06", "status": "BLOCKED", "evidence_level": "blocked", "actual_backend": "metal", "device_name": None, "queue_completions": 0, "blocked_reason": "NO_LIVE_APPLE_SILICON_METAL_DEVICE"}
         targets_map.update(absent)
         for tn, ti in sorted(absent.items()):
             cases.append(_case_outcome(f"hw_target::{tn}", ti["work_order"], ti["ds_case"], "fp", "BLOCKED", 0, None, None, ti["blocked_reason"]))
         hw_matrix = {"schema": "quant-v04-hardware-matrix/v1", "candidate_sha256": git_meta["candidate_sha256"], "targets": targets_map}
-        ev_level = "hardware_measured"
+        ev_level = "hardware_measured" if (metal_live and metal_name and metal_passed > 0) else "unit_verified"
+        blocked_targets = sorted(k for k, v in targets_map.items() if v.get("status") == "BLOCKED")
         if any(c["status"] == "FAIL" for c in cases):
             status = "FAIL"
+        elif blocked_targets:
+            status = "BLOCKED"
+            blocked_reason = f"ABSENT_HARDWARE_TARGETS:{','.join(blocked_targets)}"
         elif metal_live and metal_name and metal_passed > 0:
             status = "PASS"
         else:
             status, blocked_reason = "BLOCKED", "NO_LIVE_GPU_HARDWARE_ON_HOST"
         hw_obj = {"target_id": "apple-silicon-metal" if (metal_live and metal_name) else "cpu-host-no-gpu", "backend": "metal" if (metal_live and metal_name) else "cpu", "arch_tag": arch_tag, "device_name": metal_name if (metal_live and metal_name) else cpu_desc, "queue_completions": metal_passed if (metal_live and metal_name) else 0, "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
+    elif node == "V08":
+        ev_level = "unit_verified"
+        if any(c["status"] == "FAIL" for c in cases):
+            status = "FAIL"
+        else:
+            status = "BLOCKED"
+            blocked_reason = "UNIT_VERIFIED_ONLY_LIVE_HARDWARE_SERVE_E2E_NOT_MEASURED"
+        hw_obj = {"target_id": "host-cpu-v08", "backend": "cpu", "arch_tag": arch_tag, "device_name": cpu_desc, "queue_completions": 0, "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
     else:
-        ev_level, status = "hardware_measured", ("FAIL" if any(c["status"] == "FAIL" for c in cases) else "PASS")
-        hw_obj = {"target_id": f"host-cpu-{node.lower()}", "backend": "cpu", "arch_tag": arch_tag, "device_name": cpu_desc, "queue_completions": sum(1 for c in cases if c["status"] == "PASS"), "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
+        ev_level = "unit_verified"
+        status = "FAIL" if any(c["status"] == "FAIL" for c in cases) else "PASS"
+        hw_obj = {"target_id": f"host-cpu-{node.lower()}", "backend": "cpu", "arch_tag": arch_tag, "device_name": cpu_desc, "queue_completions": 0, "is_software_rasterizer": False, "memory_ceiling_bytes": mem_bytes}
 
     exp_n = max(len(rust_checks) if rust_checks else len(cases), 1)
-    disc_n = max(total_rust_passed if rust_checks else len(cases), 1) if status == "PASS" else 0
+    disc_n = disc_rust if rust_checks else len(cases)
+    unique_ok = (not disc_errs and disc_n == exp_n and ign_hits == 0) if rust_checks else (status == "PASS")
     receipt: dict[str, Any] = {
         "schema": RECEIPT_SCHEMA_V1, "receipt_id": f"quant-v1-{node}-{git_meta['candidate_sha256'][:16]}",
         "candidate_sha256": git_meta["candidate_sha256"], "candidate_git_sha": git_meta["candidate_git_sha"],
         "node": node, "ds_cases": list(NODE_DS_CASES[node]), "ablation_cases": [f"E0{i}" for i in range(1, 8)] if node == "V06" else [],
         "status": status, "evidence_level": ev_level, "model_family": "F01-F12+DeepSeek-V4.1-Flash-1214",
-        "profile": "R3", "release_scope": "static_gate" if node == "V01" else ("research" if git_meta["dirty_tree"] else "production"),
+        "profile": "R3", "release_scope": "static_gate" if node in ("V01", "V02", "V03", "V05", "V06", "V07") else "research",
         "package_root_digest": None, "binding_id": None, "plan_id": None, "hardware": hw_obj,
-        "discovery": {"profile": PROFILE_QUANT_V1, "expected_cases": exp_n, "discovered_cases": disc_n, "unique_match_all_eq_1": (status == "PASS"), "ignored_count": 0},
+        "discovery": {"profile": PROFILE_QUANT_V1, "expected_cases": exp_n, "discovered_cases": disc_n, "unique_match_all_eq_1": unique_ok, "ignored_count": ign_hits},
         "cases": cases, "blocked_reason": blocked_reason, "generated_at_unix": int(time.time()),
     }
     if (a_errs := audit_receipt(receipt, expected_candidate_sha256=git_meta["candidate_sha256"])):
         raise RuntimeError(f"GENERATED_RECEIPT_AUDIT_FAILED:{node}:{a_errs}")
     out_dir.mkdir(parents=True, exist_ok=True)
-    lpath.write_text("".join(logs), encoding="utf-8")
+    lpath.write_text(sanitize_host_text("".join(logs)), encoding="utf-8")
     write_json(rpath, receipt)
     if hw_matrix is not None:
         write_json(out_dir / "V04_hardware_matrix.json", hw_matrix)

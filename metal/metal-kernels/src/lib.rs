@@ -283,16 +283,20 @@ kernel void tv_msl_q8_0_dequant_gemv(
     constant uint2& dims [[buffer(3)]],
     uint row [[thread_position_in_grid]])
 {
-    uint blocks = dims.y / 32;
+    if (row >= dims.x) {
+        return;
+    }
+    uint blocks = dims.y >> 5u;
     float acc = 0.0f;
-    for (uint b = 0; b < blocks; ++b) {
-        device const uchar* blk = WQ8 + (row * blocks + b) * 36;
-        float scale = *reinterpret_cast<device const float*>(blk);
+    for (uint b = 0u; b < blocks; ++b) {
+        device const uchar* blk = WQ8 + (ulong(row) * ulong(blocks) + ulong(b)) * 34ul;
+        ushort d_bits = ushort(blk[0]) | (ushort(blk[1]) << 8u);
+        float scale = float(as_type<half>(d_bits));
         float sub = 0.0f;
-        for (uint i = 0; i < 32; ++i) {
-            sub += float(as_type<char>(blk[4 + i])) * X[b * 32 + i];
+        for (uint i = 0u; i < 32u; ++i) {
+            sub = fma(float(as_type<char>(blk[2u + i])), X[b * 32u + i], sub);
         }
-        acc += scale * sub;
+        acc = fma(scale, sub, acc);
     }
     Y[row] = acc;
 }
@@ -538,5 +542,21 @@ mod tests {
         assert!(hit2);
         assert_eq!(pso.thread_execution_width, 32);
         assert_eq!(cache.cached_count(), 1);
+
+        // Verify canonical 34B FP16-scale Q8_0 MSL kernel (A4-C4: never legacy 36B FP32-scale).
+        let q8_spec = builtin_msl_kernels()
+            .iter()
+            .find(|s| s.entry_point == "tv_msl_q8_0_dequant_gemv")
+            .unwrap();
+        assert!(q8_spec.msl_source.contains("* 34ul"));
+        assert!(q8_spec.msl_source.contains("as_type<half>"));
+        assert!(q8_spec.msl_source.contains("if (row >= dims.x)"));
+        assert!(!q8_spec.msl_source.contains("* 36"));
+        #[cfg(all(target_os = "macos", feature = "metal"))]
+        {
+            let max_tg =
+                compile_msl_library_via_objc2(q8_spec.msl_source, q8_spec.entry_point).unwrap();
+            assert!(max_tg >= 128);
+        }
     }
 }

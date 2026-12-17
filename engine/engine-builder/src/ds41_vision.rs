@@ -167,7 +167,7 @@ pub struct Ds41EncodedVisionSpan {
     pub engram_mask: Vec<bool>,
 }
 
-/// DeepSeek-V4.1 ViT + Biased Aligner + Separator encoder (`Q77`, `DS.3` #7).
+/// DeepSeek-V4.1 ViT + post-ViT `vision.norm` + Biased Aligner + Separator encoder (`Q77`, `DS.3` #7).
 #[derive(Clone, Debug)]
 pub struct Ds41VisionEncoder {
     pub config: Ds41VisionConfig,
@@ -175,6 +175,8 @@ pub struct Ds41VisionEncoder {
     pub patch_proj_w: Vec<f32>,
     pub patch_proj_b: Vec<f32>,
     pub layers: Vec<Ds41VitLayerWeights>,
+    /// Final post-ViT `vision.norm.weight` (`[vit_hidden]`, `A3-M3`) applied before `3x3` Aligner folding.
+    pub post_vit_norm_w: Vec<f32>,
     pub aligner: Ds41AlignerWeights,
     pub separators: Ds41VisionSeparators,
 }
@@ -244,6 +246,7 @@ impl Ds41VisionEncoder {
             patch_proj_w: fill(vh * patch_in, 901),
             patch_proj_b: fill(vh, 902),
             layers,
+            post_vit_norm_w: vec![1.0_f32; vh],
             aligner: Ds41AlignerWeights {
                 w1: fill(lh * ain, 903),
                 w1_bias: fill(lh, 904),
@@ -404,6 +407,17 @@ impl Ds41VisionEncoder {
                 next_patches.push(h_out);
             }
             patches = next_patches;
+        }
+
+        // 2b. Apply final `vision.norm.weight` (`[vit_hidden]`) to all ViT patches before 3x3 folding (`A3-M3`).
+        for patch in &mut patches {
+            let normed = layer_norm_unit(patch);
+            for (dst, (&nv, &w)) in patch
+                .iter_mut()
+                .zip(normed.iter().zip(self.post_vit_norm_w.iter()))
+            {
+                *dst = nv * w;
+            }
         }
 
         // 3. Biased 3x3 Aligner (`9*vh -> lh -> GELU -> lh`, with `w1_bias` & `w2_bias`) +

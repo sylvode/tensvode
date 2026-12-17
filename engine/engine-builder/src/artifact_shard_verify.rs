@@ -16,15 +16,12 @@ use tensvode_loader_gguf::{
     ShardedGgufReader,
 };
 use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256_file};
-use tensvode_loader_safetensors::ParsedSafeTensors;
+use tensvode_loader_safetensors::StreamingSafeTensorsHeader;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_config::loop_models::GenericModelFamily;
 use tensvode_model_ir::{ComposeFamilyId, full_tokenizer_sha256, sha256_hex};
 
 use super::{BoundShardInfo, BoundTensorRecord};
-
-const MAX_FULL_BUFFER_SAFETENSORS_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_SAFETENSORS_HEADER_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed fields from HuggingFace `config.json`, resolving nested `llm_config` (Nemotron-H /
 /// Comet) and `text_config` faithfully.
@@ -89,8 +86,8 @@ pub(crate) fn parse_hf_config_fields(doc: &DocValue) -> ParsedHfConfigFields {
         ComposeFamilyId::ExternalOpaque("nemotron_h".to_string())
     } else {
         match model_type.as_str() {
-            "deepseek_v41" | "deepseek_v41_text" => {
-                ComposeFamilyId::ExternalOpaque("deepseek_v41".to_string())
+            "deepseek_v41" | "deepseek_v41_text" | "deepseek_v41_flash" => {
+                ComposeFamilyId::DeepSeekV41Flash
             }
             "deepseek_v3" => ComposeFamilyId::DeepSeekMla,
             "modernbert" => ComposeFamilyId::ModernBert,
@@ -195,7 +192,7 @@ pub(super) fn extract_gguf_real_tokenizer_digest(
     Ok((None, None))
 }
 
-pub(super) fn extract_hf_real_tokenizer_digest(
+pub(crate) fn extract_hf_real_tokenizer_digest(
     dir: &Path,
 ) -> CoreResult<(Option<String>, Option<usize>)> {
     let tok_path = dir.join("tokenizer.json");
@@ -210,7 +207,7 @@ pub(super) fn extract_hf_real_tokenizer_digest(
     Ok((Some(digest), Some(vocab_size)))
 }
 
-pub(super) fn extract_hf_chat_template_digest(dir: &Path) -> CoreResult<Option<String>> {
+pub(crate) fn extract_hf_chat_template_digest(dir: &Path) -> CoreResult<Option<String>> {
     let jinja = dir.join("chat_template.jinja");
     if jinja.is_file() {
         let bytes = fs::read(&jinja)
@@ -324,6 +321,7 @@ pub(super) fn verify_hf_required_weights(
         "transformer.wte.weight",
         "embeddings.word_embeddings.weight",
         "embed_tokens.weight",
+        "embed.weight",
     ];
     let embed = embed_candidates
         .iter()
@@ -404,185 +402,41 @@ pub(super) fn validate_safetensors_shard_strict(
             "SafeTensors shard shorter than 8-byte header prefix",
         ));
     }
-    if file_len <= MAX_FULL_BUFFER_SAFETENSORS_BYTES {
-        let raw = fs::read(path)
-            .map_err(|e| CoreError::IoError(format!("read safetensors {}: {e}", path.display())))?;
-        let parsed = ParsedSafeTensors::parse_and_validate(&raw)?;
-        let data_base =
-            8_u64
-                .checked_add(parsed.header_len as u64)
-                .ok_or(CoreError::ArtifactCorrupted(
-                    "SafeTensors data_base overflow",
-                ))?;
-        let mut out = Vec::with_capacity(parsed.entries.len());
-        for ent in parsed.entries.values() {
-            let file_offset = data_base.checked_add(ent.data_start as u64).ok_or(
-                CoreError::ArtifactCorrupted("SafeTensors file_offset overflow"),
-            )?;
-            let byte_len = (ent.data_end - ent.data_start) as u64;
-            let end_off = file_offset
-                .checked_add(byte_len)
-                .ok_or(CoreError::ArtifactCorrupted("SafeTensors end_off overflow"))?;
-            if end_off > file_len {
-                return Err(CoreError::ArtifactCorrupted(
-                    "SafeTensors tensor span exceeds shard EOF",
-                ));
-            }
-            out.push(ParsedStEntry {
-                name: ent.name.clone(),
-                dtype: ent.dtype,
-                dims: ent.shape.as_slice().to_vec(),
-                file_offset,
-                byte_len,
-            });
-        }
-        return Ok(out);
-    }
-
+    // Always use the D10 streaming header parser for ALL shard sizes (supports `F8_E8M0`,
+    // duplicate-key rejection, u64 overflow-safe offsets, zero-hole contiguity, and O(header) RAM, A3-C3).
     let mut f = File::open(path)
         .map_err(|e| CoreError::IoError(format!("open safetensors {}: {e}", path.display())))?;
-    let mut len_buf = [0_u8; 8];
-    f.read_exact(&mut len_buf)
-        .map_err(|_| CoreError::ArtifactCorrupted("failed reading SafeTensors header length"))?;
-    let hdr_len_u64 = u64::from_le_bytes(len_buf);
-    let hdr_len = usize::try_from(hdr_len_u64)
-        .map_err(|_| CoreError::ArtifactCorrupted("SafeTensors header length overflow"))?;
-    if hdr_len == 0 || hdr_len > MAX_SAFETENSORS_HEADER_BYTES {
-        return Err(CoreError::ArtifactCorrupted(
-            "SafeTensors header length zero or exceeds 16 MiB",
-        ));
-    }
-    let data_base = 8_u64
-        .checked_add(hdr_len_u64)
-        .ok_or(CoreError::ArtifactCorrupted(
-            "SafeTensors data_base overflow",
-        ))?;
-    if data_base > file_len {
-        return Err(CoreError::ArtifactCorrupted(
-            "SafeTensors header extends past shard EOF",
-        ));
-    }
-    let mut hdr_bytes = vec![0_u8; hdr_len];
-    f.read_exact(&mut hdr_bytes)
-        .map_err(|_| CoreError::ArtifactCorrupted("truncated SafeTensors header"))?;
-    let hdr_str = std::str::from_utf8(&hdr_bytes)
-        .map_err(|_| CoreError::ArtifactCorrupted("non-UTF-8 SafeTensors header"))?;
-    let doc = parse_json_doc(hdr_str)?;
-    let table = doc.as_table().ok_or(CoreError::ArtifactCorrupted(
-        "SafeTensors header must be JSON object",
-    ))?;
-
-    let mut out = Vec::new();
-    let mut intervals: Vec<(u64, u64)> = Vec::new();
-    for (name, val) in table {
-        if name == "__metadata__" {
-            continue;
+    let parsed = StreamingSafeTensorsHeader::parse_header_streaming(&mut f, file_len)?;
+    let mut out = Vec::with_capacity(parsed.entries.len());
+    for ent in parsed.entries.values() {
+        let mut dims = Vec::with_capacity(ent.shape.len());
+        for &d in &ent.shape {
+            dims.push(
+                usize::try_from(d)
+                    .map_err(|_| CoreError::ArtifactCorrupted("SafeTensors dim exceeds usize"))?,
+            );
         }
-        let dt_str =
-            val.get("dtype")
-                .and_then(DocValue::as_str)
-                .ok_or(CoreError::ArtifactCorrupted(
-                    "SafeTensors tensor missing dtype",
-                ))?;
-        let dtype = parse_safetensors_dtype_str(dt_str)?;
-        let shape_arr =
-            val.get("shape")
-                .and_then(DocValue::as_array)
-                .ok_or(CoreError::ArtifactCorrupted(
-                    "SafeTensors tensor missing shape",
-                ))?;
-        let mut dims = Vec::with_capacity(shape_arr.len());
-        for d in shape_arr {
-            dims.push(d.as_usize().ok_or(CoreError::ArtifactCorrupted(
-                "invalid SafeTensors shape dim",
-            ))?);
-        }
-        let offs = val.get("data_offsets").and_then(DocValue::as_array).ok_or(
-            CoreError::ArtifactCorrupted("SafeTensors tensor missing data_offsets"),
-        )?;
-        if offs.len() != 2 {
-            return Err(CoreError::ArtifactCorrupted(
-                "SafeTensors data_offsets must have length 2",
-            ));
-        }
-        let start = offs[0]
-            .as_usize()
-            .ok_or(CoreError::ArtifactCorrupted("invalid data_offsets[0]"))?
-            as u64;
-        let end = offs[1]
-            .as_usize()
-            .ok_or(CoreError::ArtifactCorrupted("invalid data_offsets[1]"))?
-            as u64;
-        let numel = dims
-            .iter()
-            .copied()
-            .try_fold(1_usize, usize::checked_mul)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors element overflow"))?;
-        let expected_bytes = (numel as u64)
-            .checked_mul(dtype.element_bytes() as u64)
+        let file_offset = parsed
+            .data_section_offset
+            .checked_add(ent.data_start)
             .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors byte size overflow",
+                "SafeTensors tensor file offset overflow",
             ))?;
-        if end < start || (end - start) != expected_bytes {
-            return Err(CoreError::ArtifactCorrupted(
-                "SafeTensors data_offsets mismatch with checked shape*dtype",
-            ));
-        }
-        let file_offset = data_base
-            .checked_add(start)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors file_offset overflow",
-            ))?;
-        let end_off = data_base
-            .checked_add(end)
-            .ok_or(CoreError::ArtifactCorrupted("SafeTensors end_off overflow"))?;
-        if end_off > file_len {
-            return Err(CoreError::ArtifactCorrupted(
-                "SafeTensors tensor span exceeds shard EOF",
-            ));
-        }
-        intervals.push((start, end));
+        let byte_len =
+            ent.data_end
+                .checked_sub(ent.data_start)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors tensor data_end < data_start",
+                ))?;
         out.push(ParsedStEntry {
-            name: name.clone(),
-            dtype,
+            name: ent.name.clone(),
+            dtype: ent.scalar_dtype,
             dims,
             file_offset,
-            byte_len: expected_bytes,
+            byte_len,
         });
     }
-
-    intervals.sort_unstable_by_key(|(s, _)| *s);
-    let mut cursor = 0_u64;
-    for (s, e) in intervals {
-        if s != cursor || s > e {
-            return Err(CoreError::ArtifactCorrupted(
-                "SafeTensors overlapping or non-contiguous data_offsets",
-            ));
-        }
-        cursor = e;
-    }
-    if data_base.checked_add(cursor) != Some(file_len) {
-        return Err(CoreError::ArtifactCorrupted(
-            "SafeTensors data section does not match shard EOF",
-        ));
-    }
     Ok(out)
-}
-
-fn parse_safetensors_dtype_str(s: &str) -> CoreResult<DType> {
-    match s {
-        "F32" => Ok(DType::FP32),
-        "F16" => Ok(DType::FP16),
-        "BF16" => Ok(DType::BF16),
-        "F8_E4M3" => Ok(DType::FP8E4M3),
-        "F8_E5M2" => Ok(DType::FP8E5M2),
-        "F8_E8M0" => Ok(DType::FP8E8M0),
-        "I8" => Ok(DType::INT8),
-        "I32" => Ok(DType::INT32),
-        _ => Err(CoreError::ArtifactCorrupted(
-            "unsupported SafeTensors dtype string",
-        )),
-    }
 }
 
 pub(crate) fn discover_all_gguf_shards(path: &Path) -> CoreResult<Vec<PathBuf>> {
@@ -882,6 +736,7 @@ pub(super) fn is_family_executable(family: &ComposeFamilyId) -> bool {
             | ComposeFamilyId::Inkling2VarLoop
             | ComposeFamilyId::Qwen4Production
             | ComposeFamilyId::Qwen4Reference
+            | ComposeFamilyId::DeepSeekV41Flash
     )
 }
 

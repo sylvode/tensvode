@@ -24,10 +24,10 @@ pub(crate) use component_quant_closure::{
     TestQwen4Spec, build_test_qwen4_gguf, build_test_qwen4_gguf_custom,
 };
 
+#[cfg(test)]
 pub(crate) const GGML_TYPE_F32: u32 = 0;
 #[cfg(test)]
 pub(crate) const GGML_TYPE_F16: u32 = 1;
-const GGML_TYPE_Q4_0: u32 = 2;
 
 /// Explicit reversibility storage mode for a materialized MoE child bundle (`TV-15`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -340,45 +340,32 @@ fn ggml_byte_len_exact(dims: &[u64], ggml_type: u32) -> CoreResult<usize> {
             "GGUF tensor element count overflow",
         ))?;
     }
-    let (block_elems, block_bytes): (u64, u64) = match ggml_type {
-        GGML_TYPE_F32 => (1, 4),
-        1 => (1, 2), // F16
-        GGML_TYPE_Q4_0 => (32, 18),
-        3 => (32, 20),    // Q4_1
-        6 => (32, 22),    // Q5_0
-        7 => (32, 24),    // Q5_1
-        8 => (32, 34),    // Q8_0
-        10 => (256, 84),  // Q2_K
-        11 => (256, 110), // Q3_K
-        12 => (256, 144), // Q4_K
-        13 => (256, 176), // Q5_K
-        14 => (256, 210), // Q6_K
-        15 => (256, 292), // Q8_K
-        16 => (256, 66),  // IQ2_XXS
-        17 => (256, 74),  // IQ2_XS
-        18 => (256, 98),  // IQ3_XXS
-        19 => (256, 50),  // IQ1_S
-        20 => (32, 18),   // IQ4_NL
-        21 => (256, 110), // IQ3_S
-        22 => (256, 82),  // IQ2_S
-        23 => (256, 136), // IQ4_XS
-        24 => (1, 1),     // I8
-        25 => (1, 2),     // I16
-        26 => (1, 4),     // I32
-        27 => (1, 8),     // I64
-        28 => (1, 8),     // F64
-        29 => (256, 56),  // IQ1_M
-        30 => (1, 2),     // BF16
-        34 => (256, 54),  // TQ1_0
-        35 => (256, 66),  // TQ2_0
-        39 => (32, 17),   // MXFP4
-        40 => (64, 36),   // NVFP4
-        _ => {
-            return Err(CoreError::Unsupported(
-                "unsupported GGML tensor type for rewrite",
-            ));
-        }
-    };
+    let (block_elems, block_bytes): (u64, u64) =
+        if let Ok((be, bb)) = tensvode_loader_gguf::ggml_type_block_spec(ggml_type) {
+            (be as u64, bb as u64)
+        } else {
+            match ggml_type {
+                9 => (32, 36),    // Q8_1 (A1-M4)
+                15 => (256, 292), // Q8_K
+                16 => (256, 66),  // IQ2_XXS
+                17 => (256, 74),  // IQ2_XS
+                18 => (256, 98),  // IQ3_XXS
+                19 => (256, 50),  // IQ1_S
+                21 => (256, 110), // IQ3_S
+                25 => (1, 2),     // I16
+                27 => (1, 8),     // I64
+                28 => (1, 8),     // F64
+                29 => (256, 56),  // IQ1_M
+                34 => (256, 54),  // TQ1_0
+                35 => (256, 66),  // TQ2_0
+                39 => (32, 17),   // MXFP4
+                _ => {
+                    return Err(CoreError::Unsupported(
+                        "unsupported GGML tensor type for rewrite",
+                    ));
+                }
+            }
+        };
     if elems % block_elems != 0 {
         return Err(CoreError::InvalidLayout(
             "GGUF tensor not aligned to quant block",

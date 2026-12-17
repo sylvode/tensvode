@@ -27,17 +27,16 @@ const TVQ1_DOMAIN_PREFIX: &[u8] = b"TVQ1:";
 const MANIFEST_SIG_DOMAIN: &str = "tvqpack_manifest_sig";
 const MANIFEST_ROOT_DOMAIN: &str = "tvqpack_root";
 
-pub(crate) const QIDX_MAGIC: &[u8; 8] = b"TVQIDX01";
-pub(crate) const QIDX_HEADER_BYTES: usize = 72;
-const MAX_QIDX_DEPTH: u8 = 4;
-const MAX_QIDX_PAGE_BYTES: usize = 256 * 1024;
-
 pub(crate) const MRKL_MAGIC: &[u8; 8] = b"TVMRKL01";
 pub(crate) const MERKLE_LEAF_4M_BYTES: usize = 4 * 1024 * 1024;
 const MERKLE_4M_LEAF_DOMAIN: u8 = 0x00;
 const MERKLE_4M_INTERNAL_DOMAIN: u8 = 0x01;
 
 pub(crate) const PMRK_MAGIC: &[u8; 8] = b"TVPMRK01";
+#[cfg(test)]
+pub(crate) const QIDX_MAGIC: &[u8; 8] = b"TVQIDX01";
+#[cfg(test)]
+pub(crate) const QIDX_HEADER_BYTES: usize = 72;
 pub(crate) const ENGRAM_ROW_BYTES: u64 = 264;
 const ENGRAM_PAGE_4K: u64 = 4096;
 const ENGRAM_PAGE_16K: u64 = 16384;
@@ -632,74 +631,9 @@ pub(crate) fn compute_merkle_root(
 }
 
 fn verify_qidx_bytes(raw: &[u8], expected_root: Digest) -> CoreResult<u64> {
-    if raw.len() < QIDX_HEADER_BYTES || &raw[0..8] != QIDX_MAGIC {
-        return Err(CoreError::quant(
-            QuantErrorCode::MerkleVerifyFailed,
-            "quant_sdk::verify_qidx_bytes",
-            "invalid or truncated .qidx header",
-        ));
-    }
-    let depth = raw[8];
-    if depth == 0 || depth > MAX_QIDX_DEPTH {
-        return Err(CoreError::quant(
-            QuantErrorCode::BlockGeometry,
-            "quant_sdk::verify_qidx_bytes",
-            format!(".qidx depth {depth} out of 1..={MAX_QIDX_DEPTH}"),
-        ));
-    }
-    let record_count = read_le_u64(&raw[16..24])?;
-    let root_offset = read_le_u64(&raw[24..32])?;
-    let root_len = read_le_u32(&raw[32..36])?;
-    let mut hdr_root = [0_u8; 32];
-    hdr_root.copy_from_slice(&raw[40..72]);
-    let header_digest = Digest(hdr_root);
-    if header_digest != expected_root {
-        return Err(CoreError::quant(
-            QuantErrorCode::MerkleVerifyFailed,
-            "quant_sdk::verify_qidx_bytes",
-            format!(
-                ".qidx header root {header_digest} != manifest index_root_sha256 {expected_root}"
-            ),
-        ));
-    }
-    let root_len_usize = root_len as usize;
-    if !(6..=MAX_QIDX_PAGE_BYTES).contains(&root_len_usize) {
-        return Err(CoreError::quant(
-            QuantErrorCode::BlockGeometry,
-            "quant_sdk::verify_qidx_bytes",
-            format!(".qidx root page length {root_len_usize} out of bounds"),
-        ));
-    }
-    let start = usize::try_from(root_offset).map_err(|_| {
-        CoreError::quant(
-            QuantErrorCode::BlockGeometry,
-            "quant_sdk::verify_qidx_bytes",
-            ".qidx root offset overflow",
-        )
-    })?;
-    let end = start.checked_add(root_len_usize).ok_or_else(|| {
-        CoreError::quant(
-            QuantErrorCode::BlockGeometry,
-            "quant_sdk::verify_qidx_bytes",
-            ".qidx root end overflow",
-        )
-    })?;
-    if start < QIDX_HEADER_BYTES || end > raw.len() {
-        return Err(CoreError::quant(
-            QuantErrorCode::MerkleVerifyFailed,
-            "quant_sdk::verify_qidx_bytes",
-            ".qidx root page slice out of file bounds",
-        ));
-    }
-    let computed = Digest::hash_raw(&raw[start..end]);
-    if computed != expected_root {
-        return Err(CoreError::quant(
-            QuantErrorCode::MerkleVerifyFailed,
-            "quant_sdk::verify_qidx_bytes",
-            format!(".qidx root page hash {computed} != expected {expected_root}"),
-        ));
-    }
-    Ok(record_count)
+    // Delegate to `tensvode-quant-pack`'s full B-Tree verifier (verifies every internal node,
+    // child digest, depth <= 4, cycle freedom, sorted unique keys, and exact record count, A5-M6).
+    tensvode_engine_builder::tvqpack_runtime::verify_qidx_full_tree(raw, expected_root)
 }
 
 fn verify_mrkl_file(
@@ -1234,6 +1168,35 @@ pub(crate) fn verify_tvqpack_dir(
             verify_engram_stream_small_pages(&shard_path, tbl)?;
         }
         relative_files.insert(pmrk_rel);
+    }
+
+    // Preserve bundled `assets/*` (tokenizer/chat_template/config) and Engram token-map files on
+    // `ImportMode::Copy` standalone replication (A5-M5).
+    for optional_rel in ["engram_token_map.bin", "tables/engram_token_map.bin"] {
+        if let Ok(p) = open_safe_path_under(package_dir, optional_rel)
+            && p.is_file()
+        {
+            relative_files.insert(optional_rel.to_string());
+        }
+    }
+    let assets_dir = package_dir.join("assets");
+    if let Ok(meta) = fs::symlink_metadata(&assets_dir)
+        && !meta.file_type().is_symlink()
+        && meta.is_dir()
+        && let Ok(rd) = fs::read_dir(&assets_dir)
+    {
+        for ent in rd.flatten() {
+            if let Ok(em) = ent.file_type()
+                && em.is_file()
+                && !em.is_symlink()
+                && let Some(fname) = ent.file_name().to_str()
+            {
+                let rel = format!("assets/{fname}");
+                if validate_safe_rel_path(&rel).is_ok() {
+                    relative_files.insert(rel);
+                }
+            }
+        }
     }
 
     let root_digest = manifest.root_digest();

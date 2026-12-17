@@ -184,6 +184,29 @@ pub(super) fn handle_stages(
         )
     };
 
+    let active_snap = tenant.manager.active_snapshot().ok();
+    let server_active_bytes = active_snap
+        .as_ref()
+        .and_then(|s| {
+            tenant
+                .artifacts
+                .values()
+                .find(|a| a.binding_id == s.binding_id)
+                .map(|a| a.weights_bytes)
+        })
+        .unwrap_or(512 * 1024 * 1024);
+    // Server-authoritative floor: client cannot under-report active/staged weights or forge
+    // warmup_probe_ok on an artifact with missing cryptographic digests (A5-H2).
+    let effective_active_bytes = server_active_bytes.max(active_bytes);
+    let effective_staged_bytes = art.weights_bytes.max(staged_bytes);
+    let effective_shared_bytes =
+        shared_bytes.min(effective_active_bytes.min(effective_staged_bytes));
+    let server_warmup_ok = art.graph_id != Digest::zero()
+        && art.binding_id != Digest::zero()
+        && art.receipt_digest != Digest::zero()
+        && art.weights_bytes > 0;
+    let effective_warmup_ok = warmup_probe_ok && server_warmup_ok;
+
     let next_gen = tenant.manager.current_generation().saturating_add(1);
     let candidate = match PinnedQuantSnapshot::new(
         next_gen,
@@ -200,13 +223,13 @@ pub(super) fn handle_stages(
     };
     let token = match tenant.manager.stage_authorized(
         candidate,
-        active_bytes,
-        staged_bytes,
-        shared_bytes,
+        effective_active_bytes,
+        effective_staged_bytes,
+        effective_shared_bytes,
         scratch_bytes,
         reserve_bytes,
         ceiling_bytes,
-        warmup_probe_ok,
+        effective_warmup_ok,
     ) {
         Ok(tok) => tok,
         Err(err) => {
@@ -447,6 +470,16 @@ pub(super) fn handle_activate(
             return;
         }
     };
+    if let Err(err) = state.sync_quant_activated_snapshot(
+        &status.active_snapshot_id.to_hex(),
+        &status.active_binding_id.to_hex(),
+        &status.active_plan_id.to_hex(),
+        new_gen,
+        None,
+    ) {
+        write_core_quant_error(stream, &err, false);
+        return;
+    }
 
     let job_id = state.quant_control.record_job(
         &domain,
@@ -693,6 +726,12 @@ pub(super) fn handle_rollback(
             return;
         }
     };
+    let _ = state.sync_quant_rolled_back_snapshot(
+        &status.active_snapshot_id.to_hex(),
+        &status.active_binding_id.to_hex(),
+        &status.active_plan_id.to_hex(),
+        status.generation,
+    );
     let job_id = state.quant_control.record_job(
         &domain,
         if emergency_bad_page {

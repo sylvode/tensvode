@@ -948,7 +948,7 @@ fn t_q48_pos() {
 
     let cand = Digest::hash_domain("cand", b"q48_clean_release");
     let rcpt = make_valid_v08_receipt("rcpt_clean_r1", cand);
-    let pkg_root = Digest::hash_domain("pkg_root", b"r1_clean");
+    let pkg_root = rcpt.package_root_digest.unwrap();
     let anchors = vec![RollbackAnchor {
         anchor_id: "r1_anchor".to_string(),
         package_root_digest: pkg_root,
@@ -973,8 +973,8 @@ fn t_q48_pos() {
             receipt_id: "rcpt_clean_r1".to_string(),
             candidate_sha256: cand,
             evidence_origin: EvidenceOrigin::LocalVerifiedReceipt,
-            delta_nll_ci95_ub: 0.015,
-            code_exec_drop_pp: 0.2,
+            delta_nll_ci95_ub: 0.018,
+            code_exec_drop_pp: 0.4,
             rollback_target_digest: Some(pkg_root),
         }],
         std::slice::from_ref(&rcpt),

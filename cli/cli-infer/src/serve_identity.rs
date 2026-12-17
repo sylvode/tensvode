@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt, Qwen4ExpGgufEngine,
-    compute_model_identity_receipt, compute_model_identity_receipt_with_any_lora,
-    create_tier0_engine, detect_dense_gguf_arch, is_inkling2_loop_gguf, is_qwen4exp_gguf,
-    load_hf_engine_with_any_lora, load_local_model_engine,
+    TvqPackRuntimeEngine, compute_model_identity_receipt,
+    compute_model_identity_receipt_with_any_lora, create_tier0_engine, detect_dense_gguf_arch,
+    is_inkling2_loop_gguf, is_qwen4exp_gguf, is_tvqpack_dir, load_hf_engine_with_any_lora,
+    load_local_model_engine,
 };
 
 use super::{ServeAccessMode, ServeBackend, ServePdOptions, ServerState, write_json_string};
@@ -144,6 +145,17 @@ pub(super) fn load_serve_backend_and_receipt(
             run_id.as_deref(),
         )?;
         return Ok((id, backend, receipt));
+    }
+
+    if is_tvqpack_dir(path) {
+        let engine = TvqPackRuntimeEngine::open(path)?;
+        let default_id = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_else(|| engine.model_family());
+        let id = alias_override.unwrap_or(default_id).to_string();
+        let receipt = engine.identity_receipt(&id, run_id.as_deref());
+        return Ok((id, ServeBackend::TvqPack(Box::new(engine)), receipt));
     }
 
     let (default_id, backend) = if let Some(dense_arch) = detect_dense_gguf_arch(path) {

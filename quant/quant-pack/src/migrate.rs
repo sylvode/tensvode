@@ -137,11 +137,12 @@ pub fn verify_package_rollback_target(
     let target_id = target_id.into();
     validate_non_empty_id("verify_package_rollback_target.target_id", &target_id)?;
     validate_no_host_path("verify_package_rollback_target.target_id", &target_id)?;
+    let require_sig = !trusted_pubkeys.is_empty();
     let handle = VerifiedPackageHandle::open_and_verify(
         package_dir,
         supported_caps,
         trusted_pubkeys,
-        false,
+        require_sig,
     )?;
     handle.verify_all_shards_full(None)?;
     let target = RollbackTarget {
@@ -273,7 +274,9 @@ impl MigrateLedger {
                 format!("ledger serialization failed: {err}"),
             )
         })?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        static LEDGER_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = LEDGER_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
         {
             let mut f = File::create(&tmp)
                 .map_err(|err| CoreError::IoError(format!("failed creating ledger tmp: {err}")))?;
@@ -284,6 +287,11 @@ impl MigrateLedger {
         }
         fs::rename(&tmp, path)
             .map_err(|err| CoreError::IoError(format!("failed renaming ledger file: {err}")))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::fs_publish::sync_directory(parent)?;
+        }
         Ok(())
     }
 

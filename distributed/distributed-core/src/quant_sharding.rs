@@ -464,7 +464,18 @@ pub fn split_k_descaled_reduce(
         0
     };
 
-    let output: Vec<f32> = acc.into_iter().map(|v| v as f32).collect();
+    let mut output = Vec::with_capacity(expected_len);
+    for (idx, v) in acc.into_iter().enumerate() {
+        let narrowed = v as f32;
+        if !narrowed.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "split_k_descaled_reduce",
+                format!("f64->f32 reduction overflowed to non-finite value at index {idx}"),
+            ));
+        }
+        output.push(narrowed);
+    }
     Ok(SplitKReductionOutcome {
         output,
         ranks_reduced: partials_per_rank.len(),

@@ -10,9 +10,11 @@
 //! - Single-use nonce replay protection & strict expiration checks.
 //! - NEVER stores Ed25519 signing private keys inside inference server state.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_SPENT_NONCES: usize = 65_536;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -212,7 +214,7 @@ pub fn sign_quant_control_ticket(
 /// spent-nonce replay set. Signing private keys are NEVER stored in this struct.
 pub struct QuantEd25519Verifier {
     pubkeys_by_domain: RwLock<BTreeMap<QuantTicketDomain, BTreeMap<String, [u8; 32]>>>,
-    spent_nonces: RwLock<BTreeSet<(QuantTicketDomain, String, String)>>,
+    spent_nonces: RwLock<BTreeMap<(QuantTicketDomain, String, String), u64>>,
     clock_override_unix: RwLock<Option<u64>>,
 }
 
@@ -231,9 +233,38 @@ impl QuantEd25519Verifier {
         by_domain.insert(QuantTicketDomain::Rollback, BTreeMap::new());
         Self {
             pubkeys_by_domain: RwLock::new(by_domain),
-            spent_nonces: RwLock::new(BTreeSet::new()),
+            spent_nonces: RwLock::new(BTreeMap::new()),
             clock_override_unix: RwLock::new(None),
         }
+    }
+
+    /// Parses comma-separated `domain:key_id:64hex` public-key specs (e.g. from
+    /// `TV_QUANT_TRUSTED_PUBKEYS`) and registers each verified Ed25519 public key into its
+    /// isolated domain. Never accepts private keys or HMAC secrets.
+    pub fn register_pubkeys_from_spec(&self, spec: &str) -> CoreResult<usize> {
+        let mut count = 0_usize;
+        for item in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let mut parts = item.splitn(3, ':');
+            let dom_raw = parts.next().unwrap_or("").trim();
+            let key_id = parts.next().unwrap_or("").trim();
+            let hex_pk = parts.next().unwrap_or("").trim();
+            let dom = match dom_raw.to_ascii_lowercase().as_str() {
+                "stage" | QUANT_TICKET_DOMAIN_STAGE => QuantTicketDomain::Stage,
+                "activate" | QUANT_TICKET_DOMAIN_ACTIVATE => QuantTicketDomain::Activate,
+                "rollback" | QUANT_TICKET_DOMAIN_ROLLBACK => QuantTicketDomain::Rollback,
+                other => {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::MerkleVerifyFailed,
+                        "QuantEd25519Verifier::register_pubkeys_from_spec",
+                        format!("unknown pubkey domain `{other}`"),
+                    ));
+                }
+            };
+            let pk_bytes = decode_hex_32(hex_pk)?;
+            self.register_trusted_pubkey(dom, key_id, QUANT_TICKET_ALGORITHM_ED25519, pk_bytes)?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// Registers a trusted Ed25519 public key strictly scoped to `domain`.
@@ -451,14 +482,31 @@ impl QuantEd25519Verifier {
         })
     }
 
-    /// Atomically checks and consumes `(domain, isolation_domain, nonce)`, rejecting replays
-    /// with `QuantErrorCode::MerkleVerifyFailed` (exit 62 / HTTP 403).
+    /// Atomically checks and consumes `(domain, isolation_domain, nonce)` with TTL pruning and
+    /// bounded capacity (`MAX_SPENT_NONCES`), rejecting replays with
+    /// `QuantErrorCode::MerkleVerifyFailed` (exit 62 / HTTP 403).
     pub fn consume_nonce(
         &self,
         domain: QuantTicketDomain,
         isolation_domain: &str,
         nonce: &str,
     ) -> CoreResult<()> {
+        self.consume_nonce_with_expiry(
+            domain,
+            isolation_domain,
+            nonce,
+            self.now_unix().saturating_add(3600),
+        )
+    }
+
+    fn consume_nonce_with_expiry(
+        &self,
+        domain: QuantTicketDomain,
+        isolation_domain: &str,
+        nonce: &str,
+        expires_at_unix: u64,
+    ) -> CoreResult<()> {
+        let now = self.now_unix();
         let mut guard = self.spent_nonces.write().map_err(|_| {
             CoreError::quant(
                 QuantErrorCode::SnapshotLeaseConflict,
@@ -467,7 +515,7 @@ impl QuantEd25519Verifier {
             )
         })?;
         let key = (domain, isolation_domain.to_string(), nonce.to_string());
-        if !guard.insert(key) {
+        if guard.contains_key(&key) {
             return Err(CoreError::quant(
                 QuantErrorCode::MerkleVerifyFailed,
                 "QuantEd25519Verifier::consume_nonce",
@@ -477,6 +525,17 @@ impl QuantEd25519Verifier {
                 ),
             ));
         }
+        if guard.len() >= MAX_SPENT_NONCES {
+            guard.retain(|_, exp| *exp > now);
+            if guard.len() >= MAX_SPENT_NONCES {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BudgetInfeasible,
+                    "QuantEd25519Verifier::consume_nonce",
+                    "spent-nonce replay cache at capacity; refusing unbounded growth",
+                ));
+            }
+        }
+        guard.insert(key, expires_at_unix);
         Ok(())
     }
 
@@ -494,7 +553,12 @@ impl QuantEd25519Verifier {
             expected_isolation_domain,
             expected_subject_digest,
         )?;
-        self.consume_nonce(expected_domain, expected_isolation_domain, &ticket.nonce)
+        self.consume_nonce_with_expiry(
+            expected_domain,
+            expected_isolation_domain,
+            &ticket.nonce,
+            ticket.expires_at_unix,
+        )
     }
 }
 
@@ -610,7 +674,7 @@ pub(crate) fn reject_host_paths_in_json(
 }
 
 /// Scrubs host filesystem paths, raw token lists, and raw weight payloads from control-plane
-/// HTTP responses and audit messages (`Q43`, §11).
+/// HTTP responses and audit messages (`Q43`, §11), even when embedded inside JSON/punctuation.
 #[must_use]
 pub fn scrub_sensitive_text(input: &str) -> String {
     let mut scrubbed = String::with_capacity(input.len());
@@ -618,25 +682,37 @@ pub fn scrub_sensitive_text(input: &str) -> String {
         if idx > 0 {
             scrubbed.push(' ');
         }
-        let lower = word.to_ascii_lowercase();
+        let trimmed = word.trim_matches(|c: char| {
+            matches!(
+                c,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | ':'
+            )
+        });
+        let lower = trimmed.to_ascii_lowercase();
         let looks_like_host_path = lower.contains("file://")
             || lower.contains("/users/")
             || lower.contains("/home/")
             || lower.contains("/tmp/")
+            || lower.contains("/etc/")
+            || lower.contains("/var/")
+            || lower.contains("/opt/")
+            || lower.contains("/proc/")
             || lower.contains("/private/var/")
             || lower.contains("/root/")
             || lower.contains("/volumes/")
             || lower.contains("c:\\")
             || lower.contains("d:\\")
-            || word.starts_with('/')
-            || word.starts_with("~/")
-            || word.contains("..\\")
-            || word.contains("../");
-        let looks_like_secret_or_raw_payload = lower.starts_with("token_ids=")
-            || lower.starts_with("raw_tokens=")
-            || lower.starts_with("weights=")
-            || lower.starts_with("raw_weights=")
-            || lower.starts_with("prompt=");
+            || lower.contains("c:/")
+            || lower.contains("d:/")
+            || trimmed.starts_with('/')
+            || trimmed.starts_with("~/")
+            || trimmed.contains("..\\")
+            || trimmed.contains("../");
+        let looks_like_secret_or_raw_payload = lower.contains("token_ids=")
+            || lower.contains("raw_tokens=")
+            || lower.contains("weights=")
+            || lower.contains("raw_weights=")
+            || lower.contains("prompt=");
         if looks_like_host_path {
             scrubbed.push_str("[REDACTED_PATH]");
         } else if looks_like_secret_or_raw_payload {

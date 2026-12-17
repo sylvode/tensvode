@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_engine_builder::quant_pipeline_bridge::probe_local_host_device_name;
 use tensvode_engine_sdk::{
     ActivateArtifactRequest, BadPageCircuitBreakerConfig, CompiledDevicePlan, DeviceTargetProfile,
     ImportMode, QuantSdkService, RollbackArtifactRequest, StageArtifactRequest,
@@ -29,6 +30,10 @@ struct PersistedLifecycleDomain {
     previous_generation: Option<u64>,
     active_artifact_id: String,
     active_plan_id: Digest,
+    #[serde(default)]
+    previous_artifact_id: Option<String>,
+    #[serde(default)]
+    previous_plan_id: Option<Digest>,
     staged_artifact_id: Option<String>,
     staged_plan_id: Option<Digest>,
     staged_snapshot_id: Option<Digest>,
@@ -153,6 +158,37 @@ pub(crate) fn resolve_device_profile(spec: &str) -> CoreResult<DeviceTargetProfi
     }
 
     let preset = match trimmed.to_ascii_lowercase().as_str() {
+        "auto" | "local" => {
+            let brand = probe_local_host_device_name();
+            let fp = brand
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .collect::<String>();
+            let is_macos_arm = cfg!(all(target_os = "macos", target_arch = "aarch64"));
+            DeviceTargetProfile {
+                device_fingerprint: format!("host-{fp}"),
+                provider: if is_macos_arm { "metal" } else { "cpu" }.to_string(),
+                arch_tag: std::env::consts::ARCH.to_string(),
+                driver_version: format!("host-{}", std::env::consts::OS),
+                alignment_bytes: if is_macos_arm { 16_384 } else { 4096 },
+                native_fused_formats: vec![
+                    "tv.ds_mxfp4_v1".to_string(),
+                    "tv.ds_ih4_swar_v1".to_string(),
+                    "tv.ds_pair_v1".to_string(),
+                    "tv.sym_int4_v1".to_string(),
+                    "ggml.q4_k_v1".to_string(),
+                    "tv.ds41.text.v1".to_string(),
+                ],
+                device_tile_formats: vec!["tv.nvfp4.g16_e4m3_global_v1".to_string()],
+                is_simulated: false,
+            }
+        }
         "cpu" | "host" => DeviceTargetProfile {
             device_fingerprint: format!("cpu-host-{}", std::env::consts::ARCH),
             provider: "cpu".to_string(),
@@ -357,6 +393,8 @@ pub(crate) fn run_stage(
                     previous_generation: None,
                     active_artifact_id: imported.artifact_id.clone(),
                     active_plan_id: compiled_plan.plan_id,
+                    previous_artifact_id: None,
+                    previous_plan_id: None,
                     staged_artifact_id: None,
                     staged_plan_id: None,
                     staged_snapshot_id: None,
@@ -463,6 +501,8 @@ pub(crate) fn run_activate(
         let prev_gen = dom.active_generation;
         let next_gen = prev_gen + 1;
         dom.previous_generation = Some(prev_gen);
+        dom.previous_artifact_id = Some(dom.active_artifact_id.clone());
+        dom.previous_plan_id = Some(dom.active_plan_id);
         dom.active_generation = next_gen;
         if let Some(art) = dom.staged_artifact_id.take() {
             dom.active_artifact_id = art;
@@ -600,6 +640,12 @@ pub(crate) fn run_rollback(
         })?;
         dom.active_generation = next_gen;
         dom.previous_generation = None;
+        if let Some(prev_art) = dom.previous_artifact_id.take() {
+            dom.active_artifact_id = prev_art;
+        }
+        if let Some(prev_plan) = dom.previous_plan_id.take() {
+            dom.active_plan_id = prev_plan;
+        }
         save_lifecycle_store(state_path, &store)?;
 
         let digest = tensvode_engine_sdk::canonical_cli_parity_digest(

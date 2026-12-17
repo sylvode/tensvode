@@ -25,11 +25,14 @@ pub use tensvode_metal_kernels::{
 
 /// Hardware execution attestation proving real Apple GPU `MTLCommandBuffer` + `MTLSharedEvent`
 /// completion for a Metal quantized kernel dispatch (D06).
+///
+/// Fields are private so callers cannot forge hardware proofs via struct literals; construct
+/// instances exclusively from live Apple GPU dispatch receipts via [`Self::from_live_dispatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetalQuantHardwareProof {
-    pub command_buffer_id: u64,
-    pub shared_event_value: u64,
-    pub kernel_entry: String,
+    command_buffer_id: u64,
+    shared_event_value: u64,
+    kernel_entry: String,
 }
 
 impl MetalQuantHardwareProof {
@@ -42,6 +45,21 @@ impl MetalQuantHardwareProof {
         };
         verify_hardware_quant_execution(&proof)?;
         Ok(proof)
+    }
+
+    #[must_use]
+    pub const fn command_buffer_id(&self) -> u64 {
+        self.command_buffer_id
+    }
+
+    #[must_use]
+    pub const fn shared_event_value(&self) -> u64 {
+        self.shared_event_value
+    }
+
+    #[must_use]
+    pub fn kernel_entry(&self) -> &str {
+        &self.kernel_entry
     }
 }
 
@@ -71,8 +89,12 @@ pub fn verify_hardware_quant_execution(proof: &MetalQuantHardwareProof) -> CoreR
         ));
     }
     let lower = entry.to_ascii_lowercase();
-    let forbidden_tokens = [
-        "sim",
+    let forbidden_substrings = [
+        "simulator",
+        "simulated",
+        "software",
+        "swiftshader",
+        "llvmpipe",
         "host",
         "cpu",
         "mock",
@@ -82,7 +104,10 @@ pub fn verify_hardware_quant_execution(proof: &MetalQuantHardwareProof) -> CoreR
         "reference",
         "metal_fused_quant_gemv_f32",
     ];
-    if forbidden_tokens.iter().any(|tok| lower.contains(tok)) {
+    let has_forbidden_token = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "sim");
+    if has_forbidden_token || forbidden_substrings.iter().any(|tok| lower.contains(tok)) {
         return Err(CoreError::quant(
             QuantErrorCode::KernelUnsupported,
             "metal-quant",
@@ -232,7 +257,7 @@ pub fn pack_metal_kv_page_q8_f16scale(
             let q = if sc_eff == 0.0 {
                 0_i8
             } else {
-                (v / sc_eff).round().clamp(-127.0, 127.0) as i8
+                (v / sc_eff).round_ties_even().clamp(-127.0, 127.0) as i8
             };
             out.push(q as u8);
         }
@@ -293,12 +318,21 @@ mod tests {
 
     #[test]
     fn d06_verify_hardware_quant_execution_rejects_zero_events_and_simulated_entries() {
-        let valid = MetalQuantHardwareProof {
-            command_buffer_id: 42,
-            shared_event_value: 7,
-            kernel_entry: metal_quant_gemv_entry().to_string(),
-        };
-        assert!(verify_hardware_quant_execution(&valid).is_ok());
+        for good_entry in [
+            metal_quant_gemv_entry(),
+            "tv_msl_gemv_q4_0_simd",
+            "tv_msl_gemv_f16_simd",
+        ] {
+            let valid = MetalQuantHardwareProof {
+                command_buffer_id: 42,
+                shared_event_value: 7,
+                kernel_entry: good_entry.to_string(),
+            };
+            assert!(
+                verify_hardware_quant_execution(&valid).is_ok(),
+                "real Metal kernel `{good_entry}` must not be falsely rejected"
+            );
+        }
 
         for bad in [
             MetalQuantHardwareProof {
@@ -379,8 +413,8 @@ mod tests {
             let receipt =
                 dispatch_metal_mxfp4_ue8m0_gemv_live(&packed, &scales, &x, 1, 32).unwrap();
             let proof = MetalQuantHardwareProof::from_live_dispatch(&receipt).unwrap();
-            assert_eq!(proof.kernel_entry, "tv_mxfp4_ue8m0_gemv");
-            assert!(proof.shared_event_value > 0);
+            assert_eq!(proof.kernel_entry(), "tv_mxfp4_ue8m0_gemv");
+            assert!(proof.shared_event_value() > 0);
             // 6.0 * 2.0 + (-6.0) * (-3.0) = 12.0 + 18.0 = 30.0
             assert!((receipt.output[0] - 30.0).abs() <= 1e-4);
         }

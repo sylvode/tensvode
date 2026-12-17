@@ -13,6 +13,7 @@ use tensvode_decode_core::SamplingParams;
 use tensvode_engine_core::TensvodeEngine;
 use tensvode_engine_sdk::{
     Gemma4GgufEngine, Inkling2GgufEngine, Qwen4ExpGgufEngine, Qwen4GenerateOptions,
+    TvqPackRuntimeEngine,
 };
 use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
@@ -51,6 +52,7 @@ pub(crate) enum ServeBackend {
     Gemma4(Box<Gemma4GgufEngine>),
     Qwen4(Box<Qwen4ExpGgufEngine>),
     Inkling2(Box<Inkling2GgufEngine>),
+    TvqPack(Box<TvqPackRuntimeEngine>),
     Tier0(Box<TensvodeEngine>),
     #[cfg(test)]
     Mock(MockBackendFn),
@@ -69,6 +71,7 @@ impl ServeBackend {
             Self::Gemma4(engine) => engine.count_prompt_tokens(prompt),
             Self::Qwen4(engine) => engine.count_prompt_tokens(prompt),
             Self::Inkling2(engine) => engine.count_prompt_tokens(prompt),
+            Self::TvqPack(engine) => Some(engine.count_prompt_tokens(prompt)),
             _ => None,
         };
         continuous_batch::count_prompt_tokens_with(prompt, Some(|_: &str| exact))
@@ -85,6 +88,7 @@ impl ServeBackend {
                 Some(kind) => kind.inkling2_serve_label(),
                 None => "cpu-inkling2",
             },
+            Self::TvqPack(engine) => engine.backend_label(),
             Self::Tier0(engine) => {
                 if engine.has_resident_session() {
                     let tag = engine.backend_arch_tag();
@@ -109,6 +113,7 @@ impl ServeBackend {
             Self::Gemma4(engine) => engine.effective_max_seq_len(),
             Self::Inkling2(engine) => engine.max_context_length(),
             Self::Qwen4(engine) => engine.effective_max_seq_len(),
+            Self::TvqPack(engine) => engine.context_length(),
             Self::Tier0(engine) => ext::resolve_tier0_context_length(engine.has_resident_session()),
             #[cfg(test)]
             Self::Mock(_) | Self::MockWithOpts(_) | Self::MockStreaming(_) => 32_768,
@@ -336,6 +341,37 @@ impl ServeBackend {
                     decode_tok_s: r.decode_tok_s,
                 })
             }
+            Self::TvqPack(engine) => {
+                let cancel_flag = hints.cancel.clone().or_else(|| opts.cancel.clone());
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|f| f.load(Ordering::Acquire))
+                {
+                    return Err(CoreError::Cancelled("SSE client disconnected"));
+                }
+                let r = engine.generate_tokens(prompt, opts.max_tokens.max(1), opts.temperature)?;
+                if let Some(cb) = on_delta.as_deref_mut()
+                    && !r.text.is_empty()
+                {
+                    if cancel_flag
+                        .as_ref()
+                        .is_some_and(|f| f.load(Ordering::Acquire))
+                    {
+                        return Err(CoreError::Cancelled("SSE client disconnected"));
+                    }
+                    cb(&r.text)?;
+                }
+                Ok(BackendGenerateOutput {
+                    text: r.text,
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.generated_token_count,
+                    restored_prefix: r.restored_prefix,
+                    finish_reason: r.finish_reason,
+                    ttft_ms: r.ttft_ms,
+                    itl_ms: r.itl_ms,
+                    decode_tok_s: r.decode_tok_s,
+                })
+            }
             Self::Tier0(engine) => {
                 let req = GenerateRequest {
                     request_id: RequestId(req_seq),
@@ -492,11 +528,23 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             return;
         }
     };
-    // Q43/Q78: pin the active quant generation ONCE at request start so concurrent CAS hot-swaps
-    // or rollbacks switch ONLY new arrivals while this request completes on its pinned generation.
-    let quant_lease = state
+    // Q43/Q78: pin the active quant generation ONCE at request start; fail closed on lease fault.
+    let quant_lease = match state
         .quant_control
-        .acquire_request_lease_opt(&compose_prov.isolation_domain_label);
+        .acquire_request_lease_checked(&compose_prov.isolation_domain_label)
+    {
+        Ok(lease) => lease,
+        Err(err) => {
+            write_json_error(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                &err.to_string(),
+                "quant_lease_unavailable",
+            );
+            return;
+        }
+    };
     let prompt = serve_voice_ext::render_chat_prompt_for_backend(
         &snap.backend,
         &state.model_id,

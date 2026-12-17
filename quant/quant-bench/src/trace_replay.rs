@@ -400,7 +400,7 @@ pub fn replay_expert_trace(
         TraceReplayMode::IdealHit => (total_demands, 0, 0, 0, 0, 0, 0),
         TraceReplayMode::SlotSwapIndex
         | TraceReplayMode::Materialized
-        | TraceReplayMode::RealSsd => replay_causal_lru(steps, &known_bytes, mode, policy, cancel)?,
+        | TraceReplayMode::RealSsd => replay_causal_lru(steps, mode, policy, cancel)?,
         TraceReplayMode::FutureOracleUpperBound => {
             replay_future_oracle(steps, &known_bytes, policy, cancel)?
         }

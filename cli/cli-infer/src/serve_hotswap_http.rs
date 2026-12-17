@@ -30,7 +30,7 @@ use super::{
 };
 
 pub(super) struct LiveSnapshotPayload {
-    pub(super) backend: ServeBackend,
+    pub(super) backend: Arc<ServeBackend>,
     pub(super) receipt: ModelIdentityReceipt,
     pub(super) schema_version: String,
     pub(super) target_count: usize,
@@ -109,7 +109,7 @@ impl ServerState {
             &sem_for_compose,
         );
         let payload = Arc::new(LiveSnapshotPayload {
-            backend,
+            backend: Arc::new(backend),
             receipt,
             schema_version: init_schema,
             target_count: init_targets,
@@ -141,6 +141,83 @@ impl ServerState {
             Ok(snap) => snap.payload.clone(),
             Err(_) => Arc::clone(&self.hotswap.fallback_base),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_receipt_and_schema(&self) -> (String, String) {
+        let p = self.active_payload();
+        (p.receipt.artifact_id.clone(), p.schema_version.clone())
+    }
+
+    /// Atomically publishes an activated `/v1/quant/activate` snapshot onto `self.hotswap.manager`,
+    /// switching all new inference arrivals while preserving in-flight request leases (`A5-C4`).
+    pub(crate) fn sync_quant_activated_snapshot(
+        &self,
+        snapshot_id_hex: &str,
+        binding_id_hex: &str,
+        plan_id_hex: &str,
+        generation: u64,
+        tvqpack_path: Option<&Path>,
+    ) -> CoreResult<()> {
+        let cur = self.active_payload();
+        let (backend, mut receipt) = if let Some(pkg_dir) = tvqpack_path
+            && tensvode_engine_sdk::is_tvqpack_dir(pkg_dir)
+        {
+            let rt = tensvode_engine_sdk::TvqPackRuntimeEngine::open(pkg_dir)?;
+            let rcpt = rt.identity_receipt(&self.model_id, Some(&cur.receipt.run_id));
+            (Arc::new(ServeBackend::TvqPack(Box::new(rt))), rcpt)
+        } else {
+            (Arc::clone(&cur.backend), cur.receipt.clone())
+        };
+        receipt.artifact_id = binding_id_hex.to_string();
+        receipt.base_sha256 = snapshot_id_hex.to_string();
+        receipt.quantization = format!(
+            "tvqpack-gen-{generation}:plan={}",
+            &plan_id_hex[..plan_id_hex.len().min(12)]
+        );
+        let identity = identity_from_receipt(&receipt);
+        let snap_label = format!(
+            "quant-gen-{generation}-{}",
+            &snapshot_id_hex[..snapshot_id_hex.len().min(12)]
+        );
+        let payload = Arc::new(LiveSnapshotPayload {
+            backend,
+            receipt,
+            schema_version: format!("quant-gen-{generation}"),
+            target_count: cur.target_count,
+        });
+        let _ = self.hotswap.manager.publish_quant_generation(
+            &snap_label,
+            binding_id_hex,
+            identity,
+            payload,
+        )?;
+        Ok(())
+    }
+
+    /// Atomically restores the previous live serving backend snapshot after `/v1/quant/rollback` (`A5-C4`).
+    pub(crate) fn sync_quant_rolled_back_snapshot(
+        &self,
+        snapshot_id_hex: &str,
+        binding_id_hex: &str,
+        plan_id_hex: &str,
+        generation: u64,
+    ) -> CoreResult<()> {
+        if self
+            .hotswap
+            .manager
+            .rollback_previous_quant_generation()
+            .is_ok()
+        {
+            return Ok(());
+        }
+        self.sync_quant_activated_snapshot(
+            snapshot_id_hex,
+            binding_id_hex,
+            plan_id_hex,
+            generation,
+            None,
+        )
     }
 
     pub(super) fn qwen4_cache_context_digest(
@@ -198,7 +275,7 @@ impl ServerState {
         req_seq: u64,
         domain: tensvode_core_types::IsolationDomainId,
     ) -> CoreResult<BackendGenerateOutput> {
-        if let ServeBackend::Qwen4(engine) = &snap.backend {
+        if let ServeBackend::Qwen4(engine) = snap.backend.as_ref() {
             if engine.is_metal_multislot_ready()
                 && ext::Qwen4ServeBatcher::is_eligible(opts, images)
             {
@@ -365,7 +442,7 @@ fn stage_adapter_internal(
     // Fast path 2 (Cold shared-base in-memory fork): clone already-loaded base weights in RAM and
     // apply ONLY the adapter delta (zero base-shard disk I/O, zero base SHA-256 re-hash, zero
     // tokenizer re-parse); fall back to full disk load only when server started with `--adapter`.
-    let (backend, loaded_adapter, receipt) = match &state.hotswap.fallback_base.backend {
+    let (backend, loaded_adapter, receipt) = match state.hotswap.fallback_base.backend.as_ref() {
         ServeBackend::Tier0(base_eng)
             if state
                 .hotswap
@@ -415,7 +492,7 @@ fn stage_adapter_internal(
     });
 
     let payload = Arc::new(LiveSnapshotPayload {
-        backend,
+        backend: Arc::new(backend),
         receipt,
         schema_version: schema_ver,
         target_count: target_cnt,
@@ -578,7 +655,7 @@ fn handle_rollback(body: &[u8], state: &ServerState) -> Result<String, (u16, Str
         let identity = identity_from_receipt(&receipt);
         let n = state.hotswap.key_seq.fetch_add(1, Ordering::Relaxed);
         let payload = Arc::new(LiveSnapshotPayload {
-            backend,
+            backend: Arc::new(backend),
             receipt,
             schema_version: "base".to_string(),
             target_count: 0,

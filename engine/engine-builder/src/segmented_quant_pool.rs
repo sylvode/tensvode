@@ -292,6 +292,13 @@ struct InFlightSignal {
     result: Option<CoreResult<u64>>,
     promoted_to_demand: bool,
     waiters: usize,
+    waiter_cancels: Vec<CancelToken>,
+}
+
+impl InFlightSignal {
+    fn has_active_waiter(&self) -> bool {
+        self.waiter_cancels.iter().any(|tok| !tok.is_cancelled())
+    }
 }
 
 struct PoolInner {
@@ -306,6 +313,7 @@ struct PoolInner {
     lookahead_mode: PoolLookaheadMode,
     slots: BTreeMap<ExpertTripleKey, PoolSlotEntry>,
     in_flight: BTreeMap<ExpertTripleKey, Arc<(Mutex<InFlightSignal>, Condvar)>>,
+    trusted_leaf_digests: BTreeMap<SegmentedSlotKey, Digest>,
     metrics: SegmentedPoolMetrics,
 }
 
@@ -369,10 +377,34 @@ impl SegmentedQuantPool {
                 lookahead_mode: budgets.lookahead_mode,
                 slots: BTreeMap::new(),
                 in_flight: BTreeMap::new(),
+                trusted_leaf_digests: BTreeMap::new(),
                 metrics: SegmentedPoolMetrics::default(),
             }),
             io_cv: Condvar::new(),
         }))
+    }
+
+    /// Registers a manifest-authenticated expected Merkle leaf digest for `key` so the pool
+    /// never trusts digest assertions returned by an untrusted backing store (`A3-C5`).
+    pub fn register_trusted_leaf_digest(&self, key: SegmentedSlotKey, expected_digest: Digest) {
+        let mut g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        g.trusted_leaf_digests.insert(key, expected_digest);
+    }
+
+    fn trusted_triple_digests(&self, key: ExpertTripleKey) -> [Option<Digest>; 3] {
+        let g = match self.inner.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        let pkeys = key.projection_keys();
+        [
+            g.trusted_leaf_digests.get(&pkeys[0]).copied(),
+            g.trusted_leaf_digests.get(&pkeys[1]).copied(),
+            g.trusted_leaf_digests.get(&pkeys[2]).copied(),
+        ]
     }
 
     /// Snapshot of current metrics (including closed prefetch accounting).
@@ -578,6 +610,7 @@ impl SegmentedQuantPool {
                     if let Ok(mut sg) = sig.0.lock() {
                         sg.promoted_to_demand = true;
                         sg.waiters += 1;
+                        sg.waiter_cancels.push(cancel.clone());
                     }
                     Some(sig)
                 } else {
@@ -603,6 +636,7 @@ impl SegmentedQuantPool {
                             result: None,
                             promoted_to_demand: true,
                             waiters: 0,
+                            waiter_cancels: Vec::new(),
                         }),
                         Condvar::new(),
                     ));
@@ -679,6 +713,7 @@ impl SegmentedQuantPool {
                     result: None,
                     promoted_to_demand: false,
                     waiters: 0,
+                    waiter_cancels: Vec::new(),
                 }),
                 Condvar::new(),
             ));
@@ -699,7 +734,9 @@ impl SegmentedQuantPool {
         };
 
         // Run off-lock atomic 3-projection read + Merkle verification.
-        let load_res = read_and_verify_triple(key, epoch, store, cancel);
+        let trusted_digests = self.trusted_triple_digests(key);
+        let load_res =
+            read_and_verify_triple(key, epoch, store, &trusted_digests, cancel, Some(&sig));
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -770,7 +807,9 @@ impl SegmentedQuantPool {
         sig: Arc<(Mutex<InFlightSignal>, Condvar)>,
         cancel: &CancelToken,
     ) -> CoreResult<ExpertTripleLease> {
-        let load_res = read_and_verify_triple(key, epoch, store, cancel);
+        let trusted_digests = self.trusted_triple_digests(key);
+        let load_res =
+            read_and_verify_triple(key, epoch, store, &trusted_digests, cancel, Some(&sig));
         let mut g = match self.inner.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
@@ -810,7 +849,7 @@ impl SegmentedQuantPool {
             return Err(err);
         }
 
-        // Atomic 3-projection publish: Loading -> Verified -> Ready -> Leased in ONE lock section.
+        let leader_cancelled = cancel.is_cancelled();
         let arc_payload = Arc::new(payload);
         g.touch_clock += 1;
         let touch = g.touch_clock;
@@ -821,14 +860,21 @@ impl SegmentedQuantPool {
             slot.last_touch = touch;
             slot.from_prefetch = from_prefetch;
             slot.prefetch_consumed = false;
-            slot.state = PoolSlotState::Ready { epoch };
-            slot.state = PoolSlotState::Leased {
-                epoch,
-                ref_count: 1,
+            slot.state = if leader_cancelled {
+                PoolSlotState::Ready { epoch }
+            } else {
+                PoolSlotState::Leased {
+                    epoch,
+                    ref_count: 1,
+                }
             };
         }
         g.used_bytes += bytes;
         notify_in_flight(&sig, Ok(epoch));
+
+        if leader_cancelled {
+            return Err(CoreError::Cancelled("expert.resolve_slots.v1"));
+        }
 
         Ok(ExpertTripleLease {
             pool: Arc::clone(self),
@@ -946,17 +992,52 @@ fn ensure_budget_locked(
     Ok(())
 }
 
+fn should_abort_shared_io(
+    leader_cancel: &CancelToken,
+    sig: Option<&Arc<(Mutex<InFlightSignal>, Condvar)>>,
+) -> bool {
+    if !leader_cancel.is_cancelled() {
+        return false;
+    }
+    match sig {
+        Some(s) => match s.0.lock() {
+            Ok(g) => !g.has_active_waiter(),
+            Err(p) => !p.into_inner().has_active_waiter(),
+        },
+        None => true,
+    }
+}
+
 fn read_verified_one_segment(
     key: &SegmentedSlotKey,
     store: &dyn SegmentedBackingStore,
+    trusted_digest: Option<Digest>,
     cancel: &CancelToken,
+    sig: Option<&Arc<(Mutex<InFlightSignal>, Condvar)>>,
 ) -> CoreResult<Vec<u8>> {
     for attempt in 0..MAX_POOL_SHORT_READ_RETRIES {
-        cancel.check("expert.resolve_slots.v1")?;
+        if should_abort_shared_io(cancel, sig) {
+            return Err(CoreError::Cancelled("expert.resolve_slots.v1"));
+        }
         let read = store.read_segment(key, attempt)?;
         if read.bytes.len() == read.expected_len {
+            let expected = trusted_digest.unwrap_or(read.expected_leaf_digest);
+            if let Some(td) = trusted_digest
+                && read.expected_leaf_digest != td
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "expert.resolve_slots.v1",
+                    format!(
+                        "backing store spoofed leaf digest for layer={} origin_id={} proj={}",
+                        key.layer,
+                        key.origin_id,
+                        key.proj.as_str()
+                    ),
+                ));
+            }
             let actual = merkle_4m_leaf_hash(read.shard_id, read.leaf_idx, &read.bytes);
-            if actual != read.expected_leaf_digest {
+            if actual != expected {
                 return Err(CoreError::quant(
                     QuantErrorCode::MerkleVerifyFailed,
                     "expert.resolve_slots.v1",
@@ -987,12 +1068,14 @@ fn read_and_verify_triple(
     key: ExpertTripleKey,
     epoch: u64,
     store: &dyn SegmentedBackingStore,
+    trusted_digests: &[Option<Digest>; 3],
     cancel: &CancelToken,
+    sig: Option<&Arc<(Mutex<InFlightSignal>, Condvar)>>,
 ) -> CoreResult<VerifiedExpertTriplePayload> {
     let [k_gate, k_up, k_down] = key.projection_keys();
-    let gate = read_verified_one_segment(&k_gate, store, cancel)?;
-    let up = read_verified_one_segment(&k_up, store, cancel)?;
-    let down = read_verified_one_segment(&k_down, store, cancel)?;
+    let gate = read_verified_one_segment(&k_gate, store, trusted_digests[0], cancel, sig)?;
+    let up = read_verified_one_segment(&k_up, store, trusted_digests[1], cancel, sig)?;
+    let down = read_verified_one_segment(&k_down, store, trusted_digests[2], cancel, sig)?;
     Ok(VerifiedExpertTriplePayload {
         key,
         slot_epoch: epoch,

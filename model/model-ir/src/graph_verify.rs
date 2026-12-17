@@ -293,10 +293,49 @@ pub fn verify_graph_spec(spec: &GraphSpec, registry: &OpRegistry) -> CoreResult<
                     "declare the missing value in GraphSpec.inputs or add its producer node",
                 )));
             }
-            if let (Some(actual_port), Some(expected_port)) =
-                (value_port.get(inp.as_str()), node.input_ports.get(inp))
-            {
-                actual_port.check_compatible(expected_port, &digest, &node.stable_id, inp)?;
+            if let Some(actual_port) = value_port.get(inp.as_str()) {
+                if let Some(expected_port) = node.input_ports.get(inp) {
+                    actual_port.check_compatible(expected_port, &digest, &node.stable_id, inp)?;
+                    actual_port
+                        .check_quant_port_compatible(expected_port, &node.stable_id)
+                        .map_err(|e| {
+                            CoreError::compose(ComposeDiagnostic::new(
+                                ComposeErrorCode::PortSemantics,
+                                &digest,
+                                Some(node.stable_id.clone()),
+                                Some(inp.clone()),
+                                "matching D08 quantized port semantics",
+                                e.to_string(),
+                                "align device, layout, activation_protocol, unfolded_paired_scale, and hadamard_domain",
+                            ))
+                        })?;
+                } else if actual_port.quant_scale.is_some() {
+                    let sem = actual_port.quant_semantics().map_err(|e| {
+                        CoreError::compose(ComposeDiagnostic::new(
+                            ComposeErrorCode::PortSemantics,
+                            &digest,
+                            Some(node.stable_id.clone()),
+                            Some(inp.clone()),
+                            "valid D08 quant semantics",
+                            e.to_string(),
+                            "fix malformed quant_scale metadata on producer port",
+                        ))
+                    })?;
+                    if sem.activation_protocol.is_some()
+                        || sem.unfolded_paired_scale.is_some()
+                        || sem.hadamard_domain.is_some()
+                    {
+                        return Err(CoreError::compose(ComposeDiagnostic::new(
+                            ComposeErrorCode::PortSemantics,
+                            &digest,
+                            Some(node.stable_id.clone()),
+                            Some(inp.clone()),
+                            "explicit consumer input_ports entry for D08 quantized producer edge",
+                            "missing input_ports declaration",
+                            "declare consumer input_ports with matching D08 quantization semantics or insert an explicit bridge",
+                        )));
+                    }
+                }
             }
         }
     }

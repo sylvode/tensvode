@@ -134,6 +134,7 @@ pub mod multimodal_av_encoder;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod nemotron_h;
+pub mod quant_pipeline_bridge;
 #[cfg(all(
     not(all(any(target_os = "macos", target_os = "ios"), feature = "metal")),
     feature = "cuda"
@@ -296,6 +297,7 @@ pub mod segmented_quant_pool;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod sensenova_loop;
+pub mod tvqpack_runtime;
 pub mod two_phase_batch;
 #[allow(
     clippy::collapsible_if,

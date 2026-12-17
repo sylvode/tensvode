@@ -321,7 +321,7 @@ pub(in super::super) fn handle_embeddings(
     let mut data_json = String::from("[");
     for (idx, text) in inputs.iter().enumerate() {
         let snap = state.active_payload();
-        let embed_res: CoreResult<(Vec<f32>, usize)> = match &snap.backend {
+        let embed_res: CoreResult<(Vec<f32>, usize)> = match snap.backend.as_ref() {
             ServeBackend::Qwen4(engine) => engine.embed_text(text),
             ServeBackend::Tier0(engine) => {
                 let req = EmbedRequest {
@@ -331,7 +331,7 @@ pub(in super::super) fn handle_embeddings(
                 };
                 engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
             }
-            ServeBackend::Inkling2(_) | ServeBackend::Gemma4(_) => {
+            ServeBackend::Inkling2(_) | ServeBackend::Gemma4(_) | ServeBackend::TvqPack(_) => {
                 Ok(deterministic_fallback_embedding(text, 64))
             }
             #[cfg(test)]

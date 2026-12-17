@@ -2,7 +2,7 @@
 //! and lowering entrypoints (`plan.lower.v1`, `Q25`, `Q60`, §4.2, §9.1, §9.4).
 
 pub use crate::lower::{lower_quant_plan, lower_quant_plan_with_ledger};
-pub use crate::moe_pair::lower_heterogeneous_moe_pair;
+pub use crate::moe_pair::{lower_heterogeneous_moe_pair, lower_heterogeneous_moe_pair_with_ledger};
 pub use crate::plan_helpers::resolve_memory_domain;
 
 use serde::{Deserialize, Serialize};

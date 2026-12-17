@@ -610,7 +610,16 @@ fn verify_manifest_signature(
     trusted_pubkeys: &BTreeMap<String, [u8; 32]>,
 ) -> CoreResult<()> {
     match (&manifest.signature_key_id, &manifest.signature_ed25519_hex) {
-        (None, None) => Ok(()),
+        (None, None) => {
+            if !trusted_pubkeys.is_empty() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "verify_manifest_signature",
+                    "unsigned manifest rejected while trusted_pubkeys are configured (signature-stripping downgrade blocked)",
+                ));
+            }
+            Ok(())
+        }
         (Some(_), None) | (None, Some(_)) => Err(CoreError::quant(
             QuantErrorCode::MerkleVerifyFailed,
             "verify_manifest_signature",

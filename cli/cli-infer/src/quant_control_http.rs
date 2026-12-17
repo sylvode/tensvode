@@ -162,6 +162,11 @@ impl LiveQuantControlPlane {
             jobs: RwLock::new(BTreeMap::new()),
             job_seq: AtomicU64::new(1),
         };
+        if let Ok(spec) = std::env::var("TV_QUANT_TRUSTED_PUBKEYS")
+            && !spec.trim().is_empty()
+        {
+            let _ = plane.verifier.register_pubkeys_from_spec(&spec);
+        }
         let graph_id = Digest::hash_domain("quant_serve_graph", semantic_digest.as_bytes());
         let binding_id = Digest::hash_domain("quant_serve_binding", base_sha256.as_bytes());
         let plan_id = Digest::hash_domain("quant_serve_plan", default_backend_label.as_bytes());
@@ -264,15 +269,28 @@ impl LiveQuantControlPlane {
 
     /// Acquires a per-request [`ActiveSnapshotLease`] pinning the tenant's active quant generation
     /// for the entire duration of an OpenAI `/v1/chat/completions` or Anthropic `/v1/messages` request.
-    pub(crate) fn acquire_request_lease_opt(
+    ///
+    /// Returns `Ok(None)` ONLY when the tenant has no registered quant control-plane entry;
+    /// propagates errors (`Err`) fail-closed if the tenant's active binding is quarantined or lock
+    /// acquisition fails (never swallowing lease faults via `.ok()`, `A5-C4`).
+    pub(crate) fn acquire_request_lease_checked(
         &self,
         isolation_domain: &str,
-    ) -> Option<ActiveSnapshotLease> {
+    ) -> CoreResult<Option<ActiveSnapshotLease>> {
         let mgr = {
-            let guard = self.tenants.read().ok()?;
+            let guard = self.tenants.read().map_err(|_| {
+                CoreError::quant(
+                    QuantErrorCode::SnapshotLeaseConflict,
+                    "LiveQuantControlPlane::acquire_request_lease_checked",
+                    "tenants lock poisoned",
+                )
+            })?;
             guard.get(isolation_domain).map(|t| Arc::clone(&t.manager))
-        }?;
-        mgr.acquire_request_lease(isolation_domain).ok()
+        };
+        match mgr {
+            Some(m) => m.acquire_request_lease(isolation_domain).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Returns the [`QuantHotSwapManager`] for `isolation_domain` if registered.

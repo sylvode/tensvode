@@ -6,6 +6,7 @@
 //! cleanly across SM70..SM121 without system CUDA header dependencies.
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+use tensvode_cuda_device::{CompiledPtxModule, SmVersion, compile_cuda_source_to_ptx};
 
 /// Zero-LUT pure-ALU 4D Hadamard butterfly SWAR unpack kernel (`tv_cuda_ds_ih4_swar_gemv`, `Q75`).
 ///
@@ -111,8 +112,9 @@ extern "C" __global__ void tv_cuda_ds_ih4_swar_gemv(
 
             float c0 = (float)((q0 * 2 + 1) - bias_hi);
             float c1 = (float)((q1 * 2 + 1) - bias_hi);
-            float c2 = (float)(((q2 * 2 + 1) - bias_lo) << (int32_t)shift_lo);
-            float c3 = (float)(((q3 * 2 + 1) - bias_lo) << (int32_t)shift_lo);
+            int32_t lo_scale = 1 << (int32_t)shift_lo;
+            float c2 = (float)(((q2 * 2 + 1) - bias_lo) * lo_scale);
+            float c3 = (float)(((q3 * 2 + 1) - bias_lo) * lo_scale);
 
             float t0 = c0 + c1;
             float t1 = c0 - c1;
@@ -246,6 +248,7 @@ __device__ __forceinline__ float tv_mx_fp4_e2m1_to_f32(uint32_t nib) {
 }
 
 __device__ __forceinline__ float tv_mx_ue8m0_to_f32(uint8_t u) {
+    if (u == 255u) return __uint_as_float(0x7FC00000u);
     if (u == 0u) return __uint_as_float(0x00400000u);
     return __uint_as_float(((uint32_t)u) << 23u);
 }
@@ -254,9 +257,12 @@ __device__ __forceinline__ uint8_t tv_mx_f32_to_ue8m0_ceil_pow2(float v) {
     uint32_t bits = __float_as_uint(v);
     uint32_t exp_bits = (bits >> 23u) & 0xFFu;
     uint32_t mant_bits = bits & 0x007FFFFFu;
+    if ((bits & 0x80000000u) != 0u || exp_bits == 0xFFu || (exp_bits == 0u && mant_bits == 0u)) {
+        return 255u;
+    }
     uint32_t biased = (exp_bits == 0u) ? ((bits > 0x00400000u) ? 1u : 0u)
                                        : (exp_bits + ((mant_bits != 0u) ? 1u : 0u));
-    return (uint8_t)((biased > 254u) ? 254u : biased);
+    return (uint8_t)((biased > 254u) ? 255u : biased);
 }
 
 __device__ __forceinline__ uint8_t tv_mx_f32_to_fp8_e4m3_sat(float val) {
@@ -293,7 +299,7 @@ __device__ __forceinline__ float tv_mx_fp8_e4m3_to_f32(uint8_t b) {
     uint32_t e = (uint32_t)((b >> 3u) & 0x0Fu);
     uint32_t m = (uint32_t)(b & 0x07u);
     if (e == 0u) { float v = (float)m * 0.001953125f; return (s != 0u) ? -v : v; }
-    if (e == 15u && m == 7u) return 0.0f;
+    if (e == 15u && m == 7u) return __uint_as_float(0x7FC00000u);
     return __uint_as_float(s | ((e + 120u) << 23u) | (m << 20u));
 }
 
@@ -621,6 +627,151 @@ extern "C" __global__ void tv_cuda_sm70_w4a16_dp4a(
 }
 "#;
 
+/// Dedicated GGML type-40 `ggml.nvfp4.g64_ue4m3_v1` (`G=64`, `36 B`: `d[4]` UE4M3*0.5 + `qs[32]`
+/// split-half `(j, j+8)` nibbles) GEMV kernel (`tv_cuda_ggml_nvfp4_g64_gemv`, `D05`/`Q51`, `A4-C2`).
+/// Strictly separate from Blackwell `tcgen05` `G=16` NVFP4 (`tv.nvfp4.g16_e4m3_global_v1`).
+pub const CUDA_GGML_NVFP4_G64_GEMV_SOURCE: &str = r#"
+typedef unsigned char uint8_t;
+typedef unsigned int uint32_t;
+typedef int int32_t;
+typedef unsigned long long uint64_t;
+
+__device__ __forceinline__ float tv_ggml_nvfp4_ue4m3_half(uint8_t x) {
+    if ((x & 0x80u) != 0u) return __uint_as_float(0x7FC00000u);
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    uint32_t e = (uint32_t)((x >> 3u) & 0x0Fu);
+    uint32_t m = (uint32_t)(x & 0x07u);
+    if (e == 0u) return ((float)m * 0.001953125f) * 0.5f;
+    return __uint_as_float(((e + 120u) << 23u) | (m << 20u)) * 0.5f;
+}
+
+__device__ __forceinline__ float tv_ggml_nvfp4_kval(uint32_t nib) {
+    uint32_t mag = nib & 0x07u;
+    float v = (mag <= 4u) ? (float)mag : ((mag == 5u) ? 6.0f : ((mag == 6u) ? 8.0f : 12.0f));
+    return ((nib & 0x08u) != 0u) ? -v : v;
+}
+
+__device__ __forceinline__ float tv_ggml_nvfp4_warp_sum(float v) {
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 16);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 8);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
+    v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
+    return v;
+}
+
+extern "C" __global__ void tv_cuda_ggml_nvfp4_g64_gemv(
+    const uint8_t* __restrict__ WBlocks,
+    const float* __restrict__ X,
+    float* __restrict__ Y,
+    uint32_t rows,
+    uint32_t blocks64_per_row)
+{
+    uint32_t warp_in_block = threadIdx.x >> 5u;
+    uint32_t lane = threadIdx.x & 31u;
+    uint32_t row = blockIdx.x * (blockDim.x >> 5u) + warp_in_block;
+    if (row >= rows) return;
+
+    uint64_t row_off = (uint64_t)row * (uint64_t)blocks64_per_row * 36ULL;
+    float acc = 0.0f;
+    for (uint32_t b = lane; b < blocks64_per_row; b += 32u) {
+        const uint8_t* blk = WBlocks + row_off + (uint64_t)b * 36ULL;
+        const uint8_t* d = blk;
+        const uint8_t* qs = blk + 4u;
+        uint32_t x_blk = b * 64u;
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            float sc = tv_ggml_nvfp4_ue4m3_half(d[s]);
+            uint32_t x_sub = x_blk + s * 16u;
+            float sub = 0.0f;
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                uint8_t byte = qs[s * 8u + j];
+                sub = fmaf(tv_ggml_nvfp4_kval((uint32_t)(byte & 0x0Fu)), X[x_sub + j], sub);
+                sub = fmaf(tv_ggml_nvfp4_kval((uint32_t)(byte >> 4u)), X[x_sub + j + 8u], sub);
+            }
+            acc = fmaf(sc, sub, acc);
+        }
+    }
+    float sum = tv_ggml_nvfp4_warp_sum(acc);
+    if (lane == 0u) {
+        Y[row] = sum;
+    }
+}
+"#;
+
+/// Header-free SM80+ BF16 Tensor Core GEMM kernel (`tv_cuda_gemm_bf16_tc`, `A4-C3`).
+/// Executes native `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32` on SM80+ for aligned
+/// `K % 16 == 0` tiles, with exact BF16->FP32 tile fallback for unaligned tails.
+pub const CUDA_SM80_BF16_TC_SOURCE: &str = r#"
+typedef unsigned short uint16_t;
+typedef unsigned int uint32_t;
+typedef unsigned long long uint64_t;
+
+__device__ __forceinline__ float tv_bf16_to_f32(uint16_t b) {
+    return __uint_as_float(((uint32_t)b) << 16u);
+}
+
+extern "C" __global__ void tv_cuda_gemm_bf16_tc(
+    const uint16_t* __restrict__ A_bf16,
+    const uint16_t* __restrict__ B_bf16,
+    float* __restrict__ C_f32,
+    uint32_t M,
+    uint32_t N,
+    uint32_t K)
+{
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    if (K > 0u && (K % 16u) == 0u && blockDim.x == 32u && blockDim.y == 1u) {
+        uint32_t lane = threadIdx.x & 31u;
+        uint32_t grp = lane >> 2u;
+        uint32_t tid_in_grp = lane & 3u;
+        uint32_t m0 = blockIdx.y * 16u;
+        uint32_t n0 = blockIdx.x * 8u;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+        uint32_t r0 = m0 + grp;
+        uint32_t r1 = r0 + 8u;
+        uint32_t bn = n0 + grp;
+        for (uint32_t k0 = 0u; k0 < K; k0 += 16u) {
+            uint32_t ka0 = k0 + tid_in_grp * 2u;
+            uint32_t ka1 = ka0 + 8u;
+            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u, b0 = 0u, b1 = 0u;
+            if (r0 < M) {
+                a0 = (uint32_t)A_bf16[(uint64_t)r0 * K + ka0] | ((uint32_t)A_bf16[(uint64_t)r0 * K + ka0 + 1u] << 16u);
+                a2 = (uint32_t)A_bf16[(uint64_t)r0 * K + ka1] | ((uint32_t)A_bf16[(uint64_t)r0 * K + ka1 + 1u] << 16u);
+            }
+            if (r1 < M) {
+                a1 = (uint32_t)A_bf16[(uint64_t)r1 * K + ka0] | ((uint32_t)A_bf16[(uint64_t)r1 * K + ka0 + 1u] << 16u);
+                a3 = (uint32_t)A_bf16[(uint64_t)r1 * K + ka1] | ((uint32_t)A_bf16[(uint64_t)r1 * K + ka1 + 1u] << 16u);
+            }
+            if (bn < N) {
+                b0 = (uint32_t)B_bf16[(uint64_t)bn * K + ka0] | ((uint32_t)B_bf16[(uint64_t)bn * K + ka0 + 1u] << 16u);
+                b1 = (uint32_t)B_bf16[(uint64_t)bn * K + ka1] | ((uint32_t)B_bf16[(uint64_t)bn * K + ka1 + 1u] << 16u);
+            }
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+        uint32_t c0 = n0 + tid_in_grp * 2u;
+        uint32_t c1 = c0 + 1u;
+        if (r0 < M && c0 < N) C_f32[(uint64_t)r0 * N + c0] = d0;
+        if (r0 < M && c1 < N) C_f32[(uint64_t)r0 * N + c1] = d1;
+        if (r1 < M && c0 < N) C_f32[(uint64_t)r1 * N + c0] = d2;
+        if (r1 < M && c1 < N) C_f32[(uint64_t)r1 * N + c1] = d3;
+        return;
+    }
+#endif
+    uint32_t row = blockIdx.y * blockDim.y + threadIdx.y;
+    uint32_t col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= M || col >= N) return;
+    float acc = 0.0f;
+    for (uint32_t k = 0u; k < K; ++k) {
+        acc = fmaf(tv_bf16_to_f32(A_bf16[(uint64_t)row * K + k]),
+                   tv_bf16_to_f32(B_bf16[(uint64_t)col * K + k]), acc);
+    }
+    C_f32[(uint64_t)row * N + col] = acc;
+}
+"#;
+
 /// Descriptor for one header-free NVRTC CUDA quantization kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DsQuantCudaKernelSpec {
@@ -631,7 +782,7 @@ pub struct DsQuantCudaKernelSpec {
     pub cuda_source: &'static str,
 }
 
-static DS_QUANT_CUDA_CATALOG: [DsQuantCudaKernelSpec; 5] = [
+static DS_QUANT_CUDA_CATALOG: [DsQuantCudaKernelSpec; 7] = [
     DsQuantCudaKernelSpec {
         symbol: "tv_cuda_ds_ih4_swar_gemv",
         format_id: "tv.ds_ih4_swar_v1",
@@ -667,9 +818,23 @@ static DS_QUANT_CUDA_CATALOG: [DsQuantCudaKernelSpec; 5] = [
         uses_shared_mem_lut: false,
         cuda_source: CUDA_SM70_W4A16_DP4A_SOURCE,
     },
+    DsQuantCudaKernelSpec {
+        symbol: "tv_cuda_ggml_nvfp4_g64_gemv",
+        format_id: "ggml.nvfp4.g64_ue4m3_v1",
+        min_sm_code: 70,
+        uses_shared_mem_lut: false,
+        cuda_source: CUDA_GGML_NVFP4_G64_GEMV_SOURCE,
+    },
+    DsQuantCudaKernelSpec {
+        symbol: "tv_cuda_gemm_bf16_tc",
+        format_id: "tv.bf16_tc_sm80_v1",
+        min_sm_code: 80,
+        uses_shared_mem_lut: false,
+        cuda_source: CUDA_SM80_BF16_TC_SOURCE,
+    },
 ];
 
-/// Returns all 5 header-free NVRTC CUDA quantization kernel descriptors.
+/// Returns all header-free NVRTC CUDA quantization kernel descriptors (5 DS/unified + GGML NVFP4 G=64 + SM80 BF16 TC).
 #[must_use]
 pub const fn ds_quant_cuda_catalog() -> &'static [DsQuantCudaKernelSpec] {
     &DS_QUANT_CUDA_CATALOG
@@ -681,6 +846,34 @@ pub fn find_ds_quant_cuda_kernel(symbol: &str) -> Option<&'static DsQuantCudaKer
     DS_QUANT_CUDA_CATALOG
         .iter()
         .find(|spec| spec.symbol == symbol)
+}
+
+/// Compiles any registered header-free DS / unified-quant CUDA kernel via NVRTC / `nvcc --ptx`
+/// targeting `sm`, enforcing `min_sm_code` and header-free purity before invocation (`A4-C3`).
+pub fn compile_ds_quant_cuda_kernel_nvrtc(
+    symbol: &str,
+    sm: SmVersion,
+) -> CoreResult<CompiledPtxModule> {
+    let spec = find_ds_quant_cuda_kernel(symbol).ok_or_else(|| {
+        CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "compile_ds_quant_cuda_kernel_nvrtc",
+            format!("unknown DS/quant CUDA kernel symbol `{symbol}`"),
+        )
+    })?;
+    if sm.sm_code() < spec.min_sm_code {
+        return Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "compile_ds_quant_cuda_kernel_nvrtc",
+            format!(
+                "kernel `{symbol}` requires sm_{}, got {}",
+                spec.min_sm_code,
+                sm.sm_arch_tag()
+            ),
+        ));
+    }
+    verify_cuda_nvrtc_header_free(spec.cuda_source)?;
+    compile_cuda_source_to_ptx(spec.cuda_source, spec.symbol, sm)
 }
 
 /// Verifies that an NVRTC CUDA C++ source string is strictly header-free (zero `#include`).
@@ -764,7 +957,7 @@ mod tests {
     #[test]
     fn cuda_ds_quant_sources_are_header_free_and_structurally_verified() {
         let cat = ds_quant_cuda_catalog();
-        assert_eq!(cat.len(), 5);
+        assert_eq!(cat.len(), 7);
         for spec in cat {
             verify_cuda_nvrtc_header_free(spec.cuda_source).unwrap();
             assert!(spec.cuda_source.contains("extern \"C\" __global__ void"));

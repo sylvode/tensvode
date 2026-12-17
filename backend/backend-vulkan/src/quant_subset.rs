@@ -18,18 +18,52 @@ use tensvode_quant_core::{OpId, builtin_format_registry};
 use crate::{VulkanExtensionContract, probe_vulkan_icd};
 
 /// Hardware queue completion receipt backed by Vulkan `VkFence` signaling (`Q31`).
+///
+/// Fields are private so callers cannot forge hardware completion receipts via struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VkFenceReceipt {
-    pub queue_handle: u64,
-    pub command_buffer_handle: u64,
-    pub vk_fence_handle: u64,
-    pub fence_signaled: bool,
-    pub vk_result: i32,
-    pub adapter_name: String,
-    pub is_cpu_device_type: bool,
+    queue_handle: u64,
+    command_buffer_handle: u64,
+    vk_fence_handle: u64,
+    fence_signaled: bool,
+    vk_result: i32,
+    adapter_name: String,
+    is_cpu_device_type: bool,
 }
 
 impl VkFenceReceipt {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_verified_fence_for_test(
+        queue_handle: u64,
+        command_buffer_handle: u64,
+        vk_fence_handle: u64,
+        fence_signaled: bool,
+        vk_result: i32,
+        adapter_name: impl Into<String>,
+        is_cpu_device_type: bool,
+    ) -> Self {
+        Self {
+            queue_handle,
+            command_buffer_handle,
+            vk_fence_handle,
+            fence_signaled,
+            vk_result,
+            adapter_name: adapter_name.into(),
+            is_cpu_device_type,
+        }
+    }
+
+    #[must_use]
+    pub const fn vk_fence_handle(&self) -> u64 {
+        self.vk_fence_handle
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     /// Returns `true` ONLY for a real non-CPU Vulkan GPU submission whose `VkFence` signaled `VK_SUCCESS`.
     #[must_use]
     pub fn is_verified_hardware_completion(&self) -> bool {
@@ -244,22 +278,28 @@ impl VulkanQuantSubsetDispatcher {
         Ok(self.gate_report())
     }
 
-    /// Executes native Vulkan symmetric INT4 `G=32` W4A16 GEMV only with verified live `VkFence`.
+    /// Executes native Vulkan symmetric INT4 `G=32` W4A16 GEMV on live Vulkan GPU hardware.
+    ///
+    /// Strictly refuses host CPU fallback masquerading as `HardwareGateStatus::Pass`: after
+    /// checking the hardware gate and `VkFence` receipt, fails closed with
+    /// [`QuantErrorCode::KernelUnsupported`] (exit 60) until a compiled SPIR-V compute pipeline
+    /// is dispatched on a live Vulkan queue.
     pub fn execute_native_gemv(
         &self,
-        weights: &SymInt4G32SubsetMatrix,
-        x_f16: &[u16],
-        bias: Option<&[f32]>,
+        _weights: &SymInt4G32SubsetMatrix,
+        _x_f16: &[u16],
+        _bias: Option<&[f32]>,
         receipt: VkFenceReceipt,
     ) -> CoreResult<VulkanQuantSubsetOutcome> {
         let _ = self.verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)?;
-        let values = weights.gemv_w4a16_reference(x_f16, bias)?;
-        Ok(VulkanQuantSubsetOutcome {
-            status: HardwareGateStatus::Pass,
-            op: QuantSubsetOp::SymInt4G32Gemv,
-            values,
-            fence_receipt: Some(receipt),
-        })
+        Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "backend-vulkan::execute_native_gemv",
+            format!(
+                "native Vulkan SPIR-V compute pipeline for {} is not compiled/bound on this host; refusing host CPU reference fallback as HardwareGateStatus::Pass",
+                COMMON_SUBSET_FORMAT_ID
+            ),
+        ))
     }
 
     /// Explicitly labeled `SIMULATED` functional verification for GEMV, GEMM, and `table.gather`.
@@ -336,17 +376,31 @@ mod tests {
         assert_eq!(live.gate_report().status, HardwareGateStatus::Pass);
         assert_eq!(live.kernel_registrations().unwrap().len(), 3);
 
-        let fence = VkFenceReceipt {
-            queue_handle: 0xAA01,
-            command_buffer_handle: 0xBB02,
-            vk_fence_handle: 0xCC03,
-            fence_signaled: true,
-            vk_result: 0,
-            adapter_name: "AMD Radeon RX 7900 XTX (RADV NAVI31)".to_string(),
-            is_cpu_device_type: false,
-        };
-        let gemv = live.execute_native_gemv(&mat, &x_f16, None, fence).unwrap();
-        assert_eq!(gemv.status, HardwareGateStatus::Pass);
+        let fence = VkFenceReceipt::from_verified_fence_for_test(
+            0xAA01,
+            0xBB02,
+            0xCC03,
+            true,
+            0,
+            "AMD Radeon RX 7900 XTX (RADV NAVI31)",
+            false,
+        );
+        let gate_ok = live
+            .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &fence)
+            .unwrap();
+        assert_eq!(gate_ok.status, HardwareGateStatus::Pass);
+
+        let native_err = live
+            .execute_native_gemv(&mat, &x_f16, None, fence)
+            .unwrap_err();
+        assert_eq!(
+            native_err.quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        assert_eq!(native_err.cli_exit_code(), 60);
+
+        let gemv = live.execute_simulated_gemv(&mat, &x_f16, None).unwrap();
+        assert_eq!(gemv.status, HardwareGateStatus::Simulated);
         assert_eq!(gemv.values.len(), out_rows);
 
         let mut x2 = x_f16.clone();
@@ -375,15 +429,7 @@ mod tests {
                 true,
             );
             assert_eq!(disp.gate_report().status, HardwareGateStatus::Simulated);
-            let fence = VkFenceReceipt {
-                queue_handle: 1,
-                command_buffer_handle: 2,
-                vk_fence_handle: 3,
-                fence_signaled: true,
-                vk_result: 0,
-                adapter_name: sw.to_string(),
-                is_cpu_device_type: false,
-            };
+            let fence = VkFenceReceipt::from_verified_fence_for_test(1, 2, 3, true, 0, sw, false);
             let err = disp
                 .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &fence)
                 .unwrap_err();
@@ -402,15 +448,15 @@ mod tests {
             VulkanExtensionContract::required_baseline(),
             true,
         );
-        let bad_fence = VkFenceReceipt {
-            queue_handle: 1,
-            command_buffer_handle: 2,
-            vk_fence_handle: 3,
-            fence_signaled: false,
-            vk_result: 0,
-            adapter_name: "NVIDIA RTX 4090".to_string(),
-            is_cpu_device_type: false,
-        };
+        let bad_fence = VkFenceReceipt::from_verified_fence_for_test(
+            1,
+            2,
+            3,
+            false,
+            0,
+            "NVIDIA RTX 4090",
+            false,
+        );
         let err = live
             .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &bad_fence)
             .unwrap_err();

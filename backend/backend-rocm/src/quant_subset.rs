@@ -17,19 +17,60 @@ use tensvode_quant_core::{OpId, builtin_format_registry};
 use crate::{DynamicHipDriver, HIP_SUCCESS, RocmArchProfile};
 
 /// Hardware queue completion receipt backed by ROCm `hipEvent_t` stream synchronization (`Q30`).
+///
+/// Fields are private so callers cannot forge hardware completion receipts via struct literals.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HipEventReceipt {
-    pub stream_handle: u64,
-    pub start_event: u64,
-    pub end_event: u64,
-    pub hip_event_synchronized: bool,
-    pub elapsed_ms: f32,
-    pub hip_status: i32,
-    pub arch_profile: RocmArchProfile,
-    pub adapter_name: String,
+    stream_handle: u64,
+    start_event: u64,
+    end_event: u64,
+    hip_event_synchronized: bool,
+    elapsed_ms: f32,
+    hip_status: i32,
+    arch_profile: RocmArchProfile,
+    adapter_name: String,
 }
 
 impl HipEventReceipt {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_verified_hip_events_for_test(
+        stream_handle: u64,
+        start_event: u64,
+        end_event: u64,
+        hip_event_synchronized: bool,
+        elapsed_ms: f32,
+        hip_status: i32,
+        arch_profile: RocmArchProfile,
+        adapter_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            stream_handle,
+            start_event,
+            end_event,
+            hip_event_synchronized,
+            elapsed_ms,
+            hip_status,
+            arch_profile,
+            adapter_name: adapter_name.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn stream_handle(&self) -> u64 {
+        self.stream_handle
+    }
+
+    #[must_use]
+    pub const fn arch_profile(&self) -> RocmArchProfile {
+        self.arch_profile
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     /// Returns `true` ONLY when a live non-software AMD GPU synchronized real `hipEvent_t` handles.
     #[must_use]
     pub fn is_verified_hardware_completion(&self) -> bool {
@@ -80,14 +121,16 @@ pub struct RocmQuantSubsetDispatcher {
 impl RocmQuantSubsetDispatcher {
     /// Probes the current host for a live `libamdhip64.so` runtime.
     ///
-    /// On driverless hosts this honestly classifies as [`HardwareGateStatus::Blocked`].
+    /// Never fabricates a specific ISA (such as `gfx942`) without live HIP device-property
+    /// enumeration; remains honestly [`HardwareGateStatus::Blocked`] until a real physical device
+    /// is queried and bound.
     #[must_use]
     pub fn probe_host() -> Self {
         match DynamicHipDriver::open_system_or_env() {
             Ok(_) => Self::from_adapter(
-                "AMD ROCm Live HIP Device",
-                RocmArchProfile::Cdna3Gfx942,
-                true,
+                "rocm-unenumerated-hip-driver",
+                RocmArchProfile::Unprobed,
+                false,
             ),
             Err(_) => {
                 Self::from_adapter("unprobed-driverless-host", RocmArchProfile::Unprobed, false)
@@ -150,7 +193,7 @@ impl RocmQuantSubsetDispatcher {
         let _ = reg.resolve(COMMON_SUBSET_FORMAT_ID)?;
         let is_sim = self.status == HardwareGateStatus::Simulated;
         let is_live = self.status == HardwareGateStatus::Pass && self.live_driver_bound;
-        let arch_tag = format!("{:?}", self.arch_profile).to_ascii_lowercase();
+        let arch_tag = self.arch_profile.arch_tag().to_string();
         let maturity = if is_live {
             CapabilityMaturityTier::HardwareMeasured
         } else {
@@ -233,24 +276,30 @@ impl RocmQuantSubsetDispatcher {
         Ok(self.gate_report())
     }
 
-    /// Executes symmetric INT4 `G=32` W4A16 GEMV on native hardware only if live driver and
-    /// verified `hipEvent_t` receipt are present; fails cleanly with `KernelUnsupported` (exit 60)
-    /// when `BLOCKED` or `SIMULATED`.
+    /// Executes symmetric INT4 `G=32` W4A16 GEMV on native AMD ROCm hardware.
+    ///
+    /// Strictly refuses host CPU fallback masquerading as `HardwareGateStatus::Pass`: after
+    /// checking the hardware gate and `hipEvent_t` receipt, fails closed with
+    /// [`QuantErrorCode::KernelUnsupported`] (exit 60) until a compiled HSACO device kernel is
+    /// dispatched on a live HIP stream. Use [`Self::execute_simulated_gemv`] for explicitly
+    /// labeled `SIMULATED` reference parity tests.
     pub fn execute_native_gemv(
         &self,
-        weights: &SymInt4G32SubsetMatrix,
-        x_f16: &[u16],
-        bias: Option<&[f32]>,
+        _weights: &SymInt4G32SubsetMatrix,
+        _x_f16: &[u16],
+        _bias: Option<&[f32]>,
         receipt: HipEventReceipt,
     ) -> CoreResult<RocmQuantSubsetOutcome> {
         let _ = self.verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)?;
-        let values = weights.gemv_w4a16_reference(x_f16, bias)?;
-        Ok(RocmQuantSubsetOutcome {
-            status: HardwareGateStatus::Pass,
-            op: QuantSubsetOp::SymInt4G32Gemv,
-            values,
-            event_receipt: Some(receipt),
-        })
+        Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "backend-rocm::execute_native_gemv",
+            format!(
+                "native ROCm HSACO kernel for {} ({}) is not compiled/loaded on this host; refusing host CPU reference fallback as HardwareGateStatus::Pass",
+                COMMON_SUBSET_FORMAT_ID,
+                self.arch_profile.arch_tag()
+            ),
+        ))
     }
 
     /// Executes explicitly labeled `SIMULATED` verification of symmetric INT4 `G=32` W4A16 GEMV
@@ -328,25 +377,42 @@ mod tests {
             true,
         );
         assert_eq!(live.gate_report().status, HardwareGateStatus::Pass);
-        assert_eq!(live.kernel_registrations().unwrap().len(), 3);
+        let regs = live.kernel_registrations().unwrap();
+        assert_eq!(regs.len(), 3);
+        assert_eq!(regs[0].arch_tag, "gfx942");
 
-        let receipt = HipEventReceipt {
-            stream_handle: 0x1001,
-            start_event: 0x2001,
-            end_event: 0x2002,
-            hip_event_synchronized: true,
-            elapsed_ms: 0.18,
-            hip_status: HIP_SUCCESS,
-            arch_profile: RocmArchProfile::Cdna3Gfx942,
-            adapter_name: "AMD Instinct MI300X".to_string(),
-        };
-        let out_gemv = live
-            .execute_native_gemv(&mat, &x_f16, Some(&bias), receipt)
+        let receipt = HipEventReceipt::from_verified_hip_events_for_test(
+            0x1001,
+            0x2001,
+            0x2002,
+            true,
+            0.18,
+            HIP_SUCCESS,
+            RocmArchProfile::Cdna3Gfx942,
+            "AMD Instinct MI300X",
+        );
+        let gate_ok = live
+            .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)
             .unwrap();
-        assert_eq!(out_gemv.status, HardwareGateStatus::Pass);
+        assert_eq!(gate_ok.status, HardwareGateStatus::Pass);
+
+        // Native execution must fail closed (exit 60) rather than silently running CPU reference as Pass.
+        let native_err = live
+            .execute_native_gemv(&mat, &x_f16, Some(&bias), receipt)
+            .unwrap_err();
+        assert_eq!(
+            native_err.quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        assert_eq!(native_err.cli_exit_code(), 60);
+
+        // Simulated verification never claims Pass; verifies GEMV, GEMM, and table.gather with tail group.
+        let out_gemv = live
+            .execute_simulated_gemv(&mat, &x_f16, Some(&bias))
+            .unwrap();
+        assert_eq!(out_gemv.status, HardwareGateStatus::Simulated);
         assert_eq!(out_gemv.values.len(), out_rows);
 
-        // Simulated verification never claims Pass; verifies GEMM and table.gather with tail group.
         let mut x_batch = x_f16.clone();
         x_batch.extend_from_slice(&x_f16);
         let out_gemm = live
@@ -369,16 +435,16 @@ mod tests {
             assert_eq!(rep.status, HardwareGateStatus::Simulated, "sw={sw}");
             assert!(rep.software_adapter_marker.is_some());
 
-            let fake_rcpt = HipEventReceipt {
-                stream_handle: 0x1,
-                start_event: 0x2,
-                end_event: 0x3,
-                hip_event_synchronized: true,
-                elapsed_ms: 0.1,
-                hip_status: HIP_SUCCESS,
-                arch_profile: RocmArchProfile::Cdna3Gfx942,
-                adapter_name: sw.to_string(),
-            };
+            let fake_rcpt = HipEventReceipt::from_verified_hip_events_for_test(
+                0x1,
+                0x2,
+                0x3,
+                true,
+                0.1,
+                HIP_SUCCESS,
+                RocmArchProfile::Cdna3Gfx942,
+                sw,
+            );
             let err = disp
                 .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &fake_rcpt)
                 .unwrap_err();
@@ -390,16 +456,16 @@ mod tests {
         let blocked =
             RocmQuantSubsetDispatcher::from_adapter("no-rocm-hw", RocmArchProfile::Unprobed, false);
         assert_eq!(blocked.gate_report().status, HardwareGateStatus::Blocked);
-        let bad_event = HipEventReceipt {
-            stream_handle: 0x1,
-            start_event: 0x2,
-            end_event: 0x3,
-            hip_event_synchronized: false,
-            elapsed_ms: 0.0,
-            hip_status: HIP_SUCCESS,
-            arch_profile: RocmArchProfile::Cdna3Gfx942,
-            adapter_name: "AMD Instinct MI300X".to_string(),
-        };
+        let bad_event = HipEventReceipt::from_verified_hip_events_for_test(
+            0x1,
+            0x2,
+            0x3,
+            false,
+            0.0,
+            HIP_SUCCESS,
+            RocmArchProfile::Cdna3Gfx942,
+            "AMD Instinct MI300X",
+        );
         let live = RocmQuantSubsetDispatcher::from_adapter(
             "AMD Instinct MI300X",
             RocmArchProfile::Cdna3Gfx942,

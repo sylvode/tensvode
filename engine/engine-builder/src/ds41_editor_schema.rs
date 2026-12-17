@@ -421,6 +421,7 @@ pub struct DonorExpertPayload {
     pub down: Vec<u8>,
     pub router_row: Vec<f32>,
     pub router_bias: f32,
+    pub router_bias_vl: f32,
 }
 
 impl DonorExpertPayload {
@@ -444,6 +445,7 @@ impl DonorExpertPayload {
             down,
             router_row: vec![0.0_f32; hidden_dim.min(16)],
             router_bias: 0.0,
+            router_bias_vl: 0.0,
         }
     }
 }

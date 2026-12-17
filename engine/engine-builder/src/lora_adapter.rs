@@ -478,6 +478,11 @@ pub fn compute_model_identity_receipt(
         )));
     }
 
+    if crate::tvqpack_runtime::is_tvqpack_dir(path) {
+        let rt = crate::tvqpack_runtime::TvqPackRuntimeEngine::open(path)?;
+        return Ok(rt.identity_receipt(model_id, run_id));
+    }
+
     let discovered = discover_model_shards(path)?;
     let model_source = discovered.source;
     let shard_paths = discovered.shards;

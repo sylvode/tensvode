@@ -34,16 +34,17 @@ pub const DS41_DSPARK_TOP_K: usize = 3;
 /// Canonical DSpark per-layer sliding-window KV ring capacity (`128`).
 pub const DS41_DSPARK_WINDOW_SIZE: usize = 128;
 
-/// Required in-package tensor manifest names for asymmetric `mtp.0..2` (`DS.3` #6).
+/// Required in-package tensor manifest names for asymmetric `mtp.0..2` (`DS.3` #6, `A3-H4`).
 pub const DS41_MTP_REQUIRED_TENSORS: &[&str] = &[
+    "head.weight",
     "mtp.0.main_proj.weight",
     "mtp.0.main_norm.weight",
-    "mtp.0.self_attn.wq.weight",
-    "mtp.0.mlp.gate.weight",
-    "mtp.1.self_attn.wq.weight",
-    "mtp.1.mlp.gate.weight",
-    "mtp.2.self_attn.wq.weight",
-    "mtp.2.mlp.gate.weight",
+    "mtp.0.attn.wq_a.weight",
+    "mtp.0.ffn.gate.weight",
+    "mtp.1.attn.wq_a.weight",
+    "mtp.1.ffn.gate.weight",
+    "mtp.2.attn.wq_a.weight",
+    "mtp.2.ffn.gate.weight",
     "mtp.2.norm.weight",
     "mtp.2.markov_head.embed.weight",
     "mtp.2.markov_head.head.weight",
@@ -147,10 +148,14 @@ pub struct Ds41MtpLayerWeights {
     pub shared_scale: Vec<f32>,
 }
 
-/// Complete asymmetric in-package `mtp.0..2` DSpark drafter (`DS.3` #6).
+/// Canonical low-rank Markov refinement dimension (`256`, `DS.3` #6, `A3-H4`).
+pub const DS41_MARKOV_LOW_RANK_DIM: usize = 256;
+
+/// Complete asymmetric in-package `mtp.0..2` DSpark drafter (`DS.3` #6, `A3-H4`).
 #[derive(Clone, Debug)]
 pub struct Ds41DsparkDrafter {
     pub hidden_dim: usize,
+    pub markov_dim: usize,
     pub vocab_size: usize,
     pub num_experts: usize,
     pub top_k: usize,
@@ -165,11 +170,13 @@ pub struct Ds41DsparkDrafter {
     pub layers: [Ds41MtpLayerWeights; 3],
     /// `mtp.2.norm.weight` (`[D]`)
     pub mtp2_norm: Vec<f32>,
-    /// `mtp.2.markov_head.embed.weight` (`[vocab_size, D]`)
+    /// Backbone `head.weight` (`[vocab_size, D]`) producing base draft logits.
+    pub backbone_head: Vec<f32>,
+    /// `mtp.2.markov_head.embed.weight` (`[vocab_size, markov_dim]`, canonical `[129280, 256]`)
     pub markov_embed: Vec<f32>,
-    /// `mtp.2.markov_head.head.weight` (`[vocab_size, D]`)
+    /// `mtp.2.markov_head.head.weight` (`[vocab_size, markov_dim]`, canonical `[129280, 256]`)
     pub markov_head: Vec<f32>,
-    /// `mtp.2.confidence_head.proj.weight` (`[D]`)
+    /// `mtp.2.confidence_head.proj.weight` (`[D + markov_dim]`, canonical `[5376]`)
     pub confidence_proj: Vec<f32>,
     pub confidence_bias: f32,
 }
@@ -224,8 +231,10 @@ impl Ds41DsparkDrafter {
             expert_scales: fill(n_exp * d, seed + 6),
             shared_scale: vec![0.1_f32; d],
         };
+        let m_dim = d.min(DS41_MARKOV_LOW_RANK_DIM);
         Self {
             hidden_dim: d,
+            markov_dim: m_dim,
             vocab_size: v,
             num_experts: n_exp,
             top_k: DS41_DSPARK_TOP_K,
@@ -235,9 +244,10 @@ impl Ds41DsparkDrafter {
             noise_token_embed: fill(d, 21),
             layers: [make_layer(30), make_layer(40), make_layer(50)],
             mtp2_norm: vec![1.0_f32; d],
-            markov_embed: fill(v * d, 60),
-            markov_head: fill(v * d, 70),
-            confidence_proj: fill(d, 80),
+            backbone_head: fill(v * d, 55),
+            markov_embed: fill(v * m_dim, 60),
+            markov_head: fill(v * m_dim, 70),
+            confidence_proj: fill(d + m_dim, 80),
             confidence_bias: 0.25,
         }
     }
@@ -361,139 +371,154 @@ impl Ds41DsparkDrafter {
             })
             .collect();
 
-        let mut routed_experts_per_layer = Vec::with_capacity(3);
+        let saved_mtp_kv = session.mtp_window_kv.clone();
+        let res = (|| -> CoreResult<Ds41DraftProposal> {
+            let mut routed_experts_per_layer = Vec::with_capacity(3);
 
-        for l in 0..3 {
-            let lw = &self.layers[l];
-            // Committed window KV entries strictly before `start_pos`.
-            let mut committed_kv: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
-            for entry in session.mtp_window_kv[l].visible_entries(start_pos - 1) {
-                let mut kd = vec![0.0_f32; d];
-                let mut vd = vec![0.0_f32; d];
-                dequantize_activation_row(&entry.k_fp8, 0, &mut kd)?;
-                dequantize_activation_row(&entry.v_fp8, 0, &mut vd)?;
-                committed_kv.push((kd, vd));
-            }
-            // Compute K, V for all 5 draft slots (block-bidirectional: each draft slot attends to
-            // all committed prefix slots AND all 5 draft slots simultaneously!).
-            let mut draft_kv: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
-            for slot in &h_block {
-                let k = matvec(&lw.wk, d, d, slot);
-                let v = matvec(&lw.wv, d, d, slot);
-                draft_kv.push((k, v));
-            }
-            // Persist draft slot 0 (committed anchor token) into `mtp_window_kv` for this decode step.
-            session.mtp_window_kv[l].push(start_pos, &draft_kv[0].0, &draft_kv[0].1, cancel)?;
+            for l in 0..3 {
+                let lw = &self.layers[l];
+                // Committed window KV entries strictly before `start_pos`.
+                let mut committed_kv: Vec<(Vec<f32>, Vec<f32>)> = Vec::new();
+                for entry in session.mtp_window_kv[l].visible_entries(start_pos - 1) {
+                    let mut kd = vec![0.0_f32; d];
+                    let mut vd = vec![0.0_f32; d];
+                    dequantize_activation_row(&entry.k_fp8, 0, &mut kd)?;
+                    dequantize_activation_row(&entry.v_fp8, 0, &mut vd)?;
+                    committed_kv.push((kd, vd));
+                }
+                // Compute K, V for all 5 draft slots (block-bidirectional: each draft slot attends to
+                // all committed prefix slots AND all 5 draft slots simultaneously!).
+                let mut draft_kv: Vec<(Vec<f32>, Vec<f32>)> =
+                    Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
+                for slot in &h_block {
+                    let k = matvec(&lw.wk, d, d, slot);
+                    let v = matvec(&lw.wv, d, d, slot);
+                    draft_kv.push((k, v));
+                }
+                // Persist draft slot 0 (committed anchor token) into `mtp_window_kv` for this decode step.
+                session.mtp_window_kv[l].push(start_pos, &draft_kv[0].0, &draft_kv[0].1, cancel)?;
 
-            let mut all_refs: Vec<(&[f32], &[f32])> =
-                Vec::with_capacity(committed_kv.len() + DS41_DSPARK_DRAFT_LEN);
-            for (k, v) in &committed_kv {
-                all_refs.push((k.as_slice(), v.as_slice()));
-            }
-            for (k, v) in &draft_kv {
-                all_refs.push((k.as_slice(), v.as_slice()));
-            }
+                let mut all_refs: Vec<(&[f32], &[f32])> =
+                    Vec::with_capacity(committed_kv.len() + DS41_DSPARK_DRAFT_LEN);
+                for (k, v) in &committed_kv {
+                    all_refs.push((k.as_slice(), v.as_slice()));
+                }
+                for (k, v) in &draft_kv {
+                    all_refs.push((k.as_slice(), v.as_slice()));
+                }
 
-            // Attention + residual across 5 draft slots.
-            let mut attn_out = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
-            for slot in &h_block {
-                let q = matvec(&lw.wq, d, d, slot);
-                let ctx = online_softmax_sparse_attn_head(&q, &all_refs, lw.attn_sink)?;
-                let proj = matvec(&lw.wo, d, d, &ctx);
-                let res: Vec<f32> = slot.iter().zip(proj.iter()).map(|(&a, &b)| a + b).collect();
-                attn_out.push(res);
-            }
+                // Attention + residual across 5 draft slots.
+                let mut attn_out = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
+                for slot in &h_block {
+                    let q = matvec(&lw.wq, d, d, slot);
+                    let ctx = online_softmax_sparse_attn_head(&q, &all_refs, lw.attn_sink)?;
+                    let proj = matvec(&lw.wo, d, d, &ctx);
+                    let res: Vec<f32> =
+                        slot.iter().zip(proj.iter()).map(|(&a, &b)| a + b).collect();
+                    attn_out.push(res);
+                }
 
-            // 128-expert top-3 MoE using exact DS V4.1 `ds_route_from_logits`!
-            let mut flat_logits = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN * self.num_experts);
-            for slot in &attn_out {
-                flat_logits.extend_from_slice(&matvec(&lw.router_w, self.num_experts, d, slot));
-            }
-            let route = ds_route_from_logits(
-                &flat_logits,
-                DS41_DSPARK_DRAFT_LEN,
-                self.num_experts,
-                &lw.router_bias,
-                None,
-                None,
-                None,
-                self.top_k,
-                cancel,
-            )?;
-            routed_experts_per_layer.push(route.topk_orig_ids.clone());
+                // 128-expert top-3 MoE using exact DS V4.1 `ds_route_from_logits`!
+                let mut flat_logits = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN * self.num_experts);
+                for slot in &attn_out {
+                    flat_logits.extend_from_slice(&matvec(&lw.router_w, self.num_experts, d, slot));
+                }
+                let route = ds_route_from_logits(
+                    &flat_logits,
+                    DS41_DSPARK_DRAFT_LEN,
+                    self.num_experts,
+                    &lw.router_bias,
+                    None,
+                    None,
+                    None,
+                    self.top_k,
+                    cancel,
+                )?;
+                routed_experts_per_layer.push(route.topk_orig_ids.clone());
 
-            let mut next_block = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
-            for (s_idx, slot) in attn_out.iter().enumerate() {
-                let mut moe_y = vec![0.0_f32; d];
-                for j in 0..self.top_k {
-                    let eid = route.topk_orig_ids[s_idx * self.top_k + j] as usize;
-                    let w_j = route.weights[s_idx * self.top_k + j];
-                    let esc = &lw.expert_scales[eid * d..(eid + 1) * d];
+                let mut next_block = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
+                for (s_idx, slot) in attn_out.iter().enumerate() {
+                    let mut moe_y = vec![0.0_f32; d];
+                    for j in 0..self.top_k {
+                        let eid = route.topk_orig_ids[s_idx * self.top_k + j] as usize;
+                        let w_j = route.weights[s_idx * self.top_k + j];
+                        let esc = &lw.expert_scales[eid * d..(eid + 1) * d];
+                        for k in 0..d {
+                            moe_y[k] += w_j * slot[k] * esc[k];
+                        }
+                    }
                     for k in 0..d {
-                        moe_y[k] += w_j * slot[k] * esc[k];
+                        moe_y[k] += slot[k] * lw.shared_scale[k] + slot[k];
+                    }
+                    next_block.push(moe_y);
+                }
+                h_block = next_block;
+            }
+
+            // `mtp.2`: final `norm` + backbone `head` + low-rank `[V, markov_dim]` serial 5-step
+            // Markov logit refinement + `[D + markov_dim]` FP32 confidence head (`DS.3` #6, `A3-H4`).
+            let m_dim = self.markov_dim;
+            let mut proposed_tokens = [0_u32; DS41_DSPARK_DRAFT_LEN];
+            let mut markov_logits = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
+            let mut confidence_scores = [0.0_f32; DS41_DSPARK_DRAFT_LEN];
+            let mut prev_tok = last_tok;
+
+            for step in 0..DS41_DSPARK_DRAFT_LEN {
+                let normed = rms_norm(&h_block[step], &self.mtp2_norm);
+                let base_logits = matvec(&self.backbone_head, self.vocab_size, d, &normed);
+                let prev_idx = (prev_tok as usize) % self.vocab_size;
+                let m_emb = &self.markov_embed[prev_idx * m_dim..(prev_idx + 1) * m_dim];
+                let delta_logits = matvec(&self.markov_head, self.vocab_size, m_dim, m_emb);
+                let logits: Vec<f32> = base_logits
+                    .iter()
+                    .zip(delta_logits.iter())
+                    .map(|(&b, &dl)| b + dl)
+                    .collect();
+
+                // Greedy argmax for this serial Markov step feeds directly into the next step.
+                let mut best_id = 0_usize;
+                let mut best_val = f32::NEG_INFINITY;
+                for (vid, &lv) in logits.iter().enumerate() {
+                    if lv > best_val {
+                        best_val = lv;
+                        best_id = vid;
                     }
                 }
-                for k in 0..d {
-                    moe_y[k] += slot[k] * lw.shared_scale[k] + slot[k];
-                }
-                next_block.push(moe_y);
+                proposed_tokens[step] = best_id as u32;
+                prev_tok = best_id as u32;
+                markov_logits.push(logits);
+
+                // FP32 confidence score via `confidence_head.proj` over `[normed(D) || markov_embed(markov_dim)]`.
+                let mut conf_in = Vec::with_capacity(d + m_dim);
+                conf_in.extend_from_slice(&normed);
+                conf_in.extend_from_slice(m_emb);
+                let conf_logit: f64 = conf_in
+                    .iter()
+                    .zip(self.confidence_proj.iter())
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum::<f64>()
+                    + f64::from(self.confidence_bias);
+                let conf = if conf_logit >= 0.0 {
+                    1.0 / (1.0 + (-conf_logit).exp())
+                } else {
+                    let e = conf_logit.exp();
+                    e / (1.0 + e)
+                };
+                confidence_scores[step] = conf as f32;
             }
-            h_block = next_block;
+
+            Ok(Ds41DraftProposal {
+                input_draft_ids,
+                proposed_tokens,
+                markov_logits,
+                confidence_scores,
+                routed_experts_per_layer,
+            })
+        })();
+        if res.is_err() {
+            session.mtp_window_kv = saved_mtp_kv;
         }
-
-        // `mtp.2`: final `norm` + serial 5-step Markov logit refinement + 5 FP32 confidence scores.
-        let mut proposed_tokens = [0_u32; DS41_DSPARK_DRAFT_LEN];
-        let mut markov_logits = Vec::with_capacity(DS41_DSPARK_DRAFT_LEN);
-        let mut confidence_scores = [0.0_f32; DS41_DSPARK_DRAFT_LEN];
-        let mut prev_tok = last_tok;
-
-        for step in 0..DS41_DSPARK_DRAFT_LEN {
-            let normed = rms_norm(&h_block[step], &self.mtp2_norm);
-            let prev_idx = (prev_tok as usize) % self.vocab_size;
-            let m_emb = &self.markov_embed[prev_idx * d..(prev_idx + 1) * d];
-            let refined: Vec<f32> = normed
-                .iter()
-                .zip(m_emb.iter())
-                .map(|(&a, &b)| a + b)
-                .collect();
-            let logits = matvec(&self.markov_head, self.vocab_size, d, &refined);
-
-            // Greedy argmax for this serial Markov step feeds directly into the next step.
-            let mut best_id = 0_usize;
-            let mut best_val = f32::NEG_INFINITY;
-            for (vid, &lv) in logits.iter().enumerate() {
-                if lv > best_val {
-                    best_val = lv;
-                    best_id = vid;
-                }
-            }
-            proposed_tokens[step] = best_id as u32;
-            prev_tok = best_id as u32;
-            markov_logits.push(logits);
-
-            // FP32 confidence score via `confidence_head.proj`.
-            let conf_logit: f64 = refined
-                .iter()
-                .zip(self.confidence_proj.iter())
-                .map(|(&a, &b)| f64::from(a) * f64::from(b))
-                .sum::<f64>()
-                + f64::from(self.confidence_bias);
-            let conf = if conf_logit >= 0.0 {
-                1.0 / (1.0 + (-conf_logit).exp())
-            } else {
-                let e = conf_logit.exp();
-                e / (1.0 + e)
-            };
-            confidence_scores[step] = conf as f32;
-        }
-
-        Ok(Ds41DraftProposal {
-            input_draft_ids,
-            proposed_tokens,
-            markov_logits,
-            confidence_scores,
-            routed_experts_per_layer,
-        })
+        res
     }
 }
 

@@ -539,6 +539,56 @@ impl<T: Clone> HotSwapSnapshotManager<T> {
         Ok(generation)
     }
 
+    /// Atomically publishes a verified `/v1/quant/activate` snapshot generation onto the live
+    /// serving path while keeping in-flight request `Arc`s pinned to their previous snapshot (`A5-C4`).
+    pub fn publish_quant_generation(
+        &self,
+        snapshot_id: &str,
+        artifact_id: &str,
+        identity: SnapshotExecutionIdentity,
+        payload: T,
+    ) -> CoreResult<u64> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| CoreError::HandlePoisoned("HotSwapSnapshotManager write lock poisoned"))?;
+        let generation = guard.next_generation;
+        guard.next_generation += 1;
+        let identity_digest = identity.identity_digest();
+        let next = Arc::new(ServedSnapshot {
+            snapshot_id: snapshot_id.to_string(),
+            artifact_id: artifact_id.to_string(),
+            generation,
+            identity,
+            identity_digest,
+            payload,
+        });
+        let prev_id = guard.active.snapshot_id.clone();
+        guard.previous_snapshot_id = Some(prev_id);
+        let sid = next.snapshot_id.clone();
+        guard.history.insert(sid.clone(), Arc::clone(&next));
+        guard.history_bytes.entry(sid.clone()).or_insert(0);
+        guard.history_order.retain(|x| x != &sid);
+        guard.history_order.push(sid);
+        guard.active = next;
+        Ok(generation)
+    }
+
+    /// Atomically rolls back the live serving snapshot to the previous generation (if present)
+    /// or `base_snapshot_id` after `/v1/quant/rollback` succeeds (`A5-C4`).
+    pub fn rollback_previous_quant_generation(&self) -> CoreResult<u64> {
+        let target = {
+            let guard = self.inner.read().map_err(|_| {
+                CoreError::HandlePoisoned("HotSwapSnapshotManager read lock poisoned")
+            })?;
+            guard
+                .previous_snapshot_id
+                .clone()
+                .unwrap_or_else(|| guard.base_snapshot_id.clone())
+        };
+        self.rollback(&target)
+    }
+
     pub fn status(&self) -> CoreResult<HotSwapStatus> {
         let guard = self
             .inner

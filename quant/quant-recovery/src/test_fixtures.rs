@@ -317,6 +317,7 @@ pub(crate) fn build_supernet_fixture(
         allowed_subnet_combinations: vec![combo_hi, combo_lo],
         unseen_combination_ids,
         data_roles,
+        surgery_map: BTreeMap::new(),
     };
     let all_ids = vec![
         ("blk.0.w".to_owned(), v0_hi),

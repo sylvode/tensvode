@@ -103,7 +103,7 @@ pub(super) fn should_use_gemma4_template(
 ) -> bool {
     match backend {
         ServeBackend::Gemma4(engine) => engine.arch() == DenseGgufArch::Gemma4,
-        ServeBackend::Inkling2(_) | ServeBackend::Qwen4(_) => false,
+        ServeBackend::Inkling2(_) | ServeBackend::Qwen4(_) | ServeBackend::TvqPack(_) => false,
         _ => {
             is_gemma4_model_id_or_hint(state_model_id)
                 || request_model.is_some_and(is_gemma4_model_id_or_hint)
@@ -426,6 +426,37 @@ pub(super) fn render_chat_prompt_for_backend(
             DenseGgufArch::HunyuanDense => render_hunyuan_chat_prompt(messages),
             DenseGgufArch::Qwen3 => render_qwen3_chat_prompt(messages, tools, enable_thinking),
         },
+        ServeBackend::TvqPack(engine) if engine.is_ds41() => {
+            use tensvode_engine_sdk::quant_sdk::ds41_prompt::{
+                Ds41ByteFallbackTokenizer, Ds41Message, Ds41PromptMode, Ds41UserPart,
+                ReasoningEffort, encode_ds41_prompt,
+            };
+            let ds_msgs: Vec<Ds41Message> = messages
+                .iter()
+                .map(|m| match m.role.as_str() {
+                    "system" => Ds41Message::System(m.content.clone()),
+                    "assistant" => Ds41Message::Assistant {
+                        thinking: None,
+                        content: m.content.clone(),
+                        tool_calls: Vec::new(),
+                    },
+                    "tool" => Ds41Message::ToolResult {
+                        call_name: m.name.clone().unwrap_or_else(|| "tool".to_string()),
+                        body: m.content.clone(),
+                    },
+                    _ => Ds41Message::User(vec![Ds41UserPart::Text(m.content.clone())]),
+                })
+                .collect();
+            let mode = if enable_thinking == Some(true) {
+                Ds41PromptMode::Thinking(ReasoningEffort::default())
+            } else {
+                Ds41PromptMode::Chat
+            };
+            let tok = Ds41ByteFallbackTokenizer::default();
+            encode_ds41_prompt(&ds_msgs, mode, &tok)
+                .map(|enc| enc.rendered_preview)
+                .unwrap_or_else(|_| render_qwen4_chat_prompt(messages, tools))
+        }
         ServeBackend::Qwen4(engine) if engine.is_qwen35_dense() => {
             render_qwen35_chat_prompt(messages, tools, enable_thinking)
         }

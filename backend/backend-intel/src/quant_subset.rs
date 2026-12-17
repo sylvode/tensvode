@@ -17,18 +17,52 @@ use tensvode_quant_core::{OpId, builtin_format_registry};
 use crate::{IntelXeArchProfile, probe_host_intel_xpu_runtime};
 
 /// Hardware queue completion receipt backed by Level Zero `ze_event_handle_t` host sync (`Q32`).
+///
+/// Fields are private so callers cannot forge hardware completion receipts via struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZeEventReceipt {
-    pub command_queue_handle: u64,
-    pub command_list_handle: u64,
-    pub ze_event_handle: u64,
-    pub host_synchronized: bool,
-    pub ze_result: u32,
-    pub profile: IntelXeArchProfile,
-    pub adapter_name: String,
+    command_queue_handle: u64,
+    command_list_handle: u64,
+    ze_event_handle: u64,
+    host_synchronized: bool,
+    ze_result: u32,
+    profile: IntelXeArchProfile,
+    adapter_name: String,
 }
 
 impl ZeEventReceipt {
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_verified_event_for_test(
+        command_queue_handle: u64,
+        command_list_handle: u64,
+        ze_event_handle: u64,
+        host_synchronized: bool,
+        ze_result: u32,
+        profile: IntelXeArchProfile,
+        adapter_name: impl Into<String>,
+    ) -> Self {
+        Self {
+            command_queue_handle,
+            command_list_handle,
+            ze_event_handle,
+            host_synchronized,
+            ze_result,
+            profile,
+            adapter_name: adapter_name.into(),
+        }
+    }
+
+    #[must_use]
+    pub const fn ze_event_handle(&self) -> u64 {
+        self.ze_event_handle
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     /// Returns `true` ONLY when a live non-software Intel XPU synchronized a real Level Zero event.
     #[must_use]
     pub fn is_verified_hardware_completion(&self) -> bool {
@@ -222,22 +256,29 @@ impl IntelQuantSubsetDispatcher {
         Ok(self.gate_report())
     }
 
-    /// Executes native Intel XPU symmetric INT4 `G=32` W4A16 GEMV only with verified Level Zero event.
+    /// Executes native Intel XPU symmetric INT4 `G=32` W4A16 GEMV on live Level Zero hardware.
+    ///
+    /// Strictly refuses host CPU fallback masquerading as `HardwareGateStatus::Pass`: after
+    /// checking hardware gate and Level Zero event receipt, fails closed with
+    /// [`QuantErrorCode::KernelUnsupported`] (exit 60) until a compiled SPIR-V / XMX kernel is
+    /// dispatched on a live Level Zero command queue.
     pub fn execute_native_gemv(
         &self,
-        weights: &SymInt4G32SubsetMatrix,
-        x_f16: &[u16],
-        bias: Option<&[f32]>,
+        _weights: &SymInt4G32SubsetMatrix,
+        _x_f16: &[u16],
+        _bias: Option<&[f32]>,
         receipt: ZeEventReceipt,
     ) -> CoreResult<IntelQuantSubsetOutcome> {
         let _ = self.verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)?;
-        let values = weights.gemv_w4a16_reference(x_f16, bias)?;
-        Ok(IntelQuantSubsetOutcome {
-            status: HardwareGateStatus::Pass,
-            op: QuantSubsetOp::SymInt4G32Gemv,
-            values,
-            event_receipt: Some(receipt),
-        })
+        Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "backend-intel::execute_native_gemv",
+            format!(
+                "native Intel Level Zero XMX kernel for {} ({}) is not compiled/bound on this host; refusing host CPU reference fallback as HardwareGateStatus::Pass",
+                COMMON_SUBSET_FORMAT_ID,
+                self.profile.arch_tag()
+            ),
+        ))
     }
 
     /// Explicitly labeled `SIMULATED` functional verification for GEMV, GEMM, and `table.gather`.
@@ -313,17 +354,31 @@ mod tests {
         assert_eq!(live.gate_report().status, HardwareGateStatus::Pass);
         assert_eq!(live.kernel_registrations().unwrap().len(), 3);
 
-        let evt = ZeEventReceipt {
-            command_queue_handle: 0x3001,
-            command_list_handle: 0x3002,
-            ze_event_handle: 0x3003,
-            host_synchronized: true,
-            ze_result: 0,
-            profile: IntelXeArchProfile::Xe2HpgBattlemage,
-            adapter_name: "Intel Arc B580 Battlemage".to_string(),
-        };
-        let gemv = live.execute_native_gemv(&mat, &x_f16, None, evt).unwrap();
-        assert_eq!(gemv.status, HardwareGateStatus::Pass);
+        let evt = ZeEventReceipt::from_verified_event_for_test(
+            0x3001,
+            0x3002,
+            0x3003,
+            true,
+            0,
+            IntelXeArchProfile::Xe2HpgBattlemage,
+            "Intel Arc B580 Battlemage",
+        );
+        let gate_ok = live
+            .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &evt)
+            .unwrap();
+        assert_eq!(gate_ok.status, HardwareGateStatus::Pass);
+
+        let native_err = live
+            .execute_native_gemv(&mat, &x_f16, None, evt)
+            .unwrap_err();
+        assert_eq!(
+            native_err.quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        assert_eq!(native_err.cli_exit_code(), 60);
+
+        let gemv = live.execute_simulated_gemv(&mat, &x_f16, None).unwrap();
+        assert_eq!(gemv.status, HardwareGateStatus::Simulated);
         assert_eq!(gemv.values.len(), out_rows);
 
         let mut x2 = x_f16.clone();
@@ -345,15 +400,15 @@ mod tests {
                 true,
             );
             assert_eq!(disp.gate_report().status, HardwareGateStatus::Simulated);
-            let evt = ZeEventReceipt {
-                command_queue_handle: 1,
-                command_list_handle: 2,
-                ze_event_handle: 3,
-                host_synchronized: true,
-                ze_result: 0,
-                profile: IntelXeArchProfile::Xe2LpgLunarLake,
-                adapter_name: sw.to_string(),
-            };
+            let evt = ZeEventReceipt::from_verified_event_for_test(
+                1,
+                2,
+                3,
+                true,
+                0,
+                IntelXeArchProfile::Xe2LpgLunarLake,
+                sw,
+            );
             let err = disp
                 .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &evt)
                 .unwrap_err();
@@ -367,15 +422,15 @@ mod tests {
             false,
         );
         assert_eq!(blocked.gate_report().status, HardwareGateStatus::Blocked);
-        let unsynced = ZeEventReceipt {
-            command_queue_handle: 1,
-            command_list_handle: 2,
-            ze_event_handle: 0,
-            host_synchronized: false,
-            ze_result: 0,
-            profile: IntelXeArchProfile::Xe2HpgBattlemage,
-            adapter_name: "Intel Arc B580".to_string(),
-        };
+        let unsynced = ZeEventReceipt::from_verified_event_for_test(
+            1,
+            2,
+            0,
+            false,
+            0,
+            IntelXeArchProfile::Xe2HpgBattlemage,
+            "Intel Arc B580",
+        );
         let live = IntelQuantSubsetDispatcher::from_adapter(
             "Intel Arc B580",
             IntelXeArchProfile::Xe2HpgBattlemage,

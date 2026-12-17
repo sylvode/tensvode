@@ -99,6 +99,28 @@ pub fn select_mixed_precision(
 
     let max_index_bits = match constraints.bit_ceiling {
         Some(bc) => {
+            let mut sum_scalars = 0_u128;
+            for item in items {
+                sum_scalars = sum_scalars
+                    .checked_add(u128::from(item.scalar_count))
+                    .ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::BlockGeometry,
+                            "plan.select.v1",
+                            "sum of DecisionItem::scalar_count u128 overflow",
+                        )
+                    })?;
+            }
+            if bc.total_scalars != sum_scalars {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "plan.select.v1",
+                    format!(
+                        "BitCeilingConstraint.total_scalars ({}) != sum of item scalar_counts ({sum_scalars})",
+                        bc.total_scalars
+                    ),
+                ));
+            }
             if !bc.is_satisfied(min_index_bits)? {
                 let max_bits = bc.max_total_index_bits()?;
                 let deficit_bytes =

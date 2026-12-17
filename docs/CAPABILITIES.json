@@ -142,7 +142,7 @@
       "artifact_kind": "TVQPACK / Delta / AHandoffManifest",
       "loadable_by": ["tv quant", "tv infer", "tv serve /v1/quant/*", "tv-train quant-recover", "tv-train quant-handoff"],
       "verified_level": "unit_verified",
-      "notes": "Full 13-crate unified quantization stack with 64 .v1 operators, exit codes 50..=64, D01-D10 fixes, live Apple M5 Max Metal execution for ih4_swar/ds_pair/mxfp4/iq2_s/a8_hadamard kernels, and offline synthetic DeepSeek-V4.1-Flash-1214 pipeline. Hardware-measured production release receipts and full 510 GB snapshot results are published out-of-tree under release/<candidate_sha>/ per quant/v1 V01..V08 verification; absent hardware targets remain honestly BLOCKED."
+      "notes": "Full 13-crate unified quantization stack with 64 .v1 operators, exit codes 31/32 and 50..=64, canonical GGUF/FP8/UE8M0/FP4 numerical contracts, live Apple M5 Max Metal execution for ih4_swar/ds_pair/mxfp4/iq2_s/a8_hadamard kernels, direct TVQPACK execution in tv infer/tv serve at the 1M context baseline, and offline synthetic DeepSeek-V4.1-Flash-1214 pipeline. Hardware-measured production release receipts and full 510 GB snapshot results are published out-of-tree under release/<candidate_sha>/ per quant/v1 V01..V08 verification; absent hardware targets remain honestly BLOCKED."
     },
     {
       "model": "Any Model",

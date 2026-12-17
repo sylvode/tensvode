@@ -21,12 +21,14 @@
 mod act_quant;
 pub mod ds_hc_engram;
 mod engram;
+mod engram_unicode;
 pub mod kv;
 pub mod linear;
 pub mod moe;
 mod moe_route;
 pub mod registry;
 mod registry_ops;
+mod registry_ops_ext;
 mod requant;
 mod weights;
 mod weights_decode;
@@ -73,7 +75,9 @@ pub use registry::{
     CallShape, HostQuantCall, OpAttrValue, OpAttrs, OpCatalog, OpRunStats, QuantError,
     QuantOutputSpec, ReferenceOp,
 };
+pub use tensvode_quant_codec::Ih4Rate;
 pub use tensvode_quant_core::{
     ALL_OP_IDS, AcceptanceKind, CancelToken, CoreError, CoreResult, DType, Digest, OpId,
     OpRegistryMeta, QuantDomain, QuantErrorCode,
 };
+pub use tensvode_quant_ir::ParamKey;

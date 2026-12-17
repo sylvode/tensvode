@@ -19,6 +19,7 @@ A `TVQPACK` package directory contains:
 - `index/*.qidx`: bounded B-Tree segment index (`<= 256 KiB` per page, depth `<= 4`) keyed by `(ParamKey, variant_id, SegmentRole, stage, part)`.
 - `weights/*.tvq` and `tables/*.tvp`: payload shards aligned to `64 B` (regular compute), `4,096 B` (Direct-I/O and 4 KiB Engram pages), or `16,384 B` (Apple Silicon `bytesNoCopy` and 16 KiB Engram pages).
 - `integrity/*.mrkl`: 4 MiB shard Merkle trees (`0x00`/`0x01` domain tags) for full-package and streaming slice verification, plus dual small-page Merkle trees (`0x20`/`0x21` domain tags, `tv.engram.pages.v1`) for 264-byte Engram table rows (`15 rows / 4 KiB page` or `62 rows / 16 KiB page`).
+- `assets/`: optional bundled model metadata (`config.json`, `tokenizer.json`, `chat_template.jinja`) carried forward across `decompose`, `compose`, `build`, `materialize`, and `import --mode copy` for self-contained offline serving.
 
 Any corrupted leaf, non-zero alignment tail padding, cross-layer page swap, or invalid signature fails closed with exit code `62` (`E_QUANT_MERKLE_VERIFY`) before unverified bytes enter compute kernels.
 
@@ -75,10 +76,12 @@ When running `tv serve`, controlled quantization governance is exposed through s
 1. Migrate proven legacy artifacts read-only using `tv quant migrate`, recording original SHA-256, provenance digest, `first_diff_idx`, `max_abs_err`, and verified rollback target in `migrate_ledger.json`. Source files are never mutated in place.
 2. If an active package encounters an SSD integrity fault (`E_QUANT_MERKLE_VERIFY`, exit `62`) or unrecoverable short read (`E_QUANT_IO_ALIGNMENT`, exit `63`), the runtime trips the circuit breaker for new admissions, returns a structured error to affected requests without silent zero-fill, quarantines the faulted binding, and rolls back to the last validated generation via `POST /v1/quant/rollback` or `tv quant rollback`.
 
-## Exit Codes (`50..=64`)
+## Exit Codes (`31`, `32`, `50..=64`)
 
 | Exit Code | Error Variant | Machine Code | HTTP | Meaning |
 |---:|---|---|---:|---|
+| 31 | `ArtifactVerify` (delta parent) | `E_DELTA_PARENT_VERIFY` | 422 | Missing, corrupted, or mismatched delta `parent_dependency` |
+| 32 | `ArtifactVerify` (holdout) | `HOLDOUT_EXPOSED` | 403 | Forbidden holdout/test/blind split access or source-cluster leakage |
 | 50 | `UnknownFormat` | `E_QUANT_FORMAT_UNKNOWN` | 422 | Unregistered `FormatKey`, unsupported major version, or unknown GGUF type ID |
 | 51 | `AmbiguousLegacy` | `E_QUANT_LEGACY_AMBIGUOUS` | 409 | Unproven legacy artifact or ambiguous mixed model directory |
 | 52 | `BlockGeometry` | `E_QUANT_BLOCK_GEOMETRY` | 422 | Dimension overflow, non-zero padding tail, or reserved symmetric code |

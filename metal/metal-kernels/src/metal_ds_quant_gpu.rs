@@ -214,7 +214,6 @@ mod imp {
         MetalLiveQuantDispatchReceipt, classify_metal_pair_tier, prepare_ih4_batch,
         validate_mxfp4_inputs,
     };
-    use crate::metal_apple_plan::AppleHardwareCapabilities;
     use crate::metal_ds_quant_msl::{
         MSL_A8_HADAMARD_W4_GEMV_SOURCE, MSL_DS_IH4_SWAR_GEMV_SOURCE, MSL_DS_PAIR_GEMV_SOURCE,
         MSL_IQ2_S_GEMV_SOURCE, MSL_MXFP4_UE8M0_GEMV_SOURCE, ds_quant_msl_catalog,
@@ -226,10 +225,22 @@ mod imp {
     };
     use crate::metal_quant_provider::{
         METAL_BYTES_NO_COPY_PAGE_ALIGN, MetalBufferKind, MetalBufferLeaseGuard,
-        MetalPairExecutionTier, select_metal_matrix_dispatch,
+        MetalMatrixDispatchMode, MetalPairExecutionTier,
     };
 
     static NEXT_CMD_BUFFER_ID: AtomicU64 = AtomicU64::new(1);
+    static NEXT_SHARED_EVENT_VALUE: AtomicU64 = AtomicU64::new(1);
+
+    struct ThreadMetalContext {
+        device: Retained<ProtocolObject<dyn MTLDevice>>,
+        queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        shared_event: Retained<ProtocolObject<dyn MTLSharedEvent>>,
+    }
+
+    thread_local! {
+        static THREAD_METAL_CTX: std::cell::RefCell<Option<ThreadMetalContext>> =
+            const { std::cell::RefCell::new(None) };
+    }
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -283,27 +294,49 @@ mod imp {
     type MetalDeviceAndQueue = (
         Retained<ProtocolObject<dyn MTLDevice>>,
         Retained<ProtocolObject<dyn MTLCommandQueue>>,
+        Retained<ProtocolObject<dyn MTLSharedEvent>>,
     );
 
     fn default_device_and_queue() -> CoreResult<MetalDeviceAndQueue> {
-        let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
-            CoreError::quant(
-                QuantErrorCode::KernelUnsupported,
-                "metal_ds_quant_gpu",
-                "MTLCreateSystemDefaultDevice returned nil",
-            )
-        })?;
-        let queue = device.newCommandQueue().ok_or(CoreError::DeviceFault {
-            device: DeviceId(0),
-            reason: "MTLDevice::newCommandQueue returned nil",
-        })?;
-        Ok((device, queue))
+        THREAD_METAL_CTX.with(|slot| {
+            let mut borrow = slot.borrow_mut();
+            if let Some(ref ctx) = *borrow {
+                return Ok((
+                    ctx.device.clone(),
+                    ctx.queue.clone(),
+                    ctx.shared_event.clone(),
+                ));
+            }
+            let device = MTLCreateSystemDefaultDevice().ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::KernelUnsupported,
+                    "metal_ds_quant_gpu",
+                    "MTLCreateSystemDefaultDevice returned nil",
+                )
+            })?;
+            let queue = device.newCommandQueue().ok_or(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "MTLDevice::newCommandQueue returned nil",
+            })?;
+            let shared_event = device.newSharedEvent().ok_or(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "MTLDevice::newSharedEvent returned nil",
+            })?;
+            let out = (device.clone(), queue.clone(), shared_event.clone());
+            *borrow = Some(ThreadMetalContext {
+                device,
+                queue,
+                shared_event,
+            });
+            Ok(out)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
     fn dispatch_with_shared_event(
         device: &ProtocolObject<dyn MTLDevice>,
         queue: &ProtocolObject<dyn MTLCommandQueue>,
+        shared_event: &ProtocolObject<dyn MTLSharedEvent>,
         pso: &ProtocolObject<dyn MTLComputePipelineState>,
         buffers: &[&ProtocolObject<dyn MTLBuffer>],
         params_ptr: *const c_void,
@@ -311,17 +344,17 @@ mod imp {
         params_index: usize,
         threadgroups: MtlSize,
         threads_per_tg: MtlSize,
-        target_event_value: u64,
+        min_target_event_value: u64,
         out_buf: &ProtocolObject<dyn MTLBuffer>,
         out_elems: usize,
         kernel_entry: &'static str,
     ) -> CoreResult<MetalLiveQuantDispatchReceipt> {
-        let caps = AppleHardwareCapabilities::from_metal_device(device);
-        let dispatch_plan = select_metal_matrix_dispatch(&caps)?;
-        let shared_event = device.newSharedEvent().ok_or(CoreError::DeviceFault {
-            device: DeviceId(0),
-            reason: "MTLDevice::newSharedEvent returned nil",
-        })?;
+        // Ensure monotonic progression across the reused thread-local MTLSharedEvent.
+        let prev_signaled = shared_event.signaledValue();
+        let next_global = NEXT_SHARED_EVENT_VALUE.fetch_add(1, Ordering::Relaxed);
+        let target_event_value = min_target_event_value
+            .max(prev_signaled.saturating_add(1))
+            .max(next_global);
         let cmd_buf = queue.commandBuffer().ok_or(CoreError::DeviceFault {
             device: DeviceId(0),
             reason: "MTLCommandQueue::commandBuffer returned nil",
@@ -355,7 +388,7 @@ mod imp {
             let _: () = msg_send![&*encoder, endEncoding];
         }
 
-        let event_ref: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*shared_event);
+        let event_ref: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(shared_event);
         cmd_buf.encodeSignalEvent_value(event_ref, target_event_value);
         cmd_buf.commit();
         cmd_buf.waitUntilCompleted();
@@ -370,13 +403,15 @@ mod imp {
         }
         let output = read_shared_output_buffer(out_buf, out_elems)?;
         let command_buffer_id = NEXT_CMD_BUFFER_ID.fetch_add(1, Ordering::Relaxed);
+        // The 5 standalone DS/unified-quant MSL kernels execute standard Metal simdgroup/scalar
+        // compute (not Metal 4 NAX tensor_ops), so report SimdgroupMatrix honestly.
         Ok(MetalLiveQuantDispatchReceipt {
             device_name: device.name().to_string(),
             kernel_entry,
             command_buffer_id,
             target_event_value,
             completed_event_value,
-            dispatch_mode: dispatch_plan.mode,
+            dispatch_mode: MetalMatrixDispatchMode::SimdgroupMatrix,
             output,
         })
     }
@@ -384,7 +419,7 @@ mod imp {
     /// Compiles all 5 DeepSeek / unified-quant MSL kernels via `MTLDevice::newLibraryWithSource`
     /// and verifies every `MTLComputePipelineState` on the live Apple Silicon GPU.
     pub fn compile_all_ds_quant_msl_pipelines() -> CoreResult<Vec<(&'static str, u32)>> {
-        let (device, _) = default_device_and_queue()?;
+        let (device, _, _) = default_device_and_queue()?;
         let mut results = Vec::with_capacity(ds_quant_msl_catalog().len());
         for spec in ds_quant_msl_catalog() {
             let lib = compile_library(&device, spec.msl_source)?;
@@ -392,6 +427,23 @@ mod imp {
             results.push((spec.entry_point, pso.maxTotalThreadsPerThreadgroup() as u32));
         }
         Ok(results)
+    }
+
+    struct ScopedMetalBufferPin<'a> {
+        guard: &'a mut MetalBufferLeaseGuard,
+        buffer_id: u64,
+        target_event_value: u64,
+        completed_event_value: Option<u64>,
+    }
+
+    impl Drop for ScopedMetalBufferPin<'_> {
+        fn drop(&mut self) {
+            let release_val = self
+                .completed_event_value
+                .unwrap_or(self.target_event_value);
+            let _ = self.guard.advance_shared_event(release_val);
+            let _ = self.guard.try_evict_buffer(self.buffer_id);
+        }
     }
 
     /// Compiles and executes `tv_ds_ih4_swar_gemv_f16_f32` on the live Apple Silicon GPU with
@@ -402,37 +454,49 @@ mod imp {
         lease_guard: Option<&mut MetalBufferLeaseGuard>,
     ) -> CoreResult<MetalLiveQuantDispatchReceipt> {
         let prep = prepare_ih4_batch(rows_encoded, x_f16)?;
-        let (device, queue) = default_device_and_queue()?;
+        let (device, queue, shared_event) = default_device_and_queue()?;
         let lib = compile_library(&device, MSL_DS_IH4_SWAR_GEMV_SOURCE)?;
         let pso = pipeline_from_library(&device, &lib, "tv_ds_ih4_swar_gemv_f16_f32")?;
 
-        let buf_words = create_shared_u8_buffer(&device, &prep.swar_bytes)?;
+        let aligned_len = prep
+            .swar_bytes
+            .len()
+            .max(METAL_BYTES_NO_COPY_PAGE_ALIGN)
+            .div_ceil(METAL_BYTES_NO_COPY_PAGE_ALIGN)
+            * METAL_BYTES_NO_COPY_PAGE_ALIGN;
+        let mut padded_swar = prep.swar_bytes.clone();
+        padded_swar.resize(aligned_len, 0);
+        let buf_words = create_shared_u8_buffer(&device, &padded_swar)?;
         let buf_scales = create_shared_u16_buffer(&device, &prep.scale_u16s)?;
         let buf_x = create_shared_u16_buffer(&device, x_f16)?;
         let rows_usize = prep.rows as usize;
         let buf_y = alloc_shared_buffer(&device, rows_usize * core::mem::size_of::<f32>())?;
 
-        let target_val = match lease_guard {
-            Some(ref g) => g.signaled_event_value().saturating_add(1),
-            None => 1,
+        let raw_ptr = buf_words.contents().as_ptr() as usize;
+        let aligned_base = raw_ptr & !(METAL_BYTES_NO_COPY_PAGE_ALIGN - 1);
+        let min_target_val = match lease_guard {
+            Some(ref g) => g
+                .signaled_event_value()
+                .max(shared_event.signaledValue())
+                .saturating_add(1),
+            None => shared_event.signaledValue().saturating_add(1),
         };
-        let pinned_buf_id = if let Some(guard) = lease_guard {
-            let buf_id = 0x4948_0000_u64.saturating_add(target_val);
-            let aligned_len = prep
-                .swar_bytes
-                .len()
-                .max(METAL_BYTES_NO_COPY_PAGE_ALIGN)
-                .div_ceil(METAL_BYTES_NO_COPY_PAGE_ALIGN)
-                * METAL_BYTES_NO_COPY_PAGE_ALIGN;
+        let mut scoped_pin = if let Some(guard) = lease_guard {
+            let buf_id = 0x4948_0000_u64.saturating_add(min_target_val);
             guard.register_bytes_no_copy_buffer(
                 buf_id,
-                METAL_BYTES_NO_COPY_PAGE_ALIGN * 4,
+                aligned_base,
                 aligned_len,
                 METAL_BYTES_NO_COPY_PAGE_ALIGN,
-                MetalBufferKind::BytesNoCopyWeights,
+                MetalBufferKind::SharedScratch,
             )?;
-            let _lease = guard.pin_until_shared_event(buf_id, target_val, None)?;
-            Some((guard, buf_id))
+            let _lease = guard.pin_until_shared_event(buf_id, min_target_val, None)?;
+            Some(ScopedMetalBufferPin {
+                guard,
+                buffer_id: buf_id,
+                target_event_value: min_target_val,
+                completed_event_value: None,
+            })
         } else {
             None
         };
@@ -450,6 +514,7 @@ mod imp {
         let receipt = dispatch_with_shared_event(
             &device,
             &queue,
+            &shared_event,
             &pso,
             &[&*buf_words, &*buf_scales, &*buf_x, &*buf_y],
             core::ptr::from_ref(&params).cast::<c_void>(),
@@ -465,16 +530,16 @@ mod imp {
                 height: 4,
                 depth: 1,
             },
-            target_val,
+            min_target_val,
             &buf_y,
             rows_usize,
             "tv_ds_ih4_swar_gemv_f16_f32",
         )?;
 
-        if let Some((guard, buf_id)) = pinned_buf_id {
-            let _ = guard.advance_shared_event(receipt.completed_event_value)?;
-            let _ = guard.try_evict_buffer(buf_id)?;
+        if let Some(ref mut pin) = scoped_pin {
+            pin.completed_event_value = Some(receipt.completed_event_value);
         }
+        drop(scoped_pin);
         Ok(receipt)
     }
 
@@ -488,7 +553,7 @@ mod imp {
         cols: usize,
     ) -> CoreResult<MetalLiveQuantDispatchReceipt> {
         let (packed_cols, scale_cols) = validate_mxfp4_inputs(w_packed, w_scales, x, rows, cols)?;
-        let (device, queue) = default_device_and_queue()?;
+        let (device, queue, shared_event) = default_device_and_queue()?;
         let lib = compile_library(&device, MSL_MXFP4_UE8M0_GEMV_SOURCE)?;
         let pso = pipeline_from_library(&device, &lib, "tv_mxfp4_ue8m0_gemv")?;
 
@@ -506,6 +571,7 @@ mod imp {
         dispatch_with_shared_event(
             &device,
             &queue,
+            &shared_event,
             &pso,
             &[&*buf_w, &*buf_s, &*buf_x, &*buf_y],
             core::ptr::from_ref(&params).cast::<c_void>(),
@@ -554,7 +620,8 @@ mod imp {
             ));
         }
         let pair_rows = rows.div_ceil(2);
-        let expected_bytes = (pair_rows * cols * usize::from(bits_per_pair)).div_ceil(8);
+        let total_bits = pair_rows * cols * usize::from(bits_per_pair);
+        let expected_bytes = total_bits.div_ceil(8);
         if packed_idx.len() != expected_bytes {
             return Err(CoreError::quant(
                 QuantErrorCode::BlockGeometry,
@@ -562,8 +629,33 @@ mod imp {
                 "OutPair packed_idx length mismatch",
             ));
         }
+        let rem_bits = total_bits % 8;
+        if rem_bits != 0
+            && let Some(&last_b) = packed_idx.last()
+        {
+            let tail_mask = !((1_u8 << rem_bits) - 1);
+            if (last_b & tail_mask) != 0 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "dispatch_metal_pair_gemv_live",
+                    "non-zero dirty tail bits in OutPair packed_idx",
+                ));
+            }
+        }
+        if x_f16.iter().any(|&b| (b & 0x7C00) == 0x7C00)
+            || row_scales_f16.iter().any(|&b| (b & 0x7C00) == 0x7C00)
+            || codebook_f16
+                .iter()
+                .any(|&[a, b]| (a & 0x7C00) == 0x7C00 || (b & 0x7C00) == 0x7C00)
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "dispatch_metal_pair_gemv_live",
+                "non-finite FP16 input/scale/codebook rejected",
+            ));
+        }
 
-        let (device, queue) = default_device_and_queue()?;
+        let (device, queue, shared_event) = default_device_and_queue()?;
         let lib = compile_library(&device, MSL_DS_PAIR_GEMV_SOURCE)?;
         let pso = pipeline_from_library(&device, &lib, "tv_ds_pair_gemv_f16_f32")?;
 
@@ -590,6 +682,7 @@ mod imp {
         dispatch_with_shared_event(
             &device,
             &queue,
+            &shared_event,
             &pso,
             &[&*buf_idx, &*buf_cb, &*buf_sc, &*buf_x, &*buf_y],
             core::ptr::from_ref(&params).cast::<c_void>(),
@@ -634,7 +727,24 @@ mod imp {
                 "IQ2_S weight byte length mismatch",
             ));
         }
-        let (device, queue) = default_device_and_queue()?;
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "dispatch_metal_iq2_s_gemv_live",
+                "non-finite activation rejected",
+            ));
+        }
+        for blk in w_iq2s.chunks_exact(82) {
+            let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+            if (d_bits & 0x7C00) == 0x7C00 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "dispatch_metal_iq2_s_gemv_live",
+                    "non-finite FP16 block scale in IQ2_S rejected",
+                ));
+            }
+        }
+        let (device, queue, shared_event) = default_device_and_queue()?;
         let lib = compile_library(&device, MSL_IQ2_S_GEMV_SOURCE)?;
         let pso = pipeline_from_library(&device, &lib, "tv_iq2_s_gemv")?;
 
@@ -650,6 +760,7 @@ mod imp {
         dispatch_with_shared_event(
             &device,
             &queue,
+            &shared_event,
             &pso,
             &[&*buf_w, &*buf_x, &*buf_y],
             core::ptr::from_ref(&params).cast::<c_void>(),
@@ -704,7 +815,24 @@ mod imp {
                 "sign_bits buffer shorter than ceil(cols / 8)",
             ));
         }
-        let (device, queue) = default_device_and_queue()?;
+        if x.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "dispatch_metal_a8_hadamard_w4_gemv_live",
+                "non-finite activation rejected",
+            ));
+        }
+        for blk in w4.chunks_exact(18) {
+            let d_bits = u16::from_le_bytes([blk[0], blk[1]]);
+            if (d_bits & 0x7C00) == 0x7C00 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "dispatch_metal_a8_hadamard_w4_gemv_live",
+                    "non-finite FP16 block scale in W4 rejected",
+                ));
+            }
+        }
+        let (device, queue, shared_event) = default_device_and_queue()?;
         let lib = compile_library(&device, MSL_A8_HADAMARD_W4_GEMV_SOURCE)?;
         let pso = pipeline_from_library(&device, &lib, "tv_a8_hadamard_w4_gemv")?;
 
@@ -723,6 +851,7 @@ mod imp {
         dispatch_with_shared_event(
             &device,
             &queue,
+            &shared_event,
             &pso,
             &[&*buf_w, &*buf_x, &*buf_signs, &*buf_y],
             core::ptr::from_ref(&params).cast::<c_void>(),

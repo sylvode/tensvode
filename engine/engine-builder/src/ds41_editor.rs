@@ -42,6 +42,7 @@ pub struct LogicalExpertRecord {
     pub shard_rel_path: String,
     pub alignment_bytes: u64,
     pub format_key: String,
+    pub projection_format_keys: BTreeMap<EditProjectionRole, String>,
     pub alive: bool,
     pub pruned: bool,
     pub kept_channels: Vec<usize>,
@@ -50,15 +51,25 @@ pub struct LogicalExpertRecord {
     pub down: Vec<u8>,
     pub router_row: Vec<f32>,
     pub router_bias: f32,
+    pub router_bias_vl: f32,
     pub merged_adapters: Vec<String>,
 }
 
 impl LogicalExpertRecord {
+    /// Effective format key for `role`, honoring per-projection overrides from `set_variant`.
+    #[must_use]
+    pub fn format_key_for(&self, role: EditProjectionRole) -> &str {
+        self.projection_format_keys
+            .get(&role)
+            .map(String::as_str)
+            .unwrap_or(&self.format_key)
+    }
+
     /// Returns a deterministic SHA-256 digest of this expert's logical content (independent of
     /// physical storage slot!).
     #[must_use]
     pub fn logical_content_digest(&self) -> Digest {
-        let mut buf = Vec::with_capacity(self.gate.len() + self.up.len() + self.down.len() + 128);
+        let mut buf = Vec::with_capacity(self.gate.len() + self.up.len() + self.down.len() + 160);
         buf.extend_from_slice(&self.origin_id.to_le_bytes());
         buf.extend_from_slice(&(self.intermediate_dim as u64).to_le_bytes());
         buf.extend_from_slice(&(self.hidden_dim as u64).to_le_bytes());
@@ -66,6 +77,12 @@ impl LogicalExpertRecord {
         buf.push(u8::from(self.pruned));
         buf.extend_from_slice(self.format_key.as_bytes());
         buf.push(0);
+        buf.extend_from_slice(&(self.projection_format_keys.len() as u64).to_le_bytes());
+        for (&role, fk) in &self.projection_format_keys {
+            buf.push(role as u8);
+            buf.extend_from_slice(fk.as_bytes());
+            buf.push(0);
+        }
         buf.extend_from_slice(&(self.gate.len() as u64).to_le_bytes());
         buf.extend_from_slice(&self.gate);
         buf.extend_from_slice(&(self.up.len() as u64).to_le_bytes());
@@ -76,6 +93,7 @@ impl LogicalExpertRecord {
             buf.extend_from_slice(&r.to_bits().to_le_bytes());
         }
         buf.extend_from_slice(&self.router_bias.to_bits().to_le_bytes());
+        buf.extend_from_slice(&self.router_bias_vl.to_bits().to_le_bytes());
         Digest::hash_domain("ds41_expert_logical", &buf)
     }
 }
@@ -308,6 +326,7 @@ impl Ds41EditWorkspace {
                         shard_rel_path: format!("weights/shard_l{l:02}.tvq"),
                         alignment_bytes: 4096,
                         format_key: "tv.ds_mxfp4_v1".to_string(),
+                        projection_format_keys: BTreeMap::new(),
                         alive: true,
                         pruned: false,
                         kept_channels: (0..intermediate_dim).collect(),
@@ -316,6 +335,7 @@ impl Ds41EditWorkspace {
                         down: format!("L{l}-E{oid}-DOWN").into_bytes(),
                         router_row: vec![(oid as f32) * 0.01; hidden_dim.min(16)],
                         router_bias: (oid as f32) * 0.001,
+                        router_bias_vl: -(oid as f32) * 0.0005,
                         merged_adapters: Vec::new(),
                     },
                 );
@@ -727,6 +747,7 @@ fn apply_single_op(
                 down: exp.down.clone(),
                 router_row: exp.router_row.clone(),
                 router_bias: exp.router_bias,
+                router_bias_vl: exp.router_bias_vl,
             };
             state.extracted_exports.insert(out.clone(), donor.clone());
             donors.insert(out.clone(), donor);
@@ -801,6 +822,7 @@ fn apply_single_op(
             if *router_policy == RouterPolicy::CopyDonorRowAndBias {
                 target.router_row = donor_pay.router_row.clone();
                 target.router_bias = donor_pay.router_bias;
+                target.router_bias_vl = donor_pay.router_bias_vl;
             }
             Ok(())
         }
@@ -810,7 +832,7 @@ fn apply_single_op(
             projection,
             donor,
             coordinate_frame_verified,
-            ..
+            router_policy,
         } => {
             validate_safe_rel_ref(donor, "replace_projection.donor")?;
             if !*coordinate_frame_verified {
@@ -854,6 +876,11 @@ fn apply_single_op(
                 EditProjectionRole::Gate => target.gate = donor_pay.gate.clone(),
                 EditProjectionRole::Up => target.up = donor_pay.up.clone(),
                 EditProjectionRole::Down => target.down = donor_pay.down.clone(),
+            }
+            if *router_policy == Some(RouterPolicy::CopyDonorRowAndBias) {
+                target.router_row = donor_pay.router_row.clone();
+                target.router_bias = donor_pay.router_bias;
+                target.router_bias_vl = donor_pay.router_bias_vl;
             }
             Ok(())
         }
@@ -911,6 +938,9 @@ fn apply_single_op(
                 })?;
                 exp.alive = false;
                 exp.pruned = true;
+                exp.gate.clear();
+                exp.up.clear();
+                exp.down.clear();
             }
             let min_surv = if l.is_mtp {
                 require
@@ -963,6 +993,15 @@ fn apply_single_op(
                         format!("unknown origin_id {oid}"),
                     )
                 })?;
+                if exp.pruned && exp.gate.is_empty() && exp.up.is_empty() && exp.down.is_empty() {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "restore",
+                        format!(
+                            "pruned origin_id {oid} on layer {layer} has dropped payloads and requires a valid from_revision in undo history"
+                        ),
+                    ));
+                }
                 exp.alive = true;
                 exp.pruned = false;
             }
@@ -1116,80 +1155,180 @@ fn apply_single_op(
             action,
             layer,
             target_layer,
+            donor_layer,
             rebind_consumers,
-            ..
         } => {
-            if matches!(
-                action,
-                SpliceAction::Remove | SpliceAction::Replace | SpliceAction::Move
-            ) {
-                // Check every cross-layer edge whose source is `*layer`.
-                let impacted: Vec<WorkspaceCrossLayerEdge> = state
-                    .cross_layer_edges
-                    .iter()
-                    .copied()
-                    .filter(|e| e.source_layer == *layer)
-                    .collect();
-                if !impacted.is_empty() && !require.allow_dangling_edges {
-                    for edge in &impacted {
-                        let rebound = rebind_consumers.iter().find(|r| {
-                            r.edge_kind == edge.kind && r.consumer_layer == edge.consumer_layer
-                        });
-                        match rebound {
-                            None => {
+            if let Some(donor_ref) = donor_layer {
+                validate_safe_rel_ref(donor_ref, "splice_layer.donor_layer")?;
+            }
+            if *action == SpliceAction::Insert {
+                let dst = target_layer.unwrap_or(*layer);
+                if state.layers.contains_key(&dst) {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::SnapshotLeaseConflict,
+                        "splice_layer",
+                        format!("cannot insert layer {dst}: layer already exists"),
+                    ));
+                }
+                let template = state
+                    .layers
+                    .get(layer)
+                    .or_else(|| state.layers.values().next())
+                    .ok_or_else(|| {
+                        CoreError::quant(
+                            QuantErrorCode::ClosureIncomplete,
+                            "splice_layer",
+                            "workspace has no template layer for insert",
+                        )
+                    })?
+                    .clone();
+                let shard_tag = donor_layer
+                    .clone()
+                    .unwrap_or_else(|| format!("weights/inserted_l{dst:02}.tvq"));
+                let mut inserted = template;
+                inserted.layer_id = dst;
+                for exp in inserted.experts.values_mut() {
+                    exp.shard_rel_path = shard_tag.clone();
+                }
+                state.layers.insert(dst, inserted);
+                return Ok(());
+            }
+
+            if !state.layers.contains_key(layer) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "splice_layer",
+                    format!("unknown layer {layer}"),
+                ));
+            }
+            if *action == SpliceAction::Remove && !require.allow_dangling_edges {
+                if *layer == 1 || *layer == 14 || state.engram_bindings.contains_key(layer) {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "splice_layer",
+                        format!(
+                            "removing Engram host layer {layer} breaks L1/L14 Engram topology without allow_dangling_edges=true"
+                        ),
+                    ));
+                }
+                let is_draft_target = state
+                    .attached_draft
+                    .as_ref()
+                    .is_some_and(|d| d.target_layers.contains(layer));
+                if (37..=39).contains(layer) || is_draft_target {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::ClosureIncomplete,
+                        "splice_layer",
+                        format!(
+                            "removing DSpark/HC collapse target layer {layer} breaks L37..=39 topology without allow_dangling_edges=true"
+                        ),
+                    ));
+                }
+            }
+
+            // Check every cross-layer edge whose source is `*layer`.
+            let impacted: Vec<WorkspaceCrossLayerEdge> = state
+                .cross_layer_edges
+                .iter()
+                .copied()
+                .filter(|e| e.source_layer == *layer)
+                .collect();
+            if !impacted.is_empty() && !require.allow_dangling_edges {
+                for edge in &impacted {
+                    let rebound = rebind_consumers.iter().find(|r| {
+                        r.edge_kind == edge.kind && r.consumer_layer == edge.consumer_layer
+                    });
+                    match rebound {
+                        None => {
+                            return Err(CoreError::quant(
+                                QuantErrorCode::ClosureIncomplete,
+                                "splice_layer",
+                                format!(
+                                    "splicing source layer {layer} breaks {:?} edge to consumer layer {} without rebind_consumers",
+                                    edge.kind, edge.consumer_layer
+                                ),
+                            ));
+                        }
+                        Some(rb) => {
+                            if rb.new_source_layer == *layer
+                                || !state.layers.contains_key(&rb.new_source_layer)
+                                || rb.new_source_layer >= rb.consumer_layer
+                                || rb.new_source_layer < 2
+                            {
                                 return Err(CoreError::quant(
                                     QuantErrorCode::ClosureIncomplete,
                                     "splice_layer",
                                     format!(
-                                        "splicing source layer {layer} breaks {:?} edge to consumer layer {} without rebind_consumers",
-                                        edge.kind, edge.consumer_layer
+                                        "invalid or non-causal rebind new_source_layer {} for consumer {} (must exist, be >= 2, and strictly precede consumer)",
+                                        rb.new_source_layer, rb.consumer_layer
                                     ),
                                 ));
                             }
-                            Some(rb) => {
-                                if rb.new_source_layer == *layer
-                                    || !state.layers.contains_key(&rb.new_source_layer)
-                                {
-                                    return Err(CoreError::quant(
-                                        QuantErrorCode::ClosureIncomplete,
-                                        "splice_layer",
-                                        format!(
-                                            "invalid rebind new_source_layer {} for consumer {}",
-                                            rb.new_source_layer, rb.consumer_layer
-                                        ),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    // Apply validated consumer rebindings!
-                    for edge in &mut state.cross_layer_edges {
-                        if edge.source_layer == *layer
-                            && let Some(rb) = rebind_consumers.iter().find(|r| {
-                                r.edge_kind == edge.kind && r.consumer_layer == edge.consumer_layer
-                            })
-                        {
-                            edge.source_layer = rb.new_source_layer;
                         }
                     }
                 }
-                if *action == SpliceAction::Remove {
-                    state.layers.remove(layer);
-                    state
-                        .cross_layer_edges
-                        .retain(|e| e.consumer_layer != *layer && e.source_layer != *layer);
-                } else if *action == SpliceAction::Move {
-                    let dst = target_layer.ok_or_else(|| {
-                        CoreError::quant(
-                            QuantErrorCode::BlockGeometry,
-                            "splice_layer",
-                            "move action requires target_layer",
-                        )
-                    })?;
-                    if let Some(mut moved) = state.layers.remove(layer) {
-                        moved.layer_id = dst;
-                        state.layers.insert(dst, moved);
+                // Apply validated consumer rebindings!
+                for edge in &mut state.cross_layer_edges {
+                    if edge.source_layer == *layer
+                        && let Some(rb) = rebind_consumers.iter().find(|r| {
+                            r.edge_kind == edge.kind && r.consumer_layer == edge.consumer_layer
+                        })
+                    {
+                        edge.source_layer = rb.new_source_layer;
                     }
+                }
+            }
+            if *action == SpliceAction::Remove {
+                state.layers.remove(layer);
+                state
+                    .cross_layer_edges
+                    .retain(|e| e.consumer_layer != *layer && e.source_layer != *layer);
+            } else if *action == SpliceAction::Move {
+                let dst = target_layer.ok_or_else(|| {
+                    CoreError::quant(
+                        QuantErrorCode::BlockGeometry,
+                        "splice_layer",
+                        "move action requires target_layer",
+                    )
+                })?;
+                if dst == *layer || state.layers.contains_key(&dst) {
+                    return Err(CoreError::quant(
+                        QuantErrorCode::SnapshotLeaseConflict,
+                        "splice_layer",
+                        format!(
+                            "cannot move layer {layer} onto occupied or identical target_layer {dst}"
+                        ),
+                    ));
+                }
+                if !require.allow_dangling_edges {
+                    for edge in &state.cross_layer_edges {
+                        if edge.consumer_layer == *layer && edge.source_layer >= dst {
+                            return Err(CoreError::quant(
+                                QuantErrorCode::ClosureIncomplete,
+                                "splice_layer",
+                                format!(
+                                    "moving consumer layer {layer} to {dst} breaks causal edge from source {}",
+                                    edge.source_layer
+                                ),
+                            ));
+                        }
+                    }
+                }
+                if let Some(mut moved) = state.layers.remove(layer) {
+                    moved.layer_id = dst;
+                    state.layers.insert(dst, moved);
+                }
+                for edge in &mut state.cross_layer_edges {
+                    if edge.consumer_layer == *layer {
+                        edge.consumer_layer = dst;
+                    }
+                }
+            } else if *action == SpliceAction::Replace
+                && let Some(donor_ref) = donor_layer
+                && let Some(l) = state.layers.get_mut(layer)
+            {
+                for exp in l.experts.values_mut() {
+                    exp.shard_rel_path = donor_ref.clone();
                 }
             }
             Ok(())
@@ -1203,6 +1342,13 @@ fn apply_single_op(
             ..
         } => {
             validate_safe_rel_ref(table_ref, "bind_table.table_ref")?;
+            if !state.layers.contains_key(layer) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "bind_table",
+                    format!("cannot bind Engram table onto absent layer {layer}"),
+                ));
+            }
             let (exp_p, exp_m) = canonical_engram_digests(*layer)?;
             if primes_sha256 != &exp_p || multipliers_sha256 != &exp_m {
                 return Err(CoreError::quant(
@@ -1265,6 +1411,7 @@ fn apply_single_op(
         Ds41EditOp::SetVariant {
             layer,
             origin_id,
+            projections,
             format_key,
             allow_requantize,
             ..
@@ -1276,6 +1423,15 @@ fn apply_single_op(
                     "format_key cannot be empty",
                 ));
             }
+            if let Some(projs) = projections
+                && projs.is_empty()
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "set_variant",
+                    "projections list cannot be empty when specified",
+                ));
+            }
             let authorized = allow_requantize.unwrap_or(patch_allow_requantize);
             if !authorized {
                 return Err(CoreError::quant(
@@ -1284,6 +1440,8 @@ fn apply_single_op(
                     "changing quantized format_key requires allow_requantize=true",
                 ));
             }
+            let proj_set: Option<BTreeSet<EditProjectionRole>> =
+                projections.as_ref().map(|p| p.iter().copied().collect());
             for (&lid, l) in &mut state.layers {
                 if layer.is_some_and(|want| want != lid) {
                     continue;
@@ -1292,7 +1450,20 @@ fn apply_single_op(
                     if origin_id.is_some_and(|want| want != oid) {
                         continue;
                     }
-                    exp.format_key = format_key.clone();
+                    match &proj_set {
+                        None => {
+                            exp.format_key = format_key.clone();
+                            exp.projection_format_keys.clear();
+                        }
+                        Some(roles) => {
+                            for &role in roles {
+                                exp.projection_format_keys.insert(role, format_key.clone());
+                            }
+                            if roles.len() == 3 {
+                                exp.format_key = format_key.clone();
+                            }
+                        }
+                    }
                 }
             }
             Ok(())

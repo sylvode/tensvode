@@ -10,8 +10,13 @@
 //!   and keyless rollback drills (`ClosureIncomplete`, exit 58).
 
 use crate::ablation::{AblationId, ParetoPoint};
-use crate::bootstrap::{PROD_GATE_MAX_CODE_EXEC_DROP_PP, PROD_GATE_MAX_DELTA_NLL_CI95_UB};
-use crate::receipt_audit::{QuantVerifyReceipt, ReceiptStatus, ReleaseScope, ResidencyMode};
+use crate::bootstrap::{
+    PROD_GATE_MAX_ACC_DROP_CI95_UB_PP, PROD_GATE_MAX_CODE_EXEC_DROP_PP,
+    PROD_GATE_MAX_DELTA_NLL_CI95_UB,
+};
+use crate::receipt_audit::{
+    EvidenceLevel, QuantVerifyReceipt, ReceiptStatus, ReleaseScope, ResidencyMode,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use tensvode_quant_core::{CanonicalEncoder, CoreError, CoreResult, Digest, QuantErrorCode};
@@ -166,7 +171,13 @@ impl F12ReleaseIndex {
                     ),
                 ));
             }
-            receipt_map.insert(r.receipt_id.as_str(), r);
+            if receipt_map.insert(r.receipt_id.as_str(), r).is_some() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!("duplicate receipt_id `{}` in local_receipts", r.receipt_id),
+                ));
+            }
         }
 
         let mut valid_anchors: BTreeSet<Digest> = BTreeSet::new();
@@ -247,6 +258,105 @@ impl F12ReleaseIndex {
                     ),
                 ));
             }
+            if linked_receipt.evidence_level != EvidenceLevel::HardwareMeasured
+                || linked_receipt.hardware.is_software_rasterizer
+                || linked_receipt.hardware.queue_completions == 0
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::KernelUnsupported,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` links to receipt `{}` with evidence_level={:?} (F12ReleaseIndex requires hardware_measured with queue_completions >= 1)",
+                        entry.profile, entry.receipt_id, linked_receipt.evidence_level
+                    ),
+                ));
+            }
+            if linked_receipt.profile.as_deref() != Some(entry.profile.as_str()) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::DomainMismatch,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry profile `{}` does not match linked receipt `{}` profile `{:?}`",
+                        entry.profile, entry.receipt_id, linked_receipt.profile
+                    ),
+                ));
+            }
+            if linked_receipt.package_root_digest != Some(entry.key.package_root_digest) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` package_root_digest {} does not match linked receipt `{}` ({:?})",
+                        entry.profile,
+                        entry.key.package_root_digest,
+                        entry.receipt_id,
+                        linked_receipt.package_root_digest
+                    ),
+                ));
+            }
+            if linked_receipt.hardware.target_id != entry.key.device_target
+                && linked_receipt.hardware.device_name != entry.key.device_target
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::DomainMismatch,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` device_target `{}` does not match linked receipt `{}` hardware (`{}` / `{}`)",
+                        entry.profile,
+                        entry.key.device_target,
+                        entry.receipt_id,
+                        linked_receipt.hardware.target_id,
+                        linked_receipt.hardware.device_name
+                    ),
+                ));
+            }
+            let Some(ref qm) = linked_receipt.quality_metrics else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` links to receipt `{}` without quality_metrics",
+                        entry.profile, entry.receipt_id
+                    ),
+                ));
+            };
+            let Some(r_nll_ub) = qm.delta_nll_ci95_ub else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` linked receipt `{}` missing delta_nll_ci95_ub",
+                        entry.profile, entry.receipt_id
+                    ),
+                ));
+            };
+            let Some(r_code_drop) = qm.code_exec_drop_pp else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ClosureIncomplete,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` linked receipt `{}` missing code_exec_drop_pp",
+                        entry.profile, entry.receipt_id
+                    ),
+                ));
+            };
+            if (r_nll_ub - entry.delta_nll_ci95_ub).abs() > 1e-9
+                || (r_code_drop - entry.code_exec_drop_pp).abs() > 1e-9
+            {
+                return Err(CoreError::quant(
+                    QuantErrorCode::DomainMismatch,
+                    "F12ReleaseIndex::build_and_verify",
+                    format!(
+                        "entry `{}` metrics (nll_ub={}, code_drop={}) disagree with linked receipt `{}` (nll_ub={}, code_drop={})",
+                        entry.profile,
+                        entry.delta_nll_ci95_ub,
+                        entry.code_exec_drop_pp,
+                        entry.receipt_id,
+                        r_nll_ub,
+                        r_code_drop
+                    ),
+                ));
+            }
             if !seen_keys.insert(entry.key.clone()) {
                 return Err(CoreError::quant(
                     QuantErrorCode::BlockGeometry,
@@ -255,8 +365,12 @@ impl F12ReleaseIndex {
                 ));
             }
 
+            let acc_drop_exceeds = qm
+                .acc_drop_ci95_ub_pp
+                .is_some_and(|v| !v.is_finite() || v > PROD_GATE_MAX_ACC_DROP_CI95_UB_PP);
             let exceeds_prod_gate = entry.delta_nll_ci95_ub > PROD_GATE_MAX_DELTA_NLL_CI95_UB
-                || entry.code_exec_drop_pp > PROD_GATE_MAX_CODE_EXEC_DROP_PP;
+                || entry.code_exec_drop_pp > PROD_GATE_MAX_CODE_EXEC_DROP_PP
+                || acc_drop_exceeds;
 
             match entry.release_scope {
                 ReleaseScope::Production => {
@@ -267,6 +381,16 @@ impl F12ReleaseIndex {
                             format!(
                                 "profile `{}` exceeds production gate (delta_nll_ci95_ub={:.4}, code_exec_drop_pp={:.2}) and cannot be placed in production_entries",
                                 entry.profile, entry.delta_nll_ci95_ub, entry.code_exec_drop_pp
+                            ),
+                        ));
+                    }
+                    if linked_receipt.release_scope != Some(ReleaseScope::Production) {
+                        return Err(CoreError::quant(
+                            QuantErrorCode::DomainMismatch,
+                            "F12ReleaseIndex::build_and_verify",
+                            format!(
+                                "production entry `{}` cannot link to non-production receipt `{}` ({:?})",
+                                entry.profile, entry.receipt_id, linked_receipt.release_scope
                             ),
                         ));
                     }
@@ -496,12 +620,22 @@ impl EvidenceAuditBundle {
                 Vec::with_capacity(idx.production_entries.len() + idx.research_entries.len());
             combined.extend(idx.production_entries.iter().cloned());
             combined.extend(idx.research_entries.iter().cloned());
-            let _ = F12ReleaseIndex::build_and_verify(
+            let rebuilt = F12ReleaseIndex::build_and_verify(
                 candidate_sha256,
                 &combined,
                 &receipts,
                 idx.rollback_anchors.clone(),
             )?;
+            if rebuilt.index_digest != idx.index_digest {
+                return Err(CoreError::quant(
+                    QuantErrorCode::MerkleVerifyFailed,
+                    "EvidenceAuditBundle::audit_and_seal",
+                    format!(
+                        "tampered F12ReleaseIndex index_digest: claimed {} != recomputed {}",
+                        idx.index_digest, rebuilt.index_digest
+                    ),
+                ));
+            }
         }
 
         let mut enc = CanonicalEncoder::new();
@@ -509,7 +643,7 @@ impl EvidenceAuditBundle {
         enc.write_str(&out_of_tree_release_ref);
         enc.write_u64(receipts.len() as u64);
         for r in &receipts {
-            r.canonical_encode(&mut enc);
+            r.canonical_encode(&mut enc)?;
         }
         for (ablation, points) in &ablation_archives {
             enc.write_u8(ablation.tag());

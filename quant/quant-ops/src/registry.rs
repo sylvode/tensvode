@@ -254,6 +254,16 @@ impl OpCatalog {
         Ok(())
     }
 
+    /// Replaces or registers an operator handler, enabling higher-layer owner crates
+    /// (`quant-planner`, `quant-lowering`, `quant-calibration`, `quant-recovery`, `quant-bench`,
+    /// `engine-builder`) to bind concrete handlers for cross-crate `.v1` ops (`A1-C1`).
+    pub fn register_or_replace(
+        &mut self,
+        op: Arc<dyn ReferenceOp>,
+    ) -> Option<Arc<dyn ReferenceOp>> {
+        self.ops.insert(op.id(), op)
+    }
+
     /// Looks up a registered operator by [`OpId`].
     pub fn get(&self, id: OpId) -> CoreResult<&Arc<dyn ReferenceOp>> {
         self.ops.get(&id).ok_or_else(|| {

@@ -111,11 +111,7 @@ struct PhaseBReq<E: TwoPhaseBatchExecutor> {
 }
 
 struct PhaseBOut<Out> {
-    output: Out,
-    coalesced_batch_size: usize,
-    deduplicated_experts_loaded: usize,
-    deduplicated_engram_pages_loaded: usize,
-    phase_a_observed_gpu_busy: bool,
+    outcome: CoreResult<TwoPhaseBatchResult<Out>>,
 }
 
 struct GpuFlagReset<'a> {
@@ -158,17 +154,21 @@ impl<E: TwoPhaseBatchExecutor> MetalBatchExecutor for PhaseBSlot<E> {
         };
 
         // Partition drained requests strictly by 6-tuple `BatchCoalesceKey` so heterogeneous
-        // tenants / generations / bindings / plans / phases / adapters NEVER mix in one batch!
+        // tenants / generations / bindings / plans / phases / adapters NEVER mix in one batch.
+        // Crucially, isolate per-request cancellation so cancelling one request NEVER kills
+        // sibling requests or other tenants in the same drained wave!
+        let mut results: Vec<Option<PhaseBOut<E::Output>>> =
+            (0..reqs.len()).map(|_| None).collect();
         let mut groups: BTreeMap<BatchCoalesceKey, Vec<usize>> = BTreeMap::new();
         for (idx, req) in reqs.iter().enumerate() {
             if req.cancel.is_cancelled() {
-                return Err("cancelled before Phase B GPU dispatch".to_string());
+                results[idx] = Some(PhaseBOut {
+                    outcome: Err(CoreError::Cancelled("TwoPhaseBatchCoordinator::phase_b")),
+                });
+                continue;
             }
             groups.entry(req.coalesce_key).or_default().push(idx);
         }
-
-        let mut results: Vec<Option<PhaseBOut<E::Output>>> =
-            (0..reqs.len()).map(|_| None).collect();
 
         for (key, indices) in groups {
             hooks.dispatched_batches.fetch_add(1, Ordering::AcqRel);
@@ -176,15 +176,11 @@ impl<E: TwoPhaseBatchExecutor> MetalBatchExecutor for PhaseBSlot<E> {
                 .max_homogeneous_batch_seen
                 .fetch_max(indices.len(), Ordering::AcqRel);
 
-            // Build mutable borrows for the exact homogeneous index subset safely without unsafe.
             let mut indexed_sessions: Vec<(usize, &mut Self)> = Vec::new();
             let mut rem_indices = indices.clone();
             rem_indices.sort_unstable();
             let index_set: BTreeSet<usize> = rem_indices.iter().copied().collect();
 
-            // Execute homogeneous group: gather refs via split_first_mut-free index extraction.
-            // Since `sessions` is `&mut [&mut Self]`, we process one group at a time using
-            // `sessions.iter_mut().enumerate().filter(...)`.
             for (i, slot) in sessions.iter_mut().enumerate() {
                 if index_set.contains(&i) {
                     indexed_sessions.push((i, *slot));
@@ -201,26 +197,46 @@ impl<E: TwoPhaseBatchExecutor> MetalBatchExecutor for PhaseBSlot<E> {
                 .collect();
 
             let group_size = sub_sessions.len();
-            let group_outs =
-                E::exec_homogeneous_batch(key, &mut sub_sessions, &sub_payloads, &sub_leases)
-                    .map_err(|e| e.to_string())?;
-
-            if group_outs.len() != group_size {
-                return Err(format!(
-                    "exec_homogeneous_batch returned {} outputs for {} sessions",
-                    group_outs.len(),
-                    group_size
-                ));
-            }
-            for (orig_idx, out) in orig_indices.into_iter().zip(group_outs) {
-                let req = &reqs[orig_idx];
-                results[orig_idx] = Some(PhaseBOut {
-                    output: out,
-                    coalesced_batch_size: group_size,
-                    deduplicated_experts_loaded: req.leases.expert_leases.len(),
-                    deduplicated_engram_pages_loaded: req.leases.engram_leases.len(),
-                    phase_a_observed_gpu_busy: req.phase_a_observed_gpu_busy,
-                });
+            match E::exec_homogeneous_batch(key, &mut sub_sessions, &sub_payloads, &sub_leases) {
+                Ok(group_outs) if group_outs.len() == group_size => {
+                    for (orig_idx, out) in orig_indices.into_iter().zip(group_outs) {
+                        let req = &reqs[orig_idx];
+                        results[orig_idx] = Some(PhaseBOut {
+                            outcome: Ok(TwoPhaseBatchResult {
+                                output: out,
+                                coalesced_batch_size: group_size,
+                                deduplicated_experts_loaded: req.leases.expert_leases.len(),
+                                deduplicated_engram_pages_loaded: req.leases.engram_leases.len(),
+                                phase_a_observed_gpu_busy: req.phase_a_observed_gpu_busy,
+                            }),
+                        });
+                    }
+                }
+                Ok(group_outs) => {
+                    let err = CoreError::quant(
+                        QuantErrorCode::BlockGeometry,
+                        "TwoPhaseBatchCoordinator::phase_b",
+                        format!(
+                            "exec_homogeneous_batch returned {} outputs for {} sessions",
+                            group_outs.len(),
+                            group_size
+                        ),
+                    );
+                    for orig_idx in orig_indices {
+                        results[orig_idx] = Some(PhaseBOut {
+                            outcome: Err(err.clone()),
+                        });
+                    }
+                }
+                Err(err) => {
+                    // Fail ONLY this homogeneous tenant/key group; preserve exact CoreError and
+                    // keep every other group/tenant in the wave unaffected.
+                    for orig_idx in orig_indices {
+                        results[orig_idx] = Some(PhaseBOut {
+                            outcome: Err(err.clone()),
+                        });
+                    }
+                }
             }
         }
 
@@ -397,7 +413,11 @@ impl<E: TwoPhaseBatchExecutor> TwoPhaseBatchCoordinator<E> {
 
         // ---- Phase B: Strict-key GPU execution via MetalBatchCoordinator ----
         let _sess_guard = self.metal_coord.enter_session();
-        let _dec_guard = self.metal_coord.enter_decode();
+        let _dec_guard = if req.coalesce_key.phase == BatchPhase::Prefill {
+            None
+        } else {
+            Some(self.metal_coord.enter_decode())
+        };
         let wrapped = PhaseBSlot {
             session,
             hooks: Arc::clone(&self.hooks),
@@ -413,13 +433,7 @@ impl<E: TwoPhaseBatchExecutor> TwoPhaseBatchCoordinator<E> {
         // duration of Phase B and dropped unconditionally inside `execute_batch` upon return!
         let (returned_slot, res) = self.metal_coord.submit_decode(wrapped, pb_req);
         let mapped = match res {
-            Ok(out) => Ok(TwoPhaseBatchResult {
-                output: out.output,
-                coalesced_batch_size: out.coalesced_batch_size,
-                deduplicated_experts_loaded: out.deduplicated_experts_loaded,
-                deduplicated_engram_pages_loaded: out.deduplicated_engram_pages_loaded,
-                phase_a_observed_gpu_busy: out.phase_a_observed_gpu_busy,
-            }),
+            Ok(out) => out.outcome,
             Err(msg) => {
                 if msg.contains("cancelled") {
                     Err(CoreError::Cancelled("TwoPhaseBatchCoordinator::phase_b"))

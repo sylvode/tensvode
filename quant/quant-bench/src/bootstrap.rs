@@ -241,9 +241,7 @@ fn paired_cluster_bootstrap_ci95_internal(
     }
 
     if let Some(expected_total) = total_registered_clusters
-        && (expected_total == 0
-            || expected_total != by_cluster.len()
-            || (registered_ids.is_none() && expected_total != samples.len()))
+        && (expected_total == 0 || expected_total != by_cluster.len())
     {
         return Err(CoreError::quant(
             QuantErrorCode::ClosureIncomplete,

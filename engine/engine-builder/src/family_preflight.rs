@@ -1116,13 +1116,16 @@ fn validate_ds41_layer(
     router_layers: &mut BTreeSet<usize>,
     expert_tensors: &mut usize,
 ) {
-    let has_hc_attn = tmap.contains_key(format!("model.layers.{layer}.hc_attn_fn").as_str())
+    let has_hc_attn = tmap.contains_key(format!("layers.{layer}.hc_attn_fn").as_str())
+        || tmap.contains_key(format!("model.layers.{layer}.hc_attn_fn").as_str())
         || tmap.contains_key(format!("blk.{layer}.hc_attn_fn.weight").as_str());
     if !has_hc_attn {
         validate_standard_norms(tmap, ctx.is_gguf, layer, ctx.hidden_size, scope, missing);
     }
-    let has_ds41_attn = tmap
-        .contains_key(format!("model.layers.{layer}.self_attn.wq.weight").as_str())
+    let has_ds41_attn = tmap.contains_key(format!("layers.{layer}.attn.wq_a.weight").as_str())
+        || tmap.contains_key(format!("layers.{layer}.attn.wq_b.weight").as_str())
+        || tmap.contains_key(format!("model.layers.{layer}.attn.wq_a.weight").as_str())
+        || tmap.contains_key(format!("model.layers.{layer}.self_attn.wq.weight").as_str())
         || tmap.contains_key(format!("blk.{layer}.attn_wq.weight").as_str());
     if has_ds41_attn
         || validate_gqa_attention_layer(
@@ -1136,13 +1139,51 @@ fn validate_ds41_layer(
     {
         gqa_layers.insert(layer);
     }
-    let (ok, cnt) = if ctx.is_gguf {
-        validate_gguf_moe_layer(tmap, ctx, layer, false, scope, missing)
+    if ctx.is_gguf {
+        let (ok, cnt) = validate_gguf_moe_layer(tmap, ctx, layer, false, scope, missing);
+        *expert_tensors += cnt;
+        if ok {
+            router_layers.insert(layer);
+        }
+        return;
+    }
+    // Check official DeepSeek-V4.1 `layers.{l}.ffn.{gate,experts.{e}.w1/w2/w3}` naming first (`A3-C3`).
+    let ds41_gate = format!("layers.{layer}.ffn.gate.weight");
+    let ds41_model_gate = format!("model.layers.{layer}.ffn.gate.weight");
+    let ds41_prefix = if tmap.contains_key(ds41_gate.as_str()) {
+        Some(format!("layers.{layer}.ffn"))
+    } else if tmap.contains_key(ds41_model_gate.as_str()) {
+        Some(format!("model.layers.{layer}.ffn"))
     } else {
-        validate_st_moe_layer(tmap, ctx, layer, StMoeNaming::StandardMlp, scope, missing)
+        None
     };
-    *expert_tensors += cnt;
-    if ok {
+    if let Some(p) = ds41_prefix {
+        let mut found_experts = 0_usize;
+        let expected_e = ctx.num_experts.max(1);
+        for e in 0..expected_e {
+            let has_w1 = tmap.contains_key(format!("{p}.experts.{e}.w1.weight").as_str());
+            let has_w2 = tmap.contains_key(format!("{p}.experts.{e}.w2.weight").as_str());
+            let has_w3 = tmap.contains_key(format!("{p}.experts.{e}.w3.weight").as_str());
+            if has_w1 && has_w2 && has_w3 {
+                found_experts += 3;
+            } else {
+                push_missing(
+                    missing,
+                    scope,
+                    "ds41_expert",
+                    &format!("{p}.experts.{e}.w{{1,2,3}}.weight"),
+                    "missing DS4.1 routed expert projection(s)",
+                );
+            }
+        }
+        *expert_tensors += found_experts;
         router_layers.insert(layer);
+    } else {
+        let (ok, cnt) =
+            validate_st_moe_layer(tmap, ctx, layer, StMoeNaming::StandardMlp, scope, missing);
+        *expert_tensors += cnt;
+        if ok {
+            router_layers.insert(layer);
+        }
     }
 }

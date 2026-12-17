@@ -469,7 +469,19 @@ impl CoreError {
             Self::Compose(diag) => diag.code.exit_code(),
             Self::Quant(diag) => diag.code.exit_code(),
             Self::Config(_) | Self::InvalidLayout(_) => 2,
-            Self::ArtifactVerify(_) | Self::ArtifactCorrupted(_) => 3,
+            Self::ArtifactVerify(msg) => {
+                if msg.contains("HOLDOUT_EXPOSED") {
+                    32
+                } else if msg.contains("delta parent")
+                    || msg.contains("parent_dependency")
+                    || msg.contains("DELTA_PARENT")
+                {
+                    31
+                } else {
+                    3
+                }
+            }
+            Self::ArtifactCorrupted(_) => 3,
             Self::ResourceExhausted(_) | Self::InputLengthExceeded { .. } => 5,
             _ => 1,
         }

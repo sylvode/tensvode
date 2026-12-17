@@ -391,6 +391,11 @@ fn t_q43_pos() {
         rb_json.get("active_binding_id").unwrap().as_str(),
         Some(bind_v0.to_hex().as_str())
     );
+    assert_ne!(
+        state.active_receipt_and_schema().0,
+        bind_v1.to_hex(),
+        "A5-C4: /v1/quant/rollback must atomically restore previous live serving snapshot"
+    );
 
     // 6. GET /v1/quant/jobs/{id} returns 200 to owner tenant and strict 404 to cross-tenant!
     let (st_own, own_job) = http_call(
@@ -581,7 +586,7 @@ fn t_q43_neg() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":10000,"warmup_probe_ok":true,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":4000000000,"warmup_probe_ok":true,"ticket":{}}}"#,
             over_budget_ticket.to_json_string().unwrap()
         ),
     );
@@ -609,7 +614,7 @@ fn t_q43_neg() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":10000,"warmup_probe_ok":false,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":4000000000,"warmup_probe_ok":false,"ticket":{}}}"#,
             probe_ticket.to_json_string().unwrap()
         ),
     );
@@ -634,7 +639,7 @@ fn t_q43_neg() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":10000,"warmup_probe_ok":true,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":4000000000,"warmup_probe_ok":true,"ticket":{}}}"#,
             good_stage_ticket.to_json_string().unwrap()
         ),
     );
@@ -809,7 +814,7 @@ fn t_q78_serve_pos() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":1000,"staged_bytes":1000,"shared_bytes":200,"scratch_bytes":100,"reserve_bytes":100,"ceiling_bytes":4000,"warmup_probe_ok":true,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":1000,"staged_bytes":1000,"shared_bytes":200,"scratch_bytes":100,"reserve_bytes":100,"ceiling_bytes":4000000000,"warmup_probe_ok":true,"ticket":{}}}"#,
             stg_ticket.to_json_string().unwrap()
         ),
     );
@@ -844,6 +849,12 @@ fn t_q78_serve_pos() {
         ),
     );
     assert_eq!(st, 200, "live activate failed: {act_resp}");
+    assert_eq!(
+        state.active_receipt_and_schema().0,
+        bind_v1.to_hex(),
+        "A5-C4: /v1/quant/activate must atomically publish new live serving snapshot"
+    );
+    assert_eq!(state.active_receipt_and_schema().1, "quant-gen-1");
 
     // Gen 0 is STILL pinned by Request 1 -> forced reclamation MUST fail!
     assert!(mgr.force_reclaim_generation(0).is_err());
@@ -915,6 +926,11 @@ fn t_q78_serve_pos() {
     assert_eq!(
         rb_json.get("active_binding_id").unwrap().as_str(),
         Some(bind_v0.to_hex().as_str())
+    );
+    assert_ne!(
+        state.active_receipt_and_schema().0,
+        bind_v1.to_hex(),
+        "A5-C4: /v1/quant/rollback must atomically restore previous live serving snapshot"
     );
     let rb_job_id = rb_json.get("job_id").unwrap().as_str().unwrap().to_string();
 
@@ -1013,7 +1029,7 @@ fn t_q78_serve_neg() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":10000,"warmup_probe_ok":true,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":4000000000,"warmup_probe_ok":true,"ticket":{}}}"#,
             t_stg.to_json_string().unwrap()
         ),
     );
@@ -1128,7 +1144,7 @@ fn t_q78_serve_neg() {
         "/v1/quant/stages",
         &[("X-Tensvode-Isolation-Domain", "tenant-red")],
         &format!(
-            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":10000,"warmup_probe_ok":true,"ticket":{}}}"#,
+            r#"{{"artifact_id":"tvq-red-v1","active_bytes":100,"staged_bytes":100,"shared_bytes":0,"scratch_bytes":10,"reserve_bytes":10,"ceiling_bytes":4000000000,"warmup_probe_ok":true,"ticket":{}}}"#,
             t_stg_q.to_json_string().unwrap()
         ),
     );

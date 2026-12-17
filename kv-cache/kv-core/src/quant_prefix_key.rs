@@ -6,6 +6,7 @@
 //! active request leases (`QuantErrorCode::SnapshotLeaseConflict`, exit 64).
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_core_types::PageId;
@@ -108,6 +109,7 @@ pub struct QuantPrefixCacheEntry {
 
 /// Active lease pinning a resident entry inside [`QuantPrefixCachePool`] against LRU eviction
 /// or domain/binding invalidation until explicitly released via [`QuantPrefixCachePool::release_lease`].
+#[must_use = "QuantPrefixLease pins pool capacity until released; prefer QuantPrefixLeaseGuard for RAII auto-release"]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct QuantPrefixLease {
     pub lease_id: u64,
@@ -118,6 +120,53 @@ pub struct QuantPrefixLease {
     pub binding_id: Digest,
     pub state_id: Digest,
     pub kv_protocol: String,
+}
+
+/// RAII scoped lease guard that automatically releases its [`QuantPrefixLease`] on drop
+/// (preventing leaked leases on early return, cancellation, or panic, `A3-M6`).
+pub struct QuantPrefixLeaseGuard {
+    pool: Arc<Mutex<QuantPrefixCachePool>>,
+    lease: Option<QuantPrefixLease>,
+}
+
+impl QuantPrefixLeaseGuard {
+    /// Acquires an eviction-blocking RAII lease on `key` from a shared [`QuantPrefixCachePool`].
+    pub fn acquire(
+        pool: &Arc<Mutex<QuantPrefixCachePool>>,
+        key: &QuantPrefixCacheKey,
+    ) -> CoreResult<Option<Self>> {
+        let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(lease) = guard.acquire_lease(key)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            pool: Arc::clone(pool),
+            lease: Some(lease),
+        }))
+    }
+
+    #[must_use]
+    pub fn lease(&self) -> Option<&QuantPrefixLease> {
+        self.lease.as_ref()
+    }
+
+    /// Explicitly releases the lease early, propagating any error.
+    pub fn release(mut self) -> CoreResult<()> {
+        if let Some(lease) = self.lease.take() {
+            let mut guard = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            guard.release_lease(lease)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for QuantPrefixLeaseGuard {
+    fn drop(&mut self) {
+        if let Some(lease) = self.lease.take() {
+            let mut guard = self.pool.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = guard.release_lease(lease);
+        }
+    }
 }
 
 /// Dual-cap (`max_entries` AND `max_bytes`) quantized KV prefix cache pool enforcing strict

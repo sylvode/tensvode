@@ -252,7 +252,6 @@ pub fn detect_family_12(
 ) -> SupportedModelFamily {
     let a = arch_hint.trim().to_ascii_lowercase();
     let mt = model_type_hint.trim().to_ascii_lowercase();
-    let exact = |keys: &[&str]| keys.iter().any(|&k| a == k || mt == k);
     let has = |keys: &[&str]| keys.iter().any(|n| a.contains(n) || mt.contains(n));
     let any_t = |needles: &[&str]| {
         tensor_names
@@ -282,24 +281,50 @@ pub fn detect_family_12(
     }
 
     // F12: DeepSeek-V4.1-Flash-1214 MUST be matched BEFORE any broad `deepseek` check,
-    // and any unknown `deepseek_v4*` MUST classify as `Unknown` (NEVER fall back to DeepSeekV3!).
-    let is_exact_ds41_meta = exact(&[
-        "deepseekv41forcausallm",
-        "deepseek_v41",
-        "deepseek_v41_text",
-        "deepseek-v4.1",
-        "deepseek-v4.1-flash",
-        "deepseek-v4.1-flash-1214",
-        "deepseek_v4_1",
-        "deepseekv41",
-    ]) || has(&["deepseekv41forcausallm", "deepseek_v41", "deepseek-v41"]);
-    if is_exact_ds41_meta || any_t(DS41_TENSOR_SIGNATURES) {
+    // and any unknown `deepseek_v4*` (including "deepseek v4", "deepseek_v42", "deepseek_v410")
+    // MUST classify as `Unknown` (NEVER fall back to DeepSeekV3!).
+    let norm = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    ' '
+                }
+            })
+            .collect::<String>()
+    };
+    let a_norm = norm(&a);
+    let mt_norm = norm(&mt);
+    let is_ds41_hint = |s: &str| -> bool {
+        let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        if !compact.contains("deepseek") {
+            return false;
+        }
+        // Match exact v41 / v4_1 / v4.1 token NOT followed by another digit (blocks v410, v411, v42!).
+        let bytes = compact.as_bytes();
+        let needle = b"deepseekv41";
+        for i in 0..bytes.len().saturating_sub(needle.len() - 1) {
+            if &bytes[i..i + needle.len()] == needle {
+                let next_is_digit = bytes.get(i + needle.len()).is_some_and(u8::is_ascii_digit);
+                if !next_is_digit {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+    let is_any_ds_v4_hint = |s: &str| -> bool {
+        let compact: String = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        compact.contains("deepseekv4")
+    };
+    if is_ds41_hint(&a_norm) || is_ds41_hint(&mt_norm) || any_t(DS41_TENSOR_SIGNATURES) {
         return SupportedModelFamily::DeepSeekV41Flash;
     }
-    if has(&["deepseek_v4", "deepseekv4", "deepseek-v4"]) {
+    if is_any_ds_v4_hint(&a_norm) || is_any_ds_v4_hint(&mt_norm) {
         return SupportedModelFamily::Unknown;
     }
-    // F11: DeepSeek-V2 / V3 / R1 (strictly excludes all deepseek_v4*)
+    // F11: DeepSeek-V2 / V3 / R1 (strictly excludes all deepseek v4*)
     if has(&["deepseek"]) {
         return SupportedModelFamily::DeepSeekV3;
     }

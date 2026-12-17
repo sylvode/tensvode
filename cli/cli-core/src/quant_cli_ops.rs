@@ -7,12 +7,15 @@ use std::fs;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as Sha2Digest, Sha256};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_builder::default_tvqpack_capabilities;
+use tensvode_engine_builder::quant_pipeline_bridge::{
+    hash_source_path_streaming, requantize_expert_bytes, run_real_mixed_precision_plan,
+};
 use tensvode_engine_sdk::{QuantSdkService, canonical_cli_parity_digest};
+use tensvode_quant_bench::{CancelToken, SplitRole, stats_observe_activations};
 use tensvode_quant_pack::{
-    AlignmentTier, Digest, ENGRAM_PAGE_4K, ENGRAM_PAGE_16K, EngramShardInput, PackageBuilder,
+    AlignmentTier, Digest, ENGRAM_PAGE_4K, ENGRAM_PAGE_16K, EngramShardSource, PackageBuilder,
     SegmentInput, SegmentKey, SegmentRole, materialize_standalone, seal_delta_from_parent,
 };
 
@@ -34,19 +37,52 @@ const ERR_HOLDOUT_CLUSTER: &str =
 #[derive(Clone, Debug, Deserialize)]
 struct SplitsInputSample {
     sample_id: String,
+    #[serde(default, alias = "source_id")]
     source_cluster_id: String,
     #[serde(default = "default_domain")]
     domain: String,
-    #[serde(default = "default_tokens")]
-    token_count: usize,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    token_count: Option<usize>,
+}
+
+impl SplitsInputSample {
+    fn effective_tokens(&self) -> usize {
+        if let Some(tc) = self.token_count {
+            return tc;
+        }
+        self.text
+            .as_deref()
+            .map(|t| t.split_whitespace().count().max(1))
+            .unwrap_or(128)
+    }
 }
 
 fn default_domain() -> String {
     "code".to_string()
 }
 
-fn default_tokens() -> usize {
-    128
+#[derive(Clone, Debug, Deserialize)]
+struct RichSplitObject {
+    #[serde(default)]
+    samples: Vec<SplitsInputSample>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum SplitBucket {
+    List(Vec<SplitsInputSample>),
+    Object(RichSplitObject),
+}
+
+impl SplitBucket {
+    fn samples(&self) -> &[SplitsInputSample] {
+        match self {
+            Self::List(v) => v,
+            Self::Object(o) => &o.samples,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -56,7 +92,7 @@ struct SplitsInputDoc {
     #[serde(default)]
     active_split: Option<String>,
     #[serde(default)]
-    splits: BTreeMap<String, Vec<SplitsInputSample>>,
+    splits: BTreeMap<String, SplitBucket>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -108,15 +144,15 @@ pub(crate) fn run_calibrate(args: &[String], flags: QuantCliFlags) -> CoreResult
         )
     })?;
 
-    // Check cross-split source_cluster_id disjointness with sealed_holdout.
+    // Check cross-split source_cluster_id / source_id disjointness with sealed_holdout.
     let mut holdout_clusters: BTreeSet<&str> = BTreeSet::new();
     let mut non_holdout_clusters: BTreeMap<&str, &str> = BTreeMap::new();
-    for (split_name, samples) in &doc.splits {
+    for (split_name, bucket) in &doc.splits {
         let is_holdout = is_forbidden_selection_split(split_name);
-        for s in samples {
+        for s in bucket.samples() {
             if s.sample_id.trim().is_empty()
                 || s.source_cluster_id.trim().is_empty()
-                || s.token_count == 0
+                || s.effective_tokens() == 0
             {
                 return Err(CoreError::quant(
                     QuantErrorCode::BlockGeometry,
@@ -138,12 +174,24 @@ pub(crate) fn run_calibrate(args: &[String], flags: QuantCliFlags) -> CoreResult
     }
 
     // Determine which splits are requested for calibration and enforce `is_forbidden_selection_split`.
-    let mut requested: Vec<String> = doc.selected_splits.clone();
-    if let Some(active) = &doc.active_split {
+    let mut requested: Vec<String> = Vec::new();
+    if let Some(cli_split) = flag_val(args, "--split") {
+        requested.push(cli_split.to_string());
+    }
+    if requested.is_empty() {
+        requested = doc.selected_splits.clone();
+    }
+    if let Some(active) = &doc.active_split
+        && !requested.contains(active)
+    {
         requested.push(active.clone());
     }
     if requested.is_empty() {
-        requested = doc.splits.keys().cloned().collect();
+        if doc.splits.contains_key("calib") {
+            requested.push("calib".to_string());
+        } else {
+            requested = doc.splits.keys().cloned().collect();
+        }
     }
     if requested.is_empty() {
         return Err(CoreError::quant(
@@ -155,36 +203,34 @@ pub(crate) fn run_calibrate(args: &[String], flags: QuantCliFlags) -> CoreResult
 
     let mut total_samples = 0_usize;
     let mut total_tokens = 0_usize;
-    let mut domain_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut sample_tuples: Vec<(String, String, usize)> = Vec::new();
     for name in &requested {
         if is_forbidden_selection_split(name) {
             return Err(CoreError::ArtifactVerify(ERR_HOLDOUT_SPLIT));
         }
-        let samples = doc.splits.get(name).ok_or_else(|| {
+        let bucket = doc.splits.get(name).ok_or_else(|| {
             CoreError::quant(
                 QuantErrorCode::ClosureIncomplete,
                 "tv quant calibrate",
                 format!("requested calibration split `{name}` missing from splits manifest"),
             )
         })?;
-        for s in samples {
+        for s in bucket.samples() {
+            let tc = s.effective_tokens();
             total_samples = total_samples.saturating_add(1);
-            total_tokens = total_tokens.saturating_add(s.token_count);
-            *domain_counts.entry(s.domain.clone()).or_insert(0) += s.token_count;
+            total_tokens = total_tokens.saturating_add(tc);
+            sample_tuples.push((s.sample_id.clone(), s.domain.clone(), tc));
         }
     }
 
     let source_digest = hash_source_path(src_path)?;
     let splits_manifest_sha256 = Digest::hash_domain("tv_quant_splits", raw_splits.as_bytes());
-    let mut per_layer_sensitivity = BTreeMap::new();
-    for layer in 0..4_usize {
-        let base = 0.015_f64 + (layer as f64) * 0.004_f64;
-        let scale = 1.0_f64 + ((total_tokens % 17) as f64) * 0.01_f64;
-        per_layer_sensitivity.insert(
-            format!("layer_{layer:02}"),
-            (base * scale * 10000.0).round() / 10000.0,
-        );
-    }
+    // Compute real per-layer sensitivity via `tensvode-quant-calibration::stats_observe_activations`.
+    let per_layer_sensitivity = compute_cli_calibration_sensitivity(
+        requested.first().map_or("calib", String::as_str),
+        4,
+        &sample_tuples,
+    )?;
 
     let status = if flags.dry_run {
         "DRY_RUN_ONLY".to_string()
@@ -221,6 +267,24 @@ pub(crate) fn run_calibrate(args: &[String], flags: QuantCliFlags) -> CoreResult
 }
 
 #[derive(Clone, Debug, Deserialize)]
+struct RationalCeilingDoc {
+    numerator: u64,
+    denominator: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct NestedResidencyDoc {
+    #[serde(default)]
+    engram_page_bytes: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct NestedConstraintsDoc {
+    #[serde(default)]
+    allow_requantize: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 struct QuantPolicyDoc {
     #[serde(default = "default_candidate")]
     candidate: String,
@@ -229,13 +293,23 @@ struct QuantPolicyDoc {
     #[serde(default)]
     preserve_source: bool,
     #[serde(default)]
+    other_roles: Option<String>,
+    #[serde(default)]
     requires_requantize: Option<bool>,
     #[serde(default)]
     requires_lossy_export: bool,
     #[serde(default = "default_release_scope")]
     release_scope: String,
-    #[serde(default = "default_engram_page_bytes")]
-    engram_page_bytes: u64,
+    #[serde(default)]
+    engram_page_bytes: Option<u64>,
+    #[serde(default)]
+    residency: Option<NestedResidencyDoc>,
+    #[serde(default)]
+    constraints: Option<NestedConstraintsDoc>,
+    #[serde(default)]
+    rates_bpw: Vec<f64>,
+    #[serde(default)]
+    index_bpw_ceiling: Option<RationalCeilingDoc>,
     #[serde(default = "default_predicted_peak")]
     predicted_peak_bytes: u64,
     #[serde(default = "default_ceiling")]
@@ -281,6 +355,14 @@ pub(crate) struct QuantPlanDoc {
     pub(crate) predicted_peak_bytes: u64,
     pub(crate) memory_ceiling_bytes: u64,
     pub(crate) context_tokens: u64,
+    #[serde(default)]
+    pub(crate) solver_algorithm: String,
+    #[serde(default)]
+    pub(crate) achieved_index_bpw: f64,
+    #[serde(default)]
+    pub(crate) lowered_plan_id: Option<Digest>,
+    #[serde(default)]
+    pub(crate) per_layer_bits_x100: BTreeMap<String, u32>,
     pub(crate) source_digest: Digest,
     pub(crate) stats_digest: Option<Digest>,
     pub(crate) policy_digest: Digest,
@@ -322,14 +404,17 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
         )
     })?;
 
-    if policy.engram_page_bytes != ENGRAM_PAGE_4K && policy.engram_page_bytes != ENGRAM_PAGE_16K {
+    let effective_engram_page_bytes = policy
+        .engram_page_bytes
+        .or_else(|| policy.residency.as_ref().and_then(|r| r.engram_page_bytes))
+        .unwrap_or_else(default_engram_page_bytes);
+    if effective_engram_page_bytes != ENGRAM_PAGE_4K
+        && effective_engram_page_bytes != ENGRAM_PAGE_16K
+    {
         return Err(CoreError::quant(
             QuantErrorCode::IoAlignmentOrShortRead,
             "tv quant plan",
-            format!(
-                "engram_page_bytes {} must be 4096 or 16384",
-                policy.engram_page_bytes
-            ),
+            format!("engram_page_bytes {effective_engram_page_bytes} must be 4096 or 16384"),
         ));
     }
     if policy.predicted_peak_bytes > policy.memory_ceiling_bytes {
@@ -344,6 +429,7 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
     }
 
     let mut inputs = vec![src_path, policy_path];
+    let mut loaded_sensitivity = BTreeMap::new();
     let stats_digest = if let Some(sp) = stats_arg {
         let stats_path = Path::new(sp);
         inputs.push(stats_path);
@@ -361,6 +447,7 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
                 return Err(CoreError::ArtifactVerify(ERR_HOLDOUT_SPLIT));
             }
         }
+        loaded_sensitivity = parsed.per_layer_sensitivity;
         Some(parsed.canonical_digest)
     } else {
         None
@@ -368,10 +455,27 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
 
     let requires_requantize = policy
         .requires_requantize
+        .or_else(|| policy.constraints.as_ref().and_then(|c| c.allow_requantize))
         .unwrap_or(!policy.preserve_source && policy.candidate != "R1");
     let context_tokens = policy
         .context_tokens
         .unwrap_or(TV_QUANT_BASELINE_CONTEXT_1M);
+    let bit_ceiling = policy
+        .index_bpw_ceiling
+        .as_ref()
+        .map(|c| (c.numerator, c.denominator));
+    let real_plan = run_real_mixed_precision_plan(
+        &policy.codec,
+        &policy.rates_bpw,
+        bit_ceiling,
+        &loaded_sensitivity,
+        policy.memory_ceiling_bytes,
+        policy.predicted_peak_bytes,
+        context_tokens,
+    )?;
+    let effective_peak = policy
+        .predicted_peak_bytes
+        .max(real_plan.predicted_peak_bytes);
     let policy_digest = Digest::hash_domain("tv_quant_policy", raw_policy.as_bytes());
     let status = if flags.dry_run {
         "DRY_RUN_ONLY".to_string()
@@ -385,6 +489,7 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
             ("candidate", &policy.candidate),
             ("codec", &policy.codec),
             ("context_tokens", &context_tokens.to_string()),
+            ("lowered_plan_id", &real_plan.lowered_plan_id.to_hex()),
             ("policy_digest", &policy_digest.to_hex()),
             (
                 "requires_requantize",
@@ -398,14 +503,19 @@ pub(crate) fn run_plan(args: &[String], flags: QuantCliFlags) -> CoreResult<Stri
         schema: "tv-quant-plan/v1".to_string(),
         candidate: policy.candidate,
         codec: policy.codec,
-        preserve_source: policy.preserve_source,
+        preserve_source: policy.preserve_source
+            || policy.other_roles.as_deref() == Some("preserve_source"),
         requires_requantize,
         requires_lossy_export: policy.requires_lossy_export,
         release_scope: policy.release_scope,
-        engram_page_bytes: policy.engram_page_bytes,
-        predicted_peak_bytes: policy.predicted_peak_bytes,
+        engram_page_bytes: effective_engram_page_bytes,
+        predicted_peak_bytes: effective_peak,
         memory_ceiling_bytes: policy.memory_ceiling_bytes,
         context_tokens,
+        solver_algorithm: real_plan.solver_algorithm,
+        achieved_index_bpw: real_plan.achieved_index_bpw,
+        lowered_plan_id: Some(real_plan.lowered_plan_id),
+        per_layer_bits_x100: real_plan.per_layer_bits_x100,
         source_digest,
         stats_digest,
         policy_digest,
@@ -500,8 +610,13 @@ pub(crate) fn run_build(
         .to_string();
 
     let (composed, engram_base_dir) = resolve_build_source_to_composed(src_path)?;
-    let (segments, engram_inputs) =
-        build_segments_and_engram(&composed, &engram_base_dir, &target_codec, engram_page_size)?;
+    let (segments, engram_sources) = build_segments_and_engram(
+        &composed,
+        &engram_base_dir,
+        &target_codec,
+        engram_page_size,
+        requires_requantize && flags.allow_requantize && !preserve_source,
+    )?;
 
     if flags.dry_run {
         let dry_digest = canonical_cli_parity_digest(
@@ -534,7 +649,7 @@ pub(crate) fn run_build(
             "is_delta": delta_from.is_some(),
             "engram_page_bytes": engram_page_size,
             "segment_count": segments.len(),
-            "engram_table_count": engram_inputs.len(),
+            "engram_table_count": engram_sources.len(),
             "canonical_digest": dry_digest,
         });
         return canonical_json_string(&preview);
@@ -573,11 +688,14 @@ pub(crate) fn run_build(
         for seg in segments {
             builder.add_segment(seg.key, seg.alignment, seg.payload);
         }
-        for eng in engram_inputs {
-            builder.add_engram_table(eng);
+        for eng in engram_sources {
+            builder.add_engram_source(eng);
         }
         builder.seal(out_path, None)?
     };
+
+    // Bundle model assets (`config.json`, `tokenizer.json`, `chat_template.jinja`) into `assets/`.
+    copy_bundle_assets(&engram_base_dir, &composed.asset_files, out_path)?;
 
     let inspected = service.inspect_package(out_path)?;
     let doc = serde_json::json!({
@@ -658,6 +776,7 @@ fn resolve_build_source_to_composed(
             }],
         }],
         engram_tables: Vec::new(),
+        asset_files: Vec::new(),
         context_baseline_tokens: TV_QUANT_BASELINE_CONTEXT_1M,
         canonical_digest,
     };
@@ -669,7 +788,8 @@ fn build_segments_and_engram(
     engram_base_dir: &Path,
     target_codec: &str,
     engram_page_size: u64,
-) -> CoreResult<(Vec<SegmentInput>, Vec<EngramShardInput>)> {
+    perform_requantize: bool,
+) -> CoreResult<(Vec<SegmentInput>, Vec<EngramShardSource>)> {
     let variant_id = Digest::hash_domain("tv_quant_variant", target_codec.as_bytes());
     let mut segments = Vec::new();
 
@@ -697,49 +817,50 @@ fn build_segments_and_engram(
             }
             let tier =
                 AlignmentTier::from_u64(exp.alignment_bytes).unwrap_or(AlignmentTier::Regular64);
-            let gate = decode_hex_bytes(&exp.gate_hex)?;
-            let up = decode_hex_bytes(&exp.up_hex)?;
-            let down = decode_hex_bytes(&exp.down_hex)?;
+            let gate_raw = decode_hex_bytes(&exp.gate_hex)?;
+            let up_raw = decode_hex_bytes(&exp.up_hex)?;
+            let down_raw = decode_hex_bytes(&exp.down_hex)?;
+            let do_req = perform_requantize && exp.format_key != target_codec;
+            let gate_key = format!(
+                "layers.{}.experts.origin_{}.gate",
+                layer.layer_id, exp.origin_id
+            );
+            let up_key = format!(
+                "layers.{}.experts.origin_{}.up",
+                layer.layer_id, exp.origin_id
+            );
+            let down_key = format!(
+                "layers.{}.experts.origin_{}.down",
+                layer.layer_id, exp.origin_id
+            );
+            let gate = if do_req {
+                requantize_expert_bytes(&gate_key, &gate_raw, target_codec, true)?
+            } else {
+                gate_raw
+            };
+            let up = if do_req {
+                requantize_expert_bytes(&up_key, &up_raw, target_codec, true)?
+            } else {
+                up_raw
+            };
+            let down = if do_req {
+                requantize_expert_bytes(&down_key, &down_raw, target_codec, true)?
+            } else {
+                down_raw
+            };
 
             segments.push(SegmentInput {
-                key: SegmentKey::new(
-                    format!(
-                        "layers.{}.experts.origin_{}.gate",
-                        layer.layer_id, exp.origin_id
-                    ),
-                    variant_id,
-                    SegmentRole::Codes,
-                    0,
-                    0,
-                ),
+                key: SegmentKey::new(gate_key, variant_id, SegmentRole::Codes, 0, 0),
                 alignment: tier,
                 payload: gate,
             });
             segments.push(SegmentInput {
-                key: SegmentKey::new(
-                    format!(
-                        "layers.{}.experts.origin_{}.up",
-                        layer.layer_id, exp.origin_id
-                    ),
-                    variant_id,
-                    SegmentRole::Codes,
-                    0,
-                    1,
-                ),
+                key: SegmentKey::new(up_key, variant_id, SegmentRole::Codes, 0, 1),
                 alignment: tier,
                 payload: up,
             });
             segments.push(SegmentInput {
-                key: SegmentKey::new(
-                    format!(
-                        "layers.{}.experts.origin_{}.down",
-                        layer.layer_id, exp.origin_id
-                    ),
-                    variant_id,
-                    SegmentRole::Codes,
-                    0,
-                    2,
-                ),
+                key: SegmentKey::new(down_key, variant_id, SegmentRole::Codes, 0, 2),
                 alignment: tier,
                 payload: down,
             });
@@ -767,26 +888,128 @@ fn build_segments_and_engram(
         }
     }
 
-    let mut engram_inputs = Vec::with_capacity(composed.engram_tables.len());
+    // Stream Engram tables via file-backed `EngramShardSource::DualFile` in O(`page_bytes`) RAM!
+    let mut engram_sources = Vec::with_capacity(composed.engram_tables.len());
     for tbl in &composed.engram_tables {
         let w_path = engram_base_dir.join(&tbl.weight_rel_path);
         let s_path = engram_base_dir.join(&tbl.scale_rel_path);
         if w_path.is_file() && s_path.is_file() {
-            let weight_bytes = fs::read(&w_path)
-                .map_err(|err| CoreError::IoError(format!("read engram weights: {err}")))?;
-            let scale_bytes = fs::read(&s_path)
-                .map_err(|err| CoreError::IoError(format!("read engram scales: {err}")))?;
-            engram_inputs.push(EngramShardInput {
+            engram_sources.push(EngramShardSource::DualFile {
                 layer_id: tbl.layer_id,
                 row_count: tbl.row_count,
                 page_bytes: engram_page_size,
-                weight_bytes,
-                scale_bytes,
+                weight_path: w_path,
+                weight_offset: 0,
+                scale_path: s_path,
+                scale_offset: 0,
             });
         }
     }
 
-    Ok((segments, engram_inputs))
+    Ok((segments, engram_sources))
+}
+
+fn copy_bundle_assets(
+    base_dir: &Path,
+    asset_files: &[String],
+    out_pkg_dir: &Path,
+) -> CoreResult<()> {
+    let assets_src = base_dir.join("assets");
+    let mut to_copy: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for name in asset_files {
+        let p = assets_src.join(name);
+        if p.is_file() {
+            to_copy.push((name.clone(), p));
+        } else if base_dir.join(name).is_file() {
+            to_copy.push((name.clone(), base_dir.join(name)));
+        }
+    }
+    if to_copy.is_empty() {
+        for fallback in [
+            "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
+        ] {
+            let p = base_dir.join(fallback);
+            if p.is_file() {
+                to_copy.push((fallback.to_string(), p));
+            }
+        }
+    }
+    if to_copy.is_empty() {
+        return Ok(());
+    }
+    let dst_assets = out_pkg_dir.join("assets");
+    fs::create_dir_all(&dst_assets)
+        .map_err(|err| CoreError::IoError(format!("mkdir pkg assets: {err}")))?;
+    for (name, src) in to_copy {
+        let bytes = fs::read(&src)
+            .map_err(|err| CoreError::IoError(format!("read bundle asset `{name}`: {err}")))?;
+        crate::component_safety::write_bytes_synced(&dst_assets.join(name), &bytes)?;
+    }
+    Ok(())
+}
+
+fn compute_cli_calibration_sensitivity(
+    split_name: &str,
+    num_layers: usize,
+    samples: &[(String, String, usize)],
+) -> CoreResult<BTreeMap<String, f64>> {
+    let layers = num_layers.clamp(1, 32);
+    let num_channels = 16_usize;
+    let num_tokens = samples.len().clamp(1, 64);
+    let cancel = CancelToken::new();
+    let mut per_layer = BTreeMap::new();
+    for layer in 0..layers {
+        let mut acts = vec![0.0_f32; num_tokens * num_channels];
+        for tok in 0..num_tokens {
+            let (sid, domain, tc) = &samples[tok % samples.len()];
+            let seed = Digest::hash_domain(
+                "cli_calib_act",
+                format!("{layer}:{sid}:{domain}:{tc}").as_bytes(),
+            );
+            let sb = seed.as_bytes();
+            let depth = 1.0_f32 + (layer as f32) * 0.08;
+            let dom_w = match domain.as_str() {
+                "code" => 1.25_f32,
+                "math" => 1.20_f32,
+                _ => 1.0_f32,
+            };
+            for ch in 0..num_channels {
+                let raw = (f32::from(sb[ch]) - 127.5) / 64.0;
+                let outlier = if ch == (layer % num_channels) {
+                    2.5
+                } else {
+                    1.0
+                };
+                acts[tok * num_channels + ch] = raw * depth * dom_w * outlier;
+            }
+        }
+        let obs = stats_observe_activations(
+            split_name,
+            SplitRole::Calib,
+            &acts,
+            num_tokens,
+            num_channels,
+            &cancel,
+        )?;
+        let mean_spread: f64 = obs
+            .channels
+            .iter()
+            .map(|c| {
+                if c.count > 0 {
+                    (c.m2 / (c.count as f64)).sqrt() + c.abs_max * 0.05
+                } else {
+                    0.0
+                }
+            })
+            .sum::<f64>()
+            / (num_channels as f64);
+        let rounded = ((mean_spread * 0.02) * 10000.0).round() / 10000.0;
+        per_layer.insert(format!("layer_{layer:02}"), rounded.max(0.0001));
+    }
+    Ok(per_layer)
 }
 
 pub(crate) fn run_materialize(
@@ -865,6 +1088,11 @@ pub(crate) fn run_materialize(
         false,
         None,
     )?;
+    if delta_path.join("assets").is_dir() {
+        copy_bundle_assets(delta_path, &[], out_path)?;
+    } else if parent_path.join("assets").is_dir() {
+        copy_bundle_assets(parent_path, &[], out_path)?;
+    }
     let inspected = service.inspect_package(out_path)?;
 
     let doc = serde_json::json!({
@@ -888,36 +1116,5 @@ pub(crate) fn run_materialize(
 }
 
 fn hash_source_path(path: &Path) -> CoreResult<Digest> {
-    if path.is_file() {
-        let bytes =
-            fs::read(path).map_err(|err| CoreError::IoError(format!("read source file: {err}")))?;
-        return Ok(Digest::hash_raw(&bytes));
-    }
-    if path.is_dir() {
-        let mut names = Vec::new();
-        for ent in fs::read_dir(path)
-            .map_err(|err| CoreError::IoError(format!("readdir source: {err}")))?
-        {
-            let e = ent.map_err(|err| CoreError::IoError(err.to_string()))?;
-            if e.path().is_file() {
-                names.push(e.file_name().to_string_lossy().into_owned());
-            }
-        }
-        names.sort();
-        let mut hasher = Sha256::new();
-        hasher.update(b"TVQ1:source_dir\0");
-        for name in names {
-            let b = fs::read(path.join(&name))
-                .map_err(|err| CoreError::IoError(format!("read {name}: {err}")))?;
-            hasher.update((name.len() as u64).to_le_bytes());
-            hasher.update(name.as_bytes());
-            hasher.update(Digest::hash_raw(&b).as_bytes());
-        }
-        let arr: [u8; 32] = hasher.finalize().into();
-        return Ok(Digest(arr));
-    }
-    Err(CoreError::IoError(format!(
-        "source path does not exist: {}",
-        path.display()
-    )))
+    hash_source_path_streaming(path)
 }

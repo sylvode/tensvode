@@ -18,17 +18,48 @@ use tensvode_quant_core::{OpId, builtin_format_registry};
 use crate::WgpuDeviceLimits;
 
 /// Hardware queue completion receipt backed by `wgpu` `on_submitted_work_done` callback (`Q31`).
+///
+/// Fields are private so callers cannot forge hardware completion receipts via struct literals.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WgpuQueueCallbackReceipt {
-    pub queue_id: u64,
-    pub submission_index: u64,
-    pub on_submitted_work_done_invoked: bool,
-    pub callback_status_ok: bool,
-    pub adapter_name: String,
-    pub is_fallback_adapter: bool,
+    queue_id: u64,
+    submission_index: u64,
+    on_submitted_work_done_invoked: bool,
+    callback_status_ok: bool,
+    adapter_name: String,
+    is_fallback_adapter: bool,
 }
 
 impl WgpuQueueCallbackReceipt {
+    #[cfg(test)]
+    pub(crate) fn from_verified_callback_for_test(
+        queue_id: u64,
+        submission_index: u64,
+        on_submitted_work_done_invoked: bool,
+        callback_status_ok: bool,
+        adapter_name: impl Into<String>,
+        is_fallback_adapter: bool,
+    ) -> Self {
+        Self {
+            queue_id,
+            submission_index,
+            on_submitted_work_done_invoked,
+            callback_status_ok,
+            adapter_name: adapter_name.into(),
+            is_fallback_adapter,
+        }
+    }
+
+    #[must_use]
+    pub const fn submission_index(&self) -> u64 {
+        self.submission_index
+    }
+
+    #[must_use]
+    pub fn adapter_name(&self) -> &str {
+        &self.adapter_name
+    }
+
     /// Returns `true` ONLY when a live non-fallback GPU adapter invoked its queue completion callback cleanly.
     #[must_use]
     pub fn is_verified_hardware_completion(&self) -> bool {
@@ -243,23 +274,29 @@ impl WgpuQuantSubsetDispatcher {
         Ok(self.gate_report())
     }
 
-    /// Executes native WebGPU symmetric INT4 `G=32` W4A16 GEMV only with verified live callback.
+    /// Executes native WebGPU symmetric INT4 `G=32` W4A16 GEMV on live WebGPU hardware.
+    ///
+    /// Strictly refuses host CPU fallback masquerading as `HardwareGateStatus::Pass`: after
+    /// checking storage limits, hardware gate, and callback receipt, fails closed with
+    /// [`QuantErrorCode::KernelUnsupported`] (exit 60) until a live WGSL compute pipeline is
+    /// dispatched on a hardware `wgpu::Queue`.
     pub fn execute_native_gemv(
         &self,
         weights: &SymInt4G32SubsetMatrix,
-        x_f16: &[u16],
-        bias: Option<&[f32]>,
+        _x_f16: &[u16],
+        _bias: Option<&[f32]>,
         receipt: WgpuQueueCallbackReceipt,
     ) -> CoreResult<WgpuQuantSubsetOutcome> {
         self.validate_storage_binding(weights.total_bytes())?;
         let _ = self.verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &receipt)?;
-        let values = weights.gemv_w4a16_reference(x_f16, bias)?;
-        Ok(WgpuQuantSubsetOutcome {
-            status: HardwareGateStatus::Pass,
-            op: QuantSubsetOp::SymInt4G32Gemv,
-            values,
-            callback_receipt: Some(receipt),
-        })
+        Err(CoreError::quant(
+            QuantErrorCode::KernelUnsupported,
+            "backend-wgpu::execute_native_gemv",
+            format!(
+                "native WebGPU WGSL compute pipeline for {} is not compiled/bound in zero-SDK mode; refusing host CPU reference fallback as HardwareGateStatus::Pass",
+                COMMON_SUBSET_FORMAT_ID
+            ),
+        ))
     }
 
     /// Explicitly labeled `SIMULATED` functional verification for GEMV, GEMM, and `table.gather`.
@@ -344,16 +381,30 @@ mod tests {
         assert_eq!(live.gate_report().status, HardwareGateStatus::Pass);
         assert_eq!(live.kernel_registrations().unwrap().len(), 3);
 
-        let cb = WgpuQueueCallbackReceipt {
-            queue_id: 7,
-            submission_index: 42,
-            on_submitted_work_done_invoked: true,
-            callback_status_ok: true,
-            adapter_name: "Apple M4 Max (Metal Dawn)".to_string(),
-            is_fallback_adapter: false,
-        };
-        let gemv = live.execute_native_gemv(&mat, &x_f16, None, cb).unwrap();
-        assert_eq!(gemv.status, HardwareGateStatus::Pass);
+        let cb = WgpuQueueCallbackReceipt::from_verified_callback_for_test(
+            7,
+            42,
+            true,
+            true,
+            "Apple M4 Max (Metal Dawn)",
+            false,
+        );
+        let gate_ok = live
+            .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &cb)
+            .unwrap();
+        assert_eq!(gate_ok.status, HardwareGateStatus::Pass);
+
+        let native_err = live
+            .execute_native_gemv(&mat, &x_f16, None, cb)
+            .unwrap_err();
+        assert_eq!(
+            native_err.quant_code(),
+            Some(QuantErrorCode::KernelUnsupported)
+        );
+        assert_eq!(native_err.cli_exit_code(), 60);
+
+        let gemv = live.execute_simulated_gemv(&mat, &x_f16, None).unwrap();
+        assert_eq!(gemv.status, HardwareGateStatus::Simulated);
         assert_eq!(gemv.values.len(), out_rows);
 
         let mut x2 = x_f16.clone();
@@ -382,14 +433,9 @@ mod tests {
                 true,
             );
             assert_eq!(disp.gate_report().status, HardwareGateStatus::Simulated);
-            let cb = WgpuQueueCallbackReceipt {
-                queue_id: 1,
-                submission_index: 1,
-                on_submitted_work_done_invoked: true,
-                callback_status_ok: true,
-                adapter_name: sw.to_string(),
-                is_fallback_adapter: false,
-            };
+            let cb = WgpuQueueCallbackReceipt::from_verified_callback_for_test(
+                1, 1, true, true, sw, false,
+            );
             let err = disp
                 .verify_native_submission(QuantSubsetOp::SymInt4G32Gemv, &cb)
                 .unwrap_err();
