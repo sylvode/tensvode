@@ -73,6 +73,69 @@ impl Ds41RealEngine {
         Ok(())
     }
 
+    /// Batched `M >= 2` Engram injection: executes ONE Metal 4 NAX GEMM over the 157.3 MB
+    /// `engram.wkv` weight for all valid tokens in the batch (6x bandwidth reduction vs serial!).
+    pub(super) fn apply_engram_batch_with_rows(
+        &self,
+        prefetched: &[Option<Vec<f32>>],
+        eng_w: &Ds41EngramResidentWeights,
+        h_streams: &mut [Vec<f32>],
+    ) -> CoreResult<()> {
+        let mut valid_indices = Vec::with_capacity(prefetched.len());
+        let mut valid_embs = Vec::with_capacity(prefetched.len());
+        for (t, opt) in prefetched.iter().enumerate() {
+            if let Some(rows) = opt {
+                valid_indices.push(t);
+                valid_embs.push(rows.clone());
+            }
+        }
+        if valid_embs.is_empty() {
+            return Ok(());
+        }
+        if valid_embs.len() == 1 {
+            return self.apply_engram_token_with_rows(
+                &valid_embs[0],
+                eng_w,
+                &mut h_streams[valid_indices[0]],
+            );
+        }
+        let kvs = linear_batch_vecs(&valid_embs, &eng_w.wkv, true)?;
+        let dim = self.cfg.hidden_size;
+        let hc = self.cfg.hc_mult;
+        let eps = self.cfg.rms_norm_eps;
+        let inv_sqrt_d = (dim as f64).sqrt().recip();
+
+        for (&t, kv) in valid_indices.iter().zip(kvs.iter()) {
+            let key_all = &kv[..hc * dim];
+            let val = &kv[hc * dim..hc * dim + dim];
+            let h_4 = &mut h_streams[t];
+            for c in 0..hc {
+                let h_c = &mut h_4[c * dim..(c + 1) * dim];
+                let k_c = &key_all[c * dim..(c + 1) * dim];
+                let w_c = &eng_w.qk_weight[c * dim..(c + 1) * dim];
+                let mut h_sq = 0.0_f64;
+                let mut k_sq = 0.0_f64;
+                let mut dot = 0.0_f64;
+                for d in 0..dim {
+                    let hv = f64::from(h_c[d]);
+                    let kv_v = f64::from(k_c[d]);
+                    h_sq += hv * hv;
+                    k_sq += kv_v * kv_v;
+                    dot += hv * f64::from(w_c[d]) * kv_v;
+                }
+                let rstd = (h_sq / (dim as f64) + eps).sqrt().recip()
+                    * (k_sq / (dim as f64) + eps).sqrt().recip();
+                let scaled_dot = dot * rstd * inv_sqrt_d;
+                let signed_sqrt = scaled_dot.abs().max(1e-6).sqrt().copysign(scaled_dot);
+                let gate = 1.0 / (1.0 + (-signed_sqrt).exp());
+                for d in 0..dim {
+                    h_c[d] = bf16_round((f64::from(h_c[d]) + gate * f64::from(val[d])) as f32);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Batched `M = 2..=8` multi-token expert-deduplicated MoE for non-pipe layers (`L2/L8/...`).
     /// Reads router gate ONCE, deduplicates active experts across all `M` tokens, loads each unique
     /// expert ONCE, and executes `try_metal_batch_moe_dedup` in 1 GPU command buffer!

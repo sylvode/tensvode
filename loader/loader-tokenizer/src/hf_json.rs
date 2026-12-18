@@ -316,26 +316,78 @@ impl HfJsonTokenizer {
         if seg_start >= seg_end {
             return Ok(());
         }
-        // Split into whitespace-prefixed pre-tokens (`" word"` / `"word"` / punctuation) preserving exact byte offsets!
+        // Split following DeepSeek / GPT-4 / Llama-3 ByteLevel BPE pre-tokenization:
+        // 1) ASCII digit runs in chunks of 1..=3 (`\p{N}{1,3}`)
+        // 2) `[punct][A-Za-z]+` (e.g. `_search`, `.len`, `<usize`, `(nums`)
+        // 3) ` ?[A-Za-z]+` (optional leading single space + ASCII letters)
+        // 4) ` ?[punct]+[\r\n]*` (optional leading single space + contiguous punctuation/operators e.g. ` ->`, ` &[`, ` ==`)
+        // 5) contiguous non-ASCII UTF-8 bytes (CJK / Cyrillic / accented UTF-8)
+        // 6) whitespace runs keeping trailing single space attached to the next word/punct when possible
+        let is_ascii_punct = |b: u8| b.is_ascii_punctuation();
         let mut cursor = seg_start;
         while cursor < seg_end {
             let chunk_start = cursor;
-            if raw_full[cursor] == b' '
+            let b0 = raw_full[cursor];
+            if b0.is_ascii_digit() {
+                let mut n = 0_usize;
+                while cursor < seg_end && raw_full[cursor].is_ascii_digit() && n < 3 {
+                    cursor += 1;
+                    n += 1;
+                }
+            } else if (is_ascii_punct(b0) || b0 == b' ')
                 && cursor + 1 < seg_end
-                && raw_full[cursor + 1].is_ascii_alphanumeric()
+                && raw_full[cursor + 1].is_ascii_alphabetic()
             {
+                cursor += 2;
+                while cursor < seg_end && raw_full[cursor].is_ascii_alphabetic() {
+                    cursor += 1;
+                }
+            } else if b0.is_ascii_alphabetic() {
                 cursor += 1;
-                while cursor < seg_end && raw_full[cursor].is_ascii_alphanumeric() {
+                while cursor < seg_end && raw_full[cursor].is_ascii_alphabetic() {
                     cursor += 1;
                 }
-            } else if raw_full[cursor].is_ascii_alphanumeric() {
-                while cursor < seg_end && raw_full[cursor].is_ascii_alphanumeric() {
+            } else if b0 == b' '
+                && cursor + 1 < seg_end
+                && is_ascii_punct(raw_full[cursor + 1])
+            {
+                cursor += 2;
+                while cursor < seg_end && is_ascii_punct(raw_full[cursor]) {
                     cursor += 1;
                 }
-            } else if raw_full[cursor] >= 0x80 {
+                while cursor < seg_end && matches!(raw_full[cursor], b'\r' | b'\n') {
+                    cursor += 1;
+                }
+            } else if is_ascii_punct(b0) {
+                cursor += 1;
+                while cursor < seg_end && is_ascii_punct(raw_full[cursor]) {
+                    cursor += 1;
+                }
+                while cursor < seg_end && matches!(raw_full[cursor], b'\r' | b'\n') {
+                    cursor += 1;
+                }
+            } else if b0 >= 0x80 {
                 // Keep contiguous non-ASCII UTF-8 bytes together for multi-byte CJK/UTF-8 BPE merges
                 while cursor < seg_end && raw_full[cursor] >= 0x80 {
                     cursor += 1;
+                }
+            } else if matches!(b0, b'\r' | b'\n') {
+                cursor += 1;
+                while cursor < seg_end && matches!(raw_full[cursor], b'\r' | b'\n') {
+                    cursor += 1;
+                }
+            } else if b0 == b' ' || b0 == b'\t' {
+                cursor += 1;
+                while cursor < seg_end && matches!(raw_full[cursor], b' ' | b'\t') {
+                    cursor += 1;
+                }
+                // Preserve a single trailing space for the next word/punct chunk (`\s+(?!\S)`).
+                if cursor - chunk_start > 1
+                    && cursor < seg_end
+                    && raw_full[cursor - 1] == b' '
+                    && (raw_full[cursor].is_ascii_alphabetic() || is_ascii_punct(raw_full[cursor]))
+                {
+                    cursor -= 1;
                 }
             } else {
                 cursor += 1;

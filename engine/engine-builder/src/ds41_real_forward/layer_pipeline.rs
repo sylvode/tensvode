@@ -151,14 +151,29 @@ impl Ds41RealEngine {
             for (slot_idx, &(lid, eng_idx)) in prefetch_targets.iter().enumerate().take(2) {
                 let hashes_ref = &engram_hashes;
                 let img_tok = self.cfg.image_token_id;
+                let head_dim = self.cfg.engram_head_dim;
                 engram_prefetch.spawn_slot(slot_idx, lid, scope, move || {
-                    let mut rows_per_tok = Vec::with_capacity(seqlen);
+                    // Coalesce all `M × 24` rows across the batch into ONE QD16 Direct-I/O gather!
+                    let mut flat_ids = Vec::new();
+                    let mut spans: Vec<Option<(usize, usize)>> = Vec::with_capacity(seqlen);
                     for (t, &tid) in input_ids.iter().enumerate() {
                         if tid != img_tok {
-                            rows_per_tok.push(Some(
-                                self.weights
-                                    .gather_engram_rows(lid, &hashes_ref[t][eng_idx])?,
-                            ));
+                            let start = flat_ids.len();
+                            flat_ids.extend_from_slice(&hashes_ref[t][eng_idx]);
+                            spans.push(Some((start, flat_ids.len())));
+                        } else {
+                            spans.push(None);
+                        }
+                    }
+                    let gathered = if flat_ids.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.weights.gather_engram_rows(lid, &flat_ids)?
+                    };
+                    let mut rows_per_tok = Vec::with_capacity(seqlen);
+                    for span in spans {
+                        if let Some((s, e)) = span {
+                            rows_per_tok.push(Some(gathered[s * head_dim..e * head_dim].to_vec()));
                         } else {
                             rows_per_tok.push(None);
                         }
@@ -192,11 +207,11 @@ impl Ds41RealEngine {
                         prev_lw = None;
                     }
                     let prefetched = engram_prefetch.take_ready(layer_id)?;
-                    for t in 0..seqlen {
-                        if input_ids[t] != self.cfg.image_token_id {
-                            if let Some(Some(rows)) = prefetched.as_ref().and_then(|v| v.get(t)) {
-                                self.apply_engram_token_with_rows(rows, eng_w, &mut h_streams[t])?;
-                            } else {
+                    if let Some(ref batch_rows) = prefetched {
+                        self.apply_engram_batch_with_rows(batch_rows, eng_w, &mut h_streams)?;
+                    } else {
+                        for t in 0..seqlen {
+                            if input_ids[t] != self.cfg.image_token_id {
                                 self.apply_engram_token(
                                     layer_id,
                                     &engram_hashes[t][eng_idx],

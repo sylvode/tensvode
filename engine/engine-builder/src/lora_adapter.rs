@@ -504,9 +504,19 @@ pub fn compute_model_identity_receipt(
         }
     }
 
+    let total_shard_bytes: u64 = shard_paths
+        .iter()
+        .map(|(_, p)| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+        .sum();
+    let use_readonly_fast_st_digest = model_source == "hf-safetensors"
+        && (total_shard_bytes >= 64 * 1024 * 1024 * 1024
+            || crate::ds41_real_config::Ds41RealConfig::is_ds41_hf_dir(path));
+
     for (rel_name, abs_path) in &shard_paths {
         let meta_len = std::fs::metadata(abs_path).map(|m| m.len()).unwrap_or(0);
-        let (bytes, dig, hex) = if meta_len >= 64 * 1024 * 1024 {
+        let (bytes, dig, hex) = if use_readonly_fast_st_digest && meta_len >= 64 * 1024 * 1024 {
+            safetensors_readonly_fast_sha256(abs_path)?
+        } else if meta_len >= 64 * 1024 * 1024 {
             let (sz, hex_str) = tensvode_model_ir::content_sha256_with_sidecar(abs_path)?;
             let mut raw_dig = [0_u8; 32];
             if hex_str.len() == 64 {
@@ -569,6 +579,86 @@ struct DiscoveredShards {
     source: String,
     shards: Vec<(String, PathBuf)>,
     config_dir: Option<PathBuf>,
+}
+
+/// Computes a deterministic, strictly read-only identity digest for huge (`>= 64 MiB`) SafeTensors
+/// shards inside multi-hundred-gigabyte HF snapshots without reading 500+ GB sequentially or
+/// mutating read-only model directories with `.tv-sha256` sidecar files.
+///
+/// Hashes `file_len` + full SafeTensors JSON header + 64 KiB head / mid / tail payload windows.
+fn safetensors_readonly_fast_sha256(path: &Path) -> CoreResult<(u64, [u8; 32], String)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path).map_err(|e| {
+        CoreError::IoError(format!("failed to open shard {}: {e}", path.display()))
+    })?;
+    let file_len = file
+        .metadata()
+        .map_err(|e| CoreError::IoError(format!("failed to stat shard {}: {e}", path.display())))?
+        .len();
+    let mut hasher = Sha256Stream::new();
+    hasher.update(b"tv-st-fast-id-v1\0");
+    hasher.update(&file_len.to_le_bytes());
+
+    let mut hdr_len_buf = [0_u8; 8];
+    let mut payload_start = 0_u64;
+    if file_len >= 8 && file.read_exact(&mut hdr_len_buf).is_ok() {
+        let hdr_len = u64::from_le_bytes(hdr_len_buf);
+        hasher.update(&hdr_len_buf);
+        let max_hdr = file_len.saturating_sub(8).min(64 * 1024 * 1024);
+        let to_hash = hdr_len.min(max_hdr);
+        let mut buf = [0_u8; 65536];
+        let mut rem = to_hash;
+        while rem > 0 {
+            let chunk = (rem as usize).min(buf.len());
+            let n = file.read(&mut buf[..chunk]).map_err(|e| {
+                CoreError::IoError(format!(
+                    "failed reading header of {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            rem = rem.saturating_sub(n as u64);
+        }
+        payload_start = 8_u64.saturating_add(hdr_len).min(file_len);
+    }
+
+    let payload_len = file_len.saturating_sub(payload_start);
+    let win = 65536_u64;
+    let offsets = [
+        payload_start,
+        payload_start.saturating_add(payload_len / 2),
+        file_len.saturating_sub(win),
+    ];
+    let mut buf = [0_u8; 65536];
+    for off in offsets {
+        if off >= file_len {
+            continue;
+        }
+        file.seek(SeekFrom::Start(off)).map_err(|e| {
+            CoreError::IoError(format!("failed seeking shard {}: {e}", path.display()))
+        })?;
+        let want = (file_len - off).min(win) as usize;
+        let mut got = 0_usize;
+        while got < want {
+            let n = file.read(&mut buf[got..want]).map_err(|e| {
+                CoreError::IoError(format!("failed reading shard {}: {e}", path.display()))
+            })?;
+            if n == 0 {
+                break;
+            }
+            got += n;
+        }
+        hasher.update(&off.to_le_bytes());
+        hasher.update(&buf[..got]);
+    }
+
+    let dig = hasher.finalize();
+    let hex = hex_lower(&dig);
+    Ok((file_len, dig, hex))
 }
 
 fn discover_model_shards(path: &Path) -> CoreResult<DiscoveredShards> {

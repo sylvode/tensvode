@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
+pub use tensvode_quant_ops::Ih4Rate;
 use tensvode_quant_ops::{
-    HcLayerParams, Ih4Rate, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp4_e2m1_to_f32,
+    HcLayerParams, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp4_e2m1_to_f32,
     fp8_e4m3_to_f32, ue8m0_to_f32,
 };
 use tensvode_quant_pack::{
@@ -1017,7 +1018,11 @@ impl Ds41WeightProvider {
         let mut w1 = self.load_linear(&format!("{base}.w1"))?;
         let mut w2 = self.load_linear(&format!("{base}.w2"))?;
         let mut w3 = self.load_linear(&format!("{base}.w3"))?;
-        if let Ok(pol) = self.auto_ih4_policy.lock()
+        // Only apply aggressive IH-4 MoE compression to backbone layers (`0..num_hidden_layers`);
+        // keep the tiny 3-stage DSpark drafter (`mtp.0..2`, `< 1 GB` hot) in native MXFP4 so
+        // 5-token speculative draft acceptance never degrades under 1.0–1.15 bpw backbone compression!
+        if layer_id < self.cfg.num_hidden_layers
+            && let Ok(pol) = self.auto_ih4_policy.lock()
             && let Some((routed_w13_rate, routed_w2_rate, _, group_size)) = *pol
         {
             if !matches!(w1, Ds41LinearWeight::Ih4Swar { .. }) && w1.cols().is_multiple_of(4) {

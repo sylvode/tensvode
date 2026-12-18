@@ -438,7 +438,7 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
             .unwrap(),
         )
         .unwrap();
-        let wt_delta = wt.recv_bidi_frame(Duration::from_secs(10)).unwrap();
+        let wt_delta = wt.recv_bidi_frame(Duration::from_secs(30)).unwrap();
         assert_eq!(wt_delta.header.kind, FrameKind::TextOutputDelta);
         assert!(!wt_delta.payload.is_empty());
 

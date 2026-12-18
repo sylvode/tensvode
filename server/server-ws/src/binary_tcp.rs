@@ -76,4 +76,10 @@ impl BinaryTcpClient {
     pub fn recv_frame(&mut self) -> CoreResult<WireFrame> {
         read_wire_frame(&mut self.stream)
     }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> CoreResult<()> {
+        self.stream
+            .set_read_timeout(dur)
+            .map_err(|e| CoreError::IoError(format!("tv-tcp/v1 set_read_timeout failed: {e}")))
+    }
 }

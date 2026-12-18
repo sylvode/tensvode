@@ -276,43 +276,94 @@ pub fn read_engram_rows_direct_16k(
     let n_unique = unique_rows.len();
     let mut w_rows = vec![[0_u8; ENGRAM_WEIGHT_ROW_BYTES as usize]; n_unique];
     let mut s_rows = vec![[0_u8; ENGRAM_SCALE_ROW_BYTES as usize]; n_unique];
-    let mut page_buf = Aligned16kBuf::alloc_zeroed(ENGRAM_DIRECT_IO_PAGE_BYTES)?;
     let mut pages_read = 0_usize;
 
-    for (page_off, entries) in &w_pages {
-        let valid = w_file.read_aligned_page(*page_off, &mut page_buf)?;
-        pages_read += 1;
-        let page_slice = &page_buf.as_slice()[..valid];
-        let page_end = *page_off + valid as u64;
-        for &(slot, w_off) in entries {
-            let row_end = w_off + ENGRAM_WEIGHT_ROW_BYTES;
-            let ov_start = w_off.max(*page_off);
-            let ov_end = row_end.min(page_end);
-            if ov_end > ov_start {
-                let src_lo = (ov_start - *page_off) as usize;
-                let dst_lo = (ov_start - w_off) as usize;
-                let len = (ov_end - ov_start) as usize;
-                w_rows[slot][dst_lo..dst_lo + len]
-                    .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+    let read_pages_parallel = |file: &DirectIoEngramFile,
+                               pages: &BTreeMap<u64, Vec<(usize, u64)>>|
+     -> CoreResult<Vec<(u64, Vec<u8>)>> {
+        let keys: Vec<u64> = pages.keys().copied().collect();
+        if keys.len() <= 2 {
+            let mut buf = Aligned16kBuf::alloc_zeroed(ENGRAM_DIRECT_IO_PAGE_BYTES)?;
+            let mut out = Vec::with_capacity(keys.len());
+            for page_off in keys {
+                let valid = file.read_aligned_page(page_off, &mut buf)?;
+                out.push((page_off, buf.as_slice()[..valid].to_vec()));
+            }
+            return Ok(out);
+        }
+        type PageBatchResult = CoreResult<Vec<(u64, Vec<u8>)>>;
+        // Saturate NVMe Queue Depth (up to 16 parallel 16 KiB Direct-I/O `pread` workers).
+        let n_workers = keys.len().min(16);
+        let chunk = keys.len().div_ceil(n_workers);
+        let parts: Vec<PageBatchResult> = std::thread::scope(|s| {
+            let handles: Vec<_> = keys
+                .chunks(chunk)
+                .map(|sub| {
+                    s.spawn(move || {
+                        let mut buf = Aligned16kBuf::alloc_zeroed(ENGRAM_DIRECT_IO_PAGE_BYTES)?;
+                        let mut local = Vec::with_capacity(sub.len());
+                        for &page_off in sub {
+                            let valid = file.read_aligned_page(page_off, &mut buf)?;
+                            local.push((page_off, buf.as_slice()[..valid].to_vec()));
+                        }
+                        Ok(local)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| {
+                        Err(CoreError::IoError(
+                            "DirectIoEngramFile worker panicked".to_string(),
+                        ))
+                    })
+                })
+                .collect()
+        });
+        let mut out = Vec::with_capacity(keys.len());
+        for p in parts {
+            out.extend(p?);
+        }
+        Ok(out)
+    };
+
+    let w_loaded = read_pages_parallel(w_file, &w_pages)?;
+    pages_read += w_loaded.len();
+    for (page_off, page_slice) in &w_loaded {
+        let page_end = *page_off + page_slice.len() as u64;
+        if let Some(entries) = w_pages.get(page_off) {
+            for &(slot, w_off) in entries {
+                let row_end = w_off + ENGRAM_WEIGHT_ROW_BYTES;
+                let ov_start = w_off.max(*page_off);
+                let ov_end = row_end.min(page_end);
+                if ov_end > ov_start {
+                    let src_lo = (ov_start - *page_off) as usize;
+                    let dst_lo = (ov_start - w_off) as usize;
+                    let len = (ov_end - ov_start) as usize;
+                    w_rows[slot][dst_lo..dst_lo + len]
+                        .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+                }
             }
         }
     }
 
-    for (page_off, entries) in &s_pages {
-        let valid = s_file.read_aligned_page(*page_off, &mut page_buf)?;
-        pages_read += 1;
-        let page_slice = &page_buf.as_slice()[..valid];
-        let page_end = *page_off + valid as u64;
-        for &(slot, s_off) in entries {
-            let row_end = s_off + ENGRAM_SCALE_ROW_BYTES;
-            let ov_start = s_off.max(*page_off);
-            let ov_end = row_end.min(page_end);
-            if ov_end > ov_start {
-                let src_lo = (ov_start - *page_off) as usize;
-                let dst_lo = (ov_start - s_off) as usize;
-                let len = (ov_end - ov_start) as usize;
-                s_rows[slot][dst_lo..dst_lo + len]
-                    .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+    let s_loaded = read_pages_parallel(s_file, &s_pages)?;
+    pages_read += s_loaded.len();
+    for (page_off, page_slice) in &s_loaded {
+        let page_end = *page_off + page_slice.len() as u64;
+        if let Some(entries) = s_pages.get(page_off) {
+            for &(slot, s_off) in entries {
+                let row_end = s_off + ENGRAM_SCALE_ROW_BYTES;
+                let ov_start = s_off.max(*page_off);
+                let ov_end = row_end.min(page_end);
+                if ov_end > ov_start {
+                    let src_lo = (ov_start - *page_off) as usize;
+                    let dst_lo = (ov_start - s_off) as usize;
+                    let len = (ov_end - ov_start) as usize;
+                    s_rows[slot][dst_lo..dst_lo + len]
+                        .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+                }
             }
         }
     }

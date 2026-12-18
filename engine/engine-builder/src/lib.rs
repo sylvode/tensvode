@@ -26,7 +26,7 @@ pub mod ds41_dspark;
 pub mod ds41_editor;
 pub mod ds41_editor_schema;
 pub mod ds41_prompt;
-pub(crate) mod ds41_engram_io;
+pub mod ds41_engram_io;
 pub mod ds41_real_config;
 pub(crate) mod ds41_real_cuda;
 pub mod ds41_real_dspark;

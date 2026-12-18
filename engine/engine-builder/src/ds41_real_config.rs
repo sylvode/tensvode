@@ -668,6 +668,24 @@ impl Ds41RuntimeTokenizer {
         self.engram_compressed_vocab_size
     }
 
+    /// Encodes raw text prefixed with BOS (`[bos_id, ...tokens]`) without chat-template wrapping
+    /// (standard sequence format for perplexity / KL / ΔNLL evaluation).
+    pub fn encode_raw_with_bos(&self, text: &str) -> CoreResult<Vec<u32>> {
+        if let Some(ref hf) = self.hf
+            && self.vocab_size > 1024
+        {
+            let enc = hf.encode_bytes(text.as_bytes(), Some(text))?;
+            let cap = self.vocab_size.saturating_sub(1) as u32;
+            let mut ids = Vec::with_capacity(enc.tokens.len() + 1);
+            ids.push(self.bos_id);
+            for t in enc.tokens {
+                ids.push(t.0.min(cap));
+            }
+            return Ok(ids);
+        }
+        self.encode_user_prompt(text)
+    }
+
     /// Encodes a single-turn user prompt into DeepSeek-V4.1 token IDs in `[0, vocab_size)`.
     pub fn encode_user_prompt(&self, prompt: &str) -> CoreResult<Vec<u32>> {
         if let Some(ref hf) = self.hf

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_core::{CancelToken, Digest, StreamingDigest, checked_align_up};
@@ -661,17 +661,22 @@ pub(crate) fn write_and_verify_engram_shard(
                     .map_err(|err| CoreError::IoError(format!("weight seek failed: {err}")))?;
                 sf.seek(SeekFrom::Start(*scale_offset))
                     .map_err(|err| CoreError::IoError(format!("scale seek failed: {err}")))?;
-                let mut w_limited = wf.take(expected_w);
-                let mut s_limited = sf.take(expected_s);
-                build_engram_paged_shard_interleaved(
+                let mut w_limited = BufReader::with_capacity(4 * 1024 * 1024, wf.take(expected_w));
+                let mut s_limited = BufReader::with_capacity(1024 * 1024, sf.take(expected_s));
+                let mut out_buf = BufWriter::with_capacity(4 * 1024 * 1024, &mut out_f);
+                let out = build_engram_paged_shard_interleaved(
                     &mut w_limited,
                     &mut s_limited,
                     *row_count,
                     shard_id,
                     layer_id,
                     page_bytes,
-                    &mut out_f,
-                )?
+                    &mut out_buf,
+                )?;
+                out_buf
+                    .flush()
+                    .map_err(|err| CoreError::IoError(format!("Engram flush failed: {err}")))?;
+                out
             }
             EngramShardSource::PagedTvpFile {
                 row_count,
@@ -783,8 +788,9 @@ pub(crate) fn reopen_and_verify_engram_small_pages_file(
     let mut buf = vec![0_u8; page_len];
     let mut leaves = Vec::with_capacity(geometry.page_count as usize);
 
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, file);
     for page_idx in 0..geometry.page_count {
-        file.read_exact(&mut buf).map_err(|err| {
+        reader.read_exact(&mut buf).map_err(|err| {
             CoreError::quant(
                 QuantErrorCode::IoAlignmentOrShortRead,
                 "reopen_and_verify_engram_small_pages",

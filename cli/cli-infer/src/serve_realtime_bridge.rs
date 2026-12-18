@@ -695,6 +695,9 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         cancel_tok.cancel(1);
                         return Err(CoreError::Cancelled("realtime barge-in cancelled"));
                     }
+                    if ev.is_eos {
+                        return Ok(());
+                    }
                     let delta = if ev.text_delta.is_empty() {
                         format!("<tok:{}>", ev.token_id)
                     } else {
