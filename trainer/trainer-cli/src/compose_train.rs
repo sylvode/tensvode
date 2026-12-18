@@ -499,6 +499,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
     let out_dir = find_flag_val(args, "--out").ok_or(CoreError::Config(
         "tv-train compose extract requires --out <dir>",
     ))?;
+    let adapter_path = find_flag_val(args, "--adapter").map(Path::new);
     let (model_arg, is_fixture) = resolve_compose_model_arg(args)?;
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model_arg, &env)?;
@@ -576,7 +577,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
         };
         (src, calls, "cpu_fixture".to_string())
     } else {
-        let outcome = extract_real_model_features(&idx, &steps)?;
+        let outcome = extract_real_model_features(&idx, &steps, adapter_path)?;
         let src = FeatureSource {
             base_content_sha256: idx.content_sha256,
             graph_semantic_digest: verified.semantic_digest().to_string(),

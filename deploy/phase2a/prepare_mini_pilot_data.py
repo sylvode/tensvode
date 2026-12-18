@@ -423,19 +423,21 @@ def build_messages(system_prompt: str | None, user_prompt: str, assistant_resp: 
 def generate_datasets(out_dir: Path, sft_count: int, jev_count: int, rl_groups: int, dpo_count: int) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Stage 1: 8-domain balanced SFT (`prx-trajectory-v1`)
+    # 1. Stage 1: 8-domain balanced SFT (`prx-trajectory-v1`, round-robin interleaved across domains)
     sft_path = out_dir / "stage1_sft_8domain.jsonl"
     sft_written = 0
     domain_counts: dict[str, int] = {}
-    with sft_path.open("w", encoding="utf-8") as fh:
-        idx = 0
-        for domain, weight, items in DOMAIN_TEMPLATES:
-            target = max(len(items), int(round(sft_count * weight)))
-            domain_counts[domain] = target
-            for i in range(target):
-                sys_p, prompt, chosen, _rejected = items[i % len(items)]
-                variant_prompt = f"{prompt} [case #{i + 1}]" if i >= len(items) else prompt
-                rec = {
+    per_domain_recs: list[list[dict[str, Any]]] = []
+    idx = 0
+    for domain, weight, items in DOMAIN_TEMPLATES:
+        target = max(len(items), int(round(sft_count * weight)))
+        domain_counts[domain] = target
+        bucket: list[dict[str, Any]] = []
+        for i in range(target):
+            sys_p, prompt, chosen, _rejected = items[i % len(items)]
+            variant_prompt = f"{prompt} [case #{i + 1}]" if i >= len(items) else prompt
+            bucket.append(
+                {
                     "schema_version": "prx-trajectory-v1",
                     "sample_id": f"sft-{domain}-{i:05d}",
                     "rollout_id": f"ro-sft-{idx:05d}",
@@ -448,9 +450,17 @@ def generate_datasets(out_dir: Path, sft_count: int, jev_count: int, rl_groups: 
                     "split": "train",
                     "messages": build_messages(sys_p, variant_prompt, chosen),
                 }
-                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                idx += 1
-                sft_written += 1
+            )
+            idx += 1
+        per_domain_recs.append(bucket)
+
+    with sft_path.open("w", encoding="utf-8") as fh:
+        max_len = max((len(b) for b in per_domain_recs), default=0)
+        for pos in range(max_len):
+            for bucket in per_domain_recs:
+                if pos < len(bucket):
+                    fh.write(json.dumps(bucket[pos], ensure_ascii=False) + "\n")
+                    sft_written += 1
 
     # 2. Stage 2: JEV-MoR decision steps (`tv-decision-step-v1`, strict train/val episode split)
     jev_path = out_dir / "stage2_jev_decision_steps.jsonl"

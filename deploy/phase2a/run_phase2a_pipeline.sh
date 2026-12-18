@@ -264,16 +264,19 @@ EOF
   fi
 
   if [[ "$CFG_BACKEND" == "cuda" ]]; then
-    run_cmd env TV_COMPOSE_REQUIRE_GPU=1 "$TV_TRAIN_BIN" compose extract \
-      --model "$COMPOSE_MODEL_EFF" \
-      --steps "$steps_jsonl" \
-      --out "$feat_dir"
-  else
-    run_cmd "$TV_TRAIN_BIN" compose extract \
-      --model "$COMPOSE_MODEL_EFF" \
-      --steps "$steps_jsonl" \
-      --out "$feat_dir"
+    export TV_COMPOSE_REQUIRE_GPU=1
   fi
+
+  local extract_adapter_args=()
+  if [[ -f "$WORK_DIR/stage1_sft_lora/tv-lora-v2-manifest.json" ]]; then
+    extract_adapter_args+=(--adapter "$WORK_DIR/stage1_sft_lora")
+  fi
+
+  run_cmd "$TV_TRAIN_BIN" compose extract \
+    --model "$COMPOSE_MODEL_EFF" \
+    "${extract_adapter_args[@]}" \
+    --steps "$steps_jsonl" \
+    --out "$feat_dir"
 
   run_cmd "$TV_TRAIN_BIN" compose train \
     --model "$COMPOSE_MODEL_EFF" \
@@ -425,7 +428,7 @@ stage5_ctx1m_and_release() {
   [[ -n "$patch_sha" ]] && env_args+=("TV_ABLITERATION_PATCH_SHA256=$patch_sha")
   local lora_args=()
   if [[ -f "$WORK_DIR/stage1_sft_lora/tv-lora-v2-manifest.json" ]]; then
-    lora_args+=(--lora "$WORK_DIR/stage1_sft_lora")
+    lora_args+=(--adapter "$WORK_DIR/stage1_sft_lora")
   fi
 
   env "${env_args[@]}" "$TV_BIN" serve \

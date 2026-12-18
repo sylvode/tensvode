@@ -13,7 +13,7 @@ use tensvode_autodiff_tape::ranking_loss_and_grad;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     Inkling2GgufEngine, Inkling2HostTapCollector, SITE_EPILOGUE_POST_MIX_NORM,
-    load_local_model_engine,
+    load_hf_engine_with_any_lora, load_local_model_engine,
 };
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
@@ -44,6 +44,7 @@ pub struct RealExtractionOutcome {
 pub fn extract_real_model_features(
     idx: &ArtifactIndex,
     steps: &[DecisionStepRecord],
+    adapter_dir: Option<&Path>,
 ) -> CoreResult<RealExtractionOutcome> {
     if steps.is_empty() {
         return Err(CoreError::Config("empty decision steps list"));
@@ -53,7 +54,7 @@ pub fn extract_real_model_features(
             extract_inkling2_features(idx, steps)
         }
         ComposeFamilyId::DenseHf | ComposeFamilyId::Qwen4Reference => {
-            extract_hf_eval_api_features(idx, steps)
+            extract_hf_eval_api_features(idx, steps, adapter_dir)
         }
         ComposeFamilyId::MicroSecHybrid => Err(CoreError::Config(
             "MicroSecHybrid fixture should use the Tier0 fixture path",
@@ -61,7 +62,7 @@ pub fn extract_real_model_features(
         _ => {
             // Attempt generic local engine loading for HF SafeTensors directories or supported GGUFs.
             if idx.root_path.is_dir() && idx.root_path.join("config.json").is_file() {
-                extract_hf_eval_api_features(idx, steps)
+                extract_hf_eval_api_features(idx, steps, adapter_dir)
             } else {
                 Err(CoreError::Unsupported(
                     "compose feature extraction for this model family is not wired yet (supported: Inkling-2 GGUF, DenseHf / HF SafeTensors)",
@@ -157,8 +158,12 @@ fn extract_inkling2_features(
 fn extract_hf_eval_api_features(
     idx: &ArtifactIndex,
     steps: &[DecisionStepRecord],
+    adapter_dir: Option<&Path>,
 ) -> CoreResult<RealExtractionOutcome> {
-    let engine = load_local_model_engine(&idx.root_path)?;
+    let engine = match adapter_dir {
+        Some(adp) => load_hf_engine_with_any_lora(&idx.root_path, adp)?.0,
+        None => load_local_model_engine(&idx.root_path)?,
+    };
     let h_dim = engine.model_config().hidden_dim;
     if h_dim == 0 || h_dim != idx.hidden_dim {
         return Err(CoreError::InvalidLayout(
