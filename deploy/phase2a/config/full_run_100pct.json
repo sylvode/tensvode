@@ -1,0 +1,189 @@
+{
+  "schema": "tv-phase2a-pipeline-config/v1",
+  "profile": "full_run_100pct",
+  "description": "Full 100% production Phase 2A pipeline for Vast 4x H100 CUDA cluster across Stage 0 to Stage 5 with mandatory 1M context baseline.",
+  "context_baseline_tokens": 1048576,
+  "hardware": {
+    "target_backend": "cuda",
+    "recommended_gpu": "4x H100 80GB SXM5 (NVLink)",
+    "world_size": 4,
+    "dp_size": 4,
+    "precision": "bf16",
+    "grad_checkpoint": true,
+    "ssd_kv_cache_max_mib": 65536
+  },
+  "base_model": {
+    "family": "inkling2",
+    "model_name": "Inkling-2-Mini",
+    "hf_dir_env": "TV_BASE_HF_DIR",
+    "gguf_path_env": "TV_BASE_GGUF_PATH",
+    "dspark_gguf_env": "TV_BASE_DSPARK_GGUF"
+  },
+  "context_1m_probe": {
+    "baseline_tokens": 1048576,
+    "rope_scaling": "yarn",
+    "probe_lengths": [
+      32768,
+      131072,
+      524288,
+      1048576
+    ],
+    "require_kv_paging_report": true,
+    "allow_hardware_ceiling_report": true
+  },
+  "stage0_surgery": {
+    "enabled": true,
+    "operators": [
+      "residual.ortho_project.v1",
+      "attn.sink_calibrate.v1"
+    ],
+    "ortho_project": {
+      "target_layer_depth_pct": [35, 80],
+      "target_modules": [
+        "self_attn.o_proj",
+        "mlp.down_proj",
+        "moe.shared_expert.down_proj"
+      ],
+      "row_norm_preserving": true,
+      "loop_safety_mode": "scaled_per_loop",
+      "loop_passes_regression": [1, 2, 3, 4, 5],
+      "max_ppl_delta_nats": 0.01,
+      "max_benign_frr": 0.05
+    },
+    "sink_calibrate": {
+      "target_context_tokens": 1048576,
+      "fold_into_qk": true,
+      "protect_zone_a_anchor": true
+    }
+  },
+  "stage1_sft": {
+    "enabled": true,
+    "data_fraction": 1.0,
+    "target_samples": 240000,
+    "domain_mix": {
+      "code_repo_repair": 0.25,
+      "agent_tool_calling": 0.20,
+      "multilingual_realtime_voice": 0.15,
+      "general_reasoning_long_ctx": 0.15,
+      "desktop_mobile_gui": 0.15,
+      "authorized_security_engineering": 0.10
+    },
+    "lora": {
+      "targets": "all",
+      "layers": "all",
+      "rank": 64,
+      "alpha": 128.0,
+      "steps": 4000,
+      "lr": 0.00012,
+      "max_seq_len": 16384,
+      "seed": 42,
+      "loop_depth_sampling": [1, 2, 3, 4]
+    },
+    "exit_gates": {
+      "require_valid_tool_json_rate": 1.0,
+      "require_k3_beats_k1_reasoning": true
+    }
+  },
+  "stage2_jev_mor": {
+    "enabled": true,
+    "head_schema": "tv-compose-jev-v2",
+    "data_fraction": 1.0,
+    "target_steps_samples": 80000,
+    "teachers": [
+      "Skywork-Reward-V2-8B",
+      "Qwen2.5-Math-PRM-7B",
+      "DeepSeek-GRM-27B"
+    ],
+    "train": {
+      "steps": 2000,
+      "lr": 0.015,
+      "export_readout": true,
+      "writeback_pass_boundary": "pass=1->2",
+      "calibrate_temperature_once": true
+    },
+    "exit_gates": {
+      "max_loop1_decision_ms": 8.0,
+      "min_risky_action_recall": 0.98,
+      "max_ece": 0.04
+    }
+  },
+  "stage3_rl": {
+    "enabled": true,
+    "grpo": {
+      "enabled": true,
+      "lora_targets": "all",
+      "layers": "all",
+      "rank": 64,
+      "alpha": 128.0,
+      "steps": 1200,
+      "lr": 0.00003,
+      "beta_kl": 0.04,
+      "clip_delta": 0.2,
+      "max_seq_len": 8192,
+      "seed": 42
+    },
+    "dpo": {
+      "enabled": true,
+      "lora_targets": "all",
+      "layers": "all",
+      "rank": 64,
+      "alpha": 128.0,
+      "steps": 1000,
+      "lr": 0.00003,
+      "beta": 0.1,
+      "max_seq_len": 8192,
+      "seed": 42
+    },
+    "exit_gates": {
+      "max_kl_divergence": 0.04,
+      "require_beat_stage1_code_pass1": true
+    }
+  },
+  "stage4_quant_qat_dspark": {
+    "enabled": true,
+    "protected_policy": {
+      "router_min_bits": 4,
+      "attention_min_bits": 4,
+      "embed_lm_head_min_bits": 8,
+      "jev_head_dtype": "bf16",
+      "moe_experts_target_bpw": 2.0
+    },
+    "operators": [
+      "rotation.cayley_fit.v1",
+      "rotation.forward.v1",
+      "channel.scale_pair.v1",
+      "ldlq.fit_pairs.v1",
+      "correction.fit.v1",
+      "qat.fake_quant.v1",
+      "qat.ste.v1"
+    ],
+    "quant_recover": {
+      "base_source": "locked-safetensors",
+      "bits": 2,
+      "group_size": 128,
+      "lora_rank": 32,
+      "steps": 2500,
+      "eval_mode": "subprocess-disk",
+      "timeout_secs": 14400
+    },
+    "dspark_align": {
+      "enabled": true,
+      "min_acceptance_gain_pct": 10.0
+    },
+    "exit_gates": {
+      "max_code_pass1_drop_vs_bf16_pct": 1.0,
+      "require_jev_ece_preserved": true
+    }
+  },
+  "stage5_release": {
+    "enabled": true,
+    "edge_variants": [
+      "full-128e-2.0bpw",
+      "k96-2.0bpw",
+      "k64-2.0bpw"
+    ],
+    "require_j1_formal_eval": true,
+    "require_prx_8domain_regression": true,
+    "require_1m_context_receipt": true
+  }
+}

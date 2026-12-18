@@ -24,6 +24,7 @@ pub const ENV_SERVE_API_KEY: &str = "TV_SERVE_API_KEY";
 
 thread_local! {
     static ACTIVE_CORS_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+    static ACTIVE_REALTIME_ADVERTISE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// Network exposure mode for `tv serve --access <local|lan>`.
@@ -422,17 +423,54 @@ impl<T> OptionReplaceExt<T> for Option<T> {
     }
 }
 
+/// RAII thread-local guard advertising active realtime transports (`X-Tensvode-Realtime`)
+/// on HTTP/SSE responses so local voice clients (such as Aura) can passively upgrade to
+/// `tv-tcp/v1` without an extra `/health` round trip.
+pub(super) struct RealtimeHeaderGuard {
+    prev: Option<String>,
+}
+
+impl RealtimeHeaderGuard {
+    #[must_use]
+    pub(super) fn enter(tcp_ws_ready: bool, quic_udp_ready: bool) -> Self {
+        let next = match (tcp_ws_ready, quic_udp_ready) {
+            (true, true) => Some("tv-tcp/v1, tv-quic/v1".to_string()),
+            (true, false) => Some("tv-tcp/v1".to_string()),
+            (false, true) => Some("tv-quic/v1".to_string()),
+            (false, false) => None,
+        };
+        let prev = ACTIVE_REALTIME_ADVERTISE.with(|slot| slot.borrow_mut().replace_opt(next));
+        Self { prev }
+    }
+}
+
+impl Drop for RealtimeHeaderGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_REALTIME_ADVERTISE.with(|slot| {
+            *slot.borrow_mut() = prev;
+        });
+    }
+}
+
 /// Formats opt-in CORS response headers when `--cors-origin` matched the incoming `Origin`,
-/// or returns an empty string when CORS is disabled / unmatched (NEVER emits wildcard `*`
-/// by default).
+/// plus `X-Tensvode-Realtime` when binary realtime transports are enabled.
 #[must_use]
 pub(super) fn format_active_cors_headers() -> String {
-    ACTIVE_CORS_ORIGIN.with(|slot| match slot.borrow().as_deref() {
+    let mut out = ACTIVE_CORS_ORIGIN.with(|slot| match slot.borrow().as_deref() {
         Some(origin) => format!(
             "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n"
         ),
         None => String::new(),
-    })
+    });
+    ACTIVE_REALTIME_ADVERTISE.with(|slot| {
+        if let Some(adv) = slot.borrow().as_deref() {
+            out.push_str("X-Tensvode-Realtime: ");
+            out.push_str(adv);
+            out.push_str("\r\n");
+        }
+    });
+    out
 }
 
 /// Writes an HTTP 403 Forbidden DNS-rebinding rejection response.

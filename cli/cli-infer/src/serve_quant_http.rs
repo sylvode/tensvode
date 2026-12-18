@@ -98,6 +98,11 @@ pub(in super::super) fn handle_completions(
         .get("echo")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let req_logprobs_k: Option<usize> = match root.get("logprobs") {
+        Some(JsonValue::Number(n)) if *n > 0.0 => Some((*n as usize).clamp(1, 20)),
+        Some(JsonValue::Bool(true)) => Some(5),
+        _ => None,
+    };
     let stream_mode = root
         .get("stream")
         .and_then(JsonValue::as_bool)
@@ -213,6 +218,15 @@ pub(in super::super) fn handle_completions(
         prompt_tokens_total = prompt_tokens_total.saturating_add(out.prompt_tokens);
         comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
         restored_prefix_total = restored_prefix_total.saturating_add(out.restored_prefix);
+        let logprobs_json = match req_logprobs_k {
+            Some(k) => super::super::serve_decisions_http::compute_completions_first_token_logprobs_json(
+                &snap.backend,
+                prompt,
+                &out.text,
+                k,
+            ),
+            None => "null".to_string(),
+        };
         let full_text = if echo {
             format!("{prompt}{}", out.text)
         } else {
@@ -224,7 +238,7 @@ pub(in super::super) fn handle_completions(
         choices_json.push_str("{\"text\":");
         write_json_string(&mut choices_json, &full_text);
         choices_json.push_str(&format!(
-            ",\"index\":{idx},\"logprobs\":null,\"finish_reason\":"
+            ",\"index\":{idx},\"logprobs\":{logprobs_json},\"finish_reason\":"
         ));
         write_json_string(
             &mut choices_json,

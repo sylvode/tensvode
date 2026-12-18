@@ -963,6 +963,11 @@ fn handle_connection(
 
     let matched_cors = security.matched_cors_origin(req.headers.get("origin").map(String::as_str));
     let _cors_guard = serve_security::CorsHeaderGuard::enter(matched_cors);
+    let rt_health = state.realtime.health_snapshot();
+    let _rt_hdr_guard = serve_security::RealtimeHeaderGuard::enter(
+        rt_health.tcp_ws_ready,
+        rt_health.quic_udp_ready,
+    );
 
     if req.method == "OPTIONS" {
         serve_security::handle_options_preflight(&mut stream);

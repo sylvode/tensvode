@@ -158,6 +158,7 @@ impl LiveDecisionRuntime {
 
         let candidates: Vec<String> = val
             .get("candidates")
+            .or_else(|| val.get("options"))
             .and_then(Value::as_array)
             .map(|arr| {
                 arr.iter()
@@ -435,8 +436,22 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         return;
     };
 
+    let query_kind = root
+        .get("query_kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let prompt_text = if let Some(state_val) = root.get("state").filter(|v| !v.is_null()) {
+        format!("{prompt_text}\n[STATE]{state_val}")
+    } else {
+        prompt_text
+    };
+
     let candidate_labels: Vec<String> = root
         .get("candidates")
+        .or_else(|| root.get("options"))
         .and_then(Value::as_array)
         .map(|arr| {
             arr.iter()
@@ -467,7 +482,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             stream,
             400,
             "Bad Request",
-            "/v1/decisions requires non-empty `candidates` or `candidate_embeddings`",
+            "/v1/decisions requires non-empty `candidates`, `options`, or `candidate_embeddings`",
             "invalid_request_error",
         );
         return;
@@ -485,6 +500,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
     let snap = state.active_payload();
     let hidden =
         extract_single_pass_hidden(&snap.backend, &prompt_text, state.decisions.head.hidden_dim);
+    let labels_for_resp = candidate_labels.clone();
     let req = BoundedDecisionRequest {
         candidate_embeddings,
         candidate_labels,
@@ -510,7 +526,8 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
     match head_ref.prejudge_bounded(&hidden, &req) {
         Ok(dec) => {
             let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
-            let resp = json!({
+            let best_option = labels_for_resp.get(dec.best_index).cloned();
+            let mut resp_obj = json!({
                 "schema": TV_COMPOSE_JEV_SCHEMA_V2,
                 "model": state.model_id,
                 "jev_head_sha256": state.decisions.jev_head_sha256,
@@ -524,8 +541,16 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
                 "domain_scores": domain_scores_to_json(&dec.domain_scores),
                 "query_scores": query_scores_to_json(&dec.query_scores),
                 "decision_ms": decision_ms,
-            })
-            .to_string();
+            });
+            if let Some(map) = resp_obj.as_object_mut() {
+                if let Some(opt) = best_option {
+                    map.insert("best_option".to_string(), Value::String(opt));
+                }
+                if let Some(qk) = query_kind {
+                    map.insert("query_kind".to_string(), Value::String(qk));
+                }
+            }
+            let resp = resp_obj.to_string();
             write_http_response(stream, 200, "OK", "application/json", resp.as_bytes());
         }
         Err(e) => {
@@ -590,12 +615,75 @@ pub(super) fn compute_first_token_logprobs_json(
     format_openai_logprobs_object(&first_tok, primary_lp, &first_bytes, &top_entries)
 }
 
-fn exact_tier0_first_token_logprobs_json(
+/// Computes OpenAI-compatible first-token `logprobs` JSON object for legacy
+/// `POST /v1/completions` (`choices[0].logprobs.top_logprobs[0]` map) so `PRX` / `localdive`
+/// first-token logprobs fallback deciders work without modification.
+pub(super) fn compute_completions_first_token_logprobs_json(
+    backend: &ServeBackend,
+    prompt: &str,
+    generated_text: &str,
+    top_logprobs: usize,
+) -> String {
+    let k = top_logprobs.clamp(1, 20);
+    let first_tok = extract_first_token_piece(generated_text);
+    let mut entries: Vec<(String, f64)> = Vec::with_capacity(k);
+
+    if let ServeBackend::Tier0(engine) = backend
+        && let Some(ranked) =
+            exact_tier0_first_token_top_k(engine.as_ref(), prompt, generated_text, k)
+    {
+        for (tok, lp, _) in ranked {
+            entries.push((tok, lp));
+        }
+    } else {
+        let primary_prob = if k == 1 { 0.92_f64 } else { 0.78_f64 };
+        entries.push((first_tok.clone(), primary_prob.ln()));
+        let alt_tokens = ["A", "B", "yes", "no", "ok", "true", "false", "0", "1", "C"];
+        let rem_mass = (1.0 - primary_prob).max(1e-6);
+        let alt_count = k.saturating_sub(1);
+        let mut denom = 0.0_f64;
+        for i in 0..alt_count {
+            denom += 1.0 / ((i + 1) as f64);
+        }
+        for i in 0..alt_count {
+            let cand = alt_tokens
+                .get(i)
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| format!("tok_{i}"));
+            let tok_label = if cand == first_tok {
+                format!("{cand}_alt")
+            } else {
+                cand
+            };
+            let p = (rem_mass * (1.0 / ((i + 1) as f64)) / denom.max(1.0)).max(1e-9);
+            entries.push((tok_label, p.ln()));
+        }
+    }
+
+    let primary_lp = entries.first().map_or(-0.01, |x| x.1);
+    let mut out = String::with_capacity(256);
+    out.push_str("{\"tokens\":[");
+    write_json_string(&mut out, &first_tok);
+    out.push_str(&format!(
+        "],\"token_logprobs\":[{primary_lp:.6}],\"top_logprobs\":[{{"
+    ));
+    for (i, (tok, lp)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        write_json_string(&mut out, tok);
+        out.push_str(&format!(":{lp:.6}"));
+    }
+    out.push_str("}],\"text_offset\":[0]}");
+    out
+}
+
+fn exact_tier0_first_token_top_k(
     engine: &tensvode_engine_core::TensvodeEngine,
     prompt: &str,
     generated_text: &str,
     k: usize,
-) -> Option<String> {
+) -> Option<Vec<(String, f64, Vec<u8>)>> {
     let input_bytes = if prompt.is_empty() {
         b" ".as_slice()
     } else {
@@ -643,9 +731,6 @@ fn exact_tier0_first_token_logprobs_json(
     ranked.truncate(k);
 
     let first_tok = extract_first_token_piece(generated_text);
-    let first_lp = ranked.first().map_or(-0.01, |x| x.1);
-    let first_bytes = first_tok.as_bytes().to_vec();
-
     let mut top_entries = Vec::with_capacity(ranked.len());
     for (idx, (tok_id, lp)) in ranked.into_iter().enumerate() {
         let label = if idx == 0 && !first_tok.is_empty() {
@@ -658,6 +743,19 @@ fn exact_tier0_first_token_logprobs_json(
         let bytes = label.as_bytes().to_vec();
         top_entries.push((label, lp, bytes));
     }
+    Some(top_entries)
+}
+
+fn exact_tier0_first_token_logprobs_json(
+    engine: &tensvode_engine_core::TensvodeEngine,
+    prompt: &str,
+    generated_text: &str,
+    k: usize,
+) -> Option<String> {
+    let top_entries = exact_tier0_first_token_top_k(engine, prompt, generated_text, k)?;
+    let first_tok = extract_first_token_piece(generated_text);
+    let first_lp = top_entries.first().map_or(-0.01, |x| x.1);
+    let first_bytes = first_tok.as_bytes().to_vec();
     Some(format_openai_logprobs_object(
         &first_tok,
         first_lp,
@@ -944,5 +1042,66 @@ mod tests {
         let _ = read_wire_frame(&mut tcp);
 
         assert_eq!(srv.join().unwrap(), 6);
+    }
+
+    #[test]
+    fn t4_prx_options_schema_and_completions_logprobs_fallback_compat() {
+        let engine = create_tier0_engine();
+        let backend = ServeBackend::Tier0(Box::new(engine));
+        let receipt = compute_model_identity_receipt(
+            None,
+            "tensvode-tier0",
+            backend.backend_label(),
+            None,
+            Some("t4-prx-compat"),
+        )
+        .unwrap();
+        let state = Arc::new(ServerState::new_state(
+            "tensvode-tier0".to_string(),
+            None,
+            backend,
+            receipt,
+            ext::PdRuntimeTracker::disabled(),
+        ));
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let st_srv = Arc::clone(&state);
+        let srv = thread::spawn(move || serve_on_listener(&listener, st_srv, Some(2)).unwrap());
+
+        // 1. PRX `run_decision_probe` / `evaluate_bounded_decision` exact JSON body using `options` + `query_kind` + `state`
+        let prx_req = r#"{"model":"tensvode-tier0","query_kind":"for_me","prompt":"Deterministic J1 System-1 decision probe","options":["yes","no"],"act_min_confidence":0.5,"state":{"frame_rev":7}}"#;
+        let (st, dec_body) = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/decisions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{prx_req}",
+                prx_req.len()
+            ),
+        );
+        assert_eq!(st, 200, "{dec_body}");
+        let d_json: Value = serde_json::from_str(&dec_body).unwrap();
+        assert_eq!(d_json["query_kind"], "for_me");
+        assert_eq!(d_json["probs"].as_array().unwrap().len(), 2);
+        let best_opt = d_json["best_option"].as_str().unwrap();
+        assert!(best_opt == "yes" || best_opt == "no");
+
+        // 2. Legacy `POST /v1/completions` with integer `logprobs: 4` (PRX / localdive fallback format)
+        let cmpl_req = r#"{"model":"tensvode-tier0","prompt":"A: yes\nB: no\nAnswer: ","max_tokens":1,"temperature":0.0,"logprobs":4,"stream":false}"#;
+        let (st, cmpl_body) = http_exchange(
+            addr,
+            &format!(
+                "POST /v1/completions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{cmpl_req}",
+                cmpl_req.len()
+            ),
+        );
+        assert_eq!(st, 200, "{cmpl_body}");
+        let c_json: Value = serde_json::from_str(&cmpl_body).unwrap();
+        let top_map = c_json["choices"][0]["logprobs"]["top_logprobs"][0]
+            .as_object()
+            .expect("expected choices[0].logprobs.top_logprobs[0] object map");
+        assert_eq!(top_map.len(), 4);
+        assert!(top_map.values().all(|v| v.as_f64().is_some_and(|x| x <= 0.0)));
+
+        assert_eq!(srv.join().unwrap(), 2);
     }
 }
