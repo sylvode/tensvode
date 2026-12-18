@@ -31,6 +31,7 @@ pub(crate) struct CudaPrefillFuncs {
     dequant_q4_0_to_f16: usize,
     dequant_fp8_to_f16: usize,
     dequant_nvfp4_to_f16: usize,
+    row_target_logprob_f32: usize,
 }
 
 pub(crate) struct CudaPrefillState {
@@ -183,6 +184,7 @@ fn resolve_prefill_funcs(
         dequant_q4_0_to_f16: driver.get_function(module, b"tv_cuda_dequant_q4_0_to_f16\0")?,
         dequant_fp8_to_f16: driver.get_function(module, b"tv_cuda_dequant_fp8_to_f16\0")?,
         dequant_nvfp4_to_f16: driver.get_function(module, b"tv_cuda_dequant_nvfp4_to_f16\0")?,
+        row_target_logprob_f32: driver.get_function(module, b"tv_cuda_row_target_logprob_f32\0")?,
     })
 }
 
@@ -239,6 +241,297 @@ impl CudaResidentDecodeSession {
             offset += chunk_len;
         }
         self.driver.synchronize_stream(self.stream)
+    }
+
+    fn ensure_prefill_state(&mut self) -> CoreResult<()> {
+        if self.prefill_state.is_none() {
+            let st = CudaPrefillState::new(
+                &self.driver,
+                self.stream,
+                self.sm,
+                self.spec.hidden_dim,
+                self.spec.q_dim(),
+                self.spec.kv_dim(),
+                self.spec.ffn_dim,
+            )?;
+            self.prefill_state = Some(st);
+        }
+        Ok(())
+    }
+
+    /// Runs a single-pass GPU-resident forward pass over `token_ids` starting at `start_pos`
+    /// with **zero LM-head GEMV**, applies `final_norm` on GPU to the final token, and copies
+    /// back only `hidden_dim * 4` bytes (`~6 KB` for 1.5B).
+    ///
+    /// Used by `POST /v1/decisions` (Loop-1 `< 8 ms`) and `tv-train compose extract` to eliminate
+    /// single-threaded host CPU fallback.
+    pub fn prefill_final_norm_hidden(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+    ) -> CoreResult<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentDecodeSession::prefill_final_norm_hidden requires non-empty tokens",
+            ));
+        }
+        let end_pos = start_pos
+            .checked_add(token_ids.len())
+            .filter(|&end| end <= self.spec.max_seq_len)
+            .ok_or(CoreError::InvalidLayout(
+                "CudaResidentDecodeSession::prefill_final_norm_hidden exceeds max_seq_len",
+            ))?;
+        self.ensure_kv_capacity(end_pos)?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.ensure_prefill_state()?;
+
+        let mut offset = 0_usize;
+        let mut last_chunk_len = 0_usize;
+        while offset < token_ids.len() {
+            let chunk_len = (token_ids.len() - offset).min(CUDA_PREFILL_MAX_CHUNK);
+            let slice = &token_ids[offset..offset + chunk_len];
+            self.run_prefill_chunk(slice, start_pos + offset)?;
+            last_chunk_len = chunk_len;
+            offset += chunk_len;
+        }
+
+        let pf = self
+            .prefill_state
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("prefill state not initialized"))?;
+        let hidden_dim = self.spec.hidden_dim;
+        let last_row_off = (last_chunk_len - 1)
+            .checked_mul(hidden_dim)
+            .and_then(|e| e.checked_mul(4))
+            .ok_or(CoreError::InvalidLayout("hidden offset overflow"))?
+            as u64;
+        let mut x = pf.d_hidden.wrapping_add(last_row_off);
+        let mut w = self.d_final_norm;
+        let mut y = self.d_normed;
+        let mut hidden_u = hidden_dim as u32;
+        let mut eps = self.spec.rms_eps;
+        let mut params: [*mut c_void; 5] = [
+            (&raw mut x).cast(),
+            (&raw mut w).cast(),
+            (&raw mut y).cast(),
+            (&raw mut hidden_u).cast(),
+            (&raw mut eps).cast(),
+        ];
+        unsafe {
+            self.driver.launch_kernel_raw(
+                self.funcs.rmsnorm_1row,
+                [1, 1, 1],
+                [256, 1, 1],
+                0,
+                self.stream,
+                &mut params,
+            )?;
+        }
+
+        let mut host_bytes = vec![0_u8; hidden_dim * 4];
+        self.driver
+            .memcpy_dtoh_async(&mut host_bytes, self.d_normed, self.stream)?;
+        self.driver.synchronize_stream(self.stream)?;
+        let out: Vec<f32> = host_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(out)
+    }
+
+    /// Evaluates the exact summed target token log-probability for positions
+    /// `response_start_pos .. (token_ids.len() - 1)` 100% on GPU:
+    /// batched cuBLAS transformer prefill -> GPU `final_norm` -> cuBLAS Tensor Core LM-head
+    /// matmul (tiled) -> GPU `tv_cuda_row_target_logprob_f32` -> 4-byte-per-token D2H copy.
+    pub fn score_sequence_logprob(
+        &mut self,
+        token_ids: &[u32],
+        response_start_pos: usize,
+    ) -> CoreResult<f64> {
+        if token_ids.len() < 2 {
+            return Ok(0.0);
+        }
+        let seq_len = token_ids.len();
+        if seq_len > self.spec.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentDecodeSession::score_sequence_logprob exceeds max_seq_len",
+            ));
+        }
+        let start_pos = response_start_pos.min(seq_len - 2);
+        let eval_end = seq_len - 1;
+        if start_pos >= eval_end {
+            return Ok(0.0);
+        }
+
+        self.reset_kv();
+        self.ensure_kv_capacity(eval_end)?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.ensure_prefill_state()?;
+
+        const TILE_ROWS: usize = 8;
+        let vocab_size = self.spec.vocab_size;
+        let hidden_dim = self.spec.hidden_dim;
+        let logits_tile_bytes = TILE_ROWS
+            .checked_mul(vocab_size)
+            .and_then(|e| e.checked_mul(4))
+            .ok_or(CoreError::InvalidLayout("logits tile size overflow"))?;
+
+        let d_logits_tile = self.driver.alloc_device_bytes(logits_tile_bytes.max(256))?;
+        let d_targets = match self.driver.alloc_device_bytes((TILE_ROWS * 4).max(256)) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.driver.free_device_bytes(d_logits_tile);
+                return Err(e);
+            }
+        };
+        let d_out_lp = match self.driver.alloc_device_bytes((TILE_ROWS * 4).max(256)) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = self.driver.free_device_bytes(d_targets);
+                let _ = self.driver.free_device_bytes(d_logits_tile);
+                return Err(e);
+            }
+        };
+
+        let result = (|| -> CoreResult<f64> {
+            let mut total_lp = 0.0_f64;
+            let mut offset = 0_usize;
+            while offset < eval_end {
+                let chunk_len = (eval_end - offset).min(CUDA_PREFILL_MAX_CHUNK);
+                let chunk_slice = &token_ids[offset..offset + chunk_len];
+                self.run_prefill_chunk(chunk_slice, offset)?;
+
+                let chunk_start = offset;
+                let chunk_end = offset + chunk_len;
+                let ov_start = chunk_start.max(start_pos);
+                let ov_end = chunk_end.min(eval_end);
+
+                if ov_start < ov_end {
+                    let pf = self
+                        .prefill_state
+                        .as_ref()
+                        .ok_or(CoreError::InvalidLayout("prefill state not initialized"))?;
+                    let mut pos = ov_start;
+                    while pos < ov_end {
+                        let m = (ov_end - pos).min(TILE_ROWS);
+                        let local_row = pos - chunk_start;
+                        let hid_off = (local_row * hidden_dim * 4) as u64;
+                        let d_hid_slice = pf.d_hidden.wrapping_add(hid_off);
+
+                        // 1. Apply final RMSNorm on the m active rows into pf.d_normed.
+                        let mut x = d_hid_slice;
+                        let mut w = self.d_final_norm;
+                        let mut y = pf.d_normed;
+                        let mut hidden_u = hidden_dim as u32;
+                        let mut eps = self.spec.rms_eps;
+                        let mut norm_p: [*mut c_void; 5] = [
+                            (&raw mut x).cast(),
+                            (&raw mut w).cast(),
+                            (&raw mut y).cast(),
+                            (&raw mut hidden_u).cast(),
+                            (&raw mut eps).cast(),
+                        ];
+                        unsafe {
+                            self.driver.launch_kernel_raw(
+                                pf.funcs.rmsnorm_batch,
+                                [m as u32, 1, 1],
+                                [256, 1, 1],
+                                0,
+                                self.stream,
+                                &mut norm_p,
+                            )?;
+                        }
+
+                        // 2. Compute [m, vocab_size] logits on GPU (cuBLAS FP16 GEMM when FP16,
+                        //    or resident quantized GEMV per row without overflowing w_scratch).
+                        if matches!(self.precision, CudaResidentPrecision::Fp16) {
+                            self.enqueue_prefill_gemm(
+                                pf,
+                                pf.d_normed,
+                                self.d_lm_head,
+                                0,
+                                d_logits_tile,
+                                m,
+                                hidden_dim,
+                                vocab_size,
+                                false,
+                            )?;
+                        } else {
+                            for r in 0..m {
+                                let row_x = pf.d_normed.wrapping_add((r * hidden_dim * 4) as u64);
+                                let row_y = d_logits_tile.wrapping_add((r * vocab_size * 4) as u64);
+                                self.enqueue_linear(
+                                    row_x,
+                                    self.d_lm_head,
+                                    0,
+                                    row_y,
+                                    hidden_dim,
+                                    vocab_size,
+                                    false,
+                                )?;
+                            }
+                        }
+
+                        // 3. Upload m target token IDs and compute exact log-softmax on GPU.
+                        let mut tgt_bytes = Vec::with_capacity(m * 4);
+                        for r in 0..m {
+                            let tgt = token_ids[pos + r + 1];
+                            tgt_bytes.extend_from_slice(&tgt.to_le_bytes());
+                        }
+                        self.driver
+                            .memcpy_htod_async(d_targets, &tgt_bytes, self.stream)?;
+
+                        let mut lg = d_logits_tile;
+                        let mut tg = d_targets;
+                        let mut olp = d_out_lp;
+                        let mut vu = vocab_size as u32;
+                        let mut lp_p: [*mut c_void; 4] = [
+                            (&raw mut lg).cast(),
+                            (&raw mut tg).cast(),
+                            (&raw mut olp).cast(),
+                            (&raw mut vu).cast(),
+                        ];
+                        unsafe {
+                            self.driver.launch_kernel_raw(
+                                pf.funcs.row_target_logprob_f32,
+                                [m as u32, 1, 1],
+                                [256, 1, 1],
+                                0,
+                                self.stream,
+                                &mut lp_p,
+                            )?;
+                        }
+
+                        // 4. Copy back only m * 4 bytes (<= 32 bytes) to host.
+                        let mut lp_bytes = vec![0_u8; m * 4];
+                        self.driver
+                            .memcpy_dtoh_async(&mut lp_bytes, d_out_lp, self.stream)?;
+                        self.driver.synchronize_stream(self.stream)?;
+                        for r in 0..m {
+                            let tgt = token_ids[pos + r + 1] as usize;
+                            if tgt < vocab_size {
+                                let val = f32::from_le_bytes([
+                                    lp_bytes[r * 4],
+                                    lp_bytes[r * 4 + 1],
+                                    lp_bytes[r * 4 + 2],
+                                    lp_bytes[r * 4 + 3],
+                                ]);
+                                total_lp += f64::from(val);
+                            }
+                        }
+                        pos += m;
+                    }
+                }
+                offset += chunk_len;
+            }
+            Ok(total_lp)
+        })();
+
+        let _ = self.driver.synchronize_stream(self.stream);
+        let _ = self.driver.free_device_bytes(d_out_lp);
+        let _ = self.driver.free_device_bytes(d_targets);
+        let _ = self.driver.free_device_bytes(d_logits_tile);
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -778,6 +1071,7 @@ mod tests {
             "tv_cuda_swiglu_batch",
             "tv_cuda_rope_kv_write_batch_f16",
             "tv_cuda_gqa_prefill_causal_f16",
+            "tv_cuda_row_target_logprob_f32",
         ] {
             assert!(
                 CUDA_RESIDENT_PREFILL_SM70_SOURCE.contains(sym),

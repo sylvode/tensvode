@@ -252,20 +252,28 @@ stage2_jev_mor() {
   run_cmd mkdir -p "$WORK_DIR/stage2_jev"
 
   if [[ "$DRY_RUN" == "0" ]]; then
-    # Head readout trainer runs on CPU T0/T1 over extracted real-model hidden states.
+    # Head readout trainer runs on CPU T0/T1 over GPU-extracted real-model hidden states.
     cat > "$spec_json" <<EOF
 {
   "steps": $S2_STEPS,
   "lr": $S2_LR,
+  "action_dim": 16,
   "backend": "cpu"
 }
 EOF
   fi
 
-  run_cmd "$TV_TRAIN_BIN" compose extract \
-    --model "$COMPOSE_MODEL_EFF" \
-    --steps "$steps_jsonl" \
-    --out "$feat_dir"
+  if [[ "$CFG_BACKEND" == "cuda" ]]; then
+    run_cmd env TV_COMPOSE_REQUIRE_GPU=1 "$TV_TRAIN_BIN" compose extract \
+      --model "$COMPOSE_MODEL_EFF" \
+      --steps "$steps_jsonl" \
+      --out "$feat_dir"
+  else
+    run_cmd "$TV_TRAIN_BIN" compose extract \
+      --model "$COMPOSE_MODEL_EFF" \
+      --steps "$steps_jsonl" \
+      --out "$feat_dir"
+  fi
 
   run_cmd "$TV_TRAIN_BIN" compose train \
     --model "$COMPOSE_MODEL_EFF" \
@@ -476,6 +484,7 @@ PY
     [[ -n "${REC_QUANT_CODEC:-}" ]] && prx_args+=(--expected-quant-codec "$REC_QUANT_CODEC")
     [[ -n "${REC_ABLIT_SHA:-}" ]] && prx_args+=(--expected-abliteration-patch-sha256 "$REC_ABLIT_SHA")
     [[ -n "${TV_API_KEY_ENV:-}" ]] && prx_args+=(--api-key-env "$TV_API_KEY_ENV")
+    [[ "$CFG_BACKEND" == "cuda" ]] && prx_args+=(--enforce-loop1-latency-gate)
     "$PRX_BIN" "${prx_args[@]}"
   else
     echo "INFO: prx binary not found in PATH ($PRX_BIN); skipped optional in-host PRX 8-domain harness."

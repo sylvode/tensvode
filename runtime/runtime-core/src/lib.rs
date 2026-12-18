@@ -235,6 +235,46 @@ impl InferenceRuntime {
         self.resident_session.is_some()
     }
 
+    /// Extracts the last-token `final_norm` hidden state directly from the GPU-resident decode
+    /// session (`skip_lm_head`, zero CPU forward fallback). Returns `Ok(None)` if this runtime
+    /// has no resident session or the session does not implement GPU hidden tap.
+    pub fn try_resident_final_norm_hidden(
+        &self,
+        tokens: &[tensvode_core_types::TokenId],
+    ) -> CoreResult<Option<Vec<f32>>> {
+        let Some(ref session_mtx) = self.resident_session else {
+            return Ok(None);
+        };
+        if tokens.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "empty token sequence for resident final_norm hidden tap",
+            ));
+        }
+        let ids: Vec<u32> = tokens.iter().map(|t| t.0).collect();
+        let mut session = session_mtx
+            .lock()
+            .map_err(|_| CoreError::ResourceExhausted("resident_session mutex poisoned"))?;
+        session.reset_kv();
+        session.prefill_final_norm_hidden(&ids, 0)
+    }
+
+    /// Evaluates summed response token log-probability directly on the GPU-resident session
+    /// (GPU prefill + GPU LM-head matmul + GPU log-softmax). Returns `Ok(None)` when no resident
+    /// session is mounted or the session does not implement GPU logprob scoring.
+    pub fn try_resident_score_sequence_logprob(
+        &self,
+        token_ids: &[u32],
+        response_start_pos: usize,
+    ) -> CoreResult<Option<f64>> {
+        let Some(ref session_mtx) = self.resident_session else {
+            return Ok(None);
+        };
+        let mut session = session_mtx
+            .lock()
+            .map_err(|_| CoreError::ResourceExhausted("resident_session mutex poisoned"))?;
+        session.score_sequence_logprob(token_ids, response_start_pos)
+    }
+
     #[must_use]
     pub fn metrics(&self) -> &Arc<RuntimeMetrics> {
         &self.metrics

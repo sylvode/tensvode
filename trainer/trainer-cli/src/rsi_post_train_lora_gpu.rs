@@ -13,10 +13,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_traits::Tokenizer;
 use tensvode_engine_sdk::{load_hf_engine_with_any_lora, load_local_model_engine};
 use tensvode_finetune_preference::dpo_loss_and_grads;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
-use tensvode_core_traits::Tokenizer;
 
 use crate::rsi_contracts::{EvidenceRecord, RewardRecord};
 use crate::rsi_data::{PRX_TRAJECTORY_SCHEMA_V1, ingest_prx_trajectory_jsonl};
@@ -86,13 +86,17 @@ fn dispatch_multilayer_lora_by_backend(
     }
 }
 
-/// Evaluates average response token log-prob for `(prompt, response)` on a loaded engine.
+/// Evaluates summed response token log-prob for `(prompt, response)` on a loaded engine.
+/// Prefers the GPU-resident CUDA/Metal path (batched GPU prefill + cuBLAS/GPU LM-head matmul +
+/// GPU log-softmax); when `require_gpu` is true (e.g. `--backend cuda`), fails closed instead of
+/// falling back to single-threaded host CPU 151K-vocab matmul.
 fn score_response_logprob(
     engine: &tensvode_engine_core::TensvodeEngine,
     tokenizer: &HfJsonTokenizer,
     prompt: &str,
     response: &str,
     max_seq_len: usize,
+    require_gpu: bool,
 ) -> CoreResult<f64> {
     let p_toks: Vec<u32> = tokenizer
         .encode_bytes(prompt.as_bytes(), None)?
@@ -117,6 +121,15 @@ fn score_response_logprob(
     if seq.len() < 2 {
         return Ok(0.0);
     }
+    let start_pos = p_toks.len().saturating_sub(1).min(seq.len() - 2);
+    if let Some(gpu_lp) = engine.try_resident_score_sequence_logprob(&seq, start_pos)? {
+        return Ok(gpu_lp);
+    }
+    if require_gpu {
+        return Err(CoreError::Unsupported(
+            "DPO score_response_logprob requires GPU-resident session on CUDA/Metal (no host CPU 151K-vocab fallback)",
+        ));
+    }
     let model = engine.model();
     let vocab = model.config.vocab_size;
     let sample = crate::rsi_sft::MaskedSftSample {
@@ -131,7 +144,6 @@ fn score_response_logprob(
     let hiddens = hiddens_all
         .first()
         .ok_or(CoreError::InvalidLayout("missing backbone hiddens"))?;
-    let start_pos = p_toks.len().saturating_sub(1).min(seq.len() - 2);
     let mut total_lp = 0.0_f64;
     let mut count = 0_usize;
     let h_dim = model.config.hidden_dim;
@@ -158,12 +170,7 @@ fn score_response_logprob(
             }
             logits.push(dot);
         }
-        let lse = max_l
-            + logits
-                .iter()
-                .map(|&v| (v - max_l).exp())
-                .sum::<f64>()
-                .ln();
+        let lse = max_l + logits.iter().map(|&v| (v - max_l).exp()).sum::<f64>().ln();
         total_lp += target_l - lse;
         count += 1;
     }
@@ -243,9 +250,24 @@ pub fn run_gpu_dpo_multilayer_lora(
     let mut ref_pairs = Vec::with_capacity(pairs.len());
     let mut loss_init_sum = 0.0_f64;
     let mut margin_before_sum = 0.0_f64;
+    let require_gpu_eval = act_be == "cuda";
     for (p, c, r) in &pairs {
-        let rc = score_response_logprob(&ref_engine, &tokenizer, p, c, cfg.max_seq_len)?;
-        let rr = score_response_logprob(&ref_engine, &tokenizer, p, r, cfg.max_seq_len)?;
+        let rc = score_response_logprob(
+            &ref_engine,
+            &tokenizer,
+            p,
+            c,
+            cfg.max_seq_len,
+            require_gpu_eval,
+        )?;
+        let rr = score_response_logprob(
+            &ref_engine,
+            &tokenizer,
+            p,
+            r,
+            cfg.max_seq_len,
+            require_gpu_eval,
+        )?;
         let d0 = dpo_loss_and_grads(rc, rr, rc, rr, beta)?;
         loss_init_sum += d0.loss;
         margin_before_sum += d0.implicit_reward_margin;
@@ -295,8 +317,22 @@ pub fn run_gpu_dpo_multilayer_lora(
     let mut loss_final_sum = 0.0_f64;
     let mut margin_after_sum = 0.0_f64;
     for ((p, c, r), &(rc, rr)) in pairs.iter().zip(ref_pairs.iter()) {
-        let pc = score_response_logprob(&post_engine, &tokenizer, p, c, cfg.max_seq_len)?;
-        let pr = score_response_logprob(&post_engine, &tokenizer, p, r, cfg.max_seq_len)?;
+        let pc = score_response_logprob(
+            &post_engine,
+            &tokenizer,
+            p,
+            c,
+            cfg.max_seq_len,
+            require_gpu_eval,
+        )?;
+        let pr = score_response_logprob(
+            &post_engine,
+            &tokenizer,
+            p,
+            r,
+            cfg.max_seq_len,
+            require_gpu_eval,
+        )?;
         let df = dpo_loss_and_grads(pc, pr, rc, rr, beta)?;
         loss_final_sum += df.loss;
         margin_after_sum += df.implicit_reward_margin;
@@ -492,7 +528,8 @@ pub fn run_ppo_multilayer_lora(
     let mut rew_by_key: BTreeMap<String, f64> = BTreeMap::new();
     let reward_label = match reward_source {
         PpoRewardSource::Evidence { records, .. } => {
-            let (rews, _, _) = evaluate_evidence_batch_for_rft_and_grpo(records, records.len().max(1));
+            let (rews, _, _) =
+                evaluate_evidence_batch_for_rft_and_grpo(records, records.len().max(1));
             for (ev, r) in records.iter().zip(rews.iter()) {
                 if r.evidence_valid
                     && let Some(tot) = r.total
@@ -502,9 +539,7 @@ pub fn run_ppo_multilayer_lora(
             }
             "evidence"
         }
-        PpoRewardSource::RewardsJsonl {
-            terminal_by_id, ..
-        } => {
+        PpoRewardSource::RewardsJsonl { terminal_by_id, .. } => {
             for (k, &v) in terminal_by_id {
                 rew_by_key.insert(k.clone(), v);
             }
@@ -581,6 +616,7 @@ pub fn run_ppo_multilayer_lora(
 mod tests {
     use std::fs;
 
+    #[cfg(not(feature = "cuda"))]
     use tensvode_core_error::CoreError;
 
     use crate::execute_tv_train_args;
@@ -615,20 +651,38 @@ mod tests {
             ("lm_head.weight".into(), vec![260, 16]),
             ("model.norm.weight".into(), vec![16]),
             ("model.layers.0.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.0.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.0.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.down_proj.weight".into(), vec![16, 32]),
             ("model.layers.1.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.1.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.1.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.1.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.down_proj.weight".into(), vec![16, 32]),

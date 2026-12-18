@@ -24,9 +24,7 @@ use tensvode_quant_recovery::{
     Digest, FrozenBaseGuard, QatForwardSaved, QatGroupConfig, RecoveryArmKind,
     compute_mean_nll_f64, correction_fit_svd_or_power_iter, qat_fake_quant, qat_ste_backward,
 };
-use tensvode_trainer_loop::quant_recovery_driver::{
-    RecoveryTimeoutCleanupGuard, matmul_x_wt_f32,
-};
+use tensvode_trainer_loop::quant_recovery_driver::{RecoveryTimeoutCleanupGuard, matmul_x_wt_f32};
 
 use crate::quant_recover_cmd::quant_recover_q39_q41::{FourArmSpecs, QuantRecoverEvalInput};
 
@@ -56,6 +54,8 @@ pub struct LayerRecoveryReceipt {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MultiLayerQatReceipt {
     pub backend: String,
+    #[serde(default)]
+    pub compute_kernel_path: String,
     pub bits: u8,
     pub group_size: usize,
     pub lora_rank: usize,
@@ -120,10 +120,7 @@ pub fn extract_real_multilayer_targets(
             }
             let down = &ffn.down_proj.weight;
             let inter = ffn.down_proj.in_features;
-            if inter > 0
-                && down.len() == h_dim * inter
-                && inter.is_multiple_of(group_size)
-            {
+            if inter > 0 && down.len() == h_dim * inter && inter.is_multiple_of(group_size) {
                 targets.push(MultiLayerRecoverTarget {
                     name: format!("model.layers.{l_idx}.mlp.down_proj.weight"),
                     rows: h_dim,
@@ -354,7 +351,12 @@ pub fn train_and_seal_real_multilayer_four_arms(
     base_guard: &FrozenBaseGuard,
     frozen_base_segs: &BTreeMap<String, Vec<u8>>,
     timeout_guard: &mut RecoveryTimeoutCleanupGuard,
-) -> CoreResult<(QuantRecoverEvalInput, PathBuf, FourArmSpecs, MultiLayerQatReceipt)> {
+) -> CoreResult<(
+    QuantRecoverEvalInput,
+    PathBuf,
+    FourArmSpecs,
+    MultiLayerQatReceipt,
+)> {
     if targets.is_empty() {
         return Err(CoreError::Config("no multi-layer targets provided"));
     }
@@ -366,9 +368,62 @@ pub fn train_and_seal_real_multilayer_four_arms(
     let vocab_size = primary.rows;
     let cols_k = primary.cols;
 
+    #[cfg(feature = "cuda")]
+    let cuda_qat_session = if backend == "cuda" {
+        let handle = tensvode_cuda_core::CudaBackendHandle::new_sm80();
+        Some(handle.create_quant_qat_session()?)
+    } else {
+        None
+    };
+
+    #[cfg(feature = "cuda")]
+    let compute_kernel_path = cuda_qat_session
+        .as_ref()
+        .map_or("cpu_reference", |s| s.kernel_path_label())
+        .to_string();
+    #[cfg(not(feature = "cuda"))]
+    let compute_kernel_path = "cpu_reference".to_string();
+
     // 1. Recover all preceding transformer / MoE layers via `correction.fit.v1` + STE LoRA-QAT.
     let mut layer_receipts = Vec::with_capacity(targets.len());
     for layer in &targets[..targets.len() - 1] {
+        timeout_guard.check_deadline("multilayer_ste_lora_layer")?;
+        #[cfg(feature = "cuda")]
+        let rec = if let Some(ref gpu) = cuda_qat_session {
+            let eff_rank = lora_rank.clamp(1, layer.rows.min(layer.cols));
+            let (ptq_mse, correction_fit_mse, post_qat_mse) = gpu
+                .recover_intermediate_layer_ste_lora_gpu(
+                    &layer.weights,
+                    layer.rows,
+                    layer.cols,
+                    bits,
+                    group_size,
+                    eff_rank,
+                    steps.clamp(1, 8),
+                    0.05,
+                )?;
+            LayerRecoveryReceipt {
+                layer_name: layer.name.clone(),
+                rows: layer.rows,
+                cols: layer.cols,
+                lora_rank: eff_rank,
+                ptq_mse,
+                correction_fit_mse,
+                post_qat_mse,
+                correction_fit_applied: true,
+            }
+        } else {
+            recover_intermediate_layer_ste_lora(
+                layer,
+                bits,
+                group_size,
+                lora_rank,
+                steps.clamp(1, 8),
+                0.05,
+                timeout_guard,
+            )?
+        };
+        #[cfg(not(feature = "cuda"))]
         let rec = recover_intermediate_layer_ste_lora(
             layer,
             bits,
@@ -393,12 +448,7 @@ pub fn train_and_seal_real_multilayer_four_arms(
             let cls = i % vocab_size;
             ys.push(cls);
             let row = &primary.weights[cls * cols_k..(cls + 1) * cols_k];
-            let norm = row
-                .iter()
-                .map(|&v| v * v)
-                .sum::<f32>()
-                .sqrt()
-                .max(1e-3);
+            let norm = row.iter().map(|&v| v * v).sum::<f32>().sqrt().max(1e-3);
             for &w_j in row {
                 st = st
                     .wrapping_mul(6364136223846793005)
@@ -441,11 +491,13 @@ pub fn train_and_seal_real_multilayer_four_arms(
         s_min: 1e-4,
         freeze_discrete_indices: false,
     };
-    let (_fq_m, saved_m) = qat_fake_quant(&primary.weights, &cfg_master, timeout_guard.cancel_token())?;
-    let (w_ptq_p, saved_p) = qat_fake_quant(&primary.weights, &cfg_ptq, timeout_guard.cancel_token())?;
+    let (_fq_m, saved_m) =
+        qat_fake_quant(&primary.weights, &cfg_master, timeout_guard.cancel_token())?;
+    let (w_ptq_p, saved_p) =
+        qat_fake_quant(&primary.weights, &cfg_ptq, timeout_guard.cancel_token())?;
     let primary_ptq_mse = mse_f64(&primary.weights, &w_ptq_p);
 
-    // Seed primary recovery LoRA with `correction.fit.v1`
+    // Seed primary recovery LoRA with `correction.fit.v1` (cuBLAS/CUDA GPU when `--backend cuda`).
     let eff_rank = lora_rank.clamp(1, vocab_size.min(cols_k));
     let residual_p: Vec<f32> = primary
         .weights
@@ -453,33 +505,72 @@ pub fn train_and_seal_real_multilayer_four_arms(
         .zip(w_ptq_p.iter())
         .map(|(&w, &q)| w - q)
         .collect();
-    let corr_p = correction_fit_svd_or_power_iter(
-        &residual_p,
-        vocab_size,
-        cols_k,
-        eff_rank,
-        Digest::hash_domain("multilayer_qat_prefix", primary.name.as_bytes()),
-        Digest::hash_domain("multilayer_qat_coord", b"identity_coord_v1"),
-        None,
-        timeout_guard.cancel_token(),
-    )?;
-    let corr_recon_p = corr_p.reconstruct()?;
-    let primary_corr_mse = mse_f64(
-        &primary.weights,
-        &w_ptq_p
-            .iter()
-            .zip(corr_recon_p.iter())
-            .map(|(&q, &c)| q + c)
-            .collect::<Vec<_>>(),
-    );
+    #[cfg(feature = "cuda")]
+    let (init_a_p, init_b_p) = if let Some(ref gpu) = cuda_qat_session {
+        gpu.fit_low_rank_svd_gpu(&residual_p, vocab_size, cols_k, eff_rank)?
+    } else {
+        let corr_p = correction_fit_svd_or_power_iter(
+            &residual_p,
+            vocab_size,
+            cols_k,
+            eff_rank,
+            Digest::hash_domain("multilayer_qat_prefix", primary.name.as_bytes()),
+            Digest::hash_domain("multilayer_qat_coord", b"identity_coord_v1"),
+            None,
+            timeout_guard.cancel_token(),
+        )?;
+        (corr_p.a, corr_p.b)
+    };
+    #[cfg(not(feature = "cuda"))]
+    let (init_a_p, init_b_p) = {
+        let corr_p = correction_fit_svd_or_power_iter(
+            &residual_p,
+            vocab_size,
+            cols_k,
+            eff_rank,
+            Digest::hash_domain("multilayer_qat_prefix", primary.name.as_bytes()),
+            Digest::hash_domain("multilayer_qat_coord", b"identity_coord_v1"),
+            None,
+            timeout_guard.cancel_token(),
+        )?;
+        (corr_p.a, corr_p.b)
+    };
+    let w_corr_p = add_ab(&w_ptq_p, &init_a_p, &init_b_p, vocab_size, cols_k, eff_rank);
+    let primary_corr_mse = mse_f64(&primary.weights, &w_corr_p);
 
     // Helper running STE LoRA-QAT on `primary.weights` (frozen base + trainable A, B)
     let run_primary_ste_lora = |n_steps: usize,
                                 lr: f32,
                                 guard: &mut RecoveryTimeoutCleanupGuard|
      -> CoreResult<(QatForwardSaved, f64)> {
-        let mut la = corr_p.a.clone();
-        let mut lb = corr_p.b.clone();
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu) = cuda_qat_session {
+            guard.check_deadline("multilayer_primary_ste_lora_cuda")?;
+            let out = gpu.run_primary_ste_lora_gpu(
+                &primary.weights,
+                &init_a_p,
+                &init_b_p,
+                &x_train,
+                &y_train,
+                vocab_size,
+                cols_k,
+                eff_rank,
+                bits,
+                group_size,
+                n_steps,
+                lr,
+            )?;
+            let saved_gpu = QatForwardSaved {
+                saved_f16_scales: out.saved_f16_scales,
+                clip_mask: out.clip_mask.into_iter().map(|b| b != 0).collect(),
+                quantized_codes: out.quantized_codes,
+                group_size,
+                bits,
+            };
+            return Ok((saved_gpu, out.final_mse));
+        }
+        let mut la = init_a_p.clone();
+        let mut lb = init_b_p.clone();
         let batch = y_train.len().max(1);
         for _ in 0..n_steps {
             guard.check_deadline("multilayer_primary_ste_lora")?;
@@ -502,7 +593,8 @@ pub fn train_and_seal_real_multilayer_four_arms(
                 let x_row = &x_train[b * cols_k..(b + 1) * cols_k];
                 let y = y_train[b];
                 for v_i in 0..vocab_size {
-                    let dl = (exps[v_i] * inv_s - if v_i == y { 1.0 } else { 0.0 }) / (batch as f32);
+                    let dl =
+                        (exps[v_i] * inv_s - if v_i == y { 1.0 } else { 0.0 }) / (batch as f32);
                     let dw_row = &mut d_w_hat[v_i * cols_k..(v_i + 1) * cols_k];
                     for c in 0..cols_k {
                         dw_row[c] += dl * x_row[c];
@@ -537,8 +629,7 @@ pub fn train_and_seal_real_multilayer_four_arms(
         Ok((saved_f, final_mse))
     };
 
-    let (saved_short, _short_mse) =
-        run_primary_ste_lora((steps / 3).max(1), 0.10, timeout_guard)?;
+    let (saved_short, _short_mse) = run_primary_ste_lora((steps / 3).max(1), 0.10, timeout_guard)?;
     let (saved_full, full_mse) = run_primary_ste_lora(steps, 0.20, timeout_guard)?;
     base_guard.verify_base_unchanged(frozen_base_segs)?;
 
@@ -588,6 +679,7 @@ pub fn train_and_seal_real_multilayer_four_arms(
     let total_elems: usize = targets.iter().map(|t| t.weights.len()).sum();
     let ml_receipt = MultiLayerQatReceipt {
         backend: backend.to_string(),
+        compute_kernel_path,
         bits,
         group_size,
         lora_rank: eff_rank,
@@ -654,20 +746,38 @@ mod tests {
             ("lm_head.weight".into(), vec![32, 16]),
             ("model.norm.weight".into(), vec![16]),
             ("model.layers.0.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.0.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.0.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.down_proj.weight".into(), vec![16, 32]),
             ("model.layers.1.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.1.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.1.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.1.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.down_proj.weight".into(), vec![16, 32]),
@@ -759,12 +869,22 @@ mod tests {
         ])
         .unwrap();
 
-        assert!(summary.contains("reload_source=subprocess_disk_tvqpack"), "{summary}");
+        assert!(
+            summary.contains("reload_source=subprocess_disk_tvqpack"),
+            "{summary}"
+        );
         assert!(summary.contains("multilayer_layers="), "{summary}");
         let ml_raw = fs::read(out_dir.join("multilayer_qat_receipt.json")).unwrap();
         let ml: MultiLayerQatReceipt = serde_json::from_slice(&ml_raw).unwrap();
-        assert!(ml.layers_recovered >= 5, "expected 2 layers x (o_proj + down_proj) + lm_head, got {}", ml.layers_recovered);
-        assert!(ml.total_elements_recovered > 16, "must not fall back to 4x4 synthetic matrix");
+        assert!(
+            ml.layers_recovered >= 5,
+            "expected 2 layers x (o_proj + down_proj) + lm_head, got {}",
+            ml.layers_recovered
+        );
+        assert!(
+            ml.total_elements_recovered > 16,
+            "must not fall back to 4x4 synthetic matrix"
+        );
         assert_eq!(ml.eval_vocab_size, 32);
         assert_eq!(ml.eval_cols_k, 16);
         assert!(ml.layers.iter().all(|l| l.correction_fit_applied));
@@ -773,7 +893,10 @@ mod tests {
         let rep: RecoveryComparisonReport = serde_json::from_slice(&rep_raw).unwrap();
         assert_eq!(rep.arms.len(), 4);
         assert!(rep.reencoding_loss.unwrap().abs() < 1e-12);
-        assert!(rep.net_reloaded_nll_gain > 0.0, "expected positive reloaded recovery gain: {rep:?}");
+        assert!(
+            rep.net_reloaded_nll_gain > 0.0,
+            "expected positive reloaded recovery gain: {rep:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -546,6 +546,165 @@ mod imp {
             Ok(())
         }
 
+        /// Runs a single-pass Metal GPU-resident forward pass over `token_ids` starting at
+        /// `start_pos` with **zero LM-head GEMV**, applies `final_norm` on GPU to the last token,
+        /// and reads ONLY `[hidden_dim]` floats from unified memory.
+        pub fn prefill_final_norm_hidden(
+            &mut self,
+            token_ids: &[u32],
+            start_pos: usize,
+        ) -> CoreResult<Vec<f32>> {
+            if token_ids.is_empty() {
+                return Err(CoreError::InvalidLayout(
+                    "MetalResidentDecodeSession::prefill_final_norm_hidden requires non-empty tokens",
+                ));
+            }
+            let end_pos = start_pos
+                .checked_add(token_ids.len())
+                .ok_or(CoreError::InvalidLayout("prefill position overflow"))?;
+            if end_pos > self.spec.max_seq_len {
+                return Err(CoreError::ResourceExhausted(
+                    "prefill positions exceed ResidentTransformerSpec.max_seq_len",
+                ));
+            }
+            self.ensure_kv_capacity(end_pos)?;
+            for &tok in token_ids {
+                if (tok as usize) >= self.spec.vocab_size {
+                    return Err(CoreError::InvalidLayout(
+                        "token_id out of bounds for ResidentTransformerSpec.vocab_size",
+                    ));
+                }
+            }
+
+            let psos = PrefillPipelines::get_or_compile(&self.device)?;
+            let max_chunk = token_ids.len().min(PREFILL_CHUNK_SIZE);
+            let hidden_dim = self.spec.hidden_dim;
+            let q_dim = self.spec.q_dim();
+            let kv_dim = self.spec.kv_dim();
+            let scratch = PrefillScratchBuffers::allocate(
+                &self.device,
+                max_chunk,
+                hidden_dim,
+                q_dim,
+                kv_dim,
+                self.spec.ffn_dim,
+            )?;
+
+            let cmd_buf = self.queue.commandBuffer().ok_or(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "MTLCommandQueue::commandBuffer returned nil",
+            })?;
+            let encoder: Option<Retained<AnyObject>> =
+                unsafe { msg_send![&*cmd_buf, computeCommandEncoder] };
+            let encoder = encoder.ok_or(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "MTLCommandBuffer::computeCommandEncoder returned nil",
+            })?;
+
+            let mut chunk_offset = 0usize;
+            let mut last_chunk_len = 0usize;
+            for chunk in token_ids.chunks(PREFILL_CHUNK_SIZE) {
+                self.encode_batched_prefill_chunk(
+                    &encoder,
+                    psos,
+                    &scratch,
+                    chunk,
+                    start_pos + chunk_offset,
+                )?;
+                last_chunk_len = chunk.len();
+                chunk_offset += chunk.len();
+            }
+
+            let norm_params = BatchRmsNormParams {
+                batch: last_chunk_len as u32,
+                hidden: hidden_dim as u32,
+                eps: self.spec.rms_eps,
+                _pad: 0,
+            };
+            encode_batch_rmsnorm(
+                &encoder,
+                &psos.rmsnorm_batch_pso,
+                &scratch.hidden_buf,
+                &self.final_norm,
+                &scratch.normed_buf,
+                &norm_params,
+                last_chunk_len,
+            );
+
+            unsafe {
+                let _: () = msg_send![&*encoder, endEncoding];
+            }
+
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            check_command_buffer_status(&cmd_buf)?;
+            self.current_pos = end_pos;
+
+            let row_start = (last_chunk_len - 1) * hidden_dim;
+            // SAFETY: `scratch.normed_buf` is `MTLStorageModeShared` holding at least
+            // `last_chunk_len * hidden_dim` f32 elements and GPU command buffer has completed.
+            let slice = unsafe {
+                core::slice::from_raw_parts(
+                    scratch.normed_buf.contents().as_ptr().cast::<f32>(),
+                    last_chunk_len * hidden_dim,
+                )
+            };
+            Ok(slice[row_start..row_start + hidden_dim].to_vec())
+        }
+
+        /// Evaluates summed target token log-probability for positions
+        /// `response_start_pos .. (token_ids.len() - 1)` using Metal GPU prefill + batched
+        /// Metal GPU logits (zero CPU transformer forward or matmul).
+        pub fn score_sequence_logprob(
+            &mut self,
+            token_ids: &[u32],
+            response_start_pos: usize,
+        ) -> CoreResult<f64> {
+            if token_ids.len() < 2 {
+                return Ok(0.0);
+            }
+            let seq_len = token_ids.len();
+            if seq_len > self.spec.max_seq_len {
+                return Err(CoreError::ResourceExhausted(
+                    "score_sequence_logprob exceeds ResidentTransformerSpec.max_seq_len",
+                ));
+            }
+            let start_pos = response_start_pos.min(seq_len - 2);
+            let eval_end = seq_len - 1;
+            if start_pos >= eval_end {
+                return Ok(0.0);
+            }
+            self.reset_kv();
+            if start_pos > 0 {
+                self.prefill_tokens(&token_ids[..start_pos], 0)?;
+            }
+            let eval_tokens = &token_ids[start_pos..eval_end];
+            let vocab = self.spec.vocab_size;
+            let mut total_lp = 0.0_f64;
+            let mut offset = 0usize;
+            while offset < eval_tokens.len() {
+                let tile = (eval_tokens.len() - offset).min(8);
+                let batch_logits = self
+                    .step_batch_logits(&eval_tokens[offset..offset + tile], start_pos + offset)?;
+                for r in 0..tile {
+                    let tgt = token_ids[start_pos + offset + r + 1] as usize;
+                    if tgt >= vocab {
+                        continue;
+                    }
+                    let row = &batch_logits[r * vocab..(r + 1) * vocab];
+                    let max_l = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let sum_e: f64 = row
+                        .iter()
+                        .map(|&v| (f64::from(v) - f64::from(max_l)).exp())
+                        .sum();
+                    let lse = f64::from(max_l) + sum_e.max(1e-30).ln();
+                    total_lp += f64::from(row[tgt]) - lse;
+                }
+                offset += tile;
+            }
+            Ok(total_lp)
+        }
+
         pub(crate) fn ensure_kv_capacity(&mut self, needed_tokens: usize) -> CoreResult<()> {
             if needed_tokens <= self.kv_capacity {
                 return Ok(());
@@ -1066,6 +1225,30 @@ mod imp {
                 "MetalResidentDecodeSession requires macOS/iOS with feature = \"metal\"",
             ))
         }
+
+        /// Runs a single-pass Metal GPU-resident forward pass and returns the final-norm hidden vector.
+        pub fn prefill_final_norm_hidden(
+            &mut self,
+            token_ids: &[u32],
+            start_pos: usize,
+        ) -> CoreResult<Vec<f32>> {
+            let _ = (token_ids, start_pos);
+            Err(CoreError::Unsupported(
+                "MetalResidentDecodeSession requires macOS/iOS with feature = \"metal\"",
+            ))
+        }
+
+        /// Scores response log-probabilities on Metal GPU.
+        pub fn score_sequence_logprob(
+            &mut self,
+            token_ids: &[u32],
+            response_start_pos: usize,
+        ) -> CoreResult<f64> {
+            let _ = (token_ids, response_start_pos);
+            Err(CoreError::Unsupported(
+                "MetalResidentDecodeSession requires macOS/iOS with feature = \"metal\"",
+            ))
+        }
     }
 }
 
@@ -1340,6 +1523,67 @@ mod tests {
         assert!(
             diff < 3e-2,
             "nonzero start_pos batched prefill diverged: max_abs_diff={diff}"
+        );
+    }
+
+    #[test]
+    fn metal_prefill_final_norm_hidden_and_score_sequence_logprob_match_step_logits() {
+        let model = build_synthetic_model(32);
+        let options = ResidentSessionOptions {
+            weight_precision: ResidentWeightPrecision::Fp16,
+            kv_format: ResidentKvFormat::Fp16,
+        };
+        let mut ref_sess = model.build_session(options);
+        let mut fast_sess = model.build_session(options);
+
+        let tokens = [3u32, 11, 7, 19, 25, 4, 15, 29];
+        let mut ref_logits = Vec::new();
+        for (pos, &tok) in tokens.iter().enumerate() {
+            ref_logits = ref_sess.step_token_logits(tok, pos).unwrap();
+        }
+
+        // 1. Single-pass GPU hidden tap (skip_lm_head) projected through lm_head must match step_token_logits
+        let hidden = fast_sess.prefill_final_norm_hidden(&tokens, 0).unwrap();
+        assert_eq!(hidden.len(), model.spec.hidden_dim);
+        assert!(hidden.iter().all(|v| v.is_finite()));
+        let h_dim = model.spec.hidden_dim;
+        let vocab = model.spec.vocab_size;
+        let mut proj_logits = vec![0.0_f32; vocab];
+        for v in 0..vocab {
+            let mut dot = 0.0_f32;
+            for j in 0..h_dim {
+                dot += hidden[j] * model.lm_head_w[j * vocab + v];
+            }
+            proj_logits[v] = dot;
+        }
+        let h_diff = max_abs_diff(&ref_logits, &proj_logits);
+        assert!(
+            h_diff < 3e-2,
+            "prefill_final_norm_hidden projected logits diverged: max_abs_diff={h_diff}"
+        );
+
+        // 2. GPU score_sequence_logprob must match sequential log-softmax across response positions
+        let start_pos = 3;
+        ref_sess.reset_kv();
+        let mut expected_lp = 0.0_f64;
+        for pos in 0..(tokens.len() - 1) {
+            let logits = ref_sess.step_token_logits(tokens[pos], pos).unwrap();
+            if pos >= start_pos {
+                let tgt = tokens[pos + 1] as usize;
+                let max_l = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                let sum_e: f64 = logits
+                    .iter()
+                    .map(|&v| (f64::from(v) - f64::from(max_l)).exp())
+                    .sum();
+                expected_lp += f64::from(logits[tgt]) - (f64::from(max_l) + sum_e.ln());
+            }
+        }
+        let gpu_lp = fast_sess
+            .score_sequence_logprob(&tokens, start_pos)
+            .unwrap();
+        assert!(
+            (gpu_lp - expected_lp).abs() < 5e-2,
+            "score_sequence_logprob mismatch: gpu={gpu_lp} expected={expected_lp}"
         );
     }
 }

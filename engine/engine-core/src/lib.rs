@@ -74,6 +74,64 @@ impl TensvodeEngine {
         self.runtime.has_resident_session()
     }
 
+    /// Extracts the last-token `final_norm` hidden vector in a single forward pass (`skip_lm_head`),
+    /// preferring the GPU-resident CUDA/Metal session (`used_resident_gpu == true`) with zero host
+    /// CPU redecode fallback whenever a resident session is mounted.
+    pub fn extract_final_norm_hidden_single_pass(
+        &self,
+        raw_payload: &[u8],
+    ) -> CoreResult<(Vec<f32>, bool)> {
+        let enc = self.runtime.tokenizer().encode_bytes(raw_payload, None)?;
+        if enc.tokens.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "empty input to extract_final_norm_hidden_single_pass",
+            ));
+        }
+        if let Some(gpu_hidden) = self.runtime.try_resident_final_norm_hidden(&enc.tokens)? {
+            return Ok((gpu_hidden, true));
+        }
+        let h_dim = self.model_config().hidden_dim.max(1);
+        let spec = LayerTapSpec {
+            capture_final_norm: true,
+            capture_layers: Vec::new(),
+            max_capture_floats: enc.tokens.len().saturating_mul(h_dim).max(h_dim),
+        };
+        let base = MaterializedModelState::empty(
+            self.model_config().num_gqa_layers,
+            self.model_config().num_recurrent_layers,
+            self.model_config().hidden_dim,
+        );
+        let mut buf = HiddenTapBuffer::default();
+        let mut ctx = ExecutionContext::eager();
+        let _ = self.runtime.model().forward_causal_staged(
+            &enc.tokens,
+            &base,
+            Some((&spec, &mut buf)),
+            self.runtime.backend().as_ref(),
+            &mut ctx,
+        )?;
+        let full = buf
+            .final_norm_hidden
+            .ok_or(CoreError::InvalidLayout("missing final_norm_hidden"))?;
+        let last = if full.len() >= h_dim {
+            full[full.len() - h_dim..].to_vec()
+        } else {
+            full
+        };
+        Ok((last, false))
+    }
+
+    /// Evaluates summed response token log-probability directly on the resident GPU session
+    /// when available (`Ok(None)` on CPU-only runtimes).
+    pub fn try_resident_score_sequence_logprob(
+        &self,
+        token_ids: &[u32],
+        response_start_pos: usize,
+    ) -> CoreResult<Option<f64>> {
+        self.runtime
+            .try_resident_score_sequence_logprob(token_ids, response_start_pos)
+    }
+
     pub fn generate(&self, req: &GenerateRequest) -> CoreResult<GenerateResponse> {
         let cancel = CancellationToken::new();
         self.runtime.generate_streaming(req, &cancel, |_| Ok(()))
@@ -144,6 +202,18 @@ impl TensvodeEngine {
             return Err(CoreError::ResourceExhausted(
                 "EvalInspectionApi max_capture_floats quota exceeded",
             ));
+        }
+        // Fast single-pass GPU-resident path when only final_norm hidden state is requested:
+        // completely eliminates single-threaded CPU forward & LM-head GEMV.
+        if spec.capture_layers.is_empty()
+            && spec.capture_final_norm
+            && let Some(gpu_last_hidden) =
+                self.runtime.try_resident_final_norm_hidden(&enc.tokens)?
+        {
+            return Ok(HiddenTapBuffer {
+                final_norm_hidden: Some(gpu_last_hidden),
+                ..HiddenTapBuffer::default()
+            });
         }
         let base = MaterializedModelState::empty(
             self.model_config().num_gqa_layers,

@@ -306,6 +306,87 @@ impl DynamicCublas {
         }
         Ok(())
     }
+
+    /// Executes general row-major FP32 GEMM via `cublasGemmEx`:
+    /// `C[m, n] = alpha * op(A)[m, k] * op(B)[k, n] + beta * C[m, n]`.
+    ///
+    /// Uses column-major transpose identity `C^T[n, m] = alpha * op(B)^T[n, k] * op(A)^T[k, m] + beta * C^T[n, m]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_f32_rowmajor(
+        &self,
+        handle: usize,
+        trans_a: bool,
+        trans_b: bool,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        d_a: u64,
+        d_b: u64,
+        beta: f32,
+        d_c: u64,
+    ) -> CoreResult<()> {
+        let op_b_col = if trans_b { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let op_a_col = if trans_a { CUBLAS_OP_T } else { CUBLAS_OP_N };
+        let ld_b_col = if trans_b { k } else { n };
+        let ld_a_col = if trans_a { m } else { k };
+        // SAFETY: Device pointers are live FP32 GPU buffers matching row-major shapes.
+        let mut rc = unsafe {
+            (self.cublas_gemm_ex)(
+                handle,
+                op_b_col,
+                op_a_col,
+                n as c_int,
+                m as c_int,
+                k as c_int,
+                (&raw const alpha).cast(),
+                d_b as *const c_void,
+                CUDA_R_32F,
+                ld_b_col as c_int,
+                d_a as *const c_void,
+                CUDA_R_32F,
+                ld_a_col as c_int,
+                (&raw const beta).cast(),
+                d_c as *mut c_void,
+                CUDA_R_32F,
+                n as c_int,
+                CUBLAS_COMPUTE_32F,
+                CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            )
+        };
+        if rc != CUBLAS_STATUS_SUCCESS {
+            rc = unsafe {
+                (self.cublas_gemm_ex)(
+                    handle,
+                    op_b_col,
+                    op_a_col,
+                    n as c_int,
+                    m as c_int,
+                    k as c_int,
+                    (&raw const alpha).cast(),
+                    d_b as *const c_void,
+                    CUDA_R_32F,
+                    ld_b_col as c_int,
+                    d_a as *const c_void,
+                    CUDA_R_32F,
+                    ld_a_col as c_int,
+                    (&raw const beta).cast(),
+                    d_c as *mut c_void,
+                    CUDA_R_32F,
+                    n as c_int,
+                    CUDA_R_32F,
+                    CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                )
+            };
+        }
+        if rc != CUBLAS_STATUS_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cublasGemmEx FP32 GEMM failed",
+            });
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

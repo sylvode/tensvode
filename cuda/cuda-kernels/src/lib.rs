@@ -32,6 +32,7 @@ pub mod cuda_inkling2_tap;
 #[allow(clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_quant_fa;
 pub mod cuda_quant_provider;
+pub mod cuda_quant_qat;
 #[allow(
     clippy::manual_is_multiple_of,
     clippy::chunks_exact_to_as_chunks,
@@ -79,21 +80,21 @@ pub use cuda_device_receipt::{
     StagedAllocationGuard, StagedDeviceAllocEntry, compute_cuda_layer_diff,
     precision_supported_on_sm, verify_cuda_receipt_authentic,
 };
-pub use cuda_ds41::{
-    CUDA_DS41_BATCH_SOURCE, CUDA_DS41_CONTEXT_BASELINE_1M, CUDA_DS41_DEFAULT_LAYERS,
-    CUDA_DS41_INITIAL_KV_CAPACITY, CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef,
-    CudaDs41GraphCache, CudaDs41GraphInvalidationReason, CudaDs41GraphKey, CudaDs41GraphOps,
-    CudaDs41GraphStats, CudaDs41LinearRef, CudaDs41LiveSingleStreamSession,
-    CudaDs41MultiGpuRuntime, CudaDs41RuntimeInfo, CudaDs41SharedExpertRef,
-    CudaDs41SingleStreamConfig, CudaDs41SingleStreamPipe, LiveCudaDriverGraphOps,
-    cuda_ds41_active_summary, global_cuda_ds41_runtime,
-};
 pub use cuda_ds_quant_src::{
     CUDA_DS_IH4_SWAR_GEMV_SOURCE, CUDA_DS_PAIR_GEMV_SOURCE, CUDA_GGML_NVFP4_G64_GEMV_SOURCE,
     CUDA_IQ2_S_GEMV_SOURCE, CUDA_MXFP4_UE8M0_GEMV_SOURCE, CUDA_SM70_W4A16_DP4A_SOURCE,
     CUDA_SM80_BF16_TC_SOURCE, DsQuantCudaKernelSpec, compile_ds_quant_cuda_kernel_nvrtc,
     ds_quant_cuda_catalog, find_ds_quant_cuda_kernel, verify_cuda_ih4_zero_shared_lut,
     verify_cuda_nvrtc_header_free, verify_cuda_pair_u16_index, verify_cuda_sm70_source_purity,
+};
+pub use cuda_ds41::{
+    CUDA_DS41_BATCH_SOURCE, CUDA_DS41_CONTEXT_BASELINE_1M, CUDA_DS41_DEFAULT_LAYERS,
+    CUDA_DS41_INITIAL_KV_CAPACITY, CUDA_DS41_MAX_BATCH, CudaDs41DedupExpertRef, CudaDs41GraphCache,
+    CudaDs41GraphInvalidationReason, CudaDs41GraphKey, CudaDs41GraphOps, CudaDs41GraphStats,
+    CudaDs41LinearRef, CudaDs41LiveSingleStreamSession, CudaDs41MultiGpuRuntime,
+    CudaDs41RuntimeInfo, CudaDs41SharedExpertRef, CudaDs41SingleStreamConfig,
+    CudaDs41SingleStreamPipe, LiveCudaDriverGraphOps, cuda_ds41_active_summary,
+    global_cuda_ds41_runtime,
 };
 pub use cuda_gemma4::{
     CUDA_GEMMA4_MAX_PREFILL_BATCH, CudaGemma4ArchParams, CudaGemma4Config, CudaGemma4LayerUpload,
@@ -125,6 +126,7 @@ pub use cuda_quant_provider::{
     classify_cuda_pair_tier, select_cuda_quant_dispatch, validate_hopper_tma_alignment,
     validate_nvfp4_dispatch_format,
 };
+pub use cuda_quant_qat::{CUDA_QUANT_QAT_SOURCE, CudaPrimaryQatOutcome, CudaQuantQatSession};
 pub use cuda_qwen4::{
     CudaQwen4AttnUpload, CudaQwen4Config, CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload,
     CudaQwen4FullAttnUpload, CudaQwen4HcUpload, CudaQwen4LayerUpload, CudaQwen4MatrixUpload,

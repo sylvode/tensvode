@@ -767,4 +767,60 @@ extern "C" __global__ void tv_cuda_dequant_nvfp4_to_f16(
         }
     }
 }
+
+// 14. Exact per-row target log-softmax over [M, vocab_size] logits on GPU (1 block of 256 threads per row).
+// Writes out_lp[r] = logits[r, targets[r]] - logsumexp(logits[r, :]), eliminating host 151K-vocab copies.
+extern "C" __global__ void tv_cuda_row_target_logprob_f32(
+    const float* __restrict__ Logits,
+    const uint32_t* __restrict__ Targets,
+    float* __restrict__ OutLp,
+    uint32_t vocab_size)
+{
+    uint32_t row = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5u;
+
+    const float* row_ptr = Logits + (uint64_t)row * (uint64_t)vocab_size;
+
+    float local_max = -3.402823466e+38f;
+    for (uint32_t c = tid; c < vocab_size; c += blockDim.x) {
+        local_max = fmaxf(local_max, row_ptr[c]);
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, off));
+    }
+    __shared__ float sm_buf[8];
+    if (lane == 0u) sm_buf[warp_id] = local_max;
+    __syncthreads();
+    if (warp_id == 0u) {
+        float v = (lane < 8u) ? sm_buf[lane] : -3.402823466e+38f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0u) sm_buf[0] = v;
+    }
+    __syncthreads();
+    float row_max = sm_buf[0];
+
+    float local_sum = 0.0f;
+    for (uint32_t c = tid; c < vocab_size; c += blockDim.x) {
+        local_sum += expf(row_ptr[c] - row_max);
+    }
+    local_sum = tv_pf_warp_sum(local_sum);
+    if (lane == 0u) sm_buf[warp_id] = local_sum;
+    __syncthreads();
+    if (warp_id == 0u) {
+        float v = (lane < 8u) ? sm_buf[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v += __shfl_down_sync(0xFFFFFFFFu, v, off);
+        }
+        if (lane == 0u) {
+            uint32_t tgt = Targets[row];
+            float t_val = (tgt < vocab_size) ? row_ptr[tgt] : row_max;
+            float lse = row_max + logf(fmaxf(v, 1e-30f));
+            OutLp[row] = t_val - lse;
+        }
+    }
+}
 "#;

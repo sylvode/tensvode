@@ -324,9 +324,9 @@ fn le_bytes_to_f32_vec(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
-struct ResidentCudaFuncs {
+pub(crate) struct ResidentCudaFuncs {
     embed_f16: usize,
-    rmsnorm_1row: usize,
+    pub(crate) rmsnorm_1row: usize,
     add_rmsnorm_1row: usize,
     gemv_f16_bias: usize,
     gemv_swiglu_f16: usize,
@@ -380,19 +380,19 @@ pub struct CudaResidentDecodeSession {
     pub(crate) kv_capacity: usize,
     pub(crate) stream: usize,
     module: usize,
-    funcs: ResidentCudaFuncs,
+    pub(crate) funcs: ResidentCudaFuncs,
     compiler_used: String,
     vram_bytes: usize,
     allocations: Vec<u64>,
     pub(crate) d_embed: u64,
-    d_final_norm: u64,
-    d_lm_head: DeviceWeightMatrix,
+    pub(crate) d_final_norm: u64,
+    pub(crate) d_lm_head: DeviceWeightMatrix,
     pub(crate) d_inv_freqs: u64,
     pub(crate) d_zero_bias: u64,
     d_step_state: u64,
     pub(crate) layers: Vec<DeviceLayerBuffers>,
     d_hidden: u64,
-    d_normed: u64,
+    pub(crate) d_normed: u64,
     d_qkv: u64,
     d_attn_out: u64,
     d_o_out: u64,
@@ -867,7 +867,7 @@ impl CudaResidentDecodeSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn enqueue_linear(
+    pub(crate) fn enqueue_linear(
         &self,
         d_x: u64,
         w: DeviceWeightMatrix,

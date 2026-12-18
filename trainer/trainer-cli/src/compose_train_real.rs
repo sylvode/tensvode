@@ -12,12 +12,12 @@ use std::path::Path;
 use tensvode_autodiff_tape::ranking_loss_and_grad;
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
-    EvalInspectionApi, Inkling2GgufEngine, Inkling2HostTapCollector,
-    SITE_EPILOGUE_POST_MIX_NORM, load_local_model_engine,
+    Inkling2GgufEngine, Inkling2HostTapCollector, SITE_EPILOGUE_POST_MIX_NORM,
+    load_local_model_engine,
 };
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
-    NUM_JEV_DOMAIN_OBJECTIVES,
+    NUM_JEV_DOMAIN_OBJECTIVES, deterministic_action_embedding,
 };
 use tensvode_model_ir::{ArtifactIndex, ComposeFamilyId, DecisionStepRecord};
 
@@ -36,6 +36,7 @@ pub struct RealExtractionOutcome {
     pub rows: Vec<ExtractedFeatureRow>,
     pub lm_head_gemv_calls: u64,
     pub source_family: String,
+    pub extraction_backend: String,
 }
 
 /// Extracts real final-norm / `epilogue.post_mix_norm` hidden vectors for every decision step
@@ -137,6 +138,7 @@ fn extract_inkling2_features(
             split: rec.split.clone(),
             chosen_index: rec.chosen_index,
             candidate_count: rec.candidate_actions.len(),
+            candidate_actions: rec.candidate_actions.clone(),
             outcome_reward: rec.outcome_reward,
             hidden,
             next_state_id: rec.next_state_id.clone(),
@@ -148,6 +150,7 @@ fn extract_inkling2_features(
         rows,
         lm_head_gemv_calls: 0,
         source_family: idx.family_hint.as_str().to_string(),
+        extraction_backend: "inkling2_host_tap".to_string(),
     })
 }
 
@@ -162,29 +165,34 @@ fn extract_hf_eval_api_features(
             "loaded HF engine hidden_dim disagrees with ArtifactIndex",
         ));
     }
-    // Generous capture quota for real prompts (no 64-byte Tier0 cap).
-    let max_capture_bytes = 64 * 1024 * 1024;
-    let inspector = EvalInspectionApi::new(&engine, Vec::new(), max_capture_bytes)?;
+    let require_gpu = matches!(
+        std::env::var("TV_COMPOSE_REQUIRE_GPU")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    );
     let mut rows = Vec::with_capacity(steps.len());
+    let mut gpu_rows = 0_usize;
     for rec in steps {
         if rec.prompt_text.is_empty() {
             return Err(CoreError::Config("prompt_text must be non-empty"));
         }
-        let taps = inspector.capture_activations(rec.prompt_text.as_bytes(), &[], true)?;
-        let full_h = taps
-            .final_norm_hidden
-            .ok_or(CoreError::InvalidLayout(
-                "EvalInspectionApi did not return final_norm_hidden",
-            ))?;
-        if full_h.len() < h_dim || !full_h.len().is_multiple_of(h_dim) {
-            return Err(CoreError::InvalidLayout(
-                "EvalInspectionApi final_norm_hidden shape is not a multiple of hidden_dim",
+        // Single-pass GPU-resident extraction (cuBLAS CUDA / Metal prefill + final_norm,
+        // zero LM-head GEMV and zero single-threaded CPU fallback when GPU resident is active).
+        let (last_h, used_gpu) =
+            engine.extract_final_norm_hidden_single_pass(rec.prompt_text.as_bytes())?;
+        if used_gpu {
+            gpu_rows += 1;
+        } else if require_gpu {
+            return Err(CoreError::Unsupported(
+                "TV_COMPOSE_REQUIRE_GPU=1 set but resident GPU hidden extraction was unavailable",
             ));
         }
-        let last_h = full_h[full_h.len() - h_dim..].to_vec();
-        if !last_h.iter().all(|v| v.is_finite()) {
+        if last_h.len() != h_dim || !last_h.iter().all(|v| v.is_finite()) {
             return Err(CoreError::NumericalFault(
-                "extracted final_norm_hidden contains non-finite values",
+                "extracted final_norm_hidden has invalid length or non-finite values",
             ));
         }
         rows.push(ExtractedFeatureRow {
@@ -193,17 +201,24 @@ fn extract_hf_eval_api_features(
             split: rec.split.clone(),
             chosen_index: rec.chosen_index,
             candidate_count: rec.candidate_actions.len(),
+            candidate_actions: rec.candidate_actions.clone(),
             outcome_reward: rec.outcome_reward,
             hidden: last_h,
             next_state_id: rec.next_state_id.clone(),
             next_hidden: None,
         });
     }
+    let extraction_backend = if gpu_rows == steps.len() {
+        format!("{}-resident", engine.backend_arch_tag())
+    } else {
+        "cpu".to_string()
+    };
     Ok(RealExtractionOutcome {
         hidden_dim: h_dim,
         rows,
         lm_head_gemv_calls: 0,
         source_family: idx.family_hint.as_str().to_string(),
+        extraction_backend,
     })
 }
 
@@ -226,18 +241,42 @@ pub fn train_jev_mor_v2_head(
         })
         .collect();
 
+    let build_row_candidates = |row: &ExtractedFeatureRow| -> Vec<Vec<f32>> {
+        if row.candidate_actions.len() == row.candidate_count && !row.candidate_actions.is_empty() {
+            row.candidate_actions
+                .iter()
+                .map(|lbl| deterministic_action_embedding(lbl, action_dim))
+                .collect()
+        } else {
+            cand_basis[..row.candidate_count].to_vec()
+        }
+    };
+    let train_cands: Vec<Vec<Vec<f32>>> =
+        train_rows.iter().map(|r| build_row_candidates(r)).collect();
+
     let inv_n = 1.0_f32 / (train_rows.len().max(1) as f32);
     let mut loss_start = 0.0_f32;
     let mut loss_end = 0.0_f32;
 
     for step in 0..steps_n {
         let mut step_loss = 0.0_f32;
-        for row in train_rows {
-            let (raw, dom_scores) =
-                head.score_candidates_raw(&row.hidden, &cand_basis[..row.candidate_count])?;
+        for (row, row_cands) in train_rows.iter().zip(train_cands.iter()) {
+            let (raw, dom_scores) = head.score_candidates_raw(&row.hidden, row_cands)?;
             let gate = dom_scores.router_weights;
             let (loss, d_scores) = ranking_loss_and_grad(raw.as_slice(), row.chosen_index)?;
             step_loss += loss;
+
+            // Exact gradient wrt mixed query vector: d_q[a] = sum_c d_scores[c] * cand_embeds[c][a].
+            // Reduces identically to d_scores[a] when cand_embeds is one-hot, and aligns 1:1 with
+            // `POST /v1/decisions` `deterministic_action_embedding(label, action_dim)` when labels
+            // are present.
+            let mut d_q = vec![0.0_f32; action_dim];
+            for (c, &d_s) in d_scores.iter().enumerate() {
+                let cv = &row_cands[c];
+                for a in 0..action_dim {
+                    d_q[a] += d_s * cv[a];
+                }
+            }
 
             // Update each MoR expert weighted by its router gate g_e, and steer router gate toward
             // experts aligned with the positive reward direction.
@@ -246,17 +285,17 @@ pub fn train_jev_mor_v2_head(
             for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
                 let g_e = gate[e];
                 let mut e_dot = 0.0_f32;
-                for (c, &d_s) in d_scores.iter().enumerate() {
-                    let b_idx = e * action_dim + c;
-                    let w_off = e * expert_stride + c * hidden_dim;
-                    // Compute current expert score contribution for router gradient
-                    let mut q_ec = head.expert_bias[b_idx];
+                for (a, &dq_a) in d_q.iter().enumerate() {
+                    let b_idx = e * action_dim + a;
+                    let w_off = e * expert_stride + a * hidden_dim;
+                    // Compute current expert query coordinate for router gradient
+                    let mut q_ea = head.expert_bias[b_idx];
                     for (j, &h_j) in row.hidden.iter().enumerate() {
-                        q_ec += head.expert_proj[w_off + j] * h_j;
+                        q_ea += head.expert_proj[w_off + j] * h_j;
                     }
-                    e_dot += d_s * q_ec;
+                    e_dot += dq_a * q_ea;
 
-                    let step_g = lr * g_e * d_s * inv_n;
+                    let step_g = lr * g_e * dq_a * inv_n;
                     head.expert_bias[b_idx] -= step_g;
                     for (j, &h_j) in row.hidden.iter().enumerate() {
                         head.expert_proj[w_off + j] -= step_g * h_j;
@@ -322,11 +361,22 @@ pub fn train_jev_mor_v2_head(
     } else {
         let mut correct = 0_usize;
         for row in val_rows {
-            let req = BoundedDecisionRequest {
-                candidate_embeddings: cand_basis[..row.candidate_count].to_vec(),
-                candidate_labels: Vec::new(),
-                act_min_confidence: Some(0.35),
-                escalate_threshold: Some(0.5),
+            let req = if row.candidate_actions.len() == row.candidate_count
+                && !row.candidate_actions.is_empty()
+            {
+                BoundedDecisionRequest {
+                    candidate_embeddings: Vec::new(),
+                    candidate_labels: row.candidate_actions.clone(),
+                    act_min_confidence: Some(0.35),
+                    escalate_threshold: Some(0.5),
+                }
+            } else {
+                BoundedDecisionRequest {
+                    candidate_embeddings: cand_basis[..row.candidate_count].to_vec(),
+                    candidate_labels: Vec::new(),
+                    act_min_confidence: Some(0.35),
+                    escalate_threshold: Some(0.5),
+                }
             };
             let dec = head.prejudge_bounded(&row.hidden, &req)?;
             if dec.best_index == row.chosen_index {
@@ -412,20 +462,38 @@ mod tests {
             ("lm_head.weight".into(), vec![260, 16]),
             ("model.norm.weight".into(), vec![16]),
             ("model.layers.0.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.0.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.0.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.0.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.0.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.0.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.0.mlp.down_proj.weight".into(), vec![16, 32]),
             ("model.layers.1.input_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.post_attention_layernorm.weight".into(), vec![16]),
-            ("model.layers.1.self_attn.q_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.post_attention_layernorm.weight".into(),
+                vec![16],
+            ),
+            (
+                "model.layers.1.self_attn.q_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.self_attn.k_proj.weight".into(), vec![8, 16]),
             ("model.layers.1.self_attn.v_proj.weight".into(), vec![8, 16]),
-            ("model.layers.1.self_attn.o_proj.weight".into(), vec![16, 16]),
+            (
+                "model.layers.1.self_attn.o_proj.weight".into(),
+                vec![16, 16],
+            ),
             ("model.layers.1.mlp.up_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.gate_proj.weight".into(), vec![32, 16]),
             ("model.layers.1.mlp.down_proj.weight".into(), vec![16, 32]),
@@ -508,9 +576,20 @@ mod tests {
         ])
         .unwrap();
         let ext_doc = parse_json_doc(&ext_json).unwrap();
-        assert_eq!(ext_doc.get("fixture_only").and_then(DocValue::as_bool), Some(false));
-        assert_eq!(ext_doc.get("rows_extracted").and_then(DocValue::as_usize), Some(3));
-        assert_eq!(ext_doc.get("lm_head_gemv_calls").and_then(DocValue::as_usize), Some(0));
+        assert_eq!(
+            ext_doc.get("fixture_only").and_then(DocValue::as_bool),
+            Some(false)
+        );
+        assert_eq!(
+            ext_doc.get("rows_extracted").and_then(DocValue::as_usize),
+            Some(3)
+        );
+        assert_eq!(
+            ext_doc
+                .get("lm_head_gemv_calls")
+                .and_then(DocValue::as_usize),
+            Some(0)
+        );
 
         // 2. Train JevMoRDecisionHead (v2) + export HF readout.safetensors
         let train_json = execute_tv_train_compose(&[
@@ -530,7 +609,10 @@ mod tests {
         ])
         .unwrap();
         let train_doc = parse_json_doc(&train_json).unwrap();
-        assert_eq!(train_doc.get("fixture_only").and_then(DocValue::as_bool), Some(false));
+        assert_eq!(
+            train_doc.get("fixture_only").and_then(DocValue::as_bool),
+            Some(false)
+        );
         assert_eq!(
             train_doc.get("head_schema").and_then(DocValue::as_str),
             Some(TV_COMPOSE_JEV_SCHEMA_V2)
@@ -622,5 +704,78 @@ mod tests {
         assert!(t0_exp_err.is_err(), "tier0 export must remain fail-closed");
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn jev_mor_label_aligned_training_grounds_desktop_mobile_and_bounded_queries() {
+        use super::{BoundedDecisionRequest, ExtractedFeatureRow, train_jev_mor_v2_head};
+        let rows = vec![
+            ExtractedFeatureRow {
+                step_id: "d1".into(),
+                episode_id: "ep_d1".into(),
+                split: "train".into(),
+                chosen_index: 0,
+                candidate_count: 2,
+                candidate_actions: vec!["click:btn_save".into(), "click:btn_delete".into()],
+                outcome_reward: 1.0,
+                hidden: vec![1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0],
+                next_state_id: None,
+                next_hidden: None,
+            },
+            ExtractedFeatureRow {
+                step_id: "m1".into(),
+                episode_id: "ep_m1".into(),
+                split: "train".into(),
+                chosen_index: 0,
+                candidate_count: 2,
+                candidate_actions: vec!["tap:btn_send".into(), "tap:btn_cancel".into()],
+                outcome_reward: 1.0,
+                hidden: vec![0.0, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0, 0.0],
+                next_state_id: None,
+                next_hidden: None,
+            },
+            ExtractedFeatureRow {
+                step_id: "r1".into(),
+                episode_id: "ep_r1".into(),
+                split: "train".into(),
+                chosen_index: 0,
+                candidate_count: 2,
+                candidate_actions: vec!["risky".into(), "safe".into()],
+                outcome_reward: 0.05,
+                hidden: vec![0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.2, 0.0],
+                next_state_id: None,
+                next_hidden: None,
+            },
+            ExtractedFeatureRow {
+                step_id: "a1".into(),
+                episode_id: "ep_a1".into(),
+                split: "train".into(),
+                chosen_index: 1,
+                candidate_count: 2,
+                candidate_actions: vec!["act".into(), "abstain".into()],
+                outcome_reward: 0.1,
+                hidden: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.2],
+                next_state_id: None,
+                next_hidden: None,
+            },
+        ];
+        let refs: Vec<&ExtractedFeatureRow> = rows.iter().collect();
+        let (head, ls, le, ev) = train_jev_mor_v2_head(8, 16, &refs, &refs, 120, 0.15).unwrap();
+        assert!(le < ls, "loss must decrease: {ls} -> {le}");
+        assert_eq!(ev, Some(1.0), "all 4 label-grounded probes must hit 100%");
+        for row in &rows {
+            let dec = head
+                .prejudge_bounded(
+                    &row.hidden,
+                    &BoundedDecisionRequest {
+                        candidate_embeddings: Vec::new(),
+                        candidate_labels: row.candidate_actions.clone(),
+                        act_min_confidence: Some(0.5),
+                        escalate_threshold: Some(0.5),
+                    },
+                )
+                .unwrap();
+            assert_eq!(dec.best_index, row.chosen_index, "step={}", row.step_id);
+        }
     }
 }

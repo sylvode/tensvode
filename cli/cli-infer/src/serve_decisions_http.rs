@@ -20,9 +20,7 @@ use tensvode_model_head::{
 use tensvode_model_ir::sha256_hex;
 use tensvode_server_stream::StateTickOutcome;
 
-use super::{
-    ServeBackend, ServerState, write_http_response, write_json_error, write_json_string,
-};
+use super::{ServeBackend, ServerState, write_http_response, write_json_error, write_json_string};
 
 const DEFAULT_JEV_HIDDEN_DIM: usize = 16;
 const DEFAULT_JEV_ACTION_DIM: usize = 8;
@@ -188,7 +186,8 @@ impl LiveDecisionRuntime {
         } else {
             format!("{partial_text}\n[AX]{ax_delta}")
         };
-        let hidden = extract_single_pass_hidden(backend, &combined_prompt, self.head.hidden_dim);
+        let (hidden, gpu_resident_hidden) =
+            extract_single_pass_hidden(backend, &combined_prompt, self.head.hidden_dim);
         let req = BoundedDecisionRequest {
             candidate_embeddings: Vec::new(),
             candidate_labels: candidates.clone(),
@@ -211,6 +210,7 @@ impl LiveDecisionRuntime {
             "applied_temperature": dec.applied_temperature,
             "domain_scores": domain_scores_to_json(&dec.domain_scores),
             "query_scores": query_scores_to_json(&dec.query_scores),
+            "gpu_resident_hidden": gpu_resident_hidden,
             "decision_ms": decision_ms,
         })
         .to_string();
@@ -270,10 +270,8 @@ fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
         head.router_bias[e] = if e == 0 { 0.25 } else { 0.05 * (e as f32) };
         head.domain_bias[e] = 0.65;
         for j in 0..h_dim {
-            head.router_weight[e * h_dim + j] =
-                (((e * 17 + j * 13 + 3) % 19) as f32 - 9.0) * 0.04;
-            head.domain_weight[e * h_dim + j] =
-                (((e * 11 + j * 7 + 5) % 17) as f32 - 8.0) * 0.06;
+            head.router_weight[e * h_dim + j] = (((e * 17 + j * 13 + 3) % 19) as f32 - 9.0) * 0.04;
+            head.domain_weight[e * h_dim + j] = (((e * 11 + j * 7 + 5) % 17) as f32 - 8.0) * 0.06;
         }
         let stride = a_dim * h_dim;
         for a in 0..a_dim {
@@ -295,8 +293,7 @@ fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
             _ => -0.6, // escalate_loops (reflex default unless signal warrants escalation)
         };
         for j in 0..h_dim {
-            head.query_weight[q * h_dim + j] =
-                (((q * 19 + j * 5 + 1) % 15) as f32 - 7.0) * 0.05;
+            head.query_weight[q * h_dim + j] = (((q * 19 + j * 5 + 1) % 15) as f32 - 7.0) * 0.05;
         }
     }
     let sha = head
@@ -315,40 +312,31 @@ fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
 }
 
 /// Extracts a single-forward-pass hidden vector (`skip_lm_head` where supported) projected cleanly
-/// to `target_dim`.
+/// to `target_dim`, returning `(hidden, used_resident_gpu)`.
 fn extract_single_pass_hidden(
     backend: &ServeBackend,
     prompt_text: &str,
     target_dim: usize,
-) -> Vec<f32> {
-    let raw_hidden: Option<Vec<f32>> = match backend {
+) -> (Vec<f32>, bool) {
+    let extracted: Option<(Vec<f32>, bool)> = match backend {
         ServeBackend::Tier0(engine) => {
             let input_bytes = if prompt_text.is_empty() {
                 b" ".as_slice()
             } else {
                 prompt_text.as_bytes()
             };
-            EvalInspectionApi::new(engine.as_ref(), Vec::new(), 16 * 1024 * 1024)
+            engine
+                .extract_final_norm_hidden_single_pass(input_bytes)
                 .ok()
-                .and_then(|api| api.capture_activations(input_bytes, &[], true).ok())
-                .and_then(|taps| taps.final_norm_hidden)
-                .map(|full| {
-                    let h = engine.model_config().hidden_dim.max(1);
-                    if full.len() >= h {
-                        full[full.len() - h..].to_vec()
-                    } else {
-                        full
-                    }
-                })
         }
         _ => None,
     };
 
-    if let Some(h) = raw_hidden
+    if let Some((h, used_gpu)) = extracted
         && !h.is_empty()
     {
         if h.len() == target_dim {
-            return h;
+            return (h, used_gpu);
         }
         // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim
         let mut proj = vec![0.0_f32; target_dim];
@@ -360,11 +348,14 @@ fn extract_single_pass_hidden(
         for v in &mut proj {
             *v /= norm;
         }
-        return proj;
+        return (proj, used_gpu);
     }
 
     // Fallback deterministic feature embedding for non-host-tappable / mock backends
-    deterministic_action_embedding(prompt_text, target_dim)
+    (
+        deterministic_action_embedding(prompt_text, target_dim),
+        false,
+    )
 }
 
 fn domain_scores_to_json(d: &tensvode_model_head::DomainScores) -> Value {
@@ -498,7 +489,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         .map(|v| v as f32);
 
     let snap = state.active_payload();
-    let hidden =
+    let (hidden, gpu_resident_hidden) =
         extract_single_pass_hidden(&snap.backend, &prompt_text, state.decisions.head.hidden_dim);
     let labels_for_resp = candidate_labels.clone();
     let req = BoundedDecisionRequest {
@@ -540,6 +531,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
                 "applied_temperature": dec.applied_temperature,
                 "domain_scores": domain_scores_to_json(&dec.domain_scores),
                 "query_scores": query_scores_to_json(&dec.query_scores),
+                "gpu_resident_hidden": gpu_resident_hidden,
                 "decision_ms": decision_ms,
             });
             if let Some(map) = resp_obj.as_object_mut() {
@@ -715,12 +707,7 @@ fn exact_tier0_first_token_top_k(
         }
         logits.push(dot);
     }
-    let lse = max_l
-        + logits
-            .iter()
-            .map(|&x| (x - max_l).exp())
-            .sum::<f64>()
-            .ln();
+    let lse = max_l + logits.iter().map(|&x| (x - max_l).exp()).sum::<f64>().ln();
 
     let mut ranked: Vec<(usize, f64)> = logits
         .iter()
@@ -852,7 +839,10 @@ mod tests {
             .unwrap()
             .parse::<u16>()
             .unwrap();
-        let body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string();
+        let body = resp
+            .split_once("\r\n\r\n")
+            .map_or("", |(_, b)| b)
+            .to_string();
         (status, body)
     }
 
@@ -891,7 +881,11 @@ mod tests {
         assert_eq!(st, 200);
         let h_json: Value = serde_json::from_str(&health_body).unwrap();
         assert!(h_json.get("compose_graph_sha256").is_some());
-        assert!(h_json["jev_head_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(
+            h_json["jev_head_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
         assert!(h_json.get("quant_codec").is_some());
         assert!(h_json.get("abliteration_patch_sha256").is_some());
         assert!(h_json["base_sha256"].as_str().is_some());
@@ -905,7 +899,11 @@ mod tests {
         let m_json: Value = serde_json::from_str(&models_body).unwrap();
         let m0 = &m_json["data"][0];
         assert!(m0.get("compose_graph_sha256").is_some());
-        assert!(m0["jev_head_sha256"].as_str().is_some_and(|s| s.len() == 64));
+        assert!(
+            m0["jev_head_sha256"]
+                .as_str()
+                .is_some_and(|s| s.len() == 64)
+        );
         assert!(m0.get("quant_codec").is_some());
         assert!(m0.get("abliteration_patch_sha256").is_some());
 
@@ -962,7 +960,10 @@ mod tests {
             ),
         );
         assert_eq!(st, 200, "{sse_body}");
-        assert!(sse_body.contains("\"logprobs\":{\"content\":["), "{sse_body}");
+        assert!(
+            sse_body.contains("\"logprobs\":{\"content\":["),
+            "{sse_body}"
+        );
         assert!(sse_body.contains("data: [DONE]"), "{sse_body}");
 
         // 6. Raw binary TCP (`tv-tcp/v1`): backward-compat `SessionInit` + `TextInputDelta` AND
@@ -1035,7 +1036,10 @@ mod tests {
                 break;
             }
         }
-        assert!(saw_end, "expected backward-compatible TextOutputDelta END_OF_TURN");
+        assert!(
+            saw_end,
+            "expected backward-compatible TextOutputDelta END_OF_TURN"
+        );
 
         let close = WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 4, 400, "").unwrap();
         write_wire_frame(&mut tcp, &close).unwrap();
@@ -1100,7 +1104,11 @@ mod tests {
             .as_object()
             .expect("expected choices[0].logprobs.top_logprobs[0] object map");
         assert_eq!(top_map.len(), 4);
-        assert!(top_map.values().all(|v| v.as_f64().is_some_and(|x| x <= 0.0)));
+        assert!(
+            top_map
+                .values()
+                .all(|v| v.as_f64().is_some_and(|x| x <= 0.0))
+        );
 
         assert_eq!(srv.join().unwrap(), 2);
     }

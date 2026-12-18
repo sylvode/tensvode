@@ -118,6 +118,28 @@ pub trait ResidentDecodeSession: Send {
         }
         Ok(())
     }
+
+    /// Runs a single-pass resident forward pass over `token_ids` starting at `start_pos` while
+    /// skipping the LM-head projection, applies `final_norm` on device to the last token, and
+    /// returns ONLY the `[hidden_dim]` FP32 hidden vector (`Ok(None)` if unsupported).
+    fn prefill_final_norm_hidden(
+        &mut self,
+        _token_ids: &[u32],
+        _start_pos: usize,
+    ) -> CoreResult<Option<Vec<f32>>> {
+        Ok(None)
+    }
+
+    /// Evaluates the exact summed target token log-probability for positions
+    /// `response_start_pos .. (token_ids.len() - 1)` directly on device (GPU prefill +
+    /// device LM-head matmul + device log-softmax, zero CPU vocab fallback).
+    fn score_sequence_logprob(
+        &mut self,
+        _token_ids: &[u32],
+        _response_start_pos: usize,
+    ) -> CoreResult<Option<f64>> {
+        Ok(None)
+    }
 }
 
 /// Unified hardware backend trait implemented by `cpu-core`, `metal-core`, `cuda-core`, and reserved stubs.

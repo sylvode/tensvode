@@ -46,7 +46,6 @@ pub use tensvode_cuda_kernels::{
     CudaGemma4QuantMatrixUpload, CudaGgufLayerRef as CudaCoreGgufLayerRef,
     CudaGgufMatrixRef as CudaCoreGgufMatrixRef, CudaGgufResidentSpec as CudaCoreGgufResidentSpec,
     CudaGgufSlabExecutor, CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload,
-    LiveCudaDriverGraphOps,
     CudaInkling2LayerUpload, CudaInkling2LoopLayerUpload, CudaQuantMode, CudaQwen4AttnUpload,
     CudaQwen4Config, CudaQwen4DeltaNetUpload, CudaQwen4ExpertSlabUpload, CudaQwen4FullAttnUpload,
     CudaQwen4HcUpload, CudaQwen4LayerUpload, CudaQwen4MatrixUpload, CudaQwen4ModelUpload,
@@ -55,11 +54,11 @@ pub use tensvode_cuda_kernels::{
     CudaQwen35LayerUpload, CudaQwen35MatrixUpload, CudaQwen35ModelUpload, CudaQwen35PrefixSnapshot,
     CudaResidentGemma4Session, CudaResidentInkling2Session, CudaResidentQwen4Session,
     CudaResidentQwen35Session, CudaTrainBackwardSession, CudaTrainPrecision, CudaTrainQloraExt,
-    DEFAULT_CUDA_QWEN35_INITIAL_KV_TOKENS, PackedQuantizedTensorPlan, Sm90Sm100KernelCatalog,
-    Sm90Sm100KernelSpec, SmTensorCoreTier, TC_KV_CONTEXT_BASELINE_1M, TcGemmParityReport,
-    TensorCoreDispatchPlan, compute_cuda_gemma4_inv_freqs_f32, cuda_ds41_active_summary,
-    f32_to_bf16_bits, f32_to_f16_bits, ggml_cuda_block_layout, global_cuda_ds41_runtime,
-    initial_gemma4_global_kv_cap, initial_qwen35_cuda_kv_capacity,
+    DEFAULT_CUDA_QWEN35_INITIAL_KV_TOKENS, LiveCudaDriverGraphOps, PackedQuantizedTensorPlan,
+    Sm90Sm100KernelCatalog, Sm90Sm100KernelSpec, SmTensorCoreTier, TC_KV_CONTEXT_BASELINE_1M,
+    TcGemmParityReport, TensorCoreDispatchPlan, compute_cuda_gemma4_inv_freqs_f32,
+    cuda_ds41_active_summary, f32_to_bf16_bits, f32_to_f16_bits, ggml_cuda_block_layout,
+    global_cuda_ds41_runtime, initial_gemma4_global_kv_cap, initial_qwen35_cuda_kv_capacity,
     next_growing_qwen35_cuda_kv_capacity, pack_weight_for_sm_dispatch, qwen4_cuda_block_layout,
     qwen35_cuda_block_layout, select_tensor_core_tier, validate_cuda_gemma4_upload,
     validate_cuda_qwen35_upload, validate_guarded_cuda_source_for_sm, validate_tc_dispatch_for_sm,
@@ -67,9 +66,9 @@ pub use tensvode_cuda_kernels::{
 };
 use tensvode_cuda_kernels::{
     CudaGgufLayerRef, CudaGgufMatrixRef, CudaGgufResidentSession, CudaGgufResidentSpec,
-    CudaResidentDecodeSession, CudaResidentLayerWeightsRef, CudaResidentPrecision,
-    CudaResidentSpec, CudaResidentTpSession, PTX_TV_MATMUL_F32_NUL, PTX_TV_RMSNORM_F32_NUL,
-    select_pipeline_strategy,
+    CudaQuantQatSession, CudaResidentDecodeSession, CudaResidentLayerWeightsRef,
+    CudaResidentPrecision, CudaResidentSpec, CudaResidentTpSession, PTX_TV_MATMUL_F32_NUL,
+    PTX_TV_RMSNORM_F32_NUL, select_pipeline_strategy,
 };
 use tensvode_cuda_matmul::{cuda_splitk_matmul_f32, plan_cuda_matmul_launch};
 
@@ -153,6 +152,23 @@ impl CudaBackendHandle {
         self.driver
             .as_ref()
             .map(|d| (Arc::clone(d), self.primary_ctx))
+    }
+
+    /// Creates a real NVRTC + cuBLAS [`CudaQuantQatSession`] for GPU-resident `quant-recover`
+    /// low-rank SVD (`correction.fit.v1`) and STE LoRA-QAT (`qat.fake_quant.v1` + `qat.ste.v1`).
+    /// Fails closed when no live NVIDIA GPU is attached.
+    pub fn create_quant_qat_session(&self) -> CoreResult<CudaQuantQatSession> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available (no silent CPU fallback)",
+            ));
+        }
+        let Some(drv) = &self.driver else {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available (no silent CPU fallback)",
+            ));
+        };
+        CudaQuantQatSession::new(Arc::clone(drv), self.primary_ctx, self.profile.sm)
     }
 
     /// Creates a real NVRTC-compiled [`CudaTrainBackwardSession`] bound to the live NVIDIA GPU
@@ -540,6 +556,26 @@ impl ResidentDecodeSession for CudaResidentSessionAdapter {
 
     fn prefill_tokens(&mut self, token_ids: &[u32], start_pos: usize) -> CoreResult<()> {
         self.0.prefill_tokens(token_ids, start_pos)
+    }
+
+    fn prefill_final_norm_hidden(
+        &mut self,
+        token_ids: &[u32],
+        start_pos: usize,
+    ) -> CoreResult<Option<Vec<f32>>> {
+        self.0
+            .prefill_final_norm_hidden(token_ids, start_pos)
+            .map(Some)
+    }
+
+    fn score_sequence_logprob(
+        &mut self,
+        token_ids: &[u32],
+        response_start_pos: usize,
+    ) -> CoreResult<Option<f64>> {
+        self.0
+            .score_sequence_logprob(token_ids, response_start_pos)
+            .map(Some)
     }
 }
 

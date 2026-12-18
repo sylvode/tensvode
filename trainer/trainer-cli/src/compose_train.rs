@@ -84,6 +84,7 @@ pub struct ExtractedFeatureRow {
     pub split: String,
     pub chosen_index: usize,
     pub candidate_count: usize,
+    pub candidate_actions: Vec<String>,
     pub outcome_reward: f32,
     pub hidden: Vec<f32>,
     pub next_state_id: Option<String>,
@@ -293,6 +294,17 @@ impl FeatureSource {
                 "candidate_count".to_string(),
                 DocValue::Int(row.candidate_count as i64),
             );
+            if !row.candidate_actions.is_empty() {
+                m.insert(
+                    "candidate_actions".to_string(),
+                    DocValue::Array(
+                        row.candidate_actions
+                            .iter()
+                            .map(|s| DocValue::Str(s.clone()))
+                            .collect(),
+                    ),
+                );
+            }
             m.insert(
                 "chosen_index".to_string(),
                 DocValue::Int(row.chosen_index as i64),
@@ -386,6 +398,20 @@ impl FeatureSource {
                 None => None,
                 _ => return Err(CoreError::ArtifactCorrupted("malformed next_hidden")),
             };
+            let candidate_actions = match d.get("candidate_actions") {
+                Some(DocValue::Array(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        let s = item
+                            .as_str()
+                            .ok_or(CoreError::ArtifactCorrupted("malformed candidate_actions"))?;
+                        out.push(s.to_string());
+                    }
+                    out
+                }
+                None => Vec::new(),
+                _ => return Err(CoreError::ArtifactCorrupted("malformed candidate_actions")),
+            };
             rows.push(ExtractedFeatureRow {
                 step_id: required_string(&d, "step_id")?,
                 episode_id: required_string(&d, "episode_id")?,
@@ -398,6 +424,7 @@ impl FeatureSource {
                     .get("candidate_count")
                     .and_then(DocValue::as_usize)
                     .ok_or(CoreError::ArtifactCorrupted("missing candidate_count"))?,
+                candidate_actions,
                 outcome_reward: d
                     .get("outcome_reward")
                     .and_then(DocValue::as_f64)
@@ -478,7 +505,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
     let verified = verify_graph(&graph)?;
     let steps = FeatureSource::load_decision_steps_jsonl(Path::new(steps_path))?;
 
-    let (mut source, lm_head_gemv_calls) = if is_fixture {
+    let (mut source, lm_head_gemv_calls, extraction_backend) = if is_fixture {
         let opts = CompileOptions {
             env_snapshot: env,
             need_final_hidden: true,
@@ -530,6 +557,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
                 split: rec.split.clone(),
                 chosen_index: rec.chosen_index,
                 candidate_count: rec.candidate_actions.len(),
+                candidate_actions: rec.candidate_actions.clone(),
                 outcome_reward: rec.outcome_reward,
                 hidden: last_h,
                 next_state_id: rec.next_state_id.clone(),
@@ -546,7 +574,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             source_family: idx.family_hint.as_str().to_string(),
             rows,
         };
-        (src, calls)
+        (src, calls, "cpu_fixture".to_string())
     } else {
         let outcome = extract_real_model_features(&idx, &steps)?;
         let src = FeatureSource {
@@ -558,12 +586,16 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
             source_family: outcome.source_family,
             rows: outcome.rows,
         };
-        (src, outcome.lm_head_gemv_calls)
+        (src, outcome.lm_head_gemv_calls, outcome.extraction_backend)
     };
     source.check_rows(true)?;
     source.save_dir(Path::new(out_dir))?;
 
     let mut summary = BTreeMap::new();
+    summary.insert(
+        "extraction_backend".into(),
+        DocValue::Str(extraction_backend),
+    );
     summary.insert("fixture_only".into(), DocValue::Bool(source.fixture_only));
     summary.insert(
         "source_family".to_string(),
@@ -608,6 +640,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
 
     let mut steps_n = 20_usize;
     let mut lr = 0.05_f32;
+    let mut spec_action_dim: Option<usize> = None;
     let mut tier = TrainingTier::T1LatentHead;
     let mut backend = "cpu".to_string();
     if let Some(sp) = spec_path {
@@ -619,6 +652,9 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         }
         if let Some(v) = doc.get("lr").and_then(DocValue::as_f64) {
             lr = v as f32;
+        }
+        if let Some(ad) = doc.get("action_dim").and_then(DocValue::as_usize) {
+            spec_action_dim = Some(ad.max(2));
         }
         if let Some(b) = doc.get("backend").and_then(DocValue::as_str) {
             backend = b.to_string();
@@ -674,12 +710,13 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         return Err(CoreError::Config("no `train` split rows found in features"));
     }
 
-    let action_dim = train_rows
+    let max_cand = train_rows
         .iter()
         .map(|r| r.candidate_count)
         .max()
         .unwrap_or(2)
         .max(2);
+    let action_dim = max_cand.max(spec_action_dim.unwrap_or(max_cand));
     if val_rows.iter().any(|r| r.candidate_count > action_dim) {
         return Err(CoreError::Config(
             "validation candidate count exceeds trained action dimension",
@@ -717,7 +754,8 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
                 steps_n as u64,
             )
         } else {
-            let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
+            let mut head =
+                JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
             let mut start_step = 0_u64;
             if let Some(rk) = resume_ckpt {
                 let ckpt = ComposeTapeCheckpoint::load_verified(
