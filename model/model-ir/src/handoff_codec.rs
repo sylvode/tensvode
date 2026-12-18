@@ -713,7 +713,7 @@ impl AHandoffManifest {
                 parent_digest: teacher_digest.clone(),
                 graph_semantic_digest: teacher_digest,
                 family: "toy_sparse_swiglu".to_string(),
-                engine_version: "0.3.0".to_string(),
+                engine_version: "0.5.0".to_string(),
                 template_digest: teacher_tokenizer_sha256.clone(),
                 tokenizer_sha256: teacher_tokenizer_sha256,
                 license_training: access_granted,

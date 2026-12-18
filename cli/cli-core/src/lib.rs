@@ -1036,6 +1036,9 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
             };
             run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
         }
+        "--version" | "-V" | "version" => {
+            Ok(concat!("tv ", env!("CARGO_PKG_VERSION")).to_string())
+        }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
@@ -1561,5 +1564,15 @@ mod tests {
         ]))
         .unwrap_err();
         assert!(matches!(missing_dir, CoreError::IoError(_)));
+    }
+
+    #[test]
+    fn tv_version_flag_outputs_package_version() {
+        let s = |xs: &[&str]| xs.iter().map(|v| (*v).to_string()).collect::<Vec<_>>();
+        let expected = concat!("tv ", env!("CARGO_PKG_VERSION"));
+        assert_eq!(execute_tv_cli(&s(&["tv", "--version"])).unwrap(), expected);
+        assert_eq!(execute_tv_cli(&s(&["tv", "-V"])).unwrap(), expected);
+        assert_eq!(execute_tv_cli(&s(&["tv", "version"])).unwrap(), expected);
+        assert!(expected.ends_with("0.5.0"));
     }
 }

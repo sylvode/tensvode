@@ -273,7 +273,15 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
     // 4. Live same-port Binary TCP (`tv-tcp/v1`) running real DS41 streaming turn!
     let mut tcp = BinaryTcpClient::connect(&format!("127.0.0.1:{port}")).unwrap();
     tcp.send_frame(
-        &WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap(),
+        &WireFrame::text(
+            FrameKind::SessionInit,
+            0,
+            TRACK_CONTROL,
+            1,
+            now_us(),
+            r#"{"max_tokens":4}"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(tcp.recv_frame().unwrap().header.kind, FrameKind::SessionReady);
@@ -289,9 +297,19 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
         .unwrap(),
     )
     .unwrap();
-    let tcp_first = tcp.recv_frame().unwrap();
-    assert_eq!(tcp_first.header.kind, FrameKind::TextOutputDelta);
-    assert!(!tcp_first.payload.is_empty());
+    let mut tcp_deltas = 0_usize;
+    loop {
+        let f = tcp.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            if !f.payload.is_empty() {
+                tcp_deltas += 1;
+            }
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    assert!(tcp_deltas >= 1);
     let _ = tcp.send_frame(
         &WireFrame::new(
             FrameKind::SessionClose,
@@ -449,8 +467,17 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
     }
 
     // 7. Live PRX RSI `prx-trajectory-v1` JSONL verification on disk!
-    thread::sleep(Duration::from_millis(100));
-    let traj_raw = fs::read_to_string(&traj_file).expect("PRX trajectory JSONL must exist");
+    let mut traj_raw = String::new();
+    for _ in 0..100 {
+        if let Ok(raw) = fs::read_to_string(&traj_file) {
+            let count = raw.lines().filter(|l| !l.trim().is_empty()).count();
+            traj_raw = raw;
+            if count >= 2 {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
     let lines: Vec<&str> = traj_raw.lines().filter(|l| !l.trim().is_empty()).collect();
     assert!(
         lines.len() >= 2,

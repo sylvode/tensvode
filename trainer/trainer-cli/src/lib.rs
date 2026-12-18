@@ -1045,6 +1045,9 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
         "inkling2-blind-eval" => inkling2_recover_cli::execute_inkling2_blind_eval_subcmd(args),
         "modular" => modular_cli::run_modular_cli(args),
         "review-stats" => evidence_b01_b10::run_review_stats_cli(args),
+        "--version" | "-V" | "version" => {
+            Ok(concat!("tv-train ", env!("CARGO_PKG_VERSION")).to_string())
+        }
         "--help" | "-h" | "help" => Ok(concat!(
             "tv-train (Tensvode ",
             env!("CARGO_PKG_VERSION"),
@@ -1303,5 +1306,23 @@ mod tests {
             matches!(lora_cpu_2, Err(CoreError::Unsupported(_))),
             "expected fail-closed multi-GPU LoRA error: {lora_cpu_2:?}"
         );
+    }
+
+    #[test]
+    fn tv_train_version_flag_outputs_package_version() {
+        let expected = concat!("tv-train ", env!("CARGO_PKG_VERSION"));
+        assert_eq!(
+            execute_tv_train_args(&["tv-train".into(), "--version".into()]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            execute_tv_train_args(&["tv-train".into(), "-V".into()]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            execute_tv_train_args(&["tv-train".into(), "version".into()]).unwrap(),
+            expected
+        );
+        assert!(expected.ends_with("0.5.0"));
     }
 }

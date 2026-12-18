@@ -2,13 +2,44 @@
 
 All notable changes to Tensvode are documented in this file.
 
+## [0.5.0] - 2026-12-18
+
+### Added
+
+- **Full 48-Shard `DeepSeek-V4.1-Flash-1214` (510 GB) Engine & Verification on Apple M5 Max**:
+  - End-to-end 40-layer Metal 4 NAX execution across all four heterogeneous attention classes, 4-stream Hyper-Connections, `384` routed + `40` shared experts per layer, `mtp.0..2` DSpark 5-token speculative decoding (`47.8%–84.4%` acceptance, 100% greedy bit-exact vs autoregressive), and `1M (1,048,576)` YaRN context with `0.177 ms` bit-exact O(1) rollback.
+  - Parallel QD16 16 KiB Direct-I/O streaming over the `203 GB` external Engram tables (`1.17 ms` p50, `6.45×` faster than serial reads), coalesced batched `engram.wkv` Metal 4 NAX GEMM, and exact `99,092`-entry Unicode-folded Engram vocabulary parity.
+  - Verified native lossless `MXFP4` (`20.36 tok/s` hot M=1, `5/5` Rust compile/test pass) and zero-calibration online `2.50 bpw` (`KL = 0.2063`, `Top-1 = 86.8%`, `Top-5 = 98.6%`, `5/5` Rust compile/test pass); ultra-low-bit `1.00–1.15 bpw` online quantization is honestly gated as `Research / Experimental` (production sign-off rejected with exit `59`).
+  - Sub-second read-only streaming SafeTensors inspection (`0.87 s` across 48 shards / 96,085 keys) and sub-second `tv serve` startup with zero sidecar mutations on read-only model snapshots.
+- **Unified Quantization Stack & Standalone `TVQPACK` v1.0 (`tv quant`)**:
+  - Added 13 quantization crates (`quant-*`) implementing canonical GGUF/FP8/UE8M0/MXFP4/IH-4 SWAR/IQ2_S contracts, single-expert transactional editing with compare-and-swap revision checks and bit-exact undo, Merkle-verified 4 MiB weight shards and interleaved 16 KiB Engram pages (fail-closed exit `62` on page corruption), and direct `TVQPACK` execution in `tv infer` and `tv serve`.
+- **Full-Duplex Multi-Protocol Real-Time Serving (`tv serve --enable-ws --enable-quic`)**:
+  - Added three new server crates (`tensvode-server-stream`, `tensvode-server-ws`, `tensvode-server-quic`, bringing the workspace to `228` crates across `24` subsystems).
+  - Added **Anthropic Messages API (`/v1/messages`)**, **WebSocket `/v1/realtime`**, native 24-byte framed binary TCP (**`tv-tcp/v1`**), and UDP **QUIC / WebTransport** (`ALPN tv-rt/1`) with **RFC 9221 unreliable datagrams** (`0.08–0.10 ms` local RTT).
+  - Connected persistent 1M-context real-time slots with per-session `system_prompt`, `enable_thinking`, `temperature`, `max_tokens`, `stop_sequences`, UTF-8 char-boundary-safe stop-window handling, and urgent barge-in truncation across `DeepSeek-V4.1`, `Inkling-2-Mini`, `Gemma 4` / `Gemma 3`, and `Qwen3.5` / `Qwen4`.
+- **Model DIY Pipeline & Public Guide (`docs/MODEL_DIY_GUIDE.md`)**:
+  - Verified end-to-end `Inkling-2-Mini` MoE expert pruning and bit-exact reverse-patch reconstruction, variable loop depth execution, `tv-compose/v1` head hot-swap, frozen-base recovery fine-tuning with blind evaluation, and strict `json_schema` constrained decoding wired into `Gemma 4` and `Inkling 2` engines.
+- **Architecture & Deployment Hardening**:
+  - Added `Gemma 4`, `Qwen3.5`, and `HY-MT` dense/hybrid runtime support, production Dockerfiles and startup scripts for CPU/CUDA/QUIC deployments, strict fail-closed handling when optional accelerator symbols are absent in `backend-intel`, and modular splits keeping all source files below the 2,000-line repository ceiling.
+
+### Changed
+
+- Upgraded workspace MSRV to Rust `1.100.1` (`rust-toolchain.toml`, `Edition 2024`).
+- Updated `README.md`, `docs/HARDWARE_AND_ARCHITECTURE.md`, and `docs/CAPABILITIES.json` to explicitly separate hardware-verified capabilities from compile/dynamic-load skeletons (`ROCm`, `CANN`, `Intel Level Zero`, `Vulkan`, `WebGPU`, `ANE`), hardware-untested CUDA extensions, host-verified mobile/C11 bindings, and research-only ultra-low-bit profiles.
+
+### Fixed
+
+- Fixed ByteLevel BPE pre-tokenization for code/punctuation/digit spans (`hf_json.rs`) and atomic chat control-token dispatch (`<｜System｜>`, `<｜User｜>`, `<｜Assistant｜>`, `<think>`, `</think>`).
+- Fixed UTF-8 character-boundary panic on multibyte (Cyrillic/CJK) streaming stop-sequence scanning in `inkling2_diy_ops.rs` and `serve_realtime_bridge.rs`.
+- Fixed silent EOS token formatting leak in real-time `DeepSeek-V4.1` streams and eliminated unbuffered per-row syscalls in `quant-pack` Engram shard sealing.
+
 ## [0.3.0] - 2026-12-15
 
 ### Added
 
 - **Declarative Model Decomposition & Composition Framework (`tv-compose/v1`)**:
-  - Added two new workspace crates (`tensvode-model-ir` and `tensvode-engine-plan`, `216` crates total, `0` DAG violations) implementing a canonical JSON/TOML graph IR, 9-stage deterministic compiler, §7.5 family/backend support matrix, 14 stable `ComposeErrorCode` CLI exit codes (`10..=23`), `EnvSnapshot` secret-excluding drift protection, and streaming SHA-256 + `.tv-sha256` sidecar digests.
-  - Added `tv compose {inspect,validate,diff,compile,compare,verify}` inference CLI (zero dependency on `trainer-*`/`export-*`) and `tv-train compose {extract,train,export,verify}` layered training CLI (`T0`/`T1`/`T2`, cross-split anti-leakage `FeatureSource`, checkpoint save/resume, `tv-compose-head-v1`, `tv-compose-approval-v1` HMAC-SHA256 / Ed25519 signing, action-conditioned JEPA bridge with Roy-Vetterli effective rank collapse monitoring, and deterministic autodiff tape).
+  - Added two new workspace crates (`tensvode-model-ir` and `tensvode-engine-plan`, `216` crates total, `0` DAG violations) implementing a canonical JSON/TOML graph IR, 9-stage deterministic compiler, family/backend support matrix, 14 stable `ComposeErrorCode` CLI exit codes (`10..=23`), `EnvSnapshot` secret-excluding drift protection, and streaming SHA-256 + `.tv-sha256` sidecar digests.
+  - Added `tv compose {inspect,validate,diff,compile,compare,verify}` inference CLI (zero dependency on `trainer-*`/`export-*`) and `tv-train compose {extract,train,export,verify}` layered training CLI (cross-split anti-leakage `FeatureSource`, checkpoint save/resume, `tv-compose-head-v1`, `tv-compose-approval-v1` HMAC-SHA256 / Ed25519 signing, action-conditioned JEPA bridge with Roy-Vetterli effective rank collapse monitoring, and deterministic autodiff tape).
   - Added zero-copy `Arc` live overlay hot-swap HTTP endpoints (`/v1/tensvode/compose/{status,stage,activate,rollback}`) and per-request `tensvode_isolation_domain` on `/v1/chat/completions`, with zero raw activation HTTP exposure.
   - Upgraded multi-GPU `CudaResidentTpSession::ensure_kv_capacity` to two-phase reserve-then-commit with cluster-wide atomic rollback across the `4096 → 1M` context boundary, hardware-verified on 4× NVIDIA RTX 3090 (`TV_CUDA_TP=3`, `4200` tokens across `4096`, `972.90 tok/s` single-GPU, `975.90 tok/s` CUDA `tv serve`, bit-exact cross-OS digest parity with macOS).
 - **Apple Silicon Metal 4 & Splash-Grade Acceleration**:

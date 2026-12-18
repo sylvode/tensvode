@@ -760,7 +760,7 @@ pub(crate) mod tests {
                 parent_digest: parent,
                 graph_semantic_digest: graph_sem,
                 family: "qwen4_production".to_string(),
-                engine_version: "0.3.0".to_string(),
+                engine_version: "0.5.0".to_string(),
                 template_digest: sha256_hex(b"chat-template-v1"),
                 tokenizer_sha256: tok,
                 license_training: true,
