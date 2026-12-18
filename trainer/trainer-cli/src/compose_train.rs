@@ -19,16 +19,21 @@ use tensvode_engine_plan::{
 };
 use tensvode_model_core::HybridSecurityModel;
 use tensvode_model_head::{
-    JevCandidateScoringHead, evaluate_calibrated_confidence, load_head_bundle_dir,
-    save_head_bundle_dir,
+    JevCandidateScoringHead, TV_COMPOSE_JEV_SCHEMA_V2, evaluate_calibrated_confidence,
+    export_head_bundle_to_readout_dir, load_head_bundle_dir, save_head_bundle_dir,
 };
 use tensvode_model_ir::{
     ComposeApprovalManifest, DecisionStepRecord, EnvSnapshot, PlanExecutor, StepInputs,
-    TV_COMPOSE_APPROVAL_SCHEMA_V1, TrainingTier, sha256_hex,
+    TV_COMPOSE_APPROVAL_SCHEMA_V1, TV_COMPOSE_HEAD_SCHEMA_V1, TrainingTier, sha256_hex,
 };
 
-// The only executor wired to this CLI is the built-in CPU micro fixture.
-// Version the cache separately so older rows without explicit edge identity cannot be reused.
+use crate::compose_train_real::{
+    FEATURE_SCHEMA_REAL, REAL_MODEL_PROVENANCE, REAL_OBSERVER_SPEC, extract_real_model_features,
+    resolve_compose_model_arg, train_jev_mor_v2_head,
+};
+
+// Version the fixture cache separately from real extracted features so fixture rows can never
+// silently masquerade as real-model features.
 const FEATURE_SCHEMA: &str = "tv-tier0-fixture-features-v2";
 const FIXTURE_PROVENANCE: &str = "tier0_fixture_only";
 const OBSERVER: &[u8] = b"epilogue.post_mix_norm:LastValid:fixture-byte-v2";
@@ -71,25 +76,6 @@ fn validate_split(split: &str) -> CoreResult<()> {
     Ok(())
 }
 
-fn fixture_model(args: &[String]) -> CoreResult<&str> {
-    if args.iter().any(|v| v.starts_with("--model="))
-        || args.iter().filter(|v| v.as_str() == "--model").count() > 1
-        || args.last().is_some_and(|v| v == "--model")
-    {
-        return Err(CoreError::Config("expected a single --model tier0"));
-    }
-    let model = find_flag_val(args, "--model").unwrap_or("tier0");
-    if !matches!(
-        model.to_ascii_lowercase().as_str(),
-        "tier0" | "micro" | "tv-micro-sec-hybrid"
-    ) {
-        return Err(CoreError::Config(
-            "compose features currently support the Tier0 fixture only; external weights are not executed",
-        ));
-    }
-    Ok(model)
-}
-
 /// Single extracted frozen feature record stored in `features.jsonl`.
 #[derive(Clone, Debug)]
 pub struct ExtractedFeatureRow {
@@ -111,6 +97,8 @@ pub struct FeatureSource {
     pub graph_semantic_digest: String,
     pub observer_spec_digest: String,
     pub hidden_dim: usize,
+    pub fixture_only: bool,
+    pub source_family: String,
     pub rows: Vec<ExtractedFeatureRow>,
 }
 
@@ -285,8 +273,19 @@ impl FeatureSource {
             "row_count".to_string(),
             DocValue::Int(self.rows.len() as i64),
         );
-        meta.insert("schema".into(), DocValue::Str(FEATURE_SCHEMA.into()));
-        meta.insert("fixture_only".into(), DocValue::Bool(true));
+        let schema_str = if self.fixture_only {
+            FEATURE_SCHEMA
+        } else {
+            FEATURE_SCHEMA_REAL
+        };
+        meta.insert("schema".into(), DocValue::Str(schema_str.into()));
+        meta.insert("fixture_only".into(), DocValue::Bool(self.fixture_only));
+        if !self.source_family.is_empty() {
+            meta.insert(
+                "source_family".into(),
+                DocValue::Str(self.source_family.clone()),
+            );
+        }
         let mut lines = String::new();
         for row in &self.rows {
             let mut m = BTreeMap::new();
@@ -358,10 +357,14 @@ impl FeatureSource {
             .ok_or(CoreError::ArtifactCorrupted("missing hidden_dim"))?;
         let raw_rows = fs::read_to_string(dir.join("features.jsonl"))
             .map_err(|e| CoreError::IoError(format!("read features.jsonl: {e}")))?;
-        if req("schema")? != FEATURE_SCHEMA
-            || meta.get("fixture_only").and_then(DocValue::as_bool) != Some(true)
-            || req("rows_sha256")? != sha256_hex(raw_rows.as_bytes())
-        {
+        let schema_str = req("schema")?;
+        let fixture_only = meta
+            .get("fixture_only")
+            .and_then(DocValue::as_bool)
+            .ok_or(CoreError::ArtifactCorrupted("missing fixture_only"))?;
+        let schema_valid = (schema_str == FEATURE_SCHEMA && fixture_only)
+            || (schema_str == FEATURE_SCHEMA_REAL && !fixture_only);
+        if !schema_valid || req("rows_sha256")? != sha256_hex(raw_rows.as_bytes()) {
             return Err(CoreError::ArtifactCorrupted(
                 "incompatible or damaged feature cache; re-extract",
             ));
@@ -408,11 +411,22 @@ impl FeatureSource {
         if meta.get("row_count").and_then(DocValue::as_usize) != Some(rows.len()) {
             return Err(CoreError::ArtifactCorrupted("feature row_count mismatch"));
         }
+        let source_family = meta
+            .get("source_family")
+            .and_then(DocValue::as_str)
+            .unwrap_or(if fixture_only {
+                "micro_sec_hybrid"
+            } else {
+                "real_model"
+            })
+            .to_string();
         let mut source = Self {
             base_content_sha256: req("base_content_sha256")?,
             graph_semantic_digest: req("graph_semantic_digest")?,
             observer_spec_digest: req("observer_spec_digest")?,
             hidden_dim,
+            fixture_only,
+            source_family,
             rows,
         };
         source.check_rows(false)?;
@@ -458,77 +472,103 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
     let out_dir = find_flag_val(args, "--out").ok_or(CoreError::Config(
         "tv-train compose extract requires --out <dir>",
     ))?;
-    let model_arg = fixture_model(args)?;
+    let (model_arg, is_fixture) = resolve_compose_model_arg(args)?;
     let env = EnvSnapshot::capture_from_process();
     let (idx, graph) = inspect_model_path(model_arg, &env)?;
     let verified = verify_graph(&graph)?;
-    let opts = CompileOptions {
-        env_snapshot: env,
-        need_final_hidden: true,
-        need_logits: false,
-        ..CompileOptions::default()
-    };
-    let (plan, receipt) = compile_inference(&verified, &opts)?;
     let steps = FeatureSource::load_decision_steps_jsonl(Path::new(steps_path))?;
 
-    // Extract frozen epilogue.post_mix_norm features on tier0/micro reference executor
-    let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
-    let backend = Arc::new(PortableScalarBackend::default());
-    let mut exec =
-        CpuGraphPlanExecutor::new(verified.clone(), plan, receipt, model.clone(), backend);
+    let (mut source, lm_head_gemv_calls) = if is_fixture {
+        let opts = CompileOptions {
+            env_snapshot: env,
+            need_final_hidden: true,
+            need_logits: false,
+            ..CompileOptions::default()
+        };
+        let (plan, receipt) = compile_inference(&verified, &opts)?;
+        // Extract frozen epilogue.post_mix_norm features on tier0/micro reference executor
+        let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+        let backend = Arc::new(PortableScalarBackend::default());
+        let mut exec =
+            CpuGraphPlanExecutor::new(verified.clone(), plan, receipt, model.clone(), backend);
 
-    let mut rows = Vec::with_capacity(steps.len());
-    for rec in &steps {
-        exec.reset_session(None)?;
-        if rec.prompt_text.is_empty() || rec.prompt_text.len() > 64 {
-            return Err(CoreError::Config(
-                "Tier0 fixture requires 1..=64 prompt bytes; silent truncation disabled",
-            ));
+        let mut rows = Vec::with_capacity(steps.len());
+        for rec in &steps {
+            exec.reset_session(None)?;
+            if rec.prompt_text.is_empty() || rec.prompt_text.len() > 64 {
+                return Err(CoreError::Config(
+                    "Tier0 fixture requires 1..=64 prompt bytes; silent truncation disabled",
+                ));
+            }
+            let toks: Vec<u32> = rec
+                .prompt_text
+                .bytes()
+                .map(|b| u32::from(b) % (model.config.vocab_size as u32).max(1))
+                .collect();
+            let pending = exec.stage_step(&StepInputs {
+                token_ids: toks,
+                position_offset: 0,
+                control: None,
+                isolation_domain: None,
+            })?;
+            let out = exec.commit_step(pending)?;
+            let full_h = out
+                .final_hidden
+                .ok_or(CoreError::InvalidLayout("missing final_hidden"))?;
+            let h_dim = model.config.hidden_dim;
+            if h_dim == 0
+                || full_h.is_empty()
+                || full_h.len() % h_dim != 0
+                || h_dim != idx.hidden_dim
+            {
+                return Err(CoreError::InvalidLayout("invalid final_hidden shape"));
+            }
+            let last_h = full_h[full_h.len() - h_dim..].to_vec();
+            rows.push(ExtractedFeatureRow {
+                step_id: rec.step_id.clone(),
+                episode_id: rec.episode_id.clone(),
+                split: rec.split.clone(),
+                chosen_index: rec.chosen_index,
+                candidate_count: rec.candidate_actions.len(),
+                outcome_reward: rec.outcome_reward,
+                hidden: last_h,
+                next_state_id: rec.next_state_id.clone(),
+                next_hidden: None,
+            });
         }
-        let toks: Vec<u32> = rec
-            .prompt_text
-            .bytes()
-            .map(|b| u32::from(b) % (model.config.vocab_size as u32).max(1))
-            .collect();
-        let pending = exec.stage_step(&StepInputs {
-            token_ids: toks,
-            position_offset: 0,
-            control: None,
-            isolation_domain: None,
-        })?;
-        let out = exec.commit_step(pending)?;
-        let full_h = out
-            .final_hidden
-            .ok_or(CoreError::InvalidLayout("missing final_hidden"))?;
-        let h_dim = model.config.hidden_dim;
-        if h_dim == 0 || full_h.is_empty() || full_h.len() % h_dim != 0 || h_dim != idx.hidden_dim {
-            return Err(CoreError::InvalidLayout("invalid final_hidden shape"));
-        }
-        let last_h = full_h[full_h.len() - h_dim..].to_vec();
-        rows.push(ExtractedFeatureRow {
-            step_id: rec.step_id.clone(),
-            episode_id: rec.episode_id.clone(),
-            split: rec.split.clone(),
-            chosen_index: rec.chosen_index,
-            candidate_count: rec.candidate_actions.len(),
-            outcome_reward: rec.outcome_reward,
-            hidden: last_h,
-            next_state_id: rec.next_state_id.clone(),
-            next_hidden: None,
-        });
-    }
-    let mut source = FeatureSource {
-        base_content_sha256: idx.content_sha256,
-        graph_semantic_digest: verified.semantic_digest().to_string(),
-        observer_spec_digest: sha256_hex(OBSERVER),
-        hidden_dim: model.config.hidden_dim,
-        rows,
+        let calls = exec.lm_head_gemv_calls();
+        let src = FeatureSource {
+            base_content_sha256: idx.content_sha256,
+            graph_semantic_digest: verified.semantic_digest().to_string(),
+            observer_spec_digest: sha256_hex(OBSERVER),
+            hidden_dim: model.config.hidden_dim,
+            fixture_only: true,
+            source_family: idx.family_hint.as_str().to_string(),
+            rows,
+        };
+        (src, calls)
+    } else {
+        let outcome = extract_real_model_features(&idx, &steps)?;
+        let src = FeatureSource {
+            base_content_sha256: idx.content_sha256,
+            graph_semantic_digest: verified.semantic_digest().to_string(),
+            observer_spec_digest: sha256_hex(REAL_OBSERVER_SPEC),
+            hidden_dim: outcome.hidden_dim,
+            fixture_only: false,
+            source_family: outcome.source_family,
+            rows: outcome.rows,
+        };
+        (src, outcome.lm_head_gemv_calls)
     };
     source.check_rows(true)?;
     source.save_dir(Path::new(out_dir))?;
 
     let mut summary = BTreeMap::new();
-    summary.insert("fixture_only".into(), DocValue::Bool(true));
+    summary.insert("fixture_only".into(), DocValue::Bool(source.fixture_only));
+    summary.insert(
+        "source_family".to_string(),
+        DocValue::Str(source.source_family),
+    );
     summary.insert(
         "base_content_sha256".to_string(),
         DocValue::Str(source.base_content_sha256),
@@ -539,7 +579,7 @@ fn run_compose_extract(args: &[String]) -> CoreResult<String> {
     );
     summary.insert(
         "lm_head_gemv_calls".to_string(),
-        DocValue::Int(exec.lm_head_gemv_calls() as i64),
+        DocValue::Int(lm_head_gemv_calls as i64),
     );
     summary.insert(
         "rows_extracted".to_string(),
@@ -559,7 +599,12 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let spec_path = find_flag_val(args, "--spec");
     let save_ckpt = find_flag_val(args, "--save-ckpt");
     let resume_ckpt = find_flag_val(args, "--resume-ckpt");
-    let model_arg = fixture_model(args)?;
+    let export_readout = find_flag_val(args, "--export-readout");
+    let use_jev_mor_v2 = args.iter().any(|a| a == "--jev-mor")
+        || find_flag_val(args, "--head-schema").is_some_and(|s| {
+            s.eq_ignore_ascii_case("v2") || s.eq_ignore_ascii_case(TV_COMPOSE_JEV_SCHEMA_V2)
+        });
+    let (model_arg, is_fixture) = resolve_compose_model_arg(args)?;
 
     let mut steps_n = 20_usize;
     let mut lr = 0.05_f32;
@@ -605,10 +650,16 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     let verified = verify_graph(&graph)?;
     let train_plan = compile_training(&verified, tier, &backend, &["jev_head.weight".to_string()])?;
 
+    let expected_observer = if is_fixture {
+        sha256_hex(OBSERVER)
+    } else {
+        sha256_hex(REAL_OBSERVER_SPEC)
+    };
     let feats = FeatureSource::load_dir(Path::new(features_dir))?;
-    if feats.base_content_sha256 != idx.content_sha256
+    if feats.fixture_only != is_fixture
+        || feats.base_content_sha256 != idx.content_sha256
         || feats.graph_semantic_digest != verified.semantic_digest()
-        || feats.observer_spec_digest != sha256_hex(OBSERVER)
+        || feats.observer_spec_digest != expected_observer
         || feats.hidden_dim != idx.hidden_dim
     {
         return Err(CoreError::ArtifactVerify(
@@ -634,114 +685,177 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
             "validation candidate count exceeds trained action dimension",
         ));
     }
-    let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
-    let mut start_step = 0_u64;
-    if let Some(rk) = resume_ckpt {
-        let ckpt = ComposeTapeCheckpoint::load_verified(
-            Path::new(rk),
-            &train_plan.semantic_digest,
-            &train_plan.checkpoint_signature,
-        )?;
-        if let Some(w) = ckpt.params.get("weight") {
-            if w.len() == head.proj_hidden.len() {
-                head.proj_hidden = w.clone();
-            }
-        }
-        if let Some(b) = ckpt.params.get("bias") {
-            if b.len() == head.bias.len() {
-                head.bias = b.clone();
-            }
-        }
-        start_step = ckpt.step;
-    }
-
-    // Basis candidate embeddings for deterministic JEV ranking optimization
-    let cand_basis: Vec<Vec<f32>> = (0..action_dim)
-        .map(|i| {
-            let mut v = vec![0.0_f32; action_dim];
-            v[i] = 1.0;
-            v
-        })
-        .collect();
-
-    let mut jepa = ActionConditionedJepaPredictor::new(feats.hidden_dim, action_dim)?;
-    let mut loss_start = 0.0_f32;
-    let mut loss_end = 0.0_f32;
-
-    for step in 0..steps_n {
-        let mut step_loss = 0.0_f32;
-        for row in &train_rows {
-            let scores = head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
-            let (loss, d_scores) = ranking_loss_and_grad(&scores, row.chosen_index)?;
-            step_loss += loss;
-            for (c, &g) in d_scores.iter().enumerate() {
-                head.bias[c] -= lr * g / (train_rows.len() as f32);
-                let row_off = c * feats.hidden_dim;
-                for (j, &h_j) in row.hidden.iter().enumerate() {
-                    head.proj_hidden[row_off + j] -= lr * g * h_j / (train_rows.len() as f32);
-                }
-            }
-            if let Some(ref nh) = row.next_hidden {
-                let _ =
-                    jepa.train_step(&row.hidden, &cand_basis[row.chosen_index], nh, lr * 0.5)?;
-            }
-        }
-        let avg = step_loss / (train_rows.len() as f32);
-        if step == 0 {
-            loss_start = avg;
-        }
-        loss_end = avg;
-    }
-
-    // Never optimize against test or substitute training data for a missing validation set.
-    let eval_slice = &val_rows;
-    let mut correct = 0_usize;
-    let mut pred_latents = Vec::with_capacity(eval_slice.len());
-    for row in eval_slice {
-        let scores = head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
-        let conf = evaluate_calibrated_confidence(&scores, head.calibration_temp, 0.35);
-        if conf.best_index == row.chosen_index {
-            correct += 1;
-        }
-        pred_latents.push(jepa.predict(&row.hidden, &cand_basis[row.chosen_index])?);
-    }
-    let eval_acc = (correct as f32) / (eval_slice.len().max(1) as f32);
-    let eff_rank = if pred_latents.len() >= 2 {
-        Some(checked_effective_rank(&pred_latents)?)
+    let provenance = if is_fixture {
+        FIXTURE_PROVENANCE
     } else {
-        None
+        REAL_MODEL_PROVENANCE
     };
+    let (bundle, head_schema_str, loss_start, loss_end, eval_acc, eff_rank, total_steps) =
+        if use_jev_mor_v2 {
+            let (mor_head, ls, le, ev_acc) = train_jev_mor_v2_head(
+                feats.hidden_dim,
+                action_dim,
+                &train_rows,
+                &val_rows,
+                steps_n,
+                lr,
+            )?;
+            let bundle = mor_head.to_head_bundle(
+                "jev_mor_decision_head",
+                &feats.base_content_sha256,
+                &feats.graph_semantic_digest,
+                &feats.observer_spec_digest,
+                provenance,
+            )?;
+            (
+                bundle,
+                TV_COMPOSE_JEV_SCHEMA_V2,
+                ls,
+                le,
+                ev_acc,
+                None,
+                steps_n as u64,
+            )
+        } else {
+            let mut head = JevCandidateScoringHead::new_zero_init(feats.hidden_dim, action_dim, 1.0);
+            let mut start_step = 0_u64;
+            if let Some(rk) = resume_ckpt {
+                let ckpt = ComposeTapeCheckpoint::load_verified(
+                    Path::new(rk),
+                    &train_plan.semantic_digest,
+                    &train_plan.checkpoint_signature,
+                )?;
+                if let Some(w) = ckpt.params.get("weight") {
+                    if w.len() == head.proj_hidden.len() {
+                        head.proj_hidden = w.clone();
+                    }
+                }
+                if let Some(b) = ckpt.params.get("bias") {
+                    if b.len() == head.bias.len() {
+                        head.bias = b.clone();
+                    }
+                }
+                start_step = ckpt.step;
+            }
 
-    if let Some(sk) = save_ckpt {
-        let ckpt = ComposeTapeCheckpoint {
-            graph_semantic_digest: train_plan.semantic_digest.clone(),
-            plan_digest: train_plan.plan_digest.clone(),
-            checkpoint_signature: train_plan.checkpoint_signature.clone(),
-            step: start_step + steps_n as u64,
-            params: BTreeMap::from([
-                ("weight".to_string(), head.proj_hidden.clone()),
-                ("bias".to_string(), head.bias.clone()),
-            ]),
+            // Basis candidate embeddings for deterministic JEV ranking optimization
+            let cand_basis: Vec<Vec<f32>> = (0..action_dim)
+                .map(|i| {
+                    let mut v = vec![0.0_f32; action_dim];
+                    v[i] = 1.0;
+                    v
+                })
+                .collect();
+
+            let mut jepa = ActionConditionedJepaPredictor::new(feats.hidden_dim, action_dim)?;
+            let mut loss_start = 0.0_f32;
+            let mut loss_end = 0.0_f32;
+
+            for step in 0..steps_n {
+                let mut step_loss = 0.0_f32;
+                for row in &train_rows {
+                    let scores =
+                        head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
+                    let (loss, d_scores) = ranking_loss_and_grad(&scores, row.chosen_index)?;
+                    step_loss += loss;
+                    for (c, &g) in d_scores.iter().enumerate() {
+                        head.bias[c] -= lr * g / (train_rows.len() as f32);
+                        let row_off = c * feats.hidden_dim;
+                        for (j, &h_j) in row.hidden.iter().enumerate() {
+                            head.proj_hidden[row_off + j] -=
+                                lr * g * h_j / (train_rows.len() as f32);
+                        }
+                    }
+                    if let Some(ref nh) = row.next_hidden {
+                        let _ = jepa.train_step(
+                            &row.hidden,
+                            &cand_basis[row.chosen_index],
+                            nh,
+                            lr * 0.5,
+                        )?;
+                    }
+                }
+                let avg = step_loss / (train_rows.len() as f32);
+                if step == 0 {
+                    loss_start = avg;
+                }
+                loss_end = avg;
+            }
+
+            // Never optimize against test or substitute training data for a missing validation set.
+            let eval_slice = &val_rows;
+            let mut correct = 0_usize;
+            let mut pred_latents = Vec::with_capacity(eval_slice.len());
+            for row in eval_slice {
+                let scores =
+                    head.score_candidates(&row.hidden, &cand_basis[..row.candidate_count])?;
+                let conf = evaluate_calibrated_confidence(&scores, head.calibration_temp, 0.35);
+                if conf.best_index == row.chosen_index {
+                    correct += 1;
+                }
+                pred_latents.push(jepa.predict(&row.hidden, &cand_basis[row.chosen_index])?);
+            }
+            let eval_acc = if eval_slice.is_empty() {
+                None
+            } else {
+                Some((correct as f32) / (eval_slice.len() as f32))
+            };
+            let eff_rank = if pred_latents.len() >= 2 {
+                Some(checked_effective_rank(&pred_latents)?)
+            } else {
+                None
+            };
+
+            if let Some(sk) = save_ckpt {
+                let ckpt = ComposeTapeCheckpoint {
+                    graph_semantic_digest: train_plan.semantic_digest.clone(),
+                    plan_digest: train_plan.plan_digest.clone(),
+                    checkpoint_signature: train_plan.checkpoint_signature.clone(),
+                    step: start_step + steps_n as u64,
+                    params: BTreeMap::from([
+                        ("weight".to_string(), head.proj_hidden.clone()),
+                        ("bias".to_string(), head.bias.clone()),
+                    ]),
+                };
+                ckpt.save_json(Path::new(sk))?;
+            }
+
+            let bundle = head.to_head_bundle(
+                "jev_candidate_head",
+                &feats.base_content_sha256,
+                &feats.graph_semantic_digest,
+                &feats.observer_spec_digest,
+                provenance,
+            );
+            (
+                bundle,
+                TV_COMPOSE_HEAD_SCHEMA_V1,
+                loss_start,
+                loss_end,
+                eval_acc,
+                eff_rank,
+                start_step + steps_n as u64,
+            )
         };
-        ckpt.save_json(Path::new(sk))?;
-    }
-
-    let bundle = head.to_head_bundle(
-        "jev_candidate_head",
-        &feats.base_content_sha256,
-        &feats.graph_semantic_digest,
-        &feats.observer_spec_digest,
-        FIXTURE_PROVENANCE,
-    );
     let bundle_sha = save_head_bundle_dir(&bundle, Path::new(out_dir))?;
+    let mut readout_sha: Option<String> = None;
+    if let Some(ro_dir) = export_readout {
+        let receipt = export_head_bundle_to_readout_dir(&bundle, Path::new(ro_dir))?;
+        readout_sha = Some(receipt.readout_sha256);
+    }
 
     let mut out = BTreeMap::new();
     out.insert("bundle_sha256".to_string(), DocValue::Str(bundle_sha));
-    out.insert("fixture_only".into(), DocValue::Bool(true));
-    out.insert("eval_rows".into(), DocValue::Int(eval_slice.len() as i64));
+    out.insert("fixture_only".into(), DocValue::Bool(is_fixture));
+    out.insert("head_schema".into(), DocValue::Str(head_schema_str.into()));
+    out.insert("provenance".into(), DocValue::Str(provenance.into()));
+    if let Some(rsha) = readout_sha {
+        out.insert("readout_sha256".into(), DocValue::Str(rsha));
+    }
+    out.insert("eval_rows".into(), DocValue::Int(val_rows.len() as i64));
     out.insert(
         "eval_split".into(),
-        if eval_slice.is_empty() {
+        if val_rows.is_empty() {
             DocValue::Null
         } else {
             DocValue::Str("val".into())
@@ -757,11 +871,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
     );
     out.insert(
         "eval_accuracy".into(),
-        if eval_slice.is_empty() {
-            DocValue::Null
-        } else {
-            DocValue::Float(f64::from(eval_acc))
-        },
+        eval_acc.map_or(DocValue::Null, |v| DocValue::Float(f64::from(v))),
     );
     out.insert("loss_end".to_string(), DocValue::Float(f64::from(loss_end)));
     out.insert(
@@ -769,10 +879,7 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         DocValue::Float(f64::from(loss_start)),
     );
     out.insert("status".to_string(), DocValue::Str("ok".to_string()));
-    out.insert(
-        "total_steps".to_string(),
-        DocValue::Int((start_step + steps_n as u64) as i64),
-    );
+    out.insert("total_steps".to_string(), DocValue::Int(total_steps as i64));
     Ok(DocValue::Table(out).to_canonical_json())
 }
 

@@ -416,6 +416,22 @@ pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> Core
             "type": "session.closed",
             "session_id": rt_session_id,
         }),
+        FrameKind::JevPreJudge => {
+            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            json!({
+                "type": "tensvode.jev_prejudge",
+                "session_id": rt_session_id,
+                "prejudge": parsed,
+            })
+        }
+        FrameKind::ActionStreamLine => {
+            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            json!({
+                "type": "tensvode.action_stream_line",
+                "session_id": rt_session_id,
+                "action": parsed,
+            })
+        }
         _ => json!({
             "type": "response.done",
             "seq": frame.header.seq,

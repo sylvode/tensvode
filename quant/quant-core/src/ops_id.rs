@@ -88,10 +88,14 @@ pub enum OpId {
     EngramVerifyPagesV1,
     EngramInjectV1,
     LdlqFitPairsV1,
+    ResidualOrthoProjectV1,
+    AttnSinkCalibrateV1,
+    ResidualEvidenceSteerV1,
+    RotationCayleyFitV1,
 }
 
-/// All 64 versioned `.v1` operators in canonical §5.1 order.
-pub const ALL_OP_IDS: [OpId; 64] = [
+/// All 68 versioned `.v1` operators in canonical order (01..64 baseline + 65..68 Phase 1 surgery/Cayley).
+pub const ALL_OP_IDS: [OpId; 68] = [
     OpId::FormatResolveV1,
     OpId::BlockValidateV1,
     OpId::BitsPackV1,
@@ -156,6 +160,10 @@ pub const ALL_OP_IDS: [OpId; 64] = [
     OpId::EngramVerifyPagesV1,
     OpId::EngramInjectV1,
     OpId::LdlqFitPairsV1,
+    OpId::ResidualOrthoProjectV1,
+    OpId::AttnSinkCalibrateV1,
+    OpId::ResidualEvidenceSteerV1,
+    OpId::RotationCayleyFitV1,
 ];
 
 impl OpId {
@@ -610,6 +618,34 @@ impl OpId {
                 owner_crate: "quant-calibration",
                 acceptance: Quality,
                 primary_ticket: "Q76",
+            },
+            Self::ResidualOrthoProjectV1 => OpRegistryMeta {
+                id: self,
+                name: "residual.ortho_project.v1",
+                owner_crate: "quant-transform",
+                acceptance: Fp,
+                primary_ticket: "T3.1",
+            },
+            Self::AttnSinkCalibrateV1 => OpRegistryMeta {
+                id: self,
+                name: "attn.sink_calibrate.v1",
+                owner_crate: "quant-calibration",
+                acceptance: Fp,
+                primary_ticket: "T3.2",
+            },
+            Self::ResidualEvidenceSteerV1 => OpRegistryMeta {
+                id: self,
+                name: "residual.evidence_steer.v1",
+                owner_crate: "quant-transform",
+                acceptance: Exact,
+                primary_ticket: "T3.3",
+            },
+            Self::RotationCayleyFitV1 => OpRegistryMeta {
+                id: self,
+                name: "rotation.cayley_fit.v1",
+                owner_crate: "quant-transform",
+                acceptance: Quality,
+                primary_ticket: "T3.4",
             },
         }
     }

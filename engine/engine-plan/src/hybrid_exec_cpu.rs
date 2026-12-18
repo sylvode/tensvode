@@ -268,6 +268,7 @@ impl HybridCpuExecutor {
         let mut computed_logits: Option<Vec<f32>> = None;
         let mut computed_final_hidden: Option<Vec<f32>> = None;
         let mut named_outputs: BTreeMap<String, Vec<f32>> = BTreeMap::new();
+        let mut wb_tracker = WritebackPassTracker::new();
         let mut ctx = ExecutionContext::eager();
 
         // Precompute token embedding once if any node reads directly from `token_ids`.
@@ -597,6 +598,95 @@ impl HybridCpuExecutor {
                     )?
                     .to_vec();
                     (observed, None, 0)
+                }
+                "ReadOnlyHead" | "ActionHead" => {
+                    let Some(NodeOperatorOverride::BoundReadOnlyHead {
+                        head,
+                        candidate_embeddings,
+                        ..
+                    }) = node_override
+                    else {
+                        return Err(compose_err(
+                            ComposeErrorCode::BackendCap,
+                            d,
+                            Some(&entry.node_id),
+                            Some(&node.op),
+                            "BoundReadOnlyHead runtime binding",
+                            "missing BoundReadOnlyHead runtime binding",
+                            "bind a validated HeadBundle for ReadOnlyHead / ActionHead nodes",
+                        ));
+                    };
+                    let inp = resolve_first_input(
+                        node,
+                        &embedded_tokens,
+                        &value_tensors,
+                        d,
+                        &entry.node_id,
+                    )?;
+                    let last_tok = if inp.len() >= h_dim {
+                        &inp[inp.len() - h_dim..]
+                    } else {
+                        inp
+                    };
+                    let scores = if head.schema == TV_COMPOSE_JEV_SCHEMA_V2 {
+                        let mor = JevMoRDecisionHead::from_head_bundle(head)?;
+                        let dec = mor.prejudge_bounded(
+                            last_tok,
+                            &BoundedDecisionRequest {
+                                candidate_embeddings: candidate_embeddings.clone(),
+                                ..BoundedDecisionRequest::default()
+                            },
+                        )?;
+                        dec.probs
+                    } else {
+                        crate::executor::eval_linear_head_bundle(head, last_tok)?
+                    };
+                    override_applied = true;
+                    let p_bytes = node_override.map_or(0, NodeOperatorOverride::param_bytes);
+                    (scores, None, p_bytes)
+                }
+                "ZeroInitGatedWriteback" | "WritebackGate" => {
+                    let Some(NodeOperatorOverride::BoundGatedWriteback { writeback, .. }) =
+                        node_override
+                    else {
+                        return Err(compose_err(
+                            ComposeErrorCode::BackendCap,
+                            d,
+                            Some(&entry.node_id),
+                            Some(&node.op),
+                            "BoundGatedWriteback runtime binding",
+                            "missing BoundGatedWriteback runtime binding",
+                            "bind a LoopPassAwareWriteback for ZeroInitGatedWriteback nodes",
+                        ));
+                    };
+                    let mut h = resolve_first_input(
+                        node,
+                        &embedded_tokens,
+                        &value_tensors,
+                        d,
+                        &entry.node_id,
+                    )?
+                    .to_vec();
+                    let actual_site = WritebackSiteId {
+                        layer: node.physical_layer.unwrap_or(writeback.site_id.layer),
+                        pass: node
+                            .attrs
+                            .get("pass")
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(writeback.site_id.pass),
+                        site_name: node
+                            .attrs
+                            .get("target_site")
+                            .cloned()
+                            .unwrap_or_else(|| writeback.site_id.site_name.clone()),
+                    };
+                    let stride = writeback.delta.len().max(1);
+                    for tok_slice in h.chunks_exact_mut(stride) {
+                        let _ = wb_tracker.try_apply(writeback, tok_slice, &actual_site, 1.0)?;
+                    }
+                    override_applied = true;
+                    let p_bytes = node_override.map_or(0, NodeOperatorOverride::param_bytes);
+                    (h, None, p_bytes)
                 }
                 other => {
                     return Err(compose_err(

@@ -757,6 +757,37 @@ async fn process_quic_control_frame(
             write_quic_wire_frame(&mut s, &fb).await?;
             Ok(false)
         }
+        FrameKind::StateTick => {
+            match executor.on_state_tick(active_sid, &frame.payload) {
+                Ok(outcome) => {
+                    let pj_frame = WireFrame::text(
+                        FrameKind::JevPreJudge,
+                        0,
+                        TRACK_CONTROL,
+                        frame.header.seq,
+                        now_us(),
+                        outcome.prejudge_json,
+                    )?;
+                    let mut s = send.lock().await;
+                    write_quic_wire_frame(&mut s, &pj_frame).await?;
+                    if let Some(action_json) = outcome.action_line_json {
+                        let act_frame = WireFrame::text(
+                            FrameKind::ActionStreamLine,
+                            0,
+                            tensvode_server_stream::TRACK_TEXT_OUT,
+                            frame.header.seq,
+                            now_us(),
+                            action_json,
+                        )?;
+                        write_quic_wire_frame(&mut s, &act_frame).await?;
+                    }
+                }
+                Err(e) => {
+                    send_quic_error(send, &e, frame.header.seq).await?;
+                }
+            }
+            Ok(false)
+        }
         FrameKind::TextInputDelta => {
             let text = frame.payload_as_str()?;
             let mut turn_override: Option<Value> = None;

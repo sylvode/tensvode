@@ -35,6 +35,7 @@ tensvode-kv-persist.workspace = true
 tensvode-model-config.workspace = true
 tensvode-model-ir.workspace = true
 tensvode-model-core.workspace = true
+tensvode-model-head.workspace = true
 tensvode-model-linear.workspace = true
 tensvode-model-registry.workspace = true
 tensvode-runtime-core.workspace = true

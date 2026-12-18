@@ -620,6 +620,25 @@ impl ResidentInkling2Driver {
         Ok(())
     }
 
+    /// Resets ONLY the active live KV/SConv/DSpark buffers while preserving the shared
+    /// 16-slot GPU-Blit L1 `prefix_slots` pool across HTTP and `tv-tcp/v1` connections.
+    pub(crate) fn reset_live_state_preserve_prefix_cache(&self) -> CoreResult<()> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard.session.reset_state();
+        if let Some(ref mut d) = guard.drafter {
+            d.reset_state();
+        }
+        guard.spec_steps = 0;
+        guard.spec_accepted_total = 0;
+        guard.adaptive_guard.reset();
+        guard.cached_tokens.clear();
+        guard.last_first_token = None;
+        Ok(())
+    }
+
     fn save_checkpoint_slot_locked(
         guard: &mut ResidentInkling2Inner,
         prefix_tokens: &[u32],
@@ -728,9 +747,14 @@ impl ResidentInkling2Driver {
                 reason: "Inkling2 resident Metal mutex poisoned",
             })?;
             let cached_len = guard.cached_tokens.len();
+            let live_dspark_synced = guard
+                .drafter
+                .as_ref()
+                .is_none_or(|d| d.ctx_len() == cached_len);
             let exact_retry = cached_len > 0
                 && cached_len == prompt_u32.len()
                 && cached_len == guard.session.seq_pos()
+                && live_dspark_synced
                 && guard.cached_tokens.as_slice() == prompt_u32;
             let has_dspark = guard.drafter.is_some();
             let best_slot = guard
@@ -804,6 +828,7 @@ impl ResidentInkling2Driver {
             } else if cached_len > 0
                 && cached_len <= prefill_end
                 && cached_len == guard.session.seq_pos()
+                && live_dspark_synced
                 && prompt_u32.starts_with(&guard.cached_tokens)
             {
                 guard.last_first_token = None;
@@ -876,7 +901,7 @@ impl ResidentInkling2Driver {
             let mut cuts: Vec<(usize, bool)> = anchor_positions
                 .iter()
                 .copied()
-                .filter(|&p| p > start_idx && p < prefill_end && p >= 64)
+                .filter(|&p| p > start_idx && p < prefill_end && p >= 32)
                 .map(|p| (p, true))
                 .collect();
             cuts.sort_unstable_by_key(|&(p, _)| p);
@@ -1523,6 +1548,10 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn reset_state(&self) -> CoreResult<()> {
+        Ok(())
+    }
+
+    pub(crate) fn reset_live_state_preserve_prefix_cache(&self) -> CoreResult<()> {
         Ok(())
     }
 

@@ -1431,3 +1431,114 @@ fn tv06_missing_required_output_fails_closed_at_runtime() {
     );
     assert_eq!(exec.committed_state().materialized_len, 0);
 }
+
+#[test]
+fn g2_bound_readonly_jev_mor_head_and_gated_writeback_execute_cleanly() {
+    let model = Arc::new(HybridSecurityModel::deterministic_tier0_fixture());
+    let backend: Arc<dyn ComputeBackend> = Arc::new(PortableScalarBackend::default());
+    let registry = OpRegistry::default_catalog();
+    let h_dim = model.config.hidden_dim;
+
+    let mut g = decomposed_tier0_graph(&model);
+    let wb_node_id = "wb.epilogue".to_string();
+    let jev_node_id = "head.jev_mor".to_string();
+
+    g.nodes.push(NodeSpec {
+        stable_id: wb_node_id.clone(),
+        op: "ZeroInitGatedWriteback".to_string(),
+        op_version: 1,
+        region_id: "region.epilogue".to_string(),
+        physical_layer: Some(1),
+        inputs: vec!["epilogue.post_mix_norm".to_string()],
+        outputs: vec!["wb_hidden".to_string()],
+        input_ports: BTreeMap::from([(
+            "epilogue.post_mix_norm".to_string(),
+            hidden_port(h_dim, NormStage::PostMixNorm),
+        )]),
+        output_ports: BTreeMap::from([(
+            "wb_hidden".to_string(),
+            hidden_port(h_dim, NormStage::PostMixNorm),
+        )]),
+        effects: Vec::new(),
+        params: Vec::new(),
+        attrs: BTreeMap::from([
+            ("initial_gate_zero".to_string(), "true".to_string()),
+            ("target_site".to_string(), "epilogue.post_mix_norm".to_string()),
+            ("pass".to_string(), "1".to_string()),
+        ]),
+    });
+    g.nodes.push(NodeSpec {
+        stable_id: jev_node_id.clone(),
+        op: "ReadOnlyHead".to_string(),
+        op_version: 1,
+        region_id: "region.epilogue".to_string(),
+        physical_layer: Some(1),
+        inputs: vec!["wb_hidden".to_string()],
+        outputs: vec!["jev_probs".to_string()],
+        input_ports: BTreeMap::from([(
+            "wb_hidden".to_string(),
+            hidden_port(h_dim, NormStage::PostMixNorm),
+        )]),
+        output_ports: BTreeMap::from([("jev_probs".to_string(), logits_port(2))]),
+        effects: Vec::new(),
+        params: Vec::new(),
+        attrs: BTreeMap::from([("head_bundle_sha256".to_string(), "a".repeat(64))]),
+    });
+    g.outputs.remove("lm_logits");
+    g.outputs.insert("jev_probs".to_string(), logits_port(2));
+
+    let verified = verify_graph(&g).unwrap();
+    let mut mor = JevMoRDecisionHead::try_new_zero_init(h_dim, 2, 1.0, 0.5).unwrap();
+    for e in 0..8 {
+        mor.expert_bias[e * 2] = 2.0;
+        mor.expert_bias[e * 2 + 1] = -2.0;
+    }
+    let bundle = mor
+        .to_head_bundle("jev-mor-g2", "a".repeat(64), "b".repeat(64), "c".repeat(64), "g2")
+        .unwrap();
+    let wb = LoopPassAwareWriteback {
+        writeback_id: "wb.g2".to_string(),
+        site_id: WritebackSiteId {
+            layer: 1,
+            pass: 1,
+            site_name: "epilogue.post_mix_norm".to_string(),
+        },
+        gate_scalar: 0.0,
+        delta: vec![1.0; h_dim],
+        pass_only_once: true,
+    };
+
+    let mut bindings = HybridRuntimeBindings::native_all_for_graph(&g);
+    bindings.edited_operators.insert(
+        wb_node_id,
+        NodeOperatorOverride::BoundGatedWriteback {
+            operator_id: "op.wb.g2".to_string(),
+            writeback: wb,
+            param_digest: "d".repeat(64),
+        },
+    );
+    bindings.edited_operators.insert(
+        jev_node_id,
+        NodeOperatorOverride::BoundReadOnlyHead {
+            operator_id: "op.jev.g2".to_string(),
+            head: Box::new(bundle),
+            candidate_embeddings: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            param_digest: "e".repeat(64),
+        },
+    );
+
+    let opts = CompileOptions {
+        need_logits: false,
+        ..CompileOptions::default()
+    };
+    let plan = HybridExecutionPlan::compile(&verified, None, &opts, &registry, &bindings).unwrap();
+    assert!(plan.skipped_lm_head);
+    let mut exec = HybridCpuExecutor::new(verified, plan, bindings.edited_operators, model, backend);
+    let res = exec.execute_step(&[3, 7]).unwrap();
+    assert_eq!(res.lm_head_invocations, 0);
+    let probs = res.named_outputs.get("jev_probs").unwrap();
+    assert_eq!(probs.len(), 2);
+    assert!(probs[0] > 0.95);
+    assert!(res.receipts.iter().any(|r| r.kernel_kind == ExecutionKernelKind::CpuReadOnlyHead));
+    assert!(res.receipts.iter().any(|r| r.kernel_kind == ExecutionKernelKind::CpuWritebackGate));
+}

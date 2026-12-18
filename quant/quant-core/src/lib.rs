@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(ih4.key.namespace, FormatNamespace::Tv);
         assert!(ih4.geometry.capabilities.decodable);
 
-        assert_eq!(ALL_OP_IDS.len(), 64);
+        assert_eq!(ALL_OP_IDS.len(), 68);
         let d1 = Digest::hash_domain("test", b"hello");
         let d2 = Digest::from_hex(&d1.to_hex()).unwrap();
         assert_eq!(d1, d2);

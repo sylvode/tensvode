@@ -262,6 +262,19 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
         None => der_json.push_str("null"),
     }
     let (ds41_verify_cycles, ds41_rollbacks) = state.realtime.ds41_metrics_snapshot();
+    let ext_id = state.decisions.identity_digests(&r.quantization);
+    let push_opt_str = |dst: &mut String, opt: Option<&str>| match opt {
+        Some(v) => write_json_string(dst, v),
+        None => dst.push_str("null"),
+    };
+    body.push_str(",\"compose_graph_sha256\":");
+    push_opt_str(&mut body, ext_id.compose_graph_sha256.as_deref());
+    body.push_str(",\"jev_head_sha256\":");
+    push_opt_str(&mut body, ext_id.jev_head_sha256.as_deref());
+    body.push_str(",\"quant_codec\":");
+    push_opt_str(&mut body, ext_id.quant_codec.as_deref());
+    body.push_str(",\"abliteration_patch_sha256\":");
+    push_opt_str(&mut body, ext_id.abliteration_patch_sha256.as_deref());
     body.push_str(&format!(
         ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"ds41_verify_cycles\":{ds41_verify_cycles},\"ds41_rollbacks\":{ds41_rollbacks},\"realtime\":{rt_json},\"receipt\":{}}}",
         r.is_demo,
@@ -303,6 +316,19 @@ pub(super) fn format_models_json(state: &ServerState) -> String {
     write_json_string(&mut body, &r.template_sha256);
     body.push_str(",\"run_id\":");
     write_json_string(&mut body, &r.run_id);
+    let ext_id = state.decisions.identity_digests(&r.quantization);
+    let push_opt_str = |dst: &mut String, opt: Option<&str>| match opt {
+        Some(v) => write_json_string(dst, v),
+        None => dst.push_str("null"),
+    };
+    body.push_str(",\"compose_graph_sha256\":");
+    push_opt_str(&mut body, ext_id.compose_graph_sha256.as_deref());
+    body.push_str(",\"jev_head_sha256\":");
+    push_opt_str(&mut body, ext_id.jev_head_sha256.as_deref());
+    body.push_str(",\"quant_codec\":");
+    push_opt_str(&mut body, ext_id.quant_codec.as_deref());
+    body.push_str(",\"abliteration_patch_sha256\":");
+    push_opt_str(&mut body, ext_id.abliteration_patch_sha256.as_deref());
     body.push_str(&format!(
         ",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"is_demo_model\":{},\"tensvode_receipt\":{}}}]}}",
         r.is_demo,

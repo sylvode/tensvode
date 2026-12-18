@@ -351,10 +351,17 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
             "--beta-kl",
             "--lr",
             "--backend",
+            "--lora-targets",
+            "--layers",
+            "--out",
+            "--rank",
+            "--alpha",
+            "--artifact-id",
+            "--precision",
         ],
-        &["--demo"],
+        &["--demo", "--grad-checkpoint"],
     )?;
-    let (_req_be, act_be) = resolve_training_backend(args)?;
+    let (req_be, act_be) = resolve_training_backend(args)?;
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
     let beta_kl = parse_opt_f64_strict(args, "--beta-kl", 0.01, None)?;
     if beta_kl < 0.0 {
@@ -377,6 +384,45 @@ fn run_grpo_cli(args: &[String]) -> CoreResult<String> {
             let run_id = extract_opt_str(args, "--run-id")?.unwrap_or("grpo-run");
             let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
             let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
+            if let Some(lora_targets) = extract_opt_str(args, "--lora-targets")? {
+                let out_dir = extract_opt_str(args, "--out")?.ok_or(CoreError::Config(
+                    "GRPO --lora-targets requires --out <tv-lora-v2-dir>",
+                ))?;
+                let scope = crate::rsi_lora_multi::MultiLayerLoraScope::parse_cli(
+                    extract_opt_str(args, "--layers")?,
+                    Some(lora_targets),
+                    has_flag(args, "--grad-checkpoint"),
+                )?;
+                let mcfg = crate::rsi_lora_multi::MultiLayerLoraConfig {
+                    rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+                    alpha: crate::parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?,
+                    steps,
+                    max_seq_len,
+                    lr,
+                    seed,
+                    run_id: run_id.to_string(),
+                    artifact_id: extract_opt_str(args, "--artifact-id")?
+                        .unwrap_or("grpo-lora-cand")
+                        .to_string(),
+                    precision: extract_opt_str(args, "--precision")?
+                        .unwrap_or("fp32")
+                        .to_string(),
+                };
+                return crate::rsi_post_train_lora_gpu::run_grpo_multilayer_lora(
+                    req_be,
+                    act_be,
+                    Path::new(model_dir),
+                    Path::new(ds_path),
+                    Path::new(out_dir),
+                    &evidences,
+                    &rewards,
+                    summary.quarantined_invalid,
+                    &mcfg,
+                    &scope,
+                    resume_ckpt,
+                    save_ckpt,
+                );
+            }
             if act_be == "cuda" {
                 return crate::rsi_cuda_grpo::run_cuda_model_backed_grpo(
                     Path::new(model_dir),
@@ -1352,13 +1398,27 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
             "--fork-from-ckpt",
             "--save-ckpt",
             "--backend",
+            "--lora-targets",
+            "--layers",
+            "--out",
+            "--rank",
+            "--alpha",
+            "--artifact-id",
+            "--precision",
         ],
-        &["--demo", "--strict", "--freeze-actor", "--freeze-critic"],
+        &[
+            "--demo",
+            "--strict",
+            "--freeze-actor",
+            "--freeze-critic",
+            "--grad-checkpoint",
+        ],
     )?;
     let (req_be, act_be) = resolve_training_backend(args)?;
-    if act_be == "metal" {
+    let lora_targets_opt = extract_opt_str(args, "--lora-targets")?;
+    if act_be == "metal" && lora_targets_opt.is_none() {
         return Err(CoreError::Unsupported(
-            "ppo trainer on --backend metal is unsupported (no silent CPU fallback)",
+            "ppo trainer on --backend metal is unsupported without --lora-targets (no silent CPU fallback)",
         ));
     }
     let clip_delta = parse_opt_f64_strict(args, "--clip-delta", 0.2, Some(0.0))?;
@@ -1409,6 +1469,46 @@ fn run_ppo_cli(args: &[String]) -> CoreResult<String> {
                 ));
             }
         };
+        if let Some(lora_targets) = lora_targets_opt {
+            let out_dir = extract_opt_str(args, "--out")?.ok_or(CoreError::Config(
+                "PPO --lora-targets requires --out <tv-lora-v2-dir>",
+            ))?;
+            let scope = crate::rsi_lora_multi::MultiLayerLoraScope::parse_cli(
+                extract_opt_str(args, "--layers")?,
+                Some(lora_targets),
+                has_flag(args, "--grad-checkpoint"),
+            )?;
+            let mcfg = crate::rsi_lora_multi::MultiLayerLoraConfig {
+                rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
+                alpha: crate::parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?,
+                steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
+                max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
+                lr,
+                seed: parse_opt_u64_strict(args, "--seed", 42)?,
+                run_id: extract_opt_str(args, "--run-id")?
+                    .unwrap_or("ppo-lora-run")
+                    .to_string(),
+                artifact_id: extract_opt_str(args, "--artifact-id")?
+                    .unwrap_or("ppo-lora-cand")
+                    .to_string(),
+                precision: extract_opt_str(args, "--precision")?
+                    .unwrap_or("fp32")
+                    .to_string(),
+            };
+            return crate::rsi_post_train_lora_gpu::run_ppo_multilayer_lora(
+                req_be,
+                act_be,
+                Path::new(model_dir),
+                Path::new(ds_path),
+                Path::new(out_dir),
+                &reward_source,
+                clip_delta,
+                &mcfg,
+                &scope,
+                extract_opt_str(args, "--resume-ckpt")?.map(Path::new),
+                extract_opt_str(args, "--save-ckpt")?.map(Path::new),
+            );
+        }
         let cfg = crate::rsi_m5_trainers::RealPpoConfig {
             steps: parse_opt_usize_strict(args, "--steps", 3, 1)?,
             lr,

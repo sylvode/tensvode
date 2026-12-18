@@ -50,10 +50,16 @@ struct Inkling2LiveRealtimeSlot {
     params: RealtimeTurnParams,
     first_turn_done: bool,
     chat_mode_active: bool,
+    needs_clean_reset: bool,
+    restore_from_turn_start: bool,
     last_system_prompt: Option<String>,
+    last_enable_thinking: Option<bool>,
+    last_shared_prefix_hint: Option<String>,
+    last_gpu_epoch: u64,
     actor_emitted_total: usize,
     last_turn_actor_start: usize,
     turn_start_ckpt: Option<Inkling2DiyCheckpoint>,
+    turn_end_ckpt: Option<Inkling2DiyCheckpoint>,
     emitted_token_ids: Vec<u32>,
     pending_replay_tokens: Vec<u32>,
     pending_video_frames: Vec<Vec<u8>>,
@@ -75,7 +81,9 @@ pub(super) fn format_inkling2_realtime_turn_chunk(
     chat_mode_active: bool,
     last_system_prompt: Option<&str>,
 ) -> (String, bool, Vec<String>) {
-    let sys_nonempty = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+    // Preserve `system_prompt` verbatim (no `.trim()`) so Turn-1 bytes match HTTP
+    // `render_inkling2_chat_prompt` 100% identically and share the 16-slot GPU-Blit L1 prefix cache.
+    let sys_nonempty = system_prompt.filter(|s| !s.trim().is_empty());
     let enter_chat = chat_mode_active || sys_nonempty.is_some() || enable_thinking.is_some();
     if !enter_chat || prompt_text.contains("<|message_") {
         return (prompt_text.to_string(), chat_mode_active, Vec::new());
@@ -567,6 +575,17 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             let mut slot = ink2_arc
                 .lock()
                 .map_err(|_| CoreError::IoError("inkling2 slot lock poisoned".to_string()))?;
+            let next_sys = params
+                .system_prompt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty());
+            if slot.first_turn_done
+                && (next_sys != slot.last_system_prompt.as_deref()
+                    || params.enable_thinking != slot.last_enable_thinking
+                    || params.shared_prefix_hint != slot.last_shared_prefix_hint)
+            {
+                slot.needs_clean_reset = true;
+            }
             slot.params = params.clone();
         }
         let slot_arc = self.state.realtime.get_or_create_chat_slot(rt_session_id)?;
@@ -788,10 +807,16 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         params: saved_params,
                         first_turn_done: false,
                         chat_mode_active: false,
+                        needs_clean_reset: false,
+                        restore_from_turn_start: false,
                         last_system_prompt: None,
+                        last_enable_thinking: None,
+                        last_shared_prefix_hint: None,
+                        last_gpu_epoch: 0,
                         actor_emitted_total: 0,
                         last_turn_actor_start: 0,
                         turn_start_ckpt: None,
+                        turn_end_ckpt: None,
                         emitted_token_ids: Vec::new(),
                         pending_replay_tokens: Vec::new(),
                         pending_video_frames: Vec::new(),
@@ -808,6 +833,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 .as_deref()
                 .or(slot.params.system_prompt.as_deref());
             let eff_thinking = params.enable_thinking.or(slot.params.enable_thinking);
+            let eff_hint = params
+                .shared_prefix_hint
+                .as_deref()
+                .or(slot.params.shared_prefix_hint.as_deref());
             let eff_temp = params
                 .temperature
                 .or(slot.params.temperature)
@@ -816,7 +845,65 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 .max_tokens
                 .or(slot.params.max_tokens)
                 .unwrap_or(effective_max_tokens)
-                .clamp(1, 512);
+                .clamp(1, 4096);
+            let next_sys_owned = eff_sys
+                .filter(|s| !s.trim().is_empty())
+                .map(ToString::to_string);
+            let next_hint_owned = eff_hint
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+
+            // When `system_prompt`, `enable_thinking`, or `shared_prefix_hint` changes on a live
+            // session (e.g., switching `en->zh` <-> `zh->en`), start cleanly from Turn 1 so prior
+            // opposite-direction KV context never interferes and the shared 16-slot GPU-Blit L1
+            // prefix cache hits immediately (matching `/v1/chat/completions` 100%).
+            let mode_changed = slot.first_turn_done
+                && (slot.needs_clean_reset
+                    || next_sys_owned != slot.last_system_prompt
+                    || eff_thinking != slot.last_enable_thinking
+                    || next_hint_owned != slot.last_shared_prefix_hint);
+            if mode_changed {
+                slot.session = ink2.start_chat_session();
+                slot.first_turn_done = false;
+                slot.chat_mode_active = false;
+                slot.needs_clean_reset = false;
+                slot.restore_from_turn_start = false;
+                slot.turn_start_ckpt = None;
+                slot.turn_end_ckpt = None;
+                slot.last_gpu_epoch = 0;
+                slot.pending_replay_tokens.clear();
+                slot.emitted_token_ids.clear();
+            } else if slot.first_turn_done
+                && slot.session.cached_tokens() > 0
+                && ink2.is_resident_gpu_active()
+            {
+                // Isolate concurrent `tv-tcp/v1` connections & interleaved HTTP requests sharing
+                // the single resident GPU KV/SConv buffer by restoring our saved turn checkpoint.
+                let gpu_stolen = ink2.resident_gpu_epoch() != slot.last_gpu_epoch
+                    || ink2
+                        .resident_gpu_seq_pos()
+                        .is_some_and(|p| p != slot.session.cached_tokens());
+                if gpu_stolen {
+                    let restore_ckpt = if slot.restore_from_turn_start {
+                        slot.turn_start_ckpt.as_ref()
+                    } else {
+                        slot.turn_end_ckpt.as_ref()
+                    };
+                    if let Some(ckpt) = restore_ckpt {
+                        let _ = ink2.restore_realtime_checkpoint(&mut slot.session, ckpt)?;
+                        slot.last_gpu_epoch = ink2.resident_gpu_epoch();
+                    } else {
+                        slot.session = ink2.start_chat_session();
+                        slot.first_turn_done = false;
+                        slot.chat_mode_active = false;
+                        slot.restore_from_turn_start = false;
+                        slot.turn_start_ckpt = None;
+                        slot.last_gpu_epoch = 0;
+                        slot.pending_replay_tokens.clear();
+                    }
+                }
+            }
+
             let (formatted_chunk, next_chat_mode, arch_stops) =
                 format_inkling2_realtime_turn_chunk(
                     prompt_text,
@@ -831,10 +918,6 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 &slot.params.stop_sequences,
                 &params.stop_sequences,
             );
-            let next_sys_owned = eff_sys
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
 
             slot.last_turn_actor_start = slot.actor_emitted_total;
             slot.emitted_token_ids.clear();
@@ -848,9 +931,11 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             let first_turn_done = &mut slot.first_turn_done;
             let chat_mode_active = &mut slot.chat_mode_active;
             let last_system_prompt = &mut slot.last_system_prompt;
+            let last_enable_thinking = &mut slot.last_enable_thinking;
+            let last_shared_prefix_hint = &mut slot.last_shared_prefix_hint;
 
             let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
-            return ink2.stream_realtime_incremental_turn_with_options(
+            let turn_res = ink2.stream_realtime_incremental_turn_with_options(
                 &mut slot.session,
                 &pending_replay,
                 &formatted_chunk,
@@ -863,23 +948,27 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                     *turn_start_slot = Some(start_ckpt);
                     *first_turn_done = true;
                     *chat_mode_active = next_chat_mode;
-                    if next_sys_owned.is_some() {
-                        *last_system_prompt = next_sys_owned.clone();
-                    }
+                    *last_system_prompt = next_sys_owned.clone();
+                    *last_enable_thinking = eff_thinking;
+                    *last_shared_prefix_hint = next_hint_owned.clone();
                 },
                 &mut |tok_id, delta| {
-                    let emit_str = if delta.is_empty() {
-                        format!("<tok:{tok_id}>")
-                    } else {
-                        delta.to_string()
-                    };
+                    if delta.is_empty() {
+                        return Ok(());
+                    }
                     turn_idx = turn_idx.saturating_add(1);
-                    on_delta(&emit_str, turn_idx.saturating_mul(40))?;
+                    on_delta(delta, turn_idx.saturating_mul(40))?;
                     *actor_emitted = actor_emitted.saturating_add(1);
                     emitted_ids.push(tok_id);
                     Ok(())
                 },
             );
+            slot.last_gpu_epoch = ink2.resident_gpu_epoch();
+            if turn_res.is_ok() {
+                slot.restore_from_turn_start = false;
+                slot.turn_end_ckpt = ink2.capture_realtime_checkpoint(&slot.session).ok();
+            }
+            return turn_res;
         }
 
         // Persistent multi-turn & dual-prefix realtime session slot for `Gemma4GgufEngine`
@@ -1232,6 +1321,9 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 let slot_ref = &mut *slot;
                 if let Some(ref ckpt) = slot_ref.turn_start_ckpt {
                     let _ = ink2.restore_realtime_checkpoint(&mut slot_ref.session, ckpt)?;
+                    slot_ref.restore_from_turn_start = true;
+                    slot_ref.turn_end_ckpt = None;
+                    slot_ref.last_gpu_epoch = ink2.resident_gpu_epoch();
                     let keep_n = keep_deltas.min(slot_ref.emitted_token_ids.len());
                     slot_ref.pending_replay_tokens = slot_ref.emitted_token_ids[..keep_n].to_vec();
                     slot_ref.emitted_token_ids.truncate(keep_n);
@@ -1307,10 +1399,16 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                     params: saved_params,
                     first_turn_done: false,
                     chat_mode_active: false,
+                    needs_clean_reset: false,
+                    restore_from_turn_start: false,
                     last_system_prompt: None,
+                    last_enable_thinking: None,
+                    last_shared_prefix_hint: None,
+                    last_gpu_epoch: 0,
                     actor_emitted_total: 0,
                     last_turn_actor_start: 0,
                     turn_start_ckpt: None,
+                    turn_end_ckpt: None,
                     emitted_token_ids: Vec::new(),
                     pending_replay_tokens: Vec::new(),
                     pending_video_frames: Vec::new(),
@@ -1328,7 +1426,19 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         Ok(())
     }
 
+    fn on_state_tick(
+        &self,
+        rt_session_id: &str,
+        payload: &[u8],
+    ) -> CoreResult<tensvode_server_stream::StateTickOutcome> {
+        let snap = self.state.active_payload();
+        self.state
+            .decisions
+            .evaluate_state_tick(rt_session_id, &snap.backend, payload)
+    }
+
     fn on_session_closed(&self, rt_session_id: &str) {
+        self.state.decisions.close_session(rt_session_id);
         self.state.realtime.clear_cancel_flag(rt_session_id);
         if let Ok(mut map) = self.state.realtime.session_params.lock() {
             let _ = map.remove(rt_session_id);

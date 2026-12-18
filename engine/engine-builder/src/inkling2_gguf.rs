@@ -318,6 +318,7 @@ pub struct Inkling2GgufEngine {
     layers: Vec<Inkling2LayerWeights>,
     loop_layers: Vec<LoopLayerWeights>,
     resident_gpu: Option<ResidentInkling2Driver>,
+    gpu_mutation_epoch: AtomicU64,
     vision_encoder: Mutex<Option<(PathBuf, Arc<MmprojGgufVisionEncoder>)>>,
     lm_head_lora: Option<Inkling2LmHeadLora>,
 }
@@ -407,6 +408,7 @@ impl Inkling2GgufEngine {
                 layers: Vec::new(),
                 loop_layers: Vec::new(),
                 resident_gpu: Some(gpu),
+                gpu_mutation_epoch: AtomicU64::new(0),
                 vision_encoder: Mutex::new(None),
                 lm_head_lora: None,
             });
@@ -586,6 +588,7 @@ impl Inkling2GgufEngine {
             layers,
             loop_layers,
             resident_gpu: None,
+            gpu_mutation_epoch: AtomicU64::new(0),
             json_vocab_pieces: std::sync::OnceLock::new(),
             vision_encoder: Mutex::new(None),
             lm_head_lora: None,
@@ -624,6 +627,79 @@ impl Inkling2GgufEngine {
     #[must_use]
     pub fn is_resident_gpu_active(&self) -> bool {
         self.resident_gpu.is_some()
+    }
+
+    /// Returns the monotonic mutation epoch of the shared resident GPU KV/SConv buffers.
+    /// Incremented on every HTTP or realtime GPU turn so concurrent sessions can detect
+    /// ownership changes and restore their O(1) GPU-Blit checkpoints before appending Turn 2+.
+    #[must_use]
+    pub fn resident_gpu_epoch(&self) -> u64 {
+        self.gpu_mutation_epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_resident_gpu_epoch(&self) -> u64 {
+        self.gpu_mutation_epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// Returns the current live sequence position of the resident GPU driver (or `None` on CPU).
+    #[must_use]
+    pub fn resident_gpu_seq_pos(&self) -> Option<usize> {
+        self.resident_gpu
+            .as_ref()
+            .and_then(|gpu| gpu.seq_pos().ok())
+    }
+
+    /// Computes canonical Inkling-2 L1 prefix cache anchor token positions (`>= 32` tokens)
+    /// shared identically between HTTP `/v1/chat/completions` and `tv-tcp/v1` realtime sessions.
+    pub(crate) fn compute_inkling2_prefix_anchors(
+        &self,
+        prompt: &str,
+        prompt_u32: &[u32],
+        shared_prefix_hint: Option<&str>,
+    ) -> Vec<usize> {
+        let mut anchors = Vec::with_capacity(3);
+        let mut try_push_prefix = |prefix_str: &str| {
+            if prefix_str.is_empty() {
+                return;
+            }
+            if let Ok(enc) = self
+                .tokenizer
+                .encode_bytes(prefix_str.as_bytes(), Some(prefix_str))
+            {
+                let n = enc.tokens.len();
+                if n >= 32
+                    && n < prompt_u32.len().saturating_sub(1)
+                    && !anchors.contains(&n)
+                    && enc
+                        .tokens
+                        .iter()
+                        .zip(prompt_u32.iter())
+                        .all(|(a, &b)| a.0 == b)
+                {
+                    anchors.push(n);
+                }
+            }
+        };
+        if let Some(hint) = shared_prefix_hint
+            && !hint.is_empty()
+            && prompt.starts_with(hint)
+        {
+            try_push_prefix(hint);
+        }
+        let end_tag = "<|end_message|>";
+        if prompt.starts_with("<|message_system|>")
+            && let Some(end_idx) = prompt.find(end_tag)
+        {
+            try_push_prefix(&prompt[..end_idx + end_tag.len()]);
+        }
+        if let Some(user_idx) = prompt.find("<|message_user|>")
+            && user_idx > 0
+        {
+            try_push_prefix(&prompt[..user_idx]);
+        }
+        anchors
     }
 
     /// Returns the actual resident GPU backend kind when GPU-resident execution is active (`F25`).

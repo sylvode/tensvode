@@ -12,14 +12,17 @@ use tensvode_quant_calibration::{SplitRole, guard_calibration_split};
 use tensvode_quant_core::{
     CancelToken, CanonicalEncoder, CoreError, CoreResult, Digest, QuantErrorCode,
 };
-use tensvode_quant_ir::{validate_no_host_path, validate_non_empty_id};
+use tensvode_quant_ir::{
+    UNIFIED_HANDOFF_SCHEMA_V1, UnifiedApprovedVariant, UnifiedHandoffManifest,
+    validate_no_host_path, validate_non_empty_id,
+};
 use tensvode_quant_pack::{
     AlignmentTier, ENGRAM_PAGES_CAPABILITY, EngramShardSource, PackageBuilder,
     SealedPackageSummary, VerifiedPackageHandle,
 };
 
 /// Required schema string for [`AHandoffManifest`] (`Q41`).
-pub const HANDOFF_SCHEMA_V1: &str = "tv-handoff/v1";
+pub const HANDOFF_SCHEMA_V1: &str = UNIFIED_HANDOFF_SCHEMA_V1;
 /// Canonical `TVQ1:` domain tag for [`AHandoffManifest`] digests (`Q41`).
 pub const HANDOFF_MANIFEST_DOMAIN: &str = "a_handoff_manifest";
 /// Canonical `TVQ1:` domain tag for extracted standalone subnet binding IDs (`Q41`).
@@ -271,7 +274,78 @@ impl AHandoffManifest {
                 }
             }
         }
+        self.to_unified_handoff_unchecked().validate()?;
         Ok(())
+    }
+
+    /// Projects this quantization supernet [`AHandoffManifest`] into the single authoritative
+    /// [`UnifiedHandoffManifest`] (`"tv-handoff/v1"`) shared across `tv-train handoff`,
+    /// `tv-train quant-handoff`, and PRX joint regression.
+    #[must_use]
+    pub fn to_unified_handoff_unchecked(&self) -> UnifiedHandoffManifest {
+        let approved_variants = self
+            .approved_variants
+            .iter()
+            .map(|v| UnifiedApprovedVariant {
+                param_key_id: v.param_key_id.clone(),
+                variant_id_hex: v.variant_id.to_hex(),
+                format_id: v.format_id.clone(),
+                bpw_x100: v.bpw_x100,
+                measured_latency_us: v.measured_latency_us,
+                measured_bytes: v.measured_bytes,
+                device_fingerprint: v.device_fingerprint.clone(),
+            })
+            .collect();
+        UnifiedHandoffManifest {
+            schema: self.schema.clone(),
+            base_digest_hex: self.base_package_digest.to_hex(),
+            family: "quant_supernet".to_string(),
+            engine_version: env!("CARGO_PKG_VERSION").to_string(),
+            status: "research_ready".to_string(),
+            data_roles: self.data_roles.clone(),
+            approved_variants,
+            allowed_subnet_combinations: self.allowed_subnet_combinations.clone(),
+            unseen_combination_ids: self.unseen_combination_ids.clone(),
+            surgery_map: self.surgery_map.clone(),
+            compose_graph_sha256: None,
+            jev_head_sha256: None,
+            abliteration_patch_sha256: None,
+        }
+    }
+
+    /// Validates and projects this manifest to [`UnifiedHandoffManifest`] (`"tv-handoff/v1"`).
+    pub fn to_unified_handoff(&self) -> CoreResult<UnifiedHandoffManifest> {
+        self.validate()?;
+        Ok(self.to_unified_handoff_unchecked())
+    }
+
+    /// Reconstructs a validated quantization [`AHandoffManifest`] from a [`UnifiedHandoffManifest`].
+    pub fn from_unified_handoff(unified: &UnifiedHandoffManifest) -> CoreResult<Self> {
+        unified.validate()?;
+        let base_package_digest = Digest::from_hex(&unified.base_digest_hex)?;
+        let mut approved_variants = Vec::with_capacity(unified.approved_variants.len());
+        for v in &unified.approved_variants {
+            approved_variants.push(ApprovedVariantEntry {
+                param_key_id: v.param_key_id.clone(),
+                variant_id: Digest::from_hex(&v.variant_id_hex)?,
+                format_id: v.format_id.clone(),
+                bpw_x100: v.bpw_x100,
+                measured_latency_us: v.measured_latency_us,
+                measured_bytes: v.measured_bytes,
+                device_fingerprint: v.device_fingerprint.clone(),
+            });
+        }
+        let manifest = Self {
+            schema: unified.schema.clone(),
+            base_package_digest,
+            approved_variants,
+            allowed_subnet_combinations: unified.allowed_subnet_combinations.clone(),
+            unseen_combination_ids: unified.unseen_combination_ids.clone(),
+            data_roles: unified.data_roles.clone(),
+            surgery_map: unified.surgery_map.clone(),
+        };
+        manifest.validate()?;
+        Ok(manifest)
     }
 
     /// Checks that `(param_key_id, variant_id)` is present in `approved_variants`.

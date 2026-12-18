@@ -91,7 +91,8 @@ impl Inkling2GgufEngine {
             .map(|g| g.acquire_session_lease())
             .transpose()?;
         if let Some(gpu) = &self.resident_gpu {
-            gpu.reset_state()?;
+            self.bump_resident_gpu_epoch();
+            gpu.reset_live_state_preserve_prefix_cache()?;
         }
 
         let prefill_text_chunk =
@@ -258,48 +259,15 @@ impl Inkling2GgufEngine {
         let prompt_len = encoded.tokens.len();
 
         if let Some(gpu) = &self.resident_gpu {
+            self.bump_resident_gpu_epoch();
             let prompt_u32: Vec<u32> = encoded.tokens.iter().map(|t| t.0).collect();
             let full_prompt_mode = session.pos == 0;
             let (restored_prefix, cached_first) = if full_prompt_mode {
-                let mut anchors = Vec::with_capacity(2);
-                let end_tag = "<|end_message|>";
-                if chunk_prompt.starts_with("<|message_system|>") {
-                    if let Some(end_idx) = chunk_prompt.find(end_tag) {
-                        let s1 = &chunk_prompt[..end_idx + end_tag.len()];
-                        if let Ok(enc1) = self.tokenizer.encode_bytes(s1.as_bytes(), Some(s1)) {
-                            let n1 = enc1.tokens.len();
-                            if n1 >= 64
-                                && n1 < prompt_u32.len().saturating_sub(1)
-                                && enc1
-                                    .tokens
-                                    .iter()
-                                    .zip(prompt_u32.iter())
-                                    .all(|(a, &b)| a.0 == b)
-                            {
-                                anchors.push(n1);
-                            }
-                        }
-                    }
-                }
-                if let Some(user_idx) = chunk_prompt.find("<|message_user|>") {
-                    if user_idx > 0 {
-                        let s2 = &chunk_prompt[..user_idx];
-                        if let Ok(enc2) = self.tokenizer.encode_bytes(s2.as_bytes(), Some(s2)) {
-                            let n2 = enc2.tokens.len();
-                            if n2 >= 64
-                                && n2 < prompt_u32.len().saturating_sub(1)
-                                && !anchors.contains(&n2)
-                                && enc2
-                                    .tokens
-                                    .iter()
-                                    .zip(prompt_u32.iter())
-                                    .all(|(a, &b)| a.0 == b)
-                            {
-                                anchors.push(n2);
-                            }
-                        }
-                    }
-                }
+                let anchors = self.compute_inkling2_prefix_anchors(
+                    chunk_prompt,
+                    &prompt_u32,
+                    opts.shared_prefix_hint.as_deref(),
+                );
                 gpu.prepare_prefill_with_prefix_cache(&prompt_u32, &anchors, !use_logits)?
             } else {
                 let prev = gpu.seq_pos()?;
@@ -402,7 +370,7 @@ impl Inkling2GgufEngine {
                         if let Err(e) =
                             emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
                         {
-                            let _ = gpu.reset_state();
+                            let _ = gpu.reset_live_state_preserve_prefix_cache();
                             return Err(e);
                         }
                     }
@@ -440,7 +408,7 @@ impl Inkling2GgufEngine {
                     if let Err(e) =
                         emit_delta(&generated, &mut decoded_cursor, &mut emitted_text, on_delta)
                     {
-                        let _ = gpu.reset_state();
+                        let _ = gpu.reset_live_state_preserve_prefix_cache();
                         return Err(e);
                     }
                     if let Some(dec) = schema_decoder.as_mut() {

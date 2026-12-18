@@ -392,6 +392,7 @@ mod tests {
             layers: Vec::new(),
             loop_layers: Vec::new(),
             resident_gpu: None,
+            gpu_mutation_epoch: std::sync::atomic::AtomicU64::new(0),
             vision_encoder: std::sync::Mutex::new(None),
             lm_head_lora: None,
         };
@@ -542,6 +543,7 @@ mod tests {
             layers: Vec::new(),
             loop_layers: Vec::new(),
             resident_gpu: None,
+            gpu_mutation_epoch: std::sync::atomic::AtomicU64::new(0),
             vision_encoder: std::sync::Mutex::new(None),
             lm_head_lora: None,
         };

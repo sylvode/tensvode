@@ -4,11 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+pub use tensvode_quant_ir::{
+    UNIFIED_HANDOFF_DOMAIN, UNIFIED_HANDOFF_SCHEMA_V1, UnifiedApprovedVariant,
+    UnifiedHandoffManifest,
+};
 
 pub use crate::handoff_codec::reject_duplicate_json_keys;
 
 /// Production schema identifier for formal A->B handoff manifests.
-pub const TV_HANDOFF_SCHEMA_V1: &str = "tv-handoff/v1";
+pub const TV_HANDOFF_SCHEMA_V1: &str = UNIFIED_HANDOFF_SCHEMA_V1;
 
 /// Fixture-only schema identifier compatible with `contracts/handoff.schema.json`.
 pub const TV_HANDOFF_FIXTURE_SCHEMA_V1: &str = "tv-prx-example/handoff/v1";
@@ -247,6 +251,43 @@ pub struct AHandoffManifest {
     pub constraints: HandoffConstraints,
     pub training: HandoffTrainingSpec,
     pub quality: HandoffQualityGate,
+}
+
+impl AHandoffManifest {
+    /// Projects this component/recovery `AHandoffManifest` into the single authoritative
+    /// [`UnifiedHandoffManifest`] (`"tv-handoff/v1"`) shared with `tensvode-quant-recovery`
+    /// and PRX joint regression, validating against the shared contract.
+    pub fn to_unified_handoff(&self) -> CoreResult<UnifiedHandoffManifest> {
+        let mut data_roles = BTreeMap::new();
+        for role in &self.data_roles {
+            let k = role.as_str().to_string();
+            data_roles.insert(k.clone(), format!("{k}_split"));
+        }
+        let mut surgery_map = BTreeMap::new();
+        for m in &self.maps {
+            surgery_map.insert(
+                format!("layer.{}", m.layer_index),
+                m.new_to_old.iter().map(|&id| id as u32).collect(),
+            );
+        }
+        let unified = UnifiedHandoffManifest {
+            schema: UNIFIED_HANDOFF_SCHEMA_V1.to_string(),
+            base_digest_hex: self.parent_digest.clone(),
+            family: self.identity.family.clone(),
+            engine_version: self.identity.engine_version.clone(),
+            status: self.status.as_str().to_string(),
+            data_roles,
+            approved_variants: Vec::new(),
+            allowed_subnet_combinations: Vec::new(),
+            unseen_combination_ids: BTreeSet::new(),
+            surgery_map,
+            compose_graph_sha256: Some(self.identity.graph_semantic_digest.clone()),
+            jev_head_sha256: None,
+            abliteration_patch_sha256: None,
+        };
+        unified.validate()?;
+        Ok(unified)
+    }
 }
 
 /// Validation report returned by [`validate_handoff`].

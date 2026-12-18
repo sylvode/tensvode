@@ -619,6 +619,10 @@ pub struct VarLoopStepOutput {
     pub mtp_block_drafts: Vec<u32>,
 }
 
+#[path = "inkling2_dual_system.rs"]
+mod inkling2_dual_system;
+pub use inkling2_dual_system::DualSystemJevStepOutput;
+
 /// Deterministic Inkling 2 Mini & TML-d24-varloop-research runtime engine with collision-free
 /// `(physical_layer, pass, state_kind, depth_cfg)` state slot keying (`A1.09`, `S11`).
 #[derive(Clone, Debug)]

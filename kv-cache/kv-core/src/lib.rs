@@ -3,9 +3,14 @@
 //! `RecurrentCheckpoint` descriptors.
 
 pub mod quant_prefix_key;
+pub mod three_zone_kv;
 pub use quant_prefix_key::{
     DEFAULT_QUANT_PREFIX_MAX_ENTRIES, KV_PREFIX_KEY_DOMAIN, QuantPrefixCacheEntry,
     QuantPrefixCacheKey, QuantPrefixCachePool, QuantPrefixLease,
+};
+pub use three_zone_kv::{
+    KvZoneKind, THREE_ZONE_KV_BASELINE_1M, ThreeZoneKvCacheManager, ThreeZoneKvConfig,
+    ZoneCRewriteReceipt,
 };
 
 use std::collections::BTreeMap;

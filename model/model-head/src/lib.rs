@@ -3,11 +3,19 @@
 
 pub mod compose_heads;
 pub mod jepa_action;
+pub mod jev_mor;
+pub mod readout_io;
 pub use compose_heads::{
-    CalibratedActionProbs, CalibratedConfidenceOutput, HoldoutCalibrationMetrics,
-    JevCandidateScoringHead, RawActionScores, calibrate_once, compute_holdout_calibration_metrics,
-    evaluate_calibrated_confidence, load_head_bundle_dir, save_head_bundle_dir,
-    verify_single_temperature_calibration,
+    BOUNDED_QUERY_NAMES, BoundedDecisionRequest, BoundedQueryScores, CalibratedActionProbs,
+    CalibratedConfidenceOutput, CalibratedDecisionOutput, DECISION_CONFIG_FILE, DecisionConfig,
+    DomainScores, HoldoutCalibrationMetrics, JEV_DOMAIN_OBJECTIVE_NAMES, JevCandidateScoringHead,
+    JevDomainObjective, JevMoRDecisionHead, LoopPassAwareWriteback,
+    NUM_BOUNDED_PREJUDGMENT_QUERIES, NUM_JEV_DOMAIN_OBJECTIVES, READOUT_SAFETENSORS_FILE,
+    RawActionScores, ReadoutExportReceipt, TV_COMPOSE_JEV_SCHEMA_V2, WritebackPassTracker,
+    calibrate_once, compute_holdout_calibration_metrics, decode_safetensors_to_f32,
+    deterministic_action_embedding, encode_f32_safetensors, evaluate_calibrated_confidence,
+    export_head_bundle_to_readout_dir, import_readout_dir_to_head_bundle, load_head_bundle_dir,
+    save_head_bundle_dir, verify_single_temperature_calibration,
 };
 pub use jepa_action::{
     ActionConditionedJepaHead, CausalJepaTransition, JepaControlEvalReport, StopGradTargetEncoder,

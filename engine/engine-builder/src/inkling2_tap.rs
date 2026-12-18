@@ -5,6 +5,9 @@ use std::collections::BTreeMap;
 
 use tensvode_backend_core::DType;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
+use tensvode_model_head::{
+    LoopPassAwareWriteback, WritebackPassTracker, WritebackSiteId, apply_validated_gated_writeback,
+};
 use tensvode_model_ir::{ExecutionSite, ObservedTensor, ObserverSpec, SiteStage};
 
 /// Canonical Inkling 2 stable observation site names.
@@ -37,6 +40,8 @@ pub struct Inkling2HostTapCollector {
     total_bytes_captured: usize,
     captured: Vec<ObservedTensor>,
     writebacks: Vec<Inkling2SiteWriteback>,
+    pass_aware_writebacks: Vec<LoopPassAwareWriteback>,
+    writeback_tracker: WritebackPassTracker,
 }
 
 impl Inkling2HostTapCollector {
@@ -54,6 +59,8 @@ impl Inkling2HostTapCollector {
             total_bytes_captured: 0,
             captured: Vec::new(),
             writebacks: Vec::new(),
+            pass_aware_writebacks: Vec::new(),
+            writeback_tracker: WritebackPassTracker::new(),
         }
     }
 
@@ -61,21 +68,74 @@ impl Inkling2HostTapCollector {
         self.writebacks.push(wb);
     }
 
-    #[must_use]
-    pub fn is_active(&self) -> bool {
-        !self.observers.is_empty() || !self.writebacks.is_empty()
+    pub fn add_pass_aware_writeback(&mut self, wb: LoopPassAwareWriteback) {
+        self.pass_aware_writebacks.push(wb);
     }
 
-    /// Applies any registered zero-init gated writeback for `site_name` in place.
-    /// When `gate_scalar == 0.0`, performs zero arithmetic perturbation (bit-exact parity).
+    pub fn reset_writeback_pass_tracker(&mut self) {
+        self.writeback_tracker.reset();
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.observers.is_empty()
+            || !self.writebacks.is_empty()
+            || !self.pass_aware_writebacks.is_empty()
+    }
+
+    /// Applies any registered zero-init gated writeback for `site_name` in place via
+    /// [`apply_validated_gated_writeback`]. When `gate_scalar == 0.0`, performs zero arithmetic
+    /// perturbation (bit-exact identity).
     pub fn maybe_apply_writeback(&self, site_name: &str, vec: &mut [f32]) {
+        let site = WritebackSiteId {
+            layer: 0,
+            pass: 0,
+            site_name: site_name.to_string(),
+        };
         for wb in &self.writebacks {
-            if wb.site_name == site_name && wb.gate_scalar != 0.0 {
-                for (dst, &d) in vec.iter_mut().zip(wb.delta_vec.iter()) {
-                    *dst += wb.gate_scalar * d;
+            if wb.site_name == site_name {
+                if wb.delta_vec.len() == vec.len() {
+                    let _ = apply_validated_gated_writeback(
+                        vec,
+                        &wb.delta_vec,
+                        wb.gate_scalar,
+                        &site,
+                        &site,
+                    );
+                } else if wb.gate_scalar != 0.0 {
+                    for (dst, &d) in vec.iter_mut().zip(wb.delta_vec.iter()) {
+                        *dst += wb.gate_scalar * d;
+                    }
                 }
             }
         }
+    }
+
+    /// Applies loop-pass-aware writebacks strictly matching `(layer, pass, site_name)` through
+    /// [`apply_validated_gated_writeback`] and [`WritebackPassTracker`], enforcing `pass_only_once`
+    /// zero compounding across subsequent loop passes.
+    pub fn maybe_apply_pass_aware_writeback(
+        &mut self,
+        layer: usize,
+        pass: usize,
+        site_name: &str,
+        vec: &mut [f32],
+    ) -> CoreResult<bool> {
+        let actual_site = WritebackSiteId {
+            layer,
+            pass,
+            site_name: site_name.to_string(),
+        };
+        let mut any_applied = false;
+        for wb in &self.pass_aware_writebacks {
+            if self
+                .writeback_tracker
+                .try_apply(wb, vec, &actual_site, 1.0)?
+            {
+                any_applied = true;
+            }
+        }
+        Ok(any_applied)
     }
 
     /// Captures a vector at one of the 4 canonical Inkling 2 sites if matched by an `ObserverSpec`.

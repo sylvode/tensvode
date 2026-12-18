@@ -204,6 +204,38 @@ fn infer_op_outputs(
             let out = port_with_shape(Some(&ins[0]), DType::FP32, shape, ins[0].domain);
             Ok((vec![out], logical.saturating_mul(4)))
         }
+        OpId::ResidualOrthoProjectV1 | OpId::ResidualEvidenceSteerV1 => {
+            let ins = require_inputs(id, inputs, 1)?;
+            let out = port_with_shape(
+                Some(&ins[0]),
+                DType::FP32,
+                ins[0].shape.clone(),
+                ins[0].domain,
+            );
+            Ok((vec![out], 0))
+        }
+        OpId::RotationCayleyFitV1 => {
+            let ins = require_inputs(id, inputs, 1)?;
+            let block = attrs.get_u64("block_size").unwrap_or(8);
+            let out = port_with_shape(
+                Some(&ins[0]),
+                DType::FP32,
+                vec![block, block],
+                QuantDomain::Weight,
+            );
+            Ok((vec![out], block.saturating_mul(block).saturating_mul(8)))
+        }
+        OpId::AttnSinkCalibrateV1 => {
+            let ins = require_inputs(id, inputs, 1)?;
+            let num_heads = attrs.get_u64("num_heads").unwrap_or(1);
+            let out = port_with_shape(
+                Some(&ins[0]),
+                DType::FP32,
+                vec![num_heads],
+                QuantDomain::Activation,
+            );
+            Ok((vec![out], num_heads.saturating_mul(8)))
+        }
         OpId::DsRouteV1 => {
             let ins = require_inputs(id, inputs, 1)?;
             let m = ins[0].shape[0];

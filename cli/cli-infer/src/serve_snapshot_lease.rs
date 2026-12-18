@@ -19,7 +19,7 @@ use tensvode_runtime_request::{GenerateRequest, LengthOverflowPolicy};
 
 use super::{
     BackendGenerateOutput, LiveSseEmitter, ServerState, SseStreamMode, ToolStreamPhase,
-    continuous_batch, ext, extract_shared_prefix, format_chat_completion_json,
+    continuous_batch, ext, extract_shared_prefix, format_chat_completion_json_with_logprobs,
     parse_assistant_output, parse_chat_completion_request, route_admission, serve_security,
     serve_voice_ext, write_http_response, write_json_error, write_json_string,
 };
@@ -874,6 +874,26 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
                 &metrics.text[tail_start..]
             );
         }
+        if chat_req.logprobs && !emitter.write_failed {
+            let lp_json = super::serve_decisions_http::compute_first_token_logprobs_json(
+                &snap.backend,
+                &prompt,
+                &parsed.content,
+                chat_req.top_logprobs,
+            );
+            let mut lp_chunk = String::with_capacity(256);
+            lp_chunk.push_str("data: {\"id\":");
+            write_json_string(&mut lp_chunk, &completion_id);
+            lp_chunk.push_str(&format!(
+                ",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":"
+            ));
+            write_json_string(&mut lp_chunk, model_name);
+            lp_chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"logprobs\":");
+            lp_chunk.push_str(&lp_json);
+            lp_chunk.push_str(",\"finish_reason\":null}]}\n\n");
+            let _ = emitter.stream.write_all(lp_chunk.as_bytes());
+            let _ = emitter.stream.flush();
+        }
         emitter.finish(&parsed, &metrics);
         let write_failed = emitter.write_failed;
         drop(emitter);
@@ -943,8 +963,22 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             parsed.tool_calls.len(),
             parsed.finish_reason,
         );
-        let mut json =
-            format_chat_completion_json(&completion_id, created, model_name, &parsed, &metrics);
+        let logprobs_json = chat_req.logprobs.then(|| {
+            super::serve_decisions_http::compute_first_token_logprobs_json(
+                &snap.backend,
+                &prompt,
+                &parsed.content,
+                chat_req.top_logprobs,
+            )
+        });
+        let mut json = format_chat_completion_json_with_logprobs(
+            &completion_id,
+            created,
+            model_name,
+            &parsed,
+            &metrics,
+            logprobs_json.as_deref(),
+        );
         if json.ends_with('}') {
             json.pop();
             compose_prov.append_json_field(&mut json);

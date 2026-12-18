@@ -414,6 +414,7 @@ impl Inkling2GgufEngine {
                     "missing GPU checkpoint payload for resident Inkling2 restore",
                 ))?;
                 let pos = gpu.restore_checkpoint_handle(ckpt)?;
+                self.bump_resident_gpu_epoch();
                 session.pos = pos;
                 return Ok(pos);
             }
@@ -576,10 +577,15 @@ impl Inkling2GgufEngine {
             .as_ref()
             .map(ResidentInkling2Driver::acquire_session_lease)
             .transpose()?;
+        if self.resident_gpu.is_some() {
+            self.bump_resident_gpu_epoch();
+        }
+        let has_visual_frames = pending_image_frames.iter().any(|f| !f.is_empty());
         if session.pos == 0
+            && (has_visual_frames || !prepend_token_ids.is_empty())
             && let Some(ref gpu) = self.resident_gpu
         {
-            gpu.reset_state()?;
+            gpu.reset_live_state_preserve_prefix_cache()?;
         }
 
         let n_embd = self.meta.embedding_length;
@@ -698,10 +704,42 @@ impl Inkling2GgufEngine {
         let mut next_tok: u32 = if !input_tokens.is_empty() {
             let last = input_tokens.len() - 1;
             if let Some(ref gpu) = self.resident_gpu {
-                if last > 0 {
-                    gpu.prefill_tokens(&input_tokens[..last])?;
+                if session.pos == 0 && !injected_visual && prepend_token_ids.is_empty() {
+                    let anchors =
+                        self.compute_inkling2_prefix_anchors(prompt_text, &input_tokens, None);
+                    let (_restored, cached_first) = gpu.prepare_prefill_with_prefix_cache(
+                        &input_tokens,
+                        &anchors,
+                        !use_sampling,
+                    )?;
+                    if use_sampling {
+                        sample_step(
+                            self,
+                            session,
+                            input_tokens[last],
+                            &generated_ids,
+                            &mut rng_state,
+                        )?
+                    } else if let Some(tok) = cached_first {
+                        session.pos = gpu.seq_pos()?;
+                        tok
+                    } else {
+                        let tok = gpu.step_first_token(input_tokens[last])?;
+                        session.pos = gpu.seq_pos()?;
+                        tok
+                    }
+                } else {
+                    if last > 0 {
+                        gpu.prefill_tokens(&input_tokens[..last])?;
+                    }
+                    sample_step(
+                        self,
+                        session,
+                        input_tokens[last],
+                        &generated_ids,
+                        &mut rng_state,
+                    )?
                 }
-                sample_step(self, session, input_tokens[last], &generated_ids, &mut rng_state)?
             } else {
                 for &tok in &input_tokens[..last] {
                     let _ = self.forward_token(
@@ -734,6 +772,15 @@ impl Inkling2GgufEngine {
             .map(String::as_str)
             .filter(|s| !s.is_empty())
             .collect();
+        let end_msg_stop_tok = if active_stops.contains(&"<|end_message|>") {
+            self.tokenizer
+                .encode_bytes(b"<|end_message|>", Some("<|end_message|>"))
+                .ok()
+                .filter(|e| e.tokens.len() == 1)
+                .map(|e| e.tokens[0].0)
+        } else {
+            None
+        };
         let max_stop_len = active_stops.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut accumulated = String::new();
         let mut flushed_len = 0_usize;
@@ -744,7 +791,7 @@ impl Inkling2GgufEngine {
             if is_cancelled() {
                 return Err(CoreError::Cancelled("realtime barge-in cancelled"));
             }
-            if next_tok == self.eos_token_id {
+            if next_tok == self.eos_token_id || end_msg_stop_tok == Some(next_tok) {
                 break;
             }
             let piece_bytes = self.tokenizer.token_bytes(TokenId(next_tok))?;
@@ -772,7 +819,9 @@ impl Inkling2GgufEngine {
             };
 
             if active_stops.is_empty() {
-                on_token(next_tok, &delta_str)?;
+                if !delta_str.is_empty() {
+                    on_token(next_tok, &delta_str)?;
+                }
             } else {
                 accumulated.push_str(&delta_str);
                 let (emit_chunk, hit_stop) = advance_stop_window(

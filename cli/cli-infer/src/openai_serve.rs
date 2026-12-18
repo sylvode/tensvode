@@ -83,6 +83,8 @@ pub struct ChatCompletionRequest {
     pub json_grammar: bool,
     pub json_schema: Option<String>,
     pub stream: bool,
+    pub logprobs: bool,
+    pub top_logprobs: usize,
     pub stop: Vec<String>,
     pub enable_thinking: Option<bool>,
     pub tensvode_isolation_domain: Option<String>,
@@ -299,6 +301,15 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .get("stream")
         .and_then(JsonValue::as_bool)
         .unwrap_or(false);
+    let logprobs = root
+        .get("logprobs")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let top_logprobs = root
+        .get("top_logprobs")
+        .and_then(JsonValue::as_f64)
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .map_or(if logprobs { 5 } else { 0 }, |n| (n as usize).min(20));
     let mut stop = Vec::new();
     match root.get("stop") {
         Some(JsonValue::String(s)) if !s.is_empty() => stop.push(s.clone()),
@@ -340,6 +351,8 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         json_grammar,
         json_schema,
         stream,
+        logprobs,
+        top_logprobs,
         stop,
         enable_thinking,
         tensvode_isolation_domain,
@@ -481,6 +494,25 @@ pub fn format_chat_completion_json(
     parsed: &ParsedAssistantOutput,
     metrics: &BackendGenerateOutput,
 ) -> String {
+    format_chat_completion_json_with_logprobs(
+        completion_id,
+        created,
+        model_id,
+        parsed,
+        metrics,
+        None,
+    )
+}
+
+#[must_use]
+pub fn format_chat_completion_json_with_logprobs(
+    completion_id: &str,
+    created: u64,
+    model_id: &str,
+    parsed: &ParsedAssistantOutput,
+    metrics: &BackendGenerateOutput,
+    logprobs_json: Option<&str>,
+) -> String {
     let mut out = String::with_capacity(512);
     out.push_str("{\"id\":");
     write_json_string(&mut out, completion_id);
@@ -509,7 +541,13 @@ pub fn format_chat_completion_json(
         }
         out.push(']');
     }
-    out.push_str("},\"finish_reason\":");
+    out.push_str("},");
+    if let Some(lp) = logprobs_json {
+        out.push_str("\"logprobs\":");
+        out.push_str(lp);
+        out.push(',');
+    }
+    out.push_str("\"finish_reason\":");
     write_json_string(&mut out, parsed.finish_reason);
     out.push_str("}],");
     append_usage_and_metrics(&mut out, metrics);
@@ -669,6 +707,8 @@ mod identity;
 mod route_admission;
 #[path = "serve_anthropic_http.rs"]
 mod serve_anthropic_http;
+#[path = "serve_decisions_http.rs"]
+mod serve_decisions_http;
 #[path = "serve_realtime_bridge.rs"]
 mod serve_realtime_bridge;
 #[path = "serve_security.rs"]
@@ -687,6 +727,7 @@ pub(crate) struct ServerState {
     batcher: ext::Qwen4ServeBatcher,
     pd: ext::PdRuntimeTracker,
     pub(crate) realtime: Arc<serve_realtime_bridge::ServeRealtimeRuntime>,
+    pub(crate) decisions: serve_decisions_http::LiveDecisionRuntime,
 }
 
 impl ServerState {
@@ -1017,6 +1058,9 @@ fn handle_connection(
         }
         ("POST", "/v1/chat/completions") => {
             serve_snapshot_lease::handle_chat_completions(stream, &state, &req.body);
+        }
+        ("POST", "/v1/decisions") => {
+            serve_decisions_http::handle_decisions_http(&mut stream, &state, &req.body);
         }
         ("POST", "/v1/completions") => ext::handle_completions(&mut stream, &state, &req.body),
         ("POST", "/v1/embeddings") => ext::handle_embeddings(&mut stream, &state, &req.body),

@@ -116,6 +116,8 @@ impl ServerState {
         });
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
+        let decisions =
+            super::serve_decisions_http::LiveDecisionRuntime::from_env_and_compose(&sem_for_compose);
         let compose_hotswap =
             super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
         let realtime = Arc::new(super::serve_realtime_bridge::ServeRealtimeRuntime::new(
@@ -137,6 +139,7 @@ impl ServerState {
             batcher: ext::Qwen4ServeBatcher::from_env(),
             pd,
             realtime,
+            decisions,
         }
     }
 

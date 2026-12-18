@@ -16,6 +16,10 @@ use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreRe
 use tensvode_core_types::TokenId;
 use tensvode_model_core::HybridSecurityModel;
 use tensvode_model_core::site_budget::TapBudgetLimits;
+use tensvode_model_head::{
+    BoundedDecisionRequest, JevMoRDecisionHead, LoopPassAwareWriteback, TV_COMPOSE_JEV_SCHEMA_V2,
+    WritebackPassTracker, WritebackSiteId, apply_validated_gated_writeback,
+};
 use tensvode_model_ir::{
     EnvSnapshot, ExecutionPlan, ExecutionSite, HeadBundle, ObservedTensor, PendingStep,
     PlanExecutor, PlanReceipt, SiteStage, StateTxn, StepInputs, StepOutputs, TokenSelector,
@@ -52,6 +56,7 @@ pub struct CpuGraphPlanExecutor {
     staged_state: Option<(PendingStep, MaterializedModelState)>,
     heads: Vec<HeadBundle>,
     writebacks: Vec<ZeroInitWritebackRuntime>,
+    pass_aware_writebacks: Vec<LoopPassAwareWriteback>,
     total_lm_head_gemv_calls: u64,
     check_env_drift: bool,
     probes_enabled: bool,
@@ -89,6 +94,7 @@ impl CpuGraphPlanExecutor {
             staged_state: None,
             heads: Vec::new(),
             writebacks: Vec::new(),
+            pass_aware_writebacks: Vec::new(),
             total_lm_head_gemv_calls: 0,
             check_env_drift: true,
             probes_enabled,
@@ -138,6 +144,12 @@ impl CpuGraphPlanExecutor {
     /// bit-for-bit parity with the unmodified model).
     pub fn attach_writeback(&mut self, wb: ZeroInitWritebackRuntime) {
         self.writebacks.push(wb);
+    }
+
+    /// Attaches a loop-pass-aware writeback routed strictly through [`apply_validated_gated_writeback`]
+    /// at its declared [`WritebackSiteId`].
+    pub fn attach_pass_aware_writeback(&mut self, wb: LoopPassAwareWriteback) {
+        self.pass_aware_writebacks.push(wb);
     }
 
     /// Disables process env drift checking (useful in parallel unit tests mutating process env).
@@ -286,7 +298,8 @@ impl PlanExecutor for CpuGraphPlanExecutor {
         };
         self.total_lm_head_gemv_calls = self.total_lm_head_gemv_calls.saturating_add(lm_calls);
 
-        // Apply zero-initialized gated writeback (`gate == 0.0` => exact zero perturbation!)
+        // Apply zero-initialized gated writebacks strictly via `apply_validated_gated_writeback`
+        // matching the target `WritebackSiteId` (`gate == 0.0` => bit-exact identity).
         let mut final_hidden = staged.final_hidden.clone();
         let mut logits = if compute_logits {
             Some(staged.lm_logits.clone())
@@ -294,22 +307,68 @@ impl PlanExecutor for CpuGraphPlanExecutor {
             None
         };
         let mut hidden_modified = false;
+        let h_dim = self.model.config.hidden_dim;
+        let epilogue_site = WritebackSiteId {
+            layer: self
+                .model
+                .gqa_blocks
+                .len()
+                .saturating_add(self.model.recurrent_blocks.len())
+                .saturating_sub(1),
+            pass: 0,
+            site_name: "epilogue.post_mix_norm".to_string(),
+        };
+        let gate_scale = inputs
+            .control
+            .as_ref()
+            .map_or(1.0_f32, |c| c.writeback_gate_scale);
         for wb in &self.writebacks {
-            let g = inputs
-                .control
-                .as_ref()
-                .map_or(wb.gate_scalar, |c| wb.gate_scalar * c.writeback_gate_scale);
-            if g != 0.0 && !wb.delta_projection.is_empty() {
-                let h_dim = self.model.config.hidden_dim;
+            let g = wb.gate_scalar * gate_scale;
+            if wb.delta_projection.is_empty() {
+                continue;
+            }
+            let target_site = WritebackSiteId {
+                layer: epilogue_site.layer,
+                pass: 0,
+                site_name: if wb.target_site.is_empty() {
+                    "epilogue.post_mix_norm".to_string()
+                } else {
+                    wb.target_site.clone()
+                },
+            };
+            if target_site == epilogue_site {
+                let mut delta_h = vec![0.0_f32; h_dim];
+                for (dst, &src) in delta_h.iter_mut().zip(wb.delta_projection.iter()) {
+                    *dst = src;
+                }
                 for tok_idx in 0..tokens.len() {
                     let base = tok_idx * h_dim;
-                    for (d, &delta) in wb.delta_projection.iter().take(h_dim).enumerate() {
-                        if let Some(slot) = final_hidden.get_mut(base + d) {
-                            *slot += g * delta;
-                        }
-                    }
+                    apply_validated_gated_writeback(
+                        &mut final_hidden[base..base + h_dim],
+                        &delta_h,
+                        g,
+                        &target_site,
+                        &epilogue_site,
+                    )?;
                 }
-                hidden_modified = true;
+                if g != 0.0 {
+                    hidden_modified = true;
+                }
+            }
+        }
+        let mut pass_tracker = WritebackPassTracker::new();
+        for wb in &self.pass_aware_writebacks {
+            for tok_idx in 0..tokens.len() {
+                let base = tok_idx * h_dim;
+                let applied = pass_tracker.try_apply(
+                    wb,
+                    &mut final_hidden[base..base + h_dim],
+                    &epilogue_site,
+                    gate_scale,
+                )?;
+                if applied && wb.gate_scalar * gate_scale != 0.0 {
+                    hidden_modified = true;
+                }
             }
         }
         if hidden_modified && compute_logits {
@@ -471,8 +530,14 @@ pub fn apply_token_selector(
     }
 }
 
-/// Evaluates a linear (+ optional bias + temperature scaling) [`HeadBundle`] on a `[H]` feature vector.
+/// Evaluates a linear (`tv-compose-head-v1`) or Mixture-of-Readouts (`tv-compose-jev-v2`)
+/// [`HeadBundle`] on a `[H]` feature vector.
 pub fn eval_linear_head_bundle(head: &HeadBundle, feat: &[f32]) -> CoreResult<Vec<f32>> {
+    if head.schema == TV_COMPOSE_JEV_SCHEMA_V2 {
+        let mor = JevMoRDecisionHead::from_head_bundle(head)?;
+        let out = mor.prejudge_bounded(feat, &BoundedDecisionRequest::default())?;
+        return Ok(out.probs);
+    }
     let weight = head
         .tensors
         .iter()

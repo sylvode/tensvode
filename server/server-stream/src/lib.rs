@@ -15,7 +15,7 @@ pub mod wire;
 pub use actor::{
     ActionFeedbackPayload, ActionProposalPayload, DeadlineFrameQueue, PlaybackCursor,
     PlaybackTokenMark, RealtimeSessionActor, RealtimeSessionConfig, RealtimeTurnExecutor,
-    RealtimeTurnParams, SessionPhase, SessionRegistry, StaleFrameActionGuard,
+    RealtimeTurnParams, SessionPhase, SessionRegistry, StaleFrameActionGuard, StateTickOutcome,
 };
 pub use openai_realtime::{
     OpenAiClientEvent, base64_decode, base64_encode, openai_event_to_wire_frame,

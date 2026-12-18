@@ -5,6 +5,7 @@
 pub mod capabilities_manifest;
 #[allow(clippy::collapsible_if)]
 pub mod compose_train;
+pub mod compose_train_real;
 #[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod evidence_b01_b10;
 pub mod handoff_cli;
@@ -14,6 +15,7 @@ pub mod inkling2_recover_cli;
 pub mod modular_ablation;
 pub mod modular_cli;
 pub mod quant_recover_cmd;
+pub mod quant_recover_qat_multilayer;
 pub mod recover_cli;
 #[allow(clippy::collapsible_if, clippy::chunks_exact_to_as_chunks)]
 pub mod recover_model_io;
@@ -47,6 +49,7 @@ pub mod rsi_m4_trainers;
 pub mod rsi_m5_trainers;
 pub mod rsi_metal_lora_multi;
 pub mod rsi_post_train;
+pub mod rsi_post_train_lora_gpu;
 #[allow(clippy::manual_is_multiple_of)]
 pub mod rsi_qlora;
 #[allow(clippy::collapsible_if)]
@@ -924,13 +927,8 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
             ))?;
             let resume_ckpt = extract_opt_str(args, "--resume-ckpt")?.map(Path::new);
             let save_ckpt = extract_opt_str(args, "--save-ckpt")?.map(Path::new);
-            // TV-23: DPO with `--lora-targets` trains multi-projection LoRA (`tv-lora-v2`) with frozen reference!
+            // TV-23 / G4: DPO with `--lora-targets` trains multi-projection LoRA (`tv-lora-v2`) across CPU/Metal/CUDA!
             if let Some(lora_targets) = extract_opt_str(args, "--lora-targets")? {
-                if act_be != "cpu" {
-                    return Err(CoreError::Unsupported(
-                        "multi-projection DPO-LoRA currently supports --backend cpu (no silent fallback)",
-                    ));
-                }
                 let out_dir = extract_opt_str(args, "--out")?.ok_or(CoreError::Config(
                     "DPO --lora-targets requires --out <tv-lora-v2-dir>",
                 ))?;
@@ -939,20 +937,57 @@ pub fn execute_tv_train_args(args: &[String]) -> CoreResult<String> {
                     Some(lora_targets),
                     has_flag(args, "--grad-checkpoint"),
                 )?;
+                let beta = parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?;
+                let rank = parse_opt_usize_strict(args, "--rank", 4, 1)?;
+                let alpha = parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?;
+                let steps = parse_opt_usize_strict(args, "--steps", 4, 1)?;
+                let lr = parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?;
+                let max_seq_len = parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?;
+                let seed = parse_opt_u64_strict(args, "--seed", 42)?;
+                let run_id = extract_opt_str(args, "--run-id")?
+                    .unwrap_or("dpo-lora-run")
+                    .to_string();
+                let artifact_id = extract_opt_str(args, "--artifact-id")?
+                    .unwrap_or("dpo-lora-cand")
+                    .to_string();
+                let precision = extract_opt_str(args, "--precision")?
+                    .unwrap_or("fp32")
+                    .to_string();
+                if act_be == "metal" || act_be == "cuda" {
+                    let mcfg = MultiLayerLoraConfig {
+                        rank,
+                        alpha,
+                        steps,
+                        max_seq_len,
+                        lr,
+                        seed,
+                        run_id,
+                        artifact_id,
+                        precision,
+                    };
+                    return rsi_post_train_lora_gpu::run_gpu_dpo_multilayer_lora(
+                        req_be,
+                        act_be,
+                        Path::new(model_path),
+                        ds_path,
+                        Path::new(out_dir),
+                        beta,
+                        &mcfg,
+                        &scope,
+                        resume_ckpt,
+                        save_ckpt,
+                    );
+                }
                 let dcfg = rsi_dpo_lora::RealDpoLoraConfig {
-                    beta: parse_opt_f64_strict(args, "--beta", 0.1, Some(0.0))?,
-                    rank: parse_opt_usize_strict(args, "--rank", 4, 1)?,
-                    alpha: parse_opt_f32_strict(args, "--alpha", 8.0, Some(0.0))?,
-                    steps: parse_opt_usize_strict(args, "--steps", 4, 1)?,
-                    lr: parse_opt_f64_strict(args, "--lr", 1e-3, Some(0.0))?,
-                    max_seq_len: parse_opt_usize_strict(args, "--max-seq-len", 128, 2)?,
-                    seed: parse_opt_u64_strict(args, "--seed", 42)?,
-                    run_id: extract_opt_str(args, "--run-id")?
-                        .unwrap_or("dpo-lora-run")
-                        .to_string(),
-                    artifact_id: extract_opt_str(args, "--artifact-id")?
-                        .unwrap_or("dpo-lora-cand")
-                        .to_string(),
+                    beta,
+                    rank,
+                    alpha,
+                    steps,
+                    lr,
+                    max_seq_len,
+                    seed,
+                    run_id,
+                    artifact_id,
                 };
                 let rep = rsi_dpo_lora::run_real_dpo_lora_training(
                     Path::new(model_path),

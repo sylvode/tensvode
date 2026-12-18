@@ -2422,6 +2422,7 @@ dependencies = [
  "tensvode-metal-core",
  "tensvode-model-config",
  "tensvode-model-core",
+ "tensvode-model-head",
  "tensvode-model-ir",
  "tensvode-model-linear",
  "tensvode-model-registry",
@@ -3215,6 +3216,7 @@ dependencies = [
  "tensvode-core-types",
  "tensvode-loader-manifest",
  "tensvode-model-config",
+ "tensvode-quant-ir",
 ]
 
 [[package]]

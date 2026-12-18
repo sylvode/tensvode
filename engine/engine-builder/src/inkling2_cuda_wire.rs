@@ -384,6 +384,10 @@ impl CudaResidentInkling2Driver {
         Ok(())
     }
 
+    pub(crate) fn reset_live_state_preserve_prefix_cache(&self) -> CoreResult<()> {
+        self.reset_state()
+    }
+
     pub(crate) fn prepare_prefill_with_prefix_cache(
         &self,
         prompt_u32: &[u32],

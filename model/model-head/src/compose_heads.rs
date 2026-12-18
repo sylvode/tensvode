@@ -9,6 +9,18 @@ use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1};
 
+pub use crate::jev_mor::{
+    BOUNDED_QUERY_NAMES, BoundedDecisionRequest, BoundedQueryScores, CalibratedDecisionOutput,
+    DomainScores, JEV_DOMAIN_OBJECTIVE_NAMES, JevDomainObjective, JevMoRDecisionHead,
+    LoopPassAwareWriteback, NUM_BOUNDED_PREJUDGMENT_QUERIES, NUM_JEV_DOMAIN_OBJECTIVES,
+    TV_COMPOSE_JEV_SCHEMA_V2, WritebackPassTracker, deterministic_action_embedding,
+};
+pub use crate::readout_io::{
+    DECISION_CONFIG_FILE, DecisionConfig, READOUT_SAFETENSORS_FILE, ReadoutExportReceipt,
+    decode_safetensors_to_f32, encode_f32_safetensors, export_head_bundle_to_readout_dir,
+    import_readout_dir_to_head_bundle,
+};
+
 /// JEV bilinear/linear candidate action scoring head.
 /// Produces RAW unscaled logits (`score(h, a_i) = <h @ W_h^T + b, a_i>`); temperature scaling
 /// MUST be applied exactly once downstream via [`calibrate_once`] or [`evaluate_calibrated_confidence`].

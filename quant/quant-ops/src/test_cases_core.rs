@@ -11,7 +11,7 @@ use tensvode_quant_ir::ParamRole;
 
 pub(crate) fn run_q08_pos() {
     let cat = OpCatalog::builtin();
-    assert_eq!(cat.len(), 64);
+    assert_eq!(cat.len(), 68);
     assert!(!cat.is_empty());
     cat.validate_complete().unwrap();
 

@@ -32,7 +32,11 @@ use tensvode_quant_core::{
 use tensvode_quant_ir::{
     Binding, CorrectionDescriptor, ExpertOrigin, ParamKey, ParamRole, QuantSpec, ResidencyKind,
 };
-use tensvode_quant_transform::{ChannelScalePairSpec, apply_channel_scale_pair};
+use tensvode_quant_transform::{
+    ChannelScalePairSpec, EvidenceSteerConfig, LoopSafetyMode, OrthoProjectSpec,
+    apply_channel_scale_pair, apply_evidence_steer, apply_residual_ortho_project,
+    fit_cayley_rotation,
+};
 use tensvode_quant_vector::{
     VqCodebook, decode_out_pair, train_out_pair_matrix, vq_assign, vq_gather, vq_train,
 };
@@ -1077,6 +1081,100 @@ pub(crate) fn dispatch_extended_op(
             }
             stats.elements_processed = vals.len() as u64;
         }
+        OpId::ResidualOrthoProjectV1 => {
+            if call.inputs_f32.len() < 2 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    id.as_str(),
+                    "residual.ortho_project.v1 requires inputs_f32 = [weights, refusal_basis, (optional protected_basis)]",
+                ));
+            }
+            let w = call.inputs_f32[0];
+            let r_flat = call.inputs_f32[1];
+            let rows = call.shape.attrs.get_u64("rows").unwrap_or(1) as usize;
+            let cols = call
+                .shape
+                .attrs
+                .get_u64("cols")
+                .map(|v| v as usize)
+                .unwrap_or_else(|| w.len() / rows.max(1));
+            if cols == 0 || !r_flat.len().is_multiple_of(cols) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    id.as_str(),
+                    "refusal_basis length not divisible by cols",
+                ));
+            }
+            let refusal_basis: Vec<Vec<f32>> = r_flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
+            let protected_basis: Vec<Vec<f32>> = call
+                .inputs_f32
+                .get(2)
+                .map(|p| p.chunks_exact(cols).map(<[f32]>::to_vec).collect())
+                .unwrap_or_default();
+            let loop_passes = call.shape.attrs.get_u64("loop_passes").unwrap_or(1) as usize;
+            let safety = if loop_passes > 1 {
+                LoopSafetyMode::ScaledPerLoop { loop_passes }
+            } else {
+                LoopSafetyMode::FullProjection
+            };
+            let target_name = call.shape.attrs.get_str("target_name").unwrap_or("residual.write");
+            let spec = OrthoProjectSpec::new(refusal_basis, protected_basis, safety);
+            let res = apply_residual_ortho_project(target_name, w, rows, cols, &spec, cancel)?;
+            write_f32_checked(&mut call.outputs_f32, 0, &res.projected_weights, id.as_str(), stats)?;
+            stats.bytes_read = (w.len() * 4) as u64;
+            stats.elements_processed = w.len() as u64;
+        }
+        OpId::ResidualEvidenceSteerV1 => {
+            if call.inputs_f32.len() < 2 {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    id.as_str(),
+                    "residual.evidence_steer.v1 requires inputs_f32 = [hidden, steer_vec]",
+                ));
+            }
+            let mut hidden = call.inputs_f32[0].to_vec();
+            let steer_vec = call.inputs_f32[1];
+            let v_truth = call
+                .shape
+                .attrs
+                .get_f64("v_truthfulness")
+                .unwrap_or(1.0) as f32;
+            let threshold = call.shape.attrs.get_f64("threshold").unwrap_or(0.65) as f32;
+            let beta_max = call.shape.attrs.get_f64("beta_max").unwrap_or(0.25) as f32;
+            let cfg = EvidenceSteerConfig {
+                threshold,
+                beta_max,
+                preserve_norm: true,
+            };
+            let _ = apply_evidence_steer(&mut hidden, steer_vec, v_truth, &cfg)?;
+            write_f32_checked(&mut call.outputs_f32, 0, &hidden, id.as_str(), stats)?;
+            stats.bytes_read = ((hidden.len() + steer_vec.len()) * 4) as u64;
+            stats.elements_processed = hidden.len() as u64;
+        }
+        OpId::RotationCayleyFitV1 => {
+            let w = call.inputs_f32.first().copied().ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    id.as_str(),
+                    "rotation.cayley_fit.v1 requires weights in inputs_f32[0]",
+                )
+            })?;
+            let rows = call.shape.attrs.get_u64("rows").unwrap_or(1) as usize;
+            let cols = call
+                .shape
+                .attrs
+                .get_u64("cols")
+                .map(|v| v as usize)
+                .unwrap_or_else(|| w.len() / rows.max(1));
+            let block_size = call.shape.attrs.get_u64("block_size").unwrap_or(cols as u64) as usize;
+            let bits = call.shape.attrs.get_u64("bits").unwrap_or(4) as u8;
+            let group_size = call.shape.attrs.get_u64("group_size").unwrap_or(block_size as u64) as usize;
+            let steps = call.shape.attrs.get_u64("steps").unwrap_or(4) as usize;
+            let fit = fit_cayley_rotation(w, rows, cols, block_size, bits, group_size, steps, 0.3, cancel)?;
+            write_f32_checked(&mut call.outputs_f32, 0, &fit.spec.rotation_r, id.as_str(), stats)?;
+            stats.bytes_read = (w.len() * 4) as u64;
+            stats.elements_processed = fit.spec.rotation_r.len() as u64;
+        }
         OpId::PlanSelectV1
         | OpId::PlanLowerV1
         | OpId::BenchReplayV1
@@ -1086,7 +1184,8 @@ pub(crate) fn dispatch_extended_op(
         | OpId::ExpertReplayTraceV1
         | OpId::DraftVerifyCommitV1
         | OpId::DsAttendV1
-        | OpId::LdlqFitPairsV1 => {
+        | OpId::LdlqFitPairsV1
+        | OpId::AttnSinkCalibrateV1 => {
             return Err(CoreError::quant(
                 QuantErrorCode::KernelUnsupported,
                 id.as_str(),

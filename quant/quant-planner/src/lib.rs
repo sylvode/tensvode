@@ -10,6 +10,7 @@ mod mckp;
 mod mckp_refine;
 pub mod memory_ledger;
 pub mod plan_types;
+pub mod protected_policy;
 pub mod solver;
 
 #[cfg(test)]
@@ -52,6 +53,10 @@ pub use plan_types::{
     BitCeilingConstraint, CandidateOption, DecisionItem, EXACT_SOLVER_MAX_ITEMS,
     LayerBitrateSummary, PLAN_SELECT_DOMAIN, PlanConstraints, SelectedChoice, SelectedPlan,
     SolverAlgorithm, SolverOutcome,
+};
+pub use protected_policy::{
+    LayerRoleKind, ModelFamilyPlanProfile, ProtectedDecisionItem, ProtectedFamilyPlan,
+    ProtectedLayerPolicy, build_family_mixed_precision_plan,
 };
 pub use solver::select_mixed_precision;
 pub use tensvode_backend_device::{BackendKind, DeviceDescriptor};

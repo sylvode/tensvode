@@ -79,6 +79,7 @@ pub const TV_COMPOSE_SCHEMA_V1: &str = "tv-compose/v1";
 
 /// Schema identifier for multi-tensor composition head bundles.
 pub const TV_COMPOSE_HEAD_SCHEMA_V1: &str = "tv-compose-head-v1";
+pub const TV_COMPOSE_JEV_SCHEMA_V2: &str = "tv-compose-jev-v2";
 
 /// Schema identifier for composition release approval manifests.
 pub const TV_COMPOSE_APPROVAL_SCHEMA_V1: &str = "tv-compose-approval-v1";

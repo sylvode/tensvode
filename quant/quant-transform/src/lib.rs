@@ -3,16 +3,28 @@
 //! (`rotation.forward.v1`, `rotation.inverse.v1`, `Q11`).
 
 pub mod awq;
+pub mod cayley_rotation;
+pub mod evidence_steer;
 pub mod hadamard;
+pub mod ortho_project;
 
 pub use awq::{
     ChannelScalePairSpec, DEFAULT_AWQ_GROUP_SIZE, apply_channel_scale_pair,
     apply_channel_scale_pair_cancellable, search_awq_scales, search_awq_scales_cancellable,
 };
+pub use cayley_rotation::{
+    CAYLEY_ROTATION_DOMAIN, CayleyFitResult, CayleyRotationSpec, apply_cayley_rotation_forward,
+    apply_cayley_rotation_inverse, cayley_transform_f64, fit_cayley_rotation,
+};
+pub use evidence_steer::{EvidenceSteerConfig, EvidenceSteerOutcome, apply_evidence_steer};
 pub use hadamard::{
     HadamardOrder, HadamardRotationSpec, fwht_normalized_inplace, rotation_forward,
     rotation_forward_cancellable, rotation_inverse, rotation_inverse_cancellable,
     rotation_inverse_with_tol,
+};
+pub use ortho_project::{
+    LoopSafetyMode, ORTHO_PROJECT_PATCH_DOMAIN, OrthoProjectPatch, OrthoProjectResult,
+    OrthoProjectSpec, apply_residual_ortho_project, compute_biprojected_refusal_basis,
 };
 pub use tensvode_quant_core::{CancelToken, CoreError, CoreResult, Digest, OpId, QuantErrorCode};
 
@@ -21,6 +33,13 @@ pub const TRANSFORM_OP_IDS: [OpId; 3] = [
     OpId::ChannelScalePairV1,
     OpId::RotationForwardV1,
     OpId::RotationInverseV1,
+];
+
+/// Extended Phase 1 surgical & learnable rotation operator IDs owned by `tensvode-quant-transform`.
+pub const SURGERY_AND_CAYLEY_OP_IDS: [OpId; 3] = [
+    OpId::ResidualOrthoProjectV1,
+    OpId::ResidualEvidenceSteerV1,
+    OpId::RotationCayleyFitV1,
 ];
 
 #[cfg(test)]

@@ -13,6 +13,7 @@
 
 pub mod binding;
 pub mod descriptor;
+pub mod handoff_contract;
 pub mod json_int;
 pub mod param;
 pub mod port;
@@ -27,6 +28,10 @@ pub use binding::{
 pub use descriptor::{
     CORRECTION_DESC_DOMAIN, CorrectionDescriptor, DRAFT_DESC_DOMAIN, DraftDescriptor,
     QUANT_SPEC_DOMAIN, QuantSpec, RotationOrder, TRANSFORM_DESC_DOMAIN, TransformDescriptor,
+};
+pub use handoff_contract::{
+    UNIFIED_HANDOFF_DOMAIN, UNIFIED_HANDOFF_SCHEMA_V1, UnifiedApprovedVariant,
+    UnifiedHandoffManifest,
 };
 pub use json_int::{
     MAX_SAFE_JSON_I64, MAX_SAFE_JSON_U64, MIN_SAFE_JSON_I64, decode_i64_json_safe,

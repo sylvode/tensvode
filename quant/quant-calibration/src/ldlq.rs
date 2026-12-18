@@ -616,3 +616,188 @@ fn compute_ldlq_recipe_digest(
     payload.canonical_encode(&mut enc);
     Ok(enc.finish_domain(LDLQ_RECIPE_DOMAIN))
 }
+
+/// Model family profile for generalized `ldlq.fit_pairs.v1` fitting beyond DeepSeek-V4.1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ModelFamilyQuantProfile {
+    DeepSeekV41,
+    Inkling2,
+    Qwen4,
+    Gemma4,
+    DenseHf,
+}
+
+impl ModelFamilyQuantProfile {
+    /// Returns `true` when `tensor_name` is a protected non-FFN layer (`Router`, `Attention`,
+    /// `Embed`, `LM-Head`, `JEV Head`, `dspark Head`) that must stay `>= 4-bit / FP8`.
+    #[must_use]
+    pub fn is_protected_tensor(tensor_name: &str) -> bool {
+        let lower = tensor_name.to_ascii_lowercase();
+        lower.contains("router")
+            || lower.contains("ffn_gate_inp")
+            || lower.ends_with(".gate.weight")
+            || lower.contains("q_proj")
+            || lower.contains("k_proj")
+            || lower.contains("v_proj")
+            || lower.contains("o_proj")
+            || lower.contains("attn_q")
+            || lower.contains("attn_k")
+            || lower.contains("attn_v")
+            || lower.contains("attn_output")
+            || lower.contains("embed_tokens")
+            || lower.contains("token_embd")
+            || lower.contains("lm_head")
+            || lower.contains("output.weight")
+            || lower.contains("jev_head")
+            || lower.contains("jev_mor")
+            || lower.contains("readout.")
+            || lower.contains("dspark")
+            || lower.contains("mtp.")
+    }
+
+    /// Validates that a target quantization format respects the family protected-layer policy
+    /// (blocking sub-4-bit `IH-4 SWAR` / `OutPair` / `< 4-bit` ScalarSymInt on protected layers).
+    pub fn validate_target_for_tensor(
+        self,
+        tensor_name: &str,
+        target: &LdlqQuantTarget,
+    ) -> CoreResult<()> {
+        if Self::is_protected_tensor(tensor_name) {
+            let allowed = match target {
+                LdlqQuantTarget::ScalarSymInt { bits, .. } => *bits >= 4,
+                LdlqQuantTarget::Ih4Swar { .. } | LdlqQuantTarget::OutPair { .. } => false,
+            };
+            if !allowed {
+                return Err(CoreError::quant(
+                    QuantErrorCode::LossyNotAuthorized,
+                    "ldlq.fit_pairs.v1",
+                    format!(
+                        "protected layer `{tensor_name}` on {:?} requires >= 4-bit / FP8; sub-4-bit target {target:?} refused",
+                        self
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Family-generalized `ldlq.fit_pairs.v1` entrypoint supporting `Inkling-2`, `Qwen4`, `Gemma 4`,
+/// `DenseHf`, and `DeepSeek-V4.1` while strictly enforcing the protected-layer precision floor.
+#[allow(clippy::too_many_arguments)]
+pub fn ldlq_fit_family_projection(
+    family: ModelFamilyQuantProfile,
+    tensor_name: &str,
+    weights: &[f32],
+    activations: &[f32],
+    rows_n: usize,
+    cols_k: usize,
+    num_samples: usize,
+    cfg: &LdlqConfig,
+    cancel: &CancelToken,
+) -> CoreResult<LdlqFitResult> {
+    family.validate_target_for_tensor(tensor_name, &cfg.target)?;
+    ldlq_fit_pairs(
+        weights,
+        rows_n,
+        cols_k,
+        activations,
+        num_samples,
+        cfg,
+        cancel,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod family_tests {
+    use super::*;
+
+    #[test]
+    fn t3_ldlq_generalized_inkling2_moe_ih4_and_protected_layer_guard() {
+        let (rows_n, cols_k, num_samples) = (4_usize, 8_usize, 12_usize);
+        let weights: Vec<f32> = (0..rows_n * cols_k)
+            .map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08)
+            .collect();
+        let acts: Vec<f32> = (0..num_samples * cols_k)
+            .map(|i| (((i * 11 + 7) % 19) as f32 - 9.0) * 0.12)
+            .collect();
+
+        let ih4_cfg = LdlqConfig {
+            target: LdlqQuantTarget::Ih4Swar {
+                rate_bits_per_4: 6,
+            },
+            ih4_group_size: 8,
+            feedback_mode: LdlqFeedbackMode::FullMatrix,
+            block_diag_size: 8,
+            damp_ratio: 0.01,
+            provenance: DownActivationProvenance::StandardLinear,
+        };
+        let cancel = CancelToken::new();
+
+        // 1. Inkling-2 MoE expert FFN accepts sub-2bpw IH-4 SWAR LDLQ fitting cleanly!
+        let moe_res = ldlq_fit_family_projection(
+            ModelFamilyQuantProfile::Inkling2,
+            "blk.4.ffn_down_exps.weight",
+            &weights,
+            &acts,
+            rows_n,
+            cols_k,
+            num_samples,
+            &ih4_cfg,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(moe_res.quantized_w.len(), rows_n * cols_k);
+        assert!(moe_res.quadratic_loss_tr.is_finite());
+
+        // 2. Protected Inkling-2 layers (Router, Attention, JEV Head, dspark Head) REFUSE sub-4-bit IH-4!
+        for protected_name in [
+            "blk.0.ffn_gate_inp.weight",
+            "blk.0.attn_q.weight",
+            "jev_mor.expert_proj",
+            "dspark.eh_proj.weight",
+            "lm_head.weight",
+        ] {
+            let err = ldlq_fit_family_projection(
+                ModelFamilyQuantProfile::Inkling2,
+                protected_name,
+                &weights,
+                &acts,
+                rows_n,
+                cols_k,
+                num_samples,
+                &ih4_cfg,
+                &cancel,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.quant_code(),
+                Some(QuantErrorCode::LossyNotAuthorized),
+                "{protected_name} should refuse sub-4-bit IH-4"
+            );
+        }
+
+        // 3. Protected Inkling-2 attention layer succeeds at >= 4-bit!
+        let int4_cfg = LdlqConfig {
+            target: LdlqQuantTarget::ScalarSymInt {
+                bits: 4,
+                group_size: 8,
+            },
+            ..ih4_cfg
+        };
+        let ok_attn = ldlq_fit_family_projection(
+            ModelFamilyQuantProfile::Inkling2,
+            "blk.0.attn_q.weight",
+            &weights,
+            &acts,
+            rows_n,
+            cols_k,
+            num_samples,
+            &int4_cfg,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(ok_attn.quantized_w.len(), rows_n * cols_k);
+    }
+}

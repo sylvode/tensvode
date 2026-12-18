@@ -580,6 +580,36 @@ fn handle_inbound_wire_frame(
             writer.send_wire_frame(&fb_frame)?;
             Ok(false)
         }
+        FrameKind::StateTick => {
+            match executor.on_state_tick(active_session_id, &frame.payload) {
+                Ok(outcome) => {
+                    let pj_frame = WireFrame::text(
+                        FrameKind::JevPreJudge,
+                        0,
+                        TRACK_CONTROL,
+                        frame.header.seq,
+                        now_us(),
+                        outcome.prejudge_json,
+                    )?;
+                    writer.send_wire_frame(&pj_frame)?;
+                    if let Some(action_json) = outcome.action_line_json {
+                        let act_frame = WireFrame::text(
+                            FrameKind::ActionStreamLine,
+                            0,
+                            tensvode_server_stream::TRACK_TEXT_OUT,
+                            frame.header.seq,
+                            now_us(),
+                            action_json,
+                        )?;
+                        writer.send_wire_frame(&act_frame)?;
+                    }
+                }
+                Err(e) => {
+                    send_error_frame(writer, &e, frame.header.seq)?;
+                }
+            }
+            Ok(false)
+        }
         FrameKind::TextInputDelta => {
             let text = frame.payload_as_str()?;
             let mut turn_override: Option<Value> = None;

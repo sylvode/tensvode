@@ -11,6 +11,7 @@ pub mod gptq;
 pub mod ldlq;
 mod ldlq_targets;
 pub mod sensitivity;
+pub mod sink_calibrate;
 pub mod splits;
 pub mod stats;
 mod stats_score;
@@ -30,12 +31,17 @@ pub use gptq::{
 };
 pub use ldlq::{
     DownActivationCaptureSpec, DownActivationProvenance, LDLQ_RECIPE_DOMAIN, LdlqConfig,
-    LdlqEncodedPayload, LdlqFeedbackMode, LdlqFitResult, LdlqQuantTarget,
-    capture_down_proj_activations, ldlq_fit_from_hessian, ldlq_fit_pairs, reverse_ldl_factor_f64,
+    LdlqEncodedPayload, LdlqFeedbackMode, LdlqFitResult, LdlqQuantTarget, ModelFamilyQuantProfile,
+    capture_down_proj_activations, ldlq_fit_family_projection, ldlq_fit_from_hessian,
+    ldlq_fit_pairs, reverse_ldl_factor_f64,
 };
 pub use sensitivity::{
     EndToEndSensitivityReport, LayerRateAllocation, LayerSensitivityInput, RateCandidateEval,
     SENSITIVITY_REPORT_DOMAIN, collect_end_to_end_layer_sensitivity,
+};
+pub use sink_calibrate::{
+    ATTN_SINK_CALIBRATE_DOMAIN, SinkCalibrationConfig, SinkCalibrationResult, SinkHeadStats,
+    calibrate_attention_sinks, fold_head_scales_into_wq_wk,
 };
 pub use splits::{
     HOLDOUT_EXPOSED_EXIT_CODE, SPLIT_MANIFEST_DOMAIN, SplitManifest, SplitRole, SplitSample,

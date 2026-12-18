@@ -8,7 +8,7 @@ use tensvode_core_config::DocValue;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 
 use crate::canonical::{canonical_doc_sha256, sha256_hex};
-use crate::{TV_COMPOSE_HEAD_SCHEMA_V1, TV_DECISION_STEP_SCHEMA_V1};
+use crate::{TV_COMPOSE_HEAD_SCHEMA_V1, TV_COMPOSE_JEV_SCHEMA_V2, TV_DECISION_STEP_SCHEMA_V1};
 
 /// Default logical context window baseline (`1M` = `1,048,576` tokens per owner iron rule).
 pub const DEFAULT_CONTEXT_BASELINE_1M: usize = 1_048_576;
@@ -468,7 +468,7 @@ impl HeadBundle {
     #[must_use]
     pub fn content_sha256(&self) -> String {
         let mut bytes = Vec::with_capacity(256);
-        bytes.extend_from_slice(TV_COMPOSE_HEAD_SCHEMA_V1.as_bytes());
+        bytes.extend_from_slice(self.schema.as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(self.bundle_id.as_bytes());
         bytes.push(0);
@@ -498,7 +498,7 @@ impl HeadBundle {
 
     /// Rejects `Seeded` provenance or non-finite weights before strict export/activation.
     pub fn validate_strict(&self, expected_base_sha256: &str) -> CoreResult<()> {
-        if self.schema != TV_COMPOSE_HEAD_SCHEMA_V1 {
+        if self.schema != TV_COMPOSE_HEAD_SCHEMA_V1 && self.schema != TV_COMPOSE_JEV_SCHEMA_V2 {
             return Err(CoreError::ArtifactVerify("unexpected HeadBundle schema"));
         }
         if self.provenance.eq_ignore_ascii_case("seeded") {

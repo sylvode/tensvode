@@ -17,8 +17,12 @@ use tensvode_core_config::DocValue;
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_core_types::TokenId;
 use tensvode_model_core::HybridSecurityModel;
+use tensvode_model_head::{
+    BoundedDecisionRequest, JevMoRDecisionHead, LoopPassAwareWriteback, TV_COMPOSE_JEV_SCHEMA_V2,
+    WritebackPassTracker, WritebackSiteId,
+};
 use tensvode_model_ir::{
-    GraphSpec, NodeSpec, OpRegistry, VerifiedGraph, canonical_doc_sha256, sha256_hex,
+    GraphSpec, HeadBundle, NodeSpec, OpRegistry, VerifiedGraph, canonical_doc_sha256, sha256_hex,
 };
 use tensvode_model_state::MaterializedModelState;
 
@@ -179,6 +183,19 @@ pub enum NodeOperatorOverride {
         operator_id: String,
         param_digest: String,
     },
+    /// Bound executable `ReadOnlyHead` / `ActionHead` (`tv-compose-head-v1` or `tv-compose-jev-v2`).
+    BoundReadOnlyHead {
+        operator_id: String,
+        head: Box<HeadBundle>,
+        candidate_embeddings: Vec<Vec<f32>>,
+        param_digest: String,
+    },
+    /// Bound executable `ZeroInitGatedWriteback` routed through `apply_validated_gated_writeback`.
+    BoundGatedWriteback {
+        operator_id: String,
+        writeback: LoopPassAwareWriteback,
+        param_digest: String,
+    },
 }
 
 impl NodeOperatorOverride {
@@ -187,7 +204,9 @@ impl NodeOperatorOverride {
         match self {
             Self::AffinePerturbation { operator_id, .. }
             | Self::ResidualDelta { operator_id, .. }
-            | Self::IdentityProbe { operator_id, .. } => operator_id,
+            | Self::IdentityProbe { operator_id, .. }
+            | Self::BoundReadOnlyHead { operator_id, .. }
+            | Self::BoundGatedWriteback { operator_id, .. } => operator_id,
         }
     }
 
@@ -196,7 +215,9 @@ impl NodeOperatorOverride {
         match self {
             Self::AffinePerturbation { param_digest, .. }
             | Self::ResidualDelta { param_digest, .. }
-            | Self::IdentityProbe { param_digest, .. } => param_digest,
+            | Self::IdentityProbe { param_digest, .. }
+            | Self::BoundReadOnlyHead { param_digest, .. }
+            | Self::BoundGatedWriteback { param_digest, .. } => param_digest,
         }
     }
 
@@ -207,6 +228,19 @@ impl NodeOperatorOverride {
                 ExecutionKernelKind::CpuPerturbationOverlay
             }
             Self::IdentityProbe { .. } => ExecutionKernelKind::CpuTapObserver,
+            Self::BoundReadOnlyHead { .. } => ExecutionKernelKind::CpuReadOnlyHead,
+            Self::BoundGatedWriteback { .. } => ExecutionKernelKind::CpuWritebackGate,
+        }
+    }
+
+    /// Returns whether this override supplies a concrete compute kernel for a compose op
+    /// (`ReadOnlyHead`, `ActionHead`, `ZeroInitGatedWriteback`) whose default native op is unbound.
+    #[must_use]
+    pub fn implements_compose_op(&self, op: &str) -> bool {
+        match self {
+            Self::BoundReadOnlyHead { .. } => matches!(op, "ReadOnlyHead" | "ActionHead"),
+            Self::BoundGatedWriteback { .. } => matches!(op, "ZeroInitGatedWriteback" | "WritebackGate"),
+            _ => false,
         }
     }
 
@@ -215,7 +249,9 @@ impl NodeOperatorOverride {
     pub const fn is_mutating(&self) -> bool {
         matches!(
             self,
-            Self::AffinePerturbation { .. } | Self::ResidualDelta { .. }
+            Self::AffinePerturbation { .. }
+                | Self::ResidualDelta { .. }
+                | Self::BoundGatedWriteback { .. }
         )
     }
 
@@ -226,6 +262,14 @@ impl NodeOperatorOverride {
             Self::AffinePerturbation { .. } => (2 * std::mem::size_of::<f32>()) as u64,
             Self::ResidualDelta { delta, .. } => (delta.len() * std::mem::size_of::<f32>()) as u64,
             Self::IdentityProbe { .. } => 0,
+            Self::BoundReadOnlyHead { head, .. } => head
+                .tensors
+                .iter()
+                .map(|t| (t.values.len() * std::mem::size_of::<f32>()) as u64)
+                .sum(),
+            Self::BoundGatedWriteback { writeback, .. } => {
+                ((writeback.delta.len() + 1) * std::mem::size_of::<f32>()) as u64
+            }
         }
     }
 
@@ -252,6 +296,32 @@ impl NodeOperatorOverride {
                 }
             }
             Self::IdentityProbe { .. } => {}
+            Self::BoundReadOnlyHead { head, .. } => {
+                if head.schema == TV_COMPOSE_JEV_SCHEMA_V2 {
+                    let _ = JevMoRDecisionHead::from_head_bundle(head)?;
+                } else {
+                    if head.tensors.is_empty() {
+                        return Err(CoreError::InvalidLayout(
+                            "BoundReadOnlyHead requires at least one tensor",
+                        ));
+                    }
+                    if head.tensors.iter().any(|t| t.values.iter().any(|v| !v.is_finite())) {
+                        return Err(CoreError::NumericalFault(
+                            "non-finite weight in BoundReadOnlyHead",
+                        ));
+                    }
+                }
+            }
+            Self::BoundGatedWriteback { writeback, .. } => {
+                if !writeback.gate_scalar.is_finite()
+                    || writeback.delta.is_empty()
+                    || writeback.delta.iter().any(|v| !v.is_finite())
+                {
+                    return Err(CoreError::NumericalFault(
+                        "invalid or non-finite parameters in BoundGatedWriteback",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -314,6 +384,42 @@ impl NodeOperatorOverride {
                     DocValue::Str("IdentityProbe".to_string()),
                 );
             }
+            Self::BoundReadOnlyHead { head, .. } => {
+                m.insert(
+                    "variant".to_string(),
+                    DocValue::Str("BoundReadOnlyHead".to_string()),
+                );
+                m.insert(
+                    "head_sha256".to_string(),
+                    DocValue::Str(head.content_sha256()),
+                );
+            }
+            Self::BoundGatedWriteback { writeback, .. } => {
+                m.insert(
+                    "variant".to_string(),
+                    DocValue::Str("BoundGatedWriteback".to_string()),
+                );
+                m.insert(
+                    "site_name".to_string(),
+                    DocValue::Str(writeback.site_id.site_name.clone()),
+                );
+                m.insert(
+                    "site_layer".to_string(),
+                    DocValue::Int(writeback.site_id.layer as i64),
+                );
+                m.insert(
+                    "site_pass".to_string(),
+                    DocValue::Int(writeback.site_id.pass as i64),
+                );
+                m.insert(
+                    "gate_bits".to_string(),
+                    DocValue::Str(format!("{:08x}", writeback.gate_scalar.to_bits())),
+                );
+                m.insert(
+                    "delta_sha256".to_string(),
+                    DocValue::Str(tensor_f32_sha256(&writeback.delta)),
+                );
+            }
         }
         canonical_doc_sha256(&DocValue::Table(m))
     }
@@ -361,7 +467,9 @@ impl NodeOperatorOverride {
                 }
                 Ok(())
             }
-            Self::IdentityProbe { .. } => Ok(()),
+            Self::IdentityProbe { .. }
+            | Self::BoundReadOnlyHead { .. }
+            | Self::BoundGatedWriteback { .. } => Ok(()),
         }
     }
 }
@@ -1062,7 +1170,7 @@ impl HybridExecutionPlan {
             let native_kernel = default_kernel_for_op(&node.op, lm_projection_pruned);
 
             let binding = if let Some(ov) = bindings.edited_operators.get(&node.stable_id) {
-                if native_kernel.is_none() {
+                if native_kernel.is_none() && !ov.implements_compose_op(&node.op) {
                     return Err(compose_err(
                         ComposeErrorCode::BackendCap,
                         digest,

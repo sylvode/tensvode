@@ -18,3 +18,4 @@ tensvode-core-shape.workspace = true
 tensvode-backend-core.workspace = true
 tensvode-model-config.workspace = true
 tensvode-loader-manifest.workspace = true
+tensvode-quant-ir.workspace = true

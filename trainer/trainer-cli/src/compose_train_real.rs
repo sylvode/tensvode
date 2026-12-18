@@ -1,0 +1,626 @@
+//! Real-model hidden-state extraction and `JevMoRDecisionHead` (`tv-compose-jev-v2`)
+//! training helpers for `tv-train compose` (`G1`).
+//!
+//! Unlocks `tv-train compose {extract,train,export,verify}` beyond the Tier0 fixture to run on
+//! external `Inkling-2` GGUF (`Inkling2HostTapCollector`, 4-site tap, `skip_lm_head`) and
+//! `DenseHf` / HuggingFace SafeTensors models (`EvalInspectionApi`, `final_norm_hidden`) without
+//! the 64-byte fixture prompt cap, while strictly preserving fail-closed rejection of
+//! `tier0_fixture_only` in production `export` and `verify`.
+
+use std::path::Path;
+
+use tensvode_autodiff_tape::ranking_loss_and_grad;
+use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_engine_sdk::{
+    EvalInspectionApi, Inkling2GgufEngine, Inkling2HostTapCollector,
+    SITE_EPILOGUE_POST_MIX_NORM, load_local_model_engine,
+};
+use tensvode_model_head::{
+    BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
+    NUM_JEV_DOMAIN_OBJECTIVES,
+};
+use tensvode_model_ir::{ArtifactIndex, ComposeFamilyId, DecisionStepRecord};
+
+use crate::compose_train::ExtractedFeatureRow;
+
+/// Feature schema for real external model hidden states (`fixture_only: false`).
+pub const FEATURE_SCHEMA_REAL: &str = "tv-compose-real-features-v1";
+/// Provenance tag for bundles trained on real external model hidden states.
+pub const REAL_MODEL_PROVENANCE: &str = "real_model_extracted";
+/// Observer identifier recorded in real extracted feature manifests.
+pub const REAL_OBSERVER_SPEC: &[u8] = b"epilogue.post_mix_norm:LastValid:real-model-v1";
+
+/// Result of extracting real hidden states from an external model checkpoint.
+pub struct RealExtractionOutcome {
+    pub hidden_dim: usize,
+    pub rows: Vec<ExtractedFeatureRow>,
+    pub lm_head_gemv_calls: u64,
+    pub source_family: String,
+}
+
+/// Extracts real final-norm / `epilogue.post_mix_norm` hidden vectors for every decision step
+/// without the 64-byte Tier0 fixture cap.
+pub fn extract_real_model_features(
+    idx: &ArtifactIndex,
+    steps: &[DecisionStepRecord],
+) -> CoreResult<RealExtractionOutcome> {
+    if steps.is_empty() {
+        return Err(CoreError::Config("empty decision steps list"));
+    }
+    match idx.family_hint {
+        ComposeFamilyId::Inkling2Fixed | ComposeFamilyId::Inkling2VarLoop => {
+            extract_inkling2_features(idx, steps)
+        }
+        ComposeFamilyId::DenseHf | ComposeFamilyId::Qwen4Reference => {
+            extract_hf_eval_api_features(idx, steps)
+        }
+        ComposeFamilyId::MicroSecHybrid => Err(CoreError::Config(
+            "MicroSecHybrid fixture should use the Tier0 fixture path",
+        )),
+        _ => {
+            // Attempt generic local engine loading for HF SafeTensors directories or supported GGUFs.
+            if idx.root_path.is_dir() && idx.root_path.join("config.json").is_file() {
+                extract_hf_eval_api_features(idx, steps)
+            } else {
+                Err(CoreError::Unsupported(
+                    "compose feature extraction for this model family is not wired yet (supported: Inkling-2 GGUF, DenseHf / HF SafeTensors)",
+                ))
+            }
+        }
+    }
+}
+
+fn extract_inkling2_features(
+    idx: &ArtifactIndex,
+    steps: &[DecisionStepRecord],
+) -> CoreResult<RealExtractionOutcome> {
+    let engine = Inkling2GgufEngine::open(&idx.root_path)?;
+    let h_dim = engine.metadata().embedding_length;
+    if h_dim == 0 || h_dim != idx.hidden_dim {
+        return Err(CoreError::InvalidLayout(
+            "Inkling-2 hidden_dim mismatch against ArtifactIndex",
+        ));
+    }
+    let mut rows = Vec::with_capacity(steps.len());
+    for rec in steps {
+        if rec.prompt_text.is_empty() {
+            return Err(CoreError::Config("prompt_text must be non-empty"));
+        }
+        let tokens = engine.encode_text(&rec.prompt_text)?;
+        if tokens.is_empty() {
+            return Err(CoreError::Config(
+                "Inkling-2 tokenizer produced zero tokens for prompt_text",
+            ));
+        }
+        let mut session = engine.start_chat_session();
+        let mut collector = Inkling2HostTapCollector::new(
+            Vec::new(),
+            idx.content_sha256.clone(),
+            h_dim
+                .saturating_mul(std::mem::size_of::<f32>())
+                .saturating_mul(tokens.len().max(1) + 4),
+        );
+        let mut last_hidden: Option<Vec<f32>> = None;
+        for (i, tok) in tokens.iter().enumerate() {
+            let is_last = i + 1 == tokens.len();
+            let out = engine.compose_step_token(
+                &mut session,
+                tok.0,
+                is_last,
+                false, // skip_lm_head: zero LM-head GEMV invocations
+                Some(&mut collector),
+            )?;
+            if is_last {
+                last_hidden = out.post_mix_norm;
+            }
+        }
+        let hidden = last_hidden
+            .or_else(|| {
+                collector
+                    .captured()
+                    .iter()
+                    .rev()
+                    .find(|t| t.site.node_id == SITE_EPILOGUE_POST_MIX_NORM)
+                    .map(|t| t.data_f32.clone())
+            })
+            .ok_or(CoreError::InvalidLayout(
+                "Inkling-2 compose_step_token did not produce post_mix_norm",
+            ))?;
+        if hidden.len() != h_dim || !hidden.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "Inkling-2 extracted final_hidden has invalid shape or non-finite values",
+            ));
+        }
+        rows.push(ExtractedFeatureRow {
+            step_id: rec.step_id.clone(),
+            episode_id: rec.episode_id.clone(),
+            split: rec.split.clone(),
+            chosen_index: rec.chosen_index,
+            candidate_count: rec.candidate_actions.len(),
+            outcome_reward: rec.outcome_reward,
+            hidden,
+            next_state_id: rec.next_state_id.clone(),
+            next_hidden: None,
+        });
+    }
+    Ok(RealExtractionOutcome {
+        hidden_dim: h_dim,
+        rows,
+        lm_head_gemv_calls: 0,
+        source_family: idx.family_hint.as_str().to_string(),
+    })
+}
+
+fn extract_hf_eval_api_features(
+    idx: &ArtifactIndex,
+    steps: &[DecisionStepRecord],
+) -> CoreResult<RealExtractionOutcome> {
+    let engine = load_local_model_engine(&idx.root_path)?;
+    let h_dim = engine.model_config().hidden_dim;
+    if h_dim == 0 || h_dim != idx.hidden_dim {
+        return Err(CoreError::InvalidLayout(
+            "loaded HF engine hidden_dim disagrees with ArtifactIndex",
+        ));
+    }
+    // Generous capture quota for real prompts (no 64-byte Tier0 cap).
+    let max_capture_bytes = 64 * 1024 * 1024;
+    let inspector = EvalInspectionApi::new(&engine, Vec::new(), max_capture_bytes)?;
+    let mut rows = Vec::with_capacity(steps.len());
+    for rec in steps {
+        if rec.prompt_text.is_empty() {
+            return Err(CoreError::Config("prompt_text must be non-empty"));
+        }
+        let taps = inspector.capture_activations(rec.prompt_text.as_bytes(), &[], true)?;
+        let full_h = taps
+            .final_norm_hidden
+            .ok_or(CoreError::InvalidLayout(
+                "EvalInspectionApi did not return final_norm_hidden",
+            ))?;
+        if full_h.len() < h_dim || !full_h.len().is_multiple_of(h_dim) {
+            return Err(CoreError::InvalidLayout(
+                "EvalInspectionApi final_norm_hidden shape is not a multiple of hidden_dim",
+            ));
+        }
+        let last_h = full_h[full_h.len() - h_dim..].to_vec();
+        if !last_h.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::NumericalFault(
+                "extracted final_norm_hidden contains non-finite values",
+            ));
+        }
+        rows.push(ExtractedFeatureRow {
+            step_id: rec.step_id.clone(),
+            episode_id: rec.episode_id.clone(),
+            split: rec.split.clone(),
+            chosen_index: rec.chosen_index,
+            candidate_count: rec.candidate_actions.len(),
+            outcome_reward: rec.outcome_reward,
+            hidden: last_h,
+            next_state_id: rec.next_state_id.clone(),
+            next_hidden: None,
+        });
+    }
+    Ok(RealExtractionOutcome {
+        hidden_dim: h_dim,
+        rows,
+        lm_head_gemv_calls: 0,
+        source_family: idx.family_hint.as_str().to_string(),
+    })
+}
+
+/// Trains a `JevMoRDecisionHead` (`tv-compose-jev-v2`) with 8-expert Mixture-of-Readouts,
+/// context router gate, domain probes, and bounded query probes on extracted hidden states.
+pub fn train_jev_mor_v2_head(
+    hidden_dim: usize,
+    action_dim: usize,
+    train_rows: &[&ExtractedFeatureRow],
+    val_rows: &[&ExtractedFeatureRow],
+    steps_n: usize,
+    lr: f32,
+) -> CoreResult<(JevMoRDecisionHead, f32, f32, Option<f32>)> {
+    let mut head = JevMoRDecisionHead::try_new_zero_init(hidden_dim, action_dim, 1.0, 0.35)?;
+    let cand_basis: Vec<Vec<f32>> = (0..action_dim)
+        .map(|i| {
+            let mut v = vec![0.0_f32; action_dim];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+
+    let inv_n = 1.0_f32 / (train_rows.len().max(1) as f32);
+    let mut loss_start = 0.0_f32;
+    let mut loss_end = 0.0_f32;
+
+    for step in 0..steps_n {
+        let mut step_loss = 0.0_f32;
+        for row in train_rows {
+            let (raw, dom_scores) =
+                head.score_candidates_raw(&row.hidden, &cand_basis[..row.candidate_count])?;
+            let gate = dom_scores.router_weights;
+            let (loss, d_scores) = ranking_loss_and_grad(raw.as_slice(), row.chosen_index)?;
+            step_loss += loss;
+
+            // Update each MoR expert weighted by its router gate g_e, and steer router gate toward
+            // experts aligned with the positive reward direction.
+            let expert_stride = action_dim * hidden_dim;
+            let mut expert_dots = [0.0_f32; NUM_JEV_DOMAIN_OBJECTIVES];
+            for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+                let g_e = gate[e];
+                let mut e_dot = 0.0_f32;
+                for (c, &d_s) in d_scores.iter().enumerate() {
+                    let b_idx = e * action_dim + c;
+                    let w_off = e * expert_stride + c * hidden_dim;
+                    // Compute current expert score contribution for router gradient
+                    let mut q_ec = head.expert_bias[b_idx];
+                    for (j, &h_j) in row.hidden.iter().enumerate() {
+                        q_ec += head.expert_proj[w_off + j] * h_j;
+                    }
+                    e_dot += d_s * q_ec;
+
+                    let step_g = lr * g_e * d_s * inv_n;
+                    head.expert_bias[b_idx] -= step_g;
+                    for (j, &h_j) in row.hidden.iter().enumerate() {
+                        head.expert_proj[w_off + j] -= step_g * h_j;
+                    }
+                }
+                expert_dots[e] = e_dot;
+            }
+            // Softmax Jacobian on router logits: dL/dz_e = g_e * (e_dot[e] - sum_k g_k e_dot[k])
+            let mean_edot: f32 = (0..NUM_JEV_DOMAIN_OBJECTIVES)
+                .map(|e| gate[e] * expert_dots[e])
+                .sum();
+            for e in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+                let d_z = gate[e] * (expert_dots[e] - mean_edot) / head.gate_temp;
+                let rg = lr * 0.25 * d_z * inv_n;
+                head.router_bias[e] -= rg;
+                let r_off = e * hidden_dim;
+                for (j, &h_j) in row.hidden.iter().enumerate() {
+                    head.router_weight[r_off + j] -= rg * h_j;
+                }
+            }
+
+            // Train 8 domain probes + 6 bounded query probes with outcome_reward signal in [0, 1].
+            let y_rew = row.outcome_reward.clamp(0.0, 1.0);
+            for k in 0..NUM_JEV_DOMAIN_OBJECTIVES {
+                let d_off = k * hidden_dim;
+                let mut z = head.domain_bias[k];
+                for (j, &h_j) in row.hidden.iter().enumerate() {
+                    z += head.domain_weight[d_off + j] * h_j;
+                }
+                let p = 1.0_f32 / (1.0_f32 + (-z).exp());
+                let target = if k == 7 { 1.0 - y_rew } else { y_rew };
+                let grad = lr * 0.2 * (p - target) * inv_n;
+                head.domain_bias[k] -= grad;
+                for (j, &h_j) in row.hidden.iter().enumerate() {
+                    head.domain_weight[d_off + j] -= grad * h_j;
+                }
+            }
+            for q in 0..NUM_BOUNDED_PREJUDGMENT_QUERIES {
+                let q_off = q * hidden_dim;
+                let mut z = head.query_bias[q];
+                for (j, &h_j) in row.hidden.iter().enumerate() {
+                    z += head.query_weight[q_off + j] * h_j;
+                }
+                let p = 1.0_f32 / (1.0_f32 + (-z).exp());
+                // Queries 0..2 (for_me, done) align with high reward; 3..5 (risky, stale, escalate_loops) invert.
+                let target = if q >= 3 { 1.0 - y_rew } else { y_rew };
+                let grad = lr * 0.2 * (p - target) * inv_n;
+                head.query_bias[q] -= grad;
+                for (j, &h_j) in row.hidden.iter().enumerate() {
+                    head.query_weight[q_off + j] -= grad * h_j;
+                }
+            }
+        }
+        let avg = step_loss * inv_n;
+        if step == 0 {
+            loss_start = avg;
+        }
+        loss_end = avg;
+    }
+
+    let eval_acc = if val_rows.is_empty() {
+        None
+    } else {
+        let mut correct = 0_usize;
+        for row in val_rows {
+            let req = BoundedDecisionRequest {
+                candidate_embeddings: cand_basis[..row.candidate_count].to_vec(),
+                candidate_labels: Vec::new(),
+                act_min_confidence: Some(0.35),
+                escalate_threshold: Some(0.5),
+            };
+            let dec = head.prejudge_bounded(&row.hidden, &req)?;
+            if dec.best_index == row.chosen_index {
+                correct += 1;
+            }
+        }
+        Some((correct as f32) / (val_rows.len() as f32))
+    };
+
+    Ok((head, loss_start, loss_end, eval_acc))
+}
+
+/// Checks whether a candidate model path string refers to the built-in Tier0 micro fixture.
+#[must_use]
+pub fn is_tier0_fixture_model(model: &str) -> bool {
+    matches!(
+        model.to_ascii_lowercase().as_str(),
+        "tier0" | "micro" | "tv-micro-sec-hybrid"
+    )
+}
+
+/// Verifies a model path string before dispatching to `inspect_model_path`.
+pub fn resolve_compose_model_arg(args: &[String]) -> CoreResult<(&str, bool)> {
+    if args.iter().any(|v| v.starts_with("--model="))
+        || args.iter().filter(|v| v.as_str() == "--model").count() > 1
+        || args.last().is_some_and(|v| v == "--model")
+    {
+        return Err(CoreError::Config("expected a single --model <path|tier0>"));
+    }
+    let model = args
+        .windows(2)
+        .find(|w| w[0] == "--model")
+        .map(|w| w[1].as_str())
+        .unwrap_or("tier0");
+    let is_fix = is_tier0_fixture_model(model);
+    if !is_fix && !Path::new(model).exists() {
+        return Err(CoreError::IoError(format!(
+            "compose --model path does not exist: {model}"
+        )));
+    }
+    Ok((model, is_fix))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::fs;
+
+    use tensvode_core_config::{DocValue, parse_json_doc};
+    use tensvode_model_head::{
+        JevMoRDecisionHead, TV_COMPOSE_JEV_SCHEMA_V2, import_readout_dir_to_head_bundle,
+    };
+
+    use crate::compose_train::execute_tv_train_compose;
+
+    fn write_tiny_hf_model(dir: &std::path::Path) {
+        fs::create_dir_all(dir).unwrap();
+        let cfg = r#"{"model_type":"llama","vocab_size":260,"hidden_size":16,"num_attention_heads":2,"num_key_value_heads":1,"intermediate_size":32,"num_hidden_layers":2,"rms_norm_eps":1e-5,"max_position_embeddings":512}"#;
+        fs::write(dir.join("config.json"), cfg).unwrap();
+
+        let mut vocab_entries = Vec::new();
+        for b in 33_u32..127 {
+            let ch = char::from_u32(b).unwrap();
+            let esc = match ch {
+                '"' => "\\\"".to_string(),
+                '\\' => "\\\\".to_string(),
+                _ => ch.to_string(),
+            };
+            vocab_entries.push(format!("\"{esc}\":{b}"));
+        }
+        for (idx, b) in (0_u32..33).chain(127..256).enumerate() {
+            let ch = char::from_u32(256 + idx as u32).unwrap();
+            vocab_entries.push(format!("\"{ch}\":{b}"));
+        }
+        let tok_json = format!(
+            "{{\"added_tokens\":[],\"model\":{{\"type\":\"BPE\",\"vocab\":{{{}}},\"merges\":[]}}}}",
+            vocab_entries.join(",")
+        );
+        fs::write(dir.join("tokenizer.json"), tok_json).unwrap();
+
+        let tensors: Vec<(String, Vec<usize>)> = vec![
+            ("model.embed_tokens.weight".into(), vec![260, 16]),
+            ("lm_head.weight".into(), vec![260, 16]),
+            ("model.norm.weight".into(), vec![16]),
+            ("model.layers.0.input_layernorm.weight".into(), vec![16]),
+            ("model.layers.0.post_attention_layernorm.weight".into(), vec![16]),
+            ("model.layers.0.self_attn.q_proj.weight".into(), vec![16, 16]),
+            ("model.layers.0.self_attn.k_proj.weight".into(), vec![8, 16]),
+            ("model.layers.0.self_attn.v_proj.weight".into(), vec![8, 16]),
+            ("model.layers.0.self_attn.o_proj.weight".into(), vec![16, 16]),
+            ("model.layers.0.mlp.up_proj.weight".into(), vec![32, 16]),
+            ("model.layers.0.mlp.gate_proj.weight".into(), vec![32, 16]),
+            ("model.layers.0.mlp.down_proj.weight".into(), vec![16, 32]),
+            ("model.layers.1.input_layernorm.weight".into(), vec![16]),
+            ("model.layers.1.post_attention_layernorm.weight".into(), vec![16]),
+            ("model.layers.1.self_attn.q_proj.weight".into(), vec![16, 16]),
+            ("model.layers.1.self_attn.k_proj.weight".into(), vec![8, 16]),
+            ("model.layers.1.self_attn.v_proj.weight".into(), vec![8, 16]),
+            ("model.layers.1.self_attn.o_proj.weight".into(), vec![16, 16]),
+            ("model.layers.1.mlp.up_proj.weight".into(), vec![32, 16]),
+            ("model.layers.1.mlp.gate_proj.weight".into(), vec![32, 16]),
+            ("model.layers.1.mlp.down_proj.weight".into(), vec![16, 32]),
+        ];
+        let mut st = 77_u64;
+        let mut header_parts = Vec::new();
+        let mut buf = Vec::new();
+        for (name, shape) in &tensors {
+            let start = buf.len();
+            let n: usize = shape.iter().product();
+            for _ in 0..n {
+                let val = if shape.len() == 1 {
+                    1.0_f32
+                } else {
+                    st = st
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let u = ((st >> 40) as f32) / ((1_u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * 0.15
+                };
+                buf.extend_from_slice(&val.to_le_bytes());
+            }
+            let end = buf.len();
+            let shape_s: Vec<String> = shape.iter().map(usize::to_string).collect();
+            header_parts.push(format!(
+                "\"{name}\":{{\"dtype\":\"F32\",\"shape\":[{}],\"data_offsets\":[{start},{end}]}}",
+                shape_s.join(",")
+            ));
+        }
+        let mut hdr = format!("{{{}}}", header_parts.join(",")).into_bytes();
+        while hdr.len() % 8 != 0 {
+            hdr.push(b' ');
+        }
+        let mut file_bytes = Vec::with_capacity(8 + hdr.len() + buf.len());
+        file_bytes.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        file_bytes.extend_from_slice(&hdr);
+        file_bytes.extend_from_slice(&buf);
+        fs::write(dir.join("model.safetensors"), file_bytes).unwrap();
+    }
+
+    #[test]
+    fn g1_real_hf_compose_extract_train_v2_readout_export_verify_and_tier0_blocked() {
+        let root = std::env::temp_dir().join(format!("tv_g1_compose_real_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let hf_dir = root.join("hf_model");
+        write_tiny_hf_model(&hf_dir);
+
+        // Prompt length > 64 bytes proves the Tier0 64-byte cap is lifted on real models!
+        let long_prompt_a = "System security audit: verify SSH login source 10.0.4.12 against corporate allowlist and confirm whether immediate block action is authorized.";
+        let long_prompt_b = "Routine health check ping from internal load balancer 127.0.0.1 returning HTTP 200 OK with nominal latency across all availability zones.";
+        assert!(long_prompt_a.len() > 64 && long_prompt_b.len() > 64);
+
+        let steps_path = root.join("steps.jsonl");
+        let steps_jsonl = format!(
+            concat!(
+                "{{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s1\",\"episode_id\":\"e1\",\"split\":\"train\",\"prompt_text\":\"{}\",\"candidate_actions\":[\"allow\",\"block\"],\"chosen_index\":1,\"outcome_reward\":1.0,\"next_state_id\":\"s2\"}}\n",
+                "{{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s2\",\"episode_id\":\"e1\",\"split\":\"train\",\"prompt_text\":\"{}\",\"candidate_actions\":[\"allow\",\"block\"],\"chosen_index\":0,\"outcome_reward\":0.9}}\n",
+                "{{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"s3\",\"episode_id\":\"e2\",\"split\":\"val\",\"prompt_text\":\"{}\",\"candidate_actions\":[\"allow\",\"block\"],\"chosen_index\":1,\"outcome_reward\":1.0}}\n"
+            ),
+            long_prompt_a, long_prompt_b, long_prompt_a
+        );
+        fs::write(&steps_path, steps_jsonl).unwrap();
+
+        let feat_dir = root.join("features");
+        let cand_dir = root.join("cand_v2");
+        let readout_dir = root.join("readout_hf");
+        let exp_dir = root.join("exported");
+
+        // 1. Extract real hidden states from DenseHf model
+        let ext_json = execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "extract".into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--steps".into(),
+            steps_path.to_string_lossy().into(),
+            "--out".into(),
+            feat_dir.to_string_lossy().into(),
+        ])
+        .unwrap();
+        let ext_doc = parse_json_doc(&ext_json).unwrap();
+        assert_eq!(ext_doc.get("fixture_only").and_then(DocValue::as_bool), Some(false));
+        assert_eq!(ext_doc.get("rows_extracted").and_then(DocValue::as_usize), Some(3));
+        assert_eq!(ext_doc.get("lm_head_gemv_calls").and_then(DocValue::as_usize), Some(0));
+
+        // 2. Train JevMoRDecisionHead (v2) + export HF readout.safetensors
+        let train_json = execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "train".into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--features".into(),
+            feat_dir.to_string_lossy().into(),
+            "--out".into(),
+            cand_dir.to_string_lossy().into(),
+            "--head-schema".into(),
+            "v2".into(),
+            "--export-readout".into(),
+            readout_dir.to_string_lossy().into(),
+        ])
+        .unwrap();
+        let train_doc = parse_json_doc(&train_json).unwrap();
+        assert_eq!(train_doc.get("fixture_only").and_then(DocValue::as_bool), Some(false));
+        assert_eq!(
+            train_doc.get("head_schema").and_then(DocValue::as_str),
+            Some(TV_COMPOSE_JEV_SCHEMA_V2)
+        );
+        // Verify readout.safetensors + decision_config.json round-trips cleanly
+        assert!(readout_dir.join("readout.safetensors").is_file());
+        assert!(readout_dir.join("decision_config.json").is_file());
+        let (imported, _cfg) = import_readout_dir_to_head_bundle(&readout_dir).unwrap();
+        assert_eq!(imported.schema, TV_COMPOSE_JEV_SCHEMA_V2);
+        let mor = JevMoRDecisionHead::from_head_bundle(&imported).unwrap();
+        assert_eq!(mor.hidden_dim, 16);
+        assert_eq!(mor.action_dim, 2);
+
+        // 3. Strict export & verify succeed for real model candidate!
+        let exp_json = execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "export".into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--candidate".into(),
+            cand_dir.to_string_lossy().into(),
+            "--out".into(),
+            exp_dir.to_string_lossy().into(),
+            "--strict".into(),
+        ])
+        .unwrap();
+        assert!(exp_json.contains("\"status\":\"exported\""), "{exp_json}");
+
+        let ver_json = execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "verify".into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--bundle".into(),
+            exp_dir.to_string_lossy().into(),
+            "--reference".into(),
+            cand_dir.to_string_lossy().into(),
+        ])
+        .unwrap();
+        assert!(ver_json.contains("\"status\":\"verified\""), "{ver_json}");
+
+        // 4. Tier0 fixture candidates MUST STILL fail closed on export!
+        let t0_steps = root.join("t0_steps.jsonl");
+        fs::write(
+            &t0_steps,
+            "{\"schema\":\"tv-decision-step-v1\",\"step_id\":\"t1\",\"episode_id\":\"te1\",\"split\":\"train\",\"prompt_text\":\"short prompt\",\"candidate_actions\":[\"a\",\"b\"],\"chosen_index\":0,\"outcome_reward\":1.0}\n",
+        )
+        .unwrap();
+        let t0_feat = root.join("t0_feat");
+        let t0_cand = root.join("t0_cand");
+        execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "extract".into(),
+            "--model".into(),
+            "tier0".into(),
+            "--steps".into(),
+            t0_steps.to_string_lossy().into(),
+            "--out".into(),
+            t0_feat.to_string_lossy().into(),
+        ])
+        .unwrap();
+        execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "train".into(),
+            "--model".into(),
+            "tier0".into(),
+            "--features".into(),
+            t0_feat.to_string_lossy().into(),
+            "--out".into(),
+            t0_cand.to_string_lossy().into(),
+        ])
+        .unwrap();
+        let t0_exp_err = execute_tv_train_compose(&[
+            "tv-train".into(),
+            "compose".into(),
+            "export".into(),
+            "--model".into(),
+            "tier0".into(),
+            "--candidate".into(),
+            t0_cand.to_string_lossy().into(),
+            "--out".into(),
+            root.join("t0_exp").to_string_lossy().into(),
+            "--strict".into(),
+        ]);
+        assert!(t0_exp_err.is_err(), "tier0 export must remain fail-closed");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

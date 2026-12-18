@@ -938,3 +938,65 @@ fn ds41_realtime_stop_window_handles_russian_and_chinese_multibyte_without_panic
         assert_eq!(emitted, expected);
     }
 }
+
+#[test]
+fn inkling2_realtime_turn1_matches_http_chat_completions_byte_for_byte_for_l1_prefix_reuse() {
+    use super::format_inkling2_realtime_turn_chunk;
+    use super::super::{ChatMessage, ext};
+
+    let sys_with_ws = "You are a simultaneous English-to-Chinese translator.\nRules:\n1. Output ONLY Chinese.\n";
+    let user_msg = "Good morning, let's start the meeting.";
+
+    let http_prompt = ext::render_inkling2_chat_prompt_with_tools(
+        &[
+            ChatMessage {
+                role: "system".to_string(),
+                content: sys_with_ws.to_string(),
+                name: None,
+                tool_calls: Vec::new(),
+            },
+            ChatMessage {
+                role: "user".to_string(),
+                content: user_msg.to_string(),
+                name: None,
+                tool_calls: Vec::new(),
+            },
+        ],
+        &[],
+    );
+
+    let (rt_prompt_false, chat_mode, stops) = format_inkling2_realtime_turn_chunk(
+        user_msg,
+        Some(sys_with_ws),
+        Some(false),
+        false,
+        false,
+        None,
+    );
+    assert!(chat_mode);
+    assert_eq!(
+        rt_prompt_false, http_prompt,
+        "tv-tcp/v1 Turn 1 prompt MUST match HTTP /v1/chat/completions byte-for-byte to share L1 prefix cache"
+    );
+    assert!(stops.iter().any(|s| s == "<|end_message|>"));
+    assert!(stops.iter().any(|s| s == "<|content_model_end_sampling|>"));
+
+    let (rt_prompt_none, _, _) =
+        format_inkling2_realtime_turn_chunk(user_msg, Some(sys_with_ws), None, false, false, None);
+    assert_eq!(rt_prompt_none, http_prompt);
+
+    // Prefix up to `<|message_user|>` must be identical across different user turns so
+    // `compute_inkling2_prefix_anchors` hits the exact same GPU-Blit L1 prefix slot.
+    let (rt_prompt_other_user, _, _) = format_inkling2_realtime_turn_chunk(
+        "Thank you for joining today.",
+        Some(sys_with_ws),
+        Some(false),
+        false,
+        false,
+        None,
+    );
+    let idx_a = http_prompt.find("<|message_user|>").unwrap();
+    let idx_b = rt_prompt_other_user.find("<|message_user|>").unwrap();
+    assert_eq!(idx_a, idx_b);
+    assert_eq!(&http_prompt[..idx_a], &rt_prompt_other_user[..idx_b]);
+}

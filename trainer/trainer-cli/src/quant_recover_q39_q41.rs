@@ -274,6 +274,8 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "--full-package",
             "--worker-bin",
             "--worker-test-filter",
+            "--backend",
+            "--lora-rank",
         ],
         &["--eval-reload-worker", "--use-in-process-proxy"],
     )?;
@@ -355,11 +357,16 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     let steps = parse_opt_usize_strict(args, "--steps", 10, 1)?;
     let bits = parse_opt_usize_strict(args, "--bits", 4, 2)? as u8;
     let group_size = parse_opt_usize_strict(args, "--group-size", 4, 1)?;
+    let lora_rank = parse_opt_usize_strict(args, "--lora-rank", 4, 1)?;
+    let requested_backend = extract_opt_str(args, "--backend")?.unwrap_or("cpu");
+    let active_backend =
+        crate::quant_recover_qat_multilayer::validate_quant_recover_backend(requested_backend)?;
     let worker_bin = extract_opt_str(args, "--worker-bin")?;
     let worker_test_filter = extract_opt_str(args, "--worker-test-filter")?;
 
     let mut frozen_base_segs = BTreeMap::new();
     let mut loaded_base_weights: Option<Vec<f32>> = None;
+    let mut multilayer_targets: Option<Vec<crate::quant_recover_qat_multilayer::MultiLayerRecoverTarget>> = None;
     if let Some(bm_str) = base_model_arg {
         let bm_path = Path::new(bm_str);
         if !bm_path.exists() {
@@ -373,12 +380,17 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "blk.0.attn_base.weight".to_owned(),
             base_dig.as_bytes().to_vec(),
         );
-        if bm_path.is_dir()
+        multilayer_targets =
+            crate::quant_recover_qat_multilayer::extract_real_multilayer_targets(
+                bm_path, group_size,
+            )?;
+        if multilayer_targets.is_none()
+            && bm_path.is_dir()
             && bm_path.join("quant.manifest.json").is_file()
             && let Ok(pkg) = read_verified_sym_int_tvqpack_package(bm_path)
-            && pkg.weights_f32.len() >= 16
+            && pkg.weights_f32.len() == 16
         {
-            loaded_base_weights = Some(pkg.weights_f32[..16].to_vec());
+            loaded_base_weights = Some(pkg.weights_f32);
         }
     } else {
         frozen_base_segs.insert(
@@ -395,6 +407,7 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     let pre_short = extract_opt_str(args, "--short-package")?;
     let pre_full = extract_opt_str(args, "--full-package")?;
 
+    let mut multilayer_layers_recovered: Option<usize> = None;
     let (eval_input, eval_input_path, arm_dirs) =
         if let (Some(m), Some(p), Some(s), Some(f)) = (pre_master, pre_ptq, pre_short, pre_full) {
             let ev_path = PathBuf::from(extract_opt_str(args, "--eval-input")?.ok_or(
@@ -434,6 +447,22 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
                     (RecoveryArmKind::FullRecovered, PathBuf::from(f), None, None),
                 ],
             )
+        } else if let Some(ref ml_targets) = multilayer_targets {
+            let (ev_in, ev_p, arms, ml_rec) =
+                crate::quant_recover_qat_multilayer::train_and_seal_real_multilayer_four_arms(
+                    &out_dir,
+                    ml_targets,
+                    &active_backend,
+                    steps,
+                    bits,
+                    group_size,
+                    lora_rank,
+                    &base_guard,
+                    &frozen_base_segs,
+                    &mut timeout_guard,
+                )?;
+            multilayer_layers_recovered = Some(ml_rec.layers_recovered);
+            (ev_in, ev_p, arms)
         } else {
             train_and_seal_four_arms(
                 &out_dir,
@@ -520,8 +549,11 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     let _ = fs::remove_dir_all(&staging_dir);
     timeout_guard.mark_committed();
 
+    let ml_tag = multilayer_layers_recovered.map_or_else(String::new, |n| {
+        format!(" multilayer_layers={n} backend={active_backend} lora_rank={lora_rank}")
+    });
     Ok(format!(
-        "tv-train quant-recover: reload_source=subprocess_disk_tvqpack eval_split={eval_split} base_frozen_verified=true timeout_cap_secs={timeout_secs} subprocess_pids={} net_reloaded_nll_gain={:.6} reencoding_loss={:.6} kl_reduction={:.6} negative_or_no_gain={} report_digest={}",
+        "tv-train quant-recover: reload_source=subprocess_disk_tvqpack eval_split={eval_split} base_frozen_verified=true timeout_cap_secs={timeout_secs}{ml_tag} subprocess_pids={} net_reloaded_nll_gain={:.6} reencoding_loss={:.6} kl_reduction={:.6} negative_or_no_gain={} report_digest={}",
         pids.join(","),
         report.net_reloaded_nll_gain,
         report.reencoding_loss.unwrap_or(0.0),
@@ -531,7 +563,7 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     ))
 }
 
-type FourArmSpecs = [(RecoveryArmKind, PathBuf, Option<Digest>, Option<f64>); 4];
+pub(crate) type FourArmSpecs = [(RecoveryArmKind, PathBuf, Option<Digest>, Option<f64>); 4];
 
 #[allow(clippy::too_many_arguments)]
 fn train_and_seal_four_arms(

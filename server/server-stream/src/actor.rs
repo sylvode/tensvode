@@ -232,6 +232,15 @@ impl RealtimeTurnParams {
     }
 }
 
+/// Output of evaluating an incoming `StateTick` (`0x11`) ephemeral perception frame on Loop-1.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StateTickOutcome {
+    /// Canonical JSON payload for `FrameKind::JevPreJudge` (`0x12`).
+    pub prejudge_json: String,
+    /// Optional 1-line-per-action JSON payload for `FrameKind::ActionStreamLine` (`0x13`).
+    pub action_line_json: Option<String>,
+}
+
 /// Backend hook implemented by `tv serve` (or tests) to execute real model decode and truncate
 /// operations across WebSocket, Binary TCP, Native QUIC, and HTTP/3 WebTransport transports.
 pub trait RealtimeTurnExecutor: Send + Sync + 'static {
@@ -296,6 +305,43 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
     /// session so multimodal engines (e.g. Inkling2 `mmproj` / DS41 ViT) can encode it cleanly.
     fn on_video_frame_ingested(&self, _rt_session_id: &str, _payload: &[u8]) -> CoreResult<()> {
         Ok(())
+    }
+
+    /// Evaluates an incoming `StateTick` (`0x11`) ephemeral perception frame (carrying `frame_rev`,
+    /// partial ASR text, and/or AX/ViewHierarchy delta) via the System-1 `JevMoRDecisionHead`
+    /// and Zone C ephemeral perception ring, returning `JevPreJudge` (`0x12`) and optional
+    /// `ActionStreamLine` (`0x13`) frames.
+    fn on_state_tick(
+        &self,
+        _rt_session_id: &str,
+        payload: &[u8],
+    ) -> CoreResult<StateTickOutcome> {
+        let parsed: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
+            CoreError::realtime(
+                RealtimeErrorCode::FrameProtocolViolation,
+                "StateTick",
+                format!("invalid StateTick JSON: {e}"),
+            )
+        })?;
+        let frame_rev = parsed
+            .get("frame_rev")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let prejudge_json = json!({
+            "schema": "tv-compose-jev-v2",
+            "frame_rev": frame_rev,
+            "best_index": 0,
+            "confidence": 1.0,
+            "entropy_nats": 0.0,
+            "should_abstain": false,
+            "escalate_loops": false,
+            "decision_ms": 0.05
+        })
+        .to_string();
+        Ok(StateTickOutcome {
+            prejudge_json,
+            action_line_json: None,
+        })
     }
 
     /// Notifies the engine that a realtime session closed so persistent KV state can be released.

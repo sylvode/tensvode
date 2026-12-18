@@ -40,7 +40,7 @@ pub const FLAG_URGENT_CTRL: u16 = 0x0004;
 pub const FLAG_COMPRESSED: u16 = 0x0008;
 pub const FLAG_RESERVED_MASK: u16 = !0x000F;
 
-/// Canonical `tv-rt/v1` frame types (`0x01..=0x10`).
+/// Canonical `tv-rt/v1` frame types (`0x01..=0x10` core + `0x11..=0x13` System-1 pre-judgment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum FrameKind {
@@ -60,6 +60,12 @@ pub enum FrameKind {
     SessionResume = 0x0E,
     ContextPressure = 0x0F,
     SessionClose = 0x10,
+    /// Client -> Server ephemeral perception / ASR / AX tick (`frame_rev`) updating Zone C KV.
+    StateTick = 0x11,
+    /// Server -> Client Loop-1 System-1 JEV-MoR pre-judgment returned in `< 10 ms`.
+    JevPreJudge = 0x12,
+    /// Server -> Client 1-line-per-action streaming dispatch.
+    ActionStreamLine = 0x13,
 }
 
 impl FrameKind {
@@ -82,6 +88,9 @@ impl FrameKind {
             0x0E => Ok(Self::SessionResume),
             0x0F => Ok(Self::ContextPressure),
             0x10 => Ok(Self::SessionClose),
+            0x11 => Ok(Self::StateTick),
+            0x12 => Ok(Self::JevPreJudge),
+            0x13 => Ok(Self::ActionStreamLine),
             _ => Err(CoreError::realtime(
                 RealtimeErrorCode::FrameProtocolViolation,
                 "tv-rt/v1",
@@ -106,6 +115,9 @@ impl FrameKind {
                 | Self::SessionResume
                 | Self::ContextPressure
                 | Self::SessionClose
+                | Self::StateTick
+                | Self::JevPreJudge
+                | Self::ActionStreamLine
         )
     }
 
