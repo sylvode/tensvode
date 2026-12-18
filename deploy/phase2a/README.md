@@ -22,7 +22,7 @@ All scripts enforce `TV_MAX_SEQ_LEN=1048576` (`1M` tokens) by default. Stage 5 (
 3. **Stage 2 (JEV-MoR Distillation)**: `tv-train compose extract` → `tv-train compose train --jev-mor --export-readout` → `tv-train compose export --strict` → `tv-train compose verify`.
 4. **Stage 3 (Hybrid RL)**: `tv-train grpo` on PRX `tv-evidence-v1` verifiable sandboxes (`beta_kl=0.04`) and `tv-train dpo` on preference triples, both using multi-layer BF16 CUDA LoRA.
 5. **Stage 4 (Low-Bit Quantization + LoRA-QAT + dspark)**: SpinQuant (`rotation.cayley_fit.v1`), AWQ, LDLQ (`ldlq.fit_pairs.v1`), `tv quant calibrate`, `tv-train quant-recover --backend cuda --bits 2 --group-size 128`, and optional `dspark` alignment.
-6. **Stage 5 (Release & 1M Gate)**: Live `tv serve --require-real-model --enable-ws --enable-quic`, `verify_1m_context_baseline.py --require-1m --require-non-demo`, and `prx research joint-regression`.
+6. **Stage 5 (Release & 1M Gate)**: Live `tv serve --require-real-model --enable-ws --enable-quic`, `verify_1m_context_baseline.py --require-1m --require-non-demo`, and `prx research joint-regression --tv-endpoint ...` bound to all extended J1 SHA-256 digests (`--expected-base-sha256`, `--expected-compose-graph-sha256`, `--expected-jev-head-sha256`, `--expected-quant-codec`, `--expected-abliteration-patch-sha256`).
 
 ## Quick Start on a Vast CUDA Host
 

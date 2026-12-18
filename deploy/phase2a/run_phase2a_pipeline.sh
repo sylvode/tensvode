@@ -405,7 +405,7 @@ stage5_ctx1m_and_release() {
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "[dry-run] TV_MAX_SEQ_LEN=$CFG_CTX_1M TV_JEV_HEAD_PATH=$jev_head_path TV_ABLITERATION_PATCH_SHA256=${patch_sha:-<stage0_sha>} $TV_BIN serve --model $BASE_MODEL_EFF --require-real-model --host 127.0.0.1 --port $SERVE_PORT --enable-ws --enable-quic --quic-port $QUIC_PORT --kv-cache-dir $kv_dir --kv-cache-max-mib $CFG_SSD_KV_MIB"
     echo "[dry-run] python3 $SCRIPT_DIR/verify_1m_context_baseline.py --url http://127.0.0.1:$SERVE_PORT --require-1m --require-non-demo --out $live_receipt"
-    echo "[dry-run] $PRX_BIN research joint-regression --out $prx_out"
+    echo "[dry-run] $PRX_BIN research joint-regression --tv-endpoint http://127.0.0.1:$SERVE_PORT/v1 --expected-base-sha256 <from_receipt> --expected-compose-graph-sha256 <from_receipt> --expected-jev-head-sha256 <from_receipt> --expected-quant-codec <from_receipt> --expected-abliteration-patch-sha256 ${patch_sha:-<stage0_sha>} --out $prx_out"
     return 0
   fi
 
@@ -443,7 +443,34 @@ stage5_ctx1m_and_release() {
     --out "$live_receipt"
 
   if command -v "$PRX_BIN" >/dev/null 2>&1; then
-    "$PRX_BIN" research joint-regression --out "$prx_out"
+    local prx_args=(
+      research joint-regression
+      --tv-endpoint "http://127.0.0.1:${SERVE_PORT}/v1"
+      --out "$prx_out"
+    )
+    eval "$(python3 - "$live_receipt" <<'PY'
+import json, shlex, sys
+rec = json.load(open(sys.argv[1], encoding="utf-8"))
+j1 = rec.get("j1_identity", {})
+for env_k, val in (
+    ("REC_MODEL_ID", rec.get("model_id")),
+    ("REC_BASE_SHA", j1.get("base_sha256")),
+    ("REC_COMPOSE_SHA", j1.get("compose_graph_sha256")),
+    ("REC_JEV_SHA", j1.get("jev_head_sha256")),
+    ("REC_QUANT_CODEC", j1.get("quant_codec")),
+    ("REC_ABLIT_SHA", j1.get("abliteration_patch_sha256")),
+):
+    print(f"{env_k}={shlex.quote(val or '')}")
+PY
+)"
+    [[ -n "${REC_MODEL_ID:-}" ]] && prx_args+=(--model "$REC_MODEL_ID")
+    [[ -n "${REC_BASE_SHA:-}" ]] && prx_args+=(--expected-base-sha256 "$REC_BASE_SHA")
+    [[ -n "${REC_COMPOSE_SHA:-}" ]] && prx_args+=(--expected-compose-graph-sha256 "$REC_COMPOSE_SHA")
+    [[ -n "${REC_JEV_SHA:-}" ]] && prx_args+=(--expected-jev-head-sha256 "$REC_JEV_SHA")
+    [[ -n "${REC_QUANT_CODEC:-}" ]] && prx_args+=(--expected-quant-codec "$REC_QUANT_CODEC")
+    [[ -n "${REC_ABLIT_SHA:-}" ]] && prx_args+=(--expected-abliteration-patch-sha256 "$REC_ABLIT_SHA")
+    [[ -n "${TV_API_KEY_ENV:-}" ]] && prx_args+=(--api-key-env "$TV_API_KEY_ENV")
+    "$PRX_BIN" "${prx_args[@]}"
   else
     echo "INFO: prx binary not found in PATH ($PRX_BIN); skipped optional in-host PRX 8-domain harness."
   fi
