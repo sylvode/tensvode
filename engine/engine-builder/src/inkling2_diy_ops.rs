@@ -775,42 +775,21 @@ impl Inkling2GgufEngine {
                 on_token(next_tok, &delta_str)?;
             } else {
                 accumulated.push_str(&delta_str);
-                let search_from = flushed_len.saturating_sub(max_stop_len);
-                let mut earliest_hit: Option<usize> = None;
-                for &stop in &active_stops {
-                    if let Some(rel) = accumulated[search_from..].find(stop) {
-                        let abs_pos = search_from + rel;
-                        earliest_hit = Some(match earliest_hit {
-                            Some(prev) => prev.min(abs_pos),
-                            None => abs_pos,
-                        });
+                let (emit_chunk, hit_stop) = advance_stop_window(
+                    &accumulated,
+                    &mut flushed_len,
+                    &active_stops,
+                    max_stop_len,
+                );
+                if hit_stop {
+                    if !emit_chunk.is_empty() {
+                        on_token(next_tok, emit_chunk)?;
                     }
-                }
-                if let Some(hit_pos) = earliest_hit {
-                    if hit_pos > flushed_len {
-                        on_token(next_tok, &accumulated[flushed_len..hit_pos])?;
-                    }
-                    flushed_len = accumulated.len();
                     last_held_tok = None;
                     break;
                 }
-                // Hold ONLY the shortest tail that could still complete a stop sequence.
-                let tail = &accumulated[flushed_len..];
-                let mut hold_bytes = 0_usize;
-                for &stop in &active_stops {
-                    let max_k = tail.len().min(stop.len().saturating_sub(1));
-                    for k in (1..=max_k).rev() {
-                        let start = tail.len() - k;
-                        if tail.is_char_boundary(start) && stop.starts_with(&tail[start..]) {
-                            hold_bytes = hold_bytes.max(k);
-                            break;
-                        }
-                    }
-                }
-                let emit_end = accumulated.len().saturating_sub(hold_bytes);
-                if emit_end > flushed_len {
-                    on_token(next_tok, &accumulated[flushed_len..emit_end])?;
-                    flushed_len = emit_end;
+                if !emit_chunk.is_empty() {
+                    on_token(next_tok, emit_chunk)?;
                     last_held_tok = None;
                 } else {
                     last_held_tok = Some(next_tok);
@@ -1110,5 +1089,116 @@ impl Inkling2LmHeadLora {
             a,
             b,
         })
+    }
+}
+
+#[inline]
+fn floor_char_boundary_safe(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// UTF-8 char-boundary-safe incremental stop-sequence window matcher.
+/// Returns `(chunk_to_emit, stop_triggered)` and advances `*flushed_len` strictly on char boundaries.
+fn advance_stop_window<'a>(
+    accumulated: &'a str,
+    flushed_len: &mut usize,
+    active_stops: &[&str],
+    max_stop_len: usize,
+) -> (&'a str, bool) {
+    let flushed = floor_char_boundary_safe(accumulated, *flushed_len);
+    *flushed_len = flushed;
+    let search_from = floor_char_boundary_safe(accumulated, flushed.saturating_sub(max_stop_len));
+    let mut earliest_hit: Option<usize> = None;
+    for &stop in active_stops {
+        if let Some(rel) = accumulated[search_from..].find(stop) {
+            let abs_pos = search_from + rel;
+            earliest_hit = Some(match earliest_hit {
+                Some(prev) => prev.min(abs_pos),
+                None => abs_pos,
+            });
+        }
+    }
+    if let Some(hit_pos) = earliest_hit {
+        let hit_safe = floor_char_boundary_safe(accumulated, hit_pos);
+        let chunk = if hit_safe > flushed {
+            &accumulated[flushed..hit_safe]
+        } else {
+            ""
+        };
+        *flushed_len = accumulated.len();
+        return (chunk, true);
+    }
+    let tail = &accumulated[flushed..];
+    let mut hold_bytes = 0_usize;
+    for &stop in active_stops {
+        let max_k = tail.len().min(stop.len().saturating_sub(1));
+        for k in (1..=max_k).rev() {
+            let start = tail.len() - k;
+            if tail.is_char_boundary(start) && stop.starts_with(&tail[start..]) {
+                hold_bytes = hold_bytes.max(k);
+                break;
+            }
+        }
+    }
+    let emit_end = floor_char_boundary_safe(accumulated, accumulated.len().saturating_sub(hold_bytes));
+    if emit_end > flushed {
+        let chunk = &accumulated[flushed..emit_end];
+        *flushed_len = emit_end;
+        (chunk, false)
+    } else {
+        ("", false)
+    }
+}
+
+#[cfg(test)]
+mod utf8_stop_window_tests {
+    use super::advance_stop_window;
+
+    #[test]
+    fn inkling2_stop_window_handles_russian_and_chinese_multibyte_without_panic() {
+        // Reproduces exact prx-voice-client panic: byte 33 falls inside 2-byte Cyrillic 'п' (bytes 32..34)
+        // when `flushed_len - max_stop_len` lands mid-codepoint!
+        let cases: &[(&str, &[&str], &str)] = &[
+            (
+                "Привет, это тест перевода на русский язык.<|im_end|>ignored",
+                &["<|im_end|>", "\n\n", "<｜end▁of▁sentence｜>"],
+                "Привет, это тест перевода на русский язык.",
+            ),
+            (
+                "你好世界，这是一段包含多字节字符的中文流式输出测试<｜end▁of▁sentence｜>尾部",
+                &["<｜end▁of▁sentence｜>", "<|im_end|>", "</think>"],
+                "你好世界，这是一段包含多字节字符的中文流式输出测试",
+            ),
+            (
+                "Слово1 Слово2 Слово3 проверка многобайтовой границы###tail",
+                &["###", "<|EOT|>"],
+                "Слово1 Слово2 Слово3 проверка многобайтовой границы",
+            ),
+        ];
+
+        for &(full, stops, expected) in cases {
+            let max_stop_len = stops.iter().map(|s| s.len()).max().unwrap_or(0);
+            let mut accumulated = String::new();
+            let mut flushed_len = 0_usize;
+            let mut emitted = String::new();
+            let mut hit = false;
+            // Stream 1 Unicode char at a time so `flushed_len - max_stop_len` hits EVERY byte offset!
+            for ch in full.chars() {
+                accumulated.push(ch);
+                let (chunk, stop_hit) =
+                    advance_stop_window(&accumulated, &mut flushed_len, stops, max_stop_len);
+                emitted.push_str(chunk);
+                if stop_hit {
+                    hit = true;
+                    break;
+                }
+            }
+            assert!(hit, "expected stop match for case `{expected}`");
+            assert_eq!(emitted, expected);
+        }
     }
 }

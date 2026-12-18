@@ -707,49 +707,29 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         return on_delta(&delta, turn_idx.saturating_mul(40));
                     }
                     accumulated.push_str(&delta);
-                    let search_from = flushed_len.saturating_sub(max_stop_len);
-                    let mut earliest_hit: Option<usize> = None;
-                    for stop in &eff_stops {
-                        if let Some(rel) = accumulated[search_from..].find(stop.as_str()) {
-                            let abs_pos = search_from + rel;
-                            earliest_hit = Some(match earliest_hit {
-                                Some(prev) => prev.min(abs_pos),
-                                None => abs_pos,
-                            });
-                        }
-                    }
-                    if let Some(hit_pos) = earliest_hit {
-                        if hit_pos > flushed_len {
+                    let (emit_chunk, stop_hit) = advance_ds41_stop_window(
+                        &accumulated,
+                        &mut flushed_len,
+                        &eff_stops,
+                        max_stop_len,
+                    );
+                    if stop_hit {
+                        if !emit_chunk.is_empty() {
                             turn_idx = turn_idx.saturating_add(1);
                             *actor_emitted = actor_emitted.saturating_add(1);
                             emitted_positions.push(ev.token_pos);
-                            on_delta(&accumulated[flushed_len..hit_pos], turn_idx.saturating_mul(40))?;
+                            on_delta(emit_chunk, turn_idx.saturating_mul(40))?;
                         }
-                        flushed_len = accumulated.len();
                         last_held_pos = None;
                         stop_triggered = true;
                         cancel_tok.cancel(1);
                         return Err(CoreError::Cancelled("realtime stop sequence matched"));
                     }
-                    let tail = &accumulated[flushed_len..];
-                    let mut hold_bytes = 0_usize;
-                    for stop in &eff_stops {
-                        let max_k = tail.len().min(stop.len().saturating_sub(1));
-                        for k in (1..=max_k).rev() {
-                            let start = tail.len() - k;
-                            if tail.is_char_boundary(start) && stop.starts_with(&tail[start..]) {
-                                hold_bytes = hold_bytes.max(k);
-                                break;
-                            }
-                        }
-                    }
-                    let emit_end = accumulated.len().saturating_sub(hold_bytes);
-                    if emit_end > flushed_len {
+                    if !emit_chunk.is_empty() {
                         turn_idx = turn_idx.saturating_add(1);
                         *actor_emitted = actor_emitted.saturating_add(1);
                         emitted_positions.push(ev.token_pos);
-                        on_delta(&accumulated[flushed_len..emit_end], turn_idx.saturating_mul(40))?;
-                        flushed_len = emit_end;
+                        on_delta(emit_chunk, turn_idx.saturating_mul(40))?;
                         last_held_pos = None;
                     } else {
                         last_held_pos = Some(ev.token_pos);
@@ -1451,6 +1431,67 @@ pub(crate) fn handle_binary_tcp(
             executor,
             None,
         );
+    }
+}
+
+#[inline]
+fn floor_char_boundary_safe(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+pub(crate) fn advance_ds41_stop_window<'a>(
+    accumulated: &'a str,
+    flushed_len: &mut usize,
+    eff_stops: &[String],
+    max_stop_len: usize,
+) -> (&'a str, bool) {
+    let flushed = floor_char_boundary_safe(accumulated, *flushed_len);
+    *flushed_len = flushed;
+    let search_from = floor_char_boundary_safe(accumulated, flushed.saturating_sub(max_stop_len));
+    let mut earliest_hit: Option<usize> = None;
+    for stop in eff_stops {
+        if let Some(rel) = accumulated[search_from..].find(stop.as_str()) {
+            let abs_pos = search_from + rel;
+            earliest_hit = Some(match earliest_hit {
+                Some(prev) => prev.min(abs_pos),
+                None => abs_pos,
+            });
+        }
+    }
+    if let Some(hit_pos) = earliest_hit {
+        let hit_safe = floor_char_boundary_safe(accumulated, hit_pos);
+        let chunk = if hit_safe > flushed {
+            &accumulated[flushed..hit_safe]
+        } else {
+            ""
+        };
+        *flushed_len = accumulated.len();
+        return (chunk, true);
+    }
+    let tail = &accumulated[flushed..];
+    let mut hold_bytes = 0_usize;
+    for stop in eff_stops {
+        let max_k = tail.len().min(stop.len().saturating_sub(1));
+        for k in (1..=max_k).rev() {
+            let start = tail.len() - k;
+            if tail.is_char_boundary(start) && stop.starts_with(&tail[start..]) {
+                hold_bytes = hold_bytes.max(k);
+                break;
+            }
+        }
+    }
+    let emit_end =
+        floor_char_boundary_safe(accumulated, accumulated.len().saturating_sub(hold_bytes));
+    if emit_end > flushed {
+        let chunk = &accumulated[flushed..emit_end];
+        *flushed_len = emit_end;
+        (chunk, false)
+    } else {
+        ("", false)
     }
 }
 

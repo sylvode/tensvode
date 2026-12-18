@@ -891,3 +891,50 @@ fn phase0_inkling2_tv_tcp_multiturn_chat_and_translation_with_system_prompt() {
     assert!(calls[1].prompt.contains("Hello, the weather is nice today."));
     assert!(calls[1].prompt.contains("把它翻成更正式的英文"));
 }
+
+#[test]
+fn ds41_realtime_stop_window_handles_russian_and_chinese_multibyte_without_panic() {
+    use super::advance_ds41_stop_window;
+
+    // Exact regression for prx-voice-client panic: byte 33 inside Cyrillic 'п' (bytes 32..34)
+    // when `flushed_len.saturating_sub(max_stop_len)` lands mid-UTF-8 codepoint.
+    let stops = vec![
+        "<｜end▁of▁sentence｜>".to_string(),
+        "<｜User｜>".to_string(),
+        "<|im_end|>".to_string(),
+        "###".to_string(),
+    ];
+    let max_stop_len = stops.iter().map(String::len).max().unwrap_or(0);
+
+    for (full, expected) in [
+        (
+            "Перевод текста на русский: привет мир и проверка границ!<|im_end|>trailing",
+            "Перевод текста на русский: привет мир и проверка границ!",
+        ),
+        (
+            "中俄英混合流式输出：Привет, мир! 你好世界！<｜end▁of▁sentence｜>extra",
+            "中俄英混合流式输出：Привет, мир! 你好世界！",
+        ),
+        (
+            "Привет, проверка без стопа###после",
+            "Привет, проверка без стопа",
+        ),
+    ] {
+        let mut accumulated = String::new();
+        let mut flushed_len = 0_usize;
+        let mut emitted = String::new();
+        let mut stopped = false;
+        for ch in full.chars() {
+            accumulated.push(ch);
+            let (chunk, hit) =
+                advance_ds41_stop_window(&accumulated, &mut flushed_len, &stops, max_stop_len);
+            emitted.push_str(chunk);
+            if hit {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "expected stop match for `{expected}`");
+        assert_eq!(emitted, expected);
+    }
+}
