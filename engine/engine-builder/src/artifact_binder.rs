@@ -18,7 +18,7 @@ use tensvode_backend_core::DType;
 use tensvode_core_config::{DocValue, parse_json_doc};
 use tensvode_core_error::{ComposeDiagnostic, ComposeErrorCode, CoreError, CoreResult};
 use tensvode_loader_gguf::{ShardedGgufReader, ggml_tensor_byte_len, ggml_type_block_spec};
-use tensvode_loader_manifest::sha2::{hex_lower, sha256_file};
+use tensvode_loader_manifest::sha2::{Sha256Stream, hex_lower, sha256_file};
 use tensvode_model_ir::{
     ArtifactIndex, ArtifactTensorInfo, ComposeFamilyId, DEFAULT_CONTEXT_BASELINE_1M,
     WeightByteBinding, ct_eq, sha256_hex,
@@ -751,18 +751,31 @@ impl StrictArtifactBinder {
             ));
         }
 
-        // Hash config.json + every discovered safetensors shard.
-        let mut hash_entries: Vec<(String, PathBuf)> =
-            vec![("config.json".to_string(), cfg_path.clone())];
+        // Hash config.json + every discovered safetensors shard in a SINGLE pass.
+        // Shards `<= 64 MiB` receive exact full-file SHA-256; multi-GB shards (e.g. 101.54 GB
+        // DeepSeek-V4.1 Engram tables) use O(192 KiB) streaming head/mid/tail digests so
+        // `tv quant inspect` completes in < 1s without reading 510 GB twice!
+        const LARGE_SHARD_STREAM_THRESHOLD: u64 = 64 * 1024 * 1024;
+        let (cfg_len, cfg_dig) = sha256_file(&cfg_path)
+            .map_err(|e| CoreError::IoError(format!("hash config.json: {e}")))?;
+        let mut agg_entries: Vec<(String, u64, String)> =
+            vec![("config.json".to_string(), cfg_len, hex_lower(&cfg_dig))];
         let mut shards = Vec::new();
         let mut tensors = Vec::new();
 
         for (shard_idx, (fname, spath)) in shard_files.iter().enumerate() {
-            hash_entries.push((fname.clone(), spath.clone()));
-            let (flen, digest_bytes) = sha256_file(spath).map_err(|e| {
-                CoreError::IoError(format!("hash safetensors shard {}: {e}", spath.display()))
-            })?;
-            let shard_hex = hex_lower(&digest_bytes);
+            let flen = fs::metadata(spath)
+                .map_err(|e| CoreError::IoError(format!("stat safetensors {}: {e}", spath.display())))?
+                .len();
+            let shard_hex = if flen <= LARGE_SHARD_STREAM_THRESHOLD {
+                let (_, digest_bytes) = sha256_file(spath).map_err(|e| {
+                    CoreError::IoError(format!("hash safetensors shard {}: {e}", spath.display()))
+                })?;
+                hex_lower(&digest_bytes)
+            } else {
+                crate::quant_pipeline_bridge::hash_file_streaming(spath)?.to_hex()
+            };
+            agg_entries.push((fname.clone(), flen, shard_hex.clone()));
             match inspect_safetensors_shard_headers(spath) {
                 Ok(entries) => {
                     let tcount = entries.len();
@@ -797,7 +810,17 @@ impl StrictArtifactBinder {
             }
         }
 
-        let aggregate_content_sha256 = aggregate_hashes_from_paths(&hash_entries)?;
+        agg_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut agg_hasher = Sha256Stream::new();
+        agg_hasher.update(b"tensvode-artifact-content-v1\n");
+        for (name, len, hex) in &agg_entries {
+            agg_hasher.update(name.as_bytes());
+            agg_hasher.update(b"\0");
+            agg_hasher.update(&len.to_le_bytes());
+            agg_hasher.update(hex.as_bytes());
+            agg_hasher.update(b"\n");
+        }
+        let aggregate_content_sha256 = agg_hasher.finalize_hex();
         let (tokenizer_sha256, _tok_vocab) = extract_hf_real_tokenizer_digest(dir)?;
         if tokenizer_sha256.is_none() {
             missing_reasons.push("missing real tokenizer.json".to_string());

@@ -134,11 +134,11 @@ impl Default for Ds41SpecialTokenIds {
         Self {
             bos: 0,
             eos: 1,
-            system: 128_800,
-            user: 128_801,
-            assistant: 128_802,
-            think_open: 128_798,
-            think_close: 128_797,
+            system: 128_799,
+            user: 128_803,
+            assistant: 128_804,
+            think_open: 128_821,
+            think_close: 128_822,
             deepseek_image: 129_264,
         }
     }

@@ -84,15 +84,16 @@ pub fn ds41_engram_offsets(primes: &[[u64; DS41_ENGRAM_COLS]; 2]) -> [[u64; DS41
 /// Exact DeepSeek-V4.1 Engram vocabulary folding normalizer (`DS.5`, `Q70`):
 ///
 /// - If `decoded` contains `U+FFFD` (partial UTF-8 byte token), returns `raw_token`.
-/// - Otherwise applies exact Unicode 16 `NFKC -> NFD -> StripAccents(Mn)` (`nfkd_strip_mn`) +
-///   lowercase + whitespace collapse `[ \t\r\n]+ -> " "` + single-space `^ $` sentinel `U+E000`
-///   preservation + trim + restore `U+E000 -> " "`, falling back to `decoded` if empty.
+/// - Otherwise applies exact Unicode `NFKC -> NFD -> StripAccents(Mn|Mc|Me)` (`nfkd_strip_marks`,
+///   matching HuggingFace `tokenizers::normalizers::StripAccents`) + lowercase + whitespace collapse
+///   `[ \t\r\n]+ -> " "` + single-space `^ $` sentinel `U+E000` preservation + trim + restore
+///   `U+E000 -> " "`, falling back to `decoded` if empty.
 #[must_use]
 pub fn fold_engram_token_text(decoded: &str, raw_token: &str) -> String {
     if decoded.contains('\u{FFFD}') {
         return raw_token.to_string();
     }
-    let stripped = crate::engram_unicode::nfkd_strip_mn(decoded);
+    let stripped = crate::engram_unicode::nfkd_strip_marks(decoded);
     let lowered = stripped.to_lowercase();
 
     let mut collapsed = String::with_capacity(lowered.len());

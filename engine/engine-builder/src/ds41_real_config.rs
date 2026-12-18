@@ -15,7 +15,7 @@ use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::TokenId;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
-use tensvode_quant_ops::{build_engram_vocab_map, fold_engram_token_text};
+use tensvode_quant_ops::build_engram_vocab_map;
 
 use crate::ds41_prompt::{
     Ds41ByteFallbackTokenizer, Ds41ControlToken, Ds41Message, Ds41PromptMode, Ds41SpanTokenizer,
@@ -529,6 +529,9 @@ impl<'a> HfPromptAdapter<'a> {
     fn new(hf: &'a HfJsonTokenizer, vocab_size: usize) -> Self {
         let lookup = |tok: Ds41ControlToken, fallback: u32| -> u32 {
             let s = tok.as_str();
+            if let Some(tid) = hf.token_id_for_str(s) {
+                return tid.0;
+            }
             hf.encode_bytes(s.as_bytes(), Some(s))
                 .ok()
                 .and_then(|e| {
@@ -609,7 +612,8 @@ impl Ds41RuntimeTokenizer {
             .and_then(|p| fs::read(p).ok())
             .and_then(|bytes| HfJsonTokenizer::from_tokenizer_json_bytes(&bytes).ok());
 
-        // Build compressed Engram vocab map (129,280 -> 99,092 on official tokenizer.json).
+        // Build exact compressed Engram vocab map (129,280 -> 99,092 on official tokenizer.json)
+        // matching `inference/engram.py::build_compressed_token_map` (`skip_special_tokens=False`).
         let (engram_compressed_map, engram_compressed_vocab_size) = if let Some(ref tok) = hf
             && !cfg.synthetic_micro_fixture
             && tok.vocab_size() >= cfg.vocab_size
@@ -617,12 +621,14 @@ impl Ds41RuntimeTokenizer {
             let mut decoded_owned = Vec::with_capacity(cfg.vocab_size);
             let mut raw_owned = Vec::with_capacity(cfg.vocab_size);
             for tid in 0..cfg.vocab_size {
-                let bytes = tok.token_bytes(TokenId(tid as u32)).unwrap_or(&[]);
+                let token_id = TokenId(tid as u32);
+                let bytes = tok.raw_token_bytes(token_id).unwrap_or(&[]);
                 let dec = String::from_utf8_lossy(bytes).into_owned();
-                let raw_tok = format!("tok_{tid}");
-                let folded = fold_engram_token_text(&dec, &raw_tok);
+                let raw_tok = tok
+                    .id_to_token(token_id)
+                    .map_or_else(|| format!("\u{E001}tok_{tid}"), str::to_owned);
                 decoded_owned.push(dec);
-                raw_owned.push(folded);
+                raw_owned.push(raw_tok);
             }
             let pairs: Vec<(&str, &str)> = decoded_owned
                 .iter()

@@ -85,9 +85,12 @@ fn build_gpt2_byte_unicode_maps() -> ([char; 256], HashMap<char, u8>) {
 pub struct HfJsonTokenizer {
     algorithm: HfTokenizerAlgorithm,
     id_to_bytes: Vec<Vec<u8>>,
+    id_to_raw_token: Vec<String>,
     is_special: Vec<bool>,
     vocab_str_to_id: HashMap<String, TokenId>,
-    special_patterns: Vec<(String, TokenId)>,
+    /// Added-token matchers (both `special=true` and `special=false`) bucketed by first UTF-8 byte
+    /// and sorted longest-first for O(1)-average atomic span matching during `encode_bytes`.
+    added_by_first_byte: Box<[Vec<(String, TokenId)>; 256]>,
     bpe_ranks: HashMap<(String, String), usize>,
     byte_to_unicode: [char; 256],
     continuing_prefix: String,
@@ -142,6 +145,7 @@ impl HfJsonTokenizer {
         }
 
         let mut id_to_bytes = vec![Vec::new(); vocab_len];
+        let mut id_to_raw_token = vec![String::new(); vocab_len];
         let mut is_special = vec![false; vocab_len];
         let mut vocab_str_to_id = HashMap::with_capacity(vocab_len);
         let continuing_prefix = raw
@@ -178,38 +182,53 @@ impl HfJsonTokenizer {
                 }
             };
             id_to_bytes[id as usize] = raw_b;
+            id_to_raw_token[id as usize] = tok_str.clone();
             vocab_str_to_id.insert(tok_str, tid);
         }
 
-        let mut special_patterns = Vec::new();
+        let mut added_by_first_byte: Box<[Vec<(String, TokenId)>; 256]> =
+            vec![Vec::new(); 256].into_boxed_slice().try_into().map_err(|_| {
+                CoreError::InvalidLayout("failed initializing added-token dispatch table")
+            })?;
         let mut bos_id = None;
         let mut eos_id = None;
 
         for at in raw.added_tokens {
             let tid = TokenId(at.id);
             id_to_bytes[at.id as usize] = at.content.as_bytes().to_vec();
+            id_to_raw_token[at.id as usize] = at.content.clone();
             is_special[at.id as usize] = at.special;
             vocab_str_to_id.insert(at.content.clone(), tid);
             if at.special {
                 if matches!(
                     at.content.as_str(),
-                    "<s>" | "<|begin_of_text|>" | "<bos>" | "[CLS]"
+                    "<s>" | "<|begin_of_text|>" | "<bos>" | "[CLS]" | "<｜begin▁of▁sentence｜>"
                 ) && bos_id.is_none()
                 {
                     bos_id = Some(tid);
                 }
                 if matches!(
                     at.content.as_str(),
-                    "</s>" | "<|endoftext|>" | "<|im_end|>" | "<|eot_id|>" | "<eos>" | "[SEP]"
+                    "</s>"
+                        | "<|endoftext|>"
+                        | "<|im_end|>"
+                        | "<|eot_id|>"
+                        | "<eos>"
+                        | "[SEP]"
+                        | "<｜end▁of▁sentence｜>"
                 ) && eos_id.is_none()
                 {
                     eos_id = Some(tid);
                 }
-                special_patterns.push((at.content, tid));
+            }
+            if let Some(&first_b) = at.content.as_bytes().first() {
+                added_by_first_byte[usize::from(first_b)].push((at.content, tid));
             }
         }
-        // Longest special token first so `<|endoftext|>` matches completely
-        special_patterns.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        // Longest added token first within each first-byte bucket so `<|endoftext|>` matches completely.
+        for bucket in added_by_first_byte.iter_mut() {
+            bucket.sort_by_key(|p| std::cmp::Reverse(p.0.len()));
+        }
 
         let mut bpe_ranks = HashMap::with_capacity(raw.model.merges.len());
         for (rank, entry) in raw.model.merges.into_iter().enumerate() {
@@ -241,9 +260,10 @@ impl HfJsonTokenizer {
         Ok(Self {
             algorithm,
             id_to_bytes,
+            id_to_raw_token,
             is_special,
             vocab_str_to_id,
-            special_patterns,
+            added_by_first_byte,
             bpe_ranks,
             byte_to_unicode,
             continuing_prefix,
@@ -257,6 +277,31 @@ impl HfJsonTokenizer {
     #[must_use]
     pub const fn algorithm(&self) -> HfTokenizerAlgorithm {
         self.algorithm
+    }
+
+    /// Returns raw decoded token bytes INCLUDING special tokens (matching HuggingFace
+    /// `backend_tokenizer.decode([token_id], skip_special_tokens=False)`).
+    pub fn raw_token_bytes(&self, token: TokenId) -> CoreResult<&[u8]> {
+        self.id_to_bytes
+            .get(token.0 as usize)
+            .map(Vec::as_slice)
+            .ok_or(CoreError::InvalidLayout(
+                "TokenId exceeds HF vocabulary size",
+            ))
+    }
+
+    /// Returns the raw vocabulary string (`backend_tokenizer.id_to_token(token_id)`).
+    #[must_use]
+    pub fn id_to_token(&self, token: TokenId) -> Option<&str> {
+        self.id_to_raw_token
+            .get(token.0 as usize)
+            .map(String::as_str)
+    }
+
+    /// Looks up the exact token ID for a vocabulary or added-token string.
+    #[must_use]
+    pub fn token_id_for_str(&self, token: &str) -> Option<TokenId> {
+        self.vocab_str_to_id.get(token).copied()
     }
 
     fn encode_bpe_segment(
@@ -475,7 +520,8 @@ impl Tokenizer for HfJsonTokenizer {
 
         while pos < raw.len() {
             let mut matched_special: Option<(usize, TokenId)> = None;
-            for (pat, tid) in &self.special_patterns {
+            let bucket = &self.added_by_first_byte[usize::from(raw[pos])];
+            for (pat, tid) in bucket {
                 if raw[pos..].starts_with(pat.as_bytes()) {
                     matched_special = Some((pat.len(), *tid));
                     break;
