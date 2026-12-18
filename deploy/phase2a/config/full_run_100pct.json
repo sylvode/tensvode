@@ -74,7 +74,7 @@
       "rank": 64,
       "alpha": 128.0,
       "steps": 4000,
-      "lr": 0.00012,
+      "lr": 0.00005,
       "max_seq_len": 16384,
       "seed": 42,
       "loop_depth_sampling": [1, 2, 3, 4]

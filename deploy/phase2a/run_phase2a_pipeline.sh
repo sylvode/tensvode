@@ -252,11 +252,12 @@ stage2_jev_mor() {
   run_cmd mkdir -p "$WORK_DIR/stage2_jev"
 
   if [[ "$DRY_RUN" == "0" ]]; then
+    # Head readout trainer runs on CPU T0/T1 over extracted real-model hidden states.
     cat > "$spec_json" <<EOF
 {
   "steps": $S2_STEPS,
   "lr": $S2_LR,
-  "backend": "$CFG_BACKEND"
+  "backend": "cpu"
 }
 EOF
   fi
@@ -414,9 +415,14 @@ stage5_ctx1m_and_release() {
   local env_args=("TV_MAX_SEQ_LEN=$CFG_CTX_1M")
   [[ -d "$jev_head_path" ]] && env_args+=("TV_JEV_HEAD_PATH=$jev_head_path")
   [[ -n "$patch_sha" ]] && env_args+=("TV_ABLITERATION_PATCH_SHA256=$patch_sha")
+  local lora_args=()
+  if [[ -f "$WORK_DIR/stage1_sft_lora/tv-lora-v2-manifest.json" ]]; then
+    lora_args+=(--lora "$WORK_DIR/stage1_sft_lora")
+  fi
 
   env "${env_args[@]}" "$TV_BIN" serve \
     --model "$BASE_MODEL_EFF" \
+    "${lora_args[@]}" \
     --require-real-model \
     --host 127.0.0.1 \
     --port "$SERVE_PORT" \
