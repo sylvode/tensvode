@@ -791,3 +791,224 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     .unwrap();
     println!("DIY14 PRX TRAJECTORY + TV-TRAIN INGEST PASS: {diy14_receipt}");
 }
+
+#[cfg(feature = "quic")]
+#[test]
+#[ignore]
+fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
+    use tensvode_server_stream::TRACK_TEXT_OUT;
+    use tensvode_server_ws::BinaryTcpClient;
+
+    let http_port = pick_free_tcp_port();
+    let child = Command::new(TV_BIN)
+        .args([
+            "serve",
+            "--model",
+            STANDALONE_K96_MODEL,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &http_port.to_string(),
+            "--enable-ws",
+        ])
+        .env("TV_MAX_SEQ_LEN", "1048576")
+        .env("TV_INKLING2_NO_DSPARK", "1")
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let _guard = ChildGuard(child);
+    let _health = wait_for_health(http_port, false);
+
+    // 1. Live `tv-tcp/v1` session with `system_prompt` + `enable_thinking: false` + `stop_sequences`
+    let mut client = BinaryTcpClient::connect(&format!("127.0.0.1:{http_port}")).unwrap();
+    let init = json!({
+        "system_prompt": "You are a precise translator. Translate the user's Chinese sentence into concise natural English. Output ONLY the English translation.",
+        "enable_thinking": false,
+        "temperature": 0.0,
+        "max_tokens": 48
+    })
+    .to_string();
+    client
+        .send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), init).unwrap())
+        .unwrap();
+    let ready = client.recv_frame().unwrap();
+    assert_eq!(ready.header.kind, FrameKind::SessionReady);
+
+    // Turn 1: Chinese -> English translation
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                2,
+                now_us(),
+                "你好，很高兴见到你。",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut t1 = String::new();
+    loop {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            t1.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    println!("Live Inkling2 tv-tcp/v1 Turn 1 zh->en: {t1:?}");
+    let t1_low = t1.to_ascii_lowercase();
+    assert!(
+        t1_low.contains("hello") || t1_low.contains("hi") || t1_low.contains("nice") || t1_low.contains("meet"),
+        "expected fluent English translation on Turn 1, got: {t1:?}"
+    );
+    assert!(
+        !t1.contains("<|end_message|>") && !t1.contains("<|content_model_end_sampling|>"),
+        "control markers must never leak to client stream: {t1:?}"
+    );
+
+    // Turn 2: multi-turn incremental follow-up (no KV reset)
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                3,
+                now_us(),
+                "今天天气非常好。",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut t2 = String::new();
+    loop {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            t2.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    println!("Live Inkling2 tv-tcp/v1 Turn 2 zh->en: {t2:?}");
+    let t2_low = t2.to_ascii_lowercase();
+    assert!(
+        t2_low.contains("weather") && (t2_low.contains("today") || t2_low.contains("good") || t2_low.contains("nice") || t2_low.contains("great")),
+        "expected fluent English weather translation on Turn 2, got: {t2:?}"
+    );
+    assert!(!t2.contains("<|end_message|>"));
+
+    // Turn 3: mid-stream barge-in truncate + Turn 4 clean continuation in chat mode
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                4,
+                now_us(),
+                "请用英文从一数到十，每个数字之间用逗号隔开。",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut got_deltas = 0_usize;
+    while got_deltas < 3 {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta && !f.payload.is_empty() {
+            got_deltas += 1;
+        }
+        if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+            break;
+        }
+    }
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::ControlInterrupt,
+                FLAG_URGENT_CTRL,
+                TRACK_CONTROL,
+                5,
+                now_us(),
+                r#"{"audio_end_ms":80}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    for _ in 0..32 {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta && (f.header.flags & FLAG_END_OF_TURN) != 0 {
+            break;
+        }
+    }
+
+    // Turn 4 after O(1) rollback: translate another fresh sentence cleanly!
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                6,
+                now_us(),
+                "非常感谢你的帮助。",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut t4 = String::new();
+    loop {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            t4.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    println!("Live Inkling2 tv-tcp/v1 Turn 4 post-rollback zh->en: {t4:?}");
+    let t4_low = t4.to_ascii_lowercase();
+    assert!(
+        t4_low.contains("thank") && t4_low.contains("help"),
+        "expected fluent English thank-you translation after rollback, got: {t4:?}"
+    );
+    assert!(!t4.contains("<|end_message|>"));
+    let _ = client.send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 7, now_us(), "{}").unwrap());
+    drop(client);
+
+    // 2. Second bare-continuation `tv-tcp/v1` client (no system_prompt) stays backward-compatible!
+    let mut bare = BinaryTcpClient::connect(&format!("127.0.0.1:{http_port}")).unwrap();
+    bare.send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap())
+        .unwrap();
+    let ready2 = bare.recv_frame().unwrap();
+    assert_eq!(ready2.header.kind, FrameKind::SessionReady);
+    bare.send_frame(
+        &WireFrame::text(
+            FrameKind::TextInputDelta,
+            FLAG_END_OF_TURN,
+            TRACK_TEXT_OUT,
+            2,
+            now_us(),
+            "1, 2, 3,",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut bare_out = String::new();
+    for _ in 0..16 {
+        let f = bare.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            bare_out.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 || bare_out.len() >= 12 {
+                break;
+            }
+        }
+    }
+    println!("Live Inkling2 tv-tcp/v1 bare continuation: {bare_out:?}");
+    assert!(bare_out.contains('4'), "expected bare continuation to emit '4', got: {bare_out:?}");
+    let _ = bare.send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 3, now_us(), "{}").unwrap());
+}

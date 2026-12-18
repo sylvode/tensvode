@@ -636,3 +636,258 @@ fn phase0_qwen35_ws_realtime_enable_thinking_false_bidirectional_and_truncate() 
     assert!(prefix_hits >= 3);
     assert_eq!(state.batch_scheduler().snapshot().active_slots, 0);
 }
+
+#[test]
+fn phase0_inkling2_and_ds41_incremental_chat_template_and_bare_compat() {
+    use super::{format_ds41_realtime_turn_chunk, format_inkling2_realtime_turn_chunk};
+
+    // 1. Inkling2 bare continuation (no system_prompt / enable_thinking) preserves raw prompt verbatim (DIY13 compat)
+    let (raw_ink, mode_ink, stops_ink) =
+        format_inkling2_realtime_turn_chunk("Count from one to ten:", None, None, false, false, None);
+    assert_eq!(raw_ink, "Count from one to ten:");
+    assert!(!mode_ink);
+    assert!(stops_ink.is_empty());
+
+    // 2. Inkling2 Turn 1 with system_prompt + enable_thinking=false wraps official chat template
+    let (t1_ink, mode1, stops1) = format_inkling2_realtime_turn_chunk(
+        "你好，世界",
+        Some("Translate Chinese to English concisely."),
+        Some(false),
+        false,
+        false,
+        None,
+    );
+    assert!(mode1);
+    assert_eq!(
+        t1_ink,
+        "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>\
+         <|message_system|><|content_text|>Translate Chinese to English concisely.<|end_message|>\
+         <|message_user|><|content_text|>你好，世界<|end_message|><|message_model|><|content_text|>"
+    );
+    assert!(stops1.iter().any(|s| s == "<|end_message|>"));
+    assert!(stops1.iter().any(|s| s == "<|content_model_end_sampling|>"));
+
+    // 3. Inkling2 Turn 2+ appends ONLY close markers + new user + model opener (preserves live 1M KV)
+    let (t2_ink, mode2, _) = format_inkling2_realtime_turn_chunk(
+        "早上好",
+        Some("Translate Chinese to English concisely."),
+        Some(false),
+        true,
+        true,
+        Some("Translate Chinese to English concisely."),
+    );
+    assert!(mode2);
+    assert_eq!(
+        t2_ink,
+        "<|end_message|><|content_model_end_sampling|>\
+         <|message_user|><|content_text|>早上好<|end_message|><|message_model|><|content_text|>"
+    );
+    assert!(!t2_ink.contains("Thinking effort level:"));
+
+    // 4. Inkling2 mid-session system_prompt switch appends updated system turn incrementally
+    let (t3_ink, mode3, _) = format_inkling2_realtime_turn_chunk(
+        "Good evening",
+        Some("Translate English to Chinese concisely."),
+        Some(false),
+        true,
+        true,
+        Some("Translate Chinese to English concisely."),
+    );
+    assert!(mode3);
+    assert_eq!(
+        t3_ink,
+        "<|end_message|><|content_model_end_sampling|>\
+         <|message_system|><|content_text|>Translate English to Chinese concisely.<|end_message|>\
+         <|message_user|><|content_text|>Good evening<|end_message|><|message_model|><|content_text|>"
+    );
+
+    // 5. Inkling2 pre-formatted prompt is never double-wrapped
+    let pre = "<|message_user|><|content_text|>raw<|end_message|><|message_model|><|content_text|>";
+    let (pre_out, _, _) =
+        format_inkling2_realtime_turn_chunk(pre, Some("sys"), Some(false), false, false, None);
+    assert_eq!(pre_out, pre);
+
+    // 6. DS4.1 bare continuation preserves raw prompt verbatim
+    let (raw_ds, mode_ds, stops_ds) =
+        format_ds41_realtime_turn_chunk("Continue raw:", None, None, false, false, None);
+    assert_eq!(raw_ds, "Continue raw:");
+    assert!(!mode_ds);
+    assert!(stops_ds.is_empty());
+
+    // 7. DS4.1 Turn 1 chat mode (enable_thinking=false) vs thinking mode (enable_thinking=true)
+    let (ds_t1, ds_m1, ds_stops) = format_ds41_realtime_turn_chunk(
+        "你好",
+        Some("You are a translator."),
+        Some(false),
+        false,
+        false,
+        None,
+    );
+    assert!(ds_m1);
+    assert_eq!(
+        ds_t1,
+        "<｜begin▁of▁sentence｜><｜System｜>You are a translator.<｜User｜>你好<｜Assistant｜></think>"
+    );
+    assert!(ds_stops.iter().any(|s| s == "<｜end▁of▁sentence｜>"));
+    assert!(ds_stops.iter().any(|s| s == "<｜User｜>"));
+
+    let (ds_think, _, _) = format_ds41_realtime_turn_chunk(
+        "Solve 2+2",
+        Some("Be precise."),
+        Some(true),
+        false,
+        false,
+        None,
+    );
+    assert_eq!(
+        ds_think,
+        "<｜begin▁of▁sentence｜><｜System｜>Be precise.\nReasoning Effort: 75<｜User｜>Solve 2+2<｜Assistant｜><think>"
+    );
+
+    // 8. DS4.1 Turn 2+ incremental append (no BOS/System duplication; preserves 1M KV + O(1) rollback)
+    let (ds_t2, ds_m2, _) = format_ds41_realtime_turn_chunk(
+        "谢谢",
+        Some("You are a translator."),
+        Some(false),
+        true,
+        true,
+        Some("You are a translator."),
+    );
+    assert!(ds_m2);
+    assert_eq!(
+        ds_t2,
+        "<｜end▁of▁sentence｜><｜User｜>谢谢<｜Assistant｜></think>"
+    );
+}
+
+#[test]
+fn phase0_inkling2_tv_tcp_multiturn_chat_and_translation_with_system_prompt() {
+    let captured = Arc::new(Mutex::new(Vec::<CapturedBackendCall>::new()));
+    let cap_cl = Arc::clone(&captured);
+
+    let backend = ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
+        cap_cl.lock().unwrap().push(CapturedBackendCall {
+            prompt: prompt.to_string(),
+            shared_prefix_hint: opts.shared_prefix_hint.clone(),
+            cache_context_digest: opts.cache_context_digest.clone(),
+            temperature: opts.temperature,
+            max_tokens: opts.max_tokens,
+            stop_sequences: opts.stop_sequences.clone(),
+        });
+        let reply = if prompt.contains("把它翻成更正式的英文") {
+            "Greetings; the weather is quite pleasant today."
+        } else if prompt.contains("你好，今天天气很好") {
+            "Hello, the weather is nice today."
+        } else {
+            "OK"
+        };
+        if let Some(cb) = on_delta.as_deref_mut() {
+            cb(reply)?;
+        }
+        Ok(BackendGenerateOutput {
+            text: reply.to_string(),
+            prompt_tokens: prompt.len() / 4 + 1,
+            completion_tokens: 8,
+            finish_reason: "stop",
+            restored_prefix: if prompt.contains("Hello, the weather is nice today.") {
+                12
+            } else {
+                0
+            },
+            ttft_ms: 1.0,
+            itl_ms: 0.5,
+            decode_tok_s: 200.0,
+        })
+    }));
+
+    let state = make_realtime_server_state("inkling2-mini", backend, 4);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let st_srv = Arc::clone(&state);
+    let srv = thread::spawn(move || {
+        let _ = serve_on_listener(&listener, st_srv, Some(1));
+    });
+
+    let mut client = BinaryTcpClient::connect(&addr.to_string()).unwrap();
+    let init_payload = json!({
+        "system_prompt": "You are a bilingual translator. Translate Chinese to English.",
+        "enable_thinking": false,
+        "temperature": 0.15,
+        "max_tokens": 64,
+        "stop_sequences": ["</tr"]
+    })
+    .to_string();
+    client
+        .send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), init_payload).unwrap())
+        .unwrap();
+    let ready = client.recv_frame().unwrap();
+    assert_eq!(ready.header.kind, FrameKind::SessionReady);
+
+    // Turn 1: translate Chinese to English
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                2,
+                now_us(),
+                "你好，今天天气很好",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut out1 = String::new();
+    loop {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            out1.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(out1, "Hello, the weather is nice today.");
+
+    // Turn 2: multi-turn contextual follow-up in the same tv-tcp/v1 session
+    client
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_TEXT_OUT,
+                3,
+                now_us(),
+                "把它翻成更正式的英文",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let mut out2 = String::new();
+    loop {
+        let f = client.recv_frame().unwrap();
+        if f.header.kind == FrameKind::TextOutputDelta {
+            out2.push_str(f.payload_as_str().unwrap());
+            if (f.header.flags & FLAG_END_OF_TURN) != 0 {
+                break;
+            }
+        }
+    }
+    assert_eq!(out2, "Greetings; the weather is quite pleasant today.");
+
+    client
+        .send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 4, now_us(), "{}").unwrap())
+        .unwrap();
+    drop(client);
+    srv.join().unwrap();
+
+    let calls = captured.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[0].prompt.contains("You are a bilingual translator. Translate Chinese to English."));
+    assert!((calls[0].temperature - 0.15).abs() < 1e-5);
+    assert_eq!(calls[0].max_tokens, 64);
+    assert!(calls[0].stop_sequences.iter().any(|s| s == "</tr"));
+    // Turn 2 preserves Turn 1 history + system prompt cleanly
+    assert!(calls[1].prompt.contains("Hello, the weather is nice today."));
+    assert!(calls[1].prompt.contains("把它翻成更正式的英文"));
+}

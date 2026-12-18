@@ -540,6 +540,37 @@ impl Inkling2GgufEngine {
         on_turn_start_ckpt: &mut dyn FnMut(Inkling2DiyCheckpoint),
         on_token: &mut dyn FnMut(u32, &str) -> CoreResult<()>,
     ) -> CoreResult<()> {
+        self.stream_realtime_incremental_turn_with_options(
+            session,
+            prepend_token_ids,
+            prompt_text,
+            pending_image_frames,
+            max_tokens,
+            0.0,
+            &[],
+            is_cancelled,
+            on_turn_start_ckpt,
+            on_token,
+        )
+    }
+
+    /// Executes one full-duplex incremental streaming turn on a persistent `Inkling2ChatSession`
+    /// with explicit sampling `temperature` and streaming `stop_sequences` suppression while
+    /// preserving O(1) GPU prefix/SConv rollback checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_realtime_incremental_turn_with_options(
+        &self,
+        session: &mut Inkling2ChatSession,
+        prepend_token_ids: &[u32],
+        prompt_text: &str,
+        pending_image_frames: &[Vec<u8>],
+        max_tokens: usize,
+        temperature: f32,
+        stop_sequences: &[String],
+        is_cancelled: &dyn Fn() -> bool,
+        on_turn_start_ckpt: &mut dyn FnMut(Inkling2DiyCheckpoint),
+        on_token: &mut dyn FnMut(u32, &str) -> CoreResult<()>,
+    ) -> CoreResult<()> {
         let _lease = self
             .resident_gpu
             .as_ref()
@@ -603,33 +634,86 @@ impl Inkling2GgufEngine {
             return Ok(());
         }
 
+        let use_sampling = (temperature.is_finite() && temperature > 0.0) || self.lm_head_lora.is_some();
+        let sample_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(max_tokens, temperature);
+        let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
+            ^ (session.pos as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
+            ^ (prompt_text.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let mut generated_ids: Vec<TokenId> = Vec::with_capacity(max_tokens);
         let valid_vocab = self.meta.vocab_size_unpadded;
+
+        let sample_step = |engine: &Self,
+                           session: &mut Inkling2ChatSession,
+                           in_tok: u32,
+                           generated: &[TokenId],
+                           rng_state: &mut u64|
+         -> CoreResult<u32> {
+            if let Some(ref gpu) = engine.resident_gpu {
+                let tok = if use_sampling {
+                    let mut logits = if let Some(ref lora) = engine.lm_head_lora {
+                        let (mut l, hidden) = gpu.step_logits_and_hidden(in_tok)?;
+                        lora.apply_to_logits(&hidden, &mut l)?;
+                        l
+                    } else {
+                        gpu.step_logits(in_tok)?
+                    };
+                    if valid_vocab < logits.len() {
+                        logits.truncate(valid_vocab);
+                    }
+                    sample_inkling2_logits(&mut logits, generated, &sample_opts, None, rng_state)?
+                } else {
+                    gpu.step_argmax(in_tok)?
+                };
+                session.pos = gpu.seq_pos()?;
+                Ok(tok)
+            } else {
+                if engine.lm_head_lora.is_some() {
+                    return Err(CoreError::Unsupported(
+                        "TV_INKLING2_LORA requires resident Metal Inkling2 session",
+                    ));
+                }
+                let mut out = engine.forward_token(
+                    in_tok,
+                    session.pos,
+                    &mut session.slots,
+                    &mut session.emb_scratch,
+                    true,
+                )?;
+                session.pos += 1;
+                if valid_vocab < out.len() {
+                    out.truncate(valid_vocab);
+                }
+                if use_sampling {
+                    sample_inkling2_logits(&mut out, generated, &sample_opts, None, rng_state)
+                } else {
+                    Ok(out
+                        .iter()
+                        .enumerate()
+                        .max_by(|a, b| a.1.total_cmp(b.1))
+                        .map_or(engine.eos_token_id, |(idx, _)| idx as u32))
+                }
+            }
+        };
+
         let mut next_tok: u32 = if !input_tokens.is_empty() {
             let last = input_tokens.len() - 1;
             if let Some(ref gpu) = self.resident_gpu {
                 if last > 0 {
                     gpu.prefill_tokens(&input_tokens[..last])?;
                 }
-                let tok = gpu.step_argmax(input_tokens[last])?;
-                session.pos = gpu.seq_pos()?;
-                tok
+                sample_step(self, session, input_tokens[last], &generated_ids, &mut rng_state)?
             } else {
-                let mut out = Vec::new();
-                for (i, &tok) in input_tokens.iter().enumerate() {
-                    out = self.forward_token(
+                for &tok in &input_tokens[..last] {
+                    let _ = self.forward_token(
                         tok,
                         session.pos,
                         &mut session.slots,
                         &mut session.emb_scratch,
-                        i == last,
+                        false,
                     )?;
                     session.pos += 1;
                 }
-                out.iter()
-                    .take(valid_vocab.min(out.len()))
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or(self.eos_token_id, |(idx, _)| idx as u32)
+                sample_step(self, session, input_tokens[last], &generated_ids, &mut rng_state)?
             }
         } else {
             let seed_tok = self
@@ -638,30 +722,22 @@ impl Inkling2GgufEngine {
                 .ok()
                 .and_then(|e| e.tokens.first().map(|t| t.0))
                 .unwrap_or(0);
-            if let Some(ref gpu) = self.resident_gpu {
-                let tok = gpu.step_argmax(seed_tok)?;
-                session.pos = gpu.seq_pos()?;
-                tok
-            } else {
-                let out = self.forward_token(
-                    seed_tok,
-                    session.pos,
-                    &mut session.slots,
-                    &mut session.emb_scratch,
-                    true,
-                )?;
-                session.pos += 1;
-                out.iter()
-                    .take(valid_vocab.min(out.len()))
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or(self.eos_token_id, |(idx, _)| idx as u32)
-            }
+            sample_step(self, session, seed_tok, &generated_ids, &mut rng_state)?
         };
 
         // Capture ONE O(1) GPU checkpoint right after the input prefix (no per-token allocations!).
         let start_ckpt = self.capture_realtime_checkpoint(session)?;
         on_turn_start_ckpt(start_ckpt);
+
+        let active_stops: Vec<&str> = stop_sequences
+            .iter()
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let max_stop_len = active_stops.iter().map(|s| s.len()).max().unwrap_or(0);
+        let mut accumulated = String::new();
+        let mut flushed_len = 0_usize;
+        let mut last_held_tok: Option<u32> = None;
 
         let mut utf8_pending: Vec<u8> = Vec::new();
         for step in 0..max_tokens {
@@ -695,7 +771,53 @@ impl Inkling2GgufEngine {
                 }
             };
 
-            on_token(next_tok, &delta_str)?;
+            if active_stops.is_empty() {
+                on_token(next_tok, &delta_str)?;
+            } else {
+                accumulated.push_str(&delta_str);
+                let search_from = flushed_len.saturating_sub(max_stop_len);
+                let mut earliest_hit: Option<usize> = None;
+                for &stop in &active_stops {
+                    if let Some(rel) = accumulated[search_from..].find(stop) {
+                        let abs_pos = search_from + rel;
+                        earliest_hit = Some(match earliest_hit {
+                            Some(prev) => prev.min(abs_pos),
+                            None => abs_pos,
+                        });
+                    }
+                }
+                if let Some(hit_pos) = earliest_hit {
+                    if hit_pos > flushed_len {
+                        on_token(next_tok, &accumulated[flushed_len..hit_pos])?;
+                    }
+                    flushed_len = accumulated.len();
+                    last_held_tok = None;
+                    break;
+                }
+                // Hold ONLY the shortest tail that could still complete a stop sequence.
+                let tail = &accumulated[flushed_len..];
+                let mut hold_bytes = 0_usize;
+                for &stop in &active_stops {
+                    let max_k = tail.len().min(stop.len().saturating_sub(1));
+                    for k in (1..=max_k).rev() {
+                        let start = tail.len() - k;
+                        if tail.is_char_boundary(start) && stop.starts_with(&tail[start..]) {
+                            hold_bytes = hold_bytes.max(k);
+                            break;
+                        }
+                    }
+                }
+                let emit_end = accumulated.len().saturating_sub(hold_bytes);
+                if emit_end > flushed_len {
+                    on_token(next_tok, &accumulated[flushed_len..emit_end])?;
+                    flushed_len = emit_end;
+                    last_held_tok = None;
+                } else {
+                    last_held_tok = Some(next_tok);
+                }
+            }
+
+            generated_ids.push(TokenId(next_tok));
             if step + 1 >= max_tokens {
                 // Feed final token so persistent KV/SConv includes all emitted tokens for next turn.
                 if !is_cancelled() {
@@ -719,25 +841,11 @@ impl Inkling2GgufEngine {
                 return Err(CoreError::Cancelled("realtime barge-in cancelled"));
             }
 
-            next_tok = if let Some(ref gpu) = self.resident_gpu {
-                let tok = gpu.step_argmax(next_tok)?;
-                session.pos = gpu.seq_pos()?;
-                tok
-            } else {
-                let out = self.forward_token(
-                    next_tok,
-                    session.pos,
-                    &mut session.slots,
-                    &mut session.emb_scratch,
-                    true,
-                )?;
-                session.pos += 1;
-                out.iter()
-                    .take(valid_vocab.min(out.len()))
-                    .enumerate()
-                    .max_by(|a, b| a.1.total_cmp(b.1))
-                    .map_or(self.eos_token_id, |(idx, _)| idx as u32)
-            };
+            next_tok = sample_step(self, session, next_tok, &generated_ids, &mut rng_state)?;
+        }
+        if !active_stops.is_empty() && flushed_len < accumulated.len() && !is_cancelled() {
+            let tok = last_held_tok.unwrap_or(self.eos_token_id);
+            on_token(tok, &accumulated[flushed_len..])?;
         }
         Ok(())
     }
