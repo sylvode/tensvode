@@ -139,6 +139,13 @@ impl ServeBackend {
         }
     }
 
+    pub(super) fn ssd_kv_stats(&self) -> Option<tensvode_engine_sdk::SsdKvBridgeStats> {
+        match self {
+            Self::TvqPack(engine) => engine.ssd_kv_stats(),
+            _ => None,
+        }
+    }
+
     pub(super) fn context_length(&self) -> usize {
         match self {
             Self::Gemma4(engine) => engine.effective_max_seq_len(),
@@ -462,7 +469,8 @@ impl ServeBackend {
                             }
                             cb(delta)
                         };
-                        engine.generate_tokens_streaming(
+                        engine.generate_tokens_streaming_with_domain(
+                            domain,
                             prompt,
                             opts.max_tokens.max(1),
                             opts.temperature,
@@ -470,7 +478,8 @@ impl ServeBackend {
                             Some(&mut guarded_cb),
                         )?
                     }
-                    None => engine.generate_tokens_streaming(
+                    None => engine.generate_tokens_streaming_with_domain(
+                        domain,
                         prompt,
                         opts.max_tokens.max(1),
                         opts.temperature,

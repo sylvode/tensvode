@@ -274,6 +274,25 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
         None => der_json.push_str("null"),
     }
     let (ds41_verify_cycles, ds41_rollbacks) = state.realtime.ds41_metrics_snapshot();
+    let ssd_kv_json = match snap.backend.ssd_kv_stats() {
+        Some(s) => format!(
+            "{{\"enabled\":true,\"encrypted\":{},\"hits\":{},\"misses\":{},\"persisted_snapshots\":{},\"cached_snapshots\":{},\"evictions\":{},\"evicted_pages\":{},\"eviction_skips_active_lease\":{},\"active_leases\":{},\"occupied_pages\":{},\"max_pages\":{},\"bytes_written\":{},\"bytes_read\":{}}}",
+            s.encrypted,
+            s.hits,
+            s.misses,
+            s.persisted_snapshots,
+            s.cached_snapshots,
+            s.evictions,
+            s.evicted_pages,
+            s.eviction_skips_active_lease,
+            s.active_leases,
+            s.occupied_pages,
+            s.max_pages,
+            s.bytes_written,
+            s.bytes_read,
+        ),
+        None => "null".to_string(),
+    };
     let ext_id = state.decisions.identity_digests(&r.quantization);
     let push_opt_str = |dst: &mut String, opt: Option<&str>| match opt {
         Some(v) => write_json_string(dst, v),
@@ -298,7 +317,7 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
     body.push_str(",\"abliteration_patch_sha256\":");
     push_opt_str(&mut body, ext_id.abliteration_patch_sha256.as_deref());
     body.push_str(&format!(
-        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"ds41_verify_cycles\":{ds41_verify_cycles},\"ds41_rollbacks\":{ds41_rollbacks},\"realtime\":{rt_json},\"receipt\":{}}}",
+        ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"ds41_verify_cycles\":{ds41_verify_cycles},\"ds41_rollbacks\":{ds41_rollbacks},\"ssd_kv\":{ssd_kv_json},\"realtime\":{rt_json},\"receipt\":{}}}",
         r.is_demo,
         r.is_demo,
         state.batcher.multi_batches_executed(),

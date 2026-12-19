@@ -330,6 +330,15 @@ impl TvqPackRuntimeEngine {
             .and_then(|e| e.lineage().merged_adapter_sha256.as_deref())
     }
 
+    /// Returns live SSD KV cache telemetry when backed by a fused `Inkling-2` runtime with
+    /// `--kv-cache-dir` / `TV_QWEN4_SSD_CACHE_DIR` enabled.
+    #[must_use]
+    pub fn ssd_kv_stats(&self) -> Option<crate::qwen4_ssd_kv_bridge::SsdKvBridgeStats> {
+        self.real_inkling2
+            .as_deref()
+            .and_then(Inkling2FusedRuntime::ssd_kv_stats)
+    }
+
     /// Returns the count of parent-model reads performed by this standalone `TVQPACK` (always `0`).
     #[must_use]
     pub fn parent_reads(&self) -> usize {
@@ -428,12 +437,31 @@ impl TvqPackRuntimeEngine {
         self.generate_tokens_streaming(prompt, max_tokens, temperature, None, None)
     }
 
-    /// Streaming, barge-in cancellable `TVQPACK` v1.0 token generation. When backed by a live
-    /// DeepSeek-V4.1 engine, streams every verified DSpark + Metal 4 NAX token immediately to
-    /// `on_delta` and honours `cancel` before every draft/verify cycle.
+    /// Streaming, barge-in cancellable `TVQPACK` v1.0 token generation.
     #[allow(clippy::type_complexity)]
     pub fn generate_tokens_streaming(
         &self,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming_with_domain(
+            tensvode_core_types::IsolationDomainId::authorized_public(),
+            prompt,
+            max_tokens,
+            temperature,
+            cancel,
+            on_delta,
+        )
+    }
+
+    /// Domain-isolated streaming, barge-in cancellable `TVQPACK` v1.0 token generation.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_domain(
+        &self,
+        domain: tensvode_core_types::IsolationDomainId,
         prompt: &str,
         max_tokens: usize,
         temperature: f32,
@@ -467,7 +495,8 @@ impl TvqPackRuntimeEngine {
             });
         }
         if let Some(ref ink2) = self.real_inkling2 {
-            return ink2.generate_tokens_streaming(
+            return ink2.generate_tokens_streaming_with_domain(
+                domain,
                 prompt,
                 max_tokens,
                 temperature,

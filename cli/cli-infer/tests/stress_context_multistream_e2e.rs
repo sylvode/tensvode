@@ -10,7 +10,10 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+static SSD_KV_OVERRIDE_LOCK: Mutex<()> = Mutex::new(());
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -91,6 +94,10 @@ fn export_compact_fused_tvqpack(dir: &std::path::Path) {
 
 #[test]
 fn fused_inkling2_tvqpack_live_capacity_ws_tcp_quic_webtransport_stress() {
+    let _override_guard = SSD_KV_OVERRIDE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tensvode_engine_sdk::set_ssd_kv_runtime_override(None);
     let tvq_dir = match std::env::var("TV_STRESS_EXPORT_TVQPACK_DIR") {
         Ok(p) if !p.trim().is_empty() => PathBuf::from(p),
         _ => temp_dir("tvq"),
@@ -450,4 +457,145 @@ fn fused_inkling2_tvqpack_live_capacity_ws_tcp_quic_webtransport_stress() {
     if !keep_dir {
         let _ = fs::remove_dir_all(&tvq_dir);
     }
+}
+
+fn http_post_chat(port: u16, model: &str, prompt: &str, max_tokens: usize) -> Value {
+    let body = serde_json::json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "stream": false
+    })
+    .to_string();
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut resp = String::new();
+    let _ = s.read_to_string(&mut resp);
+    assert!(
+        resp.starts_with("HTTP/1.1 200 OK"),
+        "expected HTTP 200 OK, got: {}",
+        &resp[..resp.len().min(200)]
+    );
+    let (_, json_body) = resp.split_once("\r\n\r\n").expect("valid HTTP response");
+    serde_json::from_str(json_body).expect("valid JSON body")
+}
+
+#[test]
+fn fused_inkling2_tvqpack_live_ssd_kv_saturation_eviction_and_cold_warm_parity() {
+    let _override_guard = SSD_KV_OVERRIDE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tvq_dir = temp_dir("tvq_ssdkv");
+    let ssd_dir = temp_dir("ssd_slab");
+    export_compact_fused_tvqpack(&tvq_dir);
+
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let opts = ServeRuntimeOptions {
+        require_real_model: true,
+        alias: Some("inkling2-ssdkv-stress".to_string()),
+        kv_cache_dir: Some(ssd_dir.clone()),
+        kv_cache_max_mib: Some(1),
+        ..ServeRuntimeOptions::default()
+    };
+    let tvq_clone = tvq_dir.clone();
+    let _srv = thread::spawn(move || {
+        let _ = run_cli_serve_with_runtime(Some(tvq_clone.as_path()), "127.0.0.1", port, opts);
+    });
+
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = s
+                .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+            let mut buf = String::new();
+            let _ = s.read_to_string(&mut buf);
+            if buf.contains("\"status\":\"ok\"") {
+                ready = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(ready, "tv serve with SSD KV did not become ready");
+
+    let h0 = http_get_json(port, "/health");
+    assert_eq!(h0["ssd_kv"]["enabled"], true);
+    assert_eq!(h0["ssd_kv"]["max_pages"], 256);
+
+    // 1. Cold vs warm bit-exact parity on a ~220-token prompt.
+    let prompt_ref: String = (0..220).map(|i| format!("tok{i} ")).collect();
+    let cold = http_post_chat(port, "inkling2-ssdkv-stress", &prompt_ref, 6);
+    let cold_text = cold["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let warm = http_post_chat(port, "inkling2-ssdkv-stress", &prompt_ref, 6);
+    let warm_text = warm["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        cold_text, warm_text,
+        "live cold vs warm SSD KV output must be identical"
+    );
+    assert!(
+        warm["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "warm repeat must report cached_tokens > 0"
+    );
+
+    // 2. Saturate the 1 MiB (256-page) slab with distinct 220-token prompts to trigger eviction.
+    let mut last_prompt = String::new();
+    let mut last_cold_text = String::new();
+    for k in 0..18_usize {
+        let p: String = (0..220).map(|i| format!("s{k}_w{i} ")).collect();
+        let r = http_post_chat(port, "inkling2-ssdkv-stress", &p, 4);
+        last_prompt = p;
+        last_cold_text = r["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    }
+
+    // 3. Verify warm hit + parity on the most recent un-evicted entry + eviction & lease metrics.
+    let last_warm = http_post_chat(port, "inkling2-ssdkv-stress", &last_prompt, 4);
+    assert_eq!(
+        last_warm["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap(),
+        last_cold_text
+    );
+    assert!(
+        last_warm["usage"]["prompt_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    let h_end = http_get_json(port, "/health");
+    let ssd = &h_end["ssd_kv"];
+    assert!(ssd["hits"].as_u64().unwrap_or(0) >= 2);
+    assert!(
+        ssd["evictions"].as_u64().unwrap_or(0) >= 1,
+        "expected evictions >= 1, got {ssd}"
+    );
+    assert!(ssd["evicted_pages"].as_u64().unwrap_or(0) >= 1);
+    assert!(ssd["occupied_pages"].as_u64().unwrap_or(999) <= 256);
+    assert_eq!(ssd["active_leases"].as_u64(), Some(0));
+
+    // Clean up global override so sibling tests are unaffected.
+    tensvode_engine_sdk::set_ssd_kv_runtime_override(None);
+    let _ = fs::remove_dir_all(&tvq_dir);
+    let _ = fs::remove_dir_all(&ssd_dir);
 }

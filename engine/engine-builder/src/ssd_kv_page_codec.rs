@@ -899,3 +899,62 @@ fn parse_entry_json(c: &mut JsonCursor<'_>) -> Option<SnapshotManifestEntry> {
         prefix_tokens,
     })
 }
+
+#[derive(Clone, Debug)]
+struct ActivePrefixLease {
+    lease_id: u64,
+    domain_raw: u64,
+    prefix_tokens: Vec<TokenId>,
+}
+
+/// Tracks active SSD KV prefix leases so eviction never drops an active leased entry or any
+/// ancestor/descendant snapshot along its prefix subtree.
+#[derive(Clone, Debug, Default)]
+pub(super) struct ActivePrefixLeaseTable {
+    next_id: u64,
+    leases: Vec<ActivePrefixLease>,
+}
+
+impl ActivePrefixLeaseTable {
+    pub(super) fn acquire(
+        &mut self,
+        domain_id: IsolationDomainId,
+        prefix_tokens: &[TokenId],
+    ) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.leases.push(ActivePrefixLease {
+            lease_id: id,
+            domain_raw: domain_id.raw(),
+            prefix_tokens: prefix_tokens.to_vec(),
+        });
+        id
+    }
+
+    pub(super) fn release(&mut self, lease_id: u64) -> bool {
+        if let Some(idx) = self.leases.iter().position(|l| l.lease_id == lease_id) {
+            self.leases.swap_remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub(super) fn len(&self) -> usize {
+        self.leases.len()
+    }
+
+    /// Returns `true` if `entry` belongs to an actively leased subtree (equal, ancestor prefix,
+    /// or descendant extension within the same isolation domain).
+    #[must_use]
+    pub(super) fn protects_entry(&self, entry: &SnapshotManifestEntry) -> bool {
+        self.leases.iter().any(|l| {
+            l.domain_raw == entry.domain_raw
+                && !l.prefix_tokens.is_empty()
+                && !entry.prefix_tokens.is_empty()
+                && (l.prefix_tokens.starts_with(&entry.prefix_tokens)
+                    || entry.prefix_tokens.starts_with(&l.prefix_tokens))
+        })
+    }
+}

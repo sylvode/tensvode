@@ -85,6 +85,7 @@ pub mod inkling2_native_bridge;
     clippy::chunks_exact_to_as_chunks
 )]
 pub(crate) mod inkling2_resident_wire;
+pub mod inkling2_ssd_kv;
 pub mod inkling2_stage0_surgery;
 #[allow(
     clippy::collapsible_if,

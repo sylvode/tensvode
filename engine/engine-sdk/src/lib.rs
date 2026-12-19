@@ -63,7 +63,7 @@ pub use tensvode_engine_builder::multimodal_av_stream::{
 };
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
 pub use tensvode_engine_builder::qwen4_ssd_kv_bridge::{
-    SsdKvBridgeConfig, SsdKvRuntimeOverride, current_ssd_kv_runtime_override,
+    SsdKvBridgeConfig, SsdKvBridgeStats, SsdKvRuntimeOverride, current_ssd_kv_runtime_override,
     set_ssd_kv_runtime_override,
 };
 pub use tensvode_engine_builder::realtime_scheduler::{

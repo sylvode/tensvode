@@ -258,3 +258,93 @@ pub(crate) fn dequantize_experts_parallel(
     }
     Ok(out)
 }
+
+pub(crate) fn read_u8(raw: &[u8], cur: &mut usize) -> CoreResult<u8> {
+    let b = *raw
+        .get(*cur)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "unexpected EOF reading u8",
+        ))?;
+    *cur += 1;
+    Ok(b)
+}
+
+pub(crate) fn read_u32(raw: &[u8], cur: &mut usize) -> CoreResult<u32> {
+    let end = cur
+        .checked_add(4)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "u32 cursor overflow",
+        ))?;
+    let s = raw
+        .get(*cur..end)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "unexpected EOF reading u32",
+        ))?;
+    *cur = end;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+pub(crate) fn read_f32(raw: &[u8], cur: &mut usize) -> CoreResult<f32> {
+    let v = f32::from_bits(read_u32(raw, cur)?);
+    if !v.is_finite() {
+        return Err(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "non-finite f32 in TVQPACK payload",
+        ));
+    }
+    Ok(v)
+}
+
+pub(crate) fn read_bytes<'a>(raw: &'a [u8], cur: &mut usize) -> CoreResult<&'a [u8]> {
+    let len = read_u32(raw, cur)? as usize;
+    let end = cur
+        .checked_add(len)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "bytes cursor overflow",
+        ))?;
+    let s = raw
+        .get(*cur..end)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "unexpected EOF reading bytes",
+        ))?;
+    *cur = end;
+    Ok(s)
+}
+
+pub(crate) fn read_str(raw: &[u8], cur: &mut usize) -> CoreResult<String> {
+    std::str::from_utf8(read_bytes(raw, cur)?)
+        .map(ToOwned::to_owned)
+        .map_err(|_| {
+            tensvode_core_error::CoreError::ArtifactCorrupted("invalid UTF-8 in TVQPACK payload")
+        })
+}
+
+pub(crate) fn read_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Vec<f32>> {
+    let len = read_u32(raw, cur)? as usize;
+    let byte_len = len
+        .checked_mul(4)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "f32 vec byte length overflow",
+        ))?;
+    let end =
+        cur.checked_add(byte_len)
+            .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+                "f32 vec cursor overflow",
+            ))?;
+    let slice = raw
+        .get(*cur..end)
+        .ok_or(tensvode_core_error::CoreError::ArtifactCorrupted(
+            "unexpected EOF reading f32 vec",
+        ))?;
+    *cur = end;
+    let mut out = Vec::with_capacity(len);
+    for c in slice.chunks_exact(4) {
+        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        if !v.is_finite() {
+            return Err(tensvode_core_error::CoreError::ArtifactCorrupted(
+                "non-finite f32 tensor element in TVQPACK payload",
+            ));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}

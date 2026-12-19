@@ -30,8 +30,8 @@ use tensvode_loader_manifest::sha2::{hkdf_sha256_32, sha256};
 #[path = "ssd_kv_page_codec.rs"]
 mod ssd_kv_page_codec;
 use ssd_kv_page_codec::{
-    AEAD_BLOCK_SIZE, AEAD_TAG_LEN, FALLBACK_ENTROPY_CTR, MANIFEST_VERSION, SlabFile,
-    SnapshotManifestEntry, build_isolation_key, compute_mb_s, derive_subkey, encode_hex,
+    AEAD_BLOCK_SIZE, AEAD_TAG_LEN, ActivePrefixLeaseTable, FALLBACK_ENTROPY_CTR, MANIFEST_VERSION,
+    SlabFile, SnapshotManifestEntry, build_isolation_key, compute_mb_s, derive_subkey, encode_hex,
     encrypted_payload_len, fast_checksum_u64, fill_random_bytes, first_16, io_err,
     load_or_create_master_key, open_blocks_parallel, parse_manifest_json, seal_blocks_parallel,
     serialize_manifest_json, write_atomic, zeroize_bytes,
@@ -250,6 +250,13 @@ pub struct SsdKvBridgeStats {
     pub max_write_bytes: u64,
     pub write_quota_tripped: bool,
     pub writes_skipped_by_quota: u64,
+    pub evictions: u64,
+    pub evicted_pages: u64,
+    pub eviction_skips_active_lease: u64,
+    pub active_leases: usize,
+    pub cached_snapshots: usize,
+    pub occupied_pages: u64,
+    pub max_pages: u64,
 }
 
 /// Contiguous-extent 4 KiB NVMe SSD slab + LMCache `ChunkedTokenDatabase` warm-tier bridge for
@@ -262,6 +269,7 @@ pub struct Qwen4SsdKvBridge {
     slab_file: SlabFile,
     chunk_db: ChunkedTokenDatabase,
     entries: Vec<SnapshotManifestEntry>,
+    active_leases: ActivePrefixLeaseTable,
     next_page_id: u64,
     nonce_counter: u64,
     write_seq: u64,
@@ -368,6 +376,7 @@ impl Qwen4SsdKvBridge {
         let stats = SsdKvBridgeStats {
             encrypted: cfg.encrypt,
             max_write_bytes: cfg.max_write_bytes,
+            max_pages: cfg.max_pages as u64,
             ..SsdKvBridgeStats::default()
         };
         let mut bridge = Self {
@@ -378,12 +387,14 @@ impl Qwen4SsdKvBridge {
             slab_file,
             chunk_db: ChunkedTokenDatabase::new(),
             entries: Vec::new(),
+            active_leases: ActivePrefixLeaseTable::default(),
             next_page_id: 0,
             nonce_counter: 0,
             write_seq: 0,
             stats,
         };
         bridge.reload_manifest(slab_len);
+        bridge.sync_capacity_stats();
         let max_slab_bytes = bridge.config.max_slab_bytes();
         if slab_len > max_slab_bytes {
             bridge.slab_file.set_len(max_slab_bytes)?;
@@ -425,6 +436,32 @@ impl Qwen4SsdKvBridge {
             .iter()
             .filter(|e| e.model_fp_sha256 == self.model_fp_sha256)
             .count()
+    }
+
+    /// Acquires an active subtree lease protecting `prefix_tokens` (and its ancestors/descendants
+    /// in `domain_id`) from SSD slab eviction until [`Self::release_prefix_lease`] is called.
+    pub fn acquire_prefix_lease(
+        &mut self,
+        domain_id: IsolationDomainId,
+        prefix_tokens: &[TokenId],
+    ) -> u64 {
+        let id = self.active_leases.acquire(domain_id, prefix_tokens);
+        self.sync_capacity_stats();
+        id
+    }
+
+    /// Releases a previously acquired active prefix lease.
+    pub fn release_prefix_lease(&mut self, lease_id: u64) -> bool {
+        let released = self.active_leases.release(lease_id);
+        self.sync_capacity_stats();
+        released
+    }
+
+    fn sync_capacity_stats(&mut self) {
+        self.stats.active_leases = self.active_leases.len();
+        self.stats.cached_snapshots = self.cached_snapshot_count();
+        self.stats.occupied_pages = self.entries.iter().map(|e| e.num_pages).sum();
+        self.stats.max_pages = self.config.max_pages as u64;
     }
 
     /// Persists `snapshot_bytes` into a single contiguous 4 KiB-aligned page extent in
@@ -608,7 +645,24 @@ impl Qwen4SsdKvBridge {
         }
         self.stats.last_persist_ms = elapsed_secs * 1000.0;
         self.stats.last_persist_mb_s = compute_mb_s(byte_len, elapsed_secs);
+        self.sync_capacity_stats();
         Ok(num_pages)
+    }
+
+    /// Atomically looks up the longest cached prefix, loads its verified payload, and acquires an
+    /// active subtree lease protecting it from concurrent eviction until released.
+    pub fn lookup_and_load_longest_prefix_with_lease(
+        &mut self,
+        domain_id: IsolationDomainId,
+        prompt_tokens: &[TokenId],
+    ) -> CoreResult<Option<(usize, Vec<u8>, u64)>> {
+        let Some((matched_len, payload)) =
+            self.lookup_and_load_longest_prefix(domain_id, prompt_tokens)?
+        else {
+            return Ok(None);
+        };
+        let lease_id = self.acquire_prefix_lease(domain_id, &prompt_tokens[..matched_len]);
+        Ok(Some((matched_len, payload, lease_id)))
     }
 
     /// Looks up the longest exact contiguous cached prefix strictly shorter than `prompt_tokens`
@@ -773,17 +827,32 @@ impl Qwen4SsdKvBridge {
                 self.next_page_id = if end >= max_pages { 0 } else { end };
                 return Ok((start, evicted_any));
             }
-            let Some((oldest_idx, _)) = self
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, e)| e.write_seq)
-            else {
+            let mut skipped_leased = 0_u64;
+            let mut oldest_unleased: Option<(usize, u64)> = None;
+            for (idx, e) in self.entries.iter().enumerate() {
+                if self.active_leases.protects_entry(e) {
+                    skipped_leased = skipped_leased.saturating_add(1);
+                    continue;
+                }
+                if oldest_unleased.is_none_or(|(_, seq)| e.write_seq < seq) {
+                    oldest_unleased = Some((idx, e.write_seq));
+                }
+            }
+            if skipped_leased > 0 {
+                self.stats.eviction_skips_active_lease = self
+                    .stats
+                    .eviction_skips_active_lease
+                    .saturating_add(skipped_leased);
+            }
+            let Some((oldest_idx, _)) = oldest_unleased else {
+                self.sync_capacity_stats();
                 return Err(CoreError::ResourceExhausted(
-                    "SSD slab contiguous allocator exhausted",
+                    "SSD slab eviction blocked: all occupied extents belong to active leased subtrees",
                 ));
             };
-            self.entries.swap_remove(oldest_idx);
+            let evicted = self.entries.swap_remove(oldest_idx);
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+            self.stats.evicted_pages = self.stats.evicted_pages.saturating_add(evicted.num_pages);
             evicted_any = true;
         }
     }

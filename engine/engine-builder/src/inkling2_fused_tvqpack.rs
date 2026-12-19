@@ -11,7 +11,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::Tokenizer;
-use tensvode_core_types::TokenId;
+use tensvode_core_types::{IsolationDomainId, TokenId};
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_head::{
@@ -24,7 +24,10 @@ use crate::inkling2_fused_decode::{
     Inkling2CausalGlobalParams, Inkling2CausalLayerParams, decode_causal_global_params,
     decode_causal_layer_params, encode_causal_global_params, encode_causal_layer_params,
 };
-use crate::inkling2_fused_math::{dequantize_experts_parallel, quantize_experts_parallel};
+use crate::inkling2_fused_math::{
+    dequantize_experts_parallel, quantize_experts_parallel, read_bytes, read_f32, read_f32_vec,
+    read_str, read_u8, read_u32,
+};
 pub use crate::inkling2_fused_math::{
     embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
 };
@@ -32,6 +35,8 @@ use crate::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2TopologySpec, Inkling2WorkingLayer,
     Inkling2WorkingWeights,
 };
+use crate::inkling2_ssd_kv::{Inkling2SsdKvCache, prefill_with_optional_ssd_kv};
+use crate::qwen4_ssd_kv_bridge::SsdKvBridgeStats;
 use crate::tvqpack_runtime::{TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport};
 
 /// Canonical manifest schema identifier for standalone fused `Inkling-2 + JEV` `TVQPACK` dirs.
@@ -228,6 +233,7 @@ pub struct Inkling2FusedRuntime {
     verified_payload_bytes: usize,
     parent_reads: AtomicUsize,
     zone_a_cache: Mutex<HashMap<Vec<u32>, Vec<f32>>>,
+    ssd_kv: Option<Inkling2SsdKvCache>,
 }
 
 impl Inkling2FusedRuntime {
@@ -403,6 +409,10 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        let manifest_sha256 = sha256_hex(&manifest_bytes);
+        let ssd_fp = format!("inkling2_tvqpack:{actual_payload_sha}:{manifest_sha256}");
+        let ssd_kv = Inkling2SsdKvCache::open_from_env(&ssd_fp);
+
         Ok(Self {
             package_dir: dir.to_path_buf(),
             weights,
@@ -413,11 +423,12 @@ impl Inkling2FusedRuntime {
             embedded_head_sha256,
             embedded_writeback,
             lineage,
-            manifest_sha256: sha256_hex(&manifest_bytes),
+            manifest_sha256,
             payload_sha256: actual_payload_sha,
             verified_payload_bytes: payload_bytes.len(),
             parent_reads: AtomicUsize::new(0),
             zone_a_cache: Mutex::new(HashMap::new()),
+            ssd_kv,
         })
     }
 
@@ -497,6 +508,11 @@ impl Inkling2FusedRuntime {
     #[must_use]
     pub fn backend_label(&self) -> &'static str {
         "tvqpack-inkling2-fused"
+    }
+
+    #[must_use]
+    pub fn ssd_kv_stats(&self) -> Option<SsdKvBridgeStats> {
+        self.ssd_kv.as_ref().map(Inkling2SsdKvCache::stats)
     }
 
     /// Deterministic token IDs using bundled `HfJsonTokenizer` (or position-invariant word hash
@@ -693,8 +709,8 @@ impl Inkling2FusedRuntime {
             .logits)
     }
 
-    /// Generates tokens autoregressively through the full causal `Inkling-2` graph
-    /// (GQA + SWA/1M KV + ShortConv + AttnRes + VarLoop + 2-bit SITU MoE + embedded JEV writeback).
+    /// Generates tokens autoregressively through the full causal `Inkling-2` graph with optional
+    /// lease-protected SSD KV prefix paging (`--kv-cache-dir` / `--kv-cache-max-mib`).
     #[allow(clippy::type_complexity)]
     pub fn generate_tokens_streaming(
         &self,
@@ -702,12 +718,31 @@ impl Inkling2FusedRuntime {
         max_tokens: usize,
         temperature: f32,
         cancel: Option<&CancellationToken>,
+        on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
+    ) -> CoreResult<TvqPackGenerateReport> {
+        self.generate_tokens_streaming_with_domain(
+            IsolationDomainId::authorized_public(),
+            prompt,
+            max_tokens,
+            temperature,
+            cancel,
+            on_delta,
+        )
+    }
+
+    /// Domain-isolated causal autoregressive generation with optional SSD KV paging & eviction.
+    #[allow(clippy::type_complexity)]
+    pub fn generate_tokens_streaming_with_domain(
+        &self,
+        domain: IsolationDomainId,
+        prompt: &str,
+        max_tokens: usize,
+        temperature: f32,
+        cancel: Option<&CancellationToken>,
         mut on_delta: Option<&mut dyn FnMut(&str) -> CoreResult<()>>,
     ) -> CoreResult<TvqPackGenerateReport> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(CoreError::Cancelled(
-                "fused Inkling2 TVQPACK generation cancelled",
-            ));
+            return Err(CoreError::Cancelled("fused Inkling2 TVQPACK cancelled"));
         }
         if !temperature.is_finite() || temperature < 0.0 {
             return Err(CoreError::Config("temperature must be finite >= 0.0"));
@@ -723,26 +758,24 @@ impl Inkling2FusedRuntime {
             ));
         }
 
-        // 1. Causal prefill over prompt tokens with live 48-slot SWA/1M KV & ShortConv state.
-        let mut session = self.start_causal_session();
-        let last_prompt_idx = prompt_ids.len().saturating_sub(1);
-        let mut cur_logits = Vec::new();
-        for (idx, &tid) in prompt_ids.iter().enumerate() {
-            if cancel.is_some_and(CancellationToken::is_cancelled) {
-                return Err(CoreError::Cancelled(
-                    "fused Inkling2 TVQPACK prefill cancelled",
-                ));
-            }
-            let out = self.step_causal_session(
-                &mut session,
-                tid,
-                Inkling2WritebackEvalMode::TrainedEmbedded,
-                idx == last_prompt_idx,
+        // 1. Causal prefill (with SSD KV restore/lease/persist when configured).
+        let (mut session, mut cur_logits, restored_prefix, _ssd_lease) =
+            prefill_with_optional_ssd_kv(
+                self.ssd_kv.as_ref(),
+                domain,
+                &prompt_ids,
+                &self.weights,
+                ctx_limit,
+                cancel,
+                |sess, tid, compute_logits| {
+                    self.step_causal_session(
+                        sess,
+                        tid,
+                        Inkling2WritebackEvalMode::TrainedEmbedded,
+                        compute_logits,
+                    )
+                },
             )?;
-            if idx == last_prompt_idx {
-                cur_logits = out.logits;
-            }
-        }
 
         // 2. Stateful token-by-token autoregressive decode reusing KV + ShortConv cache.
         let eos_id = self.tokenizer.as_ref().map(|t| t.eos_token().0 as usize);
@@ -814,7 +847,7 @@ impl Inkling2FusedRuntime {
             text,
             prompt_tokens,
             generated_token_count: generated_count,
-            restored_prefix: 0,
+            restored_prefix,
             finish_reason,
             ttft_ms,
             itl_ms,
@@ -1116,78 +1149,4 @@ fn write_f32_slice(buf: &mut Vec<u8>, vals: &[f32]) {
     for &v in vals {
         buf.extend_from_slice(&v.to_le_bytes());
     }
-}
-
-fn read_u8(raw: &[u8], cur: &mut usize) -> CoreResult<u8> {
-    let b = *raw
-        .get(*cur)
-        .ok_or(CoreError::ArtifactCorrupted("unexpected EOF reading u8"))?;
-    *cur += 1;
-    Ok(b)
-}
-
-fn read_u32(raw: &[u8], cur: &mut usize) -> CoreResult<u32> {
-    let end = cur
-        .checked_add(4)
-        .ok_or(CoreError::ArtifactCorrupted("u32 cursor overflow"))?;
-    let s = raw
-        .get(*cur..end)
-        .ok_or(CoreError::ArtifactCorrupted("unexpected EOF reading u32"))?;
-    *cur = end;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_f32(raw: &[u8], cur: &mut usize) -> CoreResult<f32> {
-    let bits = read_u32(raw, cur)?;
-    let v = f32::from_bits(bits);
-    if !v.is_finite() {
-        return Err(CoreError::ArtifactCorrupted(
-            "non-finite f32 in TVQPACK payload",
-        ));
-    }
-    Ok(v)
-}
-
-fn read_bytes<'a>(raw: &'a [u8], cur: &mut usize) -> CoreResult<&'a [u8]> {
-    let len = read_u32(raw, cur)? as usize;
-    let end = cur
-        .checked_add(len)
-        .ok_or(CoreError::ArtifactCorrupted("bytes cursor overflow"))?;
-    let s = raw
-        .get(*cur..end)
-        .ok_or(CoreError::ArtifactCorrupted("unexpected EOF reading bytes"))?;
-    *cur = end;
-    Ok(s)
-}
-
-fn read_str(raw: &[u8], cur: &mut usize) -> CoreResult<String> {
-    let b = read_bytes(raw, cur)?;
-    std::str::from_utf8(b)
-        .map(ToOwned::to_owned)
-        .map_err(|_| CoreError::ArtifactCorrupted("invalid UTF-8 in TVQPACK payload"))
-}
-
-fn read_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Vec<f32>> {
-    let len = read_u32(raw, cur)? as usize;
-    let byte_len = len
-        .checked_mul(4)
-        .ok_or(CoreError::ArtifactCorrupted("f32 vec byte length overflow"))?;
-    let end = cur
-        .checked_add(byte_len)
-        .ok_or(CoreError::ArtifactCorrupted("f32 vec cursor overflow"))?;
-    let slice = raw.get(*cur..end).ok_or(CoreError::ArtifactCorrupted(
-        "unexpected EOF reading f32 vec",
-    ))?;
-    *cur = end;
-    let mut out = Vec::with_capacity(len);
-    for c in slice.chunks_exact(4) {
-        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        if !v.is_finite() {
-            return Err(CoreError::ArtifactCorrupted(
-                "non-finite f32 tensor element in TVQPACK payload",
-            ));
-        }
-        out.push(v);
-    }
-    Ok(out)
 }

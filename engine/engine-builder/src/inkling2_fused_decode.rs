@@ -162,10 +162,10 @@ impl Inkling2CausalLayerParams {
 }
 
 #[derive(Clone, Debug)]
-struct CausalShortConvBuf {
-    channels: usize,
-    hist_len: usize,
-    buf: Vec<f32>,
+pub(crate) struct CausalShortConvBuf {
+    pub(crate) channels: usize,
+    pub(crate) hist_len: usize,
+    pub(crate) buf: Vec<f32>,
 }
 
 impl CausalShortConvBuf {
@@ -205,15 +205,15 @@ impl CausalShortConvBuf {
 /// Per-effective-layer KV + causal short-convolution state slot (48 slots for 3-pass Inkling-2).
 #[derive(Clone, Debug)]
 pub struct Inkling2CausalKvConvSlot {
-    is_swa: bool,
-    window_size: usize,
-    k_cache: Vec<Vec<f32>>,
-    v_cache: Vec<Vec<f32>>,
-    pos_cache: Vec<usize>,
-    k_conv: CausalShortConvBuf,
-    v_conv: CausalShortConvBuf,
-    attn_post_conv: CausalShortConvBuf,
-    ffn_post_conv: CausalShortConvBuf,
+    pub(crate) is_swa: bool,
+    pub(crate) window_size: usize,
+    pub(crate) k_cache: Vec<Vec<f32>>,
+    pub(crate) v_cache: Vec<Vec<f32>>,
+    pub(crate) pos_cache: Vec<usize>,
+    pub(crate) k_conv: CausalShortConvBuf,
+    pub(crate) v_conv: CausalShortConvBuf,
+    pub(crate) attn_post_conv: CausalShortConvBuf,
+    pub(crate) ffn_post_conv: CausalShortConvBuf,
 }
 
 impl Inkling2CausalKvConvSlot {
@@ -271,9 +271,9 @@ pub struct Inkling2CausalStepOutput {
 /// and causal short-convolution histories across prompt prefill and generated tokens.
 #[derive(Clone, Debug)]
 pub struct Inkling2CausalDecodeSession {
-    slots: Vec<Inkling2CausalKvConvSlot>,
-    pos: usize,
-    context_limit: usize,
+    pub(crate) slots: Vec<Inkling2CausalKvConvSlot>,
+    pub(crate) pos: usize,
+    pub(crate) context_limit: usize,
 }
 
 impl Inkling2CausalDecodeSession {
