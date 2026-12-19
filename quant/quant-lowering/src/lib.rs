@@ -45,6 +45,8 @@ pub use tensvode_quant_ir::{
 };
 pub use tensvode_quant_planner::{
     BitCeilingConstraint, CandidateOption, DecisionItem, ExecutionPhase, LayerBitrateSummary,
-    MemoryAllocation, MemoryDomainCeiling, MemoryDomainId, MemoryTimelineLedger, PlanConstraints,
-    SelectedChoice, SelectedPlan, SolverAlgorithm, SolverOutcome, select_mixed_precision,
+    LayerRoleKind, MemoryAllocation, MemoryDomainCeiling, MemoryDomainId, MemoryTimelineLedger,
+    ModelFamilyPlanProfile, PlanConstraints, ProtectedDecisionItem, ProtectedLayerPolicy,
+    SelectedChoice, SelectedPlan, SolverAlgorithm, SolverOutcome,
+    build_family_mixed_precision_plan, select_mixed_precision,
 };

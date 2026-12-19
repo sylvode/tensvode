@@ -62,7 +62,12 @@ impl LayerRoleKind {
     #[must_use]
     pub fn classify_tensor_name(name: &str) -> Self {
         let lower = name.to_ascii_lowercase();
-        if lower.contains("jev_head") || lower.contains("jev_mor") || lower.contains("readout.") {
+        if lower.contains("jev_head")
+            || lower.contains("jev_mor")
+            || lower.contains("readout.")
+            || lower.contains("writeback.")
+            || lower.contains("writeback_gate")
+        {
             return Self::JevHead;
         }
         if lower.contains("dspark") || lower.contains("mtp.") || lower.contains("eh_proj") {
@@ -71,12 +76,16 @@ impl LayerRoleKind {
         if lower.contains("lm_head") || lower.contains("output.weight") {
             return Self::LmHead;
         }
-        if lower.contains("embed_tokens") || lower.contains("token_embd") {
+        if lower.contains("embed_tokens")
+            || lower.contains("token_embd")
+            || lower.contains("tok_embeddings")
+        {
             return Self::Embed;
         }
         if lower.contains("router")
             || lower.contains("ffn_gate_inp")
             || lower.ends_with(".gate.weight")
+            || lower.ends_with(".gate.bias")
         {
             return Self::Router;
         }
@@ -88,13 +97,27 @@ impl LayerRoleKind {
             || lower.contains("attn_k")
             || lower.contains("attn_v")
             || lower.contains("attn_output")
+            || lower.contains("wq_du")
+            || lower.contains("wk_dv")
+            || lower.contains("wv_dv")
+            || lower.contains("wo_ud")
+            || lower.contains("gate_attn")
+            || lower.contains("attn_sink_proj")
+            || lower.contains("rel_logits_proj")
+            || lower.contains("attn_res.")
+            || lower.contains("vision")
+            || lower.contains("mm_projector")
         {
             return Self::AttentionQkvO;
         }
-        if lower.contains("norm") {
+        if lower.contains("norm") || lower.contains("sconv") {
             return Self::LoopNorm;
         }
-        if lower.contains("experts") || lower.contains("_exps") {
+        if lower.contains("experts")
+            || lower.contains("_exps")
+            || lower.contains("w13_weight")
+            || lower.contains("w2_weight")
+        {
             return Self::MoeExpertFfn;
         }
         Self::DenseFfn
@@ -110,6 +133,12 @@ pub struct ProtectedLayerPolicy {
     pub moe_expert_min_bpw_x100: u32,
     /// Minimum bits-per-weight allowed for dense FFN layers (default `250` = `2.50 bpw`).
     pub dense_ffn_min_bpw_x100: u32,
+    /// Minimum bits-per-weight for `Embed` and `LmHead` (`>= protected_min_bpw_x100`; `800` = 8-bit).
+    #[serde(default)]
+    pub embed_lm_head_min_bpw_x100: u32,
+    /// Minimum bits-per-weight for `JevHead` + `ZeroInitGatedWriteback` (`1600` = BF16).
+    #[serde(default)]
+    pub jev_head_min_bpw_x100: u32,
 }
 
 impl Default for ProtectedLayerPolicy {
@@ -118,19 +147,51 @@ impl Default for ProtectedLayerPolicy {
             protected_min_bpw_x100: 400, // >= 4-bit / FP8 on Router, Attn, Embed, LM-Head, JEV, dspark
             moe_expert_min_bpw_x100: 150, // 1.50..2.25 bpw allowed for MoE Experts FFN
             dense_ffn_min_bpw_x100: 250,
+            embed_lm_head_min_bpw_x100: 400,
+            jev_head_min_bpw_x100: 400,
         }
     }
 }
 
 impl ProtectedLayerPolicy {
+    /// Strict production mixed-precision policy for `Inkling-2-Mini` 128-expert `~2.0 bpw` `TVQPACK`:
+    /// - `Router >= 4.0 bpw`
+    /// - `AttentionQkvO >= 4.0 bpw`
+    /// - `Embed` / `LmHead >= 8.0 bpw`
+    /// - `JevHead` + `ZeroInitGatedWriteback == 16.0 bpw` (BF16)
+    /// - `128 MoE Experts -> 1.50..=2.25 bpw` (`~2.0 bpw` target)
+    #[must_use]
+    pub const fn inkling2_2bpw_production() -> Self {
+        Self {
+            protected_min_bpw_x100: 400,
+            moe_expert_min_bpw_x100: 150,
+            dense_ffn_min_bpw_x100: 250,
+            embed_lm_head_min_bpw_x100: 800,
+            jev_head_min_bpw_x100: 1600,
+        }
+    }
+
     #[must_use]
     pub const fn min_bpw_x100_for_role(&self, role: LayerRoleKind) -> u32 {
-        if role.is_protected() {
-            self.protected_min_bpw_x100
-        } else if matches!(role, LayerRoleKind::MoeExpertFfn) {
-            self.moe_expert_min_bpw_x100
-        } else {
-            self.dense_ffn_min_bpw_x100
+        match role {
+            LayerRoleKind::JevHead => {
+                if self.jev_head_min_bpw_x100 > self.protected_min_bpw_x100 {
+                    self.jev_head_min_bpw_x100
+                } else {
+                    self.protected_min_bpw_x100
+                }
+            }
+            LayerRoleKind::Embed | LayerRoleKind::LmHead => {
+                if self.embed_lm_head_min_bpw_x100 > self.protected_min_bpw_x100 {
+                    self.embed_lm_head_min_bpw_x100
+                } else {
+                    self.protected_min_bpw_x100
+                }
+            }
+            r if r.is_protected() => self.protected_min_bpw_x100,
+            LayerRoleKind::MoeExpertFfn => self.moe_expert_min_bpw_x100,
+            LayerRoleKind::DenseFfn => self.dense_ffn_min_bpw_x100,
+            _ => self.protected_min_bpw_x100,
         }
     }
 }

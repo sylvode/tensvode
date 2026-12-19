@@ -73,12 +73,14 @@ pub(crate) mod inkling2_cuda_wire;
     clippy::chunks_exact_to_as_chunks
 )]
 pub mod inkling2_gguf;
+pub mod inkling2_native_bridge;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,
     clippy::chunks_exact_to_as_chunks
 )]
 pub(crate) mod inkling2_resident_wire;
+pub mod inkling2_stage0_surgery;
 #[allow(
     clippy::collapsible_if,
     clippy::manual_is_multiple_of,

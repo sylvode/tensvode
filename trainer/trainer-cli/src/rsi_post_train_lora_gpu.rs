@@ -34,7 +34,7 @@ use crate::rsi_rollout_grpo::evaluate_evidence_batch_for_rft_and_grpo;
 use crate::rsi_sft::{MaskedSftSample, l2_diff};
 use crate::{rsi_metal_lora_multi, short_sha};
 
-fn validate_post_train_backend(act_be: &str, op_name: &str) -> CoreResult<()> {
+fn validate_post_train_backend(act_be: &str, _op_name: &str) -> CoreResult<()> {
     match act_be {
         "cpu" => Ok(()),
         "metal" => rsi_metal_lora_multi::ensure_live_metal_training_available(),
@@ -47,7 +47,6 @@ fn validate_post_train_backend(act_be: &str, op_name: &str) -> CoreResult<()> {
             }
             #[cfg(not(feature = "cuda"))]
             {
-                let _ = op_name;
                 Err(CoreError::Unsupported(
                     "multi-layer post-training --backend cuda requires building with --features cuda (no silent CPU fallback)",
                 ))

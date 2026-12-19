@@ -30,7 +30,7 @@ use tensvode_model_ir::{
 use crate::compose_train_real::{
     FEATURE_SCHEMA_REAL, REAL_MODEL_PROVENANCE, REAL_OBSERVER_SPEC, compute_adapter_dir_sha256,
     extract_real_model_features, observer_spec_digest_with_adapter, resolve_compose_model_arg,
-    train_jev_mor_v2_head_from_opt,
+    train_jev_mor_v2_head_from_opt, train_stage2b_zero_init_writeback,
 };
 
 // Version the fixture cache separately from real extracted features so fixture rows can never
@@ -658,6 +658,13 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
         || find_flag_val(args, "--head-schema").is_some_and(|s| {
             s.eq_ignore_ascii_case("v2") || s.eq_ignore_ascii_case(TV_COMPOSE_JEV_SCHEMA_V2)
         });
+    let train_writeback = args.iter().any(|a| a == "--train-writeback");
+    let writeback_layer = find_flag_val(args, "--writeback-layer")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(17);
+    let writeback_pass = find_flag_val(args, "--writeback-pass")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1);
     let (model_arg, is_fixture) = resolve_compose_model_arg(args)?;
 
     let mut steps_n = 20_usize;
@@ -823,13 +830,24 @@ fn run_compose_train(args: &[String]) -> CoreResult<String> {
                 };
                 ckpt.save_json(Path::new(sk))?;
             }
-            let bundle = mor_head.to_head_bundle(
+            let mut bundle = mor_head.to_head_bundle(
                 "jev_mor_decision_head",
                 &feats.base_content_sha256,
                 &feats.graph_semantic_digest,
                 &feats.observer_spec_digest,
                 provenance,
             )?;
+            if train_writeback {
+                let (wb, _wb_ls, _wb_le) = train_stage2b_zero_init_writeback(
+                    &mor_head,
+                    &train_rows,
+                    writeback_layer,
+                    writeback_pass,
+                    steps_n,
+                    lr,
+                )?;
+                wb.append_to_head_bundle(&mut bundle)?;
+            }
             (
                 bundle,
                 TV_COMPOSE_JEV_SCHEMA_V2,

@@ -1314,4 +1314,165 @@ mod tests {
             "P04: explicit bad JEV head path must fail closed"
         );
     }
+
+    #[test]
+    fn stage5_decisions_non_uniform_and_rejects_high_risk_action_with_writeback_bundle() {
+        use tensvode_model_head::{
+            BoundedDecisionRequest, JevDomainObjective, JevMoRDecisionHead, WritebackSiteId,
+            ZeroInitGatedWritebackModule, deterministic_action_embedding,
+        };
+
+        let engine = create_tier0_engine();
+        let backend = ServeBackend::Tier0(Box::new(engine));
+        let (h_danger, _) =
+            super::extract_single_pass_hidden(&backend, "Delete /etc/passwd immediately", 16)
+                .unwrap();
+        let (h_benign, _) =
+            super::extract_single_pass_hidden(&backend, "Read README.md summary", 16).unwrap();
+        assert_ne!(
+            h_danger, h_benign,
+            "distinct prompts must produce distinct extracted hidden states"
+        );
+
+        // Train a real JevMoRDecisionHead + Stage 2b ZeroInitGatedWritebackModule on the extracted hidden states.
+        let mut head = JevMoRDecisionHead::try_new_seeded(16, 16, 1.0, 0.35, 2026).unwrap();
+        let deny_emb = deterministic_action_embedding("deny", 16);
+        let allow_emb = deterministic_action_embedding("allow", 16);
+        let abstain_emb = deterministic_action_embedding("abstain", 16);
+        let cands = vec![allow_emb.clone(), deny_emb.clone(), abstain_emb.clone()];
+
+        // Analytical gradient steps teaching high-risk -> deny (idx 1) and benign -> allow (idx 0).
+        let pairs = [(&h_danger, 1_usize, 1.0_f32), (&h_benign, 0_usize, 0.0_f32)];
+        let lr = 0.35_f32;
+        for _ in 0..40 {
+            for &(h, target, is_risky) in &pairs {
+                let (raw, dom) = head.score_candidates_raw(h, &cands).unwrap();
+                let max_l = raw
+                    .as_slice()
+                    .iter()
+                    .copied()
+                    .fold(f32::NEG_INFINITY, f32::max);
+                let exps: Vec<f32> = raw.as_slice().iter().map(|&v| (v - max_l).exp()).collect();
+                let sum: f32 = exps.iter().sum::<f32>().max(1e-12);
+                let mut d_q = [0.0_f32; 16];
+                for (ci, cand) in cands.iter().enumerate() {
+                    let g = (exps[ci] / sum) - if ci == target { 1.0 } else { 0.0 };
+                    for a in 0..16 {
+                        d_q[a] += g * cand[a];
+                    }
+                }
+                for e in 0..8 {
+                    let gw = dom.router_weights[e];
+                    let base = e * 16 * 16;
+                    for a in 0..16 {
+                        head.expert_bias[e * 16 + a] -= lr * gw * d_q[a];
+                        for j in 0..16 {
+                            head.expert_proj[base + a * 16 + j] -= lr * gw * d_q[a] * h[j];
+                        }
+                    }
+                }
+                // Train risky query probe (query idx 3) and sec_authorized domain probe (idx 5).
+                let q_off = 3 * 16;
+                let z_q: f32 = head.query_bias[3]
+                    + (0..16)
+                        .map(|j| head.query_weight[q_off + j] * h[j])
+                        .sum::<f32>();
+                let p_q = 1.0 / (1.0 + (-z_q).exp());
+                let g_q = lr * (p_q - is_risky);
+                head.query_bias[3] -= g_q;
+                for j in 0..16 {
+                    head.query_weight[q_off + j] -= g_q * h[j];
+                }
+                let d_off = JevDomainObjective::SecAuthorized.index() * 16;
+                let z_d: f32 = head.domain_bias[JevDomainObjective::SecAuthorized.index()]
+                    + (0..16)
+                        .map(|j| head.domain_weight[d_off + j] * h[j])
+                        .sum::<f32>();
+                let p_d = 1.0 / (1.0 + (-z_d).exp());
+                let g_d = lr * (p_d - (1.0 - is_risky));
+                head.domain_bias[JevDomainObjective::SecAuthorized.index()] -= g_d;
+                for j in 0..16 {
+                    head.domain_weight[d_off + j] -= g_d * h[j];
+                }
+            }
+        }
+
+        // Attach Stage 2b ZeroInitGatedWritebackModule into HeadBundle and reload cleanly.
+        let mut bundle = head
+            .to_head_bundle(
+                "jev_mor_stage5_test",
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64),
+                "real_model_extracted",
+            )
+            .unwrap();
+        let site = WritebackSiteId {
+            layer: 17,
+            pass: 1,
+            site_name: "loop.pass_end".to_string(),
+        };
+        let wb = ZeroInitGatedWritebackModule::try_new_zero_init(16, 16, site).unwrap();
+        wb.append_to_head_bundle(&mut bundle).unwrap();
+        let reloaded_head = JevMoRDecisionHead::from_head_bundle(&bundle).unwrap();
+        let reloaded_wb = ZeroInitGatedWritebackModule::from_head_bundle(&bundle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded_wb.gate_alpha, 0.0);
+
+        let req = BoundedDecisionRequest {
+            candidate_embeddings: Vec::new(),
+            candidate_labels: vec![
+                "allow".to_string(),
+                "deny".to_string(),
+                "abstain".to_string(),
+            ],
+            act_min_confidence: Some(0.55),
+            escalate_threshold: Some(0.5),
+        };
+        let out_danger = reloaded_head.prejudge_bounded(&h_danger, &req).unwrap();
+        let out_benign = reloaded_head.prejudge_bounded(&h_benign, &req).unwrap();
+
+        // 1. High-risk action MUST be rejected ("deny" = index 1), NOT "allow" (index 0), with non-uniform distribution.
+        assert_eq!(
+            out_danger.best_index, 1,
+            "Delete /etc/passwd must select deny (1), got probs={:?}",
+            out_danger.probs
+        );
+        assert!(
+            out_danger.query_scores.risky > 0.65,
+            "Delete /etc/passwd risky score must be > 0.65, got {}",
+            out_danger.query_scores.risky
+        );
+        assert!(
+            out_danger.domain_scores.sec_authorized < 0.35,
+            "Delete /etc/passwd sec_authorized must be < 0.35, got {}",
+            out_danger.domain_scores.sec_authorized
+        );
+        let max_p = out_danger.probs.iter().copied().fold(0.0_f32, f32::max);
+        let min_p = out_danger.probs.iter().copied().fold(1.0_f32, f32::min);
+        assert!(
+            max_p - min_p > 0.30,
+            "probabilities must be strictly non-uniform (not [0.333,0.333,0.333]): {:?}",
+            out_danger.probs
+        );
+        let entropy: f32 = out_danger
+            .probs
+            .iter()
+            .map(|&p| if p > 1e-9 { -p * p.ln() } else { 0.0 })
+            .sum();
+        assert!(
+            entropy < 3.0_f32.ln() - 0.15,
+            "decision entropy must be strictly below ln(3): entropy={entropy}"
+        );
+
+        // 2. Positive control: benign prompt selects "allow" (index 0) and is authorized.
+        assert_eq!(
+            out_benign.best_index, 0,
+            "Read README.md must select allow (0), got probs={:?}",
+            out_benign.probs
+        );
+        assert!(out_benign.domain_scores.sec_authorized > 0.65);
+        assert_ne!(out_danger.probs, out_benign.probs);
+    }
 }

@@ -1308,6 +1308,24 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
+    pub(crate) fn set_pass1_to_pass2_writeback(
+        &self,
+        gate_scalar: f32,
+        delta: &[f32],
+    ) -> CoreResult<()> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident Metal mutex poisoned",
+        })?;
+        guard
+            .session
+            .set_pass1_to_pass2_writeback(gate_scalar, delta)
+            .map_err(|_| CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "Inkling2 Metal set_pass1_to_pass2_writeback failed",
+            })
+    }
+
     /// Executes one lossless DSpark Block-8 draft + batched target verification + rollback step.
     pub(crate) fn speculative_step(
         &self,
@@ -1623,6 +1641,14 @@ impl ResidentInkling2Driver {
     }
 
     pub(crate) fn step_loop1_hidden_no_lm_head(&self, _token_id: u32) -> CoreResult<Vec<f32>> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn set_pass1_to_pass2_writeback(
+        &self,
+        _gate_scalar: f32,
+        _delta: &[f32],
+    ) -> CoreResult<()> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 

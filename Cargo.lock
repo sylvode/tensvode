@@ -2426,6 +2426,7 @@ dependencies = [
  "tensvode-model-ir",
  "tensvode-model-linear",
  "tensvode-model-registry",
+ "tensvode-quant-calibration",
  "tensvode-quant-lowering",
  "tensvode-quant-ops",
  "tensvode-quant-pack",

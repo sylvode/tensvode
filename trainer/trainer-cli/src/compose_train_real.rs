@@ -17,7 +17,8 @@ use tensvode_engine_sdk::{
 };
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
-    NUM_JEV_DOMAIN_OBJECTIVES, deterministic_action_embedding,
+    NUM_JEV_DOMAIN_OBJECTIVES, WritebackSiteId, ZeroInitGatedWritebackModule,
+    deterministic_action_embedding,
 };
 use tensvode_model_ir::{ArtifactIndex, ComposeFamilyId, DecisionStepRecord};
 
@@ -503,6 +504,114 @@ pub fn train_jev_mor_v2_head_from_opt(
     };
 
     Ok((head, loss_start, loss_end, eval_acc))
+}
+
+/// Stage 2b: Trains an in-loop [`ZeroInitGatedWritebackModule`] (`pass=1 -> pass=2`) with
+/// real analytical gradients over the 16D `JevMoRDecisionHead` signal vector.
+///
+/// At initialization (`step == 0`), `gate_alpha == 0.0` (strict bit-exact identity). During
+/// Stage 2b optimization, `gate_alpha` and the `16 -> hidden_dim` projection learn residual
+/// corrections toward positive-outcome / `next_hidden` states.
+pub fn train_stage2b_zero_init_writeback(
+    head: &JevMoRDecisionHead,
+    train_rows: &[&ExtractedFeatureRow],
+    layer: usize,
+    pass: usize,
+    steps_n: usize,
+    lr: f32,
+) -> CoreResult<(ZeroInitGatedWritebackModule, f32, f32)> {
+    if train_rows.is_empty() {
+        return Err(CoreError::Config(
+            "Stage 2b writeback requires non-empty train_rows",
+        ));
+    }
+    let h_dim = head.hidden_dim;
+    let site = WritebackSiteId {
+        layer,
+        pass,
+        site_name: "loop.pass_end".to_string(),
+    };
+    let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(h_dim, 16, site)?;
+
+    // Build positive-reward centroid prototype for rows without explicit `next_hidden`.
+    let mut pos_centroid = vec![0.0_f32; h_dim];
+    let mut pos_weight_sum = 0.0_f32;
+    for row in train_rows {
+        let w = row.outcome_reward.clamp(0.0, 1.0);
+        if w > 0.0 && row.hidden.len() == h_dim {
+            for (c, &h) in pos_centroid.iter_mut().zip(row.hidden.iter()) {
+                *c += w * h;
+            }
+            pos_weight_sum += w;
+        }
+    }
+    if pos_weight_sum > 0.0 {
+        for c in &mut pos_centroid {
+            *c /= pos_weight_sum;
+        }
+    }
+
+    // Precompute 16D decision signals + target hidden vectors for each training row.
+    let mut samples: Vec<([f32; 16], Vec<f32>, Vec<f32>)> = Vec::with_capacity(train_rows.len());
+    for row in train_rows {
+        let dom = head.evaluate_domains(&row.hidden)?;
+        let q = head.evaluate_bounded_queries(&row.hidden)?;
+        let y_rew = row.outcome_reward.clamp(0.0, 1.0);
+        let chosen_sig = if row.candidate_count > 0 {
+            (row.chosen_index as f32) / (row.candidate_count.max(1) as f32)
+        } else {
+            0.0
+        };
+        let decision_16d = [
+            dom.voice_concise,
+            dom.multilingual_fidelity,
+            dom.code_exec,
+            dom.tool_schema,
+            dom.gui_grounding,
+            dom.sec_authorized,
+            dom.truthfulness,
+            dom.loop_continue,
+            q.for_me,
+            q.done,
+            q.interrupt,
+            q.risky,
+            q.stale,
+            q.escalate_loops,
+            chosen_sig,
+            y_rew,
+        ];
+        let target_h = if let Some(nh) = row.next_hidden.as_ref().filter(|v| v.len() == h_dim) {
+            nh.clone()
+        } else {
+            // Pull Loop-1 residual gently toward positive-outcome prototype (bounded 0.15 step).
+            row.hidden
+                .iter()
+                .zip(pos_centroid.iter())
+                .map(|(&h, &c)| h + 0.15 * (c - h))
+                .collect()
+        };
+        samples.push((decision_16d, row.hidden.clone(), target_h));
+    }
+
+    let eff_steps = steps_n.max(1);
+    let step_lr = (lr * 0.5).clamp(1e-4, 0.2);
+    let mut loss_start = 0.0_f32;
+    let mut loss_end = 0.0_f32;
+    let inv_n = 1.0_f32 / (samples.len() as f32);
+
+    for step in 0..eff_steps {
+        let mut step_loss = 0.0_f32;
+        for (sig, h_in, h_tgt) in &samples {
+            let (l, _, _) = wb.train_step_mse_with_grad(h_in, sig, h_tgt, step_lr * inv_n)?;
+            step_loss += l;
+        }
+        let avg = step_loss * inv_n;
+        if step == 0 {
+            loss_start = avg;
+        }
+        loss_end = avg;
+    }
+    Ok((wb, loss_start, loss_end))
 }
 
 /// Checks whether a candidate model path string refers to the built-in Tier0 micro fixture.

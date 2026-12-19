@@ -116,6 +116,14 @@ impl MetalResidentInkling2Session {
         Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
     }
 
+    pub fn set_pass1_to_pass2_writeback(
+        &mut self,
+        _gate_scalar: f32,
+        _delta: &[f32],
+    ) -> Result<(), String> {
+        Err("MetalResidentInkling2Session requires feature = \"metal\"".to_string())
+    }
+
     pub fn verify_tokens_batch(
         &mut self,
         _token_ids: &[u32],

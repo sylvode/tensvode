@@ -33,9 +33,9 @@ mod imp {
         GpuInk2Layer, GpuInk2LoopLayer, GpuInk2SlotState, MtlBuf,
     };
     use crate::metal_inkling2_resident_types::{
-        Ink2CopyParams, Ink2EmbdParams, Ink2GemvParams, Ink2LmHeadParams, Ink2LoopApplyParams,
-        Ink2LoopPairBatchParams, Ink2MixDepthNormParams, Ink2MixDepthParams, Ink2RmsNormParams,
-        f32_to_f16_bits,
+        Ink2AddScaledParams, Ink2CopyParams, Ink2EmbdParams, Ink2GemvParams, Ink2LmHeadParams,
+        Ink2LoopApplyParams, Ink2LoopPairBatchParams, Ink2MixDepthNormParams, Ink2MixDepthParams,
+        Ink2RmsNormParams, f32_to_f16_bits,
     };
     use crate::metal_inkling2_verify_msl::MAX_INK2_VERIFY_BATCH;
 
@@ -50,6 +50,7 @@ mod imp {
     pub(super) struct Ink2Pipelines {
         pub(super) embd_q8_norm: MtlPso,
         pub(super) copy_f32: MtlPso,
+        pub(super) add_scaled_f32: MtlPso,
         pub(super) rmsnorm: MtlPso,
         pub(super) mix_depth: MtlPso,
         pub(super) mix_depth_rmsnorm: MtlPso,
@@ -107,6 +108,7 @@ mod imp {
         pub(super) partial_vals: MtlBuf,
         pub(super) partial_idx: MtlBuf,
         pub(super) out_token: MtlBuf,
+        pub(super) pass1_wb_delta: MtlBuf,
     }
 
     fn upload_f32_as_f16(
@@ -205,6 +207,7 @@ mod imp {
         pub(super) profile: u8,
         pub(super) profile_steps: usize,
         pub(super) last_verify_gpu_ms: f64,
+        pub(super) pass1_wb_gate: f32,
     }
 
     // SAFETY: Metal objects are thread-safe; mutable step methods require `&mut self`.
@@ -257,6 +260,7 @@ mod imp {
             let psos = Ink2Pipelines {
                 embd_q8_norm: pso("tv_ink2_embd_q8_0_norm")?,
                 copy_f32: pso("tv_ink2_copy_f32")?,
+                add_scaled_f32: pso("tv_ink2_add_scaled_f32")?,
                 rmsnorm: pso("tv_ink2_rmsnorm")?,
                 mix_depth: pso("tv_ink2_mix_depth")?,
                 mix_depth_rmsnorm: pso("tv_ink2_mix_depth_rmsnorm")?,
@@ -456,6 +460,7 @@ mod imp {
                 partial_vals: alloc_f32(&device, lm_stage1_groups)?,
                 partial_idx: alloc_bytes(&device, lm_stage1_groups * 4)?,
                 out_token: alloc_bytes(&device, 4)?,
+                pass1_wb_delta: alloc_f32(&device, cfg.n_embd)?,
             };
 
             let splitkv = flash_decode::init_splitkv_state(&device, &cfg)?;
@@ -489,7 +494,41 @@ mod imp {
                 profile,
                 profile_steps: 0,
                 last_verify_gpu_ms: 0.0,
+                pass1_wb_gate: 0.0,
             })
+        }
+
+        /// Configures Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`) applied
+        /// strictly once on Metal unified memory (`gate_scalar == 0.0` is bit-exact no-op).
+        pub fn set_pass1_to_pass2_writeback(
+            &mut self,
+            gate_scalar: f32,
+            delta: &[f32],
+        ) -> Result<(), String> {
+            if !gate_scalar.is_finite() {
+                return Err("Metal Inkling2 writeback gate_scalar must be finite".to_string());
+            }
+            if gate_scalar == 0.0 {
+                self.pass1_wb_gate = 0.0;
+                return Ok(());
+            }
+            if delta.len() != self.cfg.n_embd || !delta.iter().all(|v| v.is_finite()) {
+                return Err(
+                    "Metal Inkling2 writeback delta must have finite length == n_embd".to_string(),
+                );
+            }
+            // SAFETY: `self.scratch.pass1_wb_delta` is StorageModeShared with `n_embd` f32s.
+            unsafe {
+                let dst = self
+                    .scratch
+                    .pass1_wb_delta
+                    .contents()
+                    .as_ptr()
+                    .cast::<f32>();
+                core::ptr::copy_nonoverlapping(delta.as_ptr(), dst, self.cfg.n_embd);
+            }
+            self.pass1_wb_gate = gate_scalar;
+            Ok(())
         }
 
         /// Resets all 48 KV and causal short-convolution states to position 0.
@@ -1240,6 +1279,36 @@ mod imp {
             for pass in 0..self.cfg.loop_count {
                 let mut n_bank = 0_usize;
                 if pass > 0 {
+                    if pass == 1 && self.pass1_wb_gate != 0.0 {
+                        let wp = Ink2AddScaledParams {
+                            scale: self.pass1_wb_gate,
+                            count: n_embd as u32,
+                            _pad0: 0,
+                            _pad1: 0,
+                        };
+                        let tg_wb = MtlSize {
+                            width: n_embd.div_ceil(256),
+                            height: 1,
+                            depth: 1,
+                        };
+                        // SAFETY: active encoder; `cur` and `pass1_wb_delta` hold `n_embd` f32s.
+                        unsafe {
+                            let _: () = msg_send![
+                                encoder,
+                                setComputePipelineState: &*self.psos.add_scaled_f32
+                            ];
+                            let _: () = msg_send![encoder, setBuffer: &*self.scratch.cur, offset: 0_usize, atIndex: 0_usize];
+                            let _: () = msg_send![encoder, setBuffer: &*self.scratch.pass1_wb_delta, offset: 0_usize, atIndex: 1_usize];
+                            let _: () = msg_send![
+                                encoder,
+                                setBytes: core::ptr::from_ref(&wp).cast::<c_void>(),
+                                length: core::mem::size_of::<Ink2AddScaledParams>(),
+                                atIndex: 2_usize
+                            ];
+                            let _: () = msg_send![encoder, dispatchThreadgroups: tg_wb, threadsPerThreadgroup: tptg256];
+                        }
+                        memory_barrier(encoder);
+                    }
                     let split_at = (prelude_blocks_len + 1).min(n_blocks);
                     n_bank = n_blocks.saturating_sub(split_at);
                     self.encode_copy(

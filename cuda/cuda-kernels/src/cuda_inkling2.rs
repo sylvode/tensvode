@@ -175,6 +175,7 @@ fn f32_slice_to_f16_le(vals: &[f32]) -> Vec<u8> {
 struct Ink2CudaFuncs {
     embd_q8_norm: usize,
     copy_f32: usize,
+    add_scaled_f32: usize,
     rmsnorm: usize,
     mix_depth: usize,
     mix_depth_rmsnorm: usize,
@@ -287,6 +288,7 @@ struct GpuInk2Scratch {
     partial_idx: u64,
     out_token: u64,
     logits_out: u64,
+    pass1_wb_delta: u64,
 }
 
 /// Full GPU-resident single-stream NVIDIA CUDA session for `Inkling-2-Mini` (48 effective layers,
@@ -312,6 +314,7 @@ pub struct CudaResidentInkling2Session {
     scratch: GpuInk2Scratch,
     seq_pos: usize,
     lm_stage1_groups: usize,
+    pass1_wb_gate: f32,
 }
 
 unsafe impl Send for CudaResidentInkling2Session {}
@@ -352,6 +355,7 @@ impl CudaResidentInkling2Session {
         let funcs = Ink2CudaFuncs {
             embd_q8_norm: driver.get_function(module, b"tv_ink2_embd_q8_0_norm\0")?,
             copy_f32: driver.get_function(module, b"tv_ink2_copy_f32\0")?,
+            add_scaled_f32: driver.get_function(module, b"tv_ink2_add_scaled_f32\0")?,
             rmsnorm: driver.get_function(module, b"tv_ink2_rmsnorm\0")?,
             mix_depth: driver.get_function(module, b"tv_ink2_mix_depth\0")?,
             mix_depth_rmsnorm: driver.get_function(module, b"tv_ink2_mix_depth_rmsnorm\0")?,
@@ -628,6 +632,7 @@ impl CudaResidentInkling2Session {
                 &mut vram_bytes,
                 cfg.vocab_size_unpadded * 4,
             )?,
+            pass1_wb_delta: alloc_zero(&mut allocations, &mut vram_bytes, cfg.n_embd * 4)?,
         };
         driver.synchronize_stream(stream)?;
 
@@ -652,7 +657,40 @@ impl CudaResidentInkling2Session {
             scratch,
             seq_pos: 0,
             lm_stage1_groups,
+            pass1_wb_gate: 0.0,
         })
+    }
+
+    /// Configures Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`) applied strictly
+    /// once on-device before Loop-2 starts (`gate_scalar == 0.0` is bit-exact no-op).
+    pub fn set_pass1_to_pass2_writeback(
+        &mut self,
+        gate_scalar: f32,
+        delta: &[f32],
+    ) -> CoreResult<()> {
+        if !gate_scalar.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "CUDA Inkling2 writeback gate_scalar must be finite",
+            ));
+        }
+        if gate_scalar == 0.0 {
+            self.pass1_wb_gate = 0.0;
+            return Ok(());
+        }
+        if delta.len() != self.cfg.n_embd || !delta.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "CUDA Inkling2 writeback delta must have finite length == n_embd",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let mut bytes = Vec::with_capacity(delta.len() * 4);
+        for &v in delta {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.driver
+            .memcpy_htod_async(self.scratch.pass1_wb_delta, &bytes, self.stream)?;
+        self.pass1_wb_gate = gate_scalar;
+        Ok(())
     }
 
     #[must_use]
@@ -1237,6 +1275,28 @@ impl CudaResidentInkling2Session {
         for pass in 0..self.cfg.loop_count {
             let mut n_bank = 0_usize;
             if pass > 0 {
+                if pass == 1 && self.pass1_wb_gate != 0.0 {
+                    let mut dst = self.scratch.cur;
+                    let mut delta = self.scratch.pass1_wb_delta;
+                    let mut scale = self.pass1_wb_gate;
+                    let mut cnt = n_embd as u32;
+                    let mut p: [*mut c_void; 4] = [
+                        (&raw mut dst).cast(),
+                        (&raw mut delta).cast(),
+                        (&raw mut scale).cast(),
+                        (&raw mut cnt).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            self.funcs.add_scaled_f32,
+                            [cnt.div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut p,
+                        )?;
+                    }
+                }
                 let split_at = (prelude_blocks_len + 1).min(n_blocks);
                 n_bank = n_blocks.saturating_sub(split_at);
                 self.enqueue_copy(self.scratch.cur, 0, self.scratch.bank_out, 0, n_embd)?;
@@ -1383,6 +1443,7 @@ mod tests {
         for sym in [
             "tv_ink2_embd_q8_0_norm",
             "tv_ink2_copy_f32",
+            "tv_ink2_add_scaled_f32",
             "tv_ink2_rmsnorm",
             "tv_ink2_mix_depth",
             "tv_ink2_mix_depth_rmsnorm",

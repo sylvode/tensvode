@@ -503,6 +503,17 @@ extern "C" __global__ void tv_ink2_copy_f32(
     if (gid < count) Dst[dst_off + gid] = Src[src_off + gid];
 }
 
+// 2b) Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`, applied strictly once).
+extern "C" __global__ void tv_ink2_add_scaled_f32(
+    float* __restrict__ Dst,
+    const float* __restrict__ Delta,
+    float scale,
+    uint32_t count)
+{
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid < count) Dst[gid] = fmaf(scale, Delta[gid], Dst[gid]);
+}
+
 // 3) RMSNorm (optional gamma, optional dst_off).
 extern "C" __global__ void tv_ink2_rmsnorm(
     const float* __restrict__ Src,

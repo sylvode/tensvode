@@ -85,4 +85,7 @@ pub use tensvode_quant_core::{
     OpRegistryMeta, QuantDomain, QuantErrorCode,
 };
 pub use tensvode_quant_ir::ParamKey;
+pub use tensvode_quant_transform::{
+    LoopSafetyMode, OrthoProjectPatch, OrthoProjectSpec, apply_residual_ortho_project,
+};
 pub use tensvode_quant_vector::OutPairMatrix;

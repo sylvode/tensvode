@@ -529,6 +529,20 @@ impl CudaResidentInkling2Driver {
         Ok(hidden)
     }
 
+    pub(crate) fn set_pass1_to_pass2_writeback(
+        &self,
+        gate_scalar: f32,
+        delta: &[f32],
+    ) -> CoreResult<()> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident CUDA mutex poisoned",
+        })?;
+        guard
+            .session
+            .set_pass1_to_pass2_writeback(gate_scalar, delta)
+    }
+
     pub(crate) fn apply_expert_keep_mask(
         &self,
         _layer_keep_masks: &std::collections::BTreeMap<usize, Vec<usize>>,

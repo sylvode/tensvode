@@ -1093,6 +1093,12 @@ impl Inkling2GgufEngine {
                     self.meta.loop_count,
                 )?;
                 col.maybe_apply_writeback(crate::inkling2_tap::SITE_LOOP_PASS_END, &mut cur);
+                let _ = col.maybe_apply_pass_aware_writeback(
+                    end.saturating_sub(1),
+                    pass,
+                    crate::inkling2_tap::SITE_LOOP_PASS_END,
+                    &mut cur,
+                )?;
                 col.record_site(
                     crate::inkling2_tap::SITE_LOOP_PASS_END,
                     end.saturating_sub(1),
@@ -1752,6 +1758,18 @@ impl Inkling2GgufEngine {
             ));
         }
         Ok((final_hidden, false))
+    }
+
+    /// Configures Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`) on the active
+    /// resident GPU backend (CUDA or Metal). `gate_scalar == 0.0` is a bit-exact no-op.
+    pub fn set_pass1_to_pass2_writeback(&self, gate_scalar: f32, delta: &[f32]) -> CoreResult<()> {
+        if let Some(gpu) = self.resident_gpu.as_ref() {
+            let _lease = gpu.acquire_session_lease()?;
+            return gpu.set_pass1_to_pass2_writeback(gate_scalar, delta);
+        }
+        Err(CoreError::Unsupported(
+            "set_pass1_to_pass2_writeback on Inkling2GgufEngine requires resident CUDA or Metal GPU",
+        ))
     }
 
     /// Computes exact next-token vocabulary logits for `prompt` (on-device GPU or host CPU).

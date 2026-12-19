@@ -523,6 +523,13 @@ struct Ink2CopyParams {
     uint _pad0;
 };
 
+struct Ink2AddScaledParams {
+    float scale;
+    uint count;
+    uint _pad0;
+    uint _pad1;
+};
+
 struct Ink2RmsNormParams {
     uint n_embd;
     uint dst_off;
@@ -710,6 +717,18 @@ kernel void tv_ink2_copy_f32(
 {
     if (gid < p.count) {
         Dst[p.dst_off + gid] = Src[p.src_off + gid];
+    }
+}
+
+// 2b) Stage 2b in-loop gated residual writeback (`pass=1 -> pass=2`, applied strictly once).
+kernel void tv_ink2_add_scaled_f32(
+    device float* Dst [[buffer(0)]],
+    device const float* Delta [[buffer(1)]],
+    constant Ink2AddScaledParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]])
+{
+    if (gid < p.count) {
+        Dst[gid] = fma(p.scale, Delta[gid], Dst[gid]);
     }
 }
 

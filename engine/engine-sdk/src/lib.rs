@@ -39,6 +39,14 @@ pub use tensvode_engine_builder::ds41_real_dspark::{
 pub use tensvode_engine_builder::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState, Ds41TurnRollback,
 };
+pub use tensvode_engine_builder::inkling2_native_bridge::{
+    INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2SteQatReport, Inkling2TopologySpec,
+    Inkling2TvqpackReceipt, Inkling2WorkingLayer, Inkling2WorkingWeights,
+    decode_modelopt_nvfp4_to_f32, quantize_2bit_group_symmetric,
+};
+pub use tensvode_engine_builder::inkling2_stage0_surgery::{
+    Inkling2Stage0SurgeryOutput, LoopPassNormCheck, apply_inkling2_stage0_loop_safe_surgery,
+};
 pub use tensvode_engine_builder::multimodal_av::AudioMelConfig;
 pub use tensvode_engine_builder::multimodal_av_stream::{
     DirtyRect, MRope3dCoord, ServerVadEvent, StreamingAudioMelFrontend, StreamingMelChunk,

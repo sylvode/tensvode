@@ -21,6 +21,7 @@ pub use jepa_action::{
     ActionConditionedJepaHead, CausalJepaTransition, JepaControlEvalReport, StopGradTargetEncoder,
     TargetEncoderMode, WritebackSiteId, apply_validated_gated_writeback,
 };
+pub use jev_mor::ZeroInitGatedWritebackModule;
 
 use tensvode_backend_core::{ComputeBackend, ExecutionContext};
 use tensvode_core_error::{CoreError, CoreResult};

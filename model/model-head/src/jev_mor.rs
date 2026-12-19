@@ -829,6 +829,276 @@ impl WritebackPassTracker {
     }
 }
 
+/// Stage 2b trainable zero-initialized gated writeback module (`pass=1 -> pass=2`).
+///
+/// Computes residual injection `h_out = h_in + tanh(gate_alpha) * (W_wb @ z_jev)` strictly at
+/// its bound [`WritebackSiteId`] with `pass_only_once = true`.
+/// - At initialization (`gate_alpha == 0.0`), `tanh(0.0) == 0.0` guarantees bit-exact identity
+///   with zero perturbation to the base model while retaining unit gradient `d/d_alpha = 1.0`.
+/// - Serializes cleanly into `HeadBundle` (`head_bundle.json` + `weights.f32.bin`) alongside
+///   [`JevMoRDecisionHead`] so `TVQPACK` and `tv serve` load both atomically.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZeroInitGatedWritebackModule {
+    pub writeback_id: String,
+    pub site_id: WritebackSiteId,
+    pub hidden_dim: usize,
+    pub action_dim: usize,
+    /// Zero-initialized residual gate scalar (`0.0` at step 0).
+    pub gate_alpha: f32,
+    /// Projection matrix `[hidden_dim, action_dim]` mapping JEV latent readout into residual space.
+    pub proj_weight: Vec<f32>,
+    pub pass_only_once: bool,
+}
+
+impl ZeroInitGatedWritebackModule {
+    /// Creates a strictly zero-gated writeback module (`gate_alpha == 0.0`) bound to `site_id`
+    /// with deterministic small orthogonal-scale initial projection weights so `dL/d_gate_alpha`
+    /// is non-zero immediately at Stage 2b step 0 while forward output remains bit-exact identity.
+    pub fn try_new_zero_init(
+        hidden_dim: usize,
+        action_dim: usize,
+        site_id: WritebackSiteId,
+    ) -> CoreResult<Self> {
+        if hidden_dim == 0 || action_dim == 0 {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule requires hidden_dim > 0 and action_dim > 0",
+            ));
+        }
+        let scale = 1.0_f32 / (action_dim as f32).sqrt();
+        let mut proj_weight = Vec::with_capacity(hidden_dim * action_dim);
+        for i in 0..(hidden_dim * action_dim) {
+            let h = ((i
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407))
+                >> 33) as u32;
+            let u = ((h % 2001) as f32 / 1000.0) - 1.0;
+            proj_weight.push(u * scale * 0.1);
+        }
+        Ok(Self {
+            writeback_id: format!(
+                "wb_l{}_p{}_{}",
+                site_id.layer, site_id.pass, site_id.site_name
+            ),
+            site_id,
+            hidden_dim,
+            action_dim,
+            gate_alpha: 0.0,
+            proj_weight,
+            pass_only_once: true,
+        })
+    }
+
+    pub fn validate(&self) -> CoreResult<()> {
+        if self.hidden_dim == 0 || self.action_dim == 0 {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule dimensions must be > 0",
+            ));
+        }
+        if self.proj_weight.len() != self.hidden_dim * self.action_dim {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule proj_weight length mismatch",
+            ));
+        }
+        if !self.gate_alpha.is_finite() || !self.proj_weight.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule contains non-finite parameters",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Computes unscaled residual delta `W_wb @ z_jev` in `R^{hidden_dim}`.
+    pub fn compute_delta(&self, jev_latent: &[f32]) -> CoreResult<Vec<f32>> {
+        self.validate()?;
+        if jev_latent.len() != self.action_dim {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule jev_latent length != action_dim",
+            ));
+        }
+        let mut delta = vec![0.0_f32; self.hidden_dim];
+        for (r, slot) in delta.iter_mut().enumerate() {
+            let row = &self.proj_weight[r * self.action_dim..(r + 1) * self.action_dim];
+            let mut acc = 0.0_f64;
+            for (&w, &z) in row.iter().zip(jev_latent.iter()) {
+                acc += f64::from(w) * f64::from(z);
+            }
+            *slot = acc as f32;
+        }
+        Ok(delta)
+    }
+
+    /// Converts into a [`LoopPassAwareWriteback`] snapshot for `Inkling2VarLoopRuntime::forward_dual_system_jev`.
+    pub fn to_loop_pass_writeback(&self, jev_latent: &[f32]) -> CoreResult<LoopPassAwareWriteback> {
+        let delta = self.compute_delta(jev_latent)?;
+        Ok(LoopPassAwareWriteback {
+            writeback_id: self.writeback_id.clone(),
+            site_id: self.site_id.clone(),
+            gate_scalar: self.gate_alpha.tanh(),
+            delta,
+            pass_only_once: self.pass_only_once,
+        })
+    }
+
+    /// Applies gated residual writeback strictly at `actual_site == self.site_id` (`pass=1 -> pass=2`).
+    /// When `self.gate_alpha == 0.0`, `hidden` is guaranteed bit-for-bit unchanged.
+    pub fn apply_in_loop(
+        &self,
+        hidden: &mut [f32],
+        jev_latent: &[f32],
+        actual_site: &WritebackSiteId,
+        tracker: &mut WritebackPassTracker,
+    ) -> CoreResult<bool> {
+        if hidden.len() != self.hidden_dim {
+            return Err(CoreError::InvalidLayout(
+                "ZeroInitGatedWritebackModule hidden length mismatch",
+            ));
+        }
+        let wb = self.to_loop_pass_writeback(jev_latent)?;
+        tracker.try_apply(&wb, hidden, actual_site, 1.0)
+    }
+
+    /// Executes one Stage 2b real-gradient update step minimizing MSE between
+    /// `h_out = pass1_hidden + tanh(gate_alpha) * (W_wb @ jev_latent)` and `target_pass2_hidden`.
+    /// Returns `(mse_loss, d_gate_alpha_abs, d_proj_l2)`.
+    pub fn train_step_mse_with_grad(
+        &mut self,
+        pass1_hidden: &[f32],
+        jev_latent: &[f32],
+        target_pass2_hidden: &[f32],
+        lr: f32,
+    ) -> CoreResult<(f32, f32, f32)> {
+        self.validate()?;
+        if pass1_hidden.len() != self.hidden_dim
+            || target_pass2_hidden.len() != self.hidden_dim
+            || jev_latent.len() != self.action_dim
+        {
+            return Err(CoreError::InvalidLayout(
+                "Stage 2b writeback train step dimension mismatch",
+            ));
+        }
+        if !lr.is_finite() || lr <= 0.0 {
+            return Err(CoreError::Config(
+                "Stage 2b writeback lr must be finite > 0",
+            ));
+        }
+
+        let delta = self.compute_delta(jev_latent)?;
+        let g = f64::from(self.gate_alpha).tanh();
+        let dg_dalpha = 1.0_f64 - g * g;
+        let inv_h = 1.0_f64 / (self.hidden_dim as f64);
+
+        let mut loss = 0.0_f64;
+        let mut grad_alpha = 0.0_f64;
+        let mut grad_proj_sq = 0.0_f64;
+        let mut d_y = vec![0.0_f64; self.hidden_dim];
+        for i in 0..self.hidden_dim {
+            let y_i = f64::from(pass1_hidden[i]) + g * f64::from(delta[i]);
+            let err = y_i - f64::from(target_pass2_hidden[i]);
+            loss += err * err * inv_h;
+            let dy_i = 2.0 * err * inv_h;
+            d_y[i] = dy_i;
+            grad_alpha += dy_i * f64::from(delta[i]) * dg_dalpha;
+        }
+
+        let lr64 = f64::from(lr);
+        self.gate_alpha = (f64::from(self.gate_alpha) - lr64 * grad_alpha) as f32;
+        for (r, &dy_r) in d_y.iter().enumerate() {
+            let row = &mut self.proj_weight[r * self.action_dim..(r + 1) * self.action_dim];
+            for (c, w_slot) in row.iter_mut().enumerate() {
+                let gw = dy_r * g * f64::from(jev_latent[c]);
+                grad_proj_sq += gw * gw;
+                *w_slot = (f64::from(*w_slot) - lr64 * gw) as f32;
+            }
+        }
+        Ok((
+            loss as f32,
+            grad_alpha.abs() as f32,
+            grad_proj_sq.sqrt() as f32,
+        ))
+    }
+
+    /// Appends serialized Stage 2b writeback tensors into a [`HeadBundle`] (`head_bundle.json` /
+    /// `weights.f32.bin`) alongside `JevMoRDecisionHead`.
+    pub fn append_to_head_bundle(&self, bundle: &mut HeadBundle) -> CoreResult<()> {
+        self.validate()?;
+        bundle.tensors.retain(|t| !t.name.starts_with("writeback."));
+        bundle.tensors.push(HeadTensorEntry {
+            name: "writeback.gate_alpha".to_string(),
+            shape: vec![1],
+            values: vec![self.gate_alpha],
+        });
+        bundle.tensors.push(HeadTensorEntry {
+            name: "writeback.proj".to_string(),
+            shape: vec![self.hidden_dim, self.action_dim],
+            values: self.proj_weight.clone(),
+        });
+        bundle.tensors.push(HeadTensorEntry {
+            name: "writeback.site_meta".to_string(),
+            shape: vec![3],
+            values: vec![
+                self.site_id.layer as f32,
+                self.site_id.pass as f32,
+                if self.pass_only_once { 1.0 } else { 0.0 },
+            ],
+        });
+        Ok(())
+    }
+
+    /// Reconstructs an optional Stage 2b [`ZeroInitGatedWritebackModule`] from a [`HeadBundle`].
+    /// Returns `Ok(None)` for Stage 2a bundles that contain no `writeback.*` tensors.
+    pub fn from_head_bundle(bundle: &HeadBundle) -> CoreResult<Option<Self>> {
+        let Some(alpha_t) = bundle
+            .tensors
+            .iter()
+            .find(|t| t.name == "writeback.gate_alpha")
+        else {
+            return Ok(None);
+        };
+        let proj_t = bundle
+            .tensors
+            .iter()
+            .find(|t| t.name == "writeback.proj")
+            .ok_or(CoreError::InvalidLayout(
+                "HeadBundle has writeback.gate_alpha but is missing writeback.proj",
+            ))?;
+        if proj_t.shape.len() != 2 || alpha_t.values.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "malformed writeback tensors in HeadBundle",
+            ));
+        }
+        let hidden_dim = proj_t.shape[0];
+        let action_dim = proj_t.shape[1];
+        let (layer, pass, pass_only_once) = bundle
+            .tensors
+            .iter()
+            .find(|t| t.name == "writeback.site_meta")
+            .filter(|t| t.values.len() >= 3)
+            .map_or((17, 1, true), |t| {
+                (
+                    t.values[0].max(0.0) as usize,
+                    t.values[1].max(1.0) as usize,
+                    t.values[2] >= 0.5,
+                )
+            });
+        let site_id = WritebackSiteId {
+            layer,
+            pass,
+            site_name: "loop.pass_end".to_string(),
+        };
+        let wb = Self {
+            writeback_id: format!("wb_l{layer}_p{pass}_loop.pass_end"),
+            site_id,
+            hidden_dim,
+            action_dim,
+            gate_alpha: alpha_t.values[0],
+            proj_weight: proj_t.values.clone(),
+            pass_only_once,
+        };
+        wb.validate()?;
+        Ok(Some(wb))
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -958,5 +1228,75 @@ mod tests {
             assert!(!t2.try_apply(&wb_once, &mut h, &site_pk, 1.0).unwrap());
         }
         assert_eq!(h, vec![2.0, 3.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn stage2b_zero_init_gated_writeback_identity_real_gradients_and_bundle_roundtrip() {
+        let site_p1 = WritebackSiteId {
+            layer: 17,
+            pass: 1,
+            site_name: "loop.pass_end".to_string(),
+        };
+        let mut wb =
+            ZeroInitGatedWritebackModule::try_new_zero_init(8, 16, site_p1.clone()).unwrap();
+        assert_eq!(wb.gate_alpha, 0.0);
+
+        let h_in = vec![0.4_f32, -0.2, 0.7, -0.1, 0.3, 0.9, -0.5, 0.2];
+        let z_jev = deterministic_action_embedding("click:btn_save", 16);
+        let h_target = vec![0.9_f32, -0.6, 0.2, 0.4, 0.8, 0.1, -0.9, 0.6];
+
+        // 1. At step 0 (gate_alpha == 0.0), forward output MUST be bit-exact identity!
+        let mut h_check = h_in.clone();
+        let mut tracker = WritebackPassTracker::new();
+        assert!(
+            wb.apply_in_loop(&mut h_check, &z_jev, &site_p1, &mut tracker)
+                .unwrap()
+        );
+        assert_eq!(
+            h_check.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            h_in.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+
+        // 2. Real gradient training unfreezes gate_alpha != 0 and monotonically reduces loss.
+        let (loss0, g_alpha0, _) = wb
+            .train_step_mse_with_grad(&h_in, &z_jev, &h_target, 0.5)
+            .unwrap();
+        assert!(g_alpha0 > 0.0, "step-0 dL/d_gate_alpha must be non-zero");
+        assert!(
+            wb.gate_alpha.abs() > 0.0,
+            "gate_alpha must unfreeze from 0.0"
+        );
+        let mut last_loss = loss0;
+        for _ in 0..40 {
+            let (l, _, _) = wb
+                .train_step_mse_with_grad(&h_in, &z_jev, &h_target, 0.5)
+                .unwrap();
+            last_loss = l;
+        }
+        assert!(
+            last_loss < loss0 * 0.5,
+            "Stage 2b writeback loss did not converge: start={loss0} end={last_loss}"
+        );
+
+        // 3. Round-trip serialization inside HeadBundle alongside JevMoRDecisionHead.
+        let head = JevMoRDecisionHead::try_new_zero_init(8, 16, 1.0, 0.5).unwrap();
+        let mut bundle = head
+            .to_head_bundle(
+                "jev-mor-wb-test",
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64),
+                "test",
+            )
+            .unwrap();
+        wb.append_to_head_bundle(&mut bundle).unwrap();
+        let reloaded_head = JevMoRDecisionHead::from_head_bundle(&bundle).unwrap();
+        let reloaded_wb = ZeroInitGatedWritebackModule::from_head_bundle(&bundle)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded_head.hidden_dim, 8);
+        assert_eq!(reloaded_wb.site_id, site_p1);
+        assert_eq!(reloaded_wb.gate_alpha.to_bits(), wb.gate_alpha.to_bits());
+        assert_eq!(reloaded_wb.proj_weight, wb.proj_weight);
     }
 }

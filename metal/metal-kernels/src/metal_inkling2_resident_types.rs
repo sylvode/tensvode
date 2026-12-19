@@ -261,6 +261,15 @@ pub(crate) struct Ink2CopyParams {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+pub(crate) struct Ink2AddScaledParams {
+    pub scale: f32,
+    pub count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Ink2RmsNormParams {
     pub n_embd: u32,
     pub dst_off: u32,
