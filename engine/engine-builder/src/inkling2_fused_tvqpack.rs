@@ -213,6 +213,8 @@ pub struct Inkling2FusedRuntime {
     package_dir: PathBuf,
     weights: Inkling2WorkingWeights,
     tokenizer: Option<HfJsonTokenizer>,
+    #[cfg(feature = "cuda")]
+    cuda_loop1: Option<Mutex<tensvode_cuda_core::CudaInkling2Loop1Resident>>,
     embedded_head: Option<JevMoRDecisionHead>,
     embedded_head_sha256: Option<String>,
     embedded_writeback: Option<ZeroInitGatedWritebackModule>,
@@ -369,10 +371,40 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        #[cfg(feature = "cuda")]
+        let cuda_loop1 = {
+            let handle = tensvode_cuda_core::CudaBackendHandle::new_sm80();
+            if handle.live_driver_and_ctx().is_some() {
+                let pass1_end = weights.spec.loop_end.min(weights.layers.len());
+                let layer_refs: Vec<(&[f32], &[f32], &[f32])> = weights
+                    .layers
+                    .iter()
+                    .take(pass1_end)
+                    .map(|l| {
+                        (
+                            l.attn_norm.as_slice(),
+                            l.wq_du.as_slice(),
+                            l.wo_ud.as_slice(),
+                        )
+                    })
+                    .collect();
+                Some(Mutex::new(handle.create_inkling2_loop1_resident(
+                    weights.spec.hidden_size,
+                    weights.spec.q_dim(),
+                    weights.spec.rms_norm_eps,
+                    &layer_refs,
+                )?))
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
             package_dir: dir.to_path_buf(),
             weights,
             tokenizer,
+            #[cfg(feature = "cuda")]
+            cuda_loop1,
             embedded_head,
             embedded_head_sha256,
             embedded_writeback,
@@ -517,10 +549,10 @@ impl Inkling2FusedRuntime {
             all.extend_from_slice(&zone_c_tokens);
             (self.embed_token_mean(&all), 0)
         };
-        let loop1_hidden = self.run_loop1_pass(h0);
+        let (loop1_hidden, used_resident_gpu) = self.run_loop1_pass_with_device(h0)?;
         Ok(Inkling2FusedLoop1Output {
             hidden: loop1_hidden,
-            used_resident_gpu: false,
+            used_resident_gpu,
             prompt_tokens: zone_a_tokens.len() + zone_c_tokens.len(),
             cached_prefix_tokens,
             loop_passes_executed: 1,
@@ -541,7 +573,7 @@ impl Inkling2FusedRuntime {
     ) -> CoreResult<Inkling2FusedForwardOutput> {
         let tokens = self.tokenize_text(prompt);
         let h0 = self.embed_token_mean(&tokens);
-        let loop1_hidden = self.run_loop1_pass(h0);
+        let (loop1_hidden, _) = self.run_loop1_pass_with_device(h0)?;
 
         // Compute 16D JEV decision signal from Loop-1 hidden state using embedded head.
         let mut decision_16d = [0.0_f32; 16];
@@ -757,8 +789,15 @@ impl Inkling2FusedRuntime {
         embed_inkling2_token_mean(&self.weights, tokens)
     }
 
-    fn run_loop1_pass(&self, cur: Vec<f32>) -> Vec<f32> {
-        run_inkling2_loop1_fast_pass(&self.weights, cur)
+    fn run_loop1_pass_with_device(&self, cur: Vec<f32>) -> CoreResult<(Vec<f32>, bool)> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu_mtx) = self.cuda_loop1 {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("CUDA Loop-1 mutex poisoned"))?;
+            return Ok((gpu.run_loop1(&cur)?, true));
+        }
+        Ok((run_inkling2_loop1_fast_pass(&self.weights, cur), false))
     }
 
     fn run_single_layer(&self, layer: &Inkling2WorkingLayer, input: &[f32]) -> Vec<f32> {

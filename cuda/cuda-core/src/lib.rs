@@ -23,6 +23,9 @@ pub use tensvode_cuda_kernels::cuda_device_receipt::{
     execute_verified_cuda_matmul_receipt, precision_supported_on_sm,
     probe_live_cuda_world_gpu_count, verify_cuda_receipt_authentic,
 };
+pub use tensvode_cuda_kernels::cuda_inkling2_loop1_fast::{
+    CUDA_INKLING2_LOOP1_FAST_SOURCE, CudaInkling2Loop1Resident,
+};
 pub use tensvode_cuda_kernels::cuda_inkling2_tap::{
     CUDA_TAP_BIT_EPILOGUE_POST_MIX_NORM, CUDA_TAP_BIT_LOOP_MSG, CUDA_TAP_BIT_LOOP_PASS_END,
     CUDA_TAP_BIT_PRELUDE_OUT, CudaGraphDepthKey, CudaInkling2TapPlan, CudaInkling2TapStageGuard,
@@ -153,6 +156,36 @@ impl CudaBackendHandle {
         self.driver
             .as_ref()
             .map(|d| (Arc::clone(d), self.primary_ctx))
+    }
+
+    /// Creates a GPU-resident [`CudaInkling2Loop1Resident`] executor for standalone fused
+    /// `Inkling-2` `TVQPACK` `/v1/decisions` low-latency inference.
+    pub fn create_inkling2_loop1_resident(
+        &self,
+        hidden_size: usize,
+        q_dim: usize,
+        rms_norm_eps: f32,
+        pass1_layers: &[(&[f32], &[f32], &[f32])],
+    ) -> CoreResult<CudaInkling2Loop1Resident> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available",
+            ));
+        }
+        let Some(drv) = &self.driver else {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available",
+            ));
+        };
+        CudaInkling2Loop1Resident::new(
+            Arc::clone(drv),
+            self.primary_ctx,
+            self.profile.sm,
+            hidden_size,
+            q_dim,
+            rms_norm_eps,
+            pass1_layers,
+        )
     }
 
     /// Creates a real NVRTC + cuBLAS [`CudaQuantQatSession`] for GPU-resident `quant-recover`
