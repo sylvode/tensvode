@@ -56,6 +56,7 @@ pub mod cuda_resident;
 pub mod cuda_resident_1m;
 pub mod cuda_resident_prefill;
 pub mod cuda_resident_prefill_src;
+pub use cuda_resident_prefill::{Fp8PrefillBackend, select_fp8_prefill_backend};
 pub mod cuda_resident_quant;
 pub mod cuda_resident_quant_src;
 pub mod cuda_resident_src;

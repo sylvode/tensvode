@@ -13,6 +13,7 @@ pub const CUDA_RESIDENT_PREFILL_SM70_SOURCE: &str = r#"
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
+typedef int int32_t;
 typedef unsigned long long uint64_t;
 
 __device__ __forceinline__ float tv_pf_f16_to_f32(uint16_t h) {
@@ -37,6 +38,36 @@ __device__ __forceinline__ float tv_pf_fp8_e4m3_to_f32(uint8_t b) {
     }
     if (exp == 15u && mant == 7u) return 0.0f;
     return __uint_as_float(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+__device__ __forceinline__ uint8_t tv_pf_f32_to_fp8_e4m3(float val) {
+    uint32_t bits = __float_as_uint(val);
+    uint8_t sign = (uint8_t)((bits >> 24u) & 0x80u);
+    uint32_t abs_bits = bits & 0x7FFFFFFFu;
+    if (abs_bits > 0x7F800000u) return sign;
+    float av = __uint_as_float(abs_bits);
+    if (av >= 448.0f) return (uint8_t)(sign | 0x7Eu);
+    if (av < 0.015625f) {
+        uint32_t q = (uint32_t)rintf(av * 512.0f);
+        if (q >= 8u) return (uint8_t)(sign | 0x08u);
+        return (uint8_t)(sign | (uint8_t)q);
+    }
+    int32_t exp_unbiased = (int32_t)((abs_bits >> 23u) & 0xFFu) - 127;
+    int32_t e = exp_unbiased + 7;
+    uint32_t frac = abs_bits & 0x7FFFFFu;
+    uint32_t mant = frac >> 20u;
+    uint32_t rem = frac & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (mant & 1u) != 0u)) {
+        mant += 1u;
+        if (mant == 8u) {
+            mant = 0u;
+            e += 1;
+        }
+    }
+    if (e >= 15 && mant >= 7u) {
+        return (uint8_t)(sign | 0x7Eu);
+    }
+    return (uint8_t)(sign | ((uint32_t)e << 3u) | mant);
 }
 
 __device__ __forceinline__ float tv_pf_fp4_e2m1_to_f32(uint32_t nib) {
@@ -822,5 +853,86 @@ extern "C" __global__ void tv_cuda_row_target_logprob_f32(
             OutLp[row] = t_val - lse;
         }
     }
+}
+
+// 15. Single-block per-tensor FP8 activation scale reducer: OutScale[0] = max(|X|) / 448.0f.
+// grid = (1, 1, 1), block = (256, 1, 1). Zero host synchronization required.
+extern "C" __global__ void tv_cuda_fp8_amax_reduce_f32(
+    const float* __restrict__ X,
+    float* __restrict__ OutScale,
+    uint32_t total)
+{
+    uint32_t tid = threadIdx.x;
+    uint32_t lane = tid & 31u;
+    uint32_t warp_id = tid >> 5u;
+
+    float amax = 0.0f;
+    for (uint32_t i = tid; i < total; i += 256u) {
+        amax = fmaxf(amax, fabsf(X[i]));
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, off));
+    }
+    __shared__ float sm[8];
+    if (lane == 0u) sm[warp_id] = amax;
+    __syncthreads();
+    if (warp_id == 0u) {
+        float v = (lane < 8u) ? sm[lane] : 0.0f;
+        for (int off = 4; off > 0; off >>= 1) {
+            v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
+        }
+        if (lane == 0u) {
+            OutScale[0] = (v > 0.0f) ? (v / 448.0f) : 1.0f;
+        }
+    }
+}
+
+// 16. Dynamic FP32 -> OCP FP8 E4M3FN activation quantizer with 16-row zero padding for cuBLASLt.
+extern "C" __global__ void tv_cuda_quantize_f32_to_fp8_e4m3_padded(
+    const float* __restrict__ X,
+    const float* __restrict__ InScale,
+    uint8_t* __restrict__ DstFp8,
+    uint32_t m_len,
+    uint32_t m_pad,
+    uint32_t k_dim)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total_pad = m_pad * k_dim;
+    if (idx >= total_pad) return;
+    uint32_t active = m_len * k_dim;
+    if (idx >= active) {
+        DstFp8[idx] = 0u;
+        return;
+    }
+    float sc = InScale[0];
+    float inv_sc = (sc > 0.0f) ? (1.0f / sc) : 1.0f;
+    DstFp8[idx] = tv_pf_f32_to_fp8_e4m3(X[idx] * inv_sc);
+}
+
+// 17. Fused per-row weight scale + optional bias + optional residual epilogue for cuBLASLt FP8 GEMM.
+// Strictly writes rows 0..m_len without touching padded rows m_len..m_pad.
+extern "C" __global__ void tv_cuda_fp8_epilogue_scale_bias(
+    const void* __restrict__ RawY,
+    const float* __restrict__ WScales,
+    const float* __restrict__ Bias,
+    float* __restrict__ Y,
+    uint32_t m_len,
+    uint32_t n_dim,
+    uint32_t has_bias,
+    uint32_t add_res,
+    uint32_t raw_is_f16)
+{
+    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t total = m_len * n_dim;
+    if (idx >= total) return;
+    uint32_t col = idx % n_dim;
+    float raw = (raw_is_f16 != 0u)
+        ? tv_pf_f16_to_f32(((const uint16_t*)RawY)[idx])
+        : ((const float*)RawY)[idx];
+    float val = raw * WScales[col];
+    if (has_bias != 0u) {
+        val += Bias[col];
+    }
+    Y[idx] = (add_res != 0u) ? (Y[idx] + val) : val;
 }
 "#;

@@ -3,10 +3,14 @@
 //! P2P interconnect matrix, and zero-SDK runtime driver probe.
 
 pub mod cublas_ffi;
+pub mod cublaslt_ffi;
 pub mod driver_ffi;
 pub mod nvrtc;
 
 pub use cublas_ffi::DynamicCublas;
+pub use cublaslt_ffi::{
+    CUBLASLT_FP8_ALIGNMENT, DynamicCublasLt, Fp8GemmPlan, Fp8MatmulOutputDtype,
+};
 pub use driver_ffi::{
     CUDA_ERROR_NOT_READY, CUDA_SUCCESS, DynamicCudaDriver, probe_cudarc_dynamic_init,
 };

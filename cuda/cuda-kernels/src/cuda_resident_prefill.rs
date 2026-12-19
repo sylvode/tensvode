@@ -3,10 +3,13 @@
 #![allow(unsafe_code)]
 
 use core::ffi::c_void;
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_cuda_device::{
-    DynamicCublas, DynamicCudaDriver, SmVersion, compile_cuda_source_to_ptx,
+    CUBLASLT_FP8_ALIGNMENT, DynamicCublas, DynamicCublasLt, DynamicCudaDriver, Fp8GemmPlan,
+    SmVersion, compile_cuda_source_to_ptx,
 };
 
 use crate::cuda_resident::{
@@ -14,6 +17,75 @@ use crate::cuda_resident::{
 };
 use crate::cuda_resident_prefill_src::{CUDA_PREFILL_MAX_CHUNK, CUDA_RESIDENT_PREFILL_SM70_SOURCE};
 use crate::cuda_resident_quant::CUDA_NVFP4_BLOCK_ELEMS;
+
+/// Workspace allocated for cuBLASLt FP8 Tensor Core GEMM heuristic algorithms (`4 MiB`).
+const CUBLASLT_FP8_WORKSPACE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Selected execution backend for `TV_CUDA_QUANT=fp8` batched prefill GEMMs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fp8PrefillBackend {
+    /// Native SM89+ `cublasLtMatmul` (`CUDA_R_8F_E4M3 x CUDA_R_8F_E4M3`) with zero weight
+    /// dequantization and fused per-row weight scale / bias / residual epilogue.
+    CublasLtFp8Gemm,
+    /// Legacy dequantize-to-FP16 + `cublasGemmEx` fallback (pre-SM89 GPUs or missing `libcublasLt`).
+    DequantToFp16Cublas,
+    /// Header-free NVRTC shared-memory tiled FP8 kernel fallback (hosts without `libcublas`).
+    TiledFp8Kernel,
+}
+
+/// Deterministic, fail-closed dispatch gate for `TV_CUDA_QUANT=fp8` prefill GEMMs.
+///
+/// On `SM89+` (Ada, Hopper `SM90`, Blackwell `SM100+`) with `libcublasLt` loaded and 16-aligned
+/// `(n, k)` dimensions, selects [`Fp8PrefillBackend::CublasLtFp8Gemm`] with zero weight
+/// dequantization. When `require_fp8_tc` is `true` (e.g. `TV_CUDA_REQUIRE_FP8_TC=1`), any
+/// condition that would force a dequantization fallback fails closed with `CoreError::Unsupported`.
+pub fn select_fp8_prefill_backend(
+    sm: SmVersion,
+    cublaslt_ready: bool,
+    cublas_ready: bool,
+    require_fp8_tc: bool,
+    n: usize,
+    k: usize,
+) -> CoreResult<Fp8PrefillBackend> {
+    let aligned = n > 0
+        && k > 0
+        && n.is_multiple_of(CUBLASLT_FP8_ALIGNMENT)
+        && k.is_multiple_of(CUBLASLT_FP8_ALIGNMENT);
+    if sm.sm_code() >= 89 && cublaslt_ready && aligned {
+        return Ok(Fp8PrefillBackend::CublasLtFp8Gemm);
+    }
+    if require_fp8_tc {
+        if sm.sm_code() < 89 {
+            return Err(CoreError::Unsupported(
+                "TV_CUDA_REQUIRE_FP8_TC=1 rejected pre-SM89 GPU lacking native FP8 Tensor Cores",
+            ));
+        }
+        if !cublaslt_ready {
+            return Err(CoreError::Unsupported(
+                "TV_CUDA_REQUIRE_FP8_TC=1 rejected host without libcublasLt native FP8 support",
+            ));
+        }
+        return Err(CoreError::Unsupported(
+            "TV_CUDA_REQUIRE_FP8_TC=1 rejected unaligned FP8 GEMM dimensions (n and k must be multiples of 16)",
+        ));
+    }
+    if cublas_ready {
+        Ok(Fp8PrefillBackend::DequantToFp16Cublas)
+    } else {
+        Ok(Fp8PrefillBackend::TiledFp8Kernel)
+    }
+}
+
+fn require_fp8_tc_env() -> bool {
+    matches!(
+        std::env::var("TV_CUDA_REQUIRE_FP8_TC")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
 
 pub(crate) struct CudaPrefillFuncs {
     embed_batch_f16: usize,
@@ -32,12 +104,17 @@ pub(crate) struct CudaPrefillFuncs {
     dequant_fp8_to_f16: usize,
     dequant_nvfp4_to_f16: usize,
     row_target_logprob_f32: usize,
+    fp8_amax_reduce_f32: usize,
+    quantize_f32_to_fp8_e4m3_padded: usize,
+    fp8_epilogue_scale_bias: usize,
 }
 
 pub(crate) struct CudaPrefillState {
     module: usize,
     funcs: CudaPrefillFuncs,
     cublas: Option<(DynamicCublas, usize)>,
+    cublaslt: Option<(DynamicCublasLt, usize)>,
+    fp8_plans: Mutex<HashMap<(usize, usize, usize), Fp8GemmPlan>>,
     allocations: Vec<u64>,
     d_tok_ids: u64,
     d_hidden: u64,
@@ -49,6 +126,12 @@ pub(crate) struct CudaPrefillState {
     d_up: u64,
     d_x_f16: u64,
     d_w_f16_scratch: u64,
+    d_x_fp8: u64,
+    d_fp8_x_scale: u64,
+    d_fp8_unit_scale: u64,
+    d_fp8_y_raw: u64,
+    d_cublaslt_workspace: u64,
+    cublaslt_workspace_bytes: usize,
 }
 
 impl CudaPrefillState {
@@ -63,7 +146,7 @@ impl CudaPrefillState {
     ) -> CoreResult<Self> {
         let compiled = compile_cuda_source_to_ptx(
             CUDA_RESIDENT_PREFILL_SM70_SOURCE,
-            "tv_cuda_resident_prefill_sm70_v3_cublas",
+            "tv_cuda_resident_prefill_sm70_v4_cublaslt_fp8",
             sm,
         )?;
         let module = driver.load_module(&compiled.ptx_nul)?;
@@ -86,9 +169,25 @@ impl CudaPrefillState {
             })
         });
 
+        let cublaslt = if sm.sm_code() >= 89 {
+            DynamicCublasLt::open_system_or_env().ok().and_then(|lt| {
+                lt.create_handle().ok().map(|h| {
+                    eprintln!(
+                        "[tv-cuda-prefill] Native cuBLASLt FP8 E4M3 Tensor Core GEMM active: {} ({}, zero_dequant=true)",
+                        lt.loaded_path(),
+                        sm.sm_arch_tag()
+                    );
+                    (lt, h)
+                })
+            })
+        } else {
+            None
+        };
+
         let chunk = CUDA_PREFILL_MAX_CHUNK;
         let qkv_dim = q_dim + 2 * kv_dim;
         let max_k = hidden_dim.max(q_dim).max(ffn_dim);
+        let max_n = hidden_dim.max(qkv_dim).max(ffn_dim);
         let max_w_elems = (hidden_dim * qkv_dim)
             .max(q_dim * hidden_dim)
             .max(hidden_dim * ffn_dim);
@@ -96,6 +195,14 @@ impl CudaPrefillState {
             max_w_elems.saturating_mul(2)
         } else {
             256
+        };
+        let has_lt = cublaslt.is_some();
+        let fp8_x_bytes = if has_lt { chunk * max_k } else { 256 };
+        let fp8_y_raw_bytes = if has_lt { chunk * max_n * 4 } else { 256 };
+        let cublaslt_workspace_bytes = if has_lt {
+            CUBLASLT_FP8_WORKSPACE_BYTES
+        } else {
+            0
         };
         let sizes = [
             chunk * 4,
@@ -108,6 +215,11 @@ impl CudaPrefillState {
             chunk * ffn_dim * 4,
             chunk * max_k * 2,
             w_scratch_bytes,
+            fp8_x_bytes,
+            256,
+            256,
+            fp8_y_raw_bytes,
+            cublaslt_workspace_bytes.max(256),
         ];
         let mut ptrs = Vec::with_capacity(sizes.len());
         for &sz in &sizes {
@@ -118,6 +230,12 @@ impl CudaPrefillState {
                         for dp in ptrs {
                             let _ = driver.free_device_bytes(dp);
                         }
+                        if let Some((cb, h)) = cublas {
+                            cb.destroy_handle(h);
+                        }
+                        if let Some((lt, h)) = cublaslt {
+                            lt.destroy_handle(h);
+                        }
                         driver.unload_module(module);
                         return Err(e);
                     }
@@ -126,16 +244,27 @@ impl CudaPrefillState {
                     for dp in ptrs {
                         let _ = driver.free_device_bytes(dp);
                     }
+                    if let Some((cb, h)) = cublas {
+                        cb.destroy_handle(h);
+                    }
+                    if let Some((lt, h)) = cublaslt {
+                        lt.destroy_handle(h);
+                    }
                     driver.unload_module(module);
                     return Err(e);
                 }
             }
         }
+        // Initialize constant unit scale `1.0f` for cuBLASLt FP8 weight matrix A.
+        let one_f32_bytes = 1.0_f32.to_le_bytes();
+        driver.memcpy_htod_async(ptrs[12], &one_f32_bytes, stream)?;
         driver.synchronize_stream(stream)?;
         Ok(Self {
             module,
             funcs,
             cublas,
+            cublaslt,
+            fp8_plans: Mutex::new(HashMap::new()),
             d_tok_ids: ptrs[0],
             d_hidden: ptrs[1],
             d_normed: ptrs[2],
@@ -146,11 +275,25 @@ impl CudaPrefillState {
             d_up: ptrs[7],
             d_x_f16: ptrs[8],
             d_w_f16_scratch: ptrs[9],
+            d_x_fp8: ptrs[10],
+            d_fp8_x_scale: ptrs[11],
+            d_fp8_unit_scale: ptrs[12],
+            d_fp8_y_raw: ptrs[13],
+            d_cublaslt_workspace: ptrs[14],
+            cublaslt_workspace_bytes,
             allocations: ptrs,
         })
     }
 
     pub(crate) fn destroy(&mut self, driver: &DynamicCudaDriver) {
+        if let Some((lt, handle)) = self.cublaslt.take() {
+            if let Ok(mut guard) = self.fp8_plans.lock() {
+                for (_, plan) in guard.drain() {
+                    lt.destroy_fp8_plan(plan);
+                }
+            }
+            lt.destroy_handle(handle);
+        }
         if let Some((cb, handle)) = self.cublas.take() {
             cb.destroy_handle(handle);
         }
@@ -185,6 +328,11 @@ fn resolve_prefill_funcs(
         dequant_fp8_to_f16: driver.get_function(module, b"tv_cuda_dequant_fp8_to_f16\0")?,
         dequant_nvfp4_to_f16: driver.get_function(module, b"tv_cuda_dequant_nvfp4_to_f16\0")?,
         row_target_logprob_f32: driver.get_function(module, b"tv_cuda_row_target_logprob_f32\0")?,
+        fp8_amax_reduce_f32: driver.get_function(module, b"tv_cuda_fp8_amax_reduce_f32\0")?,
+        quantize_f32_to_fp8_e4m3_padded: driver
+            .get_function(module, b"tv_cuda_quantize_f32_to_fp8_e4m3_padded\0")?,
+        fp8_epilogue_scale_bias: driver
+            .get_function(module, b"tv_cuda_fp8_epilogue_scale_bias\0")?,
     })
 }
 
@@ -560,6 +708,136 @@ impl CudaResidentDecodeSession {
         let mut nu = n as u32;
         let mut has_b = u32::from(d_bias != 0);
         let mut add_r = u32::from(add_res);
+
+        // Native SM89+ cuBLASLt FP8 E4M3 x E4M3 Tensor Core prefill path (zero weight dequant).
+        if self.precision == CudaResidentPrecision::Fp8E4M3 {
+            let require_fp8_tc = require_fp8_tc_env();
+            let backend = select_fp8_prefill_backend(
+                self.sm,
+                pf.cublaslt.is_some(),
+                pf.cublas.is_some(),
+                require_fp8_tc,
+                n,
+                k,
+            )?;
+            if backend == Fp8PrefillBackend::CublasLtFp8Gemm
+                && let Some((ref lt, lt_handle)) = pf.cublaslt
+            {
+                let m_pad = m_len.next_multiple_of(CUBLASLT_FP8_ALIGNMENT);
+                let plan_res: CoreResult<bool> = (|| {
+                    let mut guard = pf.fp8_plans.lock().map_err(|_| {
+                        CoreError::InvalidLayout("cuBLASLt FP8 plan cache mutex poisoned")
+                    })?;
+                    let key = (m_pad, n, k);
+                    if let std::collections::hash_map::Entry::Vacant(slot) = guard.entry(key) {
+                        let plan = lt.create_fp8_plan(
+                            lt_handle,
+                            m_pad,
+                            n,
+                            k,
+                            pf.d_fp8_unit_scale,
+                            pf.d_fp8_x_scale,
+                            pf.cublaslt_workspace_bytes,
+                        )?;
+                        slot.insert(plan);
+                    }
+                    let plan = guard
+                        .get(&key)
+                        .ok_or(CoreError::InvalidLayout("cached cuBLASLt FP8 plan missing"))?;
+
+                    // 1. Dynamic per-tensor activation scale on GPU (zero host sync).
+                    let mut total_x = (m_len * k) as u32;
+                    let mut d_x_sc = pf.d_fp8_x_scale;
+                    let mut amax_p: [*mut c_void; 3] = [
+                        (&raw mut x).cast(),
+                        (&raw mut d_x_sc).cast(),
+                        (&raw mut total_x).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            pf.funcs.fp8_amax_reduce_f32,
+                            [1, 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut amax_p,
+                        )?;
+                    }
+
+                    // 2. Quantize FP32 activations -> FP8 E4M3FN with 16-row zero padding.
+                    let mut d_xfp8 = pf.d_x_fp8;
+                    let mut m_pad_u = m_pad as u32;
+                    let total_pad = (m_pad * k) as u32;
+                    let mut q_p: [*mut c_void; 6] = [
+                        (&raw mut x).cast(),
+                        (&raw mut d_x_sc).cast(),
+                        (&raw mut d_xfp8).cast(),
+                        (&raw mut mu).cast(),
+                        (&raw mut m_pad_u).cast(),
+                        (&raw mut ku).cast(),
+                    ];
+                    unsafe {
+                        self.driver.launch_kernel_raw(
+                            pf.funcs.quantize_f32_to_fp8_e4m3_padded,
+                            [total_pad.div_ceil(256), 1, 1],
+                            [256, 1, 1],
+                            0,
+                            self.stream,
+                            &mut q_p,
+                        )?;
+                    }
+
+                    // 3. Native cuBLASLt FP8 Tensor Core GEMM (W_fp8 directly, zero dequant).
+                    lt.execute_fp8_plan(
+                        lt_handle,
+                        plan,
+                        w.primary,
+                        pf.d_x_fp8,
+                        pf.d_fp8_y_raw,
+                        pf.d_cublaslt_workspace,
+                        pf.cublaslt_workspace_bytes,
+                        self.stream,
+                    )?;
+                    Ok(plan.output_dtype.is_f16())
+                })();
+
+                match plan_res {
+                    Ok(raw_is_f16) => {
+                        // 4. Fused per-row weight scale + bias + residual epilogue on rows 0..m_len.
+                        let mut d_raw = pf.d_fp8_y_raw;
+                        let mut w_sc = w.aux;
+                        let mut raw_f16_u = u32::from(raw_is_f16);
+                        let total_y = (m_len * n) as u32;
+                        let mut ep_p: [*mut c_void; 9] = [
+                            (&raw mut d_raw).cast(),
+                            (&raw mut w_sc).cast(),
+                            (&raw mut b).cast(),
+                            (&raw mut y).cast(),
+                            (&raw mut mu).cast(),
+                            (&raw mut nu).cast(),
+                            (&raw mut has_b).cast(),
+                            (&raw mut add_r).cast(),
+                            (&raw mut raw_f16_u).cast(),
+                        ];
+                        unsafe {
+                            self.driver.launch_kernel_raw(
+                                pf.funcs.fp8_epilogue_scale_bias,
+                                [total_y.div_ceil(256), 1, 1],
+                                [256, 1, 1],
+                                0,
+                                self.stream,
+                                &mut ep_p,
+                            )?;
+                        }
+                        return Ok(());
+                    }
+                    Err(e) if require_fp8_tc => return Err(e),
+                    Err(_) => {
+                        // Non-strict mode: allow controlled fallback below if driver rejected shape.
+                    }
+                }
+            }
+        }
 
         // Fast Tensor Core path via runtime-loaded cuBLAS (`cublasGemmEx` FP16xFP16->FP32).
         if let Some((ref cb, cb_handle)) = pf.cublas {
@@ -1056,10 +1334,15 @@ impl CudaResidentDecodeSession {
 
 #[cfg(test)]
 mod tests {
+    use super::{Fp8PrefillBackend, select_fp8_prefill_backend};
     use crate::cuda_resident_prefill_src::CUDA_RESIDENT_PREFILL_SM70_SOURCE;
+    use crate::cuda_resident_quant::{
+        f32_to_fp8_e4m3, fp8_e4m3_to_f32, pack_f32_transposed_to_fp8_e4m3,
+    };
+    use tensvode_cuda_device::SmVersion;
 
     #[test]
-    fn sm70_batched_prefill_source_is_header_free_and_declares_all_eight_kernels() {
+    fn sm70_batched_prefill_source_is_header_free_and_declares_all_kernels() {
         assert!(!CUDA_RESIDENT_PREFILL_SM70_SOURCE.contains("#include"));
         assert!(!CUDA_RESIDENT_PREFILL_SM70_SOURCE.contains("cp.async"));
         for sym in [
@@ -1072,11 +1355,154 @@ mod tests {
             "tv_cuda_rope_kv_write_batch_f16",
             "tv_cuda_gqa_prefill_causal_f16",
             "tv_cuda_row_target_logprob_f32",
+            "tv_cuda_fp8_amax_reduce_f32",
+            "tv_cuda_quantize_f32_to_fp8_e4m3_padded",
+            "tv_cuda_fp8_epilogue_scale_bias",
         ] {
             assert!(
                 CUDA_RESIDENT_PREFILL_SM70_SOURCE.contains(sym),
                 "missing prefill kernel symbol {sym}"
             );
         }
+    }
+
+    #[test]
+    fn fp8_prefill_dispatch_selects_cublaslt_on_sm89_plus_and_fails_closed_when_strict() {
+        // SM89 Ada, SM90 Hopper, SM100 Blackwell with cuBLASLt + 16-aligned dims -> native FP8 TC.
+        for sm in [
+            SmVersion::ADA_SM89,
+            SmVersion::HOPPER_SM90,
+            SmVersion::BLACKWELL_SM100,
+        ] {
+            assert_eq!(
+                select_fp8_prefill_backend(sm, true, true, true, 2048, 11008),
+                Ok(Fp8PrefillBackend::CublasLtFp8Gemm)
+            );
+        }
+
+        // Strict TV_CUDA_REQUIRE_FP8_TC=1 MUST fail closed on pre-SM89, missing libcublasLt, or unaligned dims.
+        assert!(
+            select_fp8_prefill_backend(SmVersion::AMPERE_SM80, true, true, true, 2048, 2048)
+                .is_err()
+        );
+        assert!(
+            select_fp8_prefill_backend(SmVersion::HOPPER_SM90, false, true, true, 2048, 2048)
+                .is_err()
+        );
+        assert!(
+            select_fp8_prefill_backend(SmVersion::HOPPER_SM90, true, true, true, 2050, 2048)
+                .is_err()
+        );
+        assert!(
+            select_fp8_prefill_backend(SmVersion::HOPPER_SM90, true, true, true, 2048, 2050)
+                .is_err()
+        );
+
+        // Non-strict fallback ladder on older GPUs or hosts without libcublasLt.
+        assert_eq!(
+            select_fp8_prefill_backend(SmVersion::AMPERE_SM80, false, true, false, 2048, 2048),
+            Ok(Fp8PrefillBackend::DequantToFp16Cublas)
+        );
+        assert_eq!(
+            select_fp8_prefill_backend(SmVersion::HOPPER_SM90, false, false, false, 2048, 2048),
+            Ok(Fp8PrefillBackend::TiledFp8Kernel)
+        );
+    }
+
+    #[test]
+    fn cublaslt_fp8_prefill_math_with_per_row_weight_scale_and_16row_padding_matches_fp32() {
+        // Exact host reference of the 4-stage GPU pipeline:
+        // 1) dynamic per-tensor activation scale x_scale = amax(X) / 448
+        // 2) padded FP8 activation quantization X[m_len, k] -> X_fp8[m_pad, k] (rows m_len..m_pad = 0)
+        // 3) native FP8 GEMM RawY[m, n] = (sum_k W_fp8[n, k] * X_fp8[m, k]) * 1.0 * x_scale
+        // 4) fused epilogue Y[m, n] = (add_res ? Y_prev : 0) + RawY[m, n] * W_scales[n] + Bias[n]
+        let (m_len, n, k) = (7_usize, 32_usize, 64_usize);
+        let m_pad = m_len.next_multiple_of(16);
+        assert_eq!(m_pad, 16);
+
+        let mut x = vec![0.0_f32; m_len * k];
+        for (idx, slot) in x.iter_mut().enumerate() {
+            *slot = (((idx * 37) % 101) as f32 - 50.0) * 0.03;
+        }
+        let mut w_in_out = vec![0.0_f32; k * n];
+        for r in 0..k {
+            for c in 0..n {
+                // Deliberately vary per-channel magnitude by 10x to verify per-row scale preservation.
+                let channel_gain = 0.2 + 0.1 * (c % 10) as f32;
+                w_in_out[r * n + c] =
+                    ((((r * 19 + c * 11) % 89) as f32 - 44.0) * 0.015) * channel_gain;
+            }
+        }
+        let bias: Vec<f32> = (0..n).map(|c| (c as f32 - 16.0) * 0.01).collect();
+        let residual: Vec<f32> = (0..m_len * n)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.02)
+            .collect();
+
+        // Exact FP32 reference: Y_ref[m, n] = residual[m, n] + sum_k X[m, k] * W[k, n] + bias[n].
+        let mut y_ref = residual.clone();
+        for m in 0..m_len {
+            for col in 0..n {
+                let mut acc = bias[col];
+                for kk in 0..k {
+                    acc += x[m * k + kk] * w_in_out[kk * n + col];
+                }
+                y_ref[m * n + col] += acc;
+            }
+        }
+
+        // Pack FP8 weights [n, k] + per-row scales [n].
+        let (w_fp8, w_scale_bytes) = pack_f32_transposed_to_fp8_e4m3(&w_in_out, k, n);
+        let w_scales: Vec<f32> = w_scale_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        // Stage 1 + 2: dynamic activation quantization with 16-row padding.
+        let amax_x = x.iter().copied().map(f32::abs).fold(0.0_f32, f32::max);
+        let x_scale = if amax_x > 0.0 { amax_x / 448.0 } else { 1.0 };
+        let inv_x_scale = 1.0 / x_scale;
+        let mut x_fp8 = vec![0_u8; m_pad * k];
+        for i in 0..m_len * k {
+            x_fp8[i] = f32_to_fp8_e4m3(x[i] * inv_x_scale);
+        }
+
+        // Stage 3: cuBLASLt FP8 GEMM with a_scale=1.0, b_scale=x_scale.
+        let mut raw_y = vec![0.0_f32; m_pad * n];
+        for m in 0..m_pad {
+            for col in 0..n {
+                let mut acc = 0.0_f32;
+                for kk in 0..k {
+                    acc +=
+                        fp8_e4m3_to_f32(w_fp8[col * k + kk]) * fp8_e4m3_to_f32(x_fp8[m * k + kk]);
+                }
+                raw_y[m * n + col] = acc * x_scale;
+            }
+        }
+        // Padded rows m_len..m_pad must produce exact zeros.
+        assert!(raw_y[m_len * n..].iter().all(|&v| v == 0.0));
+
+        // Stage 4: fused epilogue strictly on rows 0..m_len.
+        let mut y_fp8 = residual;
+        for m in 0..m_len {
+            for col in 0..n {
+                let idx = m * n + col;
+                y_fp8[idx] += raw_y[idx] * w_scales[col] + bias[col];
+            }
+        }
+
+        let mut dot = 0.0_f64;
+        let mut n_ref = 0.0_f64;
+        let mut n_fp8 = 0.0_f64;
+        for (&r, &q) in y_ref.iter().zip(y_fp8.iter()) {
+            assert!(q.is_finite());
+            dot += f64::from(r) * f64::from(q);
+            n_ref += f64::from(r) * f64::from(r);
+            n_fp8 += f64::from(q) * f64::from(q);
+        }
+        let cos_sim = dot / (n_ref.sqrt() * n_fp8.sqrt());
+        assert!(
+            cos_sim > 0.997,
+            "cuBLASLt FP8 prefill cosine similarity {cos_sim:.6} below 0.997 floor"
+        );
     }
 }
