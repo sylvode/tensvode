@@ -1,0 +1,11 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D09",
+  "spec": "spec/math/D09.json",
+  "production_symbols": [
+    "engine/engine-builder/src/ds41_attend.rs::OnlineSoftmaxChunkSummary",
+    "engine/engine-builder/src/ds41_attend.rs::online_softmax_sparse_attn_head"
+  ],
+  "oracle": "tests/math/D09/verify_d09.py",
+  "cases": "tests/math/D09/D09-cases.json"
+}

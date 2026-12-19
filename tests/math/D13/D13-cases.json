@@ -1,0 +1,22 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D13",
+  "cases": [
+    {
+      "id": "same_page_id_reuse_generation_aba_reject",
+      "total_pages": 2,
+      "page_tokens_cap": 4
+    },
+    {
+      "id": "cow_fork_private_tail_non_shareable",
+      "copy_tokens": 2,
+      "valid_tokens": 3
+    },
+    {
+      "id": "restore_len_le_prompt_len_minus_1",
+      "prompt_len": 5,
+      "matched_len": 5,
+      "expected_restored": 4
+    }
+  ]
+}

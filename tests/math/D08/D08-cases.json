@@ -1,0 +1,26 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D08",
+  "cases": [
+    {
+      "id": "penalty_per_occurrence_vs_unique",
+      "history": [0, 0],
+      "logits": [4.0, 1.5],
+      "repetition_penalty": 2.0,
+      "expected_greedy_per_occurrence": 1,
+      "expected_greedy_unique": 0
+    },
+    {
+      "id": "equal_256_candidates_cap_check",
+      "num_candidates": 256,
+      "uncapped_expected_support": 256,
+      "cap_128_expected_support": 128
+    },
+    {
+      "id": "empty_legal_mask_rejected",
+      "logits": [1.0, 2.0, 3.0],
+      "legal_mask": [false, false, false],
+      "expect_error": true
+    }
+  ]
+}

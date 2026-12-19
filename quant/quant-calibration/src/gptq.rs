@@ -61,6 +61,27 @@ impl GptqConfig {
     }
 }
 
+/// Normalization and PSD provenance metadata for pre-aggregated Hessians (`D05A`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HessianProvenance {
+    pub normalization_mode: String,
+    pub sample_count: usize,
+    pub psd_basis: String,
+    pub source_tag: String,
+}
+
+/// Decomposed GPTQ loss and encoding diagnostics separating pre-damping activation error,
+/// damping penalty `lambda * ||W - Q||_F^2`, saturation rate, and actual encoded byte count (`D05A`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GptqFitDiagnostics {
+    pub pre_damping_activation_loss: f64,
+    pub damping_penalty: f64,
+    pub total_damped_loss: f64,
+    pub saturation_rate: f64,
+    pub encoded_bytes: usize,
+    pub provenance: HessianProvenance,
+}
+
 /// Verified result of deterministic Cholesky GPTQ block quantization (`gptq.fit_block.v1`, `Q54`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct GptqFitResult {
@@ -699,4 +720,118 @@ fn gptq_fit_with_damped_hessian(
         damping_lambda,
         fit_recipe_digest,
     })
+}
+
+impl GptqFitResult {
+    /// Computes separated pre-damping activation loss, damping penalty `lambda * ||W - Q||_F^2`,
+    /// quantization saturation rate, and exact encoded payload bytes (`D05A`).
+    pub fn compute_diagnostics(
+        &self,
+        original_weights: &[f32],
+        raw_hessian: &[f64],
+        num_samples: usize,
+        cfg: &GptqConfig,
+        source_tag: &str,
+    ) -> CoreResult<GptqFitDiagnostics> {
+        let max_q = cfg.validate()? as f64;
+        let pre_damping = explicit_quadratic_loss_tr(
+            original_weights,
+            &self.quantized_w,
+            raw_hessian,
+            self.rows,
+            self.cols,
+        )?;
+        let mut frob_sq = 0.0_f64;
+        for (&w, &q) in original_weights.iter().zip(self.quantized_w.iter()) {
+            let d = f64::from(w) - f64::from(q);
+            frob_sq += d * d;
+        }
+        let damping_penalty = self.damping_lambda * frob_sq;
+        let encoded_bytes = match &self.encoded_matrix {
+            QuantWeightMatrix::SymInt {
+                scales_f16_le,
+                packed_codes,
+                ..
+            } => scales_f16_le.len() + packed_codes.len(),
+            _ => 0,
+        };
+        let mut saturated = 0_usize;
+        let groups_per_row =
+            checked_groups_per_row(self.cols as u64, cfg.group_size as u64)? as usize;
+        if let QuantWeightMatrix::SymInt { scales_f16_le, .. } = &self.encoded_matrix {
+            for r in 0..self.rows {
+                for c in 0..self.cols {
+                    let g = c / cfg.group_size;
+                    let s_off = (r * groups_per_row + g) * 2;
+                    let s_bits =
+                        u16::from_le_bytes([scales_f16_le[s_off], scales_f16_le[s_off + 1]]);
+                    let s = f64::from(crate::fp16::f16_to_f32(s_bits));
+                    if s > 0.0
+                        && (f64::from(self.quantized_w[r * self.cols + c]).abs() / s)
+                            >= max_q - 1e-3
+                    {
+                        saturated += 1;
+                    }
+                }
+            }
+        }
+        let total = (self.rows * self.cols).max(1) as f64;
+        Ok(GptqFitDiagnostics {
+            pre_damping_activation_loss: pre_damping,
+            damping_penalty,
+            total_damped_loss: pre_damping + damping_penalty,
+            saturation_rate: (saturated as f64) / total,
+            encoded_bytes,
+            provenance: HessianProvenance {
+                normalization_mode: "mean_1_over_n".to_string(),
+                sample_count: num_samples,
+                psd_basis: "gram_xtx_plus_lambda_i_cholesky".to_string(),
+                source_tag: source_tag.to_string(),
+            },
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod d05_tests {
+    use super::*;
+
+    #[test]
+    fn d05_gptq_separates_pre_damping_loss_and_damping_penalty_and_rejects_undamped_singular() {
+        let cancel = CancelToken::new();
+        // Repeated-column activation matrix X -> singular raw Hessian H_raw (rank 1).
+        let x = [1.0_f32, 1.0, 2.0, 2.0, -1.5, -1.5];
+        let w = [0.7_f32, -0.4, 0.25, 0.9];
+        let cfg_undamped = GptqConfig {
+            bits: 4,
+            group_size: 2,
+            block_size: 2,
+            damp_ratio: 0.0,
+        };
+        assert!(
+            gptq_fit_block(&w, 2, 2, &x, 3, &cfg_undamped, &cancel).is_err(),
+            "undamped singular Hessian must be rejected (no silent RTN fallback)"
+        );
+
+        let cfg_damped = GptqConfig {
+            bits: 4,
+            group_size: 2,
+            block_size: 2,
+            damp_ratio: 0.05,
+        };
+        let fit = gptq_fit_block(&w, 2, 2, &x, 3, &cfg_damped, &cancel).unwrap();
+        let (h_raw, _) = compute_damped_hessian(&x, 3, 2, 0.0, &cancel).unwrap();
+        let diag = fit
+            .compute_diagnostics(&w, &h_raw, 3, &cfg_damped, "unit_calib")
+            .unwrap();
+        assert!(
+            (diag.total_damped_loss - fit.explicit_loss_tr).abs() < 1e-9,
+            "pre_damping + damping_penalty must equal explicit_loss_tr"
+        );
+        assert!(diag.damping_penalty >= 0.0);
+        assert!(diag.encoded_bytes > 0);
+        // Zero samples MUST fail closed.
+        assert!(gptq_fit_block(&w, 2, 2, &[], 0, &cfg_damped, &cancel).is_err());
+    }
 }

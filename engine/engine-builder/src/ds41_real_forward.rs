@@ -40,6 +40,10 @@ pub(crate) use math_kernels::{
     linear_batch_group_vecs, linear_batch_vecs, linear_vec, precompute_rope_sincos, rms_norm_bf16,
     sample_logits_deterministic,
 };
+pub use moe_dispatch::{
+    ExpertSlotStatus, MoeExpertAvailabilityPolicy, MoeRoutingDecision,
+    select_routed_experts_checked,
+};
 pub use session_kv::{
     Ds41SessionFullSnapshot, Ds41SessionRollback, Ds41SessionState, Ds41TurnRollback,
 };

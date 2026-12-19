@@ -1,0 +1,34 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D12",
+  "cases": [
+    {
+      "id": "configured_3_available_2_strict_vs_shrink",
+      "raw_logits": [1.0, 5.0, 1.0],
+      "statuses": ["available", "planned_pruned", "available"],
+      "configured_top_k": 3,
+      "expect_strict_error": true,
+      "expect_shrink_ids": [0, 2]
+    },
+    {
+      "id": "single_available_weight_unnormalized",
+      "raw_logits": [0.0, 0.0, 0.0],
+      "statuses": ["planned_pruned", "available", "planned_pruned"],
+      "configured_top_k": 2,
+      "routed_scaling_factor": 2.0,
+      "expected_weight": 1.0
+    },
+    {
+      "id": "unexpected_missing_scale_rejected",
+      "statuses": ["available", "unexpected_missing", "available"],
+      "expect_error": true
+    },
+    {
+      "id": "last_slot_tie_break_by_lowest_id",
+      "raw_logits": [0.0, 0.0, 0.0, 0.0],
+      "bias": [0.0, 0.5, 0.5, 0.5],
+      "configured_top_k": 2,
+      "expected_ids": [1, 2]
+    }
+  ]
+}

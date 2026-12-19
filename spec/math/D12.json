@@ -1,0 +1,23 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D12",
+  "op": "moe.select_routed_experts",
+  "version": "v1",
+  "primary_source": "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs",
+  "symbols": [
+    "MoeExpertAvailabilityPolicy",
+    "ExpertSlotStatus",
+    "MoeRoutingDecision",
+    "select_routed_experts_checked",
+    "Ds41RealEngine::forward_moe_token",
+    "Ds41RealEngine::forward_moe_batch"
+  ],
+  "invariants": [
+    "strict_fixed_width_rejects_available_lt_configured_top_k",
+    "allow_planned_shrink_uses_min_configured_available_and_rejects_zero",
+    "unexpected_missing_tensor_is_rejected_and_never_silently_pruned",
+    "deterministic_tie_break_by_lowest_expert_id",
+    "bias_used_strictly_for_ranking_never_contaminating_unbiased_weights",
+    "single_token_and_batch_dispatch_share_identical_routing_selector"
+  ]
+}

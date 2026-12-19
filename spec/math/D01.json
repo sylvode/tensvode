@@ -1,0 +1,21 @@
+{
+  "schema": "tv-math-spec/v1",
+  "direction": "D01",
+  "title": "Discrete math and strided address mapping",
+  "op_id": "core.shape.dense_view_validate.v1",
+  "version": "1.0.0",
+  "policy": "stride_dominance_conservative_write",
+  "primary_crate": "tensvode-core-shape",
+  "primary_file": "core/core-shape/src/lib.rs",
+  "symbols": ["DenseViewSpec::validate", "DenseViewSpec::validate_with_overlap_status", "DenseViewSpec::check_stride_dominance", "DenseViewSpec::check_stride_dominance_checked", "WriteOverlapStatus"],
+  "invariants": {
+    "max_rank": 6,
+    "rank_parity_required": true,
+    "natural_alignment_checked_even_on_empty": true,
+    "signed_reachability_precision": "i128",
+    "write_overlap_states": ["ProvenDisjoint", "ConfirmedOverlap", "UnprovenConservativeReject"],
+    "false_accepts_allowed": 0
+  },
+  "oracle_script": "tests/math/D01/verify_d01.py",
+  "cases_file": "tests/math/D01/D01-cases.json"
+}

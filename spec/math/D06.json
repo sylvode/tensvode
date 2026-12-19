@@ -1,0 +1,24 @@
+{
+  "schema": "tv-math-spec/v1",
+  "direction": "D06",
+  "title": "Numerical linear algebra and multi-start low-rank SVD approximation",
+  "op_id": "quant.recovery.correction_fit.v1",
+  "version": "1.0.0",
+  "policy": "jacobi_small_and_multistart_deflated_power_large",
+  "primary_crate": "tensvode-quant-recovery",
+  "primary_file": "quant/quant-recovery/src/correction.rs",
+  "symbols": [
+    "correction_fit_svd_or_power_iter",
+    "correction_fit_with_diagnostics",
+    "CorrectionSolverDiagnostics",
+    "LowRankCorrection::evaluate_residual"
+  ],
+  "invariants": {
+    "orthogonal_column_127_128_129_rank1_residual_is_2": true,
+    "zero_matrix_residual_is_0": true,
+    "non_positive_hessian_weights_rejected": true,
+    "deterministic_multistart_seeds": ["max_norm_row", "max_energy_col_basis", "rademacher_mix"]
+  },
+  "oracle_script": "tests/math/D06/verify_d06.py",
+  "cases_file": "tests/math/D06/D06-cases.json"
+}

@@ -1,0 +1,15 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D13",
+  "spec": "spec/math/D13.json",
+  "production_symbols": [
+    "kv-cache/kv-arena/src/lib.rs::PageHandle",
+    "kv-cache/kv-arena/src/lib.rs::KvPageArena::allocate_zeroed_handle",
+    "kv-cache/kv-arena/src/lib.rs::KvPageArena::cow_fork_to_private_checked",
+    "kv-cache/kv-arena/src/lib.rs::KvPageArena::free_and_zeroize_checked",
+    "kv-cache/kv-arena/src/lib.rs::KvPageArena::assert_publishable_prefix_page",
+    "kv-cache/kv-arena/src/lib.rs::checked_restore_prefix_len"
+  ],
+  "oracle": "tests/math/D13/verify_d13.py",
+  "cases": "tests/math/D13/D13-cases.json"
+}

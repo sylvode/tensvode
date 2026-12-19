@@ -1,0 +1,23 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D10",
+  "op": "rope.rotate_and_config_digest",
+  "version": "v1",
+  "primary_source": "model/model-rope/src/lib.rs",
+  "symbols": [
+    "RopeScalingConfig",
+    "rope_config_digest_64",
+    "build_rope_inv_freqs",
+    "apply_partial_rope_with_positions",
+    "apply_rope_for_ragged_batch",
+    "apply_scaled_rope_with_positions"
+  ],
+  "invariants": [
+    "unit_amplitude_rotation_preserves_l2_norm",
+    "inner_product_depends_only_on_relative_position_for_matching_frequencies",
+    "unrotated_channels_preserved_bit_for_bit",
+    "non_finite_rope_parameters_rejected_fail_closed",
+    "ragged_batch_position_addition_uses_checked_arithmetic_no_wraparound",
+    "rope_config_digest_64_changes_on_any_scaling_or_theta_change"
+  ]
+}

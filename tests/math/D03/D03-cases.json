@@ -1,0 +1,10 @@
+{
+  "schema": "tv-math-cases/v1",
+  "direction": "D03",
+  "cases": [
+    {"id": "strong_cancellation", "a": [16777216.0, 1.0, -16777216.0, 0.25], "b": [1.0, 1.0, 1.0, 1.0]},
+    {"id": "column_permutation_a", "a": [0.125, -3.5, 2.25, 0.0625, -1.75], "b": [4.0, 0.5, -2.0, 8.0, 1.5]},
+    {"id": "non_multiple_tail_17", "len": 17},
+    {"id": "long_reduction_1024", "len": 1024}
+  ]
+}

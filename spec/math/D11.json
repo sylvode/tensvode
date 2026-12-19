@@ -1,0 +1,23 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D11",
+  "op": "recurrent.staged_transition_and_gain_diag",
+  "version": "v1",
+  "primary_source": "model/model-recurrent/src/lib.rs",
+  "symbols": [
+    "LinearRecurrentLayer::forward_staged",
+    "GatedDeltaNetLayer::forward_step",
+    "GatedDeltaNetLayer::forward_staged_trajectory",
+    "RecurrentCheckpointRecord",
+    "FiniteStepGainPoint",
+    "RecurrentStabilityDiagnostic",
+    "diagnose_linear_step_gain"
+  ],
+  "invariants": [
+    "staged_evaluation_never_mutates_initial_state",
+    "rollback_to_accepted_slot_reproduces_bit_exact_conv_pos_and_continuation",
+    "non_finite_input_or_overflow_aborts_atomically_before_state_commit",
+    "non_normal_matrix_transient_gain_amplification_is_explicitly_reported",
+    "horizons_beyond_calibrated_max_steps_are_marked_unverified"
+  ]
+}

@@ -1,0 +1,13 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D12",
+  "spec": "spec/math/D12.json",
+  "production_symbols": [
+    "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::MoeExpertAvailabilityPolicy",
+    "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::ExpertSlotStatus",
+    "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::MoeRoutingDecision",
+    "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::select_routed_experts_checked"
+  ],
+  "oracle": "tests/math/D12/verify_d12.py",
+  "cases": "tests/math/D12/D12-cases.json"
+}

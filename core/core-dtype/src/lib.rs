@@ -398,6 +398,112 @@ pub fn f32_to_fp4_e2m1_rne(val: f32) -> Option<u8> {
     Some(sign | mag)
 }
 
+/// Registered float encoding kind separating numeric value codecs from power-of-two scale codecs (`D02A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatEncodingKind {
+    Value,
+    ScaleExponentCeilPow2,
+}
+
+/// Overflow semantics registered per low-bit float encoding (`D02A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FloatOverflowPolicy {
+    SaturateFiniteMax,
+    ProduceNan,
+    ProduceInfinity,
+    RejectOutOfRange,
+}
+
+/// Complete mathematical specification descriptor for a low-bit float or scale format (`D02A`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LowBitFormatRule {
+    pub format_id: &'static str,
+    pub bit_width: u8,
+    pub kind: FloatEncodingKind,
+    pub exponent_bits: u8,
+    pub mantissa_bits: u8,
+    pub exponent_bias: i16,
+    pub has_signed_zero: bool,
+    pub has_infinity: bool,
+    pub preserves_subnormals: bool,
+    pub max_finite: f32,
+    pub default_overflow: FloatOverflowPolicy,
+}
+
+/// Canonical format rules for FP4 E2M1, FP8 E4M3FN, FP8 E5M2, and UE8M0 (`D02A`).
+pub const LOW_BIT_FORMAT_RULES: [LowBitFormatRule; 4] = [
+    LowBitFormatRule {
+        format_id: "fp4_e2m1",
+        bit_width: 4,
+        kind: FloatEncodingKind::Value,
+        exponent_bits: 2,
+        mantissa_bits: 1,
+        exponent_bias: 1,
+        has_signed_zero: true,
+        has_infinity: false,
+        preserves_subnormals: true,
+        max_finite: 6.0,
+        default_overflow: FloatOverflowPolicy::SaturateFiniteMax,
+    },
+    LowBitFormatRule {
+        format_id: "fp8_e4m3fn",
+        bit_width: 8,
+        kind: FloatEncodingKind::Value,
+        exponent_bits: 4,
+        mantissa_bits: 3,
+        exponent_bias: 7,
+        has_signed_zero: true,
+        has_infinity: false,
+        preserves_subnormals: true,
+        max_finite: 448.0,
+        default_overflow: FloatOverflowPolicy::SaturateFiniteMax,
+    },
+    LowBitFormatRule {
+        format_id: "fp8_e5m2",
+        bit_width: 8,
+        kind: FloatEncodingKind::Value,
+        exponent_bits: 5,
+        mantissa_bits: 2,
+        exponent_bias: 15,
+        has_signed_zero: true,
+        has_infinity: true,
+        preserves_subnormals: true,
+        max_finite: 57_344.0,
+        default_overflow: FloatOverflowPolicy::ProduceInfinity,
+    },
+    LowBitFormatRule {
+        format_id: "ue8m0_scale",
+        bit_width: 8,
+        kind: FloatEncodingKind::ScaleExponentCeilPow2,
+        exponent_bits: 8,
+        mantissa_bits: 0,
+        exponent_bias: 127,
+        has_signed_zero: false,
+        has_infinity: false,
+        preserves_subnormals: false,
+        max_finite: f32::from_bits(254_u32 << 23),
+        default_overflow: FloatOverflowPolicy::RejectOutOfRange,
+    },
+];
+
+/// Strict-policy FP8 E4M3FN encoder rejecting non-finite inputs when `strict_finite` is `true` (`D02A`).
+#[must_use]
+pub fn f32_to_fp8_e4m3_checked(val: f32, saturate: bool, strict_finite: bool) -> Option<u8> {
+    if strict_finite && !val.is_finite() {
+        return None;
+    }
+    Some(f32_to_fp8_e4m3_rne(val, saturate))
+}
+
+/// Strict-policy FP8 E5M2 encoder rejecting non-finite inputs when `strict_finite` is `true` (`D02A`).
+#[must_use]
+pub fn f32_to_fp8_e5m2_checked(val: f32, strict_finite: bool) -> Option<u8> {
+    if strict_finite && !val.is_finite() {
+        return None;
+    }
+    Some(f32_to_fp8_e5m2(val))
+}
+
 /// Block quantization layouts (standard wire geometry: `Q40 = 18 B`, `Q80 = 34 B` with FP16 scales).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum QuantFormat {

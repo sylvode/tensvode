@@ -1,0 +1,24 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D10",
+  "cases": [
+    {
+      "id": "unit_amplitude_norm_and_relative_dot",
+      "head_dim": 16,
+      "rotary_dim": 8,
+      "base_theta": 500000.0,
+      "positions": [0, 15, 16, 1048575]
+    },
+    {
+      "id": "ragged_position_u32_overflow_rejected",
+      "base_pos": 4294967295,
+      "seq_len": 2,
+      "expect_error": true
+    },
+    {
+      "id": "yarn_scaling_norm_tracks_mscale",
+      "scale": 8.0,
+      "expected_mscale_gt_1": true
+    }
+  ]
+}

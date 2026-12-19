@@ -1,0 +1,28 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D11",
+  "cases": [
+    {
+      "id": "non_normal_jordan_transient_amplification",
+      "matrix": [[0.9, 5.0], [0.0, 0.9]],
+      "horizons": [1, 2, 4, 8, 16],
+      "calibrated_max_steps": 8,
+      "expect_amplification": true,
+      "expect_unverified_beyond_8": true
+    },
+    {
+      "id": "non_normal_unit_row_norm_transient_amplification",
+      "matrix": [[0.8, 0.6], [0.0, 0.8]],
+      "horizons": [1, 2, 4, 8, 16],
+      "calibrated_max_steps": 16,
+      "expect_row_l2_le_1": true,
+      "expect_amplification": true
+    },
+    {
+      "id": "conv_ring_wrap_and_rollback_invariance",
+      "conv_kernel_dim": 3,
+      "draft_len": 5,
+      "accept_slot": 2
+    }
+  ]
+}

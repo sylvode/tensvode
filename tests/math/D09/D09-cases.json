@@ -1,0 +1,26 @@
+{
+  "schema": "tv.math.cases.v1",
+  "direction": "D09",
+  "cases": [
+    {
+      "id": "empty_visible_with_finite_sink_returns_zero",
+      "head_dim": 4,
+      "attn_sink": 0.5,
+      "expected_output": [0.0, 0.0, 0.0, 0.0]
+    },
+    {
+      "id": "chunk_split_and_permutation_invariance",
+      "head_dim": 4,
+      "attn_sink": 1.25,
+      "max_abs_err": 1e-6
+    },
+    {
+      "id": "duplicate_sink_negative_control",
+      "must_diverge_by_gt": 1e-3
+    },
+    {
+      "id": "non_finite_kv_row_rejected",
+      "expect_error": true
+    }
+  ]
+}

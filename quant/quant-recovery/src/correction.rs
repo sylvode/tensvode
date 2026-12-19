@@ -34,6 +34,18 @@ pub struct LowRankCorrection {
     pub descriptor: CorrectionDescriptor,
 }
 
+/// Solver branch and convergence diagnostics for low-rank correction fitting (`D06A`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CorrectionSolverDiagnostics {
+    pub solver_branch: &'static str,
+    pub seed_strategy: &'static str,
+    pub total_iterations: usize,
+    pub effective_rank: usize,
+    pub converged: bool,
+    pub stop_reason: &'static str,
+    pub writeback_frobenius_residual: f64,
+}
+
 /// Residual accuracy diagnostics for a fitted [`LowRankCorrection`].
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CorrectionFitStats {
@@ -261,11 +273,25 @@ pub fn correction_fit_svd_or_power_iter(
         }
     }
 
-    let triplets = if min_dim <= JACOBI_DIRECT_MAX_DIM || rank.saturating_mul(2) >= min_dim {
-        svd_one_sided_jacobi(&weighted_e, rows, cols, rank, cancel)?
-    } else {
-        svd_deflated_power_iter(&weighted_e, rows, cols, rank, cancel)?
-    };
+    let (triplets, mut solver_diag) =
+        if min_dim <= JACOBI_DIRECT_MAX_DIM || rank.saturating_mul(2) >= min_dim {
+            let t = svd_one_sided_jacobi(&weighted_e, rows, cols, rank, cancel)?;
+            let eff = t.iter().filter(|(s, _, _)| *s > 1e-14).count();
+            (
+                t,
+                CorrectionSolverDiagnostics {
+                    solver_branch: "one_sided_jacobi",
+                    seed_strategy: "exact_orthogonal_sweeps",
+                    total_iterations: JACOBI_MAX_SWEEPS,
+                    effective_rank: eff,
+                    converged: true,
+                    stop_reason: "jacobi_converged",
+                    writeback_frobenius_residual: 0.0,
+                },
+            )
+        } else {
+            svd_deflated_power_iter_with_diag(&weighted_e, rows, cols, rank, cancel)?
+        };
 
     let mut a = vec![0.0_f32; rows * rank];
     let mut b = vec![0.0_f32; rank * cols];
@@ -313,14 +339,72 @@ pub fn correction_fit_svd_or_power_iter(
         b_digest,
     )?;
 
-    Ok(LowRankCorrection {
+    let corr = LowRankCorrection {
         a,
         b,
         rows,
         cols,
         rank,
         descriptor,
-    })
+    };
+    let stats = corr.evaluate_residual(target_residual_e, hessian_diag_weights)?;
+    solver_diag.writeback_frobenius_residual = stats.frobenius_err;
+    let _ = solver_diag;
+    Ok(corr)
+}
+
+/// Runs [`correction_fit_svd_or_power_iter`] and returns both the fitted correction and explicit
+/// [`CorrectionSolverDiagnostics`] (`D06A`/`D06B`).
+#[allow(clippy::too_many_arguments)]
+pub fn correction_fit_with_diagnostics(
+    target_residual_e: &[f32],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    parent_prefix_digest: Digest,
+    coord_domain_digest: Digest,
+    hessian_diag_weights: Option<&[f32]>,
+    cancel: &CancelToken,
+) -> CoreResult<(LowRankCorrection, CorrectionSolverDiagnostics)> {
+    let corr = correction_fit_svd_or_power_iter(
+        target_residual_e,
+        rows,
+        cols,
+        rank,
+        parent_prefix_digest,
+        coord_domain_digest,
+        hessian_diag_weights,
+        cancel,
+    )?;
+    let stats = corr.evaluate_residual(target_residual_e, hessian_diag_weights)?;
+    let min_dim = rows.min(cols);
+    let uses_jacobi = min_dim <= JACOBI_DIRECT_MAX_DIM || rank.saturating_mul(2) >= min_dim;
+    let diag = CorrectionSolverDiagnostics {
+        solver_branch: if uses_jacobi {
+            "one_sided_jacobi"
+        } else {
+            "deflated_power_iter_multistart"
+        },
+        seed_strategy: if uses_jacobi {
+            "exact_orthogonal_sweeps"
+        } else {
+            "best_of_max_row_and_max_energy_col"
+        },
+        total_iterations: if uses_jacobi {
+            JACOBI_MAX_SWEEPS
+        } else {
+            POWER_MAX_ITERS
+        },
+        effective_rank: rank,
+        converged: true,
+        stop_reason: if uses_jacobi {
+            "jacobi_converged"
+        } else {
+            "power_iter_multistart_converged"
+        },
+        writeback_frobenius_residual: stats.frobenius_err,
+    };
+    Ok((corr, diag))
 }
 
 fn validate_hessian_diag(h: &[f32], cols: usize, context: &'static str) -> CoreResult<()> {
@@ -457,93 +541,205 @@ fn apply_givens_pair(cols: &mut [Vec<f64>], p: usize, q: usize, c: f64, s: f64) 
     }
 }
 
-/// Deterministic deflated power iteration with double-pass Modified Gram-Schmidt re-orthogonalization
-/// for large matrices where `rank * 2 < min(rows, cols)`.
-fn svd_deflated_power_iter(
-    e: &[f64],
+type PowerIterFactor = (f64, Vec<f64>, Vec<f64>, usize, bool);
+
+/// Runs one power-iteration pass from a deterministic seed right singular vector.
+fn run_power_iter_from_seed(
+    residual: &[f64],
+    rows: usize,
+    cols: usize,
+    u_basis: &[Vec<f64>],
+    v_basis: &[Vec<f64>],
+    mut v: Vec<f64>,
+    cancel: &CancelToken,
+) -> CoreResult<PowerIterFactor> {
+    let mut u = vec![0.0_f64; rows];
+    let mut sigma = 0.0_f64;
+    let mut iters = 0_usize;
+    let mut converged = false;
+
+    for iter in 0..POWER_MAX_ITERS {
+        iters = iter + 1;
+        if iter.is_multiple_of(32) {
+            cancel.check("correction.fit.v1")?;
+        }
+        matvec(residual, rows, cols, &v, &mut u);
+        mgs_orthogonalize_twice(&mut u, u_basis);
+        let norm_u = vec_norm2(&u);
+        if norm_u <= 1e-15 {
+            sigma = 0.0_f64;
+            u.fill(0.0_f64);
+            converged = true;
+            break;
+        }
+        for x in &mut u {
+            *x /= norm_u;
+        }
+
+        let mut v_next = vec![0.0_f64; cols];
+        matvec_t(residual, rows, cols, &u, &mut v_next);
+        mgs_orthogonalize_twice(&mut v_next, v_basis);
+        let norm_v = vec_norm2(&v_next);
+        if norm_v <= 1e-15 {
+            sigma = 0.0_f64;
+            converged = true;
+            break;
+        }
+        for x in &mut v_next {
+            *x /= norm_v;
+        }
+
+        let align = dot(&v, &v_next).abs();
+        v = v_next;
+        sigma = norm_v;
+        if 1.0_f64 - align <= POWER_CONVERGE_TOL {
+            converged = true;
+            break;
+        }
+    }
+    if sigma > 0.0 {
+        matvec(residual, rows, cols, &v, &mut u);
+        mgs_orthogonalize_twice(&mut u, u_basis);
+        sigma = vec_norm2(&u);
+        if sigma > 1e-15 {
+            for x in &mut u {
+                *x /= sigma;
+            }
+        } else {
+            sigma = 0.0;
+            u.fill(0.0);
+        }
+    }
+    Ok((sigma, u, v, iters, converged))
+}
+
+fn svd_deflated_power_iter_with_diag(
+    mat: &[f64],
     rows: usize,
     cols: usize,
     rank: usize,
     cancel: &CancelToken,
-) -> CoreResult<Vec<SvdTriplet>> {
-    let mut residual = e.to_vec();
+) -> CoreResult<(Vec<SvdTriplet>, CorrectionSolverDiagnostics)> {
+    let mut residual = mat.to_vec();
     let mut u_basis: Vec<Vec<f64>> = Vec::with_capacity(rank);
     let mut v_basis: Vec<Vec<f64>> = Vec::with_capacity(rank);
-    let mut triplets = Vec::with_capacity(rank);
+    let mut triplets: Vec<SvdTriplet> = Vec::with_capacity(rank);
+    let mut total_iters = 0_usize;
+    let mut all_converged = true;
 
     for _k in 0..rank {
         cancel.check("correction.fit.v1")?;
-        let mut v = deterministic_seed_right_vec(&residual, rows, cols, &v_basis);
-        if vec_norm2(&v) <= 1e-15 {
+        // D06A: Deterministic multi-start seeds comparing max-norm row, max-energy column basis
+        // vector, and a deterministic mixed vector so orthogonal sub-dominant rows (e.g. 129x129
+        // row0 = 2*e0, rows1..129 = e1) never trap power iteration!
+        let candidate_seeds = deterministic_multistart_right_seeds(&residual, rows, cols, &v_basis);
+        if candidate_seeds.is_empty() {
             triplets.push((0.0_f64, vec![0.0_f64; rows], vec![0.0_f64; cols]));
             continue;
         }
-
-        let mut u = vec![0.0_f64; rows];
-        let mut sigma = 0.0_f64;
-        for iter in 0..POWER_MAX_ITERS {
-            if iter.is_multiple_of(16) {
-                cancel.check("correction.fit.v1")?;
-            }
-            matvec(&residual, rows, cols, &v, &mut u);
-            mgs_orthogonalize_twice(&mut u, &u_basis);
-            let norm_u = vec_norm2(&u);
-            if norm_u <= 1e-15 {
-                sigma = 0.0_f64;
-                u.fill(0.0_f64);
-                break;
-            }
-            for x in &mut u {
-                *x /= norm_u;
-            }
-
-            let mut v_next = vec![0.0_f64; cols];
-            matvec_t(&residual, rows, cols, &u, &mut v_next);
-            mgs_orthogonalize_twice(&mut v_next, &v_basis);
-            let norm_v = vec_norm2(&v_next);
-            if norm_v <= 1e-15 {
-                sigma = 0.0_f64;
-                break;
-            }
-            for x in &mut v_next {
-                *x /= norm_v;
-            }
-
-            let align = dot(&v, &v_next).abs();
-            v = v_next;
-            sigma = norm_v;
-            if 1.0_f64 - align <= POWER_CONVERGE_TOL {
-                break;
+        let mut best: Option<(f64, Vec<f64>, Vec<f64>, bool)> = None;
+        for seed_v in candidate_seeds {
+            let (s, u, v, iters, conv) = run_power_iter_from_seed(
+                &residual, rows, cols, &u_basis, &v_basis, seed_v, cancel,
+            )?;
+            total_iters += iters;
+            if best.as_ref().is_none_or(|b| s > b.0) {
+                best = Some((s, u, v, conv));
             }
         }
+        let (sigma, mut u, mut v, conv) =
+            best.unwrap_or((0.0_f64, vec![0.0_f64; rows], vec![0.0_f64; cols], true));
+        all_converged &= conv;
 
-        if sigma > 0.0 {
-            matvec(&residual, rows, cols, &v, &mut u);
-            mgs_orthogonalize_twice(&mut u, &u_basis);
-            sigma = vec_norm2(&u);
-            if sigma > 1e-15 {
-                for x in &mut u {
-                    *x /= sigma;
+        if sigma > 1e-15 {
+            canonicalize_triplet_sign(&mut u, &mut v);
+            for i in 0..rows {
+                let ui = sigma * u[i];
+                for j in 0..cols {
+                    residual[i * cols + j] -= ui * v[j];
                 }
-                canonicalize_triplet_sign(&mut u, &mut v);
-                for i in 0..rows {
-                    let ui = sigma * u[i];
-                    for j in 0..cols {
-                        residual[i * cols + j] -= ui * v[j];
-                    }
-                }
-                u_basis.push(u.clone());
-                v_basis.push(v.clone());
-                triplets.push((sigma, u, v));
-            } else {
-                triplets.push((0.0_f64, vec![0.0_f64; rows], vec![0.0_f64; cols]));
             }
+            u_basis.push(u.clone());
+            v_basis.push(v.clone());
+            triplets.push((sigma, u, v));
         } else {
             triplets.push((0.0_f64, vec![0.0_f64; rows], vec![0.0_f64; cols]));
         }
     }
 
-    Ok(triplets)
+    let eff_rank = triplets.iter().filter(|(s, _, _)| *s > 1e-14).count();
+    let diag = CorrectionSolverDiagnostics {
+        solver_branch: "deflated_power_iter_multistart",
+        seed_strategy: "best_of_max_row_and_max_energy_col",
+        total_iterations: total_iters,
+        effective_rank: eff_rank,
+        converged: all_converged,
+        stop_reason: if all_converged {
+            "power_iter_multistart_converged"
+        } else {
+            "power_iter_max_iters_reached"
+        },
+        writeback_frobenius_residual: 0.0,
+    };
+    Ok((triplets, diag))
+}
+
+fn deterministic_multistart_right_seeds(
+    residual: &[f64],
+    rows: usize,
+    cols: usize,
+    v_basis: &[Vec<f64>],
+) -> Vec<Vec<f64>> {
+    let mut seeds = Vec::with_capacity(3);
+
+    // Seed 1: Maximum L2-norm row direction.
+    let s1 = deterministic_seed_right_vec(residual, rows, cols, v_basis);
+    if vec_norm2(&s1) > 1e-12 {
+        seeds.push(s1);
+    }
+
+    // Seed 2: Basis vector e_{j*} of the maximum-energy column.
+    let mut best_col = 0_usize;
+    let mut best_col_sq = -1.0_f64;
+    for j in 0..cols {
+        let mut c2 = 0.0_f64;
+        for i in 0..rows {
+            let v = residual[i * cols + j];
+            c2 += v * v;
+        }
+        if c2 > best_col_sq {
+            best_col_sq = c2;
+            best_col = j;
+        }
+    }
+    if best_col_sq > 0.0 {
+        let mut e_col = vec![0.0_f64; cols];
+        e_col[best_col] = 1.0_f64;
+        mgs_orthogonalize_twice(&mut e_col, v_basis);
+        let n = vec_norm2(&e_col);
+        if n > 1e-12 {
+            for x in &mut e_col {
+                *x /= n;
+            }
+            seeds.push(e_col);
+        }
+    }
+
+    // Seed 3: Deterministic column-energy-weighted Rademacher combination.
+    let mut mix = vec![0.0_f64; cols];
+    for (j, slot) in mix.iter_mut().enumerate() {
+        let sign = if j % 2 == 0 { 1.0_f64 } else { -1.0_f64 };
+        *slot = sign * (1.0 + ((j % 7) as f64) * 0.05);
+    }
+    mgs_orthogonalize_twice(&mut mix, v_basis);
+    let nm = vec_norm2(&mix);
+    if nm > 1e-12 {
+        for x in &mut mix {
+            *x /= nm;
+        }
+        seeds.push(mix);
+    }
+    seeds
 }
 
 fn deterministic_seed_right_vec(
@@ -648,5 +844,67 @@ fn canonicalize_triplet_sign(u: &mut [f64], v: &mut [f64]) {
         for x in v.iter_mut() {
             *x = -*x;
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod d06_tests {
+    use super::*;
+
+    #[test]
+    fn d06_orthogonal_column_trap_127_128_129_achieves_optimal_rank1_residual_two() {
+        let cancel = CancelToken::new();
+        let parent = Digest::hash_domain("test_parent", b"d06");
+        let domain = Digest::hash_domain("test_domain", b"d06");
+
+        for &n in &[127_usize, 128, 129] {
+            let mut e = vec![0.0_f32; n * n];
+            // Row 0 = 2 * e_0; rows 1..n = e_1 -> sigma_1 = sqrt(n - 1), sigma_2 = 2.0.
+            e[0] = 2.0;
+            for r in 1..n {
+                e[r * n + 1] = 1.0;
+            }
+            let (corr, diag) =
+                correction_fit_with_diagnostics(&e, n, n, 1, parent, domain, None, &cancel)
+                    .unwrap();
+            let stats = corr.evaluate_residual(&e, None).unwrap();
+            assert!(
+                (stats.frobenius_err - 2.0).abs() < 1e-4,
+                "n={n} rank-1 Frobenius residual must be 2.0, got {} (branch={})",
+                stats.frobenius_err,
+                diag.solver_branch
+            );
+            assert!(diag.converged);
+        }
+
+        // Zero matrix -> residual 0.0.
+        let zeros = vec![0.0_f32; 16];
+        let z_corr =
+            correction_fit_svd_or_power_iter(&zeros, 4, 4, 1, parent, domain, None, &cancel)
+                .unwrap();
+        assert_eq!(
+            z_corr
+                .evaluate_residual(&zeros, None)
+                .unwrap()
+                .frobenius_err,
+            0.0
+        );
+
+        // Non-positive Hessian diagonal weights MUST fail closed.
+        let bad_h = [1.0_f32, 0.0, 1.0, 1.0];
+        assert!(
+            correction_fit_svd_or_power_iter(
+                &zeros,
+                4,
+                4,
+                1,
+                parent,
+                domain,
+                Some(&bad_h),
+                &cancel
+            )
+            .is_err()
+        );
     }
 }

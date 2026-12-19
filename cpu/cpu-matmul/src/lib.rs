@@ -146,6 +146,42 @@ pub fn strided_blis_sgemm_f32(
     Ok(())
 }
 
+/// Executes `n == 1` GEMV using an explicit fallible dot-product kernel, strictly propagating
+/// any per-row dot failure upward instead of silently zeroing failed rows (`D03A`).
+pub fn gemv_with_dot_f32<F>(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    pool: &CpuWorkerPool,
+    dot_fn: F,
+) -> CoreResult<Vec<f32>>
+where
+    F: Fn(&[f32], &[f32]) -> CoreResult<f32> + Sync,
+{
+    let a_elems = m
+        .checked_mul(k)
+        .ok_or(CoreError::InvalidLayout("gemv_with_dot_f32 m*k overflow"))?;
+    if a.len() != a_elems || b.len() != k {
+        return Err(CoreError::InvalidLayout(
+            "gemv_with_dot_f32 dimension mismatch",
+        ));
+    }
+    if m == 0 {
+        return Ok(Vec::new());
+    }
+    if k == 0 {
+        return Ok(vec![0.0_f32; m]);
+    }
+    let results: Vec<CoreResult<f32>> =
+        pool.parallel_rows(m, |row| dot_fn(&a[row * k..(row + 1) * k], b));
+    let mut out = Vec::with_capacity(m);
+    for res in results {
+        out.push(res?);
+    }
+    Ok(out)
+}
+
 /// Executes `C[m, n] = A[m, k] * B[k, n]` routing `n == 1` GEMV through our host AVX-512/AVX2/NEON
 /// `SimdKernelTable` + `CpuWorkerPool`, and multi-column GEMM through BLIS-packed `matrixmultiply::sgemm`.
 pub fn tiled_matmul_f32(
@@ -156,7 +192,19 @@ pub fn tiled_matmul_f32(
     n: usize,
     pool: &CpuWorkerPool,
 ) -> CoreResult<Vec<f32>> {
-    if a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
+    let a_elems = m
+        .checked_mul(k)
+        .ok_or(CoreError::InvalidLayout("tiled_matmul_f32 m*k overflow"))?;
+    let b_elems = k
+        .checked_mul(n)
+        .ok_or(CoreError::InvalidLayout("tiled_matmul_f32 k*n overflow"))?;
+    let out_elems = m
+        .checked_mul(n)
+        .ok_or(CoreError::InvalidLayout("tiled_matmul_f32 m*n overflow"))?;
+    let _ = out_elems
+        .checked_mul(4)
+        .ok_or(CoreError::InvalidLayout("tiled_matmul_f32 byte overflow"))?;
+    if a.len() != a_elems || b.len() != b_elems {
         return Err(CoreError::InvalidLayout(
             "tiled_matmul_f32 dimension mismatch",
         ));
@@ -165,18 +213,16 @@ pub fn tiled_matmul_f32(
         return Ok(Vec::new());
     }
     if k == 0 {
-        return Ok(vec![0.0_f32; m * n]);
+        return Ok(vec![0.0_f32; out_elems]);
     }
     if n == 1 {
         let simd = SimdKernelTable::for_host();
-        return Ok(pool.parallel_rows(m, |row| {
-            (simd.dot_f32)(&a[row * k..(row + 1) * k], b).unwrap_or(0.0)
-        }));
+        return gemv_with_dot_f32(a, b, m, k, pool, simd.dot_f32);
     }
 
     let rsa = isize::try_from(k).map_err(|_| CoreError::InvalidLayout("k stride overflow"))?;
     let rsb = isize::try_from(n).map_err(|_| CoreError::InvalidLayout("n stride overflow"))?;
-    let mut out = vec![0.0_f32; m * n];
+    let mut out = vec![0.0_f32; out_elems];
     strided_blis_sgemm_f32(m, k, n, 1.0, a, rsa, 1, b, rsb, 1, 0.0, &mut out, rsb, 1)?;
     Ok(out)
 }
@@ -219,7 +265,13 @@ pub fn matmul_packed_b_f32(
 ) -> CoreResult<Vec<f32>> {
     let k = packed_b.k;
     let n = packed_b.n;
-    if a.len() != m.saturating_mul(k) {
+    let a_elems = m
+        .checked_mul(k)
+        .ok_or(CoreError::InvalidLayout("matmul_packed_b_f32 m*k overflow"))?;
+    let out_elems = m
+        .checked_mul(n)
+        .ok_or(CoreError::InvalidLayout("matmul_packed_b_f32 m*n overflow"))?;
+    if a.len() != a_elems {
         return Err(CoreError::InvalidLayout(
             "matmul_packed_b_f32 A length mismatch",
         ));
@@ -228,14 +280,19 @@ pub fn matmul_packed_b_f32(
         return Ok(Vec::new());
     }
     if k == 0 {
-        return Ok(vec![0.0_f32; m * n]);
+        return Ok(vec![0.0_f32; out_elems]);
     }
     if m == 1 {
         let simd = SimdKernelTable::for_host();
-        return Ok(pool.parallel_rows(n, |col| {
+        let results: Vec<CoreResult<f32>> = pool.parallel_rows(n, |col| {
             let b_col = &packed_b.data_nk[col * k..(col + 1) * k];
-            (simd.dot_f32)(a, b_col).unwrap_or(0.0)
-        }));
+            (simd.dot_f32)(a, b_col)
+        });
+        let mut out = Vec::with_capacity(n);
+        for res in results {
+            out.push(res?);
+        }
+        return Ok(out);
     }
     let rsa = isize::try_from(k).map_err(|_| CoreError::InvalidLayout("k stride overflow"))?;
     let csb = isize::try_from(k).map_err(|_| CoreError::InvalidLayout("k stride overflow"))?;
@@ -318,5 +375,27 @@ mod tests {
             3, 3, 3, 1.0, &[1.0; 9], 3, 1, &[1.0; 9], 3, 1, 0.0, &mut bad_c, 2, 1,
         );
         assert!(err.is_err());
+
+        // D03A negative control: failing SIMD dot on one row MUST propagate Err (never silently zero)!
+        let dot_err = gemv_with_dot_f32(&[1.0; 6], &[1.0; 3], 2, 3, &pool, |row_a, _| {
+            if row_a[0] > 0.0 {
+                Err(CoreError::NumericalFault("injected SIMD dot failure"))
+            } else {
+                Ok(0.0)
+            }
+        });
+        assert!(matches!(dot_err, Err(CoreError::NumericalFault(_))));
+
+        // D03A empty output -> zero alloc; k == 0 -> all zeros; dimension overflow -> Err!
+        assert!(
+            tiled_matmul_f32(&[], &[0.0; 12], 0, 4, 3, &pool)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            tiled_matmul_f32(&[], &[], 2, 0, 3, &pool).unwrap(),
+            vec![0.0; 6]
+        );
+        assert!(tiled_matmul_f32(&[], &[], usize::MAX, 2, 2, &pool).is_err());
     }
 }

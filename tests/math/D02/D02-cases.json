@@ -1,0 +1,25 @@
+{
+  "schema": "tv-math-cases/v1",
+  "direction": "D02",
+  "fp4_midpoints": [
+    {"input": 0.25, "expect_nibble": 0},
+    {"input": 0.75, "expect_nibble": 2},
+    {"input": 1.25, "expect_nibble": 2},
+    {"input": 1.75, "expect_nibble": 4},
+    {"input": 2.5, "expect_nibble": 4},
+    {"input": 3.5, "expect_nibble": 6},
+    {"input": 5.0, "expect_nibble": 6}
+  ],
+  "e4m3fn_overflow": [
+    {"input": 464.0, "saturate": true, "expect_byte": 126},
+    {"input": 464.0, "saturate": false, "expect_byte": 127},
+    {"input": -464.0, "saturate": true, "expect_byte": 254},
+    {"input": -464.0, "saturate": false, "expect_byte": 255}
+  ],
+  "ue8m0_bounds": [
+    {"input": 1.0, "expect_byte": 127},
+    {"input": 1.5, "expect_byte": 128},
+    {"input": 0.0, "expect_none": true},
+    {"input": -1.0, "expect_none": true}
+  ]
+}

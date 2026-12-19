@@ -7,7 +7,22 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::VocabularyMask;
 use tensvode_core_types::TokenId;
 use tensvode_decode_core::{SamplingParams, SamplingRng};
-use tensvode_decode_logits::compute_filtered_distribution_f64;
+use tensvode_decode_logits::{
+    SamplingPolicyV1, compute_filtered_distribution_f64,
+    compute_filtered_distribution_with_policy_f64,
+};
+
+/// Auditable per-step sampling decision record (`D08B`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SamplingStepAudit {
+    pub policy_id: String,
+    pub logical_pos: usize,
+    pub candidate_count: usize,
+    pub rng_purpose: DecodeRngPurpose,
+    pub rng_cursor_before: u128,
+    pub rng_cursor_after: u128,
+    pub sampled_token: TokenId,
+}
 
 /// Separated random stream purposes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -126,10 +141,135 @@ pub fn sample_next_token_chacha8(
     Ok((tok, probs))
 }
 
+/// Grammar-first versioned policy sampling backed by rollbackable `ChaCha8Rng` (`D08B`).
+#[allow(clippy::too_many_arguments)]
+pub fn sample_next_token_with_policy_chacha8(
+    raw_logits: &[f32],
+    history: &[TokenId],
+    mask: Option<&VocabularyMask>,
+    params: &SamplingParams,
+    policy: &SamplingPolicyV1,
+    logical_pos: usize,
+    purpose: DecodeRngPurpose,
+    stream: &mut RollbackableChaCha8Stream,
+) -> CoreResult<(TokenId, Vec<f64>, SamplingStepAudit)> {
+    let filtered =
+        compute_filtered_distribution_with_policy_f64(raw_logits, history, mask, params, policy)?;
+    let cursor_before = stream.current_word_pos();
+    let u = stream.next_f64_unit();
+    let tok = sample_from_probs_with_u(&filtered.probs, u)?;
+    let cursor_after = stream.current_word_pos();
+    let audit = SamplingStepAudit {
+        policy_id: filtered.policy_id.to_string(),
+        logical_pos,
+        candidate_count: filtered.active_candidates,
+        rng_purpose: purpose,
+        rng_cursor_before: cursor_before,
+        rng_cursor_after: cursor_after,
+        sampled_token: tok,
+    };
+    Ok((tok, filtered.probs, audit))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn d08_policy_sampling_penalties_candidate_cap_and_cursor_replay() {
+        // Exact D08C case: hist=[0, 0], logits=[4.0, 1.5], penalty=2.0, greedy (T=0).
+        // PerOccurrence: 4.0 / 2^2 = 1.0 < 1.5 -> token 1!
+        // UniqueToken:   4.0 / 2   = 2.0 > 1.5 -> token 0!
+        let logits = [4.0_f32, 1.5];
+        let hist = [TokenId(0), TokenId(0)];
+        let params = SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..SamplingParams::default()
+        };
+        let mut s_occ =
+            RollbackableChaCha8Stream::bind(42, 1, 0, 0, DecodeRngPurpose::ResidualOrBonusSample);
+        let p_occ = SamplingPolicyV1::legacy_compat();
+        let (tok_occ, _, audit_occ) = sample_next_token_with_policy_chacha8(
+            &logits,
+            &hist,
+            None,
+            &params,
+            &p_occ,
+            0,
+            DecodeRngPurpose::ResidualOrBonusSample,
+            &mut s_occ,
+        )
+        .unwrap();
+        assert_eq!(tok_occ, TokenId(1));
+        assert_eq!(audit_occ.policy_id, "tv.sampling.legacy_per_occurrence.v1");
+
+        let mut s_uniq =
+            RollbackableChaCha8Stream::bind(42, 1, 0, 0, DecodeRngPurpose::ResidualOrBonusSample);
+        let p_uniq = SamplingPolicyV1::unique_penalty(None);
+        let (tok_uniq, _, _) = sample_next_token_with_policy_chacha8(
+            &logits,
+            &hist,
+            None,
+            &params,
+            &p_uniq,
+            0,
+            DecodeRngPurpose::ResidualOrBonusSample,
+            &mut s_uniq,
+        )
+        .unwrap();
+        assert_eq!(tok_uniq, TokenId(0));
+
+        // Rollback cursor yields identical token on replay!
+        let flat = vec![1.0_f32; 256];
+        let t_params = SamplingParams {
+            temperature: 1.0,
+            ..SamplingParams::default()
+        };
+        let mut s_rep =
+            RollbackableChaCha8Stream::bind(99, 7, 1, 0, DecodeRngPurpose::ResidualOrBonusSample);
+        let (t1, _, a1) = sample_next_token_with_policy_chacha8(
+            &flat,
+            &[],
+            None,
+            &t_params,
+            &SamplingPolicyV1::legacy_compat(),
+            3,
+            DecodeRngPurpose::ResidualOrBonusSample,
+            &mut s_rep,
+        )
+        .unwrap();
+        assert_eq!(a1.candidate_count, 256);
+        s_rep.rollback_to_committed();
+        let (t2, _, a2) = sample_next_token_with_policy_chacha8(
+            &flat,
+            &[],
+            None,
+            &t_params,
+            &SamplingPolicyV1::legacy_compat(),
+            3,
+            DecodeRngPurpose::ResidualOrBonusSample,
+            &mut s_rep,
+        )
+        .unwrap();
+        assert_eq!(t1, t2);
+        assert_eq!(a1.rng_cursor_before, a2.rng_cursor_before);
+
+        // Candidate cap 128 yields exact support of 128
+        let (_, _, a_cap) = sample_next_token_with_policy_chacha8(
+            &flat,
+            &[],
+            None,
+            &t_params,
+            &SamplingPolicyV1::unique_penalty(Some(128)),
+            3,
+            DecodeRngPurpose::ResidualOrBonusSample,
+            &mut s_rep,
+        )
+        .unwrap();
+        assert_eq!(a_cap.candidate_count, 128);
+    }
 
     #[test]
     fn grammar_mask_precedes_top_k_and_chacha8_stream_rolls_back_deterministically() {

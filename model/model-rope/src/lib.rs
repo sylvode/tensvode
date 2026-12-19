@@ -21,15 +21,67 @@ pub enum RopeScalingConfig {
     },
 }
 
+/// Deterministic 64-bit FNV-1a configuration digest for `CacheIsolationKey::rope_config_digest_64`
+/// binding exact head_dim, theta, scaling variant/parameters, partial rotary factor, and pairing (`D10B`).
+#[must_use]
+pub fn rope_config_digest_64(
+    head_dim: usize,
+    base_theta: f32,
+    scaling: &RopeScalingConfig,
+    partial_rotary_factor: f32,
+    interleaved: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |acc: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *acc ^= u64::from(b);
+            *acc = acc.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(&mut h, b"tv-rope-v1");
+    mix(&mut h, &(head_dim as u64).to_le_bytes());
+    mix(&mut h, &base_theta.to_bits().to_le_bytes());
+    mix(&mut h, &partial_rotary_factor.to_bits().to_le_bytes());
+    mix(&mut h, &[u8::from(interleaved)]);
+    match scaling {
+        RopeScalingConfig::Standard => mix(&mut h, &[0]),
+        RopeScalingConfig::NtkAware { alpha } => {
+            mix(&mut h, &[1]);
+            mix(&mut h, &alpha.to_bits().to_le_bytes());
+        }
+        RopeScalingConfig::Yarn {
+            scale,
+            original_max_pos,
+            beta_fast,
+            beta_slow,
+        } => {
+            mix(&mut h, &[2]);
+            mix(&mut h, &scale.to_bits().to_le_bytes());
+            mix(&mut h, &original_max_pos.to_le_bytes());
+            mix(&mut h, &beta_fast.to_bits().to_le_bytes());
+            mix(&mut h, &beta_slow.to_bits().to_le_bytes());
+        }
+        RopeScalingConfig::LongRope { scale_factors } => {
+            mix(&mut h, &[3]);
+            mix(&mut h, &(scale_factors.len() as u64).to_le_bytes());
+            for &sf in scale_factors {
+                mix(&mut h, &sf.to_bits().to_le_bytes());
+            }
+        }
+    }
+    h
+}
+
 /// Computes inverse frequency vector `inv_freq[0..head_dim/2]` and attention amplitude `mscale` for any RoPE variant.
 pub fn build_rope_inv_freqs(
     head_dim: usize,
     base_theta: f32,
     scaling: &RopeScalingConfig,
 ) -> CoreResult<(Vec<f64>, f32)> {
-    if head_dim == 0 || head_dim % 2 != 0 || base_theta <= 0.0 {
+    if head_dim == 0 || !head_dim.is_multiple_of(2) || !base_theta.is_finite() || base_theta <= 0.0
+    {
         return Err(CoreError::InvalidLayout(
-            "RoPE requires positive even head_dim and positive theta",
+            "RoPE requires positive even head_dim and finite positive theta",
         ));
     }
     let half = head_dim / 2;
@@ -41,11 +93,16 @@ pub fn build_rope_inv_freqs(
             Ok((freqs, 1.0))
         }
         RopeScalingConfig::NtkAware { alpha } => {
-            if *alpha <= 0.0 {
-                return Err(CoreError::Config("NTK-Aware RoPE alpha must be > 0"));
+            if !alpha.is_finite() || *alpha <= 0.0 {
+                return Err(CoreError::Config("NTK-Aware RoPE alpha must be finite > 0"));
             }
             let eff_theta = f64::from(base_theta)
                 * f64::from(*alpha).powf((head_dim as f64) / ((head_dim - 2).max(1) as f64));
+            if !eff_theta.is_finite() || eff_theta <= 0.0 {
+                return Err(CoreError::NumericalFault(
+                    "NTK-Aware effective theta overflow",
+                ));
+            }
             let freqs = (0..half)
                 .map(|i| 1.0_f64 / eff_theta.powf((2 * i) as f64 / (head_dim as f64)))
                 .collect();
@@ -57,7 +114,13 @@ pub fn build_rope_inv_freqs(
             beta_fast,
             beta_slow,
         } => {
-            if *scale <= 1.0 || *original_max_pos == 0 || *beta_fast <= *beta_slow {
+            if !scale.is_finite()
+                || !beta_fast.is_finite()
+                || !beta_slow.is_finite()
+                || *scale <= 1.0
+                || *original_max_pos == 0
+                || *beta_fast <= *beta_slow
+            {
                 return Err(CoreError::Config("invalid YaRN scaling hyperparameters"));
             }
             let mscale = 0.1_f32 * scale.ln() + 1.0;
@@ -75,9 +138,11 @@ pub fn build_rope_inv_freqs(
             Ok((freqs, mscale))
         }
         RopeScalingConfig::LongRope { scale_factors } => {
-            if scale_factors.len() != half || scale_factors.iter().any(|&f| f <= 0.0) {
+            if scale_factors.len() != half
+                || scale_factors.iter().any(|&f| !f.is_finite() || f <= 0.0)
+            {
                 return Err(CoreError::Config(
-                    "LongRoPE scale_factors length must equal head_dim / 2 with positive entries",
+                    "LongRoPE scale_factors length must equal head_dim / 2 with finite positive entries",
                 ));
             }
             let freqs = (0..half)
@@ -122,8 +187,14 @@ pub fn apply_scaled_rope_with_positions(
             "apply_rope_with_positions requires non-zero heads and even head_dim",
         ));
     }
-    let token_stride = num_heads * head_dim;
-    if x.len() != positions.len() * token_stride {
+    let token_stride = num_heads
+        .checked_mul(head_dim)
+        .ok_or(CoreError::InvalidLayout("RoPE token_stride overflow"))?;
+    let expected = positions
+        .len()
+        .checked_mul(token_stride)
+        .ok_or(CoreError::InvalidLayout("RoPE total elements overflow"))?;
+    if x.len() != expected {
         return Err(CoreError::InvalidLayout(
             "apply_rope_with_positions buffer length mismatch",
         ));
@@ -235,10 +306,22 @@ pub fn apply_rope_for_ragged_batch(
 ) -> CoreResult<Vec<f32>> {
     let mut positions = Vec::with_capacity(ragged.total_tokens);
     for seq_idx in 0..ragged.batch_size() {
-        let len = (ragged.cu_seqlens[seq_idx + 1] - ragged.cu_seqlens[seq_idx]) as u32;
+        let end_i32 = ragged.cu_seqlens[seq_idx + 1];
+        let start_i32 = ragged.cu_seqlens[seq_idx];
+        if end_i32 < start_i32 {
+            return Err(CoreError::InvalidLayout(
+                "apply_rope_for_ragged_batch non-monotonic cu_seqlens",
+            ));
+        }
+        let len = (end_i32 - start_i32) as u32;
         let base_pos = ragged.seq_start_positions[seq_idx];
         for offset in 0..len {
-            positions.push(base_pos + offset);
+            let abs_pos = base_pos
+                .checked_add(offset)
+                .ok_or(CoreError::InvalidLayout(
+                    "apply_rope_for_ragged_batch position u32 overflow",
+                ))?;
+            positions.push(abs_pos);
         }
     }
     apply_scaled_rope_with_positions(x, &positions, num_heads, head_dim, theta, scaling)
@@ -353,5 +436,87 @@ mod tests {
         for (&a, &b) in full.iter().zip(partial.iter()) {
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn d10_norm_preservation_relative_dot_digest_and_overflow_guards() {
+        let head_dim = 16;
+        let num_heads = 2;
+        let q: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| ((i as f32) - 15.5) * 0.11)
+            .collect();
+        let k: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| (((i * 7) % 19) as f32 - 9.0) * 0.13)
+            .collect();
+
+        // Unit amplitude preserves L2 norm at 1M context position (1_048_575)
+        let q_1m =
+            apply_rope_with_positions(&q, &[1_048_575], num_heads, head_dim, 500_000.0).unwrap();
+        let norm_sq = |v: &[f32]| {
+            v.iter()
+                .map(|&x| f64::from(x) * f64::from(x))
+                .sum::<f64>()
+                .sqrt()
+        };
+        assert!((norm_sq(&q) - norm_sq(&q_1m)).abs() < 1e-4);
+
+        // Relative position inner-product invariance
+        let q_d = apply_rope_with_positions(&q, &[23], num_heads, head_dim, 500_000.0).unwrap();
+        let k_0 = apply_rope_with_positions(&k, &[0], num_heads, head_dim, 500_000.0).unwrap();
+        let q_s = apply_rope_with_positions(&q, &[1023], num_heads, head_dim, 500_000.0).unwrap();
+        let k_s = apply_rope_with_positions(&k, &[1000], num_heads, head_dim, 500_000.0).unwrap();
+        let dot_ref: f64 = q_d
+            .iter()
+            .zip(&k_0)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let dot_shift: f64 = q_s
+            .iter()
+            .zip(&k_s)
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        assert!((dot_ref - dot_shift).abs() < 1e-3);
+
+        // Config digest changes whenever scaling, theta, partial factor, or pairing changes
+        let d_std = rope_config_digest_64(64, 500_000.0, &RopeScalingConfig::Standard, 1.0, false);
+        let d_ntk = rope_config_digest_64(
+            64,
+            500_000.0,
+            &RopeScalingConfig::NtkAware { alpha: 2.0 },
+            1.0,
+            false,
+        );
+        let d_theta =
+            rope_config_digest_64(64, 1_000_000.0, &RopeScalingConfig::Standard, 1.0, false);
+        let d_inter = rope_config_digest_64(64, 500_000.0, &RopeScalingConfig::Standard, 1.0, true);
+        assert_ne!(d_std, d_ntk);
+        assert_ne!(d_std, d_theta);
+        assert_ne!(d_std, d_inter);
+
+        // Non-finite parameter rejected
+        assert!(build_rope_inv_freqs(64, f32::NAN, &RopeScalingConfig::Standard).is_err());
+
+        // Ragged batch u32 position overflow rejected (no wraparound)
+        let x2 = vec![0.5_f32; 2 * num_heads * head_dim];
+        let ragged = RaggedBatchDesc {
+            batch_version: 1,
+            cu_seqlens: vec![0, 2],
+            seq_start_positions: vec![u32::MAX],
+            max_seqlen_in_batch: 2,
+            total_tokens: 2,
+            max_context_window: 1_048_576,
+            causal_doc_mask: true,
+        };
+        assert!(
+            apply_rope_for_ragged_batch(
+                &x2,
+                &ragged,
+                num_heads,
+                head_dim,
+                500_000.0,
+                &RopeScalingConfig::Standard,
+            )
+            .is_err()
+        );
     }
 }

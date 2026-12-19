@@ -1,0 +1,25 @@
+{
+  "schema": "tv-math-spec/v1",
+  "direction": "D03",
+  "title": "Tensor algebra and reduction error propagation",
+  "op_id": "cpu.matmul.checked_reduction.v1",
+  "version": "1.0.0",
+  "policy": "checked_dims_and_fallible_simd_dot_propagation",
+  "primary_crate": "tensvode-cpu-scalar",
+  "primary_file": "cpu/cpu-scalar/src/lib.rs",
+  "symbols": [
+    "matmul_f32",
+    "matmul_f32_with_metadata",
+    "tiled_matmul_f32",
+    "gemv_with_dot_f32",
+    "bench_tiled_gemm_f32"
+  ],
+  "invariants": {
+    "checked_element_and_byte_products": true,
+    "empty_output_zero_alloc": true,
+    "zero_k_outputs_zeros": true,
+    "simd_dot_errors_propagated_never_zeroed": true
+  },
+  "oracle_script": "tests/math/D03/verify_d03.py",
+  "cases_file": "tests/math/D03/D03-cases.json"
+}

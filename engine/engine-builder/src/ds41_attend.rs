@@ -863,72 +863,197 @@ impl IndexKCache {
     }
 }
 
+/// Explicit associative online-softmax chunk summary `(max_score, norm_sum, weighted_val)`
+/// supporting empty chunks and single-sink finalization after all chunks merge (`D09A`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OnlineSoftmaxChunkSummary {
+    pub head_dim: usize,
+    pub is_empty: bool,
+    pub visible_count: usize,
+    pub max_score: f64,
+    pub norm_sum: f64,
+    pub weighted_val: Vec<f64>,
+}
+
+impl OnlineSoftmaxChunkSummary {
+    /// Creates an explicit empty chunk summary (identity element under [`Self::merge`]).
+    #[must_use]
+    pub fn empty(head_dim: usize) -> Self {
+        Self {
+            head_dim,
+            is_empty: true,
+            visible_count: 0,
+            max_score: DS41_ONLINE_SOFTMAX_INIT_MAX,
+            norm_sum: 0.0,
+            weighted_val: vec![0.0_f64; head_dim],
+        }
+    }
+
+    /// Summarizes one chunk of `(key, value)` rows against `q_head`, validating per-row dimensions
+    /// and finiteness before accumulating.
+    pub fn summarize_chunk(
+        q_head: &[f32],
+        keys_and_values: &[(&[f32], &[f32])],
+    ) -> CoreResult<Self> {
+        if q_head.is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "OnlineSoftmaxChunkSummary::summarize_chunk",
+                "q_head must be non-empty",
+            ));
+        }
+        if q_head.iter().any(|v| !v.is_finite()) {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "OnlineSoftmaxChunkSummary::summarize_chunk",
+                "non-finite query rejected",
+            ));
+        }
+        let head_dim = q_head.len();
+        if keys_and_values.is_empty() {
+            return Ok(Self::empty(head_dim));
+        }
+        let inv_sqrt_d = (head_dim as f64).sqrt().recip();
+        let mut m_h = f64::NEG_INFINITY;
+        let mut l_h = 0.0_f64;
+        let mut acc = vec![0.0_f64; head_dim];
+
+        for &(k_vec, v_vec) in keys_and_values {
+            if k_vec.len() != head_dim || v_vec.len() != head_dim {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "OnlineSoftmaxChunkSummary::summarize_chunk",
+                    "key/value head_dim mismatch",
+                ));
+            }
+            if k_vec.iter().any(|v| !v.is_finite()) || v_vec.iter().any(|v| !v.is_finite()) {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "OnlineSoftmaxChunkSummary::summarize_chunk",
+                    "non-finite key or value row rejected",
+                ));
+            }
+            let mut dot = 0.0_f64;
+            for d in 0..head_dim {
+                dot += f64::from(q_head[d]) * f64::from(k_vec[d]);
+            }
+            let score = dot * inv_sqrt_d;
+            if !score.is_finite() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::ScaleUnderflowOrNan,
+                    "OnlineSoftmaxChunkSummary::summarize_chunk",
+                    "non-finite attention score rejected",
+                ));
+            }
+            let m_new = if m_h.is_finite() {
+                m_h.max(score)
+            } else {
+                score
+            };
+            let alpha = if m_h.is_finite() {
+                (m_h - m_new).exp()
+            } else {
+                0.0
+            };
+            let p = (score - m_new).exp();
+            l_h = l_h * alpha + p;
+            for d in 0..head_dim {
+                acc[d] = acc[d] * alpha + p * f64::from(v_vec[d]);
+            }
+            m_h = m_new;
+        }
+
+        Ok(Self {
+            head_dim,
+            is_empty: false,
+            visible_count: keys_and_values.len(),
+            max_score: m_h,
+            norm_sum: l_h,
+            weighted_val: acc,
+        })
+    }
+
+    /// Associatively merges two chunk summaries by rescaling both to their common max (`D09A`).
+    pub fn merge(&self, other: &Self) -> CoreResult<Self> {
+        if self.head_dim != other.head_dim {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "OnlineSoftmaxChunkSummary::merge",
+                "chunk summary head_dim mismatch",
+            ));
+        }
+        if self.is_empty {
+            return Ok(other.clone());
+        }
+        if other.is_empty {
+            return Ok(self.clone());
+        }
+        let m_common = self.max_score.max(other.max_score);
+        let a_scale = (self.max_score - m_common).exp();
+        let b_scale = (other.max_score - m_common).exp();
+        let mut weighted_val = vec![0.0_f64; self.head_dim];
+        for d in 0..self.head_dim {
+            weighted_val[d] = self.weighted_val[d] * a_scale + other.weighted_val[d] * b_scale;
+        }
+        Ok(Self {
+            head_dim: self.head_dim,
+            is_empty: false,
+            visible_count: self.visible_count.saturating_add(other.visible_count),
+            max_score: m_common,
+            norm_sum: self.norm_sum * a_scale + other.norm_sum * b_scale,
+            weighted_val,
+        })
+    }
+
+    /// Finalizes the merged summary applying `attn_sink_h` **strictly ONCE** (`D09A`).
+    /// When the merged summary is empty and `attn_sink_h` is finite, returns an all-zero head output.
+    pub fn finalize_with_single_sink(&self, attn_sink_h: f32) -> CoreResult<Vec<f32>> {
+        if !attn_sink_h.is_finite() {
+            return Err(CoreError::quant(
+                QuantErrorCode::ScaleUnderflowOrNan,
+                "OnlineSoftmaxChunkSummary::finalize_with_single_sink",
+                "non-finite attn_sink_h rejected",
+            ));
+        }
+        if self.is_empty {
+            return Ok(vec![0.0_f32; self.head_dim]);
+        }
+        let sink = f64::from(attn_sink_h);
+        let m_h = self.max_score;
+        let l_h = self.norm_sum;
+        let mut out = vec![0.0_f32; self.head_dim];
+        if m_h >= sink {
+            let denom = l_h + (sink - m_h).exp();
+            for d in 0..self.head_dim {
+                out[d] = (self.weighted_val[d] / denom) as f32;
+            }
+        } else {
+            let scale = (m_h - sink).exp();
+            let denom = l_h * scale + 1.0;
+            for d in 0..self.head_dim {
+                out[d] = (self.weighted_val[d] * scale / denom) as f32;
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// Online softmax attention over a stream of `(key, value)` vectors initialized at
-/// `scores_max = -1e30` with `exp(attn_sink_h - m_h)` denominator term (`DS.3` #4).
+/// `scores_max = -1e30` with single `exp(attn_sink_h - m_h)` denominator term (`DS.3` #4, `D09A`).
 pub fn online_softmax_sparse_attn_head(
     q_head: &[f32],
     keys_and_values: &[(&[f32], &[f32])],
     attn_sink_h: f32,
 ) -> CoreResult<Vec<f32>> {
-    if q_head.is_empty() {
-        return Err(CoreError::quant(
-            QuantErrorCode::BlockGeometry,
-            "online_softmax_sparse_attn_head",
-            "q_head must be non-empty",
-        ));
-    }
-    if !attn_sink_h.is_finite() || q_head.iter().any(|v| !v.is_finite()) {
+    if !attn_sink_h.is_finite() {
         return Err(CoreError::quant(
             QuantErrorCode::ScaleUnderflowOrNan,
             "online_softmax_sparse_attn_head",
-            "non-finite query or attn_sink_h rejected",
+            "non-finite attn_sink_h rejected",
         ));
     }
-    let head_dim = q_head.len();
-    let inv_sqrt_d = (head_dim as f64).sqrt().recip();
-    let mut m_h = DS41_ONLINE_SOFTMAX_INIT_MAX;
-    let mut l_h = 0.0_f64;
-    let mut acc = vec![0.0_f64; head_dim];
-
-    for &(k_vec, v_vec) in keys_and_values {
-        if k_vec.len() != head_dim || v_vec.len() != head_dim {
-            return Err(CoreError::quant(
-                QuantErrorCode::BlockGeometry,
-                "online_softmax_sparse_attn_head",
-                "key/value head_dim mismatch",
-            ));
-        }
-        let mut dot = 0.0_f64;
-        for d in 0..head_dim {
-            dot += f64::from(q_head[d]) * f64::from(k_vec[d]);
-        }
-        let score = dot * inv_sqrt_d;
-        let m_new = m_h.max(score);
-        let alpha = (m_h - m_new).exp();
-        let p = (score - m_new).exp();
-        l_h = l_h * alpha + p;
-        for d in 0..head_dim {
-            acc[d] = acc[d] * alpha + p * f64::from(v_vec[d]);
-        }
-        m_h = m_new;
-    }
-
-    // Numerically overflow-safe evaluation of `acc / (l_h + exp(attn_sink_h - m_h))`.
-    let sink = f64::from(attn_sink_h);
-    let mut out = vec![0.0_f32; head_dim];
-    if m_h >= sink {
-        let denom = l_h + (sink - m_h).exp();
-        for d in 0..head_dim {
-            out[d] = (acc[d] / denom) as f32;
-        }
-    } else {
-        let scale = (m_h - sink).exp();
-        let denom = l_h * scale + 1.0;
-        for d in 0..head_dim {
-            out[d] = (acc[d] * scale / denom) as f32;
-        }
-    }
-    Ok(out)
+    let summary = OnlineSoftmaxChunkSummary::summarize_chunk(q_head, keys_and_values)?;
+    summary.finalize_with_single_sink(attn_sink_h)
 }
 
 /// Applies conjugate inverse RoPE (`inverse = true`) on the last `rope_dim` dims of every head's

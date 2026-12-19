@@ -1,0 +1,15 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D08",
+  "spec": "spec/math/D08.json",
+  "production_symbols": [
+    "decode/decode-logits/src/lib.rs::SamplingPolicyV1",
+    "decode/decode-logits/src/lib.rs::RepetitionPenaltyMode",
+    "decode/decode-logits/src/lib.rs::FilteredDistributionResult",
+    "decode/decode-logits/src/lib.rs::compute_filtered_distribution_with_policy_f64",
+    "decode/decode-sampling/src/lib.rs::SamplingStepAudit",
+    "decode/decode-sampling/src/lib.rs::sample_next_token_with_policy_chacha8"
+  ],
+  "oracle": "tests/math/D08/verify_d08.py",
+  "cases": "tests/math/D08/D08-cases.json"
+}

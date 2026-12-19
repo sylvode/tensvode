@@ -39,13 +39,27 @@ impl LinearRecurrentLayer {
                 "LinearRecurrentLayer dimension mismatch",
             ));
         }
+        if !h_init.iter().all(|v| v.is_finite())
+            || !self.decay.iter().all(|v| v.is_finite())
+            || !u.iter().all(|v| v.is_finite())
+        {
+            return Err(CoreError::InvalidLayout(
+                "LinearRecurrentLayer received non-finite input, decay, or initial state",
+            ));
+        }
         let mut cur = h_init.to_vec();
         let mut states_flat = Vec::with_capacity(seq_len * self.hidden_dim);
         let mut trajectory = Vec::with_capacity(seq_len);
         for t in 0..seq_len {
             for (d, cur_val) in cur.iter_mut().enumerate() {
-                *cur_val = (f64::from(self.decay[d]) * f64::from(*cur_val)
+                let next = (f64::from(self.decay[d]) * f64::from(*cur_val)
                     + f64::from(u[t * self.hidden_dim + d])) as f32;
+                if !next.is_finite() {
+                    return Err(CoreError::InvalidLayout(
+                        "LinearRecurrentLayer produced non-finite recurrent state",
+                    ));
+                }
+                *cur_val = next;
             }
             states_flat.extend_from_slice(&cur);
             trajectory.push(cur.clone());
@@ -58,6 +72,11 @@ impl LinearRecurrentLayer {
             self.hidden_dim,
             ctx,
         )?;
+        if !out.iter().all(|v| v.is_finite()) {
+            return Err(CoreError::InvalidLayout(
+                "LinearRecurrentLayer produced non-finite output",
+            ));
+        }
         Ok((out, trajectory))
     }
 }
@@ -235,7 +254,9 @@ impl GatedDeltaNetLayer {
         Ok(())
     }
 
-    /// Executes a single recurrent step, mutating `state` in place and returning `[hidden_dim]`.
+    /// Executes a single recurrent step atomically: computes candidate state first, verifies
+    /// finiteness of every updated buffer/matrix/output element, and only commits to `state`
+    /// on success so numerical anomalies never leave a half-updated state.
     pub fn forward_step(
         &self,
         x_row: &[f32],
@@ -249,6 +270,14 @@ impl GatedDeltaNetLayer {
                 "GatedDeltaNetLayer::forward_step input length mismatch",
             ));
         }
+        if !x_row.iter().all(|v| v.is_finite())
+            || !state.conv_buffer.iter().all(|v| v.is_finite())
+            || !state.recurrent_state.iter().all(|v| v.is_finite())
+        {
+            return Err(CoreError::InvalidLayout(
+                "GatedDeltaNetLayer::forward_step received non-finite input or state",
+            ));
+        }
 
         let conv_dim = self.config.conv_dim();
         let conv_k = self.config.conv_kernel_dim;
@@ -260,24 +289,26 @@ impl GatedDeltaNetLayer {
         let dk = self.config.key_head_dim;
         let dv = self.config.value_head_dim;
 
+        let mut candidate = state.clone();
+
         // 1. Input projections
         let raw_qkv = matvec_in_out(x_row, &self.qkv_proj_weight, hidden_dim, conv_dim);
         let gate_logits = matvec_in_out(x_row, &self.gate_proj_weight, hidden_dim, v_dim);
         let alpha_logits = matvec_in_out(x_row, &self.alpha_proj_weight, hidden_dim, n_vh);
         let beta_logits = matvec_in_out(x_row, &self.beta_proj_weight, hidden_dim, n_vh);
 
-        // 2. Rolling causal depthwise conv1d + SiLU
-        let write_start = state.conv_pos * conv_dim;
-        state.conv_buffer[write_start..write_start + conv_dim].copy_from_slice(&raw_qkv);
-        state.conv_pos = (state.conv_pos + 1) % conv_k;
+        // 2. Rolling causal depthwise conv1d + SiLU on candidate state
+        let write_start = candidate.conv_pos * conv_dim;
+        candidate.conv_buffer[write_start..write_start + conv_dim].copy_from_slice(&raw_qkv);
+        candidate.conv_pos = (candidate.conv_pos + 1) % conv_k;
 
         let mut conv_out = vec![0.0_f32; conv_dim];
         for (c, out_c) in conv_out.iter_mut().enumerate() {
             let mut acc = self.conv_bias[c];
             let w_base = c * conv_k;
             for k_idx in 0..conv_k {
-                let ring_slot = (state.conv_pos + k_idx) % conv_k;
-                let tap = state.conv_buffer[ring_slot * conv_dim + c];
+                let ring_slot = (candidate.conv_pos + k_idx) % conv_k;
+                let tap = candidate.conv_buffer[ring_slot * conv_dim + c];
                 acc = self.conv_weight[w_base + k_idx].mul_add(tap, acc);
             }
             *out_c = silu_f32(acc);
@@ -309,7 +340,7 @@ impl GatedDeltaNetLayer {
             let alpha = sigmoid_f32(alpha_logits[vh]);
             let beta = sigmoid_f32(beta_logits[vh]);
             let s_mat =
-                &mut state.recurrent_state[vh * head_mat_stride..(vh + 1) * head_mat_stride];
+                &mut candidate.recurrent_state[vh * head_mat_stride..(vh + 1) * head_mat_stride];
 
             // Compute pred_v = S_{t-1}^T k  (length dv)
             pred_v.fill(0.0_f32);
@@ -341,8 +372,17 @@ impl GatedDeltaNetLayer {
             }
         }
 
-        // 5. Output projection back to hidden_dim
+        // 5. Output projection back to hidden_dim and atomic pre-commit finiteness verification
         let out = matvec_in_out(&gated_y, &self.out_proj_weight, v_dim, hidden_dim);
+        if !candidate.conv_buffer.iter().all(|v| v.is_finite())
+            || !candidate.recurrent_state.iter().all(|v| v.is_finite())
+            || !out.iter().all(|v| v.is_finite())
+        {
+            return Err(CoreError::InvalidLayout(
+                "GatedDeltaNetLayer::forward_step produced non-finite state or output; aborted before commit",
+            ));
+        }
+        *state = candidate;
         Ok(out)
     }
 
@@ -375,6 +415,198 @@ impl GatedDeltaNetLayer {
         }
         Ok((out, trajectory))
     }
+}
+
+/// Checkpoint summary attached to recurrent slot commits and segment recovery (D11B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecurrentCheckpointRecord {
+    pub consumed_pos: usize,
+    pub accepted_len: usize,
+    pub conv_pos: usize,
+    pub state_norm_l2: f64,
+    pub max_abs_state: f64,
+}
+
+impl RecurrentCheckpointRecord {
+    #[must_use]
+    pub fn from_delta_state(
+        consumed_pos: usize,
+        accepted_len: usize,
+        state: &GatedDeltaNetState,
+    ) -> Self {
+        let mut sq = 0.0_f64;
+        let mut max_abs = 0.0_f64;
+        for &v in &state.recurrent_state {
+            let fv = f64::from(v);
+            sq += fv * fv;
+            max_abs = max_abs.max(fv.abs());
+        }
+        Self {
+            consumed_pos,
+            accepted_len,
+            conv_pos: state.conv_pos,
+            state_norm_l2: sq.sqrt(),
+            max_abs_state: max_abs,
+        }
+    }
+}
+
+/// Finite-step transient gain measurement for a single horizon `k` (D11A).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FiniteStepGainPoint {
+    pub steps: usize,
+    pub operator_norm_2: f64,
+    pub calibrated: bool,
+}
+
+/// Non-normal / finite-horizon dynamical stability diagnostic (D11A).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecurrentStabilityDiagnostic {
+    pub dim: usize,
+    pub max_row_l2_norm: f64,
+    pub calibrated_max_steps: usize,
+    pub horizon_gains: Vec<FiniteStepGainPoint>,
+    pub max_observed_gain: f64,
+    pub transient_amplification_detected: bool,
+    pub any_unverified_horizon: bool,
+}
+
+fn matmul_sq_f64(a: &[f64], b: &[f64], d: usize) -> Vec<f64> {
+    let mut out = vec![0.0_f64; d * d];
+    for i in 0..d {
+        for k in 0..d {
+            let aik = a[i * d + k];
+            if aik == 0.0 {
+                continue;
+            }
+            for j in 0..d {
+                out[i * d + j] += aik * b[k * d + j];
+            }
+        }
+    }
+    out
+}
+
+fn mat_pow_f64(a: &[f64], d: usize, mut exp: usize) -> Vec<f64> {
+    let mut res = vec![0.0_f64; d * d];
+    for i in 0..d {
+        res[i * d + i] = 1.0;
+    }
+    let mut base = a.to_vec();
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            res = matmul_sq_f64(&res, &base, d);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = matmul_sq_f64(&base, &base, d);
+        }
+    }
+    res
+}
+
+fn operator_norm_2_f64(m: &[f64], d: usize) -> f64 {
+    if d == 0 {
+        return 0.0;
+    }
+    let mut best_sigma = 0.0_f64;
+    for start in 0..d {
+        let mut v = vec![0.0_f64; d];
+        v[start] = 1.0;
+        for _ in 0..32 {
+            let mut u = vec![0.0_f64; d];
+            for i in 0..d {
+                let mut acc = 0.0_f64;
+                for j in 0..d {
+                    acc += m[i * d + j] * v[j];
+                }
+                u[i] = acc;
+            }
+            let u_norm = u.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if u_norm <= 1e-30 {
+                break;
+            }
+            best_sigma = best_sigma.max(u_norm);
+            for x in &mut u {
+                *x /= u_norm;
+            }
+            let mut vn = vec![0.0_f64; d];
+            for j in 0..d {
+                let mut acc = 0.0_f64;
+                for i in 0..d {
+                    acc += m[i * d + j] * u[i];
+                }
+                vn[j] = acc;
+            }
+            let v_norm = vn.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if v_norm <= 1e-30 {
+                break;
+            }
+            for x in &mut vn {
+                *x /= v_norm;
+            }
+            v = vn;
+        }
+    }
+    best_sigma
+}
+
+/// Diagnoses finite-step operator-norm product gains `||A^k||_2` across `horizons` (e.g.
+/// `[1, 2, 4, 8, 16]`), explicitly flagging transient amplification for non-normal matrices
+/// and marking horizons above `calibrated_max_steps` as unverified (D11A).
+pub fn diagnose_linear_step_gain(
+    transition_matrix: &[f64],
+    dim: usize,
+    horizons: &[usize],
+    calibrated_max_steps: usize,
+) -> CoreResult<RecurrentStabilityDiagnostic> {
+    if dim == 0 || transition_matrix.len() != dim.saturating_mul(dim) {
+        return Err(CoreError::InvalidLayout(
+            "transition_matrix must be square dim x dim with dim > 0",
+        ));
+    }
+    if !transition_matrix.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::InvalidLayout(
+            "transition_matrix contains non-finite entries",
+        ));
+    }
+    let mut max_row_l2_norm = 0.0_f64;
+    for r in 0..dim {
+        let row_norm = transition_matrix[r * dim..(r + 1) * dim]
+            .iter()
+            .map(|x| x * x)
+            .sum::<f64>()
+            .sqrt();
+        max_row_l2_norm = max_row_l2_norm.max(row_norm);
+    }
+
+    let mut horizon_gains = Vec::with_capacity(horizons.len());
+    let mut max_observed_gain = 0.0_f64;
+    let mut any_unverified_horizon = false;
+    for &steps in horizons {
+        let ak = mat_pow_f64(transition_matrix, dim, steps);
+        let gain = operator_norm_2_f64(&ak, dim);
+        let calibrated = steps <= calibrated_max_steps;
+        if !calibrated {
+            any_unverified_horizon = true;
+        }
+        max_observed_gain = max_observed_gain.max(gain);
+        horizon_gains.push(FiniteStepGainPoint {
+            steps,
+            operator_norm_2: gain,
+            calibrated,
+        });
+    }
+
+    Ok(RecurrentStabilityDiagnostic {
+        dim,
+        max_row_l2_norm,
+        calibrated_max_steps,
+        horizon_gains,
+        max_observed_gain,
+        transient_amplification_detected: max_observed_gain > 1.0 + 1e-9,
+        any_unverified_horizon,
+    })
 }
 
 #[cfg(test)]
@@ -492,5 +724,47 @@ mod tests {
             assert_eq!(a.to_bits(), b.to_bits());
         }
         assert_eq!(rollback_traj[cont_len - 1], ref_state);
+    }
+
+    #[test]
+    fn d11_non_finite_step_aborts_atomically_and_non_normal_gain_is_detected() {
+        let cfg = GatedDeltaNetConfig {
+            hidden_dim: 4,
+            num_key_heads: 1,
+            num_value_heads: 2,
+            key_head_dim: 2,
+            value_head_dim: 2,
+            conv_kernel_dim: 3,
+        };
+        let layer = build_test_layer(cfg.clone());
+        let mut state = GatedDeltaNetState::zeros(&cfg).unwrap();
+        let valid_x = vec![0.25_f32; cfg.hidden_dim];
+        let _ = layer.forward_step(&valid_x, &mut state).unwrap();
+        let committed_snapshot = state.clone();
+
+        // Inject NaN input: forward_step must fail and leave state bit-for-bit intact
+        let bad_x = vec![0.1, f32::NAN, 0.2, 0.3];
+        assert!(layer.forward_step(&bad_x, &mut state).is_err());
+        assert_eq!(state, committed_snapshot);
+
+        // Non-normal matrix [[0.9, 5.0], [0.0, 0.9]] has eigenvalues 0.9 < 1,
+        // yet transient finite-step gain amplifies > 1 across horizons [1, 2, 4, 8, 16].
+        let a = [0.9_f64, 5.0, 0.0, 0.9];
+        let diag = diagnose_linear_step_gain(&a, 2, &[1, 2, 4, 8, 16], 8).unwrap();
+        assert!(diag.transient_amplification_detected);
+        assert!(diag.max_observed_gain > 5.0);
+        assert!(diag.any_unverified_horizon);
+        assert!(!diag.horizon_gains.last().unwrap().calibrated);
+
+        // Contractive orthogonal rotation has gain == 1.0 (no amplification)
+        let rot = [0.6_f64, -0.8, 0.8, 0.6];
+        let diag_rot = diagnose_linear_step_gain(&rot, 2, &[1, 2, 4, 8], 8).unwrap();
+        assert!(!diag_rot.transient_amplification_detected);
+        assert!(!diag_rot.any_unverified_horizon);
+
+        // Checkpoint summary tracks exact conv_pos and norm
+        let ckpt = RecurrentCheckpointRecord::from_delta_state(1, 1, &state);
+        assert_eq!(ckpt.conv_pos, state.conv_pos);
+        assert!(ckpt.state_norm_l2.is_finite());
     }
 }

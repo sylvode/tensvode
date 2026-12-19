@@ -1,0 +1,13 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D11",
+  "spec": "spec/math/D11.json",
+  "production_symbols": [
+    "model/model-recurrent/src/lib.rs::LinearRecurrentLayer::forward_staged",
+    "model/model-recurrent/src/lib.rs::GatedDeltaNetLayer::forward_step",
+    "model/model-recurrent/src/lib.rs::GatedDeltaNetLayer::forward_staged_trajectory",
+    "model/model-recurrent/src/lib.rs::diagnose_linear_step_gain"
+  ],
+  "oracle": "tests/math/D11/verify_d11.py",
+  "cases": "tests/math/D11/D11-cases.json"
+}

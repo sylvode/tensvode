@@ -1,0 +1,7 @@
+{
+  "schema": "tv-math-cases/v1",
+  "direction": "D06",
+  "orthogonal_column_trap_sizes": [127, 128, 129],
+  "expected_rank1_frobenius_residual": 2.0,
+  "tolerance": 1e-4
+}

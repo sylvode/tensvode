@@ -1,0 +1,20 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D09",
+  "op": "attn.online_softmax_single_sink",
+  "version": "v1",
+  "primary_source": "engine/engine-builder/src/ds41_attend.rs",
+  "symbols": [
+    "OnlineSoftmaxChunkSummary",
+    "online_softmax_sparse_attn_head",
+    "WindowKvRingCache::visible_entries"
+  ],
+  "invariants": [
+    "explicit_3_tuple_max_norm_weighted_sum_with_empty_chunk_marker",
+    "associative_chunk_merge_matches_single_pass_dense_f64_reference",
+    "attn_sink_applied_strictly_once_after_all_chunks_merge",
+    "finite_sink_only_with_empty_kv_produces_zero_vector",
+    "per_row_kv_finiteness_and_dimension_checks_reject_non_finite_rows",
+    "future_page_perturbation_invariance_under_causal_visibility"
+  ]
+}

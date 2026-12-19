@@ -16,6 +16,187 @@ use crate::ds41_real_weights::{
     Ds41EngramResidentWeights, Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight,
 };
 
+/// Availability policy controlling how MoE routing reacts when fewer than `configured_top_k`
+/// routed experts are present in a layer (D12A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoeExpertAvailabilityPolicy {
+    /// Reject routing whenever available experts < `configured_top_k`.
+    StrictFixedWidth,
+    /// Permit planned expert pruning (`effective_top_k = configured_top_k.min(available)`),
+    /// while still failing closed on zero configured width, zero available experts, or
+    /// unexpected missing tensors.
+    AllowPlannedShrink,
+}
+
+/// Per-expert inventory status for a layer (D12A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpertSlotStatus {
+    Available,
+    PlannedPruned,
+    UnexpectedMissingTensor,
+}
+
+/// Structured MoE routing trace exported for single-token / batch parity and verification (D12B).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MoeRoutingDecision {
+    pub configured_top_k: usize,
+    pub effective_top_k: usize,
+    pub policy: MoeExpertAvailabilityPolicy,
+    pub norm_topk_prob: bool,
+    pub routed_scaling_factor: f32,
+    pub expert_ids: Vec<usize>,
+    pub raw_scores: Vec<f32>,
+    pub scaled_weights: Vec<f32>,
+}
+
+/// Shared deterministic MoE candidate selection used by both single-token and batched dispatch
+/// (D12A/D12B).
+///
+/// - Rejects `configured_top_k == 0`, non-finite scores/biases/hyperparameters, and any
+///   `ExpertSlotStatus::UnexpectedMissingTensor` slot (fail-closed; never silently treated as
+///   planned pruning).
+/// - Uses `bias` strictly for ranking (tie-broken by lowest expert ID); weights are computed from
+///   unbiased `scores[eid]`.
+#[allow(clippy::too_many_arguments)]
+pub fn select_routed_experts_checked(
+    raw_logits: &[f32],
+    bias: &[f32],
+    slot_statuses: &[ExpertSlotStatus],
+    scoring_func: &str,
+    gate_temp: f32,
+    configured_top_k: usize,
+    norm_topk_prob: bool,
+    routed_scaling_factor: f32,
+    policy: MoeExpertAvailabilityPolicy,
+    context: &str,
+) -> CoreResult<MoeRoutingDecision> {
+    if configured_top_k == 0 {
+        return Err(CoreError::Config(
+            "MoE routing requires configured_top_k > 0",
+        ));
+    }
+    if raw_logits.len() != slot_statuses.len() {
+        return Err(CoreError::InvalidLayout(
+            "MoE raw_logits length must match slot_statuses length",
+        ));
+    }
+    if !gate_temp.is_finite()
+        || gate_temp <= 0.0
+        || !routed_scaling_factor.is_finite()
+        || !raw_logits.iter().all(|v| v.is_finite())
+        || !bias.iter().all(|v| v.is_finite())
+    {
+        return Err(CoreError::InvalidLayout(
+            "MoE routing received non-finite score, bias, temperature, or scaling factor",
+        ));
+    }
+    if let Some((missing_id, _)) = slot_statuses
+        .iter()
+        .enumerate()
+        .find(|&(_, &st)| st == ExpertSlotStatus::UnexpectedMissingTensor)
+    {
+        return Err(CoreError::quant(
+            tensvode_core_error::QuantErrorCode::ClosureIncomplete,
+            context,
+            format!("unexpected missing expert tensor at slot {missing_id}"),
+        ));
+    }
+
+    let inv_temp = 1.0 / gate_temp.max(1e-6);
+    let mut scores = Vec::with_capacity(raw_logits.len());
+    for &r in raw_logits {
+        let v = f64::from(r * inv_temp);
+        let s = match scoring_func {
+            "sigmoid" => 1.0 / (1.0 + (-v).exp()),
+            _ => {
+                let sp = if v > 20.0 {
+                    v
+                } else if v < -20.0 {
+                    v.exp()
+                } else {
+                    (1.0 + v.exp()).ln()
+                };
+                sp.sqrt()
+            }
+        };
+        scores.push(s as f32);
+    }
+    if scoring_func == "softmax" {
+        let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let mut sum = 0.0_f64;
+        for s in &mut scores {
+            let e = (f64::from(*s - mx)).exp();
+            sum += e;
+            *s = e as f32;
+        }
+        if !sum.is_finite() || sum <= 0.0 {
+            return Err(CoreError::InvalidLayout(
+                "MoE softmax normalizer is non-finite or non-positive",
+            ));
+        }
+        for s in &mut scores {
+            *s = (f64::from(*s) / sum) as f32;
+        }
+    }
+
+    let mut biased: Vec<(usize, f32)> = scores
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| slot_statuses[i] == ExpertSlotStatus::Available)
+        .map(|(i, &s)| (i, s + bias.get(i).copied().unwrap_or(0.0)))
+        .collect();
+    if biased.is_empty() {
+        return Err(CoreError::quant(
+            tensvode_core_error::QuantErrorCode::ClosureIncomplete,
+            context,
+            "layer has zero alive routed experts",
+        ));
+    }
+    if policy == MoeExpertAvailabilityPolicy::StrictFixedWidth && biased.len() < configured_top_k {
+        return Err(CoreError::quant(
+            tensvode_core_error::QuantErrorCode::ClosureIncomplete,
+            context,
+            format!(
+                "strict fixed-width MoE requires {configured_top_k} experts, only {} available",
+                biased.len()
+            ),
+        ));
+    }
+
+    biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let effective_top_k = configured_top_k.min(biased.len());
+    let mut expert_ids = Vec::with_capacity(effective_top_k);
+    let mut chosen_scores = Vec::with_capacity(effective_top_k);
+    let mut w_sum = 0.0_f64;
+    for &(eid, _) in biased.iter().take(effective_top_k) {
+        expert_ids.push(eid);
+        let s = scores[eid];
+        chosen_scores.push(s);
+        w_sum += f64::from(s);
+    }
+    let denom = if norm_topk_prob && effective_top_k > 1 {
+        w_sum + 1e-20
+    } else {
+        1.0
+    };
+    let scaled_weights: Vec<f32> = chosen_scores
+        .iter()
+        .map(|&s| ((f64::from(s) / denom) as f32) * routed_scaling_factor)
+        .collect();
+
+    Ok(MoeRoutingDecision {
+        configured_top_k,
+        effective_top_k,
+        policy,
+        norm_topk_prob,
+        routed_scaling_factor,
+        expert_ids,
+        raw_scores: chosen_scores,
+        scaled_weights,
+    })
+}
+
 impl Ds41RealEngine {
     pub(super) fn apply_engram_token(
         &self,
@@ -143,7 +324,6 @@ impl Ds41RealEngine {
         let m = xs.len();
         let dim = self.cfg.hidden_size;
         let raw_scores_all = linear_batch_vecs(xs, &lw.gate_weight, false)?;
-        let inv_temp = 1.0 / self.cfg.gate_temp.max(1e-6);
 
         let mut unique_ids: Vec<usize> = Vec::new();
         let mut unique_masks: Vec<u32> = Vec::new();
@@ -151,63 +331,32 @@ impl Ds41RealEngine {
         let mut eid_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
 
         for (t, raw_scores) in raw_scores_all.iter().enumerate() {
-            let mut scores = Vec::with_capacity(raw_scores.len());
-            for &r in raw_scores {
-                let v = f64::from(r * inv_temp);
-                let s = match self.cfg.scoring_func.as_str() {
-                    "sigmoid" => 1.0 / (1.0 + (-v).exp()),
-                    _ => {
-                        let sp = if v > 20.0 {
-                            v
-                        } else if v < -20.0 {
-                            v.exp()
-                        } else {
-                            (1.0 + v.exp()).ln()
-                        };
-                        sp.sqrt()
+            let slot_statuses: Vec<ExpertSlotStatus> = (0..raw_scores.len())
+                .map(|i| {
+                    if self.weights.is_routed_expert_present(layer_id, i) {
+                        ExpertSlotStatus::Available
+                    } else {
+                        ExpertSlotStatus::PlannedPruned
                     }
-                };
-                scores.push(s as f32);
-            }
-            if self.cfg.scoring_func == "softmax" {
-                let mx = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut sum = 0.0_f64;
-                for s in &mut scores {
-                    let e = (f64::from(*s - mx)).exp();
-                    sum += e;
-                    *s = e as f32;
-                }
-                for s in &mut scores {
-                    *s = (f64::from(*s) / sum) as f32;
-                }
-            }
-            let mut biased: Vec<(usize, f32)> = scores
-                .iter()
-                .enumerate()
-                .filter(|&(i, _)| self.weights.is_routed_expert_present(layer_id, i))
-                .map(|(i, &s)| (i, s + lw.gate_bias.get(i).copied().unwrap_or(0.0)))
+                })
                 .collect();
-            if biased.is_empty() {
-                return Err(CoreError::quant(
-                    tensvode_core_error::QuantErrorCode::ClosureIncomplete,
-                    "Ds41RealEngine::forward_moe_batch",
-                    format!("layer {layer_id} has zero alive routed experts"),
-                ));
-            }
-            biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-            let k = self.cfg.num_experts_per_tok.min(biased.len());
-            let mut w_sum = 0.0_f64;
-            for &(eid, _) in biased.iter().take(k) {
-                w_sum += f64::from(scores[eid]);
-            }
-            let denom = if self.cfg.norm_topk_prob && k > 1 {
-                w_sum + 1e-20
-            } else {
-                1.0
-            };
-            for &(eid, _) in biased.iter().take(k) {
-                let rw = ((f64::from(scores[eid]) / denom) as f32) * self.cfg.routed_scaling_factor;
+            let decision = select_routed_experts_checked(
+                raw_scores,
+                &lw.gate_bias,
+                &slot_statuses,
+                self.cfg.scoring_func.as_str(),
+                self.cfg.gate_temp,
+                self.cfg.num_experts_per_tok,
+                self.cfg.norm_topk_prob,
+                self.cfg.routed_scaling_factor,
+                MoeExpertAvailabilityPolicy::AllowPlannedShrink,
+                "Ds41RealEngine::forward_moe_batch",
+            )?;
+            for (&eid, &rw) in decision
+                .expert_ids
+                .iter()
+                .zip(decision.scaled_weights.iter())
+            {
                 if let Some(&slot) = eid_to_slot.get(&eid) {
                     unique_masks[slot] |= 1_u32 << t;
                     unique_weights[slot][t] = rw;
@@ -318,80 +467,36 @@ impl Ds41RealEngine {
         lw: &Ds41LayerFixedWeights,
     ) -> CoreResult<Vec<f32>> {
         let dim = self.cfg.hidden_size;
-        // 1. Gate scores (`model.py` lines 813-829).
+        // 1. Gate scores (`model.py` lines 813-829) via shared D12 selector.
         let raw_scores = linear_vec(x, &lw.gate_weight, false)?;
-        let inv_temp = 1.0 / self.cfg.gate_temp.max(1e-6);
-        let mut scores = Vec::with_capacity(raw_scores.len());
-        for &r in &raw_scores {
-            let v = f64::from(r * inv_temp);
-            let s = match self.cfg.scoring_func.as_str() {
-                "sigmoid" => 1.0 / (1.0 + (-v).exp()),
-                _ => {
-                    // `sqrt(softplus(v))`
-                    let sp = if v > 20.0 {
-                        v
-                    } else if v < -20.0 {
-                        v.exp()
-                    } else {
-                        (1.0 + v.exp()).ln()
-                    };
-                    sp.sqrt()
-                }
-            };
-            scores.push(s as f32);
-        }
-        if self.cfg.scoring_func == "softmax" {
-            let m = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0_f64;
-            for s in &mut scores {
-                let e = (f64::from(*s - m)).exp();
-                sum += e;
-                *s = e as f32;
-            }
-            for s in &mut scores {
-                *s = (f64::from(*s) / sum) as f32;
-            }
-        }
-
         let bias = if is_image {
             lw.gate_bias_vl.as_deref().unwrap_or(&lw.gate_bias)
         } else {
             &lw.gate_bias
         };
-        let mut biased: Vec<(usize, f32)> = scores
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| self.weights.is_routed_expert_present(layer_id, i))
-            .map(|(i, &s)| (i, s + bias.get(i).copied().unwrap_or(0.0)))
+        let slot_statuses: Vec<ExpertSlotStatus> = (0..raw_scores.len())
+            .map(|i| {
+                if self.weights.is_routed_expert_present(layer_id, i) {
+                    ExpertSlotStatus::Available
+                } else {
+                    ExpertSlotStatus::PlannedPruned
+                }
+            })
             .collect();
-        if biased.is_empty() {
-            return Err(CoreError::quant(
-                tensvode_core_error::QuantErrorCode::ClosureIncomplete,
-                "Ds41RealEngine::forward_moe_token",
-                format!("layer {layer_id} has zero alive routed experts"),
-            ));
-        }
-        biased.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-        let k = self.cfg.num_experts_per_tok.min(biased.len());
-        let mut indices = Vec::with_capacity(k);
-        let mut weights = Vec::with_capacity(k);
-        let mut w_sum = 0.0_f64;
-        for &(eid, _) in biased.iter().take(k) {
-            indices.push(eid);
-            let w = scores[eid];
-            weights.push(w);
-            w_sum += f64::from(w);
-        }
-        if self.cfg.norm_topk_prob && k > 1 {
-            let denom = w_sum + 1e-20;
-            for w in &mut weights {
-                *w = (f64::from(*w) / denom) as f32;
-            }
-        }
-        for w in &mut weights {
-            *w *= self.cfg.routed_scaling_factor;
-        }
+        let decision = select_routed_experts_checked(
+            &raw_scores,
+            bias,
+            &slot_statuses,
+            self.cfg.scoring_func.as_str(),
+            self.cfg.gate_temp,
+            self.cfg.num_experts_per_tok,
+            self.cfg.norm_topk_prob,
+            self.cfg.routed_scaling_factor,
+            MoeExpertAvailabilityPolicy::AllowPlannedShrink,
+            "Ds41RealEngine::forward_moe_token",
+        )?;
+        let indices = decision.expert_ids;
+        let weights = decision.scaled_weights;
 
         // 2. Batch-load top-k routed experts (parallel NVMe `pread` into UMA buffers on misses).
         let experts = self.weights.load_routed_experts_batch(layer_id, &indices)?;

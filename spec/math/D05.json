@@ -1,0 +1,27 @@
+{
+  "schema": "tv-math-spec/v1",
+  "direction": "D05",
+  "title": "Quantization calibration, damped Hessian GPTQ, and SplitRole isolation",
+  "op_id": "quant.calibration.gptq_fit_block.v1",
+  "version": "1.0.0",
+  "policy": "cholesky_damped_hessian_dual_loss_check",
+  "primary_crate": "tensvode-quant-calibration",
+  "primary_file": "quant/quant-calibration/src/gptq.rs",
+  "symbols": [
+    "compute_damped_hessian",
+    "apply_hessian_damping",
+    "gptq_fit_block",
+    "gptq_fit_from_hessian",
+    "GptqFitResult::compute_diagnostics",
+    "GptqFitDiagnostics",
+    "HessianProvenance"
+  ],
+  "invariants": {
+    "undamped_singular_hessian_rejected": true,
+    "zero_samples_rejected": true,
+    "pre_damping_plus_penalty_equals_explicit_trace": true,
+    "no_silent_rtn_fallback": true
+  },
+  "oracle_script": "tests/math/D05/verify_d05.py",
+  "cases_file": "tests/math/D05/D05-cases.json"
+}

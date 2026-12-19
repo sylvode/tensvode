@@ -1,0 +1,26 @@
+{
+  "schema": "tv.math.direction_spec.v1",
+  "direction": "D13",
+  "op": "kv.generational_page_lifecycle_and_cow",
+  "version": "v1",
+  "primary_source": "kv-cache/kv-arena/src/lib.rs",
+  "symbols": [
+    "PageHandle",
+    "PhysicalKvPage",
+    "KvPageArena::allocate_zeroed_handle",
+    "KvPageArena::get_checked",
+    "KvPageArena::cow_fork_to_private_checked",
+    "KvPageArena::free_and_zeroize_checked",
+    "KvPageArena::mark_private_tail_non_shareable",
+    "KvPageArena::assert_publishable_prefix_page",
+    "checked_restore_prefix_len"
+  ],
+  "invariants": [
+    "stale_page_handle_cannot_hit_reused_physical_page_id",
+    "double_free_and_active_lease_reclaim_are_rejected",
+    "reallocated_page_is_strictly_zeroed_across_domains",
+    "cow_fork_rejects_public_dst_and_oob_copy_tokens_and_sets_shareable_false",
+    "publish_gate_requires_device_sync_complete_checkpoint_ready_and_shareable_true",
+    "restored_prefix_length_never_exceeds_prompt_len_minus_1"
+  ]
+}

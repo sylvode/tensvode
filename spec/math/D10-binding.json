@@ -1,0 +1,14 @@
+{
+  "schema": "tv.math.binding.v1",
+  "direction": "D10",
+  "spec": "spec/math/D10.json",
+  "production_symbols": [
+    "model/model-rope/src/lib.rs::rope_config_digest_64",
+    "model/model-rope/src/lib.rs::build_rope_inv_freqs",
+    "model/model-rope/src/lib.rs::apply_partial_rope_with_positions",
+    "model/model-rope/src/lib.rs::apply_rope_for_ragged_batch",
+    "model/model-rope/src/lib.rs::apply_scaled_rope_with_positions"
+  ],
+  "oracle": "tests/math/D10/verify_d10.py",
+  "cases": "tests/math/D10/D10-cases.json"
+}

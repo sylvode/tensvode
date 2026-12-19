@@ -106,6 +106,17 @@ impl Strides {
     }
 }
 
+/// Tri-state write-overlap proof outcome for dense strided views (`D01A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOverlapStatus {
+    /// Mathematically proven disjoint (empty view, 0-rank scalar, or $O(D\log D)$ stride-dominant).
+    ProvenDisjoint,
+    /// Confirmed self-overlapping write addresses (e.g., zero-stride broadcast or exact divisor stride).
+    ConfirmedOverlap { reason: &'static str },
+    /// Fast stride-dominance check failed without proving overlap; conservatively rejected for writes.
+    UnprovenConservativeReject { reason: &'static str },
+}
+
 /// Validated dense strided view descriptor enforcing checked stride bounds and write-overlap safety invariants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DenseViewSpec {
@@ -218,7 +229,8 @@ impl DenseViewSpec {
             ));
         }
 
-        let non_overlapping = Self::check_stride_dominance(dims, strs);
+        let overlap_status = Self::check_stride_dominance_checked(dims, strs)?;
+        let non_overlapping = matches!(overlap_status, WriteOverlapStatus::ProvenDisjoint);
         if require_writable && !non_overlapping {
             return Err(CoreError::InvalidLayout(
                 "writable view rejected: strides fail dominance test (potential self-aliasing)",
@@ -240,18 +252,57 @@ impl DenseViewSpec {
         })
     }
 
-    /// $O(D \log D)$ sorted-stride dominance proof:
-    /// Filter axes with `n_k > 1`; require `|s_k| > 0`; sort ascending by `|s_k|`;
-    /// verify `|s_{r+1}| >= n_r * |s_r|`.
-    #[must_use]
-    pub fn check_stride_dominance(dims: &[usize], strs: &[isize]) -> bool {
+    /// Validates a dense view and returns both the validated [`DenseViewSpec`] (for read/write
+    /// checks) and its explicit [`WriteOverlapStatus`] classification (`D01A`).
+    pub fn validate_with_overlap_status(
+        shape: Shape,
+        strides: Strides,
+        base_byte_offset: usize,
+        item_bytes: usize,
+        natural_align: usize,
+        backing_bytes: usize,
+        require_writable: bool,
+    ) -> CoreResult<(Self, WriteOverlapStatus)> {
+        let status = Self::check_stride_dominance_checked(shape.as_slice(), strides.as_slice())?;
+        let spec = Self::validate(
+            shape,
+            strides,
+            base_byte_offset,
+            item_bytes,
+            natural_align,
+            backing_bytes,
+            require_writable,
+        )?;
+        Ok((spec, status))
+    }
+
+    /// Checked $O(D \log D)$ sorted-stride dominance proof enforcing rank matching and
+    /// `MAX_TENSOR_RANK` bounds, distinguishing [`WriteOverlapStatus::ProvenDisjoint`],
+    /// [`WriteOverlapStatus::ConfirmedOverlap`], and [`WriteOverlapStatus::UnprovenConservativeReject`].
+    pub fn check_stride_dominance_checked(
+        dims: &[usize],
+        strs: &[isize],
+    ) -> CoreResult<WriteOverlapStatus> {
+        if dims.len() != strs.len() {
+            return Err(CoreError::InvalidLayout("shape and strides rank mismatch"));
+        }
+        if dims.len() > MAX_TENSOR_RANK {
+            return Err(CoreError::InvalidLayout(
+                "tensor rank exceeds MAX_TENSOR_RANK (6)",
+            ));
+        }
+        if dims.contains(&0) {
+            return Ok(WriteOverlapStatus::ProvenDisjoint);
+        }
         let mut active = [(0_u128, 0_u128); MAX_TENSOR_RANK];
         let mut count = 0_usize;
         for (&n, &s) in dims.iter().zip(strs.iter()) {
             if n > 1 {
                 let abs_s = s.unsigned_abs() as u128;
                 if abs_s == 0 {
-                    return false; // zero-stride broadcast aliases on write!
+                    return Ok(WriteOverlapStatus::ConfirmedOverlap {
+                        reason: "zero_stride_broadcast_on_active_axis",
+                    });
                 }
                 active[count] = (n as u128, abs_s);
                 count += 1;
@@ -263,10 +314,35 @@ impl DenseViewSpec {
             let (_, s_next) = active[idx + 1];
             match n_cur.checked_mul(s_cur) {
                 Some(min_required) if s_next >= min_required => {}
-                _ => return false,
+                Some(_) => {
+                    if s_next % s_cur == 0 && (s_next / s_cur) < n_cur {
+                        return Ok(WriteOverlapStatus::ConfirmedOverlap {
+                            reason: "stride_multiple_collision_within_extent",
+                        });
+                    }
+                    return Ok(WriteOverlapStatus::UnprovenConservativeReject {
+                        reason: "stride_dominance_criterion_unproven",
+                    });
+                }
+                None => {
+                    return Ok(WriteOverlapStatus::UnprovenConservativeReject {
+                        reason: "stride_extent_product_overflow",
+                    });
+                }
             }
         }
-        true
+        Ok(WriteOverlapStatus::ProvenDisjoint)
+    }
+
+    /// $O(D \log D)$ sorted-stride dominance proof:
+    /// Rejects rank mismatch or rank > `MAX_TENSOR_RANK`, filters axes with `n_k > 1`,
+    /// requires `|s_k| > 0`, sorts ascending by `|s_k|`, and verifies `|s_{r+1}| >= n_r * |s_r|`.
+    #[must_use]
+    pub fn check_stride_dominance(dims: &[usize], strs: &[isize]) -> bool {
+        matches!(
+            Self::check_stride_dominance_checked(dims, strs),
+            Ok(WriteOverlapStatus::ProvenDisjoint)
+        )
     }
 }
 

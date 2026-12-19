@@ -3,14 +3,56 @@
 
 use tensvode_core_error::{CoreError, CoreResult};
 
+/// Explicit numeric precision & reduction order metadata recorded for CPU MatMul paths (`D03A`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatmulPrecisionMetadata {
+    pub mul_dtype: &'static str,
+    pub accum_dtype: &'static str,
+    pub writeback_dtype: &'static str,
+    pub reduction_order: &'static str,
+    pub branch_label: &'static str,
+}
+
 /// Deterministic row-major FP32 matrix multiplication: `C[m, n] = A[m, k] * B[k, n]`.
+///
+/// Enforces checked element/byte products (`D03A`), returns an empty unallocated vector when
+/// `m == 0 || n == 0`, and returns all zeros when `k == 0`.
 pub fn matmul_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> CoreResult<Vec<f32>> {
-    if a.len() != m.saturating_mul(k) || b.len() != k.saturating_mul(n) {
+    let a_elems = m
+        .checked_mul(k)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 m*k element overflow"))?;
+    let b_elems = k
+        .checked_mul(n)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 k*n element overflow"))?;
+    let out_elems = m
+        .checked_mul(n)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 m*n element overflow"))?;
+    let _ = a_elems
+        .checked_mul(4)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 A byte size overflow"))?;
+    let _ = b_elems
+        .checked_mul(4)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 B byte size overflow"))?;
+    let out_bytes = out_elems
+        .checked_mul(4)
+        .ok_or(CoreError::InvalidLayout("matmul_f32 C byte size overflow"))?;
+    if out_bytes > (isize::MAX as usize) {
+        return Err(CoreError::InvalidLayout(
+            "matmul_f32 output allocation exceeds isize::MAX bytes",
+        ));
+    }
+    if a.len() != a_elems || b.len() != b_elems {
         return Err(CoreError::InvalidLayout(
             "matmul_f32 input slice length mismatch",
         ));
     }
-    let mut out = vec![0.0_f32; m * n];
+    if m == 0 || n == 0 {
+        return Ok(Vec::new());
+    }
+    if k == 0 {
+        return Ok(vec![0.0_f32; out_elems]);
+    }
+    let mut out = vec![0.0_f32; out_elems];
     for row in 0..m {
         for col in 0..n {
             let mut acc = 0.0_f64;
@@ -21,6 +63,25 @@ pub fn matmul_f32(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> CoreRes
         }
     }
     Ok(out)
+}
+
+/// Runs [`matmul_f32`] and returns explicit [`MatmulPrecisionMetadata`] (`D03A`).
+pub fn matmul_f32_with_metadata(
+    a: &[f32],
+    b: &[f32],
+    m: usize,
+    k: usize,
+    n: usize,
+) -> CoreResult<(Vec<f32>, MatmulPrecisionMetadata)> {
+    let out = matmul_f32(a, b, m, k, n)?;
+    let meta = MatmulPrecisionMetadata {
+        mul_dtype: "f64",
+        accum_dtype: "f64",
+        writeback_dtype: "f32",
+        reduction_order: "left_to_right_k",
+        branch_label: if n == 1 { "scalar_gemv" } else { "scalar_gemm" },
+    };
+    Ok((out, meta))
 }
 
 /// RMSNorm with FP32/FP64 high-precision variance accumulation.

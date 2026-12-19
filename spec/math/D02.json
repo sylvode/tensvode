@@ -1,0 +1,31 @@
+{
+  "schema": "tv-math-spec/v1",
+  "direction": "D02",
+  "title": "IEEE-754 and low-bit floating point formats and RNE rounding",
+  "op_id": "core.dtype.lowbit_float_cast.v1",
+  "version": "1.0.0",
+  "policy": "single_step_bit_rne_no_double_rounding",
+  "primary_crate": "tensvode-core-dtype",
+  "primary_file": "core/core-dtype/src/lib.rs",
+  "symbols": [
+    "f32_to_fp8_e4m3_rne",
+    "f32_to_fp8_e4m3_checked",
+    "f32_to_fp8_e5m2",
+    "f32_to_fp8_e5m2_checked",
+    "f32_to_ue8m0_ceil_pow2",
+    "f32_to_fp4_e2m1_rne",
+    "LOW_BIT_FORMAT_RULES"
+  ],
+  "invariants": {
+    "fp4_e2m1_encodings": 16,
+    "fp8_e4m3fn_encodings": 256,
+    "fp8_e5m2_encodings": 256,
+    "ue8m0_encodings": 256,
+    "ties_to_even_lsb": true,
+    "e4m3fn_saturating_overflow": "signed_448",
+    "e4m3fn_non_saturating_overflow": "signed_nan_0x7f",
+    "ue8m0_out_of_range": "None"
+  },
+  "oracle_script": "tests/math/D02/verify_d02.py",
+  "cases_file": "tests/math/D02/D02-cases.json"
+}

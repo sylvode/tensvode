@@ -12,11 +12,15 @@ use tensvode_cpu_threadpool::CpuWorkerPool;
 #[derive(Clone, Debug, PartialEq)]
 pub struct CpuMicrokernelBenchReport {
     pub kernel_name: String,
+    pub requested_isa_tier: &'static str,
     pub isa_tier: &'static str,
     pub latency: LatencySummaryUs,
     pub achieved_gflops: f64,
     pub achieved_bandwidth_gbps: f64,
     pub max_abs_error_vs_scalar: f32,
+    pub worst_coord: usize,
+    pub worst_abs_product_sum: f64,
+    pub applicable_error_bound: f64,
 }
 
 /// Benchmarks dot-product throughput across all supported SIMD tiers on the current host and checks parity vs. `Scalar`.
@@ -49,13 +53,24 @@ pub fn bench_simd_isa_dot_ablation(
         let flops = (2 * n) as f64;
         let bytes = (2 * n * 4) as f64;
         let sec = (summary.p50_us * 1e-6).max(1e-9);
+        let abs_prod_sum: f64 = lhs
+            .iter()
+            .zip(rhs.iter())
+            .map(|(&u, &v)| f64::from(u).abs() * f64::from(v).abs())
+            .sum();
+        let u32_eps = f64::from(f32::EPSILON) * 0.5;
+        let bound = (n as f64) * u32_eps * abs_prod_sum + u32_eps * f64::from(scalar_ref).abs();
         reports.push(CpuMicrokernelBenchReport {
             kernel_name: format!("dot_f32[n={n}]"),
-            isa_tier: tier.name(),
+            requested_isa_tier: tier.name(),
+            isa_tier: tbl.tier.name(),
             latency: summary,
             achieved_gflops: (flops / sec) * 1e-9,
             achieved_bandwidth_gbps: (bytes / sec) * 1e-9,
             max_abs_error_vs_scalar: (last_val - scalar_ref).abs(),
+            worst_coord: 0,
+            worst_abs_product_sum: abs_prod_sum,
+            applicable_error_bound: bound,
         });
     }
     Ok(reports)
@@ -82,22 +97,40 @@ pub fn bench_tiled_gemm_f32(
         last_out = tiled_matmul_f32(&a, &b, m, k, n, &pool)?;
         samples.push(t0.elapsed().as_micros().max(1) as u64);
     }
-    let max_err = last_out
-        .iter()
-        .zip(ref_out.iter())
-        .map(|(u, v)| (u - v).abs())
-        .fold(0.0_f32, f32::max);
+    let mut max_err = 0.0_f32;
+    let mut worst_coord = 0_usize;
+    for (idx, (u, v)) in last_out.iter().zip(ref_out.iter()).enumerate() {
+        let e = (u - v).abs();
+        if e > max_err {
+            max_err = e;
+            worst_coord = idx;
+        }
+    }
+    let wr = worst_coord / n.max(1);
+    let wc = worst_coord % n.max(1);
+    let mut worst_abs_product_sum = 0.0_f64;
+    for p in 0..k {
+        worst_abs_product_sum += f64::from(a[wr * k + p]).abs() * f64::from(b[p * n + wc]).abs();
+    }
+    let u32_eps = f64::from(f32::EPSILON) * 0.5;
+    let applicable_error_bound = (k as f64) * u32_eps * worst_abs_product_sum
+        + u32_eps * f64::from(ref_out.get(worst_coord).copied().unwrap_or(0.0)).abs();
     let summary = summarize_latencies_us(&samples);
     let flops = (2 * m * k * n) as f64;
     let bytes = ((m * k + k * n + m * n) * 4) as f64;
     let sec = (summary.p50_us * 1e-6).max(1e-9);
+    let host_tier = SimdKernelTable::for_host().tier.name();
     Ok(CpuMicrokernelBenchReport {
         kernel_name: format!("tiled_gemm[{m}x{k}x{n},t={threads}]"),
-        isa_tier: SimdKernelTable::for_host().tier.name(),
+        requested_isa_tier: host_tier,
+        isa_tier: host_tier,
         latency: summary,
         achieved_gflops: (flops / sec) * 1e-9,
         achieved_bandwidth_gbps: (bytes / sec) * 1e-9,
         max_abs_error_vs_scalar: max_err,
+        worst_coord,
+        worst_abs_product_sum,
+        applicable_error_bound,
     })
 }
 
@@ -132,13 +165,18 @@ pub fn bench_quantized_gemv(
     let bytes = (w_q.len() + (cols + rows) * 4) as f64;
     let flops = (2 * rows * cols) as f64;
     let sec = (summary.p50_us * 1e-6).max(1e-9);
+    let host_tier = SimdKernelTable::for_host().tier.name();
     Ok(CpuMicrokernelBenchReport {
         kernel_name: format!("gemv_{format:?}[{rows}x{cols}]"),
-        isa_tier: SimdKernelTable::for_host().tier.name(),
+        requested_isa_tier: host_tier,
+        isa_tier: host_tier,
         latency: summary,
         achieved_gflops: (flops / sec) * 1e-9,
         achieved_bandwidth_gbps: (bytes / sec) * 1e-9,
         max_abs_error_vs_scalar: max_err,
+        worst_coord: 0,
+        worst_abs_product_sum: 0.0,
+        applicable_error_bound: 0.25,
     })
 }
 

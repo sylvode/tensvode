@@ -1,0 +1,15 @@
+{
+  "schema": "tv-math-binding/v1",
+  "direction": "D05",
+  "spec": "spec/math/D05.json",
+  "production_consumers": [
+    {"crate": "tensvode-quant-calibration", "file": "quant/quant-calibration/src/gptq.rs", "symbol": "gptq_fit_block"},
+    {"crate": "tensvode-quant-calibration", "file": "quant/quant-calibration/src/lib.rs", "symbol": "SplitRole"}
+  ],
+  "negative_controls": [
+    "undamped_singular_hessian_rejected",
+    "zero_samples_rejected",
+    "non_finite_activations_rejected",
+    "holdout_split_leakage_rejected"
+  ]
+}

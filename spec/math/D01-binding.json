@@ -1,0 +1,20 @@
+{
+  "schema": "tv-math-binding/v1",
+  "direction": "D01",
+  "spec": "spec/math/D01.json",
+  "production_consumers": [
+    {"crate": "tensvode-core-tensor", "file": "core/core-tensor/src/lib.rs", "symbol": "TensorView::new_dense"},
+    {"crate": "tensvode-bench-tensor", "file": "benchmark/bench-tensor/src/lib.rs", "symbol": "bench_tensor_view_and_ragged_checks"},
+    {"crate": "tensvode-cpu-matmul", "file": "cpu/cpu-matmul/src/lib.rs", "symbol": "strided_blis_sgemm_f32"}
+  ],
+  "negative_controls": [
+    "rank_mismatch_rejected",
+    "rank_exceeds_6_rejected",
+    "zero_stride_broadcast_writable_rejected",
+    "divisor_stride_self_overlap_confirmed",
+    "coprime_unproven_conservative_rejected",
+    "misaligned_empty_view_rejected",
+    "negative_stride_underflow_rejected",
+    "i128_stride_extent_overflow_rejected"
+  ]
+}
