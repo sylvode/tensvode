@@ -335,3 +335,5 @@ MODELS_ROOT=/path/to/models DIY_OUT=./diy-out/inkling2-mini \
 - **Keep for daily deployment**: `standalone_k96/` (`12.0 GiB` GGUF + `mmproj` + `dspark`) — cuts 22.4% disk and memory footprint, runs at `106.65 tok/s` with DSpark, and passes 100% code execution and JSON validity after recovery; ideal for 16–24 GB edge Macs and single 24 GB GPUs.
 - **Keep for zero-cost reasoning boost**: `varloop` (`passes = 4`, `60L`) and `tv-compose/v1` overlay configs — zero extra model storage while unlocking step-by-step reasoning and live head hot-swaps.
 - **Clean up intermediate verification bundles**: `bundle_k96/`, `bundle_k64/`, and `standalone_k64/` (unless you plan to run a full-scale domain recovery pass on `K=64`) can be removed after reconstruction verification to reclaim ~40 GiB of disk space.
+
+For multi-GPU NVIDIA CUDA post-training (NCCL DDP BF16 LoRA SFT, 16D `JevMoRDecisionHead`, parallel GRPO/DPO, 2-bit cuBLAS `TVQPACK` QAT, and signed `tv-release-approval-v1` workflows), see [POST_TRAINING_AND_DIY_PIPELINE.md](POST_TRAINING_AND_DIY_PIPELINE.md).

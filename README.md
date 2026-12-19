@@ -2,7 +2,7 @@
 
 **A pure-Rust LLM inference, full-duplex real-time serving, model DIY, and GPU post-training engine for Apple Silicon and NVIDIA GPUs — zero vendor SDKs required to build, 1M-token context by default.**
 
-[Website](https://sylvode.org) · [Quickstart](docs/QUICKSTART.md) · [Model DIY Guide](docs/MODEL_DIY_GUIDE.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Capabilities Manifest](docs/CAPABILITIES.json) · [Security](SECURITY.md) · [License](LICENSE)
+[Website](https://sylvode.org) · [Quickstart](docs/QUICKSTART.md) · [Model DIY Guide](docs/MODEL_DIY_GUIDE.md) · [Post-Training Pipeline](docs/POST_TRAINING_AND_DIY_PIPELINE.md) · [CLI & Server Guide](docs/CLI_AND_SERVER.md) · [Hardware & Architecture](docs/HARDWARE_AND_ARCHITECTURE.md) · [Benchmarks](docs/BENCHMARKS.md) · [Capabilities Manifest](docs/CAPABILITIES.json) · [Security](SECURITY.md) · [License](LICENSE)
 
 ---
 
