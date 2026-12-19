@@ -8,6 +8,7 @@ pub mod quant_sdk;
 mod quant_sdk_lifecycle;
 mod quant_sdk_types;
 mod quant_sdk_verify;
+pub mod tuning;
 
 pub use diy_actions::{
     DiyActionEngine, DiyActionError, DiyActionKind, DiyActionPlan, DiyActionPreview,
@@ -30,15 +31,17 @@ pub use quant_sdk::{
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
+pub use tensvode_engine_builder::ds41_prefill_stream::Ds41PrefillStreamOutput;
 pub use tensvode_engine_builder::ds41_real_config::{
     DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealConfig, Ds41RuntimeTokenizer,
 };
 pub use tensvode_engine_builder::ds41_real_dspark::{
-    Ds41DsparkRollback, Ds41DsparkSession, Ds41SpecGenerateOutput,
+    Ds41DsparkFullSnapshot, Ds41DsparkRollback, Ds41DsparkSession, Ds41SpecGenerateOutput,
 };
 pub use tensvode_engine_builder::ds41_real_forward::{
-    Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState, Ds41TurnRollback,
+    Ds41GenerateOutput, Ds41RealEngine, Ds41SessionFullSnapshot, Ds41SessionState, Ds41TurnRollback,
 };
+pub use tensvode_engine_builder::ds41_trial_snapshot::{Ds41JointPrefixSnapshot, Ds41PrefixStage};
 pub use tensvode_engine_builder::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2SteQatReport, Inkling2TopologySpec,
     Inkling2TvqpackReceipt, Inkling2WorkingLayer, Inkling2WorkingWeights,

@@ -10,7 +10,7 @@
 //! optional Apple Silicon Metal GPU acceleration (`ds41_real_metal`).
 
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
@@ -40,7 +40,9 @@ pub(crate) use math_kernels::{
     linear_batch_group_vecs, linear_batch_vecs, linear_vec, precompute_rope_sincos, rms_norm_bf16,
     sample_logits_deterministic,
 };
-pub use session_kv::{Ds41SessionRollback, Ds41SessionState, Ds41TurnRollback};
+pub use session_kv::{
+    Ds41SessionFullSnapshot, Ds41SessionRollback, Ds41SessionState, Ds41TurnRollback,
+};
 
 /// Result of a real DeepSeek-V4.1 forward/generation run.
 #[derive(Clone, Debug)]
@@ -94,7 +96,7 @@ pub struct Ds41RealEngine {
     pub(super) compress_inv_freqs: Vec<f64>,
     pub(super) engram_primes: [[u64; 24]; 2],
     pub(super) engram_offsets: [[u64; 24]; 2],
-    pub(super) gpu_pipe_enabled: bool,
+    pub(super) gpu_pipe_enabled: AtomicBool,
     pub(super) dedup_total_slots: AtomicUsize,
     pub(super) dedup_unique_experts: AtomicUsize,
     pub(super) dedup_layers_measured: AtomicUsize,
@@ -153,7 +155,7 @@ impl Ds41RealEngine {
             compress_inv_freqs,
             engram_primes,
             engram_offsets,
-            gpu_pipe_enabled: std::env::var_os("TV_DS41_DISABLE_PIPE").is_none(),
+            gpu_pipe_enabled: AtomicBool::new(std::env::var_os("TV_DS41_DISABLE_PIPE").is_none()),
             dedup_total_slots: AtomicUsize::new(0),
             dedup_unique_experts: AtomicUsize::new(0),
             dedup_layers_measured: AtomicUsize::new(0),
@@ -189,8 +191,14 @@ impl Ds41RealEngine {
     }
 
     /// Enables or disables the 1-sync-per-layer pipelined Metal decode path (default: enabled).
-    pub fn set_gpu_pipe_enabled(&mut self, enabled: bool) {
-        self.gpu_pipe_enabled = enabled;
+    pub fn set_gpu_pipe_enabled(&self, enabled: bool) {
+        self.gpu_pipe_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Returns whether the pipelined Metal decode path is currently enabled.
+    #[must_use]
+    pub fn is_gpu_pipe_enabled(&self) -> bool {
+        self.gpu_pipe_enabled.load(Ordering::Relaxed)
     }
 
     #[must_use]

@@ -2,6 +2,8 @@
 //! hardware/OS fingerprint, `offered / admitted / completed` three-denominator counts, repetition
 //! dispersion, and single-switch ablation attribution tables.
 
+pub mod tune_report;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvironmentFingerprint {
     pub host_arch: String,
@@ -15,7 +17,7 @@ impl Default for EnvironmentFingerprint {
         Self {
             host_arch: std::env::consts::ARCH.to_string(),
             os_family: std::env::consts::OS.to_string(),
-            rustc_msrv: "1.85.0",
+            rustc_msrv: env!("CARGO_PKG_RUST_VERSION"),
             artifact_id: "tv-micro-sec-hybrid-tier0".to_string(),
         }
     }

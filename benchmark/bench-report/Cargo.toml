@@ -13,3 +13,6 @@ workspace = true
 tensvode-core-types.workspace = true
 tensvode-core-error.workspace = true
 tensvode-bench-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

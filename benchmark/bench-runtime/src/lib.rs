@@ -6,6 +6,8 @@ use tensvode_bench_core::{LatencySummaryUs, summarize_latencies_us};
 use tensvode_runtime_cancel::CancellationToken;
 use tensvode_runtime_metrics::{DualGoodputSnapshot, RuntimeMetrics};
 
+pub mod paired;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SloCapacityEvaluation {
     pub window_seconds: f64,

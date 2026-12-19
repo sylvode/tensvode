@@ -8,6 +8,8 @@ use tensvode_core_types::TokenId;
 use tensvode_decode_commit::transition_frontier_protocol;
 use tensvode_decode_core::{FinishReason, SequenceFrontierState};
 
+pub mod decode_gate;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeculativeVerificationReport {
     pub frontier_transitions_verified: usize,

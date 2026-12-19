@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 use tensvode_core_error::{CoreError, CoreResult};
 
+pub mod evidence;
+pub mod trial;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LatencySummaryUs {
     pub samples: usize,

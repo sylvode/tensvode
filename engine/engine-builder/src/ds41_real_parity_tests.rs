@@ -600,7 +600,7 @@ fn live_official_ds41_pipe_vs_stage1_exact_parity_and_bench() {
     };
 
     // --- 1. Exact parity check: Stage 1 (`pipe=false`) vs Phase 2A (`pipe=true`) on `pos=2..6` ---
-    let mut engine = Ds41RealEngine::open_hf_dir(&model_dir).unwrap();
+    let engine = Ds41RealEngine::open_hf_dir(&model_dir).unwrap();
     // Single-layer SWA parity (`0..1`) must be virtually bit-exact (`cos > 0.999999`).
     {
         let mut s_a = engine.new_session();

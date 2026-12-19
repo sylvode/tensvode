@@ -12,7 +12,7 @@ use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
 use crate::ds41_real_metal::Ds41WeightBuf;
 
 /// Per-layer compressor state holding partial groups across decode steps (`ratio > 1`).
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(super) struct CompressorState {
     pub(super) kv_state: Vec<f32>,
     pub(super) score_state: Vec<f32>,
@@ -781,6 +781,131 @@ impl Ds41SessionState {
         let idx_b: usize = self.index_k.values().map(PackedIndexKCache::byte_len).sum();
         win_b + comp_b + idx_b
     }
+
+    /// Captures a repeatable, non-consuming deep snapshot of all backbone KV, compressor partial
+    /// group buffers, Indexer K caches, and Engram n-gram rolling hash state (`U07`).
+    #[must_use]
+    pub fn capture_repeatable_snapshot(&self) -> Ds41SessionFullSnapshot {
+        let window_kv_bytes = self
+            .window_kv
+            .iter()
+            .map(|(&lid, buf)| (lid, buf.as_bytes().to_vec()))
+            .collect();
+        let compress_kv_bytes = self
+            .compress_kv
+            .iter()
+            .map(|(&lid, c)| {
+                let p_len = c.len * c.packed_row;
+                let s_len = c.len * c.scale_row;
+                (
+                    lid,
+                    PackedCacheSnap {
+                        len: c.len,
+                        packed: c.packed.as_bytes()[..p_len].to_vec(),
+                        scales: c.scales.as_bytes()[..s_len].to_vec(),
+                    },
+                )
+            })
+            .collect();
+        let index_k_bytes = self
+            .index_k
+            .iter()
+            .map(|(&lid, k)| {
+                let p_len = k.len * k.packed_row;
+                let s_len = k.len * k.scale_row;
+                (
+                    lid,
+                    PackedCacheSnap {
+                        len: k.len,
+                        packed: k.packed.as_bytes()[..p_len].to_vec(),
+                        scales: k.scales.as_bytes()[..s_len].to_vec(),
+                    },
+                )
+            })
+            .collect();
+        Ds41SessionFullSnapshot {
+            window_kv_bytes,
+            compress_kv_bytes,
+            index_k_bytes,
+            comp_states: self.comp_states.clone(),
+            engram_state: self.engram_state,
+        }
+    }
+
+    /// Restores all backbone KV, compressor, Indexer, and Engram state from `snap` without
+    /// consuming `snap` so `A/B/B/A` trials share an exact identical prefix (`U07`).
+    pub fn restore_from_snapshot(&mut self, snap: &Ds41SessionFullSnapshot) -> CoreResult<()> {
+        for (&lid, bytes) in &snap.window_kv_bytes {
+            let buf = self.ensure_window_kv(lid, bytes.len())?;
+            if buf.len() != bytes.len() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "Ds41SessionState::restore_from_snapshot",
+                    "window_kv byte length mismatch",
+                ));
+            }
+            buf.as_bytes_mut().copy_from_slice(bytes);
+        }
+        for (&lid, cs) in &snap.compress_kv_bytes {
+            let dst = self.compress_kv.get_mut(&lid).ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "Ds41SessionState::restore_from_snapshot",
+                    "missing compress_kv layer during restore",
+                )
+            })?;
+            dst.ensure_cap(cs.len)?;
+            dst.len = cs.len;
+            if !cs.packed.is_empty() {
+                dst.packed.as_bytes_mut()[..cs.packed.len()].copy_from_slice(&cs.packed);
+            }
+            if !cs.scales.is_empty() {
+                dst.scales.as_bytes_mut()[..cs.scales.len()].copy_from_slice(&cs.scales);
+            }
+        }
+        for (&lid, ks) in &snap.index_k_bytes {
+            let dst = self.index_k.get_mut(&lid).ok_or_else(|| {
+                CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "Ds41SessionState::restore_from_snapshot",
+                    "missing index_k layer during restore",
+                )
+            })?;
+            dst.ensure_cap(ks.len)?;
+            dst.len = ks.len;
+            if !ks.packed.is_empty() {
+                dst.packed.as_bytes_mut()[..ks.packed.len()].copy_from_slice(&ks.packed);
+            }
+            if !ks.scales.is_empty() {
+                dst.scales.as_bytes_mut()[..ks.scales.len()].copy_from_slice(&ks.scales);
+            }
+        }
+        self.comp_states = snap.comp_states.clone();
+        self.engram_state = snap.engram_state;
+        self.step_comp_recorder = None;
+        self.step_engram_recorder = None;
+        self.last_verify_comp_steps.clear();
+        self.last_verify_engram_steps.clear();
+        Ok(())
+    }
+}
+
+/// Packed FP4 cache snapshot for repeatable prefix restore (`U07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedCacheSnap {
+    pub len: usize,
+    pub packed: Vec<u8>,
+    pub scales: Vec<u8>,
+}
+
+/// Repeatable, non-consuming snapshot of full backbone [`Ds41SessionState`] (`U07`).
+#[derive(Clone, Debug)]
+pub struct Ds41SessionFullSnapshot {
+    pub(super) window_kv_bytes: BTreeMap<usize, Vec<u8>>,
+    pub(super) compress_kv_bytes: BTreeMap<usize, PackedCacheSnap>,
+    pub(super) index_k_bytes: BTreeMap<usize, PackedCacheSnap>,
+    pub(super) comp_states: BTreeMap<usize, CompressorState>,
+    pub(super) engram_state: NgramHashState,
 }
 
 /// Transient cross-layer shared attention slots matching `SharedAttentionRuntime` in `model.py`.

@@ -331,10 +331,10 @@ def verify_endpoint(
     if not isinstance(health.get("quant_codec"), str) or not str(health.get("quant_codec")).strip():
         raise AssertionError(f"/health invalid/empty quant_codec: {health.get('quant_codec')!r}")
 
-    # External approved manifest verification (F01: never trust self-echoed digests).
+    # External approved manifest verification (F01 / U20: never trust self-echoed or empty manifests).
     manifest_checked = False
     if expected_manifest is not None:
-        manifest_checked = True
+        checked_fields = 0
         for field in (
             "base_sha256",
             "compose_graph_sha256",
@@ -344,11 +344,19 @@ def verify_endpoint(
         ):
             exp_val = expected_manifest.get(field)
             if exp_val is not None and str(exp_val).strip():
+                checked_fields += 1
                 got_val = health.get(field)
                 if str(got_val or "").strip().lower() != str(exp_val).strip().lower():
                     raise AssertionError(
                         f"external manifest mismatch on `{field}`: expected={exp_val!r}, observed={got_val!r}"
                     )
+        if expected_manifest.get("model_id") and str(expected_manifest["model_id"]).strip():
+            checked_fields += 1
+        if checked_fields == 0:
+            raise AssertionError(
+                "external manifest contains zero non-empty expected fields (empty manifest rejected)"
+            )
+        manifest_checked = True
 
     st, _, models = http_json(f"{root}/v1/models", api_key=api_key)
     if st != 200 or not isinstance(models, dict) or not models.get("data"):

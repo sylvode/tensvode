@@ -26,6 +26,7 @@ pub mod ds41_dspark;
 pub mod ds41_editor;
 pub mod ds41_editor_schema;
 pub mod ds41_engram_io;
+pub mod ds41_prefill_stream;
 pub mod ds41_prompt;
 pub mod ds41_real_config;
 pub(crate) mod ds41_real_cuda;
@@ -35,6 +36,7 @@ pub(crate) mod ds41_real_metal;
 #[cfg(test)]
 mod ds41_real_parity_tests;
 pub mod ds41_real_weights;
+pub mod ds41_trial_snapshot;
 pub mod ds41_vision;
 pub mod family_12_matrix;
 pub mod family_auto_adapter;

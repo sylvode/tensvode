@@ -16,3 +16,5 @@ tensvode-runtime-cancel.workspace = true
 tensvode-runtime-core.workspace = true
 tensvode-runtime-metrics.workspace = true
 tensvode-bench-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

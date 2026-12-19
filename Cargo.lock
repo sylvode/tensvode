@@ -1417,6 +1417,9 @@ dependencies = [
 name = "tensvode-bench-core"
 version = "0.5.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-core-error",
  "tensvode-core-types",
 ]
@@ -1425,6 +1428,8 @@ dependencies = [
 name = "tensvode-bench-correctness"
 version = "0.5.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tensvode-backend-event",
  "tensvode-backend-memory",
  "tensvode-bench-core",
@@ -1484,6 +1489,9 @@ dependencies = [
 name = "tensvode-bench-report"
 version = "0.5.0"
 dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
  "tensvode-bench-core",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1493,6 +1501,8 @@ dependencies = [
 name = "tensvode-bench-runtime"
 version = "0.5.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "tensvode-bench-core",
  "tensvode-core-error",
  "tensvode-core-types",
@@ -1533,6 +1543,7 @@ dependencies = [
 name = "tensvode-cli-bench"
 version = "0.5.0"
 dependencies = [
+ "serde",
  "serde_json",
  "tensvode-bench-core",
  "tensvode-bench-correctness",

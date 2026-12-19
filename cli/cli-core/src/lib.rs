@@ -2,6 +2,8 @@
 //! and standardized exit-code mapper for the `tv` binary (`default-members = ["cli/cli-core"]`).
 
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
+pub mod bench_tune;
+#[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod component_cli;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub(crate) mod component_gguf_rewrite;
@@ -932,11 +934,26 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 ))?;
             probe_model_dir_cli(&target)
         }
-        "bench" => {
-            if args.get(2).map(String::as_str) == Some("realtime") {
-                return realtime_cli_opts::execute_tv_bench_realtime(args.get(3..).unwrap_or(&[]));
+        "bench" => match args.get(2).map(String::as_str) {
+            None => run_cli_bench_smoke(),
+            Some("smoke") => {
+                if args.len() > 3 {
+                    return Err(CoreError::Config(
+                        "unexpected arguments after `tv bench smoke`",
+                    ));
+                }
+                run_cli_bench_smoke()
             }
-            if args.get(2).map(String::as_str) == Some("kv") {
+            Some("tune") => bench_tune::execute_tv_bench_tune(args.get(3..).unwrap_or(&[])),
+            Some("realtime") => {
+                realtime_cli_opts::execute_tv_bench_realtime(args.get(3..).unwrap_or(&[]))
+            }
+            Some("kv") => {
+                if args.len() > 5 {
+                    return Err(CoreError::Config(
+                        "unexpected extra arguments after `tv bench kv [num_blocks] [top_k]`",
+                    ));
+                }
                 let num_blocks = match args.get(3) {
                     Some(raw) => raw
                         .parse::<usize>()
@@ -949,9 +966,9 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                         .map_err(|_| CoreError::Config("invalid top_k integer value"))?,
                     None => 32,
                 };
-                return run_cli_bench_mflashkv(num_blocks, top_k);
+                run_cli_bench_mflashkv(num_blocks, top_k)
             }
-            if args.get(2).map(String::as_str) == Some("p1p6") {
+            Some("p1p6") => {
                 let opts = parse_subcommand_options(args.get(3..).unwrap_or(&[]))?;
                 let suite_name = opts.suite.as_deref().unwrap_or("p1p6");
                 let suite = BenchmarkSuite::parse(suite_name).ok_or(CoreError::Config(
@@ -960,7 +977,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 let max_tokens = opts.max_tokens.unwrap_or(32);
                 let temperature = opts.temperature.unwrap_or(0.0);
                 let model_dir = opts.model_dir.as_deref();
-                return run_benchmark_suite_with_runner(
+                run_benchmark_suite_with_runner(
                     suite,
                     model_dir,
                     max_tokens,
@@ -995,9 +1012,9 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                             &raw,
                         ))
                     },
-                );
+                )
             }
-            if args.get(2).map(String::as_str) == Some("prefill") {
+            Some("prefill") => {
                 let opts = parse_subcommand_options(args.get(3..).unwrap_or(&[]))?;
                 let model_dir = opts.model_dir.as_deref().ok_or(CoreError::Config(
                     "expected --model <dir> for `tv bench prefill`",
@@ -1005,10 +1022,12 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 let targets = opts
                     .tokens
                     .unwrap_or_else(|| DEFAULT_PREFILL_TOKEN_TARGETS.to_vec());
-                return run_prefill_benchmark(model_dir, &targets);
+                run_prefill_benchmark(model_dir, &targets)
             }
-            run_cli_bench_smoke()
-        }
+            Some(_) => Err(CoreError::Config(
+                "unknown `tv bench` subcommand; expected `tune`, `realtime`, `kv`, `p1p6`, `prefill`, or `smoke`",
+            )),
+        },
         "serve" => {
             let opts = parse_subcommand_options(args.get(2..).unwrap_or(&[]))?;
             let access = opts.access.unwrap_or(ServeAccessMode::Local);

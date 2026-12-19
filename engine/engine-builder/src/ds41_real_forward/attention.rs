@@ -42,7 +42,7 @@ impl Ds41RealEngine {
         let mut win_kvs_new = Vec::with_capacity(seqlen);
         let mut rope_sincos = Vec::with_capacity(seqlen);
         let mut precomp = PrecomputedHostAttn::default();
-        if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.gpu_pipe_enabled {
+        if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.is_gpu_pipe_enabled() {
             let need_comp = ratio > 0 && self.cfg.is_kv_source(layer_id) && lw.compressor.is_some();
             let need_idx = ratio > 0
                 && self.cfg.is_index_source(layer_id)
@@ -274,7 +274,7 @@ impl Ds41RealEngine {
         let o_groups = self.cfg.o_groups;
         let o_rank = self.cfg.o_lora_rank;
         let group_in = lw.wo_a_group_in;
-        if seqlen == 1 && start_pos > 0 && self.gpu_pipe_enabled {
+        if seqlen == 1 && start_pos > 0 && self.is_gpu_pipe_enabled() {
             let win_valid = (start_pos + 1).min(win);
             let comp_row: &[i32] = comp_idxs_all.first().map_or(&[], Vec::as_slice);
             let sc_f32: Vec<(f32, f32)> = rope_sincos[0]
@@ -306,7 +306,7 @@ impl Ds41RealEngine {
             }
         } else if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
             && start_pos > 0
-            && self.gpu_pipe_enabled
+            && self.is_gpu_pipe_enabled()
         {
             let half_rd = inv_freqs.len();
             let mut q_flat_all = Vec::with_capacity(seqlen * n_heads * hd);
@@ -660,7 +660,7 @@ impl Ds41RealEngine {
                 None => vec![vec![0.0_f32; hd]; seqlen],
             };
             (kvs, scores)
-        } else if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.gpu_pipe_enabled {
+        } else if (2..=DS41_VERIFY_MAX_BATCH).contains(&seqlen) && self.is_gpu_pipe_enabled() {
             let kvs = linear_batch_vecs(xs, &cw.wkv, false)?;
             let scores = if let Some(ref wg) = cw.wgate {
                 linear_batch_vecs(xs, wg, false)?

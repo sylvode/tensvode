@@ -39,7 +39,21 @@ pub struct Ds41DsparkRollback {
     win_size: usize,
     head_dim: usize,
     saved_slots: Vec<Vec<(usize, Vec<f32>)>>,
+    /// Full pre-window backup populated whenever `max_tokens > win_size` so wrap-around rollback
+    /// can never silently corrupt overwritten ring slots (`U07`).
+    full_window_backup: Option<Vec<Vec<u8>>>,
 }
+
+/// Repeatable, non-consuming deep snapshot of all DSpark MTP sliding-window KV stages (`U07`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ds41DsparkFullSnapshot {
+    pub win_size: usize,
+    pub head_dim: usize,
+    pub stage_window_bytes: Vec<Vec<u8>>,
+}
+
+/// Per-stage chronological pre-write undo journal (`(slot, old_vals)`) for `U07` exact unwind.
+type StageUndoJournal = Vec<Vec<(usize, Vec<f32>)>>;
 
 /// Mutable per-stage sliding-window KV cache state for DSpark (`mtp.0..num_mtp_layers`) stored
 /// directly in zero-copy UMA [`Ds41WeightBuf`] (`MTLBuffer`) for single-sync GPU bidirectional
@@ -48,6 +62,9 @@ pub struct Ds41DsparkSession {
     window_kv: Vec<Ds41WeightBuf>,
     win_size: usize,
     head_dim: usize,
+    /// Optional per-stage chronological pre-write undo journal (`(slot, old_vals)`) for exact
+    /// reverse-order unwind across arbitrary wrap-around (`U07`, §5.2).
+    undo_journal: Option<StageUndoJournal>,
 }
 
 impl Ds41DsparkSession {
@@ -65,10 +82,136 @@ impl Ds41DsparkSession {
             window_kv,
             win_size: win,
             head_dim,
+            undo_journal: None,
         }
     }
 
+    #[must_use]
+    pub const fn win_size(&self) -> usize {
+        self.win_size
+    }
+
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        self.head_dim
+    }
+
+    #[must_use]
+    pub fn num_stages(&self) -> usize {
+        self.window_kv.len()
+    }
+
+    /// Reads one stage's slot slice for parity verification (`U06`/`U07`).
+    #[must_use]
+    pub fn read_stage_slot(&self, stage_id: usize, slot: usize) -> Option<Vec<f32>> {
+        let buf = self.window_kv.get(stage_id)?;
+        let off = (slot % self.win_size) * self.head_dim;
+        let sl = buf.as_f32_slice();
+        sl.get(off..off + self.head_dim).map(ToOwned::to_owned)
+    }
+
+    /// Arms a chronological per-write reverse-undo journal (`U07`, §5.2).
+    pub fn begin_undo_journal(&mut self) {
+        self.undo_journal = Some(vec![Vec::new(); self.window_kv.len()]);
+    }
+
+    /// Writes `kv` into `(stage_id, slot)`, recording the overwritten value if an undo journal is armed.
+    pub fn write_stage_slot(&mut self, stage_id: usize, slot: usize, kv: &[f32]) -> CoreResult<()> {
+        let hd = self.head_dim;
+        let s = slot % self.win_size;
+        let off = s * hd;
+        let buf = self.window_kv.get_mut(stage_id).ok_or_else(|| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41DsparkSession::write_stage_slot",
+                "stage_id out of bounds",
+            )
+        })?;
+        let sl = buf.as_f32_slice_mut();
+        if off + hd > sl.len() || kv.len() != hd {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41DsparkSession::write_stage_slot",
+                "slot offset or kv head_dim mismatch",
+            ));
+        }
+        if let Some(ref mut j) = self.undo_journal
+            && let Some(stage_log) = j.get_mut(stage_id)
+        {
+            stage_log.push((s, sl[off..off + hd].to_vec()));
+        }
+        sl[off..off + hd].copy_from_slice(kv);
+        Ok(())
+    }
+
+    /// Unwinds all journaled writes after `keep_writes_per_stage` strictly in reverse order (`U07`).
+    /// Fails closed if no undo journal was armed (never silently corrupting wrapped slots).
+    pub fn rollback_via_undo_journal(&mut self, keep_writes_per_stage: usize) -> CoreResult<()> {
+        let Some(journal) = self.undo_journal.take() else {
+            return Err(CoreError::quant(
+                QuantErrorCode::ClosureIncomplete,
+                "Ds41DsparkSession::rollback_via_undo_journal",
+                "cannot rollback without an armed undo journal (refusing silent restore)",
+            ));
+        };
+        let hd = self.head_dim;
+        for (buf, entries) in self.window_kv.iter_mut().zip(journal) {
+            let dst = buf.as_f32_slice_mut();
+            let written = entries.len();
+            let keep = keep_writes_per_stage.min(written);
+            for (slot, old_vals) in entries.into_iter().skip(keep).rev() {
+                let off = slot * hd;
+                if off + hd <= dst.len() && old_vals.len() == hd {
+                    dst[off..off + hd].copy_from_slice(&old_vals);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Captures a repeatable, non-consuming deep snapshot of all DSpark MTP stage KVs (`U07`).
+    #[must_use]
+    pub fn capture_repeatable_snapshot(&self) -> Ds41DsparkFullSnapshot {
+        Ds41DsparkFullSnapshot {
+            win_size: self.win_size,
+            head_dim: self.head_dim,
+            stage_window_bytes: self
+                .window_kv
+                .iter()
+                .map(|b| b.as_bytes().to_vec())
+                .collect(),
+        }
+    }
+
+    /// Restores all DSpark MTP stage KVs from `snap` without consuming `snap` (`U07`).
+    pub fn restore_from_snapshot(&mut self, snap: &Ds41DsparkFullSnapshot) -> CoreResult<()> {
+        if snap.win_size != self.win_size
+            || snap.head_dim != self.head_dim
+            || snap.stage_window_bytes.len() != self.window_kv.len()
+        {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41DsparkSession::restore_from_snapshot",
+                "DSpark snapshot geometry mismatch",
+            ));
+        }
+        for (buf, bytes) in self.window_kv.iter_mut().zip(&snap.stage_window_bytes) {
+            if buf.len() != bytes.len() {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "Ds41DsparkSession::restore_from_snapshot",
+                    "DSpark stage byte length mismatch",
+                ));
+            }
+            buf.as_bytes_mut().copy_from_slice(bytes);
+        }
+        self.undo_journal = None;
+        Ok(())
+    }
+
     /// Captures O(1) rollback snapshot for up to `max_tokens` sliding-window slots from `start_pos`.
+    /// When `max_tokens > win_size`, captures a full-window safety backup so wrap-around rollback
+    /// cannot silently retain overwritten slots (`U07`).
     #[must_use]
     pub fn snapshot_window(&self, start_pos: usize, max_tokens: usize) -> Ds41DsparkRollback {
         let win = self.win_size;
@@ -87,11 +230,22 @@ impl Ds41DsparkSession {
             }
             saved_slots.push(entries);
         }
+        let full_window_backup = if max_tokens > win {
+            Some(
+                self.window_kv
+                    .iter()
+                    .map(|b| b.as_bytes().to_vec())
+                    .collect(),
+            )
+        } else {
+            None
+        };
         Ds41DsparkRollback {
             start_pos,
             win_size: win,
             head_dim: hd,
             saved_slots,
+            full_window_backup,
         }
     }
 
@@ -99,9 +253,19 @@ impl Ds41DsparkSession {
     pub fn rollback_to(&mut self, snap: Ds41DsparkRollback, keep: usize) {
         let hd = snap.head_dim;
         let _ = (snap.start_pos, snap.win_size);
+        if let Some(backup) = snap.full_window_backup
+            && keep == 0
+        {
+            for (buf, bytes) in self.window_kv.iter_mut().zip(backup) {
+                if buf.len() == bytes.len() {
+                    buf.as_bytes_mut().copy_from_slice(&bytes);
+                }
+            }
+            return;
+        }
         for (buf, entries) in self.window_kv.iter_mut().zip(snap.saved_slots) {
             let dst = buf.as_f32_slice_mut();
-            for (slot, old_vals) in entries.into_iter().skip(keep) {
+            for (slot, old_vals) in entries.into_iter().skip(keep).rev() {
                 let off = slot * hd;
                 if off + hd <= dst.len() && old_vals.len() == hd {
                     dst[off..off + hd].copy_from_slice(&old_vals);
@@ -173,10 +337,9 @@ impl Ds41RealEngine {
             .map(|v| rms_norm_bf16(v, main_norm, cfg.rms_norm_eps))
             .collect();
         let inv_freqs = self.swa_inv_freqs();
-        let hd = dspark.head_dim;
         let win = dspark.win_size;
 
-        for (stage_id, dst_win) in dspark.window_kv.iter_mut().enumerate().take(n_stages) {
+        for stage_id in 0..n_stages {
             let st = self.weights().load_mtp_stage(stage_id)?;
             let kv_raws = linear_batch_vecs(&main_xs, &st.block.wkv, true)?;
             for (t, kv_raw) in kv_raws.iter().enumerate() {
@@ -186,8 +349,7 @@ impl Ds41RealEngine {
                 apply_rotary_emb_tail_sincos(&mut kv, &sc, false);
                 act_quant_fp8_ue8m0_inplace(&mut kv);
                 let slot = pos % win;
-                let dst_slice = dst_win.as_f32_slice_mut();
-                dst_slice[slot * hd..(slot + 1) * hd].copy_from_slice(&kv);
+                dspark.write_stage_slot(stage_id, slot, &kv)?;
             }
         }
         Ok(())
@@ -868,11 +1030,11 @@ impl Ds41RealEngine {
         let mut session = self.new_session();
         let mut dspark = self.new_dspark_session();
 
-        // 1. Prompt prefill (captures target-layer hiddens for DSpark KV seeding).
-        let (prefill_logits, prefill_hiddens) =
-            self.forward_batch_logits_with_hiddens(&prompt_tokens, 0, &mut session, true)?;
-        let mut last_logits = prefill_logits.into_iter().last().unwrap_or_default();
-        self.dspark_seed_main_hiddens(&prefill_hiddens, 0, &mut dspark)?;
+        // 1. Streaming chunked prompt prefill (`U06`): seeds DSpark MTP KV per chunk and drops
+        //    non-final chunk hiddens/logits immediately, keeping peak live rows O(chunk_cap) even at 1M!
+        let prefill_out =
+            self.prefill_for_generation(&prompt_tokens, 0, &mut session, Some(&mut dspark))?;
+        let mut last_logits = prefill_out.last_logits;
         let ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut generated = Vec::with_capacity(max_new);

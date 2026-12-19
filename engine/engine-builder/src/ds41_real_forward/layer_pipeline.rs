@@ -16,7 +16,7 @@ use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights};
 
 impl Ds41RealEngine {
     #[allow(clippy::type_complexity, clippy::too_many_lines)]
-    pub(super) fn forward_layers_impl(
+    pub(crate) fn forward_layers_impl(
         &self,
         input_ids: &[u32],
         start_pos: usize,
@@ -57,11 +57,13 @@ impl Ds41RealEngine {
         // batched speculative `M=2..8`, AND chunked GPU prefill (`start_pos >= 0`, `seqlen <= win`)
         // keeping RoPE, 4-stream HC, Sparse Attention, and Dedup MoE strictly on GPU!
         let m1_legacy_pipe = std::env::var_os("TV_DS41_M1_LEGACY_PIPE").is_some();
-        let use_gpu_pipe =
-            seqlen == 1 && start_pos > 0 && self.gpu_pipe_enabled && (has_image || m1_legacy_pipe);
+        let use_gpu_pipe = seqlen == 1
+            && start_pos > 0
+            && self.is_gpu_pipe_enabled()
+            && (has_image || m1_legacy_pipe);
         let use_verify_pipe = (1..=DS41_VERIFY_MAX_BATCH).contains(&seqlen)
             && seqlen <= self.cfg.sliding_window
-            && self.gpu_pipe_enabled
+            && self.is_gpu_pipe_enabled()
             && !has_image
             && !(seqlen == 1 && m1_legacy_pipe);
         let half_rd = self.swa_inv_freqs.len();

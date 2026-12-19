@@ -2,7 +2,14 @@
 //! golden correctness gate, single-switch ablation, and dual-denominator SLO Goodput report.
 
 pub mod realtime_bench;
+pub mod trial_queue;
+pub mod tune_runner;
+pub mod tune_verifier;
 pub use realtime_bench::run_cli_bench_realtime;
+pub use tensvode_bench_core::evidence as tune_evidence;
+pub use tensvode_bench_core::trial as tune_trial;
+pub use tensvode_bench_report::tune_report;
+pub use tensvode_bench_runtime::paired as tune_paired;
 
 use std::fmt::Write as _;
 use std::path::Path;

@@ -23,3 +23,5 @@ tensvode-decode-commit.workspace = true
 tensvode-decode-stream.workspace = true
 tensvode-bench-core.workspace = true
 tensvode-core-dtype.workspace = true
+serde.workspace = true
+serde_json.workspace = true
