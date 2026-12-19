@@ -142,7 +142,11 @@ impl Inkling2TopologySpec {
             vocab_size: u(tc, "vocab_size", 201_024),
             rms_norm_eps: f(tc, "rms_norm_eps", 1e-6),
             sliding_window_size: u(tc, "sliding_window_size", 1024),
-            attn_res_block_size: u(tc, "attn_res_block_size", 6),
+            attn_res_block_size: tc
+                .get("n_layers_per_attn_res_block")
+                .or_else(|| tc.get("attn_res_block_size"))
+                .and_then(serde_json::Value::as_u64)
+                .map_or(6, |v| v as usize),
             sconv_kernel_size: u(tc, "sconv_kernel_size", 4),
             vision_num_layers: vc.map(|v| u(v, "num_hidden_layers", 23)),
             vision_hidden_size: vc.map(|v| u(v, "hidden_size", 1024)),
@@ -500,6 +504,9 @@ impl Inkling2WorkingWeights {
             ))
         })?;
         let spec = Inkling2TopologySpec::from_hf_config_json(&cfg_bytes)?;
+        let hf_cfg = crate::inkling2_hf_causal_load::HfInkling2CausalConfig::from_hf_config_json(
+            &cfg_bytes,
+        )?;
         let base_sha256 = sha256_hex(&cfg_bytes);
 
         let shard_paths = discover_safetensors_shards(model_dir)?;
@@ -534,10 +541,13 @@ impl Inkling2WorkingWeights {
         let mut layers = Vec::with_capacity(layer_limit);
         for l in 0..layer_limit {
             let p = format!("model.llm.layers.{l}");
-            let attn_norm = read_tensor(&format!("{p}.attn_norm.weight"))?
-                .unwrap_or_else(|| vec![1.0_f32; spec.hidden_size]);
-            let mlp_norm = read_tensor(&format!("{p}.mlp_norm.weight"))?
-                .unwrap_or_else(|| vec![1.0_f32; spec.hidden_size]);
+            let (attn_norm, mlp_norm, router_bias, causal) =
+                crate::inkling2_hf_causal_load::load_hf_layer_norms_and_causal(
+                    &read_tensor,
+                    &spec,
+                    &hf_cfg,
+                    l,
+                )?;
             let wq_du = read_tensor(&format!("{p}.attn.wq_du.weight"))?.ok_or(
                 CoreError::ArtifactCorrupted("missing Inkling-2 attn.wq_du.weight"),
             )?;
@@ -553,8 +563,6 @@ impl Inkling2WorkingWeights {
             let router_weight = read_tensor(&format!("{p}.mlp.gate.weight"))?.ok_or(
                 CoreError::ArtifactCorrupted("missing Inkling-2 mlp.gate.weight"),
             )?;
-            let router_bias = read_tensor(&format!("{p}.mlp.gate.bias"))?
-                .unwrap_or_else(|| vec![0.0_f32; spec.n_routed_experts]);
 
             let (experts_w13, experts_w2) = decode_hf_experts_layer(
                 &raw_shards,
@@ -565,40 +573,6 @@ impl Inkling2WorkingWeights {
                 spec.intermediate_size,
             )?;
 
-            let mut causal = Inkling2CausalLayerParams::default_for_layer(&spec, l);
-            if let Some(v) = read_tensor(&format!("{p}.attn_res_query.weight"))?
-                .or(read_tensor(&format!("{p}.attn.res_query.weight"))?)
-            {
-                causal.attn_res_query = Some(v);
-            }
-            if let Some(v) = read_tensor(&format!("{p}.ffn_res_query.weight"))?
-                .or(read_tensor(&format!("{p}.mlp.res_query.weight"))?)
-            {
-                causal.ffn_res_query = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.k_conv.weight"))? {
-                causal.attn_k_conv = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.v_conv.weight"))? {
-                causal.attn_v_conv = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.post_conv.weight"))? {
-                causal.attn_post_conv = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.mlp.post_conv.weight"))? {
-                causal.ffn_post_conv = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.sink_proj.weight"))? {
-                causal.attn_sink_proj = v;
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.wgate.weight"))?
-                .or(read_tensor(&format!("{p}.attn.gate.weight"))?)
-            {
-                causal.attn_gate_proj = Some(v);
-            }
-            if let Some(v) = read_tensor(&format!("{p}.attn.q_clip.weight"))? {
-                causal.attn_q_clip = v;
-            }
             layers.push(Inkling2WorkingLayer {
                 layer_idx: l,
                 in_loop_core: spec.is_loop_core_layer(l),
@@ -616,15 +590,12 @@ impl Inkling2WorkingWeights {
             });
         }
 
-        let mut causal_global = Inkling2CausalGlobalParams::default_for_spec(&spec);
-        if let Some(v) = read_tensor("model.llm.embed_norm.weight")?
-            .or(read_tensor("model.llm.tok_embeddings_norm.weight")?)
-        {
-            causal_global.embed_norm = v;
-        }
-        if let Some(v) = read_tensor("model.llm.output_res_query.weight")? {
-            causal_global.output_res_query = v;
-        }
+        let causal_global = crate::inkling2_hf_causal_load::load_hf_causal_global(
+            &read_tensor,
+            &spec,
+            &hf_cfg,
+            layer_limit,
+        )?;
 
         let embed_tokens = match read_tensor("model.llm.embed.weight")? {
             Some(v) => v,
@@ -825,6 +796,8 @@ impl Inkling2WorkingWeights {
             if let Some(v) = decode_tensor(&format!("{p}.attn_v_conv.weight"))? {
                 causal.attn_v_conv = v;
             }
+            causal.attn_k_conv_proj = decode_tensor(&format!("{p}.attn_k_conv_proj.weight"))?;
+            causal.attn_v_conv_proj = decode_tensor(&format!("{p}.attn_v_conv_proj.weight"))?;
             if let Some(v) = decode_tensor(&format!("{p}.attn_post_conv.weight"))? {
                 causal.attn_post_conv = v;
             }
@@ -842,8 +815,9 @@ impl Inkling2WorkingWeights {
             if let Some(v) = decode_tensor(&format!("{p}.attn_rel_clip.weight"))? {
                 causal.attn_rel_clip = v;
             }
+            let d_rel_gguf = get_u("inkling2_loop.attention.relative_length", 16).max(1);
             if let Some(v) = decode_tensor(&format!("{p}.attn_rel_bias.weight"))? {
-                causal.rel_extent = v.len() / 4;
+                causal.rel_extent = v.len() / d_rel_gguf;
                 causal.attn_rel_bias = v;
             }
             layers.push(Inkling2WorkingLayer {
@@ -864,6 +838,15 @@ impl Inkling2WorkingWeights {
         }
 
         let mut causal_global = Inkling2CausalGlobalParams::default_for_spec(&spec);
+        causal_global.qk_clip = get_f("inkling2_loop.attention.qk_clip", 22.627_417);
+        causal_global.relative_length = get_u("inkling2_loop.attention.relative_length", 16).max(1);
+        causal_global.relative_clip = get_f("inkling2_loop.attention.relative_clip", 8.0);
+        causal_global.log_scale_floor = get_u("inkling2_loop.attention.log_scale_floor", 8192);
+        causal_global.log_scale_alpha = get_f("inkling2_loop.attention.log_scale_alpha", 0.1);
+        causal_global.situ_beta = get_f("inkling2_loop.activation.situ_beta", 4.0);
+        causal_global.situ_linear_beta = get_f("inkling2_loop.activation.situ_linear_beta", 25.0);
+        causal_global.final_logit_softcapping =
+            get_f("inkling2_loop.final_logit_softcapping", 30.0);
         if let Some(v) = decode_tensor("token_embd_norm.weight")? {
             causal_global.embed_norm = v;
         }

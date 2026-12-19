@@ -19,17 +19,20 @@ use tensvode_model_head::{
 };
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, sha256_hex};
 
-pub use crate::inkling2_fused_decode::{Inkling2CausalDecodeSession, Inkling2CausalStepOutput};
-use crate::inkling2_fused_decode::{
-    Inkling2CausalGlobalParams, Inkling2CausalLayerParams, decode_causal_global_params,
-    decode_causal_layer_params, encode_causal_global_params, encode_causal_layer_params,
+pub use crate::inkling2_fused_decode::{
+    Inkling2CausalComputeAccel, Inkling2CausalDecodeSession, Inkling2CausalStepOutput,
 };
+use crate::inkling2_fused_decode::{Inkling2CausalGlobalParams, Inkling2CausalLayerParams};
 use crate::inkling2_fused_math::{
     dequantize_experts_parallel, quantize_experts_parallel, read_bytes, read_f32, read_f32_vec,
     read_str, read_u8, read_u32,
 };
 pub use crate::inkling2_fused_math::{
     embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
+};
+use crate::inkling2_hf_causal_load::{
+    decode_causal_global_params, decode_causal_layer_params, encode_causal_global_params,
+    encode_causal_layer_params,
 };
 use crate::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2TopologySpec, Inkling2WorkingLayer,
@@ -136,7 +139,7 @@ pub fn encode_inkling2_fused_payload(
         .map_err(|_| CoreError::Config("failed to serialize Inkling2TopologySpec"))?;
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(INKLING2_FUSED_PAYLOAD_MAGIC);
-    write_u32(&mut buf, 3); // payload format version 3: 2-bit w13/w2 experts + full causal AttnRes/SWA/ShortConv/VarLoop params
+    write_u32(&mut buf, 4); // payload format version 4: 2-bit w13/w2 experts + full causal AttnRes/SWA/ShortConv/VarLoop + global dynamic sconv proj
     write_bytes(&mut buf, &spec_json);
     write_f32_slice(&mut buf, &weights.embed_tokens);
     write_f32_slice(&mut buf, &weights.final_norm);
@@ -224,6 +227,8 @@ pub struct Inkling2FusedRuntime {
     tokenizer: Option<HfJsonTokenizer>,
     #[cfg(feature = "cuda")]
     cuda_loop1: Option<Mutex<tensvode_cuda_core::CudaInkling2Loop1Resident>>,
+    #[cfg(feature = "cuda")]
+    cuda_causal: Option<Mutex<tensvode_cuda_core::CudaInkling2CausalResident>>,
     embedded_head: Option<JevMoRDecisionHead>,
     embedded_head_sha256: Option<String>,
     embedded_writeback: Option<ZeroInitGatedWritebackModule>,
@@ -409,6 +414,10 @@ impl Inkling2FusedRuntime {
             }
         };
 
+        #[cfg(feature = "cuda")]
+        let cuda_causal =
+            crate::inkling2_fused_cuda::try_build_cuda_causal_resident(&weights)?.map(Mutex::new);
+
         let manifest_sha256 = sha256_hex(&manifest_bytes);
         let ssd_fp = format!("inkling2_tvqpack:{actual_payload_sha}:{manifest_sha256}");
         let ssd_kv = Inkling2SsdKvCache::open_from_env(&ssd_fp);
@@ -419,6 +428,8 @@ impl Inkling2FusedRuntime {
             tokenizer,
             #[cfg(feature = "cuda")]
             cuda_loop1,
+            #[cfg(feature = "cuda")]
+            cuda_causal,
             embedded_head,
             embedded_head_sha256,
             embedded_writeback,
@@ -508,6 +519,16 @@ impl Inkling2FusedRuntime {
     #[must_use]
     pub fn backend_label(&self) -> &'static str {
         "tvqpack-inkling2-fused"
+    }
+
+    /// Explicit non-silent causal decode execution device (`"cuda-resident"` vs `"cpu"`).
+    #[must_use]
+    pub fn causal_decode_device(&self) -> &'static str {
+        #[cfg(feature = "cuda")]
+        if self.cuda_causal.is_some() {
+            return "cuda-resident";
+        }
+        "cpu"
     }
 
     #[must_use]
@@ -605,6 +626,21 @@ impl Inkling2FusedRuntime {
         mode: Inkling2WritebackEvalMode,
         compute_logits: bool,
     ) -> CoreResult<Inkling2CausalStepOutput> {
+        #[cfg(feature = "cuda")]
+        if let Some(ref gpu_mtx) = self.cuda_causal {
+            let mut gpu = gpu_mtx
+                .lock()
+                .map_err(|_| CoreError::Config("CUDA causal decode mutex poisoned"))?;
+            return session.step_token_with_accel(
+                &self.weights,
+                token_id,
+                mode,
+                self.embedded_head.as_ref(),
+                self.embedded_writeback.as_ref(),
+                compute_logits,
+                Some(&mut *gpu as &mut dyn Inkling2CausalComputeAccel),
+            );
+        }
         session.step_token(
             &self.weights,
             token_id,
@@ -957,7 +993,7 @@ fn decode_inkling2_fused_payload(
     }
     let mut cur = 8_usize;
     let ver = read_u32(raw, &mut cur)?;
-    if ver != 1 && ver != 2 && ver != 3 {
+    if ver != 1 && ver != 2 && ver != 3 && ver != 4 {
         return Err(CoreError::Unsupported(
             "unsupported Inkling2 fused TVQPACK payload version",
         ));
@@ -1016,7 +1052,7 @@ fn decode_inkling2_fused_payload(
         }
         let experts_w2 = dequantize_experts_parallel(&w2_items, dequantize_2bit_packed)?;
         let causal = if ver >= 3 {
-            decode_causal_layer_params(raw, &mut cur)?
+            decode_causal_layer_params(raw, &mut cur, ver)?
         } else {
             Inkling2CausalLayerParams::default_for_layer(&spec, layer_idx)
         };

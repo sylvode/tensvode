@@ -270,6 +270,15 @@ impl TvqPackRuntimeEngine {
         }
     }
 
+    /// Explicit non-silent causal decode device (`"cuda-resident"` vs `"cpu"`) for fused
+    /// `Inkling-2` `TVQPACK` runtimes.
+    #[must_use]
+    pub fn causal_decode_device(&self) -> Option<&'static str> {
+        self.real_inkling2
+            .as_deref()
+            .map(Inkling2FusedRuntime::causal_decode_device)
+    }
+
     /// Returns a reference to the live real DeepSeek-V4.1 forward engine when backed by a full
     /// `__tvqpack__.tensor_catalog` package.
     #[must_use]

@@ -108,16 +108,18 @@ pub struct Inkling2CausalLayerParams {
     pub attn_q_inp_norm: Option<Vec<f32>>,
     pub attn_k_inp_norm: Option<Vec<f32>>,
     pub attn_v_inp_norm: Option<Vec<f32>>,
-    pub attn_k_conv: Vec<f32>,            // [kv_dim * n_conv]
-    pub attn_v_conv: Vec<f32>,            // [kv_dim * n_conv]
-    pub attn_post_conv: Vec<f32>,         // [h * n_conv]
-    pub ffn_post_conv: Vec<f32>,          // [h * n_conv]
-    pub attn_sink_proj: Vec<f32>,         // [n_head * h]
-    pub attn_gate_proj: Option<Vec<f32>>, // [q_dim * h]
-    pub attn_rel_proj: Option<Vec<f32>>,  // [n_head * d_rel * h]
-    pub attn_q_clip: Vec<f32>,            // [q_dim]
-    pub attn_rel_clip: Vec<f32>,          // [n_head * d_rel]
-    pub attn_rel_bias: Vec<f32>,          // [rel_extent * d_rel]
+    pub attn_k_conv: Vec<f32>,              // [kv_dim * n_conv]
+    pub attn_v_conv: Vec<f32>,              // [kv_dim * n_conv]
+    pub attn_k_conv_proj: Option<Vec<f32>>, // [n_head_kv * n_conv * h] (global layers)
+    pub attn_v_conv_proj: Option<Vec<f32>>, // [n_head_kv * n_conv * h] (global layers)
+    pub attn_post_conv: Vec<f32>,           // [h * n_conv]
+    pub ffn_post_conv: Vec<f32>,            // [h * n_conv]
+    pub attn_sink_proj: Vec<f32>,           // [n_head * h]
+    pub attn_gate_proj: Option<Vec<f32>>,   // [q_dim * h]
+    pub attn_rel_proj: Option<Vec<f32>>,    // [n_head * d_rel * h]
+    pub attn_q_clip: Vec<f32>,              // [q_dim]
+    pub attn_rel_clip: Vec<f32>,            // [n_head * d_rel]
+    pub attn_rel_bias: Vec<f32>,            // [rel_extent * d_rel]
 }
 
 impl Inkling2CausalLayerParams {
@@ -149,6 +151,8 @@ impl Inkling2CausalLayerParams {
             attn_v_inp_norm: None,
             attn_k_conv: vec![0.0_f32; kv_dim * n_conv],
             attn_v_conv: vec![0.0_f32; kv_dim * n_conv],
+            attn_k_conv_proj: None,
+            attn_v_conv_proj: None,
             attn_post_conv: vec![0.0_f32; h * n_conv],
             ffn_post_conv: vec![0.0_f32; h * n_conv],
             attn_sink_proj: vec![0.0_f32; spec.num_attention_heads * h],
@@ -178,10 +182,19 @@ impl CausalShortConvBuf {
         }
     }
 
-    fn step(&mut self, cur: &[f32], weight: &[f32], n_conv: usize) -> Vec<f32> {
+    fn step(
+        &mut self,
+        cur: &[f32],
+        weight: &[f32],
+        dynamic: Option<&[f32]>,
+        n_conv: usize,
+    ) -> Vec<f32> {
         let mut out = vec![0.0_f32; self.channels];
         let hlen = self.hist_len;
-        let scale = 1.0_f32 / ((n_conv + 1) as f32).sqrt();
+        let dyn_heads = dynamic.map_or(0, |d| d.len() / n_conv.max(1));
+        let head_dim = self.channels.checked_div(dyn_heads).unwrap_or(0);
+        let scale =
+            1.0_f32 / (((if dynamic.is_some() { 2 } else { 1 }) * n_conv + 1) as f32).sqrt();
         for c in 0..self.channels {
             let h_off = c * hlen;
             let w_off = c * n_conv;
@@ -190,6 +203,17 @@ impl CausalShortConvBuf {
                 acc += self.buf[h_off + k] * weight[w_off + k];
             }
             acc += cur[c] * weight[w_off + hlen];
+            if let Some(dyn_taps) = dynamic
+                && head_dim > 0
+            {
+                let head = c / head_dim;
+                let t_off = head * n_conv;
+                acc += cur[c] * dyn_taps[t_off];
+                for lag in 1..n_conv {
+                    let h_idx = hlen - lag;
+                    acc += self.buf[h_off + h_idx] * dyn_taps[t_off + lag];
+                }
+            }
             if hlen > 1 {
                 self.buf.copy_within(h_off + 1..h_off + hlen, h_off);
             }
@@ -253,6 +277,52 @@ impl Inkling2CausalKvConvSlot {
     pub fn cached_len(&self) -> usize {
         self.k_cache.len()
     }
+}
+
+/// Optional hardware-resident accelerator (e.g. `CudaInkling2CausalResident`) for the heavy
+/// dense GEMV, loop-controller, 2-bit SITU MoE, and LM-head operations in
+/// [`Inkling2CausalDecodeSession`]. Errors propagate fail-closed with zero silent CPU fallback.
+#[allow(clippy::type_complexity)]
+pub trait Inkling2CausalComputeAccel {
+    fn device_label(&self) -> &'static str;
+
+    fn project_attn_inputs(
+        &mut self,
+        layer_idx: usize,
+        q_in: &[f32],
+        k_in: &[f32],
+        v_in: &[f32],
+    ) -> CoreResult<(
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        Vec<f32>,
+        Option<Vec<f32>>,
+        Option<Vec<f32>>,
+    )>;
+
+    fn project_wo(&mut self, layer_idx: usize, attn_out: &[f32]) -> CoreResult<Vec<f32>>;
+
+    fn project_router(&mut self, layer_idx: usize, ffn_normed: &[f32]) -> CoreResult<Vec<f32>>;
+
+    fn run_moe_2bit_situ(
+        &mut self,
+        layer_idx: usize,
+        x: &[f32],
+        exp_ids: &[usize],
+        exp_weights: &[f32],
+        situ_beta: f32,
+        situ_linear_beta: f32,
+    ) -> CoreResult<Vec<f32>>;
+
+    fn run_loop_controller(
+        &mut self,
+        core_idx: usize,
+        slot: usize,
+        gate_in_2h: &[f32],
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)>;
+
+    fn project_lm_head(&mut self, final_hidden: &[f32]) -> CoreResult<Vec<f32>>;
 }
 
 /// Output of one full causal autoregressive step through `Inkling2CausalDecodeSession`.
@@ -342,9 +412,7 @@ impl Inkling2CausalDecodeSession {
         self.slots.len()
     }
 
-    /// Executes one full causal autoregressive token step:
-    /// prelude -> looped core (`num_passes`, with Loop-1 JEV head + `layer=17 pass=2` writeback) ->
-    /// postlude -> epilogue `AttnRes` mix + `final_norm` + `lm_head`.
+    /// Executes one full causal autoregressive token step on CPU.
     pub fn step_token(
         &mut self,
         weights: &Inkling2WorkingWeights,
@@ -353,6 +421,34 @@ impl Inkling2CausalDecodeSession {
         embedded_head: Option<&JevMoRDecisionHead>,
         embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
         compute_logits: bool,
+    ) -> CoreResult<Inkling2CausalStepOutput> {
+        self.step_token_with_accel(
+            weights,
+            token_id,
+            mode,
+            embedded_head,
+            embedded_writeback,
+            compute_logits,
+            None,
+        )
+    }
+
+    /// Executes one full causal autoregressive token step:
+    /// prelude -> looped core (`num_passes`, with Loop-1 JEV head + `layer=17 pass=2` writeback) ->
+    /// postlude -> epilogue `AttnRes` mix + `final_norm` + `lm_head`.
+    ///
+    /// When `accel` is `Some`, dispatches all dense projections, cross-pass controllers, 2-bit
+    /// SITU MoE experts, and LM-head to the resident hardware accelerator fail-closed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_token_with_accel(
+        &mut self,
+        weights: &Inkling2WorkingWeights,
+        token_id: u32,
+        mode: Inkling2WritebackEvalMode,
+        embedded_head: Option<&JevMoRDecisionHead>,
+        embedded_writeback: Option<&ZeroInitGatedWritebackModule>,
+        compute_logits: bool,
+        mut accel: Option<&mut dyn Inkling2CausalComputeAccel>,
     ) -> CoreResult<Inkling2CausalStepOutput> {
         if self.pos >= self.context_limit {
             return Err(CoreError::ResourceExhausted(
@@ -394,7 +490,8 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut self.slots[ip],
-            );
+                &mut accel,
+            )?;
         }
 
         // 2. Looped core (`0..num_passes`) with Loop-1 JEV head and pass-aware gated writeback.
@@ -424,11 +521,12 @@ impl Inkling2CausalDecodeSession {
                 } else {
                     n_phys + (pass_0based - 1) * (end - start) + (ip - start)
                 };
+                let core_idx = ip - start;
                 let loop_ctx = if pass_0based > 0 {
-                    g.loop_layers.get(ip - start).map(|lw| {
+                    g.loop_layers.get(core_idx).map(|lw| {
                         let b_out = bank_out.as_deref().unwrap_or(&cur);
                         let msgs = mix_depth(&bank_norm, b_out, &lw.msg_query, 4, h);
-                        (msgs, lw)
+                        (core_idx, msgs, lw)
                     })
                 } else {
                     None
@@ -442,9 +540,12 @@ impl Inkling2CausalDecodeSession {
                     tau,
                     cur,
                     &mut blocks_norm,
-                    loop_ctx.as_ref().map(|(m, lw)| (m.as_slice(), *lw)),
+                    loop_ctx
+                        .as_ref()
+                        .map(|(ci, m, lw)| (*ci, m.as_slice(), *lw)),
                     &mut self.slots[slot],
-                );
+                    &mut accel,
+                )?;
 
                 // Apply pass-aware gated writeback at `(wb.site_id.layer, wb.site_id.pass)` (e.g. layer=17, pass=2).
                 if let Some(wb) = embedded_writeback {
@@ -508,7 +609,8 @@ impl Inkling2CausalDecodeSession {
                 &mut blocks_norm,
                 None,
                 &mut self.slots[ip],
-            );
+                &mut accel,
+            )?;
         }
 
         self.pos = pos.saturating_add(1);
@@ -525,11 +627,15 @@ impl Inkling2CausalDecodeSession {
             });
         }
 
-        // 4. Epilogue AttnRes depth mix + final RMSNorm + parallel LM head + optional softcapping.
+        // 4. Epilogue AttnRes depth mix + final RMSNorm + LM head + optional softcapping.
         let mixed = mix_depth(&blocks_norm, &cur, &g.output_res_query, 1, h);
         let final_hidden = rms_norm_with_weight(&mixed[0], &weights.final_norm, eps);
         let vocab = spec.vocab_size;
-        let mut logits = parallel_matvec_f32(&weights.lm_head, &final_hidden, vocab, h);
+        let mut logits = if let Some(gpu) = accel {
+            gpu.project_lm_head(&final_hidden)?
+        } else {
+            parallel_matvec_f32(&weights.lm_head, &final_hidden, vocab, h)
+        };
         if g.final_logit_softcapping > 0.0_f32 {
             let cap = g.final_logit_softcapping;
             let inv_cap = 1.0_f32 / cap;
@@ -560,9 +666,10 @@ fn run_causal_layer(
     tau: f32,
     inp_sa: Vec<f32>,
     blocks_norm: &mut Vec<Vec<f32>>,
-    loop_ctx: Option<(&[Vec<f32>], &Inkling2LoopLayerParams)>,
+    loop_ctx: Option<(usize, &[Vec<f32>], &Inkling2LoopLayerParams)>,
     state: &mut Inkling2CausalKvConvSlot,
-) -> Vec<f32> {
+    accel: &mut Option<&mut dyn Inkling2CausalComputeAccel>,
+) -> CoreResult<Vec<f32>> {
     let h = spec.hidden_size;
     let q_dim = spec.q_dim();
     let kv_dim = spec.kv_dim();
@@ -591,9 +698,16 @@ fn run_causal_layer(
     };
 
     // 2. Optional VarLoop cross-pass controller on Q/K/V inputs.
-    if let Some((msgs, lw)) = loop_ctx {
+    if let Some((core_idx, msgs, lw)) = loop_ctx {
         for slot in 0..3 {
-            inputs[slot] = apply_loop_control(&inputs[slot], &msgs[slot], &lw.ctrls[slot]);
+            inputs[slot] = apply_loop_control(
+                &inputs[slot],
+                &msgs[slot],
+                &lw.ctrls[slot],
+                core_idx,
+                slot,
+                accel,
+            )?;
         }
     }
 
@@ -615,17 +729,39 @@ fn run_causal_layer(
     );
 
     // 4. Q, K, V, Gate, Rel, Sink projections + causal short convolutions on K & V.
-    let mut q_vec = parallel_matvec_f32(&layer.wq_du, &q_in, q_dim, h);
-    let k_raw = parallel_matvec_f32(&layer.wk_dv, &k_in, kv_dim, h);
-    let v_raw = parallel_matvec_f32(&layer.wv_dv, &v_in, kv_dim, h);
-    let mut k_vec = state.k_conv.step(&k_raw, &cp.attn_k_conv, n_conv);
-    let mut v_vec = state.v_conv.step(&v_raw, &cp.attn_v_conv, n_conv);
-    let sinks = parallel_matvec_f32(&cp.attn_sink_proj, &q_in, n_head, h);
     let d_rel = g.relative_length.max(1);
-    let mut r_vec = cp
-        .attn_rel_proj
+    let (mut q_vec, k_raw, v_raw, sinks, mut r_vec, gate_logits) =
+        if let Some(gpu) = accel.as_deref_mut() {
+            gpu.project_attn_inputs(ip, &q_in, &k_in, &v_in)?
+        } else {
+            let qv = parallel_matvec_f32(&layer.wq_du, &q_in, q_dim, h);
+            let kr = parallel_matvec_f32(&layer.wk_dv, &k_in, kv_dim, h);
+            let vr = parallel_matvec_f32(&layer.wv_dv, &v_in, kv_dim, h);
+            let sk = parallel_matvec_f32(&cp.attn_sink_proj, &q_in, n_head, h);
+            let rv = cp
+                .attn_rel_proj
+                .as_deref()
+                .map(|rw| parallel_matvec_f32(rw, &q_in, n_head * d_rel, h));
+            let gl = cp
+                .attn_gate_proj
+                .as_deref()
+                .map(|gw| parallel_matvec_f32(gw, &q_in, q_dim, h));
+            (qv, kr, vr, sk, rv, gl)
+        };
+    let k_dyn = cp
+        .attn_k_conv_proj
         .as_deref()
-        .map(|rw| parallel_matvec_f32(rw, &q_in, n_head * d_rel, h));
+        .map(|kp| parallel_matvec_f32(kp, &k_in, n_head_kv * n_conv, h));
+    let v_dyn = cp
+        .attn_v_conv_proj
+        .as_deref()
+        .map(|vp| parallel_matvec_f32(vp, &v_in, n_head_kv * n_conv, h));
+    let mut k_vec = state
+        .k_conv
+        .step(&k_raw, &cp.attn_k_conv, k_dyn.as_deref(), n_conv);
+    let mut v_vec = state
+        .v_conv
+        .step(&v_raw, &cp.attn_v_conv, v_dyn.as_deref(), n_conv);
 
     // 5. L2 Q/K/R clipping, no-gamma RMS V norm, and global log-scale tau.
     for head in 0..n_head {
@@ -704,16 +840,19 @@ fn run_causal_layer(
     }
 
     // 7. Optional sigmoid output gate + W_o + post-attention causal short convolution.
-    if let Some(ref gw) = cp.attn_gate_proj {
-        let gate_logits = parallel_matvec_f32(gw, &q_in, q_dim, h);
-        for (o, &gl) in attn_out.iter_mut().zip(gate_logits.iter()) {
-            *o *= sigmoid_f32(gl);
+    if let Some(ref gl) = gate_logits {
+        for (o, &g_val) in attn_out.iter_mut().zip(gl.iter()) {
+            *o *= sigmoid_f32(g_val);
         }
     }
-    let wo_out = parallel_matvec_f32(&layer.wo_ud, &attn_out, h, q_dim);
+    let wo_out = if let Some(gpu) = accel.as_deref_mut() {
+        gpu.project_wo(ip, &attn_out)?
+    } else {
+        parallel_matvec_f32(&layer.wo_ud, &attn_out, h, q_dim)
+    };
     let mut cur_after_attn = state
         .attn_post_conv
-        .step(&wo_out, &cp.attn_post_conv, n_conv);
+        .step(&wo_out, &cp.attn_post_conv, None, n_conv);
 
     // 8. Block attention residual boundary.
     let block = spec.attn_res_block_size.max(1);
@@ -732,11 +871,15 @@ fn run_causal_layer(
         .into_iter()
         .next()
         .unwrap_or_else(|| ffn_inp.clone());
-    if let Some((msgs, lw)) = loop_ctx {
-        ffn_in = apply_loop_control(&ffn_in, &msgs[3], &lw.ctrls[3]);
+    if let Some((core_idx, msgs, lw)) = loop_ctx {
+        ffn_in = apply_loop_control(&ffn_in, &msgs[3], &lw.ctrls[3], core_idx, 3, accel)?;
     }
     let ffn_normed = rms_norm_with_weight(&ffn_in, &layer.mlp_norm, eps);
-    let router_logits = parallel_matvec_f32(&layer.router_weight, &ffn_normed, n_exp, h);
+    let router_logits = if let Some(gpu) = accel.as_deref_mut() {
+        gpu.project_router(ip, &ffn_normed)?
+    } else {
+        parallel_matvec_f32(&layer.router_weight, &ffn_normed, n_exp, h)
+    };
     let (exp_ids, exp_weights) = select_top_k_sigmoid(
         &router_logits,
         Some(&layer.router_bias),
@@ -744,23 +887,34 @@ fn run_causal_layer(
         spec.route_scale,
     );
 
-    let moe_out = run_situ_moe_experts(
-        layer,
-        &ffn_normed,
-        &exp_ids,
-        &exp_weights,
-        h,
-        inter,
-        g.situ_beta,
-        g.situ_linear_beta,
-    );
+    let moe_out = if let Some(gpu) = accel.as_deref_mut() {
+        gpu.run_moe_2bit_situ(
+            ip,
+            &ffn_normed,
+            &exp_ids,
+            &exp_weights,
+            g.situ_beta,
+            g.situ_linear_beta,
+        )?
+    } else {
+        run_situ_moe_experts(
+            layer,
+            &ffn_normed,
+            &exp_ids,
+            &exp_weights,
+            h,
+            inter,
+            g.situ_beta,
+            g.situ_linear_beta,
+        )
+    };
     let mut ffn_out = state
         .ffn_post_conv
-        .step(&moe_out, &cp.ffn_post_conv, n_conv);
+        .step(&moe_out, &cp.ffn_post_conv, None, n_conv);
     for (d, &s) in ffn_out.iter_mut().zip(ffn_inp.iter()) {
         *d += s;
     }
-    ffn_out
+    Ok(ffn_out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -939,23 +1093,31 @@ fn apply_loop_control(
     cur: &[f32],
     message: &[f32],
     ctrl: &Inkling2LoopControllerParams,
-) -> Vec<f32> {
+    core_idx: usize,
+    slot: usize,
+    accel: &mut Option<&mut dyn Inkling2CausalComputeAccel>,
+) -> CoreResult<Vec<f32>> {
     let n_embd = cur.len();
     let cur_n = rms_norm_no_gamma(cur, 1e-6_f32);
     let msg_n = rms_norm_no_gamma(message, 1e-6_f32);
     let mut gate_in = Vec::with_capacity(2 * n_embd);
     gate_in.extend_from_slice(&cur_n);
     gate_in.extend_from_slice(&msg_n);
-    let h = parallel_matvec_f32(&ctrl.ctrl_down, &gate_in, ctrl.rank, 2 * n_embd);
-    let gain = parallel_matvec_f32(&ctrl.ctrl_gain, &h, n_embd, ctrl.rank);
-    let forget = parallel_matvec_f32(&ctrl.ctrl_forget, &h, n_embd, ctrl.rank);
+    let (gain, forget) = if let Some(gpu) = accel.as_deref_mut() {
+        gpu.run_loop_controller(core_idx, slot, &gate_in)?
+    } else {
+        let h = parallel_matvec_f32(&ctrl.ctrl_down, &gate_in, ctrl.rank, 2 * n_embd);
+        let g = parallel_matvec_f32(&ctrl.ctrl_gain, &h, n_embd, ctrl.rank);
+        let f = parallel_matvec_f32(&ctrl.ctrl_forget, &h, n_embd, ctrl.rank);
+        (g, f)
+    };
     let mut out = vec![0.0_f32; n_embd];
     for i in 0..n_embd {
         let g = gain[i].tanh();
         let f = forget[i].tanh();
         out[i] = cur[i] - f * cur[i] + g * message[i];
     }
-    out
+    Ok(out)
 }
 
 fn select_top_k_sigmoid(
@@ -990,219 +1152,4 @@ fn select_top_k_sigmoid(
         *w = (*w / denom) * scale;
     }
     (ids, weights)
-}
-
-pub(crate) fn encode_causal_global_params(buf: &mut Vec<u8>, g: &Inkling2CausalGlobalParams) {
-    write_f32_slice(buf, &g.embed_norm);
-    write_f32_slice(buf, &g.output_res_query);
-    buf.extend_from_slice(&g.qk_clip.to_le_bytes());
-    buf.extend_from_slice(&(g.relative_length as u32).to_le_bytes());
-    buf.extend_from_slice(&g.relative_clip.to_le_bytes());
-    buf.extend_from_slice(&(g.log_scale_floor as u32).to_le_bytes());
-    buf.extend_from_slice(&g.log_scale_alpha.to_le_bytes());
-    buf.extend_from_slice(&g.situ_beta.to_le_bytes());
-    buf.extend_from_slice(&g.situ_linear_beta.to_le_bytes());
-    buf.extend_from_slice(&g.final_logit_softcapping.to_le_bytes());
-    buf.extend_from_slice(&(g.loop_layers.len() as u32).to_le_bytes());
-    for lw in &g.loop_layers {
-        write_f32_slice(buf, &lw.msg_query);
-        for c in &lw.ctrls {
-            buf.extend_from_slice(&(c.rank as u32).to_le_bytes());
-            write_f32_slice(buf, &c.ctrl_down);
-            write_f32_slice(buf, &c.ctrl_gain);
-            write_f32_slice(buf, &c.ctrl_forget);
-        }
-    }
-}
-
-pub(crate) fn decode_causal_global_params(
-    raw: &[u8],
-    cur: &mut usize,
-) -> CoreResult<Inkling2CausalGlobalParams> {
-    let embed_norm = read_f32_vec(raw, cur)?;
-    let output_res_query = read_f32_vec(raw, cur)?;
-    let qk_clip = read_f32(raw, cur)?;
-    let relative_length = read_u32(raw, cur)? as usize;
-    let relative_clip = read_f32(raw, cur)?;
-    let log_scale_floor = read_u32(raw, cur)? as usize;
-    let log_scale_alpha = read_f32(raw, cur)?;
-    let situ_beta = read_f32(raw, cur)?;
-    let situ_linear_beta = read_f32(raw, cur)?;
-    let final_logit_softcapping = read_f32(raw, cur)?;
-    let n_loop = read_u32(raw, cur)? as usize;
-    let mut loop_layers = Vec::with_capacity(n_loop);
-    for _ in 0..n_loop {
-        let msg_query = read_f32_vec(raw, cur)?;
-        let mut ctrls_v = Vec::with_capacity(4);
-        for _ in 0..4 {
-            let rank = read_u32(raw, cur)? as usize;
-            let ctrl_down = read_f32_vec(raw, cur)?;
-            let ctrl_gain = read_f32_vec(raw, cur)?;
-            let ctrl_forget = read_f32_vec(raw, cur)?;
-            ctrls_v.push(Inkling2LoopControllerParams {
-                rank,
-                ctrl_down,
-                ctrl_gain,
-                ctrl_forget,
-            });
-        }
-        let ctrls: [Inkling2LoopControllerParams; 4] = ctrls_v.try_into().map_err(|_| {
-            CoreError::ArtifactCorrupted("expected 4 loop controllers in v3 payload")
-        })?;
-        loop_layers.push(Inkling2LoopLayerParams { msg_query, ctrls });
-    }
-    Ok(Inkling2CausalGlobalParams {
-        embed_norm,
-        output_res_query,
-        loop_layers,
-        qk_clip,
-        relative_length,
-        relative_clip,
-        log_scale_floor,
-        log_scale_alpha,
-        situ_beta,
-        situ_linear_beta,
-        final_logit_softcapping,
-    })
-}
-
-pub(crate) fn encode_causal_layer_params(buf: &mut Vec<u8>, cp: &Inkling2CausalLayerParams) {
-    buf.push(u8::from(cp.is_swa));
-    buf.extend_from_slice(&(cp.rel_extent as u32).to_le_bytes());
-    write_opt_f32_slice(buf, cp.attn_res_query.as_deref());
-    write_f32_slice(buf, &cp.ffn_res_query);
-    write_opt_f32_slice(buf, cp.attn_q_inp_norm.as_deref());
-    write_opt_f32_slice(buf, cp.attn_k_inp_norm.as_deref());
-    write_opt_f32_slice(buf, cp.attn_v_inp_norm.as_deref());
-    write_f32_slice(buf, &cp.attn_k_conv);
-    write_f32_slice(buf, &cp.attn_v_conv);
-    write_f32_slice(buf, &cp.attn_post_conv);
-    write_f32_slice(buf, &cp.ffn_post_conv);
-    write_f32_slice(buf, &cp.attn_sink_proj);
-    write_opt_f32_slice(buf, cp.attn_gate_proj.as_deref());
-    write_opt_f32_slice(buf, cp.attn_rel_proj.as_deref());
-    write_f32_slice(buf, &cp.attn_q_clip);
-    write_f32_slice(buf, &cp.attn_rel_clip);
-    write_f32_slice(buf, &cp.attn_rel_bias);
-}
-
-pub(crate) fn decode_causal_layer_params(
-    raw: &[u8],
-    cur: &mut usize,
-) -> CoreResult<Inkling2CausalLayerParams> {
-    let is_swa = read_u8(raw, cur)? != 0;
-    let rel_extent = read_u32(raw, cur)? as usize;
-    let attn_res_query = read_opt_f32_vec(raw, cur)?;
-    let ffn_res_query = read_f32_vec(raw, cur)?;
-    let attn_q_inp_norm = read_opt_f32_vec(raw, cur)?;
-    let attn_k_inp_norm = read_opt_f32_vec(raw, cur)?;
-    let attn_v_inp_norm = read_opt_f32_vec(raw, cur)?;
-    let attn_k_conv = read_f32_vec(raw, cur)?;
-    let attn_v_conv = read_f32_vec(raw, cur)?;
-    let attn_post_conv = read_f32_vec(raw, cur)?;
-    let ffn_post_conv = read_f32_vec(raw, cur)?;
-    let attn_sink_proj = read_f32_vec(raw, cur)?;
-    let attn_gate_proj = read_opt_f32_vec(raw, cur)?;
-    let attn_rel_proj = read_opt_f32_vec(raw, cur)?;
-    let attn_q_clip = read_f32_vec(raw, cur)?;
-    let attn_rel_clip = read_f32_vec(raw, cur)?;
-    let attn_rel_bias = read_f32_vec(raw, cur)?;
-    Ok(Inkling2CausalLayerParams {
-        is_swa,
-        rel_extent,
-        attn_res_query,
-        ffn_res_query,
-        attn_q_inp_norm,
-        attn_k_inp_norm,
-        attn_v_inp_norm,
-        attn_k_conv,
-        attn_v_conv,
-        attn_post_conv,
-        ffn_post_conv,
-        attn_sink_proj,
-        attn_gate_proj,
-        attn_rel_proj,
-        attn_q_clip,
-        attn_rel_clip,
-        attn_rel_bias,
-    })
-}
-
-fn write_f32_slice(buf: &mut Vec<u8>, vals: &[f32]) {
-    buf.extend_from_slice(&(vals.len() as u32).to_le_bytes());
-    for &v in vals {
-        buf.extend_from_slice(&v.to_le_bytes());
-    }
-}
-
-fn write_opt_f32_slice(buf: &mut Vec<u8>, opt: Option<&[f32]>) {
-    match opt {
-        Some(vals) => {
-            buf.push(1);
-            write_f32_slice(buf, vals);
-        }
-        None => buf.push(0),
-    }
-}
-
-fn read_u8(raw: &[u8], cur: &mut usize) -> CoreResult<u8> {
-    let b = *raw
-        .get(*cur)
-        .ok_or(CoreError::ArtifactCorrupted("unexpected EOF reading u8"))?;
-    *cur += 1;
-    Ok(b)
-}
-
-fn read_u32(raw: &[u8], cur: &mut usize) -> CoreResult<u32> {
-    let end = cur
-        .checked_add(4)
-        .ok_or(CoreError::ArtifactCorrupted("u32 cursor overflow"))?;
-    let s = raw
-        .get(*cur..end)
-        .ok_or(CoreError::ArtifactCorrupted("unexpected EOF reading u32"))?;
-    *cur = end;
-    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-}
-
-fn read_f32(raw: &[u8], cur: &mut usize) -> CoreResult<f32> {
-    let v = f32::from_bits(read_u32(raw, cur)?);
-    if !v.is_finite() {
-        return Err(CoreError::ArtifactCorrupted(
-            "non-finite f32 in causal v3 TVQPACK payload",
-        ));
-    }
-    Ok(v)
-}
-
-fn read_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Vec<f32>> {
-    let len = read_u32(raw, cur)? as usize;
-    let bytes = len
-        .checked_mul(4)
-        .ok_or(CoreError::ArtifactCorrupted("f32 vec byte length overflow"))?;
-    let end = cur
-        .checked_add(bytes)
-        .ok_or(CoreError::ArtifactCorrupted("f32 vec cursor overflow"))?;
-    let slice = raw.get(*cur..end).ok_or(CoreError::ArtifactCorrupted(
-        "unexpected EOF reading causal f32 vec",
-    ))?;
-    *cur = end;
-    let mut out = Vec::with_capacity(len);
-    for c in slice.chunks_exact(4) {
-        let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-        if !v.is_finite() {
-            return Err(CoreError::ArtifactCorrupted(
-                "non-finite f32 element in causal v3 TVQPACK payload",
-            ));
-        }
-        out.push(v);
-    }
-    Ok(out)
-}
-
-fn read_opt_f32_vec(raw: &[u8], cur: &mut usize) -> CoreResult<Option<Vec<f32>>> {
-    if read_u8(raw, cur)? != 0 {
-        Ok(Some(read_f32_vec(raw, cur)?))
-    } else {
-        Ok(None)
-    }
 }

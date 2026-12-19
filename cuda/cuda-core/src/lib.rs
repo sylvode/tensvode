@@ -23,6 +23,10 @@ pub use tensvode_cuda_kernels::cuda_device_receipt::{
     execute_verified_cuda_matmul_receipt, precision_supported_on_sm,
     probe_live_cuda_world_gpu_count, verify_cuda_receipt_authentic,
 };
+pub use tensvode_cuda_kernels::cuda_inkling2_causal::{
+    CUDA_INKLING2_CAUSAL_SOURCE, CudaInkling2CausalLayerRef, CudaInkling2CausalResident,
+    CudaInkling2LoopCtrlRef,
+};
 pub use tensvode_cuda_kernels::cuda_inkling2_loop1_fast::{
     CUDA_INKLING2_LOOP1_FAST_SOURCE, CudaInkling2Loop1Resident,
 };
@@ -185,6 +189,53 @@ impl CudaBackendHandle {
             q_dim,
             rms_norm_eps,
             pass1_layers,
+        )
+    }
+
+    /// Creates a GPU-resident [`CudaInkling2CausalResident`] executor accelerating all 48 effective
+    /// layers' dense GEMVs, Top-K 2-bit SITU MoE experts, and 201K LM-head on GPU VRAM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_inkling2_causal_resident(
+        &self,
+        hidden_size: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        n_head: usize,
+        d_rel: usize,
+        n_exp: usize,
+        top_k: usize,
+        inter: usize,
+        vocab_size: usize,
+        layers: &[CudaInkling2CausalLayerRef<'_>],
+        loop_ctrls: &[[CudaInkling2LoopCtrlRef<'_>; 4]],
+        lm_head: &[f32],
+    ) -> CoreResult<CudaInkling2CausalResident> {
+        if self.allow_host_simulation || !self.axes.is_executable() {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available",
+            ));
+        }
+        let Some(drv) = &self.driver else {
+            return Err(CoreError::Unsupported(
+                "requested backend `cuda` has no live NVIDIA GPU / driver available",
+            ));
+        };
+        CudaInkling2CausalResident::new(
+            Arc::clone(drv),
+            self.primary_ctx,
+            self.profile.sm,
+            hidden_size,
+            q_dim,
+            kv_dim,
+            n_head,
+            d_rel,
+            n_exp,
+            top_k,
+            inter,
+            vocab_size,
+            layers,
+            loop_ctrls,
+            lm_head,
         )
     }
 
@@ -1307,5 +1358,16 @@ mod tests {
             ey_nf4 < 1e-4 && edx_nf4 < 1e-4,
             "Track 1 NF4 exact dequant parity mismatch: ey={ey_nf4:.3e} edx={edx_nf4:.3e}"
         );
+    }
+
+    #[test]
+    fn create_inkling2_causal_resident_fails_closed_without_live_gpu() {
+        let handle = CudaBackendHandle::new_sm80();
+        if handle.live_driver_and_ctx().is_some() {
+            return;
+        }
+        let res =
+            handle.create_inkling2_causal_resident(16, 16, 16, 2, 4, 4, 2, 8, 32, &[], &[], &[]);
+        assert!(matches!(res, Err(CoreError::Unsupported(_))));
     }
 }

@@ -69,6 +69,7 @@ pub mod hw_autotune;
     clippy::chunks_exact_to_as_chunks
 )]
 pub(crate) mod inkling2_cuda_wire;
+pub mod inkling2_fused_cuda;
 pub mod inkling2_fused_decode;
 pub mod inkling2_fused_math;
 #[allow(
@@ -78,6 +79,7 @@ pub mod inkling2_fused_math;
 )]
 pub mod inkling2_fused_tvqpack;
 pub mod inkling2_gguf;
+pub mod inkling2_hf_causal_load;
 pub mod inkling2_native_bridge;
 #[allow(
     clippy::collapsible_if,

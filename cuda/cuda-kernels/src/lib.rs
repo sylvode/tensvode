@@ -27,6 +27,7 @@ pub mod cuda_gguf_kquant_src;
 pub mod cuda_gguf_prefill;
 #[allow(clippy::manual_is_multiple_of, clippy::chunks_exact_to_as_chunks)]
 pub mod cuda_inkling2;
+pub mod cuda_inkling2_causal;
 pub mod cuda_inkling2_loop1_fast;
 pub mod cuda_inkling2_src;
 pub mod cuda_inkling2_tap;

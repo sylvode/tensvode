@@ -316,6 +316,8 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
     push_opt_str(&mut body, ext_id.quant_codec.as_deref());
     body.push_str(",\"abliteration_patch_sha256\":");
     push_opt_str(&mut body, ext_id.abliteration_patch_sha256.as_deref());
+    body.push_str(",\"causal_decode_device\":");
+    push_opt_str(&mut body, snap.backend.causal_decode_device());
     body.push_str(&format!(
         ",\"is_demo\":{},\"is_demo_model\":{},\"multi_batches\":{},\"weight_reads_saved\":{},\"tcp_ws_ready\":{},\"quic_udp_ready\":{},\"webtransport_ready\":{},\"tcp_port\":{},\"quic_port\":{quic_port_json},\"quic_advertise_addr\":{quic_adv_json},\"ws_advertise_url\":{ws_adv_json},\"cert_spki_sha256\":{spki_json},\"cert_der_sha256\":{der_json},\"max_datagram_payload_bytes\":{},\"active_realtime_sessions\":{},\"max_realtime_sessions\":{},\"ds41_verify_cycles\":{ds41_verify_cycles},\"ds41_rollbacks\":{ds41_rollbacks},\"ssd_kv\":{ssd_kv_json},\"realtime\":{rt_json},\"receipt\":{}}}",
         r.is_demo,
@@ -380,6 +382,8 @@ pub(super) fn format_models_json(state: &ServerState) -> String {
     push_opt_str(&mut body, ext_id.quant_codec.as_deref());
     body.push_str(",\"abliteration_patch_sha256\":");
     push_opt_str(&mut body, ext_id.abliteration_patch_sha256.as_deref());
+    body.push_str(",\"causal_decode_device\":");
+    push_opt_str(&mut body, snap.backend.causal_decode_device());
     body.push_str(&format!(
         ",\"context_length\":{ctx},\"max_model_len\":{ctx},\"is_demo\":{},\"is_demo_model\":{},\"tensvode_receipt\":{}}}]}}",
         r.is_demo,

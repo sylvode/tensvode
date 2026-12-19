@@ -146,6 +146,13 @@ impl ServeBackend {
         }
     }
 
+    pub(super) fn causal_decode_device(&self) -> Option<&'static str> {
+        match self {
+            Self::TvqPack(engine) => engine.causal_decode_device(),
+            _ => None,
+        }
+    }
+
     pub(super) fn context_length(&self) -> usize {
         match self {
             Self::Gemma4(engine) => engine.effective_max_seq_len(),
