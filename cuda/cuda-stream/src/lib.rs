@@ -141,7 +141,10 @@ impl CudaRealtimeStreamBundle {
     #[must_use]
     pub fn new(profile: &CudaDeviceProfile) -> Self {
         Self {
-            decode_high_prio: CudaStreamHandle::new(profile, CudaStreamRole::RealtimeDecodeHighPrio),
+            decode_high_prio: CudaStreamHandle::new(
+                profile,
+                CudaStreamRole::RealtimeDecodeHighPrio,
+            ),
             prefill_normal: CudaStreamHandle::new(profile, CudaStreamRole::Compute),
             checkpoint_d2d: CudaStreamHandle::new(profile, CudaStreamRole::StateCheckpointD2D),
         }

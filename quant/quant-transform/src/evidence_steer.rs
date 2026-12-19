@@ -165,7 +165,11 @@ mod tests {
         assert!(!out_g.perturbed);
         assert_eq!(out_g.applied_beta, 0.0);
         for (&a, &b) in h_grounded.iter().zip(orig.iter()) {
-            assert_eq!(a.to_bits(), b.to_bits(), "grounded hidden must be bit-exact");
+            assert_eq!(
+                a.to_bits(),
+                b.to_bits(),
+                "grounded hidden must be bit-exact"
+            );
         }
 
         // Ungrounded: stronger steering at lower truthfulness, norm preserved

@@ -144,13 +144,8 @@ impl Inkling2GgufEngine {
         } else {
             format_inkling2_turn_prompt(prompt, &effort, false)
         };
-        let mut report = self.generate_in_session_locked(
-            &mut session,
-            &user_suffix,
-            opts,
-            t_total,
-            on_delta,
-        )?;
+        let mut report =
+            self.generate_in_session_locked(&mut session, &user_suffix, opts, t_total, on_delta)?;
         report.restored_prefix = 0;
         Ok(report)
     }

@@ -6,17 +6,11 @@ use std::sync::MutexGuard;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-use super::super::{
-    Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
-};
-use crate::metal_gpu_exec::imp::{
-    MtlSize, check_command_buffer_status,
-};
+use super::super::{Ds41PipeLayerAttnArgs, Ds41ResidentExpertRef, Ds41ResidentLinearRef};
+use crate::metal_gpu_exec::imp::{MtlSize, check_command_buffer_status};
 
 use super::metal_runtime::*;
 
@@ -459,10 +453,8 @@ impl Ds41MetalDecodePipe {
             encode_linear_dispatch(enc, rt, args.wq_a, x_a, 0, qr_raw_buf, 0, true);
             encode_linear_dispatch(enc, rt, args.wkv, x_kv, 0, kv_raw_buf, 0, true);
 
-            let pso_rms: &AnyObject =
-                &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
-            let qr_raw_obj: &AnyObject =
-                &*(core::ptr::from_ref(qr_raw_buf).cast::<AnyObject>());
+            let pso_rms: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
+            let qr_raw_obj: &AnyObject = &*(core::ptr::from_ref(qr_raw_buf).cast::<AnyObject>());
             let qn_obj: &AnyObject =
                 &*(core::ptr::from_ref(args.q_norm.mtl_buf()).cast::<AnyObject>());
             let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
@@ -522,8 +514,7 @@ impl Ds41MetalDecodePipe {
                 threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
             ];
 
-            let kv_raw_obj: &AnyObject =
-                &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
+            let kv_raw_obj: &AnyObject = &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
             let kvn_obj: &AnyObject =
                 &*(core::ptr::from_ref(args.kv_norm.mtl_buf()).cast::<AnyObject>());
             let wkv_obj: &AnyObject =
@@ -601,8 +592,7 @@ impl Ds41MetalDecodePipe {
 
             // 5. `act_quant(o_flat) -> wo_a -> [act_quant] -> wo_b -> y_buf`.
             encode_act_quant_dispatch(enc, rt, o_flat_buf, 0, o_flat_q_buf, 0, o_flat_len);
-            let oflat_q_obj: &AnyObject =
-                &*(core::ptr::from_ref(o_flat_q_buf).cast::<AnyObject>());
+            let oflat_q_obj: &AnyObject = &*(core::ptr::from_ref(o_flat_q_buf).cast::<AnyObject>());
             let grid_a = MtlSize {
                 width: o_mid_len.div_ceil(4),
                 height: 1,
@@ -630,21 +620,19 @@ impl Ds41MetalDecodePipe {
                         scale_cols: args.group_in.div_ceil(32) as u32,
                     };
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
                     let _: () =
                         msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
                         length: core::mem::size_of::<Ds41WoAFp8Params>(),
                         atIndex: 4usize
                     ];
-                    let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
                 }
                 Ds41ResidentLinearRef::Bf16 { data, .. } => {
                     let pso_obj: &AnyObject =
@@ -658,19 +646,18 @@ impl Ds41MetalDecodePipe {
                         _pad: 0,
                     };
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
                     let _: () =
                         msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
                         length: core::mem::size_of::<Ds41WoABf16Params>(),
                         atIndex: 3usize
                     ];
-                    let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
                 }
                 Ds41ResidentLinearRef::Ih4Swar {
                     swar_words,
@@ -697,21 +684,19 @@ impl Ds41MetalDecodePipe {
                         _pad: 0,
                     };
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
                     let _: () =
                         msg_send![enc, setBuffer: oflat_q_obj, offset: 0usize, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&p).cast::<c_void>(),
                         length: core::mem::size_of::<Ds41WoAIh4Params>(),
                         atIndex: 4usize
                     ];
-                    let _: () = msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
+                    let _: () =
+                        msg_send![enc, dispatchThreadgroups: grid_a, threadsPerThreadgroup: tg_a];
                 }
                 Ds41ResidentLinearRef::Mxfp4 { .. } => {
                     return Err(CoreError::quant(
@@ -826,8 +811,7 @@ impl Ds41MetalDecodePipe {
                 &*(core::ptr::from_ref(gate_raw_buf).cast::<AnyObject>());
             let gbias_obj: &AnyObject =
                 &*(core::ptr::from_ref(args.gate_bias.mtl_buf()).cast::<AnyObject>());
-            let rids_obj: &AnyObject =
-                &*(core::ptr::from_ref(route_ids_buf).cast::<AnyObject>());
+            let rids_obj: &AnyObject = &*(core::ptr::from_ref(route_ids_buf).cast::<AnyObject>());
             let rw_obj: &AnyObject = &*(core::ptr::from_ref(route_w_buf).cast::<AnyObject>());
             let gt_p = Ds41GateTopkParams {
                 n_experts: args.n_experts as u32,
@@ -842,8 +826,7 @@ impl Ds41MetalDecodePipe {
             let pso_gt: &AnyObject =
                 &*(core::ptr::from_ref(&*rt.pso_gate_topk).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_gt];
-            let _: () =
-                msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: gbias_obj, offset: 0usize, atIndex: 1usize];
             let _: () = msg_send![enc, setBuffer: rids_obj, offset: 0usize, atIndex: 2usize];
             let _: () = msg_send![enc, setBuffer: rw_obj, offset: 0usize, atIndex: 3usize];
@@ -1008,12 +991,9 @@ impl Ds41MetalDecodePipe {
                     route_weight: exp.route_weight,
                     do_act_quant: u32::from(exp.w2.needs_fp8_act_quant()),
                 };
-                let _: () =
-                    msg_send![enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
-                let _: () =
-                    msg_send![enc, setBuffer: up_obj, offset: inter_off, atIndex: 1usize];
-                let _: () =
-                    msg_send![enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
+                let _: () = msg_send![enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
+                let _: () = msg_send![enc, setBuffer: up_obj, offset: inter_off, atIndex: 1usize];
+                let _: () = msg_send![enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
                 let _: () = msg_send![
                     enc,
                     setBytes: core::ptr::from_ref(&sg_p).cast::<c_void>(),
@@ -1255,4 +1235,3 @@ impl Ds41MetalDecodePipe {
         Ok(unsafe { read_f32_from_buf(y_out, vocab) })
     }
 }
-

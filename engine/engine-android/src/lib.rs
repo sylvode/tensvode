@@ -316,9 +316,8 @@ pub fn android_session_append_tokens(handle: TvHandle, tokens: &[u32]) -> Result
     let mut ctx_len = 0_usize;
     #[allow(unsafe_code)]
     // SAFETY: `tokens` and `ctx_len` are valid Rust slice/stack pointers.
-    let rc = unsafe {
-        tv_session_append_tokens(handle, tokens.as_ptr(), tokens.len(), &mut ctx_len)
-    };
+    let rc =
+        unsafe { tv_session_append_tokens(handle, tokens.as_ptr(), tokens.len(), &mut ctx_len) };
     if rc == TV_OK { Ok(ctx_len) } else { Err(rc) }
 }
 

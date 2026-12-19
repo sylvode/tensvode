@@ -7,21 +7,16 @@ use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2_metal::{
-    MTLBuffer, MTLCommandQueue, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLResourceOptions,
+    MTLBuffer, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLResourceOptions,
 };
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-use super::super::{
-    Ds41ResidentLinearRef,
-    MSL_DS41_REAL_GEMV_SOURCE,
-};
+use super::super::{Ds41ResidentLinearRef, MSL_DS41_REAL_GEMV_SOURCE};
 use crate::metal_ds41_pipe_msl::MSL_DS41_PHASE2_KERNELS;
 use crate::metal_gpu_exec::imp::{
-    MtlSize, alloc_shared_buffer, compile_library,
-    pipeline_from_library,
+    MtlSize, alloc_shared_buffer, compile_library, pipeline_from_library,
 };
-
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -360,24 +355,20 @@ pub(super) fn ds41_runtime() -> CoreResult<&'static Ds41MetalRuntime> {
             .map_err(|e| e.to_string())?;
         let pso_mxfp4 = pipeline_from_library(&device, &lib, "tv_ds41_mxfp4_gemv")
             .map_err(|e| e.to_string())?;
-        let pso_bf16 = pipeline_from_library(&device, &lib, "tv_ds41_bf16_gemv")
-            .map_err(|e| e.to_string())?;
+        let pso_bf16 =
+            pipeline_from_library(&device, &lib, "tv_ds41_bf16_gemv").map_err(|e| e.to_string())?;
         let pso_ih4 = pipeline_from_library(&device, &lib, "tv_ds41_ih4_swar_gemv")
             .map_err(|e| e.to_string())?;
-        let pso_wo_a_fp8 =
-            pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_fp8_gemv")
-                .map_err(|e| e.to_string())?;
-        let pso_wo_a_bf16 =
-            pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_bf16_gemv")
-                .map_err(|e| e.to_string())?;
-        let pso_wo_a_ih4 =
-            pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_ih4_gemv")
-                .map_err(|e| e.to_string())?;
+        let pso_wo_a_fp8 = pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_fp8_gemv")
+            .map_err(|e| e.to_string())?;
+        let pso_wo_a_bf16 = pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_bf16_gemv")
+            .map_err(|e| e.to_string())?;
+        let pso_wo_a_ih4 = pipeline_from_library(&device, &lib, "tv_ds41_wo_a_grouped_ih4_gemv")
+            .map_err(|e| e.to_string())?;
         let pso_act_quant = pipeline_from_library(&device, &lib, "tv_ds41_act_quant_fp8_ue8m0")
             .map_err(|e| e.to_string())?;
-        let pso_swiglu_aq =
-            pipeline_from_library(&device, &lib, "tv_ds41_swiglu_actquant_fused")
-                .map_err(|e| e.to_string())?;
+        let pso_swiglu_aq = pipeline_from_library(&device, &lib, "tv_ds41_swiglu_actquant_fused")
+            .map_err(|e| e.to_string())?;
         let pso_moe_accum = pipeline_from_library(&device, &lib, "tv_ds41_moe_accum_bf16")
             .map_err(|e| e.to_string())?;
         let pso_rmsnorm = pipeline_from_library(&device, &lib, "tv_ds41_rmsnorm_bf16")
@@ -388,16 +379,14 @@ pub(super) fn ds41_runtime() -> CoreResult<&'static Ds41MetalRuntime> {
             .map_err(|e| e.to_string())?;
         let pso_hc_sinkhorn = pipeline_from_library(&device, &lib, "tv_ds41_hc_sinkhorn")
             .map_err(|e| e.to_string())?;
-        let pso_hc_pre_norm =
-            pipeline_from_library(&device, &lib, "tv_ds41_hc_pre_and_rmsnorm")
-                .map_err(|e| e.to_string())?;
+        let pso_hc_pre_norm = pipeline_from_library(&device, &lib, "tv_ds41_hc_pre_and_rmsnorm")
+            .map_err(|e| e.to_string())?;
         let pso_hc_post = pipeline_from_library(&device, &lib, "tv_ds41_hc_post_comb_bf16")
             .map_err(|e| e.to_string())?;
         let pso_rope_heads = pipeline_from_library(&device, &lib, "tv_ds41_rope_heads_inplace")
             .map_err(|e| e.to_string())?;
-        let pso_kv_write =
-            pipeline_from_library(&device, &lib, "tv_ds41_kv_norm_rope_aq_write")
-                .map_err(|e| e.to_string())?;
+        let pso_kv_write = pipeline_from_library(&device, &lib, "tv_ds41_kv_norm_rope_aq_write")
+            .map_err(|e| e.to_string())?;
         let pso_sparse_attn = pipeline_from_library(&device, &lib, "tv_ds41_sparse_attn_64h")
             .map_err(|e| e.to_string())?;
         let pso_gate_topk = pipeline_from_library(&device, &lib, "tv_ds41_gate_topk_route")
@@ -575,9 +564,7 @@ impl Ds41SharedBuffer {
             return &mut [];
         }
         // SAFETY: Page-aligned `MTLBuffer`, exclusive `&mut self`.
-        unsafe {
-            core::slice::from_raw_parts_mut(self.buf.contents().as_ptr().cast::<f32>(), n)
-        }
+        unsafe { core::slice::from_raw_parts_mut(self.buf.contents().as_ptr().cast::<f32>(), n) }
     }
 
     #[must_use]
@@ -612,10 +599,7 @@ impl Ds41SharedBuffer {
         }
         // SAFETY: `self.buf` was allocated with `>= self.byte_len` bytes in StorageModeShared.
         unsafe {
-            core::slice::from_raw_parts(
-                self.buf.contents().as_ptr().cast::<u8>(),
-                self.byte_len,
-            )
+            core::slice::from_raw_parts(self.buf.contents().as_ptr().cast::<u8>(), self.byte_len)
         }
     }
 
@@ -664,7 +648,10 @@ pub(super) unsafe fn write_f32_to_buf(buf: &ProtocolObject<dyn MTLBuffer>, src: 
 }
 
 #[inline]
-pub(super) unsafe fn read_f32_from_buf(buf: &ProtocolObject<dyn MTLBuffer>, len: usize) -> Vec<f32> {
+pub(super) unsafe fn read_f32_from_buf(
+    buf: &ProtocolObject<dyn MTLBuffer>,
+    len: usize,
+) -> Vec<f32> {
     let mut out = vec![0.0_f32; len];
     if len > 0 {
         unsafe {
@@ -733,8 +720,7 @@ pub(super) unsafe fn encode_linear_dispatch(
                     length: core::mem::size_of::<Ds41Fp8Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Mxfp4 {
@@ -781,8 +767,7 @@ pub(super) unsafe fn encode_linear_dispatch(
                     length: core::mem::size_of::<Ds41Mxfp4Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Bf16 { data, rows, cols } => {
@@ -817,8 +802,7 @@ pub(super) unsafe fn encode_linear_dispatch(
                     length: core::mem::size_of::<Ds41Bf16Params>(),
                     atIndex: 3usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Ih4Swar {
@@ -870,8 +854,7 @@ pub(super) unsafe fn encode_linear_dispatch(
                     length: core::mem::size_of::<Ds41Ih4Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
     }
@@ -919,4 +902,3 @@ pub(super) unsafe fn encode_act_quant_dispatch(
         let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
     }
 }
-

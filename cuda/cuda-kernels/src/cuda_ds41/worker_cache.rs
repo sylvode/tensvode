@@ -170,7 +170,12 @@ impl GpuScratchBuf {
         }
     }
 
-    pub(super) fn ensure(&mut self, driver: &DynamicCudaDriver, stream: usize, bytes: usize) -> CoreResult<u64> {
+    pub(super) fn ensure(
+        &mut self,
+        driver: &DynamicCudaDriver,
+        stream: usize,
+        bytes: usize,
+    ) -> CoreResult<u64> {
         let want = bytes.max(256);
         if self.ptr != 0 && self.cap_bytes >= want {
             return Ok(self.ptr);
@@ -318,7 +323,8 @@ impl GpuWorkerState {
                 let mut gs = group_size as u32;
                 let mut b4 = u32::from(bits_per_4);
                 let quads_per_row = (cols / 4) as usize;
-                let mut words_per_row = (quads_per_row * usize::from(bits_per_4)).div_ceil(32) as u32;
+                let mut words_per_row =
+                    (quads_per_row * usize::from(bits_per_4)).div_ceil(32) as u32;
                 let mut groups_per_row = w.cols().div_ceil(group_size) as u32;
                 let mut params: [*mut c_void; 13] = [
                     (&raw mut p_ptr).cast(),
@@ -392,7 +398,12 @@ impl GpuWorkerState {
         }
     }
 
-    pub(super) fn launch_zero(&self, driver: &DynamicCudaDriver, d_dst: u64, len: usize) -> CoreResult<()> {
+    pub(super) fn launch_zero(
+        &self,
+        driver: &DynamicCudaDriver,
+        d_dst: u64,
+        len: usize,
+    ) -> CoreResult<()> {
         let mut dst_p = d_dst;
         let mut len_u32 = len as u32;
         let mut params: [*mut c_void; 2] = [(&raw mut dst_p).cast(), (&raw mut len_u32).cast()];

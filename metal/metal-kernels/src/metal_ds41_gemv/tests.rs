@@ -116,8 +116,8 @@ fn metal_ds41_indexer_fp4_matches_cpu_reference() {
         .collect();
     let w_proj: Vec<f32> = (0..n_ih).map(|h| 0.02 * (h as f32 + 1.0)).collect();
 
-    let gpu = gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, q_comp_len, n_ih, ihd)
-        .unwrap();
+    let gpu =
+        gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, q_comp_len, n_ih, ihd).unwrap();
     let mut max_err = 0.0_f32;
     for j in 0..avail_k {
         if j >= q_comp_len {
@@ -156,8 +156,7 @@ fn metal_ds41_1m_context_indexer_524k_slots_live_gpu_speed() {
     let q = vec![0.125_f32; n_ih * ihd];
     let w_proj = vec![0.05_f32; n_ih];
     // Warmup
-    let _ =
-        gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, avail_k, n_ih, ihd).unwrap();
+    let _ = gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, avail_k, n_ih, ihd).unwrap();
     let t0 = std::time::Instant::now();
     let scores =
         gpu_ds41_indexer_score_fp4(&kp, &ks, &q, &w_proj, avail_k, avail_k, n_ih, ihd).unwrap();
@@ -203,8 +202,7 @@ fn metal_ds41_ih4_swar_all_rates_match_cpu_codec() {
         let mut all_scales = Vec::new();
         let mut ref_y = vec![0.0_f32; rows];
         for r in 0..rows {
-            let enc =
-                encode_ih4_swar(&w_f32[r * cols..(r + 1) * cols], rate, group_size).unwrap();
+            let enc = encode_ih4_swar(&w_f32[r * cols..(r + 1) * cols], rate, group_size).unwrap();
             let dec = decode_ih4_swar(&enc).unwrap();
             let mut acc = 0.0_f64;
             for c in 0..cols {

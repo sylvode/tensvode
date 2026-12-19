@@ -23,9 +23,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tensvode_cli_core::execute_tv_cli;
-use tensvode_cli_infer::{
-    RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime,
-};
+use tensvode_cli_infer::{RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime};
 use tensvode_engine_builder::quant_pipeline_bridge::{
     TVQPACK_TENSOR_CATALOG_KEY, TVQPACK_TENSOR_CATALOG_SCHEMA_V1, TvqTensorCatalog,
     TvqTensorCatalogEntry, requantize_mxfp4_projection_to_tvrq, scan_safetensors_dir_streaming,
@@ -121,13 +119,7 @@ fn seal_ih4_tvqpack(hf_dir: &Path, pkg_dir: &Path) {
                             let mut sb = vec![0_u8; s_len as usize];
                             sf.read_exact(&mut sb).unwrap();
                             requantize_mxfp4_projection_to_tvrq(
-                                &cname,
-                                rows,
-                                cols,
-                                wb,
-                                sb,
-                                codec_str,
-                                true,
+                                &cname, rows, cols, wb, sb, codec_str, true,
                             )
                         }),
                     },

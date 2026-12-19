@@ -186,8 +186,10 @@ impl HfJsonTokenizer {
             vocab_str_to_id.insert(tok_str, tid);
         }
 
-        let mut added_by_first_byte: Box<[Vec<(String, TokenId)>; 256]> =
-            vec![Vec::new(); 256].into_boxed_slice().try_into().map_err(|_| {
+        let mut added_by_first_byte: Box<[Vec<(String, TokenId)>; 256]> = vec![Vec::new(); 256]
+            .into_boxed_slice()
+            .try_into()
+            .map_err(|_| {
                 CoreError::InvalidLayout("failed initializing added-token dispatch table")
             })?;
         let mut bos_id = None;
@@ -347,10 +349,7 @@ impl HfJsonTokenizer {
                 while cursor < seg_end && raw_full[cursor].is_ascii_alphabetic() {
                     cursor += 1;
                 }
-            } else if b0 == b' '
-                && cursor + 1 < seg_end
-                && is_ascii_punct(raw_full[cursor + 1])
-            {
+            } else if b0 == b' ' && cursor + 1 < seg_end && is_ascii_punct(raw_full[cursor + 1]) {
                 cursor += 2;
                 while cursor < seg_end && is_ascii_punct(raw_full[cursor]) {
                     cursor += 1;
@@ -775,7 +774,10 @@ mod utf8_stream_tests {
         // Truncated trailing byte at EOF flushes identically to batch lossy decode:
         let mut dec2 = Utf8TokenStreamDecoder::new();
         let mut s2 = dec2.push_bytes(&[0xE1, 0x83]);
-        assert!(s2.is_empty(), "incomplete sequence must buffer, not emit U+FFFD early");
+        assert!(
+            s2.is_empty(),
+            "incomplete sequence must buffer, not emit U+FFFD early"
+        );
         s2.push_str(&dec2.flush());
         assert_eq!(s2, String::from_utf8_lossy(&[0xE1, 0x83]));
     }

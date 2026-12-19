@@ -17,7 +17,9 @@ use tensvode_server_core::{
     VisualRetentionPolicy,
 };
 
-use crate::resume::{DEFAULT_RESUME_TOKEN_TTL_SECS, ResumeTokenClaims, ResumeTokenSigner, unix_timestamp_secs};
+use crate::resume::{
+    DEFAULT_RESUME_TOKEN_TTL_SECS, ResumeTokenClaims, ResumeTokenSigner, unix_timestamp_secs,
+};
 use crate::trajectory::{RealtimeTrajectoryTap, TrajectoryRecord};
 use crate::wire::{
     CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameKind, TRACK_CONTROL, TRACK_TEXT_OUT,
@@ -297,7 +299,11 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
     fn on_interrupt_cancel(&self, _rt_session_id: &str) {}
 
     /// Notifies the engine to roll back KV/recurrent state to `target_token_pos`.
-    fn on_interrupt_truncate(&self, _rt_session_id: &str, _target_token_pos: usize) -> CoreResult<()> {
+    fn on_interrupt_truncate(
+        &self,
+        _rt_session_id: &str,
+        _target_token_pos: usize,
+    ) -> CoreResult<()> {
         Ok(())
     }
 
@@ -311,11 +317,7 @@ pub trait RealtimeTurnExecutor: Send + Sync + 'static {
     /// partial ASR text, and/or AX/ViewHierarchy delta) via the System-1 `JevMoRDecisionHead`
     /// and Zone C ephemeral perception ring, returning `JevPreJudge` (`0x12`) and optional
     /// `ActionStreamLine` (`0x13`) frames.
-    fn on_state_tick(
-        &self,
-        _rt_session_id: &str,
-        payload: &[u8],
-    ) -> CoreResult<StateTickOutcome> {
+    fn on_state_tick(&self, _rt_session_id: &str, payload: &[u8]) -> CoreResult<StateTickOutcome> {
         let parsed: serde_json::Value = serde_json::from_slice(payload).map_err(|e| {
             CoreError::realtime(
                 RealtimeErrorCode::FrameProtocolViolation,
@@ -669,7 +671,10 @@ impl RealtimeSessionActor {
 
     /// Applies JSON control parameters from a `SessionInit` / `session.update` frame payload onto
     /// `self.turn_params` and returns `(updated, cloned_params)`.
-    pub fn apply_session_update(&mut self, payload: &[u8]) -> CoreResult<(bool, RealtimeTurnParams)> {
+    pub fn apply_session_update(
+        &mut self,
+        payload: &[u8],
+    ) -> CoreResult<(bool, RealtimeTurnParams)> {
         if payload.is_empty() {
             return Ok((false, self.turn_params.clone()));
         }
@@ -708,7 +713,11 @@ impl RealtimeSessionActor {
     }
 
     /// Marks handshake complete and transitions `Initializing -> Idle`.
-    pub fn mark_ready(&mut self, resume_token: &str, max_datagram_payload_bytes: usize) -> CoreResult<WireFrame> {
+    pub fn mark_ready(
+        &mut self,
+        resume_token: &str,
+        max_datagram_payload_bytes: usize,
+    ) -> CoreResult<WireFrame> {
         self.phase = SessionPhase::Idle;
         let payload = json!({
             "rt_session_id": self.config.rt_session_id,
@@ -720,26 +729,33 @@ impl RealtimeSessionActor {
             "modalities": self.config.model_modalities,
         })
         .to_string();
-        self.emit_outbound(FrameKind::SessionReady, 0, TRACK_CONTROL, CodecId::Utf8Json, 0, payload.into_bytes())
+        self.emit_outbound(
+            FrameKind::SessionReady,
+            0,
+            TRACK_CONTROL,
+            CodecId::Utf8Json,
+            0,
+            payload.into_bytes(),
+        )
     }
 
     /// Enforces honest modality gating (`74 UnsupportedModality` on audio/video for text-only models).
     pub fn check_modality_allowed(&self, kind: FrameKind) -> CoreResult<()> {
         match kind {
-            FrameKind::AudioInputChunk if !self.config.model_modalities.audio_in => Err(
-                CoreError::realtime(
+            FrameKind::AudioInputChunk if !self.config.model_modalities.audio_in => {
+                Err(CoreError::realtime(
                     RealtimeErrorCode::UnsupportedModality,
                     "RealtimeSessionActor",
                     "model has no audio encoder capability; audio_in rejected honestly",
-                ),
-            ),
-            FrameKind::VideoFrameChunk if !self.config.model_modalities.video_in => Err(
-                CoreError::realtime(
+                ))
+            }
+            FrameKind::VideoFrameChunk if !self.config.model_modalities.video_in => {
+                Err(CoreError::realtime(
                     RealtimeErrorCode::UnsupportedModality,
                     "RealtimeSessionActor",
                     "model has no vision/video encoder capability; video_in rejected honestly",
-                ),
-            ),
+                ))
+            }
             _ => Ok(()),
         }
     }
@@ -747,7 +763,11 @@ impl RealtimeSessionActor {
     /// Accounts newly appended context tokens against the 1M baseline ceiling:
     /// - Emits `Some(ContextPressure)` when utilization crosses `85%`.
     /// - Returns `Err(84 ContextCeilingReached)` if exceeding ceiling without `VisualRetentionPolicy`.
-    pub fn account_context_tokens(&mut self, added_tokens: usize, pts_us: u64) -> CoreResult<Option<WireFrame>> {
+    pub fn account_context_tokens(
+        &mut self,
+        added_tokens: usize,
+        pts_us: u64,
+    ) -> CoreResult<Option<WireFrame>> {
         let next_total = self.active_context_tokens.saturating_add(added_tokens);
         if next_total > self.config.max_context_tokens {
             if !self.config.visual_retention.enabled || self.active_visual_frames == 0 {
@@ -766,7 +786,8 @@ impl RealtimeSessionActor {
             self.active_context_tokens = next_total;
         }
 
-        let ratio = (self.active_context_tokens as f32) / (self.config.max_context_tokens.max(1) as f32);
+        let ratio =
+            (self.active_context_tokens as f32) / (self.config.max_context_tokens.max(1) as f32);
         let threshold = self.config.visual_retention.pressure_trigger_ratio;
         if ratio >= threshold && !self.pressure_notified {
             self.pressure_notified = true;
@@ -1001,7 +1022,12 @@ impl SessionRegistry {
     /// Creates a registry using default capacity (`16`) and CSPRNG HMAC signer.
     pub fn default_with_binding(binding_id: impl Into<String>) -> CoreResult<Self> {
         let signer = ResumeTokenSigner::generate_random()?;
-        Ok(Self::new(DEFAULT_MAX_REALTIME_SESSIONS, binding_id, 0, signer))
+        Ok(Self::new(
+            DEFAULT_MAX_REALTIME_SESSIONS,
+            binding_id,
+            0,
+            signer,
+        ))
     }
 
     /// Attaches an optional PRX RSI [`RealtimeTrajectoryTap`].
@@ -1014,7 +1040,8 @@ impl SessionRegistry {
     /// Advances the HotSwap generation epoch atomically (existing live sessions keep their leased
     /// generation; new sessions and resume handshakes validate against epoch boundaries).
     pub fn publish_new_generation(&self, new_binding_id: impl Into<String>, new_generation: u64) {
-        self.active_generation.store(new_generation, Ordering::Release);
+        self.active_generation
+            .store(new_generation, Ordering::Release);
         if let Ok(mut guard) = self.active_binding_id.lock() {
             *guard = new_binding_id.into();
         }
@@ -1195,13 +1222,21 @@ mod tests {
         let mut actor = RealtimeSessionActor::new(cfg);
 
         // 80% -> no warning yet
-        assert!(actor.account_context_tokens(838_000, 100).unwrap().is_none());
+        assert!(
+            actor
+                .account_context_tokens(838_000, 100)
+                .unwrap()
+                .is_none()
+        );
         // Cross 85% -> emits ContextPressure frame
         let warn = actor.account_context_tokens(60_000, 200).unwrap();
         assert_eq!(warn.unwrap().header.kind, FrameKind::ContextPressure);
         // Exceed 1M ceiling -> error 84 ContextCeilingReached
         let err = actor.account_context_tokens(200_000, 300).unwrap_err();
-        assert_eq!(err.realtime_code(), Some(RealtimeErrorCode::ContextCeilingReached));
+        assert_eq!(
+            err.realtime_code(),
+            Some(RealtimeErrorCode::ContextCeilingReached)
+        );
     }
 
     #[test]
@@ -1220,7 +1255,10 @@ mod tests {
 
         // Out of range audio_end_ms = 9999 -> error 78
         let oob = actor.trigger_interrupt(Some(9999)).unwrap_err();
-        assert_eq!(oob.realtime_code(), Some(RealtimeErrorCode::TruncateOutOfRange));
+        assert_eq!(
+            oob.realtime_code(),
+            Some(RealtimeErrorCode::TruncateOutOfRange)
+        );
     }
 
     #[test]
@@ -1335,7 +1373,9 @@ mod tests {
         let rt_id_a = {
             let mut guard = sess_a.lock().unwrap();
             guard.emit_text_delta("delta1", 50, 6, false, 100).unwrap();
-            guard.emit_text_delta("delta2", 100, 12, false, 200).unwrap();
+            guard
+                .emit_text_delta("delta2", 100, 12, false, 200)
+                .unwrap();
             guard.config.rt_session_id.clone()
         };
 
@@ -1402,9 +1442,7 @@ mod tests {
             "stop_sequences": ["</translation>", "\n\n"]
         })
         .to_string();
-        let (updated, params) = actor
-            .apply_session_update(init_payload.as_bytes())
-            .unwrap();
+        let (updated, params) = actor.apply_session_update(init_payload.as_bytes()).unwrap();
         assert!(updated);
         assert_eq!(
             params.system_prompt.as_deref(),
@@ -1518,7 +1556,10 @@ mod tests {
         // R01: Emit 40ms then request invalid truncate at 41ms -> phase remains Idle & cancel un-cancelled!
         let f_a = actor.emit_text_delta("A", 40, 1, false, 1000).unwrap();
         let err_41 = actor.trigger_interrupt(Some(41)).unwrap_err();
-        assert_eq!(err_41.realtime_code(), Some(RealtimeErrorCode::TruncateOutOfRange));
+        assert_eq!(
+            err_41.realtime_code(),
+            Some(RealtimeErrorCode::TruncateOutOfRange)
+        );
         assert_eq!(
             actor.phase,
             SessionPhase::Idle,
@@ -1533,7 +1574,8 @@ mod tests {
         let _f_b = actor.emit_text_delta("B", 80, 2, false, 2000).unwrap();
         let pos_after_rb = actor.trigger_interrupt(Some(40)).unwrap();
         assert_eq!(pos_after_rb, 1);
-        let replayed = actor.resume_on_transport(RealtimeTransportKind::TcpWebSocket, f_a.header.seq);
+        let replayed =
+            actor.resume_on_transport(RealtimeTransportKind::TcpWebSocket, f_a.header.seq);
         assert!(
             replayed.iter().all(|f| f.payload != b"B"),
             "R02: reconnect must never replay truncated output B, got {replayed:?}"

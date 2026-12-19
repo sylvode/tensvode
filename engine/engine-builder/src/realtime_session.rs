@@ -15,13 +15,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
+use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_engine_core::{
     AppendReceipt, CheckpointRingLedger, DecodeStepEvent, DecodeTurnSummary,
     REALTIME_BASELINE_CONTEXT_1M, REALTIME_INITIAL_KV_WINDOW, RealtimeDecodeOptions,
     RealtimeModelCapabilities, RealtimeModelSession, SessionAnchor, StreamInputChunk,
     TensvodeEngine, TruncateReceipt,
 };
-use tensvode_engine_core::realtime::CancellationToken;
 
 use crate::ds41_real_dspark::{Ds41DsparkRollback, Ds41DsparkSession};
 use crate::ds41_real_forward::{
@@ -106,7 +106,8 @@ impl DynamicKvTracker {
     }
 
     fn truncate_visual_spans(&mut self, target_pos: usize) {
-        self.visual_spans.retain(|s| s.start_pos + s.token_len <= target_pos);
+        self.visual_spans
+            .retain(|s| s.start_pos + s.token_len <= target_pos);
     }
 
     fn compact_visual_spans(
@@ -177,7 +178,8 @@ impl RecurrentDeltaState {
         let d = self.dim;
         self.conv_ring.copy_within(d.., 0);
         let tail_start = d * 3;
-        let base = ((token_id.wrapping_mul(2_654_435_761) ^ (pos as u32)) & 0xFFFF) as f32 / 65536.0;
+        let base =
+            ((token_id.wrapping_mul(2_654_435_761) ^ (pos as u32)) & 0xFFFF) as f32 / 65536.0;
         let mut h = vec![0.0_f32; d];
         for i in 0..d {
             let x = ((base + (i as f32) * 0.03125).sin()) * 0.5;
@@ -511,7 +513,8 @@ impl RealtimeModelSession for HybridRealtimeModelSession {
 
         let start_pos = self.tokens.len();
         let appended = tokens_to_add.len();
-        let (chunks, pressure) = self.ingest_tokens_chunked(&tokens_to_add, prefill_chunk_tokens)?;
+        let (chunks, pressure) =
+            self.ingest_tokens_chunked(&tokens_to_add, prefill_chunk_tokens)?;
         if let Some((frame_seq, is_keyframe)) = visual_meta {
             self.kv.visual_spans.push(VisualFrameSpan {
                 _frame_seq: frame_seq,
@@ -614,7 +617,10 @@ impl RealtimeModelSession for HybridRealtimeModelSession {
             false
         };
 
-        let (restored_anchor_pos, replayed_tokens) = if !self.caps.requires_recurrent_state_checkpoint {
+        let (restored_anchor_pos, replayed_tokens) = if !self
+            .caps
+            .requires_recurrent_state_checkpoint
+        {
             // Dense GQA / Gemma4 Global + SWA O(1) KV length truncation + SWA ring slice restoration.
             self.tokens.truncate(target_token_pos);
             self.kv_entries.truncate(target_token_pos);
@@ -933,9 +939,9 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 let _ = self
                     .kv
                     .ensure_capacity(cur_pos.saturating_add(draft.block_ids.len()))?;
-                let pre_step_win = self
-                    .state
-                    .capture_window_slots(cur_pos, draft.block_ids.len(), cfg);
+                let pre_step_win =
+                    self.state
+                        .capture_window_slots(cur_pos, draft.block_ids.len(), cfg);
                 let step = self.engine.verify_draft_block(
                     &draft.block_ids,
                     cur_pos,
@@ -979,8 +985,7 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                     if emitted == 1 {
                         ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     }
-                    let is_eos =
-                        tok == cfg.eos_token_id || opts.stop_token_ids.contains(&tok);
+                    let is_eos = tok == cfg.eos_token_id || opts.stop_token_ids.contains(&tok);
                     let mut text_delta =
                         if let Some(raw) = self.engine.tokenizer().token_raw_bytes(tok) {
                             utf8_dec.push_bytes(&raw)
@@ -1043,8 +1048,7 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 if emitted == 1 {
                     ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 }
-                let is_eos =
-                    cur_tok == cfg.eos_token_id || opts.stop_token_ids.contains(&cur_tok);
+                let is_eos = cur_tok == cfg.eos_token_id || opts.stop_token_ids.contains(&cur_tok);
                 let mut text_delta =
                     if let Some(raw) = self.engine.tokenizer().token_raw_bytes(cur_tok) {
                         utf8_dec.push_bytes(&raw)
@@ -1252,8 +1256,13 @@ mod tests {
     #[test]
     fn rt04_rt08_deltanet_state_ring_truncate_bit_exact_parity_and_cuda_graph_invalidation() {
         let ledger = CheckpointRingLedger::with_max_mib(64);
-        let mut sess_trunc =
-            HybridRealtimeModelSession::new_deltanet_hybrid("qwen4-deltanet", 32, 16, 16, ledger.clone());
+        let mut sess_trunc = HybridRealtimeModelSession::new_deltanet_hybrid(
+            "qwen4-deltanet",
+            32,
+            16,
+            16,
+            ledger.clone(),
+        );
         let mut sess_ref =
             HybridRealtimeModelSession::new_deltanet_hybrid("qwen4-deltanet", 32, 16, 16, ledger);
 

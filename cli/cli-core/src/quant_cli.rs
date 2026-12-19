@@ -960,7 +960,11 @@ fn run_diff(
                     ("rhs", &rhs_dig.to_hex()),
                     (
                         "logical_equal",
-                        if logical.logical_equal { "true" } else { "false" },
+                        if logical.logical_equal {
+                            "true"
+                        } else {
+                            "false"
+                        },
                     ),
                 ],
             );

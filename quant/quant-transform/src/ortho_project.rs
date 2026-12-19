@@ -44,7 +44,9 @@ impl LoopSafetyMode {
                 Ok(1.0_f64 / (*loop_passes as f64))
             }
             Self::BoundaryOnly { allowed_sites } => {
-                let matched = allowed_sites.iter().any(|s| target_name.contains(s.as_str()));
+                let matched = allowed_sites
+                    .iter()
+                    .any(|s| target_name.contains(s.as_str()));
                 Ok(if matched { 1.0 } else { 0.0 })
             }
         }
@@ -383,7 +385,10 @@ mod tests {
     use super::*;
 
     fn l2_norm(v: &[f32]) -> f64 {
-        v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt()
+        v.iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt()
     }
 
     fn dot(a: &[f32], b: &[f32]) -> f64 {
@@ -440,7 +445,10 @@ mod tests {
         // 3. Projected rows have zero energy along R_perp_C (index 1) while preserving C (index 0) sign/energy
         for r in 0..rows {
             let row = &res.projected_weights[r * cols..(r + 1) * cols];
-            assert!(row[1].abs() < 1e-6, "refusal component not removed on row {r}");
+            assert!(
+                row[1].abs() < 1e-6,
+                "refusal component not removed on row {r}"
+            );
             let orig_row = &w[r * cols..(r + 1) * cols];
             let norm_diff = (l2_norm(row) - l2_norm(orig_row)).abs() / l2_norm(orig_row).max(1.0);
             assert!(norm_diff < 1e-5);

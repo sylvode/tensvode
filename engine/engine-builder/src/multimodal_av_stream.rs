@@ -192,7 +192,10 @@ impl StreamingAudioMelFrontend {
         }
 
         let mut emitted = Vec::new();
-        while self.raw_log_frames.len().saturating_sub(self.pending_emitted_frames)
+        while self
+            .raw_log_frames
+            .len()
+            .saturating_sub(self.pending_emitted_frames)
             >= self.chunk_frames
         {
             let start = self.pending_emitted_frames;
@@ -465,12 +468,7 @@ fn mean_l1_diff(a: &[u8], b: &[u8]) -> f32 {
     (sum as f64 / a.len() as f64) as f32
 }
 
-fn patch_intersects_any_dirty_rect(
-    px: u32,
-    py: u32,
-    patch_size: u32,
-    rects: &[DirtyRect],
-) -> bool {
+fn patch_intersects_any_dirty_rect(px: u32, py: u32, patch_size: u32, rects: &[DirtyRect]) -> bool {
     let x0 = px * patch_size;
     let y0 = py * patch_size;
     let x1 = x0 + patch_size;

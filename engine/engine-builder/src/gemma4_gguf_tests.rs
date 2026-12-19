@@ -1126,7 +1126,11 @@ fn gemma4_json_schema_fsm_enforces_valid_json_and_fails_closed() {
     obj_opts.json_grammar = true;
     let obj_rep = cpu.generate_with_options("a", &obj_opts).unwrap();
     let obj_val: serde_json::Value = serde_json::from_str(&obj_rep.text).unwrap();
-    assert!(obj_val.is_object(), "expected JSON object, got {:?}", obj_rep.text);
+    assert!(
+        obj_val.is_object(),
+        "expected JSON object, got {:?}",
+        obj_rep.text
+    );
 
     // 4. Negative: malformed json_schema MUST fail-closed (never silently ignored).
     let mut bad_opts = Qwen4GenerateOptions::new(8, 0.0);

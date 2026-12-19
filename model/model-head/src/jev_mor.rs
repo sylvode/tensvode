@@ -564,11 +564,7 @@ impl JevMoRDecisionHead {
 
         let (raw, domain_scores) = self.score_candidates_raw(hidden, cand_slice)?;
         let calibrated: CalibratedActionProbs = calibrate_once(&raw, self.calibration_temp)?;
-        verify_single_temperature_calibration(
-            &raw,
-            calibrated.as_slice(),
-            self.calibration_temp,
-        )?;
+        verify_single_temperature_calibration(&raw, calibrated.as_slice(), self.calibration_temp)?;
         let min_conf = req
             .act_min_confidence
             .unwrap_or(self.act_min_confidence)
@@ -631,11 +627,7 @@ impl JevMoRDecisionHead {
                 },
                 HeadTensorEntry {
                     name: "experts.weight".to_string(),
-                    shape: vec![
-                        NUM_JEV_DOMAIN_OBJECTIVES,
-                        self.action_dim,
-                        self.hidden_dim,
-                    ],
+                    shape: vec![NUM_JEV_DOMAIN_OBJECTIVES, self.action_dim, self.hidden_dim],
                     values: self.expert_proj.clone(),
                 },
                 HeadTensorEntry {
@@ -903,7 +895,13 @@ mod tests {
 
         // HeadBundle round-trip
         let bundle = head
-            .to_head_bundle("jev-mor-1", "a".repeat(64), "b".repeat(64), "c".repeat(64), "test")
+            .to_head_bundle(
+                "jev-mor-1",
+                "a".repeat(64),
+                "b".repeat(64),
+                "c".repeat(64),
+                "test",
+            )
             .unwrap();
         assert_eq!(bundle.schema, TV_COMPOSE_JEV_SCHEMA_V2);
         let decoded = JevMoRDecisionHead::from_head_bundle(&bundle).unwrap();
@@ -927,7 +925,11 @@ mod tests {
         let orig = vec![1.0_f32, -0.0, 2.5, -4.25];
         let mut h_zero = orig.clone();
         let mut tracker = WritebackPassTracker::new();
-        assert!(tracker.try_apply(&wb_zero, &mut h_zero, &site_p1, 1.0).unwrap());
+        assert!(
+            tracker
+                .try_apply(&wb_zero, &mut h_zero, &site_p1, 1.0)
+                .unwrap()
+        );
         assert_eq!(
             h_zero.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
             orig.iter().map(|v| v.to_bits()).collect::<Vec<_>>()

@@ -14,9 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
-    DS41_ENGRAM_DEAD, DS41_ENGRAM_L1_MULTS, DS41_ENGRAM_L14_MULTS,
-    NgramHashState, ds41_engram_offsets,
-    ds41_engram_primes, hc_pre,
+    DS41_ENGRAM_DEAD, DS41_ENGRAM_L1_MULTS, DS41_ENGRAM_L14_MULTS, NgramHashState,
+    ds41_engram_offsets, ds41_engram_primes, hc_pre,
 };
 
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
@@ -35,12 +34,12 @@ mod moe_dispatch;
 #[path = "ds41_real_forward/session_kv.rs"]
 mod session_kv;
 
+use math_kernels::precompute_rope_inv_freqs;
 pub(crate) use math_kernels::{
     act_quant_fp8_ue8m0_inplace, apply_rotary_emb_tail_sincos, bf16_round, cpu_wo_a_grouped,
     linear_batch_group_vecs, linear_batch_vecs, linear_vec, precompute_rope_sincos, rms_norm_bf16,
     sample_logits_deterministic,
 };
-use math_kernels::precompute_rope_inv_freqs;
 pub use session_kv::{Ds41SessionRollback, Ds41SessionState, Ds41TurnRollback};
 
 /// Result of a real DeepSeek-V4.1 forward/generation run.
@@ -100,7 +99,6 @@ pub struct Ds41RealEngine {
     pub(super) dedup_unique_experts: AtomicUsize,
     pub(super) dedup_layers_measured: AtomicUsize,
 }
-
 
 impl Ds41RealEngine {
     /// Opens an `R0` direct HuggingFace SafeTensors DeepSeek-V4.1 directory.
@@ -373,8 +371,7 @@ impl Ds41RealEngine {
                         return Ok(last);
                     }
                     let last = take - 1;
-                    let final_h =
-                        hc_pre(&h_streams[last], &pre_mixes[last], self.cfg.hidden_size)?;
+                    let final_h = hc_pre(&h_streams[last], &pre_mixes[last], self.cfg.hidden_size)?;
                     let norm_w = self.weights.load_final_norm()?;
                     let final_normed = rms_norm_bf16(&final_h, &norm_w, self.cfg.rms_norm_eps);
                     let lm_head = self.weights.load_lm_head()?;
@@ -654,5 +651,4 @@ impl Ds41RealEngine {
             self.forward_layers_impl(input_ids, start_pos, layer_range, session, false, false)?;
         Ok((h_streams, pre_mixes))
     }
-
 }

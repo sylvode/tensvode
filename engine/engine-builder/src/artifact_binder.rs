@@ -765,7 +765,9 @@ impl StrictArtifactBinder {
 
         for (shard_idx, (fname, spath)) in shard_files.iter().enumerate() {
             let flen = fs::metadata(spath)
-                .map_err(|e| CoreError::IoError(format!("stat safetensors {}: {e}", spath.display())))?
+                .map_err(|e| {
+                    CoreError::IoError(format!("stat safetensors {}: {e}", spath.display()))
+                })?
                 .len();
             let shard_hex = if flen <= LARGE_SHARD_STREAM_THRESHOLD {
                 let (_, digest_bytes) = sha256_file(spath).map_err(|e| {

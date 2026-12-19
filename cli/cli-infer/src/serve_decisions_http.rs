@@ -375,14 +375,20 @@ fn extract_single_pass_hidden(
             let ids = engine.tokenizer().encode_user_prompt(prompt_text)?;
             let mut sess = engine.new_session();
             let hidden = engine.forward_final_norm_hidden(&ids, 0, &mut sess)?;
-            (hidden, tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active())
+            (
+                hidden,
+                tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active(),
+            )
         }
         ServeBackend::TvqPack(pkg) => {
             if let Some(ds41) = pkg.real_ds41_engine_arc() {
                 let ids = ds41.tokenizer().encode_user_prompt(prompt_text)?;
                 let mut sess = ds41.new_session();
                 let hidden = ds41.forward_final_norm_hidden(&ids, 0, &mut sess)?;
-                (hidden, tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active())
+                (
+                    hidden,
+                    tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active(),
+                )
             } else {
                 return Err(CoreError::Unsupported(
                     "TVQPACK backend without real mounted engine does not support hidden extraction for /v1/decisions",

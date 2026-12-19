@@ -372,8 +372,7 @@ impl Ds41RealConfig {
         {
             dspark_target_layer_ids = arr.iter().filter_map(DocValue::as_usize).collect();
         }
-        let dspark_markov_rank =
-            get_mtp_usize(&["dspark_markov_rank"], &["markov_rank"], 256);
+        let dspark_markov_rank = get_mtp_usize(&["dspark_markov_rank"], &["markov_rank"], 256);
         let dspark_n_routed_experts = get_mtp_usize(
             &["dspark_n_routed_experts"],
             &["n_routed_experts"],
@@ -770,60 +769,59 @@ impl Ds41RuntimeTokenizer {
         chat_mode_active: bool,
         last_system_prompt: Option<&str>,
     ) -> CoreResult<(Vec<u32>, bool, Vec<String>)> {
-        use crate::ds41_prompt::{
-            DS41_EOS_STR, DS41_USER_STR, ReasoningEffort,
-        };
+        use crate::ds41_prompt::{DS41_EOS_STR, DS41_USER_STR, ReasoningEffort};
 
         let sys_nonempty = system_prompt.map(str::trim).filter(|s| !s.is_empty());
         let enter_chat = chat_mode_active || sys_nonempty.is_some() || enable_thinking.is_some();
         let thinking_on = enable_thinking == Some(true);
 
-        let encode_with = |tok: &dyn Ds41SpanTokenizer| -> CoreResult<(Vec<u32>, bool, Vec<String>)> {
-            let sp = tok.special_ids();
-            let mut ids = Vec::with_capacity(prompt_text.len() / 3 + 32);
-            if !enter_chat {
+        let encode_with =
+            |tok: &dyn Ds41SpanTokenizer| -> CoreResult<(Vec<u32>, bool, Vec<String>)> {
+                let sp = tok.special_ids();
+                let mut ids = Vec::with_capacity(prompt_text.len() / 3 + 32);
+                if !enter_chat {
+                    if !first_turn_done {
+                        ids.push(sp.bos);
+                    }
+                    ids.extend(tok.encode_literal_non_special(prompt_text)?);
+                    return Ok((ids, chat_mode_active, Vec::new()));
+                }
                 if !first_turn_done {
                     ids.push(sp.bos);
-                }
-                ids.extend(tok.encode_literal_non_special(prompt_text)?);
-                return Ok((ids, chat_mode_active, Vec::new()));
-            }
-            if !first_turn_done {
-                ids.push(sp.bos);
-                if sys_nonempty.is_some() || thinking_on {
-                    ids.push(sp.system);
-                    let mut sys_body = String::new();
-                    if let Some(sys) = sys_nonempty {
-                        sys_body.push_str(sys);
-                    }
-                    if thinking_on {
-                        if !sys_body.is_empty() {
-                            sys_body.push('\n');
+                    if sys_nonempty.is_some() || thinking_on {
+                        ids.push(sp.system);
+                        let mut sys_body = String::new();
+                        if let Some(sys) = sys_nonempty {
+                            sys_body.push_str(sys);
                         }
-                        sys_body.push_str(&ReasoningEffort::default().format_directive());
+                        if thinking_on {
+                            if !sys_body.is_empty() {
+                                sys_body.push('\n');
+                            }
+                            sys_body.push_str(&ReasoningEffort::default().format_directive());
+                        }
+                        ids.extend(tok.encode_literal_non_special(&sys_body)?);
                     }
-                    ids.extend(tok.encode_literal_non_special(&sys_body)?);
+                } else {
+                    ids.push(sp.eos);
+                    if let Some(sys) = sys_nonempty
+                        && last_system_prompt != Some(sys)
+                    {
+                        ids.push(sp.system);
+                        ids.extend(tok.encode_literal_non_special(sys)?);
+                    }
                 }
-            } else {
-                ids.push(sp.eos);
-                if let Some(sys) = sys_nonempty
-                    && last_system_prompt != Some(sys)
-                {
-                    ids.push(sp.system);
-                    ids.extend(tok.encode_literal_non_special(sys)?);
-                }
-            }
-            ids.push(sp.user);
-            ids.extend(tok.encode_literal_non_special(prompt_text)?);
-            ids.push(sp.assistant);
-            ids.push(if thinking_on {
-                sp.think_open
-            } else {
-                sp.think_close
-            });
-            let stops = vec![DS41_EOS_STR.to_string(), DS41_USER_STR.to_string()];
-            Ok((ids, true, stops))
-        };
+                ids.push(sp.user);
+                ids.extend(tok.encode_literal_non_special(prompt_text)?);
+                ids.push(sp.assistant);
+                ids.push(if thinking_on {
+                    sp.think_open
+                } else {
+                    sp.think_close
+                });
+                let stops = vec![DS41_EOS_STR.to_string(), DS41_USER_STR.to_string()];
+                Ok((ids, true, stops))
+            };
 
         if let Some(ref hf) = self.hf
             && self.vocab_size > 1024
@@ -879,7 +877,14 @@ mod realtime_template_tests {
 
         // Turn 2 must start with EOS (no duplicate BOS!), skip unchanged System, and emit User+Assistant+ThinkClose!
         let (t2_ids, chat2, _) = tok
-            .encode_realtime_turn("follow up", Some("be brief"), Some(false), true, true, Some("be brief"))
+            .encode_realtime_turn(
+                "follow up",
+                Some("be brief"),
+                Some(false),
+                true,
+                true,
+                Some("be brief"),
+            )
             .unwrap();
         assert!(chat2);
         assert_eq!(t2_ids[0], sp.eos, "R05: Turn 2 must begin with EOS");

@@ -239,7 +239,10 @@ fn live_cuda_ds41_multi_gpu_ep_parity_and_scaling_bench() -> CoreResult<()> {
     let y_fp8 = rt_all.batch_gemm_on_gpu(0, fp8_ref, &x_flat, m, true)?;
     assert_eq!(y_fp8.len(), m * rows);
     assert!(y_fp8.iter().all(|v| v.is_finite()));
-    eprintln!("LIVE_CUDA_DS41_FP8_BLOCK32_PASS: finite_elems={}", y_fp8.len());
+    eprintln!(
+        "LIVE_CUDA_DS41_FP8_BLOCK32_PASS: finite_elems={}",
+        y_fp8.len()
+    );
 
     // 1d. Fused grouped block-diagonal `batch_wo_ab_on_gpu` parity (BF16, FP8 Block32, IH-4 SWAR)!
     {
@@ -299,8 +302,8 @@ fn live_cuda_ds41_multi_gpu_ep_parity_and_scaling_bench() -> CoreResult<()> {
                     let row = g * orank + r;
                     let mut acc = 0.0_f32;
                     for c in 0..gin {
-                        acc += woa_bf16_f32[row * gin + c]
-                            * o_flat_wo[t * o_flat_len + g * gin + c];
+                        acc +=
+                            woa_bf16_f32[row * gin + c] * o_flat_wo[t * o_flat_len + g * gin + c];
                     }
                     mid_cpu[row] = bf16_round_f32(acc);
                 }
@@ -368,10 +371,7 @@ fn live_cuda_ds41_multi_gpu_ep_parity_and_scaling_bench() -> CoreResult<()> {
             *w = ((i as u32).wrapping_mul(1_664_525)) ^ 0x3C6E_F35F;
         }
         let woa_ih4_scales = vec![0x2C00_u16; mid_len * gpr_wo]; // 0.0625
-        let woa_ih4_wbytes: Vec<u8> = woa_ih4_words
-            .iter()
-            .flat_map(|w| w.to_le_bytes())
-            .collect();
+        let woa_ih4_wbytes: Vec<u8> = woa_ih4_words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let woa_ih4_sbytes: Vec<u8> = woa_ih4_scales
             .iter()
             .flat_map(|s| s.to_le_bytes())
@@ -477,8 +477,7 @@ fn live_cuda_ds41_multi_gpu_ep_parity_and_scaling_bench() -> CoreResult<()> {
         .enumerate()
         .map(|(idx, e)| {
             let base_id = 10_000_000_u64 + (e.id as u64) * 16;
-            let mask =
-                ((1_u32 << (idx % 3)) | (1_u32 << ((idx + 2) % m))) & ((1_u32 << m) - 1);
+            let mask = ((1_u32 << (idx % 3)) | (1_u32 << ((idx + 2) % m))) & ((1_u32 << m) - 1);
             let mut rw = [0.0_f32; CUDA_DS41_MAX_BATCH];
             for (t, dst) in rw.iter_mut().enumerate().take(m) {
                 if (mask & (1_u32 << t)) != 0 {
@@ -781,12 +780,8 @@ fn live_cuda_ds41_multi_gpu_ep_parity_and_scaling_bench() -> CoreResult<()> {
     );
 
     // 4. Fused Multi-Output `batch_gemm_group_on_gpu` bit-exact parity check!
-    let grp_outs = rt_all.batch_gemm_group_on_gpu(
-        0,
-        &[(w_ref, true), (fp8_ref, true)],
-        &x_flat,
-        m,
-    )?;
+    let grp_outs =
+        rt_all.batch_gemm_group_on_gpu(0, &[(w_ref, true), (fp8_ref, true)], &x_flat, m)?;
     assert_eq!(grp_outs.len(), 2);
     let mut grp_diff = 0.0_f32;
     for (&a, &b) in grp_outs[0].iter().zip(y_gpu.iter()) {

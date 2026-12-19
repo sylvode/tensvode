@@ -1229,7 +1229,12 @@ pub(crate) fn validate_selection_against_parent_gguf(
         }
 
         // Strict gate/up/down projection synchronization guard (`DIY03`, exit code 55).
-        for proj_key in ["gate_experts", "up_experts", "down_experts", "gate_up_experts"] {
+        for proj_key in [
+            "gate_experts",
+            "up_experts",
+            "down_experts",
+            "gate_up_experts",
+        ] {
             if let Some(proj_val) = lv.get(proj_key) {
                 let proj_arr = proj_val.as_array().ok_or_else(|| {
                     CoreError::quant(

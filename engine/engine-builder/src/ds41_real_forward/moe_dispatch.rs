@@ -6,20 +6,15 @@ use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
 
-use crate::ds41_real_cuda::{
-    try_cuda_batch_moe_dedup_ep,
-    try_cuda_resident_moe_ep,
-};
-use crate::ds41_real_metal::{
-    DS41_VERIFY_MAX_BATCH, try_metal_batch_moe_dedup,
-    try_metal_resident_moe_fused,
-};
-use crate::ds41_real_weights::{
-    Ds41EngramResidentWeights, Ds41ExpertWeights,
-    Ds41LayerFixedWeights, Ds41LinearWeight,
-};
 use super::math_kernels::*;
 use super::{Ds41GenerateOutput, Ds41RealEngine};
+use crate::ds41_real_cuda::{try_cuda_batch_moe_dedup_ep, try_cuda_resident_moe_ep};
+use crate::ds41_real_metal::{
+    DS41_VERIFY_MAX_BATCH, try_metal_batch_moe_dedup, try_metal_resident_moe_fused,
+};
+use crate::ds41_real_weights::{
+    Ds41EngramResidentWeights, Ds41ExpertWeights, Ds41LayerFixedWeights, Ds41LinearWeight,
+};
 
 impl Ds41RealEngine {
     pub(super) fn apply_engram_token(

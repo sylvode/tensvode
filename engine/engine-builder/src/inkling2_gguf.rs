@@ -331,8 +331,10 @@ impl Inkling2GgufEngine {
         let env_passes = std::env::var("TV_INKLING2_LOOP_PASSES")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
-        let allow_override =
-            std::env::var("TV_INKLING2_ALLOW_VARLOOP_OVERRIDE").ok().as_deref() == Some("1");
+        let allow_override = std::env::var("TV_INKLING2_ALLOW_VARLOOP_OVERRIDE")
+            .ok()
+            .as_deref()
+            == Some("1");
         Self::open_with_loop_passes_override(path, env_passes, allow_override)
     }
 
@@ -1705,11 +1707,7 @@ impl Inkling2GgufEngine {
     ///
     /// Returns `(hidden_f32[embedding_length], used_resident_gpu)`.
     pub fn extract_loop1_decision_hidden(&self, prompt: &str) -> CoreResult<(Vec<f32>, bool)> {
-        let mut token_ids: Vec<u32> = self
-            .encode_text(prompt)?
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
+        let mut token_ids: Vec<u32> = self.encode_text(prompt)?.into_iter().map(|t| t.0).collect();
         if token_ids.is_empty() {
             token_ids.push(1);
         }
@@ -1741,13 +1739,7 @@ impl Inkling2GgufEngine {
         let last_idx = token_ids.len() - 1;
         let mut final_hidden = Vec::new();
         for (idx, &tok) in token_ids.iter().enumerate() {
-            let out = self.compose_step_token(
-                &mut sess,
-                tok,
-                idx == last_idx,
-                false,
-                None,
-            )?;
+            let out = self.compose_step_token(&mut sess, tok, idx == last_idx, false, None)?;
             if idx == last_idx
                 && let Some(h) = out.post_mix_norm
             {
@@ -1764,11 +1756,7 @@ impl Inkling2GgufEngine {
 
     /// Computes exact next-token vocabulary logits for `prompt` (on-device GPU or host CPU).
     pub fn first_token_logits_exact(&self, prompt: &str) -> CoreResult<Vec<f32>> {
-        let mut token_ids: Vec<u32> = self
-            .encode_text(prompt)?
-            .into_iter()
-            .map(|t| t.0)
-            .collect();
+        let mut token_ids: Vec<u32> = self.encode_text(prompt)?.into_iter().map(|t| t.0).collect();
         if token_ids.is_empty() {
             token_ids.push(1);
         }
@@ -1791,13 +1779,7 @@ impl Inkling2GgufEngine {
         let mut sess = self.start_chat_session();
         let last_idx = token_ids.len() - 1;
         for (idx, &tok) in token_ids.iter().enumerate() {
-            let out = self.compose_step_token(
-                &mut sess,
-                tok,
-                false,
-                idx == last_idx,
-                None,
-            )?;
+            let out = self.compose_step_token(&mut sess, tok, false, idx == last_idx, None)?;
             if idx == last_idx
                 && let Some(lg) = out.logits
             {

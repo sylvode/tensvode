@@ -25,8 +25,8 @@ pub mod ds41_attend;
 pub mod ds41_dspark;
 pub mod ds41_editor;
 pub mod ds41_editor_schema;
-pub mod ds41_prompt;
 pub mod ds41_engram_io;
+pub mod ds41_prompt;
 pub mod ds41_real_config;
 pub(crate) mod ds41_real_cuda;
 pub mod ds41_real_dspark;
@@ -412,8 +412,8 @@ pub use hw_autotune::{
 };
 pub use inkling2_gguf::{
     Inkling2ChatSession, Inkling2DiyCheckpoint, Inkling2GgufEngine, Inkling2LmHeadLora,
-    Inkling2SlotRouterTrace,
-    format_inkling2_turn_prompt, is_inkling2_loop_gguf, parse_expert_mask_selection_file,
+    Inkling2SlotRouterTrace, format_inkling2_turn_prompt, is_inkling2_loop_gguf,
+    parse_expert_mask_selection_file,
 };
 pub use inkling2_strict::{
     Inkling2ColdReplayReceipt, Inkling2StrictSession, Inkling2StrictStepOutput,

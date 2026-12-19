@@ -185,7 +185,9 @@ impl Inkling2GgufEngine {
         tokens: &[TokenId],
     ) -> CoreResult<Vec<Vec<Inkling2SlotRouterTrace>>> {
         if tokens.is_empty() {
-            return Err(CoreError::Config("profile_tokens_3pass requires non-empty tokens"));
+            return Err(CoreError::Config(
+                "profile_tokens_3pass requires non-empty tokens",
+            ));
         }
         if let Some(ref gpu) = self.resident_gpu {
             let _lease = gpu.acquire_session_lease()?;
@@ -325,7 +327,9 @@ impl Inkling2GgufEngine {
     /// Evaluates next-token FP32 logits for an exact token sequence (fresh reset state).
     pub fn eval_token_ids_logits(&self, tokens: &[TokenId]) -> CoreResult<Vec<f32>> {
         if tokens.is_empty() {
-            return Err(CoreError::Config("eval_token_ids_logits requires non-empty tokens"));
+            return Err(CoreError::Config(
+                "eval_token_ids_logits requires non-empty tokens",
+            ));
         }
         if let Some(ref gpu) = self.resident_gpu {
             let _lease = gpu.acquire_session_lease()?;
@@ -355,7 +359,9 @@ impl Inkling2GgufEngine {
 
     /// Evaluates next-token FP32 logits for a text prompt (fresh reset state).
     pub fn eval_prompt_logits(&self, prompt: &str) -> CoreResult<Vec<f32>> {
-        let enc = self.tokenizer.encode_bytes(prompt.as_bytes(), Some(prompt))?;
+        let enc = self
+            .tokenizer
+            .encode_bytes(prompt.as_bytes(), Some(prompt))?;
         self.eval_token_ids_logits(&enc.tokens)
     }
 
@@ -410,9 +416,12 @@ impl Inkling2GgufEngine {
         if let Some(ref gpu) = self.resident_gpu {
             #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
             {
-                let ckpt = checkpoint.gpu_ckpt.as_ref().ok_or(CoreError::InvalidLayout(
-                    "missing GPU checkpoint payload for resident Inkling2 restore",
-                ))?;
+                let ckpt = checkpoint
+                    .gpu_ckpt
+                    .as_ref()
+                    .ok_or(CoreError::InvalidLayout(
+                        "missing GPU checkpoint payload for resident Inkling2 restore",
+                    ))?;
                 let pos = gpu.restore_checkpoint_handle(ckpt)?;
                 self.bump_resident_gpu_epoch();
                 session.pos = pos;
@@ -426,9 +435,12 @@ impl Inkling2GgufEngine {
                 ));
             }
         }
-        let slots = checkpoint.cpu_slots.as_ref().ok_or(CoreError::InvalidLayout(
-            "missing CPU slots payload for Inkling2 restore",
-        ))?;
+        let slots = checkpoint
+            .cpu_slots
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout(
+                "missing CPU slots payload for Inkling2 restore",
+            ))?;
         session.slots = slots.clone();
         session.pos = checkpoint.pos;
         Ok(session.pos)
@@ -453,7 +465,10 @@ impl Inkling2GgufEngine {
 
     /// Encodes a prompt string using the engine's embedded tokenizer.
     pub fn encode_text(&self, text: &str) -> CoreResult<Vec<TokenId>> {
-        Ok(self.tokenizer.encode_bytes(text.as_bytes(), Some(text))?.tokens)
+        Ok(self
+            .tokenizer
+            .encode_bytes(text.as_bytes(), Some(text))?
+            .tokens)
     }
 
     /// Decodes a single token ID's raw UTF-8 bytes via the engine's embedded tokenizer.
@@ -661,8 +676,7 @@ impl Inkling2GgufEngine {
         }
 
         let n_embd = self.meta.embedding_length;
-        let apply_embd_norm =
-            std::env::var("TV_INKLING2_VISION_NORM").ok().as_deref() == Some("1");
+        let apply_embd_norm = std::env::var("TV_INKLING2_VISION_NORM").ok().as_deref() == Some("1");
         let mut injected_visual = false;
         for raw_frame in pending_image_frames {
             if raw_frame.is_empty() {
@@ -685,11 +699,7 @@ impl Inkling2GgufEngine {
                 for t in 0..vis.num_tokens {
                     let raw_emb = &vis.embeddings[t * n_embd..(t + 1) * n_embd];
                     let cur = if apply_embd_norm {
-                        rms_norm_with_weight(
-                            raw_emb,
-                            &self.token_embd_norm,
-                            self.meta.rms_norm_eps,
-                        )
+                        rms_norm_with_weight(raw_emb, &self.token_embd_norm, self.meta.rms_norm_eps)
                     } else {
                         raw_emb.to_vec()
                     };
@@ -713,8 +723,10 @@ impl Inkling2GgufEngine {
             return Ok((self.resident_gpu_epoch(), ckpt));
         }
 
-        let use_sampling = (temperature.is_finite() && temperature > 0.0) || self.lm_head_lora.is_some();
-        let sample_opts = crate::qwen4_agent_cache::Qwen4GenerateOptions::new(max_tokens, temperature);
+        let use_sampling =
+            (temperature.is_finite() && temperature > 0.0) || self.lm_head_lora.is_some();
+        let sample_opts =
+            crate::qwen4_agent_cache::Qwen4GenerateOptions::new(max_tokens, temperature);
         let mut rng_state = 0x9E37_79B9_7F4A_7C15_u64
             ^ (session.pos as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9)
             ^ (prompt_text.len() as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
@@ -824,7 +836,13 @@ impl Inkling2GgufEngine {
                     )?;
                     session.pos += 1;
                 }
-                sample_step(self, session, input_tokens[last], &generated_ids, &mut rng_state)?
+                sample_step(
+                    self,
+                    session,
+                    input_tokens[last],
+                    &generated_ids,
+                    &mut rng_state,
+                )?
             }
         } else {
             let seed_tok = self
@@ -1029,7 +1047,9 @@ impl Inkling2GgufEngine {
         let gpu = self.resident_gpu.as_ref().ok_or(CoreError::Unsupported(
             "generate_greedy_with_lora requires resident Metal Inkling2 session",
         ))?;
-        let enc = self.tokenizer.encode_bytes(prompt.as_bytes(), Some(prompt))?;
+        let enc = self
+            .tokenizer
+            .encode_bytes(prompt.as_bytes(), Some(prompt))?;
         if enc.tokens.is_empty() {
             return Err(CoreError::Config("prompt encoded to zero tokens"));
         }
@@ -1064,7 +1084,10 @@ impl Inkling2GgufEngine {
             hidden = pair.1;
         }
         gpu.reset_state()?;
-        Ok((String::from_utf8_lossy(&out_bytes).into_owned(), generated_ids))
+        Ok((
+            String::from_utf8_lossy(&out_bytes).into_owned(),
+            generated_ids,
+        ))
     }
 }
 
@@ -1132,9 +1155,7 @@ impl Inkling2LmHeadLora {
             std::fs::create_dir_all(parent)
                 .map_err(|e| CoreError::IoError(format!("mkdir {}: {e}", parent.display())))?;
         }
-        let total = 24
-            + self.a.len().saturating_mul(4)
-            + self.b.len().saturating_mul(4);
+        let total = 24 + self.a.len().saturating_mul(4) + self.b.len().saturating_mul(4);
         let mut buf = Vec::with_capacity(total);
         buf.extend_from_slice(TVILORA1_MAGIC);
         buf.extend_from_slice(&(self.rank as u32).to_le_bytes());
@@ -1258,7 +1279,8 @@ fn advance_stop_window<'a>(
             }
         }
     }
-    let emit_end = floor_char_boundary_safe(accumulated, accumulated.len().saturating_sub(hold_bytes));
+    let emit_end =
+        floor_char_boundary_safe(accumulated, accumulated.len().saturating_sub(hold_bytes));
     if emit_end > flushed {
         let chunk = &accumulated[flushed..emit_end];
         *flushed_len = emit_end;

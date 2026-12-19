@@ -1269,10 +1269,7 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
-    pub(crate) fn step_logits_and_hidden(
-        &self,
-        token_id: u32,
-    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+    pub(crate) fn step_logits_and_hidden(&self, token_id: u32) -> CoreResult<(Vec<f32>, Vec<f32>)> {
         let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
             device: DeviceId(0),
             reason: "Inkling2 resident Metal mutex poisoned",

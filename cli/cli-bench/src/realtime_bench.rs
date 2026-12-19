@@ -6,9 +6,9 @@
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use tensvode_core_error::{CoreError, CoreResult};
 #[cfg(not(feature = "quic"))]
 use tensvode_core_error::RealtimeErrorCode;
+use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     CheckpointRingLedger, HybridRealtimeModelSession, RealtimeDecodeOptions, RealtimeModelSession,
     StreamInputChunk,
@@ -27,7 +27,9 @@ pub fn run_cli_bench_realtime(
         "webtransport-smoke" => run_webtransport_smoke_bench(url),
         other => Err(CoreError::Config(match other {
             "" => "missing --mode for `tv bench realtime`",
-            _ => "invalid --mode; expected `hol-loss-5pct`, `truncate-parity`, or `webtransport-smoke`",
+            _ => {
+                "invalid --mode; expected `hol-loss-5pct`, `truncate-parity`, or `webtransport-smoke`"
+            }
         })),
     }
 }
@@ -205,7 +207,13 @@ fn run_hol_loss_5pct_bench(url: Option<&str>, sessions: usize) -> CoreResult<Str
     let mut tcp_hol_latencies_ms = Vec::with_capacity(total_pkts as usize);
     for seq in 0..total_pkts {
         let base_rtt = 1.5_f64;
-        let stall = if seq % 20 == 10 { 85.0 } else if seq % 20 == 11 { 65.0 } else { 0.0 };
+        let stall = if seq % 20 == 10 {
+            85.0
+        } else if seq % 20 == 11 {
+            65.0
+        } else {
+            0.0
+        };
         tcp_hol_latencies_ms.push(base_rtt + stall);
     }
 
@@ -237,9 +245,7 @@ fn run_webtransport_smoke_bench(url: Option<&str>) -> CoreResult<String> {
     use std::time::{SystemTime, UNIX_EPOCH};
     use tensvode_core_types::IsolationDomainId;
     use tensvode_server_core::MediaModalityFlags;
-    use tensvode_server_quic::{
-        QuicServerHandle, QuicServerOptions, WebTransportRealtimeClient,
-    };
+    use tensvode_server_quic::{QuicServerHandle, QuicServerOptions, WebTransportRealtimeClient};
     use tensvode_server_stream::{
         CodecId, FLAG_URGENT_CTRL, FrameKind, RealtimeTurnExecutor, SessionRegistry,
         TRACK_AUDIO_IN, TRACK_CONTROL, TRACK_VIDEO_IN, WireFrame,

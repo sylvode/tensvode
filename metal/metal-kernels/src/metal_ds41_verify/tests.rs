@@ -1,6 +1,5 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-
 use super::*;
 use crate::metal_ds41_gemv::gpu_ds41_resident_gemv;
 use tensvode_quant_codec::{Ih4Rate, decode_ih4_swar, encode_ih4_swar};

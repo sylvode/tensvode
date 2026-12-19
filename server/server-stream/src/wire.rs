@@ -432,7 +432,10 @@ impl WireFrame {
     }
 
     /// Decodes a QUIC Datagram enforcing both `1150 B` MTU safety (`81`) and exact wire framing (`73`).
-    pub fn decode_datagram(bytes: &[u8], peer_max_datagram_size: Option<usize>) -> CoreResult<Self> {
+    pub fn decode_datagram(
+        bytes: &[u8],
+        peer_max_datagram_size: Option<usize>,
+    ) -> CoreResult<Self> {
         let effective_wire_max = match peer_max_datagram_size {
             Some(peer_max) => DEFAULT_MAX_DATAGRAM_WIRE_BYTES.min(peer_max),
             None => DEFAULT_MAX_DATAGRAM_WIRE_BYTES,

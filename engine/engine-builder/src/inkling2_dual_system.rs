@@ -54,7 +54,9 @@ impl Inkling2VarLoopRuntime {
         pass1_writeback: Option<&LoopPassAwareWriteback>,
         mut collector: Option<&mut Inkling2HostTapCollector>,
     ) -> CoreResult<DualSystemJevStepOutput> {
-        let full_sched = self.config.resolve_checked_schedule(target_escalated_passes)?;
+        let full_sched = self
+            .config
+            .resolve_checked_schedule(target_escalated_passes)?;
         let prev_swa = self.swa_rings.clone();
         let prev_global = self.global_kv.clone();
         let prev_depth = self.active_depth;
@@ -313,7 +315,11 @@ mod tests {
         let esc_logits = esc_out.logits.as_ref().unwrap();
         assert_eq!(
             esc_logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
-            ref_out.logits.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ref_out
+                .logits
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
             "gate == 0.0 dual-system escalation MUST be bit-exact vs forward_fixed_passes"
         );
         assert_eq!(rt_esc.state_fingerprint(), rt_ref.state_fingerprint());

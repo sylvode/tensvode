@@ -4,15 +4,13 @@ use core::ffi::c_void;
 
 use objc2::msg_send;
 use objc2::runtime::AnyObject;
-use objc2_metal::{
-    MTLBuffer,
-};
+use objc2_metal::MTLBuffer;
 use tensvode_core_error::{CoreError, CoreResult};
 
 use super::super::{
-    Ds41DedupExpertDispatch, Ds41DedupRoutingBatch,
-    Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer, Ds41VerifyLayerAttnArgs,
-    Ds41VerifySourcePrecompArgs, Ds41VerifySourcePrecompOut,
+    Ds41DedupExpertDispatch, Ds41DedupRoutingBatch, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+    Ds41SharedBuffer, Ds41VerifyLayerAttnArgs, Ds41VerifySourcePrecompArgs,
+    Ds41VerifySourcePrecompOut,
 };
 use crate::metal_gpu_exec::imp::MtlSize;
 
@@ -67,7 +65,11 @@ impl Ds41MetalVerifyPipe {
         });
         total_y = total_y.max(cursor.max(64));
 
-        ScratchSlot::ensure(&mut self.sc.sincos, &self.rt.device, args.rope_sincos_flat.len().max(1) * 8)?;
+        ScratchSlot::ensure(
+            &mut self.sc.sincos,
+            &self.rt.device,
+            args.rope_sincos_flat.len().max(1) * 8,
+        )?;
         ScratchSlot::ensure(&mut self.sc.y, &self.rt.device, total_y * 4)?;
         {
             let sc_buf = &*self
@@ -89,22 +91,85 @@ impl Ds41MetalVerifyPipe {
 
         self.ensure_open_encoder()?;
         let rt = self.rt;
-        let h4_a = &*self.sc.h4_a.as_ref().ok_or(CoreError::InvalidLayout("h4_a"))?.buf;
-        let h4_b = &*self.sc.h4_b.as_ref().ok_or(CoreError::InvalidLayout("h4_b"))?.buf;
+        let h4_a = &*self
+            .sc
+            .h4_a
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("h4_a"))?
+            .buf;
+        let h4_b = &*self
+            .sc
+            .h4_b
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("h4_b"))?
+            .buf;
         let h4_cur = if self.h4_flip { h4_b } else { h4_a };
-        let m_buf = &*self.sc.m_buf.as_ref().ok_or(CoreError::InvalidLayout("m_buf"))?.buf;
-        let attn_c = &*self.sc.attn_c.as_ref().ok_or(CoreError::InvalidLayout("attn_c"))?.buf;
-        let ffn_c = &*self.sc.ffn_c.as_ref().ok_or(CoreError::InvalidLayout("ffn_c"))?.buf;
+        let m_buf = &*self
+            .sc
+            .m_buf
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("m_buf"))?
+            .buf;
+        let attn_c = &*self
+            .sc
+            .attn_c
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("attn_c"))?
+            .buf;
+        let ffn_c = &*self
+            .sc
+            .ffn_c
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("ffn_c"))?
+            .buf;
         let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
-        let x_q_buf = &*self.sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let x_q_buf = &*self
+            .sc
+            .x_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("x_q"))?
+            .buf;
         let y_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
-        let mid_buf = &*self.sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
-        let mid_q_buf = &*self.sc.mid_q.as_ref().ok_or(CoreError::InvalidLayout("mid_q"))?.buf;
-        let q_out_buf = &*self.sc.q_out.as_ref().ok_or(CoreError::InvalidLayout("q_out"))?.buf;
-        let kv_raw_buf = &*self.sc.kv_raw.as_ref().ok_or(CoreError::InvalidLayout("kv_raw"))?.buf;
-        let new_kv_buf = &*self.sc.new_kv.as_ref().ok_or(CoreError::InvalidLayout("new_kv"))?.buf;
-        let sincos_buf = &*self.sc.sincos.as_ref().ok_or(CoreError::InvalidLayout("sincos"))?.buf;
-        let enc: &AnyObject = self.active_enc.as_deref().ok_or(CoreError::InvalidLayout("active_enc"))?;
+        let mid_buf = &*self
+            .sc
+            .mid
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid"))?
+            .buf;
+        let mid_q_buf = &*self
+            .sc
+            .mid_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid_q"))?
+            .buf;
+        let q_out_buf = &*self
+            .sc
+            .q_out
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("q_out"))?
+            .buf;
+        let kv_raw_buf = &*self
+            .sc
+            .kv_raw
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("kv_raw"))?
+            .buf;
+        let new_kv_buf = &*self
+            .sc
+            .new_kv
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("new_kv"))?
+            .buf;
+        let sincos_buf = &*self
+            .sc
+            .sincos
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("sincos"))?
+            .buf;
+        let enc: &AnyObject = self
+            .active_enc
+            .as_deref()
+            .ok_or(CoreError::InvalidLayout("active_enc"))?;
 
         unsafe {
             let h4_cur_obj: &AnyObject = &*(core::ptr::from_ref(h4_cur).cast::<AnyObject>());
@@ -121,8 +186,10 @@ impl Ds41MetalVerifyPipe {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let pso_hc_dot: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_dot).cast::<AnyObject>());
-            let fn_attn_obj: &AnyObject = &*(core::ptr::from_ref(args.hc_attn_fn_w.mtl_buf()).cast::<AnyObject>());
+            let pso_hc_dot: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_dot).cast::<AnyObject>());
+            let fn_attn_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.hc_attn_fn_w.mtl_buf()).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_hc_dot];
             let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: fn_attn_obj, offset: 0usize, atIndex: 1usize];
@@ -135,7 +202,8 @@ impl Ds41MetalVerifyPipe {
                 scale: args.hc_attn_scale,
                 _pad: 0.0,
             };
-            let pso_sk: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_sinkhorn).cast::<AnyObject>());
+            let pso_sk: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_sinkhorn).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_sk];
             let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: attn_c_obj, offset: 0usize, atIndex: 1usize];
@@ -148,8 +216,10 @@ impl Ds41MetalVerifyPipe {
                 pre_stride: 32,
                 m_tokens: m_tok as u32,
             };
-            let pso_pre: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
-            let anorm_obj: &AnyObject = &*(core::ptr::from_ref(args.attn_norm.mtl_buf()).cast::<AnyObject>());
+            let pso_pre: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
+            let anorm_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.attn_norm.mtl_buf()).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_pre];
             let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: ffn_c_obj, offset: 0usize, atIndex: 1usize];
@@ -163,17 +233,43 @@ impl Ds41MetalVerifyPipe {
                 || args.wkv.needs_fp8_act_quant()
                 || pre.comp_wkv.is_some_and(|(w, _)| w.needs_fp8_act_quant())
                 || pre.comp_wgate.is_some_and(|(w, _)| w.needs_fp8_act_quant())
-                || pre.idx_weights_proj.is_some_and(|(w, _)| w.needs_fp8_act_quant());
+                || pre
+                    .idx_weights_proj
+                    .is_some_and(|(w, _)| w.needs_fp8_act_quant());
             if need_x_aq {
                 encode_batch_act_quant(enc, rt, x_buf, 0, x_q_buf, 0, dim, dim, m_tok);
             }
-            let x_a = if args.wq_a.needs_fp8_act_quant() { x_q_buf } else { x_buf };
-            let x_kv = if args.wkv.needs_fp8_act_quant() { x_q_buf } else { x_buf };
-            encode_batch_linear(enc, rt, args.wq_a, x_a, 0, dim, y_buf, 0, q_rank, m_tok, full_mask, true);
-            encode_batch_linear(enc, rt, args.wkv, x_kv, 0, dim, kv_raw_buf, 0, args.head_dim, m_tok, full_mask, true);
+            let x_a = if args.wq_a.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            let x_kv = if args.wkv.needs_fp8_act_quant() {
+                x_q_buf
+            } else {
+                x_buf
+            };
+            encode_batch_linear(
+                enc, rt, args.wq_a, x_a, 0, dim, y_buf, 0, q_rank, m_tok, full_mask, true,
+            );
+            encode_batch_linear(
+                enc,
+                rt,
+                args.wkv,
+                x_kv,
+                0,
+                dim,
+                kv_raw_buf,
+                0,
+                args.head_dim,
+                m_tok,
+                full_mask,
+                true,
+            );
 
             let pso_rms: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
-            let qn_obj: &AnyObject = &*(core::ptr::from_ref(args.q_norm.mtl_buf()).cast::<AnyObject>());
+            let qn_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.q_norm.mtl_buf()).cast::<AnyObject>());
             let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
             let rms_p = Ds41BatchRmsNormParams {
                 len: q_rank as u32,
@@ -193,8 +289,15 @@ impl Ds41MetalVerifyPipe {
             if need_mid_aq {
                 encode_batch_act_quant(enc, rt, mid_buf, 0, mid_q_buf, 0, q_rank, q_rank, m_tok);
             }
-            let x_b = if args.wq_b.needs_fp8_act_quant() { mid_q_buf } else { mid_buf };
-            encode_batch_linear(enc, rt, args.wq_b, x_b, 0, q_rank, q_out_buf, 0, o_flat_len, m_tok, full_mask, true);
+            let x_b = if args.wq_b.needs_fp8_act_quant() {
+                mid_q_buf
+            } else {
+                mid_buf
+            };
+            encode_batch_linear(
+                enc, rt, args.wq_b, x_b, 0, q_rank, q_out_buf, 0, o_flat_len, m_tok, full_mask,
+                true,
+            );
 
             let q_out_obj: &AnyObject = &*(core::ptr::from_ref(q_out_buf).cast::<AnyObject>());
             let sc_obj: &AnyObject = &*(core::ptr::from_ref(sincos_buf).cast::<AnyObject>());
@@ -208,7 +311,8 @@ impl Ds41MetalVerifyPipe {
                 _pad1: 0,
                 _pad2: 0,
             };
-            let pso_rope: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_rope_heads).cast::<AnyObject>());
+            let pso_rope: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_rope_heads).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_rope];
             let _: () = msg_send![enc, setBuffer: q_out_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: sc_obj, offset: 0usize, atIndex: 1usize];
@@ -216,7 +320,8 @@ impl Ds41MetalVerifyPipe {
             let _: () = msg_send![enc, dispatchThreadgroups: MtlSize { width: args.n_heads, height: m_tok, depth: 1 }, threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }];
 
             let kv_raw_obj: &AnyObject = &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
-            let kvn_obj: &AnyObject = &*(core::ptr::from_ref(args.kv_norm.mtl_buf()).cast::<AnyObject>());
+            let kvn_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.kv_norm.mtl_buf()).cast::<AnyObject>());
             let new_kv_obj: &AnyObject = &*(core::ptr::from_ref(new_kv_buf).cast::<AnyObject>());
             let kvw_p = Ds41BatchKvWriteParams {
                 head_dim: args.head_dim as u32,
@@ -224,7 +329,8 @@ impl Ds41MetalVerifyPipe {
                 m_tokens: m_tok as u32,
                 eps: args.rms_eps as f32,
             };
-            let pso_kvw: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_kv_write).cast::<AnyObject>());
+            let pso_kvw: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_kv_write).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_kvw];
             let _: () = msg_send![enc, setBuffer: kv_raw_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: kvn_obj, offset: 0usize, atIndex: 1usize];
@@ -235,26 +341,99 @@ impl Ds41MetalVerifyPipe {
 
             // 3. Fused optional compressor & indexer linear projections into `y_buf` (after `q_norm`!).
             if let (Some((w, rb)), Some((off, rows))) = (pre.comp_wkv, off_comp_kv) {
-                let src = if w.needs_fp8_act_quant() { x_q_buf } else { x_buf };
-                encode_batch_linear(enc, rt, w, src, 0, dim, y_buf, off * 4, rows, m_tok, full_mask, rb);
+                let src = if w.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_batch_linear(
+                    enc,
+                    rt,
+                    w,
+                    src,
+                    0,
+                    dim,
+                    y_buf,
+                    off * 4,
+                    rows,
+                    m_tok,
+                    full_mask,
+                    rb,
+                );
             }
             if let (Some((w, rb)), Some((off, rows))) = (pre.comp_wgate, off_comp_gate) {
-                let src = if w.needs_fp8_act_quant() { x_q_buf } else { x_buf };
-                encode_batch_linear(enc, rt, w, src, 0, dim, y_buf, off * 4, rows, m_tok, full_mask, rb);
+                let src = if w.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_batch_linear(
+                    enc,
+                    rt,
+                    w,
+                    src,
+                    0,
+                    dim,
+                    y_buf,
+                    off * 4,
+                    rows,
+                    m_tok,
+                    full_mask,
+                    rb,
+                );
             }
             if let (Some((w, rb)), Some((off, rows))) = (pre.idx_weights_proj, off_idx_w) {
-                let src = if w.needs_fp8_act_quant() { x_q_buf } else { x_buf };
-                encode_batch_linear(enc, rt, w, src, 0, dim, y_buf, off * 4, rows, m_tok, full_mask, rb);
+                let src = if w.needs_fp8_act_quant() {
+                    x_q_buf
+                } else {
+                    x_buf
+                };
+                encode_batch_linear(
+                    enc,
+                    rt,
+                    w,
+                    src,
+                    0,
+                    dim,
+                    y_buf,
+                    off * 4,
+                    rows,
+                    m_tok,
+                    full_mask,
+                    rb,
+                );
             }
             if let (Some((w, rb)), Some((off, rows))) = (pre.idx_wq_b, off_idx_q) {
-                let src = if w.needs_fp8_act_quant() { mid_q_buf } else { mid_buf };
-                encode_batch_linear(enc, rt, w, src, 0, q_rank, y_buf, off * 4, rows, m_tok, full_mask, rb);
+                let src = if w.needs_fp8_act_quant() {
+                    mid_q_buf
+                } else {
+                    mid_buf
+                };
+                encode_batch_linear(
+                    enc,
+                    rt,
+                    w,
+                    src,
+                    0,
+                    q_rank,
+                    y_buf,
+                    off * 4,
+                    rows,
+                    m_tok,
+                    full_mask,
+                    rb,
+                );
             }
         }
 
         self.commit_and_wait()?;
         let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
-        let mid_buf = &*self.sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
+        let mid_buf = &*self
+            .sc
+            .mid
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid"))?
+            .buf;
         let y_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
         let raw_x = unsafe { read_f32(x_buf, m_tok * dim) };
         let raw_qr = unsafe { read_f32(mid_buf, m_tok * q_rank) };
@@ -271,9 +450,12 @@ impl Ds41MetalVerifyPipe {
         Ok(Ds41VerifySourcePrecompOut {
             xs: split_rows(&raw_x, dim),
             qrs: split_rows(&raw_qr, q_rank),
-            comp_kvs: off_comp_kv.map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
-            comp_gates: off_comp_gate.map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
-            idx_w_proj: off_idx_w.map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
+            comp_kvs: off_comp_kv
+                .map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
+            comp_gates: off_comp_gate
+                .map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
+            idx_w_proj: off_idx_w
+                .map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
             idx_q: off_idx_q.map(|(off, rows)| split_rows(&raw_y[off..off + m_tok * rows], rows)),
         })
     }
@@ -297,7 +479,11 @@ impl Ds41MetalVerifyPipe {
             (1_u32 << m_tok) - 1
         };
 
-        ScratchSlot::ensure(&mut self.sc.comp_idxs, &self.rt.device, args.comp_idxs_flat.len().max(16) * 4)?;
+        ScratchSlot::ensure(
+            &mut self.sc.comp_idxs,
+            &self.rt.device,
+            args.comp_idxs_flat.len().max(16) * 4,
+        )?;
         {
             let ci_buf = &*self
                 .sc
@@ -318,30 +504,137 @@ impl Ds41MetalVerifyPipe {
 
         self.ensure_open_encoder()?;
         let rt = self.rt;
-        let h4_a = &*self.sc.h4_a.as_ref().ok_or(CoreError::InvalidLayout("h4_a"))?.buf;
-        let h4_b = &*self.sc.h4_b.as_ref().ok_or(CoreError::InvalidLayout("h4_b"))?.buf;
-        let (h4_cur, h4_next) = if self.h4_flip { (h4_b, h4_a) } else { (h4_a, h4_b) };
-        let m_buf = &*self.sc.m_buf.as_ref().ok_or(CoreError::InvalidLayout("m_buf"))?.buf;
-        let attn_c = &*self.sc.attn_c.as_ref().ok_or(CoreError::InvalidLayout("attn_c"))?.buf;
-        let ffn_c = &*self.sc.ffn_c.as_ref().ok_or(CoreError::InvalidLayout("ffn_c"))?.buf;
+        let h4_a = &*self
+            .sc
+            .h4_a
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("h4_a"))?
+            .buf;
+        let h4_b = &*self
+            .sc
+            .h4_b
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("h4_b"))?
+            .buf;
+        let (h4_cur, h4_next) = if self.h4_flip {
+            (h4_b, h4_a)
+        } else {
+            (h4_a, h4_b)
+        };
+        let m_buf = &*self
+            .sc
+            .m_buf
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("m_buf"))?
+            .buf;
+        let attn_c = &*self
+            .sc
+            .attn_c
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("attn_c"))?
+            .buf;
+        let ffn_c = &*self
+            .sc
+            .ffn_c
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("ffn_c"))?
+            .buf;
         let x_buf = &*self.sc.x.as_ref().ok_or(CoreError::InvalidLayout("x"))?.buf;
-        let x_q_buf = &*self.sc.x_q.as_ref().ok_or(CoreError::InvalidLayout("x_q"))?.buf;
+        let x_q_buf = &*self
+            .sc
+            .x_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("x_q"))?
+            .buf;
         let y_buf = &*self.sc.y.as_ref().ok_or(CoreError::InvalidLayout("y"))?.buf;
-        let mid_buf = &*self.sc.mid.as_ref().ok_or(CoreError::InvalidLayout("mid"))?.buf;
-        let mid_q_buf = &*self.sc.mid_q.as_ref().ok_or(CoreError::InvalidLayout("mid_q"))?.buf;
-        let q_out_buf = &*self.sc.q_out.as_ref().ok_or(CoreError::InvalidLayout("q_out"))?.buf;
-        let new_kv_buf = &*self.sc.new_kv.as_ref().ok_or(CoreError::InvalidLayout("new_kv"))?.buf;
-        let o_flat_buf = &*self.sc.o_flat.as_ref().ok_or(CoreError::InvalidLayout("o_flat"))?.buf;
-        let o_flat_q_buf = &*self.sc.o_flat_q.as_ref().ok_or(CoreError::InvalidLayout("o_flat_q"))?.buf;
-        let sincos_buf = &*self.sc.sincos.as_ref().ok_or(CoreError::InvalidLayout("sincos"))?.buf;
-        let comp_idxs_buf = &*self.sc.comp_idxs.as_ref().ok_or(CoreError::InvalidLayout("comp_idxs"))?.buf;
-        let gate_raw_buf = &*self.sc.gate_raw.as_ref().ok_or(CoreError::InvalidLayout("gate_raw"))?.buf;
-        let u_cnt_buf = &*self.sc.u_count.as_ref().ok_or(CoreError::InvalidLayout("u_count"))?.buf;
-        let u_eid_buf = &*self.sc.u_eid.as_ref().ok_or(CoreError::InvalidLayout("u_eid"))?.buf;
-        let u_mask_buf = &*self.sc.u_mask.as_ref().ok_or(CoreError::InvalidLayout("u_mask"))?.buf;
-        let u_w_buf = &*self.sc.u_weight.as_ref().ok_or(CoreError::InvalidLayout("u_weight"))?.buf;
-        let dummy_buf = &*self.sc.dummy.as_ref().ok_or(CoreError::InvalidLayout("dummy"))?.buf;
-        let enc: &AnyObject = self.active_enc.as_deref().ok_or(CoreError::InvalidLayout("active_enc"))?;
+        let mid_buf = &*self
+            .sc
+            .mid
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid"))?
+            .buf;
+        let mid_q_buf = &*self
+            .sc
+            .mid_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("mid_q"))?
+            .buf;
+        let q_out_buf = &*self
+            .sc
+            .q_out
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("q_out"))?
+            .buf;
+        let new_kv_buf = &*self
+            .sc
+            .new_kv
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("new_kv"))?
+            .buf;
+        let o_flat_buf = &*self
+            .sc
+            .o_flat
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("o_flat"))?
+            .buf;
+        let o_flat_q_buf = &*self
+            .sc
+            .o_flat_q
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("o_flat_q"))?
+            .buf;
+        let sincos_buf = &*self
+            .sc
+            .sincos
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("sincos"))?
+            .buf;
+        let comp_idxs_buf = &*self
+            .sc
+            .comp_idxs
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("comp_idxs"))?
+            .buf;
+        let gate_raw_buf = &*self
+            .sc
+            .gate_raw
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("gate_raw"))?
+            .buf;
+        let u_cnt_buf = &*self
+            .sc
+            .u_count
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_count"))?
+            .buf;
+        let u_eid_buf = &*self
+            .sc
+            .u_eid
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_eid"))?
+            .buf;
+        let u_mask_buf = &*self
+            .sc
+            .u_mask
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_mask"))?
+            .buf;
+        let u_w_buf = &*self
+            .sc
+            .u_weight
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_weight"))?
+            .buf;
+        let dummy_buf = &*self
+            .sc
+            .dummy
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("dummy"))?
+            .buf;
+        let enc: &AnyObject = self
+            .active_enc
+            .as_deref()
+            .ok_or(CoreError::InvalidLayout("active_enc"))?;
 
         unsafe {
             let h4_cur_obj: &AnyObject = &*(core::ptr::from_ref(h4_cur).cast::<AnyObject>());
@@ -354,7 +647,8 @@ impl Ds41MetalVerifyPipe {
             let q_out_obj: &AnyObject = &*(core::ptr::from_ref(q_out_buf).cast::<AnyObject>());
             let new_kv_obj: &AnyObject = &*(core::ptr::from_ref(new_kv_buf).cast::<AnyObject>());
             let sc_obj: &AnyObject = &*(core::ptr::from_ref(sincos_buf).cast::<AnyObject>());
-            let wkv_obj: &AnyObject = &*(core::ptr::from_ref(args.window_kv.mtl_buf()).cast::<AnyObject>());
+            let wkv_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.window_kv.mtl_buf()).cast::<AnyObject>());
             let cp_obj: &AnyObject = match args.comp_packed {
                 Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
                 None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
@@ -364,7 +658,8 @@ impl Ds41MetalVerifyPipe {
                 None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
             };
             let ci_obj: &AnyObject = &*(core::ptr::from_ref(comp_idxs_buf).cast::<AnyObject>());
-            let sink_obj: &AnyObject = &*(core::ptr::from_ref(args.attn_sink.mtl_buf()).cast::<AnyObject>());
+            let sink_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.attn_sink.mtl_buf()).cast::<AnyObject>());
             let oflat_obj: &AnyObject = &*(core::ptr::from_ref(o_flat_buf).cast::<AnyObject>());
 
             // 4. Causal 64-head Sparse Attention over WindowKv + NewKv + 1M FP4 CompKv.
@@ -382,7 +677,8 @@ impl Ds41MetalVerifyPipe {
                 scale: (args.head_dim as f32).sqrt().recip(),
                 bidir_mode: 0,
             };
-            let pso_sa: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
+            let pso_sa: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_sa];
             let _: () = msg_send![enc, setBuffer: q_out_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
@@ -403,7 +699,8 @@ impl Ds41MetalVerifyPipe {
                 start_pos: args.start_pos as u32,
                 m_tokens: m_tok as u32,
             };
-            let pso_kvc: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_kv_commit).cast::<AnyObject>());
+            let pso_kvc: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_kv_commit).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_kvc];
             let _: () = msg_send![enc, setBuffer: new_kv_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
@@ -411,15 +708,41 @@ impl Ds41MetalVerifyPipe {
             let _: () = msg_send![enc, dispatchThreadgroups: MtlSize { width: m_tok, height: 1, depth: 1 }, threadsPerThreadgroup: MtlSize { width: 256, height: 1, depth: 1 }];
 
             // 6. act_quant(o_flat) -> wo_a -> wo_b -> y_buf.
-            encode_batch_act_quant(enc, rt, o_flat_buf, 0, o_flat_q_buf, 0, o_flat_len, o_flat_len, m_tok);
-            encode_batch_wo_a(enc, rt, args.wo_a, args.o_groups, args.o_rank, args.group_in, m_tok, o_flat_len, o_mid_len, o_flat_q_buf, mid_buf)?;
+            encode_batch_act_quant(
+                enc,
+                rt,
+                o_flat_buf,
+                0,
+                o_flat_q_buf,
+                0,
+                o_flat_len,
+                o_flat_len,
+                m_tok,
+            );
+            encode_batch_wo_a(
+                enc,
+                rt,
+                args.wo_a,
+                args.o_groups,
+                args.o_rank,
+                args.group_in,
+                m_tok,
+                o_flat_len,
+                o_mid_len,
+                o_flat_q_buf,
+                mid_buf,
+            )?;
             let active_mid = if args.wo_b.needs_fp8_act_quant() {
-                encode_batch_act_quant(enc, rt, mid_buf, 0, mid_q_buf, 0, o_mid_len, o_mid_len, m_tok);
+                encode_batch_act_quant(
+                    enc, rt, mid_buf, 0, mid_q_buf, 0, o_mid_len, o_mid_len, m_tok,
+                );
                 mid_q_buf
             } else {
                 mid_buf
             };
-            encode_batch_linear(enc, rt, args.wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tok, full_mask, true);
+            encode_batch_linear(
+                enc, rt, args.wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tok, full_mask, true,
+            );
 
             // 7. hc_post_comb_bf16(h4_cur, y_buf, attn_c -> h4_next).
             let hc_post_p = Ds41BatchHcPostParams {
@@ -428,7 +751,8 @@ impl Ds41MetalVerifyPipe {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let pso_post: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_post).cast::<AnyObject>());
+            let pso_post: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_post).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_post];
             let _: () = msg_send![enc, setBuffer: h4_cur_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: y_obj, offset: 0usize, atIndex: 1usize];
@@ -444,8 +768,10 @@ impl Ds41MetalVerifyPipe {
                 _pad0: 0,
                 _pad1: 0,
             };
-            let pso_hc_dot: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_dot).cast::<AnyObject>());
-            let fn_ffn_obj: &AnyObject = &*(core::ptr::from_ref(args.hc_ffn_fn_w.mtl_buf()).cast::<AnyObject>());
+            let pso_hc_dot: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_dot).cast::<AnyObject>());
+            let fn_ffn_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.hc_ffn_fn_w.mtl_buf()).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_hc_dot];
             let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: fn_ffn_obj, offset: 0usize, atIndex: 1usize];
@@ -458,7 +784,8 @@ impl Ds41MetalVerifyPipe {
                 scale: args.hc_ffn_scale,
                 _pad: 0.0,
             };
-            let pso_sk: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_sinkhorn).cast::<AnyObject>());
+            let pso_sk: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_sinkhorn).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_sk];
             let _: () = msg_send![enc, setBuffer: m_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: ffn_c_obj, offset: 0usize, atIndex: 1usize];
@@ -471,8 +798,10 @@ impl Ds41MetalVerifyPipe {
                 pre_stride: 32,
                 m_tokens: m_tok as u32,
             };
-            let pso_pre: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
-            let fnorm_obj: &AnyObject = &*(core::ptr::from_ref(args.ffn_norm.mtl_buf()).cast::<AnyObject>());
+            let pso_pre: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_hc_pre_norm).cast::<AnyObject>());
+            let fnorm_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.ffn_norm.mtl_buf()).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_pre];
             let _: () = msg_send![enc, setBuffer: h4_next_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: attn_c_obj, offset: 0usize, atIndex: 1usize];
@@ -488,10 +817,25 @@ impl Ds41MetalVerifyPipe {
             } else {
                 x_buf
             };
-            encode_batch_linear(enc, rt, args.gate_weight, x_g, 0, dim, gate_raw_buf, 0, args.n_experts, m_tok, full_mask, false);
+            encode_batch_linear(
+                enc,
+                rt,
+                args.gate_weight,
+                x_g,
+                0,
+                dim,
+                gate_raw_buf,
+                0,
+                args.n_experts,
+                m_tok,
+                full_mask,
+                false,
+            );
 
-            let gate_raw_obj: &AnyObject = &*(core::ptr::from_ref(gate_raw_buf).cast::<AnyObject>());
-            let gbias_obj: &AnyObject = &*(core::ptr::from_ref(args.gate_bias.mtl_buf()).cast::<AnyObject>());
+            let gate_raw_obj: &AnyObject =
+                &*(core::ptr::from_ref(gate_raw_buf).cast::<AnyObject>());
+            let gbias_obj: &AnyObject =
+                &*(core::ptr::from_ref(args.gate_bias.mtl_buf()).cast::<AnyObject>());
             let u_cnt_obj: &AnyObject = &*(core::ptr::from_ref(u_cnt_buf).cast::<AnyObject>());
             let u_eid_obj: &AnyObject = &*(core::ptr::from_ref(u_eid_buf).cast::<AnyObject>());
             let u_mask_obj: &AnyObject = &*(core::ptr::from_ref(u_mask_buf).cast::<AnyObject>());
@@ -506,7 +850,8 @@ impl Ds41MetalVerifyPipe {
                 norm_topk_prob: u32::from(args.norm_topk_prob),
                 _pad: 0,
             };
-            let pso_gd: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_gate_dedup).cast::<AnyObject>());
+            let pso_gd: &AnyObject =
+                &*(core::ptr::from_ref(&*rt.pso_gate_dedup).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_gd];
             let _: () = msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: gbias_obj, offset: 0usize, atIndex: 1usize];
@@ -521,10 +866,30 @@ impl Ds41MetalVerifyPipe {
         self.h4_flip = !self.h4_flip;
         self.commit_and_wait()?;
 
-        let u_cnt_buf = &*self.sc.u_count.as_ref().ok_or(CoreError::InvalidLayout("u_count"))?.buf;
-        let u_eid_buf = &*self.sc.u_eid.as_ref().ok_or(CoreError::InvalidLayout("u_eid"))?.buf;
-        let u_mask_buf = &*self.sc.u_mask.as_ref().ok_or(CoreError::InvalidLayout("u_mask"))?.buf;
-        let u_w_buf = &*self.sc.u_weight.as_ref().ok_or(CoreError::InvalidLayout("u_weight"))?.buf;
+        let u_cnt_buf = &*self
+            .sc
+            .u_count
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_count"))?
+            .buf;
+        let u_eid_buf = &*self
+            .sc
+            .u_eid
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_eid"))?
+            .buf;
+        let u_mask_buf = &*self
+            .sc
+            .u_mask
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_mask"))?
+            .buf;
+        let u_w_buf = &*self
+            .sc
+            .u_weight
+            .as_ref()
+            .ok_or(CoreError::InvalidLayout("u_weight"))?
+            .buf;
         let u_cnt = unsafe { *u_cnt_buf.contents().as_ptr().cast::<u32>() } as usize;
         let mut unique_expert_ids = Vec::with_capacity(u_cnt);
         let mut unique_masks = Vec::with_capacity(u_cnt);

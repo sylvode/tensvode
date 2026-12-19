@@ -277,7 +277,11 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "--backend",
             "--lora-rank",
         ],
-        &["--eval-reload-worker", "--use-in-process-proxy", "--demo-fixture"],
+        &[
+            "--eval-reload-worker",
+            "--use-in-process-proxy",
+            "--demo-fixture",
+        ],
     )?;
 
     if has_flag(args, "--eval-reload-worker") {
@@ -361,9 +365,8 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "invalid --bits value (supported quantization bit widths: 2, 3, 4, 8)",
         ));
     }
-    let bits = u8::try_from(bits_raw).map_err(|_| {
-        CoreError::Config("invalid --bits value out of u8 range")
-    })?;
+    let bits = u8::try_from(bits_raw)
+        .map_err(|_| CoreError::Config("invalid --bits value out of u8 range"))?;
     let group_size = parse_opt_usize_strict(args, "--group-size", 4, 1)?;
     let lora_rank = parse_opt_usize_strict(args, "--lora-rank", 4, 1)?;
     let demo_fixture = has_flag(args, "--demo-fixture");
@@ -375,7 +378,9 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
 
     let mut frozen_base_segs = BTreeMap::new();
     let mut loaded_base_weights: Option<Vec<f32>> = None;
-    let mut multilayer_targets: Option<Vec<crate::quant_recover_qat_multilayer::MultiLayerRecoverTarget>> = None;
+    let mut multilayer_targets: Option<
+        Vec<crate::quant_recover_qat_multilayer::MultiLayerRecoverTarget>,
+    > = None;
     let mut input_base_sha256: Option<String> = None;
     if let Some(bm_str) = base_model_arg {
         let bm_path = Path::new(bm_str);
@@ -391,10 +396,9 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "blk.0.attn_base.weight".to_owned(),
             base_dig.as_bytes().to_vec(),
         );
-        multilayer_targets =
-            crate::quant_recover_qat_multilayer::extract_real_multilayer_targets(
-                bm_path, group_size,
-            )?;
+        multilayer_targets = crate::quant_recover_qat_multilayer::extract_real_multilayer_targets(
+            bm_path, group_size,
+        )?;
         if multilayer_targets.is_none()
             && bm_path.is_dir()
             && bm_path.join("quant.manifest.json").is_file()
@@ -432,79 +436,80 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     let pre_full = extract_opt_str(args, "--full-package")?;
 
     let mut multilayer_layers_recovered: Option<usize> = None;
-    let (eval_input, eval_input_path, arm_dirs) =
-        if let (Some(m), Some(p), Some(s), Some(f)) = (pre_master, pre_ptq, pre_short, pre_full) {
-            let ev_path = PathBuf::from(extract_opt_str(args, "--eval-input")?.ok_or(
-                CoreError::Config("pre-written 4-arm packages require --eval-input <eval.json>"),
-            )?);
-            let raw = fs::read(&ev_path)
-                .map_err(|e| CoreError::IoError(format!("read {}: {e}", ev_path.display())))?;
-            let parsed: QuantRecoverEvalInput = serde_json::from_slice(&raw).map_err(|e| {
-                CoreError::quant(
-                    QuantErrorCode::BlockGeometry,
-                    "tv-train quant-recover",
-                    format!("invalid --eval-input JSON: {e}"),
-                )
-            })?;
-            (
-                parsed,
-                ev_path,
-                [
-                    (
-                        RecoveryArmKind::MasterBaseline,
-                        PathBuf::from(m),
-                        None,
-                        None,
-                    ),
-                    (
-                        RecoveryArmKind::UnrecoveredPtq,
-                        PathBuf::from(p),
-                        None,
-                        None,
-                    ),
-                    (
-                        RecoveryArmKind::ShortBudgetControl,
-                        PathBuf::from(s),
-                        None,
-                        None,
-                    ),
-                    (RecoveryArmKind::FullRecovered, PathBuf::from(f), None, None),
-                ],
+    let (eval_input, eval_input_path, arm_dirs) = if let (Some(m), Some(p), Some(s), Some(f)) =
+        (pre_master, pre_ptq, pre_short, pre_full)
+    {
+        let ev_path = PathBuf::from(extract_opt_str(args, "--eval-input")?.ok_or(
+            CoreError::Config("pre-written 4-arm packages require --eval-input <eval.json>"),
+        )?);
+        let raw = fs::read(&ev_path)
+            .map_err(|e| CoreError::IoError(format!("read {}: {e}", ev_path.display())))?;
+        let parsed: QuantRecoverEvalInput = serde_json::from_slice(&raw).map_err(|e| {
+            CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "tv-train quant-recover",
+                format!("invalid --eval-input JSON: {e}"),
             )
-        } else if let Some(ref ml_targets) = multilayer_targets {
-            let (ev_in, ev_p, arms, ml_rec) =
-                crate::quant_recover_qat_multilayer::train_and_seal_real_multilayer_four_arms(
-                    &out_dir,
-                    ml_targets,
-                    &active_backend,
-                    steps,
-                    bits,
-                    group_size,
-                    lora_rank,
-                    &base_guard,
-                    &frozen_base_segs,
-                    &mut timeout_guard,
-                )?;
-            multilayer_layers_recovered = Some(ml_rec.layers_recovered);
-            (ev_in, ev_p, arms)
-        } else {
-            if loaded_base_weights.is_none() && !demo_fixture {
-                return Err(CoreError::Config(
-                    "tv-train quant-recover requires --base-model <path> (or explicit --demo-fixture for non-production 4x4 micro smoke)",
-                ));
-            }
-            train_and_seal_four_arms(
+        })?;
+        (
+            parsed,
+            ev_path,
+            [
+                (
+                    RecoveryArmKind::MasterBaseline,
+                    PathBuf::from(m),
+                    None,
+                    None,
+                ),
+                (
+                    RecoveryArmKind::UnrecoveredPtq,
+                    PathBuf::from(p),
+                    None,
+                    None,
+                ),
+                (
+                    RecoveryArmKind::ShortBudgetControl,
+                    PathBuf::from(s),
+                    None,
+                    None,
+                ),
+                (RecoveryArmKind::FullRecovered, PathBuf::from(f), None, None),
+            ],
+        )
+    } else if let Some(ref ml_targets) = multilayer_targets {
+        let (ev_in, ev_p, arms, ml_rec) =
+            crate::quant_recover_qat_multilayer::train_and_seal_real_multilayer_four_arms(
                 &out_dir,
+                ml_targets,
+                &active_backend,
                 steps,
                 bits,
                 group_size,
-                timeout_secs,
-                loaded_base_weights.as_deref(),
+                lora_rank,
                 &base_guard,
                 &frozen_base_segs,
                 &mut timeout_guard,
-            )?
-        };
+            )?;
+        multilayer_layers_recovered = Some(ml_rec.layers_recovered);
+        (ev_in, ev_p, arms)
+    } else {
+        if loaded_base_weights.is_none() && !demo_fixture {
+            return Err(CoreError::Config(
+                "tv-train quant-recover requires --base-model <path> (or explicit --demo-fixture for non-production 4x4 micro smoke)",
+            ));
+        }
+        train_and_seal_four_arms(
+            &out_dir,
+            steps,
+            bits,
+            group_size,
+            timeout_secs,
+            loaded_base_weights.as_deref(),
+            &base_guard,
+            &frozen_base_segs,
+            &mut timeout_guard,
+        )?
+    };
 
     let mut worker_outputs: BTreeMap<RecoveryArmKind, (QuantRecoverWorkerOutput, Option<f64>)> =
         BTreeMap::new();
@@ -613,8 +618,11 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             format!("serialize quant_recovery_input_manifest.json failed: {e}"),
         )
     })?;
-    fs::write(out_dir.join("quant_recovery_input_manifest.json"), &manifest_bytes)
-        .map_err(|e| CoreError::IoError(format!("write quant_recovery_input_manifest.json: {e}")))?;
+    fs::write(
+        out_dir.join("quant_recovery_input_manifest.json"),
+        &manifest_bytes,
+    )
+    .map_err(|e| CoreError::IoError(format!("write quant_recovery_input_manifest.json: {e}")))?;
     let _ = fs::remove_dir_all(&staging_dir);
     timeout_guard.mark_committed();
 

@@ -471,7 +471,11 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
     let lm_candidates: &[&str] = if ctx.is_gguf {
         &["output.weight"]
     } else if ctx.family == SupportedModelFamily::Inkling2 {
-        &["model.llm.unembed.weight", "lm_head.weight", "output.weight"]
+        &[
+            "model.llm.unembed.weight",
+            "lm_head.weight",
+            "output.weight",
+        ]
     } else {
         &["lm_head.weight", "output.weight"]
     };
@@ -904,8 +908,7 @@ pub(crate) fn validate_family_preflight(ctx: &PreflightContext<'_>) -> Preflight
                         match tmap.get(tname.as_str()) {
                             Some(t)
                                 if t.shape.len() == 3
-                                    && (ctx.num_experts == 0
-                                        || t.shape[0] == ctx.num_experts) =>
+                                    && (ctx.num_experts == 0 || t.shape[0] == ctx.num_experts) =>
                             {
                                 exp_cnt += 1;
                             }

@@ -486,10 +486,7 @@ mod tests {
 
     #[test]
     fn direct_16k_engram_gather_handles_cross_page_boundaries_and_coalesces_duplicates() {
-        let dir = std::env::temp_dir().join(format!(
-            "tv_engram_direct16k_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("tv_engram_direct16k_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let w_path = dir.join("engram_w.bin");
         let s_path = dir.join("engram_s.bin");
@@ -527,7 +524,10 @@ mod tests {
         let (got, logical_b, pages_read) =
             read_engram_rows_direct_16k(&wf, w_base, &sf, s_base, rows, &req, 256).unwrap();
         assert_eq!(logical_b, req.len() * 264);
-        assert!(pages_read <= 6, "expected page coalescing, got {pages_read}");
+        assert!(
+            pages_read <= 6,
+            "expected page coalescing, got {pages_read}"
+        );
 
         for (i, &rid) in req.iter().enumerate() {
             let mut expected = vec![0.0_f32; 256];

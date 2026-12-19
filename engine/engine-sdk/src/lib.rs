@@ -30,29 +30,6 @@ pub use quant_sdk::{
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_builder::EngineBuilder;
-pub use tensvode_engine_builder::qwen4_ssd_kv_bridge::{
-    SsdKvBridgeConfig, SsdKvRuntimeOverride, current_ssd_kv_runtime_override,
-    set_ssd_kv_runtime_override,
-};
-pub use tensvode_engine_builder::multimodal_av::AudioMelConfig;
-pub use tensvode_engine_builder::multimodal_av_stream::{
-    DirtyRect, MRope3dCoord, ServerVadEvent, StreamingAudioMelFrontend, StreamingMelChunk,
-    StreamingServerVad, StreamingVideoFrontend, VideoFrameMeta, VideoGateOutcome,
-};
-pub use tensvode_engine_builder::realtime_scheduler::{
-    ChunkedPrefillCoordinator, DEFAULT_PREFILL_CHUNK_SLICE, HighPriorityDecodeGuard,
-    MAX_PREFILL_CHUNK_SLICE, MIN_PREFILL_CHUNK_SLICE, clamp_prefill_chunk_tokens,
-};
-pub use tensvode_engine_builder::realtime_session::{
-    Ds41RealtimeSession, HybridRealtimeModelSession,
-};
-pub use tensvode_engine_core::{
-    AppendReceipt, CancellationToken, CheckpointRingLedger, DEFAULT_REALTIME_PREFILL_CHUNK,
-    DEFAULT_STATE_CHECKPOINT_STRIDE, DecodeStepEvent, DecodeTurnSummary,
-    REALTIME_BASELINE_CONTEXT_1M, REALTIME_INITIAL_KV_WINDOW, RealtimeDecodeOptions,
-    RealtimeModelCapabilities, RealtimeModelSession, SessionAnchor, StreamInputChunk,
-    TruncateReceipt,
-};
 pub use tensvode_engine_builder::ds41_real_config::{
     DS41_REAL_BASELINE_CONTEXT_1M, Ds41RealConfig, Ds41RuntimeTokenizer,
 };
@@ -62,7 +39,23 @@ pub use tensvode_engine_builder::ds41_real_dspark::{
 pub use tensvode_engine_builder::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, Ds41SessionState, Ds41TurnRollback,
 };
+pub use tensvode_engine_builder::multimodal_av::AudioMelConfig;
+pub use tensvode_engine_builder::multimodal_av_stream::{
+    DirtyRect, MRope3dCoord, ServerVadEvent, StreamingAudioMelFrontend, StreamingMelChunk,
+    StreamingServerVad, StreamingVideoFrontend, VideoFrameMeta, VideoGateOutcome,
+};
 pub use tensvode_engine_builder::qwen4_gguf::Qwen4GenerateOptions;
+pub use tensvode_engine_builder::qwen4_ssd_kv_bridge::{
+    SsdKvBridgeConfig, SsdKvRuntimeOverride, current_ssd_kv_runtime_override,
+    set_ssd_kv_runtime_override,
+};
+pub use tensvode_engine_builder::realtime_scheduler::{
+    ChunkedPrefillCoordinator, DEFAULT_PREFILL_CHUNK_SLICE, HighPriorityDecodeGuard,
+    MAX_PREFILL_CHUNK_SLICE, MIN_PREFILL_CHUNK_SLICE, clamp_prefill_chunk_tokens,
+};
+pub use tensvode_engine_builder::realtime_session::{
+    Ds41RealtimeSession, HybridRealtimeModelSession,
+};
 pub use tensvode_engine_builder::tvqpack_runtime::{
     TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport, TvqPackRuntimeEngine, is_tvqpack_dir,
     verify_qidx_full_tree,
@@ -81,17 +74,16 @@ pub use tensvode_engine_builder::{
     GEMMA4_BASELINE_MAX_SEQ_LEN, Gemma3AttentionConfig, Gemma4GenerateOptions,
     Gemma4GenerateReport, Gemma4GgufEngine, Gemma4Metadata, HeadV1AdapterBundle,
     Inkling2ChatSession, Inkling2ComposeStepOutput, Inkling2DiyCheckpoint, Inkling2GgufEngine,
-    Inkling2HostTapCollector, Inkling2LmHeadLora, Inkling2SiteWriteback,
-    Inkling2SlotRouterTrace, SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_PASS_END,
-    Llama4IropeConfig, LoadedLoraAdapter, LookaheadMode,
-    LoraAdapterBundle, MlaCompressedKvCache, MlxAffineMatrix, MlxQuantConfig,
-    MmprojGgufVisionEncoder, MobileExecutionPlan, MobileMemoryBudgetInput, MobileMemoryBudgetPlan,
-    MobileModelFamily, MobilePlanError, ModelIdentityReceipt, ModelProbeReport,
-    MultiLoraAdapterBundle, MultiLoraTargetEntry, MultimodalEmbeddingSplicer, MultimodalSpan,
-    PdTcpWireClient, PdTcpWireServer, PdWireStateBundle, PdWireTransferReceipt,
-    PortableScalarBackend, QuantBackendSupportRow, Qwen4ExpGgufEngine, Qwen4GenerateReport,
-    Qwen4MemoryMode, Qwen4MultiSlotBatchReport, Qwen4SlotOutput, ReclaimOutcome,
-    ReleaseApprovalManifest, RequestedMobileBackend, SafetensorsDirProbe, ShardReceiptEntry,
+    Inkling2HostTapCollector, Inkling2LmHeadLora, Inkling2SiteWriteback, Inkling2SlotRouterTrace,
+    Llama4IropeConfig, LoadedLoraAdapter, LookaheadMode, LoraAdapterBundle, MlaCompressedKvCache,
+    MlxAffineMatrix, MlxQuantConfig, MmprojGgufVisionEncoder, MobileExecutionPlan,
+    MobileMemoryBudgetInput, MobileMemoryBudgetPlan, MobileModelFamily, MobilePlanError,
+    ModelIdentityReceipt, ModelProbeReport, MultiLoraAdapterBundle, MultiLoraTargetEntry,
+    MultimodalEmbeddingSplicer, MultimodalSpan, PdTcpWireClient, PdTcpWireServer,
+    PdWireStateBundle, PdWireTransferReceipt, PortableScalarBackend, QuantBackendSupportRow,
+    Qwen4ExpGgufEngine, Qwen4GenerateReport, Qwen4MemoryMode, Qwen4MultiSlotBatchReport,
+    Qwen4SlotOutput, ReclaimOutcome, ReleaseApprovalManifest, RequestedMobileBackend,
+    SITE_EPILOGUE_POST_MIX_NORM, SITE_LOOP_PASS_END, SafetensorsDirProbe, ShardReceiptEntry,
     SplicedMultimodalSequence, TV_HEAD_V1_SCHEMA_VERSION, TV_LORA_SCHEMA_VERSION,
     TV_LORA_V2_SCHEMA_VERSION, TV_RELEASE_APPROVAL_SCHEMA_V1, VideoEncoderConfig, VideoGgufEncoder,
     apply_head_v1_to_model, apply_lora_to_model, apply_multi_lora_to_model,
@@ -103,6 +95,13 @@ pub use tensvode_engine_builder::{
     quant_backend_support_matrix, resolve_mobile_backend, resolve_target_linear_mut,
 };
 use tensvode_engine_core::TensvodeEngine;
+pub use tensvode_engine_core::{
+    AppendReceipt, CancellationToken, CheckpointRingLedger, DEFAULT_REALTIME_PREFILL_CHUNK,
+    DEFAULT_STATE_CHECKPOINT_STRIDE, DecodeStepEvent, DecodeTurnSummary,
+    REALTIME_BASELINE_CONTEXT_1M, REALTIME_INITIAL_KV_WINDOW, RealtimeDecodeOptions,
+    RealtimeModelCapabilities, RealtimeModelSession, SessionAnchor, StreamInputChunk,
+    TruncateReceipt,
+};
 pub use tensvode_engine_plan::{
     CompileOptions, CpuGraphPlanExecutor, HybridCpuExecutor, HybridExecutionPlan, StepTxnExecutor,
     TransactionalEditBatch, TransactionalGraphEditor, ZeroInitWritebackRuntime, apply_patch_set,

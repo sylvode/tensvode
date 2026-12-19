@@ -68,10 +68,7 @@ pub fn base64_encode(input: &[u8]) -> String {
 
 /// Pure-Rust RFC 4648 standard Base64 decoder (ignores ASCII whitespace; rejects malformed input).
 pub fn base64_decode(input: &str) -> CoreResult<Vec<u8>> {
-    let clean: Vec<u8> = input
-        .bytes()
-        .filter(|b| !b.is_ascii_whitespace())
-        .collect();
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.len() % 4 != 0 {
         return Err(CoreError::realtime(
             RealtimeErrorCode::FrameProtocolViolation,
@@ -154,10 +151,7 @@ pub fn parse_openai_client_json(raw: &str) -> CoreResult<OpenAiClientEvent> {
         "input_audio_buffer.commit" => Ok(OpenAiClientEvent::InputAudioBufferCommit),
         "conversation.item.create" => {
             let mut text = String::new();
-            if let Some(arr) = val
-                .pointer("/item/content")
-                .and_then(Value::as_array)
-            {
+            if let Some(arr) = val.pointer("/item/content").and_then(Value::as_array) {
                 for part in arr {
                     if let Some(t) = part.get("text").and_then(Value::as_str) {
                         text.push_str(t);
@@ -178,16 +172,16 @@ pub fn parse_openai_client_json(raw: &str) -> CoreResult<OpenAiClientEvent> {
                 .get("content_index")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as usize;
-            let audio_end_ms = val
-                .get("audio_end_ms")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    CoreError::realtime(
-                        RealtimeErrorCode::FrameProtocolViolation,
-                        "openai-realtime",
-                        "conversation.item.truncate missing `audio_end_ms`",
-                    )
-                })?;
+            let audio_end_ms =
+                val.get("audio_end_ms")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        CoreError::realtime(
+                            RealtimeErrorCode::FrameProtocolViolation,
+                            "openai-realtime",
+                            "conversation.item.truncate missing `audio_end_ms`",
+                        )
+                    })?;
             Ok(OpenAiClientEvent::ConversationItemTruncate {
                 item_id,
                 content_index,
@@ -313,7 +307,10 @@ pub fn openai_event_to_wire_frame(
                 obj.insert("shared_prefix_hint".to_string(), json!(hint));
             }
             if !turn_params.stop_sequences.is_empty() {
-                obj.insert("stop_sequences".to_string(), json!(turn_params.stop_sequences));
+                obj.insert(
+                    "stop_sequences".to_string(),
+                    json!(turn_params.stop_sequences),
+                );
             }
             let body = Value::Object(obj).to_string();
             WireFrame::text(
@@ -340,7 +337,8 @@ pub fn openai_event_to_wire_frame(
 pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> CoreResult<String> {
     let val = match frame.header.kind {
         FrameKind::SessionReady => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             let is_updated = parsed
                 .get("updated")
                 .and_then(Value::as_bool)
@@ -387,21 +385,24 @@ pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> Core
             })
         }
         FrameKind::ContextPressure => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             json!({
                 "type": "tensvode.context_pressure",
                 "pressure": parsed,
             })
         }
         FrameKind::ActionProposal => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             json!({
                 "type": "tensvode.action_proposal",
                 "proposal": parsed,
             })
         }
         FrameKind::ActionFeedback => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             json!({
                 "type": "tensvode.action_feedback",
                 "feedback": parsed,
@@ -417,7 +418,8 @@ pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> Core
             "session_id": rt_session_id,
         }),
         FrameKind::JevPreJudge => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             json!({
                 "type": "tensvode.jev_prejudge",
                 "session_id": rt_session_id,
@@ -425,7 +427,8 @@ pub fn wire_frame_to_openai_json(frame: &WireFrame, rt_session_id: &str) -> Core
             })
         }
         FrameKind::ActionStreamLine => {
-            let parsed: Value = serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
+            let parsed: Value =
+                serde_json::from_slice(&frame.payload).unwrap_or_else(|_| json!({}));
             json!({
                 "type": "tensvode.action_stream_line",
                 "session_id": rt_session_id,
@@ -463,7 +466,8 @@ mod tests {
         assert_eq!(wire_t.header.kind, FrameKind::ControlInterrupt);
         assert_eq!(wire_t.header.flags, FLAG_URGENT_CTRL);
 
-        let out_frame = WireFrame::text(FrameKind::TextOutputDelta, 0, TRACK_TEXT_OUT, 9, 300, "hi").unwrap();
+        let out_frame =
+            WireFrame::text(FrameKind::TextOutputDelta, 0, TRACK_TEXT_OUT, 9, 300, "hi").unwrap();
         let out_json = wire_frame_to_openai_json(&out_frame, "rt_sess_1").unwrap();
         assert!(out_json.contains("\"response.text.delta\""));
         assert!(out_json.contains("\"hi\""));

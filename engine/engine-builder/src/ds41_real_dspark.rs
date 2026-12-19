@@ -771,7 +771,9 @@ impl Ds41RealEngine {
             ));
         }
         if cancel.is_some_and(CancellationToken::is_cancelled) {
-            return Err(CoreError::Cancelled("DS41 generation cancelled before start"));
+            return Err(CoreError::Cancelled(
+                "DS41 generation cancelled before start",
+            ));
         }
         if !self.weights().has_mtp_weights() || std::env::var_os("TV_DS41_DISABLE_DSPARK").is_some()
         {
@@ -897,7 +899,8 @@ impl Ds41RealEngine {
 
         if cur_tok == cfg.eos_token_id {
             finish_reason = "stop";
-        } else if generated.len() < max_new && !cancel.is_some_and(CancellationToken::is_cancelled) {
+        } else if generated.len() < max_new && !cancel.is_some_and(CancellationToken::is_cancelled)
+        {
             // Prime DSpark with first decode token `cur_tok` at `cur_pos` so `last_main_pos > 0`.
             let (step1_logits, step1_hiddens) =
                 self.forward_batch_logits_with_hiddens(&[cur_tok], cur_pos, &mut session, true)?;

@@ -6,17 +6,19 @@ pub mod handler;
 pub mod rfc6455;
 pub mod sha1;
 
-pub use binary_tcp::{BinaryTcpClient, is_raw_binary_tcp_stream, read_wire_frame, write_wire_frame};
+pub use binary_tcp::{
+    BinaryTcpClient, is_raw_binary_tcp_stream, read_wire_frame, write_wire_frame,
+};
 pub use handler::{
     RealtimeTurnExecutor, serve_binary_tcp_connection, serve_ws_connection,
     serve_ws_connection_with_prefetched,
 };
-pub use tensvode_server_stream::RealtimeTurnParams;
 pub use rfc6455::{
     MAX_WS_MESSAGE_BYTES, RFC6455_GUID, WsClientStream, WsMessage, WsOpcode,
     build_ws_upgrade_response, compute_ws_accept_key, read_ws_message, write_ws_close,
     write_ws_frame,
 };
+pub use tensvode_server_stream::RealtimeTurnParams;
 
 /// Canonical WebSocket subprotocol identifier for binary `tv-rt/v1` framing.
 pub const WS_SUBPROTOCOL_REALTIME_V1: &str = "tv-rt.v1";
@@ -73,7 +75,11 @@ mod tests {
             Ok(())
         }
 
-        fn on_interrupt_truncate(&self, _rt_session_id: &str, target_token_pos: usize) -> CoreResult<()> {
+        fn on_interrupt_truncate(
+            &self,
+            _rt_session_id: &str,
+            target_token_pos: usize,
+        ) -> CoreResult<()> {
             self.truncated_to.store(target_token_pos, Ordering::Release);
             Ok(())
         }
@@ -137,7 +143,8 @@ mod tests {
         });
 
         // 1. Live WebSocket OpenAI Realtime JSON + Ping/Pong + Barge-In Truncate
-        let mut ws = WsClientStream::connect(&addr.to_string(), "/v1/realtime", None, None).unwrap();
+        let mut ws =
+            WsClientStream::connect(&addr.to_string(), "/v1/realtime", None, None).unwrap();
         let created = ws.recv_message().unwrap();
         assert!(matches!(created, WsMessage::Text(ref s) if s.contains("session.created")));
 
@@ -204,7 +211,9 @@ mod tests {
             other => panic!("expected binary Pong, got {other:?}"),
         }
         // Unmasked client frame MUST trigger error 73!
-        ws_bin.send_raw_unmasked(WsOpcode::Binary, &ping_wire).unwrap();
+        ws_bin
+            .send_raw_unmasked(WsOpcode::Binary, &ping_wire)
+            .unwrap();
         let err_msg = ws_bin.recv_message().unwrap();
         match err_msg {
             WsMessage::Binary(raw) => {
@@ -217,15 +226,7 @@ mod tests {
 
         // 3. Same-port raw binary TCP (`tv-tcp/v1`, magic `b"TV"`)
         let mut raw_cli = BinaryTcpClient::connect(&addr.to_string()).unwrap();
-        let init = WireFrame::text(
-            FrameKind::SessionInit,
-            0,
-            TRACK_CONTROL,
-            1,
-            100,
-            "{}",
-        )
-        .unwrap();
+        let init = WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, 100, "{}").unwrap();
         raw_cli.send_frame(&init).unwrap();
         let ready = raw_cli.recv_frame().unwrap();
         assert_eq!(ready.header.kind, FrameKind::SessionReady);
@@ -242,7 +243,12 @@ mod tests {
         raw_cli.send_frame(&ask).unwrap();
         let first_delta = raw_cli.recv_frame().unwrap();
         assert_eq!(first_delta.header.kind, FrameKind::TextOutputDelta);
-        assert!(first_delta.payload_as_str().unwrap().contains("echo:tcp-fast"));
+        assert!(
+            first_delta
+                .payload_as_str()
+                .unwrap()
+                .contains("echo:tcp-fast")
+        );
         let close_f = WireFrame::new(
             FrameKind::SessionClose,
             0,

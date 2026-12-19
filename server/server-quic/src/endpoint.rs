@@ -19,8 +19,8 @@ use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 use tensvode_core_types::IsolationDomainId;
 use tensvode_server_core::{
-    DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES, DEFAULT_REALTIME_MAX_CONTEXT_TOKENS,
-    RealtimeTransportKind, VisualRetentionPolicy,
+    DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES, DEFAULT_REALTIME_MAX_CONTEXT_TOKENS, RealtimeTransportKind,
+    VisualRetentionPolicy,
 };
 use tensvode_server_stream::{
     ActionProposalPayload, CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameHeader, FrameKind,
@@ -28,9 +28,7 @@ use tensvode_server_stream::{
     SessionRegistry, TRACK_CONTROL, TrajectoryRecord, WIRE_HEADER_LEN, WireFrame,
 };
 
-use crate::tls::{
-    ALPN_HTTP3, QuicTlsMaterial, build_quinn_server_config, resolve_server_tls,
-};
+use crate::tls::{ALPN_HTTP3, QuicTlsMaterial, build_quinn_server_config, resolve_server_tls};
 use crate::webtransport_h3::{
     H3_STREAM_TYPE_CONTROL, H3_STREAM_TYPE_WEBTRANSPORT_UNI, WT_BIDI_STREAM_TYPE,
     accept_webtransport_session, read_varint_async,
@@ -126,9 +124,11 @@ impl QuicServerHandle {
                         .unwrap_or_default();
 
                     if alpn.as_slice() == ALPN_HTTP3 {
-                        let _ = handle_webtransport_connection(conn, reg, exec, staleness_ms, key).await;
+                        let _ = handle_webtransport_connection(conn, reg, exec, staleness_ms, key)
+                            .await;
                     } else {
-                        let _ = handle_native_quic_connection(conn, reg, exec, staleness_ms, key).await;
+                        let _ =
+                            handle_native_quic_connection(conn, reg, exec, staleness_ms, key).await;
                     }
                 });
             }
@@ -174,10 +174,8 @@ impl QuicServerHandle {
 impl Drop for QuicServerHandle {
     fn drop(&mut self) {
         self.shutdown_flag.store(true, Ordering::Release);
-        self.endpoint.close(
-            VarInt::from_u32(QuicAppCode::CloseNormal.as_u32()),
-            b"drop",
-        );
+        self.endpoint
+            .close(VarInt::from_u32(QuicAppCode::CloseNormal.as_u32()), b"drop");
         if let Some(rt) = self.runtime.take() {
             rt.shutdown_background();
         }
@@ -191,9 +189,10 @@ async fn handle_native_quic_connection(
     staleness_ms: u64,
     expected_api_key: Option<String>,
 ) -> CoreResult<()> {
-    let (mut ctrl_send, mut ctrl_recv) = conn.accept_bi().await.map_err(|e| {
-        CoreError::IoError(format!("QUIC control stream accept failed: {e}"))
-    })?;
+    let (mut ctrl_send, mut ctrl_recv) = conn
+        .accept_bi()
+        .await
+        .map_err(|e| CoreError::IoError(format!("QUIC control stream accept failed: {e}")))?;
     let _ = ctrl_send.set_priority(10); // Highest priority for Control Stream 0
 
     let first_frame = read_quic_wire_frame(&mut ctrl_recv).await?;
@@ -236,11 +235,10 @@ async fn handle_native_quic_connection(
     };
 
     let peer_max_dgram = conn.max_datagram_size();
-    let effective_dgram_payload = peer_max_dgram
-        .map_or(DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES, |m| {
-            m.saturating_sub(WIRE_HEADER_LEN)
-                .min(DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)
-        });
+    let effective_dgram_payload = peer_max_dgram.map_or(DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES, |m| {
+        m.saturating_sub(WIRE_HEADER_LEN)
+            .min(DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)
+    });
 
     let (ready, active_sid) = {
         let mut guard = actor
@@ -743,13 +741,14 @@ async fn process_quic_control_frame(
             Ok(false)
         }
         FrameKind::ActionProposal => {
-            let prop: ActionProposalPayload = serde_json::from_slice(&frame.payload).map_err(|e| {
-                CoreError::realtime(
-                    RealtimeErrorCode::FrameProtocolViolation,
-                    "quic-action",
-                    format!("invalid ActionProposal: {e}"),
-                )
-            })?;
+            let prop: ActionProposalPayload =
+                serde_json::from_slice(&frame.payload).map_err(|e| {
+                    CoreError::realtime(
+                        RealtimeErrorCode::FrameProtocolViolation,
+                        "quic-action",
+                        format!("invalid ActionProposal: {e}"),
+                    )
+                })?;
             let (_, fb) = {
                 let mut guard = actor
                     .lock()
@@ -857,8 +856,13 @@ async fn process_quic_control_frame(
                             char_end += delta.chars().count();
                             audio_ms = audio_ms.max(ms);
                             if let Ok(mut guard) = actor_cl.lock()
-                                && let Ok(wf) =
-                                    guard.emit_text_delta(delta, audio_ms, char_end, false, now_us())
+                                && let Ok(wf) = guard.emit_text_delta(
+                                    delta,
+                                    audio_ms,
+                                    char_end,
+                                    false,
+                                    now_us(),
+                                )
                             {
                                 let _ = tx.blocking_send(wf);
                             }
@@ -885,7 +889,8 @@ async fn process_quic_control_frame(
                     }
                     if !cancel_tok.is_cancelled()
                         && let Ok(mut guard) = actor_cl.lock()
-                        && let Ok(done) = guard.emit_text_delta("", audio_ms, char_end, true, now_us())
+                        && let Ok(done) =
+                            guard.emit_text_delta("", audio_ms, char_end, true, now_us())
                     {
                         let _ = tx.blocking_send(done);
                     }
@@ -946,7 +951,10 @@ pub(crate) async fn read_quic_wire_frame(recv: &mut RecvStream) -> CoreResult<Wi
     )
 }
 
-pub(crate) async fn write_quic_wire_frame(send: &mut SendStream, frame: &WireFrame) -> CoreResult<()> {
+pub(crate) async fn write_quic_wire_frame(
+    send: &mut SendStream,
+    frame: &WireFrame,
+) -> CoreResult<()> {
     let raw = frame.encode()?;
     send.write_all(&raw)
         .await

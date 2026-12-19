@@ -1467,10 +1467,8 @@ pub(crate) fn verify_staged_reconstructed_parent(
     shard_payload_shas: &[(String, String)],
 ) -> CoreResult<ReconstructedReloadVerification> {
     if is_inkling2_loop_gguf(stage_dir) {
-        let _ = crate::component_inkling2::verify_inkling2_bundle_reload(
-            stage_dir,
-            orig_expert_count,
-        )?;
+        let _ =
+            crate::component_inkling2::verify_inkling2_bundle_reload(stage_dir, orig_expert_count)?;
     } else {
         let preflight = preflight_qwen4_gguf_strict(stage_dir)?;
         if preflight.expert_count != orig_expert_count {

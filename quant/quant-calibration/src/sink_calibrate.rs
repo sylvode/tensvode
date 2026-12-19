@@ -31,7 +31,11 @@ pub struct SinkCalibrationConfig {
 
 impl SinkCalibrationConfig {
     #[must_use]
-    pub const fn new_1m_baseline(num_heads: usize, head_dim: usize, sink_prefix_tokens: usize) -> Self {
+    pub const fn new_1m_baseline(
+        num_heads: usize,
+        head_dim: usize,
+        sink_prefix_tokens: usize,
+    ) -> Self {
         Self {
             num_heads,
             head_dim,
@@ -204,7 +208,8 @@ pub fn calibrate_attention_sinks(
                 hi = mid;
             }
         }
-        let fitted = (0.5 * (lo + hi)).clamp(f64::from(cfg.min_scale), f64::from(cfg.max_scale)) as f32;
+        let fitted =
+            (0.5 * (lo + hi)).clamp(f64::from(cfg.min_scale), f64::from(cfg.max_scale)) as f32;
         head_stats.push(SinkHeadStats {
             head_idx: h,
             sink_mass: sink_mass as f32,

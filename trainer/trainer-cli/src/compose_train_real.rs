@@ -46,9 +46,7 @@ pub fn compute_adapter_dir_sha256(adapter_dir: &Path) -> CoreResult<String> {
     use tensvode_model_ir::sha256_hex;
 
     if !adapter_dir.exists() {
-        return Err(CoreError::Config(
-            "compose --adapter path does not exist",
-        ));
+        return Err(CoreError::Config("compose --adapter path does not exist"));
     }
     if adapter_dir.is_file() {
         let bytes = std::fs::read(adapter_dir).map_err(|e| {
@@ -239,9 +237,7 @@ fn extract_hf_eval_api_features(
     steps: &[DecisionStepRecord],
     adapter_dir: Option<&Path>,
 ) -> CoreResult<RealExtractionOutcome> {
-    let adapter_content_sha256 = adapter_dir
-        .map(compute_adapter_dir_sha256)
-        .transpose()?;
+    let adapter_content_sha256 = adapter_dir.map(compute_adapter_dir_sha256).transpose()?;
     let engine = match adapter_dir {
         Some(adp) => load_hf_engine_with_any_lora(&idx.root_path, adp)?.0,
         None => load_local_model_engine(&idx.root_path)?,
@@ -320,7 +316,9 @@ pub fn train_jev_mor_v2_head(
     steps_n: usize,
     lr: f32,
 ) -> CoreResult<(JevMoRDecisionHead, f32, f32, Option<f32>)> {
-    train_jev_mor_v2_head_from_opt(hidden_dim, action_dim, train_rows, val_rows, steps_n, lr, None)
+    train_jev_mor_v2_head_from_opt(
+        hidden_dim, action_dim, train_rows, val_rows, steps_n, lr, None,
+    )
 }
 
 /// Resumable variant of [`train_jev_mor_v2_head`] supporting `--resume-ckpt` (`T06`).
@@ -1023,8 +1021,14 @@ mod tests {
         let obs_base = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, None);
         let obs_a = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, Some(&sha_a));
         let obs_b = observer_spec_digest_with_adapter(REAL_OBSERVER_SPEC, Some(&sha_b));
-        assert_ne!(obs_base, obs_a, "T07: adapted observer digest must differ from base");
-        assert_ne!(obs_a, obs_b, "T07: distinct adapters must produce distinct observer digests");
+        assert_ne!(
+            obs_base, obs_a,
+            "T07: adapted observer digest must differ from base"
+        );
+        assert_ne!(
+            obs_a, obs_b,
+            "T07: distinct adapters must produce distinct observer digests"
+        );
 
         // T07: Inkling-2 extract with --adapter must fail closed with Unsupported!
         let fake_idx = ArtifactIndex {

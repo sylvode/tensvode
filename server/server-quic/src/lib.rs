@@ -138,8 +138,8 @@ mod tests {
         )
         .unwrap();
 
-        let init = WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}")
-            .unwrap();
+        let init =
+            WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap();
         cli.send_control(&init).unwrap();
         let ready = cli.recv_control(Duration::from_secs(3)).unwrap();
         assert_eq!(ready.header.kind, FrameKind::SessionReady);
@@ -207,7 +207,10 @@ mod tests {
         let stopped_stale = cli
             .send_video_uni_frame(&stale_video, Duration::from_millis(500))
             .unwrap();
-        assert!(stopped_stale, "expected STOP_CODE_STALE_FRAME (0x1001) on stale video uni stream");
+        assert!(
+            stopped_stale,
+            "expected STOP_CODE_STALE_FRAME (0x1001) on stale video uni stream"
+        );
 
         // RT14: NAT Port Rebind Migration + Ping/Pong stays alive without dropping connection!
         let _new_port = cli.rebind_udp_port().unwrap();
@@ -230,7 +233,10 @@ mod tests {
         let used_0rtt = cli
             .reconnect_0rtt(server.local_addr(), Duration::from_secs(3))
             .unwrap();
-        assert!(used_0rtt, "expected 0-RTT TLS 1.3 resumption on same endpoint");
+        assert!(
+            used_0rtt,
+            "expected 0-RTT TLS 1.3 resumption on same endpoint"
+        );
 
         // RT12: Real HTTP/3 WebTransport (`ALPN h3`, `/v1/realtime/wt`) BiDi + Datagram + Uni!
         let mut wt = WebTransportRealtimeClient::connect(
@@ -305,7 +311,10 @@ mod tests {
                 recv_ok += 1;
             }
         }
-        assert!(recv_ok >= 20, "expected >=20/30 audio datagrams through 5% UDP loss, got {recv_ok}");
+        assert!(
+            recv_ok >= 20,
+            "expected >=20/30 audio datagrams through 5% UDP loss, got {recv_ok}"
+        );
         assert!(t_start.elapsed() < Duration::from_secs(5));
 
         // RT13: 100% UDP block -> Happy Eyeballs falls back cleanly to TCP WebSocket <= 300ms!

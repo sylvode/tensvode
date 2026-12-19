@@ -455,7 +455,14 @@ fn handle_inbound_wire_frame(
                 .get("last_acked_seq")
                 .and_then(Value::as_u64)
                 .unwrap_or(0) as u32;
-            match registry.resume_session(req_id, tok, isolation_domain, transport, last_acked, true) {
+            match registry.resume_session(
+                req_id,
+                tok,
+                isolation_domain,
+                transport,
+                last_acked,
+                true,
+            ) {
                 Ok((resumed_actor, missed_frames)) => {
                     let old_id = active_session_id.clone();
                     *actor = resumed_actor;
@@ -710,7 +717,8 @@ fn handle_inbound_wire_frame(
                             });
                             if !cancel_tok.is_cancelled()
                                 && let Ok(mut guard) = actor_cl.lock()
-                                && let Ok(done) = guard.emit_text_delta("", audio_ms, char_end, true, now_us())
+                                && let Ok(done) =
+                                    guard.emit_text_delta("", audio_ms, char_end, true, now_us())
                             {
                                 let _ = writer_cl.send_wire_frame(&done);
                             }

@@ -137,9 +137,19 @@ mod tests {
             ..SamplingParams::default()
         };
         assert_eq!(
-            verify_dflash_proposal(&prop, VOCAB, true, true, &stochastic, 0, None, false, &logits)
-                .unwrap_err()
-                .quant_code(),
+            verify_dflash_proposal(
+                &prop,
+                VOCAB,
+                true,
+                true,
+                &stochastic,
+                0,
+                None,
+                false,
+                &logits
+            )
+            .unwrap_err()
+            .quant_code(),
             Some(QuantErrorCode::DomainMismatch)
         );
         let mut bad_prop = prop;

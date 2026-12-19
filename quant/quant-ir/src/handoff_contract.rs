@@ -134,8 +134,14 @@ impl UnifiedHandoffManifest {
         }
         validate_non_empty_id("UnifiedHandoffManifest.family", &self.family)?;
         validate_no_host_path("UnifiedHandoffManifest.family", &self.family)?;
-        validate_non_empty_id("UnifiedHandoffManifest.engine_version", &self.engine_version)?;
-        validate_no_host_path("UnifiedHandoffManifest.engine_version", &self.engine_version)?;
+        validate_non_empty_id(
+            "UnifiedHandoffManifest.engine_version",
+            &self.engine_version,
+        )?;
+        validate_no_host_path(
+            "UnifiedHandoffManifest.engine_version",
+            &self.engine_version,
+        )?;
         if !matches!(
             self.status.as_str(),
             "research_ready" | "simulation_only" | "blocked" | "rejected"
@@ -188,7 +194,9 @@ impl UnifiedHandoffManifest {
                 return Err(CoreError::quant(
                     QuantErrorCode::DomainMismatch,
                     "UnifiedHandoffManifest::validate",
-                    format!("allowed subnet combination `{raw_id}` collides with unseen_combination_ids"),
+                    format!(
+                        "allowed subnet combination `{raw_id}` collides with unseen_combination_ids"
+                    ),
                 ));
             }
         }

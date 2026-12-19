@@ -130,7 +130,6 @@ pub struct Ds41PipeLayerAttnArgs<'a> {
     pub rms_eps: f64,
 }
 
-
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[path = "metal_ds41_gemv/metal_imp.rs"]
 mod imp;

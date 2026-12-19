@@ -302,7 +302,11 @@ impl ThreeZoneKvCacheManager {
     #[must_use]
     pub fn zone_a_slices(&self) -> (&[TokenId], &[f32], &[f32]) {
         let f_end = self.zone_a_len * self.config.kv_stride;
-        (&self.tokens[..self.zone_a_len], &self.k_buf[..f_end], &self.v_buf[..f_end])
+        (
+            &self.tokens[..self.zone_a_len],
+            &self.k_buf[..f_end],
+            &self.v_buf[..f_end],
+        )
     }
 
     /// Returns exact read-only slices for `(tokens, k_buf, v_buf)` of Zone B.
@@ -312,7 +316,11 @@ impl ThreeZoneKvCacheManager {
         let t_end = t_start + self.zone_b_len;
         let f_start = t_start * self.config.kv_stride;
         let f_end = t_end * self.config.kv_stride;
-        (&self.tokens[t_start..t_end], &self.k_buf[f_start..f_end], &self.v_buf[f_start..f_end])
+        (
+            &self.tokens[t_start..t_end],
+            &self.k_buf[f_start..f_end],
+            &self.v_buf[f_start..f_end],
+        )
     }
 
     /// Returns exact read-only slices for `(tokens, k_buf, v_buf)` of Zone C.
@@ -320,7 +328,11 @@ impl ThreeZoneKvCacheManager {
     pub fn zone_c_slices(&self) -> (&[TokenId], &[f32], &[f32]) {
         let t_start = self.zone_c_start();
         let f_start = t_start * self.config.kv_stride;
-        (&self.tokens[t_start..], &self.k_buf[f_start..], &self.v_buf[f_start..])
+        (
+            &self.tokens[t_start..],
+            &self.k_buf[f_start..],
+            &self.v_buf[f_start..],
+        )
     }
 
     /// Computes a deterministic bit-exact SHA-256 digest over Zone A + Zone B (`tokens`, `K`, `V`).

@@ -359,11 +359,7 @@ impl ServeBackend {
                                 Ok(())
                             };
                             engine.generate_with_images_options_fallible(
-                                prompt,
-                                images,
-                                None,
-                                &ink_opts,
-                                &mut noop,
+                                prompt, images, None, &ink_opts, &mut noop,
                             )?
                         }
                     }
@@ -413,15 +409,17 @@ impl ServeBackend {
                             )?
                             .base
                     }
-                    None => engine
-                        .generate_tokens_speculative_streaming(
-                            prompt,
-                            opts.max_tokens.max(1),
-                            opts.temperature,
-                            Some(&cancel_tok),
-                            None,
-                        )?
-                        .base,
+                    None => {
+                        engine
+                            .generate_tokens_speculative_streaming(
+                                prompt,
+                                opts.max_tokens.max(1),
+                                opts.temperature,
+                                Some(&cancel_tok),
+                                None,
+                            )?
+                            .base
+                    }
                 };
                 Ok(BackendGenerateOutput {
                     text: out.text,

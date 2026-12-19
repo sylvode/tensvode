@@ -159,7 +159,9 @@ fn collect_split_token_sequences(
         seqs.push(toks);
     }
     if seqs.is_empty() {
-        return Err(CoreError::Config("split yielded zero valid token sequences"));
+        return Err(CoreError::Config(
+            "split yielded zero valid token sequences",
+        ));
     }
     Ok((seqs, dataset_sha))
 }
@@ -285,7 +287,9 @@ pub(crate) fn execute_inkling2_recover_subcmd(args: &[String]) -> CoreResult<Str
     }
     let n_examples = cached_targets.len();
     if n_examples == 0 {
-        return Err(CoreError::Config("zero supervised next-token examples collected"));
+        return Err(CoreError::Config(
+            "zero supervised next-token examples collected",
+        ));
     }
 
     // Initialize or restore LoRA A [rank, hidden_dim], B [vocab_size, rank] + AdamW moments via TVCKPT17.
@@ -305,18 +309,24 @@ pub(crate) fn execute_inkling2_recover_subcmd(args: &[String]) -> CoreResult<Str
             Some(&model_identity_sha),
             Some(&dataset_sha),
         )?;
-        let saved_a = ckpt
-            .inner
-            .master_weights
-            .get(&ParamId(100))
-            .ok_or(CoreError::ArtifactCorrupted("missing ParamId(100) LoRA A in TVCKPT17"))?;
-        let saved_b = ckpt
-            .inner
-            .master_weights
-            .get(&ParamId(101))
-            .ok_or(CoreError::ArtifactCorrupted("missing ParamId(101) LoRA B in TVCKPT17"))?;
+        let saved_a =
+            ckpt.inner
+                .master_weights
+                .get(&ParamId(100))
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing ParamId(100) LoRA A in TVCKPT17",
+                ))?;
+        let saved_b =
+            ckpt.inner
+                .master_weights
+                .get(&ParamId(101))
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "missing ParamId(101) LoRA B in TVCKPT17",
+                ))?;
         if saved_a.len() != n_a || saved_b.len() != n_b {
-            return Err(CoreError::InvalidLayout("TVCKPT17 LoRA tensor shape mismatch"));
+            return Err(CoreError::InvalidLayout(
+                "TVCKPT17 LoRA tensor shape mismatch",
+            ));
         }
         a.copy_from_slice(saved_a);
         b.copy_from_slice(saved_b);
@@ -585,7 +595,14 @@ fn check_json_tool_output(generated: &str) -> bool {
 pub(crate) fn execute_inkling2_blind_eval_subcmd(args: &[String]) -> CoreResult<String> {
     validate_known_flags(
         args,
-        &["--model", "--lora", "--split", "--arm", "--out", "--max-tokens"],
+        &[
+            "--model",
+            "--lora",
+            "--split",
+            "--arm",
+            "--out",
+            "--max-tokens",
+        ],
         &[],
     )?;
     let model_path = extract_opt_str(args, "--model")?.ok_or(CoreError::Config(

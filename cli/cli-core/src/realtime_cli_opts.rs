@@ -97,10 +97,8 @@ pub(crate) fn try_parse_realtime_serve_flag(
         return Ok(true);
     }
     if let Some(val) = take_opt_val(raw_args, idx, "--trajectory-out")? {
-        cfg.trajectory = TrajectoryTapConfig::with_path(
-            PathBuf::from(val),
-            cfg.trajectory.record_media_debug,
-        );
+        cfg.trajectory =
+            TrajectoryTapConfig::with_path(PathBuf::from(val), cfg.trajectory.record_media_debug);
         return Ok(true);
     }
     Ok(false)

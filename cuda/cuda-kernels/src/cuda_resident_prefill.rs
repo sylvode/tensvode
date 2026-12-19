@@ -1536,7 +1536,9 @@ mod tests {
             panic!("kernel symbol present");
         };
         let body = &src[idx..];
-        let end = body.find("tv_cuda_fp8_amax_reduce_f32").unwrap_or(body.len());
+        let end = body
+            .find("tv_cuda_fp8_amax_reduce_f32")
+            .unwrap_or(body.len());
         let fn_src = &body[..end];
         assert!(
             fn_src.contains("__shared__ float sm_max[8];")

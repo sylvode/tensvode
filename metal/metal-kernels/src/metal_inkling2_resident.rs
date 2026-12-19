@@ -607,7 +607,11 @@ mod imp {
             // SAFETY: `StorageModeShared` buffers finished GPU write and hold `total` elements.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    self.scratch.router_trace_ids.contents().as_ptr().cast::<u32>(),
+                    self.scratch
+                        .router_trace_ids
+                        .contents()
+                        .as_ptr()
+                        .cast::<u32>(),
                     ids_flat.as_mut_ptr(),
                     total,
                 );

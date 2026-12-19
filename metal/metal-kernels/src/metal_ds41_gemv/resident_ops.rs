@@ -10,12 +10,10 @@ use objc2_metal::{
 };
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-use super::super::{
-    Ds41ResidentExpertRef, Ds41ResidentLinearRef,
-};
+use super::super::{Ds41ResidentExpertRef, Ds41ResidentLinearRef};
 use crate::metal_gpu_exec::imp::{
-    MtlSize, alloc_shared_buffer, check_command_buffer_status,
-    create_shared_f32_buffer, create_shared_u8_buffer, create_shared_u16_buffer, read_shared_output_buffer,
+    MtlSize, alloc_shared_buffer, check_command_buffer_status, create_shared_f32_buffer,
+    create_shared_u8_buffer, create_shared_u16_buffer, read_shared_output_buffer,
 };
 
 use super::metal_runtime::*;
@@ -281,8 +279,7 @@ pub fn gpu_ds41_resident_qkv_fused(
             length: core::mem::size_of::<Ds41RmsNormParams>(),
             atIndex: 3usize
         ];
-        let _: () =
-            msg_send![&*enc, dispatchThreadgroups: grid_rms, threadsPerThreadgroup: tg_rms];
+        let _: () = msg_send![&*enc, dispatchThreadgroups: grid_rms, threadsPerThreadgroup: tg_rms];
 
         let x_b = if wq_b.needs_fp8_act_quant() {
             encode_act_quant_dispatch(&enc, rt, qr_buf, 0, qr_q_buf, 0, q_rank);
@@ -396,10 +393,8 @@ pub fn gpu_ds41_resident_wo_ab(
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
                 let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -412,8 +407,7 @@ pub fn gpu_ds41_resident_wo_ab(
             Ds41ResidentLinearRef::Bf16 { data, .. } => {
                 let pso_obj: &AnyObject =
                     &*(core::ptr::from_ref(&*rt.pso_wo_a_bf16).cast::<AnyObject>());
-                let w_obj: &AnyObject =
-                    &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
+                let w_obj: &AnyObject = &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
                 let params = Ds41WoABf16Params {
                     o_groups: o_groups as u32,
                     o_rank: o_rank as u32,
@@ -422,10 +416,8 @@ pub fn gpu_ds41_resident_wo_ab(
                 };
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -464,10 +456,8 @@ pub fn gpu_ds41_resident_wo_ab(
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
                 let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![&*enc, setBuffer: x_q_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -630,8 +620,7 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
         let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
 
         let q_obj: &AnyObject = &*(core::ptr::from_ref(q_buf).cast::<AnyObject>());
-        let wkv_obj: &AnyObject =
-            &*(core::ptr::from_ref(window_kv.mtl_buf()).cast::<AnyObject>());
+        let wkv_obj: &AnyObject = &*(core::ptr::from_ref(window_kv.mtl_buf()).cast::<AnyObject>());
         let cp_obj: &AnyObject = match comp_packed {
             Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
             None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
@@ -641,8 +630,7 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
             None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
         };
         let ci_obj: &AnyObject = &*(core::ptr::from_ref(ci_buf).cast::<AnyObject>());
-        let sink_obj: &AnyObject =
-            &*(core::ptr::from_ref(attn_sink.mtl_buf()).cast::<AnyObject>());
+        let sink_obj: &AnyObject = &*(core::ptr::from_ref(attn_sink.mtl_buf()).cast::<AnyObject>());
         let sc_obj: &AnyObject = &*(core::ptr::from_ref(sc_buf).cast::<AnyObject>());
         let o_obj: &AnyObject = &*(core::ptr::from_ref(o_buf).cast::<AnyObject>());
         let o_q_obj: &AnyObject = &*(core::ptr::from_ref(o_q_buf).cast::<AnyObject>());
@@ -659,8 +647,7 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
             half_rd: rope_sincos.len() as u32,
             scale: (head_dim as f32).sqrt().recip(),
         };
-        let pso_sa: &AnyObject =
-            &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
+        let pso_sa: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
         let _: () = msg_send![&*enc, setComputePipelineState: pso_sa];
         let _: () = msg_send![&*enc, setBuffer: q_obj, offset: 0usize, atIndex: 0usize];
         let _: () = msg_send![&*enc, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
@@ -713,10 +700,8 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
                 let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -729,8 +714,7 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
             Ds41ResidentLinearRef::Bf16 { data, .. } => {
                 let pso_obj: &AnyObject =
                     &*(core::ptr::from_ref(&*rt.pso_wo_a_bf16).cast::<AnyObject>());
-                let w_obj: &AnyObject =
-                    &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
+                let w_obj: &AnyObject = &*(core::ptr::from_ref(data.mtl_buf()).cast::<AnyObject>());
                 let params = Ds41WoABf16Params {
                     o_groups: o_groups as u32,
                     o_rank: o_rank as u32,
@@ -739,10 +723,8 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
                 };
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 1usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 2usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -779,10 +761,8 @@ pub fn gpu_ds41_resident_sparse_attn_wo_ab(
                 let _: () = msg_send![&*enc, setComputePipelineState: pso_obj];
                 let _: () = msg_send![&*enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
                 let _: () = msg_send![&*enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
-                let _: () =
-                    msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
+                let _: () = msg_send![&*enc, setBuffer: o_q_obj, offset: 0usize, atIndex: 2usize];
+                let _: () = msg_send![&*enc, setBuffer: mid_obj, offset: 0usize, atIndex: 3usize];
                 let _: () = msg_send![
                     &*enc,
                     setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -956,11 +936,9 @@ pub fn gpu_ds41_resident_moe_fused(
                 height: 1,
                 depth: 1,
             };
-            let _: () =
-                msg_send![&*enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
+            let _: () = msg_send![&*enc, setBuffer: gate_obj, offset: inter_off, atIndex: 0usize];
             let _: () = msg_send![&*enc, setBuffer: up_obj, offset: inter_off, atIndex: 1usize];
-            let _: () =
-                msg_send![&*enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
+            let _: () = msg_send![&*enc, setBuffer: act_obj, offset: inter_off, atIndex: 2usize];
             let _: () = msg_send![
                 &*enc,
                 setBytes: core::ptr::from_ref(&sg_params).cast::<c_void>(),
@@ -981,8 +959,7 @@ pub fn gpu_ds41_resident_moe_fused(
         }
 
         // 3. Final accumulate (`sum(routed) + shared`, rounded to BF16).
-        let pso_acc: &AnyObject =
-            &*(core::ptr::from_ref(&*rt.pso_moe_accum).cast::<AnyObject>());
+        let pso_acc: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_moe_accum).cast::<AnyObject>());
         let outs_obj: &AnyObject = &*(core::ptr::from_ref(outs_buf).cast::<AnyObject>());
         let y_obj: &AnyObject = &*(core::ptr::from_ref(y_buf).cast::<AnyObject>());
         let acc_params = Ds41MoeAccumParams {
@@ -1010,8 +987,7 @@ pub fn gpu_ds41_resident_moe_fused(
             length: core::mem::size_of::<Ds41MoeAccumParams>(),
             atIndex: 2usize
         ];
-        let _: () =
-            msg_send![&*enc, dispatchThreadgroups: grid_acc, threadsPerThreadgroup: tg_acc];
+        let _: () = msg_send![&*enc, dispatchThreadgroups: grid_acc, threadsPerThreadgroup: tg_acc];
 
         let _: () = msg_send![&*enc, endEncoding];
     }
@@ -1089,10 +1065,8 @@ pub fn gpu_ds41_indexer_score_fp4(
         let cmd_obj: &AnyObject = &*(core::ptr::from_ref(&*cmd_buf).cast::<AnyObject>());
         let enc: Retained<AnyObject> = msg_send![cmd_obj, computeCommandEncoder];
         let pso_obj: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_indexer).cast::<AnyObject>());
-        let kp_obj: &AnyObject =
-            &*(core::ptr::from_ref(k_packed.mtl_buf()).cast::<AnyObject>());
-        let ks_obj: &AnyObject =
-            &*(core::ptr::from_ref(k_scales.mtl_buf()).cast::<AnyObject>());
+        let kp_obj: &AnyObject = &*(core::ptr::from_ref(k_packed.mtl_buf()).cast::<AnyObject>());
+        let ks_obj: &AnyObject = &*(core::ptr::from_ref(k_scales.mtl_buf()).cast::<AnyObject>());
         let q_obj: &AnyObject = &*(core::ptr::from_ref(q_buf).cast::<AnyObject>());
         let w_obj: &AnyObject = &*(core::ptr::from_ref(w_buf).cast::<AnyObject>());
         let sc_obj: &AnyObject = &*(core::ptr::from_ref(s_buf).cast::<AnyObject>());

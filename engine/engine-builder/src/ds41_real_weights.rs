@@ -20,8 +20,8 @@ use std::sync::{Arc, Mutex};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 pub use tensvode_quant_ops::Ih4Rate;
 use tensvode_quant_ops::{
-    HcLayerParams, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp4_e2m1_to_f32,
-    fp8_e4m3_to_f32, ue8m0_to_f32,
+    HcLayerParams, QuantWeightMatrix, bf16_to_f32, f32_to_bf16, fp4_e2m1_to_f32, fp8_e4m3_to_f32,
+    ue8m0_to_f32,
 };
 use tensvode_quant_pack::{
     ENGRAM_ROW_BYTES, EngramLockFreeVerifier, SegmentRecord, VerifiedPackageHandle,
@@ -483,7 +483,9 @@ impl Ds41WeightProvider {
     /// Returns true if routed expert `expert_id` on `layer_id` has its weight tensors present
     /// (pruned experts absent from a sealed `TVQPACK` catalog return `false` — `Q02`).
     pub(crate) fn is_routed_expert_present(&self, layer_id: usize, expert_id: usize) -> bool {
-        self.has_tensor(&format!("layers.{layer_id}.ffn.experts.{expert_id}.w1.weight"))
+        self.has_tensor(&format!(
+            "layers.{layer_id}.ffn.experts.{expert_id}.w1.weight"
+        ))
     }
 
     /// Returns true if `layer_id` has Engram projection tensors present in the loaded weights.

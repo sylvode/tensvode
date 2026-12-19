@@ -269,7 +269,10 @@ mod tests {
         // Step 0: only '{' (2) and whitespace (6) are legal; '<eos>' (0) and 'hello' (1) masked.
         let mut logits = vec![99.0_f32, 50.0, 1.0, 40.0, 30.0, 20.0, -5.0];
         dec.mask_logits(&mut logits).unwrap();
-        assert!(!logits[0].is_finite(), "EOS must be masked before completion");
+        assert!(
+            !logits[0].is_finite(),
+            "EOS must be masked before completion"
+        );
         assert!(!logits[1].is_finite(), "non-JSON text must be masked");
         assert!(logits[2].is_finite(), "'{{' must remain legal");
         assert!(!logits[3].is_finite());
@@ -322,8 +325,8 @@ mod tests {
         ] {
             let mut opts = Qwen4GenerateOptions::new(8, 0.0);
             opts.json_schema = Some(bad.to_string());
-            let err = JsonSchemaDecoder::from_options(&opts, &cache, &tok, &[TokenId(0)])
-                .unwrap_err();
+            let err =
+                JsonSchemaDecoder::from_options(&opts, &cache, &tok, &[TokenId(0)]).unwrap_err();
             assert!(
                 matches!(err, CoreError::Config(_)),
                 "malformed schema `{bad}` must fail-closed with Config, got {err:?}"

@@ -1482,7 +1482,10 @@ fn ds41_phase2d_gpu_dspark_bidir_attn_parity_and_realtime_session_o1_rollback() 
         .real_ds41_engine_arc()
         .expect("sealed R3 TVQPACK must expose Arc<Ds41RealEngine>");
 
-    for (label, eng) in [("HF-R0", Arc::clone(&engine)), ("TVQPACK-IH4-R3", r3_engine)] {
+    for (label, eng) in [
+        ("HF-R0", Arc::clone(&engine)),
+        ("TVQPACK-IH4-R3", r3_engine),
+    ] {
         let mut sess_barge = Ds41RealtimeSession::new(Arc::clone(&eng));
         let mut sess_clean = Ds41RealtimeSession::new(Arc::clone(&eng));
 
@@ -1819,7 +1822,8 @@ fn live_official_ds41_22l_nax_and_phase2d_dspark_m5_max_bench() {
     }
     let r1_m6_med = median_f64(&mut r1_m6_t);
     let r1_dedup = engine.verify_dedup_stats();
-    let avg_u_r1 = (r1_dedup.unique_routed_experts as f64) / (r1_dedup.layers_measured.max(1) as f64);
+    let avg_u_r1 =
+        (r1_dedup.unique_routed_experts as f64) / (r1_dedup.layers_measured.max(1) as f64);
 
     // Requantize all cached layers + experts to 128 GiB UMA Resident IH-4 SWAR (1.292 bpw MoE + 4.0 dense)
     // and pre-touch each timed position via O(1) rollback so offline HF->IH4 conversion is excluded

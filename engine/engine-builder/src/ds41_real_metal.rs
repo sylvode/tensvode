@@ -1628,6 +1628,8 @@ mod imp {
     }
 }
 
+#[cfg(feature = "cuda")]
+pub(crate) use imp::weight_buf_cache_id;
 pub(crate) use imp::{
     Ds41DecodePipe, Ds41VerifyPipe, recommended_expert_cache_bytes,
     try_metal_batch_bidir_attn_wo_ab, try_metal_batch_gemm, try_metal_batch_gemm_group,
@@ -1635,6 +1637,4 @@ pub(crate) use imp::{
     try_metal_resident_gemv, try_metal_resident_gemv_pair, try_metal_resident_moe_fused,
     try_metal_resident_qkv_fused, try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
 };
-#[cfg(feature = "cuda")]
-pub(crate) use imp::weight_buf_cache_id;
 pub use imp::{Ds41WeightBuf, metal4_nax_active};

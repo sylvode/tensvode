@@ -25,9 +25,7 @@ use tensvode_server_ws::{BinaryTcpClient, WsClientStream, WsMessage};
 use super::super::continuous_batch::{
     CONTEXT_BASELINE_TOKENS_1M, ContinuousBatchConfig, ContinuousBatchScheduler,
 };
-use super::super::{
-    BackendGenerateOutput, ServeBackend, ServerState, ext, serve_on_listener,
-};
+use super::super::{BackendGenerateOutput, ServeBackend, ServerState, ext, serve_on_listener};
 
 #[derive(Clone, Debug)]
 struct CapturedBackendCall {
@@ -101,74 +99,76 @@ fn phase0_gemma4_tv_tcp_bidirectional_dual_prefix_and_barge_in_rollback() {
     let cancelled_observed = Arc::new(AtomicBool::new(false));
     let cancel_obs_c = Arc::clone(&cancelled_observed);
 
-    let backend = ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
-        cap_c.lock().unwrap().push(CapturedBackendCall {
-            prompt: prompt.to_string(),
-            shared_prefix_hint: opts.shared_prefix_hint.clone(),
-            cache_context_digest: opts.cache_context_digest.clone(),
-            temperature: opts.temperature,
-            max_tokens: opts.max_tokens,
-            stop_sequences: opts.stop_sequences.clone(),
-        });
+    let backend =
+        ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
+            cap_c.lock().unwrap().push(CapturedBackendCall {
+                prompt: prompt.to_string(),
+                shared_prefix_hint: opts.shared_prefix_hint.clone(),
+                cache_context_digest: opts.cache_context_digest.clone(),
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+                stop_sequences: opts.stop_sequences.clone(),
+            });
 
-        let is_barge_turn = prompt.contains("BARGE_TURN_LONG") && !prompt.contains("AFTER_BARGE");
-        if is_barge_turn {
-            let pieces = ["Alpha ", "Beta ", "Gamma ", "Delta ", "Epsilon "];
-            let mut emitted = String::new();
-            for piece in pieces {
-                if opts.is_cancelled() {
-                    cancel_obs_c.store(true, Ordering::Release);
-                    return Err(CoreError::Cancelled("mock gemma4 barge-in cancelled"));
-                }
-                if let Some(cb) = on_delta.as_deref_mut() {
-                    cb(piece)?;
-                }
-                emitted.push_str(piece);
-                // Give client a deterministic window after delta #2/#3 to trigger barge-in.
-                let wait_until = Instant::now() + Duration::from_millis(35);
-                while Instant::now() < wait_until {
+            let is_barge_turn =
+                prompt.contains("BARGE_TURN_LONG") && !prompt.contains("AFTER_BARGE");
+            if is_barge_turn {
+                let pieces = ["Alpha ", "Beta ", "Gamma ", "Delta ", "Epsilon "];
+                let mut emitted = String::new();
+                for piece in pieces {
                     if opts.is_cancelled() {
                         cancel_obs_c.store(true, Ordering::Release);
                         return Err(CoreError::Cancelled("mock gemma4 barge-in cancelled"));
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        cb(piece)?;
+                    }
+                    emitted.push_str(piece);
+                    // Give client a deterministic window after delta #2/#3 to trigger barge-in.
+                    let wait_until = Instant::now() + Duration::from_millis(35);
+                    while Instant::now() < wait_until {
+                        if opts.is_cancelled() {
+                            cancel_obs_c.store(true, Ordering::Release);
+                            return Err(CoreError::Cancelled("mock gemma4 barge-in cancelled"));
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
                 }
+                return Ok(BackendGenerateOutput {
+                    text: emitted,
+                    prompt_tokens: 24,
+                    completion_tokens: 5,
+                    restored_prefix: 12,
+                    finish_reason: "stop",
+                    ttft_ms: 1.0,
+                    itl_ms: 0.5,
+                    decode_tok_s: 200.0,
+                });
             }
-            return Ok(BackendGenerateOutput {
-                text: emitted,
-                prompt_tokens: 24,
-                completion_tokens: 5,
+
+            let reply = if prompt.contains("zh->en") {
+                if prompt.contains("AFTER_BARGE") {
+                    "Translated after exact rollback"
+                } else {
+                    "Hello world"
+                }
+            } else {
+                "你好世界"
+            };
+            if let Some(cb) = on_delta.as_deref_mut() {
+                cb(reply)?;
+            }
+            Ok(BackendGenerateOutput {
+                text: reply.to_string(),
+                prompt_tokens: 20,
+                completion_tokens: 2,
                 restored_prefix: 12,
                 finish_reason: "stop",
                 ttft_ms: 1.0,
                 itl_ms: 0.5,
                 decode_tok_s: 200.0,
-            });
-        }
-
-        let reply = if prompt.contains("zh->en") {
-            if prompt.contains("AFTER_BARGE") {
-                "Translated after exact rollback"
-            } else {
-                "Hello world"
-            }
-        } else {
-            "你好世界"
-        };
-        if let Some(cb) = on_delta.as_deref_mut() {
-            cb(reply)?;
-        }
-        Ok(BackendGenerateOutput {
-            text: reply.to_string(),
-            prompt_tokens: 20,
-            completion_tokens: 2,
-            restored_prefix: 12,
-            finish_reason: "stop",
-            ttft_ms: 1.0,
-            itl_ms: 0.5,
-            decode_tok_s: 200.0,
-        })
-    }));
+            })
+        }));
 
     let state = make_realtime_server_state("gemma-4-E4B-it", backend, 8);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -349,7 +349,8 @@ fn phase0_gemma4_tv_tcp_bidirectional_dual_prefix_and_barge_in_rollback() {
     assert_eq!(out_after, "Translated after exact rollback");
 
     // Cleanly close both binary TCP sessions.
-    let close_f = WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 6, now_us(), "").unwrap();
+    let close_f =
+        WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 6, now_us(), "").unwrap();
     cli_zh2en.send_frame(&close_f).unwrap();
     cli_en2zh.send_frame(&close_f).unwrap();
     let _ = cli_zh2en.recv_frame();
@@ -357,7 +358,12 @@ fn phase0_gemma4_tv_tcp_bidirectional_dual_prefix_and_barge_in_rollback() {
     srv.join().unwrap();
 
     let calls = captured.lock().unwrap();
-    assert_eq!(calls.len(), 4, "expected 4 backend invocations, got {}", calls.len());
+    assert_eq!(
+        calls.len(),
+        4,
+        "expected 4 backend invocations, got {}",
+        calls.len()
+    );
 
     // Verify Gemma 4 canonical chat template, enable_thinking=false (no <|think|>), and stop markers.
     let zh_call = calls
@@ -368,7 +374,9 @@ fn phase0_gemma4_tv_tcp_bidirectional_dual_prefix_and_barge_in_rollback() {
         .iter()
         .find(|c| c.prompt.contains("en->zh") && c.prompt.contains("Hello world"))
         .unwrap();
-    assert!(zh_call.prompt.starts_with("<|turn>system\nSimultaneous interpreter zh->en. Output only English.<turn|>\n"));
+    assert!(zh_call.prompt.starts_with(
+        "<|turn>system\nSimultaneous interpreter zh->en. Output only English.<turn|>\n"
+    ));
     assert!(!zh_call.prompt.contains("<|think|>"));
     assert!(zh_call.stop_sequences.iter().any(|s| s == "<turn|>"));
     assert!(zh_call.stop_sequences.iter().any(|s| s == "###"));
@@ -390,9 +398,14 @@ fn phase0_gemma4_tv_tcp_bidirectional_dual_prefix_and_barge_in_rollback() {
     );
 
     // Verify Turn 3 rendered prompt has exact multi-turn history + exact 2-delta truncated Turn 2!
-    let after_barge_call = calls.iter().find(|c| c.prompt.contains("AFTER_BARGE")).unwrap();
+    let after_barge_call = calls
+        .iter()
+        .find(|c| c.prompt.contains("AFTER_BARGE"))
+        .unwrap();
     assert!(
-        after_barge_call.prompt.contains("<|turn>model\nHello world<turn|>\n"),
+        after_barge_call
+            .prompt
+            .contains("<|turn>model\nHello world<turn|>\n"),
         "Turn 1 history missing: {}",
         after_barge_call.prompt
     );
@@ -419,46 +432,47 @@ fn phase0_qwen35_ws_realtime_enable_thinking_false_bidirectional_and_truncate() 
     let captured: Arc<Mutex<Vec<CapturedBackendCall>>> = Arc::new(Mutex::new(Vec::new()));
     let cap_c = Arc::clone(&captured);
 
-    let backend = ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
-        cap_c.lock().unwrap().push(CapturedBackendCall {
-            prompt: prompt.to_string(),
-            shared_prefix_hint: opts.shared_prefix_hint.clone(),
-            cache_context_digest: opts.cache_context_digest.clone(),
-            temperature: opts.temperature,
-            max_tokens: opts.max_tokens,
-            stop_sequences: opts.stop_sequences.clone(),
-        });
+    let backend =
+        ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
+            cap_c.lock().unwrap().push(CapturedBackendCall {
+                prompt: prompt.to_string(),
+                shared_prefix_hint: opts.shared_prefix_hint.clone(),
+                cache_context_digest: opts.cache_context_digest.clone(),
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+                stop_sequences: opts.stop_sequences.clone(),
+            });
 
-        if prompt.contains("STREAM_FOR_TRUNCATE") && !prompt.contains("POST_TRUNCATE") {
-            for piece in ["One ", "Two ", "Three ", "Four "] {
-                if opts.is_cancelled() {
-                    return Err(CoreError::Cancelled("ws truncate cancelled"));
-                }
-                if let Some(cb) = on_delta.as_deref_mut() {
-                    cb(piece)?;
-                }
-                let wait_until = Instant::now() + Duration::from_millis(35);
-                while Instant::now() < wait_until {
+            if prompt.contains("STREAM_FOR_TRUNCATE") && !prompt.contains("POST_TRUNCATE") {
+                for piece in ["One ", "Two ", "Three ", "Four "] {
                     if opts.is_cancelled() {
                         return Err(CoreError::Cancelled("ws truncate cancelled"));
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    if let Some(cb) = on_delta.as_deref_mut() {
+                        cb(piece)?;
+                    }
+                    let wait_until = Instant::now() + Duration::from_millis(35);
+                    while Instant::now() < wait_until {
+                        if opts.is_cancelled() {
+                            return Err(CoreError::Cancelled("ws truncate cancelled"));
+                        }
+                        thread::sleep(Duration::from_millis(2));
+                    }
                 }
+            } else if let Some(cb) = on_delta.as_deref_mut() {
+                cb("OK")?;
             }
-        } else if let Some(cb) = on_delta.as_deref_mut() {
-            cb("OK")?;
-        }
-        Ok(BackendGenerateOutput {
-            text: "OK".to_string(),
-            prompt_tokens: 18,
-            completion_tokens: 1,
-            restored_prefix: 10,
-            finish_reason: "stop",
-            ttft_ms: 1.0,
-            itl_ms: 0.5,
-            decode_tok_s: 200.0,
-        })
-    }));
+            Ok(BackendGenerateOutput {
+                text: "OK".to_string(),
+                prompt_tokens: 18,
+                completion_tokens: 1,
+                restored_prefix: 10,
+                finish_reason: "stop",
+                ttft_ms: 1.0,
+                itl_ms: 0.5,
+                decode_tok_s: 200.0,
+            })
+        }));
 
     let state = make_realtime_server_state("Qwen3.5-4B-Q4_K_M", backend, 8);
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -599,8 +613,16 @@ fn phase0_qwen35_ws_realtime_enable_thinking_false_bidirectional_and_truncate() 
     assert_eq!(calls.len(), 4);
 
     // Turn 1: Qwen ChatML + explicit `<think>\n</think>\n` suppression + session defaults
-    assert!(calls[0].prompt.starts_with("<|im_start|>system\nTranslate English to Chinese concisely.<|im_end|>\n"));
-    assert!(calls[0].prompt.ends_with("<|im_start|>assistant\n<think>\n</think>\n"));
+    assert!(
+        calls[0]
+            .prompt
+            .starts_with("<|im_start|>system\nTranslate English to Chinese concisely.<|im_end|>\n")
+    );
+    assert!(
+        calls[0]
+            .prompt
+            .ends_with("<|im_start|>assistant\n<think>\n</think>\n")
+    );
     assert!((calls[0].temperature - 0.1).abs() < 1e-5);
     assert_eq!(calls[0].max_tokens, 48);
     assert!(calls[0].stop_sequences.iter().any(|s| s == "<END>"));
@@ -613,7 +635,11 @@ fn phase0_qwen35_ws_realtime_enable_thinking_false_bidirectional_and_truncate() 
     assert_eq!(calls[1].max_tokens, 16);
     assert!((calls[1].temperature - 0.0).abs() < 1e-6);
     assert_eq!(calls[0].cache_context_digest, calls[1].cache_context_digest);
-    assert!(calls[1].prompt.contains("<|im_start|>assistant\nOK<|im_end|>\n"));
+    assert!(
+        calls[1]
+            .prompt
+            .contains("<|im_start|>assistant\nOK<|im_end|>\n")
+    );
 
     // Turn 4: after truncate (`audio_end_ms=40` -> kept ONLY `"One "`, NOT `"Two "`) + new `zh->en` digest!
     assert_ne!(
@@ -626,7 +652,11 @@ fn phase0_qwen35_ws_realtime_enable_thinking_false_bidirectional_and_truncate() 
         calls[3].prompt
     );
     assert!(!calls[3].prompt.contains("Two "));
-    assert!(calls[3].prompt.ends_with("<|im_start|>assistant\n<think>\n</think>\n"));
+    assert!(
+        calls[3]
+            .prompt
+            .ends_with("<|im_start|>assistant\n<think>\n</think>\n")
+    );
     // Session default max_tokens=48 & temperature=0.1 remained intact after Turn 2's per-turn override!
     assert_eq!(calls[3].max_tokens, 48);
     assert!((calls[3].temperature - 0.1).abs() < 1e-5);
@@ -642,8 +672,14 @@ fn phase0_inkling2_and_ds41_incremental_chat_template_and_bare_compat() {
     use super::{format_ds41_realtime_turn_chunk, format_inkling2_realtime_turn_chunk};
 
     // 1. Inkling2 bare continuation (no system_prompt / enable_thinking) preserves raw prompt verbatim (DIY13 compat)
-    let (raw_ink, mode_ink, stops_ink) =
-        format_inkling2_realtime_turn_chunk("Count from one to ten:", None, None, false, false, None);
+    let (raw_ink, mode_ink, stops_ink) = format_inkling2_realtime_turn_chunk(
+        "Count from one to ten:",
+        None,
+        None,
+        false,
+        false,
+        None,
+    );
     assert_eq!(raw_ink, "Count from one to ten:");
     assert!(!mode_ink);
     assert!(stops_ink.is_empty());
@@ -765,40 +801,41 @@ fn phase0_inkling2_tv_tcp_multiturn_chat_and_translation_with_system_prompt() {
     let captured = Arc::new(Mutex::new(Vec::<CapturedBackendCall>::new()));
     let cap_cl = Arc::clone(&captured);
 
-    let backend = ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
-        cap_cl.lock().unwrap().push(CapturedBackendCall {
-            prompt: prompt.to_string(),
-            shared_prefix_hint: opts.shared_prefix_hint.clone(),
-            cache_context_digest: opts.cache_context_digest.clone(),
-            temperature: opts.temperature,
-            max_tokens: opts.max_tokens,
-            stop_sequences: opts.stop_sequences.clone(),
-        });
-        let reply = if prompt.contains("把它翻成更正式的英文") {
-            "Greetings; the weather is quite pleasant today."
-        } else if prompt.contains("你好，今天天气很好") {
-            "Hello, the weather is nice today."
-        } else {
-            "OK"
-        };
-        if let Some(cb) = on_delta.as_deref_mut() {
-            cb(reply)?;
-        }
-        Ok(BackendGenerateOutput {
-            text: reply.to_string(),
-            prompt_tokens: prompt.len() / 4 + 1,
-            completion_tokens: 8,
-            finish_reason: "stop",
-            restored_prefix: if prompt.contains("Hello, the weather is nice today.") {
-                12
+    let backend =
+        ServeBackend::MockStreaming(Box::new(move |prompt, opts, _domain, mut on_delta| {
+            cap_cl.lock().unwrap().push(CapturedBackendCall {
+                prompt: prompt.to_string(),
+                shared_prefix_hint: opts.shared_prefix_hint.clone(),
+                cache_context_digest: opts.cache_context_digest.clone(),
+                temperature: opts.temperature,
+                max_tokens: opts.max_tokens,
+                stop_sequences: opts.stop_sequences.clone(),
+            });
+            let reply = if prompt.contains("把它翻成更正式的英文") {
+                "Greetings; the weather is quite pleasant today."
+            } else if prompt.contains("你好，今天天气很好") {
+                "Hello, the weather is nice today."
             } else {
-                0
-            },
-            ttft_ms: 1.0,
-            itl_ms: 0.5,
-            decode_tok_s: 200.0,
-        })
-    }));
+                "OK"
+            };
+            if let Some(cb) = on_delta.as_deref_mut() {
+                cb(reply)?;
+            }
+            Ok(BackendGenerateOutput {
+                text: reply.to_string(),
+                prompt_tokens: prompt.len() / 4 + 1,
+                completion_tokens: 8,
+                finish_reason: "stop",
+                restored_prefix: if prompt.contains("Hello, the weather is nice today.") {
+                    12
+                } else {
+                    0
+                },
+                ttft_ms: 1.0,
+                itl_ms: 0.5,
+                decode_tok_s: 200.0,
+            })
+        }));
 
     let state = make_realtime_server_state("inkling2-mini", backend, 4);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -818,7 +855,17 @@ fn phase0_inkling2_tv_tcp_multiturn_chat_and_translation_with_system_prompt() {
     })
     .to_string();
     client
-        .send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), init_payload).unwrap())
+        .send_frame(
+            &WireFrame::text(
+                FrameKind::SessionInit,
+                0,
+                TRACK_CONTROL,
+                1,
+                now_us(),
+                init_payload,
+            )
+            .unwrap(),
+        )
         .unwrap();
     let ready = client.recv_frame().unwrap();
     assert_eq!(ready.header.kind, FrameKind::SessionReady);
@@ -876,19 +923,29 @@ fn phase0_inkling2_tv_tcp_multiturn_chat_and_translation_with_system_prompt() {
     assert_eq!(out2, "Greetings; the weather is quite pleasant today.");
 
     client
-        .send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 4, now_us(), "{}").unwrap())
+        .send_frame(
+            &WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 4, now_us(), "{}").unwrap(),
+        )
         .unwrap();
     drop(client);
     srv.join().unwrap();
 
     let calls = captured.lock().unwrap();
     assert_eq!(calls.len(), 2);
-    assert!(calls[0].prompt.contains("You are a bilingual translator. Translate Chinese to English."));
+    assert!(
+        calls[0]
+            .prompt
+            .contains("You are a bilingual translator. Translate Chinese to English.")
+    );
     assert!((calls[0].temperature - 0.15).abs() < 1e-5);
     assert_eq!(calls[0].max_tokens, 64);
     assert!(calls[0].stop_sequences.iter().any(|s| s == "</tr"));
     // Turn 2 preserves Turn 1 history + system prompt cleanly
-    assert!(calls[1].prompt.contains("Hello, the weather is nice today."));
+    assert!(
+        calls[1]
+            .prompt
+            .contains("Hello, the weather is nice today.")
+    );
     assert!(calls[1].prompt.contains("把它翻成更正式的英文"));
 }
 
@@ -941,10 +998,11 @@ fn ds41_realtime_stop_window_handles_russian_and_chinese_multibyte_without_panic
 
 #[test]
 fn inkling2_realtime_turn1_matches_http_chat_completions_byte_for_byte_for_l1_prefix_reuse() {
-    use super::format_inkling2_realtime_turn_chunk;
     use super::super::{ChatMessage, ext};
+    use super::format_inkling2_realtime_turn_chunk;
 
-    let sys_with_ws = "You are a simultaneous English-to-Chinese translator.\nRules:\n1. Output ONLY Chinese.\n";
+    let sys_with_ws =
+        "You are a simultaneous English-to-Chinese translator.\nRules:\n1. Output ONLY Chinese.\n";
     let user_msg = "Good morning, let's start the meeting.";
 
     let http_prompt = ext::render_inkling2_chat_prompt_with_tools(

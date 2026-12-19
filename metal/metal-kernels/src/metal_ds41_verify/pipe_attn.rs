@@ -6,17 +6,11 @@ use std::sync::MutexGuard;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-use super::super::{
-    DS41_VERIFY_MAX_BATCH, Ds41DedupRoutingBatch, Ds41VerifyLayerAttnArgs,
-};
-use crate::metal_gpu_exec::imp::{
-    MtlSize, check_command_buffer_status,
-};
+use super::super::{DS41_VERIFY_MAX_BATCH, Ds41DedupRoutingBatch, Ds41VerifyLayerAttnArgs};
+use crate::metal_gpu_exec::imp::{MtlSize, check_command_buffer_status};
 
 use super::encode_kernels::*;
 use super::metal_runtime::*;
@@ -542,8 +536,7 @@ impl Ds41MetalVerifyPipe {
                 true,
             );
 
-            let pso_rms: &AnyObject =
-                &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
+            let pso_rms: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_rmsnorm).cast::<AnyObject>());
             let qn_obj: &AnyObject =
                 &*(core::ptr::from_ref(args.q_norm.mtl_buf()).cast::<AnyObject>());
             let mid_obj: &AnyObject = &*(core::ptr::from_ref(mid_buf).cast::<AnyObject>());
@@ -570,9 +563,7 @@ impl Ds41MetalVerifyPipe {
             ];
 
             let x_b = if args.wq_b.needs_fp8_act_quant() {
-                encode_batch_act_quant(
-                    enc, rt, mid_buf, 0, mid_q_buf, 0, q_rank, q_rank, m_tok,
-                );
+                encode_batch_act_quant(enc, rt, mid_buf, 0, mid_q_buf, 0, q_rank, q_rank, m_tok);
                 mid_q_buf
             } else {
                 mid_buf
@@ -612,12 +603,10 @@ impl Ds41MetalVerifyPipe {
                 threadsPerThreadgroup: MtlSize { width: 32, height: 1, depth: 1 }
             ];
 
-            let kv_raw_obj: &AnyObject =
-                &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
+            let kv_raw_obj: &AnyObject = &*(core::ptr::from_ref(kv_raw_buf).cast::<AnyObject>());
             let kvn_obj: &AnyObject =
                 &*(core::ptr::from_ref(args.kv_norm.mtl_buf()).cast::<AnyObject>());
-            let new_kv_obj: &AnyObject =
-                &*(core::ptr::from_ref(new_kv_buf).cast::<AnyObject>());
+            let new_kv_obj: &AnyObject = &*(core::ptr::from_ref(new_kv_buf).cast::<AnyObject>());
             let kvw_p = Ds41BatchKvWriteParams {
                 head_dim: args.head_dim as u32,
                 half_rd: args.half_rd as u32,
@@ -754,8 +743,7 @@ impl Ds41MetalVerifyPipe {
                 mid_buf
             };
             encode_batch_linear(
-                enc, rt, args.wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tok, full_mask,
-                true,
+                enc, rt, args.wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tok, full_mask, true,
             );
 
             // 7. `hc_post_comb_bf16(h4_cur, y_buf, attn_c -> h4_next)`.
@@ -870,8 +858,7 @@ impl Ds41MetalVerifyPipe {
                 &*(core::ptr::from_ref(args.gate_bias.mtl_buf()).cast::<AnyObject>());
             let u_cnt_obj: &AnyObject = &*(core::ptr::from_ref(u_cnt_buf).cast::<AnyObject>());
             let u_eid_obj: &AnyObject = &*(core::ptr::from_ref(u_eid_buf).cast::<AnyObject>());
-            let u_mask_obj: &AnyObject =
-                &*(core::ptr::from_ref(u_mask_buf).cast::<AnyObject>());
+            let u_mask_obj: &AnyObject = &*(core::ptr::from_ref(u_mask_buf).cast::<AnyObject>());
             let u_w_obj: &AnyObject = &*(core::ptr::from_ref(u_w_buf).cast::<AnyObject>());
             let gd_p = Ds41BatchGateDedupParams {
                 n_experts: args.n_experts as u32,
@@ -886,8 +873,7 @@ impl Ds41MetalVerifyPipe {
             let pso_gd: &AnyObject =
                 &*(core::ptr::from_ref(&*rt.pso_gate_dedup).cast::<AnyObject>());
             let _: () = msg_send![enc, setComputePipelineState: pso_gd];
-            let _: () =
-                msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![enc, setBuffer: gate_raw_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc, setBuffer: gbias_obj, offset: 0usize, atIndex: 1usize];
             let _: () = msg_send![enc, setBuffer: u_cnt_obj, offset: 0usize, atIndex: 2usize];
             let _: () = msg_send![enc, setBuffer: u_eid_obj, offset: 0usize, atIndex: 3usize];
@@ -955,5 +941,4 @@ impl Ds41MetalVerifyPipe {
             unique_weights,
         })
     }
-
 }

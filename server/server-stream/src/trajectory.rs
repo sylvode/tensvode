@@ -69,7 +69,10 @@ pub fn validate_non_holdout_path(path: &Path) -> CoreResult<()> {
     }
     for comp in path.components() {
         if let Component::Normal(os) = comp
-            && os.to_string_lossy().to_ascii_lowercase().contains("holdout")
+            && os
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("holdout")
             && os.to_string_lossy().to_ascii_lowercase().contains("sealed")
         {
             return Err(CoreError::ArtifactVerify(
@@ -88,14 +91,12 @@ pub fn redact_sensitive_text(input: &str) -> String {
     while let Some(begin) = s.find("-----BEGIN ") {
         if let Some(end_rel) = s[begin..].find("-----END ") {
             let end_start = begin + end_rel;
-            let end_finish = s[end_start..]
-                .find("-----")
-                .map_or(s.len(), |off| {
-                    let after_first = end_start + off + 5;
-                    s[after_first..]
-                        .find("-----")
-                        .map_or(s.len(), |off2| after_first + off2 + 5)
-                });
+            let end_finish = s[end_start..].find("-----").map_or(s.len(), |off| {
+                let after_first = end_start + off + 5;
+                s[after_first..]
+                    .find("-----")
+                    .map_or(s.len(), |off2| after_first + off2 + 5)
+            });
             s.replace_range(begin..end_finish, "[REDACTED_PEM_KEY]");
         } else {
             s.replace_range(begin.., "[REDACTED_PEM_KEY]");
@@ -275,9 +276,9 @@ impl RealtimeTrajectoryTap {
     pub fn flush_and_close(mut self) -> CoreResult<TrajectoryDatasetManifest> {
         let _ = self.tx.send(TapCommand::FlushAndStop);
         if let Some(handle) = self.worker.take() {
-            handle.join().map_err(|_| {
-                CoreError::IoError("trajectory writer thread panicked".to_string())
-            })?
+            handle
+                .join()
+                .map_err(|_| CoreError::IoError("trajectory writer thread panicked".to_string()))?
         } else {
             Err(CoreError::IoError(
                 "trajectory tap already closed".to_string(),
@@ -322,10 +323,7 @@ mod tests {
         let err = validate_non_holdout_path(&holdout).unwrap_err();
         assert_eq!(err.cli_exit_code(), 32);
 
-        let dir = std::env::temp_dir().join(format!(
-            "tv_rt22_traj_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("tv_rt22_traj_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let out_file = dir.join("traj.jsonl");
         let cfg = TrajectoryTapConfig::with_path(out_file.clone(), false);

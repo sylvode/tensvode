@@ -1105,7 +1105,8 @@ pub(crate) fn dispatch_extended_op(
                     "refusal_basis length not divisible by cols",
                 ));
             }
-            let refusal_basis: Vec<Vec<f32>> = r_flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
+            let refusal_basis: Vec<Vec<f32>> =
+                r_flat.chunks_exact(cols).map(<[f32]>::to_vec).collect();
             let protected_basis: Vec<Vec<f32>> = call
                 .inputs_f32
                 .get(2)
@@ -1117,10 +1118,20 @@ pub(crate) fn dispatch_extended_op(
             } else {
                 LoopSafetyMode::FullProjection
             };
-            let target_name = call.shape.attrs.get_str("target_name").unwrap_or("residual.write");
+            let target_name = call
+                .shape
+                .attrs
+                .get_str("target_name")
+                .unwrap_or("residual.write");
             let spec = OrthoProjectSpec::new(refusal_basis, protected_basis, safety);
             let res = apply_residual_ortho_project(target_name, w, rows, cols, &spec, cancel)?;
-            write_f32_checked(&mut call.outputs_f32, 0, &res.projected_weights, id.as_str(), stats)?;
+            write_f32_checked(
+                &mut call.outputs_f32,
+                0,
+                &res.projected_weights,
+                id.as_str(),
+                stats,
+            )?;
             stats.bytes_read = (w.len() * 4) as u64;
             stats.elements_processed = w.len() as u64;
         }
@@ -1134,11 +1145,7 @@ pub(crate) fn dispatch_extended_op(
             }
             let mut hidden = call.inputs_f32[0].to_vec();
             let steer_vec = call.inputs_f32[1];
-            let v_truth = call
-                .shape
-                .attrs
-                .get_f64("v_truthfulness")
-                .unwrap_or(1.0) as f32;
+            let v_truth = call.shape.attrs.get_f64("v_truthfulness").unwrap_or(1.0) as f32;
             let threshold = call.shape.attrs.get_f64("threshold").unwrap_or(0.65) as f32;
             let beta_max = call.shape.attrs.get_f64("beta_max").unwrap_or(0.25) as f32;
             let cfg = EvidenceSteerConfig {
@@ -1166,12 +1173,28 @@ pub(crate) fn dispatch_extended_op(
                 .get_u64("cols")
                 .map(|v| v as usize)
                 .unwrap_or_else(|| w.len() / rows.max(1));
-            let block_size = call.shape.attrs.get_u64("block_size").unwrap_or(cols as u64) as usize;
+            let block_size = call
+                .shape
+                .attrs
+                .get_u64("block_size")
+                .unwrap_or(cols as u64) as usize;
             let bits = call.shape.attrs.get_u64("bits").unwrap_or(4) as u8;
-            let group_size = call.shape.attrs.get_u64("group_size").unwrap_or(block_size as u64) as usize;
+            let group_size = call
+                .shape
+                .attrs
+                .get_u64("group_size")
+                .unwrap_or(block_size as u64) as usize;
             let steps = call.shape.attrs.get_u64("steps").unwrap_or(4) as usize;
-            let fit = fit_cayley_rotation(w, rows, cols, block_size, bits, group_size, steps, 0.3, cancel)?;
-            write_f32_checked(&mut call.outputs_f32, 0, &fit.spec.rotation_r, id.as_str(), stats)?;
+            let fit = fit_cayley_rotation(
+                w, rows, cols, block_size, bits, group_size, steps, 0.3, cancel,
+            )?;
+            write_f32_checked(
+                &mut call.outputs_f32,
+                0,
+                &fit.spec.rotation_r,
+                id.as_str(),
+                stats,
+            )?;
             stats.bytes_read = (w.len() * 4) as u64;
             stats.elements_processed = fit.spec.rotation_r.len() as u64;
         }

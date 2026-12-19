@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_server_core::RealtimeServeConfig;
 use tensvode_engine_sdk::{
     Ds41RealConfig, Ds41RealEngine, Gemma4GgufEngine, Inkling2GgufEngine, ModelIdentityReceipt,
     Qwen4ExpGgufEngine, TvqPackRuntimeEngine, compute_model_identity_receipt,
@@ -13,6 +12,7 @@ use tensvode_engine_sdk::{
     is_inkling2_loop_gguf, is_qwen4exp_gguf, is_tvqpack_dir, load_hf_engine_with_any_lora,
     load_local_model_engine,
 };
+use tensvode_server_core::RealtimeServeConfig;
 
 use super::{ServeAccessMode, ServeBackend, ServePdOptions, ServerState, write_json_string};
 

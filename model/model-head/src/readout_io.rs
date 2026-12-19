@@ -14,9 +14,7 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1, sha256_hex};
 
 use crate::compose_heads::JevCandidateScoringHead;
-use crate::jev_mor::{
-    JEV_DOMAIN_OBJECTIVE_NAMES, JevMoRDecisionHead, TV_COMPOSE_JEV_SCHEMA_V2,
-};
+use crate::jev_mor::{JEV_DOMAIN_OBJECTIVE_NAMES, JevMoRDecisionHead, TV_COMPOSE_JEV_SCHEMA_V2};
 
 pub const READOUT_SAFETENSORS_FILE: &str = "readout.safetensors";
 pub const DECISION_CONFIG_FILE: &str = "decision_config.json";
@@ -87,10 +85,7 @@ pub fn encode_f32_safetensors(tensors: &[HeadTensorEntry]) -> CoreResult<Vec<u8>
         );
         meta.insert(
             "data_offsets".to_string(),
-            DocValue::Array(vec![
-                DocValue::Int(start as i64),
-                DocValue::Int(end as i64),
-            ]),
+            DocValue::Array(vec![DocValue::Int(start as i64), DocValue::Int(end as i64)]),
         );
         header_entries.insert(t.name.clone(), DocValue::Table(meta));
     }
@@ -136,30 +131,27 @@ pub fn decode_safetensors_to_f32(raw: &[u8]) -> CoreResult<Vec<HeadTensorEntry>>
         if name == "__metadata__" {
             continue;
         }
-        let dtype = val
-            .get("dtype")
-            .and_then(DocValue::as_str)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors entry missing dtype",
-            ))?;
-        let shape_arr = val
-            .get("shape")
-            .and_then(DocValue::as_array)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors entry missing shape",
-            ))?;
+        let dtype =
+            val.get("dtype")
+                .and_then(DocValue::as_str)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors entry missing dtype",
+                ))?;
+        let shape_arr =
+            val.get("shape")
+                .and_then(DocValue::as_array)
+                .ok_or(CoreError::ArtifactCorrupted(
+                    "SafeTensors entry missing shape",
+                ))?;
         let mut shape = Vec::with_capacity(shape_arr.len());
         for d in shape_arr {
             shape.push(d.as_usize().ok_or(CoreError::ArtifactCorrupted(
                 "SafeTensors shape dimension must be non-negative int",
             ))?);
         }
-        let offsets = val
-            .get("data_offsets")
-            .and_then(DocValue::as_array)
-            .ok_or(CoreError::ArtifactCorrupted(
-                "SafeTensors entry missing data_offsets",
-            ))?;
+        let offsets = val.get("data_offsets").and_then(DocValue::as_array).ok_or(
+            CoreError::ArtifactCorrupted("SafeTensors entry missing data_offsets"),
+        )?;
         if offsets.len() != 2 {
             return Err(CoreError::ArtifactCorrupted(
                 "SafeTensors data_offsets must have 2 elements",
@@ -316,7 +308,10 @@ pub fn export_head_bundle_to_readout_dir(
         "calibration_temp".to_string(),
         DocValue::Float(f64::from(bundle.calibration_temp)),
     );
-    cfg.insert("gate_temp".to_string(), DocValue::Float(f64::from(gate_temp)));
+    cfg.insert(
+        "gate_temp".to_string(),
+        DocValue::Float(f64::from(gate_temp)),
+    );
     cfg.insert(
         "act_min_confidence".to_string(),
         DocValue::Float(f64::from(act_min_conf)),
@@ -447,7 +442,11 @@ pub fn import_readout_dir_to_head_bundle(dir: &Path) -> CoreResult<(HeadBundle, 
         base_content_sha256: get_str("base_content_sha256", &"0".repeat(64)),
         graph_semantic_digest: get_str("graph_semantic_digest", &"0".repeat(64)),
         observer_spec_digest: get_str("observer_spec_digest", &"0".repeat(64)),
-        candidate_codec_version: if schema == TV_COMPOSE_JEV_SCHEMA_V2 { 2 } else { 1 },
+        candidate_codec_version: if schema == TV_COMPOSE_JEV_SCHEMA_V2 {
+            2
+        } else {
+            1
+        },
         calibration_temp,
         provenance: get_str("provenance", "readout.safetensors"),
         tensors,
@@ -502,7 +501,10 @@ mod tests {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        std::env::temp_dir().join(format!("tv_readout_io_{tag}_{}_{nanos}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "tv_readout_io_{tag}_{}_{nanos}",
+            std::process::id()
+        ))
     }
 
     #[test]
@@ -547,7 +549,13 @@ mod tests {
         let mut v1 = JevCandidateScoringHead::new_zero_init(4, 2, 1.8);
         v1.proj_hidden = vec![0.1, -0.2, 0.3, 0.4, -0.5, 0.6, -0.7, 0.8];
         v1.bias = vec![0.05, -0.05];
-        let b1 = v1.to_head_bundle("jev-v1-rt", "d".repeat(64), "e".repeat(64), "f".repeat(64), "v1");
+        let b1 = v1.to_head_bundle(
+            "jev-v1-rt",
+            "d".repeat(64),
+            "e".repeat(64),
+            "f".repeat(64),
+            "v1",
+        );
         let dir1 = tmp_dir("v1");
         let _ = export_head_bundle_to_readout_dir(&b1, &dir1).unwrap();
         let (imp_b1, imp_cfg1) = import_readout_dir_to_head_bundle(&dir1).unwrap();

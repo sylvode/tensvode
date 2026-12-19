@@ -5,18 +5,14 @@ use core::ffi::c_void;
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandQueue,
-};
+use objc2_metal::{MTLBuffer, MTLCommandBuffer, MTLCommandQueue};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
 use super::super::{
-    DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch,
-    Ds41ResidentExpertRef, Ds41ResidentLinearRef, Ds41SharedBuffer,
+    DS41_VERIFY_MAX_BATCH, Ds41DedupExpertDispatch, Ds41ResidentExpertRef, Ds41ResidentLinearRef,
+    Ds41SharedBuffer,
 };
-use crate::metal_gpu_exec::imp::{
-    MtlSize, check_command_buffer_status,
-};
+use crate::metal_gpu_exec::imp::{MtlSize, check_command_buffer_status};
 
 use super::encode_kernels::*;
 use super::metal_runtime::*;
@@ -441,8 +437,7 @@ fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
         let enc_ref: &AnyObject = &enc;
 
         let q_out_obj: &AnyObject = &*(core::ptr::from_ref(q_out_buf).cast::<AnyObject>());
-        let wkv_obj: &AnyObject =
-            &*(core::ptr::from_ref(window_kv.mtl_buf()).cast::<AnyObject>());
+        let wkv_obj: &AnyObject = &*(core::ptr::from_ref(window_kv.mtl_buf()).cast::<AnyObject>());
         let new_kv_obj: &AnyObject = &*(core::ptr::from_ref(new_kv_buf).cast::<AnyObject>());
         let cp_obj: &AnyObject = match comp_packed {
             Some(b) => &*(core::ptr::from_ref(b.mtl_buf()).cast::<AnyObject>()),
@@ -453,8 +448,7 @@ fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
             None => &*(core::ptr::from_ref(dummy_buf).cast::<AnyObject>()),
         };
         let ci_obj: &AnyObject = &*(core::ptr::from_ref(comp_idxs_buf).cast::<AnyObject>());
-        let sink_obj: &AnyObject =
-            &*(core::ptr::from_ref(attn_sink.mtl_buf()).cast::<AnyObject>());
+        let sink_obj: &AnyObject = &*(core::ptr::from_ref(attn_sink.mtl_buf()).cast::<AnyObject>());
         let sc_obj: &AnyObject = &*(core::ptr::from_ref(sincos_buf).cast::<AnyObject>());
         let oflat_obj: &AnyObject = &*(core::ptr::from_ref(o_flat_buf).cast::<AnyObject>());
 
@@ -472,8 +466,7 @@ fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
             scale: (head_dim as f32).sqrt().recip(),
             bidir_mode: u32::from(bidir_mode),
         };
-        let pso_sa: &AnyObject =
-            &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
+        let pso_sa: &AnyObject = &*(core::ptr::from_ref(&*rt.pso_sparse_attn).cast::<AnyObject>());
         let _: () = msg_send![enc_ref, setComputePipelineState: pso_sa];
         let _: () = msg_send![enc_ref, setBuffer: q_out_obj, offset: 0usize, atIndex: 0usize];
         let _: () = msg_send![enc_ref, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
@@ -506,8 +499,7 @@ fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
             let pso_kvc: &AnyObject =
                 &*(core::ptr::from_ref(&*rt.pso_kv_commit).cast::<AnyObject>());
             let _: () = msg_send![enc_ref, setComputePipelineState: pso_kvc];
-            let _: () =
-                msg_send![enc_ref, setBuffer: new_kv_obj, offset: 0usize, atIndex: 0usize];
+            let _: () = msg_send![enc_ref, setBuffer: new_kv_obj, offset: 0usize, atIndex: 0usize];
             let _: () = msg_send![enc_ref, setBuffer: wkv_obj, offset: 0usize, atIndex: 1usize];
             let _: () = msg_send![
                 enc_ref,
@@ -555,8 +547,7 @@ fn gpu_ds41_batch_sparse_attn_wo_ab_impl(
             mid_buf
         };
         encode_batch_linear(
-            enc_ref, rt, wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tokens, full_mask,
-            true,
+            enc_ref, rt, wo_b, active_mid, 0, o_mid_len, y_buf, 0, dim, m_tokens, full_mask, true,
         );
         let _: () = msg_send![enc_ref, endEncoding];
     }
@@ -898,4 +889,3 @@ pub fn gpu_ds41_batch_moe_dedup(
     check_command_buffer_status(&cmd_buf)?;
     Ok(unsafe { read_f32(y_buf, m_tokens * dim) })
 }
-

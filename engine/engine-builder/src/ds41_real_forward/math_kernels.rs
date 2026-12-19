@@ -1,18 +1,17 @@
 //! Core DeepSeek-V4.1 math, FP8/FP4 activation quantization, YaRN RoPE, and linear/GEMV helpers.
 
-
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
-    CancelToken, bf16_to_f32, f32_to_bf16, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne, fp4_e2m1_to_f32,
-    fp8_e4m3_to_f32, linear_gemv, ue8m0_to_f32,
+    CancelToken, bf16_to_f32, f32_to_bf16, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne,
+    fp4_e2m1_to_f32, fp8_e4m3_to_f32, linear_gemv, ue8m0_to_f32,
 };
 
 use crate::ds41_real_cuda::{
     try_cuda_batch_gemm, try_cuda_batch_gemm_group, try_cuda_resident_gemv,
 };
 use crate::ds41_real_metal::{
-    DS41_VERIFY_MAX_BATCH, try_metal_batch_gemm,
-    try_metal_batch_gemm_group, try_metal_resident_gemv,
+    DS41_VERIFY_MAX_BATCH, try_metal_batch_gemm, try_metal_batch_gemm_group,
+    try_metal_resident_gemv,
 };
 use crate::ds41_real_weights::Ds41LinearWeight;
 
@@ -817,7 +816,6 @@ pub(super) fn select_candidate_blocks(
     }
     mask
 }
-
 
 pub(crate) fn sample_logits_deterministic(logits: &[f32], temperature: f32, seed: u64) -> u32 {
     if temperature <= 0.0 || logits.is_empty() {

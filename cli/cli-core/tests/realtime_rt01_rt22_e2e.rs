@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use tensvode_cli_core::{execute_tv_cli, map_error_to_exit_code};
-use tensvode_cli_infer::{
-    RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime,
-};
+use tensvode_cli_infer::{RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime};
 use tensvode_core_error::{CoreError, RealtimeErrorCode};
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -155,7 +153,8 @@ fn rt03_rt21_live_tv_serve_health_exposes_realtime_fields_and_lan_rejects_missin
     }
     let mut s = stream.expect("live tv serve failed to start on loopback");
     let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-    let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    let req =
+        format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).unwrap();
     let mut resp = String::new();
     let _ = s.read_to_string(&mut resp);

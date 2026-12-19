@@ -1,8 +1,10 @@
 //! DeepSeek-V4.1 heterogeneous attention, KV compression, and 2-level sparse indexer.
 
-
 use tensvode_core_error::{CoreError, CoreResult};
 
+use super::Ds41RealEngine;
+use super::math_kernels::*;
+use super::session_kv::*;
 use crate::ds41_real_cuda::try_cuda_batch_wo_ab;
 use crate::ds41_real_metal::{
     DS41_VERIFY_MAX_BATCH, Ds41WeightBuf, try_metal_batch_sparse_attn_wo_ab,
@@ -10,12 +12,8 @@ use crate::ds41_real_metal::{
     try_metal_resident_sparse_attn_wo_ab, try_metal_resident_wo_ab,
 };
 use crate::ds41_real_weights::{
-    Ds41CompressorWeights, Ds41IndexerWeights,
-    Ds41LayerFixedWeights, Ds41LinearWeight,
+    Ds41CompressorWeights, Ds41IndexerWeights, Ds41LayerFixedWeights, Ds41LinearWeight,
 };
-use super::math_kernels::*;
-use super::session_kv::*;
-use super::Ds41RealEngine;
 
 impl Ds41RealEngine {
     pub(super) fn forward_attention(

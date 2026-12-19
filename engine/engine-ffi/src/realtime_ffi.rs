@@ -15,9 +15,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use tensvode_core_error::RealtimeErrorCode;
-use tensvode_engine_core::{
-    CheckpointRingLedger, RealtimeModelSession, StreamInputChunk,
-};
+use tensvode_engine_core::{CheckpointRingLedger, RealtimeModelSession, StreamInputChunk};
 use tensvode_engine_sdk::{
     AudioMelConfig, HybridRealtimeModelSession, StreamingAudioMelFrontend, StreamingVideoFrontend,
     VideoFrameMeta, VideoGateOutcome, create_tier0_engine,
@@ -78,10 +76,9 @@ fn get_or_init_realtime_state(handle: TvHandle) -> Result<Arc<Mutex<RealtimeFfiS
         set_last_error("realtime FFI state map mutex poisoned");
         return Err(TV_ERR_POISONED);
     };
-    Ok(Arc::clone(
-        map.entry(handle)
-            .or_insert_with(|| Arc::new(Mutex::new(RealtimeFfiState::new(false, false)))),
-    ))
+    Ok(Arc::clone(map.entry(handle).or_insert_with(|| {
+        Arc::new(Mutex::new(RealtimeFfiState::new(false, false)))
+    })))
 }
 
 fn map_realtime_err(err: &tensvode_core_error::CoreError) -> i32 {

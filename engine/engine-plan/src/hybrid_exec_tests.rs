@@ -1463,7 +1463,10 @@ fn g2_bound_readonly_jev_mor_head_and_gated_writeback_execute_cleanly() {
         params: Vec::new(),
         attrs: BTreeMap::from([
             ("initial_gate_zero".to_string(), "true".to_string()),
-            ("target_site".to_string(), "epilogue.post_mix_norm".to_string()),
+            (
+                "target_site".to_string(),
+                "epilogue.post_mix_norm".to_string(),
+            ),
             ("pass".to_string(), "1".to_string()),
         ]),
     });
@@ -1494,7 +1497,13 @@ fn g2_bound_readonly_jev_mor_head_and_gated_writeback_execute_cleanly() {
         mor.expert_bias[e * 2 + 1] = -2.0;
     }
     let bundle = mor
-        .to_head_bundle("jev-mor-g2", "a".repeat(64), "b".repeat(64), "c".repeat(64), "g2")
+        .to_head_bundle(
+            "jev-mor-g2",
+            "a".repeat(64),
+            "b".repeat(64),
+            "c".repeat(64),
+            "g2",
+        )
         .unwrap();
     let wb = LoopPassAwareWriteback {
         writeback_id: "wb.g2".to_string(),
@@ -1533,12 +1542,21 @@ fn g2_bound_readonly_jev_mor_head_and_gated_writeback_execute_cleanly() {
     };
     let plan = HybridExecutionPlan::compile(&verified, None, &opts, &registry, &bindings).unwrap();
     assert!(plan.skipped_lm_head);
-    let mut exec = HybridCpuExecutor::new(verified, plan, bindings.edited_operators, model, backend);
+    let mut exec =
+        HybridCpuExecutor::new(verified, plan, bindings.edited_operators, model, backend);
     let res = exec.execute_step(&[3, 7]).unwrap();
     assert_eq!(res.lm_head_invocations, 0);
     let probs = res.named_outputs.get("jev_probs").unwrap();
     assert_eq!(probs.len(), 2);
     assert!(probs[0] > 0.95);
-    assert!(res.receipts.iter().any(|r| r.kernel_kind == ExecutionKernelKind::CpuReadOnlyHead));
-    assert!(res.receipts.iter().any(|r| r.kernel_kind == ExecutionKernelKind::CpuWritebackGate));
+    assert!(
+        res.receipts
+            .iter()
+            .any(|r| r.kernel_kind == ExecutionKernelKind::CpuReadOnlyHead)
+    );
+    assert!(
+        res.receipts
+            .iter()
+            .any(|r| r.kernel_kind == ExecutionKernelKind::CpuWritebackGate)
+    );
 }

@@ -239,7 +239,9 @@ impl NodeOperatorOverride {
     pub fn implements_compose_op(&self, op: &str) -> bool {
         match self {
             Self::BoundReadOnlyHead { .. } => matches!(op, "ReadOnlyHead" | "ActionHead"),
-            Self::BoundGatedWriteback { .. } => matches!(op, "ZeroInitGatedWriteback" | "WritebackGate"),
+            Self::BoundGatedWriteback { .. } => {
+                matches!(op, "ZeroInitGatedWriteback" | "WritebackGate")
+            }
             _ => false,
         }
     }
@@ -305,7 +307,11 @@ impl NodeOperatorOverride {
                             "BoundReadOnlyHead requires at least one tensor",
                         ));
                     }
-                    if head.tensors.iter().any(|t| t.values.iter().any(|v| !v.is_finite())) {
+                    if head
+                        .tensors
+                        .iter()
+                        .any(|t| t.values.iter().any(|v| !v.is_finite()))
+                    {
                         return Err(CoreError::NumericalFault(
                             "non-finite weight in BoundReadOnlyHead",
                         ));

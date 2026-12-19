@@ -28,9 +28,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-use tensvode_cli_infer::{
-    RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime,
-};
+use tensvode_cli_infer::{RealtimeServeConfig, ServeRuntimeOptions, run_cli_serve_with_runtime};
 use tensvode_server_core::TrajectoryTapConfig;
 use tensvode_server_stream::{
     CodecId, FLAG_END_OF_TURN, FrameKind, PRX_TRAJECTORY_SCHEMA_V1, TRACK_CONTROL, TRACK_TEXT_OUT,
@@ -158,10 +156,7 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
     assert_eq!(health0["status"], "ok");
     assert_eq!(health0["is_demo"], false);
     assert!(
-        health0["backend"]
-            .as_str()
-            .unwrap()
-            .contains("ds41-"),
+        health0["backend"].as_str().unwrap().contains("ds41-"),
         "expected real *ds41-* backend, got {health0}"
     );
     assert_eq!(health0["tcp_ws_ready"], true);
@@ -192,8 +187,8 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
 
     // 3. Live WebSocket `/v1/realtime`: Turn 1 DS41 DSpark+Verify -> live mid-turn barge-in
     //    `conversation.item.truncate` -> real O(1) rollback -> Turn 2 persistent 1M continuation!
-    let mut ws = WsClientStream::connect(&format!("127.0.0.1:{port}"), "/v1/realtime", None, None)
-        .unwrap();
+    let mut ws =
+        WsClientStream::connect(&format!("127.0.0.1:{port}"), "/v1/realtime", None, None).unwrap();
     let created = ws.recv_message().unwrap();
     assert!(matches!(created, WsMessage::Text(ref s) if s.contains("session.created")));
 
@@ -220,7 +215,10 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
             }
         }
     }
-    assert!(ws_t1_deltas >= 2, "expected >= 2 Turn 1 deltas, got {ws_t1_deltas}");
+    assert!(
+        ws_t1_deltas >= 2,
+        "expected >= 2 Turn 1 deltas, got {ws_t1_deltas}"
+    );
     ws.send_text(
         r#"{"type":"conversation.item.truncate","item_id":"resp_1","content_index":0,"audio_end_ms":80}"#,
     )
@@ -234,7 +232,10 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
             break;
         }
     }
-    assert!(got_barge_done, "expected response.done after DS41 barge-in truncate");
+    assert!(
+        got_barge_done,
+        "expected response.done after DS41 barge-in truncate"
+    );
 
     // Turn 2 continuation on the SAME persistent 1M `Ds41RealtimeSession` after O(1) rollback!
     ws.send_text(r#"{"type":"conversation.item.create","text":"Turn two after rollback"}"#)
@@ -284,7 +285,10 @@ fn ds41_full_stack_synergy_sse_ws_bargein_tcp_quic_webtransport_and_prx_trajecto
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(tcp.recv_frame().unwrap().header.kind, FrameKind::SessionReady);
+    assert_eq!(
+        tcp.recv_frame().unwrap().header.kind,
+        FrameKind::SessionReady
+    );
     tcp.send_frame(
         &WireFrame::text(
             FrameKind::TextInputDelta,

@@ -369,11 +369,7 @@ impl ServeRealtimeRuntime {
     }
 
     /// Configures runtime TCP/QUIC readiness metadata, capacity, and optional trajectory tap.
-    pub(crate) fn configure(
-        &self,
-        tcp_port: u16,
-        cfg: &RealtimeServeConfig,
-    ) -> CoreResult<()> {
+    pub(crate) fn configure(&self, tcp_port: u16, cfg: &RealtimeServeConfig) -> CoreResult<()> {
         cfg.validate()?;
         if let Ok(mut g) = self.config.lock() {
             *g = cfg.clone();
@@ -624,12 +620,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         if let Some(ds41_engine) = snap.backend.ds41_real_engine() {
             let saved_params = self.state.realtime.get_saved_session_params(rt_session_id);
             let slot_arc = {
-                let mut map = self
-                    .state
-                    .realtime
-                    .ds41_sessions
-                    .lock()
-                    .map_err(|_| CoreError::IoError("ds41_sessions lock poisoned".to_string()))?;
+                let mut map =
+                    self.state.realtime.ds41_sessions.lock().map_err(|_| {
+                        CoreError::IoError("ds41_sessions lock poisoned".to_string())
+                    })?;
                 Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
                     let sess = Ds41RealtimeSession::new(Arc::clone(&ds41_engine))
                         .with_scheduler(Arc::clone(&self.state.realtime.scheduler));
@@ -714,58 +708,63 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 let mut turn_idx = 0_u64;
                 let actor_emitted = &mut slot.actor_emitted_total;
                 let emitted_positions = &mut slot.emitted_ds41_positions;
-                let decode_res = slot.session.decode_until_eot(&opts, &cancel_tok, &mut |ev| {
-                    if is_cancelled() {
-                        cancel_tok.cancel(1);
-                        return Err(CoreError::Cancelled("realtime barge-in cancelled"));
-                    }
-                    if ev.is_eos {
-                        return Ok(());
-                    }
-                    let delta = if ev.text_delta.is_empty() {
-                        format!("<tok:{}>", ev.token_id)
-                    } else {
-                        ev.text_delta
-                    };
-                    if eff_stops.is_empty() {
-                        turn_idx = turn_idx.saturating_add(1);
-                        *actor_emitted = actor_emitted.saturating_add(1);
-                        emitted_positions.push(ev.token_pos);
-                        return on_delta(&delta, turn_idx.saturating_mul(40));
-                    }
-                    accumulated.push_str(&delta);
-                    let (emit_chunk, stop_hit) = advance_ds41_stop_window(
-                        &accumulated,
-                        &mut flushed_len,
-                        &eff_stops,
-                        max_stop_len,
-                    );
-                    if stop_hit {
+                let decode_res = slot
+                    .session
+                    .decode_until_eot(&opts, &cancel_tok, &mut |ev| {
+                        if is_cancelled() {
+                            cancel_tok.cancel(1);
+                            return Err(CoreError::Cancelled("realtime barge-in cancelled"));
+                        }
+                        if ev.is_eos {
+                            return Ok(());
+                        }
+                        let delta = if ev.text_delta.is_empty() {
+                            format!("<tok:{}>", ev.token_id)
+                        } else {
+                            ev.text_delta
+                        };
+                        if eff_stops.is_empty() {
+                            turn_idx = turn_idx.saturating_add(1);
+                            *actor_emitted = actor_emitted.saturating_add(1);
+                            emitted_positions.push(ev.token_pos);
+                            return on_delta(&delta, turn_idx.saturating_mul(40));
+                        }
+                        accumulated.push_str(&delta);
+                        let (emit_chunk, stop_hit) = advance_ds41_stop_window(
+                            &accumulated,
+                            &mut flushed_len,
+                            &eff_stops,
+                            max_stop_len,
+                        );
+                        if stop_hit {
+                            if !emit_chunk.is_empty() {
+                                turn_idx = turn_idx.saturating_add(1);
+                                *actor_emitted = actor_emitted.saturating_add(1);
+                                emitted_positions.push(ev.token_pos);
+                                on_delta(emit_chunk, turn_idx.saturating_mul(40))?;
+                            }
+                            last_held_pos = None;
+                            stop_triggered = true;
+                            cancel_tok.cancel(1);
+                            return Err(CoreError::Cancelled("realtime stop sequence matched"));
+                        }
                         if !emit_chunk.is_empty() {
                             turn_idx = turn_idx.saturating_add(1);
                             *actor_emitted = actor_emitted.saturating_add(1);
                             emitted_positions.push(ev.token_pos);
                             on_delta(emit_chunk, turn_idx.saturating_mul(40))?;
+                            last_held_pos = None;
+                        } else {
+                            last_held_pos = Some(ev.token_pos);
                         }
-                        last_held_pos = None;
-                        stop_triggered = true;
-                        cancel_tok.cancel(1);
-                        return Err(CoreError::Cancelled("realtime stop sequence matched"));
-                    }
-                    if !emit_chunk.is_empty() {
-                        turn_idx = turn_idx.saturating_add(1);
-                        *actor_emitted = actor_emitted.saturating_add(1);
-                        emitted_positions.push(ev.token_pos);
-                        on_delta(emit_chunk, turn_idx.saturating_mul(40))?;
-                        last_held_pos = None;
-                    } else {
-                        last_held_pos = Some(ev.token_pos);
-                    }
-                    Ok(())
-                });
+                        Ok(())
+                    });
                 match decode_res {
                     Ok(_) => {
-                        if !eff_stops.is_empty() && flushed_len < accumulated.len() && !is_cancelled() {
+                        if !eff_stops.is_empty()
+                            && flushed_len < accumulated.len()
+                            && !is_cancelled()
+                        {
                             turn_idx = turn_idx.saturating_add(1);
                             *actor_emitted = actor_emitted.saturating_add(1);
                             if let Some(pos) = last_held_pos {
@@ -800,12 +799,9 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         if let Some(ink2) = snap.backend.inkling2_engine() {
             let saved_params = self.state.realtime.get_saved_session_params(rt_session_id);
             let slot_arc = {
-                let mut map = self
-                    .state
-                    .realtime
-                    .inkling2_sessions
-                    .lock()
-                    .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+                let mut map = self.state.realtime.inkling2_sessions.lock().map_err(|_| {
+                    CoreError::IoError("inkling2_sessions lock poisoned".to_string())
+                })?;
                 Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
                     Arc::new(Mutex::new(Inkling2LiveRealtimeSlot {
                         session: ink2.start_chat_session(),
@@ -855,9 +851,7 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             let next_sys_owned = eff_sys
                 .filter(|s| !s.trim().is_empty())
                 .map(ToString::to_string);
-            let next_hint_owned = eff_hint
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let next_hint_owned = eff_hint.filter(|s| !s.is_empty()).map(ToString::to_string);
 
             // When `system_prompt`, `enable_thinking`, or `shared_prefix_hint` changes on a live
             // session (e.g., switching `en->zh` <-> `zh->en`), start cleanly from Turn 1 so prior
@@ -884,39 +878,38 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
 
             // R09: Hand restore checkpoint into `stream_realtime_incremental_turn_with_chunks` so
             // stolen-GPU restore, decode, and end-of-turn checkpoint capture execute under ONE lease.
-            let mut restore_ckpt_owned: Option<(u64, Option<Inkling2DiyCheckpoint>)> =
-                if slot.first_turn_done
-                    && slot.session.cached_tokens() > 0
-                    && ink2.is_resident_gpu_active()
-                {
-                    let ckpt = if slot.restore_from_turn_start {
-                        slot.turn_start_ckpt.take()
-                    } else {
-                        slot.turn_end_ckpt.take()
-                    };
-                    if ckpt.is_none() {
-                        slot.session = ink2.start_chat_session();
-                        slot.first_turn_done = false;
-                        slot.chat_mode_active = false;
-                        slot.restore_from_turn_start = false;
-                        slot.turn_start_ckpt = None;
-                        slot.last_gpu_epoch = 0;
-                        slot.pending_replay_tokens.clear();
-                    }
-                    Some((slot.last_gpu_epoch, ckpt))
+            let mut restore_ckpt_owned: Option<(u64, Option<Inkling2DiyCheckpoint>)> = if slot
+                .first_turn_done
+                && slot.session.cached_tokens() > 0
+                && ink2.is_resident_gpu_active()
+            {
+                let ckpt = if slot.restore_from_turn_start {
+                    slot.turn_start_ckpt.take()
                 } else {
-                    None
+                    slot.turn_end_ckpt.take()
                 };
+                if ckpt.is_none() {
+                    slot.session = ink2.start_chat_session();
+                    slot.first_turn_done = false;
+                    slot.chat_mode_active = false;
+                    slot.restore_from_turn_start = false;
+                    slot.turn_start_ckpt = None;
+                    slot.last_gpu_epoch = 0;
+                    slot.pending_replay_tokens.clear();
+                }
+                Some((slot.last_gpu_epoch, ckpt))
+            } else {
+                None
+            };
 
-            let (formatted_chunk, next_chat_mode, arch_stops) =
-                format_inkling2_realtime_turn_chunk(
-                    prompt_text,
-                    eff_sys,
-                    eff_thinking,
-                    slot.first_turn_done,
-                    slot.chat_mode_active,
-                    slot.last_system_prompt.as_deref(),
-                );
+            let (formatted_chunk, next_chat_mode, arch_stops) = format_inkling2_realtime_turn_chunk(
+                prompt_text,
+                eff_sys,
+                eff_thinking,
+                slot.first_turn_done,
+                slot.chat_mode_active,
+                slot.last_system_prompt.as_deref(),
+            );
             let eff_stops = merge_realtime_stops(
                 arch_stops,
                 &slot.params.stop_sequences,
@@ -1096,7 +1089,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                     if rendered_prompt.starts_with(raw_hint) {
                         (Some(raw_hint.to_string()), format!("slot:{raw_hint}"))
                     } else if !auto_rendered_prefix.is_empty() {
-                        (Some(auto_rendered_prefix.clone()), format!("slot:{raw_hint}"))
+                        (
+                            Some(auto_rendered_prefix.clone()),
+                            format!("slot:{raw_hint}"),
+                        )
                     } else {
                         (Some(raw_hint.to_string()), format!("slot:{raw_hint}"))
                     }
@@ -1210,14 +1206,22 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             self.state.realtime.clear_cancel_flag(rt_session_id);
 
             let out = gen_res?;
-            if turn_idx == 0 && !out.text.is_empty() && !is_cancelled() && !cancel_flag.load(Ordering::Acquire) {
+            if turn_idx == 0
+                && !out.text.is_empty()
+                && !is_cancelled()
+                && !cancel_flag.load(Ordering::Acquire)
+            {
                 admitted.record_prefill_complete(prompt_tokens);
                 admitted.record_decode_step(out.completion_tokens.max(1));
                 on_delta(&out.text, 40)?;
                 slot.actor_emitted_total = slot.actor_emitted_total.saturating_add(1);
                 slot.last_turn_emitted_deltas.push(out.text.clone());
             }
-            admitted.settle_completion(out.prompt_tokens, out.completion_tokens, out.restored_prefix);
+            admitted.settle_completion(
+                out.prompt_tokens,
+                out.completion_tokens,
+                out.restored_prefix,
+            );
             slot.last_restored_prefix = out.restored_prefix;
             if out.restored_prefix > 0 {
                 self.state
@@ -1292,18 +1296,21 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         Ok(())
     }
 
-    fn on_interrupt_truncate(&self, rt_session_id: &str, target_token_pos: usize) -> CoreResult<()> {
+    fn on_interrupt_truncate(
+        &self,
+        rt_session_id: &str,
+        target_token_pos: usize,
+    ) -> CoreResult<()> {
         self.state.realtime.trigger_cancel_flag(rt_session_id);
 
-        let slot_arc = {
-            let map = self
-                .state
-                .realtime
-                .ds41_sessions
-                .lock()
-                .map_err(|_| CoreError::IoError("ds41_sessions lock poisoned".to_string()))?;
-            map.get(rt_session_id).map(Arc::clone)
-        };
+        let slot_arc =
+            {
+                let map =
+                    self.state.realtime.ds41_sessions.lock().map_err(|_| {
+                        CoreError::IoError("ds41_sessions lock poisoned".to_string())
+                    })?;
+                map.get(rt_session_id).map(Arc::clone)
+            };
         if let Some(slot_arc) = slot_arc {
             let mut slot = slot_arc
                 .lock()
@@ -1329,12 +1336,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         }
 
         let ink2_slot_arc = {
-            let map = self
-                .state
-                .realtime
-                .inkling2_sessions
-                .lock()
-                .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+            let map =
+                self.state.realtime.inkling2_sessions.lock().map_err(|_| {
+                    CoreError::IoError("inkling2_sessions lock poisoned".to_string())
+                })?;
             map.get(rt_session_id).map(Arc::clone)
         };
         if let Some(slot_arc) = ink2_slot_arc {
@@ -1375,15 +1380,14 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             return Ok(());
         }
 
-        let chat_slot_arc = {
-            let map = self
-                .state
-                .realtime
-                .chat_sessions
-                .lock()
-                .map_err(|_| CoreError::IoError("chat_sessions lock poisoned".to_string()))?;
-            map.get(rt_session_id).map(Arc::clone)
-        };
+        let chat_slot_arc =
+            {
+                let map =
+                    self.state.realtime.chat_sessions.lock().map_err(|_| {
+                        CoreError::IoError("chat_sessions lock poisoned".to_string())
+                    })?;
+                map.get(rt_session_id).map(Arc::clone)
+            };
         if let Some(slot_arc) = chat_slot_arc {
             let mut slot = slot_arc
                 .lock()
@@ -1425,12 +1429,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
         };
         let saved_params = self.state.realtime.get_saved_session_params(rt_session_id);
         let slot_arc = {
-            let mut map = self
-                .state
-                .realtime
-                .inkling2_sessions
-                .lock()
-                .map_err(|_| CoreError::IoError("inkling2_sessions lock poisoned".to_string()))?;
+            let mut map =
+                self.state.realtime.inkling2_sessions.lock().map_err(|_| {
+                    CoreError::IoError("inkling2_sessions lock poisoned".to_string())
+                })?;
             Arc::clone(map.entry(rt_session_id.to_string()).or_insert_with(|| {
                 Arc::new(Mutex::new(Inkling2LiveRealtimeSlot {
                     session: ink2.start_chat_session(),
@@ -1506,11 +1508,7 @@ pub(crate) fn try_handle_ws_upgrade(
     if method != "GET" || path != "/v1/realtime" {
         return Some(stream);
     }
-    let enabled = state
-        .realtime
-        .config
-        .lock()
-        .map_or(true, |c| c.enable_ws);
+    let enabled = state.realtime.config.lock().map_or(true, |c| c.enable_ws);
     if !enabled {
         write_json_error(
             &mut stream,

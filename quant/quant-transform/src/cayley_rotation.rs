@@ -332,13 +332,7 @@ pub fn fit_cayley_rotation(
                     cand_a[i * block_size + j] = cand_val;
                     cand_a[j * block_size + i] = -cand_val;
                     let mse = eval_rotated_mse(
-                        weights,
-                        rows_n,
-                        cols_k,
-                        &cand_a,
-                        block_size,
-                        bits,
-                        group_size,
+                        weights, rows_n, cols_k, &cand_a, block_size, bits, group_size,
                     )?;
                     if mse + 1e-12 < best_mse {
                         best_mse = mse;
@@ -420,7 +414,8 @@ mod tests {
             .collect();
 
         let cancel = CancelToken::new();
-        let fit = fit_cayley_rotation(&w, rows_n, cols_k, block_size, 4, 8, 6, 0.35, &cancel).unwrap();
+        let fit =
+            fit_cayley_rotation(&w, rows_n, cols_k, block_size, 4, 8, 6, 0.35, &cancel).unwrap();
 
         // 1. Strict orthogonality < 1e-5
         assert!(
@@ -450,16 +445,22 @@ mod tests {
         }
 
         // 4. Clean composition with AWQ (`channel.scale_pair.v1`) + Hadamard (`rotation.forward.v1`)!
-        let scales = ChannelScalePairSpec::new(vec![1.5, 0.9, 1.1, 0.8, 1.2, 0.95, 1.05, 1.0]).unwrap();
-        let (w_awq, x_awq) = apply_channel_scale_pair(&w, &x, rows_n, rows_m, cols_k, &scales).unwrap();
-        let had = HadamardRotationSpec::new(cols_k, 8, 0xCAFE, HadamardOrder::SignsThenHadamardV1).unwrap();
+        let scales =
+            ChannelScalePairSpec::new(vec![1.5, 0.9, 1.1, 0.8, 1.2, 0.95, 1.05, 1.0]).unwrap();
+        let (w_awq, x_awq) =
+            apply_channel_scale_pair(&w, &x, rows_n, rows_m, cols_k, &scales).unwrap();
+        let had = HadamardRotationSpec::new(cols_k, 8, 0xCAFE, HadamardOrder::SignsThenHadamardV1)
+            .unwrap();
         let w_had = rotation_forward(&w_awq, rows_n, &had).unwrap();
         let x_had = rotation_forward(&x_awq, rows_m, &had).unwrap();
         let w_full = apply_cayley_rotation_forward(&w_had, rows_n, cols_k, &fit.spec).unwrap();
         let x_full = apply_cayley_rotation_forward(&x_had, rows_m, cols_k, &fit.spec).unwrap();
         let full_prod = matmul_ab_t(&x_full, &w_full, rows_m, rows_n, cols_k);
         for (&a, &b) in ref_prod.iter().zip(full_prod.iter()) {
-            assert!((a - b).abs() < 1e-3, "AWQ+Hadamard+Cayley composition drift: {a} vs {b}");
+            assert!(
+                (a - b).abs() < 1e-3,
+                "AWQ+Hadamard+Cayley composition drift: {a} vs {b}"
+            );
         }
     }
 }

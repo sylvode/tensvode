@@ -74,7 +74,10 @@ impl LayerRoleKind {
         if lower.contains("embed_tokens") || lower.contains("token_embd") {
             return Self::Embed;
         }
-        if lower.contains("router") || lower.contains("ffn_gate_inp") || lower.ends_with(".gate.weight") {
+        if lower.contains("router")
+            || lower.contains("ffn_gate_inp")
+            || lower.ends_with(".gate.weight")
+        {
             return Self::Router;
         }
         if lower.contains("q_proj")

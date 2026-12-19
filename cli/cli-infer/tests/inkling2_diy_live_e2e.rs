@@ -28,9 +28,9 @@ use tensvode_engine_sdk::{
 };
 #[cfg(feature = "quic")]
 use tensvode_model_head::save_head_bundle_dir;
-use tensvode_model_ir::{MissingPolicy, ObserverSpec, TokenSelector};
 #[cfg(feature = "quic")]
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, TV_COMPOSE_HEAD_SCHEMA_V1};
+use tensvode_model_ir::{MissingPolicy, ObserverSpec, TokenSelector};
 #[cfg(feature = "quic")]
 use tensvode_server_stream::{
     CodecId, FLAG_END_OF_TURN, FLAG_URGENT_CTRL, FrameKind, TRACK_CONTROL, TRACK_VIDEO_IN,
@@ -39,8 +39,7 @@ use tensvode_server_stream::{
 #[cfg(feature = "quic")]
 use tensvode_server_ws::{WsClientStream, WsMessage};
 
-const STANDALONE_K96_MODEL: &str =
-    "/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_a/standalone_k96/inkling2-diy-code-k96.gguf";
+const STANDALONE_K96_MODEL: &str = "/Users/nn/worker/tvdev/diy-out/inkling2-mini/pipeline_a/standalone_k96/inkling2-diy-code-k96.gguf";
 #[cfg(feature = "quic")]
 const TEST_PNG_PATH: &str = "/Users/nn/worker/tvdev/diy-out/inkling2-mini/test_frame.png";
 #[cfg(feature = "quic")]
@@ -64,7 +63,9 @@ fn pick_free_tcp_port() -> u16 {
 #[cfg(feature = "quic")]
 fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16, String) {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(120))).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(120)))
+        .unwrap();
     let payload = body.unwrap_or("");
     let raw = if body.is_some() {
         format!(
@@ -83,7 +84,10 @@ fn http_request(port: u16, method: &str, path: &str, body: Option<&str>) -> (u16
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
-    let body_out = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b).to_string();
+    let body_out = resp
+        .split_once("\r\n\r\n")
+        .map_or("", |(_, b)| b)
+        .to_string();
     (status, body_out)
 }
 
@@ -93,7 +97,9 @@ fn wait_for_health(port: u16, require_quic: bool) -> Value {
     while Instant::now() < deadline {
         if let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-            let req = format!("GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+            let req = format!(
+                "GET /health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+            );
             if s.write_all(req.as_bytes()).is_ok() {
                 let mut buf = String::new();
                 if s.read_to_string(&mut buf).is_ok()
@@ -185,7 +191,10 @@ fn diy08_real_inkling2_tap_zero_diff_and_gated_writeback() {
         .zip(logits_tap.iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert_eq!(max_diff_tap, 0.0_f32, "Read-only Tap must have 0.000e0 logit diff");
+    assert_eq!(
+        max_diff_tap, 0.0_f32,
+        "Read-only Tap must have 0.000e0 logit diff"
+    );
     assert_eq!(
         tap_col.captured().len(),
         4,
@@ -208,7 +217,10 @@ fn diy08_real_inkling2_tap_zero_diff_and_gated_writeback() {
         .zip(out_wb0.logits.as_ref().unwrap().iter())
         .map(|(a, b)| (a - b).abs())
         .fold(0.0_f32, f32::max);
-    assert_eq!(max_diff_wb0, 0.0_f32, "Zero-init gate=0.0 must have 0.000e0 logit diff");
+    assert_eq!(
+        max_diff_wb0, 0.0_f32,
+        "Zero-init gate=0.0 must have 0.000e0 logit diff"
+    );
 
     let mut sess_wb1 = engine.start_chat_session();
     let mut col_wb1 = Inkling2HostTapCollector::new(Vec::new(), "diy08-overlay2-active", 65_536);
@@ -313,9 +325,15 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     let (st, status_body) = http_request(http_port, "GET", "/v1/tensvode/compose/status", None);
     assert_eq!(st, 200, "compose/status failed: {status_body}");
     let status_json: Value = serde_json::from_str(&status_body).unwrap();
-    let base_sha = status_json["base_content_sha256"].as_str().unwrap().to_string();
+    let base_sha = status_json["base_content_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let sem_digest = status_json["semantic_digest"].as_str().unwrap().to_string();
-    let base_overlay_sha = status_json["base_overlay_sha256"].as_str().unwrap().to_string();
+    let base_overlay_sha = status_json["base_overlay_sha256"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let ov1_dir = pb_dir.join("head_overlay1_tap_probe");
     let ov2_dir = pb_dir.join("head_overlay2_gated_wb");
@@ -359,12 +377,27 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     let sha2 = save_head_bundle_dir(&hb2, &ov2_dir).unwrap();
 
     // Stage + Activate Overlay 1
-    let stage1_req = json!({"bundle_dir": ov1_dir.to_string_lossy(), "snapshot_id": "diy-tap-v1"}).to_string();
-    let (st, s1_body) = http_request(http_port, "POST", "/v1/tensvode/compose/stage", Some(&stage1_req));
+    let stage1_req =
+        json!({"bundle_dir": ov1_dir.to_string_lossy(), "snapshot_id": "diy-tap-v1"}).to_string();
+    let (st, s1_body) = http_request(
+        http_port,
+        "POST",
+        "/v1/tensvode/compose/stage",
+        Some(&stage1_req),
+    );
     assert_eq!(st, 200, "stage1 failed: {s1_body}");
-    let tok1 = serde_json::from_str::<Value>(&s1_body).unwrap()["stage_token"].as_str().unwrap().to_string();
-    let act1_req = json!({"expected_generation": 0, "stage_token": tok1, "payload_digest": sha1}).to_string();
-    let (st, a1_body) = http_request(http_port, "POST", "/v1/tensvode/compose/activate", Some(&act1_req));
+    let tok1 = serde_json::from_str::<Value>(&s1_body).unwrap()["stage_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let act1_req =
+        json!({"expected_generation": 0, "stage_token": tok1, "payload_digest": sha1}).to_string();
+    let (st, a1_body) = http_request(
+        http_port,
+        "POST",
+        "/v1/tensvode/compose/activate",
+        Some(&act1_req),
+    );
     assert_eq!(st, 200, "activate1 failed: {a1_body}");
 
     // Concurrent chat request while staging & activating Overlay 2!
@@ -378,16 +411,34 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         .to_string();
         http_request(http_port, "POST", "/v1/chat/completions", Some(&req))
     });
-    let stage2_req = json!({"bundle_dir": ov2_dir.to_string_lossy(), "snapshot_id": "diy-wb-v2"}).to_string();
-    let (st, s2_body) = http_request(http_port, "POST", "/v1/tensvode/compose/stage", Some(&stage2_req));
+    let stage2_req =
+        json!({"bundle_dir": ov2_dir.to_string_lossy(), "snapshot_id": "diy-wb-v2"}).to_string();
+    let (st, s2_body) = http_request(
+        http_port,
+        "POST",
+        "/v1/tensvode/compose/stage",
+        Some(&stage2_req),
+    );
     assert_eq!(st, 200, "stage2 failed: {s2_body}");
-    let tok2 = serde_json::from_str::<Value>(&s2_body).unwrap()["stage_token"].as_str().unwrap().to_string();
-    let act2_req = json!({"expected_generation": 1, "stage_token": tok2, "payload_digest": sha2}).to_string();
-    let (st, a2_body) = http_request(http_port, "POST", "/v1/tensvode/compose/activate", Some(&act2_req));
+    let tok2 = serde_json::from_str::<Value>(&s2_body).unwrap()["stage_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let act2_req =
+        json!({"expected_generation": 1, "stage_token": tok2, "payload_digest": sha2}).to_string();
+    let (st, a2_body) = http_request(
+        http_port,
+        "POST",
+        "/v1/tensvode/compose/activate",
+        Some(&act2_req),
+    );
     assert_eq!(st, 200, "activate2 failed: {a2_body}");
     let (chat_st, chat_body) = t_chat.join().unwrap();
     assert_eq!(chat_st, 200, "concurrent chat failed: {chat_body}");
-    assert!(chat_body.contains("\"tensvode_compose\""), "missing compose provenance: {chat_body}");
+    assert!(
+        chat_body.contains("\"tensvode_compose\""),
+        "missing compose provenance: {chat_body}"
+    );
 
     // Verify new request pins generation 2 (`diy-wb-v2`)
     let req_g2 = json!({
@@ -404,7 +455,12 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
 
     // CAS Rollback to base-g0 (generation 3)
     let rb_req = json!({"expected_generation": 2, "target_digest": base_overlay_sha, "reason": "diy08_rollback_verify"}).to_string();
-    let (st, rb_body) = http_request(http_port, "POST", "/v1/tensvode/compose/rollback", Some(&rb_req));
+    let (st, rb_body) = http_request(
+        http_port,
+        "POST",
+        "/v1/tensvode/compose/rollback",
+        Some(&rb_req),
+    );
     assert_eq!(st, 200, "rollback failed: {rb_body}");
     let rb_json: Value = serde_json::from_str(&rb_body).unwrap();
     assert_eq!(rb_json["active_snapshot_id"].as_str(), Some("base-g0"));
@@ -462,19 +518,27 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     })
     .to_string();
-    let (st_pos, body_pos) = http_request(http_port, "POST", "/v1/chat/completions", Some(&schema_req));
+    let (st_pos, body_pos) =
+        http_request(http_port, "POST", "/v1/chat/completions", Some(&schema_req));
     assert_eq!(st_pos, 200, "DIY12 json_schema positive failed: {body_pos}");
     let resp_pos: Value = serde_json::from_str(&body_pos).unwrap();
-    let content_str = resp_pos["choices"][0]["message"]["content"].as_str().unwrap();
+    let content_str = resp_pos["choices"][0]["message"]["content"]
+        .as_str()
+        .unwrap();
     let parsed_action: Value = serde_json::from_str(content_str)
         .unwrap_or_else(|e| panic!("DIY12 output not valid JSON: {content_str:?} ({e})"));
     assert!(
-        matches!(parsed_action["tool"].as_str(), Some("search" | "read" | "run")),
+        matches!(
+            parsed_action["tool"].as_str(),
+            Some("search" | "read" | "run")
+        ),
         "tool enum violated: {parsed_action}"
     );
     assert!(
         parsed_action["score"].is_null()
-            || parsed_action["score"].as_i64().is_some_and(|n| (1..=5).contains(&n)),
+            || parsed_action["score"]
+                .as_i64()
+                .is_some_and(|n| (1..=5).contains(&n)),
         "score anyOf/bounds violated: {parsed_action}"
     );
 
@@ -496,8 +560,16 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     })
     .to_string();
-    let (st_neg, body_neg) = http_request(http_port, "POST", "/v1/chat/completions", Some(&bad_schema_req));
-    assert_eq!(st_neg, 400, "DIY12 unsupported keyword must fail-closed with HTTP 400, got {st_neg}: {body_neg}");
+    let (st_neg, body_neg) = http_request(
+        http_port,
+        "POST",
+        "/v1/chat/completions",
+        Some(&bad_schema_req),
+    );
+    assert_eq!(
+        st_neg, 400,
+        "DIY12 unsupported keyword must fail-closed with HTTP 400, got {st_neg}: {body_neg}"
+    );
 
     fs::write(
         pd_dir.join("diy12_json_schema_receipt.json"),
@@ -520,8 +592,10 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
     // DIY13: Live QUIC + WS + mmproj visual frame + <20ms barge-in + exact O(1) rollback parity
     // =========================================================================
     let quic_addr: SocketAddr = format!("127.0.0.1:{live_quic_port}").parse().unwrap();
-    let mut qc = QuicRealtimeClient::connect(quic_addr, &cert_der_sha256, Duration::from_secs(5)).unwrap();
-    let hello = WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap();
+    let mut qc =
+        QuicRealtimeClient::connect(quic_addr, &cert_der_sha256, Duration::from_secs(5)).unwrap();
+    let hello =
+        WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap();
     qc.send_control(&hello).unwrap();
     let ready = qc.recv_control(Duration::from_secs(5)).unwrap();
     assert_eq!(ready.header.kind, FrameKind::SessionReady);
@@ -540,8 +614,13 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         png_bytes,
     )
     .unwrap();
-    let was_dropped = qc.send_video_uni_frame(&vid_frame, Duration::from_millis(80)).unwrap();
-    assert!(!was_dropped, "Fresh PNG visual frame must NOT be dropped as stale");
+    let was_dropped = qc
+        .send_video_uni_frame(&vid_frame, Duration::from_millis(80))
+        .unwrap();
+    assert!(
+        !was_dropped,
+        "Fresh PNG visual frame must NOT be dropped as stale"
+    );
     thread::sleep(Duration::from_millis(80));
 
     // Turn 1 (with visual frame): ask about image colors
@@ -568,15 +647,35 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     }
     println!("DIY13 QUIC mmproj vision reply: {vis_reply:?}");
-    assert!(!vis_reply.is_empty(), "expected non-empty mmproj vision reply over QUIC");
+    assert!(
+        !vis_reply.is_empty(),
+        "expected non-empty mmproj vision reply over QUIC"
+    );
 
     // 2. Fresh QUIC session for EXACT barge-in truncate + continuation parity against fresh recompute!
-    let mut qc_rb = QuicRealtimeClient::connect(quic_addr, &cert_der_sha256, Duration::from_secs(5)).unwrap();
-    qc_rb.send_control(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap()).unwrap();
+    let mut qc_rb =
+        QuicRealtimeClient::connect(quic_addr, &cert_der_sha256, Duration::from_secs(5)).unwrap();
+    qc_rb
+        .send_control(
+            &WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap(),
+        )
+        .unwrap();
     let _ = qc_rb.recv_control(Duration::from_secs(5)).unwrap();
 
     let p1 = "Count from one to ten slowly:";
-    qc_rb.send_control(&WireFrame::text(FrameKind::TextInputDelta, FLAG_END_OF_TURN, TRACK_CONTROL, 2, now_us(), p1).unwrap()).unwrap();
+    qc_rb
+        .send_control(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_CONTROL,
+                2,
+                now_us(),
+                p1,
+            )
+            .unwrap(),
+        )
+        .unwrap();
     let mut kept_deltas = Vec::new();
     for _ in 0..2 {
         let f = qc_rb.recv_control(Duration::from_secs(10)).unwrap();
@@ -607,11 +706,26 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     }
     println!("DIY13 QUIC barge-in + O(1) rollback ack_ms={barge_ack_ms:.2}ms kept={kept_deltas:?}");
-    assert!(barge_ack_ms > 0.0 && barge_ack_ms < 20.0, "barge-in took {barge_ack_ms:.2}ms (must be < 20ms)");
+    assert!(
+        barge_ack_ms > 0.0 && barge_ack_ms < 20.0,
+        "barge-in took {barge_ack_ms:.2}ms (must be < 20ms)"
+    );
 
     // Continuation turn on the SAME rolled-back QUIC session:
     let p2 = " Actually say YES:";
-    qc_rb.send_control(&WireFrame::text(FrameKind::TextInputDelta, FLAG_END_OF_TURN, TRACK_CONTROL, 4, now_us(), p2).unwrap()).unwrap();
+    qc_rb
+        .send_control(
+            &WireFrame::text(
+                FrameKind::TextInputDelta,
+                FLAG_END_OF_TURN,
+                TRACK_CONTROL,
+                4,
+                now_us(),
+                p2,
+            )
+            .unwrap(),
+        )
+        .unwrap();
     let mut rolled_back_cont = Vec::new();
     for _ in 0..16 {
         let f = qc_rb.recv_control(Duration::from_secs(10)).unwrap();
@@ -626,15 +740,35 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     }
     // Cancel remaining tokens cleanly on qc_rb
-    let _ = qc_rb.send_control(&WireFrame::text(FrameKind::ControlInterrupt, FLAG_URGENT_CTRL, TRACK_CONTROL, 5, now_us(), r#"{"audio_end_ms":80}"#).unwrap());
+    let _ = qc_rb.send_control(
+        &WireFrame::text(
+            FrameKind::ControlInterrupt,
+            FLAG_URGENT_CTRL,
+            TRACK_CONTROL,
+            5,
+            now_us(),
+            r#"{"audio_end_ms":80}"#,
+        )
+        .unwrap(),
+    );
 
     // 3. Fresh independent WebSocket (`/v1/realtime`) recomputation from scratch on exact concatenated prefix!
-    let mut ws = WsClientStream::connect(&format!("127.0.0.1:{http_port}"), "/v1/realtime", None, None).unwrap();
+    let mut ws = WsClientStream::connect(
+        &format!("127.0.0.1:{http_port}"),
+        "/v1/realtime",
+        None,
+        None,
+    )
+    .unwrap();
     let created = ws.recv_message().unwrap();
     assert!(matches!(created, WsMessage::Text(ref s) if s.contains("session.created")));
     let exact_recompute_prompt = format!("{p1}{}{p2}", kept_deltas.join(""));
-    ws.send_text(&json!({"type": "conversation.item.create", "text": exact_recompute_prompt}).to_string()).unwrap();
-    ws.send_text(r#"{"type":"response.create","max_output_tokens":10}"#).unwrap();
+    ws.send_text(
+        &json!({"type": "conversation.item.create", "text": exact_recompute_prompt}).to_string(),
+    )
+    .unwrap();
+    ws.send_text(r#"{"type":"response.create","max_output_tokens":10}"#)
+        .unwrap();
     let mut fresh_cont = Vec::new();
     for _ in 0..32 {
         if let WsMessage::Text(s) = ws.recv_message().unwrap() {
@@ -651,7 +785,10 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         }
     }
     let cmp_len = rolled_back_cont.len().min(fresh_cont.len()).min(10);
-    assert!(cmp_len >= 6, "expected >= 6 continuation tokens, got {cmp_len}");
+    assert!(
+        cmp_len >= 6,
+        "expected >= 6 continuation tokens, got {cmp_len}"
+    );
     assert_eq!(
         &rolled_back_cont[..cmp_len],
         &fresh_cont[..cmp_len],
@@ -667,7 +804,8 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         .to_string(),
     )
     .unwrap();
-    ws.send_text(r#"{"type":"response.create","max_output_tokens":4}"#).unwrap();
+    ws.send_text(r#"{"type":"response.create","max_output_tokens":4}"#)
+        .unwrap();
     for _ in 0..16 {
         if let WsMessage::Text(s) = ws.recv_message().unwrap()
             && s.contains("response.done")
@@ -714,7 +852,10 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
             manifest_file.display()
         )
     });
-    assert!(traj_raw.contains("prx-trajectory-v1"), "missing schema in trajectory JSONL");
+    assert!(
+        traj_raw.contains("prx-trajectory-v1"),
+        "missing schema in trajectory JSONL"
+    );
     assert!(
         !traj_raw.contains("diy14_secret_token") && !traj_raw.contains("tvk_0123456789abcdef"),
         "DIY14 unredacted secret leaked into trajectory JSONL: {traj_raw}"
@@ -769,7 +910,8 @@ fn diy08_diy12_diy13_diy14_live_serve_full_duplex_e2e() {
         .unwrap();
     let holdout_code = holdout_out.status.code().unwrap_or(-1);
     assert_eq!(
-        holdout_code, 32,
+        holdout_code,
+        32,
         "DIY14 sealed_holdout trajectory path must fail-closed with exit 32, got {holdout_code}: {}",
         String::from_utf8_lossy(&holdout_out.stderr)
     );
@@ -830,7 +972,9 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
     })
     .to_string();
     client
-        .send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), init).unwrap())
+        .send_frame(
+            &WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), init).unwrap(),
+        )
         .unwrap();
     let ready = client.recv_frame().unwrap();
     assert_eq!(ready.header.kind, FrameKind::SessionReady);
@@ -862,7 +1006,10 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
     println!("Live Inkling2 tv-tcp/v1 Turn 1 zh->en: {t1:?}");
     let t1_low = t1.to_ascii_lowercase();
     assert!(
-        t1_low.contains("hello") || t1_low.contains("hi") || t1_low.contains("nice") || t1_low.contains("meet"),
+        t1_low.contains("hello")
+            || t1_low.contains("hi")
+            || t1_low.contains("nice")
+            || t1_low.contains("meet"),
         "expected fluent English translation on Turn 1, got: {t1:?}"
     );
     assert!(
@@ -897,7 +1044,11 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
     println!("Live Inkling2 tv-tcp/v1 Turn 2 zh->en: {t2:?}");
     let t2_low = t2.to_ascii_lowercase();
     assert!(
-        t2_low.contains("weather") && (t2_low.contains("today") || t2_low.contains("good") || t2_low.contains("nice") || t2_low.contains("great")),
+        t2_low.contains("weather")
+            && (t2_low.contains("today")
+                || t2_low.contains("good")
+                || t2_low.contains("nice")
+                || t2_low.contains("great")),
         "expected fluent English weather translation on Turn 2, got: {t2:?}"
     );
     assert!(!t2.contains("<|end_message|>"));
@@ -977,13 +1128,17 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
         "expected fluent English thank-you translation after rollback, got: {t4:?}"
     );
     assert!(!t4.contains("<|end_message|>"));
-    let _ = client.send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 7, now_us(), "{}").unwrap());
+    let _ = client.send_frame(
+        &WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 7, now_us(), "{}").unwrap(),
+    );
     drop(client);
 
     // 2. Second bare-continuation `tv-tcp/v1` client (no system_prompt) stays backward-compatible!
     let mut bare = BinaryTcpClient::connect(&format!("127.0.0.1:{http_port}")).unwrap();
-    bare.send_frame(&WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap())
-        .unwrap();
+    bare.send_frame(
+        &WireFrame::text(FrameKind::SessionInit, 0, TRACK_CONTROL, 1, now_us(), "{}").unwrap(),
+    )
+    .unwrap();
     let ready2 = bare.recv_frame().unwrap();
     assert_eq!(ready2.header.kind, FrameKind::SessionReady);
     bare.send_frame(
@@ -1009,6 +1164,11 @@ fn inkling2_tv_tcp_multiturn_chat_translation_and_barge_in_live() {
         }
     }
     println!("Live Inkling2 tv-tcp/v1 bare continuation: {bare_out:?}");
-    assert!(bare_out.contains('4'), "expected bare continuation to emit '4', got: {bare_out:?}");
-    let _ = bare.send_frame(&WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 3, now_us(), "{}").unwrap());
+    assert!(
+        bare_out.contains('4'),
+        "expected bare continuation to emit '4', got: {bare_out:?}"
+    );
+    let _ = bare.send_frame(
+        &WireFrame::text(FrameKind::SessionClose, 0, TRACK_CONTROL, 3, now_us(), "{}").unwrap(),
+    );
 }

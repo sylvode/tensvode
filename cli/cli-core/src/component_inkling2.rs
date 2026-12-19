@@ -169,9 +169,7 @@ pub(crate) fn run_inkling2_moe_profile(
             ));
         };
         if tokens.is_empty() {
-            return Err(CoreError::Config(
-                "profile sample encoded to zero tokens",
-            ));
+            return Err(CoreError::Config("profile sample encoded to zero tokens"));
         }
 
         let per_tok_traces = engine.profile_tokens_3pass(&tokens)?;
@@ -200,8 +198,8 @@ pub(crate) fn run_inkling2_moe_profile(
                     .or_insert_with(|| (0, BTreeMap::new()));
                 entry.0 = entry.0.saturating_add(1);
 
-                let in_core = tr.physical_layer >= meta.loop_start
-                    && tr.physical_layer < meta.loop_end;
+                let in_core =
+                    tr.physical_layer >= meta.loop_start && tr.physical_layer < meta.loop_end;
                 let core_entry = if in_core {
                     let ce = core_pass_stats
                         .entry((tr.physical_layer, tr.pass))
@@ -252,7 +250,10 @@ pub(crate) fn run_inkling2_moe_profile(
                     "top_k".to_string(),
                     DocValue::Int(meta.expert_used_count as i64),
                 );
-                row.insert("valid_tokens".to_string(), DocValue::Int(*valid_tokens as i64));
+                row.insert(
+                    "valid_tokens".to_string(),
+                    DocValue::Int(*valid_tokens as i64),
+                );
                 let mut exp_map = BTreeMap::new();
                 for eid in 0..meta.expert_count {
                     let st = exps.get(&eid);

@@ -139,9 +139,11 @@ impl QuicRealtimeClient {
             .map_err(|e| CoreError::IoError(e.to_string()))?;
         let client_cfg = build_pinned_client_config(expected_cert_der_sha256, ALPN_TV_RT_V1)?;
         let (endpoint, conn, ctrl_send, ctrl_recv) = rt.block_on(async {
-            let mut ep = Endpoint::client("127.0.0.1:0".parse().map_err(|_| {
-                CoreError::Config("invalid client loopback addr")
-            })?)
+            let mut ep = Endpoint::client(
+                "127.0.0.1:0"
+                    .parse()
+                    .map_err(|_| CoreError::Config("invalid client loopback addr"))?,
+            )
             .map_err(|e| CoreError::IoError(format!("QUIC client bind failed: {e}")))?;
             ep.set_default_client_config(client_cfg);
             let connecting = ep.connect(server_addr, "localhost").map_err(|e| {
@@ -226,9 +228,10 @@ impl QuicRealtimeClient {
                     (c, false)
                 }
             };
-            let (s, r) = conn.open_bi().await.map_err(|e| {
-                CoreError::IoError(format!("open_bi on reconnect failed: {e}"))
-            })?;
+            let (s, r) = conn
+                .open_bi()
+                .await
+                .map_err(|e| CoreError::IoError(format!("open_bi on reconnect failed: {e}")))?;
             Ok::<_, CoreError>((conn, s, r, is_0rtt))
         })?;
         self.conn = conn;
@@ -350,9 +353,11 @@ impl WebTransportRealtimeClient {
             .map_err(|e| CoreError::IoError(e.to_string()))?;
         let client_cfg = build_pinned_client_config(expected_cert_der_sha256, ALPN_HTTP3)?;
         let (endpoint, conn, session, bidi_send, bidi_recv) = rt.block_on(async {
-            let mut ep = Endpoint::client("127.0.0.1:0".parse().map_err(|_| {
-                CoreError::Config("invalid loopback addr")
-            })?)
+            let mut ep = Endpoint::client(
+                "127.0.0.1:0"
+                    .parse()
+                    .map_err(|_| CoreError::Config("invalid loopback addr"))?,
+            )
             .map_err(|e| CoreError::IoError(e.to_string()))?;
             ep.set_default_client_config(client_cfg);
             let connecting = ep.connect(server_addr, "localhost").map_err(|e| {
@@ -381,9 +386,10 @@ impl WebTransportRealtimeClient {
             let session =
                 connect_webtransport_session(&conn, &server_addr.to_string(), path, bearer_token)
                     .await?;
-            let (mut s, r) = conn.open_bi().await.map_err(|e| {
-                CoreError::IoError(format!("WT BiDi open failed: {e}"))
-            })?;
+            let (mut s, r) = conn
+                .open_bi()
+                .await
+                .map_err(|e| CoreError::IoError(format!("WT BiDi open failed: {e}")))?;
             write_wt_bidi_prefix(&mut s, session.session_id).await?;
             Ok::<_, CoreError>((ep, conn, session, s, r))
         })?;

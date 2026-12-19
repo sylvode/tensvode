@@ -150,14 +150,10 @@ pub(super) unsafe fn encode_batch_linear(
                 };
                 unsafe {
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -193,8 +189,7 @@ pub(super) unsafe fn encode_batch_linear(
                     length: core::mem::size_of::<Ds41BatchFp8Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Mxfp4 {
@@ -235,14 +230,10 @@ pub(super) unsafe fn encode_batch_linear(
                 };
                 unsafe {
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -254,9 +245,8 @@ pub(super) unsafe fn encode_batch_linear(
                 }
                 return;
             }
-            let pso_obj: &AnyObject = unsafe {
-                &*(core::ptr::from_ref(&*rt.pso_mxfp4_c[cnt_idx]).cast::<AnyObject>())
-            };
+            let pso_obj: &AnyObject =
+                unsafe { &*(core::ptr::from_ref(&*rt.pso_mxfp4_c[cnt_idx]).cast::<AnyObject>()) };
             let rows_per_tg = if active_cnt >= 2 && (cols & 31) == 0 && (x_stride & 3) == 0 {
                 8
             } else {
@@ -284,8 +274,7 @@ pub(super) unsafe fn encode_batch_linear(
                     length: core::mem::size_of::<Ds41BatchMxfp4Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Bf16 { data, rows, cols } => {
@@ -319,12 +308,9 @@ pub(super) unsafe fn encode_batch_linear(
                 };
                 unsafe {
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 2usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -336,9 +322,8 @@ pub(super) unsafe fn encode_batch_linear(
                 }
                 return;
             }
-            let pso_obj: &AnyObject = unsafe {
-                &*(core::ptr::from_ref(&*rt.pso_bf16_c[cnt_idx]).cast::<AnyObject>())
-            };
+            let pso_obj: &AnyObject =
+                unsafe { &*(core::ptr::from_ref(&*rt.pso_bf16_c[cnt_idx]).cast::<AnyObject>()) };
             let grid = MtlSize {
                 width: rows.div_ceil(4),
                 height: 1,
@@ -360,8 +345,7 @@ pub(super) unsafe fn encode_batch_linear(
                     length: core::mem::size_of::<Ds41BatchBf16Params>(),
                     atIndex: 3usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
         Ds41ResidentLinearRef::Ih4Swar {
@@ -417,14 +401,10 @@ pub(super) unsafe fn encode_batch_linear(
                 };
                 unsafe {
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -456,14 +436,10 @@ pub(super) unsafe fn encode_batch_linear(
                 };
                 unsafe {
                     let _: () = msg_send![enc, setComputePipelineState: pso_obj];
-                    let _: () =
-                        msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
-                    let _: () =
-                        msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
+                    let _: () = msg_send![enc, setBuffer: w_obj, offset: 0usize, atIndex: 0usize];
+                    let _: () = msg_send![enc, setBuffer: s_obj, offset: 0usize, atIndex: 1usize];
+                    let _: () = msg_send![enc, setBuffer: x_obj, offset: x_off, atIndex: 2usize];
+                    let _: () = msg_send![enc, setBuffer: y_obj, offset: y_off, atIndex: 3usize];
                     let _: () = msg_send![
                         enc,
                         setBytes: core::ptr::from_ref(&params).cast::<c_void>(),
@@ -539,8 +515,7 @@ pub(super) unsafe fn encode_batch_linear(
                     length: core::mem::size_of::<Ds41BatchIh4Params>(),
                     atIndex: 4usize
                 ];
-                let _: () =
-                    msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
+                let _: () = msg_send![enc, dispatchThreadgroups: grid, threadsPerThreadgroup: tg];
             }
         }
     }
@@ -712,4 +687,3 @@ pub(super) unsafe fn encode_batch_wo_a(
         )),
     }
 }
-

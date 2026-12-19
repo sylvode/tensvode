@@ -321,9 +321,7 @@ pub(crate) fn build_streaming_sources_from_tensor_index(
                 continue;
             }
             // Q01: Write REAL replaced donor tensor weights AND scales directly into TVQPACK!
-            if let Some(rep_blob) =
-                replaced_expert_tensors.get(&(lid, eid, proj.to_string()))
-            {
+            if let Some(rep_blob) = replaced_expert_tensors.get(&(lid, eid, proj.to_string())) {
                 let rep_bytes = decode_hex_bytes(&rep_blob.bytes_hex)?;
                 let role = if tensor.canonical_name.ends_with(".scale") {
                     SegmentRole::Scales

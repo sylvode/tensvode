@@ -16,13 +16,13 @@ pub use openai_serve::{
     PdServeRole, ServePdOptions, ServeRuntimeOptions, run_cli_serve_with_options,
     run_cli_serve_with_pd, run_cli_serve_with_runtime,
 };
-pub use tensvode_server_core::{RealtimeServeConfig, TrajectoryTapConfig};
 pub use quant_control_http::{
     DEFAULT_QUANT_PLAN_CONTEXT_TOKENS, QUANT_TICKET_ALGORITHM_ED25519,
     QUANT_TICKET_DOMAIN_ACTIVATE, QUANT_TICKET_DOMAIN_ROLLBACK, QUANT_TICKET_DOMAIN_STAGE,
     QuantControlTicket, QuantEd25519Verifier, QuantTenantArtifact, QuantTicketDomain,
     derive_quant_isolation_domain_id, is_ops_role, scrub_sensitive_text, sign_quant_control_ticket,
 };
+pub use tensvode_server_core::{RealtimeServeConfig, TrajectoryTapConfig};
 
 use std::path::Path;
 use std::time::Instant;
@@ -161,7 +161,8 @@ pub fn run_cli_infer_with_images(
             let t_load = Instant::now();
             let engine = tensvode_engine_sdk::Ds41RealEngine::open_hf_dir(p)?;
             let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
-            let spec = engine.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?;
+            let spec =
+                engine.generate_tokens_speculative(prompt, max_tokens.max(1), temperature)?;
             let report = &spec.base;
             return Ok(format!(
                 "generated_tokens={} finish_reason={} restored_prefix=0 load_ms={:.1} ttft_ms={:.1} itl_ms={:.1} decode_tok_s={:.2} total_ms={:.1} backend={} used_dspark={} verify_cycles={} mean_tok_per_cycle={:.2} draft_ms={:.2} verify_ms={:.2} metal4_nax={} engram_rows={} output={:?}{}",

@@ -549,8 +549,12 @@ pub fn run_grpo_multilayer_lora(
         let Some(&r_val) = rew_by_rollout.get(s.rollout_join_key()) else {
             continue;
         };
-        let Some(tok_sample) =
-            tokenize_trajectory_sample(&tokenizer, s.rollout_join_key(), &s.messages, cfg.max_seq_len)?
+        let Some(tok_sample) = tokenize_trajectory_sample(
+            &tokenizer,
+            s.rollout_join_key(),
+            &s.messages,
+            cfg.max_seq_len,
+        )?
         else {
             continue;
         };
@@ -617,13 +621,8 @@ pub fn run_grpo_multilayer_lora(
         }
     }
 
-    let (mut targets, registry) = init_multilayer_lora_targets(
-        model,
-        start_layer,
-        cfg,
-        scope,
-        0x4752_504F_5F4C_4F52,
-    )?;
+    let (mut targets, registry) =
+        init_multilayer_lora_targets(model, start_layer, cfg, scope, 0x4752_504F_5F4C_4F52)?;
     let init_weights: Vec<(Vec<f32>, Vec<f32>)> = targets
         .iter()
         .map(|t| (t.lora_a.clone(), t.lora_b.clone()))
@@ -834,8 +833,12 @@ pub fn run_ppo_multilayer_lora(
         let Some(&r_val) = rew_by_key.get(s.rollout_join_key()) else {
             continue;
         };
-        let Some(tok_sample) =
-            tokenize_trajectory_sample(&tokenizer, s.rollout_join_key(), &s.messages, cfg.max_seq_len)?
+        let Some(tok_sample) = tokenize_trajectory_sample(
+            &tokenizer,
+            s.rollout_join_key(),
+            &s.messages,
+            cfg.max_seq_len,
+        )?
         else {
             continue;
         };
@@ -864,13 +867,8 @@ pub fn run_ppo_multilayer_lora(
     }
     let mean_rew = sum_rew / (trajs.len() as f64);
 
-    let (mut targets, registry) = init_multilayer_lora_targets(
-        model,
-        start_layer,
-        cfg,
-        scope,
-        0x5050_4F5F_4C4F_5241,
-    )?;
+    let (mut targets, registry) =
+        init_multilayer_lora_targets(model, start_layer, cfg, scope, 0x5050_4F5F_4C4F_5241)?;
     let init_weights: Vec<(Vec<f32>, Vec<f32>)> = targets
         .iter()
         .map(|t| (t.lora_a.clone(), t.lora_b.clone()))
@@ -1284,10 +1282,8 @@ mod tests {
 
     #[test]
     fn audit19_t03_t04_g04_distinct_sft_grpo_ppo_frozen_and_dpo_rejected_beta_sensitivity() {
-        let root = std::env::temp_dir().join(format!(
-            "tv_audit19_t03_t04_g04_{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("tv_audit19_t03_t04_g04_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let hf_dir = root.join("hf");
         write_tiny_2layer_hf(&hf_dir);
@@ -1346,9 +1342,18 @@ mod tests {
         let w_c = tensvode_engine_sdk::MultiLoraAdapterBundle::load_from_dir(&dpo_out_c)
             .unwrap()
             .weights_sha256;
-        assert_ne!(w_a, w_b, "T04: changing beta (0.1 vs 1.5) must change DPO LoRA weights");
-        assert_ne!(w_a, w_c, "T04: changing rejected response must change DPO LoRA weights");
-        assert_ne!(w_b, w_c, "T04: beta and rejected variants must produce distinct weights");
+        assert_ne!(
+            w_a, w_b,
+            "T04: changing beta (0.1 vs 1.5) must change DPO LoRA weights"
+        );
+        assert_ne!(
+            w_a, w_c,
+            "T04: changing rejected response must change DPO LoRA weights"
+        );
+        assert_ne!(
+            w_b, w_c,
+            "T04: beta and rejected variants must produce distinct weights"
+        );
 
         // 2. T03: Identical trajectories + identical seed -> SFT != GRPO != PPO != PPO(--freeze-actor)!
         let traj_path = root.join("traj.jsonl");
@@ -1370,45 +1375,104 @@ mod tests {
         let ppo_frozen_out = root.join("t03_ppo_frozen");
 
         execute_tv_train_args(&[
-            "tv-train".into(), "sft".into(),
-            "--model".into(), hf_dir.to_string_lossy().into(),
-            "--dataset".into(), traj_path.to_string_lossy().into(),
-            "--lora-targets".into(), "all".into(), "--layers".into(), "all".into(),
-            "--out".into(), sft_out.to_string_lossy().into(),
-            "--steps".into(), "2".into(), "--rank".into(), "2".into(), "--seed".into(), "42".into(),
-            "--backend".into(), "cpu".into(),
-        ]).unwrap();
+            "tv-train".into(),
+            "sft".into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--dataset".into(),
+            traj_path.to_string_lossy().into(),
+            "--lora-targets".into(),
+            "all".into(),
+            "--layers".into(),
+            "all".into(),
+            "--out".into(),
+            sft_out.to_string_lossy().into(),
+            "--steps".into(),
+            "2".into(),
+            "--rank".into(),
+            "2".into(),
+            "--seed".into(),
+            "42".into(),
+            "--backend".into(),
+            "cpu".into(),
+        ])
+        .unwrap();
         execute_tv_train_args(&[
-            "tv-train".into(), "grpo".into(),
-            "--evidence".into(), ev_path.to_string_lossy().into(),
-            "--model".into(), hf_dir.to_string_lossy().into(),
-            "--dataset".into(), traj_path.to_string_lossy().into(),
-            "--lora-targets".into(), "all".into(), "--layers".into(), "all".into(),
-            "--out".into(), grpo_out.to_string_lossy().into(),
-            "--steps".into(), "2".into(), "--rank".into(), "2".into(), "--seed".into(), "42".into(),
-            "--backend".into(), "cpu".into(),
-        ]).unwrap();
+            "tv-train".into(),
+            "grpo".into(),
+            "--evidence".into(),
+            ev_path.to_string_lossy().into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--dataset".into(),
+            traj_path.to_string_lossy().into(),
+            "--lora-targets".into(),
+            "all".into(),
+            "--layers".into(),
+            "all".into(),
+            "--out".into(),
+            grpo_out.to_string_lossy().into(),
+            "--steps".into(),
+            "2".into(),
+            "--rank".into(),
+            "2".into(),
+            "--seed".into(),
+            "42".into(),
+            "--backend".into(),
+            "cpu".into(),
+        ])
+        .unwrap();
         execute_tv_train_args(&[
-            "tv-train".into(), "ppo".into(),
-            "--evidence".into(), ev_path.to_string_lossy().into(),
-            "--model".into(), hf_dir.to_string_lossy().into(),
-            "--dataset".into(), traj_path.to_string_lossy().into(),
-            "--lora-targets".into(), "all".into(), "--layers".into(), "all".into(),
-            "--out".into(), ppo_out.to_string_lossy().into(),
-            "--steps".into(), "2".into(), "--rank".into(), "2".into(), "--seed".into(), "42".into(),
-            "--backend".into(), "cpu".into(),
-        ]).unwrap();
+            "tv-train".into(),
+            "ppo".into(),
+            "--evidence".into(),
+            ev_path.to_string_lossy().into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--dataset".into(),
+            traj_path.to_string_lossy().into(),
+            "--lora-targets".into(),
+            "all".into(),
+            "--layers".into(),
+            "all".into(),
+            "--out".into(),
+            ppo_out.to_string_lossy().into(),
+            "--steps".into(),
+            "2".into(),
+            "--rank".into(),
+            "2".into(),
+            "--seed".into(),
+            "42".into(),
+            "--backend".into(),
+            "cpu".into(),
+        ])
+        .unwrap();
         let ppo_frozen_str = execute_tv_train_args(&[
-            "tv-train".into(), "ppo".into(),
-            "--evidence".into(), ev_path.to_string_lossy().into(),
-            "--model".into(), hf_dir.to_string_lossy().into(),
-            "--dataset".into(), traj_path.to_string_lossy().into(),
-            "--lora-targets".into(), "all".into(), "--layers".into(), "all".into(),
-            "--out".into(), ppo_frozen_out.to_string_lossy().into(),
-            "--steps".into(), "2".into(), "--rank".into(), "2".into(), "--seed".into(), "42".into(),
+            "tv-train".into(),
+            "ppo".into(),
+            "--evidence".into(),
+            ev_path.to_string_lossy().into(),
+            "--model".into(),
+            hf_dir.to_string_lossy().into(),
+            "--dataset".into(),
+            traj_path.to_string_lossy().into(),
+            "--lora-targets".into(),
+            "all".into(),
+            "--layers".into(),
+            "all".into(),
+            "--out".into(),
+            ppo_frozen_out.to_string_lossy().into(),
+            "--steps".into(),
+            "2".into(),
+            "--rank".into(),
+            "2".into(),
+            "--seed".into(),
+            "42".into(),
             "--freeze-actor".into(),
-            "--backend".into(), "cpu".into(),
-        ]).unwrap();
+            "--backend".into(),
+            "cpu".into(),
+        ])
+        .unwrap();
         assert!(
             ppo_frozen_str.contains("param_l2_delta=0.000000"),
             "T03: --freeze-actor must keep actor weights bit-exact unchanged: {ppo_frozen_str}"
@@ -1434,7 +1498,9 @@ mod tests {
         // 3. G04: When prompt fills `max_seq_len`, response is truncated empty -> score MUST be 0.0 (never prompt tail).
         let engine = tensvode_engine_sdk::load_local_model_engine(&hf_dir).unwrap();
         let tok_bytes = fs::read(hf_dir.join("tokenizer.json")).unwrap();
-        let tokenizer = tensvode_loader_tokenizer::HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes).unwrap();
+        let tokenizer =
+            tensvode_loader_tokenizer::HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)
+                .unwrap();
         let lp_empty_after_trunc = super::score_response_logprob(
             &engine,
             &tokenizer,

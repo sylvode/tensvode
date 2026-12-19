@@ -166,7 +166,10 @@ mod tests {
         .unwrap();
         assert_eq!(out_cancel.case, DraftVerifyCase::Cancelled);
         assert_eq!(out_cancel.rollback_kv_to_pos, 10);
-        assert_eq!(greedy_argmax_checked(&one_hot(VOCAB, 5)).unwrap(), TokenId(5));
+        assert_eq!(
+            greedy_argmax_checked(&one_hot(VOCAB, 5)).unwrap(),
+            TokenId(5)
+        );
     }
 
     #[test]
@@ -200,9 +203,19 @@ mod tests {
             ..SamplingParams::default()
         };
         assert_eq!(
-            verify_mtp_proposal(&prop, VOCAB, true, true, &stochastic, 0, None, false, &logits)
-                .unwrap_err()
-                .quant_code(),
+            verify_mtp_proposal(
+                &prop,
+                VOCAB,
+                true,
+                true,
+                &stochastic,
+                0,
+                None,
+                false,
+                &logits
+            )
+            .unwrap_err()
+            .quant_code(),
             Some(QuantErrorCode::DomainMismatch)
         );
     }

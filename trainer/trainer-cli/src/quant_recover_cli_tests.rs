@@ -282,7 +282,10 @@ fn t_q39_cli_neg() {
         corrupt_st.to_string_lossy().to_string(),
     ])
     .unwrap_err();
-    assert_eq!(corrupt_err.quant_code(), Some(QuantErrorCode::UnknownFormat));
+    assert_eq!(
+        corrupt_err.quant_code(),
+        Some(QuantErrorCode::UnknownFormat)
+    );
 
     // 6. Audit-19 T01: Omitting --base-model without explicit --demo-fixture MUST fail closed.
     let missing_base_err = execute_tv_train_args(&[
@@ -323,7 +326,8 @@ fn t_q39_cli_neg() {
     ])
     .unwrap_err();
     assert!(
-        bad_bits_0.to_string().contains("minimum bound") || bad_bits_0.to_string().contains("--bits"),
+        bad_bits_0.to_string().contains("minimum bound")
+            || bad_bits_0.to_string().contains("--bits"),
         "unexpected error: {bad_bits_0}"
     );
 

@@ -303,7 +303,10 @@ impl MetalResidentInkling2Session {
     /// Executes ONLY prelude + Loop-1 (`pass == 0`) on Apple Silicon Metal with zero pass-2/3
     /// loops, zero postlude, and zero 200K LM-head GEMV (`lm_head_gemv_calls == 0`), returning
     /// the normalized Loop-1 hidden state (`n_embd` FP32 values) from unified shared memory.
-    pub fn step_token_loop1_hidden_no_lm_head(&mut self, token_id: u32) -> Result<Vec<f32>, String> {
+    pub fn step_token_loop1_hidden_no_lm_head(
+        &mut self,
+        token_id: u32,
+    ) -> Result<Vec<f32>, String> {
         if self.seq_pos >= self.cfg.max_seq_len {
             return Err("Inkling2 session exceeded max_seq_len".to_string());
         }

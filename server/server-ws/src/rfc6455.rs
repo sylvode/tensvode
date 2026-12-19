@@ -141,9 +141,9 @@ pub fn read_ws_message(
 
     loop {
         let mut head = [0_u8; 2];
-        reader.read_exact(&mut head).map_err(|e| {
-            CoreError::IoError(format!("WebSocket header read failed: {e}"))
-        })?;
+        reader
+            .read_exact(&mut head)
+            .map_err(|e| CoreError::IoError(format!("WebSocket header read failed: {e}")))?;
         let fin = (head[0] & 0x80) != 0;
         let rsv = head[0] & 0x70;
         if rsv != 0 {
@@ -217,17 +217,15 @@ pub fn read_ws_message(
             return Err(CoreError::realtime(
                 RealtimeErrorCode::FrameProtocolViolation,
                 "rfc6455",
-                format!(
-                    "WebSocket message size exceeds limit {max_message_bytes} bytes"
-                ),
+                format!("WebSocket message size exceeds limit {max_message_bytes} bytes"),
             ));
         }
 
         let mask_key = if masked {
             let mut key = [0_u8; 4];
-            reader.read_exact(&mut key).map_err(|e| {
-                CoreError::IoError(format!("WebSocket mask key read failed: {e}"))
-            })?;
+            reader
+                .read_exact(&mut key)
+                .map_err(|e| CoreError::IoError(format!("WebSocket mask key read failed: {e}")))?;
             Some(key)
         } else {
             None
@@ -235,9 +233,9 @@ pub fn read_ws_message(
 
         let mut payload = vec![0_u8; payload_len];
         if payload_len > 0 {
-            reader.read_exact(&mut payload).map_err(|e| {
-                CoreError::IoError(format!("WebSocket payload read failed: {e}"))
-            })?;
+            reader
+                .read_exact(&mut payload)
+                .map_err(|e| CoreError::IoError(format!("WebSocket payload read failed: {e}")))?;
             if let Some(key) = mask_key {
                 for (i, byte) in payload.iter_mut().enumerate() {
                     *byte ^= key[i & 3];
@@ -349,9 +347,9 @@ pub fn write_ws_frame(
         for (i, &b) in payload.iter().enumerate() {
             masked.push(b ^ key[i & 3]);
         }
-        writer
-            .write_all(&masked)
-            .map_err(|e| CoreError::IoError(format!("WebSocket masked payload write failed: {e}")))?;
+        writer.write_all(&masked).map_err(|e| {
+            CoreError::IoError(format!("WebSocket masked payload write failed: {e}"))
+        })?;
     } else if !payload.is_empty() {
         writer
             .write_all(payload)
@@ -476,7 +474,10 @@ impl WsClientStream {
     }
 
     fn next_mask(&mut self) -> [u8; 4] {
-        self.mask_seq = self.mask_seq.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        self.mask_seq = self
+            .mask_seq
+            .wrapping_mul(1_664_525)
+            .wrapping_add(1_013_904_223);
         self.mask_seq.to_be_bytes()
     }
 
@@ -493,13 +494,25 @@ impl WsClientStream {
 
     pub fn send_binary(&mut self, data: &[u8]) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_frame(self.reader.get_mut(), WsOpcode::Binary, data, true, Some(mask))
+        write_ws_frame(
+            self.reader.get_mut(),
+            WsOpcode::Binary,
+            data,
+            true,
+            Some(mask),
+        )
     }
 
     pub fn send_fragmented_binary(&mut self, part1: &[u8], part2: &[u8]) -> CoreResult<()> {
         let m1 = self.next_mask();
         let m2 = self.next_mask();
-        write_ws_frame(self.reader.get_mut(), WsOpcode::Binary, part1, false, Some(m1))?;
+        write_ws_frame(
+            self.reader.get_mut(),
+            WsOpcode::Binary,
+            part1,
+            false,
+            Some(m1),
+        )?;
         write_ws_frame(
             self.reader.get_mut(),
             WsOpcode::Continuation,
@@ -511,7 +524,13 @@ impl WsClientStream {
 
     pub fn send_ping(&mut self, payload: &[u8]) -> CoreResult<()> {
         let mask = self.next_mask();
-        write_ws_frame(self.reader.get_mut(), WsOpcode::Ping, payload, true, Some(mask))
+        write_ws_frame(
+            self.reader.get_mut(),
+            WsOpcode::Ping,
+            payload,
+            true,
+            Some(mask),
+        )
     }
 
     pub fn send_raw_unmasked(&mut self, opcode: WsOpcode, payload: &[u8]) -> CoreResult<()> {

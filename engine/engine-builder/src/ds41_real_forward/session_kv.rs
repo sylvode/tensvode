@@ -4,13 +4,12 @@ use std::collections::BTreeMap;
 
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_quant_ops::{
-    NgramHashState, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne,
-    fp8_e4m3_to_f32, ue8m0_to_f32,
+    NgramHashState, f32_to_fp4_e2m1_rne, f32_to_fp8_e4m3_rne, fp8_e4m3_to_f32, ue8m0_to_f32,
 };
 
+use super::math_kernels::*;
 use crate::ds41_real_config::{Ds41RealConfig, Ds41RuntimeTokenizer};
 use crate::ds41_real_metal::Ds41WeightBuf;
-use super::math_kernels::*;
 
 /// Per-layer compressor state holding partial groups across decode steps (`ratio > 1`).
 #[derive(Clone)]
@@ -791,4 +790,3 @@ pub(super) struct SharedAttnFrame {
     pub(super) topk_idxs: Vec<Vec<i32>>,
     pub(super) candidates: Vec<Vec<bool>>,
 }
-

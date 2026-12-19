@@ -177,7 +177,10 @@ pub fn extract_real_multilayer_targets(
             ));
         }
         let raw = fs::read(base_model_path).map_err(|e| {
-            CoreError::IoError(format!("read safetensors `{}`: {e}", base_model_path.display()))
+            CoreError::IoError(format!(
+                "read safetensors `{}`: {e}",
+                base_model_path.display()
+            ))
         })?;
         let parsed = tensvode_loader_safetensors::ParsedSafeTensors::parse_and_validate(&raw)
             .map_err(|e| {
@@ -485,8 +488,11 @@ pub fn train_and_seal_real_multilayer_four_arms(
 
     for layer in &targets[..targets.len() - 1] {
         timeout_guard.check_deadline("multilayer_ste_lora_layer")?;
-        let (_, m_saved) =
-            qat_fake_quant(&layer.weights, &cfg_inter_master, timeout_guard.cancel_token())?;
+        let (_, m_saved) = qat_fake_quant(
+            &layer.weights,
+            &cfg_inter_master,
+            timeout_guard.cancel_token(),
+        )?;
         let (_, p_saved) =
             qat_fake_quant(&layer.weights, &cfg_inter_ptq, timeout_guard.cancel_token())?;
         let (_, s_saved) = recover_intermediate_layer_ste_lora(
@@ -1101,14 +1107,15 @@ mod tests {
         // Audit-19 T02 negative control: verify ALL 5 layers are persisted inside `full_rec`,
         // and doubling the 4 intermediate layers (`o_proj`, `down_proj`) MUST change BOTH
         // `full_rec/multilayer_tensors.bin` AND `full_rec`'s sealed TVQPACK `root_digest`!
-        let ml_bin_orig = fs::read(out_dir.join("packages/full_rec/multilayer_tensors.bin")).unwrap();
+        let ml_bin_orig =
+            fs::read(out_dir.join("packages/full_rec/multilayer_tensors.bin")).unwrap();
         let ml_idx_orig: serde_json::Value = serde_json::from_slice(
             &fs::read(out_dir.join("packages/full_rec/multilayer_tensors.json")).unwrap(),
         )
         .unwrap();
         assert_eq!(ml_idx_orig["layer_count"].as_u64(), Some(5));
-        let root_orig = rep.arms[&tensvode_quant_recovery::RecoveryArmKind::FullRecovered]
-            .package_root_digest;
+        let root_orig =
+            rep.arms[&tensvode_quant_recovery::RecoveryArmKind::FullRecovered].package_root_digest;
 
         let hf_pert = root.join("hf_perturbed");
         let out_pert = root.join("out_perturbed");
@@ -1116,8 +1123,7 @@ mod tests {
         // Double the 4 intermediate matrices (`o_proj`, `down_proj`) while leaving `lm_head.weight` untouched.
         let st_raw = fs::read(hf_pert.join("model.safetensors")).unwrap();
         let hdr_len = u64::from_le_bytes(st_raw[..8].try_into().unwrap()) as usize;
-        let hdr: serde_json::Value =
-            serde_json::from_slice(&st_raw[8..8 + hdr_len]).unwrap();
+        let hdr: serde_json::Value = serde_json::from_slice(&st_raw[8..8 + hdr_len]).unwrap();
         let mut st_mut = st_raw.clone();
         for name in [
             "model.layers.0.self_attn.o_proj.weight",

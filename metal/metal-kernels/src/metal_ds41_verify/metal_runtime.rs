@@ -5,18 +5,15 @@ use std::sync::{Mutex, OnceLock};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLBuffer, MTLCommandQueue, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice,
+    MTLBuffer, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
 };
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
 use crate::metal_ds41_gemv::MSL_DS41_REAL_GEMV_SOURCE;
 use crate::metal_ds41_verify_msl::MSL_DS41_VERIFY_KERNELS;
 use crate::metal_gpu_exec::imp::{
-    alloc_shared_buffer,
-    compile_with_optional_metal4_nax, pipeline_from_library,
+    alloc_shared_buffer, compile_with_optional_metal4_nax, pipeline_from_library,
 };
-
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -410,11 +407,9 @@ pub(super) fn verify_runtime() -> CoreResult<&'static Ds41VerifyRuntime> {
         let lib =
             compile_with_optional_metal4_nax(&device, &full_src).map_err(|e| e.to_string())?;
         let pso_fp8_c = load_cnt_psos(&device, &lib, "tv_ds41_v_fp8_32x32_c")?;
-        let pso_fp8_nax =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_fp8_32x32_nax_gemm").ok();
+        let pso_fp8_nax = pipeline_from_library(&device, &lib, "tv_ds41_v_fp8_32x32_nax_gemm").ok();
         let pso_mxfp4_c = load_cnt_psos(&device, &lib, "tv_ds41_v_mxfp4_c")?;
-        let pso_mxfp4_nax =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_mxfp4_nax_gemm").ok();
+        let pso_mxfp4_nax = pipeline_from_library(&device, &lib, "tv_ds41_v_mxfp4_nax_gemm").ok();
         let pso_bf16_c = load_cnt_psos(&device, &lib, "tv_ds41_v_bf16_c")?;
         let pso_bf16_nax = pipeline_from_library(&device, &lib, "tv_ds41_v_bf16_nax_gemm").ok();
         let pso_ih4_b4_c = load_cnt_psos(&device, &lib, "tv_ds41_v_ih4_b4_c")?;
@@ -422,33 +417,28 @@ pub(super) fn verify_runtime() -> CoreResult<&'static Ds41VerifyRuntime> {
         let pso_ih4_b16_c = load_cnt_psos(&device, &lib, "tv_ds41_v_ih4_b16_c")?;
         let pso_ih4_b18_c = load_cnt_psos(&device, &lib, "tv_ds41_v_ih4_b18_c")?;
         let pso_ih4_c = load_cnt_psos(&device, &lib, "tv_ds41_v_ih4_swar_c")?;
-        let pso_ih4_nax =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_ih4_swar_nax_gemm").ok();
+        let pso_ih4_nax = pipeline_from_library(&device, &lib, "tv_ds41_v_ih4_swar_nax_gemm").ok();
         let pso_ih4_b18_nax =
             pipeline_from_library(&device, &lib, "tv_ds41_v_ih4_b18_nax_gemm").ok();
         let pso_wo_a_fp8_c = load_cnt_psos(&device, &lib, "tv_ds41_v_wo_a_grouped_fp8_c")?;
         let pso_wo_a_bf16_c = load_cnt_psos(&device, &lib, "tv_ds41_v_wo_a_grouped_bf16_c")?;
         let pso_wo_a_ih4_c = load_cnt_psos(&device, &lib, "tv_ds41_v_wo_a_grouped_ih4_c")?;
-        let pso_act_quant =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_act_quant_fp8_ue8m0")
-                .map_err(|e| e.to_string())?;
+        let pso_act_quant = pipeline_from_library(&device, &lib, "tv_ds41_v_act_quant_fp8_ue8m0")
+            .map_err(|e| e.to_string())?;
         let pso_rmsnorm = pipeline_from_library(&device, &lib, "tv_ds41_v_rmsnorm_bf16")
             .map_err(|e| e.to_string())?;
         let pso_hc_dot = pipeline_from_library(&device, &lib, "tv_ds41_v_hc_dot24_and_rms")
             .map_err(|e| e.to_string())?;
         let pso_hc_sinkhorn = pipeline_from_library(&device, &lib, "tv_ds41_v_hc_sinkhorn")
             .map_err(|e| e.to_string())?;
-        let pso_hc_pre_norm =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_hc_pre_and_rmsnorm")
-                .map_err(|e| e.to_string())?;
+        let pso_hc_pre_norm = pipeline_from_library(&device, &lib, "tv_ds41_v_hc_pre_and_rmsnorm")
+            .map_err(|e| e.to_string())?;
         let pso_hc_post = pipeline_from_library(&device, &lib, "tv_ds41_v_hc_post_comb_bf16")
             .map_err(|e| e.to_string())?;
-        let pso_rope_heads =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_rope_heads_inplace")
-                .map_err(|e| e.to_string())?;
-        let pso_kv_write =
-            pipeline_from_library(&device, &lib, "tv_ds41_v_kv_norm_rope_aq_batch")
-                .map_err(|e| e.to_string())?;
+        let pso_rope_heads = pipeline_from_library(&device, &lib, "tv_ds41_v_rope_heads_inplace")
+            .map_err(|e| e.to_string())?;
+        let pso_kv_write = pipeline_from_library(&device, &lib, "tv_ds41_v_kv_norm_rope_aq_batch")
+            .map_err(|e| e.to_string())?;
         let pso_kv_commit = pipeline_from_library(&device, &lib, "tv_ds41_v_kv_commit_ring")
             .map_err(|e| e.to_string())?;
         let pso_sparse_attn = pipeline_from_library(&device, &lib, "tv_ds41_v_sparse_attn_64h")
@@ -517,4 +507,3 @@ pub fn gpu_ds41_metal4_nax_active() -> bool {
             && rt.pso_ih4_nax.is_some()
     })
 }
-

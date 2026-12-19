@@ -680,7 +680,10 @@ mod tests {
             cmd.arg("-lm");
         }
         let status = cmd.arg("-o").arg(&lib_path).status().unwrap();
-        assert!(status.success(), "failed to compile no-XMX mock Level Zero driver");
+        assert!(
+            status.success(),
+            "failed to compile no-XMX mock Level Zero driver"
+        );
 
         let drv = Arc::new(DynamicLevelZeroDriver::open_path(&lib_path).unwrap());
         assert!(!drv.has_xmx_matmul());

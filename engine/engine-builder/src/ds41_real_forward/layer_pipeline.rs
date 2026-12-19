@@ -5,21 +5,14 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use tensvode_core_error::{CoreError, CoreResult};
-use tensvode_quant_ops::{
-    DS41_INIT_PRE_MIX, ds_hc_compute_coeffs_validated, hc_post_comb, hc_pre,
-};
+use tensvode_quant_ops::{DS41_INIT_PRE_MIX, ds_hc_compute_coeffs_validated, hc_post_comb, hc_pre};
 
-use crate::ds41_engram_io::EngramDoubleBufferPrefetcher;
-use crate::ds41_real_metal::{
-    DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe,
-};
-use crate::ds41_real_weights::{
-    Ds41ExpertWeights,
-    Ds41LayerFixedWeights,
-};
+use super::Ds41RealEngine;
 use super::math_kernels::*;
 use super::session_kv::*;
-use super::Ds41RealEngine;
+use crate::ds41_engram_io::EngramDoubleBufferPrefetcher;
+use crate::ds41_real_metal::{DS41_VERIFY_MAX_BATCH, Ds41DecodePipe, Ds41VerifyPipe};
+use crate::ds41_real_weights::{Ds41ExpertWeights, Ds41LayerFixedWeights};
 
 impl Ds41RealEngine {
     #[allow(clippy::type_complexity, clippy::too_many_lines)]

@@ -1,8 +1,8 @@
 //! Engine-level incremental full-duplex session trait (`RealtimeModelSession`), checkpoint
 //! memory ledger, 1M context governance types, and rollback receipts (Spec §4).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
 pub use tensvode_runtime_cancel::CancellationToken;

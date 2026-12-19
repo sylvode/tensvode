@@ -724,9 +724,7 @@ mod family_tests {
             .collect();
 
         let ih4_cfg = LdlqConfig {
-            target: LdlqQuantTarget::Ih4Swar {
-                rate_bits_per_4: 6,
-            },
+            target: LdlqQuantTarget::Ih4Swar { rate_bits_per_4: 6 },
             ih4_group_size: 8,
             feedback_mode: LdlqFeedbackMode::FullMatrix,
             block_diag_size: 8,

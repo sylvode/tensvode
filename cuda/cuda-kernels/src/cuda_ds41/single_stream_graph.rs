@@ -553,11 +553,8 @@ impl CudaDs41SingleStreamPipe {
 
     /// Drains stream and destroys all cached `CUgraphExec` handles cleanly on teardown.
     pub fn shutdown<O: CudaDs41GraphOps>(&mut self, ops: &O) -> CoreResult<usize> {
-        self.cache.invalidate_all(
-            ops,
-            self.stream,
-            CudaDs41GraphInvalidationReason::Shutdown,
-        )
+        self.cache
+            .invalidate_all(ops, self.stream, CudaDs41GraphInvalidationReason::Shutdown)
     }
 }
 
@@ -651,8 +648,13 @@ impl CudaDs41LiveSingleStreamSession {
         self.driver.set_current_context(self.ctx)?;
         self.update_device_step_pos(step_pos)?;
         let ops = LiveCudaDriverGraphOps::new(&self.driver);
-        self.pipe
-            .execute_single_stream_step(&ops, m_tokens, step_pos, plan_fingerprint, enqueue_40l_fn)
+        self.pipe.execute_single_stream_step(
+            &ops,
+            m_tokens,
+            step_pos,
+            plan_fingerprint,
+            enqueue_40l_fn,
+        )
     }
 }
 
@@ -817,19 +819,30 @@ mod tests {
         assert_eq!(drv.live_execs.borrow().len(), 1);
 
         let hit_1m = pipe
-            .execute_single_stream_step(&drv, 1, CUDA_DS41_CONTEXT_BASELINE_1M - 1, 0xABCD, |_, _| {
-                Ok(())
-            })
+            .execute_single_stream_step(
+                &drv,
+                1,
+                CUDA_DS41_CONTEXT_BASELINE_1M - 1,
+                0xABCD,
+                |_, _| Ok(()),
+            )
             .unwrap();
         assert!(!hit_1m);
-        assert_eq!(pipe.stats().current_kv_capacity, CUDA_DS41_CONTEXT_BASELINE_1M);
+        assert_eq!(
+            pipe.stats().current_kv_capacity,
+            CUDA_DS41_CONTEXT_BASELINE_1M
+        );
         assert_eq!(pipe.stats().kv_capacity_epoch, 2);
 
         // 5. Exceeding 1M context baseline fails closed with BlockGeometry!
         let err = pipe
-            .execute_single_stream_step(&drv, 2, CUDA_DS41_CONTEXT_BASELINE_1M - 1, 0xABCD, |_, _| {
-                Ok(())
-            })
+            .execute_single_stream_step(
+                &drv,
+                2,
+                CUDA_DS41_CONTEXT_BASELINE_1M - 1,
+                0xABCD,
+                |_, _| Ok(()),
+            )
             .unwrap_err();
         assert_eq!(err.quant_code(), Some(QuantErrorCode::BlockGeometry));
 

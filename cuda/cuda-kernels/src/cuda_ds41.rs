@@ -130,8 +130,7 @@ impl CudaDs41LinearRef<'_> {
             if base == 0 {
                 0
             } else {
-                (base
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                (base.wrapping_mul(0x9E37_79B9_7F4A_7C15)
                     ^ ((gpu_rank as u64 + 1) << 48)
                     ^ (r0 as u64))
                     .max(1)
@@ -243,7 +242,6 @@ pub struct CudaDs41RuntimeInfo {
     pub per_gpu_vram_budget_bytes: Vec<usize>,
 }
 
-
 /// Multi-GPU NVIDIA CUDA Expert-Parallel (`EP`) runtime for DeepSeek-V4.1.
 pub struct CudaDs41MultiGpuRuntime {
     driver: Arc<DynamicCudaDriver>,
@@ -300,11 +298,8 @@ impl CudaDs41MultiGpuRuntime {
             let (ptx_nul, comp) = if let Some(hit) = ptx_by_sm.get(&sm_code) {
                 hit.clone()
             } else {
-                let compiled = compile_cuda_source_to_ptx(
-                    CUDA_DS41_BATCH_SOURCE,
-                    "tv_cuda_ds41_batch",
-                    sm,
-                )?;
+                let compiled =
+                    compile_cuda_source_to_ptx(CUDA_DS41_BATCH_SOURCE, "tv_cuda_ds41_batch", sm)?;
                 ptx_by_sm.insert(
                     sm_code,
                     (compiled.ptx_nul.clone(), compiled.compiler_used.clone()),
@@ -330,8 +325,7 @@ impl CudaDs41MultiGpuRuntime {
                 rmsnorm_bf16: driver.get_function(module, b"tv_cuda_ds41_rmsnorm_bf16\0")?,
                 hc_pre_rmsnorm: driver
                     .get_function(module, b"tv_cuda_ds41_hc_pre_and_rmsnorm\0")?,
-                hc_post_comb: driver
-                    .get_function(module, b"tv_cuda_ds41_hc_post_comb_bf16\0")?,
+                hc_post_comb: driver.get_function(module, b"tv_cuda_ds41_hc_post_comb_bf16\0")?,
                 rope_inplace: driver.get_function(module, b"tv_cuda_ds41_rope_inplace\0")?,
                 kv_ring_commit: driver.get_function(module, b"tv_cuda_ds41_kv_ring_commit\0")?,
             };
@@ -473,7 +467,15 @@ impl CudaDs41MultiGpuRuntime {
             win_size,
             m_tokens,
         )?;
-        st.launch_rmsnorm_bf16(&self.driver, d_sub_out, d_norm_w, d_x_norm, dim, m_tokens, eps)?;
+        st.launch_rmsnorm_bf16(
+            &self.driver,
+            d_sub_out,
+            d_norm_w,
+            d_x_norm,
+            dim,
+            m_tokens,
+            eps,
+        )?;
         st.launch_hc_post_comb(
             &self.driver,
             d_h4_in,
@@ -527,7 +529,8 @@ impl CudaDs41MultiGpuRuntime {
         let d_x = st.d_x.ensure(&self.driver, stream, x_bytes)?;
         let d_y = st.d_y.ensure(&self.driver, stream, y_bytes)?;
         let x_view = f32_as_le_bytes_view(x_flat);
-        self.driver.memcpy_htod_async(d_x, x_view.as_ref(), stream)?;
+        self.driver
+            .memcpy_htod_async(d_x, x_view.as_ref(), stream)?;
 
         let d_in = if w.needs_fp8_act_quant() {
             let d_xq = st.d_xq.ensure(&self.driver, stream, x_bytes)?;
@@ -611,7 +614,15 @@ impl CudaDs41MultiGpuRuntime {
         for &(w, round_bf16) in ws {
             let d_in = if w.needs_fp8_act_quant() { d_xq } else { d_x };
             let d_out = d_y.saturating_add((elem_off * 4) as u64);
-            st.launch_linear(&self.driver, w, d_in, d_out, m_tokens, full_mask, round_bf16)?;
+            st.launch_linear(
+                &self.driver,
+                w,
+                d_in,
+                d_out,
+                m_tokens,
+                full_mask,
+                round_bf16,
+            )?;
             elem_off = elem_off.saturating_add(m_tokens * w.rows());
         }
         let packed = dtoh_f32_sync(&self.driver, d_y, total_out_elems, stream)?;
@@ -692,45 +703,43 @@ impl CudaDs41MultiGpuRuntime {
                 let driver = &self.driver;
                 let worker_mtx = &self.workers[g];
                 let x_bytes_ref = x_raw;
-                handles.push(scope.spawn(move || -> CoreResult<(usize, usize, Vec<f32>)> {
-                    let mut st = worker_mtx.lock().map_err(|_| {
-                        CoreError::quant(
-                            QuantErrorCode::SnapshotLeaseConflict,
-                            "CudaDs41MultiGpuRuntime::batch_gemm_tp",
-                            "CUDA worker mutex poisoned",
-                        )
-                    })?;
-                    driver.set_current_context(st.ctx)?;
-                    let stream = st.stream;
-                    let local_rows = sr1 - sr0;
-                    let d_x = st.d_x.ensure(driver, stream, x_bytes_ref.len())?;
-                    let d_xq = st.d_xq.ensure(driver, stream, x_bytes_ref.len())?;
-                    let d_y = st.d_y.ensure(driver, stream, m_tokens * local_rows * 4)?;
-                    driver.memcpy_htod_async(d_x, x_bytes_ref, stream)?;
-                    let d_in = if shard_ref.needs_fp8_act_quant() {
-                        st.launch_act_quant(driver, d_x, d_xq, cols, m_tokens)?;
-                        d_xq
-                    } else {
-                        d_x
-                    };
-                    st.launch_linear(
-                        driver,
-                        shard_ref,
-                        d_in,
-                        d_y,
-                        m_tokens,
-                        full_mask,
-                        round_bf16,
-                    )?;
-                    let part = dtoh_f32_sync(driver, d_y, m_tokens * local_rows, stream)?;
-                    Ok((sr0, local_rows, part))
-                }));
+                handles.push(
+                    scope.spawn(move || -> CoreResult<(usize, usize, Vec<f32>)> {
+                        let mut st = worker_mtx.lock().map_err(|_| {
+                            CoreError::quant(
+                                QuantErrorCode::SnapshotLeaseConflict,
+                                "CudaDs41MultiGpuRuntime::batch_gemm_tp",
+                                "CUDA worker mutex poisoned",
+                            )
+                        })?;
+                        driver.set_current_context(st.ctx)?;
+                        let stream = st.stream;
+                        let local_rows = sr1 - sr0;
+                        let d_x = st.d_x.ensure(driver, stream, x_bytes_ref.len())?;
+                        let d_xq = st.d_xq.ensure(driver, stream, x_bytes_ref.len())?;
+                        let d_y = st.d_y.ensure(driver, stream, m_tokens * local_rows * 4)?;
+                        driver.memcpy_htod_async(d_x, x_bytes_ref, stream)?;
+                        let d_in = if shard_ref.needs_fp8_act_quant() {
+                            st.launch_act_quant(driver, d_x, d_xq, cols, m_tokens)?;
+                            d_xq
+                        } else {
+                            d_x
+                        };
+                        st.launch_linear(
+                            driver, shard_ref, d_in, d_y, m_tokens, full_mask, round_bf16,
+                        )?;
+                        let part = dtoh_f32_sync(driver, d_y, m_tokens * local_rows, stream)?;
+                        Ok((sr0, local_rows, part))
+                    }),
+                );
             }
             handles
                 .into_iter()
                 .map(|h| {
                     h.join().unwrap_or_else(|_| {
-                        Err(CoreError::IoError("CUDA DS41 TP worker thread panicked".into()))
+                        Err(CoreError::IoError(
+                            "CUDA DS41 TP worker thread panicked".into(),
+                        ))
                     })
                 })
                 .collect()
@@ -1030,9 +1039,25 @@ impl CudaDs41MultiGpuRuntime {
 
                     for exp in &bucket {
                         let inter = exp.w1.rows();
-                        let x1 = if exp.w1.needs_fp8_act_quant() { d_xq } else { d_x };
-                        let x3 = if exp.w3.needs_fp8_act_quant() { d_xq } else { d_x };
-                        st.launch_linear(driver, exp.w1, x1, d_gate, m_tokens, exp.token_mask, true)?;
+                        let x1 = if exp.w1.needs_fp8_act_quant() {
+                            d_xq
+                        } else {
+                            d_x
+                        };
+                        let x3 = if exp.w3.needs_fp8_act_quant() {
+                            d_xq
+                        } else {
+                            d_x
+                        };
+                        st.launch_linear(
+                            driver,
+                            exp.w1,
+                            x1,
+                            d_gate,
+                            m_tokens,
+                            exp.token_mask,
+                            true,
+                        )?;
                         st.launch_linear(driver, exp.w3, x3, d_up, m_tokens, exp.token_mask, true)?;
                         st.launch_swiglu_mul(
                             driver,
@@ -1060,7 +1085,14 @@ impl CudaDs41MultiGpuRuntime {
                             exp.token_mask,
                             true,
                         )?;
-                        st.launch_accum_add(driver, d_accum, d_exp_out, dim, m_tokens, exp.token_mask)?;
+                        st.launch_accum_add(
+                            driver,
+                            d_accum,
+                            d_exp_out,
+                            dim,
+                            m_tokens,
+                            exp.token_mask,
+                        )?;
                     }
 
                     if run_shared {
@@ -1095,13 +1127,7 @@ impl CudaDs41MultiGpuRuntime {
                             d_act
                         };
                         st.launch_linear(
-                            driver,
-                            shared.w2,
-                            d_w2_in,
-                            d_exp_out,
-                            m_tokens,
-                            full_mask,
-                            true,
+                            driver, shared.w2, d_w2_in, d_exp_out, m_tokens, full_mask, true,
                         )?;
                         st.launch_accum_add(driver, d_accum, d_exp_out, dim, m_tokens, full_mask)?;
                     }
@@ -1114,7 +1140,9 @@ impl CudaDs41MultiGpuRuntime {
                 .into_iter()
                 .map(|h| {
                     h.join().unwrap_or_else(|_| {
-                        Err(CoreError::IoError("CUDA DS41 EP worker thread panicked".into()))
+                        Err(CoreError::IoError(
+                            "CUDA DS41 EP worker thread panicked".into(),
+                        ))
                     })
                 })
                 .collect()
@@ -1226,9 +1254,8 @@ fn dtoh_f32_sync(
         let byte_len = elems.saturating_mul(4);
         if byte_len > 0 {
             // SAFETY: `out` is uniquely owned and `byte_len == out.len() * 4` on LE hosts.
-            let dst_bytes = unsafe {
-                core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len)
-            };
+            let dst_bytes =
+                unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len) };
             driver.memcpy_dtoh_async(dst_bytes, d_ptr, stream)?;
         }
         driver.synchronize_stream(stream)?;
@@ -1247,7 +1274,6 @@ fn dtoh_f32_sync(
             .collect())
     }
 }
-
 
 #[cfg(test)]
 #[path = "cuda_ds41/tests.rs"]
