@@ -240,15 +240,28 @@ async fn handle_native_quic_connection(
             .min(DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)
     });
 
-    let (ready, active_sid) = {
-        let mut guard = actor
-            .lock()
-            .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
-        let ready = guard.mark_ready(&resume_token, effective_dgram_payload)?;
-        let sid = guard.config.rt_session_id.clone();
-        (ready, sid)
-    };
-    write_quic_wire_frame(&mut ctrl_send, &ready).await?;
+    let active_sid = actor
+        .lock()
+        .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?
+        .config
+        .rt_session_id
+        .clone();
+
+    let ready_res: CoreResult<()> = async {
+        let ready = {
+            let mut guard = actor
+                .lock()
+                .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+            guard.mark_ready(&resume_token, effective_dgram_payload)?
+        };
+        write_quic_wire_frame(&mut ctrl_send, &ready).await
+    }
+    .await;
+    if let Err(err) = ready_res {
+        executor.on_session_closed(&active_sid);
+        registry.close_session(&active_sid);
+        return Err(err);
+    }
 
     // Spawn Channel 3: RFC 9221 Unreliable Audio Datagram loop (zero HoL blocking!)
     let conn_dgram = conn.clone();
@@ -366,39 +379,43 @@ async fn handle_native_quic_connection(
     let mut sid_cur = active_sid;
     let mut pending_text = String::new();
 
-    if !process_quic_control_frame(
-        first_frame,
-        RealtimeTransportKind::QuicNative,
-        &registry,
-        &executor,
-        &ctrl_send,
-        &mut actor_cur,
-        &mut sid_cur,
-        &mut pending_text,
-    )
-    .await?
-    {
-        loop {
-            let frame = match read_quic_wire_frame(&mut ctrl_recv).await {
-                Ok(f) => f,
-                Err(_) => break,
-            };
-            if process_quic_control_frame(
-                frame,
-                RealtimeTransportKind::QuicNative,
-                &registry,
-                &executor,
-                &ctrl_send,
-                &mut actor_cur,
-                &mut sid_cur,
-                &mut pending_text,
-            )
-            .await?
-            {
-                break;
+    let loop_res: CoreResult<()> = async {
+        if !process_quic_control_frame(
+            first_frame,
+            RealtimeTransportKind::QuicNative,
+            &registry,
+            &executor,
+            &ctrl_send,
+            &mut actor_cur,
+            &mut sid_cur,
+            &mut pending_text,
+        )
+        .await?
+        {
+            loop {
+                let frame = match read_quic_wire_frame(&mut ctrl_recv).await {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                if process_quic_control_frame(
+                    frame,
+                    RealtimeTransportKind::QuicNative,
+                    &registry,
+                    &executor,
+                    &ctrl_send,
+                    &mut actor_cur,
+                    &mut sid_cur,
+                    &mut pending_text,
+                )
+                .await?
+                {
+                    break;
+                }
             }
         }
+        Ok(())
     }
+    .await;
 
     dgram_task.abort();
     uni_task.abort();
@@ -407,7 +424,7 @@ async fn handle_native_quic_connection(
     }
     executor.on_session_closed(&sid_cur);
     registry.close_session(&sid_cur);
-    Ok(())
+    loop_res
 }
 
 async fn handle_webtransport_connection(
@@ -540,54 +557,61 @@ async fn handle_webtransport_connection(
     });
 
     // WebTransport BiDi Control Stream (0x41 + session_id + tv-rt/v1 frames)
-    if let Ok((mut bi_send, mut bi_recv)) = conn.accept_bi().await {
-        let _ = bi_send.set_priority(10);
-        let stype = read_varint_async(&mut bi_recv).await?;
-        let _wsid = read_varint_async(&mut bi_recv).await?;
-        if stype == WT_BIDI_STREAM_TYPE {
-            let ready = WireFrame::text(
-                FrameKind::SessionReady,
-                0,
-                TRACK_CONTROL,
-                1,
-                now_us(),
-                json!({
-                    "rt_session_id": sid_cur,
-                    "resume_token": resume_token,
-                    "transport": "webtransport_h3",
-                })
-                .to_string(),
-            )?;
-            write_quic_wire_frame(&mut bi_send, &ready).await?;
+    let mut actor_cur = actor;
+    let mut sid_mut = sid_cur;
+    let wt_res: CoreResult<()> = async {
+        if let Ok((mut bi_send, mut bi_recv)) = conn.accept_bi().await {
+            let _ = bi_send.set_priority(10);
+            let stype = read_varint_async(&mut bi_recv).await?;
+            let _wsid = read_varint_async(&mut bi_recv).await?;
+            if stype == WT_BIDI_STREAM_TYPE {
+                let ready = WireFrame::text(
+                    FrameKind::SessionReady,
+                    0,
+                    TRACK_CONTROL,
+                    1,
+                    now_us(),
+                    json!({
+                        "rt_session_id": sid_mut,
+                        "resume_token": resume_token,
+                        "transport": "webtransport_h3",
+                    })
+                    .to_string(),
+                )?;
+                write_quic_wire_frame(&mut bi_send, &ready).await?;
 
-            let bi_send = Arc::new(tokio::sync::Mutex::new(bi_send));
-            let mut actor_cur = actor;
-            let mut sid_mut = sid_cur.clone();
-            let mut pending = String::new();
-            while let Ok(frame) = read_quic_wire_frame(&mut bi_recv).await {
-                if process_quic_control_frame(
-                    frame,
-                    RealtimeTransportKind::WebTransportH3,
-                    &registry,
-                    &executor,
-                    &bi_send,
-                    &mut actor_cur,
-                    &mut sid_mut,
-                    &mut pending,
-                )
-                .await?
-                {
-                    break;
+                let bi_send = Arc::new(tokio::sync::Mutex::new(bi_send));
+                let mut pending = String::new();
+                while let Ok(frame) = read_quic_wire_frame(&mut bi_recv).await {
+                    if process_quic_control_frame(
+                        frame,
+                        RealtimeTransportKind::WebTransportH3,
+                        &registry,
+                        &executor,
+                        &bi_send,
+                        &mut actor_cur,
+                        &mut sid_mut,
+                        &mut pending,
+                    )
+                    .await?
+                    {
+                        break;
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
     dgram_task.abort();
     uni_task.abort();
-    executor.on_session_closed(&sid_cur);
-    registry.close_session(&sid_cur);
-    Ok(())
+    if let Ok(guard) = actor_cur.lock() {
+        guard.cancel.cancel(1);
+    }
+    executor.on_session_closed(&sid_mut);
+    registry.close_session(&sid_mut);
+    wt_res
 }
 
 #[allow(clippy::too_many_arguments)]

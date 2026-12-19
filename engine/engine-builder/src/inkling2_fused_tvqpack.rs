@@ -458,7 +458,13 @@ impl Inkling2FusedRuntime {
 
     #[must_use]
     pub fn context_length(&self) -> usize {
-        (self.weights.spec.context_baseline_tokens as usize).max(TVQPACK_BASELINE_CONTEXT_TOKENS)
+        let baseline = (self.weights.spec.context_baseline_tokens as usize)
+            .max(TVQPACK_BASELINE_CONTEXT_TOKENS);
+        std::env::var("TV_MAX_SEQ_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 64)
+            .map_or(baseline, |v| v.min(baseline))
     }
 
     #[must_use]
@@ -569,11 +575,10 @@ impl Inkling2FusedRuntime {
         Ok((out.hidden, out.used_resident_gpu))
     }
 
-    /// Creates a fresh 1M-context stateful causal autoregressive decode session
-    /// (GQA + SWA/Global 1M KV + ShortConv + AttnRes + VarLoop + 2-bit SITU MoE).
+    /// Creates a fresh stateful causal autoregressive decode session honoring `self.context_length()`.
     #[must_use]
     pub fn start_causal_session(&self) -> Inkling2CausalDecodeSession {
-        Inkling2CausalDecodeSession::new(&self.weights)
+        Inkling2CausalDecodeSession::new_with_limit(&self.weights, self.context_length())
     }
 
     /// Executes one stateful causal autoregressive token step on `session`.
@@ -601,6 +606,12 @@ impl Inkling2FusedRuntime {
         tokens: &[u32],
         mode: Inkling2WritebackEvalMode,
     ) -> CoreResult<Inkling2FusedForwardOutput> {
+        let ctx_limit = self.context_length();
+        if tokens.len() > ctx_limit {
+            return Err(CoreError::ResourceExhausted(
+                "prompt token count exceeds Inkling2 TVQPACK context_length",
+            ));
+        }
         let mut session = self.start_causal_session();
         let fallback = [0_u32];
         let seq = if tokens.is_empty() {
@@ -705,6 +716,12 @@ impl Inkling2FusedRuntime {
         let t_start = Instant::now();
         let prompt_ids = self.tokenize_text(prompt);
         let prompt_tokens = prompt_ids.len().max(1);
+        let ctx_limit = self.context_length();
+        if prompt_tokens > ctx_limit || prompt_tokens.saturating_add(max_new) > ctx_limit {
+            return Err(CoreError::ResourceExhausted(
+                "prompt_tokens + max_tokens exceeds Inkling2 TVQPACK context_length",
+            ));
+        }
 
         // 1. Causal prefill over prompt tokens with live 48-slot SWA/1M KV & ShortConv state.
         let mut session = self.start_causal_session();

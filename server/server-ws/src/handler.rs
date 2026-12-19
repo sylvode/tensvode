@@ -154,97 +154,113 @@ pub fn serve_ws_connection_with_prefetched(
     };
     let writer = Arc::new(SharedWriter::new(write_clone, initial_mode));
 
-    let (mut actor, resume_token) = registry.create_session(
+    let (mut actor, resume_token) = match registry.create_session(
         isolation_domain,
         RealtimeTransportKind::TcpWebSocket,
         executor.model_modalities(),
         DEFAULT_REALTIME_MAX_CONTEXT_TOKENS,
         DEFAULT_MAX_FRAME_STALENESS_MS,
         VisualRetentionPolicy::default(),
-    )?;
-    let mut active_session_id = {
-        let mut guard = actor
-            .lock()
-            .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
-        let ready = guard.mark_ready(&resume_token, DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)?;
-        let sid = guard.config.rt_session_id.clone();
-        writer.set_session_id(&sid);
-        writer.send_wire_frame(&ready)?;
-        sid
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = send_error_frame(&writer, &err, 0);
+            writer.send_ws_close(1013, "session capacity exceeded");
+            return Err(err);
+        }
     };
-
-    let mut in_seq = 0_u32;
-    let mut pending_text = String::new();
+    let mut active_session_id = actor
+        .lock()
+        .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?
+        .config
+        .rt_session_id
+        .clone();
     let mut decode_worker: Option<thread::JoinHandle<()>> = None;
 
-    loop {
-        let msg = match read_ws_message(&mut reader, true, MAX_WS_MESSAGE_BYTES) {
-            Ok(m) => m,
-            Err(err) => {
-                if err.realtime_code().is_some() {
-                    let _ = send_error_frame(&writer, &err, in_seq);
-                    writer.send_ws_close(1002, "protocol error");
-                    // Drain any remaining bytes from peer so TCP FIN (not RST) delivers ErrorFrame.
-                    let (_, raw_stream) = reader.get_mut();
-                    let _ = raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
-                    let mut sink = [0_u8; 512];
-                    let _ = Read::read(raw_stream, &mut sink);
-                }
-                break;
-            }
-        };
-
-        let frame = match msg {
-            WsMessage::Ping(payload) => {
-                let _ = writer.send_ws_pong(&payload);
-                continue;
-            }
-            WsMessage::Pong(_) => continue,
-            WsMessage::Close { .. } => {
-                writer.send_ws_close(1000, "closed");
-                break;
-            }
-            WsMessage::Binary(raw) => {
-                writer.set_mode(ConnectionWireMode::WebSocketBinary);
-                match WireFrame::decode_exact(&raw) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = send_error_frame(&writer, &e, in_seq);
-                        writer.send_ws_close(1002, "tv-rt/v1 protocol error");
-                        break;
-                    }
-                }
-            }
-            WsMessage::Text(json_str) => {
-                writer.set_mode(ConnectionWireMode::WebSocketJson);
-                in_seq = in_seq.wrapping_add(1);
-                match parse_openai_client_json(&json_str)
-                    .and_then(|ev| openai_event_to_wire_frame(&ev, in_seq, now_us()))
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = send_error_frame(&writer, &e, in_seq);
-                        continue;
-                    }
-                }
-            }
-        };
-
-        if handle_inbound_wire_frame(
-            frame,
-            isolation_domain,
-            RealtimeTransportKind::TcpWebSocket,
-            &registry,
-            &executor,
-            &writer,
-            &mut actor,
-            &mut active_session_id,
-            &mut pending_text,
-            &mut decode_worker,
-        )? {
-            break;
+    let session_result: CoreResult<()> = (|| {
+        {
+            let mut guard = actor
+                .lock()
+                .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+            let ready = guard.mark_ready(&resume_token, DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)?;
+            writer.set_session_id(&active_session_id);
+            writer.send_wire_frame(&ready)?;
         }
-    }
+
+        let mut in_seq = 0_u32;
+        let mut pending_text = String::new();
+
+        loop {
+            let msg = match read_ws_message(&mut reader, true, MAX_WS_MESSAGE_BYTES) {
+                Ok(m) => m,
+                Err(err) => {
+                    if err.realtime_code().is_some() {
+                        let _ = send_error_frame(&writer, &err, in_seq);
+                        writer.send_ws_close(1002, "protocol error");
+                        // Drain any remaining bytes from peer so TCP FIN (not RST) delivers ErrorFrame.
+                        let (_, raw_stream) = reader.get_mut();
+                        let _ =
+                            raw_stream.set_read_timeout(Some(std::time::Duration::from_millis(20)));
+                        let mut sink = [0_u8; 512];
+                        let _ = Read::read(raw_stream, &mut sink);
+                    }
+                    break;
+                }
+            };
+
+            let frame = match msg {
+                WsMessage::Ping(payload) => {
+                    let _ = writer.send_ws_pong(&payload);
+                    continue;
+                }
+                WsMessage::Pong(_) => continue,
+                WsMessage::Close { .. } => {
+                    writer.send_ws_close(1000, "closed");
+                    break;
+                }
+                WsMessage::Binary(raw) => {
+                    writer.set_mode(ConnectionWireMode::WebSocketBinary);
+                    match WireFrame::decode_exact(&raw) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = send_error_frame(&writer, &e, in_seq);
+                            writer.send_ws_close(1002, "tv-rt/v1 protocol error");
+                            break;
+                        }
+                    }
+                }
+                WsMessage::Text(json_str) => {
+                    writer.set_mode(ConnectionWireMode::WebSocketJson);
+                    in_seq = in_seq.wrapping_add(1);
+                    match parse_openai_client_json(&json_str)
+                        .and_then(|ev| openai_event_to_wire_frame(&ev, in_seq, now_us()))
+                    {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let _ = send_error_frame(&writer, &e, in_seq);
+                            continue;
+                        }
+                    }
+                }
+            };
+
+            if handle_inbound_wire_frame(
+                frame,
+                isolation_domain,
+                RealtimeTransportKind::TcpWebSocket,
+                &registry,
+                &executor,
+                &writer,
+                &mut actor,
+                &mut active_session_id,
+                &mut pending_text,
+                &mut decode_worker,
+            )? {
+                break;
+            }
+        }
+        Ok(())
+    })();
 
     if let Ok(guard) = actor.lock() {
         guard.cancel.cancel(1);
@@ -254,7 +270,7 @@ pub fn serve_ws_connection_with_prefetched(
     }
     executor.on_session_closed(&active_session_id);
     registry.close_session(&active_session_id);
-    Ok(())
+    session_result
 }
 
 /// Serves a raw binary TCP (`tv-tcp/v1`) connection detected via `b"TV"` magic peek.
@@ -302,66 +318,80 @@ pub fn serve_binary_tcp_connection(
         }
     }
 
-    let (mut actor, resume_token) = registry.create_session(
+    let (mut actor, resume_token) = match registry.create_session(
         isolation_domain,
         RealtimeTransportKind::TcpBinary,
         executor.model_modalities(),
         DEFAULT_REALTIME_MAX_CONTEXT_TOKENS,
         DEFAULT_MAX_FRAME_STALENESS_MS,
         VisualRetentionPolicy::default(),
-    )?;
-    let mut active_session_id = {
-        let mut guard = actor
-            .lock()
-            .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
-        let ready = guard.mark_ready(&resume_token, DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)?;
-        let sid = guard.config.rt_session_id.clone();
-        writer.set_session_id(&sid);
-        writer.send_wire_frame(&ready)?;
-        sid
+    ) {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = send_error_frame(&writer, &err, first_frame.header.seq);
+            return Err(err);
+        }
     };
-
-    let mut pending_text = String::new();
+    let mut active_session_id = actor
+        .lock()
+        .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?
+        .config
+        .rt_session_id
+        .clone();
     let mut decode_worker: Option<thread::JoinHandle<()>> = None;
 
-    if !handle_inbound_wire_frame(
-        first_frame,
-        isolation_domain,
-        RealtimeTransportKind::TcpBinary,
-        &registry,
-        &executor,
-        &writer,
-        &mut actor,
-        &mut active_session_id,
-        &mut pending_text,
-        &mut decode_worker,
-    )? {
-        loop {
-            let frame = match read_wire_frame(&mut stream) {
-                Ok(f) => f,
-                Err(e) => {
-                    if e.realtime_code().is_some() {
-                        let _ = send_error_frame(&writer, &e, 0);
+    let session_result: CoreResult<()> = (|| {
+        {
+            let mut guard = actor
+                .lock()
+                .map_err(|_| CoreError::IoError("actor lock poisoned".to_string()))?;
+            let ready = guard.mark_ready(&resume_token, DEFAULT_MAX_DATAGRAM_PAYLOAD_BYTES)?;
+            writer.set_session_id(&active_session_id);
+            writer.send_wire_frame(&ready)?;
+        }
+
+        let mut pending_text = String::new();
+
+        if !handle_inbound_wire_frame(
+            first_frame,
+            isolation_domain,
+            RealtimeTransportKind::TcpBinary,
+            &registry,
+            &executor,
+            &writer,
+            &mut actor,
+            &mut active_session_id,
+            &mut pending_text,
+            &mut decode_worker,
+        )? {
+            loop {
+                let frame = match read_wire_frame(&mut stream) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        if e.realtime_code().is_some() {
+                            let _ = send_error_frame(&writer, &e, 0);
+                        }
+                        break;
                     }
+                };
+                if handle_inbound_wire_frame(
+                    frame,
+                    isolation_domain,
+                    RealtimeTransportKind::TcpBinary,
+                    &registry,
+                    &executor,
+                    &writer,
+                    &mut actor,
+                    &mut active_session_id,
+                    &mut pending_text,
+                    &mut decode_worker,
+                )? {
                     break;
                 }
-            };
-            if handle_inbound_wire_frame(
-                frame,
-                isolation_domain,
-                RealtimeTransportKind::TcpBinary,
-                &registry,
-                &executor,
-                &writer,
-                &mut actor,
-                &mut active_session_id,
-                &mut pending_text,
-                &mut decode_worker,
-            )? {
-                break;
             }
         }
-    }
+        Ok(())
+    })();
 
     if let Ok(guard) = actor.lock() {
         guard.cancel.cancel(1);
@@ -371,7 +401,7 @@ pub fn serve_binary_tcp_connection(
     }
     executor.on_session_closed(&active_session_id);
     registry.close_session(&active_session_id);
-    Ok(())
+    session_result
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -374,6 +374,7 @@ impl ServeRealtimeRuntime {
         if let Ok(mut g) = self.config.lock() {
             *g = cfg.clone();
         }
+        self.registry.set_max_sessions(cfg.max_realtime_sessions);
         if let Some(tap) = RealtimeTrajectoryTap::open(&cfg.trajectory)? {
             self.registry.attach_trajectory_tap(tap);
         }
@@ -1117,6 +1118,14 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
 
             let req_seq = self.state.realtime.turn_seq.fetch_add(1, Ordering::AcqRel);
             let prompt_tokens = snap.backend.count_prompt_tokens(&rendered_prompt);
+            let ctx_limit = snap.backend.context_length();
+            if prompt_tokens > ctx_limit
+                || prompt_tokens.saturating_add(turn_max_tokens) > ctx_limit
+            {
+                return Err(CoreError::ResourceExhausted(
+                    "realtime turn prompt_tokens + max_tokens exceeds model context_length",
+                ));
+            }
             let mut admitted = self
                 .state
                 .batch_scheduler()

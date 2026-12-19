@@ -96,7 +96,13 @@ impl ServeBackend {
                 .ok()
                 .map(|v| v.len().max(1)),
             Self::TvqPack(engine) => Some(engine.count_prompt_tokens(prompt)),
-            _ => None,
+            Self::Tier0(engine) => engine
+                .tokenizer()
+                .encode_bytes(prompt.as_bytes(), Some(prompt))
+                .ok()
+                .map(|enc| enc.tokens.len().max(1)),
+            #[cfg(test)]
+            Self::Mock(_) | Self::MockWithOpts(_) | Self::MockStreaming(_) => None,
         };
         continuous_batch::count_prompt_tokens_with(prompt, Some(|_: &str| exact))
     }
@@ -687,6 +693,7 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             shared_prefix: rendered_shared_prefix.clone(),
             rendered_prompts: &rendered_prompts,
             max_new_tokens_per_prompt: chat_req.max_tokens,
+            max_tokens_explicit: chat_req.max_tokens_explicit,
             priority: chat_req.priority,
             queue_timeout_ms: chat_req.queue_timeout_ms,
         },

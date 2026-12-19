@@ -74,6 +74,7 @@ pub struct ChatCompletionRequest {
     pub image_urls: Vec<String>,
     pub tools: Vec<JsonValue>,
     pub max_tokens: usize,
+    pub max_tokens_explicit: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub min_p: f32,
@@ -220,12 +221,12 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         .get("tools")
         .and_then(JsonValue::as_array)
         .map_or_else(Vec::new, <[JsonValue]>::to_vec);
-    let max_tokens = root
+    let max_tokens_opt = root
         .get("max_tokens")
         .or_else(|| root.get("max_completion_tokens"))
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(32768)
-        .max(1);
+        .and_then(JsonValue::as_usize);
+    let max_tokens_explicit = max_tokens_opt.is_some();
+    let max_tokens = max_tokens_opt.unwrap_or(32768).max(1);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -342,6 +343,7 @@ pub fn parse_chat_completion_request(body: &str) -> Result<ChatCompletionRequest
         image_urls,
         tools,
         max_tokens,
+        max_tokens_explicit,
         temperature,
         top_p,
         min_p,

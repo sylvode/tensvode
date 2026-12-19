@@ -85,11 +85,9 @@ pub(in super::super) fn handle_completions(
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_tokens = root
-        .get("max_tokens")
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(128)
-        .max(1);
+    let max_tokens_opt = root.get("max_tokens").and_then(JsonValue::as_usize);
+    let max_tokens_explicit = max_tokens_opt.is_some();
+    let max_tokens = max_tokens_opt.unwrap_or(128).max(1);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -162,6 +160,7 @@ pub(in super::super) fn handle_completions(
             shared_prefix: String::new(),
             rendered_prompts: &rendered_prompts,
             max_new_tokens_per_prompt: max_tokens,
+            max_tokens_explicit,
             priority,
             queue_timeout_ms,
         },
@@ -546,12 +545,12 @@ pub(in super::super) fn handle_responses(
         .get("model")
         .and_then(JsonValue::as_str)
         .unwrap_or(&state.model_id);
-    let max_tokens = root
+    let max_tokens_opt = root
         .get("max_output_tokens")
         .or_else(|| root.get("max_tokens"))
-        .and_then(JsonValue::as_usize)
-        .unwrap_or(256)
-        .max(1);
+        .and_then(JsonValue::as_usize);
+    let max_tokens_explicit = max_tokens_opt.is_some();
+    let max_tokens = max_tokens_opt.unwrap_or(256).max(1);
     let temperature = root
         .get("temperature")
         .and_then(JsonValue::as_f64)
@@ -615,6 +614,7 @@ pub(in super::super) fn handle_responses(
             shared_prefix: rendered_shared_prefix.clone(),
             rendered_prompts: &rendered_prompts,
             max_new_tokens_per_prompt: max_tokens,
+            max_tokens_explicit,
             priority,
             queue_timeout_ms,
         },

@@ -642,6 +642,7 @@ fn handle_messages(stream: &mut TcpStream, state: &ServerState, raw_body: &[u8])
             shared_prefix: rendered_shared_prefix.clone(),
             rendered_prompts: &rendered_prompts,
             max_new_tokens_per_prompt: req.max_tokens,
+            max_tokens_explicit: true,
             priority: req.priority,
             queue_timeout_ms: req.queue_timeout_ms,
         },

@@ -3,7 +3,7 @@
 //! `HotSwapOverlay` generation epoch fencing (Spec §5).
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -990,7 +990,7 @@ impl RealtimeSessionActor {
 /// Multi-tenant realtime session registry with capacity limits (`75`), HotSwap generation
 /// fencing (`80`), HMAC-SHA256 `ResumeToken` migration, and optional PRX trajectory tap.
 pub struct SessionRegistry {
-    max_sessions: usize,
+    max_sessions: AtomicUsize,
     active_generation: AtomicU64,
     active_binding_id: Mutex<String>,
     next_session_seq: AtomicU64,
@@ -1009,7 +1009,7 @@ impl SessionRegistry {
         signer: ResumeTokenSigner,
     ) -> Self {
         Self {
-            max_sessions: max_sessions.max(1),
+            max_sessions: AtomicUsize::new(max_sessions.max(1)),
             active_generation: AtomicU64::new(initial_generation),
             active_binding_id: Mutex::new(binding_id.into()),
             next_session_seq: AtomicU64::new(1),
@@ -1058,8 +1058,14 @@ impl SessionRegistry {
     }
 
     #[must_use]
-    pub const fn max_sessions(&self) -> usize {
+    pub fn max_sessions(&self) -> usize {
+        self.max_sessions.load(Ordering::Acquire)
+    }
+
+    /// Updates the enforced concurrent session capacity (`--max-realtime-sessions`).
+    pub fn set_max_sessions(&self, max_sessions: usize) {
         self.max_sessions
+            .store(max_sessions.max(1), Ordering::Release);
     }
 
     /// Allocates and registers a new realtime session, returning `(actor, resume_token)`.
@@ -1080,11 +1086,12 @@ impl SessionRegistry {
                 "session registry lock poisoned",
             )
         })?;
-        if map.len() >= self.max_sessions {
+        let limit = self.max_sessions.load(Ordering::Acquire);
+        if map.len() >= limit {
             return Err(CoreError::realtime(
                 RealtimeErrorCode::SessionCapacityExceeded,
                 "SessionRegistry",
-                format!("max_realtime_sessions ({}) reached", self.max_sessions),
+                format!("max_realtime_sessions ({limit}) reached"),
             ));
         }
         let seq = self.next_session_seq.fetch_add(1, Ordering::AcqRel);
@@ -1368,6 +1375,36 @@ mod tests {
             .and_then(|e| e.realtime_code()),
             Some(RealtimeErrorCode::SessionCapacityExceeded)
         );
+
+        // Dynamic capacity update (`--max-realtime-sessions`) enforces new cap immediately.
+        reg.set_max_sessions(3);
+        assert_eq!(reg.max_sessions(), 3);
+        let (sess_c, _) = reg
+            .create_session(
+                dom_a,
+                RealtimeTransportKind::TcpWebSocket,
+                MediaModalityFlags::text_only(),
+                1_048_576,
+                250,
+                VisualRetentionPolicy::default(),
+            )
+            .unwrap();
+        let rt_id_c = sess_c.lock().unwrap().config.rt_session_id.clone();
+        assert_eq!(
+            reg.create_session(
+                dom_a,
+                RealtimeTransportKind::TcpWebSocket,
+                MediaModalityFlags::text_only(),
+                1_048_576,
+                250,
+                VisualRetentionPolicy::default(),
+            )
+            .err()
+            .and_then(|e| e.realtime_code()),
+            Some(RealtimeErrorCode::SessionCapacityExceeded)
+        );
+        reg.close_session(&rt_id_c);
+        reg.set_max_sessions(2);
 
         // Emit frame on sess_a, then migrate QUIC -> WS with ResumeToken (RT13)
         let rt_id_a = {

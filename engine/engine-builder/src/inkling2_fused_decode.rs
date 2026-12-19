@@ -280,6 +280,14 @@ impl Inkling2CausalDecodeSession {
     /// Creates a fresh 1M-baseline stateful causal decode session for `weights`.
     #[must_use]
     pub fn new(weights: &Inkling2WorkingWeights) -> Self {
+        let baseline = (weights.spec.context_baseline_tokens as usize)
+            .max(INKLING2_CONTEXT_BASELINE_1M as usize);
+        Self::new_with_limit(weights, baseline)
+    }
+
+    /// Creates a stateful causal decode session enforcing an explicit `context_limit`.
+    #[must_use]
+    pub fn new_with_limit(weights: &Inkling2WorkingWeights, context_limit: usize) -> Self {
         let spec = &weights.spec;
         let n_phys = weights.layers.len();
         let start = spec.loop_start.min(n_phys);
@@ -289,8 +297,7 @@ impl Inkling2CausalDecodeSession {
         let n_slots = n_phys + passes.saturating_sub(1) * core_len;
         let kv_dim = spec.kv_dim();
         let n_conv = spec.sconv_kernel_size.max(1);
-        let context_limit =
-            (spec.context_baseline_tokens as usize).max(INKLING2_CONTEXT_BASELINE_1M as usize);
+        let context_limit = context_limit.max(1);
 
         let mut slots = Vec::with_capacity(n_slots);
         for slot in 0..n_slots {

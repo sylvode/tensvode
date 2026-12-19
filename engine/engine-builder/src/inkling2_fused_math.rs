@@ -28,7 +28,6 @@ pub fn tokenize_inkling2_text(
         return enc
             .tokens
             .into_iter()
-            .take(512)
             .map(|tid| ((tid.0 as usize) % vocab).min(max_tok) as u32)
             .collect();
     }
@@ -56,13 +55,8 @@ pub fn tokenize_inkling2_text(
                 flush(&mut sym, &mut out);
             }
         }
-        if out.len() >= 512 {
-            break;
-        }
     }
-    if out.len() < 512 {
-        flush(&mut cur, &mut out);
-    }
+    flush(&mut cur, &mut out);
     if out.is_empty() {
         out.push(0);
     }

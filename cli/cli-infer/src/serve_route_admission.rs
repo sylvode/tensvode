@@ -54,6 +54,7 @@ pub(super) struct HttpInferenceAdmissionRequest<'a> {
     pub(super) shared_prefix: String,
     pub(super) rendered_prompts: &'a [&'a str],
     pub(super) max_new_tokens_per_prompt: usize,
+    pub(super) max_tokens_explicit: bool,
     pub(super) priority: i32,
     pub(super) queue_timeout_ms: Option<u64>,
 }
@@ -78,14 +79,35 @@ impl AdmittedHttpInference {
         backend: &ServeBackend,
         req: HttpInferenceAdmissionRequest<'_>,
     ) -> Option<Self> {
-        let prompt_tokens = req.rendered_prompts.iter().fold(0_usize, |acc, p| {
-            acc.saturating_add(backend.count_prompt_tokens(p))
-        });
+        let ctx_limit = backend.context_length();
+        let requested_max_new = req.max_new_tokens_per_prompt.max(1);
+        let mut prompt_tokens = 0_usize;
+        let mut effective_max_new_per_prompt = requested_max_new;
+        for p in req.rendered_prompts {
+            let p_toks = backend.count_prompt_tokens(p);
+            let prompt_overflow = p_toks >= ctx_limit;
+            let explicit_total_overflow =
+                req.max_tokens_explicit && p_toks.saturating_add(requested_max_new) > ctx_limit;
+            if prompt_overflow || explicit_total_overflow {
+                write_json_error(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &format!(
+                        "prompt_tokens ({p_toks}) + max_tokens ({requested_max_new}) exceeds model context_length ({ctx_limit})"
+                    ),
+                    "context_length_exceeded",
+                );
+                return None;
+            }
+            if !req.max_tokens_explicit {
+                effective_max_new_per_prompt =
+                    effective_max_new_per_prompt.min(ctx_limit.saturating_sub(p_toks).max(1));
+            }
+            prompt_tokens = prompt_tokens.saturating_add(p_toks);
+        }
         let prompt_count = req.rendered_prompts.len().max(1);
-        let max_new_tokens = req
-            .max_new_tokens_per_prompt
-            .max(1)
-            .saturating_mul(prompt_count);
+        let max_new_tokens = effective_max_new_per_prompt.saturating_mul(prompt_count);
         match state
             .batch_scheduler()
             .submit_request(continuous_batch::BatchRequestSpec {
