@@ -6,6 +6,7 @@ use std::time::Instant;
 use tensvode_core_error::{CoreError, CoreResult};
 
 pub mod evidence;
+pub mod model_grouping;
 pub mod trial;
 
 #[derive(Clone, Copy, Debug, PartialEq)]

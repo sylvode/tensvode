@@ -1,6 +1,19 @@
 //! `tensvode-cuda-graph` — Captured graph execution instance with `Open -> Draining -> Invalidated`
 //! launch-lease state machine and per-allocation `CompletionSet` merging.
 
+pub mod address_lease;
+pub mod ds41_graph_coverage;
+pub mod multi_gpu_contract;
+
+pub use address_lease::{KvAddressGeneration, TwoPhaseKvLeaseManager};
+pub use ds41_graph_coverage::{
+    Ds41GraphCoverageReceipt, GraphCaptureTier, LayerCaptureBoundary, classify_ds41_graph_coverage,
+};
+pub use multi_gpu_contract::{
+    MultiGpuContractReport, MultiGpuVerificationVerdict, ParallelismTopologyKind,
+    RankExecutionReceipt, verify_multi_gpu_contract,
+};
+
 use std::sync::Mutex;
 pub use tensvode_backend_event::{CompletionSet, SubmissionTicket, TicketIssuer, TimelineId};
 use tensvode_core_error::{CoreError, CoreResult};

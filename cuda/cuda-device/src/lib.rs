@@ -2,11 +2,17 @@
 //! (`SM70` legacy CUDA 12.9 track: FP16 HMMA, NO `cp.async`, NO native BF16) from Ampere/Ada/Hopper (`SM80+`),
 //! P2P interconnect matrix, and zero-SDK runtime driver probe.
 
+pub mod build_identity;
 pub mod cublas_ffi;
 pub mod cublaslt_ffi;
 pub mod driver_ffi;
 pub mod nvrtc;
+pub mod timing;
 
+pub use build_identity::{
+    CudaBuildCacheIdentity, atomic_install_cached_module, digest_bytes_hex,
+    load_verified_cached_module,
+};
 pub use cublas_ffi::DynamicCublas;
 pub use cublaslt_ffi::{
     CUBLASLT_FP8_ALIGNMENT, DynamicCublasLt, Fp8GemmPlan, Fp8MatmulOutputDtype,
@@ -16,6 +22,10 @@ pub use driver_ffi::{
 };
 pub use nvrtc::{
     CompiledPtxModule, DynamicNvrtc, compile_cuda_source_to_ptx, nvrtc_arch_fallback_ladder,
+};
+pub use timing::{
+    CudaHardwareClockReport, CudaRankTimingRecord, CudaTimingStatus, aggregate_cuda_clock_report,
+    blocked_no_gpu_report,
 };
 
 use std::path::Path;

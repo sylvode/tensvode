@@ -299,8 +299,11 @@ fn measure_looped_pass_norm(
                         gv += g_row[c] * xm[c];
                         uv += u_row[c] * xm[c];
                     }
-                    let silu = gv / (1.0 + (-gv).exp());
-                    mid[j] = silu * uv;
+                    // Official Inkling-2-Mini SwiGLU softcaps (`mlp_gate_softcap=4.0`, `mlp_up_softcap=25.0`).
+                    let gv_cap = 4.0_f32 * (gv / 4.0_f32).tanh();
+                    let uv_cap = 25.0_f32 * (uv / 25.0_f32).tanh();
+                    let silu = gv_cap / (1.0 + (-gv_cap).exp());
+                    mid[j] = silu * uv_cap;
                 }
                 for r in 0..h_dim {
                     let d_row = &w2[r * inter..(r + 1) * inter];
@@ -331,8 +334,9 @@ fn measure_looped_pass_norm(
 }
 
 fn rms_norm_slice(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let mean_sq = x.iter().map(|&v| v * v).sum::<f32>() / (x.len().max(1) as f32);
-    let inv = 1.0 / (mean_sq + eps).sqrt();
+    let mean_sq =
+        x.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>() / (x.len().max(1) as f64);
+    let inv = (1.0_f64 / (mean_sq + f64::from(eps)).sqrt()) as f32;
     x.iter()
         .enumerate()
         .map(|(i, &v)| v * inv * weight.get(i).copied().unwrap_or(1.0))

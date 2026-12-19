@@ -6,7 +6,9 @@ use tensvode_bench_core::{LatencySummaryUs, summarize_latencies_us};
 use tensvode_runtime_cancel::CancellationToken;
 use tensvode_runtime_metrics::{DualGoodputSnapshot, RuntimeMetrics};
 
+pub mod metal_ds41_ab;
 pub mod paired;
+pub mod service_regression;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SloCapacityEvaluation {

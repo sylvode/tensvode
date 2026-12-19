@@ -1,6 +1,9 @@
 //! `tensvode-cli-bench` — `tv bench` driver executing the 490-transition + Holm-Bonferroni
 //! golden correctness gate, single-switch ablation, and dual-denominator SLO Goodput report.
 
+pub mod candidate_manifest;
+pub mod kernel_sandbox;
+pub mod prx_contract;
 pub mod realtime_bench;
 pub mod trial_queue;
 pub mod tune_runner;

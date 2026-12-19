@@ -99,6 +99,14 @@ pub struct Ds41VerifySourcePrecompOut {
     pub idx_q: Option<Vec<Vec<f32>>>,
 }
 
+#[path = "metal_ds41_verify/telemetry.rs"]
+pub mod telemetry;
+
+pub use telemetry::{
+    MetalLayerExecutionRecord, MetalObservedExecutionReport, MetalPipeKind,
+    summarize_metal_observed,
+};
+
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "metal"))]
 #[path = "metal_ds41_verify/metal_imp.rs"]
 mod imp;

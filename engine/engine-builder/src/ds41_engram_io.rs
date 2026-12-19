@@ -215,6 +215,31 @@ impl DirectIoEngramFile {
     }
 }
 
+/// Explicit storage path distinguishing HF Direct-I/O shards vs TVQPACK paged containers (`U12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngramReadSourcePath {
+    HfDirect16k,
+    TvqPackPaged,
+    HotLruCache,
+}
+
+/// Complete I/O & scheduler telemetry for one Engram table gather (`U12`, `engram-io.json`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EngramIoTelemetry {
+    pub source_path: EngramReadSourcePath,
+    pub worker_cap: usize,
+    pub actual_workers_spawned: usize,
+    pub requested_rows: usize,
+    pub unique_rows: usize,
+    pub unique_pages_read: usize,
+    pub actual_returned_bytes: usize,
+    pub logical_bytes: usize,
+    pub direct_io_active: bool,
+    pub prefetch_wait_us: u64,
+    pub lru_hits: u64,
+    pub lru_misses: u64,
+}
+
 /// Page-coalesced 16 KiB Direct-I/O gather for `R0` SafeTensors Engram shards (`00047`/`00048`).
 ///
 /// Deduplicates requested `row_ids`, coalesces all weight (`256 B`) and scale (`8 B`) reads onto
@@ -229,9 +254,44 @@ pub fn read_engram_rows_direct_16k(
     row_ids: &[u64],
     head_dim: usize,
 ) -> CoreResult<(Vec<f32>, usize, usize)> {
+    let (out, tel) = read_engram_rows_direct_16k_with_telemetry(
+        w_file, w_base_off, s_file, s_base_off, row_count, row_ids, head_dim, 16,
+    )?;
+    Ok((out, tel.logical_bytes, tel.unique_pages_read))
+}
+
+/// Explicit worker-capped 16 KiB Direct-I/O Engram gather emitting full [`EngramIoTelemetry`] (`U12`).
+#[allow(clippy::too_many_arguments)]
+pub fn read_engram_rows_direct_16k_with_telemetry(
+    w_file: &DirectIoEngramFile,
+    w_base_off: u64,
+    s_file: &DirectIoEngramFile,
+    s_base_off: u64,
+    row_count: u64,
+    row_ids: &[u64],
+    head_dim: usize,
+    worker_cap: usize,
+) -> CoreResult<(Vec<f32>, EngramIoTelemetry)> {
+    let eff_worker_cap = worker_cap.max(1);
     let mut out = vec![0.0_f32; row_ids.len().saturating_mul(head_dim)];
     if row_ids.is_empty() {
-        return Ok((out, 0, 0));
+        return Ok((
+            out,
+            EngramIoTelemetry {
+                source_path: EngramReadSourcePath::HfDirect16k,
+                worker_cap: eff_worker_cap,
+                actual_workers_spawned: 0,
+                requested_rows: 0,
+                unique_rows: 0,
+                unique_pages_read: 0,
+                actual_returned_bytes: 0,
+                logical_bytes: 0,
+                direct_io_active: w_file.is_direct_io_active() && s_file.is_direct_io_active(),
+                prefetch_wait_us: 0,
+                lru_hits: 0,
+                lru_misses: 0,
+            },
+        ));
     }
     let page_sz = ENGRAM_DIRECT_IO_PAGE_BYTES as u64;
     let mask = !(page_sz - 1);
@@ -279,23 +339,25 @@ pub fn read_engram_rows_direct_16k(
     let mut w_copied = vec![0_usize; n_unique];
     let mut s_copied = vec![0_usize; n_unique];
     let mut pages_read = 0_usize;
+    let mut actual_returned_bytes = 0_usize;
+    let mut max_workers_spawned = 0_usize;
 
+    type LoadedPagesWithWorkers = (Vec<(u64, Vec<u8>)>, usize);
     let read_pages_parallel = |file: &DirectIoEngramFile,
                                pages: &BTreeMap<u64, Vec<(usize, u64)>>|
-     -> CoreResult<Vec<(u64, Vec<u8>)>> {
+     -> CoreResult<LoadedPagesWithWorkers> {
         let keys: Vec<u64> = pages.keys().copied().collect();
-        if keys.len() <= 2 {
+        if keys.len() <= 2 || eff_worker_cap == 1 {
             let mut buf = Aligned16kBuf::alloc_zeroed(ENGRAM_DIRECT_IO_PAGE_BYTES)?;
             let mut out = Vec::with_capacity(keys.len());
             for page_off in keys {
                 let valid = file.read_aligned_page(page_off, &mut buf)?;
                 out.push((page_off, buf.as_slice()[..valid].to_vec()));
             }
-            return Ok(out);
+            return Ok((out, 1));
         }
         type PageBatchResult = CoreResult<Vec<(u64, Vec<u8>)>>;
-        // Saturate NVMe Queue Depth (up to 16 parallel 16 KiB Direct-I/O `pread` workers).
-        let n_workers = keys.len().min(16);
+        let n_workers = keys.len().min(eff_worker_cap);
         let chunk = keys.len().div_ceil(n_workers);
         let parts: Vec<PageBatchResult> = std::thread::scope(|s| {
             let handles: Vec<_> = keys
@@ -327,11 +389,15 @@ pub fn read_engram_rows_direct_16k(
         for p in parts {
             out.extend(p?);
         }
-        Ok(out)
+        Ok((out, n_workers))
     };
 
-    let w_loaded = read_pages_parallel(w_file, &w_pages)?;
+    let (w_loaded, w_workers) = read_pages_parallel(w_file, &w_pages)?;
+    max_workers_spawned = max_workers_spawned.max(w_workers);
     pages_read += w_loaded.len();
+    for (_, page_slice) in &w_loaded {
+        actual_returned_bytes = actual_returned_bytes.saturating_add(page_slice.len());
+    }
     for (page_off, page_slice) in &w_loaded {
         let page_end = *page_off + page_slice.len() as u64;
         if let Some(entries) = w_pages.get(page_off) {
@@ -363,8 +429,12 @@ pub fn read_engram_rows_direct_16k(
         }
     }
 
-    let s_loaded = read_pages_parallel(s_file, &s_pages)?;
+    let (s_loaded, s_workers) = read_pages_parallel(s_file, &s_pages)?;
+    max_workers_spawned = max_workers_spawned.max(s_workers);
     pages_read += s_loaded.len();
+    for (_, page_slice) in &s_loaded {
+        actual_returned_bytes = actual_returned_bytes.saturating_add(page_slice.len());
+    }
     for (page_off, page_slice) in &s_loaded {
         let page_end = *page_off + page_slice.len() as u64;
         if let Some(entries) = s_pages.get(page_off) {
@@ -409,7 +479,23 @@ pub fn read_engram_rows_direct_16k(
             .copy_from_slice(&unique_dequant[slot * head_dim..(slot + 1) * head_dim]);
     }
     let logical_bytes = row_ids.len() * (ENGRAM_WEIGHT_ROW_BYTES + ENGRAM_SCALE_ROW_BYTES) as usize;
-    Ok((out, logical_bytes, pages_read))
+    Ok((
+        out,
+        EngramIoTelemetry {
+            source_path: EngramReadSourcePath::HfDirect16k,
+            worker_cap: eff_worker_cap,
+            actual_workers_spawned: max_workers_spawned,
+            requested_rows: row_ids.len(),
+            unique_rows: n_unique,
+            unique_pages_read: pages_read,
+            actual_returned_bytes,
+            logical_bytes,
+            direct_io_active: w_file.is_direct_io_active() && s_file.is_direct_io_active(),
+            prefetch_wait_us: 0,
+            lru_hits: (row_ids.len().saturating_sub(n_unique)) as u64,
+            lru_misses: n_unique as u64,
+        },
+    ))
 }
 
 #[inline]
@@ -559,6 +645,25 @@ mod tests {
             err.to_string().contains("row 199"),
             "D04: error must identify truncated row 199, got: {err}"
         );
+
+        // U12 telemetry checks: explicit worker_cap (1/4/8/16), deduplicated rows, actual bytes.
+        for cap in [1_usize, 4, 8, 16] {
+            let (got_t, tel) = read_engram_rows_direct_16k_with_telemetry(
+                &wf, w_base, &sf, s_base, rows, &req, 256, cap,
+            )
+            .unwrap();
+            assert_eq!(got_t, got);
+            assert_eq!(tel.source_path, EngramReadSourcePath::HfDirect16k);
+            assert_eq!(tel.worker_cap, cap);
+            assert!(tel.actual_workers_spawned >= 1 && tel.actual_workers_spawned <= cap);
+            assert_eq!(tel.requested_rows, req.len());
+            assert_eq!(tel.unique_rows, req.len() - 1); // duplicate row 63 deduped!
+            assert_eq!(tel.lru_hits, 1);
+            assert_eq!(tel.lru_misses, (req.len() - 1) as u64);
+            assert_eq!(tel.logical_bytes, logical_b);
+            assert!(tel.actual_returned_bytes >= tel.logical_bytes);
+            assert_eq!(tel.unique_pages_read, pages_read);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1295,11 +1295,17 @@ fn decode_stacked_hf_experts_tensor(
         .get(weight_name)
         .ok_or(CoreError::ArtifactCorrupted("missing tensor entry"))?;
     let total_elements = n_experts * each_elements;
-    let scale_name = weight_name.replace(".weight", ".weight_scale");
     let alt_scale_name = format!("{weight_name}_scale");
+    let scale_name = weight_name
+        .strip_suffix(".weight")
+        .map(|p| format!("{p}.weight_scale"));
 
-    if let Some((_, _, scale_bytes)) = find_raw_tensor(raw_shards, parsed_shards, &scale_name)
-        .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale_name))
+    if let Some((_, _, scale_bytes)) = find_raw_tensor(raw_shards, parsed_shards, &alt_scale_name)
+        .or_else(|| {
+            scale_name
+                .as_deref()
+                .and_then(|n| find_raw_tensor(raw_shards, parsed_shards, n))
+        })
     {
         // Case A: MXFP8 (F8_E4M3 data + U8 UE8M0 block-32 scales, layers 20..23 of Inkling-2-Mini).
         if raw_bytes.len() == total_elements && format!("{:?}", entry.dtype) == "FP8E4M3" {
@@ -1340,8 +1346,10 @@ fn decode_stacked_hf_experts_tensor(
         // Case B: NVFP4 (U8 2xFP4 + F8_E4M3 block-16 scales + per-expert amax/outer_scale_denominator or scalar weight_scale_2).
         let amax_name = format!("{weight_name}_amax");
         let denom_name = format!("{weight_name}_outer_scale_denominator");
-        let scale2_name = weight_name.replace(".weight", ".weight_scale_2");
         let alt_scale2_name = format!("{weight_name}_scale_2");
+        let scale2_name = weight_name
+            .strip_suffix(".weight")
+            .map(|p| format!("{p}.weight_scale_2"));
 
         let per_expert_scale2: Vec<f32> = if let (Some((a_sf, a_raw, _)), Some((d_sf, d_raw, _))) = (
             find_raw_tensor(raw_shards, parsed_shards, &amax_name),
@@ -1365,13 +1373,16 @@ fn decode_stacked_hf_experts_tensor(
                 vec![s; n_experts]
             }
         } else if let Some((s2_sf, s2_raw, _)) =
-            find_raw_tensor(raw_shards, parsed_shards, &scale2_name)
-                .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale2_name))
+            find_raw_tensor(raw_shards, parsed_shards, &alt_scale2_name).or_else(|| {
+                scale2_name
+                    .as_deref()
+                    .and_then(|n| find_raw_tensor(raw_shards, parsed_shards, n))
+            })
         {
-            let k = if s2_sf.entries.contains_key(&scale2_name) {
-                scale2_name.as_str()
-            } else {
+            let k = if s2_sf.entries.contains_key(&alt_scale2_name) {
                 alt_scale2_name.as_str()
+            } else {
+                scale2_name.as_deref().unwrap_or(alt_scale2_name.as_str())
             };
             let s = s2_sf
                 .tensor_as_f32_checked(s2_raw, k)?
@@ -1441,22 +1452,32 @@ fn decode_hf_tensor_bf16_or_nvfp4(
     let Some((sf, raw, raw_bytes)) = find_raw_tensor(raw_shards, parsed_shards, weight_name) else {
         return Ok(None);
     };
-    let scale_name = weight_name.replace(".weight", ".weight_scale");
-    let scale2_name = weight_name.replace(".weight", ".weight_scale_2");
     let alt_scale_name = format!("{weight_name}_scale");
+    let scale_name = weight_name
+        .strip_suffix(".weight")
+        .map(|p| format!("{p}.weight_scale"));
     let alt_scale2_name = format!("{weight_name}_scale_2");
+    let scale2_name = weight_name
+        .strip_suffix(".weight")
+        .map(|p| format!("{p}.weight_scale_2"));
 
-    if let Some((_, _, scale_bytes)) = find_raw_tensor(raw_shards, parsed_shards, &scale_name)
-        .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale_name))
+    if let Some((_, _, scale_bytes)) = find_raw_tensor(raw_shards, parsed_shards, &alt_scale_name)
+        .or_else(|| {
+            scale_name
+                .as_deref()
+                .and_then(|n| find_raw_tensor(raw_shards, parsed_shards, n))
+        })
     {
         let scale2 = if let Some((s2_sf, s2_raw, _)) =
-            find_raw_tensor(raw_shards, parsed_shards, &scale2_name)
-                .or_else(|| find_raw_tensor(raw_shards, parsed_shards, &alt_scale2_name))
-        {
-            let k = if s2_sf.entries.contains_key(&scale2_name) {
-                scale2_name.as_str()
-            } else {
+            find_raw_tensor(raw_shards, parsed_shards, &alt_scale2_name).or_else(|| {
+                scale2_name
+                    .as_deref()
+                    .and_then(|n| find_raw_tensor(raw_shards, parsed_shards, n))
+            }) {
+            let k = if s2_sf.entries.contains_key(&alt_scale2_name) {
                 alt_scale2_name.as_str()
+            } else {
+                scale2_name.as_deref().unwrap_or(alt_scale2_name.as_str())
             };
             s2_sf
                 .tensor_as_f32_checked(s2_raw, k)?

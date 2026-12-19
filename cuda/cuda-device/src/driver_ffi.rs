@@ -34,6 +34,8 @@ type CuStreamDestroyV2Fn = unsafe extern "C" fn(usize) -> c_int;
 type CuEventCreateFn = unsafe extern "C" fn(*mut usize, c_uint) -> c_int;
 type CuEventRecordFn = unsafe extern "C" fn(usize, usize) -> c_int;
 type CuEventQueryFn = unsafe extern "C" fn(usize) -> c_int;
+type CuEventSynchronizeFn = unsafe extern "C" fn(usize) -> c_int;
+type CuEventElapsedTimeFn = unsafe extern "C" fn(*mut f32, usize, usize) -> c_int;
 type CuEventDestroyV2Fn = unsafe extern "C" fn(usize) -> c_int;
 type CuModuleLoadDataFn = unsafe extern "C" fn(*mut usize, *const c_void) -> c_int;
 type CuModuleGetFunctionFn = unsafe extern "C" fn(*mut usize, usize, *const c_char) -> c_int;
@@ -89,6 +91,8 @@ pub struct DynamicCudaDriver {
     cu_event_create: CuEventCreateFn,
     cu_event_record: CuEventRecordFn,
     cu_event_query: CuEventQueryFn,
+    cu_event_synchronize: Option<CuEventSynchronizeFn>,
+    cu_event_elapsed_time: Option<CuEventElapsedTimeFn>,
     cu_event_destroy_v2: CuEventDestroyV2Fn,
     cu_module_load_data: CuModuleLoadDataFn,
     cu_module_get_function: CuModuleGetFunctionFn,
@@ -179,6 +183,8 @@ impl DynamicCudaDriver {
                 cu_event_create: load_sym(&lib, b"cuEventCreate\0")?,
                 cu_event_record: load_sym(&lib, b"cuEventRecord\0")?,
                 cu_event_query: load_sym(&lib, b"cuEventQuery\0")?,
+                cu_event_synchronize: load_sym(&lib, b"cuEventSynchronize\0").ok(),
+                cu_event_elapsed_time: load_sym(&lib, b"cuEventElapsedTime\0").ok(),
                 cu_event_destroy_v2: load_sym(&lib, b"cuEventDestroy_v2\0")?,
                 cu_module_load_data: load_sym(&lib, b"cuModuleLoadData\0")?,
                 cu_module_get_function: load_sym(&lib, b"cuModuleGetFunction\0")?,
@@ -462,6 +468,60 @@ impl DynamicCudaDriver {
             });
         }
         Ok(ev)
+    }
+
+    /// Creates a timing-enabled CUDA hardware event (`CU_EVENT_DEFAULT = 0`) for `U10` GPU timing
+    /// while leaving [`Self::create_event`] untouched for zero-overhead completion fences.
+    pub fn create_timing_event(&self) -> CoreResult<usize> {
+        let mut ev: usize = 0;
+        // SAFETY: `0` = `CU_EVENT_DEFAULT` enables GPU hardware timestamp recording.
+        let rc = unsafe { (self.cu_event_create)(&mut ev, 0) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventCreate(CU_EVENT_DEFAULT) failed",
+            });
+        }
+        Ok(ev)
+    }
+
+    /// Blocks host until `raw_event` completes on the GPU (`cuEventSynchronize`).
+    pub fn synchronize_event(&self, raw_event: usize) -> CoreResult<()> {
+        let sym = self.cu_event_synchronize.ok_or(CoreError::Unsupported(
+            "cuEventSynchronize symbol unavailable in loaded CUDA driver",
+        ))?;
+        // SAFETY: Synchronizes valid `CUevent` handle recorded on a CUDA stream.
+        let rc = unsafe { sym(raw_event) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventSynchronize failed",
+            });
+        }
+        Ok(())
+    }
+
+    /// Reads exact GPU hardware elapsed milliseconds between two completed timing-enabled events
+    /// (`cuEventElapsedTime`, `U10`), failing closed on non-finite or negative values.
+    pub fn event_elapsed_time_ms(&self, start_event: usize, end_event: usize) -> CoreResult<f32> {
+        let sym = self.cu_event_elapsed_time.ok_or(CoreError::Unsupported(
+            "cuEventElapsedTime symbol unavailable in loaded CUDA driver",
+        ))?;
+        let mut ms = 0.0_f32;
+        // SAFETY: Valid timing-enabled `CUevent` handles recorded on synchronized stream(s).
+        let rc = unsafe { sym(&mut ms, start_event, end_event) };
+        if rc != CUDA_SUCCESS {
+            return Err(CoreError::DeviceFault {
+                device: DeviceId(0),
+                reason: "cuEventElapsedTime failed (ensure timing-enabled events and sync)",
+            });
+        }
+        if !ms.is_finite() || ms < 0.0 {
+            return Err(CoreError::NumericalFault(
+                "cuEventElapsedTime returned negative or non-finite duration",
+            ));
+        }
+        Ok(ms)
     }
 
     pub fn record_event(&self, raw_event: usize, raw_stream: usize) -> CoreResult<()> {

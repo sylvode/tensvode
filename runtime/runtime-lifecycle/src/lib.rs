@@ -3,10 +3,14 @@
 //! `StopAdmission -> CancelInFlight -> WaitCompletionSetAndZeroize -> JoinWorkers`.
 
 pub mod compose_hotswap;
+pub mod execution_lease;
 pub mod quant_hotswap;
 pub use compose_hotswap::{
     AuthorizedStageRequest, HotSwapOverlayManager, OverlayHotSwapStatus, OverlaySnapshot,
     PinnedComposeSnapshot, RollbackAuditRecord, StageToken,
+};
+pub use execution_lease::{
+    ExecutionPlanHotSwapManager, ExecutionPlanLease, ExecutionPlanRecord, PlanTransitionAudit,
 };
 pub use quant_hotswap::{
     ActiveSnapshotLease, BadPageCircuitBreakerConfig, CircuitBreakerTripReport,

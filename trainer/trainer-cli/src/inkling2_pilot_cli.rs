@@ -283,8 +283,15 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         &Path::new(data_dir).join("stage2_jev_decision_steps.jsonl"),
         24,
     )?;
-    let grpo_rows_raw =
-        load_jsonl_lines(&Path::new(data_dir).join("stage3_grpo_prompts.jsonl"), 12)?;
+    let grpo_path = {
+        let traj = Path::new(data_dir).join("stage3_grpo_trajectories.jsonl");
+        if traj.is_file() {
+            traj
+        } else {
+            Path::new(data_dir).join("stage3_grpo_prompts.jsonl")
+        }
+    };
+    let grpo_rows_raw = load_jsonl_lines(&grpo_path, 12)?;
     let dpo_rows_raw = load_jsonl_lines(&Path::new(data_dir).join("stage3_dpo_pairs.jsonl"), 12)?;
 
     let probe_hidden = embed_prompt_hidden(

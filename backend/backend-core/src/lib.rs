@@ -1,5 +1,11 @@
 //! `tensvode-backend-core` — Unified compute backend contract, 3-mode `ExecutionContext`, and narrow `OpRecorder`.
 
+pub mod resident_trial;
+
+pub use resident_trial::{
+    GqaSplitKvInstancePlan, GqaSplitKvInstancePlanner, STANDARD_SPLIT_KV_CANDIDATES,
+    checked_split_kv_workspace_bytes, dedup_split_kv_candidates,
+};
 pub use tensvode_backend_device::DeviceDescriptor;
 pub use tensvode_core_dtype::DType;
 use tensvode_core_error::CoreResult;
