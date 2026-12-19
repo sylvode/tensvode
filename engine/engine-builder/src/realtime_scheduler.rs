@@ -158,14 +158,19 @@ mod tests {
         let before_chunks = prefill_chunks_done.load(Ordering::Acquire);
         {
             let _guard = coord.enter_high_priority_decode();
-            // Simulate Session B decode step (6 ms)
+            // Measure preemption acquisition latency (not OS thread::sleep oversleep jitter under CI load).
+            let enter_wait_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert!(
+                enter_wait_ms < 40.0,
+                "high-priority decode entry blocked for {enter_wait_ms:.2} ms"
+            );
+            // Simulate Session B decode step (6 ms) while Session A must stay paused at chunk boundary.
             thread::sleep(Duration::from_millis(6));
             let during_chunks = prefill_chunks_done.load(Ordering::Acquire);
             // Session A can complete at most the 1 in-flight chunk before yielding!
             assert!(during_chunks <= before_chunks + 2);
+            assert!(during_chunks < total_chunks);
         }
-        let decode_wait_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        assert!(decode_wait_ms < 40.0);
 
         prefill_handle.join().unwrap();
         assert_eq!(prefill_chunks_done.load(Ordering::Acquire), total_chunks);
