@@ -1,0 +1,1003 @@
+{
+  "schema": "tv.math.proof_index.v1",
+  "version": "1.0.0",
+  "zero_lean_runtime_dependency": true,
+  "pinned_sources": {
+    "lean_stdlib_and_mathlib": {
+      "repo": "leanprover-community/mathlib4",
+      "commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842"
+    },
+    "paperlib_replayed_modules": {
+      "repo": "google-deepmind/formal-papers",
+      "commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "modules": [
+        "PaperLib/NumericalAnalysis/NeuralNetwork/CompGraph.lean",
+        "PaperLib/Optimization/FirstOrder/Adam.lean"
+      ],
+      "replayed_ids": [
+        "M10",
+        "M23"
+      ]
+    },
+    "paperlib_locked_release": {
+      "repo": "google-deepmind/formal-papers",
+      "commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "reference_tag": "v4.36.0"
+    }
+  },
+  "local_tv_proofs": [
+    {
+      "id": "TV-L01",
+      "path": "formal/tv/CPPartition.lean",
+      "direction": "D19",
+      "sha256": "62c456943bae12ba3d66c9601bf9c81f1eed3fb617c7c1fac1c89f7e502419e3",
+      "properties": [
+        "start_zero",
+        "end_exact",
+        "monotone",
+        "within_length",
+        "chunk_size",
+        "whole_rows"
+      ],
+      "property_count": 6,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Natural-number whole-row partition boundaries; runtime must still enforce usize overflow checks.",
+      "certifies_implementation": false
+    },
+    {
+      "id": "TV-L02",
+      "path": "formal/tv/TVMass.lean",
+      "direction": "D07",
+      "sha256": "55d3365b90a69c93e60942a8855a387c55fa6e2ff191e3985f82f1aefcb2e2ec",
+      "properties": [
+        "target_partition",
+        "proposal_partition",
+        "all_target",
+        "all_proposal",
+        "reject_eq_fixup"
+      ],
+      "property_count": 5,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Exact discrete mass conservation for single-step speculative coupling; does not formalize PRNG or float rounding.",
+      "certifies_implementation": false
+    },
+    {
+      "id": "TV-L03",
+      "path": "formal/tv/TVRoutePolicy.lean",
+      "direction": "D12",
+      "sha256": "cd71bb506d9611a3f8eaf15c13d27a8f6d881837b8f8cd1b8f0e544e0e3f97dc",
+      "properties": [
+        "strict_requires_enough",
+        "shrink_le_config",
+        "shrink_le_avail",
+        "shrink_pos"
+      ],
+      "property_count": 4,
+      "evidence_level": "local_lean_prototype_replayable",
+      "proof_boundary": "Discrete expert count bounds for strict vs shrink top-k routing policies; does not formalize tie-break weights or tensor loads.",
+      "certifies_implementation": false
+    }
+  ],
+  "math_30_catalog": [
+    {
+      "id": "M01",
+      "topic": "布局与索引",
+      "declaration_kind": "def",
+      "declaration_name": "finProdFinEquiv",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/Logic/Equiv/Fin/Basic.lean",
+      "start_line": 330,
+      "end_line": 347,
+      "git_blob_sha": "c7da5d5ae2bcb90fbd8bf3ddb505eee8dbd721ad",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "坐标属于 Fin m × Fin n，元素按行连续存放",
+      "statement_summary": "二维坐标与 Fin (m×n) 双射，偏移为 j+n·i，逆映射取商和余数",
+      "field_parameter_mapping": {
+        "directions": [
+          "D01",
+          "D13",
+          "D19"
+        ],
+        "target_symbols": [
+          "core/core-shape/src/lib.rs::DenseViewSpec::validate",
+          "distributed/distributed-cp/src/lib.rs::slice_sequence_for_cp"
+        ],
+        "runtime_usage": "验证 reshape 和专家块展平，覆盖空维、首尾位置与跨行边界"
+      },
+      "proof_boundary": "尚需处理机器整数溢出、字节步长、填充与非连续视图",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M02",
+      "topic": "二进制格式",
+      "declaration_kind": "theorem",
+      "declaration_name": "ieee754Bits_decompose",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FloatingPoint/IEEEBitEncoding.lean",
+      "start_line": 80,
+      "end_line": 82,
+      "git_blob_sha": "a8ef72ef8f347ceb7f4195a43ee4e8687f663d97",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "无符号值适配符号位、bE 个指数位和 p−1 个尾数位",
+      "statement_summary": "拆分三个字段后原样封装，整数位模式不变",
+      "field_parameter_mapping": {
+        "directions": [
+          "D02"
+        ],
+        "target_symbols": [
+          "core/core-dtype/src/lib.rs::f32_to_fp8_e4m3_rne",
+          "core/core-dtype/src/lib.rs::f32_to_fp4_e2m1_rne"
+        ],
+        "runtime_usage": "对 FP16 和 BF16 的位编解码做 65536 种穷举，分别核对字段与回读"
+      },
+      "proof_boundary": "位模式往返不保证端序、NaN 运算语义或浮点转换舍入正确",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M03",
+      "topic": "矩阵秩",
+      "declaration_kind": "theorem",
+      "declaration_name": "rank_mul_le",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/LinearAlgebra/Matrix/Rank.lean",
+      "start_line": 190,
+      "end_line": 192,
+      "git_blob_sha": "9299143c2e582a3265c3d6b6d225d578332d2ead",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "满足强秩条件的交换半环，矩阵内维相同且相关指标集有限",
+      "statement_summary": "矩阵积的秩不超过任一因子的秩",
+      "field_parameter_mapping": {
+        "directions": [
+          "D06"
+        ],
+        "target_symbols": [
+          "quant/quant-recovery/src/correction.rs::LowRankCorrection::evaluate_residual"
+        ],
+        "runtime_usage": "检查 LoRA 更新 BA 的秩上界与声明的中间维数，构造列相关样例"
+      },
+      "proof_boundary": "上界不保证恰好达到目标秩，数值秩还依赖阈值",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M04",
+      "topic": "张量积",
+      "declaration_kind": "theorem",
+      "declaration_name": "mul_kronecker_mul",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/LinearAlgebra/Matrix/Kronecker.lean",
+      "start_line": 381,
+      "end_line": 384,
+      "git_blob_sha": "872322ace1b60fa76934b7cce0336f14632961ed",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "交换半环、有限收缩轴，四个因子维度配对",
+      "statement_summary": "两矩阵积的 Kronecker 积等于对应因子的 Kronecker 积再相乘",
+      "field_parameter_mapping": {
+        "directions": [
+          "D03"
+        ],
+        "target_symbols": [
+          "cpu/cpu-scalar/src/lib.rs::tiled_matmul_f32"
+        ],
+        "runtime_usage": "核验双轴投影重排与因子化执行，明确双索引次序"
+      },
+      "proof_boundary": "任意张量布局和任意权重分解不自动满足因式结构",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M05",
+      "topic": "低秩近似",
+      "declaration_kind": "theorem",
+      "declaration_name": "eckart_young_frobenius",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/LinearAlgebra/Matrix/OrderedSVD/WeylMirskyEckart.lean",
+      "start_line": 663,
+      "end_line": 666,
+      "git_blob_sha": "60c2c5c8ad348514894451eb24118fec48473201",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "有限实或复矩阵 A、目标秩上限 r、未加权 Frobenius 范数",
+      "statement_summary": "秩不超过 r 的最佳逼近误差平方等于截断掉的奇异值平方和",
+      "field_parameter_mapping": {
+        "directions": [
+          "D06"
+        ],
+        "target_symbols": [
+          "quant/quant-recovery/src/correction.rs::correction_fit_svd_or_power_iter"
+        ],
+        "runtime_usage": "为低秩残差分配秩，按尾部能量给出理论基线并对照实际分解"
+      },
+      "proof_boundary": "不保证任意 LoRA 达到最优，也不能推出量化后任务质量",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M06",
+      "topic": "分块归约",
+      "declaration_kind": "theorem",
+      "declaration_name": "abs_dot_sub_blockedDot_le_gamma",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FloatingPoint/BlockedDot.lean",
+      "start_line": 533,
+      "end_line": 538,
+      "git_blob_sha": "9ca55e8fcd0c542e5abac10e8a9e557958b5ddd3",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "M 块、每块 B 项，M 和 B 均为正。乘法及两层求和相对扰动不超过 u，且 (B+M−1)u < 1",
+      "statement_summary": "绝对误差至多为 γₙ(u)·Σ|xᵢ||yᵢ|，其中 n=B+M−1，γₙ(u)=nu/(1−nu)",
+      "field_parameter_mapping": {
+        "directions": [
+          "D03",
+          "D10"
+        ],
+        "target_symbols": [
+          "cpu/cpu-scalar/src/lib.rs::matmul_f32",
+          "cpu/cpu-scalar/src/lib.rs::tiled_matmul_f32"
+        ],
+        "runtime_usage": "对同类分块点积建立逐例误差预算，加入相消与极端量级样例"
+      },
+      "proof_boundary": "先核对实际归约树与溢出处理。不能直接覆盖 FMA、树形归约或张量核",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M07",
+      "topic": "混合精度",
+      "declaration_kind": "theorem",
+      "declaration_name": "IsMixedTheta.abs_le_etaMixed",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FloatingPoint/MixedPrecision.lean",
+      "start_line": 411,
+      "end_line": 414,
+      "git_blob_sha": "f27c9fbaf5307b37f885a01fd54f3e6c5898c561",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "两种相对误差上限均在 [0,1)，总扰动满足 IsMixedTheta 的乘除因子模型",
+      "statement_summary": "p 个高精度、q 个低精度因子的总相对误差上界为 etaMixed",
+      "field_parameter_mapping": {
+        "directions": [
+          "D02",
+          "D05",
+          "D23"
+        ],
+        "target_symbols": [
+          "core/core-dtype/src/lib.rs",
+          "benchmark/bench-correctness/src/decode_gate.rs::NumericToleranceBudget"
+        ],
+        "runtime_usage": "按转换、乘除次数和精度记录算子预算，检测错误精度选择"
+      },
+      "proof_boundary": "加法相消、异常值和超出相对误差模型的事件需分开分析",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M08",
+      "topic": "补偿求和",
+      "declaration_kind": "theorem",
+      "declaration_name": "twoSum_exact",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FloatingPoint/CompensatedSum.lean",
+      "start_line": 844,
+      "end_line": 848,
+      "git_blob_sha": "1db6d3c1365bf2d9dd1236d3b509b2c6e5314120",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "精度 p≥1，两输入是库中 IsBinaryFloat p 所描述的数，采用指定舍入步骤",
+      "statement_summary": "TwoSum 返回的主值与余项以实数相加精确恢复输入之和",
+      "field_parameter_mapping": {
+        "directions": [
+          "D03"
+        ],
+        "target_symbols": [
+          "cpu/cpu-scalar/src/lib.rs::matmul_f32"
+        ],
+        "runtime_usage": "为残差累加和小梯度归约构造双分量参考，保留原始运算顺序"
+      },
+      "proof_boundary": "重排、融合、下溢清零等优化可能破坏前提",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M09",
+      "topic": "标量量化",
+      "declaration_kind": "theorem",
+      "declaration_name": "abs_uniformQuantize_sub_le",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FloatingPoint/UniformQuantization.lean",
+      "start_line": 132,
+      "end_line": 134,
+      "git_blob_sha": "48098dbc3b644e47a5add4ea5d7cf476f3438f97",
+      "paperlib_v4_36_comparison": "同路径文件内容有变",
+      "applicable_premises": "步长 Δ>0，实数无限均匀网格，采用该文件的中点规则",
+      "statement_summary": "单次量化误差绝对值不超过 Δ/2",
+      "field_parameter_mapping": {
+        "directions": [
+          "D05"
+        ],
+        "target_symbols": [
+          "quant/quant-calibration/src/gptq.rs::gptq_fit_block"
+        ],
+        "runtime_usage": "设计零点、正负半步与饱和前最后一个格点的测试"
+      },
+      "proof_boundary": "有限码本、截断、尺度误差及不同中点策略需另定规格",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M10",
+      "topic": "计算图改写",
+      "declaration_kind": "theorem",
+      "declaration_name": "perturbedEval_eq_eval_of_eq_on",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NeuralNetwork/CompGraph.lean",
+      "start_line": 263,
+      "end_line": 266,
+      "git_blob_sha": "d752e4393b6c6e97ee7a1136137b11f134852ccc",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "带拓扑序的计算图，选中节点的替代算子对全部输入与状态逐点相等",
+      "statement_summary": "仅替换这些节点，整图求值不变",
+      "field_parameter_mapping": {
+        "directions": [
+          "D11",
+          "D17"
+        ],
+        "target_symbols": [
+          "model/model-ir/src/graph_verify.rs::verify_graph_spec"
+        ],
+        "runtime_usage": "把可证明的单节点恒等变换提升为整图回归规则，检查优化前后的中间结果"
+      },
+      "proof_boundary": "抽样相同达不到全称前提，近似融合与隐式副作用另验",
+      "extra_axioms": [],
+      "evidence_level": "paperlib_leanchecker_replayed",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M11",
+      "topic": "GLU 结构剪枝",
+      "declaration_kind": "theorem",
+      "declaration_name": "gluForward_pruneCols_pruneRows",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NeuralNetwork/GatedLinearUnit.lean",
+      "start_line": 226,
+      "end_line": 232,
+      "git_blob_sha": "33ade330bf560ad6d72cbb936ddc3a3324754b05",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "无偏置 GLU，保留编号为单射，Wdown 所有被删列精确为零，按同一编号裁剪",
+      "statement_summary": "同步删 Wdown 的列和 Wup、Wgate 的行，精确代数下任意输入的输出不变",
+      "field_parameter_mapping": {
+        "directions": [
+          "D12",
+          "D17"
+        ],
+        "target_symbols": [
+          "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::forward_moe_token"
+        ],
+        "runtime_usage": "先做全零列特例，用错位删行、微小非零列作为反例"
+      },
+      "proof_boundary": "不能推广到低重要性非零通道、整专家删除或浮点逐位等价",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M12",
+      "topic": "近似剪枝",
+      "declaration_kind": "theorem",
+      "declaration_name": "abs_evalThresholdLayer_uniform_relu_sub_le",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NeuralNetwork/ThresholdPruning.lean",
+      "start_line": 891,
+      "end_line": 897,
+      "git_blob_sha": "3e252b20d0e8a9cf503413c31b3ebd5f631d1444",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "该库定义的多层 ReLU 网络，各神经元阈值在 [0,εMax]",
+      "statement_summary": "每层每个输出坐标的偏差上界为该层 pruningErrorFactor 乘 εMax",
+      "field_parameter_mapping": {
+        "directions": [
+          "D12"
+        ],
+        "target_symbols": [
+          "engine/engine-builder/src/ds41_real_forward/moe_dispatch.rs::is_routed_expert_present"
+        ],
+        "runtime_usage": "用小 ReLU 参考网络比较逐层实测误差与理论上界"
+      },
+      "proof_boundary": "不能直接用于 SwiGLU、MoE 路由跳变或任意稀疏权重",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M13",
+      "topic": "归一化",
+      "declaration_kind": "theorem",
+      "declaration_name": "layerNorm_add_const",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/Transformer/Architecture.lean",
+      "start_line": 203,
+      "end_line": 204,
+      "git_blob_sha": "0f578065a36cfd35f9a373ce6ca7342876d109f4",
+      "paperlib_v4_36_comparison": "同路径文件内容有变",
+      "applicable_premises": "实数 LayerNorm，维度为正，仿射参数、ε 固定，全坐标加同一常数",
+      "statement_summary": "归一化结果不变",
+      "field_parameter_mapping": {
+        "directions": [
+          "D04"
+        ],
+        "target_symbols": [
+          "model/model-norm/src/lib.rs"
+        ],
+        "runtime_usage": "用于检查归一化轴、分块均值与偏置混入，实测时选有限且可表示的偏移"
+      },
+      "proof_boundary": "RMSNorm 没有相同的中心化性质，低精度下还有消去误差",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M14",
+      "topic": "因果注意力",
+      "declaration_kind": "theorem",
+      "declaration_name": "scaledDotProductAttention_causalMask_congr",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/Transformer/Attention.lean",
+      "start_line": 553,
+      "end_line": 559,
+      "git_blob_sha": "68e0219b0f58c5f714e869717339fe1950f11bdd",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "实数因果掩码，当前 Q 行相同，所有可见位置的 K、V 相同",
+      "statement_summary": "改写未来位置的 K、V 不改变当前输出行",
+      "field_parameter_mapping": {
+        "directions": [
+          "D09",
+          "D13",
+          "D19"
+        ],
+        "target_symbols": [
+          "engine/engine-builder/src/ds41_attend.rs::online_softmax_sparse_attn_head"
+        ],
+        "runtime_usage": "测试分页 KV、尾块掩码和分段预填充。另改写有效 V 作为正对照"
+      },
+      "proof_boundary": "不能单靠输出不变证明没有物理越界读、竞态或跨请求访问",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M15",
+      "topic": "概率映射",
+      "declaration_kind": "theorem",
+      "declaration_name": "l2_norm_softmax_sub_le",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/Analysis/Convex/SoftmaxLipschitz.lean",
+      "start_line": 327,
+      "end_line": 329,
+      "git_blob_sha": "f20ec51253cd596fe1291d1e6bd17cebf4e8e11e",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "非空有限索引集，两个实数向量采用同一坐标域和标准 Softmax",
+      "statement_summary": "概率向量之差的二范数至多为输入差二范数的一半",
+      "field_parameter_mapping": {
+        "directions": [
+          "D04",
+          "D09",
+          "D23"
+        ],
+        "target_symbols": [
+          "distillation/distillation-kl/src/lib.rs::log_softmax_temp"
+        ],
+        "runtime_usage": "在固定有效集合内核对量化前后的 logits 和概率变化，先统一温度"
+      },
+      "proof_boundary": "不适用于集合发生变化的 top-k，不能保证采样序列相同",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M16",
+      "topic": "注意力扰动",
+      "declaration_kind": "theorem",
+      "declaration_name": "frobenius_norm_attentionHeadMatrix_sub_le",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/Transformer/LipschitzSensitivity.lean",
+      "start_line": 620,
+      "end_line": 638,
+      "git_blob_sha": "ecb7b67c63f43a70def19e3f8be0f9663949af40",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "输入 X 固定，单头函数采用该文件的公式，激活 σ 为 L-Lipschitz 且 σ(0)=0",
+      "statement_summary": "输出 Frobenius 偏差有由三组权重扰动和输入范数共同决定的上界",
+      "field_parameter_mapping": {
+        "directions": [
+          "D09"
+        ],
+        "target_symbols": [
+          "engine/engine-builder/src/ds41_attend.rs::ds41_attend_step_chunk"
+        ],
+        "runtime_usage": "分别扰动 QK 组合矩阵、值投影及输出投影，测其局部敏感性"
+      },
+      "proof_boundary": "先确认目标架构的缩放、掩码、激活与该定义对应，不能套用到任意多头实现",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M17",
+      "topic": "微分链式法则",
+      "declaration_kind": "theorem",
+      "declaration_name": "HasFDerivAt.comp",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/Analysis/Calculus/FDeriv/Comp.lean",
+      "start_line": 103,
+      "end_line": 105,
+      "git_blob_sha": "ab1baded057d8442d2a903a0209e243422322e9f",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "f 在 x 处、g 在 f(x) 处具有相应 Fréchet 导数",
+      "statement_summary": "复合函数的导数为两个连续线性导数映射的复合",
+      "field_parameter_mapping": {
+        "directions": [
+          "D14"
+        ],
+        "target_symbols": [
+          "autodiff/autodiff-check/src/lib.rs::verify_central_finite_diff"
+        ],
+        "runtime_usage": "用于组合算子的反向规则和融合前后导数一致性测试"
+      },
+      "proof_boundary": "不提供取整、离散选路或不可导点的梯度约定",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M18",
+      "topic": "前向自动微分",
+      "declaration_kind": "theorem",
+      "declaration_name": "forwardAD_comp",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NumericalDifferentiation/AutomaticDifferentiation/VecDual.lean",
+      "start_line": 358,
+      "end_line": 361,
+      "git_blob_sha": "abcac31422eab15ae281afcf88090357b656c37f",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "有限输入与中间坐标，两个实函数在对应点可微，方向矩阵 D 尺寸相容",
+      "statement_summary": "复合函数的前向微分等价于依次传播数值和切向量",
+      "field_parameter_mapping": {
+        "directions": [
+          "D14"
+        ],
+        "target_symbols": [
+          "autodiff/autodiff-check/src/lib.rs::verify_central_finite_diff"
+        ],
+        "runtime_usage": "生成 JVP 分层与融合的对照，检查多方向批处理"
+      },
+      "proof_boundary": "不保证实际内核的舍入、内存共享与张量步长正确",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M19",
+      "topic": "反向自动微分",
+      "declaration_kind": "theorem",
+      "declaration_name": "reverseAdjoint_eq_transpose_mulVec",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NumericalDifferentiation/AutomaticDifferentiation/VecDual.lean",
+      "start_line": 392,
+      "end_line": 394,
+      "git_blob_sha": "abcac31422eab15ae281afcf88090357b656c37f",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "实数坐标函数，输出指标有限，使用库中坐标雅可比定义。作为真实导数使用时需可微",
+      "statement_summary": "逆向伴随等于雅可比转置乘输出方向向量",
+      "field_parameter_mapping": {
+        "directions": [
+          "D14"
+        ],
+        "target_symbols": [
+          "autodiff/autodiff-check/src/lib.rs::multi_root_vjp"
+        ],
+        "runtime_usage": "用小矩阵显式雅可比校验 VJP，再加 JVP 与 VJP 内积一致性测试"
+      },
+      "proof_boundary": "该等式本身不会验证自动生成的反向程序",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M20",
+      "topic": "可训练参数",
+      "declaration_kind": "theorem",
+      "declaration_name": "gradient_oneLayer_loss",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NeuralNetwork/ParameterBackprop.lean",
+      "start_line": 258,
+      "end_line": 264,
+      "git_blob_sha": "1dec4791e000f24f852b7a929389abcd1c373001",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "单个仿射层，权重偏置按约定打包，损失在当前输出处可微",
+      "statement_summary": "参数梯度等于参数雅可比转置乘损失对输出的梯度",
+      "field_parameter_mapping": {
+        "directions": [
+          "D14"
+        ],
+        "target_symbols": [
+          "autodiff/autodiff-grad/src/lib.rs"
+        ],
+        "runtime_usage": "检查权重和偏置梯度的展平次序、转置与冻结参数映射"
+      },
+      "proof_boundary": "多层共享参数和分布式梯度累加需要另加求和规则",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M21",
+      "topic": "交叉熵",
+      "declaration_kind": "theorem",
+      "declaration_name": "fderiv_crossEntropy_softmax_apply",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/InformationTheory/Entropy/CrossEntropyLoss.lean",
+      "start_line": 322,
+      "end_line": 325,
+      "git_blob_sha": "3a069f92acae74e2cb06da88bd4fb39921af85b0",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "有限非空类别，目标权重和为 1，输入实数 logits",
+      "statement_summary": "Softmax 交叉熵对第 j 个 logit 的偏导为预测概率减目标权重",
+      "field_parameter_mapping": {
+        "directions": [
+          "D04"
+        ],
+        "target_symbols": [
+          "distillation/distillation-kl/src/lib.rs::distill_kl_loss_and_grad"
+        ],
+        "runtime_usage": "为融合损失构造 one-hot 和软标签梯度参考，校验梯度和接近零"
+      },
+      "proof_boundary": "掩码、温度、类别加权和批次归约会改变梯度系数",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M22",
+      "topic": "梯度裁剪",
+      "declaration_kind": "theorem",
+      "declaration_name": "norm_clippedStep_sub_le",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/Optimization/FirstOrder/ClippedGradientDescent.lean",
+      "start_line": 82,
+      "end_line": 83,
+      "git_blob_sha": "f0f20b965b6bc207ba4b649f94eadfa677882af3",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "该文件的范数裁剪梯度下降，学习率 η 和阈值 M 非负",
+      "statement_summary": "单步位移范数不超过 min(η‖g‖,ηM)",
+      "field_parameter_mapping": {
+        "directions": [
+          "D15",
+          "D20"
+        ],
+        "target_symbols": [
+          "optimizer/optimizer-clip/src/lib.rs::clip_grad_norm_orthogonal"
+        ],
+        "runtime_usage": "验证全局范数裁剪阈值两侧及零梯度，记录实际位移"
+      },
+      "proof_boundary": "不等同于逐元素裁剪。应用 Adam 预条件或权重衰减后需另推导",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M23",
+      "topic": "优化器状态",
+      "declaration_kind": "theorem",
+      "declaration_name": "adamStep_init_params",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/Optimization/FirstOrder/Adam.lean",
+      "start_line": 556,
+      "end_line": 558,
+      "git_blob_sha": "ecf809ae8916958254dda470f17c87853cb341c8",
+      "paperlib_v4_36_comparison": "同路径文件内容有变",
+      "applicable_premises": "Adam 从零矩状态开始，β₁ 与 β₂ 均不为 1。工程样例取 ε>0",
+      "statement_summary": "偏差修正后的首步逐坐标更新量为 −lr·g/(|g|+ε)",
+      "field_parameter_mapping": {
+        "directions": [
+          "D15"
+        ],
+        "target_symbols": [
+          "optimizer/optimizer-adamw/src/lib.rs::AdamWOptimizer::step"
+        ],
+        "runtime_usage": "用微小、零和异号梯度检验首步偏差修正、ε 位置及计数器起点"
+      },
+      "proof_boundary": "不能推出 AdamW 衰减、断点恢复正确或训练收敛",
+      "extra_axioms": [],
+      "evidence_level": "paperlib_leanchecker_replayed",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M24",
+      "topic": "分布一致性",
+      "declaration_kind": "lemma",
+      "declaration_name": "klDiv_of_not_ac",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/InformationTheory/KullbackLeibler/Basic.lean",
+      "start_line": 65,
+      "end_line": 66,
+      "git_blob_sha": "8d75d2588c1131fe40aca96cf17ecf20534b4d26",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "比较 KL(μ‖ν)，若 μ 对 ν 不绝对连续，例如 μ 正质量位置被 ν 置零",
+      "statement_summary": "KL 散度为正无穷",
+      "field_parameter_mapping": {
+        "directions": [
+          "D04",
+          "D07"
+        ],
+        "target_symbols": [
+          "distillation/distillation-kl/src/lib.rs::chunked_vocab_kl_loss_and_grad",
+          "runtime/runtime-executor/src/lib.rs::verify_speculative_chain_with_draws"
+        ],
+        "runtime_usage": "蒸馏和采样评测要报告参考支持集被截掉的情况，区分平滑前后指标"
+      },
+      "proof_boundary": "不定义平滑常数，也不能用有限截断分数替代原始 KL",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M25",
+      "topic": "表征坍塌",
+      "declaration_kind": "lemma",
+      "declaration_name": "ae_eq_integral_of_variance_eq_zero",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/Probability/Moments/Variance.lean",
+      "start_line": 162,
+      "end_line": 164,
+      "git_blob_sha": "f1b286e7cbc0fcac4d73e59240718fdbb6c8cea4",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "有限测度、平方可积的实随机变量且方差为零",
+      "statement_summary": "该坐标几乎处处等于其积分，在概率分布上即等于均值",
+      "field_parameter_mapping": {
+        "directions": [
+          "D16"
+        ],
+        "target_symbols": [
+          "distillation/distillation-feature/src/repr_health.rs::evaluate_paired_repr_health"
+        ],
+        "runtime_usage": "用作 JEPA 常数坐标的判定基线，并检查样本方差与协方差谱"
+      },
+      "proof_boundary": "正边际方差仍可能只保留一个方向，有限批次也不能证总体不坍塌",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M26",
+      "topic": "分布式统计",
+      "declaration_kind": "theorem",
+      "declaration_name": "disjointBatchVariance_eq_within_add_between",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/NeuralNetwork/GraphNormalization.lean",
+      "start_line": 265,
+      "end_line": 270,
+      "git_blob_sha": "6bcec93f0632ab29347352ef0b4ad990e98445db",
+      "paperlib_v4_36_comparison": "同路径文件内容有变",
+      "applicable_premises": "按互不重叠的组划分实数观测，使用总体方差。工程计算需明确空组与总计数",
+      "statement_summary": "总体方差由按样本数加权的组内方差和组间均值差平方组成",
+      "field_parameter_mapping": {
+        "directions": [
+          "D16",
+          "D18",
+          "D20"
+        ],
+        "target_symbols": [
+          "distillation/distillation-feature/src/repr_health.rs::SiteReprHealthReport",
+          "trainer/trainer-eval/src/modular_ablation.rs"
+        ],
+        "runtime_usage": "核对多卡统计合并，设各卡样本数不同且单卡内为常数"
+      },
+      "proof_boundary": "不能简单平均各卡方差。无偏样本方差还需改变分母",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M27",
+      "topic": "统计验收",
+      "declaration_kind": "lemma",
+      "declaration_name": "measure_sum_ge_le_of_iIndepFun",
+      "source_library": "Mathlib",
+      "pinned_commit": "fc4f59e577feb1a4956671bc04ac18aaaf8cd842",
+      "source_path": "Mathlib/Probability/Moments/SubGaussian.lean",
+      "start_line": 771,
+      "end_line": 775,
+      "git_blob_sha": "20ecbfc31feae1a9a52991227d213e0d8fe8ce7e",
+      "paperlib_v4_36_comparison": "Mathlib 采用固定提交",
+      "applicable_premises": "一组相互独立的实随机变量，各自满足给定参数的次高斯矩母函数界，阈值非负",
+      "statement_summary": "有限和超过阈值的概率有单侧指数上界",
+      "field_parameter_mapping": {
+        "directions": [
+          "D08",
+          "D18",
+          "D22"
+        ],
+        "target_symbols": [
+          "benchmark/bench-runtime/src/service_regression.rs::evaluate_service_regression"
+        ],
+        "runtime_usage": "为独立重复的定长质量试验制定置信预算，显式记录独立抽样单位"
+      },
+      "proof_boundary": "相邻 token、相关请求及重尾尾延迟通常不满足这些前提",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M28",
+      "topic": "信号处理",
+      "declaration_kind": "theorem",
+      "declaration_name": "ifftRadix2_fftRadix2",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/NumericalAnalysis/FastFourier/Radix2FFT.lean",
+      "start_line": 771,
+      "end_line": 772,
+      "git_blob_sha": "6de13b9e04d932f4dbcf887938c2f2d75a19a051",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "长度 2 的自然数次幂，复数输入，采用配对的单位根和归一化",
+      "statement_summary": "逆 FFT 逐坐标恢复正 FFT 的输入",
+      "field_parameter_mapping": {
+        "directions": [
+          "D24"
+        ],
+        "target_symbols": [
+          "engine/engine-builder/src/vision_image.rs::fft_radix2_in_place"
+        ],
+        "runtime_usage": "语音和频域前端使用脉冲、单频与随机向量对照直接 DFT 并做往返"
+      },
+      "proof_boundary": "往返不能排除两个方向共享的置换错误，也未覆盖分帧、窗口和非二幂长度",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M29",
+      "topic": "图依赖",
+      "declaration_kind": "theorem",
+      "declaration_name": "layer_lt_of_arrowWalk_pos",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/Optimization/Bilevel/LayeredDAG.lean",
+      "start_line": 186,
+      "end_line": 187,
+      "git_blob_sha": "d8be9973ab9e5af3e065697392328083a900f44c",
+      "paperlib_v4_36_comparison": "同路径文件内容有变",
+      "applicable_premises": "每条边都使层号严格增加，路径长度为正",
+      "statement_summary": "终点层号严格大于起点，故无非空回路",
+      "field_parameter_mapping": {
+        "directions": [
+          "D17",
+          "D21"
+        ],
+        "target_symbols": [
+          "model/model-ir/src/graph_verify.rs::validate_topological_order"
+        ],
+        "runtime_usage": "验证执行图拓扑序与跨设备依赖，循环解码须按执行步展开"
+      },
+      "proof_boundary": "无环不保证资源充足、无锁等待或调度最优",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    },
+    {
+      "id": "M30",
+      "topic": "调度下界",
+      "declaration_kind": "theorem",
+      "declaration_name": "div_capacity_le_makespan",
+      "source_library": "PaperLib",
+      "pinned_commit": "6fbdced1be1cb1154052f19f5ca64052e32dc819",
+      "source_path": "PaperLib/Optimization/Scheduling/CapacityWorkload.lean",
+      "start_line": 472,
+      "end_line": 475,
+      "git_blob_sha": "84fa06e9d5be9f0771e0be2f7e0596bbfbb05ada",
+      "paperlib_v4_36_comparison": "同路径同文件内容",
+      "applicable_premises": "正容量 c，任务起始和工时非负，均在 M 之前完成，同时执行数不超过 c",
+      "statement_summary": "总工时除以 c 不超过完工时间 M",
+      "field_parameter_mapping": {
+        "directions": [
+          "D21"
+        ],
+        "target_symbols": [
+          "runtime/runtime-scheduler/src/lib.rs::ContinuousScheduler::build_mixed_continuous_step"
+        ],
+        "runtime_usage": "在固定同类资源和定义一致的工时下核对异步计时与吞吐报告"
+      },
+      "proof_boundary": "异构卡工时、动态并发和传输重叠需单独建模，不能直接预测真实速度",
+      "extra_axioms": [
+        "unverified_source_only"
+      ],
+      "evidence_level": "source_checked_only",
+      "certifies_implementation": false
+    }
+  ]
+}

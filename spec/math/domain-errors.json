@@ -1,0 +1,55 @@
+{
+  "schema": "tv.math.domain_errors.v1",
+  "owner_crate": "tensvode-core-shape",
+  "source_path": "core/core-shape/src/domain.rs",
+  "distinct_violations": [
+    {
+      "code": "DOMAIN_NON_FINITE",
+      "variant": "DomainViolationKind::NonFiniteValue { kind, raw_bits }",
+      "core_error_mapping": "CoreError::NumericalFault",
+      "carries_location": ["op", "stage", "index", "raw_bits"]
+    },
+    {
+      "code": "DOMAIN_ALL_MASKED",
+      "variant": "DomainViolationKind::AllMasked",
+      "core_error_mapping": "CoreError::NumericalFault",
+      "carries_location": ["op", "stage"]
+    },
+    {
+      "code": "DOMAIN_EMPTY_VIEW",
+      "variant": "DomainViolationKind::EmptyView",
+      "core_error_mapping": "CoreError::InvalidLayout",
+      "carries_location": ["op", "stage", "axis"]
+    },
+    {
+      "code": "DOMAIN_ARITHMETIC_OVERFLOW",
+      "variant": "DomainViolationKind::ArithmeticOverflow",
+      "core_error_mapping": "CoreError::NumericalFault",
+      "carries_location": ["op", "stage", "axis"]
+    },
+    {
+      "code": "DOMAIN_INVALID_RANK",
+      "variant": "DomainViolationKind::InvalidRank",
+      "core_error_mapping": "CoreError::InvalidLayout",
+      "carries_location": ["op", "stage"]
+    },
+    {
+      "code": "DOMAIN_INVALID_MASK_LENGTH",
+      "variant": "DomainViolationKind::InvalidMaskLength",
+      "core_error_mapping": "CoreError::InvalidLayout",
+      "carries_location": ["op", "stage"]
+    },
+    {
+      "code": "DOMAIN_OUT_OF_BOUNDS",
+      "variant": "DomainViolationKind::OutOfBounds",
+      "core_error_mapping": "CoreError::InvalidLayout",
+      "carries_location": ["op", "stage", "index"]
+    },
+    {
+      "code": "DOMAIN_INVALID_PRECISION_POLICY",
+      "variant": "DomainViolationKind::InvalidPrecisionPolicy",
+      "core_error_mapping": "CoreError::Config",
+      "carries_location": ["op", "stage"]
+    }
+  ]
+}

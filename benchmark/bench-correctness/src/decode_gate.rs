@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use tensvode_bench_core::trial::TuningMode;
 use tensvode_core_error::{CoreError, CoreResult};
 
+pub use crate::math_verdict::{
+    MathGateVerdict, MathVerdictKind, TV_MATH_VERDICT_SCHEMA_V1, TV_MATH_VERIFIER_VERSION_V1,
+    VerdictEvaluationInput,
+};
+
 /// Verification scope separating block-level reference, fixed-token trace, and free generation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -60,10 +65,42 @@ impl Default for NumericToleranceBudget {
     }
 }
 
-/// Output of comparing a candidate [`DecodeRoundProbe`] against its reference probe (`U09`).
+impl NumericToleranceBudget {
+    /// Validates that every numeric budget threshold is finite and non-negative (`B04`).
+    pub fn validate(&self) -> CoreResult<()> {
+        let fields = [
+            ("abs_median_floor", self.abs_median_floor),
+            ("abs_p99_floor", self.abs_p99_floor),
+            ("baseline_median_err", self.baseline_median_err),
+            ("baseline_p99_err", self.baseline_p99_err),
+            ("max_kv_abs_err", self.max_kv_abs_err),
+            ("max_kl_divergence", self.max_kl_divergence),
+        ];
+        for (name, val) in fields {
+            if !val.is_finite() || val < 0.0 {
+                return Err(CoreError::Config(match name {
+                    "abs_median_floor" => "abs_median_floor must be finite and non-negative",
+                    "abs_p99_floor" => "abs_p99_floor must be finite and non-negative",
+                    "baseline_median_err" => "baseline_median_err must be finite and non-negative",
+                    "baseline_p99_err" => "baseline_p99_err must be finite and non-negative",
+                    "max_kv_abs_err" => "max_kv_abs_err must be finite and non-negative",
+                    _ => "max_kl_divergence must be finite and non-negative",
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Output of comparing a candidate [`DecodeRoundProbe`] against its reference probe (`U09` / `B04`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DecodeQualityOutcome {
+    /// Legacy boolean strictly derived from `verdict == MathVerdictKind::Pass`.
     pub passed: bool,
+    #[serde(default)]
+    pub verdict: MathVerdictKind,
+    #[serde(default)]
+    pub verifier_version: String,
     pub scope: DecodeVerificationScope,
     pub bitwise_exact_logits: bool,
     pub top1_match: bool,
@@ -71,6 +108,10 @@ pub struct DecodeQualityOutcome {
     pub p99_abs_logit_err: f64,
     pub max_kv_abs_err: f64,
     pub kl_divergence: f64,
+    #[serde(default)]
+    pub missing_evidence_reasons: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incompatible_version_reason: Option<String>,
     pub failure_reasons: Vec<String>,
 }
 
@@ -121,20 +162,55 @@ pub fn verify_decode_round_probe(
     }
 
     let mut failures = Vec::new();
+    let mut ref_invalid = Vec::new();
+    let mut missing_evidence = Vec::new();
+
+    // 0. Budget and reference integrity checks (`B04` fail-closed InvalidReference).
+    if let Err(err) = budget.validate() {
+        ref_invalid.push(format!("invalid NumericToleranceBudget: {err}"));
+    }
+    if !reference.logits.iter().all(|v| v.is_finite()) {
+        ref_invalid.push("reference logits contain NaN or Inf".to_string());
+    }
+    if !reference.new_kv_rows.iter().all(|v| v.is_finite()) {
+        ref_invalid.push("reference new_kv_rows contain NaN or Inf".to_string());
+    }
+    if !reference.top_k_routes.iter().all(|(_, w)| w.is_finite()) {
+        ref_invalid.push("reference top_k_routes contain non-finite weight".to_string());
+    }
+    if reference.from_retokenized_text {
+        ref_invalid
+            .push("reference probe used re-tokenized text token ID; reference invalid".to_string());
+    }
+    if reference.scale_digest.trim().is_empty() {
+        missing_evidence.push("reference probe missing scale_digest".to_string());
+    }
+    if candidate.scale_digest.trim().is_empty() {
+        missing_evidence.push("candidate probe missing scale_digest".to_string());
+    }
+    if reference.step_idx != candidate.step_idx {
+        missing_evidence.push(format!(
+            "step_idx mismatch: ref={} cand={}",
+            reference.step_idx, candidate.step_idx
+        ));
+    }
 
     // 1. Re-tokenization forgery check.
-    if candidate.from_retokenized_text || reference.from_retokenized_text {
+    if candidate.from_retokenized_text {
         failures.push(
             "re-tokenized text token ID forbidden; must capture same-pass token ID".to_string(),
         );
     }
 
-    // 2. Non-finite check on logits and KV.
+    // 2. Non-finite check on candidate logits, KV, and route weights.
     if !candidate.logits.iter().all(|v| v.is_finite()) {
         failures.push("candidate logits contain NaN or Inf".to_string());
     }
     if !candidate.new_kv_rows.iter().all(|v| v.is_finite()) {
         failures.push("candidate new_kv_rows contain NaN or Inf".to_string());
+    }
+    if !candidate.top_k_routes.iter().all(|(_, w)| w.is_finite()) {
+        failures.push("candidate top_k_routes contain non-finite weight".to_string());
     }
 
     // 3. Dropped expert / Top-K route count check.
@@ -257,8 +333,21 @@ pub fn verify_decode_round_probe(
         }
     }
 
+    let verdict = if !ref_invalid.is_empty() {
+        failures.splice(0..0, ref_invalid);
+        MathVerdictKind::InvalidReference
+    } else if !missing_evidence.is_empty() {
+        MathVerdictKind::Inconclusive
+    } else if !failures.is_empty() {
+        MathVerdictKind::Fail
+    } else {
+        MathVerdictKind::Pass
+    };
+
     Ok(DecodeQualityOutcome {
-        passed: failures.is_empty(),
+        passed: verdict.is_pass(),
+        verdict,
+        verifier_version: TV_MATH_VERIFIER_VERSION_V1.to_string(),
         scope: reference.scope,
         bitwise_exact_logits,
         top1_match,
@@ -266,6 +355,8 @@ pub fn verify_decode_round_probe(
         p99_abs_logit_err: p99_err,
         max_kv_abs_err,
         kl_divergence: kl,
+        missing_evidence_reasons: missing_evidence,
+        incompatible_version_reason: None,
         failure_reasons: failures,
     })
 }
@@ -324,5 +415,42 @@ mod tests {
         bad_kv.new_kv_rows[2] += 0.25;
         let out_kv = verify_decode_round_probe(&r, &bad_kv, TuningMode::Numeric, &budget).unwrap();
         assert!(!out_kv.passed);
+        assert_eq!(out_kv.verdict, MathVerdictKind::Fail);
+    }
+
+    #[test]
+    fn b04_rejects_invalid_reference_negative_budget_step_mismatch_and_missing_scale() {
+        let r = base_probe();
+        let budget = NumericToleranceBudget::default();
+
+        // 1. Reference KV NaN -> InvalidReference, passed == false.
+        let mut bad_ref = r.clone();
+        bad_ref.new_kv_rows[0] = f32::NAN;
+        let out = verify_decode_round_probe(&bad_ref, &r, TuningMode::Numeric, &budget).unwrap();
+        assert_eq!(out.verdict, MathVerdictKind::InvalidReference);
+        assert!(!out.passed);
+
+        // 2. Negative tolerance budget -> InvalidReference, passed == false.
+        let bad_budget = NumericToleranceBudget {
+            max_kv_abs_err: -1e-4,
+            ..budget
+        };
+        let out_b = verify_decode_round_probe(&r, &r, TuningMode::Numeric, &bad_budget).unwrap();
+        assert_eq!(out_b.verdict, MathVerdictKind::InvalidReference);
+        assert!(!out_b.passed);
+
+        // 3. Step mismatch (step 2 vs 9) -> Inconclusive, passed == false.
+        let mut wrong_step = r.clone();
+        wrong_step.step_idx = 9;
+        let out_s = verify_decode_round_probe(&r, &wrong_step, TuningMode::Exact, &budget).unwrap();
+        assert_eq!(out_s.verdict, MathVerdictKind::Inconclusive);
+        assert!(!out_s.passed);
+
+        // 4. Missing scale digest -> Inconclusive, passed == false.
+        let mut no_scale = r.clone();
+        no_scale.scale_digest.clear();
+        let out_m = verify_decode_round_probe(&r, &no_scale, TuningMode::Numeric, &budget).unwrap();
+        assert_eq!(out_m.verdict, MathVerdictKind::Inconclusive);
+        assert!(!out_m.passed);
     }
 }

@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tv.math.receipt.v1",
+  "title": "Tensvode Sealed Math Evidence Receipt Schema (B07)",
+  "type": "object",
+  "required": [
+    "schema",
+    "spec_id",
+    "identity",
+    "verdict",
+    "passed",
+    "raw_observations_file",
+    "raw_observations_sha256",
+    "command_line",
+    "exit_code"
+  ],
+  "properties": {
+    "schema": { "const": "tv.math.receipt.v1" },
+    "spec_id": { "type": "string", "minLength": 1 },
+    "verdict": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "INVALID_REFERENCE",
+        "INCONCLUSIVE",
+        "BLOCKED",
+        "NOT_RUN",
+        "NOT_APPLICABLE"
+      ]
+    },
+    "passed": { "type": "boolean" },
+    "raw_observations_file": { "type": "string", "minLength": 1 },
+    "raw_observations_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "command_line": { "type": "array", "items": { "type": "string" } },
+    "exit_code": { "type": "integer" },
+    "reasons": { "type": "array", "items": { "type": "string" } },
+    "identity": {
+      "type": "object",
+      "required": [
+        "freeze_id",
+        "source_commit",
+        "binary_sha256",
+        "model_id",
+        "model_digest",
+        "dataset_split_id",
+        "dataset_digest",
+        "backend",
+        "device_id",
+        "actual_kernel",
+        "step_or_node",
+        "policy_id",
+        "rng_stream_digest",
+        "reference_id",
+        "reference_digest",
+        "environment_fingerprint"
+      ],
+      "additionalProperties": false
+    }
+  }
+}

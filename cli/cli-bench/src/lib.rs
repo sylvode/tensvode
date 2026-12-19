@@ -3,6 +3,7 @@
 
 pub mod candidate_manifest;
 pub mod kernel_sandbox;
+pub mod math_cli;
 pub mod prx_contract;
 pub mod realtime_bench;
 pub mod trial_queue;

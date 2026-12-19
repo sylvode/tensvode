@@ -10,6 +10,7 @@ use tensvode_core_error::{CoreError, CoreResult};
 use crate::canonical::canonical_doc_sha256;
 use crate::graph::GraphSpec;
 pub use crate::graph_verify::{validate_topological_order, verify_graph_spec};
+pub use crate::math_bindings::{OpBindingDiff, OpBindingSidecar, OpMathBinding};
 
 /// Domain identifier for v2 canonical semantic graph digests.
 pub const TV_GRAPH_DIGEST_V2_DOMAIN: &str = "tv-graph-digest/v2";

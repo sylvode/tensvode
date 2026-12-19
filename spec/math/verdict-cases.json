@@ -1,0 +1,21 @@
+{
+  "schema": "tv.math.verdict_cases.v1",
+  "owner_crate": "tensvode-bench-correctness",
+  "source_paths": [
+    "benchmark/bench-correctness/src/math_verdict.rs",
+    "benchmark/bench-correctness/src/decode_gate.rs"
+  ],
+  "cases": [
+    { "case_id": "VC01", "scenario": "identical_valid_probes", "expected_verdict": "PASS", "expected_passed": true },
+    { "case_id": "VC02", "scenario": "candidate_kv_drift_over_budget", "expected_verdict": "FAIL", "expected_passed": false },
+    { "case_id": "VC03", "scenario": "reference_kv_nan", "expected_verdict": "INVALID_REFERENCE", "expected_passed": false },
+    { "case_id": "VC04", "scenario": "negative_or_nan_budget", "expected_verdict": "INVALID_REFERENCE", "expected_passed": false },
+    { "case_id": "VC05", "scenario": "step_mismatch_2_vs_9", "expected_verdict": "INCONCLUSIVE", "expected_passed": false },
+    { "case_id": "VC06", "scenario": "insufficient_sample_count", "expected_verdict": "INCONCLUSIVE", "expected_passed": false },
+    { "case_id": "VC07", "scenario": "missing_scale_digest", "expected_verdict": "INCONCLUSIVE", "expected_passed": false },
+    { "case_id": "VC08", "scenario": "pre_f01_blocked_node", "expected_verdict": "BLOCKED", "expected_passed": false },
+    { "case_id": "VC09", "scenario": "unexecuted_node", "expected_verdict": "NOT_RUN", "expected_passed": false },
+    { "case_id": "VC10", "scenario": "documented_not_applicable_backend", "expected_verdict": "NOT_APPLICABLE", "expected_passed": false },
+    { "case_id": "VC11", "scenario": "incompatible_schema_major_v2", "expected_verdict": "INVALID_REFERENCE", "expected_passed": false }
+  ]
+}

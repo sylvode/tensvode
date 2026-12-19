@@ -1,0 +1,255 @@
+{
+  "schema": "tv.math.oracle.index.v1",
+  "version": "1.0.0",
+  "forbids_product_kernel_calls": true,
+  "oracle_lib_path": "tests/math/oracle/oracle_lib.py",
+  "oracle_lib_sha256": "c6e56363ff489fe71559b05732d6fe5c21e0e5205a5f69a9aa67ca2d2d9632c5",
+  "frozen_layers": [
+    "exact_int",
+    "exact_rational",
+    "analytic",
+    "arbitrary_precision_float"
+  ],
+  "oracles": [
+    {
+      "direction": "D01",
+      "oracle_id": "oracle.D01.exact_int",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "dense_view_byte_intervals_exact",
+      "secondary_algorithm": "sorted_stride_dominance_cross_check",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D01/",
+      "rounding_or_convergence_note": "Exact arbitrary-precision integer byte intervals; zero rounding error."
+    },
+    {
+      "direction": "D02",
+      "oracle_id": "oracle.D02.exact_int",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "ieee_field_exhaustive_table",
+      "secondary_algorithm": "rational_midpoint_rne_table",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D02/",
+      "rounding_or_convergence_note": "Exact integer sign/exponent/mantissa bit-level oracle over all 16 FP4 and 256 FP8/UE8M0 codes."
+    },
+    {
+      "direction": "D03",
+      "oracle_id": "oracle.D03.exact_rational",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_rational_dot",
+      "secondary_algorithm": "decimal_dot_with_convergence(prec=50,80)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D03/",
+      "rounding_or_convergence_note": "Exact binary Fraction inner product cross-checked with 50/80-digit Decimal (disc <= 1e-44)."
+    },
+    {
+      "direction": "D04",
+      "oracle_id": "oracle.D04.analytic_and_decimal",
+      "primary_layer": "analytic",
+      "primary_algorithm": "analytic_equal_logits_ce_and_grad",
+      "secondary_algorithm": "decimal_shifted_log_softmax(prec=60,90)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D04/",
+      "rounding_or_convergence_note": "Closed-form equal-logit ln(K) and (-0.5, 0.5) gradient cross-checked against 60/90-digit shifted Decimal (disc <= 1e-50)."
+    },
+    {
+      "direction": "D05",
+      "oracle_id": "oracle.D05.decimal_direct_objective",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_gptq_direct_objective",
+      "secondary_algorithm": "rational_small_block_hessian",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D05/",
+      "rounding_or_convergence_note": "Direct unpacked FP16 scale & int code objective E = W - W_hat at 60/90-digit Decimal."
+    },
+    {
+      "direction": "D06",
+      "oracle_id": "oracle.D06.decimal_svd",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_truncated_svd_tail_energy",
+      "secondary_algorithm": "analytic_orthogonal_basis_dim_127_128_129",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D06/",
+      "rounding_or_convergence_note": "Analytic Frobenius residual = 2 on orthogonal basis matrices cross-checked with high-precision SVD."
+    },
+    {
+      "direction": "D07",
+      "oracle_id": "oracle.D07.exact_rational_tree",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_rational_speculative_step",
+      "secondary_algorithm": "rational_full_chain_tree_enumeration",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D07/",
+      "rounding_or_convergence_note": "Exact Fraction marginal probability tree with zero rounding error; Hoeffding TV bound for empirical executor."
+    },
+    {
+      "direction": "D08",
+      "oracle_id": "oracle.D08.exact_rational",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "rational_penalty_and_support_filter",
+      "secondary_algorithm": "decimal_filtered_cdf(prec=60)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D08/",
+      "rounding_or_convergence_note": "Exact rational tie-break and count-vs-unique penalty comparison cross-checked with 60-digit CDF."
+    },
+    {
+      "direction": "D09",
+      "oracle_id": "oracle.D09.decimal_dense_same_support",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_dense_attention_same_support",
+      "secondary_algorithm": "decimal_chunked_monoid_merge(prec=60,90)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D09/",
+      "rounding_or_convergence_note": "High-precision dense attention on identical visible support with sink as zero-valued extra entry."
+    },
+    {
+      "direction": "D10",
+      "oracle_id": "oracle.D10.decimal_trig",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_2x2_rotary_block",
+      "secondary_algorithm": "analytic_unit_norm_and_rel_pos_invariance",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D10/",
+      "rounding_or_convergence_note": "60/90-digit cos/sin 2x2 rotation blocks cross-checked with analytic norm preservation."
+    },
+    {
+      "direction": "D11",
+      "oracle_id": "oracle.D11.decimal_stepwise",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_stepwise_recurrence",
+      "secondary_algorithm": "decimal_precision_convergence(prec=50,80)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D11/",
+      "rounding_or_convergence_note": "Independent stepwise high-precision recurrence with horizon-bounded transient gain computation."
+    },
+    {
+      "direction": "D12",
+      "oracle_id": "oracle.D12.exact_int_and_decimal",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "exact_topk_min_id_selection",
+      "secondary_algorithm": "decimal_dual_bias_weight_norm(prec=60)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D12/",
+      "rounding_or_convergence_note": "Exact total order selection with min-ID tie-breaking and 60-digit weight normalization."
+    },
+    {
+      "direction": "D13",
+      "oracle_id": "oracle.D13.exact_int_fsm",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "unpaged_immutable_prefix_fsm",
+      "secondary_algorithm": "generation_lease_state_enumeration",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D13/",
+      "rounding_or_convergence_note": "Exact integer immutable-prefix reference without paging; zero rounding error."
+    },
+    {
+      "direction": "D14",
+      "oracle_id": "oracle.D14.analytic_and_decimal",
+      "primary_layer": "analytic",
+      "primary_algorithm": "analytic_linear_quadratic_grad",
+      "secondary_algorithm": "decimal_multi_h_central_diff(prec=60,90)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D14/",
+      "rounding_or_convergence_note": "Closed-form linear/quadratic/shared-param derivatives cross-checked against multi-step high-precision central differences."
+    },
+    {
+      "direction": "D15",
+      "oracle_id": "oracle.D15.analytic_first_step_and_decimal",
+      "primary_layer": "analytic",
+      "primary_algorithm": "analytic_adam_first_step_zero_moments",
+      "secondary_algorithm": "decimal_stepwise_adamw_with_fp32_round",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D15/",
+      "rounding_or_convergence_note": "Closed-form zero-moment Adam first step (-lr*g/(|g|+eps)) cross-checked with simulated FP32-storage Decimal recurrence."
+    },
+    {
+      "direction": "D16",
+      "oracle_id": "oracle.D16.decimal_cov_spectrum",
+      "primary_layer": "arbitrary_precision_float",
+      "primary_algorithm": "decimal_centered_cov_eigen",
+      "secondary_algorithm": "analytic_rank_ceiling_min_n_minus_1_d",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D16/",
+      "rounding_or_convergence_note": "High-precision covariance spectrum cross-checked with exact centered rank ceiling min(N-1, d)."
+    },
+    {
+      "direction": "D17",
+      "oracle_id": "oracle.D17.exact_graph_eval",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "topological_node_reference_eval",
+      "secondary_algorithm": "canonical_digest_lineage_verifier",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D17/",
+      "rounding_or_convergence_note": "Independent node-by-node topological evaluation of source vs spliced graph."
+    },
+    {
+      "direction": "D18",
+      "oracle_id": "oracle.D18.exact_small_sample_enumeration",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_paired_group_enumeration",
+      "secondary_algorithm": "stratified_group_resampling_check",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D18/",
+      "rounding_or_convergence_note": "Exact exhaustive small-sample paired group mean/CI enumeration with zero split leakage."
+    },
+    {
+      "direction": "D19",
+      "oracle_id": "oracle.D19.exact_int",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "cp_row_boundary",
+      "secondary_algorithm": "cp_row_partition_enumerate",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D19/",
+      "rounding_or_convergence_note": "Exact closed-form boundary b(r) cross-checked against round-robin enumeration; zero rounding error."
+    },
+    {
+      "direction": "D20",
+      "oracle_id": "oracle.D20.exact_rational_norm_sq",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_global_grad_norm_sq_from_shards",
+      "secondary_algorithm": "decimal_sqrt_clip_scale(prec=60,90)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D20/",
+      "rounding_or_convergence_note": "Exact rational single-counted replicated + sharded sum of squares cross-checked with 60/90-digit clip scale."
+    },
+    {
+      "direction": "D21",
+      "oracle_id": "oracle.D21.exact_small_instance_makespan",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "exact_exhaustive_schedule_search",
+      "secondary_algorithm": "lease_conservation_replay_checker",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D21/",
+      "rounding_or_convergence_note": "Exact exhaustive feasible-batch search on small arrival traces; zero rounding error."
+    },
+    {
+      "direction": "D22",
+      "oracle_id": "oracle.D22.exact_set_and_holm",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_request_set_settlement",
+      "secondary_algorithm": "independent_ascending_holm_stepdown",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D22/",
+      "rounding_or_convergence_note": "Exact logical request ID set accounting + independent ascending step-down Holm-Bonferroni check."
+    },
+    {
+      "direction": "D23",
+      "oracle_id": "oracle.D23.exact_verdict_matrix",
+      "primary_layer": "exact_int",
+      "primary_algorithm": "single_mutation_probe_verdict_matrix",
+      "secondary_algorithm": "double_sided_bitwise_and_budget_verifier",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D23/",
+      "rounding_or_convergence_note": "Exact single-mutation counterexample verdict table covering InvalidReference, Fail, Inconclusive, Pass."
+    },
+    {
+      "direction": "D24",
+      "oracle_id": "oracle.D24.exact_rational_and_dft",
+      "primary_layer": "exact_rational",
+      "primary_algorithm": "exact_rational_bilinear_4neighbor",
+      "secondary_algorithm": "decimal_direct_dft_and_mel(prec=60)",
+      "generator_tool": "tests/math/oracle/oracle_lib.py@1.0.0",
+      "input_source": "tests/math/D24/",
+      "rounding_or_convergence_note": "Exact rational 4-neighbor bilinear interpolation and direct 60-digit DFT cross-checking radix-2 FFT."
+    }
+  ]
+}

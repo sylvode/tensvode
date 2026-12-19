@@ -2,6 +2,7 @@
 //! hardware/OS fingerprint, `offered / admitted / completed` three-denominator counts, repetition
 //! dispersion, and single-switch ablation attribution tables.
 
+pub mod math_archive;
 pub mod tune_report;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

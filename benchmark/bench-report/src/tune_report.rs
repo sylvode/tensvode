@@ -13,6 +13,12 @@ use tensvode_bench_core::evidence::ScopeVerdictFlags;
 use tensvode_bench_core::trial::{FreezeIdentityManifest, sha256_hex_bytes};
 use tensvode_core_error::{CoreError, CoreResult};
 
+pub use crate::math_archive::{
+    ArchivedVerdictState, LegacyReceiptView, MathArchiveWriteOutcome, MathEvidenceReceipt,
+    MathRunIdentity, TV_MATH_RECEIPT_SCHEMA_V1, inspect_legacy_receipt_readonly,
+    verify_math_receipt_archive, write_sealed_math_receipt,
+};
+
 /// One raw paired timing sample persisted inside `timings.jsonl` (`U27`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RawTimingRecord {

@@ -975,6 +975,9 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 run_cli_bench_smoke()
             }
             Some("tune") => bench_tune::execute_tv_bench_tune(args.get(3..).unwrap_or(&[])),
+            Some("math") => tensvode_cli_bench::math_cli::execute_tv_bench_math(
+                args.get(3..).unwrap_or(&[]),
+            ),
             Some("realtime") => {
                 realtime_cli_opts::execute_tv_bench_realtime(args.get(3..).unwrap_or(&[]))
             }
@@ -1055,7 +1058,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 run_prefill_benchmark(model_dir, &targets)
             }
             Some(_) => Err(CoreError::Config(
-                "unknown `tv bench` subcommand; expected `tune`, `realtime`, `kv`, `p1p6`, `prefill`, or `smoke`",
+                "unknown `tv bench` subcommand; expected `tune`, `math`, `realtime`, `kv`, `p1p6`, `prefill`, or `smoke`",
             )),
         },
         "serve" => {

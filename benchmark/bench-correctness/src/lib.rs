@@ -9,6 +9,12 @@ use tensvode_decode_commit::transition_frontier_protocol;
 use tensvode_decode_core::{FinishReason, SequenceFrontierState};
 
 pub mod decode_gate;
+pub mod math_verdict;
+
+pub use math_verdict::{
+    MathGateVerdict, MathVerdictKind, TV_MATH_VERDICT_SCHEMA_V1, TV_MATH_VERIFIER_VERSION_V1,
+    VerdictEvaluationInput,
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpeculativeVerificationReport {

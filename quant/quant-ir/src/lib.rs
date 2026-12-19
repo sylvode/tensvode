@@ -46,8 +46,8 @@ pub use port::{
     dtype_serde, quant_error_code_serde,
 };
 pub use tensvode_quant_core::{
-    CanonicalEncoder, CoreError, CoreResult, DType, Digest, FormatKey, OpId, QuantDomain,
-    QuantErrorCode,
+    ALL_OP_IDS, AcceptanceKind, CanonicalEncoder, CoreError, CoreResult, DType, Digest, FormatKey,
+    OpId, OpRegistryMeta, QuantDomain, QuantErrorCode,
 };
 
 /// Encodes `QuantDomain` deterministically into a `TVQ1:` canonical byte stream.

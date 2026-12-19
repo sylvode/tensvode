@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tv.math.registry.v1",
+  "title": "Tensvode Versioned Mathematical Specification Registry",
+  "type": "object",
+  "required": [
+    "schema",
+    "spec_version",
+    "baseline_commit",
+    "allowed_units",
+    "allowed_rounding_modes",
+    "allowed_randomness_laws",
+    "missing_evidence_policy",
+    "entries"
+  ],
+  "properties": {
+    "schema": { "const": "tv.math.registry.v1" },
+    "spec_version": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$" },
+    "baseline_commit": { "type": "string", "minLength": 7 },
+    "allowed_units": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "allowed_rounding_modes": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "allowed_randomness_laws": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+    "missing_evidence_policy": { "enum": ["fail_closed", "block_release"] },
+    "entries": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "direction",
+          "op",
+          "version",
+          "policy",
+          "dtype",
+          "device_branch",
+          "input_types",
+          "output_types",
+          "dimensions_and_units",
+          "allowed_domain",
+          "degenerate_inputs",
+          "state_machine",
+          "rounding",
+          "accumulation",
+          "masking",
+          "reduction",
+          "randomness_law",
+          "exception_behavior",
+          "applicability_conditions",
+          "reference_id",
+          "threshold_id",
+          "missing_evidence_policy"
+        ],
+        "properties": {
+          "direction": { "type": "string", "pattern": "^D(0[1-9]|1[0-9]|2[0-4])$" },
+          "op": { "type": "string", "minLength": 1 },
+          "version": { "type": "string", "pattern": "^v[0-9]+$" },
+          "policy": { "type": "string", "minLength": 1 },
+          "dtype": { "type": "string", "minLength": 1 },
+          "device_branch": { "type": "string", "minLength": 1 },
+          "input_types": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "output_types": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "dimensions_and_units": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "required": ["name", "unit"],
+              "properties": {
+                "name": { "type": "string", "minLength": 1 },
+                "unit": { "type": "string", "minLength": 1 }
+              }
+            }
+          },
+          "allowed_domain": { "type": "string", "minLength": 1 },
+          "degenerate_inputs": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "state_machine": { "type": "string", "minLength": 1 },
+          "rounding": { "type": "string", "minLength": 1 },
+          "accumulation": { "type": "string", "minLength": 1 },
+          "masking": { "type": "string", "minLength": 1 },
+          "reduction": { "type": "string", "minLength": 1 },
+          "randomness_law": { "type": "string", "minLength": 1 },
+          "exception_behavior": { "type": "string", "minLength": 1 },
+          "applicability_conditions": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+          "reference_id": { "type": "string", "minLength": 1 },
+          "threshold_id": { "type": "string", "minLength": 1 },
+          "missing_evidence_policy": { "enum": ["fail_closed", "inconclusive", "blocked"] }
+        }
+      }
+    }
+  }
+}

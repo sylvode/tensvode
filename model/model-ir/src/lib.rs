@@ -8,6 +8,7 @@ pub mod graph;
 pub mod graph_verify;
 pub mod handoff;
 mod handoff_codec;
+pub mod math_bindings;
 pub mod op_registry;
 pub mod plan;
 pub mod port_quant;
@@ -46,9 +47,9 @@ pub use handoff::{
     validate_surgery_map_ref,
 };
 pub use op_registry::{
-    GraphDigestBinding, OpRegistry, RegisteredOpSpec, SurgeryMapDigestRef,
-    TV_GRAPH_DIGEST_V2_DOMAIN, WeightByteBinding, canonical_semantic_digest_v2,
-    validate_topological_order, verify_graph_spec,
+    GraphDigestBinding, OpBindingDiff, OpBindingSidecar, OpMathBinding, OpRegistry,
+    RegisteredOpSpec, SurgeryMapDigestRef, TV_GRAPH_DIGEST_V2_DOMAIN, WeightByteBinding,
+    canonical_semantic_digest_v2, validate_topological_order, verify_graph_spec,
 };
 pub use plan::{
     ActionKind, BackendCaps, BackendSelection, BackendTarget, ComposeCacheNamespace,

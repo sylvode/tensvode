@@ -1,5 +1,15 @@
 //! `tensvode-core-shape` — `i128` signed-stride reachability, empty-view alignment,
-//! $O(D\log D)$ stride-dominance write-alias check, and `RaggedBatchDesc` host invariants.
+//! $O(D\log D)$ stride-dominance write-alias check, `RaggedBatchDesc` host invariants,
+//! and unified checked domain/mask/finiteness/precision guards (`B02`).
+
+pub mod domain;
+
+pub use domain::{
+    DomainCheckError, DomainLocation, DomainResult, DomainViolationKind, EmptyViewPolicy,
+    MaskPolicy, MathOpStage, NonFiniteKind, PrecisionPolicy, RoundingPolicy, check_all_finite_f32,
+    check_all_finite_f64, check_view_non_empty, checked_add_bounded, checked_byte_size,
+    checked_dim_product, validate_additive_mask_f32, validate_bool_mask,
+};
 
 use tensvode_core_error::{CoreError, CoreResult};
 
