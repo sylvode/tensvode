@@ -839,78 +839,108 @@ impl Inkling2WorkingWeights {
         let mut sample_count = 0_usize;
         let mut updated_experts = 0_usize;
 
+        let n_threads = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
         for layer in &mut self.layers {
-            for e_idx in 0..layer.experts_w2.len() {
-                let w13 = &layer.experts_w13[e_idx];
-                let w2_ref = layer.experts_w2[e_idx].clone();
-                if w13.len() != 2 * inter * h_dim || w2_ref.len() != h_dim * inter {
-                    continue;
-                }
-                // Build real intermediate activations `a = SiLU(W1 x) * (W3 x)` and FP32 targets `y_ref = W2_ref a`.
-                let mut acts: Vec<Vec<f32>> = Vec::with_capacity(calib_hidden.len());
-                let mut targets: Vec<Vec<f32>> = Vec::with_capacity(calib_hidden.len());
-                for x in calib_hidden {
-                    let mut a = vec![0.0_f32; inter];
-                    for j in 0..inter {
-                        let g_row = &w13[j * h_dim..(j + 1) * h_dim];
-                        let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
-                        let (mut gv, mut uv) = (0.0_f32, 0.0_f32);
-                        for c in 0..h_dim {
-                            gv += g_row[c] * x[c];
-                            uv += u_row[c] * x[c];
-                        }
-                        a[j] = (gv / (1.0 + (-gv).exp())) * uv;
-                    }
-                    let mut y = vec![0.0_f32; h_dim];
-                    for r in 0..h_dim {
-                        let row = &w2_ref[r * inter..(r + 1) * inter];
-                        let mut acc = 0.0_f32;
-                        for (&w, &av) in row.iter().zip(a.iter()) {
-                            acc += w * av;
-                        }
-                        y[r] = acc;
-                    }
-                    acts.push(a);
-                    targets.push(y);
-                }
-
-                let eval_mse = |w_cur: &[f32]| -> (f64, Vec<f32>) {
-                    let wq = dequantize_2bit_group_symmetric(w_cur);
-                    let mut mse = 0.0_f64;
-                    let mut grad = vec![0.0_f32; h_dim * inter];
-                    let inv = 1.0_f64 / ((calib_hidden.len() * h_dim) as f64);
-                    for (a, y_ref) in acts.iter().zip(targets.iter()) {
-                        for r in 0..h_dim {
-                            let row = &wq[r * inter..(r + 1) * inter];
-                            let mut y_q = 0.0_f64;
-                            for (&w, &av) in row.iter().zip(a.iter()) {
-                                y_q += f64::from(w) * f64::from(av);
+            let n_exp = layer.experts_w2.len();
+            if n_exp == 0 {
+                continue;
+            }
+            let chunk_exp = n_exp.div_ceil(n_threads.min(n_exp));
+            let layer_stats: Vec<(f64, f64, usize)> = std::thread::scope(|s| {
+                let mut handles = Vec::new();
+                let w13_ref = &layer.experts_w13;
+                for (c_idx, w2_chunk) in layer.experts_w2.chunks_mut(chunk_exp).enumerate() {
+                    let start_e = c_idx * chunk_exp;
+                    handles.push(s.spawn(move || {
+                        let (mut local_ptq, mut local_qat, mut local_cnt) =
+                            (0.0_f64, 0.0_f64, 0_usize);
+                        for (off, w2_mut) in w2_chunk.iter_mut().enumerate() {
+                            let e_idx = start_e + off;
+                            let w13 = &w13_ref[e_idx];
+                            if w13.len() != 2 * inter * h_dim || w2_mut.len() != h_dim * inter {
+                                continue;
                             }
-                            let diff = y_q - f64::from(y_ref[r]);
-                            mse += diff * diff * inv;
-                            let d_y = (2.0 * diff * inv) as f32;
-                            let g_row = &mut grad[r * inter..(r + 1) * inter];
-                            for (g_slot, &av) in g_row.iter_mut().zip(a.iter()) {
-                                *g_slot += d_y * av;
+                            let w2_ref = w2_mut.clone();
+                            let mut acts: Vec<Vec<f32>> = Vec::with_capacity(calib_hidden.len());
+                            let mut targets: Vec<Vec<f32>> = Vec::with_capacity(calib_hidden.len());
+                            for x in calib_hidden {
+                                let mut a = vec![0.0_f32; inter];
+                                for j in 0..inter {
+                                    let g_row = &w13[j * h_dim..(j + 1) * h_dim];
+                                    let u_row = &w13[(inter + j) * h_dim..(inter + j + 1) * h_dim];
+                                    let (mut gv, mut uv) = (0.0_f32, 0.0_f32);
+                                    for c in 0..h_dim {
+                                        gv += g_row[c] * x[c];
+                                        uv += u_row[c] * x[c];
+                                    }
+                                    let gv_cap = 4.0_f32 * (gv / 4.0_f32).tanh();
+                                    let uv_cap = 25.0_f32 * (uv / 25.0_f32).tanh();
+                                    a[j] = (gv_cap / (1.0 + (-gv_cap).exp())) * uv_cap;
+                                }
+                                let mut y = vec![0.0_f32; h_dim];
+                                for r in 0..h_dim {
+                                    let row = &w2_ref[r * inter..(r + 1) * inter];
+                                    let mut acc = 0.0_f32;
+                                    for (&w, &av) in row.iter().zip(a.iter()) {
+                                        acc += w * av;
+                                    }
+                                    y[r] = acc;
+                                }
+                                acts.push(a);
+                                targets.push(y);
                             }
-                        }
-                    }
-                    (mse, grad)
-                };
 
-                let w2_mut = &mut layer.experts_w2[e_idx];
-                let (mse0, _) = eval_mse(w2_mut);
-                ptq_mse_sum += mse0;
-                for _ in 0..steps {
-                    let (_, grad) = eval_mse(w2_mut);
-                    for (w, g) in w2_mut.iter_mut().zip(grad.iter()) {
-                        *w -= lr * *g;
-                    }
+                            let eval_mse = |w_cur: &[f32]| -> (f64, Vec<f32>) {
+                                let wq = dequantize_2bit_group_symmetric(w_cur);
+                                let mut mse = 0.0_f64;
+                                let mut grad = vec![0.0_f32; h_dim * inter];
+                                let inv = 1.0_f64 / ((calib_hidden.len() * h_dim) as f64);
+                                for (a, y_ref) in acts.iter().zip(targets.iter()) {
+                                    for r in 0..h_dim {
+                                        let row = &wq[r * inter..(r + 1) * inter];
+                                        let mut y_q = 0.0_f64;
+                                        for (&w, &av) in row.iter().zip(a.iter()) {
+                                            y_q += f64::from(w) * f64::from(av);
+                                        }
+                                        let diff = y_q - f64::from(y_ref[r]);
+                                        mse += diff * diff * inv;
+                                        let d_y = (2.0 * diff * inv) as f32;
+                                        let g_row = &mut grad[r * inter..(r + 1) * inter];
+                                        for (g_slot, &av) in g_row.iter_mut().zip(a.iter()) {
+                                            *g_slot += d_y * av;
+                                        }
+                                    }
+                                }
+                                (mse, grad)
+                            };
+
+                            let (mse0, _) = eval_mse(w2_mut);
+                            local_ptq += mse0;
+                            for _ in 0..steps {
+                                let (_, grad) = eval_mse(w2_mut);
+                                for (w, g) in w2_mut.iter_mut().zip(grad.iter()) {
+                                    *w -= lr * *g;
+                                }
+                            }
+                            let (mse_end, _) = eval_mse(w2_mut);
+                            local_qat += mse_end;
+                            local_cnt += 1;
+                        }
+                        (local_ptq, local_qat, local_cnt)
+                    }));
                 }
-                let (mse_end, _) = eval_mse(w2_mut);
-                qat_mse_sum += mse_end;
-                sample_count += 1;
-                updated_experts += 1;
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or((0.0, 0.0, 0)))
+                    .collect()
+            });
+            for (p, q, c) in layer_stats {
+                ptq_mse_sum += p;
+                qat_mse_sum += q;
+                sample_count += c;
+                updated_experts += c;
             }
         }
         let denom = (sample_count.max(1)) as f64;

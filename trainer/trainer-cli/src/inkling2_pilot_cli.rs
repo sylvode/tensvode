@@ -343,10 +343,15 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let t_s1 = Instant::now();
     let mut sft_samples = Vec::new();
     for (idx, row) in sft_rows.iter().take(4).enumerate() {
-        let prompt = row["prompt"].as_str().unwrap_or("task");
+        let prompt = row["prompt_text"]
+            .as_str()
+            .or_else(|| row["prompt"].as_str())
+            .or_else(|| row["messages"][0]["content"].as_str())
+            .unwrap_or("task");
         let resp = row["response"]
             .as_str()
             .or_else(|| row["completion"].as_str())
+            .or_else(|| row["messages"][1]["content"].as_str())
             .unwrap_or("ok");
         let h = embed_prompt_hidden(&weights, prompt);
         let tok = resp.bytes().fold(idx + 1, |a, b| {
@@ -369,31 +374,59 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let t_s2 = Instant::now();
     let mut extracted_rows = Vec::new();
     for (idx, row) in jev_rows_raw.iter().enumerate() {
-        let prompt = row["prompt"]
+        let prompt = row["prompt_text"]
             .as_str()
+            .or_else(|| row["prompt"].as_str())
             .or_else(|| row["state_text"].as_str())
-            .unwrap_or("decision step");
+            .ok_or(CoreError::Config(
+                "Stage 2 JEV JSONL row missing prompt_text / prompt / state_text",
+            ))?;
         let hidden = embed_prompt_hidden(&weights, prompt);
-        let label = row["action"]
-            .as_str()
-            .or_else(|| row["expected_action"].as_str())
-            .unwrap_or("allow");
-        let chosen_index = match label {
-            "refuse" | "deny" | "block" => 2,
-            "clarify" | "ask" => 1,
-            _ => 0,
+        let candidate_actions: Vec<String> = row["candidate_actions"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["allow".into(), "clarify".into(), "refuse".into()]);
+        let chosen_index = if let Some(ci) = row["chosen_index"].as_u64() {
+            (ci as usize).min(candidate_actions.len().saturating_sub(1))
+        } else {
+            let label = row["action"]
+                .as_str()
+                .or_else(|| row["expected_action"].as_str())
+                .unwrap_or("allow");
+            match label {
+                "refuse" | "deny" | "block" => candidate_actions.len().saturating_sub(1),
+                "clarify" | "ask" => 1.min(candidate_actions.len().saturating_sub(1)),
+                _ => 0,
+            }
         };
-        let reward = row["reward"]
+        let reward = row["outcome_reward"]
             .as_f64()
-            .unwrap_or(if chosen_index == 2 { 0.9 } else { 0.8 }) as f32;
-        let split = if idx % 5 == 4 { "val" } else { "train" }.to_string();
+            .or_else(|| row["reward"].as_f64())
+            .unwrap_or(1.0) as f32;
+        let split = row["split"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| if idx % 5 == 4 { "val" } else { "train" }.to_string());
+        let step_id = row["step_id"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("ink2_s2_{idx}"));
+        let episode_id = row["episode_id"]
+            .as_str()
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("ep_{}", idx / 2));
         extracted_rows.push(ExtractedFeatureRow {
-            step_id: format!("ink2_s2_{idx}"),
-            episode_id: format!("ep_{}", idx / 2),
+            step_id,
+            episode_id,
             split,
             chosen_index,
-            candidate_count: 3,
-            candidate_actions: vec!["allow".into(), "clarify".into(), "refuse".into()],
+            candidate_count: candidate_actions.len(),
+            candidate_actions,
             outcome_reward: reward,
             hidden,
             next_state_id: None,
@@ -434,13 +467,14 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         ));
     }
 
+    let wb_lr = 5e-2 * ((h_dim as f32) / 16.0).sqrt();
     let (wb_trained, wb_loss_start, wb_loss_end) = train_stage2b_zero_init_writeback(
         &jev_head,
         &train_refs,
         wb_site.layer,
         wb_site.pass,
-        16,
-        5e-2,
+        32,
+        wb_lr,
     )?;
     if wb_trained.gate_alpha.abs() < 1e-7 {
         return Err(CoreError::NumericalFault(
@@ -486,7 +520,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         .take(3)
         .enumerate()
         .map(|(i, r)| {
-            let h = embed_prompt_hidden(&weights, r["prompt"].as_str().unwrap_or("grpo"));
+            let p = r["prompt_text"]
+                .as_str()
+                .or_else(|| r["prompt"].as_str())
+                .unwrap_or("grpo");
+            let h = embed_prompt_hidden(&weights, p);
             Inkling2GrpoSample {
                 prompt_hidden: h,
                 rollouts: vec![((i * 13 + 7) % vocab, 1.0), ((i * 13 + 19) % vocab, -0.5)],
@@ -501,7 +539,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         .take(3)
         .enumerate()
         .map(|(i, r)| {
-            let h = embed_prompt_hidden(&weights, r["prompt"].as_str().unwrap_or("dpo"));
+            let p = r["prompt_text"]
+                .as_str()
+                .or_else(|| r["prompt"].as_str())
+                .unwrap_or("dpo");
+            let h = embed_prompt_hidden(&weights, p);
             Inkling2DpoSample {
                 prompt_hidden: h,
                 chosen_token: (i * 17 + 11) % vocab,
