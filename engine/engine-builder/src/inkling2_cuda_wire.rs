@@ -509,11 +509,27 @@ impl CudaResidentInkling2Driver {
 
     pub(crate) fn step_logits_and_hidden(
         &self,
-        _token_id: u32,
+        token_id: u32,
     ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
-        Err(CoreError::Unsupported(
-            "Inkling2 step_logits_and_hidden requires Metal resident session",
-        ))
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident CUDA mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let out = guard.session.step_token_logits_and_hidden(token_id)?;
+        guard.cached_tokens.push(token_id);
+        Ok(out)
+    }
+
+    pub(crate) fn step_loop1_hidden_no_lm_head(&self, token_id: u32) -> CoreResult<Vec<f32>> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident CUDA mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let hidden = guard.session.step_token_loop1_hidden_no_lm_head(token_id)?;
+        guard.cached_tokens.clear();
+        Ok(hidden)
     }
 
     pub(crate) fn apply_expert_keep_mask(

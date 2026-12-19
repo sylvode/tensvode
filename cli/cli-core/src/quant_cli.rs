@@ -12,18 +12,24 @@
 //! - Bit-identical `TVQ1:` canonical digests matching [`QuantSdkService`].
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use serde::Serialize;
+use sha2::{Digest as Sha2Digest, Sha256};
 use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 use tensvode_engine_builder::default_tvqpack_capabilities;
+use tensvode_engine_builder::quant_pipeline_bridge::{
+    TVQPACK_TENSOR_CATALOG_KEY, TvqTensorCatalog, scan_safetensors_dir_streaming,
+};
 use tensvode_engine_sdk::{
     FallbackPolicy, QuantSdkFlags, QuantSdkService, canonical_cli_parity_digest,
 };
 use tensvode_quant_bench::{EvidenceLevel, QuantVerifyReceipt, ReceiptStatus};
 use tensvode_quant_pack::{
-    Digest, ENGRAM_ROW_BYTES, MANIFEST_REL_PATH, SegmentRole, VerifiedPackageHandle,
+    Digest, ENGRAM_ROW_BYTES, ENGRAM_SCALE_ROW_BYTES, ENGRAM_WEIGHT_ROW_BYTES, MANIFEST_REL_PATH,
+    SegmentKey, SegmentRole, VerifiedPackageHandle,
 };
 
 use crate::component_safety::{OutputAliasGuard, write_bytes_synced};
@@ -418,21 +424,35 @@ fn run_verify(
                     "package does not logically match --reference under --require-equal",
                 ));
             }
-        } else {
-            // Reference is an HF SafeTensors directory, workspace, or composed.spec.json directory.
-            let ref_inspected = service.inspect_package(ref_path)?;
-            let family_match = ref_inspected
-                .model_family
-                .eq_ignore_ascii_case(&inspected.model_family)
-                || (ref_inspected.model_family.contains("deepseek")
-                    && inspected.model_family.contains("deepseek"));
-            reference_identical = Some(ref_inspected.root_digest == inspected.root_digest);
-            reference_logical_equal = Some(family_match && merkle_4m_verified);
-            if has_flag(args, "--require-equal") && !family_match {
+        } else if pkg_path.is_dir()
+            && pkg_path.join(MANIFEST_REL_PATH).is_file()
+            && ref_path.is_dir()
+            && dir_has_safetensors_files(ref_path)
+        {
+            // Real per-tensor & Engram byte-content comparison independent of directory name (`Q03`).
+            let logical = compare_tvqpack_against_hf_reference(ref_path, pkg_path)?;
+            reference_identical = Some(false);
+            reference_logical_equal = Some(logical.logical_equal);
+            if has_flag(args, "--require-equal") && !logical.logical_equal {
                 return Err(CoreError::quant(
                     QuantErrorCode::DomainMismatch,
                     "tv quant verify",
-                    "package family does not match --reference under --require-equal",
+                    format!(
+                        "cross-format tensor comparison failed under --require-equal (added={}, removed={}, modified={}, engram_diff={})",
+                        logical.added_logical_keys.len(),
+                        logical.removed_logical_keys.len(),
+                        logical.modified_logical_keys.len(),
+                        logical.modified_engram_layers.len()
+                    ),
+                ));
+            }
+        } else {
+            // No real tensor-level comparator exists for this cross-format pair: fail closed (`Q03`).
+            reference_identical = Some(false);
+            reference_logical_equal = None;
+            if has_flag(args, "--require-equal") {
+                return Err(CoreError::Unsupported(
+                    "cross-format --require-equal has no verified per-tensor comparator for this --reference format",
                 ));
             }
         }
@@ -594,6 +614,247 @@ pub(crate) fn compare_logical_artifacts(
     })
 }
 
+fn dir_has_safetensors_files(dir: &Path) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in rd.flatten() {
+        if ent
+            .path()
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn stream_hash_file_slice(path: &Path, offset: u64, byte_len: u64) -> CoreResult<Digest> {
+    let mut f = File::open(path)
+        .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", path.display())))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut rem = byte_len;
+    let mut buf = [0_u8; 64 * 1024];
+    while rem > 0 {
+        let take = (rem as usize).min(buf.len());
+        f.read_exact(&mut buf[..take]).map_err(|err| {
+            CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "compare_tvqpack_against_hf_reference",
+                format!("short read `{}`: {err}", path.display()),
+            )
+        })?;
+        hasher.update(&buf[..take]);
+        rem -= take as u64;
+    }
+    let out: [u8; 32] = hasher.finalize().into();
+    Ok(Digest(out))
+}
+
+fn read_slice_exact_q03(path: &Path, offset: u64, byte_len: usize) -> CoreResult<Vec<u8>> {
+    let mut f = File::open(path)
+        .map_err(|err| CoreError::IoError(format!("open `{}`: {err}", path.display())))?;
+    f.seek(SeekFrom::Start(offset))
+        .map_err(|err| CoreError::IoError(format!("seek `{}`: {err}", path.display())))?;
+    let mut buf = vec![0_u8; byte_len];
+    f.read_exact(&mut buf).map_err(|err| {
+        CoreError::quant(
+            QuantErrorCode::IoAlignmentOrShortRead,
+            "compare_tvqpack_against_hf_reference",
+            format!("short read `{}`: {err}", path.display()),
+        )
+    })?;
+    Ok(buf)
+}
+
+/// Real per-tensor cross-format comparator verifying canonical tensor names, shapes, wire dtypes,
+/// exact byte digests, and Engram table rows between an HF SafeTensors reference directory and a
+/// sealed `TVQPACK` directory, completely independent of directory names (`Q03`).
+pub(crate) fn compare_tvqpack_against_hf_reference(
+    ref_hf_dir: &Path,
+    pkg_dir: &Path,
+) -> CoreResult<LogicalDiffSummary> {
+    let caps = default_tvqpack_capabilities();
+    let trusted = BTreeMap::new();
+    let mut handle = VerifiedPackageHandle::open_and_verify(pkg_dir, &caps, &trusted, false)?;
+    handle.verify_all_shards_full(None)?;
+
+    let cat_rec = handle
+        .qidx()
+        .records()
+        .iter()
+        .find(|r| r.param_key_id == TVQPACK_TENSOR_CATALOG_KEY)
+        .ok_or(CoreError::Unsupported(
+            "TVQPACK missing tensor catalog required for cross-format --require-equal verification",
+        ))?;
+    let cat_key = SegmentKey::new(
+        cat_rec.param_key_id.clone(),
+        cat_rec.variant_id,
+        cat_rec.role,
+        cat_rec.stage,
+        cat_rec.part,
+    );
+    let cat_bytes = handle.read_verified_segment(&cat_key, None)?;
+    let catalog: TvqTensorCatalog = serde_json::from_slice(&cat_bytes).map_err(|e| {
+        CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "compare_tvqpack_against_hf_reference",
+            format!("invalid TVQPACK tensor catalog: {e}"),
+        )
+    })?;
+
+    let mut pkg_qidx_by_key: BTreeMap<&str, (Digest, u64)> = BTreeMap::new();
+    for rec in handle.qidx().records() {
+        if matches!(rec.role, SegmentRole::Codes | SegmentRole::Scales) {
+            pkg_qidx_by_key.insert(
+                rec.param_key_id.as_str(),
+                (rec.content_sha256, rec.payload_bytes),
+            );
+        }
+    }
+    let mut pkg_catalog_map: BTreeMap<&str, _> = BTreeMap::new();
+    for entry in &catalog.entries {
+        pkg_catalog_map.insert(entry.canonical_name.as_str(), entry);
+    }
+
+    let scan = scan_safetensors_dir_streaming(ref_hf_dir)?;
+    if scan.indexed_tensors.is_empty() {
+        return Err(CoreError::quant(
+            QuantErrorCode::UnknownFormat,
+            "compare_tvqpack_against_hf_reference",
+            "HF reference directory contains no SafeTensors tensors",
+        ));
+    }
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut modified = Vec::new();
+    let mut seen_ref_names: BTreeSet<&str> = BTreeSet::new();
+
+    let engram_pair_layers: BTreeSet<u32> = scan
+        .discovered_engram_pairs
+        .iter()
+        .map(|p| p.layer_id)
+        .collect();
+    for t in &scan.indexed_tensors {
+        if (t.canonical_name.ends_with(".engram.embed.weight")
+            || t.canonical_name.ends_with(".engram.embed.scale"))
+            && let Some(lid) = t
+                .canonical_name
+                .strip_prefix("layers.")
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse::<u32>().ok())
+            && engram_pair_layers.contains(&lid)
+        {
+            continue;
+        }
+        seen_ref_names.insert(t.canonical_name.as_str());
+        let Some(pkg_entry) = pkg_catalog_map.get(t.canonical_name.as_str()) else {
+            removed.push(t.canonical_name.clone());
+            continue;
+        };
+        if pkg_entry.is_requantized
+            || pkg_entry.shape != t.shape
+            || pkg_entry.wire_dtype != t.wire_dtype
+        {
+            modified.push(t.canonical_name.clone());
+            continue;
+        }
+        let Some(&(pkg_sha, pkg_len)) = pkg_qidx_by_key.get(pkg_entry.param_key_id.as_str()) else {
+            modified.push(t.canonical_name.clone());
+            continue;
+        };
+        if pkg_len != t.byte_len {
+            modified.push(t.canonical_name.clone());
+            continue;
+        }
+        let shard_abs = ref_hf_dir.join(&t.shard_rel_path);
+        let ref_sha = stream_hash_file_slice(&shard_abs, t.file_offset, t.byte_len)?;
+        if ref_sha != pkg_sha {
+            modified.push(t.canonical_name.clone());
+        }
+    }
+    for name in pkg_catalog_map.keys() {
+        if !seen_ref_names.contains(name) {
+            added.push((*name).to_string());
+        }
+    }
+
+    // Compare Engram tables row-by-row (weight + scale bytes) when present.
+    let mut modified_engram = Vec::new();
+    let pkg_eng: BTreeMap<u32, u64> = handle
+        .manifest()
+        .engram_page_tables
+        .iter()
+        .map(|e| (e.layer_id, e.row_count))
+        .collect();
+    let mut seen_eng_layers = BTreeSet::new();
+    for pair in &scan.discovered_engram_pairs {
+        seen_eng_layers.insert(pair.layer_id);
+        match pkg_eng.get(&pair.layer_id) {
+            Some(&pkg_rows) if pkg_rows == pair.row_count => {
+                let mut start = 0_u64;
+                let mut differs = false;
+                while start < pair.row_count {
+                    let end = (start + 64).min(pair.row_count);
+                    let batch: Vec<u64> = (start..end).collect();
+                    let gathered = handle.gather_verified_engram_rows(pair.layer_id, &batch)?;
+                    let cnt = (end - start) as usize;
+                    let w_bytes = read_slice_exact_q03(
+                        &pair.weight_file,
+                        pair.weight_offset + start * ENGRAM_WEIGHT_ROW_BYTES,
+                        cnt * (ENGRAM_WEIGHT_ROW_BYTES as usize),
+                    )?;
+                    let s_bytes = read_slice_exact_q03(
+                        &pair.scale_file,
+                        pair.scale_offset + start * ENGRAM_SCALE_ROW_BYTES,
+                        cnt * (ENGRAM_SCALE_ROW_BYTES as usize),
+                    )?;
+                    let mut ref_interleaved = Vec::with_capacity(cnt * (ENGRAM_ROW_BYTES as usize));
+                    for r in 0..cnt {
+                        let w0 = r * (ENGRAM_WEIGHT_ROW_BYTES as usize);
+                        let s0 = r * (ENGRAM_SCALE_ROW_BYTES as usize);
+                        ref_interleaved.extend_from_slice(
+                            &w_bytes[w0..w0 + (ENGRAM_WEIGHT_ROW_BYTES as usize)],
+                        );
+                        ref_interleaved.extend_from_slice(
+                            &s_bytes[s0..s0 + (ENGRAM_SCALE_ROW_BYTES as usize)],
+                        );
+                    }
+                    if gathered.rows != ref_interleaved {
+                        differs = true;
+                        break;
+                    }
+                    start = end;
+                }
+                if differs {
+                    modified_engram.push(pair.layer_id);
+                }
+            }
+            _ => modified_engram.push(pair.layer_id),
+        }
+    }
+    for &lid in pkg_eng.keys() {
+        if !seen_eng_layers.contains(&lid) {
+            modified_engram.push(lid);
+        }
+    }
+
+    let logical_equal =
+        added.is_empty() && removed.is_empty() && modified.is_empty() && modified_engram.is_empty();
+    Ok(LogicalDiffSummary {
+        logical_equal,
+        added_logical_keys: added,
+        removed_logical_keys: removed,
+        modified_logical_keys: modified,
+        modified_engram_layers: modified_engram,
+    })
+}
+
 fn extract_logical_segment_digests(handle: &VerifiedPackageHandle) -> BTreeMap<String, Digest> {
     let mut map = BTreeMap::new();
     for rec in handle.qidx().records() {
@@ -662,7 +923,13 @@ fn run_diff(
         return Ok(json);
     }
 
-    let diff = service.diff_packages(left_path, right_path)?;
+    // Q08: Dispatch workspace-vs-workspace `--logical` comparison BEFORE `service.diff_packages`
+    // so two valid `decompose` workspaces compare cleanly instead of failing as non-TVQPACK dirs.
+    let both_workspaces = left_path.is_dir()
+        && right_path.is_dir()
+        && left_path.join(ds41::WORKSPACE_FILE_NAME).is_file()
+        && right_path.join(ds41::WORKSPACE_FILE_NAME).is_file();
+
     let logical = compare_logical_artifacts(left_path, right_path)?;
     if require_equal && !logical.logical_equal {
         return Err(CoreError::quant(
@@ -678,20 +945,57 @@ fn run_diff(
         ));
     }
 
+    let (lhs_root_digest, rhs_root_digest, identical, byte_delta, sdk_canonical_digest) =
+        if both_workspaces {
+            let lhs_ws_bytes = fs::read(left_path.join(ds41::WORKSPACE_FILE_NAME))
+                .map_err(|e| CoreError::IoError(format!("read left workspace.json: {e}")))?;
+            let rhs_ws_bytes = fs::read(right_path.join(ds41::WORKSPACE_FILE_NAME))
+                .map_err(|e| CoreError::IoError(format!("read right workspace.json: {e}")))?;
+            let lhs_dig = Digest::hash_domain("ds41_workspace_diff", &lhs_ws_bytes);
+            let rhs_dig = Digest::hash_domain("ds41_workspace_diff", &rhs_ws_bytes);
+            let can = canonical_cli_parity_digest(
+                "quant_diff_workspace_logical",
+                &[
+                    ("lhs", &lhs_dig.to_hex()),
+                    ("rhs", &rhs_dig.to_hex()),
+                    (
+                        "logical_equal",
+                        if logical.logical_equal { "true" } else { "false" },
+                    ),
+                ],
+            );
+            (
+                lhs_dig,
+                rhs_dig,
+                lhs_dig == rhs_dig,
+                (rhs_ws_bytes.len() as i64) - (lhs_ws_bytes.len() as i64),
+                can,
+            )
+        } else {
+            let diff = service.diff_packages(left_path, right_path)?;
+            (
+                diff.lhs_root_digest,
+                diff.rhs_root_digest,
+                diff.identical,
+                diff.byte_delta,
+                diff.canonical_digest,
+            )
+        };
+
     let out_doc = LogicalDiffOutput {
         schema: TV_QUANT_CLI_SCHEMA_V1.to_string(),
-        lhs_root_digest: diff.lhs_root_digest,
-        rhs_root_digest: diff.rhs_root_digest,
-        identical: diff.identical,
+        lhs_root_digest,
+        rhs_root_digest,
+        identical,
         logical_mode: true,
         logical_equal: logical.logical_equal,
         added_logical_keys: logical.added_logical_keys,
         removed_logical_keys: logical.removed_logical_keys,
         modified_logical_keys: logical.modified_logical_keys,
         modified_engram_layers: logical.modified_engram_layers,
-        byte_delta: diff.byte_delta,
-        sdk_canonical_digest: diff.canonical_digest,
-        canonical_digest: diff.canonical_digest,
+        byte_delta,
+        sdk_canonical_digest,
+        canonical_digest: sdk_canonical_digest,
     };
     let json = canonical_json_string(&out_doc)?;
     write_out_if_not_dry_run(out, &[left_path, right_path], &json, flags.dry_run)?;

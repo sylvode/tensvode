@@ -18,7 +18,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
 import socket
 import struct
 import sys
@@ -30,6 +32,64 @@ from pathlib import Path
 from typing import Any
 
 BASELINE_CONTEXT_1M = 1_048_576
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_finite_number(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_RE.match(val))
+
+
+def _validate_probs(probs: Any, expected_len: int, label: str) -> None:
+    if not isinstance(probs, list) or len(probs) != expected_len:
+        raise AssertionError(f"{label}: expected probs list of len {expected_len}, got {probs!r}")
+    total = 0.0
+    for idx, p in enumerate(probs):
+        if not _is_finite_number(p):
+            raise AssertionError(f"{label}: probs[{idx}] is not a finite number: {p!r}")
+        fp = float(p)
+        if fp < 0.0 or fp > 1.0:
+            raise AssertionError(f"{label}: probs[{idx}]={fp} out of valid range [0.0, 1.0]")
+        total += fp
+    if abs(total - 1.0) > 1e-3:
+        raise AssertionError(f"{label}: probs sum={total} does not normalize to 1.0")
+
+
+def _validate_chat_logprobs(lp_content: Any, expected_k: int) -> None:
+    if not isinstance(lp_content, list) or len(lp_content) != 1:
+        raise AssertionError(f"chat logprobs: expected 1 content entry, got {lp_content!r}")
+    entry0 = lp_content[0]
+    if not isinstance(entry0, dict):
+        raise AssertionError(f"chat logprobs: content[0] must be object, got {entry0!r}")
+    if not isinstance(entry0.get("token"), str) or not entry0["token"]:
+        raise AssertionError(f"chat logprobs: content[0].token must be non-empty string, got {entry0!r}")
+    if not _is_finite_number(entry0.get("logprob")) or float(entry0["logprob"]) > 1e-6:
+        raise AssertionError(f"chat logprobs: content[0].logprob must be finite <= 0, got {entry0!r}")
+    top_lp = entry0.get("top_logprobs")
+    if not isinstance(top_lp, list) or len(top_lp) != expected_k:
+        raise AssertionError(f"chat logprobs: expected {expected_k} top_logprobs, got {top_lp!r}")
+    for i, item in enumerate(top_lp):
+        if not isinstance(item, dict) or not item:
+            raise AssertionError(f"chat logprobs: top_logprobs[{i}] is empty or non-object: {item!r}")
+        tok = item.get("token")
+        lp = item.get("logprob")
+        if not isinstance(tok, str) or not tok:
+            raise AssertionError(f"chat logprobs: top_logprobs[{i}].token invalid: {item!r}")
+        if not _is_finite_number(lp) or float(lp) > 1e-6:
+            raise AssertionError(f"chat logprobs: top_logprobs[{i}].logprob invalid: {item!r}")
+
+
+def _validate_completions_top_logprobs(top_map: Any, expected_k: int) -> None:
+    if not isinstance(top_map, dict) or len(top_map) != expected_k:
+        raise AssertionError(f"completions logprobs: expected dict of len {expected_k}, got {top_map!r}")
+    for tok, lp in top_map.items():
+        if not isinstance(tok, str) or not tok:
+            raise AssertionError(f"completions logprobs: invalid empty/non-str key {tok!r}")
+        if not _is_finite_number(lp) or float(lp) > 1e-6:
+            raise AssertionError(f"completions logprobs: invalid logprob {lp!r} for token {tok!r}")
 WIRE_MAGIC = b"TV"
 WIRE_VERSION_V1 = 0x01
 WIRE_HEADER_FMT = "!2sBBHBBIIQ"
@@ -238,14 +298,18 @@ def verify_endpoint(
     api_key: str | None,
     require_1m: bool,
     require_non_demo: bool,
+    expected_manifest: dict[str, Any] | None = None,
+    require_tcp: bool | None = None,
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
     root = f"{parsed.scheme}://{host}:{port}"
+    effective_require_tcp = require_non_demo if require_tcp is None else require_tcp
 
     st, health_hdrs, health = http_json(f"{root}/health", api_key=api_key)
-    assert st == 200 and isinstance(health, dict), f"/health failed: {st} {health}"
+    if st != 200 or not isinstance(health, dict):
+        raise AssertionError(f"/health failed: {st} {health}")
     for key in (
         "base_sha256",
         "compose_graph_sha256",
@@ -254,24 +318,62 @@ def verify_endpoint(
         "abliteration_patch_sha256",
         "tcp_ws_ready",
     ):
-        assert key in health, f"/health missing J1 field `{key}`"
-    assert isinstance(health["jev_head_sha256"], str) and len(health["jev_head_sha256"]) == 64
+        if key not in health:
+            raise AssertionError(f"/health missing J1 field `{key}`")
+    if not _is_sha256_hex(health.get("base_sha256")):
+        raise AssertionError(f"/health invalid/empty base_sha256: {health.get('base_sha256')!r}")
+    if not _is_sha256_hex(health.get("compose_graph_sha256")):
+        raise AssertionError(
+            f"/health invalid/empty compose_graph_sha256: {health.get('compose_graph_sha256')!r}"
+        )
+    if not _is_sha256_hex(health.get("jev_head_sha256")):
+        raise AssertionError(f"/health invalid/empty jev_head_sha256: {health.get('jev_head_sha256')!r}")
+    if not isinstance(health.get("quant_codec"), str) or not str(health.get("quant_codec")).strip():
+        raise AssertionError(f"/health invalid/empty quant_codec: {health.get('quant_codec')!r}")
+
+    # External approved manifest verification (F01: never trust self-echoed digests).
+    manifest_checked = False
+    if expected_manifest is not None:
+        manifest_checked = True
+        for field in (
+            "base_sha256",
+            "compose_graph_sha256",
+            "jev_head_sha256",
+            "quant_codec",
+            "abliteration_patch_sha256",
+        ):
+            exp_val = expected_manifest.get(field)
+            if exp_val is not None and str(exp_val).strip():
+                got_val = health.get(field)
+                if str(got_val or "").strip().lower() != str(exp_val).strip().lower():
+                    raise AssertionError(
+                        f"external manifest mismatch on `{field}`: expected={exp_val!r}, observed={got_val!r}"
+                    )
 
     st, _, models = http_json(f"{root}/v1/models", api_key=api_key)
-    assert st == 200 and isinstance(models, dict), f"/v1/models failed: {st} {models}"
+    if st != 200 or not isinstance(models, dict) or not models.get("data"):
+        raise AssertionError(f"/v1/models failed: {st} {models}")
     m0 = models["data"][0]
     model_id = m0["id"]
+    if expected_manifest and expected_manifest.get("model_id"):
+        if model_id != expected_manifest["model_id"]:
+            raise AssertionError(
+                f"external manifest mismatch on model_id: expected={expected_manifest['model_id']!r}, observed={model_id!r}"
+            )
     ctx_len = int(m0.get("context_length") or 0)
     is_demo = bool(m0.get("is_demo_model", health.get("is_demo_model", False)))
     if require_non_demo and is_demo:
         raise AssertionError(f"formal eval requires non-demo model, got {model_id}")
 
+    ctx_capability_1m = ctx_len >= BASELINE_CONTEXT_1M
+    # Explicitly separate declared context capability from actual 1,048,576-token forward execution (F01).
+    executed_1m_forward = False
     ctx_status = (
-        "meets_1m_baseline"
-        if ctx_len >= BASELINE_CONTEXT_1M
+        "declared_1m_capability_only"
+        if ctx_capability_1m
         else "hardware_or_model_ceiling_below_1m"
     )
-    if require_1m and ctx_len < BASELINE_CONTEXT_1M:
+    if require_1m and not ctx_capability_1m:
         raise AssertionError(
             f"model context_length={ctx_len} < mandatory 1M baseline ({BASELINE_CONTEXT_1M})"
         )
@@ -290,11 +392,13 @@ def verify_endpoint(
             "state": {"frame_rev": 1},
         },
     )
-    assert st == 200 and isinstance(dec_prx, dict), f"PRX /v1/decisions failed: {st} {dec_prx}"
-    assert len(dec_prx["probs"]) == 2
-    assert abs(sum(dec_prx["probs"]) - 1.0) <= 1e-3
-    assert dec_prx.get("query_kind") == "for_me"
-    assert dec_prx.get("best_option") in ("yes", "no")
+    if st != 200 or not isinstance(dec_prx, dict):
+        raise AssertionError(f"PRX /v1/decisions failed: {st} {dec_prx}")
+    _validate_probs(dec_prx.get("probs"), 2, "decisions_prx_options")
+    if dec_prx.get("query_kind") != "for_me":
+        raise AssertionError(f"PRX /v1/decisions query_kind mismatch: {dec_prx.get('query_kind')!r}")
+    if dec_prx.get("best_option") not in ("yes", "no"):
+        raise AssertionError(f"PRX /v1/decisions best_option invalid: {dec_prx.get('best_option')!r}")
 
     # 2. POST /v1/decisions (Tensvode/TypeSafe `candidates` schema)
     st, _, dec_tv = http_json(
@@ -308,9 +412,9 @@ def verify_endpoint(
             "act_min_confidence": 0.25,
         },
     )
-    assert st == 200 and isinstance(dec_tv, dict), f"TV /v1/decisions failed: {st} {dec_tv}"
-    assert len(dec_tv["probs"]) == 3
-    assert abs(sum(dec_tv["probs"]) - 1.0) <= 1e-3
+    if st != 200 or not isinstance(dec_tv, dict):
+        raise AssertionError(f"TV /v1/decisions failed: {st} {dec_tv}")
+    _validate_probs(dec_tv.get("probs"), 3, "decisions_candidates")
 
     # 3. POST /v1/chat/completions with first-token logprobs
     st, _, chat_lp = http_json(
@@ -327,9 +431,10 @@ def verify_endpoint(
             "stream": False,
         },
     )
-    assert st == 200 and isinstance(chat_lp, dict), f"chat logprobs failed: {st} {chat_lp}"
+    if st != 200 or not isinstance(chat_lp, dict):
+        raise AssertionError(f"chat logprobs failed: {st} {chat_lp}")
     lp_content = chat_lp["choices"][0]["logprobs"]["content"]
-    assert len(lp_content) == 1 and len(lp_content[0]["top_logprobs"]) == 5
+    _validate_chat_logprobs(lp_content, 5)
 
     # 4. POST /v1/completions with integer logprobs (PRX/localdive fallback)
     st, _, cmpl_lp = http_json(
@@ -345,18 +450,26 @@ def verify_endpoint(
             "stream": False,
         },
     )
-    assert st == 200 and isinstance(cmpl_lp, dict), f"completions logprobs failed: {st} {cmpl_lp}"
+    if st != 200 or not isinstance(cmpl_lp, dict):
+        raise AssertionError(f"completions logprobs failed: {st} {cmpl_lp}")
     top_map = cmpl_lp["choices"][0]["logprobs"]["top_logprobs"][0]
-    assert isinstance(top_map, dict) and len(top_map) == 4
+    _validate_completions_top_logprobs(top_map, 4)
 
-    # 5. Raw binary tv-tcp/v1 probe (when tcp_ws_ready is true)
-    tv_tcp_res: dict[str, Any] = {"skipped": True}
+    # 5. Raw binary tv-tcp/v1 probe (fail closed if required and tcp_ws_ready is false)
+    tv_tcp_res: dict[str, Any]
     if health.get("tcp_ws_ready"):
         rt_hdr = health_hdrs.get("x-tensvode-realtime", "")
-        assert "tv-tcp/v1" in rt_hdr, (
-            f"tcp_ws_ready=true but X-Tensvode-Realtime missing tv-tcp/v1: {rt_hdr!r}"
-        )
+        if "tv-tcp/v1" not in rt_hdr:
+            raise AssertionError(
+                f"tcp_ws_ready=true but X-Tensvode-Realtime missing tv-tcp/v1: {rt_hdr!r}"
+            )
         tv_tcp_res = run_tv_tcp_probe(host, port, api_key)
+    else:
+        if effective_require_tcp:
+            raise AssertionError("tcp_ws_ready=false while tv-tcp/v1 probe is required")
+        tv_tcp_res = {"skipped": True}
+
+    overall_status = "PASS" if not tv_tcp_res.get("skipped") else "INCOMPLETE"
 
     return {
         "schema": "tv-live-verification-receipt/v1",
@@ -364,8 +477,11 @@ def verify_endpoint(
         "model_id": model_id,
         "backend": health.get("backend"),
         "is_demo_model": is_demo,
+        "external_manifest_verified": manifest_checked,
         "context_baseline_target": BASELINE_CONTEXT_1M,
         "observed_context_length": ctx_len,
+        "context_capability_1m": ctx_capability_1m,
+        "executed_1m_forward": executed_1m_forward,
         "context_1m_status": ctx_status,
         "tv_max_seq_len_env": os.environ.get("TV_MAX_SEQ_LEN"),
         "j1_identity": {
@@ -394,7 +510,7 @@ def verify_endpoint(
         "chat_logprobs_top_k": len(lp_content[0]["top_logprobs"]),
         "completions_logprobs_top_k": len(top_map),
         "tv_tcp_v1": tv_tcp_res,
-        "status": "PASS",
+        "status": overall_status,
     }
 
 
@@ -404,14 +520,22 @@ def main() -> int:
     parser.add_argument("--api-key", default=os.environ.get("TV_API_KEY"), help="Optional Bearer API key")
     parser.add_argument("--require-1m", action="store_true", help="Fail if observed context_length < 1,048,576")
     parser.add_argument("--require-non-demo", action="store_true", help="Fail if server reports demo/tier0 model")
+    parser.add_argument("--expected-manifest", help="External approved JSON manifest with expected J1 digests")
+    parser.add_argument("--allow-skip-tcp", action="store_true", help="Allow skipping tv-tcp/v1 (marks receipt INCOMPLETE)")
     parser.add_argument("--out", help="Optional output JSON receipt path")
     args = parser.parse_args()
+
+    expected_manifest = None
+    if args.expected_manifest:
+        expected_manifest = json.loads(Path(args.expected_manifest).read_text(encoding="utf-8"))
 
     receipt = verify_endpoint(
         base_url=args.url,
         api_key=args.api_key,
         require_1m=args.require_1m,
         require_non_demo=args.require_non_demo,
+        expected_manifest=expected_manifest,
+        require_tcp=(False if args.allow_skip_tcp else None),
     )
     rendered = json.dumps(receipt, indent=2)
     if args.out:

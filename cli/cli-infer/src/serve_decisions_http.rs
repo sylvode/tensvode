@@ -11,11 +11,12 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult, RealtimeErrorCode};
+use tensvode_core_types::TokenId;
 use tensvode_engine_sdk::EvalInspectionApi;
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, NUM_BOUNDED_PREJUDGMENT_QUERIES,
-    NUM_JEV_DOMAIN_OBJECTIVES, TV_COMPOSE_JEV_SCHEMA_V2, deterministic_action_embedding,
-    import_readout_dir_to_head_bundle, load_head_bundle_dir,
+    NUM_JEV_DOMAIN_OBJECTIVES, TV_COMPOSE_JEV_SCHEMA_V2, import_readout_dir_to_head_bundle,
+    load_head_bundle_dir,
 };
 use tensvode_model_ir::sha256_hex;
 use tensvode_server_stream::StateTickOutcome;
@@ -53,18 +54,32 @@ pub(crate) struct LiveDecisionRuntime {
 
 impl LiveDecisionRuntime {
     /// Initializes the System-1 decision runtime from optional environment overrides
-    /// (`TV_JEV_HEAD_PATH`, `TV_COMPOSE_GRAPH_SHA256`, `TV_ABLITERATION_PATCH_SHA256`)
-    /// or a deterministic calibrated default `JevMoRDecisionHead`.
-    pub(crate) fn from_env_and_compose(compose_semantic_digest: &str) -> Self {
-        let loaded_head = std::env::var("TV_JEV_HEAD_PATH")
+    /// (`TV_JEV_HEAD_PATH`, `TV_JEV_EXPECTED_SHA256`, `TV_COMPOSE_GRAPH_SHA256`,
+    /// `TV_ABLITERATION_PATCH_SHA256`).
+    ///
+    /// Fails closed whenever `TV_JEV_HEAD_PATH` is explicitly configured but cannot be loaded
+    /// or fails digest verification (never silently falls back to the built-in default head).
+    pub(crate) fn from_env_and_compose_checked(compose_semantic_digest: &str) -> CoreResult<Self> {
+        let explicit_path = std::env::var("TV_JEV_HEAD_PATH")
             .ok()
-            .filter(|s| !s.trim().is_empty())
-            .and_then(|raw| load_jev_mor_from_path(Path::new(raw.trim())).ok());
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
-        let (head, jev_sha) = match loaded_head {
-            Some(pair) => pair,
+        let (head, jev_sha) = match explicit_path {
+            Some(raw) => load_jev_mor_from_path(Path::new(&raw))?,
             None => build_default_calibrated_jev_head(),
         };
+
+        if let Some(expected_sha) = std::env::var("TV_JEV_EXPECTED_SHA256")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            && jev_sha.to_ascii_lowercase() != expected_sha
+        {
+            return Err(CoreError::ArtifactVerify(
+                "loaded JEV head SHA-256 does not match TV_JEV_EXPECTED_SHA256",
+            ));
+        }
 
         let compose_graph_sha256 = std::env::var("TV_COMPOSE_GRAPH_SHA256")
             .ok()
@@ -77,13 +92,13 @@ impl LiveDecisionRuntime {
             .ok()
             .filter(|s| !s.trim().is_empty());
 
-        Self {
+        Ok(Self {
             head,
             jev_head_sha256: jev_sha,
             compose_graph_sha256,
             abliteration_patch_sha256,
             tick_sessions: Mutex::new(HashMap::new()),
-        }
+        })
     }
 
     pub(super) fn identity_digests(&self, quant_label: &str) -> ExtendedServeIdentityDigests {
@@ -154,24 +169,14 @@ impl LiveDecisionRuntime {
             entry.zone_c_rewrites
         };
 
-        let candidates: Vec<String> = val
-            .get("candidates")
-            .or_else(|| val.get("options"))
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(ToOwned::to_owned)
-                    .collect()
-            })
-            .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| {
-                vec![
-                    "respond_concise".to_string(),
-                    "wait_for_more".to_string(),
-                    "escalate_deep".to_string(),
-                ]
-            });
+        let candidates: Vec<String> = match parse_strict_string_options(&val)? {
+            Some(v) => v,
+            None => vec![
+                "respond_concise".to_string(),
+                "wait_for_more".to_string(),
+                "escalate_deep".to_string(),
+            ],
+        };
         let act_min_conf = val
             .get("act_min_confidence")
             .and_then(Value::as_f64)
@@ -187,7 +192,7 @@ impl LiveDecisionRuntime {
             format!("{partial_text}\n[AX]{ax_delta}")
         };
         let (hidden, gpu_resident_hidden) =
-            extract_single_pass_hidden(backend, &combined_prompt, self.head.hidden_dim);
+            extract_single_pass_hidden(backend, &combined_prompt, self.head.hidden_dim)?;
         let req = BoundedDecisionRequest {
             candidate_embeddings: Vec::new(),
             candidate_labels: candidates.clone(),
@@ -311,51 +316,105 @@ fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
     (head, sha)
 }
 
-/// Extracts a single-forward-pass hidden vector (`skip_lm_head` where supported) projected cleanly
-/// to `target_dim`, returning `(hidden, used_resident_gpu)`.
+/// Validates `candidates` / `options` strictly so every element is a non-empty string,
+/// preventing silent index shifting when `null`, numbers, or empty strings are sent (`P05`).
+fn parse_strict_string_options(root: &Value) -> CoreResult<Option<Vec<String>>> {
+    let raw = root.get("candidates").or_else(|| root.get("options"));
+    let Some(val) = raw else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let arr = val.as_array().ok_or(CoreError::Config(
+        "`candidates`/`options` must be an array of non-empty strings",
+    ))?;
+    if arr.is_empty() {
+        return Err(CoreError::Config(
+            "`candidates`/`options` must be non-empty",
+        ));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for elem in arr {
+        let Some(s) = elem.as_str() else {
+            return Err(CoreError::Config(
+                "all `candidates`/`options` entries must be strings (null or non-string rejected)",
+            ));
+        };
+        if s.trim().is_empty() {
+            return Err(CoreError::Config(
+                "all `candidates`/`options` entries must be non-empty strings",
+            ));
+        }
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
+/// Extracts a REAL single-forward-pass hidden vector (`skip_lm_head`, zero deterministic-prompt
+/// fallback) projected cleanly to `target_dim`, returning `(hidden, used_resident_gpu)`.
+///
+/// Fails closed with `CoreError::Unsupported` whenever the mounted backend cannot expose real
+/// weight-dependent hidden states (`P02`).
 fn extract_single_pass_hidden(
     backend: &ServeBackend,
     prompt_text: &str,
     target_dim: usize,
-) -> (Vec<f32>, bool) {
-    let extracted: Option<(Vec<f32>, bool)> = match backend {
+) -> CoreResult<(Vec<f32>, bool)> {
+    let (h, used_gpu) = match backend {
         ServeBackend::Tier0(engine) => {
             let input_bytes = if prompt_text.is_empty() {
                 b" ".as_slice()
             } else {
                 prompt_text.as_bytes()
             };
-            engine
-                .extract_final_norm_hidden_single_pass(input_bytes)
-                .ok()
+            engine.extract_final_norm_hidden_single_pass(input_bytes)?
         }
-        _ => None,
+        ServeBackend::Inkling2(engine) => engine.extract_loop1_decision_hidden(prompt_text)?,
+        ServeBackend::Ds41(engine) => {
+            let ids = engine.tokenizer().encode_user_prompt(prompt_text)?;
+            let mut sess = engine.new_session();
+            let hidden = engine.forward_final_norm_hidden(&ids, 0, &mut sess)?;
+            (hidden, tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active())
+        }
+        ServeBackend::TvqPack(pkg) => {
+            if let Some(ds41) = pkg.real_ds41_engine_arc() {
+                let ids = ds41.tokenizer().encode_user_prompt(prompt_text)?;
+                let mut sess = ds41.new_session();
+                let hidden = ds41.forward_final_norm_hidden(&ids, 0, &mut sess)?;
+                (hidden, tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active())
+            } else {
+                return Err(CoreError::Unsupported(
+                    "TVQPACK backend without real mounted engine does not support hidden extraction for /v1/decisions",
+                ));
+            }
+        }
+        _ => {
+            return Err(CoreError::Unsupported(
+                "mounted backend does not support real single-pass hidden extraction for /v1/decisions (deterministic fallback disabled)",
+            ));
+        }
     };
 
-    if let Some((h, used_gpu)) = extracted
-        && !h.is_empty()
-    {
-        if h.len() == target_dim {
-            return (h, used_gpu);
-        }
-        // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim
-        let mut proj = vec![0.0_f32; target_dim];
-        for (i, &v) in h.iter().enumerate() {
-            let sign = if (i / target_dim) % 2 == 0 { 1.0 } else { -1.0 };
-            proj[i % target_dim] += sign * v;
-        }
-        let norm = proj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
-        for v in &mut proj {
-            *v /= norm;
-        }
-        return (proj, used_gpu);
+    if h.is_empty() || !h.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "extracted hidden state is empty or contains non-finite values",
+        ));
     }
-
-    // Fallback deterministic feature embedding for non-host-tappable / mock backends
-    (
-        deterministic_action_embedding(prompt_text, target_dim),
-        false,
-    )
+    if h.len() == target_dim {
+        return Ok((h, used_gpu));
+    }
+    // Deterministic norm-preserving folded projection from model hidden_dim -> target_dim.
+    let mut proj = vec![0.0_f32; target_dim];
+    for (i, &v) in h.iter().enumerate() {
+        let sign = if (i / target_dim) % 2 == 0 { 1.0 } else { -1.0 };
+        proj[i % target_dim] += sign * v;
+    }
+    let norm = proj.iter().map(|&x| x * x).sum::<f32>().sqrt().max(1e-6);
+    for v in &mut proj {
+        *v /= norm;
+    }
+    Ok((proj, used_gpu))
 }
 
 fn domain_scores_to_json(d: &tensvode_model_head::DomainScores) -> Value {
@@ -440,17 +499,20 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         prompt_text
     };
 
-    let candidate_labels: Vec<String> = root
-        .get("candidates")
-        .or_else(|| root.get("options"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(ToOwned::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let candidate_labels: Vec<String> = match parse_strict_string_options(&root) {
+        Ok(Some(v)) => v,
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            write_json_error(
+                stream,
+                400,
+                "Bad Request",
+                &e.to_string(),
+                "invalid_request_error",
+            );
+            return;
+        }
+    };
 
     let candidate_embeddings: Vec<Vec<f32>> = root
         .get("candidate_embeddings")
@@ -489,8 +551,33 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         .map(|v| v as f32);
 
     let snap = state.active_payload();
-    let (hidden, gpu_resident_hidden) =
-        extract_single_pass_hidden(&snap.backend, &prompt_text, state.decisions.head.hidden_dim);
+    let (hidden, gpu_resident_hidden) = match extract_single_pass_hidden(
+        &snap.backend,
+        &prompt_text,
+        state.decisions.head.hidden_dim,
+    ) {
+        Ok(pair) => pair,
+        Err(e @ CoreError::Unsupported(_)) => {
+            write_json_error(
+                stream,
+                501,
+                "Not Implemented",
+                &e.to_string(),
+                "unsupported_error",
+            );
+            return;
+        }
+        Err(e) => {
+            write_json_error(
+                stream,
+                500,
+                "Internal Server Error",
+                &e.to_string(),
+                "server_error",
+            );
+            return;
+        }
+    };
     let labels_for_resp = candidate_labels.clone();
     let req = BoundedDecisionRequest {
         candidate_embeddings,
@@ -557,109 +644,54 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
     }
 }
 
-/// Computes OpenAI-compatible first-token `logprobs` JSON object for `POST /v1/chat/completions`
-/// when `logprobs == true` (`localdive` `act_min_confidence` & `freefall` compatibility).
+struct ExactFirstTokenDist {
+    actual_token: String,
+    actual_logprob: f64,
+    actual_bytes: Vec<u8>,
+    top_entries: Vec<(String, f64, Vec<u8>)>,
+}
+
+/// Computes OpenAI-compatible exact first-token `logprobs` JSON object for
+/// `POST /v1/chat/completions` when `logprobs == true`.
+///
+/// Fails closed with `CoreError::Unsupported` for backends that cannot compute exact
+/// log-softmax over the vocabulary (no hardcoded `0.92`/`0.78` probabilities — `P01`).
 pub(super) fn compute_first_token_logprobs_json(
     backend: &ServeBackend,
     prompt: &str,
     generated_text: &str,
     top_logprobs: usize,
-) -> String {
+) -> CoreResult<String> {
     let k = top_logprobs.clamp(1, 20);
-    // Attempt exact forward first-token vocab log-softmax on resident `TensvodeEngine` (HF / Tier0).
-    if let ServeBackend::Tier0(engine) = backend
-        && let Some(exact_json) =
-            exact_tier0_first_token_logprobs_json(engine.as_ref(), prompt, generated_text, k)
-    {
-        return exact_json;
-    }
-
-    // Calibrated fallback for GGUF/Mock backends where string-level generation does not expose
-    // the full vocab logit array: emit the exact first UTF-8 token piece + normalized top-K logprobs.
-    let first_tok = extract_first_token_piece(generated_text);
-    let first_bytes: Vec<u8> = first_tok.as_bytes().to_vec();
-    // Deterministic strictly-normalized distribution summing to <= 1.0 (`logprob <= 0.0`).
-    let primary_prob = if k == 1 { 0.92_f64 } else { 0.78_f64 };
-    let primary_lp = primary_prob.ln();
-    let mut top_entries = Vec::with_capacity(k);
-    top_entries.push((first_tok.clone(), primary_lp, first_bytes.clone()));
-    let alt_tokens = ["yes", "no", "ok", "{", "\n", " ", "true", "false", "0", "1"];
-    let rem_mass = (1.0 - primary_prob).max(1e-6);
-    let mut denom = 0.0_f64;
-    let alt_count = k.saturating_sub(1);
-    for i in 0..alt_count {
-        denom += 1.0 / ((i + 1) as f64);
-    }
-    for i in 0..alt_count {
-        let cand = alt_tokens
-            .get(i)
-            .map(|s| (*s).to_string())
-            .unwrap_or_else(|| format!("tok_{i}"));
-        let tok_label = if cand == first_tok {
-            format!("{cand}_alt")
-        } else {
-            cand
-        };
-        let p = (rem_mass * (1.0 / ((i + 1) as f64)) / denom.max(1.0)).max(1e-9);
-        let bytes = tok_label.as_bytes().to_vec();
-        top_entries.push((tok_label, p.ln(), bytes));
-    }
-    format_openai_logprobs_object(&first_tok, primary_lp, &first_bytes, &top_entries)
+    let dist = compute_exact_first_token_distribution(backend, prompt, generated_text, k)?;
+    Ok(format_openai_logprobs_object(
+        &dist.actual_token,
+        dist.actual_logprob,
+        &dist.actual_bytes,
+        &dist.top_entries,
+    ))
 }
 
-/// Computes OpenAI-compatible first-token `logprobs` JSON object for legacy
-/// `POST /v1/completions` (`choices[0].logprobs.top_logprobs[0]` map) so `PRX` / `localdive`
-/// first-token logprobs fallback deciders work without modification.
+/// Computes OpenAI-compatible exact first-token `logprobs` JSON object for legacy
+/// `POST /v1/completions` (`choices[0].logprobs.top_logprobs[0]` map).
+///
+/// Fails closed when the backend cannot expose true log-softmax (`P01`).
 pub(super) fn compute_completions_first_token_logprobs_json(
     backend: &ServeBackend,
     prompt: &str,
     generated_text: &str,
     top_logprobs: usize,
-) -> String {
+) -> CoreResult<String> {
     let k = top_logprobs.clamp(1, 20);
-    let first_tok = extract_first_token_piece(generated_text);
-    let mut entries: Vec<(String, f64)> = Vec::with_capacity(k);
-
-    if let ServeBackend::Tier0(engine) = backend
-        && let Some(ranked) =
-            exact_tier0_first_token_top_k(engine.as_ref(), prompt, generated_text, k)
-    {
-        for (tok, lp, _) in ranked {
-            entries.push((tok, lp));
-        }
-    } else {
-        let primary_prob = if k == 1 { 0.92_f64 } else { 0.78_f64 };
-        entries.push((first_tok.clone(), primary_prob.ln()));
-        let alt_tokens = ["A", "B", "yes", "no", "ok", "true", "false", "0", "1", "C"];
-        let rem_mass = (1.0 - primary_prob).max(1e-6);
-        let alt_count = k.saturating_sub(1);
-        let mut denom = 0.0_f64;
-        for i in 0..alt_count {
-            denom += 1.0 / ((i + 1) as f64);
-        }
-        for i in 0..alt_count {
-            let cand = alt_tokens
-                .get(i)
-                .map(|s| (*s).to_string())
-                .unwrap_or_else(|| format!("tok_{i}"));
-            let tok_label = if cand == first_tok {
-                format!("{cand}_alt")
-            } else {
-                cand
-            };
-            let p = (rem_mass * (1.0 / ((i + 1) as f64)) / denom.max(1.0)).max(1e-9);
-            entries.push((tok_label, p.ln()));
-        }
-    }
-
-    let primary_lp = entries.first().map_or(-0.01, |x| x.1);
+    let dist = compute_exact_first_token_distribution(backend, prompt, generated_text, k)?;
     let mut out = String::with_capacity(256);
     out.push_str("{\"tokens\":[");
-    write_json_string(&mut out, &first_tok);
+    write_json_string(&mut out, &dist.actual_token);
     out.push_str(&format!(
-        "],\"token_logprobs\":[{primary_lp:.6}],\"top_logprobs\":[{{"
+        "],\"token_logprobs\":[{:.6}],\"top_logprobs\":[{{",
+        dist.actual_logprob
     ));
-    for (i, (tok, lp)) in entries.iter().enumerate() {
+    for (i, (tok, lp, _)) in dist.top_entries.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -667,46 +699,24 @@ pub(super) fn compute_completions_first_token_logprobs_json(
         out.push_str(&format!(":{lp:.6}"));
     }
     out.push_str("}],\"text_offset\":[0]}");
-    out
+    Ok(out)
 }
 
-fn exact_tier0_first_token_top_k(
-    engine: &tensvode_engine_core::TensvodeEngine,
-    prompt: &str,
-    generated_text: &str,
+fn finalize_logprobs_distribution<F>(
+    logits: &[f64],
+    actual_token_id: Option<usize>,
     k: usize,
-) -> Option<Vec<(String, f64, Vec<u8>)>> {
-    let input_bytes = if prompt.is_empty() {
-        b" ".as_slice()
-    } else {
-        prompt.as_bytes()
-    };
-    let api = EvalInspectionApi::new(engine, Vec::new(), 16 * 1024 * 1024).ok()?;
-    let taps = api.capture_activations(input_bytes, &[], true).ok()?;
-    let full_h = taps.final_norm_hidden?;
-    let model = engine.model();
-    let h_dim = model.config.hidden_dim;
-    let vocab = model.config.vocab_size;
-    if h_dim == 0 || vocab == 0 || full_h.len() < h_dim {
-        return None;
+    decode_token: F,
+) -> CoreResult<ExactFirstTokenDist>
+where
+    F: Fn(usize) -> (String, Vec<u8>),
+{
+    if logits.is_empty() || !logits.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "vocabulary logits are empty or non-finite",
+        ));
     }
-    let last_h = &full_h[full_h.len() - h_dim..];
-    let lm_w = &model.heads.lm_head.weight;
-    if lm_w.len() < h_dim * vocab {
-        return None;
-    }
-    let mut logits = Vec::with_capacity(vocab);
-    let mut max_l = f64::NEG_INFINITY;
-    for v in 0..vocab {
-        let mut dot = 0.0_f64;
-        for j in 0..h_dim {
-            dot += f64::from(last_h[j]) * f64::from(lm_w[j * vocab + v]);
-        }
-        if dot > max_l {
-            max_l = dot;
-        }
-        logits.push(dot);
-    }
+    let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let lse = max_l + logits.iter().map(|&x| (x - max_l).exp()).sum::<f64>().ln();
 
     let mut ranked: Vec<(usize, f64)> = logits
@@ -715,59 +725,166 @@ fn exact_tier0_first_token_top_k(
         .map(|(v, &l)| (v, l - lse))
         .collect();
     ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
-    ranked.truncate(k);
+    ranked.truncate(k.min(logits.len()));
 
-    let first_tok = extract_first_token_piece(generated_text);
     let mut top_entries = Vec::with_capacity(ranked.len());
-    for (idx, (tok_id, lp)) in ranked.into_iter().enumerate() {
-        let label = if idx == 0 && !first_tok.is_empty() {
-            first_tok.clone()
-        } else if (32..=126).contains(&tok_id) {
-            char::from(tok_id as u8).to_string()
-        } else {
-            format!("<tok_{tok_id}>")
-        };
-        let bytes = label.as_bytes().to_vec();
+    for &(tok_id, lp) in &ranked {
+        let (label, bytes) = decode_token(tok_id);
         top_entries.push((label, lp, bytes));
     }
-    Some(top_entries)
+
+    // Look up the ACTUAL sampled token's exact logprob (`P03`); never overwrite with rank-0.
+    let resolved_id = actual_token_id
+        .filter(|&id| id < logits.len())
+        .unwrap_or_else(|| ranked[0].0);
+    let actual_logprob = logits[resolved_id] - lse;
+    let (actual_token, actual_bytes) = decode_token(resolved_id);
+
+    Ok(ExactFirstTokenDist {
+        actual_token,
+        actual_logprob,
+        actual_bytes,
+        top_entries,
+    })
 }
 
-fn exact_tier0_first_token_logprobs_json(
-    engine: &tensvode_engine_core::TensvodeEngine,
+fn compute_exact_first_token_distribution(
+    backend: &ServeBackend,
     prompt: &str,
     generated_text: &str,
     k: usize,
-) -> Option<String> {
-    let top_entries = exact_tier0_first_token_top_k(engine, prompt, generated_text, k)?;
-    let first_tok = extract_first_token_piece(generated_text);
-    let first_lp = top_entries.first().map_or(-0.01, |x| x.1);
-    let first_bytes = first_tok.as_bytes().to_vec();
-    Some(format_openai_logprobs_object(
-        &first_tok,
-        first_lp,
-        &first_bytes,
-        &top_entries,
-    ))
+) -> CoreResult<ExactFirstTokenDist> {
+    match backend {
+        ServeBackend::Tier0(engine) => {
+            let input_bytes = if prompt.is_empty() {
+                b" ".as_slice()
+            } else {
+                prompt.as_bytes()
+            };
+            let api = EvalInspectionApi::new(engine.as_ref(), Vec::new(), 16 * 1024 * 1024)?;
+            let taps = api.capture_activations(input_bytes, &[], true)?;
+            let full_h = taps.final_norm_hidden.ok_or(CoreError::InvalidLayout(
+                "Tier0 backend did not return final_norm_hidden",
+            ))?;
+            let model = engine.model();
+            let h_dim = model.config.hidden_dim;
+            let vocab = model.config.vocab_size;
+            if h_dim == 0 || vocab == 0 || full_h.len() < h_dim {
+                return Err(CoreError::InvalidLayout(
+                    "Tier0 backend has invalid hidden_dim or vocab_size",
+                ));
+            }
+            let last_h = &full_h[full_h.len() - h_dim..];
+            let lm_w = &model.heads.lm_head.weight;
+            if lm_w.len() < h_dim * vocab {
+                return Err(CoreError::InvalidLayout(
+                    "Tier0 lm_head weight smaller than hidden_dim * vocab_size",
+                ));
+            }
+            let mut logits = Vec::with_capacity(vocab);
+            for v in 0..vocab {
+                let mut dot = 0.0_f64;
+                for j in 0..h_dim {
+                    dot += f64::from(last_h[j]) * f64::from(lm_w[j * vocab + v]);
+                }
+                logits.push(dot);
+            }
+
+            let tok = engine.tokenizer();
+            let actual_id = if generated_text.is_empty() {
+                None
+            } else {
+                tok.encode_bytes(generated_text.as_bytes(), Some(generated_text))
+                    .ok()
+                    .and_then(|enc| enc.tokens.first().map(|t| t.0 as usize))
+            };
+
+            finalize_logprobs_distribution(&logits, actual_id, k, |id| {
+                let raw_bytes = tok
+                    .token_bytes(TokenId(id as u32))
+                    .map(|b| b.to_vec())
+                    .unwrap_or_else(|_| {
+                        if (32..=126).contains(&id) {
+                            vec![id as u8]
+                        } else {
+                            format!("<tok_{id}>").into_bytes()
+                        }
+                    });
+                let label = String::from_utf8_lossy(&raw_bytes).into_owned();
+                (label, raw_bytes)
+            })
+        }
+        ServeBackend::Inkling2(engine) => {
+            let raw_logits = engine.first_token_logits_exact(prompt)?;
+            let logits: Vec<f64> = raw_logits.into_iter().map(f64::from).collect();
+            let actual_id = if generated_text.is_empty() {
+                None
+            } else {
+                engine
+                    .encode_text(generated_text)
+                    .ok()
+                    .and_then(|toks| toks.first().map(|t| t.0 as usize))
+            };
+            finalize_logprobs_distribution(&logits, actual_id, k, |id| {
+                let raw_bytes = engine
+                    .decode_token_bytes(id as u32)
+                    .unwrap_or_else(|_| format!("<tok_{id}>").into_bytes());
+                let label = String::from_utf8_lossy(&raw_bytes).into_owned();
+                (label, raw_bytes)
+            })
+        }
+        ServeBackend::Ds41(engine) => {
+            exact_ds41_first_token_distribution(engine.as_ref(), prompt, generated_text, k)
+        }
+        ServeBackend::TvqPack(pkg) => {
+            if let Some(ds41) = pkg.real_ds41_engine_arc() {
+                exact_ds41_first_token_distribution(ds41.as_ref(), prompt, generated_text, k)
+            } else {
+                Err(CoreError::Unsupported(
+                    "exact first-token logprobs unavailable for TVQPACK without real engine",
+                ))
+            }
+        }
+        _ => Err(CoreError::Unsupported(
+            "exact first-token logprobs unavailable for this backend (hardcoded fallback disabled)",
+        )),
+    }
 }
 
-fn extract_first_token_piece(text: &str) -> String {
-    let trimmed_start = text.trim_start_matches('\r');
-    if trimmed_start.is_empty() {
-        return String::new();
-    }
-    // Extract first word / punctuation / single UTF-8 scalar cleanly
-    let mut end = 0_usize;
-    for (idx, ch) in trimmed_start.char_indices() {
-        if idx > 0 && (ch.is_whitespace() || ch.is_ascii_punctuation()) {
-            break;
-        }
-        end = idx + ch.len_utf8();
-        if idx == 0 && ch.is_ascii_punctuation() {
-            break;
-        }
-    }
-    trimmed_start[..end.max(1)].to_string()
+fn exact_ds41_first_token_distribution(
+    engine: &tensvode_engine_sdk::Ds41RealEngine,
+    prompt: &str,
+    generated_text: &str,
+    k: usize,
+) -> CoreResult<ExactFirstTokenDist> {
+    let prompt_ids = engine.tokenizer().encode_user_prompt(prompt)?;
+    let mut sess = engine.new_session();
+    let raw_logits = engine.forward_logits(&prompt_ids, 0, &mut sess)?;
+    let logits: Vec<f64> = raw_logits.into_iter().map(f64::from).collect();
+    let actual_id = if generated_text.is_empty() {
+        None
+    } else if let Some(rest) = generated_text.strip_prefix("tok_") {
+        rest.split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+    } else {
+        engine
+            .tokenizer()
+            .encode_raw_with_bos(generated_text)
+            .ok()
+            .and_then(|ids| {
+                if ids.len() >= 2 {
+                    Some(ids[1] as usize)
+                } else {
+                    ids.first().map(|&id| id as usize)
+                }
+            })
+    };
+    finalize_logprobs_distribution(&logits, actual_id, k, |id| {
+        let label = engine.tokenizer().decode_tokens(&[id as u32]);
+        let bytes = label.as_bytes().to_vec();
+        (label, bytes)
+    })
 }
 
 fn format_openai_logprobs_object(
@@ -1111,5 +1228,84 @@ mod tests {
         );
 
         assert_eq!(srv.join().unwrap(), 2);
+    }
+
+    #[test]
+    fn audit19_p01_p02_p03_p05_negative_controls_fail_closed_and_exact_logprobs() {
+        // P01 + P02: Unsupported backend (Mock) must FAIL CLOSED, never returning 0.92/0.78 or
+        // deterministic_action_embedding(prompt).
+        let mock_backend = ServeBackend::Mock(Box::new(|_p, _m, _t| {
+            Err(tensvode_core_error::CoreError::Unsupported("mock"))
+        }));
+        assert!(
+            super::compute_first_token_logprobs_json(&mock_backend, "hello", "X", 1).is_err(),
+            "P01: unsupported backend must fail closed on chat logprobs"
+        );
+        assert!(
+            super::compute_completions_first_token_logprobs_json(&mock_backend, "hello", "X", 4)
+                .is_err(),
+            "P01: unsupported backend must fail closed on completions logprobs"
+        );
+        assert!(
+            super::extract_single_pass_hidden(&mock_backend, "hello", 16).is_err(),
+            "P02: unsupported backend must fail closed on hidden extraction"
+        );
+
+        // P01 + P03: Tier0 exact first-token logprobs must be invariant to top_logprobs k
+        // and MUST assign the actual sampled token's true logprob (not rank-0's!).
+        let engine = create_tier0_engine();
+        let tier0 = ServeBackend::Tier0(Box::new(engine));
+        let lp_k1: Value = serde_json::from_str(
+            &super::compute_first_token_logprobs_json(&tier0, "ping", "]", 1).unwrap(),
+        )
+        .unwrap();
+        let lp_k5: Value = serde_json::from_str(
+            &super::compute_first_token_logprobs_json(&tier0, "ping", "]", 5).unwrap(),
+        )
+        .unwrap();
+        let p_k1 = lp_k1["content"][0]["logprob"].as_f64().unwrap();
+        let p_k5 = lp_k5["content"][0]["logprob"].as_f64().unwrap();
+        assert!(
+            (p_k1 - p_k5).abs() < 1e-6,
+            "P01: changing top_logprobs k must not alter sampled token logprob ({p_k1} vs {p_k5})"
+        );
+        let top0_tok = lp_k5["content"][0]["top_logprobs"][0]["token"]
+            .as_str()
+            .unwrap();
+        let top0_lp = lp_k5["content"][0]["top_logprobs"][0]["logprob"]
+            .as_f64()
+            .unwrap();
+        let sampled_tok = lp_k5["content"][0]["token"].as_str().unwrap();
+        assert_eq!(sampled_tok, "]");
+        if top0_tok != "]" {
+            assert!(
+                p_k5 < top0_lp,
+                "P03: non-top-1 sampled token ']' ({p_k5}) must not inherit top-1 '{top0_tok}' ({top0_lp})"
+            );
+        }
+
+        // P05: Null / non-string / empty candidate options must be rejected (zero index shift).
+        let bad_null = serde_json::json!({"options": [null, "yes", "no"]});
+        assert!(
+            super::parse_strict_string_options(&bad_null).is_err(),
+            "P05: null in options must be rejected"
+        );
+        let bad_empty = serde_json::json!({"candidates": ["", "ok"]});
+        assert!(
+            super::parse_strict_string_options(&bad_empty).is_err(),
+            "P05: empty string in candidates must be rejected"
+        );
+        let good = serde_json::json!({"options": ["yes", "no"]});
+        assert_eq!(
+            super::parse_strict_string_options(&good).unwrap(),
+            Some(vec!["yes".to_string(), "no".to_string()])
+        );
+
+        // P04: Explicit non-existent JEV head path fails closed.
+        assert!(
+            super::load_jev_mor_from_path(std::path::Path::new("/nonexistent/jev/head/dir"))
+                .is_err(),
+            "P04: explicit bad JEV head path must fail closed"
+        );
     }
 }

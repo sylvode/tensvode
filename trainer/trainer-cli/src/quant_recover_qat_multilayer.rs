@@ -161,6 +161,67 @@ pub fn extract_real_multilayer_targets(
         return Ok(Some(targets));
     }
 
+    if base_model_path.is_file() {
+        let is_st = base_model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("safetensors"));
+        if !is_st {
+            return Err(CoreError::quant(
+                QuantErrorCode::UnknownFormat,
+                "extract_real_multilayer_targets",
+                format!(
+                    "unsupported --base-model file `{}` (expected HF directory, TVQPACK directory, or .safetensors file; silent fallback to demo fixture is forbidden)",
+                    base_model_path.display()
+                ),
+            ));
+        }
+        let raw = fs::read(base_model_path).map_err(|e| {
+            CoreError::IoError(format!("read safetensors `{}`: {e}", base_model_path.display()))
+        })?;
+        let parsed = tensvode_loader_safetensors::ParsedSafeTensors::parse_and_validate(&raw)
+            .map_err(|e| {
+                CoreError::quant(
+                    QuantErrorCode::UnknownFormat,
+                    "extract_real_multilayer_targets",
+                    format!(
+                        "failed to parse safetensors file `{}`: {e} (silent fallback to demo fixture is forbidden)",
+                        base_model_path.display()
+                    ),
+                )
+            })?;
+        let mut targets = Vec::new();
+        for (name, entry) in &parsed.entries {
+            let dims = entry.shape.as_slice();
+            if dims.len() == 2 {
+                let rows = dims[0];
+                let cols = dims[1];
+                if rows >= 2 && cols >= group_size && cols.is_multiple_of(group_size) {
+                    let weights = parsed.tensor_as_f32_checked(&raw, name)?;
+                    if weights.len() == rows * cols {
+                        targets.push(MultiLayerRecoverTarget {
+                            name: name.clone(),
+                            rows,
+                            cols,
+                            weights,
+                        });
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "extract_real_multilayer_targets",
+                format!(
+                    "safetensors file `{}` contains no 2D float weight tensors compatible with --group-size {group_size}",
+                    base_model_path.display()
+                ),
+            ));
+        }
+        return Ok(Some(targets));
+    }
+
     if base_model_path.is_dir() && base_model_path.join("quant.manifest.json").is_file() {
         let pkg = read_verified_sym_int_tvqpack_package(base_model_path)?;
         if pkg.weights_f32.len() <= 16 {
@@ -195,7 +256,14 @@ pub fn extract_real_multilayer_targets(
         }]));
     }
 
-    Ok(None)
+    Err(CoreError::quant(
+        QuantErrorCode::UnknownFormat,
+        "extract_real_multilayer_targets",
+        format!(
+            "unparseable or unsupported --base-model directory `{}` (missing config.json and quant.manifest.json; silent fallback to demo fixture is forbidden)",
+            base_model_path.display()
+        ),
+    ))
 }
 
 fn mse_f64(a: &[f32], b: &[f32]) -> f64 {

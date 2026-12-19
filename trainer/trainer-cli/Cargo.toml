@@ -71,6 +71,7 @@ tensvode-engine-builder.workspace = true
 tensvode-engine-sdk.workspace = true
 tensvode-backend-core.workspace = true
 tensvode-loader-manifest.workspace = true
+tensvode-loader-safetensors.workspace = true
 tensvode-loader-tokenizer.workspace = true
 tensvode-model-ir.workspace = true
 tensvode-model-head.workspace = true

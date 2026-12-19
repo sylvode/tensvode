@@ -219,12 +219,24 @@ pub(in super::super) fn handle_completions(
         comp_tokens_total = comp_tokens_total.saturating_add(out.completion_tokens);
         restored_prefix_total = restored_prefix_total.saturating_add(out.restored_prefix);
         let logprobs_json = match req_logprobs_k {
-            Some(k) => super::super::serve_decisions_http::compute_completions_first_token_logprobs_json(
+            Some(k) => match super::super::serve_decisions_http::compute_completions_first_token_logprobs_json(
                 &snap.backend,
                 prompt,
                 &out.text,
                 k,
-            ),
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_error(
+                        stream,
+                        501,
+                        "Not Implemented",
+                        &e.to_string(),
+                        "unsupported_error",
+                    );
+                    return;
+                }
+            },
             None => "null".to_string(),
         };
         let full_text = if echo {

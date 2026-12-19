@@ -751,6 +751,114 @@ impl CudaResidentInkling2Session {
             .collect())
     }
 
+    /// Runs all 48 effective layers + soft-capped Q8_0 LM head and returns
+    /// `(logits[vocab_unpadded], epilogue_normed_hidden[n_embd])`.
+    pub fn step_token_logits_and_hidden(
+        &mut self,
+        token_id: u32,
+    ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
+        if self.seq_pos >= self.cfg.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentInkling2Session exceeded max_seq_len",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        self.enqueue_full_step(token_id, self.seq_pos, false, true)?;
+        self.seq_pos += 1;
+        let mut logits_bytes = vec![0_u8; self.cfg.vocab_size_unpadded * 4];
+        let mut hidden_bytes = vec![0_u8; self.cfg.n_embd * 4];
+        self.driver
+            .memcpy_dtoh_async(&mut logits_bytes, self.scratch.logits_out, self.stream)?;
+        self.driver
+            .memcpy_dtoh_async(&mut hidden_bytes, self.scratch.ffn_normed, self.stream)?;
+        self.driver.synchronize_stream(self.stream)?;
+        let logits = logits_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        let hidden = hidden_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok((logits, hidden))
+    }
+
+    /// Executes ONLY prelude + Loop-1 (`pass == 0`) on-device with zero pass-2/3 loops,
+    /// zero postlude, and zero 200K LM-head GEMV (`lm_head_gemv_calls == 0`), returning
+    /// the normalized Loop-1 hidden state (`n_embd` FP32 values) for `/v1/decisions`.
+    pub fn step_token_loop1_hidden_no_lm_head(&mut self, token_id: u32) -> CoreResult<Vec<f32>> {
+        if self.seq_pos >= self.cfg.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentInkling2Session exceeded max_seq_len",
+            ));
+        }
+        self.driver.set_current_context(self.primary_ctx)?;
+        let pos = self.seq_pos;
+        let n_embd = self.cfg.n_embd;
+        let start = self.cfg.loop_start;
+        let end = self.cfg.loop_end;
+        let tau = 1.0_f32
+            + self.cfg.log_scale_alpha
+                * (((pos + 1) as f32) / (self.cfg.log_scale_floor as f32))
+                    .max(1.0_f32)
+                    .ln();
+
+        {
+            let mut te = self.token_embd;
+            let mut tn = self.token_embd_norm;
+            let mut out = self.scratch.cur;
+            let mut tid = token_id;
+            let mut ne = n_embd as u32;
+            let mut blks = n_embd.div_ceil(32) as u32;
+            let mut eps = self.cfg.rms_norm_eps;
+            let mut p: [*mut c_void; 7] = [
+                (&raw mut te).cast(),
+                (&raw mut tn).cast(),
+                (&raw mut out).cast(),
+                (&raw mut tid).cast(),
+                (&raw mut ne).cast(),
+                (&raw mut blks).cast(),
+                (&raw mut eps).cast(),
+            ];
+            unsafe {
+                self.driver.launch_kernel_raw(
+                    self.funcs.embd_q8_norm,
+                    [1, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    self.stream,
+                    &mut p,
+                )?;
+            }
+        }
+
+        let mut n_blocks = 0_usize;
+        for ip in 0..start {
+            self.enqueue_layer(ip, ip, pos, tau, &mut n_blocks, None, 0)?;
+        }
+        for ip in start..end {
+            self.enqueue_layer(ip, ip, pos, tau, &mut n_blocks, None, 0)?;
+        }
+
+        self.enqueue_rmsnorm(
+            self.scratch.cur,
+            self.output_norm,
+            self.scratch.ffn_normed,
+            0,
+            self.cfg.rms_norm_eps,
+        )?;
+        self.seq_pos += 1;
+
+        let mut hidden_bytes = vec![0_u8; n_embd * 4];
+        self.driver
+            .memcpy_dtoh_async(&mut hidden_bytes, self.scratch.ffn_normed, self.stream)?;
+        self.driver.synchronize_stream(self.stream)?;
+        Ok(hidden_bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
     fn enqueue_copy(
         &self,
         src: u64,

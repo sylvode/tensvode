@@ -299,6 +299,45 @@ impl MetalResidentInkling2Session {
         }
         Ok((logits, hidden))
     }
+
+    /// Executes ONLY prelude + Loop-1 (`pass == 0`) on Apple Silicon Metal with zero pass-2/3
+    /// loops, zero postlude, and zero 200K LM-head GEMV (`lm_head_gemv_calls == 0`), returning
+    /// the normalized Loop-1 hidden state (`n_embd` FP32 values) from unified shared memory.
+    pub fn step_token_loop1_hidden_no_lm_head(&mut self, token_id: u32) -> Result<Vec<f32>, String> {
+        if self.seq_pos >= self.cfg.max_seq_len {
+            return Err("Inkling2 session exceeded max_seq_len".to_string());
+        }
+        self.ensure_global_kv_capacity(self.seq_pos + 1)?;
+        let cmd_buf = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| "commandBuffer returned nil".to_string())?;
+        // SAFETY: `cmd_buf` is valid; dispatch type 1 = MTLDispatchTypeConcurrent.
+        let encoder: Option<Retained<AnyObject>> =
+            unsafe { msg_send![&*cmd_buf, computeCommandEncoderWithDispatchType: 1_usize] };
+        let encoder = encoder
+            .ok_or_else(|| "computeCommandEncoderWithDispatchType returned nil".to_string())?;
+
+        self.encode_loop1_hidden_step(&encoder, token_id, self.seq_pos);
+        self.seq_pos += 1;
+
+        // SAFETY: `encoder` is active.
+        unsafe {
+            let _: () = msg_send![&*encoder, endEncoding];
+        }
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+        check_command_buffer_status(&cmd_buf).map_err(|e| format!("{e:?}"))?;
+
+        let n_embd = self.cfg.n_embd;
+        let mut hidden = vec![0.0_f32; n_embd];
+        // SAFETY: `self.scratch.ffn_normed` is StorageModeShared with >= `n_embd` f32 elements and GPU completed.
+        unsafe {
+            let src = self.scratch.ffn_normed.contents().as_ptr().cast::<f32>();
+            core::ptr::copy_nonoverlapping(src, hidden.as_mut_ptr(), n_embd);
+        }
+        Ok(hidden)
+    }
 }
 
 const MSL_INKLING2_FLASH_DECODE_BODY: &str = r#"

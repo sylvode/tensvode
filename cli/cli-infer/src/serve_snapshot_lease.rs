@@ -875,24 +875,35 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             );
         }
         if chat_req.logprobs && !emitter.write_failed {
-            let lp_json = super::serve_decisions_http::compute_first_token_logprobs_json(
+            match super::serve_decisions_http::compute_first_token_logprobs_json(
                 &snap.backend,
                 &prompt,
                 &parsed.content,
                 chat_req.top_logprobs,
-            );
-            let mut lp_chunk = String::with_capacity(256);
-            lp_chunk.push_str("data: {\"id\":");
-            write_json_string(&mut lp_chunk, &completion_id);
-            lp_chunk.push_str(&format!(
-                ",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":"
-            ));
-            write_json_string(&mut lp_chunk, model_name);
-            lp_chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"logprobs\":");
-            lp_chunk.push_str(&lp_json);
-            lp_chunk.push_str(",\"finish_reason\":null}]}\n\n");
-            let _ = emitter.stream.write_all(lp_chunk.as_bytes());
-            let _ = emitter.stream.flush();
+            ) {
+                Ok(lp_json) => {
+                    let mut lp_chunk = String::with_capacity(256);
+                    lp_chunk.push_str("data: {\"id\":");
+                    write_json_string(&mut lp_chunk, &completion_id);
+                    lp_chunk.push_str(&format!(
+                        ",\"object\":\"chat.completion.chunk\",\"created\":{created},\"model\":"
+                    ));
+                    write_json_string(&mut lp_chunk, model_name);
+                    lp_chunk.push_str(",\"choices\":[{\"index\":0,\"delta\":{},\"logprobs\":");
+                    lp_chunk.push_str(&lp_json);
+                    lp_chunk.push_str(",\"finish_reason\":null}]}\n\n");
+                    let _ = emitter.stream.write_all(lp_chunk.as_bytes());
+                    let _ = emitter.stream.flush();
+                }
+                Err(e) => {
+                    let mut err_chunk = String::with_capacity(192);
+                    err_chunk.push_str("data: {\"error\":{\"message\":");
+                    write_json_string(&mut err_chunk, &e.to_string());
+                    err_chunk.push_str(",\"type\":\"unsupported_error\"}}\n\n");
+                    let _ = emitter.stream.write_all(err_chunk.as_bytes());
+                    let _ = emitter.stream.flush();
+                }
+            }
         }
         emitter.finish(&parsed, &metrics);
         let write_failed = emitter.write_failed;
@@ -963,14 +974,28 @@ pub(super) fn handle_chat_completions(mut stream: TcpStream, state: &ServerState
             parsed.tool_calls.len(),
             parsed.finish_reason,
         );
-        let logprobs_json = chat_req.logprobs.then(|| {
-            super::serve_decisions_http::compute_first_token_logprobs_json(
+        let logprobs_json = if chat_req.logprobs {
+            match super::serve_decisions_http::compute_first_token_logprobs_json(
                 &snap.backend,
                 &prompt,
                 &parsed.content,
                 chat_req.top_logprobs,
-            )
-        });
+            ) {
+                Ok(lp) => Some(lp),
+                Err(e) => {
+                    write_json_error(
+                        &mut stream,
+                        501,
+                        "Not Implemented",
+                        &e.to_string(),
+                        "unsupported_error",
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut json = format_chat_completion_json_with_logprobs(
             &completion_id,
             created,

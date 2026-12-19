@@ -3847,6 +3847,7 @@ dependencies = [
  "tensvode-finetune-qlora",
  "tensvode-finetune-sft",
  "tensvode-loader-manifest",
+ "tensvode-loader-safetensors",
  "tensvode-loader-tokenizer",
  "tensvode-metal-core",
  "tensvode-model-config",

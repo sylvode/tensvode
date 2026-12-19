@@ -943,4 +943,129 @@ fn t_q42_cli_neg() {
     let _ = fs::remove_dir_all(&base);
 }
 
+#[test]
+fn audit19_q03_and_q08_cross_format_require_equal_and_workspace_logical_diff() {
+    let base = fresh_test_dir("audit19_q03_q08");
+    let hf_dir = base.join("hf"); // generic name, NOT containing "deepseek"
+    write_synthetic_ds41_snapshot(&hf_dir);
+
+    let pkg_dir = base.join("pkg_tvqpack");
+    execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "build",
+        "--source",
+        hf_dir.to_str().unwrap(),
+        "--preserve-source",
+        "--out",
+        pkg_dir.to_str().unwrap(),
+        "--offline",
+    ]))
+    .unwrap();
+
+    // Q03a: Reference named "hf" (no model family in path) MUST verify equal against built TVQPACK.
+    let v_ok = execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "verify",
+        "--package",
+        pkg_dir.to_str().unwrap(),
+        "--reference",
+        hf_dir.to_str().unwrap(),
+        "--require-equal",
+        "--offline",
+    ]))
+    .unwrap();
+    assert!(v_ok.contains("\"reference_logical_equal\":true"), "{v_ok}");
+
+    // Q03b: Renaming reference directory MUST NOT change equality result.
+    let hf_renamed = base.join("deepseek_v41_flash");
+    fs::rename(&hf_dir, &hf_renamed).unwrap();
+    let v_ren = execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "verify",
+        "--package",
+        pkg_dir.to_str().unwrap(),
+        "--reference",
+        hf_renamed.to_str().unwrap(),
+        "--require-equal",
+        "--offline",
+    ]))
+    .unwrap();
+    assert!(v_ren.contains("\"reference_logical_equal\":true"), "{v_ren}");
+
+    // Q03c: Flipping 1 byte inside reference SafeTensors weight payload (`hc_attn_fn` at byte 0 of data)
+    // MUST FAIL `--require-equal`!
+    let st_path = hf_renamed.join("model.safetensors");
+    let mut st_bytes = fs::read(&st_path).unwrap();
+    let hdr_len = u64::from_le_bytes(st_bytes[..8].try_into().unwrap()) as usize;
+    let data_byte_idx = 8 + hdr_len;
+    st_bytes[data_byte_idx] ^= 0x01;
+    fs::write(&st_path, &st_bytes).unwrap();
+    let v_err = execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "verify",
+        "--package",
+        pkg_dir.to_str().unwrap(),
+        "--reference",
+        hf_renamed.to_str().unwrap(),
+        "--require-equal",
+        "--offline",
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        v_err.quant_code(),
+        Some(QuantErrorCode::DomainMismatch),
+        "1-byte reference weight mutation must fail --require-equal, got {v_err}"
+    );
+
+    // Restore original byte before workspace diff test
+    st_bytes[data_byte_idx] ^= 0x01;
+    fs::write(&st_path, &st_bytes).unwrap();
+
+    // Q08: `tv quant diff --logical` on two valid decompose workspaces MUST dispatch to workspace diff.
+    let ws1 = base.join("ws1");
+    let ws2 = base.join("ws2");
+    execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "decompose",
+        "--source",
+        hf_renamed.to_str().unwrap(),
+        "--out",
+        ws1.to_str().unwrap(),
+        "--offline",
+    ]))
+    .unwrap();
+    execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "decompose",
+        "--source",
+        hf_renamed.to_str().unwrap(),
+        "--out",
+        ws2.to_str().unwrap(),
+        "--offline",
+    ]))
+    .unwrap();
+    let diff_out = execute_tv_cli(&sv(&[
+        "tv",
+        "quant",
+        "diff",
+        "--left",
+        ws1.to_str().unwrap(),
+        "--right",
+        ws2.to_str().unwrap(),
+        "--logical",
+        "--require-equal",
+        "--offline",
+    ]))
+    .unwrap();
+    assert!(diff_out.contains("\"logical_equal\":true"), "{diff_out}");
+
+    let _ = fs::remove_dir_all(&base);
+}
+
 include!("quant_cli_gate_tests.rs");

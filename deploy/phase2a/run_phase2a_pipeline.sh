@@ -453,10 +453,31 @@ stage5_ctx1m_and_release() {
     sleep 0.5
   done
 
+  # Build external approved identity manifest from disk artifacts (F01: never self-echo /health).
+  local approved_manifest="$receipts_dir/approved_identity_manifest.json"
+  python3 - "$approved_manifest" "$jev_head_path" "${patch_sha:-}" <<'PY'
+import json, pathlib, sys
+out_path, jev_dir, patch_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+manifest = {}
+if patch_sha:
+    manifest["abliteration_patch_sha256"] = patch_sha
+hb = pathlib.Path(jev_dir) / "head_bundle.json"
+if hb.is_file():
+    doc = json.loads(hb.read_text(encoding="utf-8"))
+    if doc.get("content_sha256"):
+        manifest["jev_head_sha256"] = doc["content_sha256"]
+    if doc.get("base_content_sha256"):
+        manifest["base_sha256"] = doc["base_content_sha256"]
+    if doc.get("graph_semantic_digest"):
+        manifest["compose_graph_sha256"] = doc["graph_semantic_digest"]
+pathlib.Path(out_path).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY
+
   python3 "$SCRIPT_DIR/verify_1m_context_baseline.py" \
     --url "http://127.0.0.1:${SERVE_PORT}" \
     --require-1m \
     --require-non-demo \
+    --expected-manifest "$approved_manifest" \
     --out "$live_receipt"
 
   if command -v "$PRX_BIN" >/dev/null 2>&1; then
@@ -465,17 +486,18 @@ stage5_ctx1m_and_release() {
       --tv-endpoint "http://127.0.0.1:${SERVE_PORT}/v1"
       --out "$prx_out"
     )
-    eval "$(python3 - "$live_receipt" <<'PY'
+    eval "$(python3 - "$approved_manifest" "$live_receipt" <<'PY'
 import json, shlex, sys
-rec = json.load(open(sys.argv[1], encoding="utf-8"))
+approved = json.load(open(sys.argv[1], encoding="utf-8"))
+rec = json.load(open(sys.argv[2], encoding="utf-8"))
 j1 = rec.get("j1_identity", {})
 for env_k, val in (
-    ("REC_MODEL_ID", rec.get("model_id")),
-    ("REC_BASE_SHA", j1.get("base_sha256")),
-    ("REC_COMPOSE_SHA", j1.get("compose_graph_sha256")),
-    ("REC_JEV_SHA", j1.get("jev_head_sha256")),
-    ("REC_QUANT_CODEC", j1.get("quant_codec")),
-    ("REC_ABLIT_SHA", j1.get("abliteration_patch_sha256")),
+    ("REC_MODEL_ID", approved.get("model_id") or rec.get("model_id")),
+    ("REC_BASE_SHA", approved.get("base_sha256")),
+    ("REC_COMPOSE_SHA", approved.get("compose_graph_sha256")),
+    ("REC_JEV_SHA", approved.get("jev_head_sha256")),
+    ("REC_QUANT_CODEC", approved.get("quant_codec") or j1.get("quant_codec")),
+    ("REC_ABLIT_SHA", approved.get("abliteration_patch_sha256")),
 ):
     print(f"{env_k}={shlex.quote(val or '')}")
 PY

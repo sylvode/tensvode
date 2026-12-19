@@ -1699,6 +1699,116 @@ impl Inkling2GgufEngine {
         Ok((q, k, v, r, gate))
     }
 
+    /// Extracts a single-pass Loop-1 (`pass == 0`) normalized hidden vector for sub-8 ms
+    /// `/v1/decisions` and in-loop `JevMoRDecisionHead` evaluation with ZERO 200K LM-head GEMV
+    /// calls (`lm_head_gemv_calls == 0`).
+    ///
+    /// Returns `(hidden_f32[embedding_length], used_resident_gpu)`.
+    pub fn extract_loop1_decision_hidden(&self, prompt: &str) -> CoreResult<(Vec<f32>, bool)> {
+        let mut token_ids: Vec<u32> = self
+            .encode_text(prompt)?
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        if token_ids.is_empty() {
+            token_ids.push(1);
+        }
+        const MAX_REFLEX_TOKENS: usize = 64;
+        if token_ids.len() > MAX_REFLEX_TOKENS {
+            let drain = token_ids.len() - MAX_REFLEX_TOKENS;
+            token_ids.drain(..drain);
+        }
+
+        if let Some(gpu) = self.resident_gpu.as_ref() {
+            let _lease = gpu.acquire_session_lease()?;
+            gpu.reset_state()?;
+            if token_ids.len() > 1 {
+                gpu.prefill_tokens(&token_ids[..token_ids.len() - 1])?;
+            }
+            let last_tok = *token_ids.last().unwrap_or(&1);
+            let hidden = gpu.step_loop1_hidden_no_lm_head(last_tok)?;
+            let _ = gpu.reset_state();
+            return Ok((hidden, true));
+        }
+
+        if self.layers.len() < self.meta.block_count {
+            return Err(CoreError::Unsupported(
+                "Inkling2 Loop-1 hidden extraction requires resident GPU or host CPU layers",
+            ));
+        }
+
+        let mut sess = self.start_chat_session();
+        let last_idx = token_ids.len() - 1;
+        let mut final_hidden = Vec::new();
+        for (idx, &tok) in token_ids.iter().enumerate() {
+            let out = self.compose_step_token(
+                &mut sess,
+                tok,
+                idx == last_idx,
+                false,
+                None,
+            )?;
+            if idx == last_idx
+                && let Some(h) = out.post_mix_norm
+            {
+                final_hidden = h;
+            }
+        }
+        if final_hidden.is_empty() {
+            return Err(CoreError::InvalidLayout(
+                "Inkling2 host compose_step_token produced empty hidden state",
+            ));
+        }
+        Ok((final_hidden, false))
+    }
+
+    /// Computes exact next-token vocabulary logits for `prompt` (on-device GPU or host CPU).
+    pub fn first_token_logits_exact(&self, prompt: &str) -> CoreResult<Vec<f32>> {
+        let mut token_ids: Vec<u32> = self
+            .encode_text(prompt)?
+            .into_iter()
+            .map(|t| t.0)
+            .collect();
+        if token_ids.is_empty() {
+            token_ids.push(1);
+        }
+        if let Some(gpu) = self.resident_gpu.as_ref() {
+            let _lease = gpu.acquire_session_lease()?;
+            gpu.reset_state()?;
+            if token_ids.len() > 1 {
+                gpu.prefill_tokens(&token_ids[..token_ids.len() - 1])?;
+            }
+            let last_tok = *token_ids.last().unwrap_or(&1);
+            let logits = gpu.step_logits(last_tok)?;
+            let _ = gpu.reset_state();
+            return Ok(logits);
+        }
+        if self.layers.len() < self.meta.block_count {
+            return Err(CoreError::Unsupported(
+                "Inkling2 first-token logits require resident GPU or host CPU layers",
+            ));
+        }
+        let mut sess = self.start_chat_session();
+        let last_idx = token_ids.len() - 1;
+        for (idx, &tok) in token_ids.iter().enumerate() {
+            let out = self.compose_step_token(
+                &mut sess,
+                tok,
+                false,
+                idx == last_idx,
+                None,
+            )?;
+            if idx == last_idx
+                && let Some(lg) = out.logits
+            {
+                return Ok(lg);
+            }
+        }
+        Err(CoreError::InvalidLayout(
+            "Inkling2 host compose_step_token produced empty logits",
+        ))
+    }
+
     /// Creates a persistent stateful chat session that retains KV and short-convolution state
     /// across conversation turns so subsequent turns only prefill newly appended tokens.
     #[must_use]

@@ -46,6 +46,11 @@ impl TensvodeEngine {
         self.runtime.model()
     }
 
+    #[must_use]
+    pub fn tokenizer(&self) -> &Arc<dyn tensvode_core_traits::Tokenizer> {
+        self.runtime.tokenizer()
+    }
+
     /// Clones this engine with an adapted `HybridSecurityModel`, reusing the loaded tokenizer and
     /// hardware backend without re-reading base safetensors or tokenizer JSON from disk.
     #[must_use]

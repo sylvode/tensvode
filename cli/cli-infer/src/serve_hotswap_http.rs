@@ -63,6 +63,7 @@ fn identity_from_receipt(receipt: &ModelIdentityReceipt) -> SnapshotExecutionIde
 }
 
 impl ServerState {
+    #[cfg(test)]
     pub(crate) fn new_state(
         model_id: String,
         model_path: Option<PathBuf>,
@@ -70,6 +71,19 @@ impl ServerState {
         receipt: ModelIdentityReceipt,
         pd: ext::PdRuntimeTracker,
     ) -> Self {
+        match Self::try_new_state(model_id, model_path, backend, receipt, pd) {
+            Ok(st) => st,
+            Err(e) => panic!("ServerState::new_state failed: {e}"),
+        }
+    }
+
+    pub(crate) fn try_new_state(
+        model_id: String,
+        model_path: Option<PathBuf>,
+        backend: ServeBackend,
+        receipt: ModelIdentityReceipt,
+        pd: ext::PdRuntimeTracker,
+    ) -> CoreResult<Self> {
         let hotswap_supported = model_path
             .as_ref()
             .is_some_and(|p| p.is_dir() && p.join("config.json").is_file());
@@ -117,13 +131,15 @@ impl ServerState {
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
         let decisions =
-            super::serve_decisions_http::LiveDecisionRuntime::from_env_and_compose(&sem_for_compose);
+            super::serve_decisions_http::LiveDecisionRuntime::from_env_and_compose_checked(
+                &sem_for_compose,
+            )?;
         let compose_hotswap =
             super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
         let realtime = Arc::new(super::serve_realtime_bridge::ServeRealtimeRuntime::new(
             &art_id,
         ));
-        Self {
+        Ok(Self {
             model_id,
             model_path,
             hotswap: LiveHotSwapRuntime {
@@ -140,7 +156,7 @@ impl ServerState {
             pd,
             realtime,
             decisions,
-        }
+        })
     }
 
     pub(super) fn active_payload(&self) -> Arc<LiveSnapshotPayload> {

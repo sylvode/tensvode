@@ -277,7 +277,7 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             "--backend",
             "--lora-rank",
         ],
-        &["--eval-reload-worker", "--use-in-process-proxy"],
+        &["--eval-reload-worker", "--use-in-process-proxy", "--demo-fixture"],
     )?;
 
     if has_flag(args, "--eval-reload-worker") {
@@ -355,9 +355,18 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     timeout_guard.register_cleanup_path(staging_dir.clone());
 
     let steps = parse_opt_usize_strict(args, "--steps", 10, 1)?;
-    let bits = parse_opt_usize_strict(args, "--bits", 4, 2)? as u8;
+    let bits_raw = parse_opt_usize_strict(args, "--bits", 4, 1)?;
+    if !matches!(bits_raw, 2 | 3 | 4 | 8) {
+        return Err(CoreError::Config(
+            "invalid --bits value (supported quantization bit widths: 2, 3, 4, 8)",
+        ));
+    }
+    let bits = u8::try_from(bits_raw).map_err(|_| {
+        CoreError::Config("invalid --bits value out of u8 range")
+    })?;
     let group_size = parse_opt_usize_strict(args, "--group-size", 4, 1)?;
     let lora_rank = parse_opt_usize_strict(args, "--lora-rank", 4, 1)?;
+    let demo_fixture = has_flag(args, "--demo-fixture");
     let requested_backend = extract_opt_str(args, "--backend")?.unwrap_or("cpu");
     let active_backend =
         crate::quant_recover_qat_multilayer::validate_quant_recover_backend(requested_backend)?;
@@ -367,6 +376,7 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     let mut frozen_base_segs = BTreeMap::new();
     let mut loaded_base_weights: Option<Vec<f32>> = None;
     let mut multilayer_targets: Option<Vec<crate::quant_recover_qat_multilayer::MultiLayerRecoverTarget>> = None;
+    let mut input_base_sha256: Option<String> = None;
     if let Some(bm_str) = base_model_arg {
         let bm_path = Path::new(bm_str);
         if !bm_path.exists() {
@@ -376,6 +386,7 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             )));
         }
         let base_dig = hash_source_path_streaming(bm_path)?;
+        input_base_sha256 = Some(base_dig.to_hex());
         frozen_base_segs.insert(
             "blk.0.attn_base.weight".to_owned(),
             base_dig.as_bytes().to_vec(),
@@ -387,10 +398,23 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
         if multilayer_targets.is_none()
             && bm_path.is_dir()
             && bm_path.join("quant.manifest.json").is_file()
-            && let Ok(pkg) = read_verified_sym_int_tvqpack_package(bm_path)
-            && pkg.weights_f32.len() == 16
         {
-            loaded_base_weights = Some(pkg.weights_f32);
+            let pkg = read_verified_sym_int_tvqpack_package(bm_path)?;
+            if pkg.weights_f32.len() == 16 {
+                loaded_base_weights = Some(pkg.weights_f32);
+            } else {
+                return Err(CoreError::quant(
+                    QuantErrorCode::BlockGeometry,
+                    "tv-train quant-recover",
+                    "TVQPACK base model weight length unsupported for recovery (silent fallback disabled)",
+                ));
+            }
+        } else if multilayer_targets.is_none() {
+            return Err(CoreError::quant(
+                QuantErrorCode::UnknownFormat,
+                "tv-train quant-recover",
+                "could not extract trainable weight tensors from --base-model (silent demo fallback disabled)",
+            ));
         }
     } else {
         frozen_base_segs.insert(
@@ -464,6 +488,11 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
             multilayer_layers_recovered = Some(ml_rec.layers_recovered);
             (ev_in, ev_p, arms)
         } else {
+            if loaded_base_weights.is_none() && !demo_fixture {
+                return Err(CoreError::Config(
+                    "tv-train quant-recover requires --base-model <path> (or explicit --demo-fixture for non-production 4x4 micro smoke)",
+                ));
+            }
             train_and_seal_four_arms(
                 &out_dir,
                 steps,
@@ -546,6 +575,46 @@ pub(crate) fn execute_quant_recover_subcmd(args: &[String]) -> CoreResult<String
     })?;
     fs::write(&report_path, &report_json)
         .map_err(|e| CoreError::IoError(format!("write {}: {e}", report_path.display())))?;
+
+    // Write explicit input provenance & trained tensor manifest (`T01`).
+    let trained_tensors: Vec<serde_json::Value> = match &multilayer_targets {
+        Some(targets) => targets
+            .iter()
+            .map(|t| {
+                let bytes: Vec<u8> = t.weights.iter().flat_map(|v| v.to_le_bytes()).collect();
+                serde_json::json!({
+                    "name": t.name,
+                    "rows": t.rows,
+                    "cols": t.cols,
+                    "sha256": Digest::hash_domain("quant_recover_tensor", &bytes).to_hex(),
+                })
+            })
+            .collect(),
+        None => vec![serde_json::json!({
+            "name": if loaded_base_weights.is_some() { "tvqpack.micro_4x4.weight" } else { "demo_fixture_4x4.weight" },
+            "rows": 4,
+            "cols": 4,
+            "demo_fixture_only": loaded_base_weights.is_none(),
+        })],
+    };
+    let input_manifest = serde_json::json!({
+        "schema": "tv-quant-recover-provenance/v1",
+        "demo_fixture_only": demo_fixture && loaded_base_weights.is_none() && multilayer_targets.is_none(),
+        "release_eligible": !(demo_fixture && loaded_base_weights.is_none() && multilayer_targets.is_none()),
+        "input_base_sha256": input_base_sha256,
+        "bits": bits,
+        "group_size": group_size,
+        "trained_tensors": trained_tensors,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&input_manifest).map_err(|e| {
+        CoreError::quant(
+            QuantErrorCode::BlockGeometry,
+            "tv-train quant-recover",
+            format!("serialize quant_recovery_input_manifest.json failed: {e}"),
+        )
+    })?;
+    fs::write(out_dir.join("quant_recovery_input_manifest.json"), &manifest_bytes)
+        .map_err(|e| CoreError::IoError(format!("write quant_recovery_input_manifest.json: {e}")))?;
     let _ = fs::remove_dir_all(&staging_dir);
     timeout_guard.mark_committed();
 

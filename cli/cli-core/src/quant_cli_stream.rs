@@ -278,9 +278,17 @@ pub(crate) fn build_streaming_sources_from_tensor_index(
     }
 
     let do_routed_requant = perform_requantize && target_codec != "tv.ds_mxfp4_v1";
+    let engram_pair_layers: BTreeSet<u32> = index.engram_pairs.iter().map(|p| p.layer_id).collect();
 
     for tensor in &index.tensors {
-        if is_engram_ssd_table_tensor(&tensor.canonical_name) {
+        if is_engram_ssd_table_tensor(&tensor.canonical_name)
+            && let Some(lid) = tensor
+                .canonical_name
+                .strip_prefix("layers.")
+                .and_then(|s| s.split('.').next())
+                .and_then(|s| s.parse::<u32>().ok())
+            && engram_pair_layers.contains(&lid)
+        {
             continue;
         }
         if consumed_scales.contains(&tensor.canonical_name) {

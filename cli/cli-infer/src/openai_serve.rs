@@ -1231,13 +1231,13 @@ pub fn run_cli_serve_with_runtime(
     }
 
     let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
-    let state = Arc::new(ServerState::new_state(
+    let state = Arc::new(ServerState::try_new_state(
         model_id,
         model_dir.map(Path::to_path_buf),
         backend,
         receipt,
         pd,
-    ));
+    )?);
     state
         .realtime
         .configure(local_addr.port(), &opts.realtime)?;

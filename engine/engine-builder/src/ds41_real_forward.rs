@@ -408,6 +408,61 @@ impl Ds41RealEngine {
         linear_vec(&final_normed, &lm_head, false)
     }
 
+    /// Executes a single-pass forward through all layers WITHOUT running `lm_head`, returning
+    /// the final-position RMSNorm hidden state `[hidden_size]` directly from model weights.
+    pub fn forward_final_norm_hidden(
+        &self,
+        input_ids: &[u32],
+        start_pos: usize,
+        session: &mut Ds41SessionState,
+    ) -> CoreResult<Vec<f32>> {
+        if input_ids.is_empty() {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::forward_final_norm_hidden",
+                "input_ids must be non-empty",
+            ));
+        }
+        if start_pos + input_ids.len() > self.cfg.max_position_embeddings {
+            return Err(CoreError::quant(
+                QuantErrorCode::BlockGeometry,
+                "Ds41RealEngine::forward_final_norm_hidden",
+                format!(
+                    "sequence length {} exceeds 1M baseline {}",
+                    start_pos + input_ids.len(),
+                    self.cfg.max_position_embeddings
+                ),
+            ));
+        }
+        let chunk_cap = DS41_VERIFY_MAX_BATCH.min(self.cfg.sliding_window.max(1));
+        let mut offset = 0_usize;
+        while offset < input_ids.len() {
+            let rem = input_ids.len() - offset;
+            let take = rem.min(chunk_cap);
+            let is_last = offset + take == input_ids.len();
+            let (h_streams, pre_mixes, _, _) = self.forward_layers_impl(
+                &input_ids[offset..offset + take],
+                start_pos + offset,
+                0..self.cfg.num_hidden_layers,
+                session,
+                false,
+                false,
+            )?;
+            if is_last {
+                let last = take - 1;
+                let final_h = hc_pre(&h_streams[last], &pre_mixes[last], self.cfg.hidden_size)?;
+                let norm_w = self.weights.load_final_norm()?;
+                return Ok(rms_norm_bf16(&final_h, &norm_w, self.cfg.rms_norm_eps));
+            }
+            offset += take;
+        }
+        Err(CoreError::quant(
+            QuantErrorCode::BlockGeometry,
+            "Ds41RealEngine::forward_final_norm_hidden",
+            "unreachable empty chunk loop",
+        ))
+    }
+
     /// Executes a batched forward step over `input_ids` (`M = 1..=8` speculative verification or
     /// arbitrary prefill) starting at `start_pos`, returning FP32 vocabulary logits `[M][vocab_size]`
     /// for EVERY position in `input_ids`.

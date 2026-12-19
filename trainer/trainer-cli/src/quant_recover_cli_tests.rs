@@ -139,6 +139,7 @@ fn t_q39_cli_pos() {
         "4".into(),
         "--timeout-secs".into(),
         "1800".into(),
+        "--demo-fixture".into(),
         "--worker-test-filter".into(),
         "quant_recover_cmd::quant_recover_cli_tests::t_q39_cli_pos".into(),
     ])
@@ -265,6 +266,67 @@ fn t_q39_cli_neg() {
         Some(QuantErrorCode::BudgetInfeasible)
     );
     assert_eq!(timeout_err.cli_exit_code(), 61);
+
+    // 5. Audit-19 T01: Corrupt single .safetensors file MUST fail closed (no silent 4x4 fallback).
+    let corrupt_st = dir.join("corrupt.safetensors");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(&corrupt_st, b"not-a-valid-safetensors-file").unwrap();
+    let corrupt_err = execute_tv_train_args(&[
+        "tv-train".into(),
+        "quant-recover".into(),
+        "--out".into(),
+        dir.join("out_corrupt").to_string_lossy().to_string(),
+        "--base-source".into(),
+        "locked-safetensors".into(),
+        "--base-model".into(),
+        corrupt_st.to_string_lossy().to_string(),
+    ])
+    .unwrap_err();
+    assert_eq!(corrupt_err.quant_code(), Some(QuantErrorCode::UnknownFormat));
+
+    // 6. Audit-19 T01: Omitting --base-model without explicit --demo-fixture MUST fail closed.
+    let missing_base_err = execute_tv_train_args(&[
+        "tv-train".into(),
+        "quant-recover".into(),
+        "--out".into(),
+        dir.join("out_nobase").to_string_lossy().to_string(),
+    ])
+    .unwrap_err();
+    assert!(
+        missing_base_err.to_string().contains("--base-model"),
+        "unexpected error: {missing_base_err}"
+    );
+
+    // 7. Audit-19 T08: Out-of-range --bits 260 (previously truncated via `as u8` to 4) MUST fail.
+    let bad_bits_260 = execute_tv_train_args(&[
+        "tv-train".into(),
+        "quant-recover".into(),
+        "--out".into(),
+        dir.join("out_bits").to_string_lossy().to_string(),
+        "--bits".into(),
+        "260".into(),
+        "--demo-fixture".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        bad_bits_260.to_string().contains("invalid --bits"),
+        "unexpected error: {bad_bits_260}"
+    );
+    let bad_bits_0 = execute_tv_train_args(&[
+        "tv-train".into(),
+        "quant-recover".into(),
+        "--out".into(),
+        dir.join("out_bits0").to_string_lossy().to_string(),
+        "--bits".into(),
+        "0".into(),
+        "--demo-fixture".into(),
+    ])
+    .unwrap_err();
+    assert!(
+        bad_bits_0.to_string().contains("minimum bound") || bad_bits_0.to_string().contains("--bits"),
+        "unexpected error: {bad_bits_0}"
+    );
+
     let _ = fs::remove_dir_all(&dir);
 }
 

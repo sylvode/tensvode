@@ -1406,6 +1406,76 @@ mod imp {
                     msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
             }
         }
+
+        /// Encodes ONLY prelude (`0..loop_start`) + Loop-1 (`pass == 0`, `loop_start..loop_end`)
+        /// + output RMSNorm into `self.scratch.ffn_normed`, skipping passes 1..loop_count,
+        /// postlude, and the 200K LM head GEMV (`lm_head_gemv_calls == 0`).
+        pub(super) fn encode_loop1_hidden_step(
+            &mut self,
+            encoder: &AnyObject,
+            token_id: u32,
+            pos: usize,
+        ) {
+            let n_embd = self.cfg.n_embd;
+            let start = self.cfg.loop_start;
+            let end = self.cfg.loop_end;
+            let tau = 1.0_f32
+                + self.cfg.log_scale_alpha
+                    * (((pos + 1) as f32) / (self.cfg.log_scale_floor as f32))
+                        .max(1.0_f32)
+                        .ln();
+
+            let emb_p = Ink2EmbdParams {
+                token_id,
+                n_embd: n_embd as u32,
+                blocks: n_embd.div_ceil(32) as u32,
+                eps: self.cfg.rms_norm_eps,
+            };
+            let tg1 = MtlSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            };
+            let tptg256 = MtlSize {
+                width: 256,
+                height: 1,
+                depth: 1,
+            };
+            // SAFETY: active encoder; all resident buffers remain alive past completion.
+            unsafe {
+                let _: () = msg_send![encoder, setComputePipelineState: &*self.psos.embd_q8_norm];
+                let _: () = msg_send![encoder, setBuffer: &*self.token_embd, offset: 0_usize, atIndex: 0_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.token_embd_norm, offset: 0_usize, atIndex: 1_usize];
+                let _: () = msg_send![encoder, setBuffer: &*self.scratch.cur, offset: 0_usize, atIndex: 2_usize];
+                let _: () = msg_send![
+                    encoder,
+                    setBytes: core::ptr::from_ref(&emb_p).cast::<c_void>(),
+                    length: core::mem::size_of::<Ink2EmbdParams>(),
+                    atIndex: 3_usize
+                ];
+                let _: () =
+                    msg_send![encoder, dispatchThreadgroups: tg1, threadsPerThreadgroup: tptg256];
+            }
+            memory_barrier(encoder);
+
+            let mut n_blocks = 0_usize;
+            for ip in 0..start {
+                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0, false);
+            }
+            for ip in start..end {
+                self.encode_layer(encoder, ip, ip, pos, tau, &mut n_blocks, None, 0, false);
+            }
+            self.encode_rmsnorm(
+                encoder,
+                &self.scratch.cur,
+                0,
+                Some((&self.output_norm, 0)),
+                &self.scratch.ffn_normed,
+                0,
+                self.cfg.rms_norm_eps,
+            );
+            memory_barrier(encoder);
+        }
     }
 }
 
