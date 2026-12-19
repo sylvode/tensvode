@@ -31,6 +31,11 @@ pub struct ServeRuntimeOptions {
     pub kv_cache_dir: Option<PathBuf>,
     pub kv_cache_max_mib: Option<usize>,
     pub realtime: RealtimeServeConfig,
+    /// Optional explicit JEV-MoR decision head bundle directory (`--jev-head <dir>`).
+    pub jev_head_path: Option<PathBuf>,
+    /// Explicitly opts into the built-in calibrated dev JEV head (`--allow-builtin-jev` / `TV_ALLOW_BUILTIN_JEV=1`).
+    /// Production default is `false` (fail-closed when no head bundle is mounted).
+    pub allow_builtin_jev: bool,
 }
 
 impl ServeRuntimeOptions {
@@ -59,6 +64,13 @@ impl ServeRuntimeOptions {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns true if built-in calibrated dev JEV head fallback was explicitly opted in
+    /// (`--allow-builtin-jev` or `TV_ALLOW_BUILTIN_JEV=1`).
+    #[must_use]
+    pub fn effective_allow_builtin_jev(&self) -> bool {
+        self.allow_builtin_jev || env_truthy("TV_ALLOW_BUILTIN_JEV")
     }
 }
 

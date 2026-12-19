@@ -77,12 +77,25 @@ impl ServerState {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn try_new_state(
         model_id: String,
         model_path: Option<PathBuf>,
         backend: ServeBackend,
         receipt: ModelIdentityReceipt,
         pd: ext::PdRuntimeTracker,
+    ) -> CoreResult<Self> {
+        Self::try_new_state_with_jev(model_id, model_path, backend, receipt, pd, None, cfg!(test))
+    }
+
+    pub(crate) fn try_new_state_with_jev(
+        model_id: String,
+        model_path: Option<PathBuf>,
+        backend: ServeBackend,
+        receipt: ModelIdentityReceipt,
+        pd: ext::PdRuntimeTracker,
+        jev_head_path: Option<&std::path::Path>,
+        allow_builtin_jev: bool,
     ) -> CoreResult<Self> {
         let hotswap_supported = model_path
             .as_ref()
@@ -131,8 +144,10 @@ impl ServerState {
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
         let decisions =
-            super::serve_decisions_http::LiveDecisionRuntime::from_env_and_compose_checked(
+            super::serve_decisions_http::LiveDecisionRuntime::from_options_and_compose_checked(
                 &sem_for_compose,
+                jev_head_path,
+                allow_builtin_jev,
             )?;
         let compose_hotswap =
             super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);

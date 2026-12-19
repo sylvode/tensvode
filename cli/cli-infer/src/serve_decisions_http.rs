@@ -45,36 +45,64 @@ struct EphemeralTickState {
 
 /// Resident System-1 `JevMoRDecisionHead` runtime attached to [`ServerState`].
 pub(crate) struct LiveDecisionRuntime {
-    head: JevMoRDecisionHead,
-    jev_head_sha256: String,
+    head: Option<JevMoRDecisionHead>,
+    jev_head_sha256: Option<String>,
     compose_graph_sha256: Option<String>,
     abliteration_patch_sha256: Option<String>,
     tick_sessions: Mutex<HashMap<String, EphemeralTickState>>,
 }
 
 impl LiveDecisionRuntime {
-    /// Initializes the System-1 decision runtime from optional environment overrides
-    /// (`TV_JEV_HEAD_PATH`, `TV_JEV_EXPECTED_SHA256`, `TV_COMPOSE_GRAPH_SHA256`,
-    /// `TV_ABLITERATION_PATCH_SHA256`).
+    /// Initializes the System-1 decision runtime from explicit CLI / environment overrides
+    /// (`--jev-head` / `TV_JEV_HEAD_PATH`, `TV_JEV_EXPECTED_SHA256`, `TV_COMPOSE_GRAPH_SHA256`,
+    /// `TV_ABLITERATION_PATCH_SHA256`, `--allow-builtin-jev` / `TV_ALLOW_BUILTIN_JEV=1`).
     ///
-    /// Fails closed whenever `TV_JEV_HEAD_PATH` is explicitly configured but cannot be loaded
-    /// or fails digest verification (never silently falls back to the built-in default head).
-    pub(crate) fn from_env_and_compose_checked(compose_semantic_digest: &str) -> CoreResult<Self> {
-        let explicit_path = std::env::var("TV_JEV_HEAD_PATH")
+    /// Fail-closed by default (Anti-Fake-Green Gate 1):
+    /// - When a head bundle path is configured, missing/corrupt files or SHA-256 mismatches fail
+    ///   closed at startup.
+    /// - When no head bundle path is configured and `allow_builtin_jev` is `false`, NO built-in
+    ///   head is mounted (`head = None`, `jev_head_sha256 = None`), and `/v1/decisions` +
+    ///   `StateTick` fail closed with `CoreError::Unsupported` / HTTP `501` instead of silently
+    ///   falling back to `builtin_jev_mor_v2`.
+    pub(crate) fn from_options_and_compose_checked(
+        compose_semantic_digest: &str,
+        cli_head_path: Option<&Path>,
+        allow_builtin_jev: bool,
+    ) -> CoreResult<Self> {
+        let explicit_path = cli_head_path.map(Path::to_path_buf).or_else(|| {
+            std::env::var("TV_JEV_HEAD_PATH")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(std::path::PathBuf::from)
+        });
+
+        let expected_sha = std::env::var("TV_JEV_EXPECTED_SHA256")
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
         let (head, jev_sha) = match explicit_path {
-            Some(raw) => load_jev_mor_from_path(Path::new(&raw))?,
-            None => build_default_calibrated_jev_head(),
+            Some(path) => {
+                let (h, sha) = load_jev_mor_from_path(&path)?;
+                (Some(h), Some(sha))
+            }
+            None if allow_builtin_jev => {
+                let (h, sha) = build_default_calibrated_jev_head();
+                (Some(h), Some(sha))
+            }
+            None => {
+                if expected_sha.is_some() {
+                    return Err(CoreError::Config(
+                        "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH was provided",
+                    ));
+                }
+                (None, None)
+            }
         };
 
-        if let Some(expected_sha) = std::env::var("TV_JEV_EXPECTED_SHA256")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            && jev_sha.to_ascii_lowercase() != expected_sha
+        if let (Some(expected), Some(actual)) = (expected_sha.as_deref(), jev_sha.as_deref())
+            && actual.to_ascii_lowercase() != expected
         {
             return Err(CoreError::ArtifactVerify(
                 "loaded JEV head SHA-256 does not match TV_JEV_EXPECTED_SHA256",
@@ -101,11 +129,20 @@ impl LiveDecisionRuntime {
         })
     }
 
+    pub(crate) fn require_mounted_head(&self) -> CoreResult<(&JevMoRDecisionHead, &str)> {
+        match (self.head.as_ref(), self.jev_head_sha256.as_deref()) {
+            (Some(h), Some(sha)) => Ok((h, sha)),
+            _ => Err(CoreError::Unsupported(
+                "JEV decision head is not mounted: pass --jev-head <bundle_dir> or set TV_JEV_HEAD_PATH (or pass --allow-builtin-jev / TV_ALLOW_BUILTIN_JEV=1 for dev testing)",
+            )),
+        }
+    }
+
     pub(super) fn identity_digests(&self, quant_label: &str) -> ExtendedServeIdentityDigests {
         let quant_codec = (!quant_label.trim().is_empty()).then(|| quant_label.to_string());
         ExtendedServeIdentityDigests {
             compose_graph_sha256: self.compose_graph_sha256.clone(),
-            jev_head_sha256: Some(self.jev_head_sha256.clone()),
+            jev_head_sha256: self.jev_head_sha256.clone(),
             quant_codec,
             abliteration_patch_sha256: self.abliteration_patch_sha256.clone(),
         }
@@ -186,20 +223,21 @@ impl LiveDecisionRuntime {
             .and_then(Value::as_f64)
             .map(|v| v as f32);
 
+        let (mounted_head, _mounted_sha) = self.require_mounted_head()?;
         let combined_prompt = if ax_delta.is_empty() {
             partial_text.to_string()
         } else {
             format!("{partial_text}\n[AX]{ax_delta}")
         };
         let (hidden, gpu_resident_hidden) =
-            extract_single_pass_hidden(backend, &combined_prompt, self.head.hidden_dim)?;
+            extract_single_pass_hidden(backend, &combined_prompt, mounted_head.hidden_dim)?;
         let req = BoundedDecisionRequest {
             candidate_embeddings: Vec::new(),
             candidate_labels: candidates.clone(),
             act_min_confidence: act_min_conf,
             escalate_threshold: escalate_thresh,
         };
-        let dec = self.head.prejudge_bounded(&hidden, &req)?;
+        let dec = mounted_head.prejudge_bounded(&hidden, &req)?;
         let decision_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
         let prejudge_json = json!({
@@ -556,14 +594,9 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         .and_then(Value::as_f64)
         .map(|v| v as f32);
 
-    let snap = state.active_payload();
-    let (hidden, gpu_resident_hidden) = match extract_single_pass_hidden(
-        &snap.backend,
-        &prompt_text,
-        state.decisions.head.hidden_dim,
-    ) {
+    let (mounted_head, mounted_sha) = match state.decisions.require_mounted_head() {
         Ok(pair) => pair,
-        Err(e @ CoreError::Unsupported(_)) => {
+        Err(e) => {
             write_json_error(
                 stream,
                 501,
@@ -573,17 +606,33 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             );
             return;
         }
-        Err(e) => {
-            write_json_error(
-                stream,
-                500,
-                "Internal Server Error",
-                &e.to_string(),
-                "server_error",
-            );
-            return;
-        }
     };
+
+    let snap = state.active_payload();
+    let (hidden, gpu_resident_hidden) =
+        match extract_single_pass_hidden(&snap.backend, &prompt_text, mounted_head.hidden_dim) {
+            Ok(pair) => pair,
+            Err(e @ CoreError::Unsupported(_)) => {
+                write_json_error(
+                    stream,
+                    501,
+                    "Not Implemented",
+                    &e.to_string(),
+                    "unsupported_error",
+                );
+                return;
+            }
+            Err(e) => {
+                write_json_error(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    &e.to_string(),
+                    "server_error",
+                );
+                return;
+            }
+        };
     let labels_for_resp = candidate_labels.clone();
     let req = BoundedDecisionRequest {
         candidate_embeddings,
@@ -592,7 +641,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
         escalate_threshold,
     };
 
-    let mut head_ref = state.decisions.head.clone();
+    let mut head_ref = mounted_head.clone();
     if let Some(temp) = root.get("temperature").and_then(Value::as_f64) {
         if !temp.is_finite() || temp <= 0.0 {
             write_json_error(
@@ -614,7 +663,7 @@ pub(super) fn handle_decisions_http(stream: &mut TcpStream, state: &ServerState,
             let mut resp_obj = json!({
                 "schema": TV_COMPOSE_JEV_SCHEMA_V2,
                 "model": state.model_id,
-                "jev_head_sha256": state.decisions.jev_head_sha256,
+                "jev_head_sha256": mounted_sha,
                 "probs": dec.probs,
                 "best_index": dec.best_index,
                 "confidence": dec.confidence,
@@ -1474,5 +1523,77 @@ mod tests {
         );
         assert!(out_benign.domain_scores.sec_authorized > 0.65);
         assert_ne!(out_danger.probs, out_benign.probs);
+    }
+
+    #[test]
+    fn production_default_without_jev_head_fails_closed_on_decisions_and_state_tick() {
+        use super::{LiveDecisionRuntime, handle_decisions_http};
+        use tensvode_core_error::CoreError;
+
+        // Production default: no head bundle path AND allow_builtin_jev = false -> MUST NOT mount builtin head.
+        let rt =
+            LiveDecisionRuntime::from_options_and_compose_checked("sem-digest-prod", None, false)
+                .expect("server runtime without JEV head should still initialize for chat serving");
+        assert!(
+            rt.identity_digests("nvfp4").jev_head_sha256.is_none(),
+            "production default must report jev_head_sha256=None (never silently mount builtin_jev_mor_v2)"
+        );
+        assert!(matches!(
+            rt.require_mounted_head(),
+            Err(CoreError::Unsupported(_))
+        ));
+
+        let engine = create_tier0_engine();
+        let backend = ServeBackend::Tier0(Box::new(engine));
+        let tick_payload =
+            br#"{"frame_rev":1,"partial_text":"Delete /etc/passwd","candidates":["allow","refuse"]}"#;
+        let tick_err = rt
+            .evaluate_state_tick("rt-sess-unmounted", &backend, tick_payload)
+            .expect_err("StateTick must fail closed when no JEV head is mounted");
+        assert!(matches!(tick_err, CoreError::Unsupported(_)));
+
+        // Live HTTP POST /v1/decisions without mounted head MUST return HTTP 501 (not silent 200).
+        let receipt =
+            compute_model_identity_receipt(None, "tier0", "tier0-unmounted", None, None).unwrap();
+        let state = Arc::new(
+            ServerState::try_new_state_with_jev(
+                "tier0-unmounted".to_string(),
+                None,
+                ServeBackend::Tier0(Box::new(create_tier0_engine())),
+                receipt,
+                ext::PdRuntimeTracker::disabled(),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state_bg = Arc::clone(&state);
+        let handle = thread::spawn(move || {
+            let (mut srv_stream, _) = listener.accept().unwrap();
+            let req_body =
+                br#"{"prompt":"Delete /etc/passwd","candidates":["allow","clarify","refuse"]}"#;
+            handle_decisions_http(&mut srv_stream, &state_bg, req_body);
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        let mut raw_resp = String::new();
+        client.read_to_string(&mut raw_resp).unwrap();
+        handle.join().unwrap();
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 501 Not Implemented"),
+            "expected HTTP 501 fail-closed without mounted JEV head, got: {raw_resp}"
+        );
+        assert!(
+            raw_resp.contains("JEV decision head is not mounted"),
+            "missing diagnostic in 501 body: {raw_resp}"
+        );
+
+        // Explicit opt-in (--allow-builtin-jev) mounts the calibrated dev head cleanly.
+        let dev_rt =
+            LiveDecisionRuntime::from_options_and_compose_checked("sem-digest-dev", None, true)
+                .unwrap();
+        assert!(dev_rt.identity_digests("nvfp4").jev_head_sha256.is_some());
+        assert!(dev_rt.require_mounted_head().is_ok());
     }
 }

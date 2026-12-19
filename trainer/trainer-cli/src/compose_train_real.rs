@@ -506,6 +506,114 @@ pub fn train_jev_mor_v2_head_from_opt(
     Ok((head, loss_start, loss_end, eval_acc))
 }
 
+/// Real group-disjoint validation metrics for a trained [`JevMoRDecisionHead`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JevValidationMetrics {
+    /// Mean ranking cross-entropy loss across the disjoint validation split (finite, non-null).
+    pub val_loss: f32,
+    /// Top-1 accuracy across the disjoint validation split (`0.0..=1.0`).
+    pub val_accuracy: f32,
+    /// Number of disjoint validation examples evaluated (`>= 1`).
+    pub val_count: usize,
+}
+
+/// Evaluates a trained [`JevMoRDecisionHead`] strictly on a non-empty, group-disjoint validation
+/// split, computing true mean ranking cross-entropy loss (`val_loss`) and top-1 accuracy.
+///
+/// Fails closed if `val_rows` is empty, if any `val` row shares an `episode_id` or `step_id` with
+/// `train_rows` (F02 anti-leakage guard), or if the resulting loss is non-finite.
+pub fn evaluate_jev_mor_v2_validation(
+    head: &JevMoRDecisionHead,
+    train_rows: &[&ExtractedFeatureRow],
+    val_rows: &[&ExtractedFeatureRow],
+) -> CoreResult<JevValidationMetrics> {
+    use std::collections::HashSet;
+
+    if val_rows.is_empty() {
+        return Err(CoreError::Config(
+            "Stage 2b validation split is empty: cannot compute real group-disjoint jev_val_loss",
+        ));
+    }
+    let train_episodes: HashSet<&str> = train_rows.iter().map(|r| r.episode_id.as_str()).collect();
+    let train_steps: HashSet<&str> = train_rows.iter().map(|r| r.step_id.as_str()).collect();
+    for row in val_rows {
+        if train_episodes.contains(row.episode_id.as_str())
+            || train_steps.contains(row.step_id.as_str())
+        {
+            return Err(CoreError::Config(
+                "Stage 2b F02 leakage detected: validation row shares episode_id or step_id with train split",
+            ));
+        }
+    }
+
+    let action_dim = head.action_dim;
+    let cand_basis: Vec<Vec<f32>> = (0..action_dim)
+        .map(|i| {
+            let mut v = vec![0.0_f32; action_dim];
+            v[i] = 1.0;
+            v
+        })
+        .collect();
+
+    let mut total_loss = 0.0_f32;
+    let mut correct = 0_usize;
+    for row in val_rows {
+        let row_cands = if row.candidate_actions.len() == row.candidate_count
+            && !row.candidate_actions.is_empty()
+        {
+            row.candidate_actions
+                .iter()
+                .map(|lbl| deterministic_action_embedding(lbl, action_dim))
+                .collect()
+        } else {
+            cand_basis[..row.candidate_count].to_vec()
+        };
+        let (raw, _dom) = head.score_candidates_raw(&row.hidden, &row_cands)?;
+        let (loss, _grad) = ranking_loss_and_grad(raw.as_slice(), row.chosen_index)?;
+        if !loss.is_finite() {
+            return Err(CoreError::NumericalFault(
+                "non-finite ranking loss on Stage 2b validation row",
+            ));
+        }
+        total_loss += loss;
+
+        let req = if row.candidate_actions.len() == row.candidate_count
+            && !row.candidate_actions.is_empty()
+        {
+            BoundedDecisionRequest {
+                candidate_embeddings: Vec::new(),
+                candidate_labels: row.candidate_actions.clone(),
+                act_min_confidence: Some(0.35),
+                escalate_threshold: Some(0.5),
+            }
+        } else {
+            BoundedDecisionRequest {
+                candidate_embeddings: cand_basis[..row.candidate_count].to_vec(),
+                candidate_labels: Vec::new(),
+                act_min_confidence: Some(0.35),
+                escalate_threshold: Some(0.5),
+            }
+        };
+        let dec = head.prejudge_bounded(&row.hidden, &req)?;
+        if dec.best_index == row.chosen_index {
+            correct += 1;
+        }
+    }
+
+    let n = val_rows.len() as f32;
+    let val_loss = total_loss / n;
+    if !val_loss.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "Stage 2b aggregated jev_val_loss is non-finite",
+        ));
+    }
+    Ok(JevValidationMetrics {
+        val_loss,
+        val_accuracy: (correct as f32) / n,
+        val_count: val_rows.len(),
+    })
+}
+
 /// Stage 2b: Trains an in-loop [`ZeroInitGatedWritebackModule`] (`pass=1 -> pass=2`) with
 /// real analytical gradients over the 16D `JevMoRDecisionHead` signal vector.
 ///

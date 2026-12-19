@@ -1231,12 +1231,14 @@ pub fn run_cli_serve_with_runtime(
     }
 
     let pd = ext::PdRuntimeTracker::from_options(&opts.pd)?;
-    let state = Arc::new(ServerState::try_new_state(
+    let state = Arc::new(ServerState::try_new_state_with_jev(
         model_id,
         model_dir.map(Path::to_path_buf),
         backend,
         receipt,
         pd,
+        opts.jev_head_path.as_deref(),
+        opts.effective_allow_builtin_jev(),
     )?);
     state
         .realtime

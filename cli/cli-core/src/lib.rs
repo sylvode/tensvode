@@ -70,6 +70,8 @@ struct SubcommandOptions {
     kv_cache_dir: Option<PathBuf>,
     kv_cache_max_mib: Option<usize>,
     realtime: RealtimeServeConfig,
+    jev_head_path: Option<PathBuf>,
+    allow_builtin_jev: bool,
     positionals: Vec<String>,
 }
 
@@ -246,6 +248,34 @@ fn parse_subcommand_options(raw_args: &[String]) -> CoreResult<SubcommandOptions
         }
         if arg == "--require-real-model" {
             opts.require_real_model = true;
+            i += 1;
+            continue;
+        }
+        if arg == "--jev-head" {
+            let val = raw_args
+                .get(i + 1)
+                .ok_or(CoreError::Config("expected path after --jev-head"))?;
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --jev-head",
+                ));
+            }
+            opts.jev_head_path = Some(PathBuf::from(val.trim()));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--jev-head=") {
+            if val.trim().is_empty() {
+                return Err(CoreError::Config(
+                    "expected non-empty path after --jev-head=",
+                ));
+            }
+            opts.jev_head_path = Some(PathBuf::from(val.trim()));
+            i += 1;
+            continue;
+        }
+        if arg == "--allow-builtin-jev" {
+            opts.allow_builtin_jev = true;
             i += 1;
             continue;
         }
@@ -1052,6 +1082,8 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
                 kv_cache_dir: opts.kv_cache_dir,
                 kv_cache_max_mib: opts.kv_cache_max_mib,
                 realtime: opts.realtime,
+                jev_head_path: opts.jev_head_path,
+                allow_builtin_jev: opts.allow_builtin_jev,
             };
             run_cli_serve_with_runtime(opts.model_dir.as_deref(), host, port, runtime_opts)
         }
@@ -1061,7 +1093,7 @@ pub fn execute_tv_cli(args: &[String]) -> CoreResult<String> {
         "--help" | "-h" | "help" => Ok(concat!(
             "tv (Tensvode ",
             env!("CARGO_PKG_VERSION"),
-            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose | quant [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
+            ") -- subcommands: infer | chat | serve | connect | probe | pull | list | rm | classify | redact | embed | rerank | model | inspect | bench | component | compose | quant [--model <hf-dir>] [--alias <name>] [--url <addr>] [--adapter <lora-dir>] [--jev-head <dir>] [--allow-builtin-jev] [--require-real-model] [--run-id <id>] [--image <path>] [--mmproj <gguf>] [--draft-model <dflash2-dir>] [--host <addr>] [--port <port>] [--access local|lan] [--api-key <key>] [--cors-origin <origin>] [--kv-cache-dir <dir>] [--kv-cache-max-mib <mib>] [--pd-role prefill|decode] [--pd-listen <addr>] [--pd-peer <addr>]"
         )
         .to_string()),
         _ => Err(CoreError::Config("unknown tv subcommand; run `tv --help`")),
