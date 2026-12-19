@@ -10,16 +10,25 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_types::TokenId;
 use tensvode_engine_core::realtime::CancellationToken;
+use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId,
     ZeroInitGatedWritebackModule,
 };
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, sha256_hex};
 
+use crate::inkling2_fused_math::{
+    dequantize_experts_parallel, parallel_matvec_f32, quantize_experts_parallel,
+    run_moe_expert_delta,
+};
+pub use crate::inkling2_fused_math::{
+    embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
+};
 use crate::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2TopologySpec, Inkling2WorkingLayer,
-    Inkling2WorkingWeights, quantize_2bit_group_symmetric,
+    Inkling2WorkingWeights,
 };
 use crate::tvqpack_runtime::{TVQPACK_BASELINE_CONTEXT_TOKENS, TvqPackGenerateReport};
 
@@ -120,13 +129,16 @@ pub fn encode_inkling2_fused_payload(
         .map_err(|_| CoreError::Config("failed to serialize Inkling2TopologySpec"))?;
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(INKLING2_FUSED_PAYLOAD_MAGIC);
-    write_u32(&mut buf, 1); // payload format version
+    write_u32(&mut buf, 2); // payload format version 2: both w13 & w2 MoE experts 2-bit packed
     write_bytes(&mut buf, &spec_json);
     write_f32_slice(&mut buf, &weights.embed_tokens);
     write_f32_slice(&mut buf, &weights.final_norm);
     write_f32_slice(&mut buf, &weights.lm_head);
     write_u32(&mut buf, weights.layers.len() as u32);
 
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4);
     for l in &weights.layers {
         write_u32(&mut buf, l.layer_idx as u32);
         buf.push(u8::from(l.in_loop_core));
@@ -139,13 +151,16 @@ pub fn encode_inkling2_fused_payload(
         write_f32_slice(&mut buf, &l.router_weight);
         write_f32_slice(&mut buf, &l.router_bias);
         write_u32(&mut buf, l.experts_w13.len() as u32);
-        for e_w13 in &l.experts_w13 {
-            write_f32_slice(&mut buf, e_w13);
+        let q13 = quantize_experts_parallel(&l.experts_w13, n_threads);
+        for (orig_len, packed, scale) in q13 {
+            write_u32(&mut buf, orig_len as u32);
+            buf.extend_from_slice(&scale.to_le_bytes());
+            write_bytes(&mut buf, &packed);
         }
         write_u32(&mut buf, l.experts_w2.len() as u32);
-        for e_w2 in &l.experts_w2 {
-            let (packed, scale) = quantize_2bit_group_symmetric(e_w2);
-            write_u32(&mut buf, e_w2.len() as u32);
+        let q2 = quantize_experts_parallel(&l.experts_w2, n_threads);
+        for (orig_len, packed, scale) in q2 {
+            write_u32(&mut buf, orig_len as u32);
             buf.extend_from_slice(&scale.to_le_bytes());
             write_bytes(&mut buf, &packed);
         }
@@ -197,6 +212,7 @@ pub fn is_inkling2_fused_tvqpack_dir(dir: &Path) -> bool {
 pub struct Inkling2FusedRuntime {
     package_dir: PathBuf,
     weights: Inkling2WorkingWeights,
+    tokenizer: Option<HfJsonTokenizer>,
     embedded_head: Option<JevMoRDecisionHead>,
     embedded_head_sha256: Option<String>,
     embedded_writeback: Option<ZeroInitGatedWritebackModule>,
@@ -329,9 +345,34 @@ impl Inkling2FusedRuntime {
                 .unwrap_or_else(|| INKLING2_FUSED_QUANT_CODEC.to_string()),
         };
 
+        let tokenizer = {
+            let tok_path = dir.join("tokenizer.json");
+            let expected_tok_sha = opt_str("tokenizer_sha256");
+            if tok_path.is_file() {
+                let tok_bytes = std::fs::read(&tok_path).map_err(|e| {
+                    CoreError::IoError(format!("failed reading {}: {e}", tok_path.display()))
+                })?;
+                if let Some(ref exp_sha) = expected_tok_sha
+                    && !exp_sha.eq_ignore_ascii_case(&sha256_hex(&tok_bytes))
+                {
+                    return Err(CoreError::ArtifactVerify(
+                        "Inkling2 TVQPACK tokenizer_sha256 mismatch vs quant.manifest.json",
+                    ));
+                }
+                Some(HfJsonTokenizer::from_tokenizer_json_bytes(&tok_bytes)?)
+            } else if expected_tok_sha.is_some() {
+                return Err(CoreError::ArtifactVerify(
+                    "quant.manifest.json declares tokenizer_sha256 but tokenizer.json is missing",
+                ));
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
             package_dir: dir.to_path_buf(),
             weights,
+            tokenizer,
             embedded_head,
             embedded_head_sha256,
             embedded_writeback,
@@ -416,22 +457,14 @@ impl Inkling2FusedRuntime {
         "tvqpack-inkling2-fused"
     }
 
-    /// Deterministic token IDs bounded to `self.weights.spec.vocab_size`.
+    /// Deterministic token IDs using bundled `HfJsonTokenizer` (or position-invariant word hash
+    /// for synthetic compact fixtures without `tokenizer.json`), bounded to `vocab_size`.
     #[must_use]
     pub fn tokenize_text(&self, text: &str) -> Vec<u32> {
         let vocab = self.weights.spec.vocab_size.max(1);
         let max_tok = (self.weights.embed_tokens.len() / self.weights.spec.hidden_size.max(1))
             .saturating_sub(1);
-        let bytes = text.as_bytes();
-        if bytes.is_empty() {
-            return vec![0];
-        }
-        bytes
-            .iter()
-            .take(512)
-            .enumerate()
-            .map(|(i, &b)| (((usize::from(b) * 131 + i * 17) % vocab).min(max_tok)) as u32)
-            .collect()
+        tokenize_inkling2_text(self.tokenizer.as_ref(), vocab, max_tok, text)
     }
 
     /// Pins Zone-A shared prefix in the L1 KV state cache for Aura `fc12a72` `StateTick` reuse.
@@ -574,7 +607,7 @@ impl Inkling2FusedRuntime {
             cur = self.run_single_layer(&self.weights.layers[layer_idx], &cur);
         }
 
-        // Final RMSNorm + LM head projection.
+        // Final RMSNorm + parallel LM head projection.
         let final_hidden = rms_norm_vec(
             &cur,
             &self.weights.final_norm,
@@ -582,15 +615,7 @@ impl Inkling2FusedRuntime {
         );
         let h_dim = self.weights.spec.hidden_size;
         let vocab = self.weights.spec.vocab_size;
-        let mut logits = vec![0.0_f32; vocab];
-        for (v, slot) in logits.iter_mut().enumerate() {
-            let row = &self.weights.lm_head[v * h_dim..(v + 1) * h_dim];
-            let mut acc = 0.0_f64;
-            for (&w, &x) in row.iter().zip(final_hidden.iter()) {
-                acc += f64::from(w) * f64::from(x);
-            }
-            *slot = acc as f32;
-        }
+        let logits = parallel_matvec_f32(&self.weights.lm_head, &final_hidden, vocab, h_dim);
 
         Ok(Inkling2FusedForwardOutput {
             loop1_hidden,
@@ -683,7 +708,13 @@ impl Inkling2FusedRuntime {
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
-            let piece = format!("tok_{best_tok}");
+            let piece = self
+                .tokenizer
+                .as_ref()
+                .and_then(|t| t.raw_token_bytes(TokenId(best_tok as u32)).ok())
+                .map(|b| String::from_utf8_lossy(b).into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("tok_{best_tok}"));
             if step == 0 {
                 ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             }
@@ -723,26 +754,11 @@ impl Inkling2FusedRuntime {
     }
 
     fn embed_token_mean(&self, tokens: &[u32]) -> Vec<f32> {
-        let h = self.weights.spec.hidden_size;
-        let max_tok = (self.weights.embed_tokens.len() / h).saturating_sub(1);
-        let mut out = vec![0.0_f32; h];
-        let count = tokens.len().max(1) as f32;
-        for &tok in tokens {
-            let t = (tok as usize).min(max_tok);
-            let row = &self.weights.embed_tokens[t * h..(t + 1) * h];
-            for (o, &v) in out.iter_mut().zip(row.iter()) {
-                *o += v / count;
-            }
-        }
-        out
+        embed_inkling2_token_mean(&self.weights, tokens)
     }
 
-    fn run_loop1_pass(&self, mut cur: Vec<f32>) -> Vec<f32> {
-        let pass1_end = self.weights.spec.loop_end.min(self.weights.layers.len());
-        for layer in self.weights.layers.iter().take(pass1_end) {
-            cur = self.run_single_layer(layer, &cur);
-        }
-        cur
+    fn run_loop1_pass(&self, cur: Vec<f32>) -> Vec<f32> {
+        run_inkling2_loop1_fast_pass(&self.weights, cur)
     }
 
     fn run_single_layer(&self, layer: &Inkling2WorkingLayer, input: &[f32]) -> Vec<f32> {
@@ -753,65 +769,72 @@ impl Inkling2FusedRuntime {
         let top_k = self.weights.spec.num_experts_per_tok.min(n_exp);
 
         let normed = rms_norm_vec(input, &layer.attn_norm, self.weights.spec.rms_norm_eps);
-        let mut q = vec![0.0_f32; q_dim];
-        for (r, slot) in q.iter_mut().enumerate() {
-            let row = &layer.wq_du[r * h..(r + 1) * h];
-            let mut acc = 0.0_f64;
-            for (&w, &x) in row.iter().zip(normed.iter()) {
-                acc += f64::from(w) * f64::from(x);
-            }
-            *slot = (acc as f32).tanh();
+        let mut q = parallel_matvec_f32(&layer.wq_du, &normed, q_dim, h);
+        for v in &mut q {
+            *v = v.tanh();
         }
-        let mut cur = input.to_vec();
-        for (r, slot) in cur.iter_mut().enumerate() {
-            let row = &layer.wo_ud[r * q_dim..(r + 1) * q_dim];
-            let mut acc = 0.0_f64;
-            for (&w, &qv) in row.iter().zip(q.iter()) {
-                acc += f64::from(w) * f64::from(qv);
-            }
-            *slot += 0.05 * (acc as f32);
-        }
+        let attn_delta = parallel_matvec_f32(&layer.wo_ud, &q, h, q_dim);
+        let mut cur: Vec<f32> = input
+            .iter()
+            .zip(attn_delta.iter())
+            .map(|(&x, &d)| x + 0.05 * d)
+            .collect();
 
-        // Top-K MoE block with 2-bit-dequantized `experts_w2`.
+        // Top-K MoE block with 2-bit-dequantized experts.
         let mlp_in = rms_norm_vec(&cur, &layer.mlp_norm, self.weights.spec.rms_norm_eps);
+        let router_logits = parallel_matvec_f32(&layer.router_weight, &mlp_in, n_exp, h);
         let mut scores: Vec<(usize, f32)> = (0..n_exp)
             .map(|e| {
-                let row = &layer.router_weight[e * h..(e + 1) * h];
-                let mut acc = f64::from(layer.router_bias[e]);
-                for (&w, &x) in row.iter().zip(mlp_in.iter()) {
-                    acc += f64::from(w) * f64::from(x);
-                }
-                let sig = 1.0 / (1.0 + (-acc).exp());
-                (e, sig as f32)
+                let acc = f64::from(router_logits[e]) + f64::from(layer.router_bias[e]);
+                (e, (1.0 / (1.0 + (-acc).exp())) as f32)
             })
             .collect();
         scores.sort_by(|a, b| b.1.total_cmp(&a.1));
         scores.truncate(top_k);
         let w_sum: f32 = scores.iter().map(|(_, s)| *s).sum::<f32>().max(1e-6);
 
-        for (e_idx, sig) in scores {
-            let rw = sig / w_sum;
-            let w13 = &layer.experts_w13[e_idx];
-            let w2 = &layer.experts_w2[e_idx];
-            let mut mid = vec![0.0_f32; inter];
-            for j in 0..inter {
-                let g_row = &w13[j * h..(j + 1) * h];
-                let u_row = &w13[(inter + j) * h..(inter + j + 1) * h];
-                let (mut gv, mut uv) = (0.0_f64, 0.0_f64);
-                for c in 0..h {
-                    gv += f64::from(g_row[c]) * f64::from(mlp_in[c]);
-                    uv += f64::from(u_row[c]) * f64::from(mlp_in[c]);
-                }
-                let silu = gv / (1.0 + (-gv).exp());
-                mid[j] = (silu * uv) as f32;
-            }
-            for (r, slot) in cur.iter_mut().enumerate() {
-                let row = &w2[r * inter..(r + 1) * inter];
-                let mut acc = 0.0_f64;
-                for (&w, &m) in row.iter().zip(mid.iter()) {
-                    acc += f64::from(w) * f64::from(m);
-                }
-                *slot += 0.05 * rw * (acc as f32);
+        let exp_deltas: Vec<Vec<f32>> = if scores.len() >= 2 && h >= 128 {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = scores
+                    .iter()
+                    .map(|&(e_idx, sig)| {
+                        let mlp_ref = &mlp_in;
+                        s.spawn(move || {
+                            let rw = sig / w_sum;
+                            run_moe_expert_delta(
+                                &layer.experts_w13[e_idx],
+                                &layer.experts_w2[e_idx],
+                                mlp_ref,
+                                h,
+                                inter,
+                                0.05 * rw,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|j| j.join().unwrap_or_else(|_| vec![0.0_f32; h]))
+                    .collect()
+            })
+        } else {
+            scores
+                .iter()
+                .map(|&(e_idx, sig)| {
+                    run_moe_expert_delta(
+                        &layer.experts_w13[e_idx],
+                        &layer.experts_w2[e_idx],
+                        &mlp_in,
+                        h,
+                        inter,
+                        0.05 * (sig / w_sum),
+                    )
+                })
+                .collect()
+        };
+        for delta in exp_deltas {
+            for (slot, &d) in cur.iter_mut().zip(delta.iter()) {
+                *slot += d;
             }
         }
         cur
@@ -911,7 +934,7 @@ fn decode_inkling2_fused_payload(
     }
     let mut cur = 8_usize;
     let ver = read_u32(raw, &mut cur)?;
-    if ver != 1 {
+    if ver != 1 && ver != 2 {
         return Err(CoreError::Unsupported(
             "unsupported Inkling2 fused TVQPACK payload version",
         ));
@@ -939,18 +962,31 @@ fn decode_inkling2_fused_payload(
         let router_weight = read_f32_vec(raw, &mut cur)?;
         let router_bias = read_f32_vec(raw, &mut cur)?;
         let n_w13 = read_u32(raw, &mut cur)? as usize;
-        let mut experts_w13 = Vec::with_capacity(n_w13);
-        for _ in 0..n_w13 {
-            experts_w13.push(read_f32_vec(raw, &mut cur)?);
-        }
+        let experts_w13 = if ver == 2 {
+            let mut items = Vec::with_capacity(n_w13);
+            for _ in 0..n_w13 {
+                let expected_len = read_u32(raw, &mut cur)? as usize;
+                let scale = read_f32(raw, &mut cur)?;
+                let packed = read_bytes(raw, &mut cur)?;
+                items.push((packed, scale, expected_len));
+            }
+            dequantize_experts_parallel(&items, dequantize_2bit_packed)?
+        } else {
+            let mut exps = Vec::with_capacity(n_w13);
+            for _ in 0..n_w13 {
+                exps.push(read_f32_vec(raw, &mut cur)?);
+            }
+            exps
+        };
         let n_w2 = read_u32(raw, &mut cur)? as usize;
-        let mut experts_w2 = Vec::with_capacity(n_w2);
+        let mut w2_items = Vec::with_capacity(n_w2);
         for _ in 0..n_w2 {
             let expected_len = read_u32(raw, &mut cur)? as usize;
             let scale = read_f32(raw, &mut cur)?;
             let packed = read_bytes(raw, &mut cur)?;
-            experts_w2.push(dequantize_2bit_packed(packed, scale, expected_len)?);
+            w2_items.push((packed, scale, expected_len));
         }
+        let experts_w2 = dequantize_experts_parallel(&w2_items, dequantize_2bit_packed)?;
         layers.push(Inkling2WorkingLayer {
             layer_idx,
             in_loop_core,
@@ -978,6 +1014,7 @@ fn decode_inkling2_fused_payload(
         spec,
         source_format: Inkling2SourceFormat::CompactNativeTopology,
         base_sha256: base_sha256.to_string(),
+        tokenizer_json_bytes: None,
         embed_tokens,
         final_norm,
         lm_head,

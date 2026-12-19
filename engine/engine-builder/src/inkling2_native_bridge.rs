@@ -279,6 +279,7 @@ pub struct Inkling2WorkingWeights {
     pub spec: Inkling2TopologySpec,
     pub source_format: Inkling2SourceFormat,
     pub base_sha256: String,
+    pub tokenizer_json_bytes: Option<Vec<u8>>,
     pub embed_tokens: Vec<f32>,
     pub final_norm: Vec<f32>,
     pub lm_head: Vec<f32>,
@@ -426,6 +427,7 @@ impl Inkling2WorkingWeights {
             spec,
             source_format: Inkling2SourceFormat::CompactNativeTopology,
             base_sha256,
+            tokenizer_json_bytes: None,
             embed_tokens,
             final_norm,
             lm_head,
@@ -569,10 +571,25 @@ impl Inkling2WorkingWeights {
             },
         };
 
+        let tokenizer_json_bytes = {
+            let tok_path = model_dir.join("tokenizer.json");
+            if tok_path.is_file() {
+                Some(std::fs::read(&tok_path).map_err(|e| {
+                    CoreError::IoError(format!(
+                        "failed to read Inkling-2 tokenizer.json in {}: {e}",
+                        model_dir.display()
+                    ))
+                })?)
+            } else {
+                None
+            }
+        };
+
         Ok(Self {
             spec,
             source_format: Inkling2SourceFormat::HfSafeTensors,
             base_sha256,
+            tokenizer_json_bytes,
             embed_tokens,
             final_norm,
             lm_head,
@@ -741,6 +758,7 @@ impl Inkling2WorkingWeights {
             spec,
             source_format: Inkling2SourceFormat::GgufDequantWorkingCopy,
             base_sha256: meta_digest,
+            tokenizer_json_bytes: None,
             embed_tokens,
             final_norm,
             lm_head,
@@ -1150,12 +1168,21 @@ impl Inkling2WorkingWeights {
         std::fs::write(out_dir.join("merkle.mrkl"), &merkle_json)
             .map_err(|e| CoreError::IoError(format!("failed writing merkle.mrkl: {e}")))?;
 
+        let tokenizer_sha256 = if let Some(tok_bytes) = self.tokenizer_json_bytes.as_deref() {
+            std::fs::write(out_dir.join("tokenizer.json"), tok_bytes)
+                .map_err(|e| CoreError::IoError(format!("failed writing tokenizer.json: {e}")))?;
+            Some(sha256_hex(tok_bytes))
+        } else {
+            None
+        };
+
         let gb = 1024.0_f64 * 1024.0 * 1024.0;
         let receipt_stub = serde_json::json!({
             "schema": crate::inkling2_fused_tvqpack::INKLING2_FUSED_TVQPACK_SCHEMA,
             "model_type": self.spec.model_type,
             "source_format": self.source_format,
             "base_sha256": self.base_sha256,
+            "tokenizer_sha256": tokenizer_sha256,
             "context_baseline_tokens": self.spec.context_baseline_tokens,
             "physical_layers": self.spec.num_hidden_layers,
             "effective_layers_3pass": self.spec.effective_layer_count(self.spec.num_passes),

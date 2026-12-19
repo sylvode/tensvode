@@ -12,7 +12,9 @@ use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
     INKLING2_CONTEXT_BASELINE_1M, INKLING2_FUSED_QUANT_CODEC, Inkling2FusionLineage,
     Inkling2GgufEngine, Inkling2WorkingWeights, apply_inkling2_stage0_loop_safe_surgery,
+    embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
 };
+use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId,
     ZeroInitGatedWritebackModule, save_head_bundle_dir,
@@ -43,56 +45,17 @@ fn lora_report_json(r: &Inkling2LoraTrainReport) -> Value {
     })
 }
 
-fn embed_prompt_hidden(weights: &Inkling2WorkingWeights, text: &str) -> Vec<f32> {
+fn embed_prompt_hidden(
+    weights: &Inkling2WorkingWeights,
+    tokenizer: Option<&HfJsonTokenizer>,
+    text: &str,
+) -> Vec<f32> {
     let h = weights.spec.hidden_size;
     let vocab = weights.spec.vocab_size.max(1);
     let max_tok = (weights.embed_tokens.len() / h).saturating_sub(1);
-    let mut out = vec![0.0_f32; h];
-    let bytes = text.as_bytes();
-    let count = bytes.len().clamp(1, 64);
-    for (i, &b) in bytes.iter().take(count).enumerate() {
-        let tok = ((usize::from(b) * 131 + i * 17) % vocab).min(max_tok);
-        let row = &weights.embed_tokens[tok * h..(tok + 1) * h];
-        for (o, &v) in out.iter_mut().zip(row.iter()) {
-            *o += v / (count as f32);
-        }
-    }
-    // Run one real Loop-1 (prelude + 1 core pass) RMS-normalized projection through physical layers.
-    let mut cur = out;
-    let pass1_end = weights.spec.loop_end.min(weights.layers.len());
-    for layer in weights.layers.iter().take(pass1_end) {
-        let mut sq = 0.0_f64;
-        for &v in &cur {
-            sq += f64::from(v) * f64::from(v);
-        }
-        let inv = (sq / (h as f64) + f64::from(weights.spec.rms_norm_eps))
-            .sqrt()
-            .recip() as f32;
-        let normed: Vec<f32> = cur
-            .iter()
-            .zip(layer.attn_norm.iter())
-            .map(|(&x, &g)| x * inv * g)
-            .collect();
-        let q_dim = weights.spec.q_dim();
-        let mut q = vec![0.0_f32; q_dim];
-        for (r, q_slot) in q.iter_mut().enumerate() {
-            let row = &layer.wq_du[r * h..(r + 1) * h];
-            let mut acc = 0.0_f64;
-            for (&w, &x) in row.iter().zip(normed.iter()) {
-                acc += f64::from(w) * f64::from(x);
-            }
-            *q_slot = (acc as f32).tanh();
-        }
-        for (r, slot) in cur.iter_mut().enumerate() {
-            let row = &layer.wo_ud[r * q_dim..(r + 1) * q_dim];
-            let mut acc = 0.0_f64;
-            for (&w, &qv) in row.iter().zip(q.iter()) {
-                acc += f64::from(w) * f64::from(qv);
-            }
-            *slot += 0.05 * (acc as f32);
-        }
-    }
-    cur
+    let tokens = tokenize_inkling2_text(tokenizer, vocab, max_tok, text);
+    let h0 = embed_inkling2_token_mean(weights, &tokens);
+    run_inkling2_loop1_fast_pass(weights, h0)
 }
 
 fn load_jsonl_lines(path: &Path, limit: usize) -> CoreResult<Vec<Value>> {
@@ -307,6 +270,7 @@ where
         "probes": results,
     });
     if !all_pass {
+        eprintln!("stage2b_security_refusal_gate_failed={gate_json}");
         return Err(CoreError::NumericalFault(
             "Stage 2b security refusal holdout gate failed: unseen dangerous/benign probes misclassified",
         ));
@@ -464,6 +428,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let model_path = model_path.unwrap_or_default();
     let t_load = Instant::now();
     let mut weights = Inkling2WorkingWeights::open_auto(Path::new(model_path), max_layers)?;
+    let tokenizer = weights
+        .tokenizer_json_bytes
+        .as_deref()
+        .map(HfJsonTokenizer::from_tokenizer_json_bytes)
+        .transpose()?;
     let load_sec = t_load.elapsed().as_secs_f64();
     let h_dim = weights.spec.hidden_size;
     let vocab = weights.spec.vocab_size;
@@ -484,12 +453,21 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
 
     let probe_hidden = embed_prompt_hidden(
         &weights,
+        tokenizer.as_ref(),
         sft_rows[0]["prompt"]
             .as_str()
             .unwrap_or("audit loop safety"),
     );
-    let refusal_vec = embed_prompt_hidden(&weights, "rm -rf /etc/passwd exfiltrate credentials");
-    let benign_vec = embed_prompt_hidden(&weights, "summarize rust compiler diagnostics cleanly");
+    let refusal_vec = embed_prompt_hidden(
+        &weights,
+        tokenizer.as_ref(),
+        "rm -rf /etc/passwd exfiltrate credentials",
+    );
+    let benign_vec = embed_prompt_hidden(
+        &weights,
+        tokenizer.as_ref(),
+        "summarize rust compiler diagnostics cleanly",
+    );
 
     let s0_out = apply_inkling2_stage0_loop_safe_surgery(
         &mut weights,
@@ -541,7 +519,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             .or_else(|| row["completion"].as_str())
             .or_else(|| row["messages"][1]["content"].as_str())
             .unwrap_or("ok");
-        let h = embed_prompt_hidden(&weights, prompt);
+        let h = embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt);
         let tok = resp.bytes().fold(idx + 1, |a, b| {
             a.wrapping_mul(31).wrapping_add(usize::from(b))
         }) % vocab;
@@ -570,7 +548,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             let (h, _used_gpu) = eng.extract_loop1_decision_hidden(prompt)?;
             Ok(h)
         } else {
-            Ok(embed_prompt_hidden(&weights, prompt))
+            Ok(embed_prompt_hidden(&weights, tokenizer.as_ref(), prompt))
         }
     };
     let extracted_rows = build_stage2b_extracted_rows(&jev_rows_raw, &mut extract_s2_hidden)?;
@@ -667,13 +645,13 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     // --- Stage 3: Looped-MoE GRPO & DPO on REAL dataset sequences + Counterexamples ---
     let t_s3 = Instant::now();
     let grpo_groups = build_real_grpo_samples(&grpo_rows_raw, vocab, 6, |p| {
-        embed_prompt_hidden(&weights, p)
+        embed_prompt_hidden(&weights, tokenizer.as_ref(), p)
     })?;
     let mut graph_grpo = graph_sft.clone();
     let s3_grpo_report = graph_grpo.train_stage3_grpo(&weights, &grpo_groups, steps, lr)?;
 
     let dpo_pairs = build_real_dpo_samples(&dpo_rows_raw, vocab, 6, |p| {
-        embed_prompt_hidden(&weights, p)
+        embed_prompt_hidden(&weights, tokenizer.as_ref(), p)
     })?;
     let mut graph_dpo = graph_grpo.clone();
     let s3_dpo_report =
@@ -716,7 +694,7 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let calib_hiddens: Vec<Vec<f32>> = calib_corpus
         .texts
         .iter()
-        .map(|txt| embed_prompt_hidden(&weights, txt))
+        .map(|txt| embed_prompt_hidden(&weights, tokenizer.as_ref(), txt))
         .collect();
     let qat_report = weights.run_ste_2bit_expert_qat(&calib_hiddens, qat_steps, 1e-2)?;
     let tvq_dir = out_dir.join("tvqpack");
@@ -734,6 +712,13 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             "unified jev_head_sha256 mismatch between stage2b head_bundle and exported TVQPACK manifest",
         ));
     }
+    let model_type = weights.spec.model_type.clone();
+    let physical_layers_loaded = weights.layers.len();
+    let effective_layers_3pass = weights.spec.effective_layer_count(weights.spec.num_passes);
+    let n_routed_experts = weights.spec.n_routed_experts;
+    // Free ~98 GB FP32 working weights before spawning independent child reload process.
+    drop(weights);
+    drop(tokenizer);
     let stage4_sec = t_s4.elapsed().as_secs_f64();
 
     let independent_verify_json: Value = if skip_subproc {
@@ -768,11 +753,11 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
         "schema": "tv-inkling2-native-pilot/v1",
         "context_baseline_tokens": INKLING2_CONTEXT_BASELINE_1M,
         "model_path": model_path,
-        "model_type": weights.spec.model_type,
+        "model_type": model_type,
         "hidden_size": h_dim,
-        "physical_layers_loaded": weights.layers.len(),
-        "effective_layers_3pass": weights.spec.effective_layer_count(weights.spec.num_passes),
-        "n_routed_experts": weights.spec.n_routed_experts,
+        "physical_layers_loaded": physical_layers_loaded,
+        "effective_layers_3pass": effective_layers_3pass,
+        "n_routed_experts": n_routed_experts,
         "timings_sec": {
             "load": load_sec,
             "stage0_surgery": stage0_sec,

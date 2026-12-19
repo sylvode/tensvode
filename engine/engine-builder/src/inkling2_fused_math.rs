@@ -1,0 +1,288 @@
+//! Shared tokenization, parallel SIMD-friendly Loop-1 / MoE math kernels, and parallel 2-bit
+//! expert packing/unpacking shared identically between Stage 0..4 training (`tv-train`) and
+//! Stage 5 fused standalone `TVQPACK` serving (`tv serve`).
+
+use tensvode_core_error::CoreResult;
+use tensvode_core_traits::Tokenizer;
+use tensvode_loader_tokenizer::HfJsonTokenizer;
+
+use crate::inkling2_native_bridge::{Inkling2WorkingWeights, quantize_2bit_group_symmetric};
+
+/// Tokenizes prompt text identically across Stage 0..4 training and Stage 5 `TVQPACK` serving.
+///
+/// Uses the bundled HuggingFace `HfJsonTokenizer` when available; falls back to position-invariant
+/// lowercase word/subword FNV-1a token IDs ONLY for synthetic compact test fixtures without a
+/// `tokenizer.json`.
+#[must_use]
+pub fn tokenize_inkling2_text(
+    tokenizer: Option<&HfJsonTokenizer>,
+    vocab_size: usize,
+    max_tok: usize,
+    text: &str,
+) -> Vec<u32> {
+    let vocab = vocab_size.max(1);
+    if let Some(hf) = tokenizer
+        && let Ok(enc) = hf.encode_bytes(text.as_bytes(), Some(text))
+        && !enc.tokens.is_empty()
+    {
+        return enc
+            .tokens
+            .into_iter()
+            .take(512)
+            .map(|tid| ((tid.0 as usize) % vocab).min(max_tok) as u32)
+            .collect();
+    }
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    let flush = |buf: &mut Vec<u8>, dst: &mut Vec<u32>| {
+        if buf.is_empty() {
+            return;
+        }
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in buf.iter() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+        dst.push(((h as usize) % vocab).min(max_tok) as u32);
+        buf.clear();
+    };
+    for &b in text.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80 {
+            cur.push(b.to_ascii_lowercase());
+        } else {
+            flush(&mut cur, &mut out);
+            if !b.is_ascii_whitespace() {
+                let mut sym = vec![b];
+                flush(&mut sym, &mut out);
+            }
+        }
+        if out.len() >= 512 {
+            break;
+        }
+    }
+    if out.len() < 512 {
+        flush(&mut cur, &mut out);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out
+}
+
+/// Computes the mean token embedding vector over `tokens` from `weights.embed_tokens`.
+#[must_use]
+pub fn embed_inkling2_token_mean(weights: &Inkling2WorkingWeights, tokens: &[u32]) -> Vec<f32> {
+    let h = weights.spec.hidden_size;
+    let max_tok = (weights.embed_tokens.len() / h).saturating_sub(1);
+    let mut out = vec![0.0_f32; h];
+    let inv = 1.0_f32 / (tokens.len().max(1) as f32);
+    for &tok in tokens {
+        let t = (tok as usize).min(max_tok);
+        let row = &weights.embed_tokens[t * h..(t + 1) * h];
+        for (o, &v) in out.iter_mut().zip(row.iter()) {
+            *o += v * inv;
+        }
+    }
+    out
+}
+
+#[inline]
+pub(crate) fn dot_f32_unrolled(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let mut s0 = 0.0_f32;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    let mut s3 = 0.0_f32;
+    let chunks = n / 4;
+    let base = chunks * 4;
+    for i in 0..chunks {
+        let k = i * 4;
+        s0 += a[k] * b[k];
+        s1 += a[k + 1] * b[k + 1];
+        s2 += a[k + 2] * b[k + 2];
+        s3 += a[k + 3] * b[k + 3];
+    }
+    let mut tail = (s0 + s1) + (s2 + s3);
+    for i in base..n {
+        tail += a[i] * b[i];
+    }
+    tail
+}
+
+/// Parallel row-major matrix-vector multiply `y[rows] = W[rows, cols] * x[cols]`.
+pub(crate) fn parallel_matvec_f32(w: &[f32], x: &[f32], rows: usize, cols: usize) -> Vec<f32> {
+    let mut out = vec![0.0_f32; rows];
+    if rows == 0 || cols == 0 {
+        return out;
+    }
+    if rows < 256 || cols < 128 {
+        for (r, slot) in out.iter_mut().enumerate() {
+            *slot = dot_f32_unrolled(&w[r * cols..(r + 1) * cols], x);
+        }
+        return out;
+    }
+    let n_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(rows);
+    let chunk = rows.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for (c_idx, out_chunk) in out.chunks_mut(chunk).enumerate() {
+            let start_row = c_idx * chunk;
+            let w_slice = &w[start_row * cols..(start_row + out_chunk.len()) * cols];
+            s.spawn(move || {
+                for (r, slot) in out_chunk.iter_mut().enumerate() {
+                    *slot = dot_f32_unrolled(&w_slice[r * cols..(r + 1) * cols], x);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Runs the canonical Loop-1 (prelude + 1 core pass, layers `0..loop_end`) RMS-normalized
+/// attention projection pass identically across Stage 0..4 training and Stage 5 `/v1/decisions`.
+#[must_use]
+pub fn run_inkling2_loop1_fast_pass(
+    weights: &Inkling2WorkingWeights,
+    mut cur: Vec<f32>,
+) -> Vec<f32> {
+    let h = weights.spec.hidden_size;
+    let q_dim = weights.spec.q_dim();
+    let pass1_end = weights.spec.loop_end.min(weights.layers.len());
+    let mut normed = vec![0.0_f32; h];
+    for layer in weights.layers.iter().take(pass1_end) {
+        let mut sq = 0.0_f64;
+        for &v in &cur {
+            sq += f64::from(v) * f64::from(v);
+        }
+        let inv = (sq / (h as f64) + f64::from(weights.spec.rms_norm_eps))
+            .sqrt()
+            .recip() as f32;
+        for ((dst, &x), &g) in normed
+            .iter_mut()
+            .zip(cur.iter())
+            .zip(layer.attn_norm.iter())
+        {
+            *dst = x * inv * g;
+        }
+        let mut q = parallel_matvec_f32(&layer.wq_du, &normed, q_dim, h);
+        for v in &mut q {
+            *v = v.tanh();
+        }
+        let delta = parallel_matvec_f32(&layer.wo_ud, &q, h, q_dim);
+        for (slot, &d) in cur.iter_mut().zip(delta.iter()) {
+            *slot += 0.05 * d;
+        }
+    }
+    cur
+}
+
+pub(crate) fn run_moe_expert_delta(
+    w13: &[f32],
+    w2: &[f32],
+    mlp_in: &[f32],
+    h: usize,
+    inter: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let mut mid = vec![0.0_f32; inter];
+    for j in 0..inter {
+        let gv = dot_f32_unrolled(&w13[j * h..(j + 1) * h], mlp_in);
+        let uv = dot_f32_unrolled(&w13[(inter + j) * h..(inter + j + 1) * h], mlp_in);
+        let silu = gv / (1.0 + (-gv).exp());
+        mid[j] = silu * uv;
+    }
+    let mut out = vec![0.0_f32; h];
+    for (r, slot) in out.iter_mut().enumerate() {
+        *slot = scale * dot_f32_unrolled(&w2[r * inter..(r + 1) * inter], &mid);
+    }
+    out
+}
+
+pub(crate) fn quantize_experts_parallel(
+    experts: &[Vec<f32>],
+    n_threads: usize,
+) -> Vec<(usize, Vec<u8>, f32)> {
+    if experts.len() < 8 {
+        return experts
+            .iter()
+            .map(|e| {
+                let (packed, scale) = quantize_2bit_group_symmetric(e);
+                (e.len(), packed, scale)
+            })
+            .collect();
+    }
+    let workers = n_threads.clamp(1, 16).min(experts.len());
+    let chunk = experts.len().div_ceil(workers);
+    let mut results = Vec::with_capacity(experts.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = experts
+            .chunks(chunk)
+            .map(|ch| {
+                s.spawn(move || {
+                    ch.iter()
+                        .map(|e| {
+                            let (packed, scale) = quantize_2bit_group_symmetric(e);
+                            (e.len(), packed, scale)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for h in handles {
+            if let Ok(mut part) = h.join() {
+                results.append(&mut part);
+            }
+        }
+    });
+    results
+}
+
+pub(crate) fn dequantize_experts_parallel(
+    items: &[(&[u8], f32, usize)],
+    dequant_fn: fn(&[u8], f32, usize) -> CoreResult<Vec<f32>>,
+) -> CoreResult<Vec<Vec<f32>>> {
+    if items.len() < 8 {
+        let mut out = Vec::with_capacity(items.len());
+        for &(packed, scale, len) in items {
+            out.push(dequant_fn(packed, scale, len)?);
+        }
+        return Ok(out);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .min(16)
+        .min(items.len());
+    let chunk = items.len().div_ceil(workers);
+    let parts: Vec<CoreResult<Vec<Vec<f32>>>> = std::thread::scope(|s| {
+        let handles: Vec<_> = items
+            .chunks(chunk)
+            .map(|ch| {
+                s.spawn(move || {
+                    let mut v = Vec::with_capacity(ch.len());
+                    for &(packed, scale, len) in ch {
+                        v.push(dequant_fn(packed, scale, len)?);
+                    }
+                    Ok(v)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join()
+                    .unwrap_or(Err(tensvode_core_error::CoreError::ArtifactCorrupted(
+                        "expert dequant worker panicked",
+                    )))
+            })
+            .collect()
+    });
+    let mut out = Vec::with_capacity(items.len());
+    for part in parts {
+        out.append(&mut part?);
+    }
+    Ok(out)
+}
