@@ -67,7 +67,7 @@ struct ExperimentSpec {
     policy: TunePolicy,
 }
 
-/// Cross-verifies a `quant/v1` [`QuantVerifyReceipt`] against U04 hardware-winner rules (`U04`).
+/// Cross-verifies a `quant/v1` [`QuantVerifyReceipt`] against hardware-winner evidence isolation rules.
 ///
 /// Explicitly matches `EvidenceLevel::HardwareMeasured` (never enum ordering!) and rejects
 /// `StaticGate` / zero `queue_completions` / simulated adapters.
@@ -114,7 +114,7 @@ pub fn cross_verify_quant_receipt_for_tune(receipt: &QuantVerifyReceipt) -> Core
     Ok(())
 }
 
-/// Strict router for `tv bench tune <plan|run|compare|verify|export|status>` (`U01`).
+/// Strict router for `tv bench tune <plan|run|compare|verify|export|status>`.
 ///
 /// Unknown subcommands or unknown flags always fail closed with `CoreError::Config` (never
 /// falling back to `run_cli_bench_smoke`).

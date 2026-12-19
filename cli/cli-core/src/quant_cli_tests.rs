@@ -943,5 +943,5 @@ fn t_q42_cli_neg() {
     let _ = fs::remove_dir_all(&base);
 }
 
-include!("quant_cli_audit19_tests.rs");
+include!("quant_cli_regression_tests.rs");
 include!("quant_cli_gate_tests.rs");

@@ -1104,7 +1104,7 @@ mod tests {
             "expected positive reloaded recovery gain: {rep:?}"
         );
 
-        // Audit-19 T02 negative control: verify ALL 5 layers are persisted inside `full_rec`,
+        // Multi-layer persistence negative control: verify ALL 5 layers are persisted inside `full_rec`,
         // and doubling the 4 intermediate layers (`o_proj`, `down_proj`) MUST change BOTH
         // `full_rec/multilayer_tensors.bin` AND `full_rec`'s sealed TVQPACK `root_digest`!
         let ml_bin_orig =

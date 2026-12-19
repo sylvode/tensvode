@@ -1,4 +1,4 @@
-//! Strict evidence domain isolation (`U04`) preventing replay/estimated/static/skipped/partial
+//! Strict evidence domain isolation preventing replay/estimated/static/skipped/partial
 //! measurements from ever masquerading as verified hardware winners.
 
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ pub struct ScopeVerdictFlags {
     pub blocked_reason: Option<String>,
 }
 
-/// Single candidate evidence envelope audited before any ranking or winner promotion (`U04`).
+/// Single candidate evidence envelope audited before any ranking or winner promotion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrialEvidenceRecord {
     pub candidate_id: String,
@@ -77,7 +77,7 @@ fn looks_like_simulated_device(name: &str) -> bool {
         || lower.contains("software")
 }
 
-/// Audits whether `record` is legally admissible as a real hardware-measured winner (`U04`).
+/// Audits whether `record` is legally admissible as a real hardware-measured winner.
 ///
 /// Rejects:
 /// - `TraceReplay`, `EstimatedExtrapolation`, or `UnitSynthetic` domains
@@ -155,7 +155,7 @@ pub fn validate_evidence_for_winner(record: &TrialEvidenceRecord) -> EvidenceAud
     }
 }
 
-/// Fail-closed gate requiring `record` to be admissible as a measured winner (`U04`).
+/// Fail-closed gate requiring `record` to be admissible as a measured winner.
 pub fn require_measured_winner_evidence(record: &TrialEvidenceRecord) -> CoreResult<()> {
     let audit = validate_evidence_for_winner(record);
     if !audit.eligible_as_measured_winner {

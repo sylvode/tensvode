@@ -267,7 +267,7 @@ fn t_q39_cli_neg() {
     );
     assert_eq!(timeout_err.cli_exit_code(), 61);
 
-    // 5. Audit-19 T01: Corrupt single .safetensors file MUST fail closed (no silent 4x4 fallback).
+    // 5. Corrupt single .safetensors file MUST fail closed (no silent 4x4 fallback).
     let corrupt_st = dir.join("corrupt.safetensors");
     fs::create_dir_all(&dir).unwrap();
     fs::write(&corrupt_st, b"not-a-valid-safetensors-file").unwrap();
@@ -287,7 +287,7 @@ fn t_q39_cli_neg() {
         Some(QuantErrorCode::UnknownFormat)
     );
 
-    // 6. Audit-19 T01: Omitting --base-model without explicit --demo-fixture MUST fail closed.
+    // 6. Omitting --base-model without explicit --demo-fixture MUST fail closed.
     let missing_base_err = execute_tv_train_args(&[
         "tv-train".into(),
         "quant-recover".into(),
@@ -300,7 +300,7 @@ fn t_q39_cli_neg() {
         "unexpected error: {missing_base_err}"
     );
 
-    // 7. Audit-19 T08: Out-of-range --bits 260 (previously truncated via `as u8` to 4) MUST fail.
+    // 7. Out-of-range --bits 260 (previously truncated via `as u8` to 4) MUST fail.
     let bad_bits_260 = execute_tv_train_args(&[
         "tv-train".into(),
         "quant-recover".into(),

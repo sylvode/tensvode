@@ -1180,7 +1180,7 @@ mod tests {
             assert_eq!(dec.best_index, row.chosen_index, "step={}", row.step_id);
         }
 
-        // Audit-19 T05: verify all 8 MoR experts broke symmetry (8 distinct weight slices),
+        // Symmetry-breaking check: verify all 8 MoR experts diverged (8 distinct weight slices),
         // router weights are non-uniform, expert ablation causes measurable delta, and HeadBundle
         // export/reload matches bit-for-bit.
         let stride = head.action_dim * head.hidden_dim;
