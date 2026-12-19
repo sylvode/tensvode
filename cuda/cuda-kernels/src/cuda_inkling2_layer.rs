@@ -4,7 +4,7 @@
 
 use super::{CudaInk2MoeQuantKind, CudaResidentInkling2Session, GpuInk2LoopLayer};
 use core::ffi::c_void;
-use tensvode_core_error::CoreResult;
+use tensvode_core_error::{CoreError, CoreResult};
 
 impl CudaResidentInkling2Session {
     #[allow(clippy::too_many_arguments)]
@@ -224,11 +224,7 @@ impl CudaResidentInkling2Session {
         }
 
         // K shortconv+clip+store, V shortconv+norm+store, Q/R clip+tau.
-        let kv_slot = if slot.is_swa {
-            pos % slot.capacity
-        } else {
-            pos
-        };
+        let kv_slot = pos % slot.capacity;
         let cache_len = (pos + 1).min(slot.capacity);
         let has_dyn = u32::from(!layer.is_swa);
         {
@@ -533,11 +529,14 @@ impl CudaResidentInkling2Session {
         // Fused Gate+Up + SITU activation.
         {
             let (gu_fn, gu_blks) = match layer.ffn_gate_up_kind {
-                CudaInk2MoeQuantKind::Nvfp4 | CudaInk2MoeQuantKind::Q80 => {
+                CudaInk2MoeQuantKind::Nvfp4 => {
                     (self.funcs.moe_gate_up_nvfp4, n_embd.div_ceil(64) as u32)
                 }
                 CudaInk2MoeQuantKind::Q5K => {
                     (self.funcs.moe_gate_up_q5_k, n_embd.div_ceil(256) as u32)
+                }
+                CudaInk2MoeQuantKind::Q80 => {
+                    (self.funcs.moe_gate_up_q8_0, n_embd.div_ceil(32) as u32)
                 }
             };
             let mut x = self.scratch.ffn_normed;
@@ -579,7 +578,7 @@ impl CudaResidentInkling2Session {
         // Fused MoE Down + post-FFN short-conv + residual -> scratch.cur.
         {
             let (dn_fn, dn_blks) = match layer.ffn_down_kind {
-                CudaInk2MoeQuantKind::Nvfp4 | CudaInk2MoeQuantKind::Q5K => (
+                CudaInk2MoeQuantKind::Nvfp4 => (
                     self.funcs.moe_down_post_nvfp4,
                     self.cfg.n_ff_exp.div_ceil(64) as u32,
                 ),
@@ -587,6 +586,11 @@ impl CudaResidentInkling2Session {
                     self.funcs.moe_down_post_q8_0,
                     self.cfg.n_ff_exp.div_ceil(32) as u32,
                 ),
+                CudaInk2MoeQuantKind::Q5K => {
+                    return Err(CoreError::Unsupported(
+                        "Q5_K ffn_down_exps is unsupported on CUDA Inkling2 resident engine",
+                    ));
+                }
             };
             let mut mh = self.scratch.moe_hidden;
             let mut sl = layer.ffn_down;

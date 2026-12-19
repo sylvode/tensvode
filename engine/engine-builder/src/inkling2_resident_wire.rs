@@ -1308,6 +1308,19 @@ impl ResidentInkling2Driver {
         Ok(out)
     }
 
+    pub(crate) fn step_loop1_hidden_for_prompt(&self, token_ids: &[u32]) -> CoreResult<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(CoreError::Config(
+                "step_loop1_hidden_for_prompt requires at least one token",
+            ));
+        }
+        if token_ids.len() > 1 {
+            self.prefill_tokens(&token_ids[..token_ids.len() - 1])?;
+        }
+        let last_tok = *token_ids.last().unwrap_or(&1);
+        self.step_loop1_hidden_no_lm_head(last_tok)
+    }
+
     pub(crate) fn set_pass1_to_pass2_writeback(
         &self,
         gate_scalar: f32,
@@ -1640,7 +1653,12 @@ impl ResidentInkling2Driver {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 
+    #[allow(dead_code)]
     pub(crate) fn step_loop1_hidden_no_lm_head(&self, _token_id: u32) -> CoreResult<Vec<f32>> {
+        Err(CoreError::Unsupported("resident Metal unavailable"))
+    }
+
+    pub(crate) fn step_loop1_hidden_for_prompt(&self, _token_ids: &[u32]) -> CoreResult<Vec<f32>> {
         Err(CoreError::Unsupported("resident Metal unavailable"))
     }
 

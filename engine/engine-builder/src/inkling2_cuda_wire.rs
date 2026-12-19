@@ -9,6 +9,7 @@ use tensvode_core_types::DeviceId;
 use tensvode_cuda_core::{
     CudaBackendHandle, CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload,
     CudaInkling2LayerUpload, CudaInkling2LoopLayerUpload, CudaResidentInkling2Session,
+    plan_cuda_inkling2_kv_budget,
 };
 use tensvode_loader_gguf::{
     GGML_TYPE_NVFP4, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, Inkling2LoopMetadata, ShardedGgufReader,
@@ -54,6 +55,39 @@ fn try_read_f32_vec(reader: &ShardedGgufReader, name: &str) -> CoreResult<Option
     Ok(Some(read_f32_vec(reader, name)?))
 }
 
+fn cuda_inkling2_gate_up_kind(ggml_type: u32) -> CoreResult<CudaInk2MoeQuantKind> {
+    match ggml_type {
+        GGML_TYPE_NVFP4 => Ok(CudaInk2MoeQuantKind::Nvfp4),
+        GGML_TYPE_Q5_K => Ok(CudaInk2MoeQuantKind::Q5K),
+        GGML_TYPE_Q8_0 => Ok(CudaInk2MoeQuantKind::Q80),
+        _ => Err(CoreError::Unsupported(
+            "CUDA Inkling2 FAIL-CLOSED: unsupported ffn_gate_up_exps ggml_type (supported: NVFP4, Q5_K, Q8_0)",
+        )),
+    }
+}
+
+fn cuda_inkling2_down_kind(ggml_type: u32) -> CoreResult<CudaInk2MoeQuantKind> {
+    match ggml_type {
+        GGML_TYPE_NVFP4 => Ok(CudaInk2MoeQuantKind::Nvfp4),
+        GGML_TYPE_Q8_0 => Ok(CudaInk2MoeQuantKind::Q80),
+        _ => Err(CoreError::Unsupported(
+            "CUDA Inkling2 FAIL-CLOSED: unsupported ffn_down_exps ggml_type (supported: NVFP4, Q8_0)",
+        )),
+    }
+}
+
+fn cuda_inkling2_require_q8_tensor(ggml_type: u32, tensor_desc: &'static str) -> CoreResult<()> {
+    if ggml_type != GGML_TYPE_Q8_0 {
+        eprintln!(
+            "[tv-cuda-inkling2] FAIL-CLOSED: {tensor_desc} has ggml_type={ggml_type}, expected Q8_0 ({GGML_TYPE_Q8_0})"
+        );
+        return Err(CoreError::Unsupported(
+            "CUDA Inkling2 FAIL-CLOSED: required Q8_0 tensor has unsupported ggml_type",
+        ));
+    }
+    Ok(())
+}
+
 impl CudaResidentInkling2Driver {
     pub(crate) fn try_open(
         _model_path: &Path,
@@ -75,8 +109,18 @@ impl CudaResidentInkling2Driver {
             return Ok(None);
         }
 
+        let require_cuda = matches!(
+            std::env::var("TV_REQUIRE_CUDA").unwrap_or_default().trim(),
+            "1" | "true"
+        );
         let handle = CudaBackendHandle::new_sm80();
         let Some((driver, primary_ctx)) = handle.live_driver_and_ctx() else {
+            if require_cuda {
+                return Err(CoreError::DeviceFault {
+                    device: DeviceId(0),
+                    reason: "TV_REQUIRE_CUDA=1 set but no live CUDA driver/device is available",
+                });
+            }
             return Ok(None);
         };
         let sm = handle.device_profile().sm;
@@ -89,45 +133,113 @@ impl CudaResidentInkling2Driver {
         let out_loc = reader
             .tensor_info("output.weight")
             .ok_or(CoreError::ArtifactCorrupted("missing output.weight"))?;
-        if emb_loc.ggml_type != GGML_TYPE_Q8_0 || out_loc.ggml_type != GGML_TYPE_Q8_0 {
-            return Ok(None);
-        }
+        // Fail closed once a live CUDA GPU is present instead of silently falling back to CPU.
+        cuda_inkling2_require_q8_tensor(emb_loc.ggml_type, "token_embd.weight")?;
+        cuda_inkling2_require_q8_tensor(out_loc.ggml_type, "output.weight")?;
 
-        // Validate per-layer expert formats before allocating VRAM.
+        let out_row_bytes = ggml_tensor_byte_len(GGML_TYPE_Q8_0, meta.embedding_length)?;
+        let keep_vocab = meta.vocab_size_unpadded.min(out_loc.dims[1]);
+        let mut estimated_model_bytes = emb_loc
+            .byte_len
+            .saturating_add(out_row_bytes.saturating_mul(keep_vocab));
+
+        // Validate every physical layer's tensor formats up front before allocating VRAM.
+        // Supports NVFP4 (blk.0..19) + Q8_0 (blk.20..23) in Jobaar/Unsloth Inkling-2-Mini GGUFs.
         for i in 0..meta.block_count {
+            for (suffix, desc) in [
+                ("attn_q.weight", "attn_q.weight"),
+                ("attn_k.weight", "attn_k.weight"),
+                ("attn_v.weight", "attn_v.weight"),
+                ("attn_output.weight", "attn_output.weight"),
+                ("attn_gate.weight", "attn_gate.weight"),
+                ("attn_rel.weight", "attn_rel.weight"),
+            ] {
+                let loc = reader
+                    .tensor_info(&format!("blk.{i}.{suffix}"))
+                    .ok_or(CoreError::ArtifactCorrupted("missing Inkling2 attn tensor"))?;
+                cuda_inkling2_require_q8_tensor(loc.ggml_type, desc)?;
+                estimated_model_bytes = estimated_model_bytes.saturating_add(loc.byte_len);
+            }
             let gu_loc = reader
                 .tensor_info(&format!("blk.{i}.ffn_gate_up_exps.weight"))
                 .ok_or(CoreError::ArtifactCorrupted("missing ffn_gate_up_exps"))?;
-            if !matches!(gu_loc.ggml_type, GGML_TYPE_NVFP4 | GGML_TYPE_Q5_K) {
-                return Ok(None);
+            if let Err(err) = cuda_inkling2_gate_up_kind(gu_loc.ggml_type) {
+                eprintln!(
+                    "[tv-cuda-inkling2] FAIL-CLOSED: blk.{i}.ffn_gate_up_exps.weight has unsupported ggml_type={}",
+                    gu_loc.ggml_type
+                );
+                return Err(err);
             }
+            estimated_model_bytes = estimated_model_bytes.saturating_add(gu_loc.byte_len);
             let dn_loc = reader
                 .tensor_info(&format!("blk.{i}.ffn_down_exps.weight"))
                 .ok_or(CoreError::ArtifactCorrupted("missing ffn_down_exps"))?;
-            if !matches!(dn_loc.ggml_type, GGML_TYPE_NVFP4 | GGML_TYPE_Q8_0) {
-                return Ok(None);
+            if let Err(err) = cuda_inkling2_down_kind(dn_loc.ggml_type) {
+                eprintln!(
+                    "[tv-cuda-inkling2] FAIL-CLOSED: blk.{i}.ffn_down_exps.weight has unsupported ggml_type={}",
+                    dn_loc.ggml_type
+                );
+                return Err(err);
             }
+            estimated_model_bytes = estimated_model_bytes.saturating_add(dn_loc.byte_len);
         }
 
-        // Default global KV budget adapts cleanly to 24-32 GB (8192) vs 80+ GB (32768).
-        let default_seq = if total_vram >= 64 * 1024 * 1024 * 1024 {
-            32_768
-        } else {
-            8_192
-        };
-        let max_seq_len = std::env::var("TV_INKLING2_MAX_SEQ_LEN")
+        // 1M (`1,048,576`) context baseline by default, with VRAM-bounded global KV planning.
+        let logical_max_seq_len = std::env::var("TV_INKLING2_MAX_SEQ_LEN")
             .ok()
             .or_else(|| std::env::var("TV_MAX_SEQ_LEN").ok())
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&v| v >= 256)
-            .unwrap_or(default_seq);
+            .unwrap_or(1_048_576);
+        let explicit_vram_kv_cap = std::env::var("TV_INKLING2_KV_VRAM_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&v| v >= 256);
+        let allow_windowed_kv = matches!(
+            std::env::var("TV_INKLING2_ALLOW_WINDOWED_KV")
+                .unwrap_or_default()
+                .trim(),
+            "1" | "true"
+        );
+
+        let n_head_kv = meta.head_count_kv.first().copied().unwrap_or(8);
+        let kv_dim = n_head_kv * meta.key_length;
+        let core_len = meta.loop_end.saturating_sub(meta.loop_start);
+        let n_slots = meta.block_count + meta.loop_count.saturating_sub(1).saturating_mul(core_len);
+        let mut n_global_slots = 0_usize;
+        let mut n_swa_slots = 0_usize;
+        for slot in 0..n_slots {
+            let ip = if slot < meta.block_count {
+                slot
+            } else {
+                meta.loop_start + (slot - meta.block_count) % core_len.max(1)
+            };
+            if meta.sliding_window_pattern.get(ip).copied().unwrap_or(true) {
+                n_swa_slots += 1;
+            } else {
+                n_global_slots += 1;
+            }
+        }
+        let swa_slot_bytes =
+            (meta.sliding_window + 128).saturating_mul(kv_dim.saturating_mul(4).saturating_add(4));
+        // Add SWA KV slots + ~512 MiB for dense norms/routers/loop controllers/scratch.
+        let estimated_model_and_swa = estimated_model_bytes
+            .saturating_add(n_swa_slots.saturating_mul(swa_slot_bytes))
+            .saturating_add(512 * 1024 * 1024);
+        let kv_plan = plan_cuda_inkling2_kv_budget(
+            total_vram,
+            estimated_model_and_swa,
+            n_global_slots,
+            kv_dim,
+            logical_max_seq_len,
+            explicit_vram_kv_cap,
+        )?;
+        let max_seq_len = kv_plan.logical_max_seq_len;
 
         let token_embd_q8 = reader.read_tensor_raw_bytes("token_embd.weight")?;
         let token_embd_norm = read_f32_vec(reader, "token_embd_norm.weight")?;
 
         let mut output_weight_q8 = reader.read_tensor_raw_bytes("output.weight")?;
-        let out_row_bytes = ggml_tensor_byte_len(GGML_TYPE_Q8_0, meta.embedding_length)?;
-        let keep_vocab = meta.vocab_size_unpadded.min(out_loc.dims[1]);
         output_weight_q8.truncate(out_row_bytes * keep_vocab);
 
         let output_norm = read_f32_vec(reader, "output_norm.weight")?;
@@ -191,6 +303,8 @@ impl CudaResidentInkling2Driver {
             shortconv_l_cache: meta.shortconv_l_cache,
             vocab_size_unpadded: keep_vocab,
             max_seq_len,
+            global_kv_vram_capacity: kv_plan.global_kv_vram_capacity,
+            allow_windowed_kv,
             rms_norm_eps: meta.rms_norm_eps,
             qk_clip: meta.qk_clip,
             rel_clip: meta.relative_clip,
@@ -223,20 +337,12 @@ impl CudaResidentInkling2Driver {
                 let gu_loc = reader
                     .tensor_info(&gu_name)
                     .ok_or(CoreError::ArtifactCorrupted("missing ffn_gate_up_exps"))?;
-                let gu_kind = match gu_loc.ggml_type {
-                    GGML_TYPE_NVFP4 => CudaInk2MoeQuantKind::Nvfp4,
-                    GGML_TYPE_Q5_K => CudaInk2MoeQuantKind::Q5K,
-                    _ => return Err(CoreError::Unsupported("unsupported Inkling2 gate_up quant")),
-                };
+                let gu_kind = cuda_inkling2_gate_up_kind(gu_loc.ggml_type)?;
                 let dn_name = format!("blk.{i}.ffn_down_exps.weight");
                 let dn_loc = reader
                     .tensor_info(&dn_name)
                     .ok_or(CoreError::ArtifactCorrupted("missing ffn_down_exps"))?;
-                let dn_kind = match dn_loc.ggml_type {
-                    GGML_TYPE_NVFP4 => CudaInk2MoeQuantKind::Nvfp4,
-                    GGML_TYPE_Q8_0 => CudaInk2MoeQuantKind::Q80,
-                    _ => return Err(CoreError::Unsupported("unsupported Inkling2 down quant")),
-                };
+                let dn_kind = cuda_inkling2_down_kind(dn_loc.ggml_type)?;
                 let ffn_gate_up_scales =
                     try_read_f32_vec(reader, &format!("blk.{i}.ffn_gate_up_exps.scale"))?
                         .unwrap_or_else(|| vec![1.0_f32; meta.expert_count]);
@@ -335,9 +441,11 @@ impl CudaResidentInkling2Driver {
         )?;
 
         eprintln!(
-            "[tv-cuda-inkling2] full GPU-resident MoE active: {} max_seq={} vram={:.2} GiB compiler={}",
+            "[tv-cuda-inkling2] full GPU-resident MoE active: {} logical_max_seq={} vram_kv_cap={} paged={} vram={:.2} GiB compiler={}",
             gpu_name,
             max_seq_len,
+            session.global_kv_vram_capacity(),
+            kv_plan.paged_boundary_active,
             session.allocated_vram_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             session.compiler_used(),
         );
@@ -518,6 +626,7 @@ impl CudaResidentInkling2Driver {
         Ok(out)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn step_loop1_hidden_no_lm_head(&self, token_id: u32) -> CoreResult<Vec<f32>> {
         let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
             device: DeviceId(0),
@@ -525,6 +634,17 @@ impl CudaResidentInkling2Driver {
         })?;
         guard.last_first_token = None;
         let hidden = guard.session.step_token_loop1_hidden_no_lm_head(token_id)?;
+        guard.cached_tokens.clear();
+        Ok(hidden)
+    }
+
+    pub(crate) fn step_loop1_hidden_for_prompt(&self, token_ids: &[u32]) -> CoreResult<Vec<f32>> {
+        let mut guard = self.inner.lock().map_err(|_| CoreError::DeviceFault {
+            device: DeviceId(0),
+            reason: "Inkling2 resident CUDA mutex poisoned",
+        })?;
+        guard.last_first_token = None;
+        let hidden = guard.session.step_loop1_hidden_for_prompt(token_ids)?;
         guard.cached_tokens.clear();
         Ok(hidden)
     }
@@ -585,5 +705,53 @@ impl CudaResidentInkling2Driver {
             hit_eos: false,
             next_anchor: next,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tensvode_loader_gguf::{GGML_TYPE_F32, GGML_TYPE_Q4_0};
+
+    #[test]
+    fn cuda_inkling2_accepts_nvfp4_and_q80_mixed_layers_and_fails_closed_on_unsupported() {
+        // Inkling-2-Mini NVFP4 GGUF: blk.0..19 are NVFP4, blk.20..23 are Q8_0 for both gate_up and down.
+        assert_eq!(
+            cuda_inkling2_gate_up_kind(GGML_TYPE_NVFP4).unwrap(),
+            CudaInk2MoeQuantKind::Nvfp4
+        );
+        assert_eq!(
+            cuda_inkling2_gate_up_kind(GGML_TYPE_Q5_K).unwrap(),
+            CudaInk2MoeQuantKind::Q5K
+        );
+        assert_eq!(
+            cuda_inkling2_gate_up_kind(GGML_TYPE_Q8_0).unwrap(),
+            CudaInk2MoeQuantKind::Q80
+        );
+        assert_eq!(
+            cuda_inkling2_down_kind(GGML_TYPE_NVFP4).unwrap(),
+            CudaInk2MoeQuantKind::Nvfp4
+        );
+        assert_eq!(
+            cuda_inkling2_down_kind(GGML_TYPE_Q8_0).unwrap(),
+            CudaInk2MoeQuantKind::Q80
+        );
+        cuda_inkling2_require_q8_tensor(GGML_TYPE_Q8_0, "token_embd.weight").unwrap();
+
+        // Negative controls: unsupported tensor types MUST return Err(Unsupported) (fail-closed),
+        // never silently downgrade to CPU.
+        assert!(matches!(
+            cuda_inkling2_gate_up_kind(GGML_TYPE_Q4_0),
+            Err(CoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            cuda_inkling2_down_kind(GGML_TYPE_Q5_K),
+            Err(CoreError::Unsupported(_))
+        ));
+        assert!(matches!(
+            cuda_inkling2_require_q8_tensor(GGML_TYPE_F32, "output.weight"),
+            Err(CoreError::Unsupported(_))
+        ));
     }
 }

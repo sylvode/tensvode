@@ -48,6 +48,17 @@ pub struct CudaInkling2Config {
     pub shortconv_l_cache: usize,
     pub vocab_size_unpadded: usize,
     pub max_seq_len: usize,
+    /// Physical VRAM token capacity allocated per global (full-attention) KV slot.
+    ///
+    /// When `0` or `>= max_seq_len`, the entire logical context (`max_seq_len`, baseline 1M) is
+    /// resident in VRAM. On smaller GPUs where weights + full 1M KV exceed VRAM, this holds the
+    /// exact page-aligned VRAM resident capacity (`<= max_seq_len`) while preserving the 1M
+    /// logical context contract.
+    pub global_kv_vram_capacity: usize,
+    /// When `false` (default, fail-closed), stepping beyond `global_kv_vram_capacity` on a
+    /// VRAM-bounded GPU returns `CoreError::ResourceExhausted` instead of silently overwriting
+    /// earlier global KV entries.
+    pub allow_windowed_kv: bool,
     pub rms_norm_eps: f32,
     pub qk_clip: f32,
     pub rel_clip: f32,
@@ -65,6 +76,115 @@ impl CudaInkling2Config {
         self.block_count
             + self.loop_count.saturating_sub(1) * self.loop_end.saturating_sub(self.loop_start)
     }
+
+    /// Effective physical VRAM capacity per global (non-SWA) KV slot.
+    #[must_use]
+    pub const fn effective_global_kv_vram_capacity(&self) -> usize {
+        let cap = if self.global_kv_vram_capacity == 0 {
+            self.max_seq_len
+        } else if self.global_kv_vram_capacity < self.max_seq_len {
+            self.global_kv_vram_capacity
+        } else {
+            self.max_seq_len
+        };
+        if cap < 64 { 64 } else { cap }
+    }
+}
+
+/// Deterministic VRAM-bounded global KV page budget for `CudaResidentInkling2Session`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CudaInkling2KvPlan {
+    /// Logical context baseline (default `1_048_576`).
+    pub logical_max_seq_len: usize,
+    /// Page-aligned on-GPU resident KV token capacity per global attention slot (`<= logical_max_seq_len`).
+    pub global_kv_vram_capacity: usize,
+    /// True when `global_kv_vram_capacity < logical_max_seq_len` (VRAM paging boundary active).
+    pub paged_boundary_active: bool,
+    /// Total VRAM bytes reserved for global KV caches (`K + V + pos`) across all global slots.
+    pub estimated_global_kv_bytes: usize,
+}
+
+/// Computes the exact VRAM-bounded global KV capacity for `Inkling-2` while preserving the
+/// `logical_max_seq_len` (1M baseline) contract and failing closed on insufficient VRAM.
+pub fn plan_cuda_inkling2_kv_budget(
+    total_vram_bytes: usize,
+    model_and_swa_bytes: usize,
+    n_global_slots: usize,
+    kv_dim: usize,
+    logical_max_seq_len: usize,
+    explicit_vram_kv_cap: Option<usize>,
+) -> CoreResult<CudaInkling2KvPlan> {
+    const PAGE_TOKENS: usize = 256;
+    const MIN_RESIDENT_TOKENS: usize = 256;
+    if logical_max_seq_len < MIN_RESIDENT_TOKENS {
+        return Err(CoreError::Config(
+            "logical_max_seq_len must be at least 256 tokens",
+        ));
+    }
+    if n_global_slots == 0 || kv_dim == 0 {
+        return Ok(CudaInkling2KvPlan {
+            logical_max_seq_len,
+            global_kv_vram_capacity: logical_max_seq_len,
+            paged_boundary_active: false,
+            estimated_global_kv_bytes: 0,
+        });
+    }
+    // Each global slot stores K (FP16 = 2B), V (FP16 = 2B), and PosCache (u32 = 4B) per token.
+    let per_slot_per_tok =
+        kv_dim
+            .checked_mul(4)
+            .and_then(|v| v.checked_add(4))
+            .ok_or(CoreError::InvalidLayout(
+                "Inkling2 KV per-token byte size overflow",
+            ))?;
+    let bytes_per_global_tok =
+        per_slot_per_tok
+            .checked_mul(n_global_slots)
+            .ok_or(CoreError::InvalidLayout(
+                "Inkling2 total KV per-token byte size overflow",
+            ))?;
+
+    // Reserve CUDA context/PTX/allocator headroom (~3 GiB on >=32 GiB GPUs, ~2 GiB on smaller).
+    let safety_reserve: usize = if total_vram_bytes >= 32 * 1024 * 1024 * 1024 {
+        3 * 1024 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024 * 1024
+    };
+    let required_base = model_and_swa_bytes.saturating_add(safety_reserve);
+    if total_vram_bytes <= required_base {
+        return Err(CoreError::ResourceExhausted(
+            "CUDA VRAM exhausted: Inkling2 resident weights + safety reserve exceed GPU VRAM",
+        ));
+    }
+    let available_for_global_kv = total_vram_bytes - required_base;
+    let max_fit_tokens =
+        (available_for_global_kv / bytes_per_global_tok) / PAGE_TOKENS * PAGE_TOKENS;
+    if max_fit_tokens < MIN_RESIDENT_TOKENS {
+        return Err(CoreError::ResourceExhausted(
+            "CUDA VRAM exhausted: fewer than 256 global KV tokens fit after Inkling2 weights",
+        ));
+    }
+
+    let desired = explicit_vram_kv_cap
+        .unwrap_or(logical_max_seq_len)
+        .min(logical_max_seq_len);
+    let global_kv_vram_capacity = desired.min(max_fit_tokens);
+    if global_kv_vram_capacity < MIN_RESIDENT_TOKENS {
+        return Err(CoreError::Config(
+            "explicit global_kv_vram_capacity must be at least 256 tokens",
+        ));
+    }
+    let estimated_global_kv_bytes = global_kv_vram_capacity
+        .checked_mul(bytes_per_global_tok)
+        .ok_or(CoreError::InvalidLayout(
+            "Inkling2 estimated global KV byte count overflow",
+        ))?;
+    Ok(CudaInkling2KvPlan {
+        logical_max_seq_len,
+        global_kv_vram_capacity,
+        paged_boundary_active: global_kv_vram_capacity < logical_max_seq_len,
+        estimated_global_kv_bytes,
+    })
 }
 
 /// Loop controller weights for one looped physical layer (`loop_start..loop_end`).
@@ -191,6 +311,7 @@ struct Ink2CudaFuncs {
     router_select_topk: usize,
     moe_gate_up_nvfp4: usize,
     moe_gate_up_q5_k: usize,
+    moe_gate_up_q8_0: usize,
     moe_down_post_nvfp4: usize,
     moe_down_post_q8_0: usize,
     lmhead_q8_argmax1: usize,
@@ -239,7 +360,6 @@ struct GpuInk2LoopLayer {
 }
 
 struct GpuInk2SlotState {
-    is_swa: bool,
     capacity: usize,
     k_cache: u64,
     v_cache: u64,
@@ -313,6 +433,7 @@ pub struct CudaResidentInkling2Session {
     slots: Vec<GpuInk2SlotState>,
     scratch: GpuInk2Scratch,
     seq_pos: usize,
+    high_water_seq_pos: usize,
     lm_stage1_groups: usize,
     pass1_wb_gate: f32,
 }
@@ -373,6 +494,7 @@ impl CudaResidentInkling2Session {
             router_select_topk: driver.get_function(module, b"tv_ink2_router_select_topk\0")?,
             moe_gate_up_nvfp4: driver.get_function(module, b"tv_ink2_moe_gate_up_situ_nvfp4\0")?,
             moe_gate_up_q5_k: driver.get_function(module, b"tv_ink2_moe_gate_up_situ_q5_k\0")?,
+            moe_gate_up_q8_0: driver.get_function(module, b"tv_ink2_moe_gate_up_situ_q8_0\0")?,
             moe_down_post_nvfp4: driver
                 .get_function(module, b"tv_ink2_moe_down_postconv_res_nvfp4\0")?,
             moe_down_post_q8_0: driver
@@ -536,7 +658,7 @@ impl CudaResidentInkling2Session {
             let cap = if is_swa {
                 cfg.sliding_window + 128
             } else {
-                cfg.max_seq_len.max(64)
+                cfg.effective_global_kv_vram_capacity()
             };
             let kv_bytes = cap * kv_dim * 2;
             let k_conv_bytes = kv_dim * hist_stride * 4;
@@ -544,7 +666,6 @@ impl CudaResidentInkling2Session {
             let attn_post_bytes = cfg.n_embd * hist_stride * 4;
             let ffn_post_bytes = cfg.n_embd * hist_stride * 4;
             slots.push(GpuInk2SlotState {
-                is_swa,
                 capacity: cap,
                 k_cache: alloc_zero(&mut allocations, &mut vram_bytes, kv_bytes)?,
                 v_cache: alloc_zero(&mut allocations, &mut vram_bytes, kv_bytes)?,
@@ -656,6 +777,7 @@ impl CudaResidentInkling2Session {
             slots,
             scratch,
             seq_pos: 0,
+            high_water_seq_pos: 0,
             lm_stage1_groups,
             pass1_wb_gate: 0.0,
         })
@@ -713,12 +835,41 @@ impl CudaResidentInkling2Session {
         self.cfg.max_seq_len
     }
 
+    #[must_use]
+    pub const fn global_kv_vram_capacity(&self) -> usize {
+        self.cfg.effective_global_kv_vram_capacity()
+    }
+
+    fn check_step_capacity(&self, add_tokens: usize) -> CoreResult<()> {
+        let next_len = self.seq_pos.saturating_add(add_tokens);
+        if next_len > self.cfg.max_seq_len {
+            return Err(CoreError::InvalidLayout(
+                "CudaResidentInkling2Session exceeded logical max_seq_len",
+            ));
+        }
+        let vram_cap = self.cfg.effective_global_kv_vram_capacity();
+        if !self.cfg.allow_windowed_kv && next_len > vram_cap {
+            return Err(CoreError::ResourceExhausted(
+                "CudaResidentInkling2Session reached VRAM global KV paging boundary (set TV_INKLING2_ALLOW_WINDOWED_KV=1 or use larger VRAM / host KV spill)",
+            ));
+        }
+        Ok(())
+    }
+
     /// Resets all 48 KV and causal short-conv states on GPU to position 0.
+    ///
+    /// Clears only the touched prefix `high_water_seq_pos.min(s.capacity)` of `pos_cache` (since
+    /// untouched positions remain `0xFFFFFFFF` from initial allocation), keeping 1M-context resets
+    /// under 10 microseconds for short prompts and `/v1/decisions` probes.
     pub fn reset_state(&mut self) -> CoreResult<()> {
         self.driver.set_current_context(self.primary_ctx)?;
+        let hw = self.high_water_seq_pos;
         for s in &self.slots {
-            self.driver
-                .memset_d8_async(s.pos_cache, 0xFF, s.capacity * 4, self.stream)?;
+            let clear_entries = hw.min(s.capacity);
+            if clear_entries > 0 {
+                self.driver
+                    .memset_d8_async(s.pos_cache, 0xFF, clear_entries * 4, self.stream)?;
+            }
             self.driver
                 .memset_d8_async(s.k_conv_hist, 0, s.k_conv_bytes, self.stream)?;
             self.driver
@@ -730,6 +881,7 @@ impl CudaResidentInkling2Session {
         }
         self.driver.synchronize_stream(self.stream)?;
         self.seq_pos = 0;
+        self.high_water_seq_pos = 0;
         Ok(())
     }
 
@@ -739,29 +891,23 @@ impl CudaResidentInkling2Session {
         if token_ids.is_empty() {
             return Ok(());
         }
-        if self.seq_pos + token_ids.len() > self.cfg.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentInkling2Session::prefill_tokens exceeds max_seq_len",
-            ));
-        }
+        self.check_step_capacity(token_ids.len())?;
         self.driver.set_current_context(self.primary_ctx)?;
         for &tok in token_ids {
             self.enqueue_full_step(tok, self.seq_pos, false, false)?;
             self.seq_pos += 1;
+            self.high_water_seq_pos = self.high_water_seq_pos.max(self.seq_pos);
         }
         self.driver.synchronize_stream(self.stream)
     }
 
     /// Runs all 48 effective layers + 200K LM head + 2-stage GPU Argmax with ONE single 4-byte sync.
     pub fn step_token_argmax(&mut self, token_id: u32) -> CoreResult<u32> {
-        if self.seq_pos >= self.cfg.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentInkling2Session exceeded max_seq_len",
-            ));
-        }
+        self.check_step_capacity(1)?;
         self.driver.set_current_context(self.primary_ctx)?;
         self.enqueue_full_step(token_id, self.seq_pos, true, false)?;
         self.seq_pos += 1;
+        self.high_water_seq_pos = self.high_water_seq_pos.max(self.seq_pos);
         let mut out = [0_u8; 4];
         self.driver
             .memcpy_dtoh_async(&mut out, self.scratch.out_token, self.stream)?;
@@ -771,14 +917,11 @@ impl CudaResidentInkling2Session {
 
     /// Runs all 48 effective layers + soft-capped Q8_0 LM head and returns full FP32 logits.
     pub fn step_token_logits(&mut self, token_id: u32) -> CoreResult<Vec<f32>> {
-        if self.seq_pos >= self.cfg.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentInkling2Session exceeded max_seq_len",
-            ));
-        }
+        self.check_step_capacity(1)?;
         self.driver.set_current_context(self.primary_ctx)?;
         self.enqueue_full_step(token_id, self.seq_pos, false, true)?;
         self.seq_pos += 1;
+        self.high_water_seq_pos = self.high_water_seq_pos.max(self.seq_pos);
         let mut out_bytes = vec![0_u8; self.cfg.vocab_size_unpadded * 4];
         self.driver
             .memcpy_dtoh_async(&mut out_bytes, self.scratch.logits_out, self.stream)?;
@@ -795,14 +938,11 @@ impl CudaResidentInkling2Session {
         &mut self,
         token_id: u32,
     ) -> CoreResult<(Vec<f32>, Vec<f32>)> {
-        if self.seq_pos >= self.cfg.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentInkling2Session exceeded max_seq_len",
-            ));
-        }
+        self.check_step_capacity(1)?;
         self.driver.set_current_context(self.primary_ctx)?;
         self.enqueue_full_step(token_id, self.seq_pos, false, true)?;
         self.seq_pos += 1;
+        self.high_water_seq_pos = self.high_water_seq_pos.max(self.seq_pos);
         let mut logits_bytes = vec![0_u8; self.cfg.vocab_size_unpadded * 4];
         let mut hidden_bytes = vec![0_u8; self.cfg.n_embd * 4];
         self.driver
@@ -821,17 +961,7 @@ impl CudaResidentInkling2Session {
         Ok((logits, hidden))
     }
 
-    /// Executes ONLY prelude + Loop-1 (`pass == 0`) on-device with zero pass-2/3 loops,
-    /// zero postlude, and zero 200K LM-head GEMV (`lm_head_gemv_calls == 0`), returning
-    /// the normalized Loop-1 hidden state (`n_embd` FP32 values) for `/v1/decisions`.
-    pub fn step_token_loop1_hidden_no_lm_head(&mut self, token_id: u32) -> CoreResult<Vec<f32>> {
-        if self.seq_pos >= self.cfg.max_seq_len {
-            return Err(CoreError::InvalidLayout(
-                "CudaResidentInkling2Session exceeded max_seq_len",
-            ));
-        }
-        self.driver.set_current_context(self.primary_ctx)?;
-        let pos = self.seq_pos;
+    fn enqueue_loop1_only_step(&self, token_id: u32, pos: usize) -> CoreResult<()> {
         let n_embd = self.cfg.n_embd;
         let start = self.cfg.loop_start;
         let end = self.cfg.loop_end;
@@ -877,6 +1007,32 @@ impl CudaResidentInkling2Session {
         for ip in start..end {
             self.enqueue_layer(ip, ip, pos, tau, &mut n_blocks, None, 0)?;
         }
+        Ok(())
+    }
+
+    /// Executes ONLY prelude + Loop-1 (`pass == 0`) on-device for a single token with zero
+    /// pass-2/3 loops, zero postlude, and zero 200K LM-head GEMV (`lm_head_gemv_calls == 0`),
+    /// returning the normalized Loop-1 hidden state (`n_embd` FP32 values).
+    pub fn step_token_loop1_hidden_no_lm_head(&mut self, token_id: u32) -> CoreResult<Vec<f32>> {
+        self.step_loop1_hidden_for_prompt(&[token_id])
+    }
+
+    /// Executes ONLY prelude + Loop-1 (`0..loop_end` = 18 layers, 2.7x faster than full 48-layer
+    /// prefill) across all `token_ids` on a single CUDA stream with ZERO intermediate host syncs
+    /// and ZERO LM-head GEMV calls, returning the final token's normalized Loop-1 hidden state.
+    pub fn step_loop1_hidden_for_prompt(&mut self, token_ids: &[u32]) -> CoreResult<Vec<f32>> {
+        if token_ids.is_empty() {
+            return Err(CoreError::Config(
+                "step_loop1_hidden_for_prompt requires at least one token",
+            ));
+        }
+        self.check_step_capacity(token_ids.len())?;
+        self.driver.set_current_context(self.primary_ctx)?;
+        for &tok in token_ids {
+            self.enqueue_loop1_only_step(tok, self.seq_pos)?;
+            self.seq_pos += 1;
+            self.high_water_seq_pos = self.high_water_seq_pos.max(self.seq_pos);
+        }
 
         self.enqueue_rmsnorm(
             self.scratch.cur,
@@ -885,9 +1041,8 @@ impl CudaResidentInkling2Session {
             0,
             self.cfg.rms_norm_eps,
         )?;
-        self.seq_pos += 1;
 
-        let mut hidden_bytes = vec![0_u8; n_embd * 4];
+        let mut hidden_bytes = vec![0_u8; self.cfg.n_embd * 4];
         self.driver
             .memcpy_dtoh_async(&mut hidden_bytes, self.scratch.ffn_normed, self.stream)?;
         self.driver.synchronize_stream(self.stream)?;
@@ -1434,6 +1589,7 @@ impl CudaResidentInkling2Session {
 mod cuda_inkling2_layer;
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1459,6 +1615,7 @@ mod tests {
             "tv_ink2_router_select_topk",
             "tv_ink2_moe_gate_up_situ_nvfp4",
             "tv_ink2_moe_gate_up_situ_q5_k",
+            "tv_ink2_moe_gate_up_situ_q8_0",
             "tv_ink2_moe_down_postconv_res_nvfp4",
             "tv_ink2_moe_down_postconv_res_q8_0",
             "tv_ink2_lmhead_q8_0_softcap_argmax1",
@@ -1470,5 +1627,32 @@ mod tests {
                 "missing Inkling2 CUDA kernel {sym}"
             );
         }
+    }
+
+    #[test]
+    fn plan_cuda_inkling2_kv_budget_1m_fits_h100_80gb_and_pages_on_48gb() {
+        const GIB: usize = 1024 * 1024 * 1024;
+        // Inkling-2-Mini NVFP4 GGUF: ~19.5 GiB weights + SWA, 8 global slots, kv_dim=1024.
+        let model_swa = 20 * GIB;
+        let h100 = plan_cuda_inkling2_kv_budget(80 * GIB, model_swa, 8, 1024, 1_048_576, None)
+            .expect("80 GiB H100 must fit full 1M context in VRAM");
+        assert_eq!(h100.logical_max_seq_len, 1_048_576);
+        assert_eq!(h100.global_kv_vram_capacity, 1_048_576);
+        assert!(!h100.paged_boundary_active);
+
+        // 48 GiB L40S: preserves 1M logical baseline while bounding VRAM KV cleanly below OOM.
+        let l40s = plan_cuda_inkling2_kv_budget(48 * GIB, model_swa, 8, 1024, 1_048_576, None)
+            .expect("48 GiB GPU must compute VRAM-bounded paged KV plan");
+        assert_eq!(l40s.logical_max_seq_len, 1_048_576);
+        assert!(l40s.paged_boundary_active);
+        assert!(l40s.global_kv_vram_capacity >= 512_000);
+        assert!(l40s.global_kv_vram_capacity < 1_048_576);
+        assert_eq!(l40s.global_kv_vram_capacity % 256, 0);
+        assert!(l40s.estimated_global_kv_bytes + model_swa + 3 * GIB <= 48 * GIB);
+
+        // Negative control: 16 GiB GPU cannot hold 20 GiB weights -> MUST fail closed!
+        let err = plan_cuda_inkling2_kv_budget(16 * GIB, model_swa, 8, 1024, 1_048_576, None)
+            .expect_err("insufficient VRAM must fail closed instead of silent fallback");
+        assert!(matches!(err, CoreError::ResourceExhausted(_)));
     }
 }

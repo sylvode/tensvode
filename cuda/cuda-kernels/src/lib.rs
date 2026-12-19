@@ -111,8 +111,9 @@ pub use cuda_gguf_kquant::{
 };
 pub use cuda_gguf_kquant_src::CUDA_GGUF_KQUANT_SOURCE;
 pub use cuda_inkling2::{
-    CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2LayerUpload,
-    CudaInkling2LoopLayerUpload, CudaResidentInkling2Session,
+    CudaInk2MoeQuantKind, CudaInkling2Config, CudaInkling2HeaderUpload, CudaInkling2KvPlan,
+    CudaInkling2LayerUpload, CudaInkling2LoopLayerUpload, CudaResidentInkling2Session,
+    plan_cuda_inkling2_kv_budget,
 };
 pub use cuda_inkling2_src::CUDA_INKLING2_RESIDENT_SOURCE;
 pub use cuda_quant_fa::{

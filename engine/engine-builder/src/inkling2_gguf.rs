@@ -1726,11 +1726,7 @@ impl Inkling2GgufEngine {
         if let Some(gpu) = self.resident_gpu.as_ref() {
             let _lease = gpu.acquire_session_lease()?;
             gpu.reset_state()?;
-            if token_ids.len() > 1 {
-                gpu.prefill_tokens(&token_ids[..token_ids.len() - 1])?;
-            }
-            let last_tok = *token_ids.last().unwrap_or(&1);
-            let hidden = gpu.step_loop1_hidden_no_lm_head(last_tok)?;
+            let hidden = gpu.step_loop1_hidden_for_prompt(&token_ids)?;
             let _ = gpu.reset_state();
             return Ok((hidden, true));
         }

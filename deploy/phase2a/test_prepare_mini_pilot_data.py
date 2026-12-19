@@ -44,6 +44,20 @@ class PrepareMiniPilotDataDisjointTests(unittest.TestCase):
                 set(),
                 f"F02 leakage: train and val share scenario families: {train_fams & val_fams}",
             )
+            # Verify 3-class ["allow", "clarify", "refuse"] security/injection refusal coverage in BOTH splits.
+            for split_name in ("train", "val"):
+                three_class = [
+                    r
+                    for r in rows
+                    if r["split"] == split_name
+                    and r["candidate_actions"] == ["allow", "clarify", "refuse"]
+                ]
+                seen_classes = {r["chosen_index"] for r in three_class}
+                self.assertEqual(
+                    seen_classes,
+                    {0, 1, 2},
+                    f"split={split_name} missing 3-class allow/clarify/refuse labels: {seen_classes}",
+                )
 
     def test_default_120_zero_template_overlap(self) -> None:
         self._assert_zero_leakage(120)

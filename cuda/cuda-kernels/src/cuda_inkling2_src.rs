@@ -1274,6 +1274,42 @@ extern "C" __global__ void tv_ink2_moe_gate_up_situ_q5_k(
     }
 }
 
+// 15b) Fused Q8_0 Gate+Up + SITU activation (Inkling-2 NVFP4 GGUF blk.20..23). Grid: (ceil(n_ff/2), top_k, 1), Block: (32, 2, 1).
+extern "C" __global__ void tv_ink2_moe_gate_up_situ_q8_0(
+    const float* __restrict__ X,
+    const uint8_t* __restrict__ Slab,
+    const float* __restrict__ ExpScales,
+    const uint32_t* __restrict__ ExpIds,
+    float* __restrict__ HiddenOut,
+    uint32_t in_dim,
+    uint32_t n_ff,
+    uint32_t blocks,
+    uint32_t top_k,
+    float situ_beta,
+    float situ_linear_beta)
+{
+    uint32_t lane = threadIdx.x;
+    uint32_t row = blockIdx.x * 2u + threadIdx.y;
+    uint32_t slot = blockIdx.y;
+    if (row >= n_ff || slot >= top_k) return;
+
+    uint32_t eid = ExpIds[slot];
+    uint64_t row_bytes = (uint64_t)blocks * 34ULL;
+    uint64_t exp_bytes = (uint64_t)(2u * n_ff) * row_bytes;
+    const uint8_t* base = Slab + (uint64_t)eid * exp_bytes;
+    float2 gu = ink2_q8_0_row_dot2(
+        X, base + (uint64_t)row * row_bytes, base + (uint64_t)(row + n_ff) * row_bytes,
+        blocks, in_dim, lane);
+    if (lane == 0u) {
+        float sc = ExpScales[eid];
+        float g = gu.x * sc;
+        float u = gu.y * sc;
+        float g_act = situ_beta * tanhf(g / situ_beta) * ink2_sigmoid(g);
+        float u_act = (situ_linear_beta > 0.0f) ? (situ_linear_beta * tanhf(u / situ_linear_beta)) : u;
+        HiddenOut[(uint64_t)slot * (uint64_t)n_ff + (uint64_t)row] = g_act * u_act;
+    }
+}
+
 // 16) Fused NVFP4 MoE Down weighted sum + post-FFN short-conv + residual add.
 extern "C" __global__ void tv_ink2_moe_down_postconv_res_nvfp4(
     const float* __restrict__ Hidden,
