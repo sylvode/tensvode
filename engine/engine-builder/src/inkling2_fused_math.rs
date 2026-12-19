@@ -179,28 +179,6 @@ pub fn run_inkling2_loop1_fast_pass(
     cur
 }
 
-pub(crate) fn run_moe_expert_delta(
-    w13: &[f32],
-    w2: &[f32],
-    mlp_in: &[f32],
-    h: usize,
-    inter: usize,
-    scale: f32,
-) -> Vec<f32> {
-    let mut mid = vec![0.0_f32; inter];
-    for j in 0..inter {
-        let gv = dot_f32_unrolled(&w13[j * h..(j + 1) * h], mlp_in);
-        let uv = dot_f32_unrolled(&w13[(inter + j) * h..(inter + j + 1) * h], mlp_in);
-        let silu = gv / (1.0 + (-gv).exp());
-        mid[j] = silu * uv;
-    }
-    let mut out = vec![0.0_f32; h];
-    for (r, slot) in out.iter_mut().enumerate() {
-        *slot = scale * dot_f32_unrolled(&w2[r * inter..(r + 1) * inter], &mid);
-    }
-    out
-}
-
 pub(crate) fn quantize_experts_parallel(
     experts: &[Vec<f32>],
     n_threads: usize,

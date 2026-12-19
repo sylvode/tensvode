@@ -10,19 +10,21 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 use tensvode_core_error::{CoreError, CoreResult};
+use tensvode_core_traits::Tokenizer;
 use tensvode_core_types::TokenId;
 use tensvode_engine_core::realtime::CancellationToken;
 use tensvode_loader_tokenizer::HfJsonTokenizer;
 use tensvode_model_head::{
-    BoundedDecisionRequest, JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId,
-    ZeroInitGatedWritebackModule,
+    BoundedDecisionRequest, JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule,
 };
 use tensvode_model_ir::{HeadBundle, HeadTensorEntry, sha256_hex};
 
-use crate::inkling2_fused_math::{
-    dequantize_experts_parallel, parallel_matvec_f32, quantize_experts_parallel,
-    run_moe_expert_delta,
+pub use crate::inkling2_fused_decode::{Inkling2CausalDecodeSession, Inkling2CausalStepOutput};
+use crate::inkling2_fused_decode::{
+    Inkling2CausalGlobalParams, Inkling2CausalLayerParams, decode_causal_global_params,
+    decode_causal_layer_params, encode_causal_global_params, encode_causal_layer_params,
 };
+use crate::inkling2_fused_math::{dequantize_experts_parallel, quantize_experts_parallel};
 pub use crate::inkling2_fused_math::{
     embed_inkling2_token_mean, run_inkling2_loop1_fast_pass, tokenize_inkling2_text,
 };
@@ -129,11 +131,12 @@ pub fn encode_inkling2_fused_payload(
         .map_err(|_| CoreError::Config("failed to serialize Inkling2TopologySpec"))?;
     let mut buf = Vec::with_capacity(64 * 1024);
     buf.extend_from_slice(INKLING2_FUSED_PAYLOAD_MAGIC);
-    write_u32(&mut buf, 2); // payload format version 2: both w13 & w2 MoE experts 2-bit packed
+    write_u32(&mut buf, 3); // payload format version 3: 2-bit w13/w2 experts + full causal AttnRes/SWA/ShortConv/VarLoop params
     write_bytes(&mut buf, &spec_json);
     write_f32_slice(&mut buf, &weights.embed_tokens);
     write_f32_slice(&mut buf, &weights.final_norm);
     write_f32_slice(&mut buf, &weights.lm_head);
+    encode_causal_global_params(&mut buf, &weights.causal_global);
     write_u32(&mut buf, weights.layers.len() as u32);
 
     let n_threads = std::thread::available_parallelism()
@@ -164,6 +167,7 @@ pub fn encode_inkling2_fused_payload(
             buf.extend_from_slice(&scale.to_le_bytes());
             write_bytes(&mut buf, &packed);
         }
+        encode_causal_layer_params(&mut buf, &l.causal);
     }
 
     let mut jev_head_sha256 = None;
@@ -565,99 +569,76 @@ impl Inkling2FusedRuntime {
         Ok((out.hidden, out.used_resident_gpu))
     }
 
-    /// Runs full fused Loop-1 -> JEV 16D decision -> pass=2 gated writeback -> Loop-2/3 -> LM head.
+    /// Creates a fresh 1M-context stateful causal autoregressive decode session
+    /// (GQA + SWA/Global 1M KV + ShortConv + AttnRes + VarLoop + 2-bit SITU MoE).
+    #[must_use]
+    pub fn start_causal_session(&self) -> Inkling2CausalDecodeSession {
+        Inkling2CausalDecodeSession::new(&self.weights)
+    }
+
+    /// Executes one stateful causal autoregressive token step on `session`.
+    pub fn step_causal_session(
+        &self,
+        session: &mut Inkling2CausalDecodeSession,
+        token_id: u32,
+        mode: Inkling2WritebackEvalMode,
+        compute_logits: bool,
+    ) -> CoreResult<Inkling2CausalStepOutput> {
+        session.step_token(
+            &self.weights,
+            token_id,
+            mode,
+            self.embedded_head.as_ref(),
+            self.embedded_writeback.as_ref(),
+            compute_logits,
+        )
+    }
+
+    /// Runs full causal autoregressive prefill over explicit token IDs with embedded JEV decision
+    /// and pass-aware `layer=17, pass=2` gated writeback.
+    pub fn forward_causal_tokens_with_mode(
+        &self,
+        tokens: &[u32],
+        mode: Inkling2WritebackEvalMode,
+    ) -> CoreResult<Inkling2FusedForwardOutput> {
+        let mut session = self.start_causal_session();
+        let fallback = [0_u32];
+        let seq = if tokens.is_empty() {
+            &fallback[..]
+        } else {
+            tokens
+        };
+        let last_idx = seq.len() - 1;
+        let mut last_out = None;
+        for (idx, &tok) in seq.iter().enumerate() {
+            let out = self.step_causal_session(&mut session, tok, mode, idx == last_idx)?;
+            if idx == last_idx {
+                last_out = Some(out);
+            }
+        }
+        let step = last_out.ok_or(CoreError::InvalidLayout(
+            "causal prefill produced no terminal step",
+        ))?;
+        Ok(Inkling2FusedForwardOutput {
+            loop1_hidden: step.loop1_hidden,
+            final_hidden: step.final_hidden,
+            logits: step.logits,
+            decision_16d: step.decision_16d,
+            writeback_applied: step.writeback_applied,
+            writeback_site: step.writeback_site,
+            writeback_gate_alpha: step.writeback_gate_alpha,
+        })
+    }
+
+    /// Runs full causal autoregressive prefill over `prompt` (GQA+SWA+ShortConv+AttnRes+VarLoop +
+    /// 2-bit SITU MoE + embedded JEV 16D decision + `layer=17, pass=2` gated writeback).
     pub fn forward_fused_logits_with_mode(
         &self,
         prompt: &str,
         mode: Inkling2WritebackEvalMode,
     ) -> CoreResult<Inkling2FusedForwardOutput> {
         let tokens = self.tokenize_text(prompt);
-        let h0 = self.embed_token_mean(&tokens);
-        let (loop1_hidden, _) = self.run_loop1_pass_with_device(h0)?;
-
-        // Compute 16D JEV decision signal from Loop-1 hidden state using embedded head.
-        let mut decision_16d = [0.0_f32; 16];
-        if let Some(base_head) = self.embedded_head.as_ref() {
-            let eval_head: JevMoRDecisionHead = match mode {
-                Inkling2WritebackEvalMode::PerturbedJevHead { delta } => {
-                    let mut h_clone = base_head.clone();
-                    for w in &mut h_clone.domain_weight {
-                        *w += delta;
-                    }
-                    for w in &mut h_clone.query_weight {
-                        *w += delta;
-                    }
-                    for w in &mut h_clone.expert_proj {
-                        *w += delta;
-                    }
-                    h_clone
-                }
-                _ => base_head.clone(),
-            };
-            decision_16d = build_jev_16d_signal(&eval_head, &loop1_hidden)?;
-        }
-
-        // Loop passes 2..=num_passes with pass-aware gated writeback at `(wb.site_id.layer, wb.site_id.pass)`.
-        let mut cur = loop1_hidden.clone();
-        let mut tracker = WritebackPassTracker::new();
-        let mut writeback_applied = false;
-        let mut effective_alpha = 0.0_f32;
-        let wb_site_opt = self.embedded_writeback.as_ref().map(|w| w.site_id.clone());
-
-        let loop_start = self.weights.spec.loop_start.min(self.weights.layers.len());
-        let loop_end = self.weights.spec.loop_end.min(self.weights.layers.len());
-        let total_passes = self.weights.spec.num_passes.max(2);
-
-        for pass_1based in 2..=total_passes {
-            for layer_idx in loop_start..loop_end {
-                cur = self.run_single_layer(&self.weights.layers[layer_idx], &cur);
-                if let Some(wb) = self.embedded_writeback.as_ref() {
-                    let actual_site = WritebackSiteId {
-                        layer: layer_idx,
-                        pass: pass_1based,
-                        site_name: "loop.pass_end".to_string(),
-                    };
-                    if actual_site == wb.site_id {
-                        let mut wb_exec = wb.clone();
-                        if matches!(mode, Inkling2WritebackEvalMode::AblateAlphaZero) {
-                            wb_exec.gate_alpha = 0.0;
-                        }
-                        effective_alpha = wb_exec.gate_alpha;
-                        if wb_exec.apply_in_loop(
-                            &mut cur,
-                            &decision_16d,
-                            &actual_site,
-                            &mut tracker,
-                        )? {
-                            writeback_applied = true;
-                        }
-                    }
-                }
-            }
-        }
-        for layer_idx in loop_end..self.weights.layers.len() {
-            cur = self.run_single_layer(&self.weights.layers[layer_idx], &cur);
-        }
-
-        // Final RMSNorm + parallel LM head projection.
-        let final_hidden = rms_norm_vec(
-            &cur,
-            &self.weights.final_norm,
-            self.weights.spec.rms_norm_eps,
-        );
-        let h_dim = self.weights.spec.hidden_size;
-        let vocab = self.weights.spec.vocab_size;
-        let logits = parallel_matvec_f32(&self.weights.lm_head, &final_hidden, vocab, h_dim);
-
-        Ok(Inkling2FusedForwardOutput {
-            loop1_hidden,
-            final_hidden,
-            logits,
-            decision_16d,
-            writeback_applied,
-            writeback_site: wb_site_opt,
-            writeback_gate_alpha: effective_alpha,
-        })
+        self.forward_causal_tokens_with_mode(&tokens, mode)
     }
 
     /// Executes the mandatory 3-way ablation harness comparing:
@@ -701,7 +682,8 @@ impl Inkling2FusedRuntime {
             .logits)
     }
 
-    /// Generates weight-dependent tokens through the fused Inkling-2 + embedded JEV + writeback graph.
+    /// Generates tokens autoregressively through the full causal `Inkling-2` graph
+    /// (GQA + SWA/1M KV + ShortConv + AttnRes + VarLoop + 2-bit SITU MoE + embedded JEV writeback).
     #[allow(clippy::type_complexity)]
     pub fn generate_tokens_streaming(
         &self,
@@ -721,25 +703,55 @@ impl Inkling2FusedRuntime {
         }
         let max_new = max_tokens.max(1);
         let t_start = Instant::now();
-        let prompt_tokens = self.tokenize_text(prompt).len().max(1);
-        let mut rolling = prompt.to_string();
+        let prompt_ids = self.tokenize_text(prompt);
+        let prompt_tokens = prompt_ids.len().max(1);
+
+        // 1. Causal prefill over prompt tokens with live 48-slot SWA/1M KV & ShortConv state.
+        let mut session = self.start_causal_session();
+        let last_prompt_idx = prompt_ids.len().saturating_sub(1);
+        let mut cur_logits = Vec::new();
+        for (idx, &tid) in prompt_ids.iter().enumerate() {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return Err(CoreError::Cancelled(
+                    "fused Inkling2 TVQPACK prefill cancelled",
+                ));
+            }
+            let out = self.step_causal_session(
+                &mut session,
+                tid,
+                Inkling2WritebackEvalMode::TrainedEmbedded,
+                idx == last_prompt_idx,
+            )?;
+            if idx == last_prompt_idx {
+                cur_logits = out.logits;
+            }
+        }
+
+        // 2. Stateful token-by-token autoregressive decode reusing KV + ShortConv cache.
+        let eos_id = self.tokenizer.as_ref().map(|t| t.eos_token().0 as usize);
+        let has_hf_tok = self.tokenizer.is_some();
         let mut pieces = Vec::with_capacity(max_new);
+        let mut generated_count = 0_usize;
+        let mut finish_reason: &'static str = "length";
         let mut ttft_ms = 0.0_f64;
 
         for step in 0..max_new {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
+                finish_reason = "cancelled";
                 break;
             }
-            let out = self.forward_fused_logits_with_mode(
-                &rolling,
-                Inkling2WritebackEvalMode::TrainedEmbedded,
-            )?;
-            let best_tok = out
-                .logits
+            let best_tok = cur_logits
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
                 .map_or(0, |(idx, _)| idx);
+            if step == 0 {
+                ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            }
+            if eos_id == Some(best_tok) && generated_count > 0 {
+                finish_reason = "stop";
+                break;
+            }
             let piece = self
                 .tokenizer
                 .as_ref()
@@ -747,35 +759,46 @@ impl Inkling2FusedRuntime {
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("tok_{best_tok}"));
-            if step == 0 {
-                ttft_ms = t_start.elapsed().as_secs_f64() * 1000.0;
-            }
             if let Some(cb) = on_delta.as_deref_mut() {
-                if step > 0 {
+                if !has_hf_tok && generated_count > 0 {
                     cb(" ")?;
                 }
                 cb(&piece)?;
             }
-            rolling.push(' ');
-            rolling.push_str(&piece);
             pieces.push(piece);
+            generated_count += 1;
+
+            if step + 1 < max_new {
+                let next = self.step_causal_session(
+                    &mut session,
+                    best_tok as u32,
+                    Inkling2WritebackEvalMode::TrainedEmbedded,
+                    true,
+                )?;
+                cur_logits = next.logits;
+            }
         }
 
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
         let decode_ms = (total_ms - ttft_ms).max(0.001);
-        let itl_ms = if pieces.len() > 1 {
-            decode_ms / ((pieces.len() - 1) as f64)
+        let itl_ms = if generated_count > 1 {
+            decode_ms / ((generated_count - 1) as f64)
         } else {
             0.0
         };
-        let decode_tok_s = (pieces.len() as f64) / (total_ms / 1000.0).max(1e-6);
+        let decode_tok_s = (generated_count as f64) / (total_ms / 1000.0).max(1e-6);
+        let text = if has_hf_tok {
+            pieces.concat()
+        } else {
+            pieces.join(" ")
+        };
 
         Ok(TvqPackGenerateReport {
-            text: pieces.join(" "),
+            text,
             prompt_tokens,
-            generated_token_count: pieces.len(),
+            generated_token_count: generated_count,
             restored_prefix: 0,
-            finish_reason: "length",
+            finish_reason,
             ttft_ms,
             itl_ms,
             decode_tok_s,
@@ -799,88 +822,12 @@ impl Inkling2FusedRuntime {
         }
         Ok((run_inkling2_loop1_fast_pass(&self.weights, cur), false))
     }
-
-    fn run_single_layer(&self, layer: &Inkling2WorkingLayer, input: &[f32]) -> Vec<f32> {
-        let h = self.weights.spec.hidden_size;
-        let q_dim = self.weights.spec.q_dim();
-        let inter = self.weights.spec.intermediate_size;
-        let n_exp = self.weights.spec.n_routed_experts;
-        let top_k = self.weights.spec.num_experts_per_tok.min(n_exp);
-
-        let normed = rms_norm_vec(input, &layer.attn_norm, self.weights.spec.rms_norm_eps);
-        let mut q = parallel_matvec_f32(&layer.wq_du, &normed, q_dim, h);
-        for v in &mut q {
-            *v = v.tanh();
-        }
-        let attn_delta = parallel_matvec_f32(&layer.wo_ud, &q, h, q_dim);
-        let mut cur: Vec<f32> = input
-            .iter()
-            .zip(attn_delta.iter())
-            .map(|(&x, &d)| x + 0.05 * d)
-            .collect();
-
-        // Top-K MoE block with 2-bit-dequantized experts.
-        let mlp_in = rms_norm_vec(&cur, &layer.mlp_norm, self.weights.spec.rms_norm_eps);
-        let router_logits = parallel_matvec_f32(&layer.router_weight, &mlp_in, n_exp, h);
-        let mut scores: Vec<(usize, f32)> = (0..n_exp)
-            .map(|e| {
-                let acc = f64::from(router_logits[e]) + f64::from(layer.router_bias[e]);
-                (e, (1.0 / (1.0 + (-acc).exp())) as f32)
-            })
-            .collect();
-        scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-        scores.truncate(top_k);
-        let w_sum: f32 = scores.iter().map(|(_, s)| *s).sum::<f32>().max(1e-6);
-
-        let exp_deltas: Vec<Vec<f32>> = if scores.len() >= 2 && h >= 128 {
-            std::thread::scope(|s| {
-                let handles: Vec<_> = scores
-                    .iter()
-                    .map(|&(e_idx, sig)| {
-                        let mlp_ref = &mlp_in;
-                        s.spawn(move || {
-                            let rw = sig / w_sum;
-                            run_moe_expert_delta(
-                                &layer.experts_w13[e_idx],
-                                &layer.experts_w2[e_idx],
-                                mlp_ref,
-                                h,
-                                inter,
-                                0.05 * rw,
-                            )
-                        })
-                    })
-                    .collect();
-                handles
-                    .into_iter()
-                    .map(|j| j.join().unwrap_or_else(|_| vec![0.0_f32; h]))
-                    .collect()
-            })
-        } else {
-            scores
-                .iter()
-                .map(|&(e_idx, sig)| {
-                    run_moe_expert_delta(
-                        &layer.experts_w13[e_idx],
-                        &layer.experts_w2[e_idx],
-                        &mlp_in,
-                        h,
-                        inter,
-                        0.05 * (sig / w_sum),
-                    )
-                })
-                .collect()
-        };
-        for delta in exp_deltas {
-            for (slot, &d) in cur.iter_mut().zip(delta.iter()) {
-                *slot += d;
-            }
-        }
-        cur
-    }
 }
 
-fn build_jev_16d_signal(head: &JevMoRDecisionHead, hidden: &[f32]) -> CoreResult<[f32; 16]> {
+pub(crate) fn build_jev_16d_signal(
+    head: &JevMoRDecisionHead,
+    hidden: &[f32],
+) -> CoreResult<[f32; 16]> {
     let dom = head.evaluate_domains(hidden)?;
     let q = head.evaluate_bounded_queries(hidden)?;
     let req = BoundedDecisionRequest {
@@ -914,19 +861,6 @@ fn build_jev_16d_signal(head: &JevMoRDecisionHead, hidden: &[f32]) -> CoreResult
         chosen_sig,
         p_refuse,
     ])
-}
-
-fn rms_norm_vec(x: &[f32], gamma: &[f32], eps: f32) -> Vec<f32> {
-    let h = x.len().max(1);
-    let mut sq = 0.0_f64;
-    for &v in x {
-        sq += f64::from(v) * f64::from(v);
-    }
-    let inv = (sq / (h as f64) + f64::from(eps)).sqrt().recip() as f32;
-    x.iter()
-        .zip(gamma.iter())
-        .map(|(&v, &g)| v * inv * g)
-        .collect()
 }
 
 fn vec_l2_and_max_diff(a: &[f32], b: &[f32]) -> (f64, f64) {
@@ -973,7 +907,7 @@ fn decode_inkling2_fused_payload(
     }
     let mut cur = 8_usize;
     let ver = read_u32(raw, &mut cur)?;
-    if ver != 1 && ver != 2 {
+    if ver != 1 && ver != 2 && ver != 3 {
         return Err(CoreError::Unsupported(
             "unsupported Inkling2 fused TVQPACK payload version",
         ));
@@ -986,6 +920,11 @@ fn decode_inkling2_fused_payload(
     let embed_tokens = read_f32_vec(raw, &mut cur)?;
     let final_norm = read_f32_vec(raw, &mut cur)?;
     let lm_head = read_f32_vec(raw, &mut cur)?;
+    let causal_global = if ver >= 3 {
+        decode_causal_global_params(raw, &mut cur)?
+    } else {
+        Inkling2CausalGlobalParams::default_for_spec(&spec)
+    };
     let num_layers = read_u32(raw, &mut cur)? as usize;
 
     let mut layers = Vec::with_capacity(num_layers);
@@ -1001,7 +940,7 @@ fn decode_inkling2_fused_payload(
         let router_weight = read_f32_vec(raw, &mut cur)?;
         let router_bias = read_f32_vec(raw, &mut cur)?;
         let n_w13 = read_u32(raw, &mut cur)? as usize;
-        let experts_w13 = if ver == 2 {
+        let experts_w13 = if ver >= 2 {
             let mut items = Vec::with_capacity(n_w13);
             for _ in 0..n_w13 {
                 let expected_len = read_u32(raw, &mut cur)? as usize;
@@ -1026,6 +965,11 @@ fn decode_inkling2_fused_payload(
             w2_items.push((packed, scale, expected_len));
         }
         let experts_w2 = dequantize_experts_parallel(&w2_items, dequantize_2bit_packed)?;
+        let causal = if ver >= 3 {
+            decode_causal_layer_params(raw, &mut cur)?
+        } else {
+            Inkling2CausalLayerParams::default_for_layer(&spec, layer_idx)
+        };
         layers.push(Inkling2WorkingLayer {
             layer_idx,
             in_loop_core,
@@ -1039,6 +983,7 @@ fn decode_inkling2_fused_payload(
             router_bias,
             experts_w13,
             experts_w2,
+            causal,
         });
     }
 
@@ -1058,6 +1003,7 @@ fn decode_inkling2_fused_payload(
         final_norm,
         lm_head,
         layers,
+        causal_global,
     };
     Ok((weights, bundle))
 }

@@ -784,4 +784,199 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn tvqpack_inkling2_causal_autoregressive_parity_coherence_and_order_sensitivity() {
+        use crate::inkling2_fused_decode::Inkling2CausalDecodeSession;
+        use crate::inkling2_fused_tvqpack::{
+            Inkling2FusionLineage, Inkling2WritebackEvalMode, embed_inkling2_token_mean,
+            run_inkling2_loop1_fast_pass,
+        };
+        use crate::inkling2_native_bridge::Inkling2WorkingWeights;
+        use tensvode_model_head::{
+            JevMoRDecisionHead, WritebackSiteId, ZeroInitGatedWritebackModule,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "tv_inkling2_causal_parity_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let working =
+            Inkling2WorkingWeights::build_compact_native(16, 6, 2, 4, 3, 8, 2, 8, 64).unwrap();
+        let head = JevMoRDecisionHead::try_new_seeded(16, 16, 1.0, 0.35, 0x5456_CA01).unwrap();
+        let site = WritebackSiteId {
+            layer: 3,
+            pass: 2,
+            site_name: "loop.pass_end".to_string(),
+        };
+        let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(16, 16, site).unwrap();
+        wb.gate_alpha = 0.35;
+        for (i, w) in wb.proj_weight.iter_mut().enumerate() {
+            *w = (((i * 11 + 3) % 17) as f32 - 8.0) * 0.09;
+        }
+        let mut bundle = head
+            .to_head_bundle(
+                "causal-parity-jev",
+                &working.base_sha256,
+                "inkling2_compact",
+                "loop1_pass_end",
+                "unit_test",
+            )
+            .unwrap();
+        wb.append_to_head_bundle(&mut bundle).unwrap();
+        let lineage = Inkling2FusionLineage {
+            abliteration_patch_sha256: Some("a".repeat(64)),
+            sft_adapter_sha256: Some("b".repeat(64)),
+            rl_adapter_sha256: Some("c".repeat(64)),
+            merged_adapter_sha256: Some("d".repeat(64)),
+            quant_codec: "tvq.inkling2.mixed_2bpw_ste_v1".to_string(),
+        };
+        working
+            .export_to_tvqpack_with_lineage(&dir, &lineage, Some(&bundle))
+            .unwrap();
+
+        let engine = TvqPackRuntimeEngine::open(&dir).unwrap();
+        assert_eq!(engine.parent_reads(), 0);
+        assert_eq!(engine.context_length(), TVQPACK_BASELINE_CONTEXT_TOKENS);
+        let ink2 = engine.real_inkling2_engine().unwrap();
+
+        // 1. Causal session geometry: 6 physical + 2 extra passes * 2 core layers = 10 effective slots, 1M baseline.
+        let sess_check = ink2.start_causal_session();
+        assert_eq!(sess_check.slot_count(), 10);
+        assert_eq!(sess_check.context_limit(), TVQPACK_BASELINE_CONTEXT_TOKENS);
+
+        // 2. Reference causal forward parity (alpha=0) vs unquantized master `working` weights.
+        let prompt = "rust causal decode parity check";
+        let toks = ink2.tokenize_text(prompt);
+        let tvq_alpha0 = ink2
+            .forward_causal_tokens_with_mode(&toks, Inkling2WritebackEvalMode::AblateAlphaZero)
+            .unwrap();
+        let mut ref_sess = Inkling2CausalDecodeSession::new(&working);
+        let mut ref_logits = Vec::new();
+        for (idx, &tid) in toks.iter().enumerate() {
+            let step = ref_sess
+                .step_token(
+                    &working,
+                    tid,
+                    Inkling2WritebackEvalMode::AblateAlphaZero,
+                    None,
+                    None,
+                    idx + 1 == toks.len(),
+                )
+                .unwrap();
+            if idx + 1 == toks.len() {
+                ref_logits = step.logits;
+            }
+        }
+        let dot: f64 = tvq_alpha0
+            .logits
+            .iter()
+            .zip(ref_logits.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let na: f64 = tvq_alpha0
+            .logits
+            .iter()
+            .map(|&a| f64::from(a) * f64::from(a))
+            .sum::<f64>()
+            .sqrt();
+        let nb: f64 = ref_logits
+            .iter()
+            .map(|&b| f64::from(b) * f64::from(b))
+            .sum::<f64>()
+            .sqrt();
+        let cos_sim = dot / (na * nb).max(1e-12);
+        assert!(
+            cos_sim > 0.90,
+            "2-bit TVQPACK causal logits diverged from unquantized reference forward: cos_sim={cos_sim}"
+        );
+
+        // 3. Multi-step autoregressive coherence: streaming generation matches step-by-step stateful KV argmax.
+        let gen_report = engine
+            .generate_tokens_streaming(prompt, 4, 0.0, None, None)
+            .unwrap();
+        assert_eq!(gen_report.generated_token_count, 4);
+        let mut step_sess = ink2.start_causal_session();
+        let mut step_logits = Vec::new();
+        for (idx, &tid) in toks.iter().enumerate() {
+            let out = ink2
+                .step_causal_session(
+                    &mut step_sess,
+                    tid,
+                    Inkling2WritebackEvalMode::TrainedEmbedded,
+                    idx + 1 == toks.len(),
+                )
+                .unwrap();
+            if idx + 1 == toks.len() {
+                step_logits = out.logits;
+            }
+        }
+        let mut expected_pieces = Vec::new();
+        for s in 0..4 {
+            let argmax = step_logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(i, _)| i);
+            expected_pieces.push(format!("tok_{argmax}"));
+            if s + 1 < 4 {
+                step_logits = ink2
+                    .step_causal_session(
+                        &mut step_sess,
+                        argmax as u32,
+                        Inkling2WritebackEvalMode::TrainedEmbedded,
+                        true,
+                    )
+                    .unwrap()
+                    .logits;
+            }
+        }
+        assert_eq!(
+            gen_report.text,
+            expected_pieces.join(" "),
+            "streaming autoregressive generation must match exact stateful causal KV decode"
+        );
+
+        // 4. Negative control: reversing token order MUST materially change causal logits
+        //    (proves true causal KV + ShortConv sensitivity rather than order-invariant mean pooling).
+        let fwd_toks = [1_u32, 7, 23, 42];
+        let rev_toks = [42_u32, 23, 7, 1];
+        let out_fwd = ink2
+            .forward_causal_tokens_with_mode(&fwd_toks, Inkling2WritebackEvalMode::TrainedEmbedded)
+            .unwrap();
+        let out_rev = ink2
+            .forward_causal_tokens_with_mode(&rev_toks, Inkling2WritebackEvalMode::TrainedEmbedded)
+            .unwrap();
+        let order_diff_l2: f64 = out_fwd
+            .logits
+            .iter()
+            .zip(out_rev.logits.iter())
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt();
+        assert!(
+            order_diff_l2 > 1e-2,
+            "causal logits must be sensitive to token order (got order_diff_l2={order_diff_l2})"
+        );
+
+        // 5. 3-way writeback ablation passes on the full causal autoregressive graph.
+        let ablation = ink2.run_writeback_ablation_harness(prompt).unwrap();
+        assert!(
+            ablation.ablation_passed,
+            "causal ablation failed: {ablation:?}"
+        );
+
+        // 6. Loop-1 fast pass remains intact and bit-exact with `run_inkling2_loop1_fast_pass`.
+        let (l1_hidden, _) = ink2.extract_loop1_decision_hidden(prompt).unwrap();
+        let h0 = embed_inkling2_token_mean(ink2.weights(), &toks);
+        let expected_l1 = run_inkling2_loop1_fast_pass(ink2.weights(), h0);
+        assert_eq!(l1_hidden, expected_l1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -315,6 +315,26 @@ impl LiveDecisionRuntime {
             Some(other) => other.to_string(),
         };
 
+        // Validate options and mounted JEV head BEFORE mutating `last_frame_rev` / `zone_c_rewrites`
+        // so malformed `StateTick` payloads never poison the session fence or double-count rewrites.
+        let candidates: Vec<String> = match parse_strict_string_options(&val)? {
+            Some(v) => v,
+            None => vec![
+                "respond_concise".to_string(),
+                "wait_for_more".to_string(),
+                "escalate_deep".to_string(),
+            ],
+        };
+        let act_min_conf = val
+            .get("act_min_confidence")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let escalate_thresh = val
+            .get("escalate_threshold")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32);
+        let (mounted_head, _mounted_sha) = self.require_mounted_head()?;
+
         let (zone_c_rewrites, zone_a_tokens, zone_a_text) = {
             let mut map = self
                 .tick_sessions
@@ -340,25 +360,6 @@ impl LiveDecisionRuntime {
                 entry.zone_a_prefix_text.clone(),
             )
         };
-
-        let candidates: Vec<String> = match parse_strict_string_options(&val)? {
-            Some(v) => v,
-            None => vec![
-                "respond_concise".to_string(),
-                "wait_for_more".to_string(),
-                "escalate_deep".to_string(),
-            ],
-        };
-        let act_min_conf = val
-            .get("act_min_confidence")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
-        let escalate_thresh = val
-            .get("escalate_threshold")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32);
-
-        let (mounted_head, _mounted_sha) = self.require_mounted_head()?;
         let zone_c_delta = if ax_delta.is_empty() {
             partial_text.to_string()
         } else {
@@ -1835,5 +1836,45 @@ mod tests {
         assert_eq!(pj2["frame_rev"], 2);
         assert_eq!(pj2["zone_c_rewrites"], 2);
         assert_eq!(pj2["loop_passes_executed"], 1);
+    }
+
+    #[test]
+    fn state_tick_invalid_options_preserves_frame_rev_and_zone_c_rewrites_for_retry() {
+        use super::LiveDecisionRuntime;
+
+        let rt =
+            LiveDecisionRuntime::from_options_and_compose_checked("sem-digest-retry", None, true)
+                .unwrap();
+        let backend = ServeBackend::Tier0(Box::new(create_tier0_engine()));
+        let sess = "rt-sess-invalid-options-retry";
+
+        let tick14 = br#"{"frame_rev":14,"partial_text":"open mail","options":["act","wait"]}"#;
+        let out14 = rt.evaluate_state_tick(sess, &backend, tick14).unwrap();
+        let pj14: Value = serde_json::from_str(&out14.prejudge_json).unwrap();
+        assert_eq!(pj14["frame_rev"], 14);
+        assert_eq!(pj14["zone_c_rewrites"], 1);
+
+        // Invalid options ([123]) MUST fail without advancing last_frame_rev or zone_c_rewrites.
+        let tick15_bad = br#"{"frame_rev":15,"partial_text":"open mail","options":[123]}"#;
+        assert!(
+            rt.evaluate_state_tick(sess, &backend, tick15_bad).is_err(),
+            "non-string options must fail closed"
+        );
+
+        // Legal retry with frame_rev=15 MUST succeed (not rejected as stale) with rewrites_delta=1.
+        let tick15_ok = br#"{"frame_rev":15,"partial_text":"open mail","options":["act","wait"]}"#;
+        let out15 = rt
+            .evaluate_state_tick(sess, &backend, tick15_ok)
+            .expect("retry frame_rev=15 after rejected options must not be treated as stale");
+        let pj15: Value = serde_json::from_str(&out15.prejudge_json).unwrap();
+        assert_eq!(pj15["frame_rev"], 15);
+        assert_eq!(pj15["zone_c_rewrites"], 2);
+
+        // Subsequent frame_rev=16 MUST observe rewrites_delta=1 (total 3, not 4).
+        let tick16 = br#"{"frame_rev":16,"partial_text":"send mail","options":["act","wait"]}"#;
+        let out16 = rt.evaluate_state_tick(sess, &backend, tick16).unwrap();
+        let pj16: Value = serde_json::from_str(&out16.prejudge_json).unwrap();
+        assert_eq!(pj16["frame_rev"], 16);
+        assert_eq!(pj16["zone_c_rewrites"], 3);
     }
 }
