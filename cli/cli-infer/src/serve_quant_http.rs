@@ -5,7 +5,7 @@ use std::net::TcpStream;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tensvode_core_error::CoreResult;
+use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_types::RequestId;
 use tensvode_engine_sdk::{AudioGgufEncoder, Qwen4GenerateOptions, VideoGgufEncoder};
 use tensvode_runtime_request::{EmbedRequest, LengthOverflowPolicy};
@@ -280,6 +280,7 @@ pub(in super::super) fn handle_completions(
     write_http_response(stream, 200, "OK", "application/json", body.as_bytes());
 }
 
+#[cfg(test)]
 fn deterministic_fallback_embedding(text: &str, dim: usize) -> (Vec<f32>, usize) {
     let mut vec = vec![0.0_f32; dim];
     let bytes = text.as_bytes();
@@ -295,6 +296,36 @@ fn deterministic_fallback_embedding(text: &str, dim: usize) -> (Vec<f32>, usize)
         }
     }
     (vec, bytes.len().max(1))
+}
+
+/// Computes a real embedding vector for `backend`, failing closed with `CoreError::Unsupported`
+/// on backends that do not wire a real embedding path (never silently returning synthetic vectors).
+pub(in super::super) fn embed_text_for_backend(
+    backend: &ServeBackend,
+    text: &str,
+    req_id: u64,
+) -> CoreResult<(Vec<f32>, usize)> {
+    match backend {
+        ServeBackend::Qwen4(engine) => engine.embed_text(text),
+        ServeBackend::Tier0(engine) => {
+            let req = EmbedRequest {
+                request_id: RequestId(req_id),
+                payload: text.as_bytes().to_vec(),
+                overflow_policy: LengthOverflowPolicy::RejectOverflow,
+            };
+            engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
+        }
+        ServeBackend::Inkling2(_)
+        | ServeBackend::Gemma4(_)
+        | ServeBackend::Ds41(_)
+        | ServeBackend::TvqPack(_) => Err(CoreError::Unsupported(
+            "POST /v1/embeddings is unsupported for this model backend (no real embedding pooling path wired; refusing synthetic fallback)",
+        )),
+        #[cfg(test)]
+        ServeBackend::Mock(_) | ServeBackend::MockWithOpts(_) | ServeBackend::MockStreaming(_) => {
+            Ok(deterministic_fallback_embedding(text, 16))
+        }
+    }
 }
 
 /// Handles `POST /v1/embeddings` (single string or array of strings -> L2-normalized vectors).
@@ -347,27 +378,17 @@ pub(in super::super) fn handle_embeddings(
     let mut data_json = String::from("[");
     for (idx, text) in inputs.iter().enumerate() {
         let snap = state.active_payload();
-        let embed_res: CoreResult<(Vec<f32>, usize)> = match snap.backend.as_ref() {
-            ServeBackend::Qwen4(engine) => engine.embed_text(text),
-            ServeBackend::Tier0(engine) => {
-                let req = EmbedRequest {
-                    request_id: RequestId(req_seq.wrapping_add(idx as u64)),
-                    payload: text.as_bytes().to_vec(),
-                    overflow_policy: LengthOverflowPolicy::RejectOverflow,
-                };
-                engine.embed(&req).map(|r| (r.vector, text.len().max(1)))
-            }
-            ServeBackend::Inkling2(_)
-            | ServeBackend::Gemma4(_)
-            | ServeBackend::Ds41(_)
-            | ServeBackend::TvqPack(_) => Ok(deterministic_fallback_embedding(text, 64)),
-            #[cfg(test)]
-            ServeBackend::Mock(_)
-            | ServeBackend::MockWithOpts(_)
-            | ServeBackend::MockStreaming(_) => Ok(deterministic_fallback_embedding(text, 16)),
-        };
+        let embed_res = embed_text_for_backend(
+            snap.backend.as_ref(),
+            text,
+            req_seq.wrapping_add(idx as u64),
+        );
         let (vec, toks) = match embed_res {
             Ok(pair) => pair,
+            Err(CoreError::Unsupported(msg)) => {
+                write_json_error(stream, 501, "Not Implemented", msg, "unsupported_operation");
+                return;
+            }
             Err(e) => {
                 write_json_error(
                     stream,

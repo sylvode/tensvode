@@ -22,6 +22,8 @@ use super::{
 
 #[path = "serve_quant_http.rs"]
 mod serve_quant_http;
+#[cfg(test)]
+pub(super) use serve_quant_http::embed_text_for_backend;
 pub(super) use serve_quant_http::{
     handle_completions, handle_embeddings, handle_multimodal_encode, handle_responses,
 };

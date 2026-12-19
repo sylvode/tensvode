@@ -1411,8 +1411,8 @@ mod imp {
             }
         }
 
-        /// Encodes ONLY prelude (`0..loop_start`) + Loop-1 (`pass == 0`, `loop_start..loop_end`)
-        /// + output RMSNorm into `self.scratch.ffn_normed`, skipping passes 1..loop_count,
+        /// Encodes ONLY prelude (`0..loop_start`), Loop-1 (`pass == 0`, `loop_start..loop_end`),
+        /// and output RMSNorm into `self.scratch.ffn_normed`, skipping passes `1..loop_count`,
         /// postlude, and the 200K LM head GEMV (`lm_head_gemv_calls == 0`).
         pub(super) fn encode_loop1_hidden_step(
             &mut self,

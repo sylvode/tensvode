@@ -30,33 +30,57 @@ mod posix_fs {
     use std::path::Path;
     use tensvode_core_error::{CoreError, CoreResult, QuantErrorCode};
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_RDONLY: c_int = 0x0000;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_DIRECTORY: c_int = 0x0010_0000;
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     const O_CLOEXEC: c_int = 0x0100_0000;
     #[cfg(target_os = "macos")]
     const RENAME_EXCL: u32 = 0x0000_0004;
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "x86_64"
+    ))]
     const O_RDONLY: c_int = 0x0000;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "x86_64"
+    ))]
     const O_NOFOLLOW: c_int = 0x0002_0000;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "x86_64"
+    ))]
     const O_DIRECTORY: c_int = 0x0001_0000;
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        target_arch = "x86_64"
+    ))]
     const O_CLOEXEC: c_int = 0x0008_0000;
 
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
     const O_RDONLY: c_int = 0x0000;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
     const O_NOFOLLOW: c_int = 0x0001_0000;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
     const O_DIRECTORY: c_int = 0x0000_4000;
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(target_arch = "aarch64", target_arch = "arm")
+    ))]
     const O_CLOEXEC: c_int = 0x0008_0000;
 
     #[cfg(target_os = "linux")]
@@ -184,10 +208,13 @@ mod posix_fs {
     /// Kernel-atomic non-overwriting directory publication (`renamex_np(RENAME_EXCL)` on macOS,
     /// `renameat2(RENAME_NOREPLACE)` on Linux; zero check-then-rename TOCTOU and zero lock files).
     pub(super) fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
-        let src_c = CString::new(src.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in src path"))?;
-        let dst_c = CString::new(dst.as_os_str().as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in dst path"))?;
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        let (src_c, dst_c) = (
+            CString::new(src.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in src path"))?,
+            CString::new(dst.as_os_str().as_bytes())
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in dst path"))?,
+        );
         #[cfg(target_os = "macos")]
         let rc = {
             // SAFETY: Both pointers are valid NUL-terminated C strings.

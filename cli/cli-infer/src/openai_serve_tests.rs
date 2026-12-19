@@ -1720,3 +1720,78 @@ fn tv26_http_qwen4_cache_isolation_domain_snapshot_plan_and_adapter_wiring() {
 
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[test]
+#[allow(clippy::expect_used)]
+fn embeddings_fail_closed_501_for_non_embedding_backends_and_200_for_tier0() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    // 1. Real DS4.1 backend without an embedding pooling path MUST fail closed with HTTP 501
+    //    and CoreError::Unsupported — never HTTP 200 synthetic hash vectors.
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
+    let gen_script = repo_root.join("cases/ds41/generate_synthetic_ds41.py");
+    let ds_dir = std::env::temp_dir().join(format!("tv_emb_ds41_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ds_dir);
+    let status = Command::new("python3")
+        .arg(&gen_script)
+        .arg("--out")
+        .arg(&ds_dir)
+        .arg("--seed")
+        .arg("4107")
+        .status()
+        .expect("launch generate_synthetic_ds41.py");
+    assert!(status.success(), "generate_synthetic_ds41.py failed");
+
+    let ds_engine = tensvode_engine_sdk::Ds41RealEngine::open_hf_dir(&ds_dir).unwrap();
+    let ds_backend = ServeBackend::Ds41(Arc::new(ds_engine));
+    let err = ext::embed_text_for_backend(&ds_backend, "hello", 1).unwrap_err();
+    assert!(
+        matches!(err, tensvode_core_error::CoreError::Unsupported(_)),
+        "DS41 /v1/embeddings must return CoreError::Unsupported, got {err:?}"
+    );
+
+    let ds_state = Arc::new(ServerState::new_state(
+        "ds41-no-embed".into(),
+        None,
+        ds_backend,
+        tensvode_engine_sdk::compute_model_identity_receipt(
+            None,
+            "ds41-no-embed",
+            "cpu-ds41",
+            None,
+            None,
+        )
+        .unwrap(),
+        ext::PdRuntimeTracker::disabled(),
+    ));
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_state = Arc::clone(&ds_state);
+    let srv = thread::spawn(move || serve_on_listener(&listener, srv_state, Some(1)).unwrap());
+    let req_body = r#"{"model":"ds41-no-embed","input":"hello world"}"#;
+    let resp = send_http(
+        addr,
+        &format!(
+            "POST /v1/embeddings HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            req_body.len(),
+            req_body
+        ),
+    );
+    assert_eq!(srv.join().unwrap(), 1);
+    assert!(
+        resp.starts_with("HTTP/1.1 501 Not Implemented"),
+        "POST /v1/embeddings on DS41 must fail closed with HTTP 501, got: {resp}"
+    );
+    assert!(
+        resp.contains("unsupported_operation"),
+        "HTTP 501 body must advertise unsupported_operation, got: {resp}"
+    );
+    let _ = std::fs::remove_dir_all(&ds_dir);
+
+    // 2. Positive control: Tier0 engine with real embed() path still returns HTTP 200 OK.
+    let tier0 = ServeBackend::Tier0(Box::new(tensvode_engine_sdk::create_tier0_engine()));
+    let (vec, toks) = ext::embed_text_for_backend(&tier0, "hello", 2).unwrap();
+    assert!(!vec.is_empty() && toks > 0);
+}

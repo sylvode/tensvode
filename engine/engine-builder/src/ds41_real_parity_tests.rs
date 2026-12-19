@@ -1541,12 +1541,13 @@ fn ds41_phase2d_gpu_dspark_bidir_attn_parity_and_realtime_session_o1_rollback() 
         assert_eq!(sum4.emitted_tokens, 4);
         assert_eq!(&barge_t1_toks[..4], &clean_t1_toks[..]);
 
-        // Mid-turn barge-in rollback from `p1_len + 10` back to `p1_len + 4` in O(1)!
+        // Mid-turn barge-in rollback from `p1_len + 10` back to `p1_len + 4` in O(1),
+        // replaying the 1 kept boundary token so `last_logits` matches cold forward (`D01`).
         let trunc = sess_barge.interrupt_and_truncate(p1_len + 4).unwrap();
         assert_eq!(trunc.old_token_pos, p1_len + 10);
         assert_eq!(trunc.new_token_pos, p1_len + 4);
         assert_eq!(trunc.restored_anchor_pos, p1_len);
-        assert_eq!(trunc.replayed_tokens, 0);
+        assert_eq!(trunc.replayed_tokens, 1);
         assert_eq!(sess_barge.current_token_pos(), p1_len + 4);
 
         // Turn 2 continuation on BOTH sessions -> MUST match token-for-token and logit-exact!
