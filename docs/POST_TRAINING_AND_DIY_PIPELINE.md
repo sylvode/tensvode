@@ -33,9 +33,9 @@ export TV_ROPE_YARN=1
 
 Direct LoRA, SFT, GRPO, DPO, and QAT training require a HuggingFace SafeTensors checkpoint (bare `.gguf` inputs fail closed).
 
-### Stage 0: Base Surgery & Operator Verification
+### Stage 0: Base Weight Ledger & Operator Verification
 
-Compute immutable base shard digests and run operator self-tests (`residual.ortho_project.v1` and `attn.sink_calibrate.v1` targeting `1,048,576` tokens):
+Stream-hash every weight shard and metadata file in the base model directory (`base_weights_sha256` and `abliteration_patch_sha256`) and run operator self-tests (`residual.ortho_project.v1` and `attn.sink_calibrate.v1` targeting `1,048,576` tokens). The generated manifest records `weights_applied: false` because this step verifies operator invariants and pins base shard identity without rewriting model weights on disk:
 
 ```sh
 python3 deploy/phase2a/stage0_surgery_driver.py \
@@ -67,7 +67,7 @@ Multi-GPU DDP writes a versioned generation directory inside `--out` (referenced
 
 ### Stage 2: GPU-Resident Adapter-Aligned 16D `JevMoRDecisionHead`
 
-Extract hidden states directly from the Stage 1 LoRA-adapted GPU resident session (`lm_head_gemv_calls == 0`), then train, strict-export, and verify the 16-dimensional decision head (`tv-compose-jev-v2`). Keep `TV_COMPOSE_REQUIRE_GPU=1` consistent across all four subcommands so environment provenance digests match:
+Extract hidden states directly from the Stage 1 LoRA-adapted GPU resident session (`lm_head_gemv_calls == 0`), then train, strict-export, and verify the 16-dimensional decision head (`tv-compose-jev-v2`). Pass the same `--adapter` directory to both `compose extract` and `compose train` so adapter content digests are bound into feature and head provenance, and keep `TV_COMPOSE_REQUIRE_GPU=1` consistent across all four subcommands:
 
 ```sh
 export TV_COMPOSE_REQUIRE_GPU=1
@@ -81,6 +81,7 @@ tv-train compose extract \
 
 tv-train compose train \
   --model /path/to/Qwen2.5-3B-Instruct \
+  --adapter "$ADAPTER_DIR" \
   --features ./out/stage2_jev/features \
   --spec ./out/stage2_jev/train_spec.json \
   --jev-mor \
@@ -101,7 +102,7 @@ tv-train compose verify \
 
 ### Stage 3: Parallel Dual-GPU GRPO & DPO
 
-Run evidence-gated GRPO (`tv-evidence-v1`) on GPU 0 and frozen-reference DPO on GPU 1 concurrently:
+Run evidence-gated GRPO (`tv-evidence-v1`) on GPU 0 and frozen-reference DPO on GPU 1 concurrently. In the default pipeline script, Stage 3 GRPO/DPO and Stage 4 QAT run as independent parallel outputs from the base model rather than chained into the Stage 5 serving command unless explicitly selected as the served candidate:
 
 ```sh
 CUDA_VISIBLE_DEVICES=0 tv-train grpo \
@@ -219,19 +220,19 @@ TV_MAX_SEQ_LEN=1048576 tv infer \
 
 ## 4. Hardware-Verified Results
 
-### 4.1 Dense Post-Training Progression (NVIDIA H100 80GB, 1M Context Baseline)
+### 4.1 Historical Dense Post-Training Progression (NVIDIA H100 80GB, Pre-Hardening Baseline)
+
+> **Note:** The historical `Qwen2.5-1.5B` and `Qwen2.5-3B` measurements below were captured prior to separating JEV validation templates by scenario family, enabling symmetry-breaking JEV-MoR expert initialization, wiring full multi-layer DPO/GRPO/PPO updates, and persisting all intermediate multi-layer QAT tensors into sealed packages. Those accuracy, RL margin, and QAT NLL figures are superseded and pending a clean GPU re-run on the hardened codebase; SFT DDP transport, serving latency, and `Inkling-2-Mini` MoE profiling numbers below remain valid hardware measurements.
 
 | Metric | `Qwen2.5-1.5B` (1× H100 SXM5) | `Qwen2.5-3B-Instruct` (2× H100 PCIe) |
 |---|---:|---:|
 | Base Parameters / Layers / LoRA Targets | `1.54B` / 28L / 196 targets | `3.09B` / 36L / 252 targets |
 | Stage 1 SFT Topology & Rank | 1 GPU, `r=32`, 48 steps | **2× H100 NCCL DDP** (`81,120` AllReduces, `0.000e0` diff), `r=64`, 160 steps |
 | Stage 1 Diagnostic Loss | `5.32 -> 0.24` | `5.6355 -> 0.1200` (`-97.87%`, `17.47 min`) |
-| Stage 2 16D JEV-MoR Val Accuracy | `100%` (240 rows) | `100%` (`240/240` held-out rows from 1,200 GPU-extracted rows, `loss=0.000881`) |
-| Stage 3 RL (GRPO / DPO) | 24 GRPO / 16 DPO sequential | 32 GRPO (`6.29 -> 1.97`) + 24 DPO (`margin 0.00 -> +0.40`) parallel in `3.85 min` |
-| Stage 4 2-Bit cuBLAS `TVQPACK` QAT | 57L in `22.40 s` (`+0.3443` NLL gain) | **73L (`962.7M` elems) in `49.27 s`** (`+0.5252` NLL gain, `0.000000` re-encoding loss) |
-| 8-Domain Joint Regression | `8/8 PASS` (`ECE=0.068`, `composite=0.9825`) | **`8/8 PASS`** (`ECE=0.0200`, `Brier=0.000537`, `FRR=0.0`, `composite=0.9949`) |
+| Stage 2 16D JEV-MoR Val Accuracy | Superseded (pre-split fix) | Superseded (pre-split & symmetry-breaking fix; pending re-run on disjoint families) |
+| Stage 3 RL (GRPO / DPO) | Superseded (pre-objective fix) | Superseded (pre-DPO/GRPO gradient fix; pending clean GPU re-run) |
+| Stage 4 2-Bit cuBLAS `TVQPACK` QAT | Superseded (pre-multilayer export fix) | Superseded (pre-full-layer persistence & FP16 RNE fix; pending re-run) |
 | `POST /v1/decisions` Latency (FP16) | `p50=4.43 ms / p95=4.85 ms` (SXM5 `3.35 TB/s`) | `p50=7.91 ms / p95=9.11 ms` (PCIe `2.0 TB/s`); `tv-tcp/v1` `7.80 ms` |
-| 24-Cluster Paired Blind Eval | — | Base `4/24 (16.7%)` -> Candidate `24/24 (100.0%)` (`+83.33 pp`, `95% CI [66.67, 95.83]`) |
 
 ### 4.2 `Inkling-2-Mini` Full 128E -> `k96` / `k64` (NVIDIA H100 PCIe 80GB, 1M Context)
 

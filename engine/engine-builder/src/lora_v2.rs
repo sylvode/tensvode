@@ -558,11 +558,15 @@ fn decode_f32_region(bin: &[u8], byte_offset: usize, count: usize) -> CoreResult
 }
 
 /// Applies all target projections of a verified [`MultiLoraAdapterBundle`] onto an in-memory
-/// [`HybridSecurityModel`] copy (`W_eff = W_base + scaling * A * B`) without touching disk weights.
+/// [`HybridSecurityModel`] copy (`W_eff = W_base + scaling * A * B`) atomically without touching
+/// disk weights (`T09`: all targets are validated and staged before any model weight is mutated).
 pub fn apply_multi_lora_to_model(
     model: &mut HybridSecurityModel,
     bundle: &MultiLoraAdapterBundle,
 ) -> CoreResult<()> {
+    // Stage merged weight buffers in memory so any dimension mismatch, missing key, or numerical
+    // overflow leaves the caller's `HybridSecurityModel` completely unchanged.
+    let mut staged: Vec<(&str, Vec<f32>)> = Vec::with_capacity(bundle.targets.len());
     for t in &bundle.targets {
         let layer = resolve_target_linear_mut(model, &t.canonical_key)?;
         if layer.in_features != t.in_features || layer.out_features != t.out_features {
@@ -570,8 +574,9 @@ pub fn apply_multi_lora_to_model(
                 "tv-lora-v2 target dimensions do not match base model layer",
             ));
         }
+        let mut merged = layer.weight.clone();
         crate::lora_adapter::merge_lora_delta_parallel(
-            &mut layer.weight,
+            &mut merged,
             &t.lora_a,
             &t.lora_b,
             layer.in_features,
@@ -579,6 +584,11 @@ pub fn apply_multi_lora_to_model(
             t.rank,
             t.scaling,
         )?;
+        staged.push((t.canonical_key.as_str(), merged));
+    }
+    for (key, merged) in staged {
+        let layer = resolve_target_linear_mut(model, key)?;
+        layer.weight = merged;
     }
     Ok(())
 }
@@ -1338,5 +1348,74 @@ mod tests {
         assert!(dir.join("lora_v2_weights.bin").is_file());
         assert!(dir.join("tv-lora-v2-manifest.json").is_file());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit19_t09_apply_multi_lora_is_atomic_when_second_target_has_bad_dims() {
+        let mut model = HybridSecurityModel::deterministic_tier0_fixture();
+        let key0 = "gqa_blocks.0.o_proj";
+        let key1 = "gqa_blocks.0.q_proj";
+        let orig_w0 = resolve_target_linear_mut(&mut model, key0)
+            .unwrap()
+            .weight
+            .clone();
+        let (in0, out0) = {
+            let l = resolve_target_linear_mut(&mut model, key0).unwrap();
+            (l.in_features, l.out_features)
+        };
+        let (in1, out1) = {
+            let l = resolve_target_linear_mut(&mut model, key1).unwrap();
+            (l.in_features, l.out_features)
+        };
+        let bad_bundle = MultiLoraAdapterBundle {
+            schema_version: TV_LORA_V2_SCHEMA_VERSION.to_string(),
+            artifact_id: "t09_atomic_test".into(),
+            run_id: "t09-run".into(),
+            magnitude_mode: "plain_lora".into(),
+            base_model_id: "tier0".into(),
+            base_sha256: "a".repeat(64),
+            tokenizer_sha256: "c".repeat(64),
+            registry_sha256: "d".repeat(64),
+            weights_sha256: String::new(),
+            bundle_sha256: String::new(),
+            targets: vec![
+                MultiLoraTargetEntry {
+                    canonical_key: key0.into(),
+                    layer_idx: 0,
+                    in_features: in0,
+                    out_features: out0,
+                    rank: 2,
+                    alpha: 4.0,
+                    scaling: 2.0,
+                    lora_a_sha256: String::new(),
+                    lora_b_sha256: String::new(),
+                    lora_a: vec![0.5_f32; in0 * 2],
+                    lora_b: vec![0.5_f32; 2 * out0],
+                },
+                MultiLoraTargetEntry {
+                    canonical_key: key1.into(),
+                    layer_idx: 0,
+                    in_features: in1 + 1, // deliberately invalid dimension!
+                    out_features: out1,
+                    rank: 2,
+                    alpha: 4.0,
+                    scaling: 2.0,
+                    lora_a_sha256: String::new(),
+                    lora_b_sha256: String::new(),
+                    lora_a: vec![0.1_f32; (in1 + 1) * 2],
+                    lora_b: vec![0.1_f32; 2 * out1],
+                },
+            ],
+        };
+        let err = apply_multi_lora_to_model(&mut model, &bad_bundle).unwrap_err();
+        assert!(matches!(err, CoreError::ArtifactVerify(_)));
+        let after_w0 = resolve_target_linear_mut(&mut model, key0)
+            .unwrap()
+            .weight
+            .clone();
+        assert_eq!(
+            orig_w0, after_w0,
+            "T09: failed multi-LoRA apply must leave first target weights completely unchanged"
+        );
     }
 }

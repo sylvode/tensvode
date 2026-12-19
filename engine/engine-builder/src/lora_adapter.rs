@@ -474,36 +474,49 @@ pub fn merge_lora_delta_parallel(
             "LoRA merge slice lengths disagree with (in_features, out_features, rank)",
         ));
     }
+    if !scaling.is_finite() {
+        return Err(CoreError::NumericalFault(
+            "LoRA merge scaling factor must be finite",
+        ));
+    }
     if in_f == 0 || out_f == 0 || rank == 0 {
         return Ok(());
     }
 
+    // T10: Compute merged weights into a staged buffer and verify finiteness before committing
+    // back to `weight` so overflow (Inf/NaN) fails closed without mutating the base weights.
+    let mut staged = weight.to_vec();
     let s = f64::from(scaling);
     let ops = expected_w.saturating_mul(rank);
     let workers = lora_merge_worker_count();
 
     if workers <= 1 || in_f < 8 || ops < LORA_MERGE_PAR_MIN_OPS {
-        merge_lora_rows_tiled(weight, lora_a, lora_b, in_f, out_f, rank, s);
-        return Ok(());
+        merge_lora_rows_tiled(&mut staged, lora_a, lora_b, in_f, out_f, rank, s);
+    } else {
+        let rows_per_worker = in_f.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut rem_w = staged.as_mut_slice();
+            let mut rem_a = lora_a;
+            let mut row_start = 0_usize;
+            while row_start < in_f {
+                let take = rows_per_worker.min(in_f - row_start);
+                let (w_chunk, next_w) = rem_w.split_at_mut(take * out_f);
+                let (a_chunk, next_a) = rem_a.split_at(take * rank);
+                rem_w = next_w;
+                rem_a = next_a;
+                scope.spawn(move || {
+                    merge_lora_rows_tiled(w_chunk, a_chunk, lora_b, take, out_f, rank, s);
+                });
+                row_start += take;
+            }
+        });
     }
-
-    let rows_per_worker = in_f.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut rem_w = weight;
-        let mut rem_a = lora_a;
-        let mut row_start = 0_usize;
-        while row_start < in_f {
-            let take = rows_per_worker.min(in_f - row_start);
-            let (w_chunk, next_w) = rem_w.split_at_mut(take * out_f);
-            let (a_chunk, next_a) = rem_a.split_at(take * rank);
-            rem_w = next_w;
-            rem_a = next_a;
-            scope.spawn(move || {
-                merge_lora_rows_tiled(w_chunk, a_chunk, lora_b, take, out_f, rank, s);
-            });
-            row_start += take;
-        }
-    });
+    if !staged.iter().all(|v| v.is_finite()) {
+        return Err(CoreError::NumericalFault(
+            "LoRA merge produced non-finite (Inf/NaN) weight value; base weights left untouched",
+        ));
+    }
+    weight.copy_from_slice(&staged);
     Ok(())
 }
 
@@ -1366,6 +1379,27 @@ mod merge_tests {
         let b = vec![0.0_f32; 8];
         assert!(merge_lora_delta_parallel(&mut w, &a, &b, 4, 4, 3, 1.0).is_err());
         assert!(merge_lora_delta_parallel(&mut w[..12], &a, &b, 4, 4, 2, 1.0).is_err());
+    }
+
+    #[test]
+    fn audit19_t10_parallel_lora_merge_rejects_f32_overflow_without_mutating_weights() {
+        // Exact Audit-19 T10 counterexample: finite 1e20 inputs, rank=9, 32x1025 -> overflows f32!
+        let (in_f, out_f, rank) = (32_usize, 1025_usize, 9_usize);
+        let orig = vec![0.25_f32; in_f * out_f];
+        let mut w = orig.clone();
+        let a = vec![1.0e20_f32; in_f * rank];
+        let b = vec![1.0e20_f32; rank * out_f];
+        let Err(err) = merge_lora_delta_parallel(&mut w, &a, &b, in_f, out_f, rank, 1.0) else {
+            panic!("T10: f32 overflow must fail closed with NumericalFault");
+        };
+        assert!(
+            matches!(err, CoreError::NumericalFault(_)),
+            "T10: f32 overflow must fail closed with NumericalFault, got {err:?}"
+        );
+        assert_eq!(
+            w, orig,
+            "T10: rejected overflow merge must leave base weights completely untouched"
+        );
     }
 
     #[test]
