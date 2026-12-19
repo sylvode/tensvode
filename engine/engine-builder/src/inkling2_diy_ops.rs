@@ -434,6 +434,23 @@ impl Inkling2GgufEngine {
         Ok(session.pos)
     }
 
+    /// Acquires the resident GPU session lease (`R09`) and restores `checkpoint` atomically so
+    /// concurrent sessions cannot interleave between restore and epoch capture.
+    pub fn restore_realtime_checkpoint_leased(
+        &self,
+        session: &mut Inkling2ChatSession,
+        checkpoint: &Inkling2DiyCheckpoint,
+    ) -> CoreResult<(usize, u64)> {
+        let _lease = self
+            .resident_gpu
+            .as_ref()
+            .map(ResidentInkling2Driver::acquire_session_lease)
+            .transpose()?;
+        let pos = self.restore_realtime_checkpoint(session, checkpoint)?;
+        let epoch = self.resident_gpu_epoch();
+        Ok((pos, epoch))
+    }
+
     /// Encodes a prompt string using the engine's embedded tokenizer.
     pub fn encode_text(&self, text: &str) -> CoreResult<Vec<TokenId>> {
         Ok(self.tokenizer.encode_bytes(text.as_bytes(), Some(text))?.tokens)
@@ -572,11 +589,66 @@ impl Inkling2GgufEngine {
         on_turn_start_ckpt: &mut dyn FnMut(Inkling2DiyCheckpoint),
         on_token: &mut dyn FnMut(u32, &str) -> CoreResult<()>,
     ) -> CoreResult<()> {
+        let _ = self.stream_realtime_incremental_turn_with_chunks(
+            session,
+            None,
+            prepend_token_ids,
+            prompt_text,
+            pending_image_frames,
+            max_tokens,
+            temperature,
+            stop_sequences,
+            is_cancelled,
+            on_turn_start_ckpt,
+            &mut |tok_ids, delta| {
+                let last_tok = tok_ids.last().copied().unwrap_or(self.eos_token_id);
+                on_token(last_tok, delta)
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Executes one full-duplex incremental streaming turn under a SINGLE resident GPU session
+    /// lease (`R09`) covering stolen-GPU checkpoint restore, prefill, streaming decode, exact
+    /// multi-token chunk ID tracking (`R08`), and end-of-turn checkpoint capture.
+    ///
+    /// Returns `(post_turn_gpu_epoch, end_of_turn_checkpoint)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_realtime_incremental_turn_with_chunks(
+        &self,
+        session: &mut Inkling2ChatSession,
+        restore_if_stolen: Option<(u64, Option<&Inkling2DiyCheckpoint>)>,
+        prepend_token_ids: &[u32],
+        prompt_text: &str,
+        pending_image_frames: &[Vec<u8>],
+        max_tokens: usize,
+        temperature: f32,
+        stop_sequences: &[String],
+        is_cancelled: &dyn Fn() -> bool,
+        on_turn_start_ckpt: &mut dyn FnMut(Inkling2DiyCheckpoint),
+        on_chunk: &mut dyn FnMut(&[u32], &str) -> CoreResult<()>,
+    ) -> CoreResult<(u64, Option<Inkling2DiyCheckpoint>)> {
         let _lease = self
             .resident_gpu
             .as_ref()
             .map(ResidentInkling2Driver::acquire_session_lease)
             .transpose()?;
+        if let Some((last_epoch, maybe_ckpt)) = restore_if_stolen
+            && self.resident_gpu.is_some()
+            && session.pos > 0
+        {
+            let gpu_stolen = self.resident_gpu_epoch() != last_epoch
+                || self
+                    .resident_gpu_seq_pos()
+                    .is_some_and(|p| p != session.pos);
+            if gpu_stolen {
+                if let Some(ckpt) = maybe_ckpt {
+                    let _ = self.restore_realtime_checkpoint(session, ckpt)?;
+                } else {
+                    *session = self.start_chat_session();
+                }
+            }
+        }
         if self.resident_gpu.is_some() {
             self.bump_resident_gpu_epoch();
         }
@@ -637,7 +709,8 @@ impl Inkling2GgufEngine {
             input_tokens.extend(enc.tokens.iter().map(|t| t.0));
         }
         if input_tokens.is_empty() && !injected_visual {
-            return Ok(());
+            let ckpt = self.capture_realtime_checkpoint(session).ok();
+            return Ok((self.resident_gpu_epoch(), ckpt));
         }
 
         let use_sampling = (temperature.is_finite() && temperature > 0.0) || self.lm_head_lora.is_some();
@@ -784,9 +857,9 @@ impl Inkling2GgufEngine {
         let max_stop_len = active_stops.iter().map(|s| s.len()).max().unwrap_or(0);
         let mut accumulated = String::new();
         let mut flushed_len = 0_usize;
-        let mut last_held_tok: Option<u32> = None;
+        let mut pending_chunk_toks: Vec<u32> = Vec::new();
+        let mut utf8_dec = tensvode_loader_tokenizer::Utf8TokenStreamDecoder::new();
 
-        let mut utf8_pending: Vec<u8> = Vec::new();
         for step in 0..max_tokens {
             if is_cancelled() {
                 return Err(CoreError::Cancelled("realtime barge-in cancelled"));
@@ -795,32 +868,13 @@ impl Inkling2GgufEngine {
                 break;
             }
             let piece_bytes = self.tokenizer.token_bytes(TokenId(next_tok))?;
-            utf8_pending.extend_from_slice(piece_bytes);
-            let delta_str = match std::str::from_utf8(&utf8_pending) {
-                Ok(s) => {
-                    let owned = s.to_string();
-                    utf8_pending.clear();
-                    owned
-                }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        let owned = String::from_utf8_lossy(&utf8_pending[..valid]).into_owned();
-                        utf8_pending.drain(..valid);
-                        owned
-                    } else if utf8_pending.len() >= 4 {
-                        let owned = String::from_utf8_lossy(&utf8_pending).into_owned();
-                        utf8_pending.clear();
-                        owned
-                    } else {
-                        String::new()
-                    }
-                }
-            };
+            let delta_str = utf8_dec.push_bytes(piece_bytes);
+            pending_chunk_toks.push(next_tok);
 
             if active_stops.is_empty() {
                 if !delta_str.is_empty() {
-                    on_token(next_tok, &delta_str)?;
+                    on_chunk(&pending_chunk_toks, &delta_str)?;
+                    pending_chunk_toks.clear();
                 }
             } else {
                 accumulated.push_str(&delta_str);
@@ -832,16 +886,14 @@ impl Inkling2GgufEngine {
                 );
                 if hit_stop {
                     if !emit_chunk.is_empty() {
-                        on_token(next_tok, emit_chunk)?;
+                        on_chunk(&pending_chunk_toks, emit_chunk)?;
                     }
-                    last_held_tok = None;
+                    pending_chunk_toks.clear();
                     break;
                 }
                 if !emit_chunk.is_empty() {
-                    on_token(next_tok, emit_chunk)?;
-                    last_held_tok = None;
-                } else {
-                    last_held_tok = Some(next_tok);
+                    on_chunk(&pending_chunk_toks, emit_chunk)?;
+                    pending_chunk_toks.clear();
                 }
             }
 
@@ -871,11 +923,24 @@ impl Inkling2GgufEngine {
 
             next_tok = sample_step(self, session, next_tok, &generated_ids, &mut rng_state)?;
         }
-        if !active_stops.is_empty() && flushed_len < accumulated.len() && !is_cancelled() {
-            let tok = last_held_tok.unwrap_or(self.eos_token_id);
-            on_token(tok, &accumulated[flushed_len..])?;
+        if !is_cancelled() {
+            let tail_utf8 = utf8_dec.flush();
+            if active_stops.is_empty() {
+                if !tail_utf8.is_empty() {
+                    on_chunk(&pending_chunk_toks, &tail_utf8)?;
+                    pending_chunk_toks.clear();
+                }
+            } else {
+                accumulated.push_str(&tail_utf8);
+                if flushed_len < accumulated.len() {
+                    on_chunk(&pending_chunk_toks, &accumulated[flushed_len..])?;
+                    pending_chunk_toks.clear();
+                }
+            }
         }
-        Ok(())
+        let end_ckpt = self.capture_realtime_checkpoint(session).ok();
+        let post_epoch = self.resident_gpu_epoch();
+        Ok((post_epoch, end_ckpt))
     }
 
     /// Evaluates per-step `(base_logits[vocab_unpadded], epilogue_normed_hidden[n_embd])` across

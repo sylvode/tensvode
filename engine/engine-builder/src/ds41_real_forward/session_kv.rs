@@ -331,6 +331,9 @@ pub struct Ds41TurnRollback {
     pub(super) max_tokens: usize,
     pub(super) head_dim: usize,
     pub(super) saved_window_slots: BTreeMap<usize, Vec<(usize, Vec<f32>)>>,
+    /// Chronological per-step pre-write undo log (`D02`): survives arbitrary sliding-window
+    /// wrap-around (`W-1`, `W`, `W+1`, `2W`, ...) by restoring every overwritten slot in reverse.
+    pub(super) per_step_window_undo: BTreeMap<usize, Vec<(usize, Vec<f32>)>>,
     pub(super) initial_comp_states: BTreeMap<usize, CompressorState>,
     pub(super) initial_engram_state: NgramHashState,
     pub(super) initial_compress_lens: BTreeMap<usize, usize>,
@@ -578,17 +581,66 @@ impl Ds41SessionState {
             .iter()
             .map(|(&lid, k)| (lid, k.len()))
             .collect();
+        let mut per_step_window_undo = BTreeMap::new();
+        for &lid in self.window_kv.keys() {
+            per_step_window_undo.insert(lid, Vec::with_capacity(max_tokens));
+        }
         Ds41TurnRollback {
             start_pos,
             max_tokens: cap,
             head_dim: hd,
             saved_window_slots,
+            per_step_window_undo,
             initial_comp_states: self.comp_states.clone(),
             initial_engram_state: self.engram_state,
             initial_compress_lens,
             initial_index_lens,
-            per_step_comp: Vec::with_capacity(cap),
-            per_step_engram: Vec::with_capacity(cap),
+            per_step_comp: Vec::with_capacity(max_tokens),
+            per_step_engram: Vec::with_capacity(max_tokens),
+        }
+    }
+
+    /// Snapshots the current `window_kv` slot contents for `start_pos .. start_pos + count`
+    /// BEFORE they are overwritten so wrap-around rollback (`D02`) is bit-exact at any length.
+    #[must_use]
+    pub fn capture_window_slots(
+        &self,
+        start_pos: usize,
+        count: usize,
+        cfg: &Ds41RealConfig,
+    ) -> BTreeMap<usize, Vec<(usize, Vec<f32>)>> {
+        let win = cfg.sliding_window.max(1);
+        let hd = cfg.head_dim;
+        let mut out = BTreeMap::new();
+        for (&lid, buf) in &self.window_kv {
+            let slice = buf.as_f32_slice();
+            let mut entries = Vec::with_capacity(count);
+            for t in 0..count {
+                let slot = (start_pos + t) % win;
+                let off = slot * hd;
+                if off + hd <= slice.len() {
+                    entries.push((slot, slice[off..off + hd].to_vec()));
+                } else {
+                    entries.push((slot, vec![0.0_f32; hd]));
+                }
+            }
+            out.insert(lid, entries);
+        }
+        out
+    }
+
+    /// Appends the first `keep` pre-write slot snapshots into the turn's chronological undo stack.
+    pub fn record_turn_window_undo(
+        &self,
+        rb: &mut Ds41TurnRollback,
+        pre_step_slots: BTreeMap<usize, Vec<(usize, Vec<f32>)>>,
+        keep: usize,
+    ) {
+        for (lid, entries) in pre_step_slots {
+            rb.per_step_window_undo
+                .entry(lid)
+                .or_default()
+                .extend(entries.into_iter().take(keep));
         }
     }
 
@@ -623,19 +675,40 @@ impl Ds41SessionState {
 
     /// Atomically rolls back a realtime turn to `rb.start_pos + keep` in O(1) time.
     pub fn rollback_turn(&mut self, rb: Ds41TurnRollback, keep: usize, cfg: &Ds41RealConfig) {
-        let written = rb.per_step_engram.len().min(rb.max_tokens);
-        let kept_clamped = keep.min(written);
         let hd = rb.head_dim;
+        let has_per_step_undo = rb.per_step_window_undo.values().any(|v| !v.is_empty());
 
-        if kept_clamped < written {
-            for (lid, entries) in &rb.saved_window_slots {
-                if let Some(buf) = self.window_kv.get_mut(lid) {
-                    let dst = buf.as_f32_slice_mut();
-                    for t in (kept_clamped..written).rev() {
-                        if let Some((slot, saved)) = entries.get(t) {
-                            let off = slot * hd;
-                            if off + hd <= dst.len() && saved.len() == hd {
-                                dst[off..off + hd].copy_from_slice(saved);
+        if has_per_step_undo {
+            let written = rb.per_step_engram.len();
+            let kept_clamped = keep.min(written);
+            if kept_clamped < written {
+                for (lid, entries) in &rb.per_step_window_undo {
+                    if let Some(buf) = self.window_kv.get_mut(lid) {
+                        let dst = buf.as_f32_slice_mut();
+                        for t in (kept_clamped..written).rev() {
+                            if let Some((slot, saved)) = entries.get(t) {
+                                let off = slot * hd;
+                                if off + hd <= dst.len() && saved.len() == hd {
+                                    dst[off..off + hd].copy_from_slice(saved);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let written = rb.per_step_engram.len().min(rb.max_tokens);
+            let kept_clamped = keep.min(written);
+            if kept_clamped < written {
+                for (lid, entries) in &rb.saved_window_slots {
+                    if let Some(buf) = self.window_kv.get_mut(lid) {
+                        let dst = buf.as_f32_slice_mut();
+                        for t in (kept_clamped..written).rev() {
+                            if let Some((slot, saved)) = entries.get(t) {
+                                let off = slot * hd;
+                                if off + hd <= dst.len() && saved.len() == hd {
+                                    dst[off..off + hd].copy_from_slice(saved);
+                                }
                             }
                         }
                     }

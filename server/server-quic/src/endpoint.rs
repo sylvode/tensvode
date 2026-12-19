@@ -705,33 +705,36 @@ async fn process_quic_control_frame(
             executor.on_interrupt_cancel(active_sid);
             match res {
                 Ok(pos) => {
-                    let _ = executor.on_interrupt_truncate(active_sid, pos);
-                    registry.tap_event(TrajectoryRecord {
-                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
-                        rt_session_id: active_sid.clone(),
-                        isolation_domain: IsolationDomainId::authorized_public().raw(),
-                        turn_index: turn_idx,
-                        event_kind: "barge_in_truncated".to_string(),
-                        ts_us: now_us(),
-                        transport,
-                        token_count: pos,
-                        ttft_ms: None,
-                        barge_in_latency_ms: Some(t_barge.elapsed().as_secs_f64() * 1000.0),
-                        stale_frames_dropped: 0,
-                        action_status: None,
-                        summary_redacted: format!("truncate_to_pos={pos}"),
-                        media_debug_b64: None,
-                    });
-                    let ack = WireFrame::text(
-                        FrameKind::TextOutputDelta,
-                        FLAG_END_OF_TURN,
-                        TRACK_CONTROL,
-                        frame.header.seq,
-                        now_us(),
-                        String::new(),
-                    )?;
-                    let mut s = send.lock().await;
-                    write_quic_wire_frame(&mut s, &ack).await?;
+                    if let Err(e) = executor.on_interrupt_truncate(active_sid, pos) {
+                        send_quic_error(send, &e, frame.header.seq).await?;
+                    } else {
+                        registry.tap_event(TrajectoryRecord {
+                            schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                            rt_session_id: active_sid.clone(),
+                            isolation_domain: IsolationDomainId::authorized_public().raw(),
+                            turn_index: turn_idx,
+                            event_kind: "barge_in_truncated".to_string(),
+                            ts_us: now_us(),
+                            transport,
+                            token_count: pos,
+                            ttft_ms: None,
+                            barge_in_latency_ms: Some(t_barge.elapsed().as_secs_f64() * 1000.0),
+                            stale_frames_dropped: 0,
+                            action_status: None,
+                            summary_redacted: format!("truncate_to_pos={pos}"),
+                            media_debug_b64: None,
+                        });
+                        let ack = WireFrame::text(
+                            FrameKind::TextOutputDelta,
+                            FLAG_END_OF_TURN,
+                            TRACK_CONTROL,
+                            frame.header.seq,
+                            now_us(),
+                            String::new(),
+                        )?;
+                        let mut s = send.lock().await;
+                        write_quic_wire_frame(&mut s, &ack).await?;
+                    }
                 }
                 Err(e) => {
                     send_quic_error(send, &e, frame.header.seq).await?;

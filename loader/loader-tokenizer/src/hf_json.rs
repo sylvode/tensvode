@@ -661,3 +661,122 @@ impl Tokenizer for HfJsonTokenizer {
         self.digest_64
     }
 }
+
+/// Incremental UTF-8 byte-stream decoder across BPE token boundaries (`R06`).
+///
+/// Holds incomplete trailing UTF-8 byte sequences (e.g., Georgian `ჭ` `0xE1 0x83 0xAD` split across
+/// two BPE tokens `[0xE1, 0x83]` and `[0xAD]`) until subsequent tokens complete the codepoint,
+/// guaranteeing streaming output matches batch `String::from_utf8_lossy` identically.
+#[derive(Clone, Debug, Default)]
+pub struct Utf8TokenStreamDecoder {
+    pending: Vec<u8>,
+}
+
+impl Utf8TokenStreamDecoder {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            pending: Vec::new(),
+        }
+    }
+
+    /// Feeds raw bytes for the next token and returns all newly completed UTF-8 text.
+    pub fn push_bytes(&mut self, bytes: &[u8]) -> String {
+        if bytes.is_empty() && self.pending.is_empty() {
+            return String::new();
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        while !self.pending.is_empty() {
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid_str) => {
+                    out.push_str(valid_str);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    if valid > 0 {
+                        if let Ok(prefix) = std::str::from_utf8(&self.pending[..valid]) {
+                            out.push_str(prefix);
+                        }
+                        self.pending.drain(..valid);
+                        continue;
+                    }
+                    if let Some(invalid_len) = err.error_len() {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..invalid_len);
+                    } else {
+                        // Incomplete multi-byte UTF-8 sequence at end of buffer; wait for next token.
+                        break;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Flushes any trailing incomplete UTF-8 bytes at EOS / end-of-turn using WHATWG replacement.
+    pub fn flush(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let tail = String::from_utf8_lossy(&self.pending).into_owned();
+        self.pending.clear();
+        tail
+    }
+
+    /// Clears buffered bytes (e.g., on barge-in interruption / reset).
+    pub fn clear(&mut self) {
+        self.pending.clear();
+    }
+}
+
+#[cfg(test)]
+mod utf8_stream_tests {
+    use super::Utf8TokenStreamDecoder;
+
+    #[test]
+    fn audit19_r06_utf8_stream_decoder_preserves_multitoken_georgian_and_cjk_emoji() {
+        // Georgian `ჭ` (U+10ED) = [0xE1, 0x83, 0xAD], split across two BPE tokens [0xE1, 0x83] + [0xAD]
+        // Emoji `🚀` (U+1F680) = [0xF0, 0x9F, 0x9A, 0x80], split across 3 tokens
+        // CJK `中` (U+4E2D) = [0xE4, 0xB8, 0xAD], split 1 + 2 bytes
+        let chunks: &[&[u8]] = &[
+            b"hi ",
+            &[0xE1, 0x83],
+            &[0xAD],
+            b" ",
+            &[0xE4],
+            &[0xB8, 0xAD],
+            &[0xF0, 0x9F],
+            &[0x9A],
+            &[0x80],
+            b"!",
+        ];
+        let mut raw = Vec::new();
+        for c in chunks {
+            raw.extend_from_slice(c);
+        }
+        let batch = String::from_utf8_lossy(&raw).into_owned();
+        assert_eq!(batch, "hi ჭ 中🚀!");
+
+        let mut dec = Utf8TokenStreamDecoder::new();
+        let mut streamed = String::new();
+        for c in chunks {
+            streamed.push_str(&dec.push_bytes(c));
+        }
+        streamed.push_str(&dec.flush());
+        assert_eq!(
+            streamed, batch,
+            "R06: streaming UTF-8 decode must match batch decode identically (no replacement chars)"
+        );
+        assert!(!streamed.contains('\u{FFFD}'));
+
+        // Truncated trailing byte at EOF flushes identically to batch lossy decode:
+        let mut dec2 = Utf8TokenStreamDecoder::new();
+        let mut s2 = dec2.push_bytes(&[0xE1, 0x83]);
+        assert!(s2.is_empty(), "incomplete sequence must buffer, not emit U+FFFD early");
+        s2.push_str(&dec2.flush());
+        assert_eq!(s2, String::from_utf8_lossy(&[0xE1, 0x83]));
+    }
+}

@@ -491,33 +491,36 @@ fn handle_inbound_wire_frame(
             }
             match target_pos {
                 Ok(pos) => {
-                    let _ = executor.on_interrupt_truncate(active_session_id, pos);
-                    let barge_ms = t_barge.elapsed().as_secs_f64() * 1000.0;
-                    registry.tap_event(TrajectoryRecord {
-                        schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
-                        rt_session_id: active_session_id.clone(),
-                        isolation_domain: isolation_domain.raw(),
-                        turn_index: turn_idx,
-                        event_kind: "barge_in_truncated".to_string(),
-                        ts_us: now_us(),
-                        transport,
-                        token_count: pos,
-                        ttft_ms: None,
-                        barge_in_latency_ms: Some(barge_ms),
-                        stale_frames_dropped: 0,
-                        action_status: None,
-                        summary_redacted: format!("truncate_to_pos={pos}"),
-                        media_debug_b64: None,
-                    });
-                    let ack = WireFrame::text(
-                        FrameKind::TextOutputDelta,
-                        FLAG_END_OF_TURN,
-                        TRACK_CONTROL,
-                        frame.header.seq,
-                        now_us(),
-                        String::new(),
-                    )?;
-                    writer.send_wire_frame(&ack)?;
+                    if let Err(e) = executor.on_interrupt_truncate(active_session_id, pos) {
+                        send_error_frame(writer, &e, frame.header.seq)?;
+                    } else {
+                        let barge_ms = t_barge.elapsed().as_secs_f64() * 1000.0;
+                        registry.tap_event(TrajectoryRecord {
+                            schema: PRX_TRAJECTORY_SCHEMA_V1.to_string(),
+                            rt_session_id: active_session_id.clone(),
+                            isolation_domain: isolation_domain.raw(),
+                            turn_index: turn_idx,
+                            event_kind: "barge_in_truncated".to_string(),
+                            ts_us: now_us(),
+                            transport,
+                            token_count: pos,
+                            ttft_ms: None,
+                            barge_in_latency_ms: Some(barge_ms),
+                            stale_frames_dropped: 0,
+                            action_status: None,
+                            summary_redacted: format!("truncate_to_pos={pos}"),
+                            media_debug_b64: None,
+                        });
+                        let ack = WireFrame::text(
+                            FrameKind::TextOutputDelta,
+                            FLAG_END_OF_TURN,
+                            TRACK_CONTROL,
+                            frame.header.seq,
+                            now_us(),
+                            String::new(),
+                        )?;
+                        writer.send_wire_frame(&ack)?;
+                    }
                 }
                 Err(e) => {
                     send_error_frame(writer, &e, frame.header.seq)?;

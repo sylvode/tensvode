@@ -742,7 +742,7 @@ impl Ds41RealtimeSession {
         let state = engine.new_session();
         let dspark = engine.new_dspark_session();
         let mut caps = RealtimeModelCapabilities::text_only("deepseek-v4.1-flash", true);
-        caps.supports_video_in = true;
+        caps.supports_video_in = false;
         caps.max_context_tokens = REALTIME_BASELINE_CONTEXT_1M;
         let kv = DynamicKvTracker::new(REALTIME_BASELINE_CONTEXT_1M, 356);
         Self {
@@ -787,6 +787,12 @@ impl Ds41RealtimeSession {
     pub fn last_logits(&self) -> &[f32] {
         &self.last_logits
     }
+
+    /// Returns the underlying DS4.1 runtime tokenizer for single-layer realtime turn encoding (`R05`).
+    #[must_use]
+    pub fn tokenizer(&self) -> &crate::ds41_real_config::Ds41RuntimeTokenizer {
+        self.engine.tokenizer()
+    }
 }
 
 impl RealtimeModelSession for Ds41RealtimeSession {
@@ -817,8 +823,12 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                     "DS41 model has no audio_in encoder",
                 ));
             }
-            StreamInputChunk::VideoEmbeddings { n_tokens, .. } => {
-                vec![self.engine.config().image_token_id; n_tokens.max(1)]
+            StreamInputChunk::VideoEmbeddings { .. } => {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::UnsupportedModality,
+                    "Ds41RealtimeSession",
+                    "DS41 realtime session does not wire visual embeddings into the transformer hidden stream",
+                ));
             }
         };
         let (pressure, _) = self
@@ -892,6 +902,7 @@ impl RealtimeModelSession for Ds41RealtimeSession {
         let mut ttft_ms = 0.0_f64;
         let mut emitted = 0_usize;
         let mut cancelled = false;
+        let mut utf8_dec = tensvode_loader_tokenizer::Utf8TokenStreamDecoder::new();
         let mut cur_tok =
             sample_logits_deterministic(&self.last_logits, opts.temperature, snap_pos as u64);
 
@@ -922,6 +933,9 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 let _ = self
                     .kv
                     .ensure_capacity(cur_pos.saturating_add(draft.block_ids.len()))?;
+                let pre_step_win = self
+                    .state
+                    .capture_window_slots(cur_pos, draft.block_ids.len(), cfg);
                 let step = self.engine.verify_draft_block(
                     &draft.block_ids,
                     cur_pos,
@@ -930,6 +944,8 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                     true,
                 )?;
                 let keep = step.accepted_draft_count + 1;
+                self.state
+                    .record_turn_window_undo(&mut turn_rb, pre_step_win, keep);
                 self.state.record_turn_verify_steps(&mut turn_rb, keep);
                 self.dspark_verify_cycles = self.dspark_verify_cycles.saturating_add(1);
                 self.dspark_accepted_drafts = self
@@ -963,9 +979,17 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                     if emitted == 1 {
                         ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     }
-                    let text_delta = self.engine.tokenizer().decode_tokens(&[tok]);
                     let is_eos =
                         tok == cfg.eos_token_id || opts.stop_token_ids.contains(&tok);
+                    let mut text_delta =
+                        if let Some(raw) = self.engine.tokenizer().token_raw_bytes(tok) {
+                            utf8_dec.push_bytes(&raw)
+                        } else {
+                            self.engine.tokenizer().decode_tokens(&[tok])
+                        };
+                    if is_eos || emitted >= opts.max_new_tokens {
+                        text_delta.push_str(&utf8_dec.flush());
+                    }
                     if let Err(err) = on_step(DecodeStepEvent {
                         token_id: tok,
                         text_delta,
@@ -992,6 +1016,7 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 cur_tok = step.next_token;
             } else {
                 let capture_h = self.engine.weights().has_mtp_weights();
+                let pre_step_win = self.state.capture_window_slots(cur_pos, 1, cfg);
                 let (sl, sh) = self.engine.forward_batch_logits_with_hiddens(
                     &[cur_tok],
                     cur_pos,
@@ -1002,6 +1027,8 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                     self.last_logits = l;
                 }
                 self.tokens.push(cur_tok);
+                self.state
+                    .record_turn_window_undo(&mut turn_rb, pre_step_win, 1);
                 self.state.record_turn_single_step(&mut turn_rb);
                 if capture_h && let Some(h) = sh.into_iter().next() {
                     self.engine.dspark_seed_main_hiddens(
@@ -1016,9 +1043,17 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 if emitted == 1 {
                     ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 }
-                let text_delta = self.engine.tokenizer().decode_tokens(&[cur_tok]);
                 let is_eos =
                     cur_tok == cfg.eos_token_id || opts.stop_token_ids.contains(&cur_tok);
+                let mut text_delta =
+                    if let Some(raw) = self.engine.tokenizer().token_raw_bytes(cur_tok) {
+                        utf8_dec.push_bytes(&raw)
+                    } else {
+                        self.engine.tokenizer().decode_tokens(&[cur_tok])
+                    };
+                if is_eos || emitted >= opts.max_new_tokens {
+                    text_delta.push_str(&utf8_dec.flush());
+                }
                 if let Err(err) = on_step(DecodeStepEvent {
                     token_id: cur_tok,
                     text_delta,
@@ -1072,45 +1107,84 @@ impl RealtimeModelSession for Ds41RealtimeSession {
                 format!("target_token_pos {target_token_pos} > current_token_pos {old_pos}"),
             ));
         }
-        let Some(Ds41ArmedTurnRollback {
-            snap_pos,
-            turn_rb,
-            dspark_rb,
-            snap_logits,
-            snap_hidden,
-        }) = self.active_turn_rollback.take()
-        else {
+        // D05: Validate target bounds against armed anchor BEFORE consuming `active_turn_rollback`
+        // so an invalid truncate request never destroys a valid retryable snapshot.
+        let Some(armed) = self.active_turn_rollback.as_ref() else {
             return Err(CoreError::realtime(
                 RealtimeErrorCode::StateCheckpointMissing,
                 "Ds41RealtimeSession",
                 "no armed DS41 verify/rollback snapshot for truncate",
             ));
         };
-        if target_token_pos < snap_pos {
+        if target_token_pos < armed.snap_pos {
             return Err(CoreError::realtime(
                 RealtimeErrorCode::StateCheckpointMissing,
                 "Ds41RealtimeSession",
                 format!(
-                    "target_token_pos {target_token_pos} precedes armed DS41 anchor {snap_pos}"
+                    "target_token_pos {target_token_pos} precedes armed DS41 anchor {}",
+                    armed.snap_pos
                 ),
             ));
         }
+        let Ds41ArmedTurnRollback {
+            snap_pos,
+            turn_rb,
+            dspark_rb,
+            snap_logits,
+            snap_hidden,
+        } = self.active_turn_rollback.take().ok_or_else(|| {
+            CoreError::realtime(
+                RealtimeErrorCode::StateCheckpointMissing,
+                "Ds41RealtimeSession",
+                "no armed DS41 verify/rollback snapshot for truncate",
+            )
+        })?;
         let keep = target_token_pos - snap_pos;
-        self.state.rollback_turn(turn_rb, keep, self.engine.config());
-        self.dspark.rollback_to(dspark_rb, keep);
-        self.tokens.truncate(target_token_pos);
-        if keep == 0 {
+        let replayed_tokens = if keep == 0 {
+            self.state.rollback_turn(turn_rb, 0, self.engine.config());
+            self.dspark.rollback_to(dspark_rb, 0);
+            self.tokens.truncate(target_token_pos);
             self.last_logits = snap_logits;
             self.last_main_hidden = snap_hidden;
             self.last_main_pos = snap_pos.saturating_sub(1);
+            0
         } else {
-            self.last_main_hidden = None;
-        }
+            // D01: Roll back to `keep - 1` and replay the single kept boundary token so both
+            // `last_logits` and `last_main_hidden` match a cold forward to `target_token_pos`.
+            let replay_pos = target_token_pos - 1;
+            let replay_tok = self.tokens[replay_pos];
+            self.state
+                .rollback_turn(turn_rb, keep - 1, self.engine.config());
+            self.dspark.rollback_to(dspark_rb, keep - 1);
+            self.tokens.truncate(target_token_pos);
+            let capture_h = self.engine.weights().has_mtp_weights();
+            let (sl, sh) = self.engine.forward_batch_logits_with_hiddens(
+                &[replay_tok],
+                replay_pos,
+                &mut self.state,
+                capture_h,
+            )?;
+            if let Some(l) = sl.into_iter().next() {
+                self.last_logits = l;
+            }
+            if capture_h && let Some(h) = sh.into_iter().next() {
+                self.engine.dspark_seed_main_hiddens(
+                    std::slice::from_ref(&h),
+                    replay_pos,
+                    &mut self.dspark,
+                )?;
+                self.last_main_hidden = Some(h);
+            } else {
+                self.last_main_hidden = None;
+            }
+            self.last_main_pos = replay_pos;
+            1
+        };
         Ok(TruncateReceipt {
             old_token_pos: old_pos,
             new_token_pos: target_token_pos,
             restored_anchor_pos: snap_pos,
-            replayed_tokens: 0,
+            replayed_tokens,
             cuda_graph_invalidated: false,
             rollback_ms: t0.elapsed().as_secs_f64() * 1000.0,
         })

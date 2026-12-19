@@ -61,6 +61,8 @@ struct Inkling2LiveRealtimeSlot {
     turn_start_ckpt: Option<Inkling2DiyCheckpoint>,
     turn_end_ckpt: Option<Inkling2DiyCheckpoint>,
     emitted_token_ids: Vec<u32>,
+    /// Cumulative end-index into `emitted_token_ids` for each emitted visible delta (`R08`).
+    delta_token_end_offsets: Vec<usize>,
     pending_replay_tokens: Vec<u32>,
     pending_video_frames: Vec<Vec<u8>>,
 }
@@ -145,6 +147,7 @@ pub(super) fn format_inkling2_realtime_turn_chunk(
 ///   the live 1M KV/Indexer/Engram/DSpark state without breaking O(1) rollback.
 /// - When neither `system_prompt` nor `enable_thinking` was configured, returns `prompt_text`
 ///   verbatim for backward-compatible bare continuation.
+#[cfg(test)]
 pub(super) fn format_ds41_realtime_turn_chunk(
     prompt_text: &str,
     system_prompt: Option<&str>,
@@ -662,14 +665,16 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 .or(slot.params.max_tokens)
                 .unwrap_or(effective_max_tokens)
                 .clamp(1, 512);
-            let (formatted_chunk, next_chat_mode, arch_stops) = format_ds41_realtime_turn_chunk(
-                prompt_text,
-                eff_sys,
-                eff_thinking,
-                slot.first_turn_done,
-                slot.chat_mode_active,
-                slot.last_system_prompt.as_deref(),
-            );
+            // R05: Encode structured DS4.1 turn directly to token IDs once (no double chat-template wrap).
+            let (turn_token_ids, next_chat_mode, arch_stops) =
+                slot.session.tokenizer().encode_realtime_turn(
+                    prompt_text,
+                    eff_sys,
+                    eff_thinking,
+                    slot.first_turn_done,
+                    slot.chat_mode_active,
+                    slot.last_system_prompt.as_deref(),
+                )?;
             let eff_stops = merge_realtime_stops(
                 arch_stops,
                 &slot.params.stop_sequences,
@@ -686,7 +691,7 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
 
             let turn_res: CoreResult<()> = (|| {
                 let _ = slot.session.append_input_chunk(
-                    StreamInputChunk::TextUtf8(formatted_chunk),
+                    StreamInputChunk::TextTokens(turn_token_ids),
                     DEFAULT_REALTIME_PREFILL_CHUNK,
                 )?;
                 slot.first_turn_done = true;
@@ -818,6 +823,7 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         turn_start_ckpt: None,
                         turn_end_ckpt: None,
                         emitted_token_ids: Vec::new(),
+                        delta_token_end_offsets: Vec::new(),
                         pending_replay_tokens: Vec::new(),
                         pending_video_frames: Vec::new(),
                     }))
@@ -873,26 +879,22 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 slot.last_gpu_epoch = 0;
                 slot.pending_replay_tokens.clear();
                 slot.emitted_token_ids.clear();
-            } else if slot.first_turn_done
-                && slot.session.cached_tokens() > 0
-                && ink2.is_resident_gpu_active()
-            {
-                // Isolate concurrent `tv-tcp/v1` connections & interleaved HTTP requests sharing
-                // the single resident GPU KV/SConv buffer by restoring our saved turn checkpoint.
-                let gpu_stolen = ink2.resident_gpu_epoch() != slot.last_gpu_epoch
-                    || ink2
-                        .resident_gpu_seq_pos()
-                        .is_some_and(|p| p != slot.session.cached_tokens());
-                if gpu_stolen {
-                    let restore_ckpt = if slot.restore_from_turn_start {
-                        slot.turn_start_ckpt.as_ref()
+                slot.delta_token_end_offsets.clear();
+            }
+
+            // R09: Hand restore checkpoint into `stream_realtime_incremental_turn_with_chunks` so
+            // stolen-GPU restore, decode, and end-of-turn checkpoint capture execute under ONE lease.
+            let mut restore_ckpt_owned: Option<(u64, Option<Inkling2DiyCheckpoint>)> =
+                if slot.first_turn_done
+                    && slot.session.cached_tokens() > 0
+                    && ink2.is_resident_gpu_active()
+                {
+                    let ckpt = if slot.restore_from_turn_start {
+                        slot.turn_start_ckpt.take()
                     } else {
-                        slot.turn_end_ckpt.as_ref()
+                        slot.turn_end_ckpt.take()
                     };
-                    if let Some(ckpt) = restore_ckpt {
-                        let _ = ink2.restore_realtime_checkpoint(&mut slot.session, ckpt)?;
-                        slot.last_gpu_epoch = ink2.resident_gpu_epoch();
-                    } else {
+                    if ckpt.is_none() {
                         slot.session = ink2.start_chat_session();
                         slot.first_turn_done = false;
                         slot.chat_mode_active = false;
@@ -901,8 +903,10 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                         slot.last_gpu_epoch = 0;
                         slot.pending_replay_tokens.clear();
                     }
-                }
-            }
+                    Some((slot.last_gpu_epoch, ckpt))
+                } else {
+                    None
+                };
 
             let (formatted_chunk, next_chat_mode, arch_stops) =
                 format_inkling2_realtime_turn_chunk(
@@ -921,12 +925,14 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
 
             slot.last_turn_actor_start = slot.actor_emitted_total;
             slot.emitted_token_ids.clear();
+            slot.delta_token_end_offsets.clear();
             let pending_replay = std::mem::take(&mut slot.pending_replay_tokens);
             let pending_frames = std::mem::take(&mut slot.pending_video_frames);
 
             let mut turn_idx = 0_u64;
             let turn_start_slot = &mut slot.turn_start_ckpt;
             let emitted_ids = &mut slot.emitted_token_ids;
+            let delta_end_offsets = &mut slot.delta_token_end_offsets;
             let actor_emitted = &mut slot.actor_emitted_total;
             let first_turn_done = &mut slot.first_turn_done;
             let chat_mode_active = &mut slot.chat_mode_active;
@@ -935,8 +941,12 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
             let last_shared_prefix_hint = &mut slot.last_shared_prefix_hint;
 
             let _high_prio = self.state.realtime.scheduler.enter_high_priority_decode();
-            let turn_res = ink2.stream_realtime_incremental_turn_with_options(
+            let restore_arg = restore_ckpt_owned
+                .as_ref()
+                .map(|(ep, ck)| (*ep, ck.as_ref()));
+            let turn_res = ink2.stream_realtime_incremental_turn_with_chunks(
                 &mut slot.session,
+                restore_arg,
                 &pending_replay,
                 &formatted_chunk,
                 &pending_frames,
@@ -952,23 +962,39 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                     *last_enable_thinking = eff_thinking;
                     *last_shared_prefix_hint = next_hint_owned.clone();
                 },
-                &mut |tok_id, delta| {
+                &mut |chunk_tok_ids, delta| {
                     if delta.is_empty() {
                         return Ok(());
                     }
                     turn_idx = turn_idx.saturating_add(1);
                     on_delta(delta, turn_idx.saturating_mul(40))?;
                     *actor_emitted = actor_emitted.saturating_add(1);
-                    emitted_ids.push(tok_id);
+                    emitted_ids.extend_from_slice(chunk_tok_ids);
+                    delta_end_offsets.push(emitted_ids.len());
                     Ok(())
                 },
             );
-            slot.last_gpu_epoch = ink2.resident_gpu_epoch();
-            if turn_res.is_ok() {
-                slot.restore_from_turn_start = false;
-                slot.turn_end_ckpt = ink2.capture_realtime_checkpoint(&slot.session).ok();
-            }
-            return turn_res;
+            return match turn_res {
+                Ok((post_epoch, end_ckpt)) => {
+                    slot.last_gpu_epoch = post_epoch;
+                    slot.restore_from_turn_start = false;
+                    slot.turn_end_ckpt = end_ckpt;
+                    Ok(())
+                }
+                Err(e) => {
+                    if slot.turn_start_ckpt.is_none()
+                        && let Some((_, prev_ck)) = restore_ckpt_owned.take()
+                    {
+                        if slot.restore_from_turn_start {
+                            slot.turn_start_ckpt = prev_ck;
+                        } else if slot.turn_end_ckpt.is_none() {
+                            slot.turn_end_ckpt = prev_ck;
+                        }
+                    }
+                    slot.last_gpu_epoch = ink2.resident_gpu_epoch();
+                    Err(e)
+                }
+            };
         }
 
         // Persistent multi-turn & dual-prefix realtime session slot for `Gemma4GgufEngine`
@@ -1320,13 +1346,25 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                 let keep_deltas = target_token_pos.saturating_sub(slot.last_turn_actor_start);
                 let slot_ref = &mut *slot;
                 if let Some(ref ckpt) = slot_ref.turn_start_ckpt {
-                    let _ = ink2.restore_realtime_checkpoint(&mut slot_ref.session, ckpt)?;
+                    let (_, post_epoch) =
+                        ink2.restore_realtime_checkpoint_leased(&mut slot_ref.session, ckpt)?;
                     slot_ref.restore_from_turn_start = true;
                     slot_ref.turn_end_ckpt = None;
-                    slot_ref.last_gpu_epoch = ink2.resident_gpu_epoch();
-                    let keep_n = keep_deltas.min(slot_ref.emitted_token_ids.len());
-                    slot_ref.pending_replay_tokens = slot_ref.emitted_token_ids[..keep_n].to_vec();
-                    slot_ref.emitted_token_ids.truncate(keep_n);
+                    slot_ref.last_gpu_epoch = post_epoch;
+                    let keep_tok_count = if keep_deltas == 0 {
+                        0
+                    } else if let Some(&end_idx) = slot_ref
+                        .delta_token_end_offsets
+                        .get(keep_deltas.saturating_sub(1))
+                    {
+                        end_idx.min(slot_ref.emitted_token_ids.len())
+                    } else {
+                        slot_ref.emitted_token_ids.len()
+                    };
+                    slot_ref.pending_replay_tokens =
+                        slot_ref.emitted_token_ids[..keep_tok_count].to_vec();
+                    slot_ref.emitted_token_ids.truncate(keep_tok_count);
+                    slot_ref.delta_token_end_offsets.truncate(keep_deltas);
                     slot_ref.actor_emitted_total = target_token_pos;
                     self.state
                         .realtime
@@ -1410,6 +1448,7 @@ impl RealtimeTurnExecutor for ServerStateTurnExecutor {
                     turn_start_ckpt: None,
                     turn_end_ckpt: None,
                     emitted_token_ids: Vec::new(),
+                    delta_token_end_offsets: Vec::new(),
                     pending_replay_tokens: Vec::new(),
                     pending_video_frames: Vec::new(),
                 }))

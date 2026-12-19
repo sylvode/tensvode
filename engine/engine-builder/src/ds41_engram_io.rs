@@ -276,6 +276,8 @@ pub fn read_engram_rows_direct_16k(
     let n_unique = unique_rows.len();
     let mut w_rows = vec![[0_u8; ENGRAM_WEIGHT_ROW_BYTES as usize]; n_unique];
     let mut s_rows = vec![[0_u8; ENGRAM_SCALE_ROW_BYTES as usize]; n_unique];
+    let mut w_copied = vec![0_usize; n_unique];
+    let mut s_copied = vec![0_usize; n_unique];
     let mut pages_read = 0_usize;
 
     let read_pages_parallel = |file: &DirectIoEngramFile,
@@ -343,8 +345,21 @@ pub fn read_engram_rows_direct_16k(
                     let len = (ov_end - ov_start) as usize;
                     w_rows[slot][dst_lo..dst_lo + len]
                         .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+                    w_copied[slot] = w_copied[slot].saturating_add(len);
                 }
             }
+        }
+    }
+    for (slot, &got) in w_copied.iter().enumerate() {
+        if got != ENGRAM_WEIGHT_ROW_BYTES as usize {
+            return Err(CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "read_engram_rows_direct_16k",
+                format!(
+                    "short engram weight read for row {}: got {got} < {} bytes",
+                    unique_rows[slot], ENGRAM_WEIGHT_ROW_BYTES
+                ),
+            ));
         }
     }
 
@@ -363,8 +378,21 @@ pub fn read_engram_rows_direct_16k(
                     let len = (ov_end - ov_start) as usize;
                     s_rows[slot][dst_lo..dst_lo + len]
                         .copy_from_slice(&page_slice[src_lo..src_lo + len]);
+                    s_copied[slot] = s_copied[slot].saturating_add(len);
                 }
             }
+        }
+    }
+    for (slot, &got) in s_copied.iter().enumerate() {
+        if got != ENGRAM_SCALE_ROW_BYTES as usize {
+            return Err(CoreError::quant(
+                QuantErrorCode::IoAlignmentOrShortRead,
+                "read_engram_rows_direct_16k",
+                format!(
+                    "short engram scale read for row {}: got {got} < {} bytes",
+                    unique_rows[slot], ENGRAM_SCALE_ROW_BYTES
+                ),
+            ));
         }
     }
 
@@ -512,6 +540,26 @@ mod tests {
             );
             assert_eq!(&got[i * 256..(i + 1) * 256], expected.as_slice());
         }
+
+        // D04 negative control: truncate last byte of scale row 199 -> MUST fail with row ID!
+        let short_s_path = dir.join("engram_s_short.bin");
+        File::create(&short_s_path)
+            .unwrap()
+            .write_all(&s_blob[..s_blob.len() - 1])
+            .unwrap();
+        let sf_short = DirectIoEngramFile::open(&short_s_path).unwrap();
+        let err = read_engram_rows_direct_16k(&wf, w_base, &sf_short, s_base, rows, &[199], 256)
+            .unwrap_err();
+        assert_eq!(
+            err.quant_code(),
+            Some(QuantErrorCode::IoAlignmentOrShortRead),
+            "D04: truncated scale row must fail closed with IoAlignmentOrShortRead"
+        );
+        assert!(
+            err.to_string().contains("row 199"),
+            "D04: error must identify truncated row 199, got: {err}"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

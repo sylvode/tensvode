@@ -739,4 +739,156 @@ impl Ds41RuntimeTokenizer {
             .collect::<Vec<_>>()
             .join(" ")
     }
+
+    /// Returns raw token bytes for streaming incremental UTF-8 assembly (`R06`), or `None` when
+    /// running on a synthetic compact vocabulary without an HF `tokenizer.json`.
+    #[must_use]
+    pub fn token_raw_bytes(&self, token_id: u32) -> Option<Vec<u8>> {
+        if let Some(ref hf) = self.hf
+            && self.vocab_size > 1024
+        {
+            if token_id == self.eos_id {
+                return Some(Vec::new());
+            }
+            return hf.token_bytes(TokenId(token_id)).ok().map(<[u8]>::to_vec);
+        }
+        None
+    }
+
+    /// Encodes one incremental realtime chat turn directly into DS4.1 token IDs without double
+    /// template wrapping (`R05`):
+    /// - Turn 1 matches `encode_ds41_prompt(&[System(..), User(..)])` token-for-token (preserving
+    ///   special `BOS`, `System`, `User`, `Assistant`, `ThinkOpen`/`ThinkClose` IDs).
+    /// - Turn 2+ appends exact `[EOS, (optional System ...), User ..., Assistant, ThinkOpen/Close]`
+    ///   without injecting a duplicate `BOS` or stripping control tokens.
+    pub fn encode_realtime_turn(
+        &self,
+        prompt_text: &str,
+        system_prompt: Option<&str>,
+        enable_thinking: Option<bool>,
+        first_turn_done: bool,
+        chat_mode_active: bool,
+        last_system_prompt: Option<&str>,
+    ) -> CoreResult<(Vec<u32>, bool, Vec<String>)> {
+        use crate::ds41_prompt::{
+            DS41_EOS_STR, DS41_USER_STR, ReasoningEffort,
+        };
+
+        let sys_nonempty = system_prompt.map(str::trim).filter(|s| !s.is_empty());
+        let enter_chat = chat_mode_active || sys_nonempty.is_some() || enable_thinking.is_some();
+        let thinking_on = enable_thinking == Some(true);
+
+        let encode_with = |tok: &dyn Ds41SpanTokenizer| -> CoreResult<(Vec<u32>, bool, Vec<String>)> {
+            let sp = tok.special_ids();
+            let mut ids = Vec::with_capacity(prompt_text.len() / 3 + 32);
+            if !enter_chat {
+                if !first_turn_done {
+                    ids.push(sp.bos);
+                }
+                ids.extend(tok.encode_literal_non_special(prompt_text)?);
+                return Ok((ids, chat_mode_active, Vec::new()));
+            }
+            if !first_turn_done {
+                ids.push(sp.bos);
+                if sys_nonempty.is_some() || thinking_on {
+                    ids.push(sp.system);
+                    let mut sys_body = String::new();
+                    if let Some(sys) = sys_nonempty {
+                        sys_body.push_str(sys);
+                    }
+                    if thinking_on {
+                        if !sys_body.is_empty() {
+                            sys_body.push('\n');
+                        }
+                        sys_body.push_str(&ReasoningEffort::default().format_directive());
+                    }
+                    ids.extend(tok.encode_literal_non_special(&sys_body)?);
+                }
+            } else {
+                ids.push(sp.eos);
+                if let Some(sys) = sys_nonempty
+                    && last_system_prompt != Some(sys)
+                {
+                    ids.push(sp.system);
+                    ids.extend(tok.encode_literal_non_special(sys)?);
+                }
+            }
+            ids.push(sp.user);
+            ids.extend(tok.encode_literal_non_special(prompt_text)?);
+            ids.push(sp.assistant);
+            ids.push(if thinking_on {
+                sp.think_open
+            } else {
+                sp.think_close
+            });
+            let stops = vec![DS41_EOS_STR.to_string(), DS41_USER_STR.to_string()];
+            Ok((ids, true, stops))
+        };
+
+        if let Some(ref hf) = self.hf
+            && self.vocab_size > 1024
+        {
+            let adapter = HfPromptAdapter::new(hf, self.vocab_size);
+            return encode_with(&adapter);
+        }
+        let cap = self.vocab_size.max(1) as u32;
+        let (ids, mode, stops) = encode_with(&self.fallback)?;
+        Ok((ids.into_iter().map(|id| id % cap).collect(), mode, stops))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod realtime_template_tests {
+    use super::*;
+
+    #[test]
+    fn audit19_r05_ds41_realtime_turn_matches_single_template_without_double_wrapping() {
+        let tok = Ds41RuntimeTokenizer {
+            hf: None,
+            fallback: Ds41ByteFallbackTokenizer::default(),
+            vocab_size: 131_072,
+            bos_id: 0,
+            eos_id: 1,
+            engram_compressed_map: Vec::new(),
+            engram_compressed_vocab_size: 0,
+        };
+        let sp = Ds41SpecialTokenIds::default();
+        // Turn 1 with system prompt must match single-template encode_ds41_prompt ID-for-ID!
+        let (t1_ids, chat1, _) = tok
+            .encode_realtime_turn("hello", Some("be brief"), Some(false), false, false, None)
+            .unwrap();
+        assert!(chat1);
+        let expected_t1 = encode_ds41_prompt(
+            &[
+                Ds41Message::System("be brief".to_string()),
+                Ds41Message::User(vec![Ds41UserPart::Text("hello".to_string())]),
+            ],
+            Ds41PromptMode::Chat,
+            &tok.fallback,
+        )
+        .unwrap();
+        assert_eq!(
+            t1_ids, expected_t1.token_ids,
+            "R05: Turn 1 realtime IDs must equal canonical single-template DS41 IDs"
+        );
+        assert_eq!(t1_ids[0], sp.bos);
+        assert_eq!(t1_ids[1], sp.system);
+        assert_eq!(t1_ids.iter().filter(|&&id| id == sp.bos).count(), 1);
+        assert_eq!(t1_ids.iter().filter(|&&id| id == sp.user).count(), 1);
+
+        // Turn 2 must start with EOS (no duplicate BOS!), skip unchanged System, and emit User+Assistant+ThinkClose!
+        let (t2_ids, chat2, _) = tok
+            .encode_realtime_turn("follow up", Some("be brief"), Some(false), true, true, Some("be brief"))
+            .unwrap();
+        assert!(chat2);
+        assert_eq!(t2_ids[0], sp.eos, "R05: Turn 2 must begin with EOS");
+        assert!(
+            !t2_ids.contains(&sp.bos),
+            "R05: Turn 2 must NOT contain duplicate BOS"
+        );
+        assert_eq!(t2_ids[1], sp.user);
+        assert_eq!(t2_ids[t2_ids.len() - 2], sp.assistant);
+        assert_eq!(t2_ids[t2_ids.len() - 1], sp.think_close);
+    }
 }

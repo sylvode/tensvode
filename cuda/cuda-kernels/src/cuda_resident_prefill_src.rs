@@ -821,28 +821,29 @@ extern "C" __global__ void tv_cuda_row_target_logprob_f32(
     for (int off = 16; off > 0; off >>= 1) {
         local_max = fmaxf(local_max, __shfl_down_sync(0xFFFFFFFFu, local_max, off));
     }
-    __shared__ float sm_buf[8];
-    if (lane == 0u) sm_buf[warp_id] = local_max;
+    __shared__ float sm_max[8];
+    __shared__ float sm_sum[8];
+    if (lane == 0u) sm_max[warp_id] = local_max;
     __syncthreads();
     if (warp_id == 0u) {
-        float v = (lane < 8u) ? sm_buf[lane] : -3.402823466e+38f;
+        float v = (lane < 8u) ? sm_max[lane] : -3.402823466e+38f;
         for (int off = 4; off > 0; off >>= 1) {
             v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
         }
-        if (lane == 0u) sm_buf[0] = v;
+        if (lane == 0u) sm_max[0] = v;
     }
     __syncthreads();
-    float row_max = sm_buf[0];
+    float row_max = sm_max[0];
 
     float local_sum = 0.0f;
     for (uint32_t c = tid; c < vocab_size; c += blockDim.x) {
         local_sum += expf(row_ptr[c] - row_max);
     }
     local_sum = tv_pf_warp_sum(local_sum);
-    if (lane == 0u) sm_buf[warp_id] = local_sum;
+    if (lane == 0u) sm_sum[warp_id] = local_sum;
     __syncthreads();
     if (warp_id == 0u) {
-        float v = (lane < 8u) ? sm_buf[lane] : 0.0f;
+        float v = (lane < 8u) ? sm_sum[lane] : 0.0f;
         for (int off = 4; off > 0; off >>= 1) {
             v += __shfl_down_sync(0xFFFFFFFFu, v, off);
         }

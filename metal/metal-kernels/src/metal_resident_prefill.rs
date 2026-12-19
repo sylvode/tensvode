@@ -669,7 +669,7 @@ mod imp {
                     "score_sequence_logprob exceeds ResidentTransformerSpec.max_seq_len",
                 ));
             }
-            let start_pos = response_start_pos.min(seq_len - 2);
+            let start_pos = response_start_pos;
             let eval_end = seq_len - 1;
             if start_pos >= eval_end {
                 return Ok(0.0);

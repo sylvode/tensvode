@@ -29,12 +29,13 @@ pub const CUDA_R_8F_E4M3: c_int = 28;
 /// `<cublas_v2.h>` `cublasComputeType_t` constant.
 pub const CUBLAS_COMPUTE_32F: c_int = 68;
 
-/// `<cublasLt.h>` `cublasLtMatmulDescAttributes_t` constants.
+/// `<cublasLt.h>` `cublasLtMatmulDescAttributes_t` constants (verified against CUDA 12/13 & `cudarc`).
 pub const CUBLASLT_MATMUL_DESC_TRANSA: c_int = 3;
 pub const CUBLASLT_MATMUL_DESC_TRANSB: c_int = 4;
 pub const CUBLASLT_MATMUL_DESC_A_SCALE_POINTER: c_int = 17;
 pub const CUBLASLT_MATMUL_DESC_B_SCALE_POINTER: c_int = 18;
-pub const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 23;
+pub const CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER: c_int = 23;
+pub const CUBLASLT_MATMUL_DESC_FAST_ACCUM: c_int = 25;
 
 /// `<cublasLt.h>` `cublasLtMatmulPreferenceAttributes_t` constant.
 pub const CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES: c_int = 1;
@@ -671,7 +672,12 @@ mod tests {
         assert_eq!(CUBLASLT_MATMUL_DESC_TRANSB, 4);
         assert_eq!(CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, 17);
         assert_eq!(CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, 18);
-        assert_eq!(CUBLASLT_MATMUL_DESC_FAST_ACCUM, 23);
+        assert_eq!(CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER, 23);
+        assert_eq!(CUBLASLT_MATMUL_DESC_FAST_ACCUM, 25);
+        assert_ne!(
+            CUBLASLT_MATMUL_DESC_FAST_ACCUM,
+            CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER
+        );
         assert_eq!(CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, 1);
         assert_eq!(core::mem::size_of::<CublasLtMatmulAlgo>(), 64);
         assert_eq!(

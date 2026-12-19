@@ -29,18 +29,48 @@ typedef unsigned long long uint64_t;
 __device__ __forceinline__ uint16_t tv_qat_f32_to_f16(float x) {
     uint32_t bits = __float_as_uint(x);
     uint32_t sign = (bits >> 16u) & 0x8000u;
-    int32_t exp = (int32_t)((bits >> 23u) & 0xFFu) - 127 + 15;
-    uint32_t mant = bits & 0x7FFFFFu;
-    if (exp <= 0) {
-        if (exp < -10) return (uint16_t)sign;
-        mant = (mant | 0x800000u) >> (1 - exp);
-        return (uint16_t)(sign | ((mant + 0x1000u) >> 13u));
+    int32_t exp32 = (int32_t)((bits >> 23u) & 0xFFu);
+    uint32_t mant32 = bits & 0x007FFFFFu;
+
+    if (exp32 == 0xFF) {
+        if (mant32 == 0u) {
+            return (uint16_t)(sign | 0x7C00u);
+        }
+        uint32_t payload = (mant32 >> 13u) | 0x0200u;
+        return (uint16_t)(sign | 0x7C00u | payload);
     }
-    if (exp >= 31) {
-        return (uint16_t)(sign | 0x7BFFu);
+
+    int32_t unbiased = exp32 - 127;
+    if (exp32 == 0 || unbiased < -25) {
+        return (uint16_t)sign;
     }
-    uint32_t h = sign | ((uint32_t)exp << 10u) | ((mant + 0x1000u) >> 13u);
-    return (uint16_t)h;
+
+    if (unbiased < -14) {
+        uint32_t sig = 0x00800000u | mant32;
+        uint32_t shift = (uint32_t)(-1 - unbiased);
+        uint32_t q = sig >> shift;
+        uint32_t guard_bit = 1u << (shift - 1u);
+        uint32_t guard = (sig & guard_bit) != 0u ? 1u : 0u;
+        uint32_t sticky = (sig & (guard_bit - 1u)) != 0u ? 1u : 0u;
+        uint32_t round_up = (guard != 0u && (sticky != 0u || (q & 1u) != 0u)) ? 1u : 0u;
+        uint32_t q_rounded = q + round_up;
+        return (uint16_t)(sign | q_rounded);
+    }
+
+    int32_t exp_out = unbiased + 15;
+    uint32_t guard = (mant32 & (1u << 12u)) != 0u ? 1u : 0u;
+    uint32_t sticky = (mant32 & ((1u << 12u) - 1u)) != 0u ? 1u : 0u;
+    uint32_t lsb = ((mant32 >> 13u) & 1u) != 0u ? 1u : 0u;
+    uint32_t round_up = (guard != 0u && (sticky != 0u || lsb != 0u)) ? 1u : 0u;
+    uint32_t mant_out = (mant32 >> 13u) + round_up;
+    if (mant_out >= 0x0400u) {
+        mant_out = 0u;
+        exp_out += 1;
+    }
+    if (exp_out >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp_out << 10u) | mant_out);
 }
 
 __device__ __forceinline__ float tv_qat_f16_to_f32(uint16_t h) {
@@ -97,12 +127,23 @@ extern "C" __global__ void tv_cuda_qat_fake_quant_group_f32(
             v = fmaxf(v, __shfl_down_sync(0xFFFFFFFFu, v, off));
         }
         if (lane == 0u) {
-            float raw_s = fmaxf(v / (float)q_max, s_min);
-            uint16_t s16 = tv_qat_f32_to_f16(raw_s);
-            float s_eff = tv_qat_f16_to_f32(s16);
-            if (s_eff < s_min) {
-                s16 = tv_qat_f32_to_f16(s_min);
-                s_eff = fmaxf(tv_qat_f16_to_f32(s16), s_min);
+            uint16_t s16 = 0u;
+            float s_eff = 0.0f;
+            if (v > 0.0f) {
+                float raw_s = v / (float)q_max;
+                if (s_min > 0.0f && raw_s < s_min) {
+                    raw_s = s_min;
+                }
+                s16 = tv_qat_f32_to_f16(raw_s);
+                if (s16 == 0u) {
+                    s16 = 1u;
+                }
+                s_eff = tv_qat_f16_to_f32(s16);
+                if (s_min > 0.0f && s_eff < s_min) {
+                    s16 = tv_qat_f32_to_f16(s_min);
+                    if (s16 == 0u) s16 = 1u;
+                    s_eff = fmaxf(tv_qat_f16_to_f32(s16), s_min);
+                }
             }
             ScalesF16[g] = s16;
             ScalesF32[g] = s_eff;
@@ -111,13 +152,22 @@ extern "C" __global__ void tv_cuda_qat_fake_quant_group_f32(
     }
     __syncthreads();
     float s_eff = sm_max[0];
-    float inv_s = 1.0f / s_eff;
     float f_qmax = (float)q_max;
 
+    if (s_eff == 0.0f) {
+        for (uint32_t idx = g_start + tid; idx < g_end; idx += blockDim.x) {
+            Codes[idx] = 0;
+            ClipMask[idx] = 1u;
+            W_hat[idx] = 0.0f;
+        }
+        return;
+    }
+
+    float bound = f_qmax * s_eff;
     for (uint32_t idx = g_start + tid; idx < g_end; idx += blockDim.x) {
-        float scaled = W[idx] * inv_s;
-        uint8_t in_range = (scaled >= -f_qmax && scaled <= f_qmax) ? 1u : 0u;
-        float rounded = rintf(scaled);
+        float w_val = W[idx];
+        uint8_t in_range = (w_val >= -bound && w_val <= bound) ? 1u : 0u;
+        float rounded = rintf(w_val / s_eff);
         int32_t q = (int32_t)rounded;
         if (q < -q_max) q = -q_max;
         if (q > q_max) q = q_max;
@@ -745,7 +795,7 @@ impl CudaQuantQatSession {
 
             self.upload_f32(d_w_base, weights)?;
             self.launch_fake_quant(
-                d_w_base, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 1e-4,
+                d_w_base, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 0.0,
             )?;
             let ptq_mse =
                 self.launch_mse_grad_reduce(d_w_hat, d_w_base, d_grad_y, d_block_sq, total)?;
@@ -778,7 +828,7 @@ impl CudaQuantQatSession {
                     false, false, rows, cols, eff_rank, 1.0, d_a, d_b, 1.0, d_w_eff,
                 )?;
                 self.launch_fake_quant(
-                    d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 1e-4,
+                    d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 0.0,
                 )?;
                 let cur_mse =
                     self.launch_mse_grad_reduce(d_w_hat, d_w_base, d_grad_y, d_block_sq, total)?;
@@ -876,7 +926,7 @@ impl CudaQuantQatSession {
                     false, false, vocab_size, cols_k, eff_rank, 1.0, d_a, d_b, 1.0, d_w_eff,
                 )?;
                 self.launch_fake_quant(
-                    d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 1e-4,
+                    d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 0.0,
                 )?;
                 // logits [batch, vocab] = X [batch, cols_k] @ W_hat^T [cols_k, vocab]
                 self.gemm_f32(
@@ -922,7 +972,7 @@ impl CudaQuantQatSession {
                 false, false, vocab_size, cols_k, eff_rank, 1.0, d_a, d_b, 1.0, d_w_eff,
             )?;
             self.launch_fake_quant(
-                d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 1e-4,
+                d_w_eff, d_w_hat, d_codes, d_clip, d_s16, d_s32, total, group_size, q_max, 0.0,
             )?;
             let final_mse =
                 self.launch_mse_grad_reduce(d_w_hat, d_w_base, d_grad_y, d_block_sq, total)?;
@@ -981,5 +1031,110 @@ mod tests {
                 "missing CUDA quant-qat kernel symbol {sym}"
             );
         }
+        assert!(
+            CUDA_QUANT_QAT_SOURCE.contains("mant_out >= 0x0400u"),
+            "G02: CUDA QAT FP16 conversion must carry mantissa overflow into exponent"
+        );
+        assert!(
+            CUDA_QUANT_QAT_SOURCE.contains("if (s_eff == 0.0f)"),
+            "G02: CUDA QAT kernel must match CPU zero-group scale=0 rule"
+        );
+    }
+
+    fn host_mirror_tv_qat_f32_to_f16(x: f32) -> u16 {
+        let bits = x.to_bits();
+        let sign = (bits >> 16) & 0x8000;
+        let exp32 = ((bits >> 23) & 0xFF) as i32;
+        let mant32 = bits & 0x007F_FFFF;
+        if exp32 == 0xFF {
+            if mant32 == 0 {
+                return (sign | 0x7C00) as u16;
+            }
+            return (sign | 0x7C00 | (mant32 >> 13) | 0x0200) as u16;
+        }
+        let unbiased = exp32 - 127;
+        if exp32 == 0 || unbiased < -25 {
+            return sign as u16;
+        }
+        if unbiased < -14 {
+            let sig = 0x0080_0000_u32 | mant32;
+            let shift = (-1 - unbiased) as u32;
+            let q = sig >> shift;
+            let guard_bit = 1_u32 << (shift - 1);
+            let guard = (sig & guard_bit) != 0;
+            let sticky = (sig & (guard_bit - 1)) != 0;
+            let round_up = u32::from(guard && (sticky || (q & 1) != 0));
+            return (sign | (q + round_up)) as u16;
+        }
+        let mut exp_out = unbiased + 15;
+        let guard = (mant32 & (1_u32 << 12)) != 0;
+        let sticky = (mant32 & ((1_u32 << 12) - 1)) != 0;
+        let lsb = ((mant32 >> 13) & 1) != 0;
+        let round_up = u32::from(guard && (sticky || lsb));
+        let mut mant_out = (mant32 >> 13) + round_up;
+        if mant_out >= 0x0400 {
+            mant_out = 0;
+            exp_out += 1;
+        }
+        if exp_out >= 31 {
+            return (sign | 0x7C00) as u16;
+        }
+        (sign | ((exp_out as u32) << 10) | mant_out) as u16
+    }
+
+    fn host_mirror_tv_qat_f16_to_f32(h: u16) -> f32 {
+        let sign = (u32::from(h & 0x8000)) << 16;
+        let exp = u32::from((h >> 10) & 0x1F);
+        let mant = u32::from(h & 0x03FF);
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let f = (mant as f32) * 5.960_464_5e-8_f32;
+            return if sign != 0 { -f } else { f };
+        }
+        if exp == 31 {
+            return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    #[test]
+    fn audit19_g02_fp16_rne_and_small_scale_parity_exact() {
+        let cases: &[f32] = &[
+            0.0,
+            0.05468_f32,
+            0.05468_f32 / 7.0,
+            1.0e-5_f32,
+            5.960_464_5e-8_f32,
+            6.097_555e-5_f32,
+            1.999_511_7_f32,
+            3.999_023_4_f32,
+            65504.0_f32,
+        ];
+        for &v in cases {
+            let h = host_mirror_tv_qat_f32_to_f16(v);
+            let f = host_mirror_tv_qat_f16_to_f32(h);
+            if v == 0.05468_f32 {
+                assert!(
+                    (f - 0.054_687_5_f32).abs() < 1e-9,
+                    "G02: 0.05468 must round to 0.0546875 (not halved 0.02734375), got {f}"
+                );
+            }
+            if v > 0.0 {
+                let rel = (f - v).abs() / v;
+                assert!(
+                    rel <= 0.002 || v < 6.1e-5,
+                    "G02: excessive FP16 RNE error for {v}: decoded {f} (bits 0x{h:04x})"
+                );
+            }
+        }
+        let small_max = 1.0e-5_f32;
+        let s16 = host_mirror_tv_qat_f32_to_f16(small_max / 7.0);
+        let s_eff = host_mirror_tv_qat_f16_to_f32(s16);
+        assert!(
+            s_eff > 0.0 && s_eff < 1.0e-4,
+            "G02: sub-1e-4 scale preserved: {s_eff:e}"
+        );
     }
 }

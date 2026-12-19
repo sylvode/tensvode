@@ -640,7 +640,7 @@ pub struct RealtimeSessionActor {
     pub turn_index: u32,
     pub last_emitted_seq: u32,
     pub last_acked_seq: u32,
-    replay_ring: VecDeque<WireFrame>,
+    replay_ring: VecDeque<(Option<usize>, WireFrame)>,
     pressure_notified: bool,
 }
 
@@ -680,7 +680,10 @@ impl RealtimeSessionActor {
                 format!("invalid JSON in SessionInit/SessionUpdate payload: {e}"),
             )
         })?;
-        let updated = self.turn_params.merge_from_json_value(&val)?;
+        // R03: Validate & apply into a staged clone so rejected updates never partially mutate state.
+        let mut candidate = self.turn_params.clone();
+        let updated = candidate.merge_from_json_value(&val)?;
+        self.turn_params = candidate;
         Ok((updated, self.turn_params.clone()))
     }
 
@@ -790,9 +793,7 @@ impl RealtimeSessionActor {
     /// Triggers immediate barge-in interruption: fires `CancellationToken`, clears queued stale
     /// media, and resolves rollback target token position from optional `audio_end_ms`.
     pub fn trigger_interrupt(&mut self, audio_end_ms: Option<u64>) -> CoreResult<usize> {
-        self.phase = SessionPhase::Interrupting;
-        self.cancel.cancel(1);
-        self.media_queue.clear();
+        // R01: Resolve and validate target bounds BEFORE mutating phase or firing cancel token.
         let target_pos = match audio_end_ms {
             Some(ms) => self.playback_cursor.resolve_audio_end_ms(ms)?,
             None => self.active_context_tokens,
@@ -807,8 +808,15 @@ impl RealtimeSessionActor {
                 ),
             ));
         }
+        self.phase = SessionPhase::Interrupting;
+        self.cancel.cancel(1);
+        self.media_queue.clear();
         self.active_context_tokens = target_pos;
         self.playback_cursor.truncate_to_token_pos(target_pos);
+        // R02: Evict rolled-back output frames from the resume replay ring so reconnect never
+        // replays truncated output.
+        self.replay_ring
+            .retain(|(tok_pos, _)| tok_pos.is_none_or(|p| p <= target_pos));
         // Reset cancellation token for the new user turn after rollback completes.
         self.cancel = CancellationToken::new();
         self.phase = SessionPhase::Idle;
@@ -864,12 +872,27 @@ impl RealtimeSessionActor {
         pts_us: u64,
         payload: Vec<u8>,
     ) -> CoreResult<WireFrame> {
-        self.last_emitted_seq = self.last_emitted_seq.wrapping_add(1);
-        let frame = WireFrame::new(kind, flags, track_id, codec_id, self.last_emitted_seq, pts_us, payload)?;
+        self.emit_outbound_tagged(kind, flags, track_id, codec_id, pts_us, payload, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_outbound_tagged(
+        &mut self,
+        kind: FrameKind,
+        flags: u16,
+        track_id: u8,
+        codec_id: CodecId,
+        pts_us: u64,
+        payload: Vec<u8>,
+        token_pos: Option<usize>,
+    ) -> CoreResult<WireFrame> {
+        let next_seq = self.last_emitted_seq.wrapping_add(1);
+        let frame = WireFrame::new(kind, flags, track_id, codec_id, next_seq, pts_us, payload)?;
+        self.last_emitted_seq = next_seq;
         if self.replay_ring.len() >= 128 {
             let _ = self.replay_ring.pop_front();
         }
-        self.replay_ring.push_back(frame.clone());
+        self.replay_ring.push_back((token_pos, frame.clone()));
         Ok(frame)
     }
 
@@ -886,8 +909,8 @@ impl RealtimeSessionActor {
         let missed: Vec<WireFrame> = self
             .replay_ring
             .iter()
-            .filter(|f| f.header.seq > last_acked_seq)
-            .cloned()
+            .filter(|(_, f)| f.header.seq > last_acked_seq)
+            .map(|(_, f)| f.clone())
             .collect();
         self.phase = SessionPhase::Idle;
         missed
@@ -906,20 +929,40 @@ impl RealtimeSessionActor {
         end_of_turn: bool,
         pts_us: u64,
     ) -> CoreResult<WireFrame> {
-        if !(delta.is_empty() && end_of_turn) {
-            self.active_context_tokens = self.active_context_tokens.saturating_add(1);
-            self.playback_cursor
-                .push_token(self.active_context_tokens, audio_end_ms, char_end);
-        }
+        let consumes_token = !(delta.is_empty() && end_of_turn);
+        let next_pos = if consumes_token {
+            // R04: Enforce max_context_tokens (1,048,576 baseline) strictly on output deltas.
+            let next_total = self.active_context_tokens.saturating_add(1);
+            if next_total > self.config.max_context_tokens {
+                return Err(CoreError::realtime(
+                    RealtimeErrorCode::ContextCeilingReached,
+                    "RealtimeSessionActor",
+                    format!(
+                        "emit_text_delta would exceed max_context_tokens ceiling {}",
+                        self.config.max_context_tokens
+                    ),
+                ));
+            }
+            next_total
+        } else {
+            self.active_context_tokens
+        };
         let flags = if end_of_turn { FLAG_END_OF_TURN } else { 0 };
-        self.emit_outbound(
+        let frame = self.emit_outbound_tagged(
             FrameKind::TextOutputDelta,
             flags,
             TRACK_TEXT_OUT,
             CodecId::Utf8Json,
             pts_us,
             delta.as_bytes().to_vec(),
-        )
+            Some(next_pos),
+        )?;
+        if consumes_token {
+            self.active_context_tokens = next_pos;
+            self.playback_cursor
+                .push_token(self.active_context_tokens, audio_end_ms, char_end);
+        }
+        Ok(frame)
     }
 }
 
@@ -1440,5 +1483,72 @@ mod tests {
                 Some(RealtimeErrorCode::FrameProtocolViolation)
             );
         }
+    }
+
+    #[test]
+    fn audit19_r01_r02_r03_r04_actor_interrupt_replay_atomic_update_and_1m_ceiling() {
+        let mut actor = RealtimeSessionActor::new(RealtimeSessionConfig::default());
+        let _ = actor.mark_ready("tok", 1200).unwrap();
+
+        // R03: Rejected session.update containing valid instructions + invalid temperature 11
+        // MUST leave previous system_prompt completely untouched!
+        actor
+            .apply_session_update(
+                json!({ "instructions": "Original system prompt", "temperature": 0.4 })
+                    .to_string()
+                    .as_bytes(),
+            )
+            .unwrap();
+        let bad_update = json!({
+            "instructions": "Corrupted system prompt",
+            "temperature": 11.0
+        });
+        assert!(
+            actor
+                .apply_session_update(bad_update.to_string().as_bytes())
+                .is_err()
+        );
+        assert_eq!(
+            actor.turn_params.system_prompt.as_deref(),
+            Some("Original system prompt"),
+            "R03: rejected session.update must not partially overwrite instructions"
+        );
+        assert_eq!(actor.turn_params.temperature, Some(0.4));
+
+        // R01: Emit 40ms then request invalid truncate at 41ms -> phase remains Idle & cancel un-cancelled!
+        let f_a = actor.emit_text_delta("A", 40, 1, false, 1000).unwrap();
+        let err_41 = actor.trigger_interrupt(Some(41)).unwrap_err();
+        assert_eq!(err_41.realtime_code(), Some(RealtimeErrorCode::TruncateOutOfRange));
+        assert_eq!(
+            actor.phase,
+            SessionPhase::Idle,
+            "R01: invalid truncate must not leave actor stuck in Interrupting"
+        );
+        assert!(
+            !actor.cancel.is_cancelled(),
+            "R01: invalid truncate must not cancel active token"
+        );
+
+        // R02: Emit B (80ms), truncate back to A (40ms), then reconnect acking A -> MUST NOT replay B!
+        let _f_b = actor.emit_text_delta("B", 80, 2, false, 2000).unwrap();
+        let pos_after_rb = actor.trigger_interrupt(Some(40)).unwrap();
+        assert_eq!(pos_after_rb, 1);
+        let replayed = actor.resume_on_transport(RealtimeTransportKind::TcpWebSocket, f_a.header.seq);
+        assert!(
+            replayed.iter().all(|f| f.payload != b"B"),
+            "R02: reconnect must never replay truncated output B, got {replayed:?}"
+        );
+
+        // R04: active_context_tokens at 1,048,576 ceiling -> emit_text_delta MUST fail closed & not increment!
+        actor.active_context_tokens = DEFAULT_REALTIME_MAX_CONTEXT_TOKENS;
+        let err_1m = actor.emit_text_delta("X", 120, 3, false, 3000).unwrap_err();
+        assert_eq!(
+            err_1m.realtime_code(),
+            Some(RealtimeErrorCode::ContextCeilingReached)
+        );
+        assert_eq!(
+            actor.active_context_tokens, DEFAULT_REALTIME_MAX_CONTEXT_TOKENS,
+            "R04: failed emit_text_delta must not increment active_context_tokens past 1M"
+        );
     }
 }

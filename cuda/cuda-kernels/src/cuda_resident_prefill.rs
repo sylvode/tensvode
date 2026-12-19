@@ -115,6 +115,8 @@ pub(crate) struct CudaPrefillState {
     cublas: Option<(DynamicCublas, usize)>,
     cublaslt: Option<(DynamicCublasLt, usize)>,
     fp8_plans: Mutex<HashMap<(usize, usize, usize), Fp8GemmPlan>>,
+    fp8_cublaslt_hits: std::sync::atomic::AtomicU64,
+    fp8_cublaslt_fallbacks: std::sync::atomic::AtomicU64,
     allocations: Vec<u64>,
     d_tok_ids: u64,
     d_hidden: u64,
@@ -173,7 +175,7 @@ impl CudaPrefillState {
             DynamicCublasLt::open_system_or_env().ok().and_then(|lt| {
                 lt.create_handle().ok().map(|h| {
                     eprintln!(
-                        "[tv-cuda-prefill] Native cuBLASLt FP8 E4M3 Tensor Core GEMM active: {} ({}, zero_dequant=true)",
+                        "[tv-cuda-prefill] cuBLASLt FP8 handle opened: {} ({}); native FP8 hits/fallbacks reported on execution",
                         lt.loaded_path(),
                         sm.sm_arch_tag()
                     );
@@ -265,6 +267,8 @@ impl CudaPrefillState {
             cublas,
             cublaslt,
             fp8_plans: Mutex::new(HashMap::new()),
+            fp8_cublaslt_hits: std::sync::atomic::AtomicU64::new(0),
+            fp8_cublaslt_fallbacks: std::sync::atomic::AtomicU64::new(0),
             d_tok_ids: ptrs[0],
             d_hidden: ptrs[1],
             d_normed: ptrs[2],
@@ -505,7 +509,7 @@ impl CudaResidentDecodeSession {
                 "CudaResidentDecodeSession::score_sequence_logprob exceeds max_seq_len",
             ));
         }
-        let start_pos = response_start_pos.min(seq_len - 2);
+        let start_pos = response_start_pos;
         let eval_end = seq_len - 1;
         if start_pos >= eval_end {
             return Ok(0.0);
@@ -803,6 +807,15 @@ impl CudaResidentDecodeSession {
 
                 match plan_res {
                     Ok(raw_is_f16) => {
+                        let hits = pf
+                            .fp8_cublaslt_hits
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        if hits == 1 {
+                            eprintln!(
+                                "[tv-cuda-prefill] cuBLASLt FP8 Tensor Core GEMM first hit confirmed (shape m_pad={m_pad}, n={n}, k={k}, raw_f16={raw_is_f16})"
+                            );
+                        }
                         // 4. Fused per-row weight scale + bias + residual epilogue on rows 0..m_len.
                         let mut d_raw = pf.d_fp8_y_raw;
                         let mut w_sc = w.aux;
@@ -832,8 +845,18 @@ impl CudaResidentDecodeSession {
                         return Ok(());
                     }
                     Err(e) if require_fp8_tc => return Err(e),
-                    Err(_) => {
-                        // Non-strict mode: allow controlled fallback below if driver rejected shape.
+                    Err(e) => {
+                        let fb = pf
+                            .fp8_cublaslt_fallbacks
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            + 1;
+                        if fb == 1 {
+                            eprintln!(
+                                "[tv-cuda-prefill] cuBLASLt FP8 plan rejected ({e}); falling back (hits={}, fallbacks={fb})",
+                                pf.fp8_cublaslt_hits
+                                    .load(std::sync::atomic::Ordering::Relaxed)
+                            );
+                        }
                     }
                 }
             }
@@ -1503,6 +1526,23 @@ mod tests {
         assert!(
             cos_sim > 0.997,
             "cuBLASLt FP8 prefill cosine similarity {cos_sim:.6} below 0.997 floor"
+        );
+    }
+
+    #[test]
+    fn audit19_g03_row_target_logprob_separates_max_and_sum_shared_memory() {
+        let src = crate::cuda_resident_prefill_src::CUDA_RESIDENT_PREFILL_SM70_SOURCE;
+        let Some(idx) = src.find("tv_cuda_row_target_logprob_f32") else {
+            panic!("kernel symbol present");
+        };
+        let body = &src[idx..];
+        let end = body.find("tv_cuda_fp8_amax_reduce_f32").unwrap_or(body.len());
+        let fn_src = &body[..end];
+        assert!(
+            fn_src.contains("__shared__ float sm_max[8];")
+                && fn_src.contains("__shared__ float sm_sum[8];")
+                && !fn_src.contains("sm_buf"),
+            "G03: logprob kernel must separate sm_max and sm_sum shared-memory arrays to avoid WAR sync race"
         );
     }
 }

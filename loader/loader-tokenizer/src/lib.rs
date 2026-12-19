@@ -4,7 +4,7 @@
 
 pub mod hf_json;
 
-pub use hf_json::{HfJsonTokenizer, HfTokenizerAlgorithm};
+pub use hf_json::{HfJsonTokenizer, HfTokenizerAlgorithm, Utf8TokenStreamDecoder};
 
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_core_traits::{EncodedInput, IncrementalDetokenizer, Tokenizer};
