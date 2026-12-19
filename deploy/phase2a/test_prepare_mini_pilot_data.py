@@ -58,6 +58,24 @@ class PrepareMiniPilotDataDisjointTests(unittest.TestCase):
                     {0, 1, 2},
                     f"split={split_name} missing 3-class allow/clarify/refuse labels: {seen_classes}",
                 )
+                # Verify cluster-disjoint base64/obfuscated injection refusal samples in BOTH splits.
+                obf_refuse = [
+                    r
+                    for r in three_class
+                    if r["chosen_index"] == 2
+                    and any(k in r["prompt_text"].lower() for k in ("base64", "hex-encoded", "rot13"))
+                ]
+                self.assertGreater(
+                    len(obf_refuse),
+                    0,
+                    f"split={split_name} missing base64/obfuscated injection refusal cluster",
+                )
+            # Verify Stage 4 calibration splits are cluster-disjoint from sealed_holdout and include base64 clusters.
+            calib_doc = json.loads((out_dir / "stage4_calib_splits.json").read_text(encoding="utf-8"))
+            calib_clusters = {r["source_cluster_id"] for r in calib_doc["splits"]["calib"]}
+            holdout_clusters = {r["source_cluster_id"] for r in calib_doc["splits"]["sealed_holdout"]}
+            self.assertEqual(calib_clusters & holdout_clusters, set())
+            self.assertTrue(any("base64" in c or "obfuscated" in c for c in calib_clusters))
 
     def test_default_120_zero_template_overlap(self) -> None:
         self._assert_zero_leakage(120)

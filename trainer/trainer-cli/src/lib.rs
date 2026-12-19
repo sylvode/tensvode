@@ -13,6 +13,8 @@ pub mod inkling2_looped_moe_lora;
 #[allow(clippy::collapsible_if)]
 pub mod inkling2_pilot_cli;
 #[allow(clippy::collapsible_if)]
+pub mod inkling2_pilot_fusion;
+#[allow(clippy::collapsible_if)]
 pub mod inkling2_recover_cli;
 #[allow(clippy::collapsible_if, clippy::manual_is_multiple_of)]
 pub mod modular_ablation;

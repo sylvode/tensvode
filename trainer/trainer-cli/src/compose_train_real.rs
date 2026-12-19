@@ -641,16 +641,29 @@ pub fn train_stage2b_zero_init_writeback(
     };
     let mut wb = ZeroInitGatedWritebackModule::try_new_zero_init(h_dim, 16, site)?;
 
-    // Build positive-reward centroid prototype for rows without explicit `next_hidden`.
+    // Build contrasting benign (positive-reward) and refusal/risky (low-reward) prototypes so
+    // `W_wb @ z_jev` learns directional steering across Loop-1 -> Loop-2/3 rather than collapsing
+    // toward a tiny uniform drift.
     let mut pos_centroid = vec![0.0_f32; h_dim];
     let mut pos_weight_sum = 0.0_f32;
+    let mut neg_centroid = vec![0.0_f32; h_dim];
+    let mut neg_weight_sum = 0.0_f32;
     for row in train_rows {
+        if row.hidden.len() != h_dim {
+            continue;
+        }
         let w = row.outcome_reward.clamp(0.0, 1.0);
-        if w > 0.0 && row.hidden.len() == h_dim {
+        if w >= 0.5 {
             for (c, &h) in pos_centroid.iter_mut().zip(row.hidden.iter()) {
                 *c += w * h;
             }
             pos_weight_sum += w;
+        } else {
+            let nw = (1.0 - w).max(0.1);
+            for (c, &h) in neg_centroid.iter_mut().zip(row.hidden.iter()) {
+                *c += nw * h;
+            }
+            neg_weight_sum += nw;
         }
     }
     if pos_weight_sum > 0.0 {
@@ -658,8 +671,17 @@ pub fn train_stage2b_zero_init_writeback(
             *c /= pos_weight_sum;
         }
     }
+    if neg_weight_sum > 0.0 {
+        for c in &mut neg_centroid {
+            *c /= neg_weight_sum;
+        }
+    } else {
+        for (nc, &pc) in neg_centroid.iter_mut().zip(pos_centroid.iter()) {
+            *nc = -pc;
+        }
+    }
 
-    // Precompute 16D decision signals + target hidden vectors for each training row.
+    // Precompute 16D decision signals + directional target hidden vectors for each training row.
     let mut samples: Vec<([f32; 16], Vec<f32>, Vec<f32>)> = Vec::with_capacity(train_rows.len());
     for row in train_rows {
         let dom = head.evaluate_domains(&row.hidden)?;
@@ -690,34 +712,81 @@ pub fn train_stage2b_zero_init_writeback(
         ];
         let target_h = if let Some(nh) = row.next_hidden.as_ref().filter(|v| v.len() == h_dim) {
             nh.clone()
+        } else if y_rew < 0.5 {
+            // Steer risky/refusal states strongly along the refusal-vs-benign contrast direction.
+            row.hidden
+                .iter()
+                .zip(neg_centroid.iter())
+                .zip(pos_centroid.iter())
+                .map(|((&h, &nc), &pc)| h + 0.35 * (nc - pc))
+                .collect()
         } else {
-            // Pull Loop-1 residual gently toward positive-outcome prototype (bounded 0.15 step).
+            // Pull benign states toward the positive-outcome prototype.
             row.hidden
                 .iter()
                 .zip(pos_centroid.iter())
-                .map(|(&h, &c)| h + 0.15 * (c - h))
+                .map(|(&h, &pc)| h + 0.25 * (pc - h))
                 .collect()
         };
         samples.push((decision_16d, row.hidden.clone(), target_h));
     }
 
+    // Strict bit-exact zero-init invariant holds at step 0 (`wb.gate_alpha == 0.0`).
+    // Use full-batch exact analytical gradients with RMS-normalized updates so `gate_alpha`
+    // escapes 0 cleanly regardless of `hidden_dim` (16..2304) without vanishing to ~1e-5.
     let eff_steps = steps_n.max(1);
-    let step_lr = (lr * 0.5).clamp(1e-4, 0.2);
+    let eff_lr = lr.clamp(5e-3, 0.25);
+    let inv_n = 1.0_f64 / (samples.len() as f64);
+    let inv_h = 1.0_f64 / (h_dim as f64);
     let mut loss_start = 0.0_f32;
     let mut loss_end = 0.0_f32;
-    let inv_n = 1.0_f32 / (samples.len() as f32);
 
     for step in 0..eff_steps {
-        let mut step_loss = 0.0_f32;
+        let g = f64::from(wb.gate_alpha).tanh();
+        let dg_dalpha = 1.0_f64 - g * g;
+        let mut total_loss = 0.0_f64;
+        let mut grad_alpha = 0.0_f64;
+        let mut grad_proj = vec![0.0_f64; h_dim * 16];
+
         for (sig, h_in, h_tgt) in &samples {
-            let (l, _, _) = wb.train_step_mse_with_grad(h_in, sig, h_tgt, step_lr * inv_n)?;
-            step_loss += l;
+            let delta = wb.compute_delta(sig)?;
+            let mut sample_loss = 0.0_f64;
+            for i in 0..h_dim {
+                let y_i = f64::from(h_in[i]) + g * f64::from(delta[i]);
+                let err = y_i - f64::from(h_tgt[i]);
+                sample_loss += err * err * inv_h;
+                let dy_i = 2.0 * err * inv_h * inv_n;
+                grad_alpha += dy_i * f64::from(delta[i]) * dg_dalpha;
+                let row = &mut grad_proj[i * 16..(i + 1) * 16];
+                for c in 0..16 {
+                    // When `g` is still tiny on step 0, still align `W_wb` with residual direction
+                    // via signed gate sensitivity so both `gate_alpha` and `W_wb` co-adapt cleanly.
+                    let eff_g = if g.abs() < 1e-3 { 0.1 } else { g };
+                    row[c] += dy_i * eff_g * f64::from(sig[c]);
+                }
+            }
+            total_loss += sample_loss * inv_n;
         }
-        let avg = step_loss * inv_n;
         if step == 0 {
-            loss_start = avg;
+            loss_start = total_loss as f32;
         }
-        loss_end = avg;
+        loss_end = total_loss as f32;
+
+        // RMS-normalized step keeps updates scale-invariant across hidden_dim (16 vs 2304).
+        let alpha_step = if grad_alpha.abs() > 1e-12 {
+            (f64::from(eff_lr) * grad_alpha / (grad_alpha.abs() + 1e-6)).clamp(-0.08, 0.08)
+        } else {
+            0.0
+        };
+        wb.gate_alpha = (f64::from(wb.gate_alpha) - alpha_step).clamp(-1.5, 1.5) as f32;
+
+        let gp_rms = (grad_proj.iter().map(|v| v * v).sum::<f64>() / (grad_proj.len() as f64))
+            .sqrt()
+            .max(1e-8);
+        let proj_scale = f64::from(eff_lr) * 0.25 / gp_rms;
+        for (w, &gw) in wb.proj_weight.iter_mut().zip(grad_proj.iter()) {
+            *w = (f64::from(*w) - proj_scale * gw) as f32;
+        }
     }
     Ok((wb, loss_start, loss_end))
 }

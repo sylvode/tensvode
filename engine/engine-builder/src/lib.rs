@@ -74,6 +74,7 @@ pub(crate) mod inkling2_cuda_wire;
     clippy::manual_is_multiple_of,
     clippy::chunks_exact_to_as_chunks
 )]
+pub mod inkling2_fused_tvqpack;
 pub mod inkling2_gguf;
 pub mod inkling2_native_bridge;
 #[allow(

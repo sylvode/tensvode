@@ -42,6 +42,11 @@ pub use tensvode_engine_builder::ds41_real_forward::{
     Ds41GenerateOutput, Ds41RealEngine, Ds41SessionFullSnapshot, Ds41SessionState, Ds41TurnRollback,
 };
 pub use tensvode_engine_builder::ds41_trial_snapshot::{Ds41JointPrefixSnapshot, Ds41PrefixStage};
+pub use tensvode_engine_builder::inkling2_fused_tvqpack::{
+    INKLING2_FUSED_QUANT_CODEC, INKLING2_FUSED_TVQPACK_SCHEMA, Inkling2FusedForwardOutput,
+    Inkling2FusedLoop1Output, Inkling2FusedRuntime, Inkling2FusionLineage,
+    Inkling2WritebackAblationReport, Inkling2WritebackEvalMode, is_inkling2_fused_tvqpack_dir,
+};
 pub use tensvode_engine_builder::inkling2_native_bridge::{
     INKLING2_CONTEXT_BASELINE_1M, Inkling2SourceFormat, Inkling2SteQatReport, Inkling2TopologySpec,
     Inkling2TvqpackReceipt, Inkling2WorkingLayer, Inkling2WorkingWeights,

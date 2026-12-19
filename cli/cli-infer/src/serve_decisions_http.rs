@@ -31,6 +31,9 @@ const DEFAULT_JEV_ACTION_DIM: usize = 8;
 pub(super) struct ExtendedServeIdentityDigests {
     pub compose_graph_sha256: Option<String>,
     pub jev_head_sha256: Option<String>,
+    pub jev_head_source: Option<&'static str>,
+    pub writeback_enabled: bool,
+    pub writeback_site: Option<String>,
     pub quant_codec: Option<String>,
     pub abliteration_patch_sha256: Option<String>,
 }
@@ -46,31 +49,88 @@ struct EphemeralTickState {
     zone_c_start_pos: usize,
 }
 
+struct EmbeddedJevSpec {
+    head: JevMoRDecisionHead,
+    sha256: String,
+    writeback_enabled: bool,
+    writeback_site: Option<String>,
+    abliteration_patch_sha256: Option<String>,
+}
+
 /// Resident System-1 `JevMoRDecisionHead` runtime attached to [`ServerState`].
 pub(crate) struct LiveDecisionRuntime {
     head: Option<JevMoRDecisionHead>,
     jev_head_sha256: Option<String>,
+    jev_head_source: Option<&'static str>,
+    writeback_enabled: bool,
+    writeback_site: Option<String>,
     compose_graph_sha256: Option<String>,
     abliteration_patch_sha256: Option<String>,
     tick_sessions: Mutex<HashMap<String, EphemeralTickState>>,
 }
 
 impl LiveDecisionRuntime {
-    /// Initializes the System-1 decision runtime from explicit CLI / environment overrides
-    /// (`--jev-head` / `TV_JEV_HEAD_PATH`, `TV_JEV_EXPECTED_SHA256`, `TV_COMPOSE_GRAPH_SHA256`,
-    /// `TV_ABLITERATION_PATCH_SHA256`, `--allow-builtin-jev` / `TV_ALLOW_BUILTIN_JEV=1`).
-    ///
-    /// Fail-closed by default (Anti-Fake-Green Gate 1):
-    /// - When a head bundle path is configured, missing/corrupt files or SHA-256 mismatches fail
-    ///   closed at startup.
-    /// - When no head bundle path is configured and `allow_builtin_jev` is `false`, NO built-in
-    ///   head is mounted (`head = None`, `jev_head_sha256 = None`), and `/v1/decisions` +
-    ///   `StateTick` fail closed with `CoreError::Unsupported` / HTTP `501` instead of silently
-    ///   falling back to `builtin_jev_mor_v2`.
+    /// Initializes the System-1 decision runtime without a backend-embedded head (used by tests
+    /// and non-TVQPACK direct paths).
+    #[allow(dead_code)]
     pub(crate) fn from_options_and_compose_checked(
         compose_semantic_digest: &str,
         cli_head_path: Option<&Path>,
         allow_builtin_jev: bool,
+    ) -> CoreResult<Self> {
+        Self::from_options_with_embedded_checked(
+            compose_semantic_digest,
+            cli_head_path,
+            allow_builtin_jev,
+            None,
+        )
+    }
+
+    /// Initializes the System-1 decision runtime, auto-mounting an embedded `JevMoRDecisionHead`
+    /// and `layer=17, pass=2` writeback gate from a standalone fused `TVQPACK` when no explicit
+    /// `--jev-head` / `TV_JEV_HEAD_PATH` sidecar override is passed.
+    ///
+    /// Fail-closed by default (Anti-Fake-Green Gate 1):
+    /// - Explicit `--jev-head` / `TV_JEV_HEAD_PATH` stays strictly opt-in (`jev_head_source="sidecar"`).
+    /// - When a fused `TVQPACK` embeds a verified head, it auto-mounts (`jev_head_source="embedded"`).
+    /// - When neither is present and `allow_builtin_jev` is `false`, NO head is mounted and
+    ///   `/v1/decisions` + `StateTick` fail closed with HTTP `501` / `CoreError::Unsupported`.
+    pub(crate) fn from_options_backend_and_compose_checked(
+        compose_semantic_digest: &str,
+        cli_head_path: Option<&Path>,
+        allow_builtin_jev: bool,
+        backend: &ServeBackend,
+    ) -> CoreResult<Self> {
+        let embedded = match backend {
+            ServeBackend::TvqPack(pkg) => pkg.embedded_jev_head().map(|(h, sha)| {
+                let wb_site = pkg
+                    .embedded_writeback()
+                    .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
+                EmbeddedJevSpec {
+                    head: h.clone(),
+                    sha256: sha.to_string(),
+                    writeback_enabled: wb_site.is_some(),
+                    writeback_site: wb_site,
+                    abliteration_patch_sha256: pkg
+                        .abliteration_patch_sha256()
+                        .map(ToOwned::to_owned),
+                }
+            }),
+            _ => None,
+        };
+        Self::from_options_with_embedded_checked(
+            compose_semantic_digest,
+            cli_head_path,
+            allow_builtin_jev,
+            embedded,
+        )
+    }
+
+    fn from_options_with_embedded_checked(
+        compose_semantic_digest: &str,
+        cli_head_path: Option<&Path>,
+        allow_builtin_jev: bool,
+        embedded: Option<EmbeddedJevSpec>,
     ) -> CoreResult<Self> {
         let explicit_path = cli_head_path.map(Path::to_path_buf).or_else(|| {
             std::env::var("TV_JEV_HEAD_PATH")
@@ -85,24 +145,43 @@ impl LiveDecisionRuntime {
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
-        let (head, jev_sha) = match explicit_path {
-            Some(path) => {
-                let (h, sha) = load_jev_mor_from_path(&path)?;
-                (Some(h), Some(sha))
-            }
-            None if allow_builtin_jev => {
-                let (h, sha) = build_default_calibrated_jev_head();
-                (Some(h), Some(sha))
-            }
-            None => {
-                if expected_sha.is_some() {
-                    return Err(CoreError::Config(
-                        "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH was provided",
-                    ));
+        let (head, jev_sha, jev_head_source, writeback_enabled, writeback_site, embedded_ablit) =
+            match explicit_path {
+                Some(path) => {
+                    let (h, sha, wb_site) = load_jev_mor_from_path(&path)?;
+                    let emb_ablit = embedded.and_then(|e| e.abliteration_patch_sha256);
+                    (
+                        Some(h),
+                        Some(sha),
+                        Some("sidecar"),
+                        wb_site.is_some(),
+                        wb_site,
+                        emb_ablit,
+                    )
                 }
-                (None, None)
-            }
-        };
+                None => {
+                    if let Some(emb) = embedded {
+                        (
+                            Some(emb.head),
+                            Some(emb.sha256),
+                            Some("embedded"),
+                            emb.writeback_enabled,
+                            emb.writeback_site,
+                            emb.abliteration_patch_sha256,
+                        )
+                    } else if allow_builtin_jev {
+                        let (h, sha) = build_default_calibrated_jev_head();
+                        (Some(h), Some(sha), Some("builtin"), false, None, None)
+                    } else {
+                        if expected_sha.is_some() {
+                            return Err(CoreError::Config(
+                                "TV_JEV_EXPECTED_SHA256 is set but no --jev-head / TV_JEV_HEAD_PATH or embedded TVQPACK head was provided",
+                            ));
+                        }
+                        (None, None, None, false, None, None)
+                    }
+                }
+            };
 
         if let (Some(expected), Some(actual)) = (expected_sha.as_deref(), jev_sha.as_deref())
             && actual.to_ascii_lowercase() != expected
@@ -121,11 +200,15 @@ impl LiveDecisionRuntime {
             });
         let abliteration_patch_sha256 = std::env::var("TV_ABLITERATION_PATCH_SHA256")
             .ok()
-            .filter(|s| !s.trim().is_empty());
+            .filter(|s| !s.trim().is_empty())
+            .or(embedded_ablit);
 
         Ok(Self {
             head,
             jev_head_sha256: jev_sha,
+            jev_head_source,
+            writeback_enabled,
+            writeback_site,
             compose_graph_sha256,
             abliteration_patch_sha256,
             tick_sessions: Mutex::new(HashMap::new()),
@@ -136,7 +219,7 @@ impl LiveDecisionRuntime {
         match (self.head.as_ref(), self.jev_head_sha256.as_deref()) {
             (Some(h), Some(sha)) => Ok((h, sha)),
             _ => Err(CoreError::Unsupported(
-                "JEV decision head is not mounted: pass --jev-head <bundle_dir> or set TV_JEV_HEAD_PATH (or pass --allow-builtin-jev / TV_ALLOW_BUILTIN_JEV=1 for dev testing)",
+                "JEV decision head is not mounted: pass --jev-head <bundle_dir>, load a fused TVQPACK with embedded JEV head, or set TV_JEV_HEAD_PATH",
             )),
         }
     }
@@ -146,6 +229,9 @@ impl LiveDecisionRuntime {
         ExtendedServeIdentityDigests {
             compose_graph_sha256: self.compose_graph_sha256.clone(),
             jev_head_sha256: self.jev_head_sha256.clone(),
+            jev_head_source: self.jev_head_source,
+            writeback_enabled: self.writeback_enabled,
+            writeback_site: self.writeback_site.clone(),
             quant_codec,
             abliteration_patch_sha256: self.abliteration_patch_sha256.clone(),
         }
@@ -175,6 +261,10 @@ impl LiveDecisionRuntime {
                 ServeBackend::Inkling2(engine) => engine
                     .pin_zone_a_prefix_text(&prefix_text)
                     .unwrap_or_else(|_| (Vec::new(), 0)),
+                ServeBackend::TvqPack(pkg) => pkg
+                    .real_inkling2_engine()
+                    .and_then(|ink2| ink2.pin_zone_a_prefix_text(&prefix_text).ok())
+                    .unwrap_or_else(|| (Vec::new(), 0)),
                 _ => (Vec::new(), 0),
             }
         };
@@ -295,6 +385,20 @@ impl LiveDecisionRuntime {
                     out.loop_passes_executed,
                 )
             }
+            ServeBackend::TvqPack(pkg) if pkg.real_inkling2_engine().is_some() => {
+                let ink2 = pkg
+                    .real_inkling2_engine()
+                    .ok_or(CoreError::Unsupported("missing fused Inkling2 runtime"))?;
+                let out = ink2.extract_loop1_hidden_with_zone_a(&zone_a_tokens, &zone_c_delta)?;
+                let h = project_hidden_to_dim(out.hidden, mounted_head.hidden_dim)?;
+                (
+                    h,
+                    out.used_resident_gpu,
+                    out.prompt_tokens,
+                    out.cached_prefix_tokens,
+                    out.loop_passes_executed,
+                )
+            }
             _ => {
                 let full_prompt = if zone_a_text.is_empty() {
                     zone_c_delta.clone()
@@ -374,7 +478,7 @@ impl LiveDecisionRuntime {
     }
 }
 
-fn load_jev_mor_from_path(path: &Path) -> CoreResult<(JevMoRDecisionHead, String)> {
+fn load_jev_mor_from_path(path: &Path) -> CoreResult<(JevMoRDecisionHead, String, Option<String>)> {
     let bundle = if path.join("readout.safetensors").is_file() {
         import_readout_dir_to_head_bundle(path)?.0
     } else {
@@ -382,7 +486,9 @@ fn load_jev_mor_from_path(path: &Path) -> CoreResult<(JevMoRDecisionHead, String
     };
     let sha = bundle.content_sha256();
     let head = JevMoRDecisionHead::from_head_bundle(&bundle)?;
-    Ok((head, sha))
+    let wb_site = tensvode_model_head::ZeroInitGatedWritebackModule::from_head_bundle(&bundle)?
+        .map(|w| format!("layer={} pass={}", w.site_id.layer, w.site_id.pass));
+    Ok((head, sha, wb_site))
 }
 
 fn build_default_calibrated_jev_head() -> (JevMoRDecisionHead, String) {
@@ -534,6 +640,8 @@ fn extract_single_pass_hidden(
                     hidden,
                     tensvode_engine_sdk::Ds41RealEngine::metal4_nax_active(),
                 )
+            } else if let Some(ink2) = pkg.real_inkling2_engine() {
+                ink2.extract_loop1_decision_hidden(prompt_text)?
             } else {
                 return Err(CoreError::Unsupported(
                     "TVQPACK backend without real mounted engine does not support hidden extraction for /v1/decisions",
@@ -984,6 +1092,18 @@ fn compute_exact_first_token_distribution(
         ServeBackend::TvqPack(pkg) => {
             if let Some(ds41) = pkg.real_ds41_engine_arc() {
                 exact_ds41_first_token_distribution(ds41.as_ref(), prompt, generated_text, k)
+            } else if let Some(ink2) = pkg.real_inkling2_engine() {
+                let raw_logits = ink2.exact_first_token_logits(prompt)?;
+                let logits: Vec<f64> = raw_logits.into_iter().map(f64::from).collect();
+                let actual_id = generated_text
+                    .strip_prefix("tok_")
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|s| s.parse::<usize>().ok());
+                finalize_logprobs_distribution(&logits, actual_id, k, |id| {
+                    let label = format!("tok_{id}");
+                    let bytes = label.as_bytes().to_vec();
+                    (label, bytes)
+                })
             } else {
                 Err(CoreError::Unsupported(
                     "exact first-token logprobs unavailable for TVQPACK without real engine",

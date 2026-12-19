@@ -114,6 +114,40 @@ impl LoopedLoraMat {
             }
         }
     }
+
+    /// Merges `(scale) * B @ A` directly into row-major target weight `[out_dim, in_dim]`.
+    fn merge_into(&self, weight: &mut [f32]) -> CoreResult<f64> {
+        let expected = self
+            .out_dim
+            .checked_mul(self.in_dim)
+            .ok_or(CoreError::InvalidLayout("LoopedLoraMat dimension overflow"))?;
+        if weight.len() != expected {
+            return Err(CoreError::InvalidLayout(
+                "LoopedLoraMat::merge_into target weight length mismatch",
+            ));
+        }
+        let sc = f64::from(self.scale);
+        let mut l2_sq = 0.0_f64;
+        for o in 0..self.out_dim {
+            let b_row = &self.b[o * self.rank..(o + 1) * self.rank];
+            let w_row = &mut weight[o * self.in_dim..(o + 1) * self.in_dim];
+            for i in 0..self.in_dim {
+                let mut acc = 0.0_f64;
+                for r in 0..self.rank {
+                    acc += f64::from(b_row[r]) * f64::from(self.a[r * self.in_dim + i]);
+                }
+                let delta = sc * acc;
+                if !delta.is_finite() {
+                    return Err(CoreError::NumericalFault(
+                        "non-finite LoRA delta during merge_into",
+                    ));
+                }
+                l2_sq += delta * delta;
+                w_row[i] = (f64::from(w_row[i]) + delta) as f32;
+            }
+        }
+        Ok(l2_sq)
+    }
 }
 
 /// Per-physical-layer LoRA bundle attached to one `Inkling-2` layer (shared across loop passes).
@@ -188,12 +222,12 @@ pub struct Inkling2GrpoSample {
     pub rollouts: Vec<(usize, f32)>,
 }
 
-/// One Stage 3b DPO preference pair on a single prompt hidden state.
+/// One Stage 3b DPO preference pair on a single prompt hidden state with real token sequences.
 #[derive(Clone, Debug)]
 pub struct Inkling2DpoSample {
     pub prompt_hidden: Vec<f32>,
-    pub chosen_token: usize,
-    pub rejected_token: usize,
+    pub chosen_tokens: Vec<usize>,
+    pub rejected_tokens: Vec<usize>,
 }
 
 impl Inkling2LoopedMoeLoraGraph {
@@ -266,6 +300,39 @@ impl Inkling2LoopedMoeLoraGraph {
             }
         }
         sha256_hex(&bytes)
+    }
+
+    /// Merges all trained Looped-MoE LoRA adapters (`wq_du`, `wo_ud`, `router_weight`, and every
+    /// `experts_w2[e]`) directly into `weights` before Stage 4 QAT & standalone `TVQPACK` export.
+    ///
+    /// Returns the deterministic SHA-256 digest of the merged adapter weights. Fails closed if
+    /// dimensions mismatch or if the merged delta norm is identically zero.
+    pub fn merge_into_weights(&self, weights: &mut Inkling2WorkingWeights) -> CoreResult<String> {
+        if self.layers.len() != weights.layers.len() {
+            return Err(CoreError::InvalidLayout(
+                "Inkling2LoopedMoeLoraGraph layer count mismatch during merge_into_weights",
+            ));
+        }
+        let mut total_delta_sq = 0.0_f64;
+        for (lora, layer) in self.layers.iter().zip(weights.layers.iter_mut()) {
+            total_delta_sq += lora.wq_lora.merge_into(&mut layer.wq_du)?;
+            total_delta_sq += lora.wo_lora.merge_into(&mut layer.wo_ud)?;
+            total_delta_sq += lora.router_lora.merge_into(&mut layer.router_weight)?;
+            if lora.expert_w2_loras.len() != layer.experts_w2.len() {
+                return Err(CoreError::InvalidLayout(
+                    "Inkling2LoopedMoeLoraGraph expert count mismatch during merge_into_weights",
+                ));
+            }
+            for (em, w2) in lora.expert_w2_loras.iter().zip(layer.experts_w2.iter_mut()) {
+                total_delta_sq += em.merge_into(w2)?;
+            }
+        }
+        if !total_delta_sq.is_finite() || total_delta_sq <= 1e-18 {
+            return Err(CoreError::NumericalFault(
+                "LoRA merge_into_weights produced zero or non-finite weight delta",
+            ));
+        }
+        Ok(self.adapter_sha256())
     }
 
     fn zero_grads(&self) -> Vec<LayerLoraGrad> {
@@ -752,16 +819,33 @@ impl Inkling2LoopedMoeLoraGraph {
         {
             return Err(CoreError::Config("invalid DPO training parameters"));
         }
-        // Precompute frozen reference log-probs once.
+        // Precompute frozen reference length-normalized sequence log-prob margins once.
         let mut ref_margins = Vec::with_capacity(pairs.len());
         for pair in pairs {
+            if pair.chosen_tokens.is_empty() || pair.rejected_tokens.is_empty() {
+                return Err(CoreError::Config(
+                    "DPO pair requires non-empty chosen_tokens and rejected_tokens",
+                ));
+            }
             let (ref_logits, _, _) = ref_graph.forward_with_tape(weights, &pair.prompt_hidden)?;
-            if pair.chosen_token >= ref_logits.len() || pair.rejected_token >= ref_logits.len() {
-                return Err(CoreError::InvalidLayout("DPO token out of vocab bounds"));
+            for &t in pair.chosen_tokens.iter().chain(pair.rejected_tokens.iter()) {
+                if t >= ref_logits.len() {
+                    return Err(CoreError::InvalidLayout("DPO token out of vocab bounds"));
+                }
             }
             let ref_p = softmax_f64(&ref_logits);
-            let ref_c = ref_p[pair.chosen_token].max(1e-12).ln();
-            let ref_r = ref_p[pair.rejected_token].max(1e-12).ln();
+            let ref_c: f64 = pair
+                .chosen_tokens
+                .iter()
+                .map(|&t| ref_p[t].max(1e-12).ln())
+                .sum::<f64>()
+                / (pair.chosen_tokens.len() as f64);
+            let ref_r: f64 = pair
+                .rejected_tokens
+                .iter()
+                .map(|&t| ref_p[t].max(1e-12).ln())
+                .sum::<f64>()
+                / (pair.rejected_tokens.len() as f64);
             ref_margins.push(ref_c - ref_r);
         }
 
@@ -775,8 +859,20 @@ impl Inkling2LoopedMoeLoraGraph {
             for (pair, &ref_diff) in pairs.iter().zip(ref_margins.iter()) {
                 let (logits, _, tape) = self.forward_with_tape(weights, &pair.prompt_hidden)?;
                 let probs = softmax_f64(&logits);
-                let pi_c = probs[pair.chosen_token].max(1e-12).ln();
-                let pi_r = probs[pair.rejected_token].max(1e-12).ln();
+                let inv_c = 1.0_f64 / (pair.chosen_tokens.len() as f64);
+                let inv_r = 1.0_f64 / (pair.rejected_tokens.len() as f64);
+                let pi_c: f64 = pair
+                    .chosen_tokens
+                    .iter()
+                    .map(|&t| probs[t].max(1e-12).ln())
+                    .sum::<f64>()
+                    * inv_c;
+                let pi_r: f64 = pair
+                    .rejected_tokens
+                    .iter()
+                    .map(|&t| probs[t].max(1e-12).ln())
+                    .sum::<f64>()
+                    * inv_r;
                 let margin = beta64 * ((pi_c - pi_r) - ref_diff);
                 // DPO loss = -log sigmoid(margin) = log(1 + exp(-margin))
                 let loss = if margin >= 0.0 {
@@ -789,10 +885,15 @@ impl Inkling2LoopedMoeLoraGraph {
                 // dLoss/dmargin = -sigmoid(-margin) = -(1 / (1 + exp(margin)))
                 let d_margin = -1.0_f64 / (1.0_f64 + margin.exp());
                 let coeff = d_margin * beta64 * inv_n;
-                // d(pi_c - pi_r)/dlogits = (one_hot(c) - p) - (one_hot(r) - p) = one_hot(c) - one_hot(r)
+                // d(mean_c log p(c) - mean_r log p(r))/dlogits = mean_c(one_hot(c)) - mean_r(one_hot(r))
+                // (the `-p` partition-function terms cancel identically because both means sum to 1!).
                 let mut d_logits = vec![0.0_f32; logits.len()];
-                d_logits[pair.chosen_token] += coeff as f32;
-                d_logits[pair.rejected_token] -= coeff as f32;
+                for &tc in &pair.chosen_tokens {
+                    d_logits[tc] += (coeff * inv_c) as f32;
+                }
+                for &tr in &pair.rejected_tokens {
+                    d_logits[tr] -= (coeff * inv_r) as f32;
+                }
                 self.backward_from_logits(weights, &tape, &d_logits, &mut accum);
             }
             if s == 0 {
@@ -936,7 +1037,7 @@ mod tests {
         assert_ne!(grpo_rep.adapter_sha256, init_sha);
         assert_ne!(grpo_rep.adapter_sha256, sft_rep.adapter_sha256);
 
-        // 4. Stage 3b DPO produces strictly distinct adapter from SFT & GRPO, AND is sensitive to beta & rejected token!
+        // 4. Stage 3b DPO produces strictly distinct adapter from SFT & GRPO, AND is sensitive to beta & rejected sequence!
         let mut dpo_g1 = base_graph.clone();
         let dpo_rep1 = dpo_g1
             .train_stage3_dpo(
@@ -944,8 +1045,8 @@ mod tests {
                 &base_graph,
                 &[Inkling2DpoSample {
                     prompt_hidden: prompt_h.clone(),
-                    chosen_token: 3,
-                    rejected_token: 5,
+                    chosen_tokens: vec![3, 4],
+                    rejected_tokens: vec![5, 6],
                 }],
                 0.2,
                 12,
@@ -962,8 +1063,8 @@ mod tests {
                 &base_graph,
                 &[Inkling2DpoSample {
                     prompt_hidden: prompt_h.clone(),
-                    chosen_token: 3,
-                    rejected_token: 5,
+                    chosen_tokens: vec![3, 4],
+                    rejected_tokens: vec![5, 6],
                 }],
                 0.8,
                 12,
@@ -982,8 +1083,8 @@ mod tests {
                 &base_graph,
                 &[Inkling2DpoSample {
                     prompt_hidden: prompt_h,
-                    chosen_token: 3,
-                    rejected_token: 9,
+                    chosen_tokens: vec![3, 4],
+                    rejected_tokens: vec![9, 10],
                 }],
                 0.2,
                 12,
@@ -992,7 +1093,14 @@ mod tests {
             .unwrap();
         assert_ne!(
             dpo_rep1.adapter_sha256, dpo_rep_rej.adapter_sha256,
-            "DPO adapter SHA-256 must change when rejected_token changes"
+            "DPO adapter SHA-256 must change when rejected_tokens changes"
         );
+
+        // 5. Explicit merge_into_weights mutates base weights deterministically and returns adapter SHA-256.
+        let mut merged_w = weights.clone();
+        let before_wq0 = merged_w.layers[1].wq_du[0];
+        let merged_sha = dpo_g1.merge_into_weights(&mut merged_w).unwrap();
+        assert_eq!(merged_sha, dpo_rep1.adapter_sha256);
+        assert_ne!(merged_w.layers[1].wq_du[0], before_wq0);
     }
 }

@@ -143,12 +143,12 @@ impl ServerState {
         });
         let manager =
             HotSwapSnapshotManager::new_base(&init_snap_id, &art_id, id, Arc::clone(&payload));
-        let decisions =
-            super::serve_decisions_http::LiveDecisionRuntime::from_options_and_compose_checked(
-                &sem_for_compose,
-                jev_head_path,
-                allow_builtin_jev,
-            )?;
+        let decisions = super::serve_decisions_http::LiveDecisionRuntime::from_options_backend_and_compose_checked(
+            &sem_for_compose,
+            jev_head_path,
+            allow_builtin_jev,
+            payload.backend.as_ref(),
+        )?;
         let compose_hotswap =
             super::compose_http::LiveComposeHotSwap::new(base_sha_for_compose, sem_for_compose);
         let realtime = Arc::new(super::serve_realtime_bridge::ServeRealtimeRuntime::new(

@@ -1279,3 +1279,7 @@ mod voice_tests;
 #[cfg(test)]
 #[path = "serve_anthropic_security_tests.rs"]
 mod anthropic_security_tests;
+
+#[cfg(test)]
+#[path = "serve_fused_tvqpack_tests.rs"]
+mod fused_tvqpack_tests;

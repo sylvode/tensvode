@@ -279,10 +279,20 @@ pub(super) fn format_health_json(state: &ServerState) -> String {
         Some(v) => write_json_string(dst, v),
         None => dst.push_str("null"),
     };
+    body.push_str(",\"source\":");
+    write_json_string(&mut body, &r.model_source);
     body.push_str(",\"compose_graph_sha256\":");
     push_opt_str(&mut body, ext_id.compose_graph_sha256.as_deref());
     body.push_str(",\"jev_head_sha256\":");
     push_opt_str(&mut body, ext_id.jev_head_sha256.as_deref());
+    body.push_str(",\"jev_head_source\":");
+    push_opt_str(&mut body, ext_id.jev_head_source);
+    body.push_str(&format!(
+        ",\"writeback_enabled\":{}",
+        ext_id.writeback_enabled
+    ));
+    body.push_str(",\"writeback_site\":");
+    push_opt_str(&mut body, ext_id.writeback_site.as_deref());
     body.push_str(",\"quant_codec\":");
     push_opt_str(&mut body, ext_id.quant_codec.as_deref());
     body.push_str(",\"abliteration_patch_sha256\":");
@@ -333,10 +343,20 @@ pub(super) fn format_models_json(state: &ServerState) -> String {
         Some(v) => write_json_string(dst, v),
         None => dst.push_str("null"),
     };
+    body.push_str(",\"source\":");
+    write_json_string(&mut body, &r.model_source);
     body.push_str(",\"compose_graph_sha256\":");
     push_opt_str(&mut body, ext_id.compose_graph_sha256.as_deref());
     body.push_str(",\"jev_head_sha256\":");
     push_opt_str(&mut body, ext_id.jev_head_sha256.as_deref());
+    body.push_str(",\"jev_head_source\":");
+    push_opt_str(&mut body, ext_id.jev_head_source);
+    body.push_str(&format!(
+        ",\"writeback_enabled\":{}",
+        ext_id.writeback_enabled
+    ));
+    body.push_str(",\"writeback_site\":");
+    push_opt_str(&mut body, ext_id.writeback_site.as_deref());
     body.push_str(",\"quant_codec\":");
     push_opt_str(&mut body, ext_id.quant_codec.as_deref());
     body.push_str(",\"abliteration_patch_sha256\":");

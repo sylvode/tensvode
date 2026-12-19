@@ -10,12 +10,12 @@ use std::time::Instant;
 use serde_json::{Value, json};
 use tensvode_core_error::{CoreError, CoreResult};
 use tensvode_engine_sdk::{
-    INKLING2_CONTEXT_BASELINE_1M, Inkling2GgufEngine, Inkling2WorkingWeights,
-    apply_inkling2_stage0_loop_safe_surgery,
+    INKLING2_CONTEXT_BASELINE_1M, INKLING2_FUSED_QUANT_CODEC, Inkling2FusionLineage,
+    Inkling2GgufEngine, Inkling2WorkingWeights, apply_inkling2_stage0_loop_safe_surgery,
 };
 use tensvode_model_head::{
     BoundedDecisionRequest, JevMoRDecisionHead, WritebackPassTracker, WritebackSiteId,
-    ZeroInitGatedWritebackModule, load_head_bundle_dir, save_head_bundle_dir,
+    ZeroInitGatedWritebackModule, save_head_bundle_dir,
 };
 use tensvode_model_ir::sha256_hex;
 
@@ -23,8 +23,10 @@ use crate::compose_train::ExtractedFeatureRow;
 use crate::compose_train_real::{
     evaluate_jev_mor_v2_validation, train_jev_mor_v2_head, train_stage2b_zero_init_writeback,
 };
-use crate::inkling2_looped_moe_lora::{
-    Inkling2DpoSample, Inkling2GrpoSample, Inkling2LoopedMoeLoraGraph, Inkling2LoraTrainReport,
+use crate::inkling2_looped_moe_lora::{Inkling2LoopedMoeLoraGraph, Inkling2LoraTrainReport};
+use crate::inkling2_pilot_fusion::{
+    build_real_dpo_samples, build_real_grpo_samples, load_stage4_group_disjoint_calib_corpus,
+    verify_fused_tvqpack_independent_reload,
 };
 use crate::{
     extract_opt_str, has_flag, parse_opt_f32_strict, parse_opt_usize_strict, validate_known_flags,
@@ -115,113 +117,11 @@ fn load_jsonl_lines(path: &Path, limit: usize) -> CoreResult<Vec<Value>> {
     Ok(rows)
 }
 
-fn verify_exported_tvqpack_and_head(tvq_dir: &Path, head_bundle_dir: &Path) -> CoreResult<String> {
-    let manifest_bytes = fs::read(tvq_dir.join("quant.manifest.json")).map_err(|e| {
-        CoreError::IoError(format!(
-            "failed reading {}/quant.manifest.json: {e}",
-            tvq_dir.display()
-        ))
-    })?;
-    let payload_bytes = fs::read(tvq_dir.join("payload.tvq")).map_err(|e| {
-        CoreError::IoError(format!(
-            "failed reading {}/payload.tvq: {e}",
-            tvq_dir.display()
-        ))
-    })?;
-    let merkle_bytes = fs::read(tvq_dir.join("merkle.mrkl")).map_err(|e| {
-        CoreError::IoError(format!(
-            "failed reading {}/merkle.mrkl: {e}",
-            tvq_dir.display()
-        ))
-    })?;
-    let manifest: Value = serde_json::from_slice(&manifest_bytes)
-        .map_err(|_| CoreError::ArtifactCorrupted("corrupted quant.manifest.json"))?;
-    let expected_pages: Vec<String> = serde_json::from_slice(&merkle_bytes)
-        .map_err(|_| CoreError::ArtifactCorrupted("corrupted merkle.mrkl"))?;
-
-    let actual_payload_sha = sha256_hex(&payload_bytes);
-    let manifest_payload_sha = manifest["payload_sha256"]
-        .as_str()
-        .ok_or(CoreError::ArtifactCorrupted("missing payload_sha256"))?;
-    if actual_payload_sha != manifest_payload_sha {
-        return Err(CoreError::ArtifactVerify(
-            "TVQPACK payload_sha256 mismatch on independent reload",
-        ));
-    }
-
-    let actual_pages: Vec<String> = payload_bytes.chunks(16 * 1024).map(sha256_hex).collect();
-    if actual_pages != expected_pages {
-        return Err(CoreError::ArtifactVerify(
-            "TVQPACK Merkle page digest mismatch on independent reload",
-        ));
-    }
-    let ctx_tokens = manifest["context_baseline_tokens"].as_u64().unwrap_or(0);
-    if ctx_tokens < INKLING2_CONTEXT_BASELINE_1M {
-        return Err(CoreError::ArtifactVerify(
-            "TVQPACK context_baseline_tokens below mandatory 1M baseline",
-        ));
-    }
-    if manifest["writeback_enabled"].as_bool() != Some(true) {
-        return Err(CoreError::ArtifactVerify(
-            "TVQPACK missing Stage 2b writeback_enabled=true",
-        ));
-    }
-    if manifest["protected_layers_verified"].as_u64().unwrap_or(0) == 0
-        || manifest["moe_expert_layers_2bpw"].as_u64().unwrap_or(0) == 0
-    {
-        return Err(CoreError::ArtifactVerify(
-            "TVQPACK missing protected layer or 2-bit MoE expert verification",
-        ));
-    }
-
-    let bundle = load_head_bundle_dir(head_bundle_dir)?;
-    let head = JevMoRDecisionHead::from_head_bundle(&bundle)?;
-    head.validate()?;
-    let wb = ZeroInitGatedWritebackModule::from_head_bundle(&bundle)?.ok_or(
-        CoreError::ArtifactVerify("head_bundle missing Stage 2b writeback tensors"),
-    )?;
-    wb.validate()?;
-    if wb.gate_alpha.abs() < 1e-8 {
-        return Err(CoreError::ArtifactVerify(
-            "Stage 2b writeback gate_alpha remained zero after training",
-        ));
-    }
-
-    // Verify MoR experts are non-identical (Gate 2 symmetry-breaking check).
-    let expert_stride = head.action_dim * head.hidden_dim;
-    if head.expert_proj.len() < 2 * expert_stride {
-        return Err(CoreError::ArtifactVerify(
-            "JevMoRDecisionHead expert_proj smaller than 2 experts",
-        ));
-    }
-    let expert_0 = &head.expert_proj[..expert_stride];
-    let expert_1 = &head.expert_proj[expert_stride..2 * expert_stride];
-    let max_expert_diff = expert_0
-        .iter()
-        .zip(expert_1.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    if max_expert_diff < 1e-6 {
-        return Err(CoreError::ArtifactVerify(
-            "JevMoRDecisionHead experts are identical (symmetry-breaking failed)",
-        ));
-    }
-
-    let report = json!({
-        "schema": "tv-inkling2-independent-verify/v1",
-        "verified": true,
-        "pid": std::process::id(),
-        "context_baseline_tokens": ctx_tokens,
-        "payload_sha256": actual_payload_sha,
-        "merkle_pages": actual_pages.len(),
-        "jev_head_hidden_dim": head.hidden_dim,
-        "jev_head_action_dim": head.action_dim,
-        "jev_expert_max_diff": max_expert_diff,
-        "writeback_gate_alpha": wb.gate_alpha,
-        "writeback_site": format!("layer={} pass={}", wb.site_id.layer, wb.site_id.pass),
-    });
-    serde_json::to_string_pretty(&report)
-        .map_err(|_| CoreError::Config("failed serializing independent verify report"))
+fn verify_exported_tvqpack_and_head(
+    tvq_dir: &Path,
+    head_bundle_dir: Option<&Path>,
+) -> CoreResult<String> {
+    verify_fused_tvqpack_independent_reload(tvq_dir, head_bundle_dir)
 }
 
 fn assert_disjoint_scenario_families(jev_rows_raw: &[Value]) -> CoreResult<()> {
@@ -434,10 +334,8 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     )?;
 
     if let Some(tvq_path) = extract_opt_str(args, "--verify-tvqpack")? {
-        let hb_path = extract_opt_str(args, "--head-bundle")?.ok_or(CoreError::Config(
-            "--verify-tvqpack requires --head-bundle <dir>",
-        ))?;
-        return verify_exported_tvqpack_and_head(Path::new(tvq_path), Path::new(hb_path));
+        let hb_path = extract_opt_str(args, "--head-bundle")?.map(Path::new);
+        return verify_exported_tvqpack_and_head(Path::new(tvq_path), hb_path);
     }
 
     let eval_gguf_path = extract_opt_str(args, "--eval-gguf")?;
@@ -766,77 +664,82 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
     let head_bundle_sha = save_head_bundle_dir(&head_bundle, &head_bundle_dir)?;
     let stage2_sec = t_s2.elapsed().as_secs_f64();
 
-    // --- Stage 3: Looped-MoE GRPO & DPO + Counterexamples ---
+    // --- Stage 3: Looped-MoE GRPO & DPO on REAL dataset sequences + Counterexamples ---
     let t_s3 = Instant::now();
-    let grpo_groups: Vec<Inkling2GrpoSample> = grpo_rows_raw
-        .iter()
-        .take(3)
-        .enumerate()
-        .map(|(i, r)| {
-            let p = r["prompt_text"]
-                .as_str()
-                .or_else(|| r["prompt"].as_str())
-                .unwrap_or("grpo");
-            let h = embed_prompt_hidden(&weights, p);
-            Inkling2GrpoSample {
-                prompt_hidden: h,
-                rollouts: vec![((i * 13 + 7) % vocab, 1.0), ((i * 13 + 19) % vocab, -0.5)],
-            }
-        })
-        .collect();
+    let grpo_groups = build_real_grpo_samples(&grpo_rows_raw, vocab, 6, |p| {
+        embed_prompt_hidden(&weights, p)
+    })?;
     let mut graph_grpo = graph_sft.clone();
     let s3_grpo_report = graph_grpo.train_stage3_grpo(&weights, &grpo_groups, steps, lr)?;
 
-    let dpo_pairs: Vec<Inkling2DpoSample> = dpo_rows_raw
-        .iter()
-        .take(3)
-        .enumerate()
-        .map(|(i, r)| {
-            let p = r["prompt_text"]
-                .as_str()
-                .or_else(|| r["prompt"].as_str())
-                .unwrap_or("dpo");
-            let h = embed_prompt_hidden(&weights, p);
-            Inkling2DpoSample {
-                prompt_hidden: h,
-                chosen_token: (i * 17 + 11) % vocab,
-                rejected_token: (i * 17 + 29) % vocab,
-            }
-        })
-        .collect();
+    let dpo_pairs = build_real_dpo_samples(&dpo_rows_raw, vocab, 6, |p| {
+        embed_prompt_hidden(&weights, p)
+    })?;
     let mut graph_dpo = graph_grpo.clone();
     let s3_dpo_report =
         graph_dpo.train_stage3_dpo(&weights, &graph_sft, &dpo_pairs, 0.1, steps, lr)?;
     let mut graph_dpo_beta = graph_grpo.clone();
     let s3_dpo_beta_report =
         graph_dpo_beta.train_stage3_dpo(&weights, &graph_sft, &dpo_pairs, 0.5, steps, lr)?;
+    let mut altered_rejected_pairs = dpo_pairs.clone();
+    for pair in &mut altered_rejected_pairs {
+        for tok in &mut pair.rejected_tokens {
+            *tok = (*tok + 1) % vocab;
+        }
+    }
+    let mut graph_dpo_rej = graph_grpo.clone();
+    let s3_dpo_rej_report = graph_dpo_rej.train_stage3_dpo(
+        &weights,
+        &graph_sft,
+        &altered_rejected_pairs,
+        0.1,
+        steps,
+        lr,
+    )?;
 
     if s1_report.adapter_sha256 == s3_grpo_report.adapter_sha256
         || s3_grpo_report.adapter_sha256 == s3_dpo_report.adapter_sha256
         || s3_dpo_report.adapter_sha256 == s3_dpo_beta_report.adapter_sha256
+        || s3_dpo_report.adapter_sha256 == s3_dpo_rej_report.adapter_sha256
     {
         return Err(CoreError::NumericalFault(
-            "Stage 3 counterexample failed: SFT/GRPO/DPO/beta adapters must all differ",
+            "Stage 3 counterexample failed: SFT/GRPO/DPO/beta/altered-rejected adapters must all differ",
         ));
     }
+    // Explicitly merge selected Stage 1->3 LoRA weights into `weights` BEFORE Stage 4 QAT & TVQPACK export!
+    let merged_adapter_sha256 = graph_dpo.merge_into_weights(&mut weights)?;
     let stage3_sec = t_s3.elapsed().as_secs_f64();
 
-    // --- Stage 4: STE 2-bit Expert QAT + TVQPACK Export + Independent Process Reload ---
+    // --- Stage 4: Group-Disjoint STE 2-bit Expert QAT + Fused TVQPACK Export + Independent Process Reload ---
     let t_s4 = Instant::now();
-    let qat_report =
-        weights.run_ste_2bit_expert_qat(&[probe_hidden.clone(), benign_vec], qat_steps, 1e-2)?;
+    let calib_corpus = load_stage4_group_disjoint_calib_corpus(Path::new(data_dir), 24)?;
+    let calib_hiddens: Vec<Vec<f32>> = calib_corpus
+        .texts
+        .iter()
+        .map(|txt| embed_prompt_hidden(&weights, txt))
+        .collect();
+    let qat_report = weights.run_ste_2bit_expert_qat(&calib_hiddens, qat_steps, 1e-2)?;
     let tvq_dir = out_dir.join("tvqpack");
-    let tvq_receipt = weights.export_to_tvqpack(
-        &tvq_dir,
-        Some(&s0_out.abliteration_patch_sha256),
-        Some(&head_bundle),
-    )?;
+    let lineage = Inkling2FusionLineage {
+        abliteration_patch_sha256: Some(s0_out.abliteration_patch_sha256.clone()),
+        sft_adapter_sha256: Some(s1_report.adapter_sha256.clone()),
+        rl_adapter_sha256: Some(s3_dpo_report.adapter_sha256.clone()),
+        merged_adapter_sha256: Some(merged_adapter_sha256.clone()),
+        quant_codec: INKLING2_FUSED_QUANT_CODEC.to_string(),
+    };
+    let tvq_receipt =
+        weights.export_to_tvqpack_with_lineage(&tvq_dir, &lineage, Some(&head_bundle))?;
+    if tvq_receipt.jev_head_sha256.as_deref() != Some(head_bundle_sha.as_str()) {
+        return Err(CoreError::ArtifactVerify(
+            "unified jev_head_sha256 mismatch between stage2b head_bundle and exported TVQPACK manifest",
+        ));
+    }
     let stage4_sec = t_s4.elapsed().as_secs_f64();
 
     let independent_verify_json: Value = if skip_subproc {
         serde_json::from_str(&verify_exported_tvqpack_and_head(
             &tvq_dir,
-            &head_bundle_dir,
+            Some(&head_bundle_dir),
         )?)
         .map_err(|_| CoreError::Config("parse verify json"))?
     } else {
@@ -900,9 +803,15 @@ pub fn execute_tv_train_inkling2_pilot(args: &[String]) -> CoreResult<String> {
             "grpo": lora_report_json(&s3_grpo_report),
             "dpo_beta_0p1": lora_report_json(&s3_dpo_report),
             "dpo_beta_0p5": lora_report_json(&s3_dpo_beta_report),
+            "dpo_altered_rejected": lora_report_json(&s3_dpo_rej_report),
+            "merged_adapter_sha256": merged_adapter_sha256,
             "counterexample_all_distinct": true,
         },
         "stage4": {
+            "calib_samples": calib_hiddens.len(),
+            "calib_cluster_count": calib_corpus.calib_cluster_count,
+            "holdout_cluster_count": calib_corpus.holdout_cluster_count,
+            "obfuscated_injection_calib_samples": calib_corpus.obfuscated_injection_count,
             "ste_2bit_qat": {
                 "steps_run": qat_report.steps_run,
                 "updated_experts": qat_report.updated_experts,

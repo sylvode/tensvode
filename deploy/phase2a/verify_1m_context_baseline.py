@@ -43,6 +43,33 @@ def _is_sha256_hex(val: Any) -> bool:
     return isinstance(val, str) and bool(_SHA256_RE.match(val))
 
 
+def validate_fused_stage5_acceptance(health: dict[str, Any]) -> None:
+    """Enforces Step 5 fused TVQPACK acceptance lock:
+    - `source` (or `receipt.model_source`) MUST start with `tvqpack` (raw GGUF/HF rejected),
+    - `adapter_sha256` MUST be a valid 64-hex merged digest (empty/`none` rejected),
+    - `jev_head_source` MUST equal `embedded` (sidecar/builtin/unmounted rejected).
+    """
+    src = str(
+        health.get("source")
+        or (health.get("receipt") or {}).get("model_source")
+        or ""
+    ).strip().lower()
+    if not src.startswith("tvqpack"):
+        raise AssertionError(
+            f"Stage 5 fused acceptance lock failed: source={src!r} is not tvqpack (raw GGUF substitution rejected)"
+        )
+    adp = str(health.get("adapter_sha256") or "").strip()
+    if not adp or adp.lower() == "none" or not _is_sha256_hex(adp):
+        raise AssertionError(
+            f"Stage 5 fused acceptance lock failed: adapter_sha256={adp!r} is missing/none/invalid"
+        )
+    jev_src = str(health.get("jev_head_source") or "").strip().lower()
+    if jev_src != "embedded":
+        raise AssertionError(
+            f"Stage 5 fused acceptance lock failed: jev_head_source={jev_src!r} != 'embedded'"
+        )
+
+
 def _validate_probs(probs: Any, expected_len: int, label: str) -> None:
     if not isinstance(probs, list) or len(probs) != expected_len:
         raise AssertionError(f"{label}: expected probs list of len {expected_len}, got {probs!r}")
@@ -300,6 +327,7 @@ def verify_endpoint(
     require_non_demo: bool,
     expected_manifest: dict[str, Any] | None = None,
     require_tcp: bool | None = None,
+    require_fused_tvqpack: bool = False,
 ) -> dict[str, Any]:
     parsed = urllib.parse.urlparse(base_url)
     host = parsed.hostname or "127.0.0.1"
@@ -330,6 +358,8 @@ def verify_endpoint(
         raise AssertionError(f"/health invalid/empty jev_head_sha256: {health.get('jev_head_sha256')!r}")
     if not isinstance(health.get("quant_codec"), str) or not str(health.get("quant_codec")).strip():
         raise AssertionError(f"/health invalid/empty quant_codec: {health.get('quant_codec')!r}")
+    if require_fused_tvqpack:
+        validate_fused_stage5_acceptance(health)
 
     # External approved manifest verification (F01 / U20: never trust self-echoed or empty manifests).
     manifest_checked = False
@@ -483,6 +513,12 @@ def verify_endpoint(
         "schema": "tv-live-verification-receipt/v1",
         "endpoint": root,
         "model_id": model_id,
+        "source": health.get("source") or (health.get("receipt") or {}).get("model_source"),
+        "adapter_sha256": health.get("adapter_sha256"),
+        "jev_head_source": health.get("jev_head_source"),
+        "writeback_enabled": health.get("writeback_enabled"),
+        "writeback_site": health.get("writeback_site"),
+        "fused_tvqpack_acceptance_locked": require_fused_tvqpack,
         "backend": health.get("backend"),
         "is_demo_model": is_demo,
         "external_manifest_verified": manifest_checked,
@@ -529,6 +565,7 @@ def main() -> int:
     parser.add_argument("--require-1m", action="store_true", help="Fail if observed context_length < 1,048,576")
     parser.add_argument("--require-non-demo", action="store_true", help="Fail if server reports demo/tier0 model")
     parser.add_argument("--expected-manifest", help="External approved JSON manifest with expected J1 digests")
+    parser.add_argument("--require-fused-tvqpack", action="store_true", help="Lock Stage 5 acceptance to standalone fused TVQPACK (source=tvqpack, adapter_sha256!=none, jev_head_source=embedded)")
     parser.add_argument("--allow-skip-tcp", action="store_true", help="Allow skipping tv-tcp/v1 (marks receipt INCOMPLETE)")
     parser.add_argument("--out", help="Optional output JSON receipt path")
     args = parser.parse_args()
@@ -544,6 +581,7 @@ def main() -> int:
         require_non_demo=args.require_non_demo,
         expected_manifest=expected_manifest,
         require_tcp=(False if args.allow_skip_tcp else None),
+        require_fused_tvqpack=args.require_fused_tvqpack,
     )
     rendered = json.dumps(receipt, indent=2)
     if args.out:

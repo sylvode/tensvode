@@ -306,8 +306,16 @@ pub struct Inkling2TvqpackReceipt {
     pub effective_layers_3pass: usize,
     pub active_experts: usize,
     pub abliteration_patch_sha256: Option<String>,
+    pub sft_adapter_sha256: Option<String>,
+    pub rl_adapter_sha256: Option<String>,
+    pub adapter_sha256: Option<String>,
+    pub quant_codec: String,
     pub jev_head_sha256: Option<String>,
+    pub jev_head_source: Option<String>,
     pub writeback_enabled: bool,
+    pub writeback_layer: Option<usize>,
+    pub writeback_pass: Option<usize>,
+    pub writeback_gate_alpha: Option<f32>,
     pub protected_layers_verified: usize,
     pub moe_expert_layers_2bpw: usize,
     pub manifest_sha256: String,
@@ -961,6 +969,21 @@ impl Inkling2WorkingWeights {
         abliteration_patch_sha256: Option<&str>,
         jev_bundle: Option<&HeadBundle>,
     ) -> CoreResult<Inkling2TvqpackReceipt> {
+        let lineage = crate::inkling2_fused_tvqpack::Inkling2FusionLineage::with_abliteration(
+            abliteration_patch_sha256,
+        );
+        self.export_to_tvqpack_with_lineage(out_dir, &lineage, jev_bundle)
+    }
+
+    /// Exports edited + adapter-merged `Inkling-2` weights with complete Stage 0..4 lineage and
+    /// embedded `HeadBundle` (unified `jev_head_sha256 == bundle.content_sha256()`) into a
+    /// self-contained `tv-tvqpack-inkling2/v1` standalone package.
+    pub fn export_to_tvqpack_with_lineage(
+        &self,
+        out_dir: &Path,
+        lineage: &crate::inkling2_fused_tvqpack::Inkling2FusionLineage,
+        jev_bundle: Option<&HeadBundle>,
+    ) -> CoreResult<Inkling2TvqpackReceipt> {
         self.spec.validate()?;
         std::fs::create_dir_all(out_dir).map_err(|e| {
             CoreError::IoError(format!(
@@ -1101,42 +1124,18 @@ impl Inkling2WorkingWeights {
             &cancel,
         )?;
 
-        // 2. Pack quantized payload (2-bit group-quantized experts + FP16/BF16 protected tensors).
-        let mut payload = Vec::new();
-        payload.extend_from_slice(b"TVQPACK1");
-        payload.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
-        payload.extend_from_slice(&(self.spec.n_routed_experts as u32).to_le_bytes());
-        payload.extend_from_slice(&self.spec.context_baseline_tokens.to_le_bytes());
-        for l in &self.layers {
-            for &v in &l.wo_ud {
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-            for &v in &l.router_weight {
-                payload.extend_from_slice(&v.to_le_bytes());
-            }
-            for e_w2 in &l.experts_w2 {
-                let (packed, scale) = quantize_2bit_group_symmetric(e_w2);
-                payload.extend_from_slice(&scale.to_le_bytes());
-                payload.extend_from_slice(&(packed.len() as u32).to_le_bytes());
-                payload.extend_from_slice(&packed);
-            }
-        }
-        let mut jev_head_sha256 = None;
-        let mut writeback_enabled = false;
-        if let Some(bundle) = jev_bundle {
-            let mut jb_bytes = Vec::new();
-            for t in &bundle.tensors {
-                if t.name.contains("writeback.") {
-                    writeback_enabled = true;
-                }
-                for &v in &t.values {
-                    jb_bytes.extend_from_slice(&v.to_le_bytes());
-                }
-            }
-            jev_head_sha256 = Some(sha256_hex(&jb_bytes));
-            payload.extend_from_slice(&(jb_bytes.len() as u64).to_le_bytes());
-            payload.extend_from_slice(&jb_bytes);
-        }
+        // 2. Pack complete self-contained fused payload (`TVQINK2F`: 2-bit quantized experts +
+        // protected weights + full embedded `HeadBundle` with unified `bundle.content_sha256()`).
+        let (payload, jev_head_sha256, writeback_enabled, wb_site, wb_alpha) =
+            crate::inkling2_fused_tvqpack::encode_inkling2_fused_payload(self, jev_bundle)?;
+        let jev_head_source = jev_head_sha256.as_ref().map(|_| "embedded".to_string());
+        let writeback_layer = wb_site.as_ref().map(|s| s.layer);
+        let writeback_pass = wb_site.as_ref().map(|s| s.pass);
+        let quant_codec = if lineage.quant_codec.trim().is_empty() {
+            crate::inkling2_fused_tvqpack::INKLING2_FUSED_QUANT_CODEC.to_string()
+        } else {
+            lineage.quant_codec.clone()
+        };
 
         let payload_sha256 = sha256_hex(&payload);
         std::fs::write(out_dir.join("payload.tvq"), &payload)
@@ -1153,7 +1152,7 @@ impl Inkling2WorkingWeights {
 
         let gb = 1024.0_f64 * 1024.0 * 1024.0;
         let receipt_stub = serde_json::json!({
-            "schema": "tv-tvqpack-inkling2/v1",
+            "schema": crate::inkling2_fused_tvqpack::INKLING2_FUSED_TVQPACK_SCHEMA,
             "model_type": self.spec.model_type,
             "source_format": self.source_format,
             "base_sha256": self.base_sha256,
@@ -1161,9 +1160,17 @@ impl Inkling2WorkingWeights {
             "physical_layers": self.spec.num_hidden_layers,
             "effective_layers_3pass": self.spec.effective_layer_count(self.spec.num_passes),
             "active_experts": self.spec.n_routed_experts,
-            "abliteration_patch_sha256": abliteration_patch_sha256,
+            "abliteration_patch_sha256": lineage.abliteration_patch_sha256,
+            "sft_adapter_sha256": lineage.sft_adapter_sha256,
+            "rl_adapter_sha256": lineage.rl_adapter_sha256,
+            "adapter_sha256": lineage.merged_adapter_sha256,
+            "quant_codec": quant_codec,
             "jev_head_sha256": jev_head_sha256,
+            "jev_head_source": jev_head_source,
             "writeback_enabled": writeback_enabled,
+            "writeback_layer": writeback_layer,
+            "writeback_pass": writeback_pass,
+            "writeback_gate_alpha": wb_alpha,
             "protected_layers_verified": planned.protected_item_count,
             "moe_expert_layers_2bpw": planned.moe_expert_item_count,
             "payload_sha256": payload_sha256,
@@ -1181,7 +1188,7 @@ impl Inkling2WorkingWeights {
             .map_err(|e| CoreError::IoError(format!("failed writing quant.manifest.json: {e}")))?;
 
         Ok(Inkling2TvqpackReceipt {
-            schema: "tv-tvqpack-inkling2/v1".to_string(),
+            schema: crate::inkling2_fused_tvqpack::INKLING2_FUSED_TVQPACK_SCHEMA.to_string(),
             model_type: self.spec.model_type.clone(),
             source_format: self.source_format,
             base_sha256: self.base_sha256.clone(),
@@ -1189,9 +1196,17 @@ impl Inkling2WorkingWeights {
             physical_layers: self.spec.num_hidden_layers,
             effective_layers_3pass: self.spec.effective_layer_count(self.spec.num_passes),
             active_experts: self.spec.n_routed_experts,
-            abliteration_patch_sha256: abliteration_patch_sha256.map(ToOwned::to_owned),
+            abliteration_patch_sha256: lineage.abliteration_patch_sha256.clone(),
+            sft_adapter_sha256: lineage.sft_adapter_sha256.clone(),
+            rl_adapter_sha256: lineage.rl_adapter_sha256.clone(),
+            adapter_sha256: lineage.merged_adapter_sha256.clone(),
+            quant_codec,
             jev_head_sha256,
+            jev_head_source,
             writeback_enabled,
+            writeback_layer,
+            writeback_pass,
+            writeback_gate_alpha: wb_alpha,
             protected_layers_verified: planned.protected_item_count,
             moe_expert_layers_2bpw: planned.moe_expert_item_count,
             manifest_sha256,
